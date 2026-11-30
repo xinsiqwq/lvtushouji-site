@@ -342,6 +342,7 @@ export default function ObservatoryPage() {
   );
 
   useEffect(() => {
+    if (generation === 0) return;
     bootedRef.current = false;
     readyRef.current = false;
     setSkyState(null);

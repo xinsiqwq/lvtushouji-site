@@ -238,23 +238,43 @@ clipboardRoutes.get('/:code', async (c) => {
 clipboardRoutes.delete('/:code', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+
+  if (!ctx.authenticated) {
+    const limits = await Promise.all([
+      countRateLimit(costEnv, `clipboard:claim:visitor:${ctx.visitorId}`, 15 * 60_000, 40),
+      countRateLimit(costEnv, `clipboard:claim:ip:${ctx.address}`, 15 * 60_000, 60),
+    ]);
+    if (limits.some(Boolean)) {
+      throw new ApiError('操作尝试过于频繁，请稍后再试', 429);
+    }
+  }
+
   const code = normalizeCodeParam(c.req.param('code'));
 
-  const row = await costEnv.DB.prepare('SELECT code, destroy_hash FROM clipboard_drops WHERE code=?')
+  const row = await costEnv.DB.prepare(
+    'SELECT code, destroy_hash, expires_at FROM clipboard_drops WHERE code=?',
+  )
     .bind(code)
-    .first<{ code: string; destroy_hash: string }>();
+    .first<{ code: string; destroy_hash: string; expires_at: string }>();
   if (!row) {
+    return c.json({ error: '闪传口令不存在或已失效' }, 404);
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (Date.parse(row.expires_at) <= nowMs || row.expires_at <= nowIso) {
+    await costEnv.DB.prepare('DELETE FROM clipboard_drops WHERE code=?').bind(code).run();
     return c.json({ error: '闪传口令不存在或已失效' }, 404);
   }
 
   if (!ctx.authenticated) {
     const supplied = (c.req.header('x-destroy-token') || '').trim();
     if (!supplied) {
-      throw new ApiError('缺少销毁凭证', 403);
+      return c.json({ error: '闪传口令不存在或已失效' }, 404);
     }
     const suppliedHash = await sha256Hex(supplied);
     if (!(await timingSafeEqualText(suppliedHash, row.destroy_hash))) {
-      throw new ApiError('销毁凭证无效', 403);
+      return c.json({ error: '闪传口令不存在或已失效' }, 404);
     }
   }
 

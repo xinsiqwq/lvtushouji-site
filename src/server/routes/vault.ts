@@ -38,6 +38,7 @@ type VaultFileRow = {
   chunk_count: number;
   visibility: 'private' | 'shared';
   created_at: string;
+  part_sizes_json?: string;
 };
 
 type VaultShareRow = {
@@ -60,6 +61,7 @@ type VaultTicketRow = {
   share_id: string;
   file_id: string;
   expires_at: string;
+  visitor_id?: string;
 };
 
 const encoder = new TextEncoder();
@@ -288,7 +290,10 @@ vaultRoutes.post('/redeem', async (c) => {
 
   if (requestId) {
     const deterministicTicketId = (
-      await hmacHex(costEnv.SESSION_SECRET, `vault-ticket:${matchedShare.id}:${requestId}`)
+      await hmacHex(
+        costEnv.SESSION_SECRET,
+        `vault-ticket:${matchedShare.id}:${ctx.visitorId}:${requestId}`,
+      )
     ).slice(0, 32);
 
     const existingTicket = await costEnv.DB.prepare(
@@ -297,7 +302,11 @@ vaultRoutes.post('/redeem', async (c) => {
       .bind(deterministicTicketId, matchedShare.id)
       .first<VaultTicketRow>();
 
-    if (existingTicket) {
+    if (
+      existingTicket &&
+      Date.parse(existingTicket.expires_at) > Date.now() &&
+      (!existingTicket.visitor_id || existingTicket.visitor_id === ctx.visitorId)
+    ) {
       const remainingDownloads = Math.max(
         0,
         Number(matchedShare.max_downloads) - Number(matchedShare.downloads),
@@ -333,7 +342,10 @@ vaultRoutes.post('/redeem', async (c) => {
 
   const ticketId = requestId
     ? (
-        await hmacHex(costEnv.SESSION_SECRET, `vault-ticket:${matchedShare.id}:${requestId}`)
+        await hmacHex(
+          costEnv.SESSION_SECRET,
+          `vault-ticket:${matchedShare.id}:${ctx.visitorId}:${requestId}`,
+        )
       ).slice(0, 32)
     : `vt_${randomHex(16)}`;
 
@@ -345,8 +357,8 @@ vaultRoutes.post('/redeem', async (c) => {
 
   await costEnv.DB.batch([
     costEnv.DB.prepare(
-      'INSERT OR IGNORE INTO vault_tickets (id, share_id, file_id, expires_at) VALUES (?, ?, ?, ?)',
-    ).bind(ticketId, matchedShare.id, fileRow.id, ticketExpiresAt),
+      'INSERT OR REPLACE INTO vault_tickets (id, share_id, file_id, expires_at, visitor_id) VALUES (?, ?, ?, ?, ?)',
+    ).bind(ticketId, matchedShare.id, fileRow.id, ticketExpiresAt, ctx.visitorId),
     costEnv.DB.prepare('DELETE FROM security_limits WHERE key=? OR key=?').bind(
       `vault:redeem:visitor:${ctx.visitorId}`,
       `vault:redeem:ip:${ctx.address}`,
@@ -463,17 +475,37 @@ vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
   const responseLength = reqEnd - reqStart + 1;
 
   const partKeys = Array.from({ length: chunkCount }, (_, i) => `vault/${fileRow.id}/part-${i}`);
-  const partHeads = await Promise.all(partKeys.map((key) => costEnv.MEDIA.head(key)));
-  for (let i = 0; i < partHeads.length; i += 1) {
-    if (!partHeads[i]) {
-      return c.json({ error: `文件分片缺失 (${i})` }, 404);
+  let partSizes: number[] | null = null;
+  if (fileRow.part_sizes_json) {
+    try {
+      const parsed = JSON.parse(fileRow.part_sizes_json) as unknown;
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === chunkCount &&
+        parsed.every((n) => typeof n === 'number' && Number.isInteger(n) && n > 0) &&
+        parsed.reduce((sum, n) => sum + n, 0) === totalSize
+      ) {
+        partSizes = parsed;
+      }
+    } catch {
+      partSizes = null;
     }
+  }
+
+  if (!partSizes) {
+    const partHeads = await Promise.all(partKeys.map((key) => costEnv.MEDIA.head(key)));
+    for (let i = 0; i < partHeads.length; i += 1) {
+      if (!partHeads[i]) {
+        return c.json({ error: `文件分片缺失 (${i})` }, 404);
+      }
+    }
+    partSizes = partHeads.map((h) => h!.size);
   }
 
   const slices: Array<{ key: string; offset: number; length: number }> = [];
   let cursor = 0;
   for (let i = 0; i < partKeys.length; i += 1) {
-    const partSize = partHeads[i]!.size;
+    const partSize = partSizes[i]!;
     const partStart = cursor;
     const partEnd = cursor + partSize - 1;
     cursor += partSize;
@@ -563,6 +595,30 @@ vaultRoutes.post('/uploads/init', async (c) => {
   }
   const totalChunks = body.totalChunks;
 
+  // Resumable upload: reuse recent incomplete session matching exact file fingerprint
+  const resumeCutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
+  const existingUpload = await costEnv.DB.prepare(
+    `SELECT * FROM vault_uploads
+     WHERE state = 'uploading' AND name = ? AND size = ? AND sha256 = ? AND total_chunks = ? AND updated_at > ?
+     ORDER BY updated_at DESC LIMIT 1`,
+  )
+    .bind(name, size, sha256, totalChunks, resumeCutoff)
+    .first<VaultUploadRow>();
+
+  if (existingUpload) {
+    const receivedChunks = JSON.parse(existingUpload.received_chunks || '[]') as number[];
+    return c.json(
+      {
+        uploadId: existingUpload.id,
+        fileId: existingUpload.file_id,
+        chunkSize: CLOUD_MEDIA_LIMITS.maxChunkBytes,
+        resumed: true,
+        receivedChunks,
+      },
+      200,
+    );
+  }
+
   // Non-poisoning lifetime upload budget pre-check before touching R2 or counters
   const usageRow = await costEnv.DB.prepare('SELECT value FROM usage_limits WHERE key=?')
     .bind('r2-upload-bytes:lifetime')
@@ -588,6 +644,8 @@ vaultRoutes.post('/uploads/init', async (c) => {
       uploadId,
       fileId,
       chunkSize: CLOUD_MEDIA_LIMITS.maxChunkBytes,
+      resumed: false,
+      receivedChunks: [],
     },
     200,
   );
@@ -665,6 +723,30 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
     }
   }
 
+  // Persist exact chunk sizes into D1 so multi-chunk Range downloads need zero R2 HEAD calls
+  const rawCompleteBody = (await c.req.json().catch(() => null)) as { partSizes?: unknown } | null;
+  let partSizes: number[] = [];
+  if (totalChunks === 1) {
+    partSizes = [Number(upload.size)];
+  } else if (
+    rawCompleteBody &&
+    Array.isArray(rawCompleteBody.partSizes) &&
+    rawCompleteBody.partSizes.length === totalChunks &&
+    rawCompleteBody.partSizes.every((n) => typeof n === 'number' && Number.isInteger(n) && n > 0) &&
+    rawCompleteBody.partSizes.reduce((s, n) => s + n, 0) === Number(upload.size)
+  ) {
+    partSizes = rawCompleteBody.partSizes as number[];
+  } else if (totalChunks <= 40) {
+    const heads = await Promise.all(
+      Array.from({ length: totalChunks }, (_, i) =>
+        costEnv.MEDIA.head(`vault/${upload.file_id}/part-${i}`),
+      ),
+    );
+    if (heads.every((h) => h && h.size > 0)) {
+      partSizes = heads.map((h) => h!.size);
+    }
+  }
+
   const now = new Date().toISOString();
   const r2Key = `vault/${upload.file_id}/part-0`;
   const fileRecord: VaultFileRecord = {
@@ -681,8 +763,8 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
 
   await costEnv.DB.batch([
     costEnv.DB.prepare(
-      `INSERT INTO vault_files (id, name, mime, size, sha256, r2_key, chunk_count, visibility, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'private', ?)`,
+      `INSERT INTO vault_files (id, name, mime, size, sha256, r2_key, chunk_count, visibility, created_at, part_sizes_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'private', ?, ?)`,
     ).bind(
       fileRecord.id,
       fileRecord.name,
@@ -692,6 +774,7 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
       fileRecord.r2Key,
       fileRecord.chunkCount,
       fileRecord.createdAt,
+      JSON.stringify(partSizes),
     ),
     costEnv.DB.prepare("UPDATE vault_uploads SET state='completed', updated_at=? WHERE id=?").bind(
       now,

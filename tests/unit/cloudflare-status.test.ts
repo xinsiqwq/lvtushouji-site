@@ -366,6 +366,9 @@ describe('Admin Cloudflare real-time status & ops API', () => {
     const cfEnv: AppBindings = {
       ...(env as unknown as AppBindings),
       CF_API_TOKEN: 'cf-test-token-1234567890abcdef',
+      CF_ACCOUNT_ID: '',
+      CF_ZONE_ID: '',
+      CF_ZONE_NAME: '',
     };
 
     const res1 = await app.fetch(
@@ -432,9 +435,12 @@ describe('Admin Cloudflare real-time status & ops API', () => {
     const cfEnv: AppBindings = {
       ...(env as unknown as AppBindings),
       CF_API_TOKEN: 'cf-test-token-1234567890abcdef',
+      CF_ACCOUNT_ID: '',
+      CF_ZONE_ID: '',
+      CF_ZONE_NAME: 'example-site.test',
     };
 
-    const postOps = (body: unknown) =>
+    const postOps = (body: unknown, overrideEnv: AppBindings = cfEnv) =>
       app.fetch(
         new Request('http://127.0.0.1:5173/api/admin/cloudflare/ops', {
           method: 'POST',
@@ -446,8 +452,15 @@ describe('Admin Cloudflare real-time status & ops API', () => {
           },
           body: JSON.stringify(body),
         }),
-        cfEnv,
+        overrideEnv,
       );
+
+    // Without explicit CF_ZONE_ID / CF_ZONE_NAME on loopback, /ops refuses wildcard fallback (503)
+    const noZoneRes = await postOps(
+      { action: 'purge_cache' },
+      { ...cfEnv, CF_ZONE_ID: '', CF_ZONE_NAME: '' },
+    );
+    expect(noZoneRes.status).toBe(503);
 
     // Invalid payloads rejected with 400
     expect((await postOps({ action: 'unknown' })).status).toBe(400);

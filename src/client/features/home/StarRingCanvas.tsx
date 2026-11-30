@@ -2732,7 +2732,13 @@ export default function StarRingCanvas({
 
       dragYawCurrent += (dragYawTarget - dragYawCurrent) * Math.min(1, dt * 6);
       dragPitchCurrent += (dragPitchTarget - dragPitchCurrent) * Math.min(1, dt * 6);
-      if (!pointerDown && !pointerInside && focusPlanetIndex < 0 && Math.abs(zoomTarget) <= 0.03) {
+      if (
+        !pointerDown &&
+        !pointerInside &&
+        !lastViewModified &&
+        focusPlanetIndex < 0 &&
+        Math.abs(zoomTarget) <= 0.03
+      ) {
         dragYawTarget *= Math.max(0, 1 - dt * 1.1);
         dragPitchTarget *= Math.max(0, 1 - dt * 1.1);
         syncViewModified();
@@ -2872,11 +2878,24 @@ export default function StarRingCanvas({
       }
     };
 
+    let prevClientX = 0;
+    let prevClientY = 0;
+    const activePointerIds = new Set<number>();
+
     const onPointerDown = (event: PointerEvent) => {
-      if (event.button !== 0 || dive) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (dive) return;
+      activePointerIds.add(event.pointerId);
+      if (activePointerIds.size > 1) {
+        // Defer to two-finger pinch zoom; cancel single-pointer drag cleanly
+        pointerDown = false;
+        return;
+      }
       pointerDown = true;
       downX = event.clientX;
       downY = event.clientY;
+      prevClientX = event.clientX;
+      prevClientY = event.clientY;
       movedSinceDown = 0;
       const pos = toNdc(event.clientX, event.clientY);
       if (pos && pos.inside) {
@@ -2896,15 +2915,19 @@ export default function StarRingCanvas({
       pointerInside = true;
       pointerNdc.set(pos.x, pos.y);
 
-      if (pointerDown) {
+      if (pointerDown && activePointerIds.size <= 1) {
+        const stepX = event.clientX - prevClientX;
+        const stepY = event.clientY - prevClientY;
+        prevClientX = event.clientX;
+        prevClientY = event.clientY;
         const dx = event.clientX - downX;
         const dy = event.clientY - downY;
         movedSinceDown = Math.max(movedSinceDown, Math.hypot(dx, dy));
         if (movedSinceDown > 6) {
           focusPlanetIndex = -1;
           panOffsetXTarget = 0;
-          dragYawTarget = Math.max(-16, Math.min(8, dragYawTarget + event.movementX * -0.032));
-          dragPitchTarget = Math.max(-2.8, Math.min(3.2, dragPitchTarget + event.movementY * 0.018));
+          dragYawTarget = Math.max(-16, Math.min(8, dragYawTarget + stepX * -0.032));
+          dragPitchTarget = Math.max(-2.8, Math.min(3.2, dragPitchTarget + stepY * 0.018));
           syncViewModified();
         }
       }
@@ -2918,6 +2941,7 @@ export default function StarRingCanvas({
     };
 
     const onPointerUp = (event: PointerEvent) => {
+      activePointerIds.delete(event.pointerId);
       if (!pointerDown) return;
       pointerDown = false;
       if (movedSinceDown <= 6 && !dive) {
@@ -2932,7 +2956,15 @@ export default function StarRingCanvas({
       syncHoverHud();
     };
 
+    const onPointerCancel = (event: PointerEvent) => {
+      activePointerIds.delete(event.pointerId);
+      pointerDown = false;
+      hoveredIndex = -1;
+      syncHoverHud();
+    };
+
     const onPointerLeave = () => {
+      activePointerIds.clear();
       pointerInside = false;
       pointerDown = false;
       hoveredIndex = -1;
@@ -3058,6 +3090,7 @@ export default function StarRingCanvas({
     canvas.addEventListener('pointerdown', onPointerDown, { passive: true });
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerup', onPointerUp, { passive: true });
+    window.addEventListener('pointercancel', onPointerCancel, { passive: true });
     window.addEventListener('scroll', markRectDirty, { passive: true });
     canvas.addEventListener('pointerleave', onPointerLeave, { passive: true });
     canvas.addEventListener('wheel', onWheel, { passive: false });
@@ -3087,6 +3120,7 @@ export default function StarRingCanvas({
       canvas.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
       window.removeEventListener('scroll', markRectDirty);
       canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('wheel', onWheel);

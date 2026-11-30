@@ -449,7 +449,7 @@ async function runRuntimeProbe(request: Request, rawEnv: AppBindings): Promise<C
         };
       }
       const stub = rawEnv.ARENA_ROOM.getByName('__cf_health_probe__');
-      const res = await stub.fetch('https://arena.internal/status', { method: 'GET' });
+      const res = await stub.fetch('https://arena.internal/ping', { method: 'GET' });
       await res.arrayBuffer();
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
       const healthy = res.status === 200 || res.status === 404;
@@ -487,6 +487,13 @@ async function runRuntimeProbe(request: Request, rawEnv: AppBindings): Promise<C
       activeHumans: d1Result.arenaHumans,
     },
     appBudget: d1Result.appBudget,
+    securityHealth: {
+      setupTokenStillBound: Boolean(rawEnv.SETUP_TOKEN && rawEnv.SETUP_TOKEN.trim().length >= 32),
+      explicitZoneIdConfigured: Boolean(rawEnv.CF_ZONE_ID?.trim()),
+      explicitD1IdConfigured: Boolean(rawEnv.CF_D1_DATABASE_ID?.trim()),
+      explicitR2NameConfigured: Boolean(rawEnv.CF_R2_BUCKET_NAME?.trim()),
+      turnConfigured: Boolean(rawEnv.CF_TURN_KEY_ID?.trim() && rawEnv.CF_TURN_API_TOKEN?.trim()),
+    },
   };
 }
 
@@ -639,6 +646,7 @@ async function resolveCloudflareScope(
   token: string,
   env: AppBindings,
   requestHost: string,
+  options?: { strictZoneMatch?: boolean },
 ): Promise<ResolvedCfScope> {
   const warnings: string[] = [];
   let accountId = env.CF_ACCOUNT_ID?.trim() || null;
@@ -679,28 +687,39 @@ async function resolveCloudflareScope(
       warnings.push(`读取 Zone (${zoneId}) 信息失败：${zoneRes.error || '未知错误'}`);
     }
   } else {
-    const queryPath = preferredZoneName
-      ? `/zones?name=${encodeURIComponent(preferredZoneName)}&per_page=5`
-      : '/zones?status=active&per_page=5';
-    let listRes = await cfRestFetch<ZoneRecord[]>(token, queryPath);
-    if (listRes.ok && (!listRes.result || listRes.result.length === 0) && preferredZoneName) {
-      listRes = await cfRestFetch<ZoneRecord[]>(token, '/zones?status=active&per_page=5');
-    }
-    if (listRes.ok && listRes.result && listRes.result.length > 0) {
-      const picked = listRes.result[0];
-      zoneId = picked.id;
-      zoneName = picked.name;
-      zoneStatus = picked.status;
-      zonePlanName = picked.plan?.name || 'Free';
-      zonePaused = Boolean(picked.paused);
-      if (!accountId && picked.account?.id) {
-        accountId = picked.account.id;
+    const strict = Boolean(options?.strictZoneMatch);
+    if (strict && !preferredZoneName) {
+      warnings.push('远程运维操作必须配置显式 CF_ZONE_ID 或匹配当前正式域名，已拒绝自动回落');
+    } else {
+      const queryPath = preferredZoneName
+        ? `/zones?name=${encodeURIComponent(preferredZoneName)}&per_page=5`
+        : '/zones?status=active&per_page=5';
+      let listRes = await cfRestFetch<ZoneRecord[]>(token, queryPath);
+      if (!strict && listRes.ok && (!listRes.result || listRes.result.length === 0) && preferredZoneName) {
+        listRes = await cfRestFetch<ZoneRecord[]>(token, '/zones?status=active&per_page=5');
       }
-      if (picked.account?.name) {
-        accountName = picked.account.name;
+      if (listRes.ok && listRes.result && listRes.result.length > 0) {
+        const picked = strict && preferredZoneName
+          ? listRes.result.find((z) => z.name.toLowerCase() === preferredZoneName.toLowerCase())
+          : listRes.result[0];
+        if (picked) {
+          zoneId = picked.id;
+          zoneName = picked.name;
+          zoneStatus = picked.status;
+          zonePlanName = picked.plan?.name || 'Free';
+          zonePaused = Boolean(picked.paused);
+          if (!accountId && picked.account?.id) {
+            accountId = picked.account.id;
+          }
+          if (picked.account?.name) {
+            accountName = picked.account.name;
+          }
+        } else {
+          warnings.push(`未找到与域名 ${preferredZoneName} 精确匹配的 Cloudflare Zone`);
+        }
+      } else if (!listRes.ok) {
+        warnings.push(`自动识别 Zone 失败：${listRes.error || 'Token 可能缺少 Zone:Read 权限'}`);
       }
-    } else if (!listRes.ok) {
-      warnings.push(`自动识别 Zone 失败：${listRes.error || 'Token 可能缺少 Zone:Read 权限'}`);
     }
   }
 
@@ -1534,9 +1553,12 @@ cloudflareRoutes.post('/ops', async (c) => {
   }
 
   const host = new URL(c.req.url).host;
-  const scope = await resolveCloudflareScope(token, c.env, host);
+  const scope = await resolveCloudflareScope(token, c.env, host, { strictZoneMatch: true });
   if (!scope.zoneId) {
-    throw new ApiError('未能识别站点对应的 Cloudflare Zone ID，请检查 Token 权限或配置 CF_ZONE_ID', 503);
+    throw new ApiError(
+      '未能精确匹配站点对应的 Cloudflare Zone，请配置显式 CF_ZONE_ID 或 CF_ZONE_NAME 后再执行远程运维操作',
+      503,
+    );
   }
 
   const ctx = c.get('cloudCtx');

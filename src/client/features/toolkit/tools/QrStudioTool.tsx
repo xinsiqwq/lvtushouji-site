@@ -104,19 +104,6 @@ function computeContrast(fgHex: string, bgHex: string): {
   };
 }
 
-function extractSvgPaths(svgMarkup: string): Array<{ d: string; fillRule?: 'evenodd' }> {
-  const paths: Array<{ d: string; fillRule?: 'evenodd' }> = [];
-  const re = /<path\s+d="([^"]+)"[^>]*?(fill-rule="evenodd")?[^>]*\/>/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(svgMarkup)) !== null) {
-    paths.push({
-      d: match[1]!,
-      fillRule: match[2] ? 'evenodd' : undefined,
-    });
-  }
-  return paths;
-}
-
 async function copyTextSafe(text: string): Promise<boolean> {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -228,16 +215,12 @@ export default function QrStudioTool() {
   const qrResult = useMemo(() => {
     if (isPayloadEmpty || isOverCapacity) return null;
     try {
-      const styled = qrToStyledSvg(payload, {
+      return qrToStyledSvg(payload, {
         quietZone,
         dotStyle,
         fgColor,
         bgColor,
       });
-      return {
-        ...styled,
-        paths: extractSvgPaths(styled.svgMarkup),
-      };
     } catch {
       return null;
     }

@@ -40,6 +40,9 @@ function createEmptyCounts(): Record<ArcadeGameId, number> {
     tetris: 0,
     '2048': 0,
     minesweeper: 0,
+    'minesweeper-beginner': 0,
+    'minesweeper-intermediate': 0,
+    'minesweeper-expert': 0,
     breakout: 0,
   };
 }

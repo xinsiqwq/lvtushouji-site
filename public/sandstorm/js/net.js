@@ -37,23 +37,31 @@ const FALLBACK_ICE_SERVERS = [
 let _iceCache = null;
 let _icePromise = null;
 
-function fetchIceServers() {
+function fetchIceServers(roomCode) {
+  const code = typeof roomCode === 'string' ? roomCode.trim().toUpperCase() : '';
+  const cacheKey = code || '__anon__';
   const now = Date.now();
-  if (_iceCache && now < _iceCache.expiresAt) return Promise.resolve(_iceCache.servers);
-  if (_icePromise) return _icePromise;
-  _icePromise = fetch('/api/arena/ice', { cache: 'no-store' })
+  if (_iceCache && _iceCache.key === cacheKey && now < _iceCache.expiresAt) {
+    return Promise.resolve(_iceCache.servers);
+  }
+  if (_icePromise && _icePromise.key === cacheKey) return _icePromise.promise;
+  const query = code ? '?room=' + encodeURIComponent(code) : '';
+  const promise = fetch('/api/arena/ice' + query, { cache: 'no-store' })
     .then((res) => (res.ok ? res.json() : null))
     .then((data) => {
       const list = data && Array.isArray(data.iceServers) && data.iceServers.length
         ? data.iceServers
         : FALLBACK_ICE_SERVERS;
       const ttlMs = Math.max(60_000, Math.min(30 * 60_000, (Number(data && data.ttlSeconds) || 1800) * 500));
-      _iceCache = { servers: list, expiresAt: Date.now() + ttlMs };
+      _iceCache = { key: cacheKey, servers: list, expiresAt: Date.now() + ttlMs };
       return list;
     })
     .catch(() => FALLBACK_ICE_SERVERS)
-    .finally(() => { _icePromise = null; });
-  return _icePromise;
+    .finally(() => {
+      if (_icePromise && _icePromise.key === cacheKey) _icePromise = null;
+    });
+  _icePromise = { key: cacheKey, promise };
+  return promise;
 }
 
 const r3 = (x) => Math.round(x * 1000) / 1000;
@@ -74,6 +82,11 @@ function hasRtcSupport() {
 class NetConn {
   constructor(url) {
     this.url = url;
+    this.roomCode = '';
+    try {
+      const parsed = new URL(url, window.location.href);
+      this.roomCode = (parsed.searchParams.get('room') || '').trim().toUpperCase();
+    } catch (e) { /* ignore */ }
     this.ws = null;
     this.id = 0;
     this.role = null;
@@ -100,7 +113,7 @@ class NetConn {
     this._intentionalClose = false;
     this._reconnAttempt = 0;
     // 后台预热 ICE 配置，不阻塞 WS 建连
-    fetchIceServers();
+    fetchIceServers(this.roomCode);
     return this._openSocket(role, name, 8000);
   }
 
@@ -120,14 +133,22 @@ class NetConn {
         ws.send(JSON.stringify({ t: 'hello', role, name }));
       };
       ws.onerror = () => fail('无法连接云端房间，请确认房间号有效或稍后重试');
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         clearTimeout(timer);
         this._stopPing();
         if (!done) {
-          fail('与云端房间的连接已断开');
+          fail((ev && ev.reason) || '与云端房间的连接已断开');
           return;
         }
         if (this.ws === ws) this.ws = null;
+        // 4001 = 服务端/管理员强制关闭房间：立即切断全部 P2P 通道并退出对局，禁止借 P2P 绕过
+        if (ev && ev.code === 4001) {
+          this._intentionalClose = true;
+          this.resetPeers();
+          if (this.onstatus) this.onstatus(ev.reason || '房间已被管理员关闭', true);
+          if (this.onclose) this.onclose();
+          return;
+        }
         if (!this._intentionalClose) {
           this._handleUnexpectedWsClose();
         }
@@ -153,6 +174,16 @@ class NetConn {
           } else if (from === 0 && m.t === 'error') {
             fail(m.msg);
             ws.close();
+          }
+          return;
+        }
+        if (from === 0 && m && m.t === 'error') {
+          if (this.onstatus) this.onstatus(m.msg || '房间发生异常', true);
+          if (m.code === 'room_closed') {
+            this._intentionalClose = true;
+            this.resetPeers();
+            try { ws.close(1000, 'room_closed'); } catch (err) { /* ignore */ }
+            if (this.onclose) this.onclose();
           }
           return;
         }
@@ -264,7 +295,7 @@ class NetConn {
   async _getIceConfig() {
     try {
       const servers = await Promise.race([
-        fetchIceServers(),
+        fetchIceServers(this.roomCode),
         new Promise((resolve) => setTimeout(() => resolve(FALLBACK_ICE_SERVERS), 1500)),
       ]);
       return { iceServers: servers, iceCandidatePoolSize: 2 };
@@ -626,15 +657,21 @@ class NetHost {
   // ---------------- 收到加入者的消息 ----------------
   onMessage(pid, m) {
     const g = this.g, a = this.byPid(pid);
-    if (!g || !a) return;
+    if (!g || !a || !m || typeof m !== 'object') return;
     if (m.t === 'in') {
+      if (
+        !Array.isArray(m.c) || m.c.length < 2 ||
+        !Array.isArray(m.p) || m.p.length < 3 ||
+        !Array.isArray(m.v) || m.v.length < 3 ||
+        !Number.isFinite(Number(m.c[0])) || !Number.isFinite(Number(m.c[1]))
+      ) return;
       // UDP 乱序去重
-      if (typeof m.sq === 'number') {
+      if (typeof m.sq === 'number' && Number.isFinite(m.sq)) {
         if (a._lastInSq != null && m.sq <= a._lastInSq) return;
         // 若中间丢了 1 个 UDP 包，利用冗余位 pe / psr 找回按下沿（避免吞开枪/跳跃/切枪）
         if (a._lastInSq != null && m.sq > a._lastInSq + 1) {
-          if (m.pe) m.e = (m.e || 0) | m.pe;
-          if (!m.sr && m.psr) m.sr = m.psr;
+          if (m.pe) m.e = (Number(m.e) || 0) | (Number(m.pe) || 0);
+          if (!m.sr && typeof m.psr === 'string') m.sr = m.psr;
         }
         a._lastInSq = m.sq;
       }
@@ -642,15 +679,33 @@ class NetHost {
       const maxQ = (a.ping != null && a.ping > 110) ? 5 : 3;
       while (a.inq.length > maxQ) {
         const old = a.inq.shift(), nx = a.inq[0];
-        nx.e |= old.e; if (!nx.sr && old.sr) nx.sr = old.sr;
+        nx.e = (Number(nx.e) || 0) | (Number(old.e) || 0);
+        if (!nx.sr && old.sr) nx.sr = old.sr;
       }
-      if (m.rtt != null) a.ping = m.rtt;
-    } else if (m.t === 'buy') g.buy(a, String(m.id), false);
-    else if (m.t === 'fall') g.applyDamage(a, null, clamp(Number(m.d) || 0, 0, 200), 'fall', null, null);
-    else if (m.t === 'ping' && Array.isArray(m.o) && Array.isArray(m.d) && g.placePing) {
-      g.placePing(a, vn(m.o, new THREE.Vector3()), vn(m.d, new THREE.Vector3()));
+      if (typeof m.rtt === 'number' && Number.isFinite(m.rtt)) a.ping = clamp(m.rtt, 0, 2000);
+    } else if (m.t === 'buy') {
+      const buyId = typeof m.id === 'string' ? m.id : '';
+      if (buyId && (Object.prototype.hasOwnProperty.call(WEAPONS, buyId) || Object.prototype.hasOwnProperty.call(EQUIP, buyId))) {
+        g.buy(a, buyId, false);
+      }
+    } else if (m.t === 'fall') {
+      const fallDmg = Number(m.d);
+      if (Number.isFinite(fallDmg) && fallDmg > 0) {
+        g.applyDamage(a, null, clamp(fallDmg, 0, 100), 'fall', null, null);
+      }
+    } else if (
+      m.t === 'ping' &&
+      Array.isArray(m.o) && m.o.length === 3 &&
+      Array.isArray(m.d) && m.d.length === 3 &&
+      m.o.every((n) => Number.isFinite(Number(n))) &&
+      m.d.every((n) => Number.isFinite(Number(n))) &&
+      g.placePing
+    ) {
+      g.placePing(a, vn(m.o.map(Number), new THREE.Vector3()), vn(m.d.map(Number), new THREE.Vector3()));
     } else if (m.t === 'pi') {
-      this.conn.sendToFast(pid, { t: 'po', c: m.c });
+      if (typeof m.c === 'number' && Number.isFinite(m.c)) {
+        this.conn.sendToFast(pid, { t: 'po', c: m.c });
+      }
     } else if (m.t === 'sync') {
       this.rosterDirty = true;
       this.forceStateSync();

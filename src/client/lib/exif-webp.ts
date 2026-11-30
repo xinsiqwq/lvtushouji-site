@@ -38,15 +38,50 @@ function parseIsoWithOptionalOffset(raw: unknown, offsetRaw: unknown): string | 
   return null;
 }
 
+function applyExifOrientationTransform(
+  ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  orientation: number,
+  drawW: number,
+  drawH: number,
+): void {
+  switch (orientation) {
+    case 2:
+      ctx.transform(-1, 0, 0, 1, drawW, 0);
+      break;
+    case 3:
+      ctx.transform(-1, 0, 0, -1, drawW, drawH);
+      break;
+    case 4:
+      ctx.transform(1, 0, 0, -1, 0, drawH);
+      break;
+    case 5:
+      ctx.transform(0, 1, 1, 0, 0, 0);
+      break;
+    case 6:
+      ctx.transform(0, 1, -1, 0, drawH, 0);
+      break;
+    case 7:
+      ctx.transform(0, -1, -1, 0, drawH, drawW);
+      break;
+    case 8:
+      ctx.transform(0, -1, 1, 0, 0, drawW);
+      break;
+    default:
+      break;
+  }
+}
+
 async function encodeScaledWebp(
   bitmap: ImageBitmap,
   orientation: number,
+  autoOrientedByBitmap: boolean,
   maxEdge: number,
   quality: number,
 ): Promise<{ blob: Blob; width: number; height: number }> {
-  const needsSwap = orientation === 6 || orientation === 8 || orientation === 5 || orientation === 7;
-  // Detect whether createImageBitmap already applied EXIF orientation to dimensions.
-  // If browser didn't apply it (or ignored orientation), rotate explicitly onto canvas.
+  const needsSwap = orientation === 5 || orientation === 6 || orientation === 7 || orientation === 8;
+  // Modern browsers honor `{ imageOrientation: 'from-image' }` on createImageBitmap;
+  // only apply manual EXIF transform when the browser did not apply orientation automatically.
+  const shouldManualTransform = !autoOrientedByBitmap && orientation >= 2 && orientation <= 8;
   const srcW = bitmap.width;
   const srcH = bitmap.height;
 
@@ -56,20 +91,16 @@ async function encodeScaledWebp(
   const targetW = Math.max(1, Math.round(srcW * scale));
   const targetH = Math.max(1, Math.round(srcH * scale));
 
-  const outW = needsSwap && srcW > srcH ? targetH : targetW;
-  const outH = needsSwap && srcW > srcH ? targetW : targetH;
-  const shouldManualRotate = needsSwap && srcW > srcH;
+  const outW = shouldManualTransform && needsSwap ? targetH : targetW;
+  const outH = shouldManualTransform && needsSwap ? targetW : targetH;
 
-  const drawToCanvas = async (canvas: HTMLCanvasElement | OffscreenCanvas, ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D) => {
+  const drawToCanvas = async (
+    _canvas: HTMLCanvasElement | OffscreenCanvas,
+    ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+  ) => {
     ctx.save();
-    if (shouldManualRotate) {
-      if (orientation === 6) {
-        ctx.translate(outW, 0);
-        ctx.rotate(Math.PI / 2);
-      } else if (orientation === 8) {
-        ctx.translate(0, outH);
-        ctx.rotate(-Math.PI / 2);
-      }
+    if (shouldManualTransform) {
+      applyExifOrientationTransform(ctx, orientation, targetW, targetH);
       ctx.drawImage(bitmap, 0, 0, targetW, targetH);
     } else {
       ctx.drawImage(bitmap, 0, 0, outW, outH);
@@ -188,15 +219,17 @@ export async function processAtlasImage(file: File): Promise<ProcessedAtlasImage
   }
 
   let bitmap: ImageBitmap;
+  let autoOrientedByBitmap = true;
   try {
     bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
   } catch {
+    autoOrientedByBitmap = false;
     bitmap = await createImageBitmap(file);
   }
 
   try {
-    const thumb = await encodeScaledWebp(bitmap, orientation, 600, 0.82);
-    const preview = await encodeScaledWebp(bitmap, orientation, 1600, 0.86);
+    const thumb = await encodeScaledWebp(bitmap, orientation, autoOrientedByBitmap, 600, 0.82);
+    const preview = await encodeScaledWebp(bitmap, orientation, autoOrientedByBitmap, 1600, 0.86);
 
     return {
       file,

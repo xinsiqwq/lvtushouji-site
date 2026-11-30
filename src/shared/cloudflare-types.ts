@@ -102,6 +102,13 @@ export type CloudflareRuntimeProbe = {
     r2ClassB: number;
     r2ClassBCap: number;
   };
+  securityHealth?: {
+    setupTokenStillBound: boolean;
+    explicitZoneIdConfigured: boolean;
+    explicitD1IdConfigured: boolean;
+    explicitR2NameConfigured: boolean;
+    turnConfigured: boolean;
+  };
 };
 
 export type CloudflareGlobalComponent = {

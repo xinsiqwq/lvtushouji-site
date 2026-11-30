@@ -1,16 +1,13 @@
-export type ArcadeGameId =
-  | 'dino'
-  | 'snake'
-  | 'tetris'
-  | '2048'
-  | 'minesweeper'
-  | 'breakout';
+import type { ArcadeGameId } from '../../../shared/types';
+
+export type { ArcadeGameId };
 
 export type ArcadeGameCategory = '动作反应' | '策略益智';
 
 export type ArcadeRunResult = {
   score: number;
   durationMs: number;
+  gameId?: ArcadeGameId;
   meta?: Record<string, string | number | boolean>;
 };
 
@@ -94,7 +91,45 @@ export const ARCADE_GAMES: readonly ArcadeGameMeta[] = [
   },
 ] as const;
 
-const GAME_META_BY_ID: Record<ArcadeGameId, ArcadeGameMeta> = ARCADE_GAMES.reduce(
+const EXTRA_LEADERBOARD_META: readonly ArcadeGameMeta[] = [
+  {
+    id: 'minesweeper-beginner',
+    name: '极简扫雷 · 初级',
+    shortName: '扫雷·初级',
+    category: '策略益智',
+    summary: '9×9 网格、10 颗雷，毫秒级竞速榜单。',
+    controlsHint: '左键翻开，右键标旗，双击数字快捷展开。',
+    sortDirection: 'asc',
+    scoreUnit: '秒',
+  },
+  {
+    id: 'minesweeper-intermediate',
+    name: '极简扫雷 · 中级',
+    shortName: '扫雷·中级',
+    category: '策略益智',
+    summary: '16×16 网格、40 颗雷，毫秒级竞速榜单。',
+    controlsHint: '左键翻开，右键标旗，双击数字快捷展开。',
+    sortDirection: 'asc',
+    scoreUnit: '秒',
+  },
+  {
+    id: 'minesweeper-expert',
+    name: '极简扫雷 · 高级',
+    shortName: '扫雷·高级',
+    category: '策略益智',
+    summary: '30×16 网格、99 颗雷，毫秒级竞速榜单。',
+    controlsHint: '左键翻开，右键标旗，双击数字快捷展开。',
+    sortDirection: 'asc',
+    scoreUnit: '秒',
+  },
+];
+
+export const ALL_ARCADE_LEADERBOARD_GAMES: readonly ArcadeGameMeta[] = [
+  ...ARCADE_GAMES,
+  ...EXTRA_LEADERBOARD_META,
+];
+
+const GAME_META_BY_ID: Record<ArcadeGameId, ArcadeGameMeta> = ALL_ARCADE_LEADERBOARD_GAMES.reduce(
   (acc, item) => {
     acc[item.id] = item;
     return acc;
@@ -107,7 +142,7 @@ export function isArcadeGameId(value: string | null | undefined): value is Arcad
 }
 
 export function getArcadeGameMeta(id: ArcadeGameId): ArcadeGameMeta {
-  return GAME_META_BY_ID[id];
+  return GAME_META_BY_ID[id] ?? ARCADE_GAMES[0]!;
 }
 
 export function isBetterArcadeScore(
@@ -127,7 +162,7 @@ export function isBetterArcadeScore(
 
 export function formatArcadeScore(gameId: ArcadeGameId, score: number): string {
   if (!Number.isFinite(score)) return '—';
-  if (gameId === 'minesweeper') {
+  if (gameId === 'minesweeper' || gameId.startsWith('minesweeper-')) {
     const safeMs = Math.max(0, score);
     const totalSeconds = safeMs / 1000;
     const hundredths = Math.round(totalSeconds * 100);

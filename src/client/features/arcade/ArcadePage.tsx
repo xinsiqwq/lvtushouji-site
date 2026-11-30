@@ -81,6 +81,9 @@ const GAME_COMPONENTS: Record<ArcadeGameId, LazyExoticComponent<ComponentType<Ar
   tetris: GravityTetrisGame,
   '2048': Cosmos2048Game,
   minesweeper: MinimalMinesweeperGame,
+  'minesweeper-beginner': MinimalMinesweeperGame,
+  'minesweeper-intermediate': MinimalMinesweeperGame,
+  'minesweeper-expert': MinimalMinesweeperGame,
   breakout: OrbitBreakoutGame,
 };
 
@@ -90,6 +93,9 @@ const GAME_ICONS: Record<ArcadeGameId, LucideIcon> = {
   tetris: Blocks,
   '2048': Grid2x2,
   minesweeper: Flag,
+  'minesweeper-beginner': Flag,
+  'minesweeper-intermediate': Flag,
+  'minesweeper-expert': Flag,
   breakout: Disc,
 };
 
@@ -104,6 +110,9 @@ const GAME_ACCENTS: Record<ArcadeGameId, GameAccentSpec> = {
   tetris: { color: '#4b9aa8', motif: '黑曜重力井' },
   '2048': { color: '#c6934b', motif: '天体演化' },
   minesweeper: { color: '#a6634b', motif: '精密雷区' },
+  'minesweeper-beginner': { color: '#a6634b', motif: '精密雷区 · 初级' },
+  'minesweeper-intermediate': { color: '#a6634b', motif: '精密雷区 · 中级' },
+  'minesweeper-expert': { color: '#a6634b', motif: '精密雷区 · 高级' },
   breakout: { color: '#5c7ce0', motif: '光学棱镜' },
 };
 

@@ -340,6 +340,13 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   let preloadedVisitorCount: number | null = null;
   let preloadedIpCount: number | null = null;
 
+  const reqUrlForMode = new URL(request.url);
+  const reqMethodUpper = request.method.toUpperCase();
+  const isStaticMediaOrTileRead =
+    (reqMethodUpper === 'GET' || reqMethodUpper === 'HEAD') &&
+    (reqUrlForMode.pathname.startsWith('/api/files/') ||
+      reqUrlForMode.pathname.startsWith('/api/atlas/tiles/'));
+
   if (hasSessionToken) {
     const tokenHash = await digestHex(token);
     const sessionStmt = env.DB.prepare(
@@ -351,6 +358,16 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
       else if (row.key === 'policy') storedPolicy = row.value;
     }
     sessionRow = ((sessionRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
+  } else if (isStaticMediaOrTileRead) {
+    // Public media/tile reads only check settings & blocks (zero D1 writes on read path)
+    const [settingsRes, blocksRes] = await env.DB.batch([settingsStmt, blocksStmt]);
+    for (const row of (settingsRes?.results ?? []) as Array<{ key: string; value: string }>) {
+      if (row.key === 'password') password = row.value;
+      else if (row.key === 'policy') storedPolicy = row.value;
+    }
+    preloadedBlock = ((blocksRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
+    preloadedVisitorCount = 0;
+    preloadedIpCount = 0;
   } else {
     // Collapse 3 sequential D1 round-trips (settings -> blocks -> rate limits) into 1 batch for visitors
     const [settingsRes, blocksRes, visitorLimitRes, ipLimitRes] = await env.DB.batch([
@@ -461,16 +478,25 @@ export function requireCloudAdmin(ctx: CloudContext): void {
   }
 }
 
+const PUBLIC_PLAY_MUTATION_PATHS = new Set([
+  '/api/arena/rooms',
+  '/api/arena/matches',
+  '/api/arcade/scores',
+]);
+
 export async function authorizeCloudMutation(request: Request, ctx: CloudContext): Promise<void> {
   if (['GET', 'HEAD', 'OPTIONS'].includes(request.method.toUpperCase())) return;
   let sameOrigin = false;
+  let pathname = '';
   try {
-    sameOrigin = new URL(request.headers.get('origin') || '').origin === new URL(request.url).origin;
+    const reqUrl = new URL(request.url);
+    pathname = reqUrl.pathname;
+    sameOrigin = new URL(request.headers.get('origin') || '').origin === reqUrl.origin;
   } catch {
     /* Missing or invalid origin. */
   }
   if (!sameOrigin) deny(ctx, '请求来源校验失败');
-  if (ctx.authenticated) {
+  if (ctx.authenticated && !PUBLIC_PLAY_MUTATION_PATHS.has(pathname)) {
     const suppliedCsrf = request.headers.get('x-travel-csrf') || '';
     if (!ctx.csrfToken || !(await timingSafeEqualText(suppliedCsrf, ctx.csrfToken))) {
       deny(ctx, '安全校验失败，请刷新后重试');
@@ -537,6 +563,14 @@ async function handleAuthAction(
     return authStatus(ctx);
   }
 
+  const limits = await Promise.all([
+    countRateLimit(env, `login:visitor:${ctx.visitorId}`, 15 * 60_000, 5),
+    countRateLimit(env, `login:ip:${ctx.address}`, 15 * 60_000, 5),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new CloudSecurityError('登录尝试过于频繁，请 15 分钟后重试', 429);
+  }
+
   if (action === 'setup') {
     if (ctx.configured) throw new CloudSecurityError('管理口令已经设置', 409);
     const suppliedToken =
@@ -558,14 +592,6 @@ async function handleAuthAction(
   );
   const newPassword =
     action === 'password' ? passwordValue(value.newPassword, true) : suppliedPassword;
-
-  const limits = await Promise.all([
-    countRateLimit(env, `login:visitor:${ctx.visitorId}`, 15 * 60_000, 5),
-    countRateLimit(env, `login:ip:${ctx.address}`, 15 * 60_000, 5),
-  ]);
-  if (limits.some(Boolean)) {
-    throw new CloudSecurityError('登录尝试过于频繁，请 15 分钟后重试', 429);
-  }
 
   const stored = await getSetting(env, 'password');
   if (action !== 'setup') {
@@ -988,17 +1014,25 @@ export async function finishCloudResponse(
       result.headers.append('set-cookie', value);
     }
     result.headers.set('x-content-type-options', 'nosniff');
-    result.headers.set('referrer-policy', 'strict-origin-when-cross-origin');
-    result.headers.set('cache-control', 'no-store');
+    if (!result.headers.has('referrer-policy')) {
+      result.headers.set('referrer-policy', 'strict-origin-when-cross-origin');
+    }
+    if (!result.headers.has('cache-control')) {
+      result.headers.set('cache-control', 'no-store');
+    }
   }
 
   const info = metadata.get(ctx);
   const now = Date.now();
   const path = new URL(request.url).pathname;
   const kind = info?.kind || (result.status >= 400 ? 'blocked' : 'access');
+  const methodUpper = request.method.toUpperCase();
   const polling =
-    request.method === 'GET' &&
-    (path.startsWith('/api/security') || path === '/api/admin/cloudflare/status') &&
+    (methodUpper === 'GET' || methodUpper === 'HEAD') &&
+    (path.startsWith('/api/security') ||
+      path === '/api/admin/cloudflare/status' ||
+      path.startsWith('/api/files/') ||
+      path.startsWith('/api/atlas/tiles/')) &&
     result.status < 400 &&
     !info?.kind;
 

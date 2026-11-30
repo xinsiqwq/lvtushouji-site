@@ -19,7 +19,10 @@ const MAX_SANDSTORM_GUEST_MESSAGES_PER_SEC = 220;
 const MAX_SANDSTORM_PENDING_MESSAGES_PER_SEC = 20;
 const MAX_SANDSTORM_TEXT_BYTES = 65_536;
 const ARCHIVE_COOLDOWN_MS = 5_000;
-const MAX_ARCHIVED_MATCHES = 100;
+const MAX_ARCHIVED_ONLINE_MATCHES = 100;
+const MAX_ARCHIVED_SOLO_MATCHES = 50;
+const MAX_PENDING_SOCKETS = 4;
+const PENDING_HANDSHAKE_TTL_MS = 10_000;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -218,13 +221,19 @@ export async function insertArenaMatchAndPrune(
     db
       .prepare(
         `DELETE FROM arena_matches
-         WHERE id NOT IN (
-           SELECT id FROM arena_matches
-           ORDER BY created_at DESC, rowid DESC
-           LIMIT ?
-         )`,
+         WHERE source = ?
+           AND id NOT IN (
+             SELECT id FROM arena_matches
+             WHERE source = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?
+           )`,
       )
-      .bind(MAX_ARCHIVED_MATCHES),
+      .bind(
+        record.source,
+        record.source,
+        record.source === 'online' ? MAX_ARCHIVED_ONLINE_MATCHES : MAX_ARCHIVED_SOLO_MATCHES,
+      ),
   ]);
 }
 
@@ -244,6 +253,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private hostWs: WebSocket | null = null;
   private guestsByPid = new Map<number, WebSocket>();
   private socketCacheHydrated = false;
+  private sqliteInitialized = false;
 
   constructor(ctx: DurableObjectState, env: AppBindings) {
     super(ctx, env);
@@ -252,83 +262,86 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     } catch {
       /* Fallback if test runtime lacks WebSocketRequestResponsePair */
     }
-    this.ctx.blockConcurrencyWhile(async () => {
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS room_meta (
-          id INTEGER PRIMARY KEY CHECK(id = 1),
-          code TEXT NOT NULL,
-          name TEXT NOT NULL,
-          host_name TEXT NOT NULL,
-          mode TEXT NOT NULL,
-          map_id TEXT NOT NULL DEFAULT 'dust',
-          is_public INTEGER NOT NULL,
-          max_humans INTEGER NOT NULL,
-          bot_count INTEGER NOT NULL,
-          bot_difficulty TEXT NOT NULL,
-          rounds_to_win INTEGER NOT NULL,
-          target_kills INTEGER NOT NULL,
-          created_at TEXT NOT NULL,
-          expires_at INTEGER NOT NULL
-        )
-      `);
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS sandstorm_state (
-          id INTEGER PRIMARY KEY CHECK(id = 1),
-          next_pid INTEGER NOT NULL DEFAULT 1,
-          phase TEXT NOT NULL DEFAULT 'lobby',
-          archive_token TEXT NOT NULL DEFAULT '',
-          last_archive_at INTEGER NOT NULL DEFAULT 0,
-          score_red INTEGER NOT NULL DEFAULT 0,
-          score_blue INTEGER NOT NULL DEFAULT 0
-        )
-      `);
+  }
 
-      const metaCols = new Set(
-        this.ctx.storage.sql
-          .exec<{ name: string }>('PRAGMA table_info(room_meta)')
-          .toArray()
-          .map((col) => col.name),
+  private ensureSqliteInitialized(): void {
+    if (this.sqliteInitialized) return;
+    this.sqliteInitialized = true;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS room_meta (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        code TEXT NOT NULL,
+        name TEXT NOT NULL,
+        host_name TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        map_id TEXT NOT NULL DEFAULT 'dust',
+        is_public INTEGER NOT NULL,
+        max_humans INTEGER NOT NULL,
+        bot_count INTEGER NOT NULL,
+        bot_difficulty TEXT NOT NULL,
+        rounds_to_win INTEGER NOT NULL,
+        target_kills INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS sandstorm_state (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        next_pid INTEGER NOT NULL DEFAULT 1,
+        phase TEXT NOT NULL DEFAULT 'lobby',
+        archive_token TEXT NOT NULL DEFAULT '',
+        last_archive_at INTEGER NOT NULL DEFAULT 0,
+        score_red INTEGER NOT NULL DEFAULT 0,
+        score_blue INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+
+    const metaCols = new Set(
+      this.ctx.storage.sql
+        .exec<{ name: string }>('PRAGMA table_info(room_meta)')
+        .toArray()
+        .map((col) => col.name),
+    );
+    if (!metaCols.has('map_id')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE room_meta ADD COLUMN map_id TEXT NOT NULL DEFAULT 'dust'",
       );
-      if (!metaCols.has('map_id')) {
-        this.ctx.storage.sql.exec(
-          "ALTER TABLE room_meta ADD COLUMN map_id TEXT NOT NULL DEFAULT 'dust'",
-        );
-      }
+    }
 
-      const cols = new Set(
-        this.ctx.storage.sql
-          .exec<{ name: string }>('PRAGMA table_info(sandstorm_state)')
-          .toArray()
-          .map((col) => col.name),
+    const cols = new Set(
+      this.ctx.storage.sql
+        .exec<{ name: string }>('PRAGMA table_info(sandstorm_state)')
+        .toArray()
+        .map((col) => col.name),
+    );
+    if (!cols.has('phase')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sandstorm_state ADD COLUMN phase TEXT NOT NULL DEFAULT 'lobby'",
       );
-      if (!cols.has('phase')) {
-        this.ctx.storage.sql.exec(
-          "ALTER TABLE sandstorm_state ADD COLUMN phase TEXT NOT NULL DEFAULT 'lobby'",
-        );
-      }
-      if (!cols.has('archive_token')) {
-        this.ctx.storage.sql.exec(
-          "ALTER TABLE sandstorm_state ADD COLUMN archive_token TEXT NOT NULL DEFAULT ''",
-        );
-      }
-      if (!cols.has('last_archive_at')) {
-        this.ctx.storage.sql.exec(
-          'ALTER TABLE sandstorm_state ADD COLUMN last_archive_at INTEGER NOT NULL DEFAULT 0',
-        );
-      }
-      if (!cols.has('score_red')) {
-        this.ctx.storage.sql.exec(
-          'ALTER TABLE sandstorm_state ADD COLUMN score_red INTEGER NOT NULL DEFAULT 0',
-        );
-      }
-      if (!cols.has('score_blue')) {
-        this.ctx.storage.sql.exec(
-          'ALTER TABLE sandstorm_state ADD COLUMN score_blue INTEGER NOT NULL DEFAULT 0',
-        );
-      }
+    }
+    if (!cols.has('archive_token')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sandstorm_state ADD COLUMN archive_token TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!cols.has('last_archive_at')) {
+      this.ctx.storage.sql.exec(
+        'ALTER TABLE sandstorm_state ADD COLUMN last_archive_at INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!cols.has('score_red')) {
+      this.ctx.storage.sql.exec(
+        'ALTER TABLE sandstorm_state ADD COLUMN score_red INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!cols.has('score_blue')) {
+      this.ctx.storage.sql.exec(
+        'ALTER TABLE sandstorm_state ADD COLUMN score_blue INTEGER NOT NULL DEFAULT 0',
+      );
+    }
 
-      this.loadStateFromSqlite();
-    });
+    this.loadStateFromSqlite();
   }
 
   private allocateSandstormPid(): number {
@@ -630,14 +643,16 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.sendRawText(ws, '0|' + JSON.stringify(obj));
   }
 
-  private async destroyRoom(reason = '房间已关闭'): Promise<void> {
+  private async destroyRoom(reason = '房间已关闭', codeOverride?: number): Promise<void> {
+    this.ensureSqliteInitialized();
     const code = this.meta?.code ?? null;
+    const closeCode = codeOverride ?? 4001;
     for (const ws of this.ctx.getWebSockets()) {
       if (isOpenSocket(ws)) {
-        this.sendSandstormSys(ws, { t: 'error', msg: reason });
+        this.sendSandstormSys(ws, { t: 'error', code: 'room_closed', msg: reason });
       }
       try {
-        ws.close(1000, reason);
+        ws.close(closeCode, reason);
       } catch {
         /* Already closed */
       }
@@ -686,12 +701,17 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   }
 
   async alarm(): Promise<void> {
+    this.ensureSqliteInitialized();
     if (!this.meta) {
       this.loadStateFromSqlite();
     }
     const sockets = this.getOpenSandstormSockets();
-    if (!this.meta || Date.now() >= this.meta.expiresAt || sockets.length === 0) {
-      await this.destroyRoom('房间超时自动回收');
+    const activeHumans = sockets.filter((ws) => {
+      const att = this.readAttachment(ws);
+      return att && (att.role === 'host' || att.role === 'guest');
+    });
+    if (!this.meta || Date.now() >= this.meta.expiresAt || activeHumans.length === 0) {
+      await this.destroyRoom('房间超时自动回收', 1000);
       return;
     }
     // Still active and within 30-min lifetime: schedule hard expiration alarm
@@ -700,6 +720,13 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    // Lightweight zero-SQLite health probe for admin status checks
+    if (request.method === 'GET' && url.pathname === '/ping') {
+      return Response.json({ ok: true });
+    }
+
+    this.ensureSqliteInitialized();
 
     if (request.method === 'POST' && url.pathname === '/init') {
       const now = Date.now();
@@ -814,8 +841,34 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         return Response.json({ error: '房间不存在或已过期' }, { status: 404 });
       }
 
-      if (this.getOpenSandstormSockets().length >= this.meta.maxHumans) {
+      // Evict stale unauthenticated pending sockets (>10s) and count active humans separately
+      const now = Date.now();
+      let activeHumanCount = 0;
+      let pendingCount = 0;
+      for (const existingWs of this.getOpenSandstormSockets()) {
+        const existingAtt = this.readAttachment(existingWs);
+        if (!existingAtt) continue;
+        if (existingAtt.role === 'pending') {
+          if (now - existingAtt.connectedAt >= PENDING_HANDSHAKE_TTL_MS) {
+            this.evictSocket(existingWs);
+            try {
+              existingWs.close(1008, 'handshake_timeout');
+            } catch {
+              /* ignore */
+            }
+          } else {
+            pendingCount += 1;
+          }
+        } else if (existingAtt.role === 'host' || existingAtt.role === 'guest') {
+          activeHumanCount += 1;
+        }
+      }
+
+      if (activeHumanCount >= this.meta.maxHumans) {
         return Response.json({ error: '房间人数已满' }, { status: 409 });
+      }
+      if (pendingCount >= MAX_PENDING_SOCKETS) {
+        return Response.json({ error: '正在加入房间的连接过多，请稍后重试' }, { status: 429 });
       }
 
       const pid = this.allocateSandstormPid();
@@ -830,10 +883,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         role: 'pending',
         name: sanitizeArenaPlayerName(url.searchParams.get('name'), '玩家'),
         visitorId: request.headers.get('x-arena-visitor-id') || '',
-        connectedAt: Date.now(),
+        connectedAt: now,
       };
       this.setSocketAttachment(server, attachment);
-      await this.ctx.storage.setAlarm(this.meta.expiresAt);
 
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -846,6 +898,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     att: SandstormSocketAttachment,
     message: string | ArrayBuffer,
   ): Promise<void> {
+    this.ensureSqliteInitialized();
     if (!this.meta) {
       this.loadStateFromSqlite();
     }
@@ -988,7 +1041,27 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           this.sendSandstormSys(ws, { t: 'join', id: g.att.pid, name: g.att.name });
           this.sendSandstormSys(g.ws, { t: 'hostup', name });
         }
+        await this.ctx.storage.setAlarm(this.meta.expiresAt);
         await this.syncSandstormLobbyToD1();
+        return;
+      }
+
+      // Enforce maxHumans at handshake promotion time (in case concurrent pending sockets raced)
+      let currentHumans = 0;
+      for (const peerWs of peers) {
+        if (peerWs === ws) continue;
+        const peerAtt = this.readAttachment(peerWs);
+        if (peerAtt && (peerAtt.role === 'host' || peerAtt.role === 'guest')) {
+          currentHumans += 1;
+        }
+      }
+      if (currentHumans >= this.meta.maxHumans) {
+        this.sendSandstormSys(ws, { t: 'error', msg: '房间人数已满' });
+        try {
+          ws.close(1008, 'room_full');
+        } catch {
+          /* ignore */
+        }
         return;
       }
 
@@ -1018,6 +1091,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       if (hostWs) {
         this.sendSandstormSys(hostWs, { t: 'join', id: att.pid, name });
       }
+      await this.ctx.storage.setAlarm(this.meta.expiresAt);
       await this.syncSandstormLobbyToD1();
       return;
     }
@@ -1173,6 +1247,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   }
 
   private async handleSocketDisconnect(ws: WebSocket): Promise<void> {
+    this.ensureSqliteInitialized();
     const att = this.readAttachment(ws);
     this.evictSocket(ws);
     if (att) {
@@ -1254,11 +1329,23 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       }
     }
 
-    if (remaining.length === 0 && this.meta) {
-      if (this.sandstormPhase !== 'lobby' || this.scoreRed !== 0 || this.scoreBlue !== 0) {
+    const remainingHumans = remaining.filter((s) => {
+      const a = this.readAttachment(s);
+      return a && (a.role === 'host' || a.role === 'guest');
+    });
+
+    if (remainingHumans.length === 0 && this.meta) {
+      if (
+        this.sandstormPhase !== 'lobby' ||
+        this.scoreRed !== 0 ||
+        this.scoreBlue !== 0 ||
+        this.archiveToken !== ''
+      ) {
         this.sandstormPhase = 'lobby';
         this.scoreRed = 0;
         this.scoreBlue = 0;
+        this.archiveToken = '';
+        this.lastArchiveAt = 0;
         stateDirty = true;
       }
       const nextAlarm = Math.min(this.meta.expiresAt, Date.now() + EMPTY_ROOM_IDLE_MS);

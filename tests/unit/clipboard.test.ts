@@ -241,19 +241,19 @@ describe('Phase 2 Cross-Device Clipboard API (/api/clipboard)', () => {
     expect(createRes.status).toBe(201);
     const drop1 = (await createRes.json()) as ClipboardCreateResponse;
 
-    // Missing token -> 403
+    // Missing token -> uniform 404 (prevents code existence oracle)
     const noToken = await SELF.fetch(`${ORIGIN}/api/clipboard/${drop1.code}`, {
       method: 'DELETE',
       headers: { origin: ORIGIN },
     });
-    expect(noToken.status).toBe(403);
+    expect(noToken.status).toBe(404);
 
-    // Wrong token -> 403
+    // Wrong token -> uniform 404
     const wrongToken = await SELF.fetch(`${ORIGIN}/api/clipboard/${drop1.code}`, {
       method: 'DELETE',
       headers: { origin: ORIGIN, 'x-destroy-token': 'deadbeef'.repeat(6) },
     });
-    expect(wrongToken.status).toBe(403);
+    expect(wrongToken.status).toBe(404);
 
     // Valid token -> 200 and deleted
     const okDelete = await SELF.fetch(`${ORIGIN}/api/clipboard/${drop1.code}`, {

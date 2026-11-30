@@ -761,32 +761,47 @@ export default function PhotoGradeTool() {
       if (trailingHistTimerRef.current !== null) {
         window.clearTimeout(trailingHistTimerRef.current);
       }
-      pipelineRef.current?.dispose();
+      pipelineRef.current?.dispose(true);
       pipelineRef.current = null;
     };
   }, []);
 
-  // Ensure WebGL pipeline exists & upload source texture when photo changes
+  // Ensure WebGL pipeline exists & upload downsampled preview proxy texture when photo changes
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !photo) return;
-
-    const longest = Math.max(photo.width, photo.height);
-    const maxPreviewEdge = 1440;
-    const scale = longest > maxPreviewEdge ? maxPreviewEdge / longest : 1;
-    const targetW = Math.max(1, Math.round(photo.width * scale));
-    const targetH = Math.max(1, Math.round(photo.height * scale));
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
 
     try {
       if (!pipelineRef.current) {
         pipelineRef.current = new WebGLColorPipeline(canvas);
       }
-      pipelineRef.current.setSource(photo.img);
-      pipelineRef.current.setCreativeLut(creativeLutRef.current);
+      const pipeline = pipelineRef.current;
+      const longest = Math.max(photo.width, photo.height);
+      const maxPreviewEdge = Math.min(1440, pipeline.maxTextureSize || 1440);
+      const scale = longest > maxPreviewEdge ? maxPreviewEdge / longest : 1;
+      const targetW = Math.max(1, Math.round(photo.width * scale));
+      const targetH = Math.max(1, Math.round(photo.height * scale));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
+      let previewSource: HTMLImageElement | HTMLCanvasElement = photo.img;
+      if (scale < 1) {
+        const proxy = document.createElement('canvas');
+        proxy.width = targetW;
+        proxy.height = targetH;
+        const pCtx = proxy.getContext('2d');
+        if (pCtx) {
+          pCtx.imageSmoothingEnabled = true;
+          pCtx.imageSmoothingQuality = 'high';
+          pCtx.drawImage(photo.img, 0, 0, targetW, targetH);
+          previewSource = proxy;
+        }
+      }
+
+      pipeline.setSource(previewSource);
+      pipeline.setCreativeLut(creativeLutRef.current);
       setWebglError('');
     } catch (err) {
       setWebglError(
@@ -1166,9 +1181,21 @@ export default function PhotoGradeTool() {
       });
       const base = sanitizeBaseName(photo.name);
       const tag = activePresetName ? sanitizeBaseName(activePresetName) : 'graded';
-      triggerDownload(blob, `${base}-${tag}.${fmt.ext}`);
+      const actualExt =
+        blob.type === 'image/webp'
+          ? 'webp'
+          : blob.type === 'image/png'
+            ? 'png'
+            : blob.type === 'image/jpeg'
+              ? 'jpg'
+              : fmt.ext;
+      const fallbackNote =
+        actualExt !== fmt.ext ? `（当前浏览器不支持 ${fmt.ext.toUpperCase()} 编码，已自动以 ${actualExt.toUpperCase()} 保存）` : '';
+      const safeOut = pipelineRef.current.getSafeDimensions(photo.width, photo.height);
+      const clampNote = safeOut.clamped ? `（已按 GPU 纹理上限安全缩放至 ${safeOut.width}×${safeOut.height}）` : '';
+      triggerDownload(blob, `${base}-${tag}.${actualExt}`);
       setExportFeedback(
-        `已导出全分辨率成片（${photo.width}×${photo.height} · ${formatBytes(blob.size)}）。`,
+        `已导出成片（${safeOut.width}×${safeOut.height} · ${formatBytes(blob.size)}）${fallbackNote}${clampNote}。`,
       );
     } catch (err) {
       setExportFeedback(err instanceof Error ? err.message : '全分辨率成片导出失败。');

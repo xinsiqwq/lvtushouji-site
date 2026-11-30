@@ -3,7 +3,6 @@ import { Check, Copy, Download, Eye, FileText, Maximize2 } from 'lucide-react';
 import type { VaultRedeemResult } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
-import { apiJson } from '../../lib/api';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../lib/pointer-fx';
 import { qrToSvgPath } from '../../lib/qr-svg';
 import { useRouter } from '../../lib/router';
@@ -106,9 +105,46 @@ export default function VaultPage() {
     return () => window.clearInterval(timer);
   }, [slip]);
 
+  const [prefilledFromLink, setPrefilledFromLink] = useState(false);
+
+  const normalizePastedPasscode = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (PASSCODE_RE.test(trimmed)) return trimmed;
+    const match = trimmed.match(/(?:口令|提取码|密码|code)[：:\s]*([A-Za-z0-9-]{6,12})/i);
+    if (match?.[1]) {
+      const cleaned = match[1].replace(/-/g, '');
+      if (PASSCODE_RE.test(cleaned)) return cleaned;
+    }
+    const compact = trimmed.replace(/[\s-]+/g, '');
+    if (PASSCODE_RE.test(compact)) return compact;
+    const fallback = trimmed.match(/\b([A-Za-z0-9]{6})\b/);
+    return fallback?.[1] ?? trimmed;
+  };
+
+  const getSessionRequestId = (passcodeValue: string): string => {
+    const key = `lvtushouji:vault-req:${passcodeValue.toLowerCase()}`;
+    try {
+      const existing = window.sessionStorage.getItem(key);
+      if (existing) return existing;
+      const created =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      window.sessionStorage.setItem(key, created);
+      return created;
+    } catch {
+      return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}`;
+    }
+  };
+
   const redeemCode = useCallback(
     async (rawInput: string) => {
-      const trimmed = rawInput.trim();
+      const trimmed = normalizePastedPasscode(rawInput);
+      if (trimmed !== rawInput) {
+        setCode(trimmed);
+      }
       if (!PASSCODE_RE.test(trimmed)) {
         setError('请输入完整的 6 位数字或字母口令。');
         return;
@@ -116,17 +152,24 @@ export default function VaultPage() {
 
       setSubmitting(true);
       setError('');
+      setPrefilledFromLink(false);
       resetPreviewState();
       try {
-        const requestId =
-          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? crypto.randomUUID()
-            : `${Date.now()}`;
-        const res = await apiJson<VaultRedeemResult>('/api/vault/redeem', {
+        const requestId = getSessionRequestId(trimmed);
+        // Use native fetch instead of apiJson so 401 wrong-code never triggers auth retry/double rate-limit charge
+        const response = await fetch('/api/vault/redeem', {
           method: 'POST',
-          json: { code: trimmed, requestId },
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: trimmed, requestId }),
         });
-        setSlip(res);
+        const data = (await response.json().catch(() => null)) as
+          | (VaultRedeemResult & { error?: string })
+          | null;
+        if (!response.ok || !data || !data.ticketId) {
+          throw new Error(data?.error || '提取口令无效或已失效');
+        }
+        setSlip(data);
         setNowMs(Date.now());
       } catch (err) {
         setSlip(null);
@@ -138,16 +181,16 @@ export default function VaultPage() {
     [resetPreviewState],
   );
 
-  // Auto-prefill & redeem once from ?code= or ?c= query parameter
+  // Prefill from ?code= or ?c= without auto-redeeming (prevents chat link previews & refreshes from burning quota)
   useEffect(() => {
     const params = new URLSearchParams(search);
-    const urlCode = (params.get('code') || params.get('c') || '').trim();
+    const urlCode = normalizePastedPasscode(params.get('code') || params.get('c') || '');
     if (!PASSCODE_RE.test(urlCode)) return;
     if (autoRedeemedCodeRef.current === urlCode) return;
     autoRedeemedCodeRef.current = urlCode;
     setCode(urlCode);
-    void redeemCode(urlCode);
-  }, [redeemCode, search]);
+    setPrefilledFromLink(true);
+  }, [search]);
 
   const qrData = useMemo(() => {
     if (!slip) return null;
@@ -243,12 +286,24 @@ export default function VaultPage() {
           <input
             type="text"
             value={code}
-            onChange={(e) => setCode(e.target.value)}
-            maxLength={12}
+            onChange={(e) => {
+              setCode(e.target.value);
+              if (prefilledFromLink) setPrefilledFromLink(false);
+            }}
+            onPaste={(e) => {
+              const pasted = e.clipboardData.getData('text');
+              const cleaned = normalizePastedPasscode(pasted);
+              if (cleaned && cleaned !== pasted && PASSCODE_RE.test(cleaned)) {
+                e.preventDefault();
+                setCode(cleaned);
+                setPrefilledFromLink(false);
+              }
+            }}
+            maxLength={32}
             autoComplete="off"
             spellCheck={false}
             aria-label="输入 6 位提取口令"
-            placeholder="输入 6 位提取口令"
+            placeholder="输入或粘贴 6 位提取口令"
             className="tabular-nums-mono min-w-0 flex-1 bg-transparent py-2 text-[16px] tracking-[0.14em] text-ink outline-none placeholder:tracking-normal placeholder:text-ink-muted"
           />
           <button
@@ -257,9 +312,18 @@ export default function VaultPage() {
             {...magneticHandlers}
             className="pill-cta-primary min-h-[44px] shrink-0 px-6 text-[14.5px] disabled:opacity-50"
           >
-            {submitting ? '校验中…' : '提取文件'}
+            {submitting ? '校验中…' : prefilledFromLink ? '立即提取' : '提取文件'}
           </button>
         </form>
+
+        {prefilledFromLink && !slip && !error && (
+          <p
+            role="status"
+            className="mt-3 text-center text-[13px] text-ink-muted"
+          >
+            已从分享直链自动填入提取口令，点击「立即提取」确认兑换（避免预览或刷新误耗次数）。
+          </p>
+        )}
 
         {error && (
           <p

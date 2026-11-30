@@ -135,11 +135,21 @@ const BRAND_FILTERS: ReadonlyArray<{ id: BrandFilter; label: string }> = [
   { id: 'other', label: 'Apple · 佳能 · 松下' },
 ];
 
-const EXPORT_MIME_CANDIDATES: readonly ExportMimeOption[] = [
-  { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4', label: 'MP4 (H.264)' },
+const EXPORT_MIME_WITH_AUDIO: readonly ExportMimeOption[] = [
+  { mime: 'video/mp4;codecs=avc1.640028,mp4a.40.2', ext: 'mp4', label: 'MP4 (H.264 High)' },
+  { mime: 'video/mp4;codecs=avc1.4D4028,mp4a.40.2', ext: 'mp4', label: 'MP4 (H.264 Main)' },
   { mime: 'video/mp4', ext: 'mp4', label: 'MP4' },
   { mime: 'video/webm;codecs=vp9,opus', ext: 'webm', label: 'WebM (VP9)' },
   { mime: 'video/webm;codecs=vp8,opus', ext: 'webm', label: 'WebM (VP8)' },
+  { mime: 'video/webm', ext: 'webm', label: 'WebM' },
+];
+
+const EXPORT_MIME_VIDEO_ONLY: readonly ExportMimeOption[] = [
+  { mime: 'video/mp4;codecs=avc1.640028', ext: 'mp4', label: 'MP4 (H.264 High)' },
+  { mime: 'video/mp4;codecs=avc1.4D4028', ext: 'mp4', label: 'MP4 (H.264 Main)' },
+  { mime: 'video/mp4', ext: 'mp4', label: 'MP4' },
+  { mime: 'video/webm;codecs=vp9', ext: 'webm', label: 'WebM (VP9)' },
+  { mime: 'video/webm;codecs=vp8', ext: 'webm', label: 'WebM (VP8)' },
   { mime: 'video/webm', ext: 'webm', label: 'WebM' },
 ];
 
@@ -185,11 +195,12 @@ function sanitizeFileSlug(name: string): string {
   return base.replace(/[\\/:*?"<>|\s]+/g, '-').replace(/-+/g, '-').slice(0, 48) || 'video-lut';
 }
 
-function pickBestExportMime(): ExportMimeOption | null {
+function pickBestExportMime(withAudio = true): ExportMimeOption | null {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
     return null;
   }
-  for (const candidate of EXPORT_MIME_CANDIDATES) {
+  const candidates = withAudio ? EXPORT_MIME_WITH_AUDIO : EXPORT_MIME_VIDEO_ONLY;
+  for (const candidate of candidates) {
     try {
       if (MediaRecorder.isTypeSupported(candidate.mime)) {
         return candidate;
@@ -1071,7 +1082,9 @@ export default function VideoLutTool() {
         ? vidAny.audioTracks.length > 0
         : vidAny.mozHasAudio !== undefined
           ? vidAny.mozHasAudio
-          : true;
+          : typeof vidAny.webkitAudioDecodedByteCount === 'number'
+            ? vidAny.webkitAudioDecodedByteCount > 0
+            : false;
 
     setSourceInfo((prev) => ({
       ...prev,
@@ -1452,12 +1465,18 @@ export default function VideoLutTool() {
     let recorder: MediaRecorder | null = null;
     let combinedStream: MediaStream | null = null;
     let rafHandle = 0;
+    let rvfcHandle = 0;
+    let bgTimerHandle = 0;
+    const abortController = new AbortController();
 
     const abortControl = {
       aborted: false,
       stop: () => {
+        if (abortControl.aborted) return;
         abortControl.aborted = true;
+        abortController.abort();
         if (rafHandle) window.cancelAnimationFrame(rafHandle);
+        if (bgTimerHandle) window.clearInterval(bgTimerHandle);
         if (exportVideo) {
           exportVideo.pause();
         }
@@ -1483,6 +1502,7 @@ export default function VideoLutTool() {
 
       const canvasStream = exportCanvas.captureStream(30);
       const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+      let attachedAudioTrack = false;
 
       const renderOpts = {
         params: effectiveGradeParams,
@@ -1547,6 +1567,7 @@ export default function VideoLutTool() {
             sourceNode.connect(destNode);
             for (const audioTrack of destNode.stream.getAudioTracks()) {
               tracks.push(audioTrack);
+              attachedAudioTrack = true;
             }
           } catch {
             // Proceed video-only if audio graph cannot attach
@@ -1554,37 +1575,48 @@ export default function VideoLutTool() {
         }
       }
 
+      const effectiveMimeChoice = pickBestExportMime(attachedAudioTrack) ?? mimeChoice;
       combinedStream = new MediaStream(tracks);
       const chunks: BlobPart[] = [];
 
       recorder = new MediaRecorder(combinedStream, {
-        mimeType: mimeChoice.mime,
+        mimeType: effectiveMimeChoice.mime,
         videoBitsPerSecond,
       });
 
       const recordedBlobPromise = new Promise<Blob>((resolve, reject) => {
         if (!recorder) return reject(new Error('编码器不可用。'));
+        const onAbort = () => reject(new Error('ABORTED'));
+        abortController.signal.addEventListener('abort', onAbort, { once: true });
         recorder.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) chunks.push(ev.data);
         };
-        recorder.onerror = () => reject(new Error('本地视频编码过程发生错误。'));
+        recorder.onerror = () => {
+          abortController.signal.removeEventListener('abort', onAbort);
+          reject(new Error('本地视频编码过程发生错误。'));
+        };
         recorder.onstop = () => {
+          abortController.signal.removeEventListener('abort', onAbort);
           if (abortControl.aborted) {
             reject(new Error('ABORTED'));
             return;
           }
-          resolve(new Blob(chunks, { type: mimeChoice.mime }));
+          resolve(new Blob(chunks, { type: effectiveMimeChoice.mime }));
         };
       });
 
       recorder.start(250);
 
       if (sourceInfo.mode === 'local' && exportVideo) {
-        const vid = exportVideo;
+        const vid = exportVideo as HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+          cancelVideoFrameCallback?: (id: number) => void;
+        };
         const totalDur = Math.max(0.1, vid.duration || sourceInfo.duration || 1);
-        setExportStatusNote(`正在逐帧还原并封装 ${mimeChoice.label}...`);
+        setExportStatusNote(`正在逐帧还原并封装 ${effectiveMimeChoice.label}...`);
 
         const finished = new Promise<void>((resolve, reject) => {
+          if (abortController.signal.aborted) return reject(new Error('ABORTED'));
           const onEnded = () => {
             cleanup();
             resolve();
@@ -1593,17 +1625,32 @@ export default function VideoLutTool() {
             cleanup();
             reject(new Error('视频播放解码中断。'));
           };
+          const onAbort = () => {
+            cleanup();
+            reject(new Error('ABORTED'));
+          };
           const cleanup = () => {
             vid.removeEventListener('ended', onEnded);
             vid.removeEventListener('error', onErr);
+            abortController.signal.removeEventListener('abort', onAbort);
           };
           vid.addEventListener('ended', onEnded);
           vid.addEventListener('error', onErr);
+          abortController.signal.addEventListener('abort', onAbort, { once: true });
         });
 
-        await vid.play();
+        try {
+          await vid.play();
+        } catch {
+          if (!attachedAudioTrack) {
+            vid.muted = true;
+            await vid.play();
+          } else {
+            throw new Error('浏览器拦截了视频导出播放，请再次点击「导出视频」确认。');
+          }
+        }
 
-        const pumpVideoFrame = () => {
+        const drawFrameNow = () => {
           if (abortControl.aborted || vid.ended) return;
           if (exportPipeline && vid.readyState >= 2) {
             exportPipeline.setSource(vid);
@@ -1611,12 +1658,45 @@ export default function VideoLutTool() {
             const pct = clamp((vid.currentTime / totalDur) * 100, 0, 99);
             setExportProgress(pct);
           }
-          rafHandle = window.requestAnimationFrame(pumpVideoFrame);
         };
-        rafHandle = window.requestAnimationFrame(pumpVideoFrame);
 
-        await finished;
+        if (typeof vid.requestVideoFrameCallback === 'function') {
+          const pumpRvfc = () => {
+            if (abortControl.aborted || vid.ended) return;
+            drawFrameNow();
+            rvfcHandle = vid.requestVideoFrameCallback!(pumpRvfc);
+          };
+          rvfcHandle = vid.requestVideoFrameCallback(pumpRvfc);
+        } else {
+          const pumpVideoFrame = () => {
+            if (abortControl.aborted || vid.ended) return;
+            drawFrameNow();
+            rafHandle = window.requestAnimationFrame(pumpVideoFrame);
+          };
+          rafHandle = window.requestAnimationFrame(pumpVideoFrame);
+        }
+
+        bgTimerHandle = window.setInterval(() => {
+          if (document.hidden) drawFrameNow();
+        }, 40);
+
+        await Promise.race([
+          finished,
+          recordedBlobPromise.then(
+            () => undefined,
+            (e) => {
+              throw e;
+            },
+          ),
+        ]);
         if (rafHandle) window.cancelAnimationFrame(rafHandle);
+        if (rvfcHandle && typeof vid.cancelVideoFrameCallback === 'function') {
+          vid.cancelVideoFrameCallback(rvfcHandle);
+        }
+        if (bgTimerHandle) {
+          window.clearInterval(bgTimerHandle);
+          bgTimerHandle = 0;
+        }
 
         if (!abortControl.aborted && exportPipeline) {
           exportPipeline.setSource(vid);
@@ -1631,13 +1711,17 @@ export default function VideoLutTool() {
         const demoCtx = demoSourceCanvas.getContext('2d');
         if (!demoCtx) throw new Error('无法初始化样片导出画布。');
 
-        setExportStatusNote(`正在渲染 ${DEMO_DURATION}s 样片并封装 ${mimeChoice.label}...`);
+        setExportStatusNote(`正在渲染 ${DEMO_DURATION}s 样片并封装 ${effectiveMimeChoice.label}...`);
         const startedAt = performance.now();
 
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolve, reject) => {
+          if (abortController.signal.aborted) return reject(new Error('ABORTED'));
+          const onAbort = () => reject(new Error('ABORTED'));
+          abortController.signal.addEventListener('abort', onAbort, { once: true });
           const stepExportDemo = (now: number) => {
             if (abortControl.aborted) {
-              resolve();
+              abortController.signal.removeEventListener('abort', onAbort);
+              reject(new Error('ABORTED'));
               return;
             }
             const elapsedSec = (now - startedAt) / 1000;
@@ -1649,6 +1733,7 @@ export default function VideoLutTool() {
             }
             setExportProgress(clamp((clampedTime / DEMO_DURATION) * 100, 0, 100));
             if (elapsedSec >= DEMO_DURATION) {
+              abortController.signal.removeEventListener('abort', onAbort);
               resolve();
               return;
             }
@@ -1668,11 +1753,11 @@ export default function VideoLutTool() {
       const profileSlug = customBaseEntry
         ? sanitizeFileSlug(customBaseEntry.title)
         : activeProfile?.id ?? 'rec709';
-      const fileName = `${baseSlug}-${profileSlug}.${mimeChoice.ext}`;
+      const fileName = `${baseSlug}-${profileSlug}.${effectiveMimeChoice.ext}`;
       triggerBlobDownload(outputBlob, fileName);
-      setExportedBadge(`${mimeChoice.ext.toUpperCase()} · ${outW}×${outH}`);
+      setExportedBadge(`${effectiveMimeChoice.ext.toUpperCase()} · ${outW}×${outH}`);
       setActionNotice(
-        `已完成本地还原视频导出：${fileName}（${(outputBlob.size / (1024 * 1024)).toFixed(2)} MB，格式 ${mimeChoice.label}）。`,
+        `已完成本地还原视频导出：${fileName}（${(outputBlob.size / (1024 * 1024)).toFixed(2)} MB，格式 ${effectiveMimeChoice.label}）。`,
       );
     } catch (err) {
       if (err instanceof Error && err.message === 'ABORTED') {
@@ -1682,6 +1767,7 @@ export default function VideoLutTool() {
       }
     } finally {
       if (rafHandle) window.cancelAnimationFrame(rafHandle);
+      if (bgTimerHandle) window.clearInterval(bgTimerHandle);
       exportAbortRef.current = null;
       if (combinedStream) {
         combinedStream.getTracks().forEach((t) => t.stop());

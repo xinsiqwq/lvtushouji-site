@@ -2,6 +2,7 @@ import { applySchema, resetSchemaReadyForTests } from '../../src/server/db/schem
 
 const TABLES = [
   'journeys',
+  'journey_media',
   'media',
   'admin_settings',
   'admin_trash',

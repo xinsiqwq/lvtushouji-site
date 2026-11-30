@@ -411,12 +411,33 @@ class Actor {
   // ================= 联机（房主侧的远端玩家） =================
   // 位置 / 姿态照搬加入者本机模拟的结果，顺带补出跳跃、落地、滑铲的声音
   netApply(m) {
+    if (!m || !Array.isArray(m.p) || m.p.length < 3 || !Array.isArray(m.v) || m.v.length < 3) return;
+    const px = Number(m.p[0]), py = Number(m.p[1]), pz = Number(m.p[2]);
+    const vx = Number(m.v[0]), vyIn = Number(m.v[1]), vz = Number(m.v[2]);
+    const yw = Number(m.yw), pt = Number(m.pt);
+    if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) return;
+    if (!Number.isFinite(vx) || !Number.isFinite(vyIn) || !Number.isFinite(vz)) return;
+    if (!Number.isFinite(yw) || !Number.isFinite(pt)) return;
+    // Anti-teleport / out-of-bounds sanity clamp on host authority
+    const clampedX = clamp(px, -256, 256);
+    const clampedY = clamp(py, -64, 128);
+    const clampedZ = clamp(pz, -256, 256);
+    const dx = clampedX - this.pos.x, dy = clampedY - this.pos.y, dz = clampedZ - this.pos.z;
+    const stepDist = Math.hypot(dx, dy, dz);
+    if (this._netInit && stepDist > 12) {
+      // Soft clamp runaway teleport spikes while tolerating high-latency catch-up
+      const scale = 12 / stepDist;
+      this.pos.set(this.pos.x + dx * scale, this.pos.y + dy * scale, this.pos.z + dz * scale);
+    } else {
+      this.pos.set(clampedX, clampedY, clampedZ);
+      this._netInit = true;
+    }
     const wasGround = this.onGround, wasSlide = this.sliding, vy = this._vy;
-    this.pos.set(m.p[0], m.p[1], m.p[2]); this.vel.set(m.v[0], m.v[1], m.v[2]);
-    this.yaw = wrapAngle(m.yw); this.pitch = clamp(m.pt, -89 * DEG, 89 * DEG);
-    const f = m.f;
+    this.vel.set(clamp(vx, -30, 30), clamp(vyIn, -30, 30), clamp(vz, -30, 30));
+    this.yaw = wrapAngle(yw); this.pitch = clamp(pt, -89 * DEG, 89 * DEG);
+    const f = Number(m.f) | 0;
     this.ducked = !!(f & 1); this.sliding = !!(f & 2); this.onGround = !!(f & 4); this.sprinting = !!(f & 8); this.sprintRecover = f & 16 ? 0.05 : 0;
-    this.duckAmt = clamp(m.da, 0, 1); this.slideAmt = clamp(m.sa, 0, 1); this.landInacc = Math.max(0, m.li || 0);
+    this.duckAmt = clamp(Number(m.da) || 0, 0, 1); this.slideAmt = clamp(Number(m.sa) || 0, 0, 1); this.landInacc = clamp(Number(m.li) || 0, 0, 120);
     if (wasGround && !this.onGround && this.vel.y > 1) this.sound('jump', 0.3, 0.5);
     if (!wasGround && this.onGround && -vy > 2) this.sound('land', clamp(-vy / 8, 0.2, 0.8), 0.6);
     if (this.sliding && !wasSlide) { this.sound('slidemove', 0.55, 0.8); this.game.noise(this, this.pos, 16); }

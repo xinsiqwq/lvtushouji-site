@@ -96,7 +96,9 @@ const DEFAULT_STUN_SERVERS: ArenaIceServer[] = [
 
 const ICE_TURN_TTL_SEC = 3600;
 const ICE_CACHE_TTL_MS = 10 * 60 * 1000;
+const LOBBY_SWEEP_INTERVAL_MS = 60 * 1000;
 let cachedTurnIce: { expiresAt: number; servers: ArenaIceServer[] } | null = null;
+let lastLobbySweepAt = 0;
 
 function parseRegionHint(raw: unknown): ArenaRegionHint {
   if (raw === undefined || raw === null || raw === '') return 'apac';
@@ -240,10 +242,33 @@ async function sweepStaleLobbies(db: D1Database): Promise<void> {
 
 arenaRoutes.get('/api/arena/ice', async (c) => {
   const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `arena:ice:visitor:${ctx.visitorId}`, 15 * 60_000, 30),
+    countRateLimit(costEnv, `arena:ice:ip:${ctx.address}`, 15 * 60_000, 60),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new ApiError('ICE 节点查询过于频繁，请稍后再试', 429);
+  }
+
   const turnKeyId = costEnv.CF_TURN_KEY_ID?.trim();
   const turnToken = costEnv.CF_TURN_API_TOKEN?.trim();
+  const roomCode = normalizeRoomCode(c.req.query('room'));
 
-  if (turnKeyId && turnToken) {
+  // Only issue billable TURN relay credentials when bound to an existing active room
+  let roomAuthorizedForTurn = false;
+  if (turnKeyId && turnToken && roomCode) {
+    const staleCutoff = new Date(Date.now() - STALE_LOBBY_MS).toISOString();
+    const lobby = await costEnv.DB.prepare(
+      'SELECT code FROM arena_lobbies WHERE code = ? AND updated_at > ?',
+    )
+      .bind(roomCode, staleCutoff)
+      .first<{ code: string }>();
+    roomAuthorizedForTurn = Boolean(lobby);
+  }
+
+  if (turnKeyId && turnToken && roomAuthorizedForTurn) {
     const now = Date.now();
     if (cachedTurnIce && now < cachedTurnIce.expiresAt) {
       const response: ArenaIceConfigResponse = {
@@ -308,18 +333,29 @@ arenaRoutes.get('/api/arena/rooms', async (c) => {
   const staleCutoff = new Date(now - STALE_LOBBY_MS).toISOString();
   const emptyCutoff = new Date(now - STALE_EMPTY_LOBBY_MS).toISOString();
 
-  // Single D1 batch: prune stale rooms + read public rooms in 1 round-trip
-  const [, selectRes] = await db.batch([
-    db
+  let rows: ArenaLobbyRow[];
+  if (now - lastLobbySweepAt >= LOBBY_SWEEP_INTERVAL_MS) {
+    lastLobbySweepAt = now;
+    const [, selectRes] = await db.batch([
+      db
+        .prepare(
+          'DELETE FROM arena_lobbies WHERE updated_at <= ? OR (human_count <= 0 AND updated_at <= ?)',
+        )
+        .bind(staleCutoff, emptyCutoff),
+      db.prepare(
+        'SELECT * FROM arena_lobbies WHERE is_public = 1 AND updated_at > ? AND NOT (human_count <= 0 AND updated_at <= ?) ORDER BY human_count DESC, updated_at DESC LIMIT 30',
+      ).bind(staleCutoff, emptyCutoff),
+    ]);
+    rows = (selectRes?.results ?? []) as ArenaLobbyRow[];
+  } else {
+    const selectRes = await db
       .prepare(
-        'DELETE FROM arena_lobbies WHERE updated_at <= ? OR (human_count <= 0 AND updated_at <= ?)',
+        'SELECT * FROM arena_lobbies WHERE is_public = 1 AND updated_at > ? AND NOT (human_count <= 0 AND updated_at <= ?) ORDER BY human_count DESC, updated_at DESC LIMIT 30',
       )
-      .bind(staleCutoff, emptyCutoff),
-    db.prepare(
-      'SELECT * FROM arena_lobbies WHERE is_public = 1 ORDER BY human_count DESC, updated_at DESC LIMIT 30',
-    ),
-  ]);
-  const rows = (selectRes?.results ?? []) as ArenaLobbyRow[];
+      .bind(staleCutoff, emptyCutoff)
+      .all<ArenaLobbyRow>();
+    rows = selectRes.results;
+  }
   const rooms = rows.map(mapLobbyRow);
   const response: ArenaRoomsListResponse = {
     rooms,
@@ -550,6 +586,18 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
 
   const isOnline = body.source === 'online';
   let roomCode = 'SOLO01';
+
+  if (!isOnline) {
+    const soloLimit = await countRateLimit(
+      costEnv,
+      `arena:match:solo:visitor:${ctx.visitorId}`,
+      15 * 60_000,
+      10,
+    );
+    if (soloLimit) {
+      throw new ApiError('单人练习战报提交过于频繁，请稍后再试', 429);
+    }
+  }
 
   if (isOnline) {
     const normalizedOnlineCode = normalizeRoomCode(body.roomCode);

@@ -369,7 +369,7 @@ describe('security middleware & auth routes', () => {
       expect(attempt.status).toBe(403);
       expect(attempt.headers.get('cache-control')).toBe('no-store');
       expect(attempt.headers.get('x-content-type-options')).toBe('nosniff');
-      expect(attempt.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
+      expect(attempt.headers.get('referrer-policy')).toBe('no-referrer');
     }
 
     const throttled = await SELF.fetch(`http://127.0.0.1:5173/__setup?token=${setupToken}`, {
@@ -390,9 +390,23 @@ describe('security middleware & auth routes', () => {
     );
     expect(otherIp.status).toBe(303);
 
-    expect(
-      await env.DB.prepare('SELECT count(*) count FROM security_events').first('count'),
-    ).toBe(0);
+    // Blocked IP cannot bypass security_blocks via /__setup
+    await env.DB.prepare(
+      "INSERT INTO security_blocks(id,type,value,reason,created_at) VALUES ('blk-setup-ip','ip','198.51.100.99','test block',?)",
+    )
+      .bind(Date.now())
+      .run();
+    const blockedSetup = await app.fetch(
+      new Request(`http://127.0.0.1:5173/__setup?token=${setupToken}`, {
+        headers: { 'CF-Connecting-IP': '198.51.100.99' },
+      }),
+      env as unknown as AppBindings,
+    );
+    expect(blockedSetup.status).toBe(403);
+    expect(blockedSetup.headers.get('referrer-policy')).toBe('no-referrer');
+
+    const events = await env.DB.prepare('SELECT data FROM security_events').all();
+    expect(JSON.stringify(events)).not.toContain(setupToken);
 
     const limitRows = await env.DB.prepare('SELECT key FROM security_limits').all<{ key: string }>();
     const keys = limitRows.results.map((r) => r.key);

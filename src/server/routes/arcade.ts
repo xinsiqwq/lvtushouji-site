@@ -36,6 +36,9 @@ const GAME_RULES: Record<ArcadeGameId, GameRule> = {
   tetris: { sortDirection: 'desc', minScore: 1, maxScore: 2_000_000 },
   '2048': { sortDirection: 'desc', minScore: 4, maxScore: 4_000_000 },
   minesweeper: { sortDirection: 'asc', minScore: 1_000, maxScore: 3_600_000 },
+  'minesweeper-beginner': { sortDirection: 'asc', minScore: 1_000, maxScore: 3_600_000 },
+  'minesweeper-intermediate': { sortDirection: 'asc', minScore: 3_000, maxScore: 3_600_000 },
+  'minesweeper-expert': { sortDirection: 'asc', minScore: 10_000, maxScore: 3_600_000 },
   breakout: { sortDirection: 'desc', minScore: 1, maxScore: 500_000 },
 };
 
@@ -45,6 +48,9 @@ const ALL_GAME_IDS: readonly ArcadeGameId[] = [
   'tetris',
   '2048',
   'minesweeper',
+  'minesweeper-beginner',
+  'minesweeper-intermediate',
+  'minesweeper-expert',
   'breakout',
 ];
 
@@ -223,7 +229,12 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
     ) {
       throw new ApiError('对局时长无效', 400);
     }
+    if (body.durationMs === 0 && (rule.sortDirection === 'asc' || score > 500)) {
+      throw new ApiError('高分或竞速成绩必须附带有效对局时长', 400);
+    }
     durationMs = body.durationMs;
+  } else if (rule.sortDirection === 'asc') {
+    durationMs = score;
   }
 
   const meta = sanitizeMeta(body.meta);
@@ -308,6 +319,9 @@ arcadeRoutes.get('/api/admin/arcade/scores', async (c) => {
     tetris: 0,
     '2048': 0,
     minesweeper: 0,
+    'minesweeper-beginner': 0,
+    'minesweeper-intermediate': 0,
+    'minesweeper-expert': 0,
     breakout: 0,
   };
   for (const row of countRows.results) {

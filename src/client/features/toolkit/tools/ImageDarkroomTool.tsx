@@ -324,6 +324,7 @@ async function encodeCleanImage(
   quality: number,
 ): Promise<{ blob: Blob; origWidth: number; origHeight: number; width: number; height: number }> {
   let bitmap: ImageBitmap | null = null;
+  let autoOrientedByBitmap = true;
   let fallbackImg: HTMLImageElement | null = null;
   let tempUrl: string | null = null;
 
@@ -332,6 +333,7 @@ async function encodeCleanImage(
       try {
         bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
       } catch {
+        autoOrientedByBitmap = false;
         bitmap = await createImageBitmap(file);
       }
     }
@@ -353,18 +355,19 @@ async function encodeCleanImage(
     }
 
     const needsSwap =
-      orientation === 6 || orientation === 8 || orientation === 5 || orientation === 7;
-    const shouldManualRotate = Boolean(bitmap && needsSwap && srcW > srcH);
+      orientation === 5 || orientation === 6 || orientation === 7 || orientation === 8;
+    // Trust modern createImageBitmap({ imageOrientation: 'from-image' }) so we never double-rotate
+    const shouldManualRotate = Boolean(bitmap && !autoOrientedByBitmap && orientation >= 2 && orientation <= 8);
 
-    const naturalW = shouldManualRotate ? srcH : srcW;
-    const naturalH = shouldManualRotate ? srcW : srcH;
+    const naturalW = shouldManualRotate && needsSwap ? srcH : srcW;
+    const naturalH = shouldManualRotate && needsSwap ? srcW : srcH;
     const longest = Math.max(naturalW, naturalH);
     const scale = maxEdge > 0 && longest > maxEdge ? maxEdge / longest : 1;
 
     const targetW = Math.max(1, Math.round(srcW * scale));
     const targetH = Math.max(1, Math.round(srcH * scale));
-    const outW = shouldManualRotate ? targetH : targetW;
-    const outH = shouldManualRotate ? targetW : targetH;
+    const outW = shouldManualRotate && needsSwap ? targetH : targetW;
+    const outH = shouldManualRotate && needsSwap ? targetW : targetH;
 
     const canvas = document.createElement('canvas');
     canvas.width = outW;
@@ -381,13 +384,13 @@ async function encodeCleanImage(
     ctx.imageSmoothingQuality = 'high';
     ctx.save();
     if (shouldManualRotate && bitmap) {
-      if (orientation === 6) {
-        ctx.translate(outW, 0);
-        ctx.rotate(Math.PI / 2);
-      } else if (orientation === 8) {
-        ctx.translate(0, outH);
-        ctx.rotate(-Math.PI / 2);
-      }
+      if (orientation === 2) ctx.transform(-1, 0, 0, 1, targetW, 0);
+      else if (orientation === 3) ctx.transform(-1, 0, 0, -1, targetW, targetH);
+      else if (orientation === 4) ctx.transform(1, 0, 0, -1, 0, targetH);
+      else if (orientation === 5) ctx.transform(0, 1, 1, 0, 0, 0);
+      else if (orientation === 6) ctx.transform(0, 1, -1, 0, targetH, 0);
+      else if (orientation === 7) ctx.transform(0, -1, -1, 0, targetH, targetW);
+      else if (orientation === 8) ctx.transform(0, -1, 1, 0, 0, targetW);
       ctx.drawImage(bitmap, 0, 0, targetW, targetH);
     } else if (bitmap) {
       ctx.drawImage(bitmap, 0, 0, outW, outH);

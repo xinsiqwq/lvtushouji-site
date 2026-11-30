@@ -830,7 +830,7 @@ export class WebGLColorPipeline {
   private baseLutTex: WebGLTexture | null = null;
   private creativeLutTex: WebGLTexture | null = null;
   private uniforms: UniformMap | null = null;
-  private maxTextureSize = 4096;
+  public maxTextureSize = 4096;
 
   private currentSource: ColorMediaSource | null = null;
   private hasSource = false;
@@ -996,6 +996,57 @@ export class WebGLColorPipeline {
     gl.uniform1i(this.uniforms.uCreativeLutTex, 2);
   }
 
+  private contextLostHandler: ((e: Event) => void) | null = null;
+  private contextRestoredHandler: (() => void) | null = null;
+  private sourceProxyCanvas: HTMLCanvasElement | null = null;
+
+  private attachContextListeners(): void {
+    if (this.contextLostHandler) return;
+    this.contextLostHandler = (event: Event) => {
+      event.preventDefault();
+    };
+    this.contextRestoredHandler = () => {
+      if (this.disposed || !this.gl) return;
+      try {
+        this.initWebGL(this.gl);
+        if (this.baseLut) this.uploadLutToTexture(this.baseLut, this.baseLutTex, 1);
+        if (this.creativeLut) this.uploadLutToTexture(this.creativeLut, this.creativeLutTex, 2);
+        if (this.currentSource) this.setSource(this.currentSource);
+      } catch {
+        /* Fallback gracefully */
+      }
+    };
+    this.canvas.addEventListener('webglcontextlost', this.contextLostHandler);
+    this.canvas.addEventListener('webglcontextrestored', this.contextRestoredHandler);
+  }
+
+  /**
+   * Compute safe GPU-compatible dimensions clamped to MAX_TEXTURE_SIZE and safe pixel area.
+   */
+  getSafeDimensions(width: number, height: number): { width: number; height: number; clamped: boolean } {
+    const maxEdge = Math.max(1024, Math.min(this.maxTextureSize || 4096, 8192));
+    const isCoarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    const maxPixels = isCoarsePointer ? 12_000_000 : 33_554_432;
+    let scale = 1;
+    if (width > maxEdge || height > maxEdge) {
+      scale = Math.min(scale, maxEdge / Math.max(width, height));
+    }
+    if (width * height * scale * scale > maxPixels) {
+      scale = Math.min(scale, Math.sqrt(maxPixels / (width * height)));
+    }
+    if (scale >= 0.999) {
+      return { width, height, clamped: false };
+    }
+    return {
+      width: Math.max(1, Math.round(width * scale)),
+      height: Math.max(1, Math.round(height * scale)),
+      clamped: true,
+    };
+  }
+
   /**
    * Upload or refresh the source media frame (image, canvas, video frame, or ImageBitmap).
    */
@@ -1004,22 +1055,67 @@ export class WebGLColorPipeline {
     const { width, height } = getSourceDimensions(source);
     if (width <= 0 || height <= 0) return;
 
-    this.currentSource = source;
-    this.sourceWidth = width;
-    this.sourceHeight = height;
+    let uploadSource: ColorMediaSource = source;
+    let effectiveW = width;
+    let effectiveH = height;
+
+    const safe = this.getSafeDimensions(width, height);
+    if (safe.clamped) {
+      const proxy = this.sourceProxyCanvas ?? document.createElement('canvas');
+      this.sourceProxyCanvas = proxy;
+      if (proxy.width !== safe.width || proxy.height !== safe.height) {
+        proxy.width = safe.width;
+        proxy.height = safe.height;
+      }
+      const pCtx = proxy.getContext('2d');
+      if (pCtx) {
+        pCtx.imageSmoothingEnabled = true;
+        pCtx.imageSmoothingQuality = 'high';
+        pCtx.drawImage(source as CanvasImageSource, 0, 0, safe.width, safe.height);
+        uploadSource = proxy;
+        effectiveW = safe.width;
+        effectiveH = safe.height;
+      }
+    }
+
+    this.currentSource = uploadSource;
+    this.sourceWidth = effectiveW;
+    this.sourceHeight = effectiveH;
     this.hasSource = true;
 
     if (this.canvas.width === 0 || this.canvas.height === 0) {
-      this.canvas.width = width;
-      this.canvas.height = height;
+      this.canvas.width = effectiveW;
+      this.canvas.height = effectiveH;
     }
 
     if (this.gl && this.sourceTex) {
       const gl = this.gl;
+      this.attachContextListeners();
+      if (gl.isContextLost()) return;
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.sourceTex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
+      const err = gl.getError();
+      if (err !== gl.NO_ERROR && uploadSource !== this.sourceProxyCanvas) {
+        // Emergency downsample retry on GL_INVALID_VALUE / GL_OUT_OF_MEMORY
+        const fallbackEdge = Math.min(2048, this.maxTextureSize || 2048);
+        const s = Math.min(1, fallbackEdge / Math.max(width, height));
+        const fw = Math.max(1, Math.round(width * s));
+        const fh = Math.max(1, Math.round(height * s));
+        const proxy = this.sourceProxyCanvas ?? document.createElement('canvas');
+        this.sourceProxyCanvas = proxy;
+        proxy.width = fw;
+        proxy.height = fh;
+        const pCtx = proxy.getContext('2d');
+        if (pCtx) {
+          pCtx.drawImage(source as CanvasImageSource, 0, 0, fw, fh);
+          this.currentSource = proxy;
+          this.sourceWidth = fw;
+          this.sourceHeight = fh;
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, proxy);
+        }
+      }
     }
   }
 
@@ -1293,9 +1389,10 @@ export class WebGLColorPipeline {
       throw new Error('源图像尺寸无效，无法导出成片');
     }
 
+    const safeDims = this.getSafeDimensions(width, height);
     const offscreen = document.createElement('canvas');
-    offscreen.width = width;
-    offscreen.height = height;
+    offscreen.width = safeDims.width;
+    offscreen.height = safeDims.height;
 
     const exportPipe = new WebGLColorPipeline(offscreen);
     try {
@@ -1349,10 +1446,19 @@ export class WebGLColorPipeline {
   dispose(loseContext = false): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.contextLostHandler) {
+      this.canvas.removeEventListener('webglcontextlost', this.contextLostHandler);
+      this.contextLostHandler = null;
+    }
+    if (this.contextRestoredHandler) {
+      this.canvas.removeEventListener('webglcontextrestored', this.contextRestoredHandler);
+      this.contextRestoredHandler = null;
+    }
     this.cleanupWebGL(loseContext);
     this.gl = null;
     this.ctx2d = null;
     this.currentSource = null;
+    this.sourceProxyCanvas = null;
     this.baseLut = null;
     this.creativeLut = null;
     this.histCanvas = null;

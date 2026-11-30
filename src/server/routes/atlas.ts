@@ -12,8 +12,34 @@ import {
   type Stop,
 } from '../../shared/types';
 import { coordinates, date, id, object, text } from '../../shared/validators';
+import { buildSyncJourneyMediaStatements } from '../db/schema';
 import { requireCloudAdmin, timingSafeEqualText } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
+
+function getEdgeCache(): Cache | null {
+  try {
+    const maybe = (caches as unknown as { default?: Cache }).default;
+    return maybe && typeof maybe.match === 'function' ? maybe : null;
+  } catch {
+    return null;
+  }
+}
+
+function scheduleBg(
+  c: { executionCtx?: { waitUntil?: (promise: Promise<unknown>) => void } },
+  promise: Promise<unknown>,
+): void {
+  try {
+    const ctx = c.executionCtx;
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(promise.catch(() => {}));
+      return;
+    }
+  } catch {
+    /* Direct app.fetch() in tests without ExecutionContext */
+  }
+  void promise.catch(() => {});
+}
 
 export const atlasRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
@@ -322,7 +348,7 @@ atlasRoutes.get('/api/library', async (c) => {
     headers: {
       ETag: etag,
       Vary: 'Cookie',
-      'Cache-Control': 'no-store',
+      'Cache-Control': 'private, no-cache',
       'Content-Type': 'application/json; charset=utf-8',
     },
   });
@@ -357,8 +383,21 @@ atlasRoutes.get('/api/atlas/tiles/:layer/:z/:y/:x', async (c) => {
     return c.json({ error: '未配置天地图密钥' }, 503);
   }
 
+  const edgeCache = getEdgeCache();
+  const origin = new URL(c.req.url).origin;
+  const cacheKey = new Request(`${origin}/api/atlas/tiles/${layer}/${z}/${y}/${x}`, {
+    method: 'GET',
+  });
+  if (edgeCache) {
+    const cached = await edgeCache.match(cacheKey);
+    if (cached) {
+      return cached;
+    }
+  }
+
   const tileMatrixSet = 'w';
-  const upstreamUrl = `https://t0.tianditu.gov.cn/${layer}/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${layer.slice(0, 3)}&STYLE=default&TILEMATRIXSET=${tileMatrixSet}&FORMAT=tiles&TILEMATRIX=${z}&TILEROW=${y}&TILECOL=${x}&tk=${encodeURIComponent(key)}`;
+  const hostIdx = (z + x + y) % 8;
+  const upstreamUrl = `https://t${hostIdx}.tianditu.gov.cn/${layer}/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${layer.slice(0, 3)}&STYLE=default&TILEMATRIXSET=${tileMatrixSet}&FORMAT=tiles&TILEMATRIX=${z}&TILEROW=${y}&TILECOL=${x}&tk=${encodeURIComponent(key)}`;
 
   try {
     const res = await fetch(upstreamUrl, {
@@ -373,7 +412,7 @@ atlasRoutes.get('/api/atlas/tiles/:layer/:z/:y/:x', async (c) => {
       return c.json({ error: '地图瓦片响应格式无效' }, 502);
     }
     const body = await res.arrayBuffer();
-    return new Response(body, {
+    const response = new Response(body, {
       status: 200,
       headers: {
         'Content-Type': contentType,
@@ -381,6 +420,10 @@ atlasRoutes.get('/api/atlas/tiles/:layer/:z/:y/:x', async (c) => {
         'X-Content-Type-Options': 'nosniff',
       },
     });
+    if (edgeCache) {
+      scheduleBg(c, edgeCache.put(cacheKey, response.clone()));
+    }
+    return response;
   } catch {
     return c.json({ error: '地图瓦片请求超时' }, 504);
   }
@@ -398,33 +441,79 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
 
+  // F2.7 privacy boundary: raw original media (containing unstripped EXIF/GPS/serials) is admin-only
+  if (variant === 'original' && !ctx.authenticated) {
+    throw new ApiError('影像不存在', 404);
+  }
+
   const row = await costEnv.DB.prepare('SELECT * FROM media WHERE id=?').bind(mediaId).first<MediaRow>();
   if (!row) {
     throw new ApiError('影像不存在', 404);
   }
 
+  let publiclyVisible = false;
   if (!ctx.authenticated) {
     const rawShare = c.req.query('share')?.trim() || '';
     const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
-    const [journeyRows, settingsRow] = await Promise.all([
-      costEnv.DB.prepare('SELECT data FROM journeys').all<{ data: string }>(),
-      costEnv.DB.prepare("SELECT data FROM admin_settings WHERE key='site'").first<{ data: string }>(),
+    const filePrefix = `/api/files/${mediaId}`;
+
+    const [indexedJourneysRes, indexPresentRes, settingsRes, projectCoverRes] = await costEnv.DB.batch([
+      costEnv.DB.prepare(
+        `SELECT j.data FROM journey_media jm
+         JOIN journeys j ON j.id = jm.journey_id
+         WHERE jm.media_id = ?`,
+      ).bind(mediaId),
+      costEnv.DB.prepare('SELECT 1 AS has_idx FROM journey_media LIMIT 1'),
+      costEnv.DB.prepare("SELECT data FROM admin_settings WHERE key='site'"),
+      costEnv.DB.prepare(
+        `SELECT 1 AS matched FROM projects
+         WHERE json_extract(data, '$.status') = 'published'
+           AND (json_extract(data, '$.coverUrl') = ? OR json_extract(data, '$.coverUrl') LIKE ?)
+         LIMIT 1`,
+      ).bind(filePrefix, `${filePrefix}?%`),
     ]);
-    const allJourneys = journeyRows.results.map((r) => JSON.parse(r.data) as Journey);
+
+    const settingsRow = (settingsRes?.results?.[0] as { data?: string } | undefined) ?? null;
     const settings = parseSiteSettings(settingsRow?.data);
 
     let visible = isMediaInHomeShowcase(settings, mediaId);
+    if (visible) {
+      publiclyVisible = true;
+    }
+
+    if (!visible && (projectCoverRes?.results?.length ?? 0) > 0) {
+      visible = true;
+      publiclyVisible = true;
+    }
+
     if (!visible) {
-      for (const journey of allJourneys) {
-        const referencesMedia =
-          journey.coverId === mediaId || journey.stops.some((s) => s.mediaIds.includes(mediaId));
-        if (!referencesMedia) continue;
-        if (journey.visibility === 'public' || (await matchesShareToken(journey, shareParam))) {
+      let candidateJourneys = ((indexedJourneysRes?.results ?? []) as Array<{ data: string }>).map(
+        (r) => JSON.parse(r.data) as Journey,
+      );
+      const hasIndexRows = (indexPresentRes?.results?.length ?? 0) > 0;
+      if (candidateJourneys.length === 0 && !hasIndexRows) {
+        // Fallback only when journey_media has not yet been populated (e.g. direct SQL test seeding)
+        const allRes = await costEnv.DB.prepare('SELECT data FROM journeys').all<{ data: string }>();
+        candidateJourneys = allRes.results
+          .map((r) => JSON.parse(r.data) as Journey)
+          .filter(
+            (j) => j.coverId === mediaId || j.stops.some((s) => s.mediaIds.includes(mediaId)),
+          );
+      }
+
+      for (const journey of candidateJourneys) {
+        if (journey.visibility === 'public') {
+          visible = true;
+          publiclyVisible = true;
+          break;
+        }
+        if (await matchesShareToken(journey, shareParam)) {
           visible = true;
           break;
         }
       }
     }
+
     if (!visible) {
       throw new ApiError('影像不存在', 404);
     }
@@ -433,26 +522,61 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   const mediaRecord = JSON.parse(row.data) as Media;
   const key =
     variant === 'thumbnail' ? row.thumbnail : variant === 'original' ? row.original : row.preview;
+  const contentType = contentTypeForKey(key, mediaRecord.mime);
+  const isPdf = contentType === 'application/pdf';
+  const isPubliclyCacheable =
+    publiclyVisible && !ctx.authenticated && !download && !isPdf && variant !== 'original';
+
+  const rangeHeader = c.req.header('range');
+  const edgeCache = isPubliclyCacheable && !rangeHeader && c.req.method === 'GET' ? getEdgeCache() : null;
+  const cacheKey = edgeCache
+    ? new Request(
+        `${new URL(c.req.url).origin}/__media_cache/${encodeURIComponent(key)}/${encodeURIComponent(row.hash || mediaId)}`,
+        { method: 'GET' },
+      )
+    : null;
+
+  if (edgeCache && cacheKey) {
+    const cached = await edgeCache.match(cacheKey);
+    if (cached) {
+      return cached;
+    }
+  }
+
+  const headers = new Headers({
+    'Content-Type': contentType,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': isPubliclyCacheable ? 'public, max-age=31536000, immutable' : 'private, max-age=3600',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  if (isPdf) {
+    const safePdfName = `${mediaRecord.name.replace(/["\r\n]/g, '_')}`;
+    headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safePdfName)}`);
+    headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
+    headers.set('Cache-Control', 'no-store');
+  } else if (download) {
+    const ext = key.endsWith('.webp') ? '.webp' : '';
+    const safeName = `${mediaRecord.name.replace(/["\r\n]/g, '_')}${ext && !mediaRecord.name.endsWith(ext) ? ext : ''}`;
+    headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+  }
+
+  // Fast path: non-HEAD & non-Range GET executes a single R2 GET (saves 50% R2 Class B operations)
+  if (c.req.method === 'GET' && !rangeHeader) {
+    const obj = await costEnv.MEDIA.get(key);
+    if (!obj) throw new ApiError('媒体文件不存在', 404);
+    headers.set('Content-Length', String(obj.size));
+    const response = new Response(obj.body, { status: 200, headers });
+    if (edgeCache && cacheKey) {
+      scheduleBg(c, edgeCache.put(cacheKey, response.clone()));
+    }
+    return response;
+  }
 
   const head = await costEnv.MEDIA.head(key);
   if (!head) {
     throw new ApiError('媒体文件不存在', 404);
   }
 
-  const contentType = contentTypeForKey(key, mediaRecord.mime);
-  const headers = new Headers({
-    'Content-Type': contentType,
-    'Accept-Ranges': 'bytes',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-  });
-  if (download) {
-    const ext = key.endsWith('.webp') ? '.webp' : '';
-    const safeName = `${mediaRecord.name.replace(/["\r\n]/g, '_')}${ext && !mediaRecord.name.endsWith(ext) ? ext : ''}`;
-    headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
-  }
-
-  const rangeHeader = c.req.header('range');
   const parsedRange = parseSingleByteRange(rangeHeader, head.size);
   if (parsedRange === 'invalid') {
     headers.set('Content-Range', `bytes */${head.size}`);
@@ -853,11 +977,14 @@ atlasRoutes.post('/api/journeys', async (c) => {
     ...(effectiveShareToken ? { shareToken: effectiveShareToken } : { shareToken: null }),
   };
 
-  await costEnv.DB.prepare(
-    'INSERT INTO journeys (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
-  )
-    .bind(journeyId, JSON.stringify(journey))
-    .run();
+  await costEnv.DB.batch([
+    costEnv.DB
+      .prepare(
+        'INSERT INTO journeys (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
+      )
+      .bind(journeyId, JSON.stringify(journey)),
+    ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, [...referencedMediaIds]),
+  ]);
 
   return c.json({ journey });
 });

@@ -364,8 +364,17 @@ export type ClipboardClaimResponse = {
   burned: boolean;
 };
 
-// Mars Arcade Leaderboard (Phase 3)
-export type ArcadeGameId = 'dino' | 'snake' | 'tetris' | '2048' | 'minesweeper' | 'breakout';
+// Mars Arcade Leaderboard (Phase 3 + Minesweeper difficulty split)
+export type ArcadeGameId =
+  | 'dino'
+  | 'snake'
+  | 'tetris'
+  | '2048'
+  | 'minesweeper'
+  | 'minesweeper-beginner'
+  | 'minesweeper-intermediate'
+  | 'minesweeper-expert'
+  | 'breakout';
 
 export type ArcadeScoreEntry = {
   id: string;

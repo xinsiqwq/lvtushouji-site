@@ -50,8 +50,10 @@ function applySecurityHeaders(response: Response, request: Request): Response {
   }
   const pathname = new URL(request.url).pathname;
   if (pathname === '/__setup' || pathname.startsWith('/api/')) {
-    headers.set('Cache-Control', 'no-store');
-    if (pathname === '/__setup' && response.status !== 403) {
+    if (!headers.has('Cache-Control')) {
+      headers.set('Cache-Control', 'no-store');
+    }
+    if (pathname === '/__setup') {
       headers.set('Referrer-Policy', 'no-referrer');
     }
   }
@@ -112,15 +114,34 @@ app.use('*', async (c, next) => {
   const costEnv = withCostLimits(c.env);
   c.set('costEnv', costEnv);
 
-  const isAdminEscapePath = path === '/api/security/auth' || path.startsWith('/api/admin/');
-  await enforceCloudRequestLimit(costEnv, { allowAdminOverflow: isAdminEscapePath });
+  const isAdminEscapePath =
+    path === '/api/security/auth' ||
+    path.startsWith('/api/security') ||
+    path.startsWith('/api/admin/') ||
+    path.startsWith('/api/vault/shares');
+  const isCfStatusPoll =
+    c.req.method === 'GET' &&
+    path === '/api/admin/cloudflare/status' &&
+    url.searchParams.get('poll') === '1';
+  if (!isCfStatusPoll) {
+    await enforceCloudRequestLimit(costEnv, { allowAdminOverflow: isAdminEscapePath });
+  }
   if (!costEnv.SESSION_SECRET || costEnv.SESSION_SECRET.length < 32) {
     throw new ApiError('云端安全配置尚未完成', 503);
   }
 
   if (path === '/__setup') {
+    const setupCtx = await beginCloudRequest(c.req.raw, costEnv);
+    c.set('cloudCtx', setupCtx);
     await next();
-    c.res = applySecurityHeaders(c.res, c.req.raw);
+    const finishedSetup = await finishCloudResponse(
+      c.req.raw,
+      costEnv,
+      setupCtx,
+      c.res,
+      getWaitUntil(c),
+    );
+    c.res = applySecurityHeaders(finishedSetup, c.req.raw);
     return;
   }
 

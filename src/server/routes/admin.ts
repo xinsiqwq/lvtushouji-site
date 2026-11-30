@@ -16,6 +16,7 @@ import {
   type VaultVisibility,
 } from '../../shared/types';
 import { id, object, text } from '../../shared/validators';
+import { buildSyncJourneyMediaStatements, extractJourneyMediaIds } from '../db/schema';
 import { COST_LIMITS, currentUsageMonth } from '../middleware/cost-limits';
 import { requireCloudAdmin } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
@@ -42,6 +43,7 @@ type VaultFileRow = {
   chunk_count: number;
   visibility: VaultVisibility;
   created_at: string;
+  part_sizes_json?: string;
 };
 
 type TrashRow = {
@@ -215,9 +217,10 @@ const BACKUP_TABLES = [
       'chunk_count',
       'visibility',
       'created_at',
+      'part_sizes_json',
     ],
     schema:
-      "CREATE TABLE IF NOT EXISTS vault_files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, r2_key TEXT NOT NULL, chunk_count INTEGER NOT NULL DEFAULT 1, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared')), created_at TEXT NOT NULL);",
+      "CREATE TABLE IF NOT EXISTS vault_files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, r2_key TEXT NOT NULL, chunk_count INTEGER NOT NULL DEFAULT 1, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared')), created_at TEXT NOT NULL, part_sizes_json TEXT NOT NULL DEFAULT '[]');",
   },
   {
     name: 'vault_shares',
@@ -262,6 +265,7 @@ const BACKUP_TABLES = [
       'room_code',
       'source',
       'mode',
+      'map_id',
       'winner_team',
       'score_red',
       'score_blue',
@@ -277,37 +281,54 @@ const BACKUP_TABLES = [
       'created_at',
     ],
     schema:
-      "CREATE TABLE IF NOT EXISTS arena_matches (id TEXT PRIMARY KEY, room_code TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('online', 'solo')), mode TEXT NOT NULL, winner_team TEXT NOT NULL, score_red INTEGER NOT NULL DEFAULT 0, score_blue INTEGER NOT NULL DEFAULT 0, mvp_name TEXT NOT NULL, mvp_kills INTEGER NOT NULL DEFAULT 0, mvp_deaths INTEGER NOT NULL DEFAULT 0, mvp_headshots INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, player_count INTEGER NOT NULL DEFAULT 1, bot_count INTEGER NOT NULL DEFAULT 0, players_json TEXT NOT NULL DEFAULT '[]', visitor_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);",
+      "CREATE TABLE IF NOT EXISTS arena_matches (id TEXT PRIMARY KEY, room_code TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('online', 'solo')), mode TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'dust', winner_team TEXT NOT NULL, score_red INTEGER NOT NULL DEFAULT 0, score_blue INTEGER NOT NULL DEFAULT 0, mvp_name TEXT NOT NULL, mvp_kills INTEGER NOT NULL DEFAULT 0, mvp_deaths INTEGER NOT NULL DEFAULT 0, mvp_headshots INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, player_count INTEGER NOT NULL DEFAULT 1, bot_count INTEGER NOT NULL DEFAULT 0, players_json TEXT NOT NULL DEFAULT '[]', visitor_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'security_blocks',
+    columns: ['id', 'type', 'value', 'reason', 'created_at'],
+    schema:
+      'CREATE TABLE IF NOT EXISTS security_blocks (id TEXT PRIMARY KEY, type TEXT NOT NULL, value TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(type, value));',
+  },
+  {
+    name: 'journey_media',
+    columns: ['media_id', 'journey_id'],
+    schema:
+      'CREATE TABLE IF NOT EXISTS journey_media (media_id TEXT NOT NULL, journey_id TEXT NOT NULL, PRIMARY KEY (media_id, journey_id));',
   },
 ] as const;
 
-async function createCloudBackup(env: AppBindings): Promise<Response> {
+const MAX_INLINE_ZIP_OBJECTS = 12;
+
+async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'): Promise<Response> {
   const results = await env.DB.batch(
     BACKUP_TABLES.map((table) =>
       env.DB.prepare(`SELECT ${table.columns.join(',')} FROM ${table.name} ORDER BY rowid`),
     ),
   );
-  const rows = results.map((res) => res.results as DumpRow[]);
+  const rowsByName = new Map<string, DumpRow[]>();
+  BACKUP_TABLES.forEach((table, index) => {
+    rowsByName.set(table.name, results[index].results as DumpRow[]);
+  });
 
-  const sqlBytes = encoder.encode(
-    [
-      '-- Cloudflare D1 export cloudflare-1. Import only into a fresh cloud database.',
-      ...BACKUP_TABLES.map((table) => table.schema),
-      'CREATE INDEX IF NOT EXISTS media_hash ON media(hash);',
-      'CREATE INDEX IF NOT EXISTS vault_shares_lookup ON vault_shares(passcode_lookup);',
-      'CREATE INDEX IF NOT EXISTS vault_shares_file ON vault_shares(file_id);',
-      'CREATE INDEX IF NOT EXISTS arcade_scores_desc ON arcade_scores(game_id, score DESC, created_at ASC);',
-      'CREATE INDEX IF NOT EXISTS arcade_scores_asc ON arcade_scores(game_id, score ASC, created_at ASC);',
-      'CREATE INDEX IF NOT EXISTS arena_matches_created ON arena_matches(created_at DESC);',
-      ...BACKUP_TABLES.flatMap((table, index) =>
-        rows[index].map(
-          (row) =>
-            `INSERT INTO ${table.name} (${table.columns.join(',')}) VALUES (${table.columns.map((column) => sqlLiteral(row[column] ?? null)).join(',')});`,
-        ),
+  const sqlText = [
+    '-- Cloudflare D1 export cloudflare-1. Import only into a fresh cloud database.',
+    ...BACKUP_TABLES.map((table) => table.schema),
+    'CREATE INDEX IF NOT EXISTS journey_media_journey ON journey_media(journey_id);',
+    'CREATE INDEX IF NOT EXISTS media_hash ON media(hash);',
+    'CREATE INDEX IF NOT EXISTS vault_shares_lookup ON vault_shares(passcode_lookup);',
+    'CREATE INDEX IF NOT EXISTS vault_shares_file ON vault_shares(file_id);',
+    'CREATE INDEX IF NOT EXISTS arcade_scores_desc ON arcade_scores(game_id, score DESC, created_at ASC);',
+    'CREATE INDEX IF NOT EXISTS arcade_scores_asc ON arcade_scores(game_id, score ASC, created_at ASC);',
+    'CREATE INDEX IF NOT EXISTS arena_matches_created ON arena_matches(created_at DESC);',
+    ...BACKUP_TABLES.flatMap((table) =>
+      (rowsByName.get(table.name) ?? []).map(
+        (row) =>
+          `INSERT INTO ${table.name} (${table.columns.join(',')}) VALUES (${table.columns.map((column) => sqlLiteral(row[column] ?? null)).join(',')});`,
       ),
-      '',
-    ].join('\n'),
-  );
+    ),
+    '',
+  ].join('\n');
+  const sqlBytes = encoder.encode(sqlText);
 
   const keys = new Set<string>();
   const addMediaKeys = (row: DumpRow) => {
@@ -342,10 +363,9 @@ async function createCloudBackup(env: AppBindings): Promise<Response> {
     }
   };
 
-  // Index 1: media, Index 3: admin_trash, Index 4: vault_files
-  for (const row of rows[1]) addMediaKeys(row);
-  for (const row of rows[4]) addVaultKeys(row);
-  for (const row of rows[3]) {
+  for (const row of rowsByName.get('media') ?? []) addMediaKeys(row);
+  for (const row of rowsByName.get('vault_files') ?? []) addVaultKeys(row);
+  for (const row of rowsByName.get('admin_trash') ?? []) {
     if (row.kind === 'media') {
       let stored: DumpRow;
       try {
@@ -371,8 +391,42 @@ async function createCloudBackup(env: AppBindings): Promise<Response> {
     }
   }
 
+  const sortedKeys = [...keys].sort();
+  if (mode === 'sql') {
+    const payload = {
+      version: 'cloudflare-2',
+      createdAt: new Date().toISOString(),
+      sqlSha256: await sha256Hex(sqlBytes),
+      sqlBytes: sqlBytes.byteLength,
+      objectCount: sortedKeys.length,
+      objectKeys: sortedKeys,
+      sql: sqlText,
+      notes: [
+        '此模式零 R2 子请求，适用于任意媒体规模的 Cloudflare Free 免费档。',
+        '请使用本地脚本 node scripts/backup-cloudflare.mjs 同步全部私有 R2 对象并生成完整校验包。',
+        'SESSION_SECRET 不会包含在备份中，请务必独立安全留存，否则密匣提取口令与密码哈希在恢复后将失效。',
+      ],
+    };
+    return new Response(JSON.stringify(payload, null, 2), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="travel-d1-backup-${new Date().toISOString().slice(0, 10)}.json"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  if (sortedKeys.length > MAX_INLINE_ZIP_OBJECTS) {
+    throw new ApiError(
+      `当前库包含 ${sortedKeys.length} 个 R2 对象（超过 Worker 内联 ZIP 安全上限 ${MAX_INLINE_ZIP_OBJECTS} 个），请使用 /api/admin/backup?mode=sql 导出数据库，或在本地运行 node scripts/backup-cloudflare.mjs 完成全量备份。`,
+      409,
+    );
+  }
+
   const objects: ObjectInfo[] = [];
-  for (const key of [...keys].sort()) {
+  for (const key of sortedKeys) {
     const meta = await env.MEDIA.head(key);
     if (!meta) throw new ApiError(`备份文件缺失: ${key}`, 409);
     if (meta.size > CLOUD_MEDIA_LIMITS.maxFileBytes) {
@@ -762,6 +816,9 @@ adminRoutes.post('/trash', async (c) => {
       .bind(trashKey, kind, recordId, removedAt, trashData),
     db.prepare(`DELETE FROM ${table} WHERE id=?`).bind(recordId),
   );
+  if (kind === 'journey') {
+    statements.push(db.prepare('DELETE FROM journey_media WHERE journey_id=?').bind(recordId));
+  }
 
   await commitBatch(db, statements);
   return c.json(parseTrashItem(trashRow));
@@ -790,7 +847,7 @@ adminRoutes.post('/restore', async (c) => {
       guard(db, 'NOT EXISTS(SELECT 1 FROM vault_files WHERE id=?)', trash.record_id),
       db
         .prepare(
-          'INSERT INTO vault_files (id,name,mime,size,sha256,r2_key,chunk_count,visibility,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+          'INSERT INTO vault_files (id,name,mime,size,sha256,r2_key,chunk_count,visibility,created_at,part_sizes_json) VALUES (?,?,?,?,?,?,?,?,?,?)',
         )
         .bind(
           stored.id,
@@ -802,6 +859,7 @@ adminRoutes.post('/restore', async (c) => {
           stored.chunk_count,
           stored.visibility,
           stored.created_at,
+          stored.part_sizes_json ?? '[]',
         ),
       db.prepare('DELETE FROM admin_trash WHERE key=?').bind(key),
     ]);
@@ -857,10 +915,12 @@ adminRoutes.post('/restore', async (c) => {
         ),
     );
   } else {
+    const journey = record as Journey;
     statements.push(
       db
         .prepare('INSERT INTO journeys (id,data) VALUES (?,?)')
         .bind(trash.record_id, stored.data),
+      ...buildSyncJourneyMediaStatements(db, trash.record_id, extractJourneyMediaIds(journey)),
     );
   }
 
@@ -936,5 +996,6 @@ adminRoutes.post('/trash/purge', async (c) => {
 });
 
 adminRoutes.get('/backup', async (c) => {
-  return createCloudBackup(c.get('costEnv'));
+  const mode = c.req.query('mode') === 'sql' ? 'sql' : 'zip';
+  return createCloudBackup(c.get('costEnv'), mode);
 });

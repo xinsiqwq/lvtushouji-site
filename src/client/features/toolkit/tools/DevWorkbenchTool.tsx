@@ -536,8 +536,18 @@ export default function DevWorkbenchTool() {
     try {
       const headerRaw = decodeBase64Utf8(segments[0]!);
       const payloadRaw = decodeBase64Utf8(segments[1]!);
-      const headerObj = JSON.parse(headerRaw) as Record<string, unknown>;
-      const payloadObj = JSON.parse(payloadRaw) as Record<string, unknown>;
+      const headerParsed: unknown = JSON.parse(headerRaw);
+      const payloadParsed: unknown = JSON.parse(payloadRaw);
+      const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+        Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+      if (!isPlainRecord(headerParsed) || !isPlainRecord(payloadParsed)) {
+        return {
+          ok: false as const,
+          error: 'JWT Header 与 Payload 必须均为 JSON 对象（当前解析包含非对象值如 null / 数组 / 原始类型）。',
+        };
+      }
+      const headerObj = headerParsed;
+      const payloadObj = payloadParsed;
       const sigPart = segments[2]!;
       let sigBytes = 0;
       try {

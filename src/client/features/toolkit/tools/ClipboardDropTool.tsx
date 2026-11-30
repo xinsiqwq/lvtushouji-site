@@ -175,7 +175,9 @@ export default function ClipboardDropTool() {
     }
   }, []);
 
-  // Inspect ?code= or ?c= on mount/search update and auto-claim once (never looping on error)
+  const [prefilledNotice, setPrefilledNotice] = useState(false);
+
+  // Inspect ?code= or ?c= on mount/search update: prefill ONLY (never auto-burn on link preview/refresh)
   useEffect(() => {
     const params = new URLSearchParams(search);
     const rawCode = (params.get('code') || params.get('c') || '').trim();
@@ -185,8 +187,8 @@ export default function ClipboardDropTool() {
     autoClaimedCodeRef.current = normalized;
     setMode('claim');
     setClaimCode(normalized);
-    void claimClipboard(normalized);
-  }, [claimClipboard, search]);
+    setPrefilledNotice(true);
+  }, [search]);
 
   const handleCreateSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -636,8 +638,19 @@ export default function ClipboardDropTool() {
       {/* CLAIM MODE */}
       {mode === 'claim' && (
         <div className="space-y-5">
+          {prefilledNotice && !claimedSlip && (
+            <p
+              role="status"
+              className="mx-auto max-w-[540px] rounded-[14px] border border-accent/25 bg-accent/5 px-4 py-2.5 text-center text-[12.5px] text-ink"
+            >
+              已从分享直链预填口令，点击下方「立即提取」确认取件（防止微信/浏览器预览直接烧毁阅后即焚内容）。
+            </p>
+          )}
           <form
-            onSubmit={handleClaimSubmit}
+            onSubmit={(e) => {
+              setPrefilledNotice(false);
+              void handleClaimSubmit(e);
+            }}
             className="mx-auto flex w-full max-w-[540px] items-center gap-2 rounded-full border border-hairline-strong bg-surface p-1.5 pl-5 transition-colors focus-within:border-accent"
           >
             <input

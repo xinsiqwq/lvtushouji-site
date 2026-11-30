@@ -1,4 +1,5 @@
 /*
+  Strict-Transport-Security: max-age=15552000; includeSubDomains
   X-Content-Type-Options: nosniff
   X-Frame-Options: SAMEORIGIN
   Referrer-Policy: strict-origin-when-cross-origin
@@ -8,11 +9,23 @@
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
 
+/fonts/fonts.css
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 
 /cosmos/*
   Cache-Control: public, max-age=31536000, immutable
+
+/demo/*
+  Cache-Control: public, max-age=2592000, stale-while-revalidate=2592000
+
+/stellarium/vendor/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/stellarium/data/*
+  Cache-Control: public, max-age=604800, stale-while-revalidate=2592000
 
 /sandstorm/lib/*
   Cache-Control: public, max-age=31536000, immutable

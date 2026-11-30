@@ -2,17 +2,13 @@ import { useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import { Upload, X } from 'lucide-react';
 import type { VaultFileRecord } from '../../../shared/types';
 import { apiFetch, apiJson } from '../../lib/api';
+import { hashFileStreaming } from '../toolkit/shared/streaming-hash';
 
-const CHUNK_SIZE = 4 * 1024 * 1024;
+const CHUNK_SIZE = 8 * 1024 * 1024;
 
 type VaultUploaderProps = {
   onUploaded: (file: VaultFileRecord) => void;
 };
-
-async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', buffer);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
 
 export function VaultUploader({ onUploaded }: VaultUploaderProps) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -55,38 +51,56 @@ export function VaultUploader({ onUploaded }: VaultUploaderProps) {
     abortControllerRef.current = controller;
 
     try {
-      const arrayBuf = await file.arrayBuffer();
+      const hashResult = await hashFileStreaming(file, {
+        algorithms: ['sha256'],
+        signal: controller.signal,
+        onProgress: (pct) => {
+          setStatusMessage(`正在流式计算 SHA-256 校验摘要（${pct}%）……`);
+        },
+      });
       if (cancelledRef.current) return;
 
-      const sha256 = await computeSha256Hex(arrayBuf);
-      const totalChunks = Math.max(1, Math.ceil(arrayBuf.byteLength / CHUNK_SIZE));
+      const sha256 = hashResult.sha256!;
+      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      const partSizes = Array.from({ length: totalChunks }, (_, idx) => {
+        const start = idx * CHUNK_SIZE;
+        return Math.min(file.size, start + CHUNK_SIZE) - start;
+      });
 
-      const initData = await apiJson<{ uploadId: string; fileId: string }>(
-        '/api/vault/uploads/init',
-        {
-          method: 'POST',
-          signal: controller.signal,
-          json: {
-            name: file.name,
-            mime: file.type || 'application/octet-stream',
-            size: arrayBuf.byteLength,
-            sha256,
-            totalChunks,
-          },
+      const initData = await apiJson<{
+        uploadId: string;
+        fileId: string;
+        resumed?: boolean;
+        receivedChunks?: number[];
+      }>('/api/vault/uploads/init', {
+        method: 'POST',
+        signal: controller.signal,
+        json: {
+          name: file.name,
+          mime: file.type || 'application/octet-stream',
+          size: file.size,
+          sha256,
+          totalChunks,
         },
-      );
+      });
       if (cancelledRef.current) return;
 
       activeUploadIdRef.current = initData.uploadId;
-      const completed = new Set<number>();
+      const completed = new Set<number>(
+        Array.isArray(initData.receivedChunks) ? initData.receivedChunks : [],
+      );
+      if (initData.resumed && completed.size > 0) {
+        setProgress(Math.round((completed.size / totalChunks) * 100));
+        setStatusMessage(`检测到上次未完成任务，已从第 ${completed.size + 1}/${totalChunks} 片续传……`);
+      }
 
       for (let i = 0; i < totalChunks; i += 1) {
         if (cancelledRef.current) return;
         if (completed.has(i)) continue;
 
         const start = i * CHUNK_SIZE;
-        const end = Math.min(arrayBuf.byteLength, start + CHUNK_SIZE);
-        const slice = arrayBuf.slice(start, end);
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const sliceBuf = await file.slice(start, end).arrayBuffer();
 
         let chunkOk = false;
         let lastErr: unknown = null;
@@ -102,7 +116,7 @@ export function VaultUploader({ onUploaded }: VaultUploaderProps) {
                   'Content-Type': 'application/octet-stream',
                   'X-Chunk-Index': String(i),
                 },
-                body: slice,
+                body: sliceBuf,
               },
             );
             if (!res.ok) {
@@ -132,7 +146,7 @@ export function VaultUploader({ onUploaded }: VaultUploaderProps) {
         {
           method: 'POST',
           signal: controller.signal,
-          json: {},
+          json: { partSizes },
         },
       );
 

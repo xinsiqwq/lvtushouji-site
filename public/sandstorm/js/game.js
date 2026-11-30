@@ -833,7 +833,11 @@ class Game {
 
   // ---------------- 购买 ----------------
   buyState(a, id) {
-    const it = WEAPONS[id] || EQUIP[id], md = this.mode;
+    if (typeof id !== 'string') return { ok: false, own: false, price: 0 };
+    const it = (Object.prototype.hasOwnProperty.call(WEAPONS, id) && WEAPONS[id]) ||
+      (Object.prototype.hasOwnProperty.call(EQUIP, id) && EQUIP[id]);
+    if (!it) return { ok: false, own: false, price: 0 };
+    const md = this.mode;
     const price = md.infiniteMoney ? 0 : it.price;
     let own = false, ok = a.money >= price || md.infiniteMoney;
     if (it.team && it.team !== a.team && !(md.id === 'range' && WEAPONS[id])) ok = false;

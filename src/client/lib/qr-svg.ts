@@ -10,10 +10,16 @@ export type QrStyledSvgOptions = {
   bgColor?: string;
 };
 
+export type QrSvgPathSpec = {
+  d: string;
+  fillRule?: 'evenodd';
+};
+
 export type QrStyledSvgResult = {
   svgMarkup: string;
   viewBox: string;
   dimension: number;
+  paths: QrSvgPathSpec[];
 };
 
 export const QR_MAX_BYTE_CAPACITY = 458;
@@ -401,13 +407,15 @@ export function qrToStyledSvg(value: string, opts: QrStyledSvgOptions = {}): QrS
         }
       }
     }
+    const pathD = parts.join('');
+    const paths: QrSvgPathSpec[] = [{ d: pathD }];
     const svgMarkup = [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" shape-rendering="crispEdges">`,
       `<rect width="${dim}" height="${dim}" fill="${bgColor}"/>`,
-      `<path d="${parts.join('')}" fill="${fgColor}"/>`,
+      `<path d="${pathD}" fill="${fgColor}"/>`,
       `</svg>`,
     ].join('');
-    return { svgMarkup, viewBox, dimension: dim };
+    return { svgMarkup, viewBox, dimension: dim, paths };
   }
 
   // Styled finder frames (outer 7x7 ring + inner 3x3 eye) keep scans fast and reliable
@@ -447,15 +455,21 @@ export function qrToStyledSvg(value: string, opts: QrStyledSvgOptions = {}): QrS
     }
   }
 
+  const ringD = finderRingParts.join('');
+  const bodyD = `${finderEyeParts.join('')}${moduleParts.join('')}`;
+  const paths: QrSvgPathSpec[] = [
+    { d: ringD, fillRule: 'evenodd' },
+    { d: bodyD },
+  ];
   const svgMarkup = [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}" shape-rendering="geometricPrecision">`,
     `<rect width="${dim}" height="${dim}" fill="${bgColor}"/>`,
-    `<path d="${finderRingParts.join('')}" fill="${fgColor}" fill-rule="evenodd"/>`,
-    `<path d="${finderEyeParts.join('')}${moduleParts.join('')}" fill="${fgColor}"/>`,
+    `<path d="${ringD}" fill="${fgColor}" fill-rule="evenodd"/>`,
+    `<path d="${bodyD}" fill="${fgColor}"/>`,
     `</svg>`,
   ].join('');
 
-  return { svgMarkup, viewBox, dimension: dim };
+  return { svgMarkup, viewBox, dimension: dim, paths };
 }
 
 export async function renderQrToPngBlob(svgMarkup: string, pixelSize = 1024): Promise<Blob> {

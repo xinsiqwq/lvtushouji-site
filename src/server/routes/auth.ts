@@ -36,7 +36,7 @@ authRoutes.get('/__setup', async (c) => {
     return c.json(
       { error: '初始化链接无效或已使用' },
       403,
-      { 'Cache-Control': 'no-store' },
+      { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
     );
   }
 
