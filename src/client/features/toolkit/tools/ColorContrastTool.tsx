@@ -51,10 +51,10 @@ interface ContrastPreset {
 }
 
 const SAMPLE_IMAGES: ReadonlyArray<{ label: string; url: string }> = [
-  { label: '雪山', url: '/demo/mountain.jpg' },
-  { label: '高原湖', url: '/demo/lake.jpg' },
-  { label: '林间', url: '/demo/forest.jpg' },
-  { label: '公路', url: '/demo/road.jpg' },
+  { label: '雪山', url: '/demo/mountain.webp' },
+  { label: '高原湖', url: '/demo/lake.webp' },
+  { label: '林间', url: '/demo/forest.webp' },
+  { label: '公路', url: '/demo/road.webp' },
 ];
 
 const SITE_PRESETS: ReadonlyArray<ContrastPreset> = [
@@ -591,11 +591,32 @@ export default function ColorContrastTool() {
   const handleImageEyedrop = (event: MouseEvent<HTMLImageElement>) => {
     const canvas = pickerCanvasRef.current;
     if (!canvas) return;
-    const rect = event.currentTarget.getBoundingClientRect();
+    const imgEl = event.currentTarget;
+    const rect = imgEl.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    const nx = Math.max(0, Math.min(0.999, (event.clientX - rect.left) / rect.width));
-    const ny = Math.max(0, Math.min(0.999, (event.clientY - rect.top) / rect.height));
+    // Account for object-contain letterboxing/pillarboxing on portrait or tall images
+    const natW = imgEl.naturalWidth || canvas.width;
+    const natH = imgEl.naturalHeight || canvas.height;
+    const boxRatio = rect.width / rect.height;
+    const imgRatio = natW > 0 && natH > 0 ? natW / natH : boxRatio;
+    let renderW = rect.width;
+    let renderH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (imgRatio > boxRatio) {
+      renderH = rect.width / imgRatio;
+      offsetY = (rect.height - renderH) / 2;
+    } else if (imgRatio < boxRatio) {
+      renderW = rect.height * imgRatio;
+      offsetX = (rect.width - renderW) / 2;
+    }
+    const localX = event.clientX - rect.left - offsetX;
+    const localY = event.clientY - rect.top - offsetY;
+    if (localX < 0 || localX > renderW || localY < 0 || localY > renderH) return;
+
+    const nx = Math.max(0, Math.min(0.999, localX / renderW));
+    const ny = Math.max(0, Math.min(0.999, localY / renderH));
     const px = Math.floor(nx * canvas.width);
     const py = Math.floor(ny * canvas.height);
 

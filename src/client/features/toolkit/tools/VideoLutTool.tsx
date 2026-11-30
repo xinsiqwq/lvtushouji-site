@@ -805,16 +805,33 @@ export default function VideoLutTool() {
       }
 
       pipeline.setSource(sourceEl);
+
+      const now = performance.now();
+      const shouldSampleHist = forceHistogram || now - lastHistTickRef.current >= 140;
+      const useSplit = st.splitEnabled && !st.showOriginal;
+
+      if (shouldSampleHist && useSplit) {
+        // Sample histogram from a full unsplit graded frame so white/black clipping reflects 100% of graded pixels
+        pipeline.render({
+          params: st.params,
+          baseLutStrength: st.baseLutStrength / 100,
+          creativeLutStrength: st.creativeLutStrength / 100,
+          splitPosition: undefined,
+          showOriginal: false,
+        });
+        lastHistTickRef.current = now;
+        sampleHistogram(pipeline);
+      }
+
       pipeline.render({
         params: st.params,
         baseLutStrength: st.baseLutStrength / 100,
         creativeLutStrength: st.creativeLutStrength / 100,
-        splitPosition: st.splitEnabled && !st.showOriginal ? st.splitPosition : undefined,
+        splitPosition: useSplit ? st.splitPosition : undefined,
         showOriginal: st.showOriginal,
       });
 
-      const now = performance.now();
-      if (forceHistogram || now - lastHistTickRef.current >= 140) {
+      if (shouldSampleHist && !useSplit) {
         lastHistTickRef.current = now;
         sampleHistogram(pipeline);
       }
@@ -935,7 +952,9 @@ export default function VideoLutTool() {
 
     if (sourceInfo.mode === 'demo') {
       renderMonitorFrame(true);
-      rafId = window.requestAnimationFrame(stepDemo);
+      if (isPlaying) {
+        rafId = window.requestAnimationFrame(stepDemo);
+      }
     } else if (hasVfc && video) {
       const videoWithVfc = video as HTMLVideoElement & {
         requestVideoFrameCallback: (cb: () => void) => number;
@@ -981,7 +1000,7 @@ export default function VideoLutTool() {
         videoWithVfc.cancelVideoFrameCallback?.(vfcId);
       }
     };
-  }, [sourceInfo.mode, localVideoUrl, renderMonitorFrame]);
+  }, [sourceInfo.mode, localVideoUrl, isPlaying, renderMonitorFrame]);
 
   // Sync video element properties when playback controls change
   useEffect(() => {
@@ -1157,15 +1176,52 @@ export default function VideoLutTool() {
     }
   };
 
-  // Split divider pointer interaction
-  const updateSplitFromClientX = useCallback((clientX: number) => {
+  // Split divider pointer interaction — maps accurately onto object-contain painted video rect (handles vertical 9:16 video)
+  const getPaintedVideoHorizontalBounds = useCallback(() => {
     const box = stageBoxRef.current;
-    if (!box) return;
+    const canvas = glCanvasRef.current;
+    if (!box) return null;
     const rect = box.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const next = clamp((clientX - rect.left) / rect.width, 0.04, 0.96);
-    setSplitPosition(next);
-  }, []);
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const cw = canvas?.width || sourceInfo.width || 16;
+    const ch = canvas?.height || sourceInfo.height || 9;
+    const boxRatio = rect.width / rect.height;
+    const contentRatio = cw > 0 && ch > 0 ? cw / ch : boxRatio;
+    let paintedW = rect.width;
+    let offsetX = 0;
+    if (contentRatio < boxRatio) {
+      paintedW = rect.height * contentRatio;
+      offsetX = (rect.width - paintedW) / 2;
+    }
+    return { rect, offsetX, paintedW };
+  }, [sourceInfo.height, sourceInfo.width]);
+
+  const updateSplitFromClientX = useCallback(
+    (clientX: number) => {
+      const bounds = getPaintedVideoHorizontalBounds();
+      if (!bounds || bounds.paintedW <= 0) return;
+      const next = clamp((clientX - bounds.rect.left - bounds.offsetX) / bounds.paintedW, 0.04, 0.96);
+      setSplitPosition(next);
+    },
+    [getPaintedVideoHorizontalBounds],
+  );
+
+  const splitDividerLeftPct = useMemo(() => {
+    const box = stageBoxRef.current;
+    const cw = sourceInfo.width || DEMO_WIDTH;
+    const ch = sourceInfo.height || DEMO_HEIGHT;
+    if (!box || box.clientWidth <= 0 || box.clientHeight <= 0 || cw <= 0 || ch <= 0) {
+      return splitPosition * 100;
+    }
+    const boxRatio = box.clientWidth / box.clientHeight;
+    const contentRatio = cw / ch;
+    if (contentRatio < boxRatio) {
+      const widthFrac = contentRatio / boxRatio;
+      const leftPadFrac = (1 - widthFrac) / 2;
+      return (leftPadFrac + splitPosition * widthFrac) * 100;
+    }
+    return splitPosition * 100;
+  }, [sourceInfo.height, sourceInfo.width, splitPosition]);
 
   const handleStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!splitEnabled || showOriginal) return;
@@ -2100,7 +2156,7 @@ export default function VideoLutTool() {
                   </span>
                   <div
                     aria-hidden="true"
-                    style={{ left: `${splitPosition * 100}%` }}
+                    style={{ left: `${splitDividerLeftPct}%` }}
                     className="pointer-events-none absolute inset-y-0 w-px -translate-x-1/2 bg-white/85 shadow-[0_0_8px_rgba(0,0,0,0.85)]"
                   >
                     <div className="absolute left-1/2 top-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/30 bg-[#14161a]/90 text-[#e3e3e3]">

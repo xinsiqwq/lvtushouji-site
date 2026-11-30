@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { notifyAmbienceActivated } from './ambience-events';
 
 export type AmbienceTrackId = 'wind' | 'rain' | 'fire' | 'brown';
 export type PomodoroMode = 'focus' | 'shortBreak' | 'longBreak';
@@ -155,6 +156,9 @@ const listeners = new Set<() => void>();
 
 function emitState(next: AmbienceState): void {
   currentState = next;
+  if (next.isPlaying || next.timerStatus !== 'idle') {
+    notifyAmbienceActivated();
+  }
   for (const listener of listeners) {
     listener();
   }

@@ -567,6 +567,91 @@ vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
   return new Response(stream, { status: 200, headers });
 });
 
+vaultRoutes.get('/files/:id/download', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+
+  const fileId = c.req.param('id').trim();
+  const costEnv = c.get('costEnv');
+
+  const fileRow = await costEnv.DB.prepare(
+    'SELECT id, name, mime, size, sha256, r2_key, chunk_count, part_sizes_json FROM vault_files WHERE id = ?',
+  )
+    .bind(fileId)
+    .first<{
+      id: string;
+      name: string;
+      mime: string;
+      size: number;
+      sha256: string;
+      r2_key: string;
+      chunk_count: number;
+      part_sizes_json: string | null;
+    }>();
+
+  if (!fileRow) {
+    return c.json({ error: '密匣文件不存在' }, 404);
+  }
+
+  const totalSize = Math.max(0, Number(fileRow.size) || 0);
+  const safeName = fileRow.name.replace(/["\r\n]/g, '_');
+  const baseMime = (fileRow.mime || '').split(';')[0]!.trim().toLowerCase();
+  const wantInline = c.req.query('inline') === '1' && SAFE_INLINE_MIMES.has(baseMime);
+  const headers = new Headers();
+  headers.set('Content-Type', fileRow.mime || 'application/octet-stream');
+  headers.set(
+    'Content-Disposition',
+    `${wantInline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+  );
+  headers.set('Cache-Control', 'private, no-store');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  if (wantInline) {
+    headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
+  }
+
+  const chunkCount = Math.max(1, Number(fileRow.chunk_count) || 1);
+  if (chunkCount === 1) {
+    const obj = await costEnv.MEDIA.get(fileRow.r2_key);
+    if (!obj) return c.json({ error: '文件内容缺失' }, 404);
+    headers.set('Content-Length', String(obj.size));
+    return new Response(obj.body, { status: 200, headers });
+  }
+
+  const partKeys = Array.from({ length: chunkCount }, (_, i) => `vault/${fileRow.id}/part-${i}`);
+  let idx = 0;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (true) {
+          if (reader) {
+            const { done, value } = await reader.read();
+            if (!done && value) {
+              controller.enqueue(value);
+              return;
+            }
+            reader.releaseLock();
+            reader = null;
+          }
+          if (idx >= partKeys.length) {
+            controller.close();
+            return;
+          }
+          const obj = await costEnv.MEDIA.get(partKeys[idx++]!);
+          if (!obj) throw new Error('Missing vault part');
+          reader = obj.body.getReader();
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      if (reader) await reader.cancel().catch(() => {});
+    },
+  });
+  headers.set('Content-Length', String(totalSize));
+  return new Response(stream, { status: 200, headers });
+});
+
 vaultRoutes.post('/uploads/init', async (c) => {
   requireCloudAdmin(c.get('cloudCtx'));
   const costEnv = c.get('costEnv');

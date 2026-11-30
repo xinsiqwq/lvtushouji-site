@@ -50,8 +50,14 @@ const PLANET_TEXTURES = [
 const staticRoutes = [
   '/',
   '/atlas',
+  '/gallery',
   '/observatory',
+  '/projects',
+  '/toolkit',
+  '/arcade',
+  '/arcade/arena',
   '/vault',
+  '/explore/uranus',
   '/admin',
   '/fonts/inter-400.woff2',
   '/fonts/noto-sans-sc-400-core.woff2',
@@ -70,6 +76,9 @@ for (const route of staticRoutes) {
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff', '/ nosniff');
     assert.equal(res.headers.get('x-frame-options'), 'SAMEORIGIN', '/ x-frame-options');
     assert.ok(res.headers.get('content-security-policy'), '/ CSP header present');
+    if (parsedOrigin.protocol === 'https:') {
+      assert.ok(res.headers.get('strict-transport-security'), '/ HSTS header present');
+    }
   }
 
   if (route === '/fonts/inter-400.woff2' || route === '/cosmos/planets/earth-day.webp') {
@@ -92,9 +101,19 @@ assert.ok(etag, '/api/library ETag missing');
 const libraryBody = await libraryRes.json();
 assert.equal(libraryBody.access?.role, 'visitor', '/api/library access.role === visitor');
 assert.equal(libraryBody.access?.protected, true, '/api/library access.protected === true');
-assert.equal(Array.isArray(libraryBody.journeys) && libraryBody.journeys.length, 0, 'prod journeys empty');
-assert.equal(Array.isArray(libraryBody.media) && libraryBody.media.length, 0, 'prod media empty');
-results.push({ path: '/api/library', status: libraryRes.status, journeys: 0, media: 0 });
+assert.ok(Array.isArray(libraryBody.journeys), '/api/library journeys is array');
+assert.ok(Array.isArray(libraryBody.media), '/api/library media is array');
+// F2.7: ensure anonymous visitor never receives private journeys
+assert.ok(
+  libraryBody.journeys.every((j) => j.visibility === 'public'),
+  'visitor only receives public journeys',
+);
+results.push({
+  path: '/api/library',
+  status: libraryRes.status,
+  journeys: libraryBody.journeys.length,
+  media: libraryBody.media.length,
+});
 
 const etagRes = await fetchWithRetry(`${origin}/api/library`, {
   headers: { 'If-None-Match': etag },

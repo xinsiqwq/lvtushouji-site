@@ -572,18 +572,56 @@ const Tex = (() => {
     });
   }
 
+  const COMMON_KEYS = ['beam', 'crate', 'metal', 'concrete', 'plaster', 'door', 'trim', 'tile', 'sackcloth'];
+  const MAP_TEXTURE_KEYS = {
+    dust: [...COMMON_KEYS, 'sand', 'sandstone', 'rock'],
+    frost: [...COMMON_KEYS, 'snow', 'ice', 'sandstone', 'rock'],
+    harbor: [...COMMON_KEYS, 'asphalt', 'sand', 'rock'],
+    mars: [...COMMON_KEYS, 'mars_sand', 'mars_rock', 'mars_panel'],
+    ship: [...COMMON_KEYS, 'ship_deck', 'asphalt', 'rock'],
+  };
+
+  const _sets = Object.create(null);
+  function ensureSet(k) {
+    if (_sets[k]) return _sets[k];
+    if (!DEF[k]) return undefined;
+    const [ns, fn] = DEF[k];
+    _sets[k] = generate(SIZE, fn, ns * SIZE / 512);
+    return _sets[k];
+  }
+  const lazySets = typeof Proxy !== 'undefined'
+    ? new Proxy(_sets, {
+        get(target, prop) {
+          if (typeof prop === 'string' && !(prop in target) && DEF[prop]) {
+            return ensureSet(prop);
+          }
+          return target[prop];
+        },
+      })
+    : _sets;
+
   const api = {
-    sets: {}, sprites: null, camo: {},
-    async init(quality, progress) {
+    sets: lazySets, sprites: null, camo: {},
+    ensure: ensureSet,
+    async ensureForMap(mapId, progress) {
+      const list = MAP_TEXTURE_KEYS[mapId] || Object.keys(DEF);
+      const missing = list.filter((k) => DEF[k] && !_sets[k]);
+      for (let i = 0; i < missing.length; i++) {
+        const k = missing[i];
+        progress && progress(i / Math.max(1, missing.length), '生成材质 · ' + k);
+        await new Promise((r) => setTimeout(r, 0));
+        ensureSet(k);
+      }
+    },
+    async init(quality, progress, initialMapId) {
       SIZE = quality === 'low' ? 256 : 512;
       anisotropy = quality === 'low' ? 2 : quality === 'medium' ? 4 : 8;
-      const keys = Object.keys(DEF);
+      const keys = (initialMapId && MAP_TEXTURE_KEYS[initialMapId]) || Object.keys(DEF);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         progress && progress(i / (keys.length + 4), '生成材质 · ' + k);
         await new Promise((r) => setTimeout(r, 0));
-        const [ns, fn] = DEF[k];
-        this.sets[k] = generate(SIZE, fn, ns * SIZE / 512);
+        ensureSet(k);
       }
       progress && progress((keys.length + 1) / (keys.length + 4), '生成角色布料');
       await new Promise((r) => setTimeout(r, 0));

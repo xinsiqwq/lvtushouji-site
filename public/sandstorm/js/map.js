@@ -180,39 +180,58 @@ const MapGen = (() => {
     const ownedMats = [];
     const trackMat = (m) => { ownedMats.push(m); return m; };
 
-    // ---------------- 材质 ----------------
-    const M = {};
+    // ---------------- 材质（按地图实际使用惰性构建，避免生成无关地形贴图） ----------------
+    const M_STORE = {};
     const std = (set, o) => trackMat(injectAO(new THREE.MeshStandardMaterial(Object.assign({
       map: set.map, normalMap: set.normalMap, roughnessMap: set.roughnessMap,
       roughness: 1, metalness: 0, vertexColors: true, envMapIntensity: 0.9,
     }, o))));
     const plain = (o) => trackMat(injectAO(new THREE.MeshStandardMaterial(Object.assign({ vertexColors: true, envMapIntensity: 0.9 }, o))));
 
-    M.sand = std(T.sand);
-    M.snow = std(T.snow);
-    M.ice = std(T.ice, { metalness: 0.12 });
-    M.asphalt = std(T.asphalt);
-    M.mars_sand = std(T.mars_sand);
-    M.mars_rock = std(T.mars_rock);
-    M.mars_panel = std(T.mars_panel, { metalness: 0.34 });
-    M.ship_deck = std(T.ship_deck, { metalness: 0.36 });
-    M.sandstone = std(T.sandstone);
-    M.plaster = std(T.plaster);
-    M.concrete = std(T.concrete);
-    M.tile = std(T.tile);
-    M.crate = std(T.crate);
-    M.metal = std(T.metal, { metalness: 0.45 });
-    M.door = std(T.door);
-    M.beam = std(T.beam);
-    M.trim = std(T.trim);
-    M.sack = std(T.sackcloth);
-
     const tone = {
       sand: 0.68, snow: 0.88, ice: 0.82, asphalt: 0.72,
       mars_sand: 0.82, mars_rock: 0.84, mars_panel: 0.88, ship_deck: 0.76,
       plaster: 0.74, sandstone: 0.84, tile: 0.6, concrete: 0.82, trim: 0.84, crate: 0.9, sack: 0.85,
     };
-    for (const k in tone) M[k].color.setScalar(tone[k]);
+    const matSpecs = {
+      sand: () => std(T.sand),
+      snow: () => std(T.snow),
+      ice: () => std(T.ice, { metalness: 0.12 }),
+      asphalt: () => std(T.asphalt),
+      mars_sand: () => std(T.mars_sand),
+      mars_rock: () => std(T.mars_rock),
+      mars_panel: () => std(T.mars_panel, { metalness: 0.34 }),
+      ship_deck: () => std(T.ship_deck, { metalness: 0.36 }),
+      sandstone: () => std(T.sandstone),
+      plaster: () => std(T.plaster),
+      concrete: () => std(T.concrete),
+      tile: () => std(T.tile),
+      crate: () => std(T.crate),
+      metal: () => std(T.metal, { metalness: 0.45 }),
+      door: () => std(T.door),
+      beam: () => std(T.beam),
+      trim: () => std(T.trim),
+      sack: () => std(T.sackcloth),
+    };
+    const getMat = (k) => {
+      if (M_STORE[k]) return M_STORE[k];
+      const factory = matSpecs[k];
+      if (!factory) return undefined;
+      const mat = factory();
+      if (tone[k] != null) mat.color.setScalar(tone[k]);
+      M_STORE[k] = mat;
+      return mat;
+    };
+    const M = typeof Proxy !== 'undefined'
+      ? new Proxy(M_STORE, {
+          get(target, prop) {
+            if (typeof prop === 'string' && !(prop in target) && matSpecs[prop]) {
+              return getMat(prop);
+            }
+            return target[prop];
+          },
+        })
+      : M_STORE;
 
     M.paint = plain({ color: 0xffffff, roughness: 0.4, metalness: 0.3 });
     M.glass = plain({ color: 0x10161b, roughness: 0.06, metalness: 0.5 });

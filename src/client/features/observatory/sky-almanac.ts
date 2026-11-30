@@ -133,12 +133,21 @@ export function buildMoonLitSvgPath(
   return `${outerArc} A ${rx.toFixed(3)} ${r} 0 0 ${terminatorSweep} ${cx} ${cy - r} Z`;
 }
 
-export function formatClockHHMM(date: Date | null): string {
+export function formatClockHHMM(date: Date | null, utcOffsetHours?: number): string {
   if (!date || !Number.isFinite(date.getTime())) return '—';
+  if (typeof utcOffsetHours === 'number' && Number.isFinite(utcOffsetHours)) {
+    const shifted = new Date(date.getTime() + utcOffsetHours * 3600_000);
+    return `${String(shifted.getUTCHours()).padStart(2, '0')}:${String(shifted.getUTCMinutes()).padStart(2, '0')}`;
+  }
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
-export function computeSkyAlmanac(lat: number, lng: number, date: Date): SkyAlmanac {
+export function computeSkyAlmanac(
+  lat: number,
+  lng: number,
+  date: Date,
+  utcOffsetHours?: number,
+): SkyAlmanac {
   const safeDate = Number.isFinite(date.getTime()) ? date : new Date();
   const safeLat = Number.isFinite(lat) ? Math.max(-89.9, Math.min(89.9, lat)) : 39.9042;
   const safeLng = Number.isFinite(lng) ? Math.max(-180, Math.min(180, lng)) : 116.4074;
@@ -178,7 +187,7 @@ export function computeSkyAlmanac(lat: number, lng: number, date: Date): SkyAlma
     astronomicalDusk = duskEvent ? duskEvent.date : null;
 
     if (sunset) {
-      sunsetLabel = formatClockHHMM(sunset);
+      sunsetLabel = formatClockHHMM(sunset, utcOffsetHours);
     } else {
       const sunEq = Equator(Body.Sun, searchStart, observer, true, true);
       const sunHor = Horizon(searchStart, observer, sunEq.ra, sunEq.dec, 'normal');
@@ -186,7 +195,7 @@ export function computeSkyAlmanac(lat: number, lng: number, date: Date): SkyAlma
     }
 
     if (astronomicalDusk) {
-      astronomicalDuskLabel = formatClockHHMM(astronomicalDusk);
+      astronomicalDuskLabel = formatClockHHMM(astronomicalDusk, utcOffsetHours);
     } else {
       const midnightApprox = new Date(searchStart.getTime() + 12 * 3600_000);
       const midSunEq = Equator(Body.Sun, midnightApprox, observer, true, true);

@@ -121,7 +121,6 @@ export default defineConfig({
               if (norm.includes('/maplibre-gl/')) return 'vendor-maplibre';
               if (norm.includes('/astronomy-engine/')) return 'vendor-astronomy';
               if (norm.includes('/exifr/')) return 'vendor-exifr';
-              if (norm.includes('/motion/') || norm.includes('/framer-motion/')) return 'vendor-motion';
               if (norm.includes('/lucide-react/')) return 'vendor-icons';
               return undefined;
             },

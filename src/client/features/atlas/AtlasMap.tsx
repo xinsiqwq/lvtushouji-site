@@ -1,9 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FeatureCollection, GeoJsonProperties, Geometry } from 'geojson';
+import { Maximize2, Minus, Plus } from 'lucide-react';
 import type { Map as MapLibreMap, Marker as MapLibreMarker } from 'maplibre-gl';
 import type { Stop } from '../../../shared/types';
 import { OFFLINE_WORLD_GEOJSON } from '../../data/offline-world-geojson';
 import type { ResolvedScheme } from '../../lib/theme';
+
+type BasemapMode = 'vec' | 'img' | 'ter';
+
+const BASEMAP_LAYERS: Record<BasemapMode, { base: string; label: string; title: string }> = {
+  vec: { base: 'vec_w', label: 'cva_w', title: '矢量' },
+  img: { base: 'img_w', label: 'cia_w', title: '卫星' },
+  ter: { base: 'ter_w', label: 'cta_w', title: '地形' },
+};
 
 type AtlasMapProps = {
   stops: Stop[];
@@ -13,28 +22,64 @@ type AtlasMapProps = {
   onManualInteract: () => void;
 };
 
-function buildBezierCurve(a: [number, number], b: [number, number], steps = 24): number[][] {
-  const dx = b[0] - a[0];
+/**
+ * Splits Bezier curves across the ±180° antimeridian so trans-Pacific routes
+ * wrap along the shorter arc instead of drawing a flat horizontal line.
+ */
+function buildBezierSegments(a: [number, number], b: [number, number], steps = 24): number[][][] {
+  let bLng = b[0];
+  if (bLng - a[0] > 180) bLng -= 360;
+  else if (bLng - a[0] < -180) bLng += 360;
+
+  const dx = bLng - a[0];
   const dy = b[1] - a[1];
   const dist = Math.hypot(dx, dy);
-  if (dist < 0.0001) return [a, b];
+  if (dist < 0.0001) return [[a, b]];
 
-  const mid: [number, number] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+  const mid: [number, number] = [(a[0] + bLng) / 2, (a[1] + b[1]) / 2];
   const nx = -dy / dist;
   const ny = dx / dist;
   const offset = Math.min(4.5, dist * 0.16);
-  const ctrl: [number, number] = [mid[0] + nx * offset, mid[1] + ny * offset];
+  const ctrl: [number, number] = [mid[0] + nx * offset, Math.max(-85, Math.min(85, mid[1] + ny * offset))];
 
-  const coords: number[][] = [];
+  const rawPoints: number[][] = [];
   for (let i = 0; i <= steps; i += 1) {
     const t = i / steps;
     const inv = 1 - t;
-    coords.push([
-      inv * inv * a[0] + 2 * inv * t * ctrl[0] + t * t * b[0],
+    rawPoints.push([
+      inv * inv * a[0] + 2 * inv * t * ctrl[0] + t * t * bLng,
       inv * inv * a[1] + 2 * inv * t * ctrl[1] + t * t * b[1],
     ]);
   }
-  return coords;
+
+  const normalizeLng = (lng: number) => {
+    let v = lng;
+    while (v > 180) v -= 360;
+    while (v < -180) v += 360;
+    return v;
+  };
+
+  const segments: number[][][] = [[]];
+  for (let i = 0; i < rawPoints.length; i += 1) {
+    const [rawLng, lat] = rawPoints[i]!;
+    const wrappedLng = normalizeLng(rawLng);
+    const current = segments[segments.length - 1]!;
+    if (current.length > 0) {
+      const prevLng = current[current.length - 1]![0]!;
+      if (Math.abs(wrappedLng - prevLng) > 180) {
+        // Split cleanly across ±180° boundary
+        const edge = prevLng > 0 ? 180 : -180;
+        const otherEdge = -edge;
+        const prevLat = current[current.length - 1]![1]!;
+        const midLat = (prevLat + lat) / 2;
+        current.push([edge, midLat]);
+        segments.push([[otherEdge, midLat], [wrappedLng, lat]]);
+        continue;
+      }
+    }
+    current.push([wrappedLng, lat]);
+  }
+  return segments.filter((s) => s.length >= 2);
 }
 
 function buildRouteCollections(stops: Stop[], activeIndex: number) {
@@ -46,12 +91,14 @@ function buildRouteCollections(stops: Stop[], activeIndex: number) {
   const remainingCoords: number[][][] = [];
 
   for (let i = 0; i < validStops.length - 1; i += 1) {
-    const seg = buildBezierCurve(
+    const segs = buildBezierSegments(
       [validStops[i]!.lng, validStops[i]!.lat],
       [validStops[i + 1]!.lng, validStops[i + 1]!.lat],
     );
-    if (i < activeIndex) completedCoords.push(seg);
-    else remainingCoords.push(seg);
+    for (const seg of segs) {
+      if (i < activeIndex) completedCoords.push(seg);
+      else remainingCoords.push(seg);
+    }
   }
 
   const completedGeo: FeatureCollection<Geometry, GeoJsonProperties> = {
@@ -102,6 +149,13 @@ function getPalette(theme: ResolvedScheme) {
   };
 }
 
+type ManagedMarker = {
+  marker: MapLibreMarker;
+  button: HTMLButtonElement;
+  dot: HTMLSpanElement;
+  index: number;
+};
+
 export default function AtlasMap({
   stops,
   activeStopIndex,
@@ -111,10 +165,11 @@ export default function AtlasMap({
 }: AtlasMapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
-  const markersRef = useRef<MapLibreMarker[]>([]);
+  const markersMapRef = useRef<Map<string, ManagedMarker>>(new Map());
   const [mapReady, setMapReady] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
   const [tiandituConfigured, setTiandituConfigured] = useState(false);
+  const [basemap, setBasemap] = useState<BasemapMode>('vec');
 
   const onSelectStopRef = useRef(onSelectStop);
   const onManualInteractRef = useRef(onManualInteract);
@@ -298,38 +353,63 @@ export default function AtlasMap({
       resizeObserver?.disconnect();
       resizeObserver = null;
       setMapReady(false);
-      for (const m of markersRef.current) m.remove();
-      markersRef.current = [];
+      for (const entry of markersMapRef.current.values()) entry.marker.remove();
+      markersMapRef.current.clear();
       mapInstance?.remove();
       mapRef.current = null;
     };
   }, []);
 
-  // Optional Tianditu raster overlay only when server TIANDITU_KEY is configured
+  // Optional Tianditu raster base + label annotation overlay (Vector / Satellite / Terrain)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || !tiandituConfigured) return;
-    if (map.getSource('tianditu-vec')) return;
+
+    const spec = BASEMAP_LAYERS[basemap];
+    const baseOpacity = basemap === 'img' ? (theme === 'dark' ? 0.72 : 0.92) : theme === 'dark' ? 0.42 : 0.82;
+    const labelOpacity = theme === 'dark' ? 0.68 : 0.92;
 
     try {
-      map.addSource('tianditu-vec', {
+      for (const layerId of ['tianditu-label-layer', 'tianditu-base-layer']) {
+        if (map.getLayer(layerId)) map.removeLayer(layerId);
+      }
+      for (const sourceId of ['tianditu-label', 'tianditu-base']) {
+        if (map.getSource(sourceId)) map.removeSource(sourceId);
+      }
+
+      map.addSource('tianditu-base', {
         type: 'raster',
-        tiles: ['/api/atlas/tiles/vec_w/{z}/{y}/{x}'],
+        tiles: [`/api/atlas/tiles/${spec.base}/{z}/{y}/{x}`],
         tileSize: 256,
       });
       map.addLayer(
         {
-          id: 'tianditu-vec-layer',
+          id: 'tianditu-base-layer',
           type: 'raster',
-          source: 'tianditu-vec',
-          paint: { 'raster-opacity': theme === 'dark' ? 0.42 : 0.82 },
+          source: 'tianditu-base',
+          paint: { 'raster-opacity': baseOpacity },
+        },
+        'route-remaining-line',
+      );
+
+      map.addSource('tianditu-label', {
+        type: 'raster',
+        tiles: [`/api/atlas/tiles/${spec.label}/{z}/{y}/{x}`],
+        tileSize: 256,
+      });
+      map.addLayer(
+        {
+          id: 'tianditu-label-layer',
+          type: 'raster',
+          source: 'tianditu-label',
+          paint: { 'raster-opacity': labelOpacity },
         },
         'route-remaining-line',
       );
     } catch {
       /* Keep offline contours on source failure. */
     }
-  }, [mapReady, tiandituConfigured, theme]);
+  }, [basemap, mapReady, tiandituConfigured, theme]);
 
   // Sync day/night colors cleanly without blanking or remounting map
   useEffect(() => {
@@ -343,15 +423,22 @@ export default function AtlasMap({
       map.setPaintProperty('offline-china', 'line-color', palette.chinaStroke);
       map.setPaintProperty('route-remaining-line', 'line-color', palette.routeRemaining);
       map.setPaintProperty('route-completed-line', 'line-color', palette.routeCompleted);
-      if (map.getLayer('tianditu-vec-layer')) {
-        map.setPaintProperty('tianditu-vec-layer', 'raster-opacity', theme === 'dark' ? 0.42 : 0.82);
+      if (map.getLayer('tianditu-base-layer')) {
+        map.setPaintProperty(
+          'tianditu-base-layer',
+          'raster-opacity',
+          basemap === 'img' ? (theme === 'dark' ? 0.72 : 0.92) : theme === 'dark' ? 0.42 : 0.82,
+        );
+      }
+      if (map.getLayer('tianditu-label-layer')) {
+        map.setPaintProperty('tianditu-label-layer', 'raster-opacity', theme === 'dark' ? 0.68 : 0.92);
       }
     } catch {
       /* Ignore paint updates during map teardown. */
     }
-  }, [mapReady, palette, theme]);
+  }, [basemap, mapReady, palette, theme]);
 
-  // Sync Bezier route sources and markers
+  // Sync Bezier route sources and REUSE DOM Marker instances across stop changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -370,8 +457,8 @@ export default function AtlasMap({
         ) as typeof import('maplibre-gl');
         if (cancelled) return;
 
-        for (const m of markersRef.current) m.remove();
-        markersRef.current = [];
+        const existing = markersMapRef.current;
+        const activeKeys = new Set<string>();
 
         stops.forEach((stop, index) => {
           if (
@@ -382,29 +469,67 @@ export default function AtlasMap({
           ) {
             return;
           }
+          const key = stop.id || `stop-${index}`;
+          activeKeys.add(key);
           const isActive = index === activeStopIndex;
-          const markerEl = document.createElement('div');
-          markerEl.dataset.stopMarker = 'true';
-          markerEl.title = stop.name;
-          markerEl.setAttribute('aria-hidden', 'true');
-          markerEl.style.width = isActive ? '16px' : '11px';
-          markerEl.style.height = isActive ? '16px' : '11px';
-          markerEl.style.borderRadius = '9999px';
-          markerEl.style.border = `2px solid ${theme === 'dark' ? '#131314' : '#ffffff'}`;
-          markerEl.style.backgroundColor = isActive ? palette.markerActive : palette.markerIdle;
-          markerEl.style.cursor = 'pointer';
-          markerEl.style.boxShadow = isActive ? '0 0 0 4px rgba(26,115,232,0.22)' : 'none';
-          markerEl.addEventListener('click', (event) => {
-            event.stopPropagation();
-            onManualInteractRef.current();
-            onSelectStopRef.current(index);
-          });
+          const borderColor = theme === 'dark' ? '#131314' : '#ffffff';
 
-          const marker = new maplibregl.Marker({ element: markerEl })
-            .setLngLat([stop.lng, stop.lat])
-            .addTo(map);
-          markersRef.current.push(marker);
+          let managed = existing.get(key);
+          if (!managed) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.stopMarker = 'true';
+            btn.title = stop.name;
+            btn.setAttribute('aria-label', `前往站点：${stop.name}`);
+            btn.style.width = '36px';
+            btn.style.height = '36px';
+            btn.style.padding = '0';
+            btn.style.border = '0';
+            btn.style.background = 'transparent';
+            btn.style.display = 'inline-flex';
+            btn.style.alignItems = 'center';
+            btn.style.justifyContent = 'center';
+            btn.style.cursor = 'pointer';
+
+            const dot = document.createElement('span');
+            dot.style.borderRadius = '9999px';
+            dot.style.transition = 'width 160ms ease, height 160ms ease, background-color 160ms ease';
+            btn.appendChild(dot);
+
+            const entry: ManagedMarker = {
+              marker: new maplibregl.Marker({ element: btn }).setLngLat([stop.lng, stop.lat]).addTo(map),
+              button: btn,
+              dot,
+              index,
+            };
+            btn.addEventListener('click', (event) => {
+              event.stopPropagation();
+              onManualInteractRef.current();
+              onSelectStopRef.current(entry.index);
+            });
+            existing.set(key, entry);
+            managed = entry;
+          } else {
+            managed.index = index;
+            managed.button.title = stop.name;
+            managed.button.setAttribute('aria-label', `前往站点：${stop.name}`);
+            managed.marker.setLngLat([stop.lng, stop.lat]);
+          }
+
+          managed.dot.style.width = isActive ? '16px' : '11px';
+          managed.dot.style.height = isActive ? '16px' : '11px';
+          managed.dot.style.border = `2px solid ${borderColor}`;
+          managed.dot.style.backgroundColor = isActive ? palette.markerActive : palette.markerIdle;
+          managed.dot.style.boxShadow = isActive ? '0 0 0 4px rgba(26,115,232,0.22)' : 'none';
+          managed.button.style.zIndex = isActive ? '5' : '1';
         });
+
+        for (const [key, entry] of existing.entries()) {
+          if (!activeKeys.has(key)) {
+            entry.marker.remove();
+            existing.delete(key);
+          }
+        }
       } catch {
         /* Ignore marker update failures during teardown. */
       }
@@ -415,6 +540,37 @@ export default function AtlasMap({
       cancelled = true;
     };
   }, [activeStopIndex, completedGeo, mapReady, palette, remainingGeo, stops, theme]);
+
+  const handleFitAll = useCallback(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady || validStops.length === 0) return;
+    onManualInteractRef.current();
+    if (validStops.length === 1) {
+      map.flyTo({ center: [validStops[0]!.lng, validStops[0]!.lat], zoom: 6, pitch: 25, duration: 700 });
+      return;
+    }
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    for (const s of validStops) {
+      if (s.lng < minLng) minLng = s.lng;
+      if (s.lng > maxLng) maxLng = s.lng;
+      if (s.lat < minLat) minLat = s.lat;
+      if (s.lat > maxLat) maxLat = s.lat;
+    }
+    try {
+      map.fitBounds(
+        [
+          [minLng, minLat],
+          [maxLng, maxLat],
+        ],
+        { padding: 56, maxZoom: 9, duration: 800 },
+      );
+    } catch {
+      /* Ignore extreme bounds errors */
+    }
+  }, [mapReady, validStops]);
 
   // Smooth camera flight to active stop
   useEffect(() => {
@@ -485,8 +641,77 @@ export default function AtlasMap({
       className="relative h-full min-h-[160px] w-full overflow-hidden rounded-[24px] bg-surface"
     >
       <div ref={containerRef} className="h-full w-full" />
+
+      {/* Top-right map zoom & fit-all controls */}
+      <div className="absolute top-3 right-3 z-10 flex flex-col gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            onManualInteractRef.current();
+            mapRef.current?.zoomIn({ duration: 240 });
+          }}
+          aria-label="放大地图"
+          title="放大地图"
+          className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-hairline bg-page/88 text-ink shadow-xs backdrop-blur-md transition-colors hover:bg-surface-hover"
+        >
+          <Plus className="h-4 w-4" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            onManualInteractRef.current();
+            mapRef.current?.zoomOut({ duration: 240 });
+          }}
+          aria-label="缩小地图"
+          title="缩小地图"
+          className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-hairline bg-page/88 text-ink shadow-xs backdrop-blur-md transition-colors hover:bg-surface-hover"
+        >
+          <Minus className="h-4 w-4" aria-hidden="true" />
+        </button>
+        {validStops.length > 0 && (
+          <button
+            type="button"
+            onClick={handleFitAll}
+            aria-label="俯瞰全程"
+            title="俯瞰全程"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-hairline bg-page/88 text-ink shadow-xs backdrop-blur-md transition-colors hover:bg-surface-hover"
+          >
+            <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {/* Bottom-left basemap layer switcher (when Tianditu is configured) */}
+      {tiandituConfigured && (
+        <div
+          role="group"
+          aria-label="切换地图底图"
+          className="absolute bottom-3 left-3 z-10 inline-flex items-center gap-0.5 rounded-full border border-hairline bg-page/88 p-1 backdrop-blur-md"
+        >
+          {(['vec', 'img', 'ter'] as const).map((mode) => {
+            const active = basemap === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setBasemap(mode)}
+                aria-pressed={active}
+                className={[
+                  'min-h-[26px] rounded-full px-2.5 text-[11.5px] transition-colors',
+                  active
+                    ? 'bg-cta-bg font-medium text-cta-text'
+                    : 'text-ink-muted hover:text-ink',
+                ].join(' ')}
+              >
+                {BASEMAP_LAYERS[mode].title}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <div className="pointer-events-none absolute right-3 bottom-3 rounded-full bg-page/80 px-3 py-1 text-[11.5px] text-ink-muted backdrop-blur-sm">
-        {tiandituConfigured ? '天地图 · 离线轮廓兜底' : '内置离线矢量轮廓'}
+        {tiandituConfigured ? `天地图 · ${BASEMAP_LAYERS[basemap].title}注记` : '内置离线矢量轮廓'}
       </div>
     </div>
   );

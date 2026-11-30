@@ -14,6 +14,7 @@ import {
 import { formatDay } from '../../../shared/dates';
 import type { Library, Media } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { fetchCachedJson } from '../../lib/data-cache';
 import { useRouter } from '../../lib/router';
 import {
   findSkyTargets,
@@ -226,9 +227,16 @@ export default function ObservatoryPage() {
     [baseNight, exactIsoOverride, sliderMinutes],
   );
 
+  const [useObserverTz, setUseObserverTz] = useState(true);
+  const observerUtcOffset = useMemo(() => Math.round(position.lng / 15), [position.lng]);
+  const activeUtcOffset = useObserverTz ? observerUtcOffset : undefined;
+
   const almanac = useMemo<SkyAlmanac | null>(
-    () => (almanacMod ? almanacMod.computeSkyAlmanac(position.lat, position.lng, activeDate) : null),
-    [activeDate, almanacMod, position.lat, position.lng],
+    () =>
+      almanacMod
+        ? almanacMod.computeSkyAlmanac(position.lat, position.lng, activeDate, activeUtcOffset)
+        : null,
+    [activeDate, activeUtcOffset, almanacMod, position.lat, position.lng],
   );
 
   const moonLitPath = useMemo(
@@ -259,7 +267,7 @@ export default function ObservatoryPage() {
   );
 
   const [query, setQuery] = useState('');
-  const [dropdownOpen, setDropdownOpen] = useState(true);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
   const [selectedTarget, setSelectedTarget] = useState<SkyTarget | null>(null);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -295,33 +303,36 @@ export default function ObservatoryPage() {
   // Quietly load public Atlas stops for bidirectional "快门下的星空" bookmarks
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/library', { cache: 'no-store', credentials: 'same-origin' })
-      .then((res) => (res.ok ? (res.json() as Promise<Library>) : null))
-      .then((data) => {
-        if (cancelled || !data) return;
-        const mediaMap = new Map<string, Media>();
-        for (const m of data.media ?? []) {
-          mediaMap.set(m.id, m);
+    const applyLibrary = (data: Library | null) => {
+      if (cancelled || !data) return;
+      const mediaMap = new Map<string, Media>();
+      for (const m of data.media ?? []) {
+        mediaMap.set(m.id, m);
+      }
+      const items: SkyBookmark[] = [];
+      for (const journey of data.journeys ?? []) {
+        if (journey.visibility !== 'public') continue;
+        for (const stop of journey.stops ?? []) {
+          if (!validSkyPosition(stop.lat, stop.lng)) continue;
+          const primaryMedia = stop.mediaIds.map((mid) => mediaMap.get(mid)).find(Boolean);
+          items.push({
+            id: `${journey.id}:${stop.id}`,
+            journeyTitle: journey.title,
+            stopName: stop.name,
+            region: stop.region,
+            date: stop.date,
+            takenAt: primaryMedia?.takenAt ?? null,
+            lat: stop.lat,
+            lng: stop.lng,
+          });
         }
-        const items: SkyBookmark[] = [];
-        for (const journey of data.journeys ?? []) {
-          for (const stop of journey.stops ?? []) {
-            if (!validSkyPosition(stop.lat, stop.lng)) continue;
-            const primaryMedia = stop.mediaIds.map((mid) => mediaMap.get(mid)).find(Boolean);
-            items.push({
-              id: `${journey.id}:${stop.id}`,
-              journeyTitle: journey.title,
-              stopName: stop.name,
-              region: stop.region,
-              date: stop.date,
-              takenAt: primaryMedia?.takenAt ?? null,
-              lat: stop.lat,
-              lng: stop.lng,
-            });
-          }
-        }
-        setBookmarks(items);
-      })
+      }
+      setBookmarks(items);
+    };
+    fetchCachedJson<Library>('/api/library', {
+      onRevalidated: (fresh) => applyLibrary(fresh as Library),
+    })
+      .then((data) => applyLibrary(data))
       .catch(() => {
         // Silently ignore so Observatory stays resilient when offline
       });
@@ -564,6 +575,19 @@ export default function ObservatoryPage() {
               回到今晚
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setUseObserverTz((prev) => !prev)}
+            className="tabular-nums-mono inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3.5 text-[12.5px] text-ink hover:bg-surface-hover"
+            title="切换观测地太阳时区或本机时区显示"
+          >
+            <span>
+              {useObserverTz
+                ? `观测地 UTC${observerUtcOffset >= 0 ? `+${observerUtcOffset}` : observerUtcOffset}`
+                : '本机时区'}
+            </span>
+          </button>
 
           <button
             type="button"
@@ -834,7 +858,11 @@ export default function ObservatoryPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => post('reset')}
+                    onClick={() => {
+                      setSelectedTarget(null);
+                      setDropdownOpen(false);
+                      post('reset');
+                    }}
                     className="inline-flex h-8 items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:bg-surface-hover"
                   >
                     <RotateCcw className="h-3 w-3" aria-hidden="true" />

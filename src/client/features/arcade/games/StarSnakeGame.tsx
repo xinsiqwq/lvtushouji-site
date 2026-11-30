@@ -399,6 +399,13 @@ export default function StarSnakeGame({ onRunFinished, bestScore, muted }: Arcad
 
       if (isArrowOrSpace && (s.status === 'playing' || stageFocused)) {
         e.preventDefault();
+        if (
+          e.code === 'Space' &&
+          document.activeElement instanceof HTMLButtonElement &&
+          stageRef.current
+        ) {
+          stageRef.current.focus({ preventScroll: true });
+        }
       }
 
       if ((e.code === 'KeyP' || e.code === 'Escape') && (s.status === 'playing' || s.status === 'paused')) {

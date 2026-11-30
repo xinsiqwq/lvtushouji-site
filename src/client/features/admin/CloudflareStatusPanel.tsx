@@ -194,6 +194,8 @@ export function CloudflareStatusPanel({
   const [range, setRange] = useState<CloudflareTimeRange>('today');
   const [planTier, setPlanTier] = useState<CloudflarePlanTier>('free');
   const [intervalSec, setIntervalSec] = useState<PollIntervalSec>(15);
+  const intervalSecRef = useRef<PollIntervalSec>(intervalSec);
+  intervalSecRef.current = intervalSec;
   const [tabVisible, setTabVisible] = useState<boolean>(
     typeof document === 'undefined' ? true : document.visibilityState !== 'hidden',
   );
@@ -269,12 +271,12 @@ export function CloudflareStatusPanel({
       } finally {
         setLoading(false);
         setRefreshing(false);
-        if (intervalSec > 0) {
-          setCountdown(intervalSec);
+        if (intervalSecRef.current > 0) {
+          setCountdown(intervalSecRef.current);
         }
       }
     },
-    [intervalSec, onError, onSnapshotChange, onStatus, range],
+    [onError, onSnapshotChange, onStatus, range],
   );
 
   // Initial load & range switch
@@ -432,7 +434,10 @@ export function CloudflareStatusPanel({
     const acct = snapshot?.account;
     if (!acct?.configured) return [];
 
-    const periodLabel = (period: 'day' | 'month') => (period === 'day' ? '今日 UTC' : '本月');
+    const rangeWindowLabel =
+      range === 'today' ? '今日 24h' : range === '7d' ? '近 7 天' : '近 30 天';
+    const periodLabel = (period: 'day' | 'month') =>
+      period === 'day' ? '今日 UTC' : `${rangeWindowLabel} / 月额`;
     const workersUsed = plan.workersRequestsPeriod === 'day' ? acct.workers.todayRequests : acct.workers.requests;
     const d1ReadUsed = plan.d1RowsReadPeriod === 'day' ? acct.d1.todayRowsRead : acct.d1.rowsRead;
     const d1WriteUsed = plan.d1RowsWrittenPeriod === 'day' ? acct.d1.todayRowsWritten : acct.d1.rowsWritten;

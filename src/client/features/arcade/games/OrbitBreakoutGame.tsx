@@ -516,6 +516,13 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
 
       if (isArrowOrSpace && (s.status === 'playing' || stageFocused)) {
         e.preventDefault();
+        if (
+          e.code === 'Space' &&
+          document.activeElement instanceof HTMLButtonElement &&
+          stageRef.current
+        ) {
+          stageRef.current.focus({ preventScroll: true });
+        }
       }
 
       if ((e.code === 'KeyP' || e.code === 'Escape') && (s.status === 'playing' || s.status === 'paused')) {
@@ -576,12 +583,22 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
       }
     };
 
+    const onBlur = () => {
+      const s = stateRef.current!;
+      s.moveLeft = false;
+      s.moveRight = false;
+      setLeftPressed(false);
+      setRightPressed(false);
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [launchDockedBalls, startNewRun, togglePause]);
@@ -1658,19 +1675,42 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
 
     let rafId = 0;
     let lastTime = performance.now();
+    let active = true;
+
+    const scheduleFrame = () => {
+      if (!active || rafId !== 0) return;
+      lastTime = performance.now();
+      rafId = window.requestAnimationFrame(frame);
+    };
 
     const frame = (now: number) => {
+      rafId = 0;
+      if (!active) return;
+      const s = stateRef.current!;
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
       stepSimulation(dt);
       render();
-      rafId = window.requestAnimationFrame(frame);
+      // Pause RAF completely when idle/paused/gameover with no active transient particles
+      if (s.status === 'playing' || s.particles.length > 0 || s.warpSweep > 0) {
+        rafId = window.requestAnimationFrame(frame);
+      }
     };
 
-    rafId = window.requestAnimationFrame(frame);
+    // Initial paint + wake loop whenever status changes or stage resizes
+    render();
+    scheduleFrame();
+    const wakeInterval = window.setInterval(() => {
+      const s = stateRef.current;
+      if (s && s.status === 'playing' && rafId === 0) {
+        scheduleFrame();
+      }
+    }, 120);
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      active = false;
+      window.clearInterval(wakeInterval);
+      if (rafId) window.cancelAnimationFrame(rafId);
       ro.disconnect();
     };
   }, [playComboSound, playSound]);
@@ -1775,6 +1815,22 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
               e.preventDefault();
               e.currentTarget.setPointerCapture(e.pointerId);
               if (stateRef.current?.status === 'playing') {
+                movePaddleToClientX(e.clientX);
+                // Mouse click launches immediately; touch aims while dragging and launches on release
+                if (e.pointerType === 'mouse') {
+                  launchDockedBalls();
+                }
+              }
+            }}
+            onPointerUp={(e) => {
+              if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                try {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                } catch {
+                  // Ignore
+                }
+              }
+              if (e.pointerType !== 'mouse' && stateRef.current?.status === 'playing') {
                 movePaddleToClientX(e.clientX);
                 launchDockedBalls();
               }

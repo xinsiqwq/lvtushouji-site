@@ -1384,13 +1384,22 @@ export default function GravityTetrisGame({
       clearHeldInputs();
     };
 
+    const handleVisibilityChange = () => {
+      if (document.hidden && engineRef.current.status === 'playing') {
+        clearHeldInputs();
+        togglePause();
+      }
+    };
+
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleBlur);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [
     clearHeldInputs,
@@ -1610,13 +1619,25 @@ export default function GravityTetrisGame({
       ctx.restore();
     };
 
+    let cachedStageWidth = stageRef.current?.clientWidth || 260;
+    const stageEl = stageRef.current;
+    const resizeObs =
+      stageEl && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const w = entries[0]?.contentRect?.width;
+            if (w && w > 0) cachedStageWidth = w;
+          })
+        : null;
+    if (stageEl && resizeObs) {
+      resizeObs.observe(stageEl);
+    }
+
     const drawFrame = (now: number) => {
       const canvas = canvasRef.current;
       const stage = stageRef.current;
       if (!canvas || !stage) return;
 
-      const rect = stage.getBoundingClientRect();
-      const logicalW = Math.max(180, Math.floor(rect.width));
+      const logicalW = Math.max(180, Math.floor(cachedStageWidth || stage.clientWidth || 260));
       const logicalH = logicalW * 2;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -2071,6 +2092,7 @@ export default function GravityTetrisGame({
     rafId = window.requestAnimationFrame(tick);
     return () => {
       window.cancelAnimationFrame(rafId);
+      resizeObs?.disconnect();
     };
   }, [lockActivePiece, tryMoveHorizontal, tryStepDown]);
 
@@ -2317,7 +2339,7 @@ export default function GravityTetrisGame({
       </div>
 
       {/* Touch Control Pad (mobile-first) */}
-      <div className="grid grid-cols-4 gap-2 rounded-2xl border border-hairline bg-surface p-2.5 sm:hidden">
+      <div className="grid grid-cols-4 gap-2 rounded-2xl border border-hairline bg-surface p-2.5 lg:hidden">
         <button
           type="button"
           onPointerDown={(e) => {

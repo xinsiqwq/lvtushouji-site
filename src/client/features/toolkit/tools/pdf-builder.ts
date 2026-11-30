@@ -33,13 +33,22 @@ function formatPdfNum(value: number): string {
   return Object.is(rounded, -0) ? '0' : String(rounded);
 }
 
-function escapePdfLiteralString(input: string): string {
-  // Keep pure ASCII for PDF DocEncoding metadata safety
-  const asciiOnly = input.replace(/[^\x20-\x7E]/g, '').slice(0, 96);
-  return asciiOnly
-    .replaceAll('\\', '\\\\')
-    .replaceAll('(', '\\(')
-    .replaceAll(')', '\\)');
+function encodePdfTextString(input: string): string {
+  const trimmed = input.slice(0, 96);
+  const isPureAscii = /^[\x20-\x7E]*$/.test(trimmed);
+  if (isPureAscii) {
+    const escaped = trimmed
+      .replaceAll('\\', '\\\\')
+      .replaceAll('(', '\\(')
+      .replaceAll(')', '\\)');
+    return `(${escaped})`;
+  }
+  // PDF ISO 32000-1 UTF-16BE hex string with BOM (FEFF) for full Unicode / CJK metadata support
+  let hex = 'FEFF';
+  for (let i = 0; i < trimmed.length; i += 1) {
+    hex += trimmed.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+  }
+  return `<${hex}>`;
 }
 
 interface ParsedJpegInfo {
@@ -279,7 +288,7 @@ export function buildJpegPdf(pages: ReadonlyArray<PdfImagePage>, options: PdfBui
 
   // Info Dictionary
   const creationDate = formatPdfCreationDate(new Date());
-  const titlePart = options.title ? ` /Title (${escapePdfLiteralString(options.title)})` : '';
+  const titlePart = options.title ? ` /Title ${encodePdfTextString(options.title)}` : '';
   beginObj(infoObjId);
   pushStr(
     `<< /Producer (Lvtushouji Offline PDF Builder)${titlePart} /CreationDate (${creationDate}) >>\nendobj\n`,

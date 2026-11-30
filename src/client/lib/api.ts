@@ -2,6 +2,7 @@ import type { AuthStatus } from '../../shared/types';
 
 export const AUTH_REQUIRED_EVENT = 'travel:auth-required';
 export const AUTH_CHANGE_EVENT = 'travel:auth-change';
+export const DATA_MUTATED_EVENT = 'travel:data-mutated';
 
 export class ApiClientError extends Error {
   constructor(
@@ -112,6 +113,15 @@ export async function apiFetch(input: string, options: RequestInit = {}): Promis
     invalidateCsrfCache();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT));
+    }
+  } else if (isMutation && response.ok && typeof window !== 'undefined') {
+    if (
+      input.startsWith('/api/journeys') ||
+      input.startsWith('/api/media') ||
+      input.startsWith('/api/admin') ||
+      input.startsWith('/api/projects')
+    ) {
+      window.dispatchEvent(new CustomEvent(DATA_MUTATED_EVENT));
     }
   }
 

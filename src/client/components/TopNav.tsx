@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type MouseEvent } from 'react';
-import { ChevronDown, Menu } from 'lucide-react';
+import { ChevronDown, Menu, Search } from 'lucide-react';
 import { useRouter } from '../lib/router';
 import { closePopoverGracefully } from '../lib/top-layer';
 import { ThemeToggle } from './ThemeToggle';
@@ -19,22 +19,41 @@ const NAV_ITEMS: readonly NavItem[] = [
   { href: '/toolkit', label: '工具', meta: '水星' },
   { href: '/arcade', label: '游乐', meta: '火星' },
   { href: '/vault', label: '密匣', meta: '海王星' },
-  { href: '/#labs', label: '实验馆', meta: '航路' },
+  { href: '/explore/uranus', label: '星历', meta: '天王星' },
   { href: '/admin', label: '整理台', meta: '后台' },
 ];
 
-export function TopNav() {
+export type TopNavProps = {
+  onOpenSearch?: () => void;
+};
+
+export function TopNav({ onOpenSearch }: TopNavProps) {
   const { pathname, hash, navigate } = useRouter();
   const isHome = pathname === '/';
   const rawId = useId().replace(/[:]/g, '');
-  const menuId = `home-nav-menu-${rawId}`;
+  const menuId = `site-nav-menu-${rawId}`;
   const popoverRef = useRef<HTMLUListElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [overHero, setOverHero] = useState(isHome);
+  const [isCompactViewport, setIsCompactViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setIsCompactViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  const usePopoverNav = isHome || isCompactViewport;
 
   useEffect(() => {
     if (!isHome) {
-      setMenuOpen(false);
       setOverHero(false);
       return;
     }
@@ -50,14 +69,19 @@ export function TopNav() {
     syncOverHero();
     window.addEventListener('scroll', syncOverHero, { passive: true });
     window.addEventListener('resize', syncOverHero, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', syncOverHero);
+      window.removeEventListener('resize', syncOverHero);
+    };
+  }, [isHome]);
 
-    const el = popoverRef.current;
-    if (!el) {
-      return () => {
-        window.removeEventListener('scroll', syncOverHero);
-        window.removeEventListener('resize', syncOverHero);
-      };
+  useEffect(() => {
+    if (!usePopoverNav) {
+      setMenuOpen(false);
+      return;
     }
+    const el = popoverRef.current;
+    if (!el) return;
     const onToggle = (event: Event) => {
       const next = (event as Event & { newState?: string }).newState;
       let open = next === 'open';
@@ -72,11 +96,9 @@ export function TopNav() {
     };
     el.addEventListener('toggle', onToggle);
     return () => {
-      window.removeEventListener('scroll', syncOverHero);
-      window.removeEventListener('resize', syncOverHero);
       el.removeEventListener('toggle', onToggle);
     };
-  }, [isHome]);
+  }, [usePopoverNav]);
 
   const isCosmicFloating = isHome && overHero;
 
@@ -99,13 +121,11 @@ export function TopNav() {
   };
 
   const resolveActive = (href: string) => {
-    const isHashLabs = href === '/#labs';
-    const isActive = isHashLabs
-      ? pathname === '/' && hash === '#labs'
-      : href === '/'
+    const isActive =
+      href === '/'
         ? pathname === '/' && hash !== '#labs'
         : pathname === href || pathname.startsWith(`${href}/`);
-    return { isHashLabs, isActive };
+    return { isActive };
   };
 
   return (
@@ -138,7 +158,7 @@ export function TopNav() {
       >
         <a
           href="/"
-          onClick={handleClick('/', isHome)}
+          onClick={handleClick('/', usePopoverNav)}
           className={
             isCosmicFloating
               ? 'inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-full border border-white/15 bg-[#101420]/45 px-4 text-[14px] font-medium tracking-[0.01em] text-[#f1f3f4] no-underline shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 sm:h-10 sm:px-[18px] sm:text-[15px]'
@@ -148,8 +168,8 @@ export function TopNav() {
           旅途手记
         </a>
 
-        <div className={`flex min-w-0 items-center ${isCosmicFloating ? 'gap-2.5 sm:gap-3' : 'flex-1 justify-end gap-2 sm:gap-4'}`}>
-          {isHome ? (
+        <div className={`flex min-w-0 items-center ${isCosmicFloating ? 'gap-2 sm:gap-3' : 'flex-1 justify-end gap-2 sm:gap-3.5'}`}>
+          {usePopoverNav ? (
             <nav aria-label="主导航" className="relative flex items-center">
               <button
                 type="button"
@@ -183,13 +203,13 @@ export function TopNav() {
                 className="home-nav-popover m-0 list-none rounded-[18px] border border-hairline-strong bg-surface/95 p-2 shadow-xl backdrop-blur-xl"
               >
                 {NAV_ITEMS.map((item) => {
-                  const { isHashLabs, isActive } = resolveActive(item.href);
+                  const { isActive } = resolveActive(item.href);
                   return (
                     <li key={item.href}>
                       <a
                         href={item.href}
                         onClick={handleClick(item.href, true)}
-                        aria-current={!isHashLabs && isActive ? 'page' : undefined}
+                        aria-current={isActive ? 'page' : undefined}
                         className={[
                           'flex items-center gap-2 rounded-[12px] px-3 py-2 text-[13.5px] no-underline transition-colors',
                           isActive
@@ -212,10 +232,10 @@ export function TopNav() {
           ) : (
             <nav
               aria-label="主导航"
-              className="top-nav-links flex min-w-0 items-center gap-2.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] sm:gap-4 lg:gap-5 [&::-webkit-scrollbar]:hidden"
+              className="top-nav-links flex min-w-0 items-center gap-2.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] md:gap-3.5 lg:gap-5 [&::-webkit-scrollbar]:hidden"
             >
               {NAV_ITEMS.map((item) => {
-                const { isHashLabs, isActive } = resolveActive(item.href);
+                const { isActive } = resolveActive(item.href);
 
                 return (
                   <a
@@ -223,9 +243,9 @@ export function TopNav() {
                     href={item.href}
                     onClick={handleClick(item.href)}
                     data-active={isActive ? 'true' : undefined}
-                    aria-current={!isHashLabs && isActive ? 'page' : undefined}
+                    aria-current={isActive ? 'page' : undefined}
                     className={[
-                      'relative shrink-0 py-1.5 text-[12.5px] no-underline transition-colors sm:text-[14px]',
+                      'relative shrink-0 py-1.5 text-[13px] no-underline transition-colors lg:text-[14px]',
                       isActive ? 'font-medium text-ink' : 'text-ink-muted hover:text-ink',
                     ].join(' ')}
                   >
@@ -240,6 +260,23 @@ export function TopNav() {
                 );
               })}
             </nav>
+          )}
+
+          {onOpenSearch && (
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              aria-label="全局星系检索 (Ctrl+K)"
+              title="全局检索 (⌘K / Ctrl+K)"
+              className={
+                isCosmicFloating
+                  ? 'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-[#101420]/45 px-3 text-[12.5px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 sm:h-10 sm:px-3.5'
+                  : 'inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-surface/85 px-2.5 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-hover hover:text-ink sm:px-3'
+              }
+            >
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline tabular-nums-mono text-[11px] opacity-80">⌘K</span>
+            </button>
           )}
 
           <ThemeToggle variant={isCosmicFloating ? 'cosmic-glass' : 'default'} />

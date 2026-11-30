@@ -530,7 +530,12 @@ class Actor {
     if (trigger && this.reloading && def.shellReload && w.mag > 0 && now >= this.nextFire && !g.noFire) {
       this.reloading = false;
     }
-    const autoEmpty = (this.isPlayer ? Settings.data.autoReload !== false : true) && w.mag === 0 && this.burstQueue === 0 && now >= this.nextFire && !trigger;
+    const autoReloadPref = this.isPlayer
+      ? Settings.data.autoReload !== false
+      : this.remote
+        ? this.prefAutoReload !== false
+        : true;
+    const autoEmpty = autoReloadPref && w.mag === 0 && this.burstQueue === 0 && now >= this.nextFire && !trigger;
     if ((c.reload || (w.mag === 0 && c.attackPressed) || autoEmpty) && !this.reloading && w.mag < def.mag && (w.reserve > 0 || g.infiniteAmmo)) this.startReload();
     if (def.burstMode && !this.reloading && c.attack2Pressed) {
       w.burst = !w.burst;
@@ -538,7 +543,9 @@ class Actor {
       this.burstTimer = 0;
       this.sfx('burst_toggle', 0.45);
     }
-    const holdScope = this.isPlayer && Settings.data.scopeMode === 'hold';
+    const holdScope = this.isPlayer
+      ? Settings.data.scopeMode === 'hold'
+      : Boolean(this.remote && this.prefHoldScope);
     if (def.scope && !this.reloading) {
       if (holdScope) {
         const want = !!c.attack2;

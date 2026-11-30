@@ -14,7 +14,7 @@
 | 1 | 水星 Mercury | `/toolkit`（`/tools` 重定向） | 水星 · 实用工具台 | **Phase 2 / 2.5** | 10 项影像调色、Log 视频 LUT 还原、本地隐私与跨端效率工具（含零 R2 成本 D1 闪传剪贴板） |
 | 2 | 金星 Venus | `/gallery` | 金星 · 暗房影集 | **Phase 1** | 复用 `/api/library` 零重复存储的纯享摄影接触印相墙 |
 | 3 | 地球 Earth | `/atlas` | 地球 · 旅图 | **Phase 1** | 地理轨迹手记、足迹总览与同行私密分享阅览（`?share=`） |
-| 4 | 火星 Mars | `/arcade`（`/arena` 重定向）& `/arcade/arena` | 火星 · 游乐竞技场 | **Phase 3 / 4** | 6 款高精度街机 + D1 双轨榜单 + 旗舰 3D 战术射击「沙暴行动 · SANDSTORM v2.0.0（3 张地图 · 9 款皮肤 3D 军械库）」与 DO 云端联机 |
+| 4 | 火星 Mars | `/arcade`（`/arena` 重定向）& `/arcade/arena` | 火星 · 游乐竞技场 | **Phase 3 / 4** | 6 款高精度街机 + D1 双轨榜单 + 旗舰 3D 战术射击「沙暴行动 · SANDSTORM v3.1（5 张地图 · 9 款皮肤 3D 军械库）」与 DO 云端联机 |
 | 5 | 木星 Jupiter | `/projects` | 木星 · 作品展柜 | **Phase 1** | 工程作品集与发行说明展柜（D1 持久化 + 密匣定向分发联动） |
 | 6 | 土星 Saturn | `/observatory` | 土星 · 观星台 | **Phase 1** | 实时星图、任意日期观测、天象年历、旅图星空书签与明信片导出 |
 | 7 | 天王星 Uranus | `/explore/uranus` | 天王星 · 实时星历 | **Phase 1** | 基于本地 `astronomy-engine` 的实时行星星历观测活页 |
@@ -64,7 +64,7 @@
   - 纳入 `/api/admin/backup` 完整备份，并在整理台新增第 6 个页签「竞技榜单」（`GET /api/admin/arcade/scores`、`DELETE /api/admin/arcade/scores/:id`、`POST /api/admin/arcade/scores/reset`）。
 - 下方提供 Phase 4 旗舰入口卡，直连「沙暴行动 · SANDSTORM（炽沙小镇 3D 战术射击）」（`/arcade/arena`）、5v5 爆破竞技、团队死斗、压枪靶场与 6 位房间码直连。
 
-### Phase 4：火星 · 沙暴行动 · SANDSTORM（v2.0.0）与云端实时联机（`/arcade/arena`，已落地）
+### Phase 4：火星 · 沙暴行动 · SANDSTORM（v3.1）与云端实时联机（`/arcade/arena`，已落地）
 基于 MIT 开源项目 `Kwusv55/Cla-Go` 深度站点化改造与 Cloudflare Durable Objects WebSocket Hibernation API，在 Cloudflare Free 套餐零账单与严格 `default-src 'self'` CSP 边界下正式落地高画质 3D 战术射击与云端 5v5 实时联机：
 
 ```text
@@ -76,7 +76,7 @@ Host / Clients <── WebSocket (proto=sandstorm, 64Hz) ──> ArenaRoomDO (Hi
 ```
 
 1. **高画质 3D 战术射击客户端（`public/sandstorm/` + `src/client/features/arena/ArenaPage.tsx`）**：
-   - 内置 3 张 `96m × 96m` 实战地图——**炽沙小镇（`dust`）**、**极地科研站（`frost`）**与**黄昏货运港（`harbor`）**，配备程序化 PBR 砖石/墙体/金属/冰雪/沥青材质、顶点烘焙 AO、各图独立太阳/雾效/高光阴影调色、对应天气粒子（沙尘/飘雪/火星）、全本地自托管字体与静态 `js/bg-pump.js`（严格遵守 `worker-src 'self'` CSP）；
+   - 内置 5 张 `96m × 96m` 实战地图——**炽沙小镇（`dust`）**、**极地科研站（`frost`）**、**黄昏货运港（`harbor`）**、**火星前哨（`mars`）**与**巨轮甲板（`ship`）**，配备按图惰性生成的程序化 PBR 材质、顶点烘焙 AO、各图独立太阳/雾效/高光阴影调色、对应天气粒子、全本地自托管字体与静态 `js/bg-pump.js`（严格遵守 `worker-src 'self'` CSP）；WebRTC P2P 默认优先公共 STUN（可选 Cloudflare Calls TURN，按需且仅向活跃联机房签发）；
    - 收录 20 项武器装备（含近战 **爪子刀 `karambit`** / 蝴蝶刀 / 匕首、副武器 **P250** / USP-S / Glock-18 / DE-50、微冲 **P90** / MP9、霰弹枪 **Nova** 单发 8 弹丸 + 可打断逐发装填、步枪 **Galil AR** / AK-47 / **M4A1-S** 消音 / M4A4、狙击 **SSG 08 鸟狙** / AWP 及投掷物 / C4）、**9 款纯程序化 PBR 武器皮肤与单 WebGL 上下文 3D 军械库（`#armory`）**（支持 64Hz 联机第三人称皮肤同步）、购买菜单 `B` 与 `F1`/`F2` 快购/复购；
    - 优化画质与操控手感：5-tap CAS 锐化后处理（`sharpness`）、视场角 `fov` 调节、85ms 跳跃输入缓冲、滚轮跳/切枪切换、开镜模式（切换/按住）、准星随动后坐（`crossFollow`）、安全正缩放左手视角（`leftHand`）、爆头/击杀命中标记、128-Tick 急停压枪 + 爆发滑铲、15 点布娃娃物理，以及 5v5 爆破竞技（`comp`）、团队死斗（`tdm`）与全武器靶场训练（`range`）；
    - 路由 `/arcade/arena` 通过全视口隔离容器（`data-only-dark="true"`）懒加载挂载 `/sandstorm/index.html` 并自动隐藏全局右下角 `AmbienceDock`，冻结初始 `iframeSrc` 并经由同源 `postMessage` 与 URL `?map=` / `?room=XXXXXX` 参数无刷新同步，支持返回 `/arcade` 导航。
@@ -84,7 +84,7 @@ Host / Clients <── WebSocket (proto=sandstorm, 64Hz) ──> ArenaRoomDO (Hi
    - `wrangler.jsonc`（本地模拟）与 `wrangler.production.jsonc`（生产部署）启用 `ARENA_ROOM` SQLite Durable Object 绑定；
    - 新增 `proto=sandstorm` 64Hz 多端高速中继模式（单房支持至多 10 名真人玩家 `5v5`、800/220 msg/s 限流、Hibernation 持久化单调 `pid` 分配、支持地图与武器皮肤状态同步），高频快照转发全程 **0 次 D1 读写**，仅在开房/进退房/销毁同步公开大厅索引 `arena_lobbies`，并在 `comp`/`tdm` 完局时向 `POST /api/arena/matches` 单次归档（自动保留最新 100 局并纳入 `/api/admin/backup` 备份），同时保持既有默认模式完全兼容。
 3. **游乐场直连入口与后台治理（`ArcadePage.tsx` + `ArcadeAdminPanel.tsx`）**：
-   - `/arcade` 底部旗舰卡升级为「3D 战术射击 · 沙暴行动 SANDSTORM（v2.0）」，实时展示公开房间数、公开大厅直达胶囊、四大模式/多地图快捷入口与 6 位房号直连；
+   - `/arcade` 底部旗舰卡升级为「3D 战术射击 · 沙暴行动 SANDSTORM（v3.1）」，实时展示公开房间数、公开大厅直达胶囊、五大模式/五张地图快捷入口与 6 位房号直连；
    - 整理台「竞技榜单」页签同步提供「沙暴行动 · SANDSTORM」活跃大厅检视与 D1 战报清理治理面板（`/api/admin/arena/snapshot`、单条删除与一键清空）。
 
 ---
@@ -92,7 +92,7 @@ Host / Clients <── WebSocket (proto=sandstorm, 64Hz) ──> ArenaRoomDO (Hi
 ## 3. 安全与成本不变量（全阶段适用）
 
 1. **成本护栏（`src/server/middleware/cost-limits.ts`）**：
-   - 保持 2 GiB 终生上传容量预算、10,000/月 R2 Class A、100,000/月 R2 Class B、20,000/月 API 请求硬上限；
+   - 保持 2 GiB 终生上传容量预算、10,000/月 R2 Class A、100,000/月 R2 Class B、200,000/月 API 请求硬上限；
    - `POST /api/admin/trash/purge` 删除 R2 对象计入 Class A 预算，且绝不回退终生上传字节计数。
 2. **隐私隔离（F2.7）**：
    - 未认证访客永不可探测私密旅程、私密媒体或密匣文件；

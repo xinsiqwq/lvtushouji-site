@@ -16,6 +16,7 @@ import {
   type ProjectItem,
 } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { createCardPointerHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
 import { useTheme } from '../../lib/theme';
@@ -43,7 +44,7 @@ type MoonTelemetry = {
 const STAGE_FRAMES: readonly StageFrame[] = [
   {
     id: 'mountain',
-    src: '/demo/mountain.jpg',
+    src: '/demo/mountain.webp',
     alt: '雪峰与晨光里的远山轮廓',
     place: '川西高地',
     coords: '30.06°N · 101.96°E',
@@ -53,7 +54,7 @@ const STAGE_FRAMES: readonly StageFrame[] = [
   },
   {
     id: 'lake',
-    src: '/demo/lake.jpg',
+    src: '/demo/lake.webp',
     alt: '静水湖面与对岸连绵山影',
     place: '高原湖畔',
     coords: '31.14°N · 90.62°E',
@@ -63,7 +64,7 @@ const STAGE_FRAMES: readonly StageFrame[] = [
   },
   {
     id: 'road',
-    src: '/demo/road.jpg',
+    src: '/demo/road.webp',
     alt: '向远方蜿蜒伸展的公路',
     place: '荒原公路',
     coords: '37.36°N · 97.37°E',
@@ -73,7 +74,7 @@ const STAGE_FRAMES: readonly StageFrame[] = [
   },
   {
     id: 'forest',
-    src: '/demo/forest.jpg',
+    src: '/demo/forest.webp',
     alt: '林间穿透枝叶的微光',
     place: '松林深处',
     coords: '29.65°N · 94.36°E',
@@ -107,13 +108,35 @@ function moonPhaseNameZh(phaseAngleDeg: number): string {
   return '残月';
 }
 
+function computeMoonTelemetry(now: Date): MoonTelemetry {
+  // Known new moon reference: 2000-01-06 18:14 UTC (JD 2451550.26)
+  const SYNODIC_MONTH_DAYS = 29.530588853;
+  const REF_NEW_MOON_MS = Date.UTC(2000, 0, 6, 18, 14, 0);
+  const daysSince = (now.getTime() - REF_NEW_MOON_MS) / 86_400_000;
+  const cycle = ((daysSince % SYNODIC_MONTH_DAYS) + SYNODIC_MONTH_DAYS) % SYNODIC_MONTH_DAYS;
+  const phaseAngleDeg = (cycle / SYNODIC_MONTH_DAYS) * 360;
+  const illumFraction = (1 - Math.cos((phaseAngleDeg * Math.PI) / 180)) / 2;
+  return {
+    illuminationPct: Math.round(illumFraction * 100),
+    phaseLabel: moonPhaseNameZh(phaseAngleDeg),
+  };
+}
+
+function normalizeDemoSrc(src: string): string {
+  if (/^\/demo\/(mountain|lake|road|forest)(-thumb)?\.jpg$/i.test(src)) {
+    return src.replace(/\.jpg$/i, '.webp');
+  }
+  return src;
+}
+
 function normalizeShowcaseFrames(raw?: HomeShowcaseFrame[]): StageFrame[] {
   if (!Array.isArray(raw) || raw.length === 0) return [];
   const valid: StageFrame[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const item = raw[i];
     if (!item || typeof item !== 'object') continue;
-    const src = typeof item.src === 'string' ? item.src.trim() : '';
+    const rawSrc = typeof item.src === 'string' ? item.src.trim() : '';
+    const src = normalizeDemoSrc(rawSrc);
     const place = typeof item.place === 'string' ? item.place.trim() : '';
     const caption = typeof item.caption === 'string' ? item.caption.trim() : '';
     if (!src || !place || !caption) continue;
@@ -146,9 +169,14 @@ export default function HomePage() {
   const [viewModified, setViewModified] = useState(false);
   const [resetViewTick, setResetViewTick] = useState(0);
   const [stageIndex, setStageIndex] = useState(0);
-  const [library, setLibrary] = useState<Library | null>(null);
-  const [publishedProjectCount, setPublishedProjectCount] = useState<number | null>(null);
-  const [moonInfo, setMoonInfo] = useState<MoonTelemetry | null>(null);
+  const [library, setLibrary] = useState<Library | null>(() =>
+    getCachedSnapshot<Library>('/api/library'),
+  );
+  const [publishedProjectCount, setPublishedProjectCount] = useState<number | null>(() => {
+    const cached = getCachedSnapshot<{ projects?: ProjectItem[] }>('/api/projects');
+    return cached && Array.isArray(cached.projects) ? cached.projects.length : null;
+  });
+  const [moonInfo] = useState<MoonTelemetry>(() => computeMoonTelemetry(new Date()));
   const [brokenCustomIds, setBrokenCustomIds] = useState<Record<string, boolean>>({});
   const stageRef = useRef<HTMLDivElement>(null);
 
@@ -164,12 +192,17 @@ export default function HomePage() {
     return () => window.clearTimeout(failsafeTimer);
   }, [sceneReady]);
 
-  // Quietly enrich lower showcase, module live context & lunar illumination without blocking initial paint
+  // Quietly enrich lower showcase & module live context via SWR cache without blocking initial paint
   useEffect(() => {
     let cancelled = false;
 
-    fetch('/api/library', { cache: 'no-store', credentials: 'same-origin' })
-      .then((res) => (res.ok ? (res.json() as Promise<Library>) : null))
+    fetchCachedJson<Library>('/api/library', {
+      onRevalidated: (fresh) => {
+        if (!cancelled && fresh && Array.isArray((fresh as Library).journeys)) {
+          setLibrary(fresh as Library);
+        }
+      },
+    })
       .then((data) => {
         if (!cancelled && data && Array.isArray(data.journeys)) {
           setLibrary(data);
@@ -179,27 +212,18 @@ export default function HomePage() {
         // Offline or cold start: fall back cleanly to default showcase and copy
       });
 
-    fetch('/api/projects', { cache: 'no-store', credentials: 'same-origin' })
-      .then((res) => (res.ok ? (res.json() as Promise<{ projects?: ProjectItem[] }>) : null))
+    fetchCachedJson<{ projects?: ProjectItem[] }>('/api/projects', {
+      onRevalidated: (fresh) => {
+        const list = (fresh as { projects?: ProjectItem[] })?.projects;
+        if (!cancelled && Array.isArray(list)) {
+          setPublishedProjectCount(list.length);
+        }
+      },
+    })
       .then((data) => {
         if (!cancelled && data && Array.isArray(data.projects)) {
           setPublishedProjectCount(data.projects.length);
         }
-      })
-      .catch(() => {
-        // Graceful fallback
-      });
-
-    import('astronomy-engine')
-      .then(({ Body, Illumination, MoonPhase }) => {
-        if (cancelled) return;
-        const now = new Date();
-        const illum = Illumination(Body.Moon, now);
-        const phaseDeg = MoonPhase(now);
-        setMoonInfo({
-          illuminationPct: Math.round(illum.phase_fraction * 100),
-          phaseLabel: moonPhaseNameZh(phaseDeg),
-        });
       })
       .catch(() => {
         // Graceful fallback
@@ -374,7 +398,7 @@ export default function HomePage() {
   }, []);
 
   return (
-    <div className="pb-[560px]">
+    <div className="pb-16 sm:pb-24">
       {/* 100% Full-viewport interactive 3D Solar System Hero (bleeds behind floating glass header to viewport top) */}
       <section
         data-only-dark="true"
@@ -473,6 +497,8 @@ export default function HomePage() {
               alt={activeFrame.alt}
               width={activeFrame.width}
               height={activeFrame.height}
+              loading="lazy"
+              decoding="async"
               onError={() => {
                 if (usingCustomShowcase) {
                   setBrokenCustomIds((prev) => ({ ...prev, [activeFrame.id]: true }));
@@ -573,76 +599,8 @@ export default function HomePage() {
               </span>
             </div>
 
-            {/* Live Showcase Destinations (strictly 2 columns on desktop so fourColBentoCount stays 0) */}
+            {/* Mars & Uranus Spotlight + Complete 8-Planet Spatial Index (no duplicate cards) */}
             <div className="mt-6 grid grid-cols-1 gap-3 md:grid-cols-2">
-              <a
-                href="/projects"
-                onClick={handleLink('/projects')}
-                className="group flex flex-col justify-between rounded-[18px] border border-hairline bg-paper p-5 no-underline transition-colors hover:border-hairline-strong"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[15.5px] font-medium text-ink">木星 · 作品展柜</span>
-                    <span className="tabular-nums-mono text-[11.5px] text-postmark">
-                      {publishedProjectCount !== null && publishedProjectCount > 0
-                        ? `${publishedProjectCount} 项已归档`
-                        : '已开放'}
-                    </span>
-                  </div>
-                  <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
-                    收录独立工程作品、架构拆解、实测验收指标与密匣定向发行说明。
-                  </p>
-                </div>
-                <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent">
-                  <span>进入作品展柜</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </span>
-              </a>
-
-              <a
-                href="/gallery"
-                onClick={handleLink('/gallery')}
-                className="group flex flex-col justify-between rounded-[18px] border border-hairline bg-paper p-5 no-underline transition-colors hover:border-hairline-strong"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[15.5px] font-medium text-ink">金星 · 暗房影集</span>
-                    <span className="tabular-nums-mono text-[11.5px] text-postmark">
-                      {publicCounts && publicCounts.photos > 0
-                        ? `${publicCounts.photos} 帧原片`
-                        : '已开放'}
-                    </span>
-                  </div>
-                  <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
-                    跨旅程聚合公开摄影作品，支持按地区、机身焦段与横竖画幅筛选并在暗房细看。
-                  </p>
-                </div>
-                <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent">
-                  <span>浏览暗房影集</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </span>
-              </a>
-
-              <a
-                href="/toolkit"
-                onClick={handleLink('/toolkit')}
-                className="group flex flex-col justify-between rounded-[18px] border border-hairline bg-paper p-5 no-underline transition-colors hover:border-hairline-strong"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[15.5px] font-medium text-ink">水星 · 实用工具台</span>
-                    <span className="tabular-nums-mono text-[11.5px] text-postmark">已开放</span>
-                  </div>
-                  <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
-                    10 项影像调色、Log LUT 与本地效率工具，涵盖暗房调色、多品牌 Log 还原、闪传剪贴板与晨昏罗盘。
-                  </p>
-                </div>
-                <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent">
-                  <span>打开实用工具台</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </span>
-              </a>
-
               <a
                 href="/arcade"
                 onClick={handleLink('/arcade')}
@@ -654,7 +612,7 @@ export default function HomePage() {
                     <span className="tabular-nums-mono text-[11.5px] text-postmark">已开放</span>
                   </div>
                   <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
-                    6 款高帧率经典街机与全站双轨英雄榜，支持本地个人最佳与全球榜单冲刺。
+                    6 款高帧率经典街机、全站双轨英雄榜，以及 5v5 3D 第一人称联机战术射击「沙暴行动 v3.1」。
                   </p>
                 </div>
                 <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent">
@@ -662,18 +620,46 @@ export default function HomePage() {
                   <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </span>
               </a>
-            </div>
 
-            {/* Quiet Ephemeris Strip */}
-            <div className="mt-4 flex flex-col gap-2.5 sm:flex-row">
               <a
                 href="/explore/uranus"
                 onClick={handleLink('/explore/uranus')}
-                className="flex flex-1 items-center justify-between gap-2 rounded-[14px] border border-hairline bg-page/60 px-4 py-3 text-[13px] no-underline transition-colors hover:border-hairline-strong hover:bg-page"
+                className="group flex flex-col justify-between rounded-[18px] border border-hairline bg-paper p-5 no-underline transition-colors hover:border-hairline-strong"
               >
-                <span className="font-medium text-ink">天王星 · 实时星历</span>
-                <span className="text-[11.5px] text-accent">在线观测活页</span>
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[15.5px] font-medium text-ink">天王星 · 实时星历</span>
+                    <span className="tabular-nums-mono text-[11.5px] text-postmark">在线活页</span>
+                  </div>
+                  <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
+                    实时推算太阳系八大行星地心距、单程光行时、黄道落座、升降时刻与下次冲日/大距倒计时。
+                  </p>
+                </div>
+                <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent">
+                  <span>翻开实时星历</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </span>
               </a>
+            </div>
+
+            {/* Compact 8-Planet Spatial Quick Index */}
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              {SOLAR_PLANETS.map((planet) => (
+                <a
+                  key={planet.id}
+                  href={planet.portal.href}
+                  onClick={handleLink(planet.portal.href)}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-page/60 px-3 text-[12.5px] text-ink no-underline transition-colors hover:border-hairline-strong hover:bg-page"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-2 w-2 rounded-full"
+                    style={{ backgroundColor: planet.warpTint }}
+                  />
+                  <span className="font-medium">{planet.nameZh}</span>
+                  <span className="text-[11.5px] text-ink-muted">{planet.portal.label}</span>
+                </a>
+              ))}
             </div>
           </section>
         </div>
@@ -688,18 +674,18 @@ export default function HomePage() {
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12.5px] text-ink-muted">
+            <nav aria-label="页脚链接" className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12.5px] text-ink-muted">
               {COLOPHON_LINKS.map((item) => (
-                <button
+                <a
                   key={item.href}
-                  type="button"
-                  onClick={() => navigate(item.href)}
-                  className="cursor-pointer border-0 bg-transparent p-0 text-[12.5px] text-ink-muted transition-colors hover:text-ink"
+                  href={item.href}
+                  onClick={handleLink(item.href)}
+                  className="text-[12.5px] text-ink-muted no-underline transition-colors hover:text-ink"
                 >
                   {item.label}
-                </button>
+                </a>
               ))}
-            </div>
+            </nav>
           </div>
         </footer>
       </div>

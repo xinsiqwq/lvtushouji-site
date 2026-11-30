@@ -18,6 +18,7 @@ import type {
 } from '../../../../shared/types';
 import { apiJson } from '../../../lib/api';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../../lib/pointer-fx';
+import { readSessionDraft, writeSessionDraft } from '../shared/draft-store';
 import { qrToSvgPath } from '../../../lib/qr-svg';
 import { useRouter } from '../../../lib/router';
 
@@ -95,8 +96,21 @@ export default function ClipboardDropTool() {
   const [maxViews, setMaxViews] = useState<number>(5);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState('');
-  const [createdSlip, setCreatedSlip] = useState<ClipboardCreateResponse | null>(null);
+  const [createdSlip, setCreatedSlip] = useState<ClipboardCreateResponse | null>(() => {
+    const saved = readSessionDraft<ClipboardCreateResponse | null>('clipboard:slip', null);
+    if (!saved || !saved.expiresAt) return null;
+    const exp = Date.parse(saved.expiresAt);
+    if (!Number.isFinite(exp) || exp <= Date.now()) {
+      writeSessionDraft('clipboard:slip', null);
+      return null;
+    }
+    return saved;
+  });
   const [destroying, setDestroying] = useState(false);
+
+  useEffect(() => {
+    writeSessionDraft('clipboard:slip', createdSlip);
+  }, [createdSlip]);
   const [destroyedCode, setDestroyedCode] = useState<string | null>(null);
 
   // Claim state

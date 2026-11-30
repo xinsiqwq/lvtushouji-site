@@ -723,6 +723,8 @@ class NetHost {
       const b = m.b, e = m.e;
       c.fwd = m.c[0]; c.side = m.c[1];
       c.attack = !!(b & 1); c.attack2 = !!(b & 2); c.use = !!(b & 4); c.walk = !!(b & 8); c.duck = !!(b & 16); c.jump = !!(b & 32); c.sprint = !!(b & 64);
+      a.prefHoldScope = !!(b & 128);
+      a.prefAutoReload = !(b & 256);
       c.attackPressed = !!(e & 1); c.attack2Pressed = !!(e & 2); c.usePressed = !!(e & 4); c.reload = !!(e & 8);
       c.jumpPressed = !!(e & 16); c.duckPressed = !!(e & 32);
       if (e & 64) c.drop = true;
@@ -1653,7 +1655,9 @@ class NetClient {
   // ---------------- 64Hz 发送本机输入（按下沿立即发包 + 前一包边缘冗余抗 UDP 丢包） ----------------
   sendInput() {
     const g = this.g, P = g.player, c = P.cmd;
-    const b = (c.attack ? 1 : 0) | (c.attack2 ? 2 : 0) | (c.use ? 4 : 0) | (c.walk ? 8 : 0) | (c.duck ? 16 : 0) | (c.jump ? 32 : 0) | (c.sprint ? 64 : 0);
+    const holdScopeBit = (typeof Settings !== 'undefined' && Settings.data && Settings.data.scopeMode === 'hold') ? 128 : 0;
+    const noAutoReloadBit = (typeof Settings !== 'undefined' && Settings.data && Settings.data.autoReload === false) ? 256 : 0;
+    const b = (c.attack ? 1 : 0) | (c.attack2 ? 2 : 0) | (c.use ? 4 : 0) | (c.walk ? 8 : 0) | (c.duck ? 16 : 0) | (c.jump ? 32 : 0) | (c.sprint ? 64 : 0) | holdScopeBit | noAutoReloadBit;
     const eNow = (c.attackPressed ? 1 : 0) | (c.attack2Pressed ? 2 : 0) | (c.usePressed ? 4 : 0) | (c.reload ? 8 : 0) | (c.jumpPressed ? 16 : 0) |
       (c.duckPressed ? 32 : 0) | (c.drop ? 64 : 0) | (c.inspect ? 128 : 0);
     this._accEdge |= eNow;

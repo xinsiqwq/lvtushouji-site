@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { CloudflareStatusSnapshot } from '../../../shared/cloudflare-types';
 import type { AdminSnapshot, AuthStatus } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
@@ -10,6 +10,7 @@ import {
   readAuthStatus,
 } from '../../lib/api';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../lib/pointer-fx';
+import { useRouter } from '../../lib/router';
 import { ArcadeAdminPanel } from './ArcadeAdminPanel';
 import { AtlasAdminPanel } from './AtlasAdminPanel';
 import { CloudflareStatusPanel } from './CloudflareStatusPanel';
@@ -18,17 +19,61 @@ import { ProjectsAdminPanel } from './ProjectsAdminPanel';
 import { VaultAdminPanel } from './VaultAdminPanel';
 
 type AdminTab = 'atlas' | 'vault' | 'projects' | 'cloudflare' | 'usage' | 'security' | 'arcade';
+const VALID_TABS: readonly AdminTab[] = [
+  'atlas',
+  'vault',
+  'projects',
+  'cloudflare',
+  'usage',
+  'security',
+  'arcade',
+];
+
+function parseTabFromSearch(search: string): AdminTab {
+  const raw = new URLSearchParams(search).get('tab')?.trim();
+  return raw && (VALID_TABS as readonly string[]).includes(raw) ? (raw as AdminTab) : 'atlas';
+}
 
 export default function AdminPage() {
+  const { search, navigate } = useRouter();
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [snapshot, setSnapshot] = useState<AdminSnapshot | null>(null);
   const [cfLite, setCfLite] = useState<CloudflareStatusSnapshot | null>(null);
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const [activeTab, setActiveTab] = useState<AdminTab>('atlas');
+  const [activeTab, setActiveTabState] = useState<AdminTab>(() => parseTabFromSearch(search));
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const dirtyRef = useRef(false);
+
+  useEffect(() => {
+    const next = parseTabFromSearch(search);
+    setActiveTabState(next);
+  }, [search]);
+
+  const setActiveTab = useCallback(
+    (tab: AdminTab) => {
+      if (tab === activeTab) return;
+      if (dirtyRef.current && typeof window !== 'undefined') {
+        const leave = window.confirm('当前编辑器有尚未保存的更改，确认切换后台页签吗？');
+        if (!leave) return;
+        dirtyRef.current = false;
+      }
+      setActiveTabState(tab);
+      navigate(tab === 'atlas' ? '/admin' : `/admin?tab=${tab}`, { replace: true });
+    },
+    [activeTab, navigate],
+  );
+
+  const setEditorDirty = useCallback((dirty: boolean) => {
+    dirtyRef.current = dirty;
+  }, []);
+
+  const refreshAdminSnapshot = useCallback(async () => {
+    const snap = await apiJson<AdminSnapshot>('/api/admin');
+    setSnapshot(snap);
+  }, []);
 
   const refreshAll = useCallback(async () => {
     const status = await readAuthStatus();
@@ -328,15 +373,16 @@ export default function AdminPage() {
             {activeTab === 'atlas' && (
               <AtlasAdminPanel
                 snapshot={snapshot}
-                onRefresh={refreshAll}
+                onRefresh={refreshAdminSnapshot}
                 onStatus={setStatusMsg}
                 onError={setErrorMsg}
+                onDirtyChange={setEditorDirty}
               />
             )}
             {activeTab === 'vault' && (
               <VaultAdminPanel
                 files={snapshot.vaultFiles}
-                onRefresh={refreshAll}
+                onRefresh={refreshAdminSnapshot}
                 onStatus={setStatusMsg}
                 onError={setErrorMsg}
               />
@@ -344,9 +390,10 @@ export default function AdminPage() {
             {activeTab === 'projects' && (
               <ProjectsAdminPanel
                 snapshot={snapshot}
-                onRefresh={refreshAll}
+                onRefresh={refreshAdminSnapshot}
                 onStatus={setStatusMsg}
                 onError={setErrorMsg}
+                onDirtyChange={setEditorDirty}
               />
             )}
             {activeTab === 'cloudflare' && (
@@ -360,7 +407,7 @@ export default function AdminPage() {
               <OpsAdminPanel
                 mode={activeTab}
                 trash={snapshot.trash}
-                onRefresh={refreshAll}
+                onRefresh={refreshAdminSnapshot}
                 onStatus={setStatusMsg}
                 onError={setErrorMsg}
               />

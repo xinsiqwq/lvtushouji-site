@@ -74,8 +74,14 @@ const PROFILES = [
 const ROUTES = [
   { slug: 'home', path: '/' },
   { slug: 'atlas', path: '/atlas' },
+  { slug: 'gallery', path: '/gallery' },
   { slug: 'observatory', path: '/observatory' },
+  { slug: 'projects', path: '/projects' },
+  { slug: 'toolkit', path: '/toolkit' },
+  { slug: 'arcade', path: '/arcade' },
   { slug: 'vault', path: '/vault' },
+  { slug: 'uranus', path: '/explore/uranus' },
+  { slug: 'admin', path: '/admin' },
 ];
 
 async function writeReport(outDir, report) {

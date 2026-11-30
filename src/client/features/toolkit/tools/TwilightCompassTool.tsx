@@ -437,7 +437,7 @@ function computeTwilightAlmanac(
     }
   }
 
-  // 5. Galactic Center (RA 17.7611h, Dec -29.0078°) dark-sky (>10° & Sun <= -18°) sampling
+  // 5. Galactic Center (RA 17.7611h, Dec -29.0078°) dark-sky (>10° & Sun <= -18° & low moonlight) sampling
   // Sample tonight from solarNoon -> solarNoon + 24h in 5-min steps
   const darkWindows: TimeRange[] = [];
   let inWindow = false;
@@ -447,6 +447,7 @@ function computeTwilightAlmanac(
   let peakTime: Date | null = null;
   let peakAzimuth: number | null = null;
   let hadAstroDarkness = false;
+  let moonBlockedSteps = 0;
 
   const nightStepMs = 5 * 60_000;
   const nightSteps = 288;
@@ -458,7 +459,20 @@ function computeTwilightAlmanac(
     if (isDark) hadAstroDarkness = true;
 
     const gcHor = Horizon(t, observer, GALACTIC_CENTER_RA_HOURS, GALACTIC_CENTER_DEC_DEG, 'normal');
-    const visible = isDark && gcHor.altitude >= 10;
+    const rawVisible = isDark && gcHor.altitude >= 10;
+
+    let moonBrightBlock = false;
+    if (rawVisible) {
+      const mEq = Equator(Body.Moon, t, observer, true, true);
+      const mHor = Horizon(t, observer, mEq.ra, mEq.dec, 'normal');
+      const mIllum = Illumination(Body.Moon, t);
+      if (mHor.altitude > 5 && mIllum.phase_fraction >= 0.35) {
+        moonBrightBlock = true;
+        moonBlockedSteps += 1;
+      }
+    }
+
+    const visible = rawVisible && !moonBrightBlock;
 
     if (visible) {
       if (gcHor.altitude > peakAlt) {
@@ -494,7 +508,10 @@ function computeTwilightAlmanac(
   const theoreticalMaxAlt = 90 - Math.abs(safeLat - GALACTIC_CENTER_DEC_DEG);
   let gcNote = '';
   if (darkWindows.length > 0 && peakTime && peakAzimuth !== null) {
-    gcNote = `天文黑夜中最高仰角 ${peakAlt.toFixed(1)}°（${azimuthToCompass(peakAzimuth)}方，${formatClockInOffset(peakTime, tzOffsetMin, dayStartMs)}）`;
+    const moonHint = moonBlockedSteps > 0 ? '（已扣除强月光干扰时段）' : '（无强月光干扰）';
+    gcNote = `天文黑夜无月窗口最高仰角 ${peakAlt.toFixed(1)}°（${azimuthToCompass(peakAzimuth)}方，${formatClockInOffset(peakTime, tzOffsetMin, dayStartMs)}）${moonHint}`;
+  } else if (moonBlockedSteps > 0) {
+    gcNote = '今夜银心虽越过 10° 仰角，但全程受高亮度月光影响（月面照度 ≥ 35%），建议改选农历廿五至初五无月夜';
   } else if (theoreticalMaxAlt < 0) {
     gcNote = `该纬度银心最高仰角仅 ${theoreticalMaxAlt.toFixed(1)}°，终年位于地平线以下`;
   } else if (theoreticalMaxAlt < 10) {
@@ -613,6 +630,7 @@ export default function TwilightCompassTool() {
   const [latInput, setLatInput] = useState<string>(initialPreset.lat.toFixed(4));
   const [lngInput, setLngInput] = useState<string>(initialPreset.lng.toFixed(4));
   const [tzOffsetMin, setTzOffsetMin] = useState<number>(initialPreset.tzOffsetMin);
+  const [manualTzLocked, setManualTzLocked] = useState<boolean>(false);
   const [dateYmd, setDateYmd] = useState<string>(() => formatTodayYmd(initialPreset.tzOffsetMin));
 
   const [geoStatus, setGeoStatus] = useState<'idle' | 'locating' | 'error'>('idle');
@@ -634,6 +652,7 @@ export default function TwilightCompassTool() {
     setLatInput(preset.lat.toFixed(4));
     setLngInput(preset.lng.toFixed(4));
     setTzOffsetMin(preset.tzOffsetMin);
+    setManualTzLocked(false);
     setGeoStatus('idle');
     setGeoMessage('');
   };
@@ -645,7 +664,6 @@ export default function TwilightCompassTool() {
       setLat(parsed);
       setSelectedPresetId(null);
       setPlaceName('自定义坐标');
-      setTzOffsetMin(getBrowserTzOffsetMin());
     }
   };
 
@@ -656,7 +674,9 @@ export default function TwilightCompassTool() {
       setLng(parsed);
       setSelectedPresetId(null);
       setPlaceName('自定义坐标');
-      setTzOffsetMin(getBrowserTzOffsetMin());
+      if (!manualTzLocked) {
+        setTzOffsetMin(Math.round(parsed / 15) * 60);
+      }
     }
   };
 

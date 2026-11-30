@@ -1867,7 +1867,8 @@ class ModeComp {
       if (!a.alive) { a.inv.primary = null; a.inv.secondary = null; a.inv.nades = { he: 0, flash: 0, smoke: 0, molotov: 0 }; a.armor = 0; a.helmet = false; a.inv.defuser = false; }
       a.inv.c4 = false;
       this.defaultPistol(a);
-      for (const s of ['primary', 'secondary']) if (a.inv[s]) { const w = a.inv[s]; w.reserve = w.def.reserve; }
+      for (const s of ['primary', 'secondary']) if (a.inv[s]) { const w = a.inv[s]; w.mag = w.def.mag; w.reserve = w.def.reserve; }
+      a.reloading = false;
       a.spawnAt(pts[a.team].pop() || g.map.spawns[a.team][0], a.team === 'T' ? 0 : Math.PI);
       a.roundKills = 0;
     }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Check, Copy, Trash2 } from 'lucide-react';
+import { Check, Copy, Download, Eye, Trash2 } from 'lucide-react';
 import type { VaultFileRecord, VaultShareSummary } from '../../../shared/types';
 import { apiJson } from '../../lib/api';
 import { qrToSvgPath } from '../../lib/qr-svg';
@@ -77,6 +77,7 @@ export function VaultAdminPanel({
   const [note, setNote] = useState('');
   const [copiedSlip, setCopiedSlip] = useState(false);
   const [trashingId, setTrashingId] = useState<string | null>(null);
+  const [confirmTrashId, setConfirmTrashId] = useState<string | null>(null);
   const [latestIssued, setLatestIssued] = useState<{
     passcode: string;
     share: VaultShareSummary;
@@ -277,18 +278,72 @@ export function VaultAdminPanel({
                     </div>
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={trashingId === f.id}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      void handleTrashFile(f);
-                    }}
-                    className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-full bg-surface px-2.5 text-[11.5px] text-ink-muted hover:bg-surface-hover hover:text-postmark disabled:opacity-40"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>移入回收站</span>
-                  </button>
+                  <div className="flex shrink-0 flex-col items-end gap-1.5">
+                    <div className="flex items-center gap-1">
+                      <a
+                        href={`/api/vault/files/${encodeURIComponent(f.id)}/download?inline=1`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        title="管理员直连预览"
+                        aria-label={`预览 ${f.name}`}
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink no-underline transition-colors hover:bg-surface-hover"
+                      >
+                        <Eye className="h-3 w-3" aria-hidden="true" />
+                        <span>预览</span>
+                      </a>
+                      <a
+                        href={`/api/vault/files/${encodeURIComponent(f.id)}/download`}
+                        download={f.name}
+                        onClick={(e) => e.stopPropagation()}
+                        title="管理员直接下载"
+                        aria-label={`下载 ${f.name}`}
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-accent no-underline transition-colors hover:bg-surface-hover"
+                      >
+                        <Download className="h-3 w-3" aria-hidden="true" />
+                        <span>下载</span>
+                      </a>
+                    </div>
+
+                    {confirmTrashId === f.id ? (
+                      <div
+                        className="flex items-center gap-1"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          disabled={trashingId === f.id}
+                          onClick={() => {
+                            setConfirmTrashId(null);
+                            void handleTrashFile(f);
+                          }}
+                          className="inline-flex min-h-[26px] items-center rounded-full bg-postmark px-2.5 text-[11px] font-medium text-cta-text disabled:opacity-40"
+                        >
+                          确认移入
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmTrashId(null)}
+                          className="inline-flex min-h-[26px] items-center rounded-full border border-hairline bg-surface px-2 text-[11px] text-ink-muted"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={trashingId === f.id}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setConfirmTrashId(f.id);
+                        }}
+                        className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded-full bg-surface px-2.5 text-[11.5px] text-ink-muted hover:bg-surface-hover hover:text-postmark disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>移入回收站</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               );
             })}

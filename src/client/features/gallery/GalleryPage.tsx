@@ -4,6 +4,7 @@ import { formatDay } from '../../../shared/dates';
 import type { ExifSummary, Library, Media } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
+import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { createCardPointerHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
 
@@ -54,24 +55,46 @@ export default function GalleryPage() {
 
   const [darkroomIndex, setDarkroomIndex] = useState<number | null>(null);
   const [returnFocusEl, setReturnFocusEl] = useState<HTMLElement | null>(null);
+  const [columnCount, setColumnCount] = useState<number>(() => {
+    if (typeof window === 'undefined') return 3;
+    if (window.innerWidth >= 1024) return 3;
+    if (window.innerWidth >= 640) return 2;
+    return 1;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncCols = () => {
+      if (window.innerWidth >= 1024) setColumnCount(3);
+      else if (window.innerWidth >= 640) setColumnCount(2);
+      else setColumnCount(1);
+    };
+    syncCols();
+    window.addEventListener('resize', syncCols, { passive: true });
+    return () => window.removeEventListener('resize', syncCols);
+  }, []);
 
   const cardHandlers = createCardPointerHandlers();
 
-  const loadLibrary = useCallback(async () => {
-    setLoading(true);
+  const loadLibrary = useCallback(async (forceRefresh = false) => {
+    const cached = !forceRefresh ? getCachedSnapshot<Library>('/api/library') : null;
+    if (cached) {
+      setLibrary(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     setError('');
     try {
-      const res = await fetch('/api/library', {
-        cache: 'no-store',
-        credentials: 'same-origin',
+      const data = await fetchCachedJson<Library>('/api/library', {
+        forceRefresh,
+        onRevalidated: (fresh) => setLibrary(fresh as Library),
       });
-      if (!res.ok) {
-        throw new Error(`无法读取公开影集（${res.status}）`);
-      }
-      const data = (await res.json()) as Library;
       setLibrary(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '暗房影集暂时无法加载，请稍后重试。');
+      if (!cached) {
+        setError(err instanceof Error ? err.message : '暗房影集暂时无法加载，请稍后重试。');
+      }
     } finally {
       setLoading(false);
     }
@@ -549,78 +572,86 @@ export default function GalleryPage() {
               </div>
             </section>
           ) : (
-            <div className="columns-1 gap-5 sm:columns-2 lg:columns-3">
-              {filteredFrames.map((frame, index) => {
-                const frameNo = `No. ${String(index + 1).padStart(2, '0')}`;
-                const postmarkDay = formatDay(frame.date);
-                const exifLine = formatExifLine(frame.media.exif);
-                const thumbSrc =
-                  frame.media.thumbnail ||
-                  frame.media.preview ||
-                  `/api/files/${frame.media.id}?variant=thumbnail`;
+            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
+              {Array.from({ length: columnCount }, (_, colIdx) => (
+                <div key={colIdx} className="flex flex-col gap-5">
+                  {filteredFrames.map((frame, index) => {
+                    if (index % columnCount !== colIdx) return null;
+                    const frameNo = `No. ${String(index + 1).padStart(2, '0')}`;
+                    const postmarkDay = formatDay(frame.date);
+                    const exifLine = formatExifLine(frame.media.exif);
+                    const thumbSrc =
+                      frame.media.thumbnail ||
+                      frame.media.preview ||
+                      `/api/files/${frame.media.id}?variant=thumbnail`;
 
-                return (
-                  <figure
-                    key={frame.media.id}
-                    {...cardHandlers}
-                    className="interactive-card mb-5 break-inside-avoid rounded-[20px] border border-hairline bg-paper p-3.5 shadow-xs transition-colors hover:border-hairline-strong sm:p-4"
-                  >
-                    {/* Film Contact-Sheet Header Margin */}
-                    <div className="tabular-nums-mono mb-2.5 flex items-center justify-between gap-2 text-[11.5px]">
-                      <span className="text-ink-muted">{frameNo}</span>
-                      {postmarkDay ? (
-                        <span className="text-postmark">{postmarkDay}</span>
-                      ) : (
-                        <span className="text-ink-muted">
-                          {frame.orientation === 'portrait' ? '竖幅' : '横幅'}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Natural Aspect-Ratio Mounted Print Button */}
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        setReturnFocusEl(event.currentTarget);
-                        setDarkroomIndex(index);
-                      }}
-                      aria-label={`在暗房查看 ${frame.stopName} 摄影原片`}
-                      className="block w-full cursor-pointer overflow-hidden rounded-[8px] border-0 bg-surface/50 p-0 text-left transition-opacity hover:opacity-95"
-                    >
-                      <img
-                        src={thumbSrc}
-                        alt={frame.caption || frame.stopName}
-                        loading="lazy"
-                        className="block h-auto w-full rounded-[6px]"
-                      />
-                    </button>
-
-                    {/* Bone-White Print Caption & EXIF Metadata */}
-                    <figcaption className="mt-3">
-                      <div className="flex flex-wrap items-baseline justify-between gap-1.5">
-                        <span className="text-[14.5px] font-medium text-ink">
-                          {frame.stopName}
-                        </span>
-                        <span className="text-[12px] text-ink-muted">
-                          {frame.region ? `${frame.journeyTitle} · ${frame.region}` : frame.journeyTitle}
-                        </span>
-                      </div>
-
-                      {frame.caption && (
-                        <p className="font-editorial-serif mt-1.5 mb-0 line-clamp-2 text-[13.5px] leading-relaxed text-ink-muted">
-                          {frame.caption}
-                        </p>
-                      )}
-
-                      {exifLine && (
-                        <div className="tabular-nums-mono mt-2.5 border-t border-hairline pt-2 text-[11.5px] text-ink-muted">
-                          {exifLine}
+                    return (
+                      <figure
+                        key={frame.media.id}
+                        {...cardHandlers}
+                        className="interactive-card m-0 rounded-[20px] border border-hairline bg-paper p-3.5 shadow-xs transition-colors hover:border-hairline-strong sm:p-4"
+                      >
+                        {/* Film Contact-Sheet Header Margin */}
+                        <div className="tabular-nums-mono mb-2.5 flex items-center justify-between gap-2 text-[11.5px]">
+                          <span className="text-ink-muted">{frameNo}</span>
+                          {postmarkDay ? (
+                            <span className="text-postmark">{postmarkDay}</span>
+                          ) : (
+                            <span className="text-ink-muted">
+                              {frame.orientation === 'portrait' ? '竖幅' : '横幅'}
+                            </span>
+                          )}
                         </div>
-                      )}
-                    </figcaption>
-                  </figure>
-                );
-              })}
+
+                        {/* Natural Aspect-Ratio Mounted Print Button */}
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            setReturnFocusEl(event.currentTarget);
+                            setDarkroomIndex(index);
+                          }}
+                          aria-label={`在暗房查看 ${frame.stopName} 摄影原片`}
+                          className="block w-full cursor-pointer overflow-hidden rounded-[8px] border-0 bg-surface/50 p-0 text-left transition-opacity hover:opacity-95"
+                        >
+                          <img
+                            src={thumbSrc}
+                            alt={frame.caption || frame.stopName}
+                            width={frame.media.width || undefined}
+                            height={frame.media.height || undefined}
+                            loading="lazy"
+                            decoding="async"
+                            className="block h-auto w-full rounded-[6px]"
+                          />
+                        </button>
+
+                        {/* Bone-White Print Caption & EXIF Metadata */}
+                        <figcaption className="mt-3">
+                          <div className="flex flex-wrap items-baseline justify-between gap-1.5">
+                            <span className="text-[14.5px] font-medium text-ink">
+                              {frame.stopName}
+                            </span>
+                            <span className="text-[12px] text-ink-muted">
+                              {frame.region ? `${frame.journeyTitle} · ${frame.region}` : frame.journeyTitle}
+                            </span>
+                          </div>
+
+                          {frame.caption && (
+                            <p className="font-editorial-serif mt-1.5 mb-0 line-clamp-2 text-[13.5px] leading-relaxed text-ink-muted">
+                              {frame.caption}
+                            </p>
+                          )}
+
+                          {exifLine && (
+                            <div className="tabular-nums-mono mt-2.5 border-t border-hairline pt-2 text-[11.5px] text-ink-muted">
+                              {exifLine}
+                            </div>
+                          )}
+                        </figcaption>
+                      </figure>
+                    );
+                  })}
+                </div>
+              ))}
             </div>
           )}
         </div>

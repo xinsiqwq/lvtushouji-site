@@ -1,4 +1,4 @@
-import { useMemo, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -28,6 +28,7 @@ type AtlasAdminPanelProps = {
   onRefresh: () => Promise<void>;
   onStatus: (msg: string) => void;
   onError: (msg: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 };
 
 type MapPickerTarget =
@@ -104,6 +105,7 @@ export function AtlasAdminPanel({
   onRefresh,
   onStatus,
   onError,
+  onDirtyChange,
 }: AtlasAdminPanelProps) {
   const [uploading, setUploading] = useState(false);
   const [coordsDraft, setCoordsDraft] = useState<
@@ -123,6 +125,28 @@ export function AtlasAdminPanel({
   const [mapPickerTarget, setMapPickerTarget] = useState<MapPickerTarget | null>(null);
   const [darkroomList, setDarkroomList] = useState<DarkroomPhoto[]>([]);
   const [darkroomIndex, setDarkroomIndex] = useState<number | null>(null);
+
+  const isJourneyDirty = useMemo(() => {
+    const saved = snapshot.library.journeys.find((j) => j.id === editingJourney.id);
+    if (!saved) {
+      return Boolean(editingJourney.title.trim() || editingJourney.stops.length > 0);
+    }
+    return JSON.stringify(saved) !== JSON.stringify(editingJourney);
+  }, [editingJourney, snapshot.library.journeys]);
+
+  useEffect(() => {
+    onDirtyChange?.(isJourneyDirty);
+    if (!isJourneyDirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      onDirtyChange?.(false);
+    };
+  }, [isJourneyDirty, onDirtyChange]);
 
   const pendingMedia = useMemo(
     () => snapshot.library.media.filter((m) => m.lat === null || m.lng === null || !m.confirmed),

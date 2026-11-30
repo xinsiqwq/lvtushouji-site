@@ -100,7 +100,6 @@ const Engine = {
     cam.rotation.order = 'YXZ';
     scene.add(cam);
 
-    await Tex.init(S.quality, (p, m) => this.progress(0.04 + p * 0.36, m));
     const params = new URLSearchParams(location.search);
     const qMap = (params.get('map') || '').trim().toLowerCase();
     if (MapGen.MAPS.some((m) => m.id === qMap)) {
@@ -110,6 +109,7 @@ const Engine = {
     } else if (!MapGen.MAPS.some((m) => m.id === this.opts.map)) {
       this.opts.map = 'dust';
     }
+    await Tex.init(S.quality, (p, m) => this.progress(0.04 + p * 0.36, m), this.opts.map);
     const mapMeta = MapGen.MAPS.find((m) => m.id === this.opts.map) || MapGen.MAPS[0];
     await this.step(0.42, `构建地图「${mapMeta.name}」`);
     this.world = new World();
@@ -252,6 +252,9 @@ const Engine = {
       this.progress(0.45, `切换地图「${meta.name}」…`);
       $('loading').classList.remove('hidden');
       await new Promise((r) => setTimeout(r, 16));
+    }
+    if (typeof Tex.ensureForMap === 'function') {
+      await Tex.ensureForMap(meta.id, showNotice ? (p, m) => this.progress(0.35 + p * 0.25, m) : null);
     }
     Effects.clearAll();
     MapGen.dispose(this.map, this.scene);

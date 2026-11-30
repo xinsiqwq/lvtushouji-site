@@ -472,10 +472,12 @@ const Sound = (() => {
       comp = ctx.createDynamicsCompressor();
       comp.threshold.value = -12; comp.knee.value = 10; comp.ratio.value = 5; comp.attack.value = 0.002; comp.release.value = 0.2;
       muffle = ctx.createBiquadFilter(); muffle.type = 'lowpass'; muffle.frequency.value = 20000; muffle.Q.value = 0.5;
-      master.connect(muffle); muffle.connect(comp); comp.connect(ctx.destination);
-      sfxBus = ctx.createGain(); sfxBus.connect(master);
+      // Route world/SFX audio through muffle -> master -> comp, while tinnitus connects to master -> comp
+      // so master volume / mute controls ALL sounds including flashbang tinnitus.
+      muffle.connect(master); master.connect(comp); comp.connect(ctx.destination);
+      sfxBus = ctx.createGain(); sfxBus.connect(muffle);
       const rev = ctx.createConvolver(); rev.buffer = makeIR(1.8, 3.2);
-      revIn = ctx.createGain(); revIn.gain.value = 0.32; revIn.connect(rev); rev.connect(master);
+      revIn = ctx.createGain(); revIn.gain.value = 0.32; revIn.connect(rev); rev.connect(muffle);
       synthAll();
       api.ready = true;
     },
@@ -556,7 +558,7 @@ const Sound = (() => {
       const nextGain = ctx.createGain();
       nextGain.gain.value = 0.0001;
       nextNode.connect(nextGain);
-      nextGain.connect(master);
+      nextGain.connect(muffle);
       nextNode.start(t);
       const target = AMB_GAIN[next] || 0.16;
       nextGain.gain.setTargetAtTime(target, t, hadPrev ? 0.55 : 1.4);
@@ -579,7 +581,7 @@ const Sound = (() => {
       if (!tinnitusOsc) {
         tinnitusOsc = ctx.createOscillator(); tinnitusOsc.type = 'sine'; tinnitusOsc.frequency.value = 3700;
         tinnitusGain = ctx.createGain(); tinnitusGain.gain.value = 0;
-        tinnitusOsc.connect(tinnitusGain); tinnitusGain.connect(comp); tinnitusOsc.start();
+        tinnitusOsc.connect(tinnitusGain); tinnitusGain.connect(master); tinnitusOsc.start();
       }
       tinnitusGain.gain.cancelScheduledValues(t);
       tinnitusGain.gain.setValueAtTime(Math.max(tinnitusGain.gain.value, 0.0001), t);

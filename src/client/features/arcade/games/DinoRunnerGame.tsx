@@ -559,6 +559,14 @@ export default function DinoRunnerGame({ onRunFinished, bestScore, muted }: Arca
 
       if (isArrowOrSpace && (s.status === 'playing' || (stageFocused && (isJumpKey || isDuckKey)))) {
         e.preventDefault();
+        // Prevent Space from activating a previously clicked toolbar button during active play
+        if (
+          e.code === 'Space' &&
+          document.activeElement instanceof HTMLButtonElement &&
+          stageRef.current
+        ) {
+          stageRef.current.focus({ preventScroll: true });
+        }
       }
 
       if (isPauseKey && (s.status === 'playing' || s.status === 'paused')) {

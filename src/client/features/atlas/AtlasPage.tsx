@@ -4,6 +4,7 @@ import { formatDay } from '../../../shared/dates';
 import type { Journey, Library, Media, Stop } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
+import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { useRouter } from '../../lib/router';
 import { useTheme } from '../../lib/theme';
 
@@ -58,19 +59,32 @@ export default function AtlasPage() {
   const { resolved } = useTheme();
 
   const shareToken = useMemo(() => new URLSearchParams(search).get('share')?.trim() ?? '', [search]);
+  const queryJourneyId = useMemo(
+    () => new URLSearchParams(search).get('journey')?.trim() ?? '',
+    [search],
+  );
+  const queryStopId = useMemo(
+    () => new URLSearchParams(search).get('stop')?.trim() ?? '',
+    [search],
+  );
 
-  const [library, setLibrary] = useState<Library | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [library, setLibrary] = useState<Library | null>(() =>
+    shareToken ? null : getCachedSnapshot<Library>('/api/library'),
+  );
+  const [loading, setLoading] = useState(() => (shareToken ? true : !getCachedSnapshot<Library>('/api/library')));
+  const [loadError, setLoadError] = useState('');
   const [selectedJourneyId, setSelectedJourneyId] = useState<string>('');
   const [activeStopIndex, setActiveStopIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const [footprintsToggle, setFootprintsToggle] = useState<boolean | null>(null);
+  const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({});
 
   const [darkroomIndex, setDarkroomIndex] = useState<number | null>(null);
   const [returnFocusEl, setReturnFocusEl] = useState<HTMLElement | null>(null);
   const playbackTimerRef = useRef<number | null>(null);
+  const stopCardRefs = useRef<Record<string, HTMLElement | null>>({});
 
   useEffect(() => {
     const mq =
@@ -84,37 +98,71 @@ export default function AtlasPage() {
     return () => mq.removeEventListener('change', sync);
   }, []);
 
-  useEffect(() => {
-    let cancelled = false;
-    const libraryUrl = shareToken
-      ? `/api/library?share=${encodeURIComponent(shareToken)}`
-      : '/api/library';
-    fetch(libraryUrl, { cache: 'no-store', credentials: 'same-origin' })
-      .then((res) => (res.ok ? (res.json() as Promise<Library>) : null))
-      .then((data) => {
-        if (cancelled) return;
-        if (data) {
-          setLibrary(data);
-          if (data.journeys.length > 0) {
-            const sharedPrivate = shareToken
-              ? data.journeys.find((j) => j.visibility === 'private')
-              : undefined;
-            setSelectedJourneyId(sharedPrivate?.id ?? data.journeys[0]!.id);
-            setActiveStopIndex(0);
-          } else {
-            setSelectedJourneyId('');
-            setActiveStopIndex(0);
-          }
+  const applyLibrarySelection = useCallback(
+    (data: Library) => {
+      setLibrary(data);
+      if (data.journeys.length === 0) {
+        setSelectedJourneyId('');
+        setActiveStopIndex(0);
+        return;
+      }
+      const queryMatch = queryJourneyId
+        ? data.journeys.find((j) => j.id === queryJourneyId)
+        : undefined;
+      const sharedPrivate = shareToken
+        ? data.journeys.find((j) => j.visibility === 'private')
+        : undefined;
+      const targetJourney = queryMatch ?? sharedPrivate ?? data.journeys[0]!;
+      setSelectedJourneyId((prev) =>
+        queryMatch
+          ? queryMatch.id
+          : prev && data.journeys.some((j) => j.id === prev)
+            ? prev
+            : targetJourney.id,
+      );
+      if (queryStopId) {
+        const stopIdx = targetJourney.stops.findIndex((s) => s.id === queryStopId);
+        if (stopIdx >= 0) {
+          setActiveStopIndex(stopIdx);
         }
+      }
+    },
+    [queryJourneyId, queryStopId, shareToken],
+  );
+
+  const loadLibrary = useCallback(
+    async (forceRefresh = false) => {
+      const libraryUrl = shareToken
+        ? `/api/library?share=${encodeURIComponent(shareToken)}`
+        : '/api/library';
+      const cached = !forceRefresh && !shareToken ? getCachedSnapshot<Library>(libraryUrl) : null;
+      if (cached) {
+        applyLibrarySelection(cached);
         setLoading(false);
-      })
-      .catch(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [shareToken]);
+      } else {
+        setLoading(true);
+      }
+      setLoadError('');
+      try {
+        const data = await fetchCachedJson<Library>(libraryUrl, {
+          forceRefresh: forceRefresh || Boolean(shareToken),
+          onRevalidated: (fresh) => applyLibrarySelection(fresh as Library),
+        });
+        applyLibrarySelection(data);
+      } catch (err) {
+        if (!cached) {
+          setLoadError(err instanceof Error ? err.message : '旅图数据暂时无法加载，请稍后重试。');
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [applyLibrarySelection, shareToken],
+  );
+
+  useEffect(() => {
+    void loadLibrary();
+  }, [loadLibrary]);
 
   const journeys = library?.journeys ?? [];
   const activeJourney: Journey | null = useMemo(() => {
@@ -247,6 +295,23 @@ export default function AtlasPage() {
     setSelectedJourneyId(journeyId);
     setActiveStopIndex(0);
   };
+
+  useEffect(() => {
+    const activeStop = stops[clampedStopIndex];
+    if (!activeStop) return;
+    if (!playing && isMobile && !drawerOpen) return;
+    const el = stopCardRefs.current[activeStop.id];
+    if (el && typeof el.scrollIntoView === 'function') {
+      const reduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      el.scrollIntoView({
+        behavior: reduced ? 'auto' : 'smooth',
+        block: 'nearest',
+      });
+    }
+  }, [clampedStopIndex, drawerOpen, isMobile, playing, stops]);
 
   const progressRatio = stops.length > 1 ? ((clampedStopIndex + 1) / stops.length) * 100 : 100;
 
@@ -476,6 +541,20 @@ export default function AtlasPage() {
             <div className="rounded-[24px] bg-surface p-8 text-[14px] text-ink-muted">
               正在读取旅途手记……
             </div>
+          ) : loadError ? (
+            <div className="rounded-[24px] border border-hairline bg-surface p-8">
+              <p className="m-0 text-[15px] font-medium text-ink">旅图暂时无法加载</p>
+              <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
+                {loadError}
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadLibrary(true)}
+                className="mt-4 inline-flex min-h-[36px] items-center rounded-full bg-cta-bg px-4 text-[13px] font-medium text-cta-text transition-opacity hover:opacity-90"
+              >
+                重新加载
+              </button>
+            </div>
           ) : stops.length === 0 ? (
             <div className="rounded-[24px] border border-hairline bg-surface p-8">
               <p className="m-0 text-[15px] font-medium text-ink">暂无公开旅图。</p>
@@ -517,9 +596,15 @@ export default function AtlasPage() {
                 const displayDate = formatDay(primaryMedia?.takenAt || stop.date);
                 const compactMobile = isMobile && drawerOpen;
 
+                const noteExpanded = Boolean(expandedNotes[stop.id]);
+                const isLongNote = Boolean(stop.note && stop.note.length > 56);
+
                 return (
                   <article
                     key={stop.id}
+                    ref={(node) => {
+                      stopCardRefs.current[stop.id] = node;
+                    }}
                     hidden={hideOnCollapsedMobile}
                     aria-hidden={hideOnCollapsedMobile || undefined}
                     aria-current={isActive ? 'step' : undefined}
@@ -568,16 +653,35 @@ export default function AtlasPage() {
                         </div>
 
                         {stop.note && (
-                          <p
-                            className={[
-                              'font-editorial-serif mb-0 break-words leading-relaxed text-ink',
-                              compactMobile
-                                ? 'mt-1 line-clamp-1 text-[12.5px]'
-                                : 'mt-3 line-clamp-2 text-[14.5px]',
-                            ].join(' ')}
-                          >
-                            {stop.note}
-                          </p>
+                          <div>
+                            <p
+                              className={[
+                                'font-editorial-serif mb-0 break-words leading-relaxed text-ink',
+                                compactMobile
+                                  ? 'mt-1 line-clamp-1 text-[12.5px]'
+                                  : noteExpanded
+                                    ? 'mt-3 text-[14.5px]'
+                                    : 'mt-3 line-clamp-2 text-[14.5px]',
+                              ].join(' ')}
+                            >
+                              {stop.note}
+                            </p>
+                            {!compactMobile && isLongNote && (
+                              <button
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setExpandedNotes((prev) => ({
+                                    ...prev,
+                                    [stop.id]: !prev[stop.id],
+                                  }));
+                                }}
+                                className="mt-1 inline-flex items-center text-[12px] font-medium text-accent hover:underline"
+                              >
+                                {noteExpanded ? '收起全文' : '展开全文'}
+                              </button>
+                            )}
+                          </div>
                         )}
 
                         <div

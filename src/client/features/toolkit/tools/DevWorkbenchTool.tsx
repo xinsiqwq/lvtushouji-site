@@ -399,6 +399,75 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
+import { readSessionDraft, writeSessionDraft } from '../shared/draft-store';
+
+// Isolated 1Hz Live Clock widget so ticking never re-renders the entire DevWorkbench tree
+function LiveClockSection({
+  renderCopyButton,
+}: {
+  renderCopyButton: (key: string, value: string) => ReactNode;
+}) {
+  const [clockPaused, setClockPaused] = useState(false);
+  const [tickMs, setTickMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (clockPaused) return;
+    setTickMs(Date.now());
+    const id = window.setInterval(() => setTickMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [clockPaused]);
+
+  const nowDate = new Date(tickMs);
+  const items = [
+    { key: 'clock-sec', label: 'Unix 秒 (10 位)', value: String(Math.floor(tickMs / 1000)) },
+    { key: 'clock-ms', label: 'Unix 毫秒 (13 位)', value: String(tickMs) },
+    { key: 'clock-iso', label: 'ISO-8601 (UTC)', value: nowDate.toISOString() },
+    { key: 'clock-sh', label: '北京时间 (Asia/Shanghai)', value: formatShanghaiTime(nowDate) },
+  ];
+
+  return (
+    <section className="rounded-[24px] border border-hairline bg-paper p-4 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="m-0 text-[14px] font-medium text-ink">实时系统时钟</h3>
+        <button
+          type="button"
+          onClick={() => setClockPaused((p) => !p)}
+          className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink transition-colors hover:bg-surface-hover"
+        >
+          {clockPaused ? (
+            <>
+              <Play className="h-3 w-3" aria-hidden="true" />
+              <span>继续走时</span>
+            </>
+          ) : (
+            <>
+              <Pause className="h-3 w-3" aria-hidden="true" />
+              <span>暂停读数</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {items.map((item) => (
+          <div
+            key={item.key}
+            className="flex flex-col justify-between gap-2 rounded-[16px] border border-hairline bg-surface px-3.5 py-3"
+          >
+            <div>
+              <div className="text-[11.5px] text-ink-muted">{item.label}</div>
+              <div className="tabular-nums-mono mt-1 break-all text-[13.5px] font-medium text-ink">
+                {item.value}
+              </div>
+            </div>
+            <div className="flex justify-end">{renderCopyButton(item.key, item.value)}</div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 // ---------- Main Component ----------
 
 export default function DevWorkbenchTool() {
@@ -406,19 +475,22 @@ export default function DevWorkbenchTool() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
-  // Live clock (ticks when JWT or Time tab is active)
+  // Coarse 15s clock for relative JWT/Unix countdowns (keeps main workbench free of 1Hz re-renders)
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [clockPaused, setClockPaused] = useState(false);
 
   // Tab 1: JSON
   const [jsonMode, setJsonMode] = useState<JsonViewMode>('format');
-  const [jsonInput, setJsonInput] = useState(DEFAULT_JSON_SAMPLE);
+  const [jsonInput, setJsonInput] = useState(() =>
+    readSessionDraft('dev:json', DEFAULT_JSON_SAMPLE),
+  );
   const [jsonIndent, setJsonIndent] = useState<2 | 4>(2);
   const [diffLeft, setDiffLeft] = useState(DEFAULT_DIFF_LEFT);
   const [diffRight, setDiffRight] = useState(DEFAULT_DIFF_RIGHT);
 
   // Tab 2: JWT
-  const [jwtInput, setJwtInput] = useState(() => buildSampleJwt());
+  const [jwtInput, setJwtInput] = useState(() =>
+    readSessionDraft('dev:jwt', buildSampleJwt()),
+  );
 
   // Tab 3: Time & Encoding
   const [unixInput, setUnixInput] = useState(() => String(Math.floor(Date.now() / 1000)));
@@ -464,12 +536,19 @@ export default function DevWorkbenchTool() {
   }, []);
 
   useEffect(() => {
-    if (clockPaused) return;
     if (activeTab !== 'time' && activeTab !== 'jwt') return;
     setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
     return () => window.clearInterval(timer);
-  }, [activeTab, clockPaused]);
+  }, [activeTab]);
+
+  useEffect(() => {
+    writeSessionDraft('dev:json', jsonInput);
+  }, [jsonInput]);
+
+  useEffect(() => {
+    writeSessionDraft('dev:jwt', jwtInput);
+  }, [jwtInput]);
 
   const handleCopy = useCallback(async (key: string, value: string) => {
     const ok = await copyTextSafe(value);
@@ -845,12 +924,6 @@ export default function DevWorkbenchTool() {
     regex: <Regex className="h-3.5 w-3.5" aria-hidden="true" />,
     hash: <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />,
   };
-
-  const nowDate = new Date(nowMs);
-  const nowSecStr = String(Math.floor(nowMs / 1000));
-  const nowMsStr = String(nowMs);
-  const nowIsoStr = nowDate.toISOString();
-  const nowShanghaiStr = formatShanghaiTime(nowDate);
 
   return (
     <div className="space-y-5">
@@ -1327,51 +1400,8 @@ export default function DevWorkbenchTool() {
       {/* ==================== TAB 3: TIME & ENCODING ==================== */}
       {activeTab === 'time' && (
         <div className="space-y-5">
-          {/* Live Clock Strip */}
-          <section className="rounded-[24px] border border-hairline bg-paper p-4 sm:p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="m-0 text-[14px] font-medium text-ink">实时系统时钟</h3>
-              <button
-                type="button"
-                onClick={() => setClockPaused((p) => !p)}
-                className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink transition-colors hover:bg-surface-hover"
-              >
-                {clockPaused ? (
-                  <>
-                    <Play className="h-3 w-3" aria-hidden="true" />
-                    <span>继续走时</span>
-                  </>
-                ) : (
-                  <>
-                    <Pause className="h-3 w-3" aria-hidden="true" />
-                    <span>暂停读数</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {[
-                { key: 'clock-sec', label: 'Unix 秒 (10 位)', value: nowSecStr },
-                { key: 'clock-ms', label: 'Unix 毫秒 (13 位)', value: nowMsStr },
-                { key: 'clock-iso', label: 'ISO-8601 (UTC)', value: nowIsoStr },
-                { key: 'clock-sh', label: '北京时间 (Asia/Shanghai)', value: nowShanghaiStr },
-              ].map((item) => (
-                <div
-                  key={item.key}
-                  className="flex flex-col justify-between gap-2 rounded-[16px] border border-hairline bg-surface px-3.5 py-3"
-                >
-                  <div>
-                    <div className="text-[11.5px] text-ink-muted">{item.label}</div>
-                    <div className="tabular-nums-mono mt-1 break-all text-[13.5px] font-medium text-ink">
-                      {item.value}
-                    </div>
-                  </div>
-                  <div className="flex justify-end">{renderCopyButton(item.key, item.value)}</div>
-                </div>
-              ))}
-            </div>
-          </section>
+          {/* Isolated 1Hz Live Clock Strip */}
+          <LiveClockSection renderCopyButton={renderCopyButton} />
 
           {/* Bidirectional Unix <-> Date */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">

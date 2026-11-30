@@ -130,12 +130,12 @@ flowchart LR
 | 层级 | 推荐选型 | 说明 |
 | :--- | :--- | :--- |
 | **前端工程** | **Vite 6 + React 19 + TypeScript** | 构建秒级、无 SSR/静态导出水合坑、天然按路由拆包懒加载（MapLibre、WebGL、Stellarium 独立 chunk，首屏极轻）。 |
-| **样式与动效** | **Tailwind CSS v4 + CSS Modules + Motion + 原生 View Transitions / CSS Scroll-Driven** | 清晰 Design Tokens，杜绝单文件巨型 CSS。 |
+| **样式与动效** | **Tailwind CSS v4 + CSS Modules + 原生 View Transitions / CSS Scroll-Driven** | 清晰 Design Tokens，杜绝单文件巨型 CSS。 |
 | **WebGL 粒子** | **OGL（~8KB gzip）或轻量化 Three.js 自定义 GLSL Shader** | 优先 OGL，体积极小、零冗余、轻松跑满 60–120fps 高密度 Bokeh 粒子场。 |
 | **地图引擎** | **MapLibre GL JS** | 支持 2.5D 倾斜视角、丝滑飞行相机、自定义日/夜风格与离线矢量兜底。 |
 | **后端 API** | **Hono + `@cloudflare/vite-plugin`** | Cloudflare 官方首推；`npm run dev` 本地直接模拟真实 D1 与 R2，一套代码无缝部署线上。 |
 | **认证与安全** | **单人管理员口令 + PBKDF2/WebCrypto + HttpOnly SameSite Cookie + CSRF** | 延续 `aaa` 安全边界；公开 API 仅吐出显式公开的旅程，私有媒体不走公开桶。 |
-| **费用保护** | **D1 原子硬预算熔断** | 实现于 `src/server/middleware/cost-limits.ts`：累计上传上限 2 GiB、月 API 20,000 次、R2 A 类 10,000 次、B 类 100,000 次，超额前直接拒绝，配合 \$0.01 USD 账单预警确保零意外扣费。 |
+| **费用保护** | **D1 原子硬预算熔断** | 实现于 `src/server/middleware/cost-limits.ts`：累计上传上限 2 GiB、月 API 200,000 次、R2 A 类 10,000 次、B 类 100,000 次，超额前直接拒绝，配合 \$0.01 USD 账单预警确保零意外扣费。 |
 
 ---
 

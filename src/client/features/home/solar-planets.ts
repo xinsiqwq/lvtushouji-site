@@ -88,7 +88,7 @@ export const SOLAR_PLANETS: readonly SolarPlanetSpec[] = [
     initialAngle: -0.18,
     orbitSpeed: 0.092,
     spinSpeed: -0.05,
-    axialTilt: 0.05,
+    axialTilt: 3.096, // 177.4° retrograde obliquity
     orbitInclination: 0.035,
     eccentricity: 0.01,
     hitScale: 1.9,

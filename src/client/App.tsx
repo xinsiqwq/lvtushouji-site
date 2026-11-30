@@ -12,13 +12,17 @@ import { flushSync } from 'react-dom';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { TopNav } from './components/TopNav';
 import { RouterContext, type RouteState } from './lib/router';
-import AtlasPage from './features/atlas/AtlasPage';
 import HomePage from './features/home/HomePage';
-import ObservatoryPage from './features/observatory/ObservatoryPage';
-import VaultPage from './features/vault/VaultPage';
+import {
+  AMBIENCE_ACTIVATED_EVENT,
+  hasAmbienceActivated,
+} from './features/toolkit/ambience-events';
 
 export { RouterContext, useRouter } from './lib/router';
 
+const AtlasPage = lazy(() => import('./features/atlas/AtlasPage'));
+const ObservatoryPage = lazy(() => import('./features/observatory/ObservatoryPage'));
+const VaultPage = lazy(() => import('./features/vault/VaultPage'));
 const AdminPage = lazy(() => import('./features/admin/AdminPage'));
 const ProjectsPage = lazy(() => import('./features/projects/ProjectsPage'));
 const GalleryPage = lazy(() => import('./features/gallery/GalleryPage'));
@@ -238,15 +242,60 @@ function routeOrder(pathname: string, hash: string): number {
   }
 }
 
+function resolveDocumentTitle(pathname: string): string {
+  switch (pathname) {
+    case '/':
+    case '/labs':
+      return '旅途手记 · 把走过的山海与夜空收进一册';
+    case '/atlas':
+      return '旅图 · 旅途手记';
+    case '/gallery':
+      return '暗房影集 · 旅途手记';
+    case '/observatory':
+      return '观星台 · 旅途手记';
+    case '/projects':
+      return '作品展柜 · 旅途手记';
+    case '/toolkit':
+    case '/tools':
+      return '实用工具台 · 旅途手记';
+    case '/arcade':
+    case '/arena':
+      return '火星游乐竞技场 · 旅途手记';
+    case '/arcade/arena':
+      return '沙暴行动 SANDSTORM · 旅途手记';
+    case '/vault':
+      return '文件密匣 · 旅途手记';
+    case '/admin':
+      return '整理台 · 旅途手记';
+    default:
+      if (pathname.startsWith('/explore/')) {
+        return '实时星历 · 旅途手记';
+      }
+      return '页面未找到 · 旅途手记';
+  }
+}
+
 export default function App() {
   const [route, setRoute] = useState<RouteState>(() => readLocation());
   const [initialHash] = useState(() => route.hash);
   const [navIntent, setNavIntent] = useState<NavigationIntent | null>(null);
+  const [ambienceMounted, setAmbienceMounted] = useState(() => hasAmbienceActivated());
   const navSeqRef = useRef(0);
   const routeOrderRef = useRef(routeOrder(route.pathname, route.hash));
 
   useEffect(() => {
+    if (ambienceMounted) return;
+    const onActivate = () => setAmbienceMounted(true);
+    window.addEventListener(AMBIENCE_ACTIVATED_EVENT, onActivate);
+    if (hasAmbienceActivated()) setAmbienceMounted(true);
+    return () => window.removeEventListener(AMBIENCE_ACTIVATED_EVENT, onActivate);
+  }, [ambienceMounted]);
+
+  useEffect(() => {
     routeOrderRef.current = routeOrder(route.pathname, route.hash);
+    if (typeof document !== 'undefined') {
+      document.title = resolveDocumentTitle(route.pathname);
+    }
   }, [route.hash, route.pathname]);
 
   useEffect(() => {
@@ -311,7 +360,11 @@ export default function App() {
         nextState.pathname === route.pathname &&
         (nextState.pathname === '/toolkit' ||
           nextState.pathname === '/arcade' ||
-          nextState.pathname === '/arcade/arena') &&
+          nextState.pathname === '/arcade/arena' ||
+          nextState.pathname === '/atlas' ||
+          nextState.pathname === '/observatory' ||
+          nextState.pathname === '/gallery' ||
+          nextState.pathname === '/admin') &&
         opts?.replace
       ) {
         window.history.replaceState(null, '', finalUrl);
@@ -425,12 +478,19 @@ export default function App() {
   const routeKey =
     route.pathname === '/toolkit' ||
     route.pathname === '/arcade' ||
-    route.pathname === '/arcade/arena'
+    route.pathname === '/arcade/arena' ||
+    route.pathname === '/atlas' ||
+    route.pathname === '/observatory' ||
+    route.pathname === '/gallery' ||
+    route.pathname === '/admin'
       ? route.pathname
       : `${route.pathname}${route.search}`;
 
   return (
     <RouterContext.Provider value={routerValue}>
+      <a href="#main-content" className="skip-link">
+        跳到正文
+      </a>
       <div className="min-h-dvh flex flex-col">
         <TopNav />
         <main id="main-content" tabIndex={-1} className="page-transition-shell flex-1">
@@ -442,7 +502,7 @@ export default function App() {
             </Suspense>
           </ErrorBoundary>
         </main>
-        {route.pathname !== '/arcade/arena' && (
+        {ambienceMounted && route.pathname !== '/arcade/arena' && (
           <Suspense fallback={null}>
             <AmbienceDock />
           </Suspense>

@@ -894,14 +894,26 @@ export default function Cosmos2048Game({
     playSound(arcadeSfx.click);
   }, [playSound]);
 
-  // Keyboard shortcuts
+  const boardRef = useRef<HTMLDivElement | null>(null);
+
+  // Keyboard shortcuts (scoped to focused/interacted board so Arrow keys never hijack page scroll on arrival)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isEditableElement(document.activeElement)) return;
       const current = gameRef.current;
 
+      const boardEl = boardRef.current;
+      const activeEl = document.activeElement;
+      const boardFocused = Boolean(boardEl && activeEl && boardEl.contains(activeEl));
+      const externalControlFocused =
+        !boardFocused &&
+        activeEl instanceof HTMLElement &&
+        (activeEl.tagName === 'BUTTON' ||
+          activeEl.tagName === 'A' ||
+          activeEl.tagName === 'SELECT');
+
       if ((e.code === 'KeyZ' || e.code === 'KeyU') && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (current.undoSnapshot) {
+        if (current.undoSnapshot && (boardFocused || current.moves > 0)) {
           e.preventDefault();
           handleUndo();
         }
@@ -927,6 +939,10 @@ export default function Cosmos2048Game({
       }
 
       if (dir) {
+        // Require board focus (or active session with moves > 0 and no external control focused) for Arrow keys
+        if (isArrow && (!boardFocused && (current.moves === 0 || externalControlFocused))) {
+          return;
+        }
         if (isArrow) {
           e.preventDefault();
         }
@@ -1148,7 +1164,10 @@ export default function Cosmos2048Game({
       {/* 4x4 Celestial Evolution Board */}
       <div className="mx-auto w-full max-w-[404px]">
         <div
-          className="relative aspect-square w-full select-none rounded-2xl border border-hairline-strong p-2.5 shadow-[inset_0_1px_2px_rgba(0,0,0,0.08)] sm:p-3"
+          ref={boardRef}
+          tabIndex={0}
+          onPointerDown={() => boardRef.current?.focus({ preventScroll: true })}
+          className="relative aspect-square w-full select-none rounded-2xl border border-hairline-strong p-2.5 shadow-[inset_0_1px_2px_rgba(0,0,0,0.08)] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:p-3"
           style={{
             backgroundColor: isDark ? '#121418' : '#e4eaf2',
             touchAction: 'none',

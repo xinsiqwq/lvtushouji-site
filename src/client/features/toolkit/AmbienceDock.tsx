@@ -1,5 +1,5 @@
-import type { MouseEvent } from 'react';
-import { ArrowUpRight, Pause, Square, Volume2, VolumeX } from 'lucide-react';
+import { useState, type MouseEvent } from 'react';
+import { ArrowUpRight, Pause, Play, Volume2, X } from 'lucide-react';
 import { useRouter } from '../../lib/router';
 import {
   formatCountdown,
@@ -8,24 +8,34 @@ import {
   pauseAudio,
   pauseTimer,
   resetTimer,
+  startTimer,
   stopAll,
+  togglePlayAll,
   useAmbienceState,
 } from './ambience-audio';
 
 export function AmbienceDock() {
   const state = useAmbienceState();
-  const { pathname, navigate } = useRouter();
+  const { pathname, search, navigate } = useRouter();
+  const [pausedFromDock, setPausedFromDock] = useState(false);
 
   const onToolkit = pathname === '/toolkit' || pathname.startsWith('/toolkit/');
-  const timerRunning = state.timerStatus === 'running';
-  const audioPlaying = state.isPlaying;
+  const activeTool = onToolkit ? new URLSearchParams(search).get('tool') : null;
+  const onFocusTool = onToolkit && activeTool === 'focus';
 
-  // CRITICAL INVARIANT: render zero DOM nodes when idle or already on /toolkit
-  if (onToolkit || (!audioPlaying && !timerRunning)) {
+  const timerRunning = state.timerStatus === 'running';
+  const timerPaused = state.timerStatus === 'paused';
+  const audioPlaying = state.isPlaying;
+  const activeLabels = getActiveTrackLabels(state);
+  const hasEnabledTracks = activeLabels.length > 0;
+  const isActive = audioPlaying || timerRunning;
+  const isPausedHold = !isActive && (timerPaused || (pausedFromDock && hasEnabledTracks));
+
+  // Hide only when already on the Focus Ambience panel itself, or completely idle & dismissed
+  if (onFocusTool || (!isActive && !isPausedHold)) {
     return null;
   }
 
-  const activeLabels = getActiveTrackLabels(state);
   const soundLabel =
     activeLabels.length === 0
       ? '环境白噪音'
@@ -33,31 +43,33 @@ export function AmbienceDock() {
         ? activeLabels[0]!
         : `${activeLabels[0]!} +${activeLabels.length - 1}`;
 
-  const pauseLabel =
-    timerRunning && audioPlaying
-      ? '暂停计时与声音'
-      : timerRunning
-        ? '暂停专注计时'
-        : '暂停环境白噪音';
-
-  const handlePause = () => {
-    if (timerRunning) {
-      pauseTimer();
-    }
-    if (audioPlaying) {
-      pauseAudio();
-    }
-  };
-
-  const handleStopOrMute = () => {
-    if (audioPlaying) {
-      stopAll();
+  const handlePauseOrResume = () => {
+    if (isActive) {
+      if (timerRunning) pauseTimer();
+      if (audioPlaying) pauseAudio();
+      setPausedFromDock(true);
       return;
     }
-    if (timerRunning) {
+    setPausedFromDock(false);
+    if (timerPaused) startTimer();
+    if (hasEnabledTracks && !audioPlaying) togglePlayAll();
+  };
+
+  const handleCloseAll = () => {
+    setPausedFromDock(false);
+    stopAll();
+    if (state.timerStatus !== 'idle') {
       resetTimer();
     }
   };
+
+  const toggleLabel = isActive
+    ? timerRunning && audioPlaying
+      ? '暂停计时与声音'
+      : timerRunning
+        ? '暂停专注计时'
+        : '暂停环境白噪音'
+    : '继续计时与声音';
 
   const handleOpenFocus = (event: MouseEvent<HTMLAnchorElement>) => {
     if (
@@ -74,13 +86,18 @@ export function AmbienceDock() {
     navigate('/toolkit?tool=focus');
   };
 
-  const indicatorTone =
-    timerRunning && state.timerMode !== 'focus' ? 'bg-postmark' : 'bg-accent';
+  const showTimer = timerRunning || timerPaused;
+  const showAudio = audioPlaying || (isPausedHold && hasEnabledTracks);
+  const indicatorTone = !isActive
+    ? 'bg-ink-muted/60'
+    : timerRunning && state.timerMode !== 'focus'
+      ? 'bg-postmark'
+      : 'bg-accent';
 
   return (
     <aside
       aria-label="专注计时与环境音伴随浮窗"
-      data-ambience-dock="active"
+      data-ambience-dock={isActive ? 'active' : 'paused'}
       className="fixed right-4 bottom-4 z-30 flex max-w-[calc(100vw-2rem)] items-center gap-1.5 rounded-full border border-hairline-strong bg-surface/92 px-2.5 py-1.5 text-ink shadow-[0_8px_28px_rgba(0,0,0,0.16)] backdrop-blur-md"
     >
       <a
@@ -94,10 +111,10 @@ export function AmbienceDock() {
           className={`h-2 w-2 shrink-0 rounded-full ${indicatorTone}`}
         />
 
-        {timerRunning && (
+        {showTimer && (
           <span className="flex shrink-0 items-center gap-1.5">
             <span className="text-[12px] text-ink-muted">
-              {MODE_LABELS[state.timerMode]}
+              {timerPaused ? '已暂停' : MODE_LABELS[state.timerMode]}
             </span>
             <span className="tabular-nums-mono text-[13.5px] font-medium text-ink">
               {formatCountdown(state.remainingSeconds)}
@@ -105,13 +122,16 @@ export function AmbienceDock() {
           </span>
         )}
 
-        {timerRunning && audioPlaying && (
+        {showTimer && showAudio && (
           <span aria-hidden="true" className="h-3 w-px shrink-0 bg-hairline-strong" />
         )}
 
-        {audioPlaying && (
+        {showAudio && (
           <span className="flex min-w-0 items-center gap-1 text-[12.5px] text-ink-muted">
-            <Volume2 className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+            <Volume2
+              className={`h-3.5 w-3.5 shrink-0 ${audioPlaying ? 'text-accent' : 'text-ink-muted'}`}
+              aria-hidden="true"
+            />
             <span className="max-w-[116px] truncate sm:max-w-[152px]">{soundLabel}</span>
           </span>
         )}
@@ -124,26 +144,26 @@ export function AmbienceDock() {
       <div className="flex shrink-0 items-center gap-1">
         <button
           type="button"
-          onClick={handlePause}
-          aria-label={pauseLabel}
-          title={pauseLabel}
+          onClick={handlePauseOrResume}
+          aria-label={toggleLabel}
+          title={toggleLabel}
           className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-hairline bg-paper text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover"
         >
-          <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+          {isActive ? (
+            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
         </button>
 
         <button
           type="button"
-          onClick={handleStopOrMute}
-          aria-label={audioPlaying ? '静音并停止环境音' : '停止并重置计时'}
-          title={audioPlaying ? '静音并停止环境音' : '停止并重置计时'}
+          onClick={handleCloseAll}
+          aria-label="关闭并停止伴随浮窗"
+          title="关闭并停止伴随浮窗"
           className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-hairline bg-transparent text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-hover hover:text-ink"
         >
-          {audioPlaying ? (
-            <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
-          ) : (
-            <Square className="h-3 w-3" aria-hidden="true" />
-          )}
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
     </aside>

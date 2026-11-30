@@ -17,6 +17,7 @@ type ProjectsAdminPanelProps = {
   onRefresh: () => Promise<void>;
   onStatus: (msg: string) => void;
   onError: (msg: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 };
 
 const MAX_SHOWCASE_FRAMES = 6;
@@ -63,6 +64,7 @@ export function ProjectsAdminPanel({
   onRefresh,
   onStatus,
   onError,
+  onDirtyChange,
 }: ProjectsAdminPanelProps) {
   const [projects, setProjects] = useState<ProjectItem[]>(() => snapshot.projects ?? []);
   const [editing, setEditing] = useState<ProjectItem>(() =>
@@ -113,6 +115,49 @@ export function ProjectsAdminPanel({
     () => snapshot.library.media.filter((m) => m.confirmed && m.lat !== null && m.lng !== null),
     [snapshot.library.media],
   );
+
+  // Track which confirmed media only appears in private journeys (or no public journey)
+  const publicMediaIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const j of snapshot.library.journeys) {
+      if (j.visibility !== 'public') continue;
+      if (j.coverId) set.add(j.coverId);
+      for (const s of j.stops) {
+        for (const mid of s.mediaIds) set.add(mid);
+      }
+    }
+    return set;
+  }, [snapshot.library.journeys]);
+
+  const isEditorDirty = useMemo(() => {
+    const savedProj = projects.find((p) => p.id === editing.id);
+    const projDirty = savedProj
+      ? savedProj.title !== editing.title ||
+        savedProj.summary !== editing.summary ||
+        savedProj.subtitle !== editing.subtitle ||
+        savedProj.version !== editing.version ||
+        savedProj.status !== editing.status
+      : Boolean(editing.title.trim() || editing.summary.trim());
+    const settingsDirty =
+      siteTitle !== snapshot.settings.title ||
+      siteTagline !== snapshot.settings.tagline ||
+      JSON.stringify(showcaseFrames) !== JSON.stringify(snapshot.settings.homeShowcase ?? []);
+    return projDirty || settingsDirty;
+  }, [editing, projects, showcaseFrames, siteTagline, siteTitle, snapshot.settings]);
+
+  useEffect(() => {
+    onDirtyChange?.(isEditorDirty);
+    if (!isEditorDirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      onDirtyChange?.(false);
+    };
+  }, [isEditorDirty, onDirtyChange]);
 
   // Map mediaId -> stop name for auto-filling place label when picking library photos
   const mediaPlaceMap = useMemo(() => {
@@ -268,6 +313,12 @@ export function ProjectsAdminPanel({
       onError(`首页山海精选展台最多配置 ${MAX_SHOWCASE_FRAMES} 幅画作。`);
       return;
     }
+    if (!publicMediaIdSet.has(media.id) && typeof window !== 'undefined') {
+      const ok = window.confirm(
+        `照片「${media.name}」目前不属于任何公开旅程（私密来源）。选入「首页山海精选展台」并保存后，该预览图将对所有公开访客可见。确认继续选入吗？`,
+      );
+      if (!ok) return;
+    }
     const coords =
       media.lat !== null && media.lng !== null ? formatCoordsCompact(media.lat, media.lng) : '';
     const frame: HomeShowcaseFrame = {
@@ -291,7 +342,7 @@ export function ProjectsAdminPanel({
     }
     const frame: HomeShowcaseFrame = {
       id: `frame_${Date.now().toString(36)}`,
-      src: '/demo/mountain.jpg',
+      src: '/demo/mountain.webp',
       alt: '山海精选画幅',
       place: '川西高地',
       coords: '30.06°N · 101.96°E',
@@ -905,6 +956,7 @@ export function ProjectsAdminPanel({
             <div className="mt-2.5 flex flex-wrap gap-2">
               {confirmedMedia.map((m) => {
                 const alreadyAdded = showcaseFrames.some((f) => f.mediaId === m.id);
+                const isPrivateSource = !publicMediaIdSet.has(m.id);
                 const disabled = alreadyAdded || showcaseFrames.length >= MAX_SHOWCASE_FRAMES;
                 return (
                   <button
@@ -925,10 +977,15 @@ export function ProjectsAdminPanel({
                       loading="lazy"
                       className="h-9 w-12 rounded-[8px] object-cover"
                     />
-                    <div className="min-w-0 max-w-[130px]">
+                    <div className="min-w-0 max-w-[140px]">
                       <div className="truncate text-[12px] font-medium text-ink">{m.name}</div>
-                      <div className="text-[11px] text-ink-muted">
-                        {alreadyAdded ? '已在展台' : '点击选入'}
+                      <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
+                        <span>{alreadyAdded ? '已在展台' : '点击选入'}</span>
+                        {isPrivateSource && (
+                          <span className="rounded-full bg-surface px-1.5 py-0 text-[10px] text-postmark">
+                            私密来源
+                          </span>
+                        )}
                       </div>
                     </div>
                   </button>

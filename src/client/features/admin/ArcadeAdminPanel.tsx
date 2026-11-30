@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { Crosshair, Radio, RefreshCw, RotateCcw, Trash2, Trophy, XCircle } from 'lucide-react';
 import type {
   ArcadeGameId,
@@ -128,6 +128,8 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
   const [arenaRefreshing, setArenaRefreshing] = useState(false);
   const [arenaDeletingId, setArenaDeletingId] = useState<string | null>(null);
   const [arenaClosingCode, setArenaClosingCode] = useState<string | null>(null);
+  const [confirmCloseCode, setConfirmCloseCode] = useState<string | null>(null);
+  const [expandedMatchId, setExpandedMatchId] = useState<string | null>(null);
   const [arenaConfirmReset, setArenaConfirmReset] = useState(false);
   const [arenaResetting, setArenaResetting] = useState(false);
   const [arenaNotice, setArenaNotice] = useState('');
@@ -689,7 +691,7 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
             <div className="min-w-0">
               <h2 className="m-0 flex items-center gap-2 text-[18px] font-semibold text-ink">
                 <Crosshair className="h-5 w-5 shrink-0 text-postmark" aria-hidden="true" />
-                <span>沙暴行动 · SANDSTORM v3.0（4 图 3D 战术射击）</span>
+                <span>沙暴行动 · SANDSTORM v3.1（5 图 3D 战术射击）</span>
               </h2>
               <p className="mt-1.5 mb-0 text-[13.5px] text-ink-muted">
                 实时检视 Cloudflare Durable Objects 64Hz 云端联机房间索引，并管理 D1 对局战报归档（自动保留最新 100 局）。
@@ -801,16 +803,39 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
                       <span className="truncate">
                         T {lobby.scoreRed} : {lobby.scoreBlue} CT · 房主 {lobby.hostName}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleCloseArenaRoom(lobby)}
-                        disabled={arenaClosingCode === lobby.code}
-                        aria-label={`强制关闭房间 ${lobby.code}`}
-                        className="inline-flex min-h-[26px] shrink-0 items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-postmark transition-colors hover:bg-surface-hover disabled:opacity-50"
-                      >
-                        <XCircle className="h-3 w-3" aria-hidden="true" />
-                        <span>{arenaClosingCode === lobby.code ? '关闭中…' : '关闭房间'}</span>
-                      </button>
+                      {confirmCloseCode === lobby.code ? (
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmCloseCode(null);
+                              void handleCloseArenaRoom(lobby);
+                            }}
+                            disabled={arenaClosingCode === lobby.code}
+                            className="inline-flex min-h-[26px] items-center rounded-full bg-postmark px-2.5 text-[11px] font-medium text-cta-text disabled:opacity-50"
+                          >
+                            确认关闭
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmCloseCode(null)}
+                            className="inline-flex min-h-[26px] items-center rounded-full border border-hairline bg-surface px-2 text-[11px] text-ink-muted"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCloseCode(lobby.code)}
+                          disabled={arenaClosingCode === lobby.code}
+                          aria-label={`强制关闭房间 ${lobby.code}`}
+                          className="inline-flex min-h-[26px] shrink-0 items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-postmark transition-colors hover:bg-surface-hover disabled:opacity-50"
+                        >
+                          <XCircle className="h-3 w-3" aria-hidden="true" />
+                          <span>{arenaClosingCode === lobby.code ? '关闭中…' : '关闭房间'}</span>
+                        </button>
+                      )}
                     </div>
                   </article>
                 ))}
@@ -897,65 +922,110 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
                   <tbody className="divide-y divide-hairline">
                     {arenaMatches.map((match) => {
                       const isDeleting = arenaDeletingId === match.id;
+                      const isExpanded = expandedMatchId === match.id;
+                      const hasPlayers = Array.isArray(match.players) && match.players.length > 0;
                       return (
-                        <tr key={match.id} className="transition-colors hover:bg-paper/70">
-                          <td className="py-3 pr-3 pl-2 whitespace-nowrap">
-                            <div className="flex items-center gap-1.5">
-                              <span className="rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11.5px] text-ink">
-                                {match.source === 'online' ? '联机' : '单人 AI'}
+                        <Fragment key={match.id}>
+                          <tr className="transition-colors hover:bg-paper/70">
+                            <td className="py-3 pr-3 pl-2 whitespace-nowrap">
+                              <div className="flex items-center gap-1.5">
+                                <span className="rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11.5px] text-ink">
+                                  {match.source === 'online' ? '联机' : '单人 AI'}
+                                </span>
+                                <span className="tabular-nums-mono text-[12.5px] font-medium text-ink">
+                                  {match.roomCode}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="px-3 py-3 whitespace-nowrap text-[12.5px] text-ink-muted">
+                              <div className="flex items-center gap-1.5">
+                                <span className="rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11px] text-ink">
+                                  {formatArenaMap(match.mapId)}
+                                </span>
+                                <span>{formatArenaMode(match.mode)}</span>
+                              </div>
+                            </td>
+                            <td className="px-3 py-3 whitespace-nowrap">
+                              <span className="tabular-nums-mono font-semibold text-ink">
+                                T {match.scoreRed} : {match.scoreBlue} CT
                               </span>
-                              <span className="tabular-nums-mono text-[12.5px] font-medium text-ink">
-                                {match.roomCode}
+                              <span className="ml-2 text-[12px] text-postmark">
+                                {formatArenaWinner(match.winnerTeam)}
                               </span>
-                            </div>
-                          </td>
-                          <td className="px-3 py-3 whitespace-nowrap text-[12.5px] text-ink-muted">
-                            <div className="flex items-center gap-1.5">
-                              <span className="rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11px] text-ink">
-                                {formatArenaMap(match.mapId)}
-                              </span>
-                              <span>{formatArenaMode(match.mode)}</span>
-                            </div>
-                          </td>
-                          <td className="px-3 py-3 whitespace-nowrap">
-                            <span className="tabular-nums-mono font-semibold text-ink">
-                              T {match.scoreRed} : {match.scoreBlue} CT
-                            </span>
-                            <span className="ml-2 text-[12px] text-postmark">
-                              {formatArenaWinner(match.winnerTeam)}
-                            </span>
-                          </td>
-                          <td className="px-3 py-3">
-                            <div className="font-medium text-ink">{match.mvpName}</div>
-                            <div className="tabular-nums-mono text-[11.5px] text-ink-muted">
-                              {match.mvpKills} 杀 / {match.mvpDeaths} 死 · 爆头 {match.mvpHeadshots}
-                            </div>
-                          </td>
-                          <td className="tabular-nums-mono px-3 py-3 text-[12px] whitespace-nowrap text-ink-muted">
-                            <div>
-                              {match.playerCount} 真人 · {match.botCount} Bot
-                            </div>
-                            <div>{formatArcadeDuration(match.durationMs)}</div>
-                          </td>
-                          <td className="tabular-nums-mono px-3 py-3 text-[12px] whitespace-nowrap text-ink-muted">
-                            {formatArcadeTimestamp(match.createdAt)}
-                          </td>
-                          <td className="tabular-nums-mono px-3 py-3 text-[12px] whitespace-nowrap text-ink-muted">
-                            {match.visitorPrefix || '—'}
-                          </td>
-                          <td className="py-3 pr-2 pl-3 text-right whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteArenaMatch(match)}
-                              disabled={isDeleting}
-                              aria-label={`删除房号 ${match.roomCode} 的沙暴行动战报`}
-                              className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-3 text-[12px] text-postmark transition-colors hover:bg-surface-hover disabled:opacity-50"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>{isDeleting ? '删除中…' : '删除'}</span>
-                            </button>
-                          </td>
-                        </tr>
+                            </td>
+                            <td className="px-3 py-3">
+                              <div className="font-medium text-ink">{match.mvpName}</div>
+                              <div className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                                {match.mvpKills} 杀 / {match.mvpDeaths} 死 · 爆头 {match.mvpHeadshots}
+                              </div>
+                            </td>
+                            <td className="tabular-nums-mono px-3 py-3 text-[12px] whitespace-nowrap text-ink-muted">
+                              <div>
+                                {match.playerCount} 真人 · {match.botCount} Bot
+                              </div>
+                              <div>{formatArcadeDuration(match.durationMs)}</div>
+                            </td>
+                            <td className="tabular-nums-mono px-3 py-3 text-[12px] whitespace-nowrap text-ink-muted">
+                              {formatArcadeTimestamp(match.createdAt)}
+                            </td>
+                            <td className="tabular-nums-mono px-3 py-3 text-[12px] whitespace-nowrap text-ink-muted">
+                              {match.visitorPrefix || '—'}
+                            </td>
+                            <td className="py-3 pr-2 pl-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                {hasPlayers && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedMatchId((prev) => (prev === match.id ? null : match.id))
+                                    }
+                                    aria-expanded={isExpanded}
+                                    className="inline-flex min-h-[30px] items-center rounded-full border border-hairline bg-paper px-2.5 text-[12px] text-ink transition-colors hover:bg-surface-hover"
+                                  >
+                                    {isExpanded ? '收起' : '战绩'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteArenaMatch(match)}
+                                  disabled={isDeleting}
+                                  aria-label={`删除房号 ${match.roomCode} 的沙暴行动战报`}
+                                  className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-3 text-[12px] text-postmark transition-colors hover:bg-surface-hover disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>{isDeleting ? '删除中…' : '删除'}</span>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                          {isExpanded && hasPlayers && (
+                            <tr className="bg-paper/60">
+                              <td colSpan={8} className="px-4 py-3">
+                                <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                                  {match.players.map((pl, pIdx) => (
+                                    <div
+                                      key={`${match.id}-p-${pIdx}`}
+                                      className="flex items-center justify-between gap-2 rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-[12px]"
+                                    >
+                                      <span className="min-w-0 truncate text-ink">
+                                        <span className="tabular-nums-mono mr-1.5 text-[10.5px] text-ink-muted">
+                                          [{pl.team}]
+                                        </span>
+                                        {pl.name}
+                                        {pl.isBot && (
+                                          <span className="ml-1 text-[10.5px] text-ink-muted">BOT</span>
+                                        )}
+                                      </span>
+                                      <span className="tabular-nums-mono shrink-0 text-[11.5px] text-ink-muted">
+                                        {pl.kills}/{pl.deaths} · HS {pl.headshots} · {pl.damage} dmg
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       );
                     })}
                   </tbody>

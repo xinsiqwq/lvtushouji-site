@@ -12,6 +12,7 @@ import {
 import { formatDay } from '../../../shared/dates';
 import type { ProjectItem, ProjectLink } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
 
@@ -47,21 +48,30 @@ export default function ProjectsPage() {
   const cardHandlers = createCardPointerHandlers();
   const magneticHandlers = createMagneticHandlers(4);
 
-  const loadProjects = useCallback(async () => {
-    setLoading(true);
+  const loadProjects = useCallback(async (forceRefresh = false) => {
+    const cached = !forceRefresh
+      ? getCachedSnapshot<{ projects?: ProjectItem[] }>('/api/projects')
+      : null;
+    if (cached && Array.isArray(cached.projects)) {
+      setProjects(cached.projects);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     setError('');
     try {
-      const res = await fetch('/api/projects', {
-        cache: 'no-store',
-        credentials: 'same-origin',
+      const data = await fetchCachedJson<{ projects?: ProjectItem[] }>('/api/projects', {
+        forceRefresh,
+        onRevalidated: (fresh) => {
+          const list = (fresh as { projects?: ProjectItem[] })?.projects;
+          if (Array.isArray(list)) setProjects(list);
+        },
       });
-      if (!res.ok) {
-        throw new Error(`无法读取展柜记录（${res.status}）`);
-      }
-      const data = (await res.json()) as { projects?: ProjectItem[] };
       setProjects(Array.isArray(data.projects) ? data.projects : []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '作品展柜暂时无法展开，请稍后重试。');
+      if (!cached) {
+        setError(err instanceof Error ? err.message : '作品展柜暂时无法展开，请稍后重试。');
+      }
     } finally {
       setLoading(false);
     }

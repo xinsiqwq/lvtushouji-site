@@ -247,6 +247,7 @@ interface WatermarkRenderParams {
   spacingFactor: number; // 1.0..2.6
   colorHex: string;
   maxEdge: number; // 0 for full resolution
+  fillBackground?: string;
 }
 
 function renderWatermarkedCanvas(canvas: HTMLCanvasElement, params: WatermarkRenderParams): void {
@@ -264,6 +265,10 @@ function renderWatermarkedCanvas(canvas: HTMLCanvasElement, params: WatermarkRen
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
+  if (params.fillBackground) {
+    ctx.fillStyle = params.fillBackground;
+    ctx.fillRect(0, 0, w, h);
+  }
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(params.img, 0, 0, w, h);
@@ -592,6 +597,7 @@ export default function WatermarkPdfTool() {
         spacingFactor,
         colorHex: activeToneHex,
         maxEdge: 0,
+        fillBackground: mime === 'image/jpeg' ? '#FFFFFF' : undefined,
       });
 
       const blob = await new Promise<Blob>((resolve, reject) => {
@@ -671,8 +677,8 @@ export default function WatermarkPdfTool() {
     setStitchError('');
     setStitchNotice('');
     const samples = [
-      { url: '/demo/mountain.jpg', name: '01-mountain.jpg' },
-      { url: '/demo/lake.jpg', name: '02-lake.jpg' },
+      { url: '/demo/mountain.webp', name: '01-mountain.webp' },
+      { url: '/demo/lake.webp', name: '02-lake.webp' },
     ];
     try {
       const loaded: StitchImageItem[] = [];
@@ -802,7 +808,7 @@ export default function WatermarkPdfTool() {
         pageMode: pdfPageMode,
         marginPt: pdfPageMode === 'fit-image' ? 0 : 28,
         backgroundRgb: bgDef.rgb,
-        title: `Merged ${pages.length} Pages`,
+        title: `旅途手记离线文档 (${pages.length} 页)`,
       });
 
       const stamp = todayDashDate().replaceAll('-', '');

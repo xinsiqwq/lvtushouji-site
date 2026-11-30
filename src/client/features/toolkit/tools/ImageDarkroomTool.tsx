@@ -111,7 +111,7 @@ const SAMPLE_PHOTOS: ReadonlyArray<{
 }> = [
   {
     label: '雪山晨雾',
-    url: '/demo/mountain.jpg',
+    url: '/demo/mountain.webp',
     filename: 'demo-mountain.jpg',
     place: '川西 · 折多山垭口',
     caption: '云影沿雪线缓慢退去，晨光落在冷峻的山脊与静止的空气里。',
@@ -121,7 +121,7 @@ const SAMPLE_PHOTOS: ReadonlyArray<{
   },
   {
     label: '高原湖泊',
-    url: '/demo/lake.jpg',
+    url: '/demo/lake.webp',
     filename: 'demo-lake.jpg',
     place: '新疆 · 赛里木湖畔',
     caption: '风停之前的十分钟，湖面把一整片低垂的云色完整收进水底。',
@@ -779,6 +779,23 @@ export default function ImageDarkroomTool() {
   const batchInputRef = useRef<HTMLInputElement | null>(null);
   const encodeGenRef = useRef<number>(0);
 
+async function runWithConcurrency<T>(
+  list: ReadonlyArray<T>,
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  const concurrency = Math.max(1, Math.min(limit, list.length));
+  let cursor = 0;
+  const runners = Array.from({ length: concurrency }, async () => {
+    while (cursor < list.length) {
+      const idx = cursor;
+      cursor += 1;
+      await worker(list[idx]!);
+    }
+  });
+  await Promise.all(runners);
+}
+
   const addBatchFiles = useCallback(
     async (fileList: File[]) => {
       const imageFiles = fileList.filter(
@@ -805,8 +822,7 @@ export default function ImageDarkroomTool() {
       const currentGen = encodeGenRef.current;
       const fmtDef = FORMAT_OPTIONS.find((f) => f.value === format) ?? FORMAT_OPTIONS[0];
 
-      await Promise.all(
-        newItems.map(async (entry) => {
+      await runWithConcurrency(newItems, 3, async (entry) => {
           const exif = await parseExifSafely(entry.file);
           try {
             const encoded = await encodeCleanImage(
@@ -854,8 +870,7 @@ export default function ImageDarkroomTool() {
               ),
             );
           }
-        }),
-      );
+      });
     },
     [format, maxEdge, quality, registerUrl, releaseUrl],
   );
@@ -874,8 +889,7 @@ export default function ImageDarkroomTool() {
       setItems((prev) => prev.map((it) => ({ ...it, status: 'processing', errorMsg: undefined })));
       const fmtDef = FORMAT_OPTIONS.find((f) => f.value === format) ?? FORMAT_OPTIONS[0];
 
-      void Promise.all(
-        snapshot.map(async (entry) => {
+      void runWithConcurrency(snapshot, 3, async (entry) => {
           try {
             const encoded = await encodeCleanImage(
               entry.file,
@@ -919,8 +933,7 @@ export default function ImageDarkroomTool() {
               ),
             );
           }
-        }),
-      );
+      });
     }, 160);
 
     return () => window.clearTimeout(timer);

@@ -4,6 +4,7 @@ import {
   Equator,
   EquatorFromVector,
   Horizon,
+  Illumination,
   Observer,
   RotateVector,
   Rotation_EQJ_EQD,
@@ -93,11 +94,17 @@ export default function BrightStarChart({ lat, lng, date, place }: BrightStarCha
     for (const { body, name, color } of solarBodies) {
       const eq = Equator(body, date, observer, true, true);
       const h = Horizon(date, observer, eq.ra, eq.dec, 'normal');
+      let mag = 0;
+      try {
+        mag = Number(Illumination(body, date).mag.toFixed(1));
+      } catch {
+        mag = body === Body.Sun ? -26.7 : body === Body.Moon ? -12 : 0;
+      }
       stars.push({
         name,
         azimuth: h.azimuth,
         altitude: h.altitude,
-        magnitude: body === Body.Sun ? -26.7 : body === Body.Moon ? -12 : 0,
+        magnitude: mag,
         color,
         planet: true,
         hasProperName: true,

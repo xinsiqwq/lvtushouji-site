@@ -99,7 +99,7 @@ const SAMPLE_PHOTOS: readonly SamplePhotoDef[] = [
   {
     id: 'mountain',
     label: '雪山',
-    url: '/demo/mountain.jpg',
+    url: '/demo/mountain.webp',
     fileName: 'mountain.jpg',
     place: '川西 · 折多山垭口',
     caption: '云影沿雪线缓慢退去，晨光落在冷峻的山脊与静止的空气里。',
@@ -109,7 +109,7 @@ const SAMPLE_PHOTOS: readonly SamplePhotoDef[] = [
   {
     id: 'lake',
     label: '高原湖',
-    url: '/demo/lake.jpg',
+    url: '/demo/lake.webp',
     fileName: 'lake.jpg',
     place: '新疆 · 赛里木湖畔',
     caption: '风停之前的十分钟，湖面把一整片低垂的云色完整收进水底。',
@@ -119,7 +119,7 @@ const SAMPLE_PHOTOS: readonly SamplePhotoDef[] = [
   {
     id: 'road',
     label: '荒原公路',
-    url: '/demo/road.jpg',
+    url: '/demo/road.webp',
     fileName: 'road.jpg',
     place: '青海 · 荒原公路',
     caption: '午后笔直的柏油路切开戈壁与远山，风把光影拉得很长。',
@@ -129,7 +129,7 @@ const SAMPLE_PHOTOS: readonly SamplePhotoDef[] = [
   {
     id: 'forest',
     label: '松林',
-    url: '/demo/forest.jpg',
+    url: '/demo/forest.webp',
     fileName: 'forest.jpg',
     place: '川西 · 云杉松林',
     caption: '潮湿空气渗进针叶间隙，林间光斑在湿润的苔藓上缓慢移动。',

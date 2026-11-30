@@ -123,6 +123,15 @@ class Ragdoll {
     }
   }
   dispose() {
+    if (this.root) {
+      const disposedSkeletons = new Set();
+      this.root.traverse((o) => {
+        if (o && o.isSkinnedMesh && o.skeleton && !disposedSkeletons.has(o.skeleton)) {
+          disposedSkeletons.add(o.skeleton);
+          if (typeof o.skeleton.dispose === 'function') o.skeleton.dispose();
+        }
+      });
+    }
     if (this.container.parent) this.container.parent.remove(this.container);
     if (this.root && this.root.parent) this.root.parent.remove(this.root);
   }
