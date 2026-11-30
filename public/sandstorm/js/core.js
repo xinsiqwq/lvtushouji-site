@@ -2,7 +2,7 @@
 // ======================================================================
 //  core.js —— 常量 / 数学工具 / 设置 / 输入
 // ======================================================================
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 
 const U = 0.0254;                 // 英寸 → 米（沿用经典 FPS 的英制单位制）
 const DEG = Math.PI / 180;
@@ -78,7 +78,7 @@ const DEFAULT_SETTINGS = {
   lowGrav: false, specFirstPerson: true,
   crossStyle: 'static', crossSize: 5, crossGap: 3, crossThick: 2, crossColor: '#3dff7f', crossDot: false, crossOutline: true, crossFollow: false,
   hitmarker: true,
-  vmFov: 68, vmX: 1, vmY: 1, vmZ: -1, vmBob: true, leftHand: false,
+  vmFov: 68, vmX: 1, vmY: 1, vmZ: -1, vmBob: true, camBob: 1.0, leftHand: false,
   volume: 0.7,
   quality: 'high', renderScale: 1.0, fov: 92, sharpness: 0.35, showFps: true, motionFx: true,
   skins: {},
@@ -124,6 +124,8 @@ const Settings = {
       this.data.rangeBest = normRangeBest(this.data.rangeBest);
       this.data.lowGrav = !!this.data.lowGrav;
       this.data.specFirstPerson = this.data.specFirstPerson !== false;
+      const cb = Number(this.data.camBob);
+      this.data.camBob = Number.isFinite(cb) ? clamp(cb, 0, 1.5) : DEFAULT_SETTINGS.camBob;
     } catch (e) { /* 隐私模式等 */ }
   },
   save() {
@@ -186,7 +188,9 @@ const Input = {
   onUnlock: null,
   onLock: null,
   onSoftPause: null,
+  onLockCooldown: null,
   cursorX: 0, cursorY: 0,  // 虚拟光标(购买菜单)
+  lastBuyEscT: -1e9,
 
   isTyping() {
     const el = document.activeElement;
@@ -210,8 +214,14 @@ const Input = {
       if (this.uiKeyHandler && this.uiKeyHandler(e, true)) { e.preventDefault(); return; }
       if (e.ctrlKey || e.code === 'ControlLeft' || e.code === 'ControlRight') this.lastCtrlT = performance.now();
       if (!this.isInteractive()) return;
-      if (e.code === 'Escape' && !(typeof HUD !== 'undefined' && HUD.buyOpen)) {
+      if (e.code === 'Escape') {
         e.preventDefault();
+        if (e.repeat) return;
+        if (typeof HUD !== 'undefined' && HUD.buyOpen) {
+          this.lastBuyEscT = performance.now();
+          HUD.closeBuy();
+          return;
+        }
         if (this.locked) this.unlock();
         else if (this.onSoftPause) this.onSoftPause();
         return;
@@ -286,16 +296,35 @@ const Input = {
         if (was && this.onUnlock) this.onUnlock();
       }
     });
+    document.addEventListener('fullscreenchange', () => {
+      const on = !!document.fullscreenElement && !!Settings.data.kbLock;
+      this.syncKeyboardLock(on);
+    });
     window.addEventListener('blur', () => { this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1; });
   },
 
   lastCtrlT: -1e9,
-  // 全屏 + Keyboard Lock：浏览器在全屏下才允许网页接管 Ctrl+W / Ctrl+D 等系统快捷键，
-  // 否则下蹲(Ctrl)+移动 会触发浏览器快捷键，导致失去指针锁定（表现为“自动按了 Esc”）
+  syncKeyboardLock(enable) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'sandstorm:kblock', enabled: !!enable }, location.origin);
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (!navigator.keyboard) return;
+      if (enable && document.fullscreenElement) {
+        if (navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});
+      } else if (!enable && navigator.keyboard.unlock) {
+        navigator.keyboard.unlock();
+      }
+    } catch (e) { /* 不支持 */ }
+  },
+  // 全屏 + Keyboard Lock：浏览器在全屏下才允许网页接管 Esc / Ctrl+W / Ctrl+D 等系统快捷键，
+  // 嵌入同源 iframe 时同时通知顶层页面执行 keyboard.lock()，避免短按 Esc 直接退出全屏
   fullscreen() {
-    if (!Settings.data.kbLock) return;
+    if (!Settings.data.kbLock) { this.syncKeyboardLock(false); return; }
     const el = document.documentElement;
-    const kb = () => { try { if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {}); } catch (e) { /* 不支持 */ } };
+    const kb = () => { this.syncKeyboardLock(true); };
     if (document.fullscreenElement) { kb(); return; }
     try {
       const p = el.requestFullscreen && el.requestFullscreen({ navigationUI: 'hide' });
@@ -303,21 +332,36 @@ const Input = {
     } catch (e) { /* 不支持全屏 */ }
   },
   exitFullscreen() {
-    try { if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); } catch (e) { /* ignore */ }
+    this.syncKeyboardLock(false);
     try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch (e) { /* ignore */ }
   },
   lock() {
     const c = this.canvas;
+    const handleLockErr = (err) => {
+      // Chromium 退出指针锁定后有 ~1.25s 冷却期会抛 SecurityError，不应降级为拖拽模式
+      if (err && err.name === 'SecurityError') {
+        if (this.onLockCooldown) this.onLockCooldown();
+        return;
+      }
+      if (this.onLockFail) this.onLockFail();
+    };
     try {
       const p = Settings.data.rawInput ? c.requestPointerLock({ unadjustedMovement: true }) : c.requestPointerLock();
       if (p && p.catch) {
-        p.catch(() => {
-          // 不支持原始输入时回退
-          try { const p2 = c.requestPointerLock(); if (p2 && p2.catch) p2.catch(() => { if (this.onLockFail) this.onLockFail(); }); } catch (e) { if (this.onLockFail) this.onLockFail(); }
+        p.catch((err) => {
+          if (err && err.name === 'SecurityError') { handleLockErr(err); return; }
+          // 不支持原始输入时回退标准指针锁定
+          try {
+            const p2 = c.requestPointerLock();
+            if (p2 && p2.catch) p2.catch(handleLockErr);
+          } catch (e) { handleLockErr(e); }
         });
       }
     } catch (e) {
-      try { c.requestPointerLock(); } catch (e2) { if (this.onLockFail) this.onLockFail(); }
+      try {
+        const p2 = c.requestPointerLock();
+        if (p2 && p2.catch) p2.catch(handleLockErr);
+      } catch (e2) { handleLockErr(e2); }
     }
     this.fullscreen();
   },

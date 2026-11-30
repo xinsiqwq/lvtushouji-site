@@ -92,7 +92,7 @@ function normalizeArenaMode(raw: unknown): ArenaGameMode {
 }
 
 function normalizeArenaMapId(raw: unknown): ArenaMapId {
-  return raw === 'frost' || raw === 'harbor' || raw === 'mars' ? raw : 'dust';
+  return raw === 'frost' || raw === 'harbor' || raw === 'mars' || raw === 'ship' ? raw : 'dust';
 }
 
 function mapSandstormWireMode(raw: unknown): ArenaGameMode | null {
@@ -104,7 +104,7 @@ function mapSandstormWireMode(raw: unknown): ArenaGameMode | null {
 }
 
 function mapSandstormWireMap(raw: unknown): ArenaMapId | null {
-  if (raw === 'dust' || raw === 'frost' || raw === 'harbor' || raw === 'mars') return raw;
+  if (raw === 'dust' || raw === 'frost' || raw === 'harbor' || raw === 'mars' || raw === 'ship') return raw;
   return null;
 }
 
@@ -240,9 +240,18 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private lastArchiveAt = 0;
   private scoreRed = 0;
   private scoreBlue = 0;
+  private socketAttachments = new Map<WebSocket, SandstormSocketAttachment>();
+  private hostWs: WebSocket | null = null;
+  private guestsByPid = new Map<number, WebSocket>();
+  private socketCacheHydrated = false;
 
   constructor(ctx: DurableObjectState, env: AppBindings) {
     super(ctx, env);
+    try {
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('__ping__', '__pong__'));
+    } catch {
+      /* Fallback if test runtime lacks WebSocketRequestResponsePair */
+    }
     this.ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS room_meta (
@@ -460,7 +469,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     );
   }
 
-  private readAttachment(ws: WebSocket): SandstormSocketAttachment | null {
+  private deserializeSocketAttachment(ws: WebSocket): SandstormSocketAttachment | null {
     try {
       const att = ws.deserializeAttachment();
       return isSandstormAttachment(att) ? att : null;
@@ -469,10 +478,83 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     }
   }
 
+  private ensureSocketCache(): void {
+    if (this.socketCacheHydrated) return;
+    this.socketAttachments.clear();
+    this.guestsByPid.clear();
+    this.hostWs = null;
+    const tagged = this.ctx.getWebSockets('sandstorm');
+    const rawList = tagged.length > 0 ? tagged : this.ctx.getWebSockets();
+    for (const ws of rawList) {
+      if (!isOpenSocket(ws)) continue;
+      const att = this.deserializeSocketAttachment(ws);
+      if (!att) continue;
+      this.socketAttachments.set(ws, att);
+      if (att.role === 'host') {
+        this.hostWs = ws;
+      } else if (att.role === 'guest') {
+        this.guestsByPid.set(att.pid, ws);
+      }
+    }
+    this.socketCacheHydrated = true;
+  }
+
+  private setSocketAttachment(ws: WebSocket, att: SandstormSocketAttachment): void {
+    this.ensureSocketCache();
+    const prev = this.socketAttachments.get(ws);
+    if (prev) {
+      if (this.hostWs === ws) this.hostWs = null;
+      if (this.guestsByPid.get(prev.pid) === ws) this.guestsByPid.delete(prev.pid);
+    }
+    ws.serializeAttachment(att);
+    this.socketAttachments.set(ws, att);
+    if (att.role === 'host') {
+      this.hostWs = ws;
+    } else if (att.role === 'guest') {
+      this.guestsByPid.set(att.pid, ws);
+    }
+  }
+
+  private evictSocket(ws: WebSocket): void {
+    const prev = this.socketAttachments.get(ws);
+    this.socketAttachments.delete(ws);
+    if (this.hostWs === ws) this.hostWs = null;
+    if (prev && this.guestsByPid.get(prev.pid) === ws) {
+      this.guestsByPid.delete(prev.pid);
+    }
+  }
+
+  private clearSocketCache(): void {
+    this.socketAttachments.clear();
+    this.guestsByPid.clear();
+    this.hostWs = null;
+    this.socketCacheHydrated = true;
+  }
+
+  private readAttachment(ws: WebSocket): SandstormSocketAttachment | null {
+    this.ensureSocketCache();
+    const cached = this.socketAttachments.get(ws);
+    if (cached) return cached;
+    const att = this.deserializeSocketAttachment(ws);
+    if (att && isOpenSocket(ws)) {
+      this.socketAttachments.set(ws, att);
+      if (att.role === 'host') this.hostWs = ws;
+      else if (att.role === 'guest') this.guestsByPid.set(att.pid, ws);
+    }
+    return att;
+  }
+
   private getOpenSandstormSockets(): WebSocket[] {
-    const tagged = this.ctx.getWebSockets('sandstorm').filter(isOpenSocket);
-    if (tagged.length > 0) return tagged;
-    return this.ctx.getWebSockets().filter((ws) => isOpenSocket(ws) && this.readAttachment(ws) !== null);
+    this.ensureSocketCache();
+    const open: WebSocket[] = [];
+    for (const [ws] of this.socketAttachments) {
+      if (isOpenSocket(ws)) {
+        open.push(ws);
+      } else {
+        this.evictSocket(ws);
+      }
+    }
+    return open;
   }
 
   private buildSandstormLobbySummary(excludeWs?: WebSocket): ArenaLobbySummary | null {
@@ -521,11 +603,26 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   }
 
   private sendRawText(ws: WebSocket, payload: string): void {
-    if (!isOpenSocket(ws)) return;
+    if (!isOpenSocket(ws)) {
+      this.evictSocket(ws);
+      return;
+    }
     try {
       ws.send(payload);
     } catch {
-      /* Socket closed mid-send */
+      this.evictSocket(ws);
+    }
+  }
+
+  private sendRawBinary(ws: WebSocket, payload: Uint8Array): void {
+    if (!isOpenSocket(ws)) {
+      this.evictSocket(ws);
+      return;
+    }
+    try {
+      ws.send(payload);
+    } catch {
+      this.evictSocket(ws);
     }
   }
 
@@ -545,6 +642,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         /* Already closed */
       }
     }
+    this.clearSocketCache();
     this.rateLimits.clear();
     this.meta = null;
     this.sandstormPhase = 'lobby';
@@ -734,7 +832,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         visitorId: request.headers.get('x-arena-visitor-id') || '',
         connectedAt: Date.now(),
       };
-      server.serializeAttachment(attachment);
+      this.setSocketAttachment(server, attachment);
       await this.ctx.storage.setAlarm(this.meta.expiresAt);
 
       return new Response(null, { status: 101, webSocket: client });
@@ -773,6 +871,40 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.sendSandstormSys(ws, { t: 'error', msg: '消息频率过高' });
       }
       return;
+    }
+
+    // Binary fast-path for authenticated Sandstorm peers (magic byte 0x01 + 2-byte target/source pid)
+    if (att.role !== 'pending' && typeof message !== 'string') {
+      const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message);
+      if (bytes.byteLength > MAX_SANDSTORM_TEXT_BYTES) return;
+      if (bytes.byteLength >= 4 && bytes[0] === 0x01) {
+        this.ensureSocketCache();
+        if (att.role === 'host') {
+          const targetPid = (bytes[1]! << 8) | bytes[2]!;
+          const out = new Uint8Array(bytes.byteLength);
+          out.set(bytes);
+          out[1] = (att.pid >> 8) & 0xff;
+          out[2] = att.pid & 0xff;
+          if (targetPid === 0xffff) {
+            for (const peerWs of this.guestsByPid.values()) {
+              if (peerWs !== ws) this.sendRawBinary(peerWs, out);
+            }
+          } else {
+            const peerWs = this.guestsByPid.get(targetPid);
+            if (peerWs && peerWs !== ws) this.sendRawBinary(peerWs, out);
+          }
+          return;
+        }
+        const host = this.hostWs;
+        if (host && host !== ws) {
+          const out = new Uint8Array(bytes.byteLength);
+          out.set(bytes);
+          out[1] = (att.pid >> 8) & 0xff;
+          out[2] = att.pid & 0xff;
+          this.sendRawBinary(host, out);
+        }
+        return;
+      }
     }
 
     const textPayload =
@@ -837,7 +969,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         }
 
         const nextAtt: SandstormSocketAttachment = { ...att, role: 'host', name };
-        ws.serializeAttachment(nextAtt);
+        this.setSocketAttachment(ws, nextAtt);
         this.meta.hostName = name;
         this.saveMetaToSqlite();
         if (!this.archiveToken) {
@@ -862,7 +994,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
       // Guest handshake (archiveToken is NEVER exposed to guests)
       const nextAtt: SandstormSocketAttachment = { ...att, role: 'guest', name };
-      ws.serializeAttachment(nextAtt);
+      this.setSocketAttachment(ws, nextAtt);
 
       let hostWs: WebSocket | null = null;
       let hostAtt: SandstormSocketAttachment | null = null;
@@ -988,42 +1120,37 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         }
       }
 
+      this.ensureSocketCache();
       if (to === '*') {
-        for (const peerWs of this.getOpenSandstormSockets()) {
-          if (peerWs === ws) continue;
-          const peerAtt = this.readAttachment(peerWs);
-          if (peerAtt && peerAtt.role === 'guest') {
+        for (const peerWs of this.guestsByPid.values()) {
+          if (peerWs !== ws) {
             this.sendRawText(peerWs, framed);
           }
         }
       } else {
         const targetPid = Number(to);
         if (!Number.isInteger(targetPid) || targetPid <= 0) return;
-        for (const peerWs of this.getOpenSandstormSockets()) {
-          if (peerWs === ws) continue;
-          const peerAtt = this.readAttachment(peerWs);
-          if (peerAtt && peerAtt.role === 'guest' && peerAtt.pid === targetPid) {
-            this.sendRawText(peerWs, framed);
-            break;
-          }
+        const peerWs = this.guestsByPid.get(targetPid);
+        if (peerWs && peerWs !== ws) {
+          this.sendRawText(peerWs, framed);
         }
       }
       return;
     }
 
-    // 3. Guest -> host relay (128-tick zero-D1-tick fast path!)
-    const framed = `${att.pid}|${textPayload}`;
-    for (const peerWs of this.getOpenSandstormSockets()) {
-      if (peerWs === ws) continue;
-      const peerAtt = this.readAttachment(peerWs);
-      if (peerAtt && peerAtt.role === 'host') {
-        this.sendRawText(peerWs, framed);
-        break;
-      }
+    // 3. Guest -> host relay (O(1) cached host lookup, zero D1 ticks!)
+    this.ensureSocketCache();
+    const hostWs = this.hostWs;
+    if (hostWs && hostWs !== ws) {
+      this.sendRawText(hostWs, `${att.pid}|${textPayload}`);
     }
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (message === '__ping__') {
+      this.sendRawText(ws, '__pong__');
+      return;
+    }
     const att = this.readAttachment(ws);
     if (!att) {
       this.sendSandstormSys(ws, { t: 'error', msg: '连接上下文无效' });
@@ -1047,6 +1174,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
   private async handleSocketDisconnect(ws: WebSocket): Promise<void> {
     const att = this.readAttachment(ws);
+    this.evictSocket(ws);
     if (att) {
       this.rateLimits.delete(`ss:${att.pid}`);
     }
@@ -1091,7 +1219,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         const nextHost = remainingGuests[0]!;
         const otherGuests = remainingGuests.slice(1);
 
-        nextHost.ws.serializeAttachment({ ...nextHost.att, role: 'host' });
+        this.setSocketAttachment(nextHost.ws, { ...nextHost.att, role: 'host' });
         this.meta.hostName = nextHost.att.name;
         this.saveMetaToSqlite();
 

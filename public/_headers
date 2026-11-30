@@ -17,6 +17,9 @@
 /sandstorm/lib/*
   Cache-Control: public, max-age=31536000, immutable
 
+/sandstorm/bundle-*
+  Cache-Control: public, max-age=31536000, immutable
+
 /sandstorm/js/*
   Cache-Control: public, max-age=3600, stale-while-revalidate=86400
 

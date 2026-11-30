@@ -71,6 +71,8 @@ function formatArenaMap(mapId: ArenaMapId | undefined): string {
       return '黄昏货运港';
     case 'mars':
       return '赤岩前哨';
+    case 'ship':
+      return '运输船';
     default:
       return '炽沙小镇';
   }

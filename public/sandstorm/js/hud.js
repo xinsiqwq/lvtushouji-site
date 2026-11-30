@@ -46,6 +46,16 @@ const HUD = (() => {
       E.sctx = E.sprayCanvas ? E.sprayCanvas.getContext('2d') : null;
       E.buymenu.addEventListener('click', (e) => {
         if (!buyOpen || !game || Input.locked) return;
+        const closeBtn = e.target && e.target.closest && e.target.closest('[data-buy-close]');
+        if (closeBtn || !(e.target && e.target.closest && e.target.closest('.bm'))) {
+          api.closeBuy();
+          Sound.play('ui_click', { vol: 0.35 });
+          if (!Input.locked && !Input.softActive && typeof Engine !== 'undefined' && !Engine.paused && !Engine.forceRun) {
+            Input.focusCanvas();
+            Input.lock();
+          }
+          return;
+        }
         const qb = e.target && e.target.closest && e.target.closest('[data-qbuy]');
         if (qb) {
           if (qb.dataset.qbuy === 'f1') game.quickBuy(game.player, true);
@@ -55,11 +65,24 @@ const HUD = (() => {
         const it = e.target && e.target.closest && e.target.closest('[data-buy]');
         if (it) game.buy(game.player, it.dataset.buy, true);
       });
+      E.buymenu.addEventListener('mousedown', (e) => {
+        if (!buyOpen || !game || Input.locked) return;
+        if (e.button === 2) {
+          e.preventDefault();
+          api.closeBuy();
+          Sound.play('ui_click', { vol: 0.35 });
+        }
+      });
     },
     bind(g) {
       game = g;
       feed.length = 0;
       E.killfeed.innerHTML = '';
+      if (E.dmgdir) E.dmgdir.innerHTML = '';
+      centerT = 0; hitT = 0;
+      if (E.center) { E.center.textContent = ''; E.center.className = ''; E.center.style.opacity = 0; }
+      if (E.subcenter) { E.subcenter.textContent = ''; E.subcenter.style.opacity = 0; }
+      if (E.hitmarker) E.hitmarker.style.opacity = 0;
       for (const k in cache) delete cache[k];
       crossKey = '';
       buySig = '';
@@ -69,6 +92,10 @@ const HUD = (() => {
       show('dmgSummary', false);
       show('rangePanel', false);
       show('fireMode', false);
+      show('scope', false);
+      show('deathinfo', false);
+      show('spectate', false);
+      show('progress', false);
       api.closeBuy();
     },
     get buyOpen() { return buyOpen; },
@@ -104,9 +131,12 @@ const HUD = (() => {
 
     hitmarker(kill, hs) {
       if (!Settings.data.hitmarker) return;
-      E.hitmarker.classList.toggle('kill', !!kill);
-      E.hitmarker.classList.toggle('hs', !kill && !!hs);
-      E.hitmarker.style.opacity = 1; hitT = kill ? 0.36 : hs ? 0.24 : 0.16;
+      E.hitmarker.classList.remove('pop', 'kill', 'hs');
+      void E.hitmarker.offsetWidth;
+      if (kill) E.hitmarker.classList.add('kill');
+      else if (hs) E.hitmarker.classList.add('hs');
+      E.hitmarker.classList.add('pop');
+      E.hitmarker.style.opacity = 1; hitT = kill ? 0.38 : hs ? 0.25 : 0.17;
     },
     damageFrom(angleRad) {
       const d = document.createElement('div'); d.className = 'arc';
@@ -331,7 +361,7 @@ const HUD = (() => {
         extra = Math.min(60, px * 0.6);
       }
       if (S.crossFollow && a.alive && !a.scoped && def && def.pattern && a.recoilIdx > 0.05) {
-        const vf = 0.55;
+        const vf = 0.42;
         const pyPerDeg = (innerHeight * 0.5) / Math.tan(g.camera.fov * 0.5 * DEG) * DEG;
         offX = clamp(a.recoilY * vf * pyPerDeg, -140, 140);
         offY = clamp(-a.recoilP * vf * pyPerDeg, -140, 140);
@@ -352,7 +382,18 @@ const HUD = (() => {
       if (S.showFps) {
         const sp = Math.round(a.hspeed() / U);
         let s = `${g.fps.toFixed(0)} fps   ${sp} u/s`;
-        if (g.client) s += g.net.rtt != null ? `   延迟 ${g.net.rtt}ms` : '   连接中…';
+        if (g.client && g.net) {
+          const modeLabel = g.net.transportLabel ? g.net.transportLabel() : '中继';
+          if (g.net.rtt != null) {
+            const jit = g.net.jitterMs ? ` ±${g.net.jitterMs}ms` : '';
+            s += `   ${modeLabel} ${g.net.rtt}ms${jit}`;
+          } else {
+            s += `   ${modeLabel} 连接中…`;
+          }
+        } else if (g.net && g.net.host && g.net.hostNetLabel) {
+          const hl = g.net.hostNetLabel();
+          if (hl) s += `   ${hl}`;
+        }
         if (g.opts && g.opts.lowGrav) s += '   0.48g';
         if (md.id === 'range') s += `\n散布 ${a.inaccuracy().toFixed(1)} mrad\n后坐序号 ${a.recoilIdx.toFixed(1)}\n${a.sliding ? '滑铲中' : a.sprinting ? '冲刺' : a.ducked ? '下蹲' : a.onGround ? '' : '空中'}`;
         setText('netgraph', s);
@@ -401,7 +442,7 @@ const HUD = (() => {
 
     updateCombatSummary(g) {
       const P = g.player, md = g.mode;
-      const want = (!P.alive || md.phase === 'post') && typeof g.getCombatSummary === 'function';
+      const want = !g.over && (!P.alive || md.phase === 'post') && typeof g.getCombatSummary === 'function';
       if (!want) { show('dmgSummary', false); return; }
       const cs = g.getCombatSummary();
       const given = (cs && Array.isArray(cs.given)) ? cs.given.slice(0, 4) : [];
@@ -695,7 +736,7 @@ const HUD = (() => {
         return `<div class="col"><h4>${ci + 1}. ${esc(cat.title)}</h4>${items}</div>`;
       }).join('');
 
-      setHTML('buymenu', `<div class="bm"><div class="bmh"><div class="t">购买菜单 · ${esc((g.map && g.map.name) || '')}</div><div class="m">${md.infiniteMoney ? '$ ∞' : '$' + P.money}</div></div><div class="cols">${cols}</div><div class="bmquick"><div class="bmquick-btns"><button type="button" class="qbtn" data-qbuy="f1">F1 一键全甲步枪</button><button type="button" class="qbtn" data-qbuy="f2">F2 重复上局购买</button></div><div class="foot">数字键选择分类+物品 · B / Esc 关闭<span id="bmTimer">${esc(timerText)}</span></div></div></div>`);
+      setHTML('buymenu', `<div class="bm" role="dialog" aria-modal="true" aria-label="购买菜单"><div class="bmh"><div class="t">购买菜单 · ${esc((g.map && g.map.name) || '')}</div><div class="bmh-right"><div class="m">${md.infiniteMoney ? '$ ∞' : '$' + P.money}</div><button type="button" class="bm-close" data-buy-close="1" aria-label="关闭购买菜单">× 关闭 (B)</button></div></div><div class="cols">${cols}</div><div class="bmquick"><div class="bmquick-btns"><button type="button" class="qbtn" data-qbuy="f1">F1 一键全甲步枪</button><button type="button" class="qbtn${hasLast ? '' : ' dim'}" data-qbuy="f2">F2 重复上局购买</button></div><div class="foot">数字键选购 · B / 右键 / 点空白处关闭<span id="bmTimer">${esc(timerText)}</span></div></div></div>`);
     },
     updateBuy(g) {
       if (!buyOpen) return;
@@ -706,6 +747,12 @@ const HUD = (() => {
     },
     buyClick(g) {
       const el = document.elementFromPoint(Input.cursorX, Input.cursorY);
+      const closeBtn = el && el.closest && el.closest('[data-buy-close]');
+      if (closeBtn || !(el && el.closest && el.closest('.bm'))) {
+        api.closeBuy();
+        Sound.play('ui_click', { vol: 0.35 });
+        return;
+      }
       const qb = el && el.closest && el.closest('[data-qbuy]');
       if (qb) {
         if (qb.dataset.qbuy === 'f1') g.quickBuy(g.player, true);

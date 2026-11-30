@@ -281,6 +281,28 @@ const Effects = (() => {
     bloodPool(pos) {
       blood.add(_v2.set(pos.x, pos.y + 0.01, pos.z), _v3.set(0, 1, 0), rand(0.8, 1.3), [0.8, 0.8, 0.8]);
     },
+    headshotSpark(point, dir, armored) {
+      if (!point) return;
+      const dx = dir ? dir.x : 0, dy = dir ? dir.y : 0.2, dz = dir ? dir.z : 1;
+      if (armored) {
+        // 头盔击穿火花 + 瞬时高光，强化爆头视觉反馈
+        for (let i = 0; i < 12; i++) {
+          const s = rand(3.5, 9.5);
+          PA.spawn(point.x, point.y, point.z,
+            (-dx * 0.4 + rand(-0.9, 0.9)) * s, rand(0.3, 1.1) * s, (-dz * 0.4 + rand(-0.9, 0.9)) * s,
+            { life: rand(0.12, 0.30), s0: rand(0.022, 0.044), s1: 0.006, atlas: 2, c: [11, 7.8, 2.8], grav: 9.8, drag: 1.2 });
+        }
+        PA.spawn(point.x, point.y, point.z, 0, 0, 0, { life: 0.075, s0: 0.16, s1: 0.32, atlas: 2, c: [10, 7.5, 3.2] });
+      } else {
+        PA.spawn(point.x, point.y, point.z, 0, 0, 0, { life: 0.065, s0: 0.12, s1: 0.24, atlas: 0, c: [6.5, 1.2, 0.8] });
+      }
+      for (let i = 0; i < 8; i++) {
+        const s = rand(2.2, 6.0);
+        P.spawn(point.x, point.y, point.z,
+          (dx + rand(-0.6, 0.6)) * s, (dy + rand(0.0, 0.75)) * s, (dz + rand(-0.6, 0.6)) * s,
+          { life: rand(0.28, 0.58), s0: rand(0.022, 0.045), atlas: 0, c: [0.55, 0.02, 0.015], a: 0.98, grav: 9.8, drag: 0.5 });
+      }
+    },
 
     tracer(from, to, speed = 380) {
       let t = tracers.find((x) => !x.active) || tracers[(Math.random() * tracers.length) | 0];
@@ -302,14 +324,14 @@ const Effects = (() => {
     },
 
     slideDust(pos, vel) {
-      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : DUST.sand;
+      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? [0.68, 0.74, 0.80] : DUST.sand;
       for (let i = 0; i < 2; i++) {
         P.spawn(pos.x + rand(-0.2, 0.2), pos.y + 0.05, pos.z + rand(-0.2, 0.2), vel.x * 0.25 + rand(-0.3, 0.3), rand(0.2, 0.6), vel.z * 0.25 + rand(-0.3, 0.3),
           { life: rand(0.6, 1.1), s0: 0.15, s1: rand(0.6, 0.9), atlas: 1, a: 0.32, c: col, drag: 2.0, grav: -0.1 });
       }
     },
     landDust(pos, k) {
-      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : DUST.sand;
+      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? [0.68, 0.74, 0.80] : DUST.sand;
       for (let i = 0; i < 6; i++) {
         const a = i / 6 * 6.28;
         P.spawn(pos.x, pos.y + 0.05, pos.z, Math.cos(a) * 1.2 * k, 0.2, Math.sin(a) * 1.2 * k, { life: 0.7, s0: 0.12, s1: 0.5, atlas: 1, a: 0.25 * k, c: col, drag: 3 });
@@ -375,6 +397,15 @@ const Effects = (() => {
       api.light(_v2.set(pos.x, gy + 0.7, pos.z), 16, 0.35, 0xff6a18, 16);
       return f;
     },
+    steamPuff(pos, radius = 3.0) {
+      if (!pos) return;
+      for (let k = 0; k < 20; k++) {
+        const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * radius * 0.9;
+        P.spawn(pos.x + Math.cos(a) * rr, pos.y + 0.25, pos.z + Math.sin(a) * rr,
+          Math.cos(a) * rand(0.3, 1.2), rand(1.2, 2.8), Math.sin(a) * rand(0.3, 1.2),
+          { life: rand(1.2, 2.3), s0: rand(0.55, 0.9), s1: rand(1.9, 3.0), atlas: 1, a: 0.66, c: [0.92, 0.95, 0.98], drag: 1.8, grav: -0.55, fin: 0.08, rv: rand(-0.4, 0.4) });
+      }
+    },
     extinguishFiresNear(pos, radius = 4.2) {
       if (!pos) return 0;
       let count = 0;
@@ -385,12 +416,7 @@ const Effects = (() => {
           f.active = false;
           fires.splice(i, 1);
           count++;
-          for (let k = 0; k < 20; k++) {
-            const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * f.r * 0.9;
-            P.spawn(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.25, f.pos.z + Math.sin(a) * rr,
-              Math.cos(a) * rand(0.3, 1.2), rand(1.2, 2.8), Math.sin(a) * rand(0.3, 1.2),
-              { life: rand(1.2, 2.3), s0: rand(0.55, 0.9), s1: rand(1.9, 3.0), atlas: 1, a: 0.66, c: [0.92, 0.95, 0.98], drag: 1.8, grav: -0.55, fin: 0.08, rv: rand(-0.4, 0.4) });
-          }
+          api.steamPuff(f.pos, f.r);
         }
       }
       if (!fires.length && fireLight) fireLight.intensity = 0;
@@ -442,6 +468,15 @@ const Effects = (() => {
           if (Math.random() < dt * 7) {
             P.spawn(c.x + rand(-12, 12), c.y + rand(-1.4, 0.4), c.z + rand(-12, 12), rand(2.2, 4.2), rand(-0.04, 0.08), rand(-0.4, 0.4),
               { life: rand(2.4, 4.0), s0: rand(0.5, 0.9), s1: rand(1.6, 2.5), atlas: 1, a: 0.16, c: [0.82, 0.40, 0.24], fin: 0.25, drag: 0.28, rv: rand(-0.2, 0.2) });
+          }
+        } else if (weatherKind === 'sea') {
+          if (Math.random() < dt * 16) {
+            P.spawn(c.x + rand(-10, 10), c.y + rand(-0.8, 3.2), c.z + rand(-10, 10), rand(0.65, 1.55), rand(-0.04, 0.14), rand(-0.35, 0.35),
+              { life: rand(3.2, 5.6), s0: rand(0.010, 0.022), atlas: 0, a: 0.44, c: [0.90, 0.96, 1.05], fin: 0.25, drag: 0.12 });
+          }
+          if (Math.random() < dt * 4) {
+            P.spawn(c.x + rand(-14, 14), c.y + rand(-1.2, 0.5), c.z + rand(-14, 14), rand(1.4, 2.8), rand(0.02, 0.12), rand(-0.3, 0.3),
+              { life: rand(2.2, 3.6), s0: rand(0.45, 0.8), s1: rand(1.5, 2.3), atlas: 1, a: 0.10, c: [0.82, 0.91, 0.98], fin: 0.3, drag: 0.3, rv: rand(-0.15, 0.15) });
           }
         } else if (Math.random() < dt * 14) {
           P.spawn(c.x + rand(-7, 7), c.y + rand(-1.2, 2.5), c.z + rand(-7, 7), rand(0.05, 0.25), rand(-0.03, 0.06), rand(-0.1, 0.1),

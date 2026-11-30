@@ -11,12 +11,15 @@ import type {
   ArenaBotDifficulty,
   ArenaCreateRoomResponse,
   ArenaGameMode,
+  ArenaIceConfigResponse,
+  ArenaIceServer,
   ArenaLobbySummary,
   ArenaMapId,
   ArenaMatchPlayerStat,
   ArenaMatchRecord,
   ArenaMatchesResponse,
   ArenaPhase,
+  ArenaRegionHint,
   ArenaRoomsListResponse,
   ArenaTeam,
 } from '../../shared/types';
@@ -71,6 +74,37 @@ type ArenaMatchRow = {
 const STALE_LOBBY_MS = 35 * 60 * 1000;
 const STALE_EMPTY_LOBBY_MS = 5 * 60 * 1000;
 const MAX_ROOM_HUMANS = 10;
+const VALID_REGION_HINTS = new Set<ArenaRegionHint>([
+  'apac',
+  'apac-ne',
+  'apac-se',
+  'wnam',
+  'enam',
+  'weur',
+]);
+
+const DEFAULT_STUN_SERVERS: ArenaIceServer[] = [
+  {
+    urls: [
+      'stun:stun.cloudflare.com:3478',
+      'stun:stun.miwifi.com:3478',
+      'stun:stun.chat.bilibili.com:3478',
+      'stun:stun.qq.com:3478',
+    ],
+  },
+];
+
+const ICE_TURN_TTL_SEC = 3600;
+const ICE_CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedTurnIce: { expiresAt: number; servers: ArenaIceServer[] } | null = null;
+
+function parseRegionHint(raw: unknown): ArenaRegionHint {
+  if (raw === undefined || raw === null || raw === '') return 'apac';
+  if (typeof raw === 'string' && VALID_REGION_HINTS.has(raw as ArenaRegionHint)) {
+    return raw as ArenaRegionHint;
+  }
+  throw new ApiError('联机节点区域无效', 400);
+}
 
 function parseMode(raw: unknown, fallback: ArenaGameMode = 'elimination'): ArenaGameMode {
   if (raw === undefined || raw === null) return fallback;
@@ -82,10 +116,10 @@ function parseMode(raw: unknown, fallback: ArenaGameMode = 'elimination'): Arena
 
 function parseMapId(raw: unknown, fallback: ArenaMapId = 'dust'): ArenaMapId {
   if (raw === undefined || raw === null || raw === '') return fallback;
-  if (raw === 'dust' || raw === 'frost' || raw === 'harbor' || raw === 'mars') {
+  if (raw === 'dust' || raw === 'frost' || raw === 'harbor' || raw === 'mars' || raw === 'ship') {
     return raw;
   }
-  throw new ApiError('地图标识必须为 dust、frost、harbor 或 mars', 400);
+  throw new ApiError('地图标识必须为 dust、frost、harbor、mars 或 ship', 400);
 }
 
 function normalizeModeFromRow(raw: string): ArenaGameMode {
@@ -93,7 +127,7 @@ function normalizeModeFromRow(raw: string): ArenaGameMode {
 }
 
 function normalizeMapIdFromRow(raw: string | undefined): ArenaMapId {
-  return raw === 'frost' || raw === 'harbor' || raw === 'mars' ? raw : 'dust';
+  return raw === 'frost' || raw === 'harbor' || raw === 'mars' || raw === 'ship' ? raw : 'dust';
 }
 
 function parseDifficulty(
@@ -204,15 +238,89 @@ async function sweepStaleLobbies(db: D1Database): Promise<void> {
     .run();
 }
 
+arenaRoutes.get('/api/arena/ice', async (c) => {
+  const costEnv = c.get('costEnv');
+  const turnKeyId = costEnv.CF_TURN_KEY_ID?.trim();
+  const turnToken = costEnv.CF_TURN_API_TOKEN?.trim();
+
+  if (turnKeyId && turnToken) {
+    const now = Date.now();
+    if (cachedTurnIce && now < cachedTurnIce.expiresAt) {
+      const response: ArenaIceConfigResponse = {
+        iceServers: [...DEFAULT_STUN_SERVERS, ...cachedTurnIce.servers],
+        turnEnabled: true,
+        ttlSeconds: ICE_TURN_TTL_SEC,
+      };
+      return c.json(response);
+    }
+
+    try {
+      const res = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(turnKeyId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${turnToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: ICE_TURN_TTL_SEC }),
+          signal: AbortSignal.timeout(4_000),
+        },
+      );
+      if (res.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          iceServers?: ArenaIceServer | ArenaIceServer[];
+        } | null;
+        const turnServers = Array.isArray(json?.iceServers)
+          ? json.iceServers
+          : json?.iceServers
+            ? [json.iceServers]
+            : [];
+        if (turnServers.length > 0) {
+          cachedTurnIce = {
+            expiresAt: now + ICE_CACHE_TTL_MS,
+            servers: turnServers,
+          };
+          const response: ArenaIceConfigResponse = {
+            iceServers: [...DEFAULT_STUN_SERVERS, ...turnServers],
+            turnEnabled: true,
+            ttlSeconds: ICE_TURN_TTL_SEC,
+          };
+          return c.json(response);
+        }
+      }
+    } catch {
+      /* Fallback gracefully to STUN-only P2P + DO WebSocket relay */
+    }
+  }
+
+  const response: ArenaIceConfigResponse = {
+    iceServers: DEFAULT_STUN_SERVERS,
+    turnEnabled: false,
+    ttlSeconds: ICE_TURN_TTL_SEC,
+  };
+  return c.json(response);
+});
+
 arenaRoutes.get('/api/arena/rooms', async (c) => {
   const db = c.get('costEnv').DB;
-  await sweepStaleLobbies(db);
-  const rows = await db
-    .prepare(
+  const now = Date.now();
+  const staleCutoff = new Date(now - STALE_LOBBY_MS).toISOString();
+  const emptyCutoff = new Date(now - STALE_EMPTY_LOBBY_MS).toISOString();
+
+  // Single D1 batch: prune stale rooms + read public rooms in 1 round-trip
+  const [, selectRes] = await db.batch([
+    db
+      .prepare(
+        'DELETE FROM arena_lobbies WHERE updated_at <= ? OR (human_count <= 0 AND updated_at <= ?)',
+      )
+      .bind(staleCutoff, emptyCutoff),
+    db.prepare(
       'SELECT * FROM arena_lobbies WHERE is_public = 1 ORDER BY human_count DESC, updated_at DESC LIMIT 30',
-    )
-    .all<ArenaLobbyRow>();
-  const rooms = rows.results.map(mapLobbyRow);
+    ),
+  ]);
+  const rows = (selectRes?.results ?? []) as ArenaLobbyRow[];
+  const rooms = rows.map(mapLobbyRow);
   const response: ArenaRoomsListResponse = {
     rooms,
     totalPublic: rooms.length,
@@ -244,6 +352,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
   const hostName = sanitizeArenaPlayerName(body.hostName, '火星特勤');
   const mode = parseMode(body.mode, 'elimination');
   const mapId = parseMapId(body.mapId, 'dust');
+  const region = parseRegionHint(body.region);
   let isPublic = true;
   if (body.isPublic !== undefined) {
     if (typeof body.isPublic !== 'boolean') {
@@ -264,7 +373,10 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
 
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const candidate = generateRoomCode();
-    const stub = costEnv.ARENA_ROOM.getByName(`room:${candidate}`);
+    // Anchor newly created rooms to APAC (or user-selected region) so CN users routed
+    // through US/EU Cloudflare Free edge PoPs don't spawn DOs overseas.
+    const doId = costEnv.ARENA_ROOM.idFromName(`room:${candidate}`);
+    const stub = costEnv.ARENA_ROOM.get(doId, { locationHint: region });
     const initRes = await stub.fetch('https://arena.internal/init', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

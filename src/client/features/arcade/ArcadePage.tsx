@@ -128,6 +128,8 @@ function formatArenaMapLabel(mapId: ArenaMapId | undefined): string {
       return '黄昏货运港';
     case 'mars':
       return '赤岩前哨';
+    case 'ship':
+      return '运输船';
     default:
       return '炽沙小镇';
   }
@@ -594,12 +596,12 @@ export default function ArcadePage() {
                       color: '#c96a48',
                     }}
                   >
-                    v3.0 · 火星主场
+                    v3.1 · 经典运输船
                   </span>
                 </div>
 
                 <p className="font-editorial-serif mt-3 mb-0 max-w-[820px] text-[14.5px] leading-relaxed text-ink-muted">
-                  四大 96m×96m 程序化 PBR 战术战场（炽沙小镇 / 极地科研站 / 黄昏货运港 / 火星主场「赤岩前哨」），支持火星 0.48g 低重力与天候声景；收录 FAMAS、AK-47、M4A1-S、AWP 与蝴蝶/爪子刀等 17 款主战武器 × 9 款 3D 武器皮肤、StatTrak 生涯击杀计数、燃烧弹（烟雾弹可灭火）、Z 键 3D 战术标点与第一人称观战；畅玩 5v5 爆破竞技、团队死斗、军备竞赛、残局回防与靶场 2.0，并支持 Cloudflare Durable Objects 6 位房号 64Hz 云端联机。
+                  五大程序化 PBR 战术战场（炽沙小镇 / 极地科研站 / 黄昏货运港 / 火星「赤岩前哨」/ 经典 CF「运输船」），全面升级枪械后坐力、持枪动态回馈、爆头打击感与行走视角律动；收录 FAMAS、AK-47、M4A1-S、AWP 与蝴蝶/爪子刀等 17 款主战武器 × 9 款 3D 武器皮肤、StatTrak 生涯击杀计数、燃烧弹（烟雾弹可灭火）、Z 键 3D 战术标点与第一人称观战；畅玩 5v5 爆破竞技、团队死斗、军备竞赛、残局回防与靶场 2.0，并支持 Cloudflare Durable Objects 6 位房号 64Hz 云端联机。
                 </p>
               </div>
 
@@ -630,6 +632,19 @@ export default function ArcadePage() {
                 >
                   <Crosshair className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>进入沙暴行动</span>
+                </a>
+                <a
+                  href="/arcade/arena?map=ship&mode=tdm&autostart=1"
+                  onClick={handleSpaLink('/arcade/arena?map=ship&mode=tdm&autostart=1')}
+                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
+                  style={{
+                    borderColor: 'color-mix(in srgb, #3a8ee6 42%, var(--color-hairline))',
+                    backgroundColor: 'color-mix(in srgb, #3a8ee6 10%, var(--color-surface))',
+                    color: '#3a8ee6',
+                  }}
+                >
+                  <Swords className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>经典运输船 · 死斗</span>
                 </a>
                 <a
                   href="/arcade/arena?map=mars&autostart=1"
@@ -752,9 +767,9 @@ export default function ArcadePage() {
 
             <div className="mt-4 flex flex-wrap gap-2">
               {[
-                '4 张 96m×96m PBR 地图 · 含火星「赤岩前哨」',
+                '5 张 PBR 战术地图 · 含经典 CF「运输船」与火星「赤岩前哨」',
+                '真实枪械后坐力 · 持枪惯性 · 爆头火花 · 行走视角律动',
                 '17 款主战武器 × 9 款 3D 皮肤 · StatTrak',
-                '燃烧弹与烟雾灭火 · Z 键 3D 战术标点',
                 '爆破 · 死斗 · 军备竞赛 · 残局回防 · 靶场 2.0',
                 'Durable Objects 6 位房号 64Hz 云端联机',
               ].map((tag) => (
@@ -833,7 +848,12 @@ export default function ArcadePage() {
                                           borderColor: 'color-mix(in srgb, #c96a48 38%, transparent)',
                                           color: '#c96a48',
                                         }
-                                      : undefined
+                                      : match.mapId === 'ship'
+                                        ? {
+                                            borderColor: 'color-mix(in srgb, #3a8ee6 38%, transparent)',
+                                            color: '#3a8ee6',
+                                          }
+                                        : undefined
                                   }
                                 >
                                   {formatArenaMapLabel(match.mapId)}

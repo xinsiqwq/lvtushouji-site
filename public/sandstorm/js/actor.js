@@ -43,7 +43,8 @@ class Actor {
     this.slot = 'knife'; this.lastSlot = 'knife'; this.weapon = this.inv.knife; this.nadeId = 'he';
     this.drawEnd = 0; this.nextFire = 0; this.reloadEnd = 0; this.reloading = false;
     this.recoilIdx = 0; this.lastShot = -9; this.fireInacc = 0; this.recoilP = 0; this.recoilY = 0;
-    this.punchP = 0; this.punchY = 0; this.aimPunchP = 0; this.aimPunchY = 0;
+    this.punchP = 0; this.punchY = 0; this.punchR = 0; this.aimPunchP = 0; this.aimPunchY = 0;
+    this.flinch = 0; this.flinchHead = 0; this.flinchSide = 0;
     this.scoped = 0; this.zoomT = 9; this.rezoom = 0;
     this.nadeHold = 0; this.pinTime = 0; this.throwAt = 0; this.throwStrength = 1;
     this.planting = false; this.plantT = 0; this.defusing = false; this.defuseT = 0;
@@ -83,7 +84,8 @@ class Actor {
     this.yaw = yaw; this.pitch = 0; this.spawnSeq++;
     this.hp = 100; this.alive = true; this.ducked = false; this.duckAmt = 0; this.sliding = false; this.slideAmt = 0; this.jumpBufT = 0;
     this.velMod = 1; this.stamina = 0; this.stepOffset = 0; this.landInacc = 0; this.fireInacc = 0; this.recoilIdx = 0;
-    this.recoilP = this.recoilY = this.punchP = this.punchY = this.aimPunchP = this.aimPunchY = 0;
+    this.recoilP = this.recoilY = this.punchP = this.punchY = this.punchR = this.aimPunchP = this.aimPunchY = 0;
+    this.flinch = 0; this.flinchHead = 0; this.flinchSide = 0;
     this.scoped = 0; this.rezoom = 0; this.reloading = false; this.planting = false; this.defusing = false;
     this.nadeHold = 0; this.throwAt = 0; this.blind = 0; this.onGround = true;
     this.damageBy.clear(); this.dmgTo.clear(); this.dmgFrom.clear(); this.lastAttacker = null; this.roundKills = 0;
@@ -335,6 +337,7 @@ class Actor {
     this.vel.x *= k; this.vel.z *= k;
     this.landInacc = (this.def.inaccLand || 0) * clamp(fs / 7, 0.25, 1);
     this.events.push({ t: 'land', v: fs });
+    if (this.isPlayer && this.game.onPlayerLand) this.game.onPlayerLand(fs);
     if (fs > 2.0) {
       this.sound('land', clamp(fs / 8, 0.2, 0.8), 0.6);
       if (fs > 4.5) Effects.landDust(this.pos, clamp(fs / 9, 0.3, 1));
@@ -468,8 +471,11 @@ class Actor {
     const pat = patternAt(def, this.recoilIdx);
     this.recoilP = damp(this.recoilP, pat[0], 30, dt);
     this.recoilY = damp(this.recoilY, pat[1], 30, dt);
-    this.punchP = damp(this.punchP, 0, 13, dt); this.punchY = damp(this.punchY, 0, 13, dt);
+    this.punchP = damp(this.punchP, 0, 12, dt); this.punchY = damp(this.punchY, 0, 12, dt);
+    this.punchR = damp(this.punchR, 0, 16, dt);
     this.aimPunchP = damp(this.aimPunchP, 0, 9, dt); this.aimPunchY = damp(this.aimPunchY, 0, 9, dt);
+    if (this.flinch > 0) this.flinch = Math.max(0, this.flinch - dt * 6.5);
+    if (this.flinchHead > 0) this.flinchHead = Math.max(0, this.flinchHead - dt * 5.5);
     this.zoomT += dt;
     if (now < this.drawEnd) return;
     if (this.reloading && now >= this.reloadEnd) {
@@ -515,8 +521,12 @@ class Actor {
     if (def.scope && !this.reloading) {
       if (holdScope) {
         const want = !!c.attack2;
-        if (want && !this.scoped) { this.scoped = 1; this.rezoom = 0; this.zoomT = 0; this.sfx('dry', 0.25, 1.6); }
-        else if (!want && this.scoped) { this.scoped = 0; this.rezoom = 0; this.zoomT = 0; this.sfx('dry', 0.2, 1.3); }
+        if (!want) {
+          this.rezoom = 0;
+          if (this.scoped) { this.scoped = 0; this.zoomT = 0; this.sfx('dry', 0.2, 1.3); }
+        } else if (!this.scoped && !this.rezoom && now >= this.nextFire - 0.05) {
+          this.scoped = 1; this.zoomT = 0; this.sfx('dry', 0.25, 1.6);
+        }
       } else if (c.attack2Pressed) {
         this.scoped = (this.scoped + 1) % 3; this.rezoom = 0; this.zoomT = 0;
         this.sfx('dry', 0.25, 1.6);
@@ -591,8 +601,10 @@ class Actor {
     }
     this.recoilIdx += 1;
     this.fireInacc = Math.min(this.fireInacc + def.inaccFire, def.inaccFire * 12);
-    this.punchP += def.viewKick[0] * rand(0.85, 1.1);
-    this.punchY += rand(-1, 1) * def.viewKick[1];
+    this.punchP += def.viewKick[0] * rand(0.9, 1.15);
+    const kickYaw = rand(-1, 1) * def.viewKick[1];
+    this.punchY += kickYaw;
+    this.punchR += (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * 0.45);
     if (def.scope && this.scoped) { this.rezoom = this.scoped; this.scoped = 0; }
     if (g.net && g.net.host) {
       g.net.emit(dirs.length > 1

@@ -909,8 +909,10 @@ const Models = (() => {
       this.breath = (this.breath || Math.random() * 6) + dt;
       this.spine.rotation.x += Math.sin(this.breath * 1.7) * 0.012 * (1 - amp) + Math.abs(Math.sin(this.phase)) * 0.03 * amp;
       this.spine.rotation.z = Math.sin(this.phase) * 0.025 * amp;
-      this.neck.rotation.x = this.pitch * 0.3 - c * 0.1;
-      this.neck.rotation.z = -this.spine.rotation.z;
+      const fl = s.flinch || 0, flH = s.flinchHead || 0, flS = s.flinchSide || 0;
+      if (fl > 0) { this.spine.rotation.x += fl * 0.22; this.spine.rotation.z += fl * flS * 0.14; }
+      this.neck.rotation.x = this.pitch * 0.3 - c * 0.1 + flH * 0.34;
+      this.neck.rotation.z = -this.spine.rotation.z + flH * flS * 0.18;
       this.gunMount.rotation.x = this.pitch * 0.35 - c * 0.02;
       if (s.reloading) { this.gunMount.rotation.z = -0.6; this.gunMount.rotation.x -= 0.5; }
       else this.gunMount.rotation.z = 0;

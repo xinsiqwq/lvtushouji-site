@@ -12,6 +12,8 @@ export type AppBindings = Env & {
   CF_WORKER_NAME?: string;
   CF_D1_DATABASE_ID?: string;
   CF_R2_BUCKET_NAME?: string;
+  CF_TURN_KEY_ID?: string;
+  CF_TURN_API_TOKEN?: string;
 };
 
 export type CloudContext = {

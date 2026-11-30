@@ -74,7 +74,7 @@
   <div class="menu-inner">
     <div class="brand">
       <div class="logo">沙暴行动</div>
-      <div class="sub">SANDSTORM v3.0 · 4 张战术地图 · 17 款武器 · 9 款皮肤</div>
+      <div class="sub">SANDSTORM v3.1 · 5 张战术地图 · 17 款武器 · 9 款皮肤</div>
     </div>
     <div id="touchNotice" class="touch-notice hidden" role="note">
       <div class="touch-notice-copy">
@@ -103,7 +103,7 @@
       </div>
     </div>
     <div class="opts">
-      <div class="opt"><label>战术地图</label><div class="seg" id="optMap"><b data-v="dust" class="on">炽沙小镇</b><b data-v="frost">极地科研站</b><b data-v="harbor">黄昏货运港</b><b data-v="mars" class="mars-pill">赤岩前哨</b></div></div>
+      <div class="opt"><label>战术地图</label><div class="seg" id="optMap"><b data-v="dust" class="on">炽沙小镇</b><b data-v="frost">极地科研站</b><b data-v="harbor">黄昏货运港</b><b data-v="mars" class="mars-pill">赤岩前哨</b><b data-v="ship" class="ship-pill">运输船</b></div></div>
       <div class="opt"><label>重力环境</label><div class="seg" id="optGrav"><b data-v="0" class="on">标准重力</b><b data-v="1" class="mars-pill">火星低重力 0.48g</b></div></div>
       <div class="opt"><label>阵营</label><div class="seg" id="optTeam"><b data-v="CT" class="on">反恐精英 CT</b><b data-v="T">恐怖分子 T</b></div></div>
       <div class="opt"><label>机器人难度</label><div class="seg" id="optDiff"><b data-v="easy">新兵</b><b data-v="normal" class="on">老兵</b><b data-v="hard">精英</b><b data-v="cosmic">宇宙级</b></div></div>
@@ -124,7 +124,7 @@
 <!-- ============ 云端联机大厅 ============ -->
 <div id="lobby" class="hidden">
   <div class="panel wide">
-    <div class="ptitle">云端联机大厅 <small>Durable Objects · 6 位房号</small></div>
+    <div class="ptitle">云端联机大厅 <small>WebRTC P2P 直连 · 云端 6 位房号</small></div>
     <div id="lbConnect">
       <div class="lbrow">
         <label for="lbName">你的昵称</label>
@@ -134,6 +134,15 @@
         <div class="lbcard-head">
           <span class="lbcard-title">创建云端战局</span>
           <label class="lbchk"><input type="checkbox" id="lbPublic" checked><span>公开房间（在大厅列表展示）</span></label>
+        </div>
+        <div class="lbregion-row">
+          <span class="lbregion-label">中继节点</span>
+          <div class="seg" id="lbRegion">
+            <b data-r="apac" class="on">亚太 APAC</b>
+            <b data-r="apac-ne">东北亚 日韩</b>
+            <b data-r="apac-se">东南亚 新加坡</b>
+            <b data-r="wnam">美西</b>
+          </div>
         </div>
         <div class="row-actions left tight">
           <button id="lbHost" class="primary">创建云端房间</button>
@@ -259,7 +268,7 @@
       <div><b>疾跑中按 <kbd>C</kbd>/<kbd>Ctrl</kbd> = 滑铲</b></div><div><kbd>1-5</kbd> 切枪　<kbd>Q</kbd> 快速切换</div>
       <div><kbd>空格</kbd> 跳跃（滑铲中起跳保留惯性）</div><div><kbd>E</kbd> 拾取 / 安放 / 拆弹</div>
       <div><kbd>Z</kbd> 或 <kbd>中键</kbd> 战术标点（瞄准敌人为红色警报）</div><div><kbd>V</kbd> 或 <kbd>空格</kbd> 观战第一 / 第三人称切换</div>
-      <div><kbd>B</kbd> 购买菜单 · <kbd>F1</kbd> 快购全甲步枪 · <kbd>F2</kbd> 复购上局</div><div><kbd>G</kbd> 丢弃武器</div>
+      <div><kbd>B</kbd> 开/关购买菜单（支持右键/点空白关闭）· <kbd>F1</kbd> 快购 · <kbd>F2</kbd> 复购</div><div><kbd>G</kbd> 丢弃武器</div>
       <div><kbd>Tab</kbd> 计分板（含伤害 / 爆头统计）</div><div><kbd>Esc</kbd> 暂停 / 军械库换肤</div>
       <div><b>靶场 2.0：</b><kbd>T</kbd> 30s 反应挑战 · <kbd>J</kbd> 动/静靶</div><div><kbd>K</kbd> 开关 3D 弹着标记 · <kbd>L</kbd> 清空弹痕与弹道图</div>
     </div>

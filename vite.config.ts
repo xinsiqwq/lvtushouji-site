@@ -1,9 +1,68 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { cloudflare } from '@cloudflare/vite-plugin';
 
 const cloudflareConfigPath = process.env.CLOUDFLARE_CONFIG_PATH?.trim();
+
+function sandstormBundlePlugin(): Plugin {
+  return {
+    name: 'sandstorm-script-bundle',
+    apply: 'build',
+    closeBundle() {
+      const envName = (this as { environment?: { name?: string; config?: { build?: { outDir?: string } } } })
+        .environment?.name;
+      if (envName && envName !== 'client') return;
+      const outDir =
+        (this as { environment?: { config?: { build?: { outDir?: string } } } }).environment?.config
+          ?.build?.outDir || path.resolve('dist/client');
+      const sandstormDir = path.resolve(outDir, 'sandstorm');
+      const htmlPath = path.join(sandstormDir, 'index.html');
+      if (!fs.existsSync(htmlPath)) return;
+
+      const html = fs.readFileSync(htmlPath, 'utf8');
+      const scriptMatches = [...html.matchAll(/<script\s+src="([^"]+)"><\/script>/g)];
+      const libSrcs = scriptMatches.map((m) => m[1]!).filter((s) => s.startsWith('lib/'));
+      const appSrcs = scriptMatches.map((m) => m[1]!).filter((s) => s.startsWith('js/'));
+      if (!libSrcs.length || !appSrcs.length) return;
+
+      const libCode = libSrcs
+        .map((rel) => fs.readFileSync(path.join(sandstormDir, rel), 'utf8'))
+        .join('\n;\n');
+      const appCode =
+        "'use strict';\n" +
+        appSrcs
+          .map((rel) => {
+            const raw = fs.readFileSync(path.join(sandstormDir, rel), 'utf8');
+            return `/* --- ${rel} --- */\n` + raw.replace(/^\s*['"]use strict['"];?\s*/m, '');
+          })
+          .join('\n;\n');
+
+      const libHash = crypto.createHash('sha256').update(libCode).digest('hex').slice(0, 8);
+      const appHash = crypto.createHash('sha256').update(appCode).digest('hex').slice(0, 8);
+      const libFile = `bundle-lib.${libHash}.js`;
+      const appFile = `bundle-app.${appHash}.js`;
+
+      fs.writeFileSync(path.join(sandstormDir, libFile), libCode, 'utf8');
+      fs.writeFileSync(path.join(sandstormDir, appFile), appCode, 'utf8');
+
+      // Replace the 27 sequential <script> tags with 2 content-hashed immutable bundles
+      const firstScriptIdx = html.indexOf(`<script src="${libSrcs[0]}"></script>`);
+      const lastScriptTag = `<script src="${appSrcs[appSrcs.length - 1]}"></script>`;
+      const lastScriptIdx = html.lastIndexOf(lastScriptTag);
+      if (firstScriptIdx === -1 || lastScriptIdx === -1) return;
+
+      const nextHtml =
+        html.slice(0, firstScriptIdx) +
+        `<script src="${libFile}"></script>\n<script src="${appFile}"></script>` +
+        html.slice(lastScriptIdx + lastScriptTag.length);
+      fs.writeFileSync(htmlPath, nextHtml, 'utf8');
+    },
+  };
+}
 
 function fontCacheHeadersPlugin(): Plugin {
   return {
@@ -40,6 +99,7 @@ export default defineConfig({
     tailwindcss(),
     cloudflare(cloudflareConfigPath ? { configPath: cloudflareConfigPath } : undefined),
     fontCacheHeadersPlugin(),
+    sandstormBundlePlugin(),
   ],
   server: {
     watch: {

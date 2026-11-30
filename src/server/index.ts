@@ -72,6 +72,20 @@ function applySecurityHeaders(response: Response, request: Request): Response {
   });
 }
 
+function getWaitUntil(c: {
+  executionCtx: { waitUntil(promise: Promise<unknown>): void };
+}): ((p: Promise<unknown>) => void) | undefined {
+  try {
+    const execCtx = c.executionCtx;
+    if (execCtx && typeof execCtx.waitUntil === 'function') {
+      return (promise: Promise<unknown>) => execCtx.waitUntil(promise);
+    }
+  } catch {
+    /* Direct app.fetch() in unit tests without ExecutionContext */
+  }
+  return undefined;
+}
+
 app.use('*', async (c, next) => {
   const url = new URL(c.req.url);
   if (
@@ -116,7 +130,7 @@ app.use('*', async (c, next) => {
 
   await next();
 
-  const finished = await finishCloudResponse(c.req.raw, costEnv, ctx, c.res);
+  const finished = await finishCloudResponse(c.req.raw, costEnv, ctx, c.res, getWaitUntil(c));
   c.res = applySecurityHeaders(finished, c.req.raw);
 });
 
@@ -145,7 +159,7 @@ app.onError(async (error, c) => {
   const ctx = c.get('cloudCtx');
   if (path.startsWith('/api/') && costEnv && ctx) {
     try {
-      response = await finishCloudResponse(c.req.raw, costEnv, ctx, response);
+      response = await finishCloudResponse(c.req.raw, costEnv, ctx, response, getWaitUntil(c));
     } catch {
       response = Response.json({ error: '云端服务额度或存储暂不可用，请稍后重试' }, { status: 503 });
     }

@@ -3,10 +3,18 @@ import { useRouter } from '../../lib/router';
 
 type SandstormMessage =
   | { type: 'sandstorm:navigate'; to?: unknown }
-  | { type: 'sandstorm:room'; code?: unknown };
+  | { type: 'sandstorm:room'; code?: unknown }
+  | { type: 'sandstorm:kblock'; enabled?: unknown };
+
+type KeyboardLockNavigator = Navigator & {
+  keyboard?: {
+    lock?: (keyCodes?: string[]) => Promise<void>;
+    unlock?: () => void;
+  };
+};
 
 const ALLOWED_MODES = new Set(['comp', 'tdm', 'range', 'armsrace', 'retake']);
-const ALLOWED_MAPS = new Set(['dust', 'frost', 'harbor', 'mars']);
+const ALLOWED_MAPS = new Set(['dust', 'frost', 'harbor', 'mars', 'ship']);
 
 function normalizeRoomCode(raw: string | null | undefined): string {
   if (!raw) return '';
@@ -72,8 +80,27 @@ export default function ArenaPage() {
   const [iframeSrc] = useState<string>(() => buildSandstormSrc(search));
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const lastSyncedRoomRef = useRef<string>(extractRoomCodeFromSearch(search));
+  const kbLockWantedRef = useRef<boolean>(false);
 
   useEffect(() => {
+    const syncTopKeyboardLock = (shouldLock: boolean) => {
+      const kb = (navigator as KeyboardLockNavigator).keyboard;
+      if (!kb) return;
+      if (shouldLock && document.fullscreenElement) {
+        kb.lock?.().catch(() => {});
+      } else if (!shouldLock) {
+        try {
+          kb.unlock?.();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const handleFullscreenChange = () => {
+      syncTopKeyboardLock(kbLockWantedRef.current && Boolean(document.fullscreenElement));
+    };
+
     const handleMessage = (event: MessageEvent<unknown>) => {
       if (event.origin !== window.location.origin) return;
       if (!event.data || typeof event.data !== 'object') return;
@@ -85,6 +112,12 @@ export default function ArenaPage() {
         if (target.startsWith('/') && !target.startsWith('//')) {
           navigate(target);
         }
+        return;
+      }
+
+      if (payload.type === 'sandstorm:kblock') {
+        kbLockWantedRef.current = Boolean(payload.enabled);
+        syncTopKeyboardLock(kbLockWantedRef.current);
         return;
       }
 
@@ -102,7 +135,12 @@ export default function ArenaPage() {
     };
 
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      syncTopKeyboardLock(false);
+    };
   }, [navigate]);
 
   useEffect(() => {

@@ -298,10 +298,6 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   }
   const https = isHttpsRequest(request);
   const address = clientAddress(request);
-  const [password, storedPolicy] = await Promise.all([
-    getSetting(env, 'password'),
-    getSetting(env, 'policy'),
-  ]);
 
   const [raw, signature] = cookieValue(request, 'travel_visitor').split('.');
   const validVisitor =
@@ -309,13 +305,79 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     /^[a-f0-9]{64}$/.test(signature || '') &&
     (await timingSafeEqualText(signature, await hmacHex(env.SESSION_SECRET, `visitor:${raw}`)));
   const visitorRaw = validVisitor ? raw : randomHex();
+  const visitorId = await digestHex(visitorRaw);
+
+  const token = cookieValue(request, 'travel_session');
+  const hasSessionToken = /^[a-f0-9]{64}$/.test(token);
+  const now = Date.now();
+  const limitWindowCutoff = now - 60_000;
+
+  const settingsStmt = env.DB.prepare(
+    "SELECT key, value FROM security_settings WHERE key IN ('password', 'policy')",
+  );
+  const blocksStmt = env.DB.prepare(
+    "SELECT id FROM security_blocks WHERE (type='visitor' AND value=?) OR (type='ip' AND value=?) LIMIT 1",
+  ).bind(visitorId, address);
+  const visitorLimitStmt = env.DB.prepare(
+    `INSERT INTO security_limits(key,start,count) VALUES (?,?,1)
+     ON CONFLICT(key) DO UPDATE SET
+       start = CASE WHEN start<=? THEN excluded.start ELSE start END,
+       count = CASE WHEN start<=? THEN 1 ELSE count+1 END
+     RETURNING count`,
+  ).bind(`request:visitor:${visitorId}`, now, limitWindowCutoff, limitWindowCutoff);
+  const ipLimitStmt = env.DB.prepare(
+    `INSERT INTO security_limits(key,start,count) VALUES (?,?,1)
+     ON CONFLICT(key) DO UPDATE SET
+       start = CASE WHEN start<=? THEN excluded.start ELSE start END,
+       count = CASE WHEN start<=? THEN 1 ELSE count+1 END
+     RETURNING count`,
+  ).bind(`request:ip:${address}`, now, limitWindowCutoff, limitWindowCutoff);
+
+  let password: string | null = null;
+  let storedPolicy: string | null = null;
+  let sessionRow: { id: string } | null = null;
+  let preloadedBlock: { id: string } | null = null;
+  let preloadedVisitorCount: number | null = null;
+  let preloadedIpCount: number | null = null;
+
+  if (hasSessionToken) {
+    const tokenHash = await digestHex(token);
+    const sessionStmt = env.DB.prepare(
+      'SELECT id FROM security_sessions WHERE token_hash=? AND expires_at>? AND last_seen>?',
+    ).bind(tokenHash, now, now - IDLE_MS);
+    const [settingsRes, sessionRes] = await env.DB.batch([settingsStmt, sessionStmt]);
+    for (const row of (settingsRes?.results ?? []) as Array<{ key: string; value: string }>) {
+      if (row.key === 'password') password = row.value;
+      else if (row.key === 'policy') storedPolicy = row.value;
+    }
+    sessionRow = ((sessionRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
+  } else {
+    // Collapse 3 sequential D1 round-trips (settings -> blocks -> rate limits) into 1 batch for visitors
+    const [settingsRes, blocksRes, visitorLimitRes, ipLimitRes] = await env.DB.batch([
+      settingsStmt,
+      blocksStmt,
+      visitorLimitStmt,
+      ipLimitStmt,
+    ]);
+    for (const row of (settingsRes?.results ?? []) as Array<{ key: string; value: string }>) {
+      if (row.key === 'password') password = row.value;
+      else if (row.key === 'policy') storedPolicy = row.value;
+    }
+    preloadedBlock = ((blocksRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
+    preloadedVisitorCount = Number(
+      ((visitorLimitRes?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
+    );
+    preloadedIpCount = Number(
+      ((ipLimitRes?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
+    );
+  }
 
   const ctx: CloudContext = {
     configured: !!password,
     authenticated: false,
     sessionId: null,
     csrfToken: null,
-    visitorId: await digestHex(visitorRaw),
+    visitorId,
     address,
     policy: { ...DEFAULT_POLICY, ...(storedPolicy ? JSON.parse(storedPolicy) : {}) },
     cookies: [],
@@ -333,46 +395,51 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     );
   }
 
-  const token = cookieValue(request, 'travel_session');
-  if (ctx.configured && /^[a-f0-9]{64}$/.test(token)) {
-    const now = Date.now();
-    const session = await env.DB.prepare(
-      'SELECT id FROM security_sessions WHERE token_hash=? AND expires_at>? AND last_seen>?',
-    )
-      .bind(await digestHex(token), now, now - IDLE_MS)
-      .first<{ id: string }>();
-
-    if (session) {
-      ctx.authenticated = true;
-      ctx.sessionId = session.id;
-      ctx.csrfToken = await hmacHex(env.SESSION_SECRET, `csrf:${session.id}`);
-      const reqUrl = new URL(request.url);
-      const isPassivePoll =
-        request.method === 'GET' &&
-        (reqUrl.pathname === '/api/security/auth' ||
-          (reqUrl.pathname === '/api/admin/cloudflare/status' && reqUrl.searchParams.get('poll') === '1'));
-      if (!isPassivePoll) {
-        await env.DB.prepare('UPDATE security_sessions SET last_seen=? WHERE id=?')
-          .bind(now, session.id)
-          .run();
-      }
+  if (ctx.configured && sessionRow) {
+    ctx.authenticated = true;
+    ctx.sessionId = sessionRow.id;
+    ctx.csrfToken = await hmacHex(env.SESSION_SECRET, `csrf:${sessionRow.id}`);
+    const reqUrl = new URL(request.url);
+    const isPassivePoll =
+      request.method === 'GET' &&
+      (reqUrl.pathname === '/api/security/auth' ||
+        (reqUrl.pathname === '/api/admin/cloudflare/status' && reqUrl.searchParams.get('poll') === '1'));
+    if (!isPassivePoll) {
+      await env.DB.prepare('UPDATE security_sessions SET last_seen=? WHERE id=?')
+        .bind(now, sessionRow.id)
+        .run();
     }
   }
 
   try {
     if (!ctx.authenticated) {
-      const blocked = await env.DB.prepare(
-        "SELECT id FROM security_blocks WHERE (type='visitor' AND value=?) OR (type='ip' AND value=?)",
-      )
-        .bind(ctx.visitorId, address)
-        .first();
+      let blocked: { id: string } | null = preloadedBlock;
+      let visitorCount = preloadedVisitorCount;
+      let ipCount = preloadedIpCount;
+
+      if (hasSessionToken) {
+        const [blocksRes, visitorLimitRes, ipLimitRes] = await env.DB.batch([
+          blocksStmt,
+          visitorLimitStmt,
+          ipLimitStmt,
+        ]);
+        blocked = ((blocksRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
+        visitorCount = Number(
+          ((visitorLimitRes?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
+        );
+        ipCount = Number(
+          ((ipLimitRes?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
+        );
+      }
+
       if (blocked) deny(ctx, '此访问已被限制');
 
-      const limits = await Promise.all([
-        countRateLimit(env, `request:visitor:${ctx.visitorId}`, 60_000, ctx.policy.requestsPerMinute),
-        countRateLimit(env, `request:ip:${address}`, 60_000, ctx.policy.requestsPerMinute * 3),
-      ]);
-      if (limits.some(Boolean)) deny(ctx, '请求过于频繁，请稍后再试', 429);
+      if (
+        Number(visitorCount) > ctx.policy.requestsPerMinute ||
+        Number(ipCount) > ctx.policy.requestsPerMinute * 3
+      ) {
+        deny(ctx, '请求过于频繁，请稍后再试', 429);
+      }
     }
   } catch (error) {
     if (error instanceof CloudSecurityError) {
@@ -906,6 +973,7 @@ export async function finishCloudResponse(
   env: AppBindings,
   ctx: CloudContext,
   response: Response,
+  waitUntil?: (promise: Promise<unknown>) => void,
 ): Promise<Response> {
   const isWebSocketUpgrade = response.status === 101;
   const result = isWebSocketUpgrade
@@ -934,7 +1002,7 @@ export async function finishCloudResponse(
     result.status < 400 &&
     !info?.kind;
 
-  const statements: D1PreparedStatement[] = [];
+  const auditStatements: D1PreparedStatement[] = [];
   if (
     !polling &&
     !info?.skipVisit &&
@@ -965,7 +1033,7 @@ export async function finishCloudResponse(
       referrer,
       device: parseDevice(request),
     };
-    statements.push(
+    auditStatements.push(
       env.DB.prepare(
         `INSERT INTO security_visitors(id,first_seen,last_seen,address,address_source,device,authenticated)
          VALUES (?,?,?,?,?,?,?)
@@ -991,8 +1059,9 @@ export async function finishCloudResponse(
   }
 
   const shouldSweep = now - (lastSweep.get(env.DB) || 0) > 60_000 || info?.kind === 'policy';
+  const sweepStatements: D1PreparedStatement[] = [];
   if (shouldSweep) {
-    statements.push(
+    sweepStatements.push(
       env.DB.prepare('DELETE FROM security_sessions WHERE expires_at<=? OR last_seen<=?').bind(
         now,
         now - IDLE_MS,
@@ -1016,10 +1085,35 @@ export async function finishCloudResponse(
     );
   }
 
-  if (statements.length) {
-    try {
-      await env.DB.batch(statements);
+  // When ExecutionContext.waitUntil is available, offload routine access audit & 7-table sweeps
+  // off the response critical path while keeping auth/policy/blocked/visit writes synchronous.
+  if (waitUntil && kind === 'access') {
+    const bgStatements = [...auditStatements, ...sweepStatements];
+    if (bgStatements.length) {
       if (shouldSweep) lastSweep.set(env.DB, now);
+      waitUntil(
+        env.DB.batch(bgStatements).catch(() => {
+          /* Best-effort background audit & sweep */
+        }),
+      );
+    }
+    return result;
+  }
+
+  if (waitUntil && sweepStatements.length) {
+    lastSweep.set(env.DB, now);
+    waitUntil(
+      env.DB.batch(sweepStatements).catch(() => {
+        /* Best-effort background cleanup sweep */
+      }),
+    );
+  }
+
+  const syncStatements = waitUntil ? auditStatements : [...auditStatements, ...sweepStatements];
+  if (syncStatements.length) {
+    try {
+      await env.DB.batch(syncStatements);
+      if (!waitUntil && shouldSweep) lastSweep.set(env.DB, now);
     } catch {
       if (!isWebSocketUpgrade) {
         result.headers.set('x-travel-audit', 'unavailable');

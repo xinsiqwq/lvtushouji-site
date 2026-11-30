@@ -379,6 +379,31 @@ const Tex = (() => {
         o.ro = lerp(o.ro, 0.92, dust);
       }
     }],
+    // 远洋货轮防滑钢板甲板 (世界 4m)
+    ship_deck: [2.8, (u, v, x, y, o) => {
+      const pu = (u * 2) % 1, pv = (v * 2) % 1;
+      const px = Math.floor(u * 2), py = Math.floor(v * 2);
+      const seam = Math.min(pu, 1 - pu, pv, 1 - pv) < 0.018;
+      const fine = vnoise(u * 220, v * 220, 220, 2501);
+      const grime = fbm(u, v, 5, 4, 2521);
+      const rustN = fbm(u, v, 4, 4, 2541);
+      const rust = smoothstep(0.69, 0.82, rustN + 0.05 * fine);
+      // 菱形防滑花纹
+      const d1 = Math.abs(((u * 24 + v * 24) % 1) - 0.5);
+      const d2 = Math.abs(((u * 24 - v * 24 + 24) % 1) - 0.5);
+      const tread = (d1 < 0.12 || d2 < 0.12) ? 1 : 0;
+      const plateVar = 0.92 + 0.12 * hash2(px, py, 2511);
+      const k = plateVar * (0.86 + 0.16 * grime) * (0.95 + 0.07 * fine) * (tread ? 1.04 : 0.97);
+      if (seam) {
+        o.r = 0.12; o.g = 0.15; o.b = 0.19; o.h = 0.14; o.ro = 0.90;
+      } else {
+        o.r = lerp(0.24 * k, 0.36, rust * 0.52);
+        o.g = lerp(0.29 * k, 0.20, rust * 0.52);
+        o.b = lerp(0.35 * k, 0.14, rust * 0.52);
+        o.h = 0.48 + (tread ? 0.22 : 0) + 0.08 * fine - rust * 0.06;
+        o.ro = clamp(lerp(0.56 + 0.16 * grime, 0.92, rust), 0.40, 0.95);
+      }
+    }],
   };
 
   // 枪械：磨损金属 / 聚合物（小尺寸，乘以材质颜色）

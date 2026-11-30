@@ -135,6 +135,10 @@ const Engine = {
       Sound.resume();
       Sound.startAmbience();
       if (Sound.setAmbience) Sound.setAmbience((this.map && this.map.weather) || 'dust');
+      if (Sound.ctx && Sound.ctx.state === 'running') {
+        window.removeEventListener('pointerdown', wake);
+        window.removeEventListener('keydown', wake);
+      }
     };
     window.addEventListener('pointerdown', wake); window.addEventListener('keydown', wake);
     await this.step(1, '完成');
@@ -145,7 +149,7 @@ const Engine = {
     this.resize();
     $('loading').classList.add('hidden');
     $('menu').classList.remove('hidden');
-    $('verLabel').textContent = `v${VERSION} · 4 张 96m PBR 地图 · 17 款武器 × 9 款皮肤 · 5 大模式 · Cloudflare DO 云端联机`;
+    $('verLabel').textContent = `v${VERSION} · 5 张战术地图（含经典运输船）· 17 款武器 × 9 款皮肤 · 5 大模式 · Cloudflare DO 云端联机`;
     const qMode = (params.get('mode') || '').trim().toLowerCase();
     if (qMode === 'comp' || qMode === 'tdm' || qMode === 'range' || qMode === 'armsrace' || qMode === 'retake') {
       this.opts.mode = qMode;
@@ -205,6 +209,7 @@ const Engine = {
     sun.castShadow = true;
     const sc = sun.shadow.camera; sc.left = -74; sc.right = 74; sc.top = 74; sc.bottom = -74; sc.near = 20; sc.far = 340;
     sc.layers.enable(1);
+    sc.layers.enable(2);
     const Q = QUALITY[Settings.data.quality] || QUALITY.high;
     sun.shadow.mapSize.set(Q.shadow, Q.shadow);
     sun.shadow.bias = -0.0002; sun.shadow.normalBias = 0.04;
@@ -290,6 +295,9 @@ const Engine = {
     r.setPixelRatio(pr);
     r.setSize(innerWidth, innerHeight);
     const size = r.getDrawingBufferSize(new THREE.Vector2());
+    if (this.bloom && this.bloom.dispose) { this.bloom.dispose(); this.bloom = null; }
+    if (this.final && this.final.material && this.final.material.dispose) this.final.material.dispose();
+    if (this.fxaa && this.fxaa.material && this.fxaa.material.dispose) this.fxaa.material.dispose();
     if (this.composer) { this.composer.renderTarget1.dispose(); this.composer.renderTarget2.dispose(); }
     const rt = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType });
     if (this.isGL2 && Q.msaa) rt.samples = Q.msaa;
@@ -414,8 +422,10 @@ const Engine = {
   },
   pause() {
     if (!this.game) return;
+    if (typeof HUD !== 'undefined' && HUD.buyOpen) HUD.closeBuy();
     this.paused = true;
     Input.softActive = false;
+    $('clickToPlay').classList.add('hidden');
     $('pause').classList.remove('hidden');
     $('pauseHint').textContent = '';
   },
@@ -453,11 +463,13 @@ const Engine = {
         this.advance(dt, live);
         g.fps = this.fps;
         g.render(dt, this.acc / TICK, live ? mx : 0, live ? my : 0);
-        if (!live && !this.paused && !this.forceRun) $('clickToPlay').classList.remove('hidden');
+        if (!live && !this.paused && !this.forceRun && !HUD.buyOpen) $('clickToPlay').classList.remove('hidden');
+        else if (HUD.buyOpen) $('clickToPlay').classList.add('hidden');
       } else {
         Input.takeMouse();
         g.render(0.0001, 1, 0, 0);
-        if (!this.paused && !this.forceRun) $('clickToPlay').classList.remove('hidden');
+        if (!this.paused && !this.forceRun && !HUD.buyOpen) $('clickToPlay').classList.remove('hidden');
+        else if (HUD.buyOpen) $('clickToPlay').classList.add('hidden');
       }
       const P = g.player, S = Settings.data, fx = S.motionFx !== false;
       fu.flash.value = g.flashAmt;
@@ -522,8 +534,9 @@ const Engine = {
       $('pause').classList.remove('hidden');
       const P = this.game.player;
       if (P && P.weapon) {
-        if (this.vm) this.vm.setWeapon(P.weapon.id, Skins.forWeapon(P.weapon.id));
-        if (P.model) P.model.setWeapon(P.weapon.id, Skins.forWeapon(P.weapon.id));
+        const sk = P.skinOf ? P.skinOf(P.weapon.id) : Skins.forWeapon(P.weapon.id);
+        if (this.vm) this.vm.setWeapon(P.weapon.id, sk);
+        if (P.model) P.model.setWeapon(P.weapon.id, sk);
       }
       if (typeof Lobby !== 'undefined' && Lobby.conn && Lobby.role === 'guest') {
         Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
@@ -781,6 +794,8 @@ const Engine = {
     $('btnSetClose').addEventListener('click', () => $('settings').classList.add('hidden'));
     $('btnSetReset').addEventListener('click', () => { Settings.reset(); self.renderSettings(); self.applySettings(true); });
     $('clickToPlay').addEventListener('click', () => {
+      const label = $('clickToPlay').firstElementChild;
+      if (label) label.textContent = '点击画面继续操控';
       $('clickToPlay').classList.add('hidden');
       Sound.resume();
       Input.softActive = true;
@@ -789,6 +804,14 @@ const Engine = {
     });
     Input.onUnlock = () => {
       if (!self.game || self.game.over) return;
+      if ((typeof HUD !== 'undefined' && HUD.buyOpen) || performance.now() - Input.lastBuyEscT < 450) {
+        if (typeof HUD !== 'undefined' && HUD.buyOpen) HUD.closeBuy();
+        Input.lastBuyEscT = performance.now();
+        const label = $('clickToPlay') && $('clickToPlay').firstElementChild;
+        if (label) label.textContent = '购买商店已关闭 · 点击画面恢复视角';
+        $('clickToPlay').classList.remove('hidden');
+        return;
+      }
       self.pause();
       // 刚按过 Ctrl 就丢失指针锁定 → 多半是浏览器快捷键(Ctrl+W/D 等)抢走了焦点
       if (performance.now() - Input.lastCtrlT < 400 && !document.fullscreenElement) {
@@ -801,7 +824,20 @@ const Engine = {
       if (!self.game || self.game.over) return;
       self.pause();
     };
-    Input.onLock = () => { self.paused = false; Input.softActive = false; $('pause').classList.add('hidden'); $('clickToPlay').classList.add('hidden'); };
+    Input.onLock = () => {
+      self.paused = false; Input.softActive = false;
+      $('pause').classList.add('hidden');
+      const label = $('clickToPlay') && $('clickToPlay').firstElementChild;
+      if (label) label.textContent = '点击画面继续操控';
+      $('clickToPlay').classList.add('hidden');
+    };
+    Input.onLockCooldown = () => {
+      if (!self.game || self.paused) return;
+      Input.softActive = false;
+      const label = $('clickToPlay') && $('clickToPlay').firstElementChild;
+      if (label) label.textContent = '鼠标锁定冷却中 · 请再点击一次画面';
+      if (!HUD.buyOpen) $('clickToPlay').classList.remove('hidden');
+    };
     Input.onLockFail = () => {
       if (!self.game || self.paused) return;
       Input.softActive = true;
@@ -817,9 +853,27 @@ const Engine = {
     document.addEventListener('visibilitychange', () => { if (document.hidden && self.game && Input.locked) Input.unlock(); });
     Input.uiKeyHandler = (e, down) => {
       if (!down) return false;
-      if (e.code === 'Escape' && self.armory && self.armory.open) { self.closeArmory(); return true; }
-      if (e.code === 'Escape' && !$('settings').classList.contains('hidden')) { $('settings').classList.add('hidden'); return true; }
-      if (e.code === 'Escape' && !$('help').classList.contains('hidden')) { $('help').classList.add('hidden'); return true; }
+      if (e.code === 'Escape' && self.armory && self.armory.open) { if (!e.repeat) self.closeArmory(); return true; }
+      if (e.code === 'Escape' && !$('settings').classList.contains('hidden')) { if (!e.repeat) $('settings').classList.add('hidden'); return true; }
+      if (e.code === 'Escape' && !$('help').classList.contains('hidden')) { if (!e.repeat) $('help').classList.add('hidden'); return true; }
+      if (typeof HUD !== 'undefined' && HUD.buyOpen) {
+        if (e.code === 'Escape') {
+          if (!e.repeat) { Input.lastBuyEscT = performance.now(); HUD.closeBuy(); Sound.play('ui_click', { vol: 0.35 }); }
+          return true;
+        }
+        if (e.code === 'KeyB' && !Input.isTyping()) {
+          if (!e.repeat) { HUD.closeBuy(); Sound.play('ui_click', { vol: 0.35 }); }
+          return true;
+        }
+      }
+      if (e.code === 'Escape' && !$('lobby').classList.contains('hidden') && !Lobby.conn && !Input.isTyping()) {
+        if (!e.repeat) Lobby.close();
+        return true;
+      }
+      if (e.code === 'Escape' && !$('pause').classList.contains('hidden') && self.game && !self.game.over) {
+        if (!e.repeat) self.resume();
+        return true;
+      }
       return false;
     };
     this.setTab = 'mouse';
@@ -858,7 +912,8 @@ const Engine = {
       { k: 'vmX', l: '水平偏移 offset_x', t: 'range', min: -2.5, max: 2.5, step: 0.1 },
       { k: 'vmY', l: '前后偏移 offset_y', t: 'range', min: -2, max: 2, step: 0.1 },
       { k: 'vmZ', l: '垂直偏移 offset_z', t: 'range', min: -2, max: 2, step: 0.1 },
-      { k: 'vmBob', l: '走动晃动', t: 'bool' },
+      { k: 'vmBob', l: '持枪走动晃动', t: 'bool' },
+      { k: 'camBob', l: '行走视角晃动强度', t: 'range', min: 0, max: 1.5, step: 0.05, d: '第一人称移动时的脚步起伏与镜头律动（0 为关闭，开镜时自动大幅减弱）' },
       { k: 'leftHand', l: '左手持枪视角', t: 'bool' },
     ],
     gfx: [
@@ -932,6 +987,7 @@ const Engine = {
       if (!this.game.net && this.game.opts) this.game.opts.lowGrav = !!Settings.data.lowGrav;
     }
     Sound.setVolume(Settings.data.volume);
+    Input.syncKeyboardLock(!!Settings.data.kbLock && !!document.fullscreenElement);
     this.vm.setFov(Settings.data.vmFov, innerWidth / innerHeight);
     if (this.final && Settings.data.sharpness != null) this.final.uniforms.sharpness.value = Settings.data.sharpness;
     if (rebuild) this.buildComposer();

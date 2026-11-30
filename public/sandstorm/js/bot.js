@@ -278,7 +278,7 @@ class BotBrain {
       const w = a.weapon;
       if (w && w.def.mag && w.mag < w.def.mag * 0.5 && w.reserve > 0 && !a.reloading && this.g.time - this.lastSeenT > 1.5) c.reload = true;
       if (a.slot === 'knife' && (a.inv.primary || a.inv.secondary) && !(this.task && this.task.knife)) c.slotReq = a.bestSlot();
-      if (a.scoped && this.g.time - this.lastSeenT > 3) c.attack2Pressed = a.scoped === 1 ? true : false;
+      if (a.scoped && this.g.time - this.lastSeenT > 3) c.attack2Pressed = true;
     }
   }
 

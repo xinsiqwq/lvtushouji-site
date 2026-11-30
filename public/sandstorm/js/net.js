@@ -1,17 +1,60 @@
 'use strict';
 // ======================================================================
-//  net.js —— Cloudflare Durable Objects 云端实时联机（6 位房间码 · 64Hz 快照）
-//    房主的浏览器跑权威对局（机器人、伤害、经济、C4、比分全在这里算），
-//    加入者本机预测自己的移动（地图碰撞两边一致），开火/购买/拾取等操作发给房主判定；
-//    其他角色按房主快照插值显示，射击命中由房主按加入者看到的画面做延迟补偿。
-//    传输：/api/arena/ws?room=XXXXXX&proto=sandstorm（Durable Objects WebSocket 中继）
+//  net.js —— WebRTC P2P DataChannel 优先 + Cloudflare Durable Objects 中继兜底
+//    · 房主浏览器跑权威对局（机器人、命中、伤害、经济、C4、比分）
+//    · 优先通过 DO WebSocket 交换 SDP/ICE 建立 WebRTC P2P 双通道：
+//        - fast 通道（ordered:false, maxRetransmits:0）：UDP 语义，彻底消除 TCP 队头阻塞
+//        - rel  通道（ordered:true）：可靠有序，承载击杀/伤害/掉枪/状态变更等关键事件
+//      NAT 打洞失败自动无缝回落至 DO WebSocket，全程无感切换
+//    · 协议动静分离：高频位姿快照（P2P 43Hz / WS 32Hz，14 字段）+ 变更触发/低频状态包 + 独立可靠事件包
+//    · 加入端本地预测移动 + 开火/开镜/切枪/换弹零延迟反馈，房主侧 400ms 延迟补偿权威结算
 // ======================================================================
-const NET_SNAP_EVERY = 2;        // 每 2 个 tick（64Hz）发一次快照
-const NET_INTERP = 0.05;         // 加入者看其他角色的插值延迟（秒）
-const NET_REWIND_MAX = 0.25;     // 延迟补偿最多回溯 250ms
+const NET_SNAP_EVERY_P2P = 3;    // P2P UDP：每 3 tick（42.7Hz）发一次位姿快照
+const NET_SNAP_EVERY_WS = 4;     // WS 中继：每 4 tick（32Hz）发一次位姿快照，降低跨洋拥塞
+const NET_INPUT_EVERY = 2;       // 输入 64Hz 发送（按键按下沿立即触发，0ms 额外等待）
+const NET_INTERP_MIN = 0.036;    // 自适应插值下限（秒）
+const NET_INTERP_MAX = 0.16;     // 自适应插值上限（秒）
+const NET_EXTRAP_MAX = 0.06;     // 短时丢包外推上限（秒）
+const NET_REWIND_MAX = 0.40;     // 延迟补偿最多回溯 400ms
+const NET_HIST_TICKS = 96;       // 房主保留 96 tick（750ms）位置历史
 const NET_SLOTS = ['primary', 'secondary', 'knife', 'nade', 'c4'];
 // 自己身上的这些声音由本机模拟产生，房主转发回来的同名声音要跳过
 const NET_SELF_LOCAL = /^(step_|jump$|land$|slidemove$|magout$|magin$)/;
+const NET_WS_PING_MS = 15_000;   // DO Hibernation 零计费保活心跳间隔
+const NET_MAX_RECONNECT = 3;
+
+const FALLBACK_ICE_SERVERS = [
+  {
+    urls: [
+      'stun:stun.cloudflare.com:3478',
+      'stun:stun.miwifi.com:3478',
+      'stun:stun.chat.bilibili.com:3478',
+      'stun:stun.qq.com:3478',
+    ],
+  },
+];
+
+let _iceCache = null;
+let _icePromise = null;
+
+function fetchIceServers() {
+  const now = Date.now();
+  if (_iceCache && now < _iceCache.expiresAt) return Promise.resolve(_iceCache.servers);
+  if (_icePromise) return _icePromise;
+  _icePromise = fetch('/api/arena/ice', { cache: 'no-store' })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      const list = data && Array.isArray(data.iceServers) && data.iceServers.length
+        ? data.iceServers
+        : FALLBACK_ICE_SERVERS;
+      const ttlMs = Math.max(60_000, Math.min(30 * 60_000, (Number(data && data.ttlSeconds) || 1800) * 500));
+      _iceCache = { servers: list, expiresAt: Date.now() + ttlMs };
+      return list;
+    })
+    .catch(() => FALLBACK_ICE_SERVERS)
+    .finally(() => { _icePromise = null; });
+  return _icePromise;
+}
 
 const r3 = (x) => Math.round(x * 1000) / 1000;
 const r2 = (x) => Math.round(x * 100) / 100;
@@ -21,74 +64,597 @@ const vn = (a, out = new THREE.Vector3()) => out.set(a[0], a[1], a[2]);
 const fxEnc = (x) => (x && x.isVector3 ? { V: nv(x) } : x);
 const fxDec = (x) => (x && x.V ? vn(x.V) : x);
 
+function hasRtcSupport() {
+  return typeof RTCPeerConnection === 'function';
+}
+
 // ======================================================================
-//  连接（房主发出 `目标|json`，收到的都是 `来源|json`，来源 0 = 服务器）
+//  混合连接层（DO WebSocket 信令/保活/兜底 + WebRTC P2P 双通道 DataChannel）
 // ======================================================================
 class NetConn {
-  constructor(url) { this.url = url; this.ws = null; this.id = 0; this.role = null; this.archiveToken = ''; this.onmsg = null; this.onclose = null; }
+  constructor(url) {
+    this.url = url;
+    this.ws = null;
+    this.id = 0;
+    this.role = null;
+    this.name = '';
+    this.archiveToken = '';
+    this.onmsg = null;
+    this.onclose = null;
+    this.ontransport = null;
+    this.onstatus = null;
+
+    this.peers = new Map();       // pid -> { pid, pc, fast, rel, fastOpen, relOpen, transport, iceQ, discTimer, retryTimer }
+    this.hostPid = 0;             // 加入者记录房主 pid
+    this.transport = 'ws';        // 加入者当前有效链路：'p2p' | 'turn' | 'ws'
+
+    this._pingTimer = null;
+    this._reconnTimer = null;
+    this._reconnAttempt = 0;
+    this._intentionalClose = false;
+  }
+
   open(role, name) {
+    this.role = role;
+    this.name = name;
+    this._intentionalClose = false;
+    this._reconnAttempt = 0;
+    // 后台预热 ICE 配置，不阻塞 WS 建连
+    fetchIceServers();
+    return this._openSocket(role, name, 8000);
+  }
+
+  _openSocket(role, name, timeoutMs) {
     return new Promise((resolve, reject) => {
       let ws;
       try { ws = new WebSocket(this.url); } catch (e) { reject(new Error('无法连接：' + e.message)); return; }
       this.ws = ws;
       let done = false;
       const fail = (msg) => { if (!done) { done = true; reject(new Error(msg)); } };
-      const timer = setTimeout(() => { fail('连接云端房间超时，请检查网络后重试'); try { ws.close(); } catch (e) { /* ignore */ } }, 8000);
-      ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', role, name }));
+      const timer = setTimeout(() => {
+        fail('连接云端房间超时，请检查网络后重试');
+        try { ws.close(); } catch (e) { /* ignore */ }
+      }, timeoutMs);
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ t: 'hello', role, name }));
+      };
       ws.onerror = () => fail('无法连接云端房间，请确认房间号有效或稍后重试');
-      ws.onclose = () => { clearTimeout(timer); fail('与云端房间的连接已断开'); if (done && this.onclose) this.onclose(); };
-      ws.onmessage = (e) => {
-        const s = e.data, i = s.indexOf('|');
-        const from = Number(s.slice(0, i));
-        let m; try { m = JSON.parse(s.slice(i + 1)); } catch (err) { return; }
+      ws.onclose = () => {
+        clearTimeout(timer);
+        this._stopPing();
         if (!done) {
-          if (from === 0 && m.t === 'welcome') { done = true; clearTimeout(timer); this.id = m.id; this.role = m.role; this.archiveToken = typeof m.archiveToken === 'string' ? m.archiveToken : ''; resolve(m); }
-          else if (from === 0 && m.t === 'error') { fail(m.msg); ws.close(); }
+          fail('与云端房间的连接已断开');
+          return;
+        }
+        if (this.ws === ws) this.ws = null;
+        if (!this._intentionalClose) {
+          this._handleUnexpectedWsClose();
+        }
+      };
+      ws.onmessage = (e) => {
+        const s = e.data;
+        if (typeof s !== 'string' || s === '__pong__') return;
+        const i = s.indexOf('|');
+        if (i < 1) return;
+        const from = Number(s.slice(0, i));
+        let m;
+        try { m = JSON.parse(s.slice(i + 1)); } catch (err) { return; }
+        if (!done) {
+          if (from === 0 && m.t === 'welcome') {
+            done = true;
+            clearTimeout(timer);
+            this.id = m.id;
+            this.role = m.role;
+            this.archiveToken = typeof m.archiveToken === 'string' ? m.archiveToken : '';
+            this._reconnAttempt = 0;
+            this._startPing();
+            resolve(m);
+          } else if (from === 0 && m.t === 'error') {
+            fail(m.msg);
+            ws.close();
+          }
+          return;
+        }
+        if (m && m.t === 'rtc') {
+          this._onRtcSignal(from, m);
           return;
         }
         if (this.onmsg) this.onmsg(from, m);
       };
     });
   }
+
+  _startPing() {
+    this._stopPing();
+    this._pingTimer = setInterval(() => {
+      if (this.ws && this.ws.readyState === 1) {
+        try { this.ws.send('__ping__'); } catch (e) { /* ignore */ }
+      }
+    }, NET_WS_PING_MS);
+  }
+
+  _stopPing() {
+    if (this._pingTimer) {
+      clearInterval(this._pingTimer);
+      this._pingTimer = null;
+    }
+  }
+
+  _handleUnexpectedWsClose() {
+    if (this._reconnTimer) return;
+    if (this._reconnAttempt >= NET_MAX_RECONNECT) {
+      // 如果已有活跃 P2P 通道，仅提示信令离线但暂不打断当前对局；否则回调断线
+      if (this.hasAnyP2P()) {
+        if (this.onstatus) this.onstatus('云端信令暂时断开，P2P 直连保持中…', false);
+        return;
+      }
+      this.resetPeers();
+      if (this.onclose) this.onclose();
+      return;
+    }
+    const attempt = ++this._reconnAttempt;
+    const delay = Math.min(4000, 1000 * Math.pow(2, attempt - 1));
+    if (this.onstatus) {
+      this.onstatus(`网络波动，正在自动重连云端通道 (${attempt}/${NET_MAX_RECONNECT})…`, false);
+    }
+    this._reconnTimer = setTimeout(() => {
+      this._reconnTimer = null;
+      if (this._intentionalClose) return;
+      this._openSocket(this.role || 'guest', this.name || '火星特勤', 6000)
+        .then((welcome) => {
+          if (this._intentionalClose) {
+            if (this.ws) try { this.ws.close(); } catch (e) { /* ignore */ }
+            return;
+          }
+          if (this.onstatus) this.onstatus('云端通道已恢复连接', false);
+          if (this.onmsg) this.onmsg(0, { t: '_reconnected', welcome });
+        })
+        .catch(() => {
+          if (!this._intentionalClose) this._handleUnexpectedWsClose();
+        });
+    }, delay);
+  }
+
   get ok() { return this.ws && this.ws.readyState === 1; }
-  send(obj) { if (this.ok) this.ws.send(JSON.stringify(obj)); }                 // 加入者 → 房主
-  sendTo(to, obj) { if (this.ok) this.ws.send(to + '|' + JSON.stringify(obj)); }  // 房主 → 某人 / '*'
-  sendRaw(to, json) { if (this.ok) this.ws.send(to + '|' + json); }               // 已经序列化好的 json
-  close() { this.onclose = null; if (this.ws) try { this.ws.close(); } catch (e) { /* ignore */ } this.ws = null; }
+
+  wsSend(obj) { if (this.ok) this.ws.send(JSON.stringify(obj)); }
+  wsSendTo(to, obj) { if (this.ok) this.ws.send(to + '|' + JSON.stringify(obj)); }
+  wsSendRaw(to, json) { if (this.ok) this.ws.send(to + '|' + json); }
+
+  // ---------------- WebRTC P2P 信令与连接管理 ----------------
+  hasAnyP2P() {
+    for (const p of this.peers.values()) {
+      if (p.fastOpen || p.relOpen) return true;
+    }
+    return false;
+  }
+
+  isPeerP2P(pid) {
+    const p = this.peers.get(pid);
+    return !!(p && p.fastOpen);
+  }
+
+  peerTransport(pid) {
+    const p = this.peers.get(pid);
+    if (!p || (!p.fastOpen && !p.relOpen)) return 'ws';
+    return p.transport || 'p2p';
+  }
+
+  p2pCounts() {
+    let total = 0, direct = 0, turn = 0;
+    for (const p of this.peers.values()) {
+      total++;
+      if (p.fastOpen || p.relOpen) {
+        if (p.transport === 'turn') turn++;
+        else direct++;
+      }
+    }
+    return { total, direct, turn };
+  }
+
+  _notifyTransport() {
+    if (this.role === 'guest') {
+      const p = this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value;
+      this.transport = (p && (p.fastOpen || p.relOpen)) ? (p.transport || 'p2p') : 'ws';
+    }
+    if (this.ontransport) this.ontransport();
+  }
+
+  async _getIceConfig() {
+    try {
+      const servers = await Promise.race([
+        fetchIceServers(),
+        new Promise((resolve) => setTimeout(() => resolve(FALLBACK_ICE_SERVERS), 1500)),
+      ]);
+      return { iceServers: servers, iceCandidatePoolSize: 2 };
+    } catch (e) {
+      return { iceServers: FALLBACK_ICE_SERVERS, iceCandidatePoolSize: 2 };
+    }
+  }
+
+  async connectPeer(pid) {
+    if (!hasRtcSupport() || this.role !== 'host' || !pid || pid === this.id) return;
+    if (this.peers.has(pid)) this.dropPeer(pid);
+    const peer = {
+      pid, pc: null, fast: null, rel: null,
+      fastOpen: false, relOpen: false, transport: 'ws',
+      iceQ: [], discTimer: null, retryTimer: null, closed: false,
+    };
+    this.peers.set(pid, peer);
+    const cfg = await this._getIceConfig();
+    if (peer.closed || this._intentionalClose || this.peers.get(pid) !== peer) return;
+
+    let pc;
+    try { pc = new RTCPeerConnection(cfg); } catch (e) { this.peers.delete(pid); return; }
+    peer.pc = pc;
+    this._bindPeerEvents(peer, true);
+
+    try {
+      const fast = pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 });
+      const rel = pc.createDataChannel('rel', { ordered: true });
+      this._bindChannel(peer, fast, 'fast');
+      this._bindChannel(peer, rel, 'rel');
+      const offer = await pc.createOffer();
+      if (peer.closed || this.peers.get(pid) !== peer) return;
+      await pc.setLocalDescription(offer);
+      this.wsSendTo(pid, { t: 'rtc', k: 'off', sdp: offer.sdp });
+    } catch (e) {
+      this.dropPeer(pid);
+    }
+  }
+
+  async _onRtcSignal(from, m) {
+    if (!hasRtcSupport() || !from) return;
+    if (m.k === 'off' && this.role === 'guest') {
+      this.hostPid = from;
+      this.resetPeers();
+      const peer = {
+        pid: from, pc: null, fast: null, rel: null,
+        fastOpen: false, relOpen: false, transport: 'ws',
+        iceQ: [], discTimer: null, retryTimer: null, closed: false,
+      };
+      this.peers.set(from, peer);
+      const cfg = await this._getIceConfig();
+      if (peer.closed || this._intentionalClose || this.peers.get(from) !== peer) return;
+
+      let pc;
+      try { pc = new RTCPeerConnection(cfg); } catch (e) { this.peers.delete(from); return; }
+      peer.pc = pc;
+      this._bindPeerEvents(peer, false);
+      pc.ondatachannel = (ev) => {
+        const ch = ev.channel;
+        if (ch.label === 'fast') this._bindChannel(peer, ch, 'fast');
+        else if (ch.label === 'rel') this._bindChannel(peer, ch, 'rel');
+      };
+      try {
+        await pc.setRemoteDescription({ type: 'offer', sdp: m.sdp });
+        await this._flushIceQueue(peer);
+        const answer = await pc.createAnswer();
+        if (peer.closed || this.peers.get(from) !== peer) return;
+        await pc.setLocalDescription(answer);
+        this.wsSend({ t: 'rtc', k: 'ans', sdp: answer.sdp });
+      } catch (e) {
+        this.dropPeer(from);
+      }
+      return;
+    }
+
+    const peer = this.peers.get(from);
+    if (!peer || !peer.pc || peer.closed) return;
+
+    if (m.k === 'ans' && this.role === 'host') {
+      try {
+        if (peer.pc.signalingState === 'have-local-offer') {
+          await peer.pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
+          await this._flushIceQueue(peer);
+        }
+      } catch (e) { /* ignore stale answer */ }
+    } else if (m.k === 'ice' && m.c) {
+      if (peer.pc.remoteDescription && peer.pc.remoteDescription.type) {
+        peer.pc.addIceCandidate(m.c).catch(() => { /* ignore */ });
+      } else if (peer.iceQ.length < 48) {
+        peer.iceQ.push(m.c);
+      }
+    }
+  }
+
+  async _flushIceQueue(peer) {
+    if (!peer.pc || !peer.iceQ.length) return;
+    const list = peer.iceQ.splice(0);
+    for (const c of list) {
+      try { await peer.pc.addIceCandidate(c); } catch (e) { /* ignore */ }
+    }
+  }
+
+  _bindPeerEvents(peer, isHost) {
+    const pc = peer.pc;
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate || peer.closed) return;
+      const msg = { t: 'rtc', k: 'ice', c: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate };
+      if (isHost) this.wsSendTo(peer.pid, msg);
+      else this.wsSend(msg);
+    };
+    pc.onconnectionstatechange = () => {
+      if (peer.closed) return;
+      const st = pc.connectionState;
+      if (st === 'connected') {
+        if (peer.discTimer) { clearTimeout(peer.discTimer); peer.discTimer = null; }
+        this._probePeerTransport(peer);
+      } else if (st === 'disconnected') {
+        if (!peer.discTimer) {
+          peer.discTimer = setTimeout(() => {
+            peer.discTimer = null;
+            if (!peer.closed && pc.connectionState !== 'connected') {
+              peer.fastOpen = false;
+              peer.relOpen = false;
+              peer.transport = 'ws';
+              this._notifyTransport();
+              if (isHost && this.ok) {
+                const pid = peer.pid;
+                this.dropPeer(pid);
+                setTimeout(() => {
+                  if (!this._intentionalClose && this.role === 'host' && this.ok) this.connectPeer(pid);
+                }, 4000);
+              }
+            }
+          }, 3000);
+        }
+      } else if (st === 'failed' || st === 'closed') {
+        peer.fastOpen = false;
+        peer.relOpen = false;
+        peer.transport = 'ws';
+        this._notifyTransport();
+        if (isHost) this.dropPeer(peer.pid);
+      }
+    };
+  }
+
+  _bindChannel(peer, ch, kind) {
+    peer[kind] = ch;
+    ch.onopen = () => {
+      if (peer.closed) return;
+      if (kind === 'fast') peer.fastOpen = true;
+      else peer.relOpen = true;
+      if (peer.transport === 'ws') peer.transport = 'p2p';
+      this._probePeerTransport(peer);
+      this._notifyTransport();
+    };
+    ch.onclose = () => {
+      if (kind === 'fast') peer.fastOpen = false;
+      else peer.relOpen = false;
+      if (!peer.fastOpen && !peer.relOpen) peer.transport = 'ws';
+      this._notifyTransport();
+    };
+    ch.onerror = () => {
+      if (kind === 'fast') peer.fastOpen = false;
+      else peer.relOpen = false;
+      if (!peer.fastOpen && !peer.relOpen) peer.transport = 'ws';
+      this._notifyTransport();
+    };
+    ch.onmessage = (ev) => {
+      if (peer.closed || typeof ev.data !== 'string') return;
+      let m;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (this.onmsg) this.onmsg(peer.pid, m);
+    };
+  }
+
+  _probePeerTransport(peer) {
+    if (!peer.pc || typeof peer.pc.getStats !== 'function') return;
+    peer.pc.getStats().then((stats) => {
+      if (peer.closed) return;
+      let chosenPair = null;
+      const cands = new Map();
+      stats.forEach((rep) => {
+        if (rep.type === 'local-candidate' || rep.type === 'remote-candidate') cands.set(rep.id, rep);
+        else if (rep.type === 'candidate-pair' && (rep.nominated || rep.state === 'succeeded')) {
+          if (!chosenPair || rep.nominated) chosenPair = rep;
+        }
+      });
+      if (chosenPair) {
+        const lc = cands.get(chosenPair.localCandidateId);
+        const rc = cands.get(chosenPair.remoteCandidateId);
+        const isRelay = (lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay');
+        peer.transport = isRelay ? 'turn' : 'p2p';
+        this._notifyTransport();
+      }
+    }).catch(() => { /* ignore */ });
+  }
+
+  dropPeer(pid) {
+    const peer = this.peers.get(pid);
+    if (!peer) return;
+    peer.closed = true;
+    this.peers.delete(pid);
+    if (peer.discTimer) clearTimeout(peer.discTimer);
+    if (peer.retryTimer) clearTimeout(peer.retryTimer);
+    try { if (peer.fast) peer.fast.close(); } catch (e) { /* ignore */ }
+    try { if (peer.rel) peer.rel.close(); } catch (e) { /* ignore */ }
+    try { if (peer.pc) peer.pc.close(); } catch (e) { /* ignore */ }
+    this._notifyTransport();
+  }
+
+  resetPeers() {
+    for (const pid of Array.from(this.peers.keys())) this.dropPeer(pid);
+    this.transport = 'ws';
+  }
+
+  // ---------------- 统一发送接口（自动选路：P2P 优先，WS 兜底） ----------------
+  // 加入者 → 房主（可靠）
+  send(obj) {
+    const json = JSON.stringify(obj);
+    const p = this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value;
+    if (p && p.relOpen && p.rel && p.rel.readyState === 'open' && p.rel.bufferedAmount < 65536) {
+      try { p.rel.send(json); return; } catch (e) { /* fallback to WS */ }
+    }
+    if (this.ok) this.ws.send(json);
+  }
+
+  // 加入者 → 房主（低延迟不可靠 UDP 优先，用于高频输入 & Ping）
+  sendFast(obj) {
+    const json = JSON.stringify(obj);
+    const p = this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value;
+    if (p && p.fastOpen && p.fast && p.fast.readyState === 'open' && p.fast.bufferedAmount < 32768) {
+      try { p.fast.send(json); return; } catch (e) { /* fallback */ }
+    }
+    if (p && p.relOpen && p.rel && p.rel.readyState === 'open' && p.rel.bufferedAmount < 32768) {
+      try { p.rel.send(json); return; } catch (e) { /* fallback */ }
+    }
+    if (this.ok) this.ws.send(json);
+  }
+
+  // 房主 → 某人 / '*'（可靠通道；lobby/start/end/score 必须走 WS 以便 DO 同步公开大厅状态）
+  sendTo(to, obj, forceWs) {
+    const json = JSON.stringify(obj);
+    if (forceWs) {
+      this.wsSendRaw(to, json);
+      return;
+    }
+    if (to === '*') {
+      this._broadcastSmart(json, false, null);
+      return;
+    }
+    const p = this.peers.get(Number(to));
+    if (p && p.relOpen && p.rel && p.rel.readyState === 'open' && p.rel.bufferedAmount < 65536) {
+      try { p.rel.send(json); return; } catch (e) { /* fallback */ }
+    }
+    this.wsSendRaw(to, json);
+  }
+
+  // 房主 → 某人（高频不可靠通道，如 po 回包）
+  sendToFast(to, obj) {
+    const json = JSON.stringify(obj);
+    const p = this.peers.get(Number(to));
+    if (p && p.fastOpen && p.fast && p.fast.readyState === 'open' && p.fast.bufferedAmount < 32768) {
+      try { p.fast.send(json); return; } catch (e) { /* fallback */ }
+    }
+    if (p && p.relOpen && p.rel && p.rel.readyState === 'open' && p.rel.bufferedAmount < 32768) {
+      try { p.rel.send(json); return; } catch (e) { /* fallback */ }
+    }
+    this.wsSendRaw(to, json);
+  }
+
+  // 房主向远端玩家列表智能广播（P2P 走 DataChannel，未打洞成功的才走 DO WebSocket，零重复发包）
+  broadcastGame(json, unreliable, targetPids) {
+    this._broadcastSmart(json, unreliable, targetPids);
+  }
+
+  _broadcastSmart(json, unreliable, targetPids) {
+    const pids = targetPids || Array.from(this.peers.keys());
+    if (!pids.length) {
+      this.wsSendRaw('*', json);
+      return;
+    }
+    let sentP2P = 0;
+    const wsFallback = [];
+    for (const pid of pids) {
+      const p = this.peers.get(pid);
+      let ok = false;
+      if (p) {
+        if (unreliable && p.fastOpen && p.fast && p.fast.readyState === 'open' && p.fast.bufferedAmount < 65536) {
+          try { p.fast.send(json); ok = true; } catch (e) { ok = false; }
+        } else if (p.relOpen && p.rel && p.rel.readyState === 'open' && p.rel.bufferedAmount < 65536) {
+          try { p.rel.send(json); ok = true; } catch (e) { ok = false; }
+        }
+      }
+      if (ok) sentP2P++;
+      else wsFallback.push(pid);
+    }
+    if (!wsFallback.length) return;
+    if (sentP2P === 0) {
+      // 全部走 WS：发 1 条广播帧交给 DO 扇出
+      this.wsSendRaw('*', json);
+    } else {
+      // 混合模式：仅对未走 P2P 的玩家单播，避免 P2P 玩家重复收包
+      for (const pid of wsFallback) this.wsSendRaw(pid, json);
+    }
+  }
+
+  // 兼容旧接口
+  sendRaw(to, json) { this.wsSendRaw(to, json); }
+
+  close() {
+    this._intentionalClose = true;
+    this._stopPing();
+    if (this._reconnTimer) { clearTimeout(this._reconnTimer); this._reconnTimer = null; }
+    this.onclose = null;
+    this.onmsg = null;
+    this.ontransport = null;
+    this.onstatus = null;
+    this.resetPeers();
+    if (this.ws) {
+      try { this.ws.close(); } catch (e) { /* ignore */ }
+      this.ws = null;
+    }
+  }
 }
 
 // ======================================================================
-//  房主端：把远端玩家接进对局，向所有人广播快照和事件
+//  房主端：权威模拟 + 动静分离压缩快照 + 独立可靠事件流 + 400ms 延迟补偿
 // ======================================================================
 class NetHost {
   constructor(conn) {
     this.conn = conn; this.host = true; this.client = false;
-    this.g = null; this.evq = []; this.n = 0;
+    this.g = null; this.evq = []; this.n = 0; this.snapSeq = 0;
     this._lastScoreCT = -1; this._lastScoreT = -1;
+    this._lastStateHash = ''; this._stateForceTick = 0;
   }
-  attach(g) { this.g = g; this._lastScoreCT = -1; this._lastScoreT = -1; }
+  attach(g) {
+    this.g = g;
+    this._lastScoreCT = -1;
+    this._lastScoreT = -1;
+    this._lastStateHash = '';
+    this._stateForceTick = 0;
+  }
   detach() { this.g = null; }
   remotes() { return this.g ? this.g.actors.filter((a) => a.remote) : []; }
   byPid(pid) { return this.g && this.g.actors.find((a) => a.remote && a.pid === pid); }
+  forceStateSync() { this._lastStateHash = ''; this._stateForceTick = 0; }
 
   emit(ev) { if (!this.g) return; ev.ht = r3(this.g.time); this.evq.push(ev); }
   tell(a, msg) { if (a && a.remote) this.conn.sendTo(a.pid, msg); }
+
+  hostNetLabel() {
+    const rem = this.remotes();
+    if (!rem.length) return '';
+    let p2p = 0;
+    for (const a of rem) if (this.conn.isPeerP2P(a.pid)) p2p++;
+    return `房主 · ${p2p === rem.length ? 'P2P ' : '混合 '}${p2p}/${rem.length}`;
+  }
 
   // ---------------- 收到加入者的消息 ----------------
   onMessage(pid, m) {
     const g = this.g, a = this.byPid(pid);
     if (!g || !a) return;
     if (m.t === 'in') {
+      // UDP 乱序去重
+      if (typeof m.sq === 'number') {
+        if (a._lastInSq != null && m.sq <= a._lastInSq) return;
+        // 若中间丢了 1 个 UDP 包，利用冗余位 pe / psr 找回按下沿（避免吞开枪/跳跃/切枪）
+        if (a._lastInSq != null && m.sq > a._lastInSq + 1) {
+          if (m.pe) m.e = (m.e || 0) | m.pe;
+          if (!m.sr && m.psr) m.sr = m.psr;
+        }
+        a._lastInSq = m.sq;
+      }
       a.inq.push(m);
-      if (a.inq.length > 3) {   // 两边时钟漂移/网络抖动导致积压：丢最旧的，按键沿并入下一包（积压越多操作越“肉”）
+      const maxQ = (a.ping != null && a.ping > 110) ? 5 : 3;
+      while (a.inq.length > maxQ) {
         const old = a.inq.shift(), nx = a.inq[0];
         nx.e |= old.e; if (!nx.sr && old.sr) nx.sr = old.sr;
       }
       if (m.rtt != null) a.ping = m.rtt;
     } else if (m.t === 'buy') g.buy(a, String(m.id), false);
     else if (m.t === 'fall') g.applyDamage(a, null, clamp(Number(m.d) || 0, 0, 200), 'fall', null, null);
-    else if (m.t === 'ping' && Array.isArray(m.o) && Array.isArray(m.d) && g.placePing) g.placePing(a, vn(m.o, new THREE.Vector3()), vn(m.d, new THREE.Vector3()));
-    else if (m.t === 'pi') this.conn.sendTo(pid, { t: 'po', c: m.c });
+    else if (m.t === 'ping' && Array.isArray(m.o) && Array.isArray(m.d) && g.placePing) {
+      g.placePing(a, vn(m.o, new THREE.Vector3()), vn(m.d, new THREE.Vector3()));
+    } else if (m.t === 'pi') {
+      this.conn.sendToFast(pid, { t: 'po', c: m.c });
+    } else if (m.t === 'sync') {
+      this.rosterDirty = true;
+      this.forceStateSync();
+    }
   }
 
   // ---------------- 每 tick：先把远端输入写进角色 ----------------
@@ -114,65 +680,151 @@ class NetHost {
     }
   }
 
-  // ---------------- 每 tick：记录位置历史，按频率发快照 ----------------
+  // ---------------- 每 tick：记录 750ms 位置历史，分通道发事件/位姿/状态 ----------------
   postTick() {
     const g = this.g;
     for (const a of g.actors) {
       if (!a.hist) a.hist = [];
       a.hist.push(g.time, a.pos.x, a.pos.y, a.pos.z, a.yaw);
-      if (a.hist.length > 5 * 48) a.hist.splice(0, 5 * 8);
+      if (a.hist.length > 5 * NET_HIST_TICKS) a.hist.splice(0, 5 * 12);
     }
-    if (++this.n % NET_SNAP_EVERY) return;
+    this.n++;
     const md = g.mode;
     const scCT = (md.score && md.score.CT) || 0;
     const scT = (md.score && md.score.T) || 0;
     if (scCT !== this._lastScoreCT || scT !== this._lastScoreT) {
       this._lastScoreCT = scCT;
       this._lastScoreT = scT;
-      this.conn.sendTo('*', { t: 'score', sc: [scCT, scT] });
+      // 比分变动必须经 WS 发给 DO，以便更新公开房间列表比分
+      this.conn.sendTo('*', { t: 'score', sc: [scCT, scT] }, true);
     }
+
     const rem = this.remotes();
-    if (this.n % 64 === 0 || this.rosterDirty) this.sendRoster();
-    if (!rem.length) { this.evq.length = 0; return; }
+    if (this.n % 96 === 0 || this.rosterDirty) this.sendRoster();
+    if (!rem.length) {
+      this.evq.length = 0;
+      return;
+    }
+    const remPids = rem.map((a) => a.pid);
+
+    // 1. 离散关键事件立刻走可靠通道（零延迟、零丢失，不绑死在不可靠快照里）
+    let hasPerPlayerEv = false;
+    const pe = {};
+    for (const a of rem) {
+      if (a.events.length) {
+        pe[a.pid] = a.events.splice(0);
+        hasPerPlayerEv = true;
+      }
+    }
+    if (this.evq.length || hasPerPlayerEv) {
+      const evPacket = { t: 'ev', ht: r3(g.time), ev: this.evq };
+      if (hasPerPlayerEv) evPacket.pe = pe;
+      this.conn.broadcastGame(JSON.stringify(evPacket), false, remPids);
+      this.evq = [];
+    }
+
+    // 2. 低频/变更状态包（武器/弹匣/金钱/KD/皮肤等）：仅变化时或每 0.5s 走可靠通道发一次
+    if (this.n >= this._stateForceTick || this.n % 4 === 0) {
+      const stArr = g.actors.map((a) => this.encodeState(a));
+      const stJson = JSON.stringify({ t: 'st', S: stArr });
+      if (stJson !== this._lastStateHash || this.n >= this._stateForceTick) {
+        this._lastStateHash = stJson;
+        this._stateForceTick = this.n + 64; // 最慢每 0.5s 保底同步一次
+        this.conn.broadcastGame(stJson, false, remPids);
+      }
+    }
+
+    // 3. 高频位姿快照（仅 14 字段/人，P2P 走 UDP 43Hz，WS 回落 32Hz）
+    const allP2P = remPids.every((pid) => this.conn.isPeerP2P(pid));
+    const snapEvery = allP2P ? NET_SNAP_EVERY_P2P : NET_SNAP_EVERY_WS;
+    if (this.n % snapEvery !== 0) return;
+
     const B = md.bomb;
     const M = {};
     for (const a of rem) {
       M[a.pid] = {
         rp: r2(a.recoilP), ry: r2(a.recoilY), pp: r2(a.punchP), py: r2(a.punchY), ap: r2(a.aimPunchP), ay: r2(a.aimPunchY),
         vm: r2(a.velMod), pt: r2(a.plantT), dt: r2(a.defuseT || 0), ri: r2(a.recoilIdx), fi: r2(a.fireInacc), zt: r2(Math.min(a.zoomT, 9)),
-        cb: md.canBuy && md.canBuy(a) ? 1 : 0, bt: md.buyTimeLeft ? Math.ceil(md.buyTimeLeft()) : 0, ev: a.events.splice(0),
+        cb: md.canBuy && md.canBuy(a) ? 1 : 0, bt: md.buyTimeLeft ? Math.ceil(md.buyTimeLeft()) : 0,
       };
     }
-    const common = {
+    const posePacket = {
       t: 's',
+      sq: ++this.snapSeq,
       ht: r3(g.time),
-      m: { ph: md.phase, sc: [md.score.CT, md.score.T], tl: md.timeLeft ? md.timeLeft() : null, fr: g.frozen ? 1 : 0, ov: g.over ? 1 : 0, ia: g.infiniteAmmo ? 1 : 0,
-        b: B ? { d: B.dropped ? 1 : 0, p: B.planted ? 1 : 0, x: nv(B.pos), y: r3(B.yaw || 0), e: B.exploded ? 1 : 0, f: B.defused ? 1 : 0 } : null },
-      A: g.actors.map((a) => this.encode(a)),
-      ev: this.evq,
+      m: {
+        ph: md.phase,
+        sc: [md.score.CT, md.score.T],
+        tl: md.timeLeft ? r2(md.timeLeft()) : null,
+        fr: g.frozen ? 1 : 0,
+        ov: g.over ? 1 : 0,
+        ia: g.infiniteAmmo ? 1 : 0,
+        b: B ? { d: B.dropped ? 1 : 0, p: B.planted ? 1 : 0, x: nv(B.pos), y: r3(B.yaw || 0), e: B.exploded ? 1 : 0, f: B.defused ? 1 : 0 } : null,
+      },
+      A: g.actors.map((a) => this.encodePose(a)),
       M,
     };
-    this.conn.sendRaw('*', JSON.stringify(common));
-    this.evq = [];
+    this.conn.broadcastGame(JSON.stringify(posePacket), true, remPids);
   }
-  encode(a) {
-    const I = a.inv, p = I.primary, s = I.secondary, w = a.weapon;
-    const fl = (a.ducked ? 1 : 0) | (a.sliding ? 2 : 0) | (a.onGround ? 4 : 0) | (a.sprinting ? 8 : 0) | (a.reloading ? 16 : 0) | (a.planting ? 32 : 0) |
-      (a.defusing ? 64 : 0) | (a.helmet ? 128 : 0) | ((a.scoped & 3) << 8);
-    return [a.id, a.team === 'CT' ? 0 : 1, a.alive ? 1 : 0, r3(a.pos.x), r3(a.pos.y), r3(a.pos.z), r2(a.vel.x), r2(a.vel.y), r2(a.vel.z),
-      r3(a.yaw), r3(a.pitch), fl, r2(a.duckAmt), r2(a.slideAmt), Math.max(0, Math.ceil(a.hp)), Math.ceil(a.armor), a.money, a.kills, a.deaths, a.assists, a.mvp,
-      w ? w.id : '', NET_SLOTS.indexOf(a.slot),
-      [p ? p.id : '', p ? p.mag : 0, p ? p.reserve : 0, s ? s.id : '', s ? s.mag : 0, s ? s.reserve : 0, I.knife.id, I.nades.he, I.nades.flash, I.nades.smoke, I.c4 ? 1 : 0, I.defuser ? 1 : 0],
-      a.spawnSeq, this.g.time - (a.spottedT || -9) < 0.6 ? 1 : 0,
-      typeof Skins !== 'undefined' ? Skins.indexOf(a.skinOf(w ? w.id : '')) : 0,
-      a.headshots || 0, Math.round(a.damageDealt || 0), I.nades.molotov || 0, w && w.burst ? 1 : 0, a.arLevel || 0, a.arProgress || 0];
-  }
-  roster() {
-    return this.g.actors.map((a) => ({ n: a.id, name: a.name, team: a.team, bot: a.isBot ? 1 : 0, pid: a.isPlayer ? this.conn.id : a.remote ? a.pid : 0, ping: a.ping == null ? null : a.ping }));
-  }
-  sendRoster() { this.rosterDirty = false; if (this.g) this.conn.sendTo('*', { t: 'ro', list: this.roster() }); }
 
-  // ---------------- 延迟补偿：把其他角色临时挪回射手当时看到的位置 ----------------
+  // 紧凑高频位姿编码（14 个数值，体积缩减 ~78%）
+  encodePose(a) {
+    const fl = (a.team === 'T' ? 1 : 0) |
+      (a.alive ? 2 : 0) |
+      (a.ducked ? 4 : 0) |
+      (a.sliding ? 8 : 0) |
+      (a.onGround ? 16 : 0) |
+      (a.sprinting ? 32 : 0) |
+      (a.reloading ? 64 : 0) |
+      (a.planting ? 128 : 0) |
+      (a.defusing ? 256 : 0) |
+      (a.helmet ? 512 : 0) |
+      (this.g.time - (a.spottedT || -9) < 0.6 ? 1024 : 0) |
+      ((a.scoped & 3) << 11);
+    return [
+      a.id, fl,
+      r3(a.pos.x), r3(a.pos.y), r3(a.pos.z),
+      r2(a.vel.x), r2(a.vel.y), r2(a.vel.z),
+      r3(a.yaw), r3(a.pitch),
+      r2(a.duckAmt), r2(a.slideAmt),
+      Math.max(0, Math.ceil(a.hp)), a.spawnSeq,
+    ];
+  }
+
+  // 变更触发的低频状态编码（武器/弹匣/护甲/金钱/统计/皮肤）
+  encodeState(a) {
+    const I = a.inv, p = I.primary, s = I.secondary, w = a.weapon;
+    return [
+      a.id,
+      Math.ceil(a.armor), a.money, a.kills, a.deaths, a.assists, a.mvp,
+      w ? w.id : '', NET_SLOTS.indexOf(a.slot),
+      [
+        p ? p.id : '', p ? p.mag : 0, p ? p.reserve : 0,
+        s ? s.id : '', s ? s.mag : 0, s ? s.reserve : 0,
+        I.knife.id, I.nades.he, I.nades.flash, I.nades.smoke,
+        I.c4 ? 1 : 0, I.defuser ? 1 : 0, I.nades.molotov || 0,
+      ],
+      typeof Skins !== 'undefined' ? Skins.indexOf(a.skinOf(w ? w.id : '')) : 0,
+      a.headshots || 0, Math.round(a.damageDealt || 0),
+      w && w.burst ? 1 : 0, a.arLevel || 0, a.arProgress || 0,
+    ];
+  }
+
+  roster() {
+    return this.g.actors.map((a) => ({
+      n: a.id, name: a.name, team: a.team, bot: a.isBot ? 1 : 0,
+      pid: a.isPlayer ? this.conn.id : a.remote ? a.pid : 0,
+      ping: a.ping == null ? null : a.ping,
+    }));
+  }
+  sendRoster() {
+    this.rosterDirty = false;
+    if (!this.g) return;
+    const remPids = this.remotes().map((a) => a.pid);
+    this.conn.broadcastGame(JSON.stringify({ t: 'ro', list: this.roster() }), false, remPids.length ? remPids : null);
+  }
+
+  // ---------------- 延迟补偿：把其他角色临时挪回射手当时看到的位置（最长 400ms） ----------------
   rewind(shooter, fn) {
     const g = this.g, t = clamp(shooter.viewT == null ? g.time : shooter.viewT, g.time - NET_REWIND_MAX, g.time);
     if (g.time - t < 0.004) return fn();
@@ -201,45 +853,186 @@ class NetHost {
 }
 
 // ======================================================================
-//  加入端：自己的角色本机模拟，其他一切照房主的快照显示
+//  加入端：移动预测 + 开火/开镜/切枪/换弹 0ms 本地预测 + 自适应抖动插值
 // ======================================================================
 class NetClient {
   constructor(conn) {
     this.conn = conn; this.host = false; this.client = true;
-    this.g = null; this.snaps = []; this.evq = []; this.pending = []; this.latest = null; this.off = null; this.rtt = null; this.pingT = 0;
-    this.byId = new Map(); this.me = null; this.drops = new Map(); this.n = 0; this.lastPh = null;
+    this.g = null; this.snaps = []; this.evq = []; this.pending = []; this.latest = null;
+    this.off = null; this.rtt = null; this.jitterMs = 0; this.pingT = 0;
+    this.byId = new Map(); this.me = null; this.drops = new Map();
+    this.n = 0; this.inSeq = 0; this.lastSnapSq = 0; this.lastPh = null;
+    this.recoil = null;
+
+    // 自适应插值与抖动估计
+    this._lastSnapLocal = 0;
+    this._lastSnapHost = 0;
+    this._snapInterval = 0.03;
+    this._jitter = 0.008;
+
+    // 64Hz 输入合并缓冲 + 冗余按下沿
+    this._accEdge = 0;
+    this._accSlot = null;
+    this._prevEdge = 0;
+    this._prevSlot = null;
+
+    // 客户端武器本地预测状态（消除开火/开镜/切枪/换弹 1×RTT 延迟感）
+    this._pNextFire = 0;
+    this._pDrawEnd = 0;
+    this._pBurstQ = 0;
+    this._pBurstT = 0;
+    this._predShotTimes = [];
+    this._predFireEvTimes = [];
+    this._predDrawUntil = 0;
+    this._predReloadUntil = 0;
+    this._predScopeUntil = 0;
+    this._predSlotUntil = 0;
+    this._predMagUntil = 0;
+    this._predMagWid = '';
+    this._predRecoilUntil = 0;
   }
+
   attach(g) {
     this.g = g; this.byId.clear(); this.drops.clear();
+    this.resetPrediction();
     if (this.pending.length) {
       const q = this.pending.splice(0);
       for (const [f, msg] of q) this.onMessage(f, msg);
     }
+    this.conn.send({ t: 'sync' });
   }
   detach() { this.g = null; }
   get myId() { return this.me ? this.me.id : -1; }
   now() { return performance.now() / 1000; }
-  renderT() { return this.off == null ? 0 : this.now() + this.off - NET_INTERP; }
+
+  interpDelay() {
+    return clamp(this._snapInterval * 1.45 + this._jitter * 2.2, NET_INTERP_MIN, NET_INTERP_MAX);
+  }
+  renderT() { return this.off == null ? 0 : this.now() + this.off - this.interpDelay(); }
+
+  transportLabel() {
+    const t = this.conn ? this.conn.transport : 'ws';
+    if (t === 'p2p') return 'P2P 直连';
+    if (t === 'turn') return 'TURN 加速';
+    return '云端中继';
+  }
+
+  resetPrediction() {
+    this._pNextFire = 0;
+    this._pDrawEnd = 0;
+    this._pBurstQ = 0;
+    this._pBurstT = 0;
+    this._predShotTimes.length = 0;
+    this._predFireEvTimes.length = 0;
+    this._predDrawUntil = 0;
+    this._predReloadUntil = 0;
+    this._predScopeUntil = 0;
+    this._predSlotUntil = 0;
+    this._predMagUntil = 0;
+    this._predMagWid = '';
+    this._predRecoilUntil = 0;
+  }
+
+  _graceSec() {
+    const rttSec = this.rtt != null ? this.rtt / 1000 : 0.12;
+    return clamp(rttSec + 0.12, 0.16, 0.52);
+  }
+
+  _consumePredQueue(queue) {
+    const now = this.now();
+    while (queue.length && now - queue[0] > 0.7) queue.shift();
+    if (queue.length) {
+      queue.shift();
+      return true;
+    }
+    return false;
+  }
 
   onMessage(from, m) {
-    if (!this.g) { if (this.pending.length < 180) this.pending.push([from, m]); return; }
+    if (!this.g) { if (this.pending.length < 240) this.pending.push([from, m]); return; }
     if (m.t === 's') {
-      const o = m.ht - this.now();
-      // 时钟偏移：只在“包来得更早”时立刻跟上，晚到的包慢慢跟（抗 WiFi 抖动）
-      if (this.off == null || o > this.off || Math.abs(o - this.off) > 0.5) this.off = o; else this.off += (o - this.off) * 0.02;
-      this.latest = m; this.snaps.push(m);
-      while (this.snaps.length > 40) this.snaps.shift();
-      const myId = this.myId;
-      for (const ev of m.ev) {
-        // 和自己有关的事件及标点/火焰/清场立刻处理，其余跟随插值延迟，与模型动作对齐
-        if (ev.a === myId || ev.v === myId || ev.k === myId || ev.s === myId || ev.t === 'clr' || ev.t === 'ping' || ev.t === 'fire' || ev.t === 'ext') this.event(ev); else this.evq.push(ev);
+      // UDP 丢弃乱序旧快照
+      if (typeof m.sq === 'number') {
+        if (m.sq <= this.lastSnapSq) return;
+        this.lastSnapSq = m.sq;
       }
+      const now = this.now();
+      if (this._lastSnapLocal > 0 && m.ht > this._lastSnapHost) {
+        const dtL = now - this._lastSnapLocal;
+        const dtH = m.ht - this._lastSnapHost;
+        if (dtH > 0.005 && dtH < 0.25) {
+          this._snapInterval += (dtH - this._snapInterval) * 0.12;
+          const j = Math.abs(dtL - dtH);
+          this._jitter += (Math.min(j, 0.12) - this._jitter) * 0.12;
+          this.jitterMs = Math.round(this._jitter * 1000);
+        }
+      }
+      this._lastSnapLocal = now;
+      this._lastSnapHost = m.ht;
+
+      const o = m.ht - now;
+      // 时钟偏移：早到立刻跟上，晚到缓慢收敛（抗抖动）
+      if (this.off == null || o > this.off || Math.abs(o - this.off) > 0.5) this.off = o;
+      else this.off += (o - this.off) * 0.025;
+
+      this.latest = m;
+      this.snaps.push(m);
+      while (this.snaps.length > 48) this.snaps.shift();
+
+      // 兼容旧格式内联事件（如有）
+      if (Array.isArray(m.ev) && m.ev.length) this._ingestEvents(m.ev);
       this.applySelf(m);
-    } else if (m.t === 'ro') this.roster(m.list);
-    else if (m.t === 'ctr') HUD.center(...m.a);
-    else if (m.t === 's2') Sound.play(m.n, { vol: m.v });
-    else if (m.t === 'ob') { if (this.g.player.alive) HUD.openBuy(this.g); }
-    else if (m.t === 'po') this.rtt = Math.round(performance.now() - m.c);
+    } else if (m.t === 'st') {
+      this.applyStatePacket(m.S);
+    } else if (m.t === 'ev') {
+      if (Array.isArray(m.ev) && m.ev.length) this._ingestEvents(m.ev);
+      const myPe = m.pe && m.pe[this.conn.id];
+      if (Array.isArray(myPe) && myPe.length) this._applySelfEvents(myPe);
+    } else if (m.t === 'ro') {
+      this.roster(m.list);
+    } else if (m.t === 'ctr') {
+      HUD.center(...m.a);
+    } else if (m.t === 's2') {
+      Sound.play(m.n, { vol: m.v });
+    } else if (m.t === 'ob') {
+      if (this.g.player.alive) HUD.openBuy(this.g);
+    } else if (m.t === 'po') {
+      const sample = Math.max(1, Math.round(performance.now() - m.c));
+      this.rtt = this.rtt == null ? sample : Math.round(this.rtt * 0.65 + sample * 0.35);
+    }
+  }
+
+  _ingestEvents(list) {
+    const myId = this.myId;
+    for (const ev of list) {
+      if (
+        ev.a === myId || ev.v === myId || ev.k === myId || ev.s === myId ||
+        ev.t === 'clr' || ev.t === 'ping' || ev.t === 'fire' || ev.t === 'ext'
+      ) {
+        this.event(ev);
+      } else {
+        this.evq.push(ev);
+      }
+    }
+  }
+
+  _applySelfEvents(events) {
+    const P = this.g && this.g.player;
+    if (!P) return;
+    const now = this.now();
+    for (const ev of events) {
+      if (ev.t === 's2') {
+        // 已本地预测的开镜滴声/切枪音去重
+        if (ev.n === 'dry' && now < this._predScopeUntil) continue;
+        if (ev.n === 'deploy' && now < this._predDrawUntil) continue;
+        Sound.play(ev.n, { vol: ev.v, rate: ev.r || 1 });
+        continue;
+      }
+      if (ev.t === 'fire' && this._consumePredQueue(this._predFireEvTimes)) continue;
+      if (ev.t === 'draw' && now < this._predDrawUntil) continue;
+      if (ev.t === 'reload' && now < this._predReloadUntil) continue;
+      P.events.push(ev);
+    }
   }
 
   // ---------------- 名单：建 / 删镜像角色 ----------------
@@ -251,7 +1044,6 @@ class NetClient {
       if (r.pid === this.conn.id) {
         a = g.player;
         if (this.me !== a || a.id !== r.n) {
-          // 本地 id 可能和房主那边别人的 id 撞号，只删自己名下的映射
           if (this.byId.get(a.id) === a) this.byId.delete(a.id);
           a.id = r.n; this.me = a; this.byId.set(r.n, a);
         }
@@ -265,72 +1057,64 @@ class NetClient {
     for (const [id, a] of this.byId) if (!seen.has(id) && a !== g.player) { g.removeActor(a); this.byId.delete(id); }
   }
 
-  // ---------------- 自己：状态以最新快照为准，位置本机预测 ----------------
-  applySelf(m) {
-    const g = this.g, P = g.player, M = m.m;
-    const me = m.me || (m.M && m.M[this.conn.id]) || null;
-    g.frozen = !!M.fr; g.over = !!M.ov; g.infiniteAmmo = !!M.ia;
-    const md = g.mode;
-    md.phase = M.ph; md.score.CT = M.sc[0]; md.score.T = M.sc[1]; md.tl = M.tl; md.cb = !!(me && me.cb); md.bt = me ? me.bt : 0;
-    md.syncBomb(M.b);
-    const row = this.me && m.A.find((x) => x[0] === P.id);
-    if (!row) return;
-    const wasAlive = P.alive, moneyBefore = P.money;
-    if (row[1] !== (P.team === 'CT' ? 0 : 1)) { P.team = row[1] ? 'T' : 'CT'; g.resetModel(P, true); g.vm.setTeam(P.team); }
-    this.applyStats(P, row);
-    if (P.money > moneyBefore && !md.infiniteMoney) HUD.moneyFlash();
-    if (row[24] !== P.spawnSeq) {     // 出生 / 回合开始：传送到房主给的位置
-      if (row[2]) {
-        P.spawnAt(new THREE.Vector3(row[3], row[4], row[5]), row[9]);   // spawnAt 会自增序号，所以序号放在后面写
-        P.spawnTime = g.time;
-        HUD.hideDeath(); g.flashAmt = 0; g.deathT = 0;
+  // ---------------- 低频/变更状态包（武器/弹药/护甲/金钱/统计/皮肤） ----------------
+  applyStatePacket(rows) {
+    if (!this.g || !Array.isArray(rows)) return;
+    const g = this.g, P = g.player, md = g.mode;
+    for (const st of rows) {
+      const a = this.byId.get(st[0]);
+      if (!a) continue;
+      const isMe = a === P;
+      const moneyBefore = a.money;
+      a.armor = st[1];
+      a.money = st[2];
+      a.kills = st[3];
+      a.deaths = st[4];
+      a.assists = st[5];
+      a.mvp = st[6];
+      a.headshots = st[11] || 0;
+      a.damageDealt = st[12] || 0;
+      a.arLevel = st[14] || 0;
+      a.arProgress = st[15] || 0;
+      if (md && md.id === 'armsrace') {
+        const lastTier = ((md.ladder && md.ladder.length) || 12) - 1;
+        a.overrideSkin = (a.arLevel || 0) >= lastTier ? 'gold' : null;
       }
-      P.spawnSeq = row[24];
-    }
-    P.alive = !!row[2];
-    if (wasAlive && !P.alive) { P.sliding = false; P.scoped = 0; }
-    this.syncInv(P, row);
-    const fl = row[11];
-    P.reloading = !!(fl & 16); P.planting = !!(fl & 32); P.defusing = !!(fl & 64); P.scoped = (fl >> 8) & 3;
-    if (me) {
-      this.recoil = me;
-      P.velMod = me.vm; P.plantT = me.pt; P.defuseT = me.dt; P.recoilIdx = me.ri; P.fireInacc = me.fi; P.zoomT = me.zt;
-      for (const ev of me.ev || []) {
-        if (ev.t === 's2') { Sound.play(ev.n, { vol: ev.v, rate: ev.r || 1 }); continue; }
-        P.events.push(ev);
-      }
-    }
-    // 爆破模式每回合冻结期自动打开购买菜单，并重置回合击杀计数
-    if (M.ph === 'freeze' && this.lastPh !== 'freeze') {
-      for (const a of g.actors) a.roundKills = 0;
-      if (P.alive && md.cb) HUD.openBuy(g);
-    }
-    this.lastPh = M.ph;
-  }
-  applyStats(a, row) {
-    a.hp = row[14]; a.armor = row[15]; a.money = row[16]; a.kills = row[17]; a.deaths = row[18]; a.assists = row[19]; a.mvp = row[20];
-    a.helmet = !!(row[11] & 128);
-    a.spottedT = row[25] ? this.g.time : -9;
-    if (row.length > 27) a.headshots = row[27] || 0;
-    if (row.length > 28) a.damageDealt = row[28] || 0;
-    if (row.length > 31) a.arLevel = row[31] || 0;
-    if (row.length > 32) a.arProgress = row[32] || 0;
-    if (this.g && this.g.mode && this.g.mode.id === 'armsrace') {
-      const lastTier = ((this.g.mode.ladder && this.g.mode.ladder.length) || 12) - 1;
-      a.overrideSkin = (a.arLevel || 0) >= lastTier ? 'gold' : null;
+      if (isMe && a.money > moneyBefore && !md.infiniteMoney) HUD.moneyFlash();
+      this.syncInvFromState(a, st, isMe);
     }
   }
-  syncInv(a, row) {
-    const I = a.inv, v = row[23];
-    const slotInst = (cur, id, mag, res) => { if (!id) return null; const w = cur && cur.id === id ? cur : new WeaponInst(id); w.mag = mag; w.reserve = res; return w; };
+
+  syncInvFromState(a, st, isMe) {
+    const I = a.inv, v = st[9];
+    const now = this.now();
+    const slotInst = (cur, id, mag, res) => {
+      if (!id) return null;
+      const w = cur && cur.id === id ? cur : new WeaponInst(id);
+      // 本地刚预测开枪时，避免旧快照让弹匣数字短暂回弹
+      if (isMe && now < this._predMagUntil && this._predMagWid === id && cur && cur.id === id && mag > cur.mag) {
+        w.reserve = res;
+        return w;
+      }
+      w.mag = mag;
+      w.reserve = res;
+      return w;
+    };
     I.primary = slotInst(I.primary, v[0], v[1], v[2]);
     I.secondary = slotInst(I.secondary, v[3], v[4], v[5]);
     if (I.knife.id !== v[6]) I.knife = new WeaponInst(v[6]);
     I.nades.he = v[7]; I.nades.flash = v[8]; I.nades.smoke = v[9];
-    I.nades.molotov = row.length > 29 ? (row[29] || 0) : (v.length > 12 ? (v[12] || 0) : 0);
+    I.nades.molotov = v.length > 12 ? (v[12] || 0) : 0;
     I.c4 = !!v[10]; I.defuser = !!v[11];
-    const slot = NET_SLOTS[row[22]] || 'knife', wid = row[21];
-    const skinId = (typeof Skins !== 'undefined' && row.length > 26) ? Skins.byIndex(row[26] || 0) : 'default';
+
+    const slot = NET_SLOTS[st[8]] || 'knife', wid = st[7];
+    const skinId = (typeof Skins !== 'undefined') ? Skins.byIndex(st[10] || 0) : 'default';
+
+    // 如果客户端刚刚预测了切枪，在保护期内暂不回滚 slot/weapon
+    if (isMe && now < this._predSlotUntil && a.weapon && a.slot !== slot) {
+      return;
+    }
+
     let w = a.weapon;
     if (!w || w.id !== wid) {
       if (!wid) w = I.knife;
@@ -340,61 +1124,347 @@ class NetClient {
       else w = new WeaponInst(wid);
       a.weapon = w;
     }
-    if (w && row.length > 30) w.burst = !!row[30];
+    if (w) w.burst = !!st[13];
     if (a.model && w) a.model.setWeapon(w.id, skinId);
     if (slot === 'nade') a.nadeId = wid;
     a.slot = slot;
   }
 
-  // ---------------- 每帧：处理延迟事件，插值其他角色 ----------------
+  // ---------------- 自己：高频位姿快照同步（位置/开火手感本机预测，结果房主权威） ----------------
+  applySelf(m) {
+    const g = this.g, P = g.player, M = m.m;
+    const me = m.me || (m.M && m.M[this.conn.id]) || null;
+    g.frozen = !!M.fr; g.over = !!M.ov; g.infiniteAmmo = !!M.ia;
+    const md = g.mode;
+    md.phase = M.ph; md.score.CT = M.sc[0]; md.score.T = M.sc[1]; md.tl = M.tl;
+    md.cb = !!(me && me.cb); md.bt = me ? me.bt : 0;
+    md.syncBomb(M.b);
+
+    const row = this.me && m.A.find((x) => x[0] === P.id);
+    if (!row) return;
+    const fl = row[1];
+    const team = (fl & 1) ? 'T' : 'CT';
+    const alive = !!(fl & 2);
+    const wasAlive = P.alive;
+    if (team !== P.team) { P.team = team; g.resetModel(P, true); g.vm.setTeam(P.team); }
+
+    P.hp = row[12];
+    P.helmet = !!(fl & 512);
+    P.spottedT = (fl & 1024) ? g.time : -9;
+
+    if (row[13] !== P.spawnSeq) {
+      this.resetPrediction();
+      if (alive) {
+        P.spawnAt(new THREE.Vector3(row[2], row[3], row[4]), row[8]);
+        P.spawnTime = g.time;
+        HUD.hideDeath(); g.flashAmt = 0; g.deathT = 0;
+      }
+      P.spawnSeq = row[13];
+    }
+    P.alive = alive;
+    if (wasAlive && !P.alive) {
+      P.sliding = false; P.scoped = 0;
+      this.resetPrediction();
+    }
+
+    const now = this.now();
+    const srvReloading = !!(fl & 64);
+    if (srvReloading || now >= this._predReloadUntil) P.reloading = srvReloading;
+    P.planting = !!(fl & 128);
+    P.defusing = !!(fl & 256);
+    const srvScoped = (fl >> 11) & 3;
+    if (now >= this._predScopeUntil || srvScoped === P.scoped) {
+      P.scoped = srvScoped;
+    }
+
+    if (me) {
+      this.recoil = me;
+      P.velMod = me.vm; P.plantT = me.pt; P.defuseT = me.dt;
+      if (now >= this._predRecoilUntil) {
+        P.recoilIdx = me.ri; P.fireInacc = me.fi;
+      }
+      P.zoomT = me.zt;
+      if (me.ev && me.ev.length) this._applySelfEvents(me.ev);
+    }
+
+    if (M.ph === 'freeze' && this.lastPh !== 'freeze') {
+      for (const a of g.actors) a.roundKills = 0;
+      if (P.alive && md.cb) HUD.openBuy(g);
+    }
+    this.lastPh = M.ph;
+  }
+
+  // ---------------- 客户端本地武器预测（0ms 开火/开镜/切枪/换弹反馈） ----------------
+  predictWeapon(dt) {
+    const g = this.g;
+    if (!g) return;
+    const P = g.player;
+    if (!P || !P.alive) return;
+    const c = P.cmd;
+    const now = g.time;
+    const wallNow = this.now();
+    const grace = this._graceSec();
+
+    // 1. 本地切枪预测
+    if (c.slotReq) {
+      const targetSlot = c.slotReq === 'last' ? P.lastSlot : c.slotReq;
+      const wNext = P.slotWeapon(targetSlot);
+      if (wNext && wNext !== P.weapon) {
+        if (P.slot !== targetSlot) P.lastSlot = P.slot;
+        P.slot = targetSlot;
+        P.weapon = wNext;
+        P.reloading = false;
+        P.scoped = 0;
+        this._pBurstQ = 0;
+        this._pBurstT = 0;
+        this._pDrawEnd = now + (wNext.def.draw || 1) * 0.85;
+        this._pNextFire = Math.max(this._pNextFire, this._pDrawEnd);
+        P.recoilIdx = 0;
+        P.events.push({ t: 'draw', id: wNext.id });
+        Sound.play('deploy', { vol: 0.35 });
+        this._predDrawUntil = wallNow + grace;
+        this._predSlotUntil = wallNow + grace;
+      }
+    }
+
+    const w = P.weapon;
+    if (!w || !w.def) return;
+    const def = w.def;
+
+    // 预测状态下平滑衰减本地后坐力
+    if (wallNow < this._predRecoilUntil) {
+      const rec = (P.ducked ? 0.85 : 1) * (def.recovery || 0.35);
+      P.fireInacc *= Math.exp(-dt * 3 / rec);
+      if (now - (P.lastShot || -9) > (def.cycle || 0.1) * 1.25 + 0.02) {
+        P.recoilIdx = Math.max(0, P.recoilIdx - dt * (def.recoilRecover || 50));
+      }
+      const pat = patternAt(def, P.recoilIdx);
+      P.recoilP = damp(P.recoilP, pat[0], 30, dt);
+      P.recoilY = damp(P.recoilY, pat[1], 30, dt);
+      P.punchP = damp(P.punchP, 0, 12, dt);
+      P.punchY = damp(P.punchY, 0, 12, dt);
+      P.punchR = damp(P.punchR || 0, 0, 14, dt);
+    }
+
+    if (now < this._pDrawEnd) return;
+    if (def.type === 'grenade' || def.type === 'c4' || def.type === 'knife') return;
+
+    // 2. 本地开镜预测
+    if (def.scope && !P.reloading) {
+      const holdScope = Settings.data.scopeMode === 'hold';
+      if (holdScope) {
+        const want = !!c.attack2;
+        if (want && !P.scoped) {
+          P.scoped = 1; P.zoomT = 0;
+          Sound.play('dry', { vol: 0.25, rate: 1.6 });
+          this._predScopeUntil = wallNow + grace;
+        } else if (!want && P.scoped) {
+          P.scoped = 0; P.zoomT = 0;
+          Sound.play('dry', { vol: 0.2, rate: 1.3 });
+          this._predScopeUntil = wallNow + grace;
+        }
+      } else if (c.attack2Pressed) {
+        P.scoped = (P.scoped + 1) % 3;
+        P.zoomT = 0;
+        Sound.play('dry', { vol: 0.25, rate: 1.6 });
+        this._predScopeUntil = wallNow + grace;
+      }
+    }
+
+    // 3. 本地换弹预测
+    const trigger = w.burst ? c.attackPressed : (def.auto ? c.attack : c.attackPressed);
+    if (trigger && P.reloading && def.shellReload && w.mag > 0 && now >= this._pNextFire && !g.frozen && !g.noFire) {
+      P.reloading = false;
+    }
+    if (c.reload && !P.reloading && w.mag < def.mag && (w.reserve > 0 || g.infiniteAmmo)) {
+      P.reloading = true;
+      P.scoped = 0;
+      this._pBurstQ = 0;
+      this._pBurstT = 0;
+      P.events.push({ t: 'reload', dur: def.reload, empty: w.mag === 0, id: def.id });
+      this._predReloadUntil = wallNow + grace;
+      return;
+    }
+
+    // 4. 三连发队列本地预测
+    if (this._pBurstQ > 0) {
+      if (P.reloading || g.frozen || g.noFire || w.mag <= 0 || !w.burst) {
+        this._pBurstQ = 0;
+        this._pBurstT = 0;
+      } else {
+        this._pBurstT -= dt;
+        if (this._pBurstT <= 0) {
+          this._pBurstQ--;
+          this._predictFireOnce(now, true);
+          if (this._pBurstQ > 0 && w.mag > 0) this._pBurstT = 0.055;
+          else {
+            this._pBurstQ = 0;
+            this._pBurstT = 0;
+            this._pNextFire = now + (def.id === 'glock' ? 0.34 : 0.28);
+          }
+        }
+      }
+    }
+
+    // 5. 本地开火预测（0ms 枪声 + 枪口焰 + 持枪后坐 + 纯视觉曳光/墙面弹痕）
+    const canFire = !P.reloading && this._pBurstQ === 0 && now >= this._pNextFire &&
+      P.sprintRecover <= 0 && !P.sprinting && !g.frozen && !g.noFire && !g.over;
+    if (trigger && canFire) {
+      if (w.mag > 0) {
+        if (w.burst) {
+          this._predictFireOnce(now, true);
+          this._pBurstQ = Math.min(2, w.mag);
+          if (this._pBurstQ > 0) this._pBurstT = 0.055;
+          else this._pNextFire = now + (def.id === 'glock' ? 0.34 : 0.28);
+        } else {
+          this._predictFireOnce(now, false);
+        }
+      } else if (c.attackPressed) {
+        Sound.play('dry', { vol: 0.5 });
+        this._pNextFire = now + 0.2;
+      }
+    }
+  }
+
+  _predictFireOnce(now, isBurst) {
+    const g = this.g, P = g.player, w = P.weapon, def = w.def;
+    const wallNow = this.now();
+    w.mag = Math.max(0, w.mag - 1);
+    this._pNextFire = now + def.cycle;
+    P.lastShot = now;
+    this._predMagWid = def.id;
+    this._predMagUntil = wallNow + this._graceSec();
+
+    // 预测弹道方向并绘制纯视觉曳光与弹痕（不本地扣血/不本地飙血，等待房主权威命中确认）
+    const pat = patternAt(def, P.recoilIdx);
+    const bp = P.pitch + (pat[0] + P.aimPunchP) * DEG;
+    const by = P.yaw - (pat[1] - P.aimPunchY) * DEG;
+    const eye = P.eyePos(new THREE.Vector3());
+    const baseDir = dirFromAngles(by, bp, new THREE.Vector3());
+    const pellets = def.pellets || 1;
+    if (pellets === 1) {
+      g.fireBullet(P, eye, baseDir, def, { visualOnly: true });
+    } else {
+      const cyw = Math.cos(by), syw = Math.sin(by), sp = Math.sin(bp), cp = Math.cos(bp);
+      for (let i = 0; i < pellets; i++) {
+        const d = baseDir.clone();
+        if (i > 0) {
+          const ang = (i - 1) / (pellets - 1) * Math.PI * 2;
+          const rad = ((def.pelletSpread || 24) / 1000) * 0.72;
+          const sx = Math.cos(ang) * rad, sy = Math.sin(ang) * rad;
+          d.x += cyw * sx + syw * sp * sy; d.y += cp * sy; d.z += -syw * sx + cyw * sp * sy;
+          d.normalize();
+        }
+        g.fireBullet(P, eye, d, def, { visualOnly: true });
+      }
+    }
+
+    P.recoilIdx += 1;
+    P.fireInacc = Math.min(P.fireInacc + def.inaccFire, def.inaccFire * 12);
+    P.punchP += def.viewKick[0] * rand(0.9, 1.15);
+    const kickYaw = rand(-1, 1) * def.viewKick[1];
+    P.punchY += kickYaw;
+    P.punchR = (P.punchR || 0) + (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * 0.45);
+    this._predRecoilUntil = wallNow + Math.max(0.28, this._graceSec());
+    if (def.scope && P.scoped) {
+      P.scoped = 0;
+      this._predScopeUntil = wallNow + this._graceSec();
+    }
+
+    g.weaponFired(P, def);
+    P.events.push({ t: 'fire', id: def.id, empty: w.mag === 0 });
+    this._predShotTimes.push(wallNow);
+    this._predFireEvTimes.push(wallNow);
+    void isBurst;
+  }
+
+  // ---------------- 每帧：处理延迟事件，自适应插值 + 短时外推其他角色 ----------------
   update(dt) {
     const g = this.g; if (!g || !this.latest) return;
     const P = g.player, t = this.renderT();
     while (this.evq.length && this.evq[0].ht <= t) this.event(this.evq.shift());
     if (this.evq.length > 400) this.evq.splice(0, this.evq.length - 400);
+
     // 找包住渲染时刻的两帧快照
     const S = this.snaps;
     let s0 = S[0], s1 = S[S.length - 1];
-    for (let i = S.length - 1; i > 0; i--) if (S[i - 1].ht <= t) { s0 = S[i - 1]; s1 = S[i]; break; }
-    const k = s1 === s0 ? 1 : clamp((t - s0.ht) / Math.max(1e-6, s1.ht - s0.ht), 0, 1);
+    for (let i = S.length - 1; i > 0; i--) {
+      if (S[i - 1].ht <= t) { s0 = S[i - 1]; s1 = S[i]; break; }
+    }
+    const span = Math.max(1e-6, s1.ht - s0.ht);
+    const k = s1 === s0 ? 1 : clamp((t - s0.ht) / span, 0, 1);
+    // 若网络抖动导致 t 略微超过最新快照，最多线性外推 60ms 防止敌人僵直
+    const extrapDt = t > s1.ht ? Math.min(t - s1.ht, NET_EXTRAP_MAX) : 0;
+
     const rows0 = new Map(s0.A.map((r) => [r[0], r]));
     for (const r1 of s1.A) {
       const a = this.byId.get(r1[0]);
       if (!a || a === P) continue;
       let r0 = rows0.get(r1[0]);
-      if (!r0 || r0[24] !== r1[24]) r0 = r1;      // 中间重生过：不跨越插值
-      this.applyMirror(a, r0, r1, k);
+      if (!r0 || r0[13] !== r1[13]) r0 = r1;      // 中间重生过：不跨越插值
+      this.applyMirror(a, r0, r1, k, extrapDt);
     }
-    // 最新快照里的数值（计分板 / 观战 HUD 用）
-    for (const r of this.latest.A) { const a = this.byId.get(r[0]); if (a && a !== P) { this.applyStats(a, r); this.syncInv(a, r); } }
-    // 镜头后坐：快照 64Hz，平滑到本地帧率
+
+    // 最新快照的血量/发现标记同步（供计分板/观战 HUD）
+    for (const r of this.latest.A) {
+      const a = this.byId.get(r[0]);
+      if (a && a !== P) {
+        const fl = r[1];
+        a.hp = r[12];
+        a.helmet = !!(fl & 512);
+        a.spottedT = (fl & 1024) ? g.time : -9;
+      }
+    }
+
+    // 镜头后坐平滑（非预测开火窗口内收敛到房主权威后坐）
     const R = this.recoil;
-    if (R) {
-      const f = 1 - Math.exp(-dt * 50);
-      P.recoilP += (R.rp - P.recoilP) * f; P.recoilY += (R.ry - P.recoilY) * f; P.punchP += (R.pp - P.punchP) * f;
-      P.punchY += (R.py - P.punchY) * f; P.aimPunchP += (R.ap - P.aimPunchP) * f; P.aimPunchY += (R.ay - P.aimPunchY) * f;
+    if (R && this.now() >= this._predRecoilUntil) {
+      const f = 1 - Math.exp(-dt * 42);
+      P.recoilP += (R.rp - P.recoilP) * f; P.recoilY += (R.ry - P.recoilY) * f;
+      P.punchP += (R.pp - P.punchP) * f; P.punchY += (R.py - P.punchY) * f;
+      P.aimPunchP += (R.ap - P.aimPunchP) * f; P.aimPunchY += (R.ay - P.aimPunchY) * f;
+    } else if (R) {
+      // 受击画面抖动（aimPunch）始终即时响应房主数据
+      const f = 1 - Math.exp(-dt * 45);
+      P.aimPunchP += (R.ap - P.aimPunchP) * f;
+      P.aimPunchY += (R.ay - P.aimPunchY) * f;
     }
+
     this.pingT -= dt;
-    if (this.pingT <= 0) { this.pingT = 2; this.conn.send({ t: 'pi', c: performance.now() }); }
+    if (this.pingT <= 0) {
+      this.pingT = 1.5;
+      this.conn.sendFast({ t: 'pi', c: performance.now() });
+    }
     P.ping = this.rtt;
   }
-  applyMirror(a, r0, r1, k) {
+
+  applyMirror(a, r0, r1, k, extrapDt) {
     const g = this.g;
-    const team = r1[1] ? 'T' : 'CT';
-    if (team !== a.team) { a.team = team; g.resetModel(a, true); a.model.root.visible = !!r1[2]; }
-    a.spawnSeq = r0[24];
-    const alive = !!r0[2] && a.killedSq !== r0[24];
+    const fl0 = r0[1], fl1 = r1[1];
+    const team = (fl1 & 1) ? 'T' : 'CT';
+    if (team !== a.team) { a.team = team; g.resetModel(a, true); a.model.root.visible = !!(fl1 & 2); }
+    a.spawnSeq = r0[13];
+    const alive = !!(fl0 & 2) && a.killedSq !== r0[13];
     if (alive && !a.alive) { a.alive = true; g.resetModel(a); }
     else if (!alive && a.alive) { a.alive = false; if (a.model && !a.model.ragdoll) a.model.root.visible = false; }
-    a.pos.set(lerp(r0[3], r1[3], k), lerp(r0[4], r1[4], k), lerp(r0[5], r1[5], k));
+
+    let px = lerp(r0[2], r1[2], k);
+    let py = lerp(r0[3], r1[3], k);
+    let pz = lerp(r0[4], r1[4], k);
+    if (extrapDt > 0 && alive) {
+      px += r1[5] * extrapDt;
+      py += r1[6] * extrapDt;
+      pz += r1[7] * extrapDt;
+    }
+    a.pos.set(px, py, pz);
     a.prevPos.copy(a.pos);
-    a.vel.set(r1[6], r1[7], r1[8]);
-    a.yaw = r0[9] + wrapAngle(r1[9] - r0[9]) * k;
-    a.pitch = lerp(r0[10], r1[10], k);
-    const fl = r1[11];
-    a.ducked = !!(fl & 1); a.sliding = !!(fl & 2); a.onGround = !!(fl & 4); a.sprinting = !!(fl & 8); a.reloading = !!(fl & 16);
-    a.planting = !!(fl & 32); a.defusing = !!(fl & 64); a.scoped = (fl >> 8) & 3;
-    a.duckAmt = lerp(r0[12], r1[12], k); a.slideAmt = lerp(r0[13], r1[13], k);
+    a.vel.set(r1[5], r1[6], r1[7]);
+    a.yaw = r0[8] + wrapAngle(r1[8] - r0[8]) * k;
+    a.pitch = lerp(r0[9], r1[9], k);
+    a.ducked = !!(fl1 & 4); a.sliding = !!(fl1 & 8); a.onGround = !!(fl1 & 16);
+    a.sprinting = !!(fl1 & 32); a.reloading = !!(fl1 & 64); a.planting = !!(fl1 & 128);
+    a.defusing = !!(fl1 & 256); a.scoped = (fl1 >> 11) & 3;
+    a.duckAmt = lerp(r0[10], r1[10], k); a.slideAmt = lerp(r0[11], r1[11], k);
   }
 
   // ---------------- 房主事件 → 本机表现 ----------------
@@ -404,6 +1474,8 @@ class NetClient {
       case 'shot': {
         const a = A(ev.a), def = WEAPONS[ev.w];
         if (!a || !def) break;
+        // 若为自己刚才已本地预测过的开火，跳过重复枪声/曳光
+        if (ev.a === this.myId && this._consumePredQueue(this._predShotTimes)) break;
         g.weaponFired(a, def);
         if (Array.isArray(ev.ds)) { for (const dv of ev.ds) g.fireBullet(a, vn(ev.o), vn(dv), def); }
         else g.fireBullet(a, vn(ev.o), vn(ev.d), def);
@@ -420,6 +1492,11 @@ class NetClient {
       case 'fx': if (Effects[ev.f]) Effects[ev.f](...ev.a.map(fxDec)); break;
       case 'dmg': {
         const k = A(ev.k), v = A(ev.v);
+        if (v && v !== P && ev.g !== 'fall') {
+          v.flinch = Math.min(1, (v.flinch || 0) + (ev.g === 'head' ? 0.95 : 0.62));
+          if (ev.g === 'head') v.flinchHead = 1;
+          v.flinchSide = Math.random() < 0.5 ? -1 : 1;
+        }
         if (ev.v === this.myId) {
           g.dmgFlash = Math.min(1, g.dmgFlash + ev.d / 60 + 0.25);
           Sound.play('hurt', { vol: 0.55 });
@@ -440,9 +1517,12 @@ class NetClient {
             const gt = P.dmgTo.get(v) || { dmg: 0, hits: 0 };
             gt.dmg += ev.d; gt.hits += 1;
             P.dmgTo.set(v, gt);
+            if (ev.g === 'head' && Effects.headshotSpark) {
+              Effects.headshotSpark(g.aimPoint(v, 'head', new THREE.Vector3()), P.forward(new THREE.Vector3()), !!ev.ar);
+            }
           }
-          if (ev.g === 'head') { Sound.play(ev.ar ? 'hs_helmet' : 'hs_flesh', { vol: 0.75 }); Sound.play('hs_dink', { vol: 0.42 }); }
-          else Sound.play('hit_body', { vol: 0.5 });
+          if (ev.g === 'head') { Sound.play(ev.ar ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); }
+          else Sound.play('hit_body', { vol: 0.62 });
           HUD.hitmarker(ev.kl, ev.g === 'head');
         }
         break;
@@ -453,7 +1533,9 @@ class NetClient {
         HUD.killfeed({ killer: k && k !== v ? k : null, victim: v, weapon: ev.w, hs: ev.hs, wallbang: ev.wb, mine: ev.k === this.myId || ev.v === this.myId });
         if (k && k !== v && k.team !== v.team) k.roundKills = (k.roundKills || 0) + 1;
         if (ev.k === this.myId && ev.v !== this.myId && v.team !== P.team) {
-          Sound.play('kill_confirm', { vol: 0.48 });
+          const streakRate = 1 + Math.min(4, Math.max(0, (P.roundKills || 1) - 1)) * 0.075;
+          Sound.play(ev.hs ? 'kill_hs' : 'kill_confirm', { vol: ev.hs ? 0.64 : 0.56, rate: streakRate });
+          g.killPulse = Math.max(g.killPulse || 0, ev.hs ? 1.0 : 0.68);
           if (ev.wid && g.mode.id !== 'range' && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(ev.wid);
           const streaks = { 2: ['双杀 · DOUBLE KILL', ev.hs ? '爆头终结' : '连续击杀'], 3: ['三杀 · TRIPLE KILL', '手感火热！'], 4: ['四杀 · QUADRA KILL', '势不可挡！'], 5: ['五杀 · ACE！', '全场最佳表现'] };
           const st = streaks[P.roundKills];
@@ -462,6 +1544,7 @@ class NetClient {
         v.alive = false; v.hp = 0; v.killedSq = v.spawnSeq;
         g.makeRagdoll(v, ev.dir ? vn(ev.dir) : null, ev.g, ev.hs);
         if (v === P) {
+          this.resetPrediction();
           g.playerDied(k && k !== v ? k : null, ev.w, ev.hs, ev.wb);
           if (g.mode.id === 'tdm') g.showDeathHeader('3 秒后复活');
           else if (g.mode.id === 'armsrace') g.showDeathHeader('2 秒后复活');
@@ -512,20 +1595,51 @@ class NetClient {
     }
   }
 
-  // ---------------- 每 tick：把本机输入和预测位置发给房主 ----------------
+  // ---------------- 64Hz 发送本机输入（按下沿立即发包 + 前一包边缘冗余抗 UDP 丢包） ----------------
   sendInput() {
     const g = this.g, P = g.player, c = P.cmd;
     const b = (c.attack ? 1 : 0) | (c.attack2 ? 2 : 0) | (c.use ? 4 : 0) | (c.walk ? 8 : 0) | (c.duck ? 16 : 0) | (c.jump ? 32 : 0) | (c.sprint ? 64 : 0);
-    const e = (c.attackPressed ? 1 : 0) | (c.attack2Pressed ? 2 : 0) | (c.usePressed ? 4 : 0) | (c.reload ? 8 : 0) | (c.jumpPressed ? 16 : 0) |
+    const eNow = (c.attackPressed ? 1 : 0) | (c.attack2Pressed ? 2 : 0) | (c.usePressed ? 4 : 0) | (c.reload ? 8 : 0) | (c.jumpPressed ? 16 : 0) |
       (c.duckPressed ? 32 : 0) | (c.drop ? 64 : 0) | (c.inspect ? 128 : 0);
-    const m = { t: 'in', ss: P.spawnSeq, rt: r3(this.renderT()), p: nv(P.pos), v: nv(P.vel), yw: r3(P.yaw), pt: r3(P.pitch),
-      f: (P.ducked ? 1 : 0) | (P.sliding ? 2 : 0) | (P.onGround ? 4 : 0) | (P.sprinting ? 8 : 0) | (P.sprintRecover > 0 ? 16 : 0),
-      da: r2(P.duckAmt), sa: r2(P.slideAmt), li: r2(P.landInacc), c: [c.fwd, c.side], b, e };
-    if (c.slotReq) m.sr = c.slotReq;
-    if (++this.n % 256 === 0) m.rtt = this.rtt;
+    this._accEdge |= eNow;
+    if (c.slotReq) this._accSlot = c.slotReq;
     c.slotReq = null; c.drop = false; c.inspect = false;
-    this.conn.send(m);
+
+    this.n++;
+    const hasEdge = this._accEdge !== 0 || !!this._accSlot;
+    if (!hasEdge && (this.n % NET_INPUT_EVERY !== 0)) return;
+
+    const e = this._accEdge;
+    const sr = this._accSlot;
+    this._accEdge = 0;
+    this._accSlot = null;
+
+    const m = {
+      t: 'in',
+      sq: ++this.inSeq,
+      ss: P.spawnSeq,
+      rt: r3(this.renderT()),
+      p: nv(P.pos),
+      v: nv(P.vel),
+      yw: r3(P.yaw),
+      pt: r3(P.pitch),
+      f: (P.ducked ? 1 : 0) | (P.sliding ? 2 : 0) | (P.onGround ? 4 : 0) | (P.sprinting ? 8 : 0) | (P.sprintRecover > 0 ? 16 : 0),
+      da: r2(P.duckAmt),
+      sa: r2(P.slideAmt),
+      li: r2(P.landInacc),
+      c: [c.fwd, c.side],
+      b,
+      e,
+    };
+    if (sr) m.sr = sr;
+    if (this._prevEdge) m.pe = this._prevEdge;
+    if (this._prevSlot) m.psr = this._prevSlot;
+    this._prevEdge = e;
+    this._prevSlot = sr;
+    if (this.inSeq % 64 === 0 && this.rtt != null) m.rtt = this.rtt;
+    this.conn.sendFast(m);
   }
+
   send(obj) { this.conn.send(obj); }
 }
 
@@ -579,10 +1693,11 @@ class ModeMirror {
 }
 
 // ======================================================================
-//  云端联机大厅（Cloudflare Durable Objects · 6 位房间码 & 公开房间列表）
+//  云端联机大厅（WebRTC P2P 直连 · Cloudflare Durable Objects 6 位房号）
 // ======================================================================
 const CALLSIGN_KEY = 'lvtushouji:arcade-callsign:v1';
 const NAME_KEY = 'sandstorm_fps_netname';
+const REGION_KEY = 'sandstorm_fps_region_v1';
 const PUBLIC_POLL_MS = 10_000;
 
 function normalizeRoomCode(raw) {
@@ -613,6 +1728,7 @@ async function copyText(text) {
 
 const Lobby = {
   conn: null, role: null, roomCode: null, players: [], publicRooms: [], publicLoading: false, publicTimer: null, lastTeams: {},
+  region: 'apac',
   opts: { mode: 'comp', diff: 'normal', size: 5, map: Settings.data.map || 'dust', ff: false, lowGrav: !!Settings.data.lowGrav }, inGame: false, hostIn: false, hostGame: false,
   ctx: null, busy: false,
 
@@ -643,6 +1759,21 @@ const Lobby = {
     let nm = '';
     try { nm = localStorage.getItem(CALLSIGN_KEY) || localStorage.getItem(NAME_KEY) || ''; } catch (e) { /* ignore */ }
     $('lbName').value = nm.trim().slice(0, 16) || '火星特勤' + Math.floor(Math.random() * 900 + 100);
+    try {
+      const savedReg = localStorage.getItem(REGION_KEY);
+      if (savedReg && ['apac', 'apac-ne', 'apac-se', 'wnam'].includes(savedReg)) this.region = savedReg;
+    } catch (e) { /* ignore */ }
+    const regEl = $('lbRegion');
+    if (regEl) {
+      regEl.querySelectorAll('b[data-r]').forEach((b) => b.classList.toggle('on', b.dataset.r === this.region));
+      regEl.addEventListener('click', (e) => {
+        const b = e.target.closest('b[data-r]'); if (!b) return;
+        this.region = b.dataset.r;
+        regEl.querySelectorAll('b[data-r]').forEach((x) => x.classList.toggle('on', x === b));
+        try { localStorage.setItem(REGION_KEY, this.region); } catch (err) { /* ignore */ }
+        Sound.play('ui_click');
+      });
+    }
     $('lbName').addEventListener('change', () => this.myName());
     $('lbCode').addEventListener('input', () => {
       const clean = normalizeRoomCode($('lbCode').value);
@@ -779,7 +1910,7 @@ const Lobby = {
       return;
     }
     const modeLabels = { elimination: '5v5 爆破竞技', deathmatch: '团队死斗', armsrace: '军备竞赛', retake: '残局回防' };
-    const mapNames = { dust: '炽沙小镇', frost: '极地科研站', harbor: '黄昏货运港', mars: '赤岩前哨' };
+    const mapNames = { dust: '炽沙小镇', frost: '极地科研站', harbor: '黄昏货运港', mars: '赤岩前哨', ship: '运输船' };
     box.innerHTML = this.publicRooms.map((r) => {
       const modeLabel = modeLabels[r.mode] || '5v5 爆破竞技';
       const mapLabel = mapNames[r.mapId] || '炽沙小镇';
@@ -800,7 +1931,7 @@ const Lobby = {
     const modeMap = { comp: 'elimination', tdm: 'deathmatch', armsrace: 'armsrace', retake: 'retake' };
     const mode = modeMap[this.opts.mode] || 'elimination';
     const mapId = this.opts.map || 'dust';
-    this.status('正在分配云端 6 位房间码…');
+    this.status('正在分配亚太云端 6 位房间码…');
     let code = '';
     try {
       const res = await fetch('/api/arena/rooms', {
@@ -811,6 +1942,7 @@ const Lobby = {
           hostName: name,
           mode,
           mapId,
+          region: this.region,
           isPublic,
           maxHumans: 10,
           botCount: 4,
@@ -828,7 +1960,7 @@ const Lobby = {
       return;
     }
 
-    this.status('房间 ' + code + ' 已就绪，正在建立高速联机通道…');
+    this.status('房间 ' + code + ' 已就绪，正在建立低延迟联机通道…');
     const conn = new NetConn(this.wsUrlForCode(code));
     try {
       await conn.open('host', name);
@@ -842,12 +1974,14 @@ const Lobby = {
     this.stopPublicPoll();
     conn.onmsg = (from, m) => this.onMessage(from, m);
     conn.onclose = () => this.lost('与云端房间的连接已断开');
+    conn.ontransport = () => this.render();
+    conn.onstatus = (s, err) => this.status(s, err);
     this.players = [{ pid: conn.id, name, team: Engine.opts.team || 'CT', host: true }];
     this.rememberTeams();
     this.ctx = null;
     this.notifyParentRoom(code);
     this.broadcast();
-    this.status(`云端房间 ${code} 已开启，分享房号或邀请直链给好友即可加入`);
+    this.status(`云端房间 ${code} 已开启（自动启用 WebRTC P2P 直连），分享房号或邀请直链即可开黑`);
     this.render();
   },
 
@@ -876,10 +2010,12 @@ const Lobby = {
     this.stopPublicPoll();
     conn.onmsg = (from, m) => this.onMessage(from, m);
     conn.onclose = () => this.lost('与云端房间的连接已断开');
+    conn.ontransport = () => this.render();
+    conn.onstatus = (s, err) => this.status(s, err);
     this.players = [];
     this.notifyParentRoom(code);
     conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
-    this.status(this.hostIn ? `已加入房间 ${code}，正在同步大厅状态…` : `已加入房间 ${code}，等待房主上线…`);
+    this.status(this.hostIn ? `已加入房间 ${code}，正在同步大厅并尝试 P2P 直连…` : `已加入房间 ${code}，等待房主上线…`);
     this.render();
   },
 
@@ -920,6 +2056,18 @@ const Lobby = {
   },
 
   onMessage(from, m) {
+    if (from === 0 && m.t === '_reconnected') {
+      if (this.role === 'guest' && this.conn) {
+        if (this.inGame) {
+          this.inGame = false;
+          this.ctx = null;
+        }
+        this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+      } else if (this.role === 'host') {
+        this.broadcast();
+      }
+      return;
+    }
     if (this.role === 'host') return this.hostMsg(from, m);
     return this.guestMsg(from, m);
   },
@@ -933,10 +2081,12 @@ const Lobby = {
         const p = { pid: m.id, name: m.name, team: cnt('T') < cnt('CT') ? 'T' : 'CT', knife: 'butterfly' };
         this.players.push(p);
         Sound.play('ui_click');
+        if (this.conn) this.conn.connectPeer(m.id);
         if (this.inGame) this.addToGame(p);
         this.broadcast(); this.render();
       } else if (m.t === 'leave') {
         this.players = this.players.filter((p) => p.pid !== m.id);
+        if (this.conn) this.conn.dropPeer(m.id);
         if (this.inGame && Engine.game) { Engine.game.removeRemote(m.id); HUD.center('有玩家离开了对局', '', 2); }
         this.broadcast(); this.render();
       }
@@ -951,6 +2101,7 @@ const Lobby = {
         if (ra) {
           ra.skins = Object.assign({}, p.skins);
           if (ra.weapon && ra.model) ra.model.setWeapon(ra.weapon.id, ra.skinOf(ra.weapon.id));
+          if (this.ctx && this.ctx.forceStateSync) this.ctx.forceStateSync();
         }
       }
       return;
@@ -960,7 +2111,12 @@ const Lobby = {
     if (m.t === 'bye') { if (this.inGame && Engine.game) Engine.game.removeRemote(from); return; }
     if (this.ctx) this.ctx.onMessage(from, m);
   },
-  broadcast() { if (this.role === 'host' && this.conn) this.conn.sendTo('*', { t: 'lobby', players: this.players, opts: this.opts, ing: this.inGame }); },
+  // 大厅元数据必须经 WS 广播给 DO，保持 D1 公开房间列表同步
+  broadcast() {
+    if (this.role === 'host' && this.conn) {
+      this.conn.sendTo('*', { t: 'lobby', players: this.players, opts: this.opts, ing: this.inGame }, true);
+    }
+  },
   hostStart() {
     if (this.role !== 'host' || this.inGame) return;
     const me = this.players[0];
@@ -968,8 +2124,18 @@ const Lobby = {
     const humans = this.players.slice(1).map((p) => ({ pid: p.pid, name: p.name, team: p.team, knife: p.knife, skins: p.skins }));
     this.inGame = true;
     Engine.startGame({ opts: Object.assign({}, this.opts, { team: me.team, name: me.name, humans }), ctx }).then(() => {
-      for (const p of this.players.slice(1)) this.conn.sendTo(p.pid, { t: 'start', opts: this.opts, team: p.team });
+      const teams = {};
+      for (const p of this.players) teams[p.pid] = p.team;
+      const startMsg = { t: 'start', opts: this.opts, teams };
+      // 经 WS 发给 DO 以更新公开大厅状态，同时通过 P2P 可靠通道极速通知直连玩家
+      this.conn.sendTo('*', startMsg, true);
+      for (const p of this.players.slice(1)) {
+        if (this.conn.peerTransport(p.pid) !== 'ws') {
+          this.conn.sendTo(p.pid, Object.assign({}, startMsg, { team: p.team }));
+        }
+      }
       ctx.sendRoster();
+      ctx.forceStateSync();
       this.broadcast();
     });
   },
@@ -978,11 +2144,19 @@ const Lobby = {
     g.addRemote({ pid: p.pid, name: p.name, team: p.team, knife: p.knife, skins: p.skins });
     this.conn.sendTo(p.pid, { t: 'start', opts: this.opts, team: p.team });
     this.ctx.rosterDirty = true;
+    this.ctx.forceStateSync();
   },
   // 对局结束 / 房主退出：通知所有人回大厅
   gameEnded() {
-    if (this.role === 'host' && this.inGame) { this.inGame = false; this.ctx = null; this.conn && this.conn.sendTo('*', { t: 'end' }); this.broadcast(); this.open(); }
-    else if (this.role === 'guest' && this.inGame) { this.inGame = false; this.ctx = null; this.conn && this.conn.send({ t: 'bye' }); this.open(); }
+    if (this.role === 'host' && this.inGame) {
+      this.inGame = false; this.ctx = null;
+      if (this.conn) this.conn.sendTo('*', { t: 'end' }, true);
+      this.broadcast(); this.open();
+    } else if (this.role === 'guest' && this.inGame) {
+      this.inGame = false; this.ctx = null;
+      if (this.conn) this.conn.send({ t: 'bye' });
+      this.open();
+    }
     this.render();
   },
 
@@ -991,6 +2165,7 @@ const Lobby = {
     if (from === 0) {
       if (m.t === 'hostleft') {
         this.rememberTeams();
+        if (this.conn) this.conn.resetPeers();
         this.hostIn = false; this.hostGame = false; this.players = [];
         if (this.inGame) { this.inGame = false; this.ctx = null; Engine.quitToMenu(true); this.open(); }
         this.status('原房主已离开，正在移交房间控制权…', true); this.render();
@@ -998,6 +2173,7 @@ const Lobby = {
         this.rememberTeams();
         this.role = 'host';
         if (this.conn) {
+          this.conn.resetPeers();
           this.conn.role = 'host';
           this.conn.archiveToken = typeof m.archiveToken === 'string' ? m.archiveToken : '';
         }
@@ -1022,6 +2198,7 @@ const Lobby = {
           const cntCT = nextPlayers.filter((x) => x.team === 'CT').length;
           const team = this.lastTeams[peer.id] || (cntT < cntCT ? 'T' : 'CT');
           nextPlayers.push({ pid: peer.id, name: peer.name || '玩家', team, knife: 'butterfly' });
+          if (this.conn) this.conn.connectPeer(peer.id);
         }
         this.players = nextPlayers;
         this.rememberTeams();
@@ -1037,25 +2214,47 @@ const Lobby = {
             : '原房主已离开，你已自动接任新房主',
         );
       } else if (m.t === 'hostup') {
+        if (this.conn) this.conn.resetPeers();
         this.hostIn = true;
-        this.status(m.name ? `房主已自动移交给 ${m.name}，正在同步大厅状态…` : '房主已上线，等待同步大厅状态…');
+        this.status(m.name ? `房主已自动移交给 ${m.name}，正在同步大厅并重建 P2P…` : '房主已上线，等待同步大厅状态…');
         this.render();
       }
       return;
     }
     if (m.t === 'lobby') {
       this.hostIn = true; this.players = m.players; this.rememberTeams(); this.opts = m.opts; this.hostGame = !!m.ing;
-      if (!this.inGame) this.status(m.ing ? '房主正在对局中，可点击下方直接中途加入' : '已在候场桌面，等待房主点击「开始对局」');
+      if (!this.inGame) {
+        const linkText = this.conn && this.conn.transport === 'p2p'
+          ? '（已建立 P2P 低延迟直连）'
+          : this.conn && this.conn.transport === 'turn'
+            ? '（已建立 TURN 加速通道）'
+            : '';
+        this.status((m.ing ? '房主正在对局中，可点击下方直接中途加入' : '已在候场桌面，等待房主点击「开始对局」') + linkText);
+      }
       this.render(); return;
     }
     if (m.t === 'start') {
+      if (this.inGame && this.ctx) return;
+      const myPid = this.conn ? this.conn.id : 0;
+      let team = m.team || (m.teams && m.teams[myPid]) || '';
+      if (!team && this.players.length) {
+        const meInLobby = this.players.find((x) => x.pid === myPid);
+        if (meInLobby) team = meInLobby.team;
+      }
       this.opts = Object.assign({}, this.opts, m.opts || {});
       const ctx = this.ctx = new NetClient(this.conn);
       this.inGame = true;
-      Engine.startGame({ opts: Object.assign({}, m.opts, { team: m.team, name: this.name }), ctx });
+      Engine.startGame({ opts: Object.assign({}, m.opts, { team: team || 'CT', name: this.name }), ctx });
       return;
     }
-    if (m.t === 'end') { if (this.inGame) { this.inGame = false; this.ctx = null; Engine.quitToMenu(true); this.open(); this.status('对局结束，已回到房间候场'); } return; }
+    if (m.t === 'end') {
+      if (this.inGame) {
+        this.inGame = false; this.ctx = null;
+        Engine.quitToMenu(true); this.open();
+        this.status('对局结束，已回到房间候场');
+      }
+      return;
+    }
     if (this.ctx) this.ctx.onMessage(from, m);
   },
 
@@ -1078,15 +2277,48 @@ const Lobby = {
       seg('size', [[1, '1'], [2, '2'], [3, '3'], [4, '4'], [5, '5']]) +
       seg('ff', [[0, '关'], [1, '开']]) +
       seg('lowGrav', [[0, '标准'], [1, '火星 0.48g']]);
+
     const myPid = this.conn.id;
+    const badgeOf = (p) => {
+      if (host) {
+        if (p.pid === myPid) return '';
+        const t = this.conn.peerTransport(p.pid);
+        return t === 'p2p'
+          ? '<span class="lp-net p2p">P2P 直连</span>'
+          : t === 'turn'
+            ? '<span class="lp-net turn">TURN</span>'
+            : '<span class="lp-net ws">云端中继</span>';
+      }
+      if (p.pid === myPid) {
+        const t = this.conn.transport;
+        return t === 'p2p'
+          ? '<span class="lp-net p2p">P2P 直连</span>'
+          : t === 'turn'
+            ? '<span class="lp-net turn">TURN</span>'
+            : '<span class="lp-net ws">云端中继</span>';
+      }
+      return '';
+    };
     const col = (team) => this.players.filter((p) => p.team === team).map((p) =>
-      `<div class="lp${p.pid === myPid ? ' me' : ''}">${p.host ? '<i>房主</i>' : ''}${esc(p.name)}${(host || p.pid === myPid) ? `<span class="sw" data-pid="${p.pid}" data-team="${team === 'CT' ? 'T' : 'CT'}">换到 ${team === 'CT' ? 'T' : 'CT'}</span>` : ''}</div>`).join('') || '<div class="lp empty">（空位由 AI 补齐）</div>';
+      `<div class="lp${p.pid === myPid ? ' me' : ''}">${p.host ? '<i>房主</i>' : ''}${esc(p.name)}${badgeOf(p)}${(host || p.pid === myPid) ? `<span class="sw" data-pid="${p.pid}" data-team="${team === 'CT' ? 'T' : 'CT'}">换到 ${team === 'CT' ? 'T' : 'CT'}</span>` : ''}</div>`).join('') || '<div class="lp empty">（空位由 AI 补齐）</div>';
     $('lbPlayers').innerHTML = `<div class="lt ct"><h4>反恐精英 CT</h4>${col('CT')}</div><div class="lt t"><h4>恐怖分子 T</h4>${col('T')}</div>`;
-    $('lbRole').textContent = host
-      ? `你是房主（共 ${this.players.length} 名真人在线）· 分享上方 6 位房号或邀请直链给好友即可实时联机`
-      : this.hostIn
-        ? `已加入云端房间 ${this.roomCode || ''} · 对局设置由房主调整，可自由切换 CT / T 阵营`
-        : '已连接房间，等待房主上线…';
+
+    if (host) {
+      const cnt = this.conn.p2pCounts();
+      const linkSummary = this.players.length > 1
+        ? ` · P2P 直连 ${cnt.direct}/${this.players.length - 1}`
+        : ' · 支持 WebRTC P2P 自动直连';
+      $('lbRole').textContent = `你是房主（共 ${this.players.length} 名真人在线${linkSummary}）· 分享上方 6 位房号或邀请直链给好友即可实时联机`;
+    } else if (this.hostIn) {
+      const linkDesc = this.conn.transport === 'p2p'
+        ? 'P2P 直连已就绪'
+        : this.conn.transport === 'turn'
+          ? 'TURN 加速通道已就绪'
+          : '云端中继已就绪（后台尝试 P2P 直连）';
+      $('lbRole').textContent = `已加入云端房间 ${this.roomCode || ''} · ${linkDesc} · 对局设置由房主调整`;
+    } else {
+      $('lbRole').textContent = '已连接房间，等待房主上线…';
+    }
   },
 };
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }

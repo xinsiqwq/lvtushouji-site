@@ -9,7 +9,7 @@ const Sound = (() => {
   let voices = 0;
   let windNode = null, windGain = null;
   let ambKind = 'dust', activeAmbKind = null, ambStarted = false;
-  const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16 };
+  const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16 };
   let tinnitusOsc = null, tinnitusGain = null;
   let muffle = null;       // 闪光/爆炸后的低通
 
@@ -223,12 +223,49 @@ const Sound = (() => {
     reg('imp_metal', 3, () => { const o = new Float32Array(len(0.3)); mix(o, ring(0.3, [[1800 + rand(-200, 200), 0.6, 0.1], [2650, 0.45, 0.08], [4100, 0.35, 0.05]]), 0, 1); mix(o, click(3000, 2, 0.003), 0, 0.7); return norm(o, 0.75); });
     reg('imp_sand', 3, () => { const o = new Float32Array(len(0.18)); mix(o, filt(white(len(0.18)), 'lp', 1000), 0, 2, env(0.001, 0.045)); mix(o, filt(white(len(0.03)), 'bp', 2500, 1), 0, 0.4, env(0.0003, 0.006)); return norm(o, 0.6); });
     reg('imp_flesh', 3, () => { const o = new Float32Array(len(0.2)); mix(o, tone(0.1, 120, 70, 0.02), 0, 1, env(0.001, 0.04)); mix(o, filt(white(len(0.12)), 'lp', 700), 0, 1.6, env(0.001, 0.05)); mix(o, filt(white(len(0.05)), 'bp', 1200, 2), 0.004, 0.8, env(0.001, 0.02)); return norm(o, 0.8); });
-    // 命中反馈（射手听到）
-    reg('hit_body', 2, () => { const o = new Float32Array(len(0.15)); mix(o, tone(0.1, 150, 80, 0.02), 0, 1, env(0.0008, 0.035)); mix(o, filt(white(len(0.1)), 'bp', 950, 0.8), 0, 1.8, env(0.0008, 0.03)); return norm(o, 0.7); });
-    reg('hs_helmet', 2, () => { const o = new Float32Array(len(0.6)); mix(o, ring(0.6, [[3200, 1, 0.3], [4480, 0.6, 0.22], [6150, 0.4, 0.15], [2100, 0.35, 0.35]]), 0, 1); mix(o, filt(white(len(0.02)), 'hp', 4000), 0, 1.2, env(0.0002, 0.003)); return norm(o, 0.75); });
-    reg('hs_flesh', 2, () => { const o = new Float32Array(len(0.2)); mix(o, filt(white(len(0.02)), 'hp', 3000), 0, 1, env(0.0002, 0.004)); mix(o, filt(white(len(0.12)), 'bp', 1700, 1.4), 0.002, 1.4, env(0.001, 0.03)); mix(o, tone(0.1, 190, 90, 0.02), 0, 0.8, env(0.001, 0.03)); return norm(o, 0.8); });
-    reg('hs_dink', 2, () => { const o = new Float32Array(len(0.28)); mix(o, ring(0.28, [[3400, 1.0, 0.12], [5100, 0.65, 0.09], [6800, 0.4, 0.06]]), 0, 1); mix(o, click(4500, 3, 0.002), 0, 0.8); return norm(o, 0.72); });
-    reg('kill_confirm', 1, () => { const o = new Float32Array(len(0.18)); mix(o, ring(0.18, [[980, 0.75, 0.06], [1470, 0.5, 0.05]]), 0, 1, env(0.001, 0.09)); return norm(o, 0.42); });
+    // 命中反馈（射手听到：强化低频厚重感 + 高频清脆打击感）
+    reg('hit_body', 2, () => {
+      const o = new Float32Array(len(0.16));
+      mix(o, tone(0.11, 175, 68, 0.022), 0, 1.25, env(0.0005, 0.038));
+      mix(o, filt(white(len(0.11)), 'bp', 1120, 0.9), 0, 2.1, env(0.0005, 0.028));
+      mix(o, click(3100, 3.2, 0.003), 0, 0.85);
+      return norm(o, 0.84);
+    });
+    reg('hs_helmet', 2, () => {
+      const o = new Float32Array(len(0.62));
+      mix(o, ring(0.62, [[3200, 1.05, 0.28], [4520, 0.7, 0.20], [6250, 0.45, 0.14], [2100, 0.4, 0.30]]), 0, 1);
+      mix(o, filt(white(len(0.025)), 'hp', 3800), 0, 1.5, env(0.0002, 0.004));
+      mix(o, tone(0.09, 210, 82, 0.02), 0, 0.8, env(0.0004, 0.03));
+      return norm(o, 0.88);
+    });
+    reg('hs_flesh', 2, () => {
+      const o = new Float32Array(len(0.22));
+      mix(o, filt(white(len(0.025)), 'hp', 2800), 0, 1.3, env(0.0002, 0.004));
+      mix(o, filt(white(len(0.13)), 'bp', 1750, 1.4), 0.002, 1.6, env(0.0008, 0.03));
+      mix(o, tone(0.11, 220, 78, 0.02), 0, 1.0, env(0.0006, 0.032));
+      return norm(o, 0.9);
+    });
+    reg('hs_dink', 2, () => {
+      const o = new Float32Array(len(0.32));
+      mix(o, ring(0.32, [[3420, 1.05, 0.13], [5140, 0.72, 0.095], [6860, 0.48, 0.065]]), 0, 1);
+      mix(o, click(4600, 3.2, 0.0025), 0, 1.05);
+      mix(o, tone(0.08, 240, 95, 0.018), 0, 0.65, env(0.0004, 0.026));
+      return norm(o, 0.85);
+    });
+    reg('kill_confirm', 1, () => {
+      const o = new Float32Array(len(0.22));
+      mix(o, tone(0.09, 130, 52, 0.02), 0, 0.75, env(0.0005, 0.035));
+      mix(o, ring(0.16, [[1046, 0.85, 0.06], [1568, 0.62, 0.055]]), 0, 1, env(0.001, 0.095));
+      mix(o, click(3600, 4, 0.0025), 0, 0.65);
+      return norm(o, 0.56);
+    });
+    reg('kill_hs', 1, () => {
+      const o = new Float32Array(len(0.32));
+      mix(o, tone(0.1, 145, 55, 0.022), 0, 0.8, env(0.0005, 0.04));
+      mix(o, click(4800, 3.5, 0.0025), 0, 0.95);
+      mix(o, ring(0.22, [[1318.5, 0.85, 0.07], [1975.5, 0.75, 0.075], [2637, 0.52, 0.065]]), 0.012, 1, env(0.001, 0.13));
+      return norm(o, 0.68);
+    });
     reg('hurt', 2, () => { const o = new Float32Array(len(0.35)); mix(o, tone(0.3, 85, 42, 0.05), 0, 1, env(0.002, 0.11)); mix(o, filt(white(len(0.3)), 'lp', 320), 0, 2, env(0.002, 0.09)); return norm(o, 0.8); });
     reg('kill', 1, () => { const o = new Float32Array(len(0.25)); mix(o, ring(0.25, [[1320, 0.6, 0.07], [1980, 0.5, 0.06]]), 0, 1, env(0.002, 1)); return norm(o, 0.35); });
     reg('whiz', 3, () => { const n = len(0.22); const s = sweepBP(n, rand(2600, 3400), rand(900, 1300), 3); for (let i = 0; i < n; i++) { const t = i / n; s[i] *= Math.pow(Math.sin(Math.PI * Math.pow(t, 0.7)), 2); } return norm(s, 0.6); });
@@ -396,6 +433,21 @@ const Sound = (() => {
       }
       return makeLoop(f, 1.0, 0.5);
     });
+    reg('amb_sea', 1, () => {
+      const n = len(12);
+      const surf = filt(filt(white(n), 'lp', 560), 'hp', 48);
+      const breeze = filt(white(n), 'bp', 1120, 1.25);
+      const hull = filt(filt(white(n), 'lp', 150), 'hp', 32);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const wave = 0.46 + 0.40 * Math.sin(t * 0.78) + 0.14 * Math.sin(t * 0.33 + 1.4);
+        const wind = 0.50 + 0.35 * Math.sin(t * 0.48 + 0.9);
+        const engine = Math.sin(2 * Math.PI * 56 * t) * 0.08 + Math.sin(2 * Math.PI * 112 * t) * 0.03;
+        f[i] = surf[i] * 1.45 * wave + breeze[i] * 0.38 * wind + hull[i] * 0.75 + engine;
+      }
+      return makeLoop(f, 1.0, 0.48);
+    });
   }
 
   function makeIR(sec, decay) {
@@ -480,7 +532,7 @@ const Sound = (() => {
     },
 
     setAmbience(weatherKind) {
-      const next = (weatherKind === 'snow' || weatherKind === 'embers' || weatherKind === 'mars') ? weatherKind : 'dust';
+      const next = (weatherKind === 'snow' || weatherKind === 'embers' || weatherKind === 'mars' || weatherKind === 'sea') ? weatherKind : 'dust';
       ambKind = next;
       if (!ctx || !ambStarted) return;
       if (windNode && activeAmbKind === next) return;
@@ -537,7 +589,12 @@ const Sound = (() => {
       muffle.frequency.setValueAtTime(lerp(20000, 700, amount), t);
       muffle.frequency.setTargetAtTime(20000, t + dur * 0.4, dur * 0.3);
     },
-    stopAll() { if (tinnitusGain) tinnitusGain.gain.setValueAtTime(0, ctx.currentTime); if (muffle) muffle.frequency.setValueAtTime(20000, ctx.currentTime); },
+    stopAll() {
+      if (!ctx) return;
+      const t = ctx.currentTime;
+      if (tinnitusGain) { tinnitusGain.gain.cancelScheduledValues(t); tinnitusGain.gain.setValueAtTime(0, t); }
+      if (muffle) { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(20000, t); }
+    },
   };
   Settings.onChange((d) => api.setVolume(d.volume));
   return api;

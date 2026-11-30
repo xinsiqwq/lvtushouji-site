@@ -24,11 +24,12 @@ class ViewModel {
     this.cur = null; this.curId = null; this.curSkin = 'default';
     this.team = 'CT';
     this.t = 0; this.bob = 0; this.swayX = 0; this.swayY = 0; this.swayR = 0; this.strafeRoll = 0;
-    this.kickZ = new Spring(260, 26); this.kickRX = new Spring(220, 24); this.kickRY = new Spring(200, 22); this.kickRZ = new Spring(200, 22);
-    this.land = new Spring(120, 16);
+    this.moveLagX = 0; this.moveLagZ = 0; this.airDip = 0; this.sprayClimb = 0;
+    this.kickZ = new Spring(230, 22); this.kickY = new Spring(210, 20); this.kickRX = new Spring(195, 20); this.kickRY = new Spring(185, 19); this.kickRZ = new Spring(190, 20);
+    this.land = new Spring(135, 15);
     this.drawT = 1; this.drawDur = 0.6;
     this.reload = null; this.inspect = -1; this.knife = null; this.nade = null; this.plant = -1;
-    this.bolt = -1; this.boltSnd = false;
+    this.bolt = -1; this.boltSnd = false; this.boltKick = 0;
     this.pump = -1; this.pumpSnd = false; this.shellTilt = 0;
     this.kbAnim = null;
     this.sprint = 0; this.slide = 0; this.slideDir = 1; this.hidden = false;
@@ -138,16 +139,22 @@ class ViewModel {
         this.kbAnim = ev.id === 'karambit' ? { k: 'draw', t: 0, s: {} } : null;
         this.drawDur = Math.max(0.35, (WEAPONS[ev.id].draw || 1) * 0.6);
         this.reload = null; this.inspect = -1; this.knife = null; this.nade = null; this.plant = -1;
-        this.bolt = -1; this.pump = -1; this.shellTilt = 0; this.slideBack = 0;
+        this.bolt = -1; this.pump = -1; this.shellTilt = 0; this.slideBack = 0; this.boltKick = 0;
         if (this.cur && this.cur.mag) this.cur.mag.visible = true;
         break;
       case 'fire': {
         const def = WEAPONS[ev.id];
-        const heavy = def.type === 'sniper' ? 2.4 : def.type === 'shotgun' ? 2.1 : def.id === 'deagle' ? 2.0 : def.type === 'pistol' ? 1.2 : 1;
-        this.kickZ.v += 1.25 * heavy + rand(0, 0.3); this.kickRX.v += 4.0 * heavy + rand(0, 1.5); this.kickRY.v += rand(-1.2, 1.2); this.kickRZ.v += rand(-1.5, 1.5);
-        if (!def.suppressed) { this.flashT = 0; this.flash.rotation.z = Math.random() * 6.28; const s = rand(0.85, 1.25) * (def.type === 'sniper' ? 1.6 : def.type === 'shotgun' ? 1.35 : def.type === 'pistol' ? 0.8 : 1); this.flash.scale.set(s, s, s); }
+        const heavy = def.type === 'sniper' ? 3.0 : def.type === 'shotgun' ? 2.75 : def.id === 'deagle' ? 2.55 : def.id === 'ak47' ? 1.55 : def.id === 'galil' ? 1.38 : def.type === 'rifle' ? 1.28 : def.type === 'smg' ? 1.05 : 1.32;
+        const supMul = def.suppressed ? 0.82 : 1;
+        this.kickZ.v += (1.75 * heavy + rand(0, 0.35)) * supMul;
+        this.kickY.v += (0.48 * heavy + rand(0, 0.16)) * supMul;
+        this.kickRX.v += (5.8 * heavy + rand(0, 1.8)) * supMul;
+        this.kickRY.v += rand(-1.9, 1.9) * Math.sqrt(heavy);
+        this.kickRZ.v += (rand(-1.8, 2.4) + 0.55) * Math.sqrt(heavy);
+        if (!def.suppressed) { this.flashT = 0; this.flash.rotation.z = Math.random() * 6.28; const s = rand(0.92, 1.35) * (def.type === 'sniper' ? 1.7 : def.type === 'shotgun' ? 1.45 : def.type === 'pistol' ? 0.88 : 1.08); this.flash.scale.set(s, s, s); }
         else { this.flashT = 0.6; }
         if (this.cur && this.cur.slide) this.slideBack = ev.empty ? 2 : 1;
+        if (this.cur && this.cur.bolt && def.type !== 'sniper') this.boltKick = 1;
         if (def.type === 'sniper') { this.bolt = -0.32; this.boltSnd = false; }
         if (def.type === 'shotgun') { this.pump = -0.18; this.pumpSnd = false; }
         this.reload = null; this.inspect = -1;
@@ -166,8 +173,8 @@ class ViewModel {
       case 'throw': this.nade = { s: 'throw', t: 0 }; break;
       case 'plant': this.plant = 0; break;
       case 'plantcancel': this.plant = -1; break;
-      case 'land': this.land.v -= clamp(ev.v * 0.09, 0, 1.2); break;
-      case 'jump': this.land.v += 0.25; break;
+      case 'land': this.land.v -= clamp(ev.v * 0.135, 0, 1.65); break;
+      case 'jump': this.land.v += 0.34; break;
       case 'slide': this.slideDir = actor.slideRollDir; break;
       default: break;
     }
@@ -217,43 +224,67 @@ class ViewModel {
     const pos = _vmP.fromArray(pose.p), rot = _vmR.fromArray(pose.r);
     pos.x += (S.vmX - 1) * 0.008; pos.z -= (S.vmY - 1) * 0.01; pos.y += (S.vmZ + 1) * 0.008;
 
-    // 走动摆动 & 横移微倾（增强手感层次）
-    const hs = actor.hspeed(), frac = clamp(hs / Math.max(def.speed, 1), 0, 1.4);
-    const bobAmt = S.vmBob ? frac * (actor.onGround ? 1 : 0.25) * (1 - actor.slideAmt) : 0;
-    this.bob += hs * dt * 1.55 * (actor.onGround ? 1 : 0.2);
-    pos.x += Math.sin(this.bob) * 0.0075 * bobAmt;
-    pos.y += -Math.abs(Math.sin(this.bob)) * 0.009 * bobAmt + 0.0045 * bobAmt;
-    rot.z += Math.sin(this.bob) * 0.012 * bobAmt;
-    this.strafeRoll = damp(this.strafeRoll, clamp(-actor.cmd.side * 0.035, -0.04, 0.04), 10, dt);
+    // 走动摆动、武器重量惯性与横移微倾（增强真实持枪手感）
+    const wWeight = type === 'sniper' ? 1.28 : type === 'rifle' || type === 'shotgun' ? 1.05 : type === 'smg' ? 0.92 : 0.78;
+    const hs = actor.hspeed(), frac = clamp(hs / Math.max(def.speed, 1), 0, 1.45);
+    const bobAmt = S.vmBob ? frac * (actor.onGround ? 1 : 0.2) * (1 - actor.slideAmt) : 0;
+    this.bob += hs * dt * 1.62 * (actor.onGround ? 1 : 0.2);
+    const sb = Math.sin(this.bob), cb = Math.cos(this.bob * 2);
+    pos.x += sb * 0.0115 * bobAmt;
+    pos.y += (cb * 0.5 - 0.5) * 0.013 * bobAmt + 0.003 * bobAmt;
+    pos.z += Math.sin(this.bob * 2 + 0.6) * 0.004 * bobAmt;
+    rot.z += sb * 0.022 * bobAmt;
+    rot.x += cb * 0.008 * bobAmt;
+    // 移动惯性（启停/急停时的枪身位移回正，强化急停手感）
+    const sy = Math.sin(actor.yaw), cy = Math.cos(actor.yaw);
+    const latV = (actor.vel.x * cy - actor.vel.z * sy) / Math.max(def.speed, 1);
+    const fwdV = (-actor.vel.x * sy - actor.vel.z * cy) / Math.max(def.speed, 1);
+    this.moveLagX = damp(this.moveLagX, clamp(-latV * 0.014 * wWeight, -0.022, 0.022), 11, dt);
+    this.moveLagZ = damp(this.moveLagZ, clamp(fwdV * 0.012 * wWeight, -0.018, 0.018), 11, dt);
+    this.strafeRoll = damp(this.strafeRoll, clamp(-latV * 0.048, -0.055, 0.055), 11, dt);
+    pos.x += this.moveLagX;
+    pos.z += this.moveLagZ;
     rot.z += this.strafeRoll;
-    pos.y += Math.sin(this.t * 1.7) * 0.0011; rot.x += Math.sin(this.t * 1.3) * 0.002;
-    // 甩枪惯性（观战他人时传入 0 鼠标增量，平滑回正）
+    // 空中竖直浮沉惯性
+    const targetAir = actor.onGround ? 0 : clamp(-actor.vel.y * 0.0042, -0.028, 0.032);
+    this.airDip = damp(this.airDip, targetAir, 10, dt);
+    pos.y += this.airDip;
+    rot.x -= this.airDip * 1.4;
+    // 待机呼吸微动
+    pos.y += Math.sin(this.t * 1.75) * 0.0014; rot.x += Math.sin(this.t * 1.35) * 0.0024;
+    // 甩枪惯性（按武器重量分级，观战他人时传入 0 鼠标增量）
     const sxIn = actor.isPlayer ? (mdx || 0) : 0;
     const syIn = actor.isPlayer ? (mdy || 0) : 0;
-    this.swayX = damp(this.swayX, clamp(-sxIn * 0.0006, -0.07, 0.07), 9, dt);
-    this.swayY = damp(this.swayY, clamp(-syIn * 0.0006, -0.06, 0.06), 9, dt);
-    rot.y += this.swayX; rot.x += this.swayY; rot.z += this.swayX * 0.8;
-    pos.x += this.swayX * 0.06; pos.y += this.swayY * 0.04;
+    this.swayX = damp(this.swayX, clamp(-sxIn * 0.00075 * wWeight, -0.088, 0.088), 10, dt);
+    this.swayY = damp(this.swayY, clamp(-syIn * 0.00072 * wWeight, -0.072, 0.072), 10, dt);
+    rot.y += this.swayX; rot.x += this.swayY; rot.z += this.swayX * 0.95;
+    pos.x += this.swayX * 0.075; pos.y += this.swayY * 0.05;
     // 下蹲 / 冲刺 / 滑铲
-    pos.y -= actor.duckAmt * 0.007; rot.z += actor.duckAmt * 0.035;
+    pos.y -= actor.duckAmt * 0.011; pos.x -= actor.duckAmt * 0.006; rot.z += actor.duckAmt * 0.055;
     this.sprint = damp(this.sprint, actor.sprinting ? 1 : 0, 9, dt);
     pos.x += this.sprint * 0.02; pos.y -= this.sprint * 0.045; pos.z += this.sprint * 0.03;
     rot.x -= this.sprint * 0.28; rot.y += this.sprint * 0.7; rot.z += this.sprint * 0.2;
     this.slide = damp(this.slide, actor.sliding ? 1 : 0, 10, dt);
-    rot.z += this.slide * 0.42 * this.slideDir; pos.y -= this.slide * 0.03; pos.x -= this.slide * 0.015 * this.slideDir; rot.x += this.slide * 0.06;
-    // 着地 / 后坐弹簧
+    rot.z += this.slide * 0.44 * this.slideDir; pos.y -= this.slide * 0.032; pos.x -= this.slide * 0.016 * this.slideDir; rot.x += this.slide * 0.065;
+    // 连射渐进上扬 + 着地 / 后坐弹簧
+    const climbTarget = def.pattern ? clamp((actor.recoilIdx || 0) * 0.0045, 0, 0.045) : 0;
+    this.sprayClimb = damp(this.sprayClimb, climbTarget, 14, dt);
     const ld = this.land.update(dt);
-    pos.y += ld * 0.03; rot.x += ld * 0.06;
-    pos.z += this.kickZ.update(dt) * 0.018;
-    rot.x += this.kickRX.update(dt) * 0.012;
-    rot.y += this.kickRY.update(dt) * 0.01;
-    rot.z += this.kickRZ.update(dt) * 0.008;
-    // 掏枪（蝴蝶刀用自己的甩开动画）
+    pos.y += ld * 0.036; rot.x += ld * 0.08;
+    const kz = this.kickZ.update(dt), ky = this.kickY.update(dt);
+    const krx = this.kickRX.update(dt), kry = this.kickRY.update(dt), krz = this.kickRZ.update(dt);
+    pos.z += kz * 0.025 + this.sprayClimb * 0.35;
+    pos.y += ky * 0.016 + this.sprayClimb * 0.22;
+    rot.x += krx * 0.0165 + this.sprayClimb * 1.1;
+    rot.y += kry * 0.0125;
+    rot.z += krz * 0.0125;
+    // 掏枪（含末尾轻度锁肩回弹）
     if (m.bfly) this.drawT = 1;
     if (this.drawT < 1) {
       this.drawT = Math.min(1, this.drawT + dt / this.drawDur);
       const k = 1 - easeOut(this.drawT);
-      pos.y -= k * 0.22; rot.x -= k * 0.9; rot.z += k * 0.3;
+      const settle = Math.sin(clamp((this.drawT - 0.65) / 0.35, 0, 1) * Math.PI) * 0.015;
+      pos.y -= k * 0.23 - settle; rot.x -= k * 0.92 - settle * 1.6; rot.z += k * 0.32;
     }
     // 左手默认目标（枪局部）
     const L = _vmL.copy(m.guard);
@@ -322,6 +353,11 @@ class ViewModel {
         leftVis = true;
         if (T >= 1) { this.bolt = -1; m.bolt.position.copy(m.boltBase); m.bolt.rotation.copy(m.boltRot); }
       }
+    }
+    // 自动武器枪机往复回膛
+    if (this.boltKick > 0 && m.bolt && m.boltBase && this.bolt < 0) {
+      this.boltKick = Math.max(0, this.boltKick - dt * 16);
+      m.bolt.position.z = m.boltBase.z + this.boltKick * 0.048;
     }
     // 手枪套筒
     if (m.slide) {

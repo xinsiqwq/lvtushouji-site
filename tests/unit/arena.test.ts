@@ -978,16 +978,59 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       expect(armsRaceSaved.match.mode).toBe('armsrace');
       expect(armsRaceSaved.match.mapId).toBe('dust');
 
+      const shipMatchRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'solo',
+          mode: 'deathmatch',
+          mapId: 'ship',
+          winnerTeam: 'blue',
+          scoreRed: 38,
+          scoreBlue: 50,
+          mvpName: '运输船狙神',
+          mvpKills: 26,
+          mvpDeaths: 9,
+          mvpHeadshots: 14,
+          durationMs: 148000,
+          playerCount: 1,
+          botCount: 9,
+          players: [
+            {
+              id: 'p_ship',
+              name: '运输船狙神',
+              team: 'blue',
+              isBot: false,
+              kills: 26,
+              deaths: 9,
+              assists: 2,
+              headshots: 14,
+              damage: 2780,
+              score: 520,
+            },
+          ],
+        }),
+      });
+      expect(shipMatchRes.status).toBe(201);
+      const shipSaved = (await shipMatchRes.json()) as {
+        match: { id: string; mode: string; mapId: string };
+      };
+      expect(shipSaved.match.mode).toBe('deathmatch');
+      expect(shipSaved.match.mapId).toBe('ship');
+
       const matchesGetRes = await SELF.fetch(`${ORIGIN}/api/arena/matches?limit=10`);
       expect(matchesGetRes.status).toBe(200);
       const matchesGet = (await matchesGetRes.json()) as ArenaMatchesResponse;
       const foundRetake = matchesGet.matches.find((m) => m.id === retakeSaved.match.id);
       const foundArmsRace = matchesGet.matches.find((m) => m.id === armsRaceSaved.match.id);
+      const foundShip = matchesGet.matches.find((m) => m.id === shipSaved.match.id);
       expect(foundRetake?.mode).toBe('retake');
       expect(foundRetake?.mapId).toBe('mars');
       expect(foundRetake?.players).toHaveLength(2);
       expect(foundArmsRace?.mode).toBe('armsrace');
       expect(foundArmsRace?.mapId).toBe('dust');
+      expect(foundShip?.mode).toBe('deathmatch');
+      expect(foundShip?.mapId).toBe('ship');
 
       // 6. Admin snapshot & SQL backup work cleanly with the new map_id column
       const auth = await setupAdmin();
@@ -1006,6 +1049,102 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       const backupFiles = unzipSync(new Uint8Array(await backupRes.arrayBuffer()));
       const backupSql = new TextDecoder().decode(backupFiles['library.sql']);
       expect(backupSql).toContain('INSERT INTO arena_matches');
+    } finally {
+      host.close();
+      guest.close();
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  });
+
+  it('exposes /api/arena/ice STUN config, validates room region hints, supports __ping__ keepalive, and relays WebRTC signaling with zero D1 ticks', async () => {
+    // 1. /api/arena/ice returns low-latency STUN servers without requiring TURN secrets
+    const iceRes = await SELF.fetch(`${ORIGIN}/api/arena/ice`);
+    expect(iceRes.status).toBe(200);
+    const iceBody = (await iceRes.json()) as {
+      iceServers: Array<{ urls: string | string[] }>;
+      turnEnabled: boolean;
+      ttlSeconds: number;
+    };
+    expect(iceBody.turnEnabled).toBe(false);
+    expect(iceBody.ttlSeconds).toBeGreaterThanOrEqual(600);
+    expect(iceBody.iceServers.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(iceBody.iceServers)).toContain('stun.cloudflare.com');
+
+    // 2. Reject invalid region hint and accept valid APAC sub-region hint
+    const badRegionRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ name: '非法区服房', region: 'mars-orbit' }),
+    });
+    expect(badRegionRes.status).toBe(400);
+
+    const apacRoomRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: '亚太直连测试房',
+        hostName: '亚太房主',
+        mode: 'elimination',
+        mapId: 'mars',
+        region: 'apac-ne',
+        isPublic: true,
+      }),
+    });
+    expect(apacRoomRes.status).toBe(201);
+    const created = (await apacRoomRes.json()) as ArenaCreateRoomResponse;
+
+    const wsHostRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN },
+    });
+    const wsGuestRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN },
+    });
+    expect(wsHostRes.status).toBe(101);
+    expect(wsGuestRes.status).toBe(101);
+    const host = new RawWsRecorder(wsHostRes.webSocket!);
+    const guest = new RawWsRecorder(wsGuestRes.webSocket!);
+
+    try {
+      host.sendRaw(JSON.stringify({ t: 'hello', role: 'host', name: '亚太房主' }));
+      const hostWelcome = JSON.parse(
+        (await host.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number };
+      guest.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '亚太队员' }));
+      const guestWelcome = JSON.parse(
+        (await guest.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number };
+
+      // 3. __ping__ keepalive responds with __pong__
+      guest.sendRaw('__ping__');
+      await guest.waitForFrame((f) => f === '__pong__');
+
+      // 4. WebRTC Offer / Answer / ICE signaling passes through DO cleanly with zero D1 writes
+      const lobbyBefore = await env.DB.prepare(
+        'SELECT updated_at FROM arena_lobbies WHERE code = ?',
+      )
+        .bind(created.code)
+        .first<{ updated_at: string }>();
+
+      host.sendRaw(
+        `${guestWelcome.id}|` + JSON.stringify({ t: 'rtc', k: 'off', sdp: 'v=0\r\nm=application' }),
+      );
+      const offerFrame = await guest.waitForFrame((f) => f.includes('"t":"rtc"') && f.includes('"k":"off"'));
+      expect(offerFrame).toBe(
+        `${hostWelcome.id}|{"t":"rtc","k":"off","sdp":"v=0\\r\\nm=application"}`,
+      );
+
+      guest.sendRaw(JSON.stringify({ t: 'rtc', k: 'ans', sdp: 'v=0\r\na=setup:active' }));
+      const answerFrame = await host.waitForFrame((f) => f.includes('"t":"rtc"') && f.includes('"k":"ans"'));
+      expect(answerFrame).toBe(
+        `${guestWelcome.id}|{"t":"rtc","k":"ans","sdp":"v=0\\r\\na=setup:active"}`,
+      );
+
+      const lobbyAfter = await env.DB.prepare(
+        'SELECT updated_at FROM arena_lobbies WHERE code = ?',
+      )
+        .bind(created.code)
+        .first<{ updated_at: string }>();
+      expect(lobbyAfter?.updated_at).toBe(lobbyBefore?.updated_at);
     } finally {
       host.close();
       guest.close();

@@ -396,14 +396,27 @@ export type ArcadeAdminScoresResponse = {
   counts: Record<ArcadeGameId, number>;
 };
 
-// Mars 3D Tactical Shooter · SANDSTORM (Phase 4 & v3.0)
-export type ArenaMapId = 'dust' | 'frost' | 'harbor' | 'mars';
+// Mars 3D Tactical Shooter · SANDSTORM (Phase 4 & v3.1)
+export type ArenaMapId = 'dust' | 'frost' | 'harbor' | 'mars' | 'ship';
 export type ArenaGameMode = 'elimination' | 'deathmatch' | 'armsrace' | 'retake';
 export type ArenaBotDifficulty = 'rookie' | 'veteran' | 'commander';
 export type ArenaTeam = 'red' | 'blue';
 export type ArenaWeaponId = 'rifle' | 'sniper' | 'pistol' | 'knife';
 export type ArenaPrimaryWeaponId = 'rifle' | 'sniper';
 export type ArenaPhase = 'lobby' | 'freeze' | 'live' | 'round_over' | 'match_over';
+export type ArenaRegionHint = 'apac' | 'apac-ne' | 'apac-se' | 'wnam' | 'enam' | 'weur';
+
+export type ArenaIceServer = {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+};
+
+export type ArenaIceConfigResponse = {
+  iceServers: ArenaIceServer[];
+  turnEnabled: boolean;
+  ttlSeconds: number;
+};
 
 export type ArenaLobbySummary = {
   code: string;
@@ -436,6 +449,7 @@ export type ArenaCreateRoomRequest = {
   botDifficulty?: ArenaBotDifficulty;
   roundsToWin?: number;
   targetKills?: number;
+  region?: ArenaRegionHint;
 };
 
 export type ArenaCreateRoomResponse = {
