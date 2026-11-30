@@ -23,7 +23,9 @@ import {
   Regex,
   ShieldCheck,
   Upload,
+  X,
 } from 'lucide-react';
+import { hashFileStreaming } from '../shared/streaming-hash';
 
 type SubTabId = 'json' | 'jwt' | 'time' | 'regex' | 'hash';
 type JsonViewMode = 'format' | 'diff';
@@ -509,7 +511,7 @@ export default function DevWorkbenchTool() {
   const [regexFlags, setRegexFlags] = useState(REGEX_PRESETS[0]!.flags);
   const [regexText, setRegexText] = useState(REGEX_PRESETS[0]!.sample);
 
-  // Tab 5: File Hash
+  // Tab 5: File Hash (Streaming constant-memory multi-GB engine)
   const [hashFileInfo, setHashFileInfo] = useState<{
     name: string;
     size: number;
@@ -518,14 +520,16 @@ export default function DevWorkbenchTool() {
     elapsedMs: number;
     sha256: string;
     sha1: string;
-    sha512: string;
+    md5: string;
   } | null>(null);
   const [hashing, setHashing] = useState(false);
+  const [hashProgress, setHashProgress] = useState(0);
   const [hashError, setHashError] = useState('');
   const [hashUppercase, setHashUppercase] = useState(false);
   const [expectedHash, setExpectedHash] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const hashAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
@@ -840,37 +844,56 @@ export default function DevWorkbenchTool() {
     setRegexFlags((prev) => (prev.includes(flag) ? prev.replace(flag, '') : `${prev}${flag}`));
   };
 
-  // ---------- File Hash Handlers ----------
+  // ---------- File Hash Handlers (Streaming 2 MiB chunked — safe for multi-GB files) ----------
+
+  const cancelFileHash = useCallback(() => {
+    hashAbortRef.current?.abort();
+    hashAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      hashAbortRef.current?.abort();
+    };
+  }, []);
 
   const computeFileHashes = useCallback(async (file: File) => {
-    if (typeof crypto === 'undefined' || !crypto.subtle) {
-      setHashError('当前浏览器上下文不支持 Web Crypto API（crypto.subtle）。');
-      return;
-    }
+    hashAbortRef.current?.abort();
+    const controller = new AbortController();
+    hashAbortRef.current = controller;
     setHashing(true);
+    setHashProgress(0);
     setHashError('');
     const t0 = performance.now();
     try {
-      const buf = await file.arrayBuffer();
-      const [s256, s1, s512] = await Promise.all([
-        crypto.subtle.digest('SHA-256', buf),
-        crypto.subtle.digest('SHA-1', buf),
-        crypto.subtle.digest('SHA-512', buf),
-      ]);
+      const result = await hashFileStreaming(file, {
+        chunkBytes: 2 * 1024 * 1024,
+        algorithms: ['sha256', 'sha1', 'md5'],
+        signal: controller.signal,
+        onProgress: (pct) => setHashProgress(pct),
+      });
+      if (controller.signal.aborted) return;
       setHashFileInfo({
         name: file.name,
         size: file.size,
         type: file.type || 'application/octet-stream',
         lastModified: file.lastModified,
         elapsedMs: Math.max(1, Math.round(performance.now() - t0)),
-        sha256: bufferToHex(s256),
-        sha1: bufferToHex(s1),
-        sha512: bufferToHex(s512),
+        sha256: result.sha256 ?? '',
+        sha1: result.sha1 ?? '',
+        md5: result.md5 ?? '',
       });
     } catch (err) {
-      setHashFileInfo(null);
-      setHashError(err instanceof Error ? err.message : '计算文件摘要失败，请重试。');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setHashError('已中止文件哈希计算。');
+      } else {
+        setHashFileInfo(null);
+        setHashError(err instanceof Error ? err.message : '计算文件摘要失败，请重试。');
+      }
     } finally {
+      if (hashAbortRef.current === controller) {
+        hashAbortRef.current = null;
+      }
       setHashing(false);
     }
   }, []);
@@ -893,7 +916,7 @@ export default function DevWorkbenchTool() {
     if (!normalized || !hashFileInfo) return null;
     if (normalized === hashFileInfo.sha256) return { match: true as const, algo: 'SHA-256' };
     if (normalized === hashFileInfo.sha1) return { match: true as const, algo: 'SHA-1' };
-    if (normalized === hashFileInfo.sha512) return { match: true as const, algo: 'SHA-512' };
+    if (normalized === hashFileInfo.md5) return { match: true as const, algo: 'MD5' };
     return { match: false as const, algo: null };
   }, [expectedHash, hashFileInfo]);
 
@@ -1841,7 +1864,9 @@ export default function DevWorkbenchTool() {
         <div className="space-y-4">
           <div className="flex items-center gap-2 rounded-[16px] border border-hairline bg-paper px-4 py-3 text-[13px] text-ink-muted">
             <ShieldCheck className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
-            <span>文件仅在本地内存校验，绝不上传 · 基于浏览器原生 Web Crypto API 计算 SHA-256 / SHA-1 / SHA-512</span>
+            <span>
+              2 MiB 分片流式计算，绝不上传且不占爆内存（支持多 GB 大镜像）· 同步输出 SHA-256 / SHA-1 / MD5
+            </span>
           </div>
 
           <div
@@ -1851,11 +1876,13 @@ export default function DevWorkbenchTool() {
             }}
             onDragLeave={() => setDragActive(false)}
             onDrop={handleFileDrop}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              if (!hashing) fileInputRef.current?.click();
+            }}
             role="button"
             tabIndex={0}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
+              if (!hashing && (e.key === 'Enter' || e.key === ' ')) {
                 e.preventDefault();
                 fileInputRef.current?.click();
               }
@@ -1876,11 +1903,40 @@ export default function DevWorkbenchTool() {
             />
             <Upload className="h-6 w-6 text-accent" aria-hidden="true" />
             <div className="mt-3 text-[14.5px] font-medium text-ink">
-              {hashing ? '正在本地计算摘要…' : '拖放任意本地文件到此处，或点击选择文件'}
+              {hashing ? `正在流式校验文件… ${hashProgress}%` : '拖放任意本地文件到此处，或点击选择文件'}
             </div>
-            <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
-              支持安装包、镜像、压缩包、文档或任意二进制文件
-            </p>
+            {hashing ? (
+              <div className="mt-3 flex w-full max-w-[340px] flex-col items-center gap-2.5">
+                <div
+                  role="progressbar"
+                  aria-label="文件流式哈希计算进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={hashProgress}
+                  className="h-2 w-full overflow-hidden rounded-full bg-paper"
+                >
+                  <div
+                    className="h-full rounded-full bg-accent transition-[width] duration-150"
+                    style={{ width: `${Math.max(3, hashProgress)}%` }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    cancelFileHash();
+                  }}
+                  className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-3 text-[12px] text-postmark hover:bg-surface-hover"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>中止计算</span>
+                </button>
+              </div>
+            ) : (
+              <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
+                支持安装包、ISO 镜像、视频素材、压缩包或任意多 GB 二进制文件
+              </p>
+            )}
           </div>
 
           {hashError && (
@@ -1924,7 +1980,7 @@ export default function DevWorkbenchTool() {
                   [
                     { label: 'SHA-256', value: hashFileInfo.sha256 },
                     { label: 'SHA-1', value: hashFileInfo.sha1 },
-                    { label: 'SHA-512', value: hashFileInfo.sha512 },
+                    { label: 'MD5', value: hashFileInfo.md5 },
                   ] as const
                 ).map((item) => {
                   const formatted = hashUppercase ? item.value.toUpperCase() : item.value;
@@ -1960,7 +2016,7 @@ export default function DevWorkbenchTool() {
               value={expectedHash}
               onChange={(e) => setExpectedHash(e.target.value)}
               spellCheck={false}
-              placeholder="粘贴发布页提供的 SHA-256 / SHA-1 / SHA-512 摘要（自动忽略空格与大小写）"
+              placeholder="粘贴发布页提供的 SHA-256 / SHA-1 / MD5 摘要（自动忽略空格与大小写）"
               className="tabular-nums-mono mt-2.5 block w-full rounded-[12px] border border-hairline bg-paper px-3.5 py-2.5 text-[12.5px] text-ink outline-none focus:border-accent"
             />
 

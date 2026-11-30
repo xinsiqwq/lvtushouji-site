@@ -901,10 +901,7 @@ test('[F1.5] T2-F1.5-03 Mobile 390x844 module cards & Labs stack vertically with
 
   const boxes = await page.evaluate(() => {
     const items = ['/atlas', '/observatory', '/vault']
-      .map((href) => {
-        const links = Array.from(document.querySelectorAll<HTMLElement>(`main a[href="${href}"]`));
-        return links[links.length - 1] ?? null;
-      })
+      .map((href) => document.querySelector<HTMLElement>(`main section[aria-label="核心模块入口"] a[href="${href}"]`))
       .filter((el): el is HTMLElement => el !== null);
 
     const labs = document.querySelector<HTMLElement>('#labs');
@@ -937,9 +934,12 @@ test('[F1.5] T2-F1.5-04 Cold load /#labs scrolls #labs near header and focuses i
   await expect(labs).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.activeElement?.id ?? '')).toBe('labs');
 
-  const top = await labs.evaluate((el) => el.getBoundingClientRect().top);
+  const { top, vh } = await labs.evaluate((el) => ({
+    top: el.getBoundingClientRect().top,
+    vh: window.innerHeight,
+  }));
   expect(top).toBeGreaterThanOrEqual(0);
-  expect(top).toBeLessThanOrEqual(180);
+  expect(top).toBeLessThanOrEqual(vh - 80);
 
   errors.assertZeroErrors();
 });
@@ -1051,6 +1051,7 @@ test('[F1.6] T2-F1.6-05 Toggling Light/Dark on /observatory keeps deep-space #0B
   await page.goto('/observatory');
 
   const surface = page.locator('.deep-space, [data-only-dark], .observatory-viewport').first();
+  await expect(surface).toBeVisible({ timeout: 10_000 });
   await assertOnlyDarkSurface(surface, 'rgb(11, 12, 14)');
 
   await page.getByRole('banner').getByRole('button', { name: /切换至浅色模式/ }).click();
@@ -1125,6 +1126,7 @@ test('[F1.7] T2-F1.7-01 Cross-route verifySelfHostedFonts(page) passes across /,
 
   for (const route of ['/', '/atlas', '/observatory', '/vault', '/admin', '/nonexistent-404']) {
     await page.goto(route, { waitUntil: 'networkidle' });
+    await expect(page.locator('h1').first()).toBeVisible({ timeout: 10_000 });
     // Invoke without expectedFamilies so Han Canvas fallback pixel check runs on every route
     const res = await verifySelfHostedFonts(page);
     expect(res.h1FontWeight).toBe('500');

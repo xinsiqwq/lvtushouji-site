@@ -22,10 +22,12 @@ import {
   Image as ImageIcon,
   Layers,
   Palette,
+  Redo2,
   RotateCcw,
   SlidersHorizontal,
   Sun,
   Trash2,
+  Undo2,
   Upload,
   X,
 } from 'lucide-react';
@@ -55,6 +57,14 @@ import {
   type ToolkitMediaHandoff,
 } from '../color/media-handoff';
 import { WebGLColorPipeline, type HistogramData } from '../color/webgl-color-pipeline';
+import {
+  deleteStoredLut,
+  listStoredLuts,
+  saveStoredLut,
+  storedLutToLut3D,
+  type StoredCubeLut,
+} from '../shared/lut-store';
+import { BatchGradeModal } from './BatchGradeModal';
 
 type PresetFilterTab = 'all' | GradePresetCategory | 'custom';
 type StudioTab = 'light' | 'color' | 'hsl' | 'finish';
@@ -527,13 +537,86 @@ export default function PhotoGradeTool() {
   const [presetStrength, setPresetStrength] = useState<number>(100);
   const [presetModified, setPresetModified] = useState<boolean>(false);
 
-  // Custom .cube 3D LUT state
+  // Custom .cube 3D LUT state (+ IndexedDB offline persistence shared with VideoLutTool)
   const [creativeLut, setCreativeLut] = useState<Lut3D | null>(null);
   const creativeLutRef = useRef<Lut3D | null>(null);
   creativeLutRef.current = creativeLut;
   const [creativeLutStrength, setCreativeLutStrength] = useState<number>(85);
   const [lutMessage, setLutMessage] = useState<string>('');
+  const [storedLuts, setStoredLuts] = useState<StoredCubeLut[]>([]);
+  const [batchModalOpen, setBatchModalOpen] = useState<boolean>(false);
   const cubeInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 30-step Undo / Redo history stack for GradeParams
+  const historyRef = useRef<GradeParams[]>([cloneGradeParams(DEFAULT_GRADE_PARAMS)]);
+  const historyIdxRef = useRef<number>(0);
+  const skipHistoryPushRef = useRef<boolean>(false);
+  const [historyMeta, setHistoryMeta] = useState<{ idx: number; len: number }>({ idx: 0, len: 1 });
+
+  useEffect(() => {
+    void listStoredLuts().then(setStoredLuts).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (skipHistoryPushRef.current) {
+      skipHistoryPushRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const currentSnap = cloneGradeParams(params);
+      const serialized = JSON.stringify(currentSnap);
+      const stack = historyRef.current;
+      const idx = historyIdxRef.current;
+      if (stack[idx] && JSON.stringify(stack[idx]) === serialized) return;
+      const nextStack = stack.slice(0, idx + 1);
+      nextStack.push(currentSnap);
+      if (nextStack.length > 30) nextStack.shift();
+      historyRef.current = nextStack;
+      historyIdxRef.current = nextStack.length - 1;
+      setHistoryMeta({ idx: historyIdxRef.current, len: nextStack.length });
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [params]);
+
+  const handleUndo = useCallback(() => {
+    if (historyIdxRef.current <= 0) return;
+    historyIdxRef.current -= 1;
+    skipHistoryPushRef.current = true;
+    setParams(cloneGradeParams(historyRef.current[historyIdxRef.current]!));
+    setHistoryMeta({ idx: historyIdxRef.current, len: historyRef.current.length });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    if (historyIdxRef.current >= historyRef.current.length - 1) return;
+    historyIdxRef.current += 1;
+    skipHistoryPushRef.current = true;
+    setParams(cloneGradeParams(historyRef.current[historyIdxRef.current]!));
+    setHistoryMeta({ idx: historyIdxRef.current, len: historyRef.current.length });
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') &&
+        (target as HTMLInputElement).type !== 'range'
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
 
   // Custom local presets (localStorage)
   const [customPresets, setCustomPresets] = useState<CustomGradePreset[]>(() =>
@@ -993,7 +1076,7 @@ export default function PhotoGradeTool() {
     void loadLocalPhotoFile(file);
   };
 
-  // Custom .cube 3D LUT import
+  // Custom .cube 3D LUT import (+ persist to IndexedDB for reload & VideoLutTool sharing)
   const handleCubeFile = useCallback(async (file: File) => {
     setLutMessage('');
     try {
@@ -1001,7 +1084,10 @@ export default function PhotoGradeTool() {
       const parsed = parseCubeLut(text, sanitizeBaseName(file.name));
       setCreativeLut(parsed);
       setCreativeLutStrength(85);
-      setLutMessage(`已载入 3D LUT「${parsed.title}」（${parsed.size}³ 网格）。`);
+      await saveStoredLut(parsed.title || sanitizeBaseName(file.name), parsed).catch(() => null);
+      const updated = await listStoredLuts().catch(() => []);
+      setStoredLuts(updated);
+      setLutMessage(`已载入并离线保存 3D LUT「${parsed.title}」（${parsed.size}³ 网格）。`);
     } catch (err) {
       setLutMessage(err instanceof Error ? err.message : '.cube 文件解析失败，请确认格式有效。');
     }
@@ -1214,16 +1300,15 @@ export default function PhotoGradeTool() {
         params,
         creativeLut,
         creativeLutStrength: creativeLut ? creativeLutStrength / 100 : 0,
-        mime: 'image/jpeg',
-        quality: 0.95,
+        mime: 'image/png',
       });
       const base = sanitizeBaseName(photo.name);
       const tag = activePresetName ? sanitizeBaseName(activePresetName) : 'graded';
       setToolkitHandoff({
         target: 'image',
         blob,
-        fileName: `${base}-${tag}.jpg`,
-        sourceLabel: '暗房一键调色',
+        fileName: `${base}-${tag}.png`,
+        sourceLabel: '暗房一键调色（无损 PNG 透传）',
         place: photo.place,
         caption: photo.caption,
         exifSummary: photo.exifSummary,
@@ -1379,6 +1464,36 @@ export default function PhotoGradeTool() {
               {photo.width} × {photo.height} px
             </span>
           )}
+          <div className="inline-flex items-center rounded-full border border-hairline bg-paper p-0.5">
+            <button
+              type="button"
+              disabled={historyMeta.idx <= 0}
+              onClick={handleUndo}
+              title="撤销 (Ctrl/⌘+Z)"
+              aria-label="撤销调色步骤"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full text-ink transition-colors hover:bg-surface disabled:opacity-35"
+            >
+              <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              disabled={historyMeta.idx >= historyMeta.len - 1}
+              onClick={handleRedo}
+              title="重做 (Ctrl/⌘+Shift+Z)"
+              aria-label="重做调色步骤"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-full text-ink transition-colors hover:bg-surface disabled:opacity-35"
+            >
+              <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBatchModalOpen(true)}
+            className="pill-cta-secondary min-h-[38px] shrink-0 whitespace-nowrap px-3.5 text-[13px]"
+          >
+            <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>批量套色 ZIP</span>
+          </button>
           <button
             type="button"
             onClick={() => photoInputRef.current?.click()}
@@ -2486,6 +2601,69 @@ export default function PhotoGradeTool() {
           </div>
         )}
       </section>
+
+      {/* Persisted IndexedDB .cube LUT quick recall bar */}
+      {storedLuts.length > 0 && (
+        <section className="rounded-[20px] border border-hairline bg-surface p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12.5px] font-medium text-ink">
+              离线收藏的 3D LUT 库（IndexedDB 持久化 · 与视频还原共享）
+            </span>
+            <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+              {storedLuts.length} 个已缓存
+            </span>
+          </div>
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            {storedLuts.map((item) => {
+              const active = creativeLut?.title === item.name;
+              return (
+                <div
+                  key={item.id}
+                  className={[
+                    'inline-flex items-center gap-1 rounded-full border pl-3 pr-1.5 py-1 text-[12px]',
+                    active
+                      ? 'border-accent bg-paper font-medium text-accent'
+                      : 'border-hairline bg-paper text-ink',
+                  ].join(' ')}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCreativeLut(storedLutToLut3D(item));
+                      setCreativeLutStrength(85);
+                      setLutMessage(`已从离线库载入 3D LUT「${item.name}」(${item.size}³)。`);
+                    }}
+                    className="hover:underline"
+                  >
+                    {item.name} ({item.size}³)
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`移除离线 LUT ${item.name}`}
+                    onClick={() => {
+                      void deleteStoredLut(item.id).then(() =>
+                        setStoredLuts((prev) => prev.filter((x) => x.id !== item.id)),
+                      );
+                    }}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-ink-muted hover:bg-surface-hover hover:text-postmark"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      <BatchGradeModal
+        open={batchModalOpen}
+        onClose={() => setBatchModalOpen(false)}
+        params={params}
+        creativeLut={creativeLut}
+        creativeLutStrength={creativeLut ? creativeLutStrength / 100 : 0}
+        recipeLabel={activePresetName || '自定义调色参数'}
+      />
     </div>
   );
 }

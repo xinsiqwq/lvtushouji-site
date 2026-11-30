@@ -15,6 +15,8 @@ export type ArcadeGameProps = {
   onRunFinished: (result: ArcadeRunResult) => void;
   bestScore: number | null;
   muted: boolean;
+  dailyMode?: boolean;
+  onLeaderboardGameChange?: (gameId: ArcadeGameId) => void;
 };
 
 export type ArcadeGameMeta = {

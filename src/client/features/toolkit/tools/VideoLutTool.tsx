@@ -54,6 +54,7 @@ import {
 } from '../color/log-profiles';
 import { setToolkitHandoff } from '../color/media-handoff';
 import { WebGLColorPipeline } from '../color/webgl-color-pipeline';
+import { listStoredLuts, saveStoredLut, storedLutToLut3D } from '../shared/lut-store';
 
 type BrandFilter = 'all' | LogBrand;
 type ExportResolution = 'source' | '1080p' | '720p';
@@ -818,6 +819,7 @@ export default function VideoLutTool() {
           creativeLutStrength: st.creativeLutStrength / 100,
           splitPosition: undefined,
           showOriginal: false,
+          preLogBalance: true,
         });
         lastHistTickRef.current = now;
         sampleHistogram(pipeline);
@@ -829,6 +831,7 @@ export default function VideoLutTool() {
         creativeLutStrength: st.creativeLutStrength / 100,
         splitPosition: useSplit ? st.splitPosition : undefined,
         showOriginal: st.showOriginal,
+        preLogBalance: true,
       });
 
       if (shouldSampleHist && !useSplit) {
@@ -1243,7 +1246,32 @@ export default function VideoLutTool() {
     setIsDraggingSplit(false);
   };
 
-  // Custom Stage 1 Base .cube import & favorites
+  // Hydrate previously persisted IndexedDB .cube LUTs into sessionBaseLuts on mount
+  useEffect(() => {
+    void listStoredLuts()
+      .then((records) => {
+        if (records.length === 0) return;
+        setSessionBaseLuts((prev) => {
+          const next = { ...prev };
+          for (const rec of records) {
+            const key = `${rec.name}::${rec.size}`;
+            if (!next[key]) {
+              next[key] = {
+                id: key,
+                title: rec.name,
+                fileName: `${rec.name}.cube`,
+                size: rec.size,
+                lut: storedLutToLut3D(rec),
+              };
+            }
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
+  }, []);
+
+  // Custom Stage 1 Base .cube import & favorites (+ IndexedDB persistence)
   const handleBaseCubeFile = useCallback(async (file: File) => {
     setBaseCubeError('');
     try {
@@ -1260,7 +1288,8 @@ export default function VideoLutTool() {
       setCustomBaseEntry(entry);
       setSessionBaseLuts((prev) => ({ ...prev, [id]: entry }));
       setBaseLutStrength(100);
-      setActionNotice(`已载入自定义还原 LUT「${parsed.title}」(${parsed.size}³)。`);
+      await saveStoredLut(parsed.title, parsed).catch(() => null);
+      setActionNotice(`已载入并离线保存自定义还原 LUT「${parsed.title}」(${parsed.size}³)。`);
     } catch (err) {
       setBaseCubeError(err instanceof Error ? err.message : '解析 .cube 文件失败。');
     }
@@ -1388,6 +1417,7 @@ export default function VideoLutTool() {
       baseLutStrength: baseLutStrength / 100,
       creativeLut: creativeCubeLut,
       creativeLutStrength: creativeCubeLut ? creativeCubeStrength / 100 : 0,
+      preLogBalance: true,
       mime: 'image/png',
     });
   }, [
@@ -1564,6 +1594,7 @@ export default function VideoLutTool() {
         params: effectiveGradeParams,
         baseLutStrength: baseLutStrength / 100,
         creativeLutStrength: creativeCubeLut ? creativeCubeStrength / 100 : 0,
+        preLogBalance: true,
       };
 
       if (sourceInfo.mode === 'local' && localVideoUrl) {

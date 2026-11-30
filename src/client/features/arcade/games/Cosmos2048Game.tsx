@@ -3,6 +3,9 @@ import { Check, RefreshCw, Send, Undo2 } from 'lucide-react';
 import { useTheme } from '../../../lib/theme';
 import { formatArcadeScore, type ArcadeGameProps } from '../arcade-catalog';
 import { arcadeSfx } from '../arcade-sfx';
+import { createDailyRng } from '../daily-seed';
+
+const SAVE_2048_KEY = 'arcade_save_2048_v1';
 
 type Direction = 'up' | 'down' | 'left' | 'right';
 type GameStatus = 'playing' | 'gameover';
@@ -574,7 +577,10 @@ function buildMatrix(tiles: readonly TileModel[]): (TileModel | null)[][] {
   return grid;
 }
 
-function spawnRandomTile(tiles: readonly TileModel[]): TileModel | null {
+function spawnRandomTile(
+  tiles: readonly TileModel[],
+  rng: () => number = Math.random,
+): TileModel | null {
   const occupied = new Set(tiles.map((t) => `${t.row},${t.col}`));
   const empty: [number, number][] = [];
   for (let r = 0; r < GRID_SIZE; r += 1) {
@@ -585,8 +591,8 @@ function spawnRandomTile(tiles: readonly TileModel[]): TileModel | null {
     }
   }
   if (empty.length === 0) return null;
-  const [row, col] = empty[Math.floor(Math.random() * empty.length)];
-  const value = Math.random() < 0.9 ? 2 : 4;
+  const [row, col] = empty[Math.floor(rng() * empty.length)];
+  const value = rng() < 0.9 ? 2 : 4;
   return {
     id: nextTileId(),
     value,
@@ -610,10 +616,10 @@ function hasAnyLegalMove(tiles: readonly TileModel[]): boolean {
   return false;
 }
 
-function createInitialGameState(): GameState {
-  const first = spawnRandomTile([]);
+function createInitialGameState(rng: () => number = Math.random): GameState {
+  const first = spawnRandomTile([], rng);
   const initialTiles: TileModel[] = first ? [first] : [];
-  const second = spawnRandomTile(initialTiles);
+  const second = spawnRandomTile(initialTiles, rng);
   if (second) initialTiles.push(second);
   const maxTile = initialTiles.reduce((m, t) => Math.max(m, t.value), 2);
   return {
@@ -719,17 +725,76 @@ function valueFontClass(value: number): string {
   return 'text-2xl sm:text-[28px]';
 }
 
+function readSaved2048(dailyMode: boolean): GameState | null {
+  if (typeof window === 'undefined' || dailyMode) return null;
+  try {
+    const raw = window.localStorage.getItem(SAVE_2048_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<GameState>;
+    if (!parsed || parsed.status !== 'playing' || !Array.isArray(parsed.tiles) || parsed.tiles.length < 2) {
+      return null;
+    }
+    const tiles: TileModel[] = parsed.tiles.map((t) => ({
+      id: nextTileId(),
+      value: Math.max(2, Number(t.value) || 2),
+      row: Math.max(0, Math.min(GRID_SIZE - 1, Number(t.row) || 0)),
+      col: Math.max(0, Math.min(GRID_SIZE - 1, Number(t.col) || 0)),
+    }));
+    const maxTile = tiles.reduce((m, t) => Math.max(m, t.value), 2);
+    return {
+      tiles,
+      score: Math.max(0, Number(parsed.score) || 0),
+      moves: Math.max(0, Number(parsed.moves) || 0),
+      maxTile,
+      status: 'playing',
+      hasReached2048: Boolean(parsed.hasReached2048 || maxTile >= 2048),
+      show2048Banner: false,
+      undoSnapshot: null,
+      moveSeq: 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export default function Cosmos2048Game({
   onRunFinished,
   bestScore,
   muted,
+  dailyMode = false,
 }: ArcadeGameProps) {
   const { resolved: themeScheme } = useTheme();
   const isDark = themeScheme === 'dark';
+  const rngRef = useRef<() => number>(dailyMode ? createDailyRng('2048').next : Math.random);
 
-  const [game, setGame] = useState<GameState>(() => createInitialGameState());
+  const [game, setGame] = useState<GameState>(
+    () => readSaved2048(dailyMode) ?? createInitialGameState(rngRef.current),
+  );
   const [lastSubmittedScore, setLastSubmittedScore] = useState<number | null>(null);
   const [scorePopups, setScorePopups] = useState<ScorePopup[]>([]);
+
+  useEffect(() => {
+    if (dailyMode) return;
+    try {
+      if (game.status === 'playing' && game.moves > 0) {
+        window.localStorage.setItem(
+          SAVE_2048_KEY,
+          JSON.stringify({
+            tiles: stripTransient(game.tiles),
+            score: game.score,
+            moves: game.moves,
+            maxTile: game.maxTile,
+            status: game.status,
+            hasReached2048: game.hasReached2048,
+          }),
+        );
+      } else if (game.status === 'gameover') {
+        window.localStorage.removeItem(SAVE_2048_KEY);
+      }
+    } catch {
+      /* ignore quota errors */
+    }
+  }, [dailyMode, game]);
 
   const startTimeRef = useRef<number>(performance.now());
   const onRunFinishedRef = useRef(onRunFinished);
@@ -801,7 +866,7 @@ export default function Cosmos2048Game({
       );
       if (!moved) return;
 
-      const spawned = spawnRandomTile(nextTiles);
+      const spawned = spawnRandomTile(nextTiles, rngRef.current);
       const finalTiles = spawned ? [...nextTiles, spawned] : nextTiles;
       const nextScore = Math.min(MAX_REPORTED_SCORE, current.score + gained);
       const nextMaxTile = finalTiles.reduce((m, t) => Math.max(m, t.value), current.maxTile);
@@ -869,15 +934,21 @@ export default function Cosmos2048Game({
   }, [playSound]);
 
   const handleRestart = useCallback(() => {
+    try {
+      window.localStorage.removeItem(SAVE_2048_KEY);
+    } catch {
+      /* ignore */
+    }
+    rngRef.current = dailyMode ? createDailyRng('2048').next : Math.random;
     startTimeRef.current = performance.now();
     lastSubmittedRef.current = null;
     setLastSubmittedScore(null);
     setScorePopups([]);
-    const fresh = createInitialGameState();
+    const fresh = createInitialGameState(rngRef.current);
     gameRef.current = fresh;
     setGame(fresh);
     playSound(arcadeSfx.pickup);
-  }, [playSound]);
+  }, [dailyMode, playSound]);
 
   const handleManualSubmit = useCallback(() => {
     const current = gameRef.current;

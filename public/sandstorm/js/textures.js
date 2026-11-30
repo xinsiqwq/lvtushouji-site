@@ -582,13 +582,109 @@ const Tex = (() => {
   };
 
   const _sets = Object.create(null);
+  const PBR_CACHE_DB = 'sandstorm-pbr-cache-v1';
+  const PBR_CACHE_STORE = 'textures';
+  let _cacheDbPromise = null;
+
+  function openPbrCacheDb() {
+    if (_cacheDbPromise) return _cacheDbPromise;
+    if (typeof indexedDB === 'undefined') {
+      _cacheDbPromise = Promise.resolve(null);
+      return _cacheDbPromise;
+    }
+    _cacheDbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(PBR_CACHE_DB, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(PBR_CACHE_STORE)) {
+            db.createObjectStore(PBR_CACHE_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (e) {
+        resolve(null);
+      }
+    });
+    return _cacheDbPromise;
+  }
+
+  function makeCanvasTexFromPixels(pixels, size, srgb) {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(pixels), size, size), 0, 0);
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = anisotropy;
+    if (srgb) t.encoding = THREE.sRGBEncoding;
+    return t;
+  }
+
+  async function readCachedSet(key) {
+    const db = await openPbrCacheDb();
+    if (!db) return null;
+    const cacheKey = `v1:${SIZE}:${key}`;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(PBR_CACHE_STORE, 'readonly');
+        const req = tx.objectStore(PBR_CACHE_STORE).get(cacheKey);
+        req.onsuccess = () => {
+          const rec = req.result;
+          if (!rec || rec.size !== SIZE || !rec.alb || !rec.nrm) return resolve(null);
+          resolve({
+            map: makeCanvasTexFromPixels(rec.alb, SIZE, true),
+            normalMap: makeCanvasTexFromPixels(rec.nrm, SIZE, false),
+            roughnessMap: rec.rgh ? makeCanvasTexFromPixels(rec.rgh, SIZE, false) : null,
+          });
+        };
+        req.onerror = () => resolve(null);
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  function writeCachedSetAsync(key, setObj) {
+    openPbrCacheDb().then((db) => {
+      if (!db || !setObj || !setObj.map || !setObj.normalMap) return;
+      try {
+        const extract = (tex) => {
+          if (!tex || !tex.image) return null;
+          const ctx = tex.image.getContext('2d');
+          if (!ctx) return null;
+          return ctx.getImageData(0, 0, SIZE, SIZE).data.buffer.slice(0);
+        };
+        const alb = extract(setObj.map);
+        const nrm = extract(setObj.normalMap);
+        const rgh = extract(setObj.roughnessMap);
+        if (!alb || !nrm) return;
+        const tx = db.transaction(PBR_CACHE_STORE, 'readwrite');
+        tx.objectStore(PBR_CACHE_STORE).put({ id: `v1:${SIZE}:${key}`, size: SIZE, alb, nrm, rgh });
+      } catch (e) { /* Ignore IDB quota/privacy errors */ }
+    });
+  }
+
   function ensureSet(k) {
     if (_sets[k]) return _sets[k];
     if (!DEF[k]) return undefined;
     const [ns, fn] = DEF[k];
     _sets[k] = generate(SIZE, fn, ns * SIZE / 512);
+    writeCachedSetAsync(k, _sets[k]);
     return _sets[k];
   }
+
+  async function ensureSetAsync(k) {
+    if (_sets[k]) return _sets[k];
+    if (!DEF[k]) return undefined;
+    const cached = await readCachedSet(k);
+    if (cached) {
+      _sets[k] = cached;
+      return cached;
+    }
+    return ensureSet(k);
+  }
+
   const lazySets = typeof Proxy !== 'undefined'
     ? new Proxy(_sets, {
         get(target, prop) {
@@ -608,9 +704,9 @@ const Tex = (() => {
       const missing = list.filter((k) => DEF[k] && !_sets[k]);
       for (let i = 0; i < missing.length; i++) {
         const k = missing[i];
-        progress && progress(i / Math.max(1, missing.length), '生成材质 · ' + k);
+        progress && progress(i / Math.max(1, missing.length), '加载材质 · ' + k);
         await new Promise((r) => setTimeout(r, 0));
-        ensureSet(k);
+        await ensureSetAsync(k);
       }
     },
     async init(quality, progress, initialMapId) {
@@ -619,9 +715,9 @@ const Tex = (() => {
       const keys = (initialMapId && MAP_TEXTURE_KEYS[initialMapId]) || Object.keys(DEF);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
-        progress && progress(i / (keys.length + 4), '生成材质 · ' + k);
+        progress && progress(i / (keys.length + 4), '加载材质 · ' + k);
         await new Promise((r) => setTimeout(r, 0));
-        ensureSet(k);
+        await ensureSetAsync(k);
       }
       progress && progress((keys.length + 1) / (keys.length + 4), '生成角色布料');
       await new Promise((r) => setTimeout(r, 0));

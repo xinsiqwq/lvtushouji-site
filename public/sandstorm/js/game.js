@@ -1385,6 +1385,35 @@ class Game {
 
     const archiveToken = this.net && typeof Lobby !== 'undefined' && Lobby.conn && Lobby.conn.archiveToken ? Lobby.conn.archiveToken : '';
 
+    // Persist personal career dashboard statistics in localStorage (consumed by /arcade SandstormHonorWall)
+    try {
+      const me = this.actors.find((a) => a.isPlayer);
+      if (me) {
+        const CAREER_KEY = 'sandstorm_career_v1';
+        const raw = localStorage.getItem(CAREER_KEY);
+        const career = raw ? JSON.parse(raw) : {};
+        const myTeam = me.team === 'T' ? 'red' : 'blue';
+        const won = winnerTeam === myTeam;
+        const primaryWep = (me.inv && me.inv.primary && me.inv.primary.id) || (me.weapon && me.weapon.id) || 'ak47';
+        career.matches = (career.matches || 0) + 1;
+        career.wins = (career.wins || 0) + (won ? 1 : 0);
+        career.kills = (career.kills || 0) + Math.max(0, Math.round(me.kills || 0));
+        career.deaths = (career.deaths || 0) + Math.max(0, Math.round(me.deaths || 0));
+        career.assists = (career.assists || 0) + Math.max(0, Math.round(me.assists || 0));
+        career.headshots = (career.headshots || 0) + Math.max(0, Math.round(me.headshots || 0));
+        career.damage = (career.damage || 0) + Math.max(0, Math.round(me.damageDealt || 0));
+        career.weapons = career.weapons || {};
+        career.weapons[primaryWep] = (career.weapons[primaryWep] || 0) + Math.max(1, Math.round(me.kills || 0));
+        career.maps = career.maps || {};
+        const ms = career.maps[mapId] || { played: 0, wins: 0 };
+        ms.played += 1;
+        if (won) ms.wins += 1;
+        career.maps[mapId] = ms;
+        career.updatedAt = new Date().toISOString();
+        localStorage.setItem(CAREER_KEY, JSON.stringify(career));
+      }
+    } catch (e) { /* Ignore localStorage errors */ }
+
     fetch('/api/arena/matches', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

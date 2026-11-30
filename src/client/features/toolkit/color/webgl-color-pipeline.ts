@@ -25,6 +25,11 @@ export interface RenderOptions {
   splitPosition?: number;
   /** When true, bypasses all LUTs & grading to display raw source pixels. */
   showOriginal?: boolean;
+  /**
+   * When true and a Stage-1 Base Log LUT is active, applies Exposure & White Balance
+   * BEFORE the Log-to-Rec.709 Base LUT to preserve highlight roll-off on Log footage.
+   */
+  preLogBalance?: boolean;
 }
 
 export interface HistogramData {
@@ -41,6 +46,7 @@ export interface RenderImageToBlobOptions {
   baseLutStrength?: number;
   creativeLut?: Lut3D | null;
   creativeLutStrength?: number;
+  preLogBalance?: boolean;
   mime?: 'image/jpeg' | 'image/png' | 'image/webp';
   quality?: number;
 }
@@ -422,6 +428,7 @@ uniform vec3 uHslMagenta;
 
 uniform float uSplitPos;
 uniform float uShowOriginal;
+uniform float uPreLogBalance;
 uniform vec2 uResolution;
 
 const float PI = 3.14159265359;
@@ -533,6 +540,28 @@ float hash12(vec2 p) {
   return fract((p3.x + p3.y) * p3.z);
 }
 
+vec3 applyExposureAndWb(vec3 c) {
+  if (abs(uExposure) <= 1e-5 && abs(uTemperature) <= 1e-5 && abs(uTint) <= 1e-5) {
+    return c;
+  }
+  vec3 lin = srgbToLinear(c);
+  if (abs(uExposure) > 1e-5) {
+    lin *= pow(2.0, uExposure);
+  }
+  if (abs(uTemperature) > 1e-5 || abs(uTint) > 1e-5) {
+    float t = uTemperature / 100.0;
+    float m = uTint / 100.0;
+    vec3 gain = vec3(
+      pow(2.0, t * 0.28 + m * 0.08),
+      pow(2.0, -m * 0.16),
+      pow(2.0, -t * 0.30 + m * 0.08)
+    );
+    float lumGain = dot(gain, LUMA_COEFF);
+    lin *= gain / max(lumGain, 1e-4);
+  }
+  return linearToSrgb(lin);
+}
+
 void main() {
   vec4 src = texture2D(uSourceTex, vUv);
   if (uShowOriginal > 0.5 || vUv.x < uSplitPos) {
@@ -541,6 +570,12 @@ void main() {
   }
 
   vec3 c = clamp(src.rgb, 0.0, 1.0);
+  bool doPreLog = uPreLogBalance > 0.5 && uHasBaseLut > 0.5 && uBaseLutStrength > 0.0001;
+
+  // Optional Stage 0: Pre-Log Exposure & White Balance before Log-to-Rec.709 Base LUT
+  if (doPreLog) {
+    c = clamp(applyExposureAndWb(c), 0.0, 1.0);
+  }
 
   // Stage 1: Base / Log technical 3D LUT
   if (uHasBaseLut > 0.5 && uBaseLutStrength > 0.0001) {
@@ -548,24 +583,9 @@ void main() {
     c = mix(c, lut1, clamp(uBaseLutStrength, 0.0, 1.0));
   }
 
-  // Stage 2: Exposure & White Balance in linear light
-  if (abs(uExposure) > 1e-5 || abs(uTemperature) > 1e-5 || abs(uTint) > 1e-5) {
-    vec3 lin = srgbToLinear(c);
-    if (abs(uExposure) > 1e-5) {
-      lin *= pow(2.0, uExposure);
-    }
-    if (abs(uTemperature) > 1e-5 || abs(uTint) > 1e-5) {
-      float t = uTemperature / 100.0;
-      float m = uTint / 100.0;
-      vec3 gain = vec3(
-        pow(2.0, t * 0.28 + m * 0.08),
-        pow(2.0, -m * 0.16),
-        pow(2.0, -t * 0.30 + m * 0.08)
-      );
-      float lumGain = dot(gain, LUMA_COEFF);
-      lin *= gain / max(lumGain, 1e-4);
-    }
-    c = linearToSrgb(lin);
+  // Stage 2: Exposure & White Balance in linear light (when not applied pre-Log)
+  if (!doPreLog) {
+    c = applyExposureAndWb(c);
   }
 
   // Tonal zones: shadows, highlights, blacks, whites
@@ -698,6 +718,40 @@ void main() {
 }
 `;
 
+const VERTEX_SHADER_300_SRC = `#version 300 es
+in vec2 aPosition;
+in vec2 aUv;
+out vec2 vUv;
+
+void main() {
+  vUv = aUv;
+  gl_Position = vec4(aPosition, 0.0, 1.0);
+}
+`;
+
+function buildFragmentShader300(src: string): string {
+  const withoutPrecisionGuard = src.replace(
+    /#ifdef GL_FRAGMENT_PRECISION_HIGH[\s\S]*?#endif/,
+    'precision highp float;\nprecision highp sampler3D;',
+  );
+  const with3D = withoutPrecisionGuard
+    .replace('varying vec2 vUv;', 'in vec2 vUv;\nout vec4 fragColor;')
+    .replace('uniform sampler2D uBaseLutTex;', 'uniform sampler3D uBaseLutTex;')
+    .replace('uniform sampler2D uCreativeLutTex;', 'uniform sampler3D uCreativeLutTex;')
+    .replace(
+      /vec3 sampleLut3D\(sampler2D lutTex[\s\S]*?return mix\(c0, c1, fracB\);\s*\}/,
+      `vec3 sampleLut3D(sampler3D lutTex, float lutSize, vec3 rgb, vec3 dMin, vec3 dMax) {
+  vec3 norm = clamp((rgb - dMin) / max(dMax - dMin, vec3(1e-5)), 0.0, 1.0);
+  vec3 coord = (norm * (lutSize - 1.0) + 0.5) / lutSize;
+  return texture(lutTex, coord).rgb;
+}`,
+    )
+    .replaceAll('texture2D(', 'texture(')
+    .replaceAll('gl_FragColor', 'fragColor');
+
+  return `#version 300 es\n${with3D}`;
+}
+
 function getSourceDimensions(source: ColorMediaSource): { width: number; height: number } {
   if (typeof HTMLImageElement !== 'undefined' && source instanceof HTMLImageElement) {
     return {
@@ -769,6 +823,7 @@ interface UniformMap {
   uHslMagenta: WebGLUniformLocation | null;
   uSplitPos: WebGLUniformLocation | null;
   uShowOriginal: WebGLUniformLocation | null;
+  uPreLogBalance: WebGLUniformLocation | null;
   uResolution: WebGLUniformLocation | null;
 }
 
@@ -814,15 +869,41 @@ function createLinearTexture(gl: WebGLRenderingContext): WebGLTexture | null {
   return tex;
 }
 
+function createLinearTexture3D(gl: WebGL2RenderingContext): WebGLTexture | null {
+  const tex = gl.createTexture();
+  if (!tex) return null;
+  gl.bindTexture(gl.TEXTURE_3D, tex);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texImage3D(
+    gl.TEXTURE_3D,
+    0,
+    gl.RGBA8,
+    1,
+    1,
+    1,
+    0,
+    gl.RGBA,
+    gl.UNSIGNED_BYTE,
+    new Uint8Array([0, 0, 0, 255]),
+  );
+  return tex;
+}
+
 /**
- * Real-time WebGL1/WebGL2 GPU color grading & dual 3D LUT pipeline (with safe Canvas2D fallback).
- * Zero external dependencies.
+ * Real-time WebGL2 (native TEXTURE_3D RGBA16F) / WebGL1 GPU color grading & dual 3D LUT pipeline
+ * (with safe Canvas2D fallback). Zero external dependencies.
  */
 export class WebGLColorPipeline {
   readonly canvas: HTMLCanvasElement;
   readonly backend: 'webgl2' | 'webgl' | 'canvas2d';
 
   private gl: WebGLRenderingContext | null = null;
+  private gl2: WebGL2RenderingContext | null = null;
+  private useTexture3D = false;
   private ctx2d: CanvasRenderingContext2D | null = null;
   private program: WebGLProgram | null = null;
   private quadBuffer: WebGLBuffer | null = null;
@@ -882,12 +963,30 @@ export class WebGLColorPipeline {
     if (gl) {
       try {
         this.gl = gl;
-        this.initWebGL(gl);
+        this.gl2 =
+          backend === 'webgl2' && typeof WebGL2RenderingContext !== 'undefined'
+            ? (gl as WebGL2RenderingContext)
+            : null;
+        this.useTexture3D = Boolean(this.gl2 && typeof this.gl2.texImage3D === 'function');
+        try {
+          this.initWebGL(gl);
+        } catch {
+          // If WebGL2 GLSL 300 es fails on a quirky driver, retry with WebGL1 2D-atlas shader
+          if (this.useTexture3D) {
+            this.cleanupWebGL();
+            this.useTexture3D = false;
+            this.initWebGL(gl);
+          } else {
+            throw new Error('WebGL shader init failed');
+          }
+        }
         this.backend = backend;
         return;
       } catch {
         this.cleanupWebGL();
         this.gl = null;
+        this.gl2 = null;
+        this.useTexture3D = false;
       }
     }
 
@@ -898,8 +997,12 @@ export class WebGLColorPipeline {
   private initWebGL(gl: WebGLRenderingContext): void {
     this.maxTextureSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
 
-    const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
-    const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
+    const vsSrc = this.useTexture3D ? VERTEX_SHADER_300_SRC : VERTEX_SHADER_SRC;
+    const fsSrc = this.useTexture3D
+      ? buildFragmentShader300(FRAGMENT_SHADER_SRC)
+      : FRAGMENT_SHADER_SRC;
+    const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
     const program = gl.createProgram();
     if (!program) {
       gl.deleteShader(vs);
@@ -942,8 +1045,13 @@ export class WebGLColorPipeline {
     gl.vertexAttribPointer(aUv, 2, gl.FLOAT, false, 16, 8);
 
     this.sourceTex = createLinearTexture(gl);
-    this.baseLutTex = createLinearTexture(gl);
-    this.creativeLutTex = createLinearTexture(gl);
+    if (this.useTexture3D && this.gl2) {
+      this.baseLutTex = createLinearTexture3D(this.gl2);
+      this.creativeLutTex = createLinearTexture3D(this.gl2);
+    } else {
+      this.baseLutTex = createLinearTexture(gl);
+      this.creativeLutTex = createLinearTexture(gl);
+    }
 
     const loc = (name: string) => gl.getUniformLocation(program, name);
     this.uniforms = {
@@ -988,6 +1096,7 @@ export class WebGLColorPipeline {
       uHslMagenta: loc('uHslMagenta'),
       uSplitPos: loc('uSplitPos'),
       uShowOriginal: loc('uShowOriginal'),
+      uPreLogBalance: loc('uPreLogBalance'),
       uResolution: loc('uResolution'),
     };
 
@@ -1126,7 +1235,70 @@ export class WebGLColorPipeline {
   ): number {
     if (!lut || !this.gl || !tex) return 0;
     const gl = this.gl;
-    // Ensure (N * N) fits within GPU MAX_TEXTURE_SIZE (e.g. downsample 65³ to 33³ if maxTex < 4225)
+
+    if (this.useTexture3D && this.gl2) {
+      const gl2 = this.gl2;
+      const max3D = Number(gl2.getParameter(gl2.MAX_3D_TEXTURE_SIZE)) || 256;
+      let uploadLut = lut;
+      if (lut.size > max3D) {
+        uploadLut = resampleLut3D(lut, Math.min(33, max3D));
+      }
+      const n = uploadLut.size;
+      const count = n * n * n;
+      const rgbaFloat = new Float32Array(count * 4);
+      const src = uploadLut.data;
+      for (let i = 0; i < count; i += 1) {
+        const s = i * 3;
+        const d = i * 4;
+        rgbaFloat[d] = src[s];
+        rgbaFloat[d + 1] = src[s + 1];
+        rgbaFloat[d + 2] = src[s + 2];
+        rgbaFloat[d + 3] = 1;
+      }
+
+      gl2.activeTexture(gl2.TEXTURE0 + unitOffset);
+      gl2.bindTexture(gl2.TEXTURE_3D, tex);
+      gl2.pixelStorei(gl2.UNPACK_FLIP_Y_WEBGL, 0);
+      gl2.texImage3D(
+        gl2.TEXTURE_3D,
+        0,
+        gl2.RGBA16F,
+        n,
+        n,
+        n,
+        0,
+        gl2.RGBA,
+        gl2.FLOAT,
+        rgbaFloat,
+      );
+      if (gl2.getError() !== gl2.NO_ERROR) {
+        // Fallback to RGBA8 3D texture on drivers that reject FLOAT upload into RGBA16F
+        const rgba8 = new Uint8Array(count * 4);
+        for (let i = 0; i < count; i += 1) {
+          const s = i * 3;
+          const d = i * 4;
+          rgba8[d] = Math.round(clamp01(src[s]) * 255);
+          rgba8[d + 1] = Math.round(clamp01(src[s + 1]) * 255);
+          rgba8[d + 2] = Math.round(clamp01(src[s + 2]) * 255);
+          rgba8[d + 3] = 255;
+        }
+        gl2.texImage3D(
+          gl2.TEXTURE_3D,
+          0,
+          gl2.RGBA8,
+          n,
+          n,
+          n,
+          0,
+          gl2.RGBA,
+          gl2.UNSIGNED_BYTE,
+          rgba8,
+        );
+      }
+      return n;
+    }
+
+    // WebGL1 fallback: pack into 2D atlas and clamp to MAX_TEXTURE_SIZE
     let uploadLut = lut;
     if (lut.size * lut.size > this.maxTextureSize) {
       const safeSize = Math.min(33, Math.floor(Math.sqrt(this.maxTextureSize)));
@@ -1185,12 +1357,13 @@ export class WebGLColorPipeline {
     gl.viewport(0, 0, w, h);
     gl.useProgram(this.program);
 
+    const lutTarget = this.useTexture3D && this.gl2 ? this.gl2.TEXTURE_3D : gl.TEXTURE_2D;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.sourceTex);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.baseLutTex);
+    gl.bindTexture(lutTarget, this.baseLutTex);
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.creativeLutTex);
+    gl.bindTexture(lutTarget, this.creativeLutTex);
 
     const hasBase = this.baseLut !== null && this.baseLutUploadedSize >= 2;
     gl.uniform1f(u.uHasBaseLut, hasBase ? 1 : 0);
@@ -1249,6 +1422,7 @@ export class WebGLColorPipeline {
       opts.splitPosition === undefined ? -1 : clamp01(opts.splitPosition);
     gl.uniform1f(u.uSplitPos, splitPos);
     gl.uniform1f(u.uShowOriginal, opts.showOriginal ? 1 : 0);
+    gl.uniform1f(u.uPreLogBalance, opts.preLogBalance ? 1 : 0);
     gl.uniform2f(u.uResolution, w, h);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
@@ -1407,6 +1581,7 @@ export class WebGLColorPipeline {
         params: opts.params,
         baseLutStrength: opts.baseLutStrength ?? (activeBaseLut ? 1 : 0),
         creativeLutStrength: opts.creativeLutStrength ?? (activeCreativeLut ? 1 : 0),
+        preLogBalance: opts.preLogBalance,
       });
 
       const mime = opts.mime ?? 'image/jpeg';

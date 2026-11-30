@@ -14,6 +14,8 @@ import type { AppBindings } from '../types';
 const ROOM_MAX_TTL_MS = 30 * 60 * 1000; // 30-minute hard lifetime ceiling
 const EMPTY_ROOM_IDLE_MS = 90 * 1000; // 90s idle reclaim after last human leaves
 const MAX_ROOM_HUMANS = 10; // Supports 5v5 Sandstorm
+const MAX_ROOM_SPECTATORS = 4; // Read-only spectator seats even when room is full
+const RECONNECT_GRACE_MS = 8_000; // 8s short-disconnect reconnect grace preserving pid
 const MAX_SANDSTORM_HOST_MESSAGES_PER_SEC = 800;
 const MAX_SANDSTORM_GUEST_MESSAGES_PER_SEC = 220;
 const MAX_SANDSTORM_PENDING_MESSAGES_PER_SEC = 20;
@@ -46,10 +48,18 @@ type RoomMeta = {
 type SandstormSocketAttachment = {
   kind: 'sandstorm';
   pid: number;
-  role: 'pending' | 'host' | 'guest';
+  role: 'pending' | 'host' | 'guest' | 'spec';
   name: string;
   visitorId: string;
   connectedAt: number;
+  reconnectToken?: string;
+};
+
+type ReconnectSlot = {
+  pid: number;
+  role: 'guest' | 'spec';
+  name: string;
+  expiresAt: number;
 };
 
 type InitRoomPayload = {
@@ -252,6 +262,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private socketAttachments = new Map<WebSocket, SandstormSocketAttachment>();
   private hostWs: WebSocket | null = null;
   private guestsByPid = new Map<number, WebSocket>();
+  private reconnectSlots = new Map<string, ReconnectSlot>();
   private socketCacheHydrated = false;
   private sqliteInitialized = false;
 
@@ -505,7 +516,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.socketAttachments.set(ws, att);
       if (att.role === 'host') {
         this.hostWs = ws;
-      } else if (att.role === 'guest') {
+      } else if (att.role === 'guest' || att.role === 'spec') {
         this.guestsByPid.set(att.pid, ws);
       }
     }
@@ -523,7 +534,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.socketAttachments.set(ws, att);
     if (att.role === 'host') {
       this.hostWs = ws;
-    } else if (att.role === 'guest') {
+    } else if (att.role === 'guest' || att.role === 'spec') {
       this.guestsByPid.set(att.pid, ws);
     }
   }
@@ -552,7 +563,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     if (att && isOpenSocket(ws)) {
       this.socketAttachments.set(ws, att);
       if (att.role === 'host') this.hostWs = ws;
-      else if (att.role === 'guest') this.guestsByPid.set(att.pid, ws);
+      else if (att.role === 'guest' || att.role === 'spec') this.guestsByPid.set(att.pid, ws);
     }
     return att;
   }
@@ -633,7 +644,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       return;
     }
     try {
-      ws.send(payload);
+      const ab =
+        payload.byteOffset === 0 && payload.byteLength === payload.buffer.byteLength
+          ? payload.buffer
+          : payload.slice().buffer;
+      ws.send(ab);
     } catch {
       this.evictSocket(ws);
     }
@@ -841,9 +856,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         return Response.json({ error: '房间不存在或已过期' }, { status: 404 });
       }
 
-      // Evict stale unauthenticated pending sockets (>10s) and count active humans separately
+      // Evict stale unauthenticated pending sockets (>10s) and count active humans / spectators separately
       const now = Date.now();
+      const wantsSpec = url.searchParams.get('role') === 'spec';
       let activeHumanCount = 0;
+      let activeSpecCount = 0;
       let pendingCount = 0;
       for (const existingWs of this.getOpenSandstormSockets()) {
         const existingAtt = this.readAttachment(existingWs);
@@ -861,11 +878,17 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           }
         } else if (existingAtt.role === 'host' || existingAtt.role === 'guest') {
           activeHumanCount += 1;
+        } else if (existingAtt.role === 'spec') {
+          activeSpecCount += 1;
         }
       }
 
-      if (activeHumanCount >= this.meta.maxHumans) {
-        return Response.json({ error: '房间人数已满' }, { status: 409 });
+      if (wantsSpec) {
+        if (activeSpecCount >= MAX_ROOM_SPECTATORS) {
+          return Response.json({ error: '观战席位已满' }, { status: 409 });
+        }
+      } else if (activeHumanCount >= this.meta.maxHumans) {
+        return Response.json({ error: '房间人数已满（可尝试以观战模式进入）' }, { status: 409 });
       }
       if (pendingCount >= MAX_PENDING_SOCKETS) {
         return Response.json({ error: '正在加入房间的连接过多，请稍后重试' }, { status: 429 });
@@ -948,6 +971,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           }
           return;
         }
+        if (att.role === 'spec') return;
         const host = this.hostWs;
         if (host && host !== ws) {
           const out = new Uint8Array(bytes.byteLength);
@@ -982,7 +1006,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         parsed = null;
       }
 
-      if (!parsed || parsed.t !== 'hello' || (parsed.role !== 'host' && parsed.role !== 'guest')) {
+      if (
+        !parsed ||
+        parsed.t !== 'hello' ||
+        (parsed.role !== 'host' && parsed.role !== 'guest' && parsed.role !== 'spec')
+      ) {
         this.sendSandstormSys(ws, { t: 'error', msg: '握手消息无效' });
         try {
           ws.close(1008, 'invalid_hello');
@@ -994,6 +1022,56 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
       const name = sanitizeArenaPlayerName(parsed.name, '玩家');
       const peers = this.getOpenSandstormSockets();
+      const nowMs = Date.now();
+      for (const [tk, slot] of this.reconnectSlots) {
+        if (slot.expiresAt <= nowMs) this.reconnectSlots.delete(tk);
+      }
+
+      if (parsed.role === 'spec') {
+        let currentSpecs = 0;
+        let hostWs: WebSocket | null = null;
+        let hostAtt: SandstormSocketAttachment | null = null;
+        for (const peerWs of peers) {
+          if (peerWs === ws) continue;
+          const peerAtt = this.readAttachment(peerWs);
+          if (!peerAtt) continue;
+          if (peerAtt.role === 'spec') currentSpecs += 1;
+          if (peerAtt.role === 'host') {
+            hostWs = peerWs;
+            hostAtt = peerAtt;
+          }
+        }
+        if (currentSpecs >= MAX_ROOM_SPECTATORS) {
+          this.sendSandstormSys(ws, { t: 'error', msg: '观战席位已满' });
+          try {
+            ws.close(1008, 'spec_full');
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+        const reconnectToken = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+        const nextAtt: SandstormSocketAttachment = {
+          ...att,
+          role: 'spec',
+          name,
+          reconnectToken,
+        };
+        this.setSocketAttachment(ws, nextAtt);
+        this.sendSandstormSys(ws, {
+          t: 'welcome',
+          id: att.pid,
+          role: 'spec',
+          host: hostAtt ? hostAtt.name : null,
+          code: this.meta.code,
+          reconnectToken,
+        });
+        if (hostWs) {
+          this.sendSandstormSys(hostWs, { t: 'spec_join', id: att.pid, name });
+        }
+        await this.ctx.storage.setAlarm(this.meta.expiresAt);
+        return;
+      }
 
       if (parsed.role === 'host') {
         let existingHost = false;
@@ -1065,8 +1143,29 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         return;
       }
 
+      // Check 8-second short-disconnect reconnect grace slot to preserve original pid/stats
+      const suppliedToken =
+        typeof parsed.reconnectToken === 'string' ? parsed.reconnectToken.trim() : '';
+      const graceSlot = suppliedToken ? this.reconnectSlots.get(suppliedToken) : undefined;
+      let effectivePid = att.pid;
+      let rejoined = false;
+      if (graceSlot && graceSlot.role === 'guest' && graceSlot.expiresAt > nowMs) {
+        this.reconnectSlots.delete(suppliedToken);
+        if (!this.guestsByPid.has(graceSlot.pid)) {
+          effectivePid = graceSlot.pid;
+          rejoined = true;
+        }
+      }
+
       // Guest handshake (archiveToken is NEVER exposed to guests)
-      const nextAtt: SandstormSocketAttachment = { ...att, role: 'guest', name };
+      const reconnectToken = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+      const nextAtt: SandstormSocketAttachment = {
+        ...att,
+        pid: effectivePid,
+        role: 'guest',
+        name,
+        reconnectToken,
+      };
       this.setSocketAttachment(ws, nextAtt);
 
       let hostWs: WebSocket | null = null;
@@ -1083,13 +1182,19 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
       this.sendSandstormSys(ws, {
         t: 'welcome',
-        id: att.pid,
+        id: effectivePid,
         role: 'guest',
         host: hostAtt ? hostAtt.name : null,
         code: this.meta.code,
+        reconnectToken,
+        rejoined,
       });
       if (hostWs) {
-        this.sendSandstormSys(hostWs, { t: 'join', id: att.pid, name });
+        this.sendSandstormSys(hostWs, {
+          t: rejoined ? 'rejoin' : 'join',
+          id: effectivePid,
+          name,
+        });
       }
       await this.ctx.storage.setAlarm(this.meta.expiresAt);
       await this.syncSandstormLobbyToD1();
@@ -1212,7 +1317,14 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       return;
     }
 
-    // 3. Guest -> host relay (O(1) cached host lookup, zero D1 ticks!)
+    // 3. Spectator read-only guard: spectators can only send ping or chat messages to host
+    if (att.role === 'spec') {
+      if (!textPayload.includes('"t":"pi"') && !textPayload.includes('"t":"chat"')) {
+        return;
+      }
+    }
+
+    // 4. Guest -> host relay (O(1) cached host lookup, zero D1 ticks!)
     this.ensureSocketCache();
     const hostWs = this.hostWs;
     if (hostWs && hostWs !== ws) {
@@ -1320,10 +1432,26 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         }
       }
     } else if (att?.role === 'guest') {
+      if (att.reconnectToken) {
+        this.reconnectSlots.set(att.reconnectToken, {
+          pid: att.pid,
+          role: 'guest',
+          name: att.name,
+          expiresAt: Date.now() + RECONNECT_GRACE_MS,
+        });
+      }
       for (const peerWs of remaining) {
         const peerAtt = this.readAttachment(peerWs);
         if (peerAtt && peerAtt.role === 'host') {
           this.sendSandstormSys(peerWs, { t: 'leave', id: att.pid });
+          break;
+        }
+      }
+    } else if (att?.role === 'spec') {
+      for (const peerWs of remaining) {
+        const peerAtt = this.readAttachment(peerWs);
+        if (peerAtt && peerAtt.role === 'host') {
+          this.sendSandstormSys(peerWs, { t: 'spec_leave', id: att.pid });
           break;
         }
       }

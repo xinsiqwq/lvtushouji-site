@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { formatArcadeScore, type ArcadeGameProps } from '../arcade-catalog';
 import { arcadeSfx } from '../arcade-sfx';
+import { createDailyRng } from '../daily-seed';
 
 type PieceType = 'I' | 'O' | 'T' | 'S' | 'Z' | 'J' | 'L';
 type Rotation = 0 | 1 | 2 | 3;
@@ -496,10 +497,10 @@ function createEmptyBoard(): (PieceType | null)[][] {
   return Array.from({ length: TOTAL_ROWS }, () => Array<PieceType | null>(COLS).fill(null));
 }
 
-function createShuffledBag(): PieceType[] {
+function createShuffledBag(rng: () => number = Math.random): PieceType[] {
   const bag: PieceType[] = [...PIECE_TYPES];
   for (let i = bag.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(rng() * (i + 1));
     const tmp = bag[i];
     bag[i] = bag[j];
     bag[j] = tmp;
@@ -709,8 +710,8 @@ interface EngineState {
   runReported: boolean;
 }
 
-function createInitialEngine(): EngineState {
-  const bag = [...createShuffledBag(), ...createShuffledBag()];
+function createInitialEngine(rng: () => number = Math.random): EngineState {
+  const bag = [...createShuffledBag(rng), ...createShuffledBag(rng)];
   return {
     status: 'idle',
     board: createEmptyBoard(),
@@ -747,10 +748,12 @@ export default function GravityTetrisGame({
   onRunFinished,
   bestScore,
   muted,
+  dailyMode = false,
 }: ArcadeGameProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const engineRef = useRef<EngineState>(createInitialEngine());
+  const rngRef = useRef<() => number>(dailyMode ? createDailyRng('tetris').next : Math.random);
+  const engineRef = useRef<EngineState>(createInitialEngine(rngRef.current));
   const onRunFinishedRef = useRef(onRunFinished);
   const mutedRef = useRef(muted);
 
@@ -850,7 +853,7 @@ export default function GravityTetrisGame({
 
   const refillBag = (s: EngineState) => {
     while (s.bag.length < 7) {
-      s.bag.push(...createShuffledBag());
+      s.bag.push(...createShuffledBag(rngRef.current));
     }
   };
 
@@ -1271,7 +1274,8 @@ export default function GravityTetrisGame({
 
   const startNewRun = useCallback(() => {
     clearHeldInputs();
-    const fresh = createInitialEngine();
+    rngRef.current = dailyMode ? createDailyRng('tetris').next : Math.random;
+    const fresh = createInitialEngine(rngRef.current);
     fresh.status = 'playing';
     fresh.startTimeMs = performance.now();
     engineRef.current = fresh;
@@ -1281,7 +1285,7 @@ export default function GravityTetrisGame({
     spawnPiece();
     playSound(arcadeSfx.pickup);
     syncHud();
-  }, [clearHeldInputs, playSound, spawnPiece, syncHud]);
+  }, [clearHeldInputs, dailyMode, playSound, spawnPiece, syncHud]);
 
   const togglePause = useCallback(() => {
     const s = engineRef.current;

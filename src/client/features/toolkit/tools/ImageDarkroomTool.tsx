@@ -30,8 +30,9 @@ import {
   peekToolkitHandoff,
   type ToolkitMediaHandoff,
 } from '../color/media-handoff';
+import { ExifPrivacyPanel } from './ExifPrivacyPanel';
 
-type DarkroomMode = 'compress' | 'frame';
+type DarkroomMode = 'compress' | 'frame' | 'exif';
 type OutputFormat = 'image/webp' | 'image/jpeg' | 'image/png';
 type MatTheme = 'bone' | 'charcoal';
 type MatPadding = 'compact' | 'standard' | 'gallery';
@@ -741,9 +742,19 @@ function renderGalleryFrameCanvas(canvas: HTMLCanvasElement, cfg: FrameRenderCon
 
 export default function ImageDarkroomTool() {
   const { search } = useRouter();
-  const [mode, setMode] = useState<DarkroomMode>(() =>
-    peekToolkitHandoff('image') ? 'frame' : 'compress',
-  );
+  const [mode, setMode] = useState<DarkroomMode>(() => {
+    const qMode = new URLSearchParams(search).get('mode');
+    if (qMode === 'exif') return 'exif';
+    if (qMode === 'frame') return 'frame';
+    return peekToolkitHandoff('image') ? 'frame' : 'compress';
+  });
+
+  useEffect(() => {
+    const qMode = new URLSearchParams(search).get('mode');
+    if (qMode === 'exif' || qMode === 'frame' || qMode === 'compress') {
+      setMode(qMode);
+    }
+  }, [search]);
 
   // Track every created object URL for strict cleanup on unmount / replacement
   const trackedUrlsRef = useRef<Set<string>>(new Set());
@@ -1451,6 +1462,21 @@ async function runWithConcurrency<T>(
             <Frame className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>骨白邮戳装裱台</span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'exif'}
+            onClick={() => setMode('exif')}
+            className={[
+              'flex flex-1 items-center justify-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-medium transition-colors sm:flex-initial',
+              mode === 'exif'
+                ? 'bg-cta-bg text-cta-text'
+                : 'text-ink-muted hover:text-ink',
+            ].join(' ')}
+          >
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>EXIF 体检与无损剥离</span>
+          </button>
         </div>
 
         <span className="inline-flex w-fit items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 py-1 text-[12px] text-postmark">
@@ -1458,6 +1484,9 @@ async function runWithConcurrency<T>(
           <span>纯本地处理 · 影像永不离开设备</span>
         </span>
       </div>
+
+      {/* ===================== MODE C VIEW: EXIF Privacy & Lossless Strip ===================== */}
+      {mode === 'exif' && <ExifPrivacyPanel />}
 
       {/* ===================== MODE A VIEW ===================== */}
       {mode === 'compress' && (

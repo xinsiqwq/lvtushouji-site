@@ -483,7 +483,7 @@ arenaRoutes.get('/api/arena/ws', async (c) => {
   const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
 
   const forwardUrl = new URL('https://arena.internal/ws');
-  for (const key of ['name', 'team', 'primaryWeapon', 'proto'] as const) {
+  for (const key of ['name', 'team', 'primaryWeapon', 'proto', 'role'] as const) {
     const val = c.req.query(key);
     if (val) forwardUrl.searchParams.set(key, val);
   }

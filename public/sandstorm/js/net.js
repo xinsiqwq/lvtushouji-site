@@ -72,6 +72,87 @@ const vn = (a, out = new THREE.Vector3()) => out.set(a[0], a[1], a[2]);
 const fxEnc = (x) => (x && x.isVector3 ? { V: nv(x) } : x);
 const fxDec = (x) => (x && x.V ? vn(x.V) : x);
 
+const _binEnc = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const _binDec = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
+
+// Binary 64Hz pose snapshot codec (magic 0x01 + 2B targetPid + 0x53 'S' + 2B metaLen + metaJson + 1B actorCount + N * 40B pose)
+function encodeBinaryPoseFrame(targetPid, packet) {
+  if (!_binEnc || !packet || packet.t !== 's' || !Array.isArray(packet.A)) return null;
+  const metaJson = JSON.stringify({ sq: packet.sq, ht: packet.ht, m: packet.m, M: packet.M });
+  const metaBytes = _binEnc.encode(metaJson);
+  const count = Math.min(255, packet.A.length);
+  const totalBytes = 7 + metaBytes.byteLength + count * 40;
+  const buf = new ArrayBuffer(totalBytes);
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  u8[0] = 0x01;
+  u8[1] = (targetPid >> 8) & 0xff;
+  u8[2] = targetPid & 0xff;
+  u8[3] = 0x53; // 'S' = pose snapshot
+  dv.setUint16(4, metaBytes.byteLength, false);
+  u8[6] = count;
+  u8.set(metaBytes, 7);
+  let off = 7 + metaBytes.byteLength;
+  for (let i = 0; i < count; i++) {
+    const a = packet.A[i];
+    dv.setUint16(off, a[0] & 0xffff, true);         // actor id
+    dv.setUint16(off + 2, a[1] & 0xffff, true);     // flags
+    dv.setFloat32(off + 4, a[2] || 0, true);        // pos.x
+    dv.setFloat32(off + 8, a[3] || 0, true);        // pos.y
+    dv.setFloat32(off + 12, a[4] || 0, true);       // pos.z
+    dv.setFloat32(off + 16, a[5] || 0, true);       // vel.x
+    dv.setFloat32(off + 20, a[6] || 0, true);       // vel.y
+    dv.setFloat32(off + 24, a[7] || 0, true);       // vel.z
+    dv.setFloat32(off + 28, a[8] || 0, true);       // yaw
+    dv.setFloat32(off + 32, a[9] || 0, true);       // pitch
+    u8[off + 36] = Math.max(0, Math.min(255, Math.round((a[10] || 0) * 255))); // duckAmt
+    u8[off + 37] = Math.max(0, Math.min(255, Math.round((a[11] || 0) * 255))); // slideAmt
+    u8[off + 38] = Math.max(0, Math.min(255, a[12] | 0));                      // hp
+    u8[off + 39] = a[13] & 0xff;                                                // spawnSeq
+    off += 40;
+  }
+  return buf;
+}
+
+function decodeBinaryPoseFrame(buf) {
+  if (!_binDec || !(buf instanceof ArrayBuffer) || buf.byteLength < 7) return null;
+  const u8 = new Uint8Array(buf);
+  if (u8[0] !== 0x01 || u8[3] !== 0x53) return null;
+  const fromPid = (u8[1] << 8) | u8[2];
+  const dv = new DataView(buf);
+  const metaLen = dv.getUint16(4, false);
+  const count = u8[6];
+  if (7 + metaLen + count * 40 > buf.byteLength) return null;
+  let meta;
+  try {
+    meta = JSON.parse(_binDec.decode(u8.subarray(7, 7 + metaLen)));
+  } catch (e) {
+    return null;
+  }
+  const A = new Array(count);
+  let off = 7 + metaLen;
+  for (let i = 0; i < count; i++) {
+    A[i] = [
+      dv.getUint16(off, true),
+      dv.getUint16(off + 2, true),
+      r3(dv.getFloat32(off + 4, true)),
+      r3(dv.getFloat32(off + 8, true)),
+      r3(dv.getFloat32(off + 12, true)),
+      r2(dv.getFloat32(off + 16, true)),
+      r2(dv.getFloat32(off + 20, true)),
+      r2(dv.getFloat32(off + 24, true)),
+      r3(dv.getFloat32(off + 28, true)),
+      r3(dv.getFloat32(off + 32, true)),
+      r2(u8[off + 36] / 255),
+      r2(u8[off + 37] / 255),
+      u8[off + 38],
+      u8[off + 39],
+    ];
+    off += 40;
+  }
+  return { from: fromPid, msg: { t: 's', sq: meta.sq, ht: meta.ht, m: meta.m, A, M: meta.M } };
+}
+
 function hasRtcSupport() {
   return typeof RTCPeerConnection === 'function';
 }
@@ -92,6 +173,10 @@ class NetConn {
     this.role = null;
     this.name = '';
     this.archiveToken = '';
+    this.reconnectToken = '';
+    try {
+      if (this.roomCode) this.reconnectToken = sessionStorage.getItem('sandstorm_rc_' + this.roomCode) || '';
+    } catch (e) { /* ignore */ }
     this.onmsg = null;
     this.onclose = null;
     this.ontransport = null;
@@ -120,7 +205,13 @@ class NetConn {
   _openSocket(role, name, timeoutMs) {
     return new Promise((resolve, reject) => {
       let ws;
-      try { ws = new WebSocket(this.url); } catch (e) { reject(new Error('无法连接：' + e.message)); return; }
+      try {
+        const wsUrl = role === 'spec' && !this.url.includes('role=spec')
+          ? this.url + (this.url.includes('?') ? '&' : '?') + 'role=spec'
+          : this.url;
+        ws = new WebSocket(wsUrl);
+        ws.binaryType = 'arraybuffer';
+      } catch (e) { reject(new Error('无法连接：' + e.message)); return; }
       this.ws = ws;
       let done = false;
       const fail = (msg) => { if (!done) { done = true; reject(new Error(msg)); } };
@@ -130,7 +221,9 @@ class NetConn {
       }, timeoutMs);
 
       ws.onopen = () => {
-        ws.send(JSON.stringify({ t: 'hello', role, name }));
+        const hello = { t: 'hello', role, name };
+        if (this.reconnectToken && role !== 'host') hello.reconnectToken = this.reconnectToken;
+        ws.send(JSON.stringify(hello));
       };
       ws.onerror = () => fail('无法连接云端房间，请确认房间号有效或稍后重试');
       ws.onclose = (ev) => {
@@ -155,6 +248,11 @@ class NetConn {
       };
       ws.onmessage = (e) => {
         const s = e.data;
+        if (s instanceof ArrayBuffer) {
+          const decoded = decodeBinaryPoseFrame(s);
+          if (decoded && this.onmsg) this.onmsg(decoded.from, decoded.msg);
+          return;
+        }
         if (typeof s !== 'string' || s === '__pong__') return;
         const i = s.indexOf('|');
         if (i < 1) return;
@@ -168,6 +266,12 @@ class NetConn {
             this.id = m.id;
             this.role = m.role;
             this.archiveToken = typeof m.archiveToken === 'string' ? m.archiveToken : '';
+            if (typeof m.reconnectToken === 'string' && m.reconnectToken) {
+              this.reconnectToken = m.reconnectToken;
+              try {
+                if (this.roomCode) sessionStorage.setItem('sandstorm_rc_' + this.roomCode, m.reconnectToken);
+              } catch (err) { /* ignore */ }
+            }
             this._reconnAttempt = 0;
             this._startPing();
             resolve(m);
@@ -566,15 +670,17 @@ class NetConn {
     this.wsSendRaw(to, json);
   }
 
-  // 房主向远端玩家列表智能广播（P2P 走 DataChannel，未打洞成功的才走 DO WebSocket，零重复发包）
-  broadcastGame(json, unreliable, targetPids) {
-    this._broadcastSmart(json, unreliable, targetPids);
+  // 房主向远端玩家列表智能广播（P2P 走 DataChannel，WS 兜底对高频 pose 自动使用 0x01 二进制帧）
+  broadcastGame(json, unreliable, targetPids, binaryPoseObj) {
+    this._broadcastSmart(json, unreliable, targetPids, binaryPoseObj);
   }
 
-  _broadcastSmart(json, unreliable, targetPids) {
+  _broadcastSmart(json, unreliable, targetPids, binaryPoseObj) {
     const pids = targetPids || Array.from(this.peers.keys());
     if (!pids.length) {
-      this.wsSendRaw('*', json);
+      const binFrame = binaryPoseObj ? encodeBinaryPoseFrame(0xffff, binaryPoseObj) : null;
+      if (binFrame && this.ok) this.ws.send(binFrame);
+      else this.wsSendRaw('*', json);
       return;
     }
     let sentP2P = 0;
@@ -594,11 +700,15 @@ class NetConn {
     }
     if (!wsFallback.length) return;
     if (sentP2P === 0) {
-      // 全部走 WS：发 1 条广播帧交给 DO 扇出
-      this.wsSendRaw('*', json);
+      const binFrame = binaryPoseObj ? encodeBinaryPoseFrame(0xffff, binaryPoseObj) : null;
+      if (binFrame && this.ok) this.ws.send(binFrame);
+      else this.wsSendRaw('*', json);
     } else {
-      // 混合模式：仅对未走 P2P 的玩家单播，避免 P2P 玩家重复收包
-      for (const pid of wsFallback) this.wsSendRaw(pid, json);
+      for (const pid of wsFallback) {
+        const binFrame = binaryPoseObj ? encodeBinaryPoseFrame(pid, binaryPoseObj) : null;
+        if (binFrame && this.ok) this.ws.send(binFrame);
+        else this.wsSendRaw(pid, json);
+      }
     }
   }
 
@@ -821,7 +931,7 @@ class NetHost {
       A: g.actors.map((a) => this.encodePose(a)),
       M,
     };
-    this.conn.broadcastGame(JSON.stringify(posePacket), true, remPids);
+    this.conn.broadcastGame(JSON.stringify(posePacket), true, remPids, posePacket);
   }
 
   // 紧凑高频位姿编码（14 个数值，体积缩减 ~78%）

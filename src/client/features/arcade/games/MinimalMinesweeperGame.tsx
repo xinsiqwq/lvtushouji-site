@@ -3,6 +3,9 @@ import { Crosshair, Flag, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { useTheme } from '../../../lib/theme';
 import { formatArcadeScore, type ArcadeGameProps } from '../arcade-catalog';
 import { arcadeSfx } from '../arcade-sfx';
+import { createDailyRng } from '../daily-seed';
+
+const MS_AUTOSAVE_KEY = 'arcade_save_minesweeper_v1';
 
 type DifficultyId = 'beginner' | 'intermediate' | 'expert';
 type GameStatus = 'idle' | 'playing' | 'won' | 'lost';
@@ -119,6 +122,7 @@ function placeMinesSafely(
   mines: number,
   safeR: number,
   safeC: number,
+  rng: () => number = Math.random,
 ): void {
   const candidates: [number, number][] = [];
   for (let r = 0; r < rows; r += 1) {
@@ -132,7 +136,7 @@ function placeMinesSafely(
   }
 
   for (let i = candidates.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(rng() * (i + 1));
     const tmp = candidates[i];
     candidates[i] = candidates[j];
     candidates[j] = tmp;
@@ -206,34 +210,124 @@ function MineGlyph({ className }: { className?: string }) {
   );
 }
 
+interface SavedMinesweeperState {
+  difficulty: DifficultyId;
+  elapsedMs: number;
+  dailyMode: boolean;
+  cells: Array<Array<{ m: 0 | 1; a: number; r: 0 | 1; f: 0 | 1 }>>;
+}
+
+function readSavedMinesweeper(dailyMode: boolean): {
+  difficulty: DifficultyId;
+  grid: CellState[][];
+  elapsedMs: number;
+} | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(MS_AUTOSAVE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedMinesweeperState;
+    if (Boolean(parsed.dailyMode) !== dailyMode) return null;
+    const preset = PRESETS.find((p) => p.id === parsed.difficulty);
+    if (!preset || !Array.isArray(parsed.cells) || parsed.cells.length !== preset.rows) return null;
+    const restored: CellState[][] = parsed.cells.map((row, r) =>
+      row.map((c, col) => ({
+        row: r,
+        col,
+        hasMine: c.m === 1,
+        adjacent: Number(c.a) || 0,
+        revealed: c.r === 1,
+        flagged: c.f === 1,
+        exploded: false,
+        revealDelayMs: 0,
+        victoryFlagDelayMs: 0,
+      })),
+    );
+    return {
+      difficulty: preset.id,
+      grid: restored,
+      elapsedMs: Math.max(0, Number(parsed.elapsedMs) || 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearSavedMinesweeper(): void {
+  try {
+    window.localStorage.removeItem(MS_AUTOSAVE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
 export default function MinimalMinesweeperGame({
   onRunFinished,
   bestScore,
   muted,
+  dailyMode = false,
+  onLeaderboardGameChange,
 }: ArcadeGameProps) {
   const { resolved: themeScheme } = useTheme();
   const isDark = themeScheme === 'dark';
 
-  const [difficulty, setDifficulty] = useState<DifficultyId>('beginner');
+  const initialRestored = useMemo(() => readSavedMinesweeper(dailyMode), [dailyMode]);
+
+  const [difficulty, setDifficulty] = useState<DifficultyId>(
+    () => initialRestored?.difficulty ?? 'beginner',
+  );
   const preset = useMemo(
     () => PRESETS.find((p) => p.id === difficulty) ?? PRESETS[0],
     [difficulty],
   );
 
   const [grid, setGrid] = useState<CellState[][]>(() =>
-    createEmptyGrid(PRESETS[0].rows, PRESETS[0].cols),
+    initialRestored ? initialRestored.grid : createEmptyGrid(PRESETS[0].rows, PRESETS[0].cols),
   );
-  const [status, setStatus] = useState<GameStatus>('idle');
-  const [minesPlaced, setMinesPlaced] = useState<boolean>(false);
+  const [status, setStatus] = useState<GameStatus>(() => (initialRestored ? 'playing' : 'idle'));
+  const [minesPlaced, setMinesPlaced] = useState<boolean>(() => Boolean(initialRestored));
   const [inputMode, setInputMode] = useState<InputMode>('reveal');
-  const [elapsedMs, setElapsedMs] = useState<number>(0);
+  const [elapsedMs, setElapsedMs] = useState<number>(() => initialRestored?.elapsedMs ?? 0);
   const [pulseKeys, setPulseKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [chordPreview, setChordPreview] = useState<ChordPreviewState>(EMPTY_PREVIEW);
 
-  const startTimeRef = useRef<number | null>(null);
+  const startTimeRef = useRef<number | null>(
+    initialRestored ? performance.now() - initialRestored.elapsedMs : null,
+  );
   const pulseTimerRef = useRef<number | null>(null);
   const onRunFinishedRef = useRef(onRunFinished);
   const mutedRef = useRef(muted);
+
+  useEffect(() => {
+    onLeaderboardGameChange?.(`minesweeper-${difficulty}`);
+  }, [difficulty, onLeaderboardGameChange]);
+
+  // Auto-save in-progress board to localStorage
+  useEffect(() => {
+    if (status === 'playing' && minesPlaced) {
+      try {
+        const payload: SavedMinesweeperState = {
+          difficulty,
+          elapsedMs:
+            startTimeRef.current !== null ? Math.max(0, performance.now() - startTimeRef.current) : elapsedMs,
+          dailyMode,
+          cells: grid.map((row) =>
+            row.map((c) => ({
+              m: c.hasMine ? 1 : 0,
+              a: c.adjacent,
+              r: c.revealed ? 1 : 0,
+              f: c.flagged ? 1 : 0,
+            })),
+          ),
+        };
+        window.localStorage.setItem(MS_AUTOSAVE_KEY, JSON.stringify(payload));
+      } catch {
+        /* ignore quota errors */
+      }
+    } else if (status === 'won' || status === 'lost') {
+      clearSavedMinesweeper();
+    }
+  }, [dailyMode, difficulty, elapsedMs, grid, minesPlaced, status]);
 
   useEffect(() => {
     onRunFinishedRef.current = onRunFinished;
@@ -313,6 +407,7 @@ export default function MinimalMinesweeperGame({
   );
 
   const resetBoard = useCallback((targetPreset: DifficultyPreset) => {
+    clearSavedMinesweeper();
     startTimeRef.current = null;
     setGrid(createEmptyGrid(targetPreset.rows, targetPreset.cols));
     setStatus('idle');
@@ -380,6 +475,7 @@ export default function MinimalMinesweeperGame({
         playSound(arcadeSfx.win);
 
         onRunFinishedRef.current({
+          gameId: `minesweeper-${currentPreset.id}`,
           score: reportedScore,
           durationMs: roundedMs,
           meta: {
@@ -446,7 +542,10 @@ export default function MinimalMinesweeperGame({
       let startedAt = startTimeRef.current;
 
       if (!minesPlaced) {
-        placeMinesSafely(nextGrid, preset.rows, preset.cols, preset.mines, r, c);
+        const rng = dailyMode
+          ? createDailyRng(`minesweeper-${preset.id}`).next
+          : Math.random;
+        placeMinesSafely(nextGrid, preset.rows, preset.cols, preset.mines, r, c, rng);
         startedAt = performance.now();
         startTimeRef.current = startedAt;
         setMinesPlaced(true);

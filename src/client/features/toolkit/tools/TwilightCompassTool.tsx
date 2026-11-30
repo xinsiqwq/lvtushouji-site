@@ -103,9 +103,11 @@ interface TwilightAlmanacResult {
   civilDawn: Date | null;
   morningMinus4: Date | null;
   sunrise: Date | null;
+  sunriseAzimuth: number | null;
   morningPlus6: Date | null;
   eveningPlus6: Date | null;
   sunset: Date | null;
+  sunsetAzimuth: number | null;
   eveningMinus4: Date | null;
   civilDusk: Date | null;
   nauticalDusk: Date | null;
@@ -120,7 +122,9 @@ interface TwilightAlmanacResult {
     phaseName: string;
     illuminationPercent: number;
     moonrise: Date | null;
+    moonriseAzimuth: number | null;
     moonset: Date | null;
+    moonsetAzimuth: number | null;
     southernHemisphere: boolean;
   };
   galacticCenter: GalacticCenterReport;
@@ -528,6 +532,22 @@ function computeTwilightAlmanac(
   const observatoryIso = formatIsoWithOffset(targetSkyDate, tzOffsetMin);
   const observatoryTimeLabel = formatClockInOffset(targetSkyDate, tzOffsetMin, dayStartMs);
 
+  const bodyAzimuthAt = (body: Body, when: Date | null): number | null => {
+    if (!when) return null;
+    try {
+      const eq = Equator(body, when, observer, true, true);
+      const hor = Horizon(when, observer, eq.ra, eq.dec, 'normal');
+      return Number.isFinite(hor.azimuth) ? ((hor.azimuth % 360) + 360) % 360 : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const sunriseAzimuth = bodyAzimuthAt(Body.Sun, sunrise);
+  const sunsetAzimuth = bodyAzimuthAt(Body.Sun, sunset);
+  const moonriseAzimuth = bodyAzimuthAt(Body.Moon, moonrise);
+  const moonsetAzimuth = bodyAzimuthAt(Body.Moon, moonset);
+
   return {
     dayStartMs,
     dayEndMs,
@@ -538,9 +558,11 @@ function computeTwilightAlmanac(
     civilDawn,
     morningMinus4,
     sunrise,
+    sunriseAzimuth,
     morningPlus6,
     eveningPlus6,
     sunset,
+    sunsetAzimuth,
     eveningMinus4,
     civilDusk,
     nauticalDusk,
@@ -555,7 +577,9 @@ function computeTwilightAlmanac(
       phaseName: getMoonPhaseName(phaseAngle),
       illuminationPercent,
       moonrise,
+      moonriseAzimuth,
       moonset,
+      moonsetAzimuth,
       southernHemisphere: safeLat < 0,
     },
     galacticCenter: {
@@ -910,11 +934,27 @@ export default function TwilightCompassTool() {
             </label>
           </div>
 
-          {/* Date Picker + Day Stepping */}
+          {/* Date Picker + Day Stepping + Manual Timezone Selector */}
           <div className="min-w-0">
-            <span className="mb-1 block text-[12px] text-ink-muted">
-              推算日期（{formatUtcOffsetLabel(tzOffsetMin)} 当地时间）
-            </span>
+            <div className="mb-1 flex items-center justify-between gap-2 text-[12px] text-ink-muted">
+              <span>推算日期与时区</span>
+              <select
+                aria-label="选择当地时间时区"
+                value={tzOffsetMin}
+                onChange={(e) => {
+                  setTzOffsetMin(Number(e.target.value));
+                  setManualTzLocked(true);
+                }}
+                className="tabular-nums-mono rounded-[8px] border border-hairline bg-paper px-2 py-0.5 text-[11.5px] text-ink"
+              >
+                {Array.from({ length: 27 }, (_, idx) => (idx - 12) * 60).map((offset) => (
+                  <option key={offset} value={offset}>
+                    {formatUtcOffsetLabel(offset)}
+                    {offset === 480 ? ' (北京)' : offset === 0 ? ' (UTC)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
@@ -1519,6 +1559,124 @@ export default function TwilightCompassTool() {
                 <span>带此坐标与时刻前往观星台</span>
                 <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
               </a>
+            </div>
+          </section>
+
+          {/* Polar Azimuth Ray Compass Rose (Sunrise / Sunset / Moonrise / Moonset / Galactic Core) */}
+          <section
+            aria-label="地平方位角射线罗盘"
+            className="rounded-[20px] border border-hairline bg-paper p-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Compass className="h-4 w-4 text-accent" aria-hidden="true" />
+                <h3 className="m-0 text-[15px] font-medium text-ink">
+                  日出 / 日落 / 月出方位角射线图
+                </h3>
+              </div>
+              <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                0° 正北 · 90° 正东 · 180° 正南 · 270° 正西
+              </span>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 items-center gap-4 sm:grid-cols-[200px_1fr]">
+              <svg
+                viewBox="0 0 220 220"
+                className="mx-auto h-auto w-full max-w-[200px]"
+                role="img"
+                aria-label="日出日落月出银心方位角罗盘"
+              >
+                <circle cx={110} cy={110} r={84} fill="none" stroke="var(--color-hairline-strong)" strokeWidth={1} />
+                <circle cx={110} cy={110} r={54} fill="none" stroke="var(--color-hairline)" strokeDasharray="2 4" strokeWidth={1} />
+                <line x1={110} y1={22} x2={110} y2={198} stroke="var(--color-hairline)" strokeWidth={0.8} />
+                <line x1={22} y1={110} x2={198} y2={110} stroke="var(--color-hairline)" strokeWidth={0.8} />
+                <text x={110} y={14} textAnchor="middle" fill="var(--color-ink-muted)" fontSize={11}>N 0°</text>
+                <text x={206} y={114} textAnchor="middle" fill="var(--color-ink-muted)" fontSize={11}>E</text>
+                <text x={110} y={214} textAnchor="middle" fill="var(--color-ink-muted)" fontSize={11}>S</text>
+                <text x={14} y={114} textAnchor="middle" fill="var(--color-ink-muted)" fontSize={11}>W</text>
+                {(
+                  [
+                    { label: '日出', az: almanac.sunriseAzimuth, color: '#dea55c', len: 82, dashed: false },
+                    { label: '日落', az: almanac.sunsetAzimuth, color: '#c2744e', len: 82, dashed: false },
+                    { label: '月出', az: almanac.moon.moonriseAzimuth, color: '#7fa8e8', len: 70, dashed: true },
+                    { label: '月落', az: almanac.moon.moonsetAzimuth, color: '#8e96a8', len: 70, dashed: true },
+                    { label: '银心', az: almanac.galacticCenter.peakAzimuth, color: '#6b9be0', len: 76, dashed: false },
+                  ] satisfies Array<{ label: string; az: number | null; color: string; len: number; dashed: boolean }>
+                )
+                  .filter((ray): ray is { label: string; az: number; color: string; len: number; dashed: boolean } => ray.az !== null)
+                  .map((ray) => {
+                    const rad = ((ray.az - 90) * Math.PI) / 180;
+                    const x2 = 110 + Math.cos(rad) * ray.len;
+                    const y2 = 110 + Math.sin(rad) * ray.len;
+                    return (
+                      <g key={ray.label}>
+                        <line
+                          x1={110}
+                          y1={110}
+                          x2={x2.toFixed(1)}
+                          y2={y2.toFixed(1)}
+                          stroke={ray.color}
+                          strokeWidth={2.2}
+                          strokeDasharray={ray.dashed ? '4 3' : undefined}
+                          strokeLinecap="round"
+                        />
+                        <circle cx={x2.toFixed(1)} cy={y2.toFixed(1)} r={4} fill={ray.color} />
+                      </g>
+                    );
+                  })}
+                <circle cx={110} cy={110} r={3.5} fill="var(--color-ink)" />
+              </svg>
+
+              <dl className="tabular-nums-mono m-0 space-y-2 text-[12.5px]">
+                <div className="flex items-center justify-between gap-2 rounded-[10px] border border-hairline bg-surface px-3 py-1.5">
+                  <dt className="flex items-center gap-1.5 text-ink-muted">
+                    <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#dea55c' }} />
+                    日出方位
+                  </dt>
+                  <dd className="m-0 font-medium text-ink">
+                    {almanac.sunriseAzimuth !== null
+                      ? `${almanac.sunriseAzimuth.toFixed(1)}° (${azimuthToCompass(almanac.sunriseAzimuth)})`
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-[10px] border border-hairline bg-surface px-3 py-1.5">
+                  <dt className="flex items-center gap-1.5 text-ink-muted">
+                    <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#c2744e' }} />
+                    日落方位
+                  </dt>
+                  <dd className="m-0 font-medium text-ink">
+                    {almanac.sunsetAzimuth !== null
+                      ? `${almanac.sunsetAzimuth.toFixed(1)}° (${azimuthToCompass(almanac.sunsetAzimuth)})`
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-[10px] border border-hairline bg-surface px-3 py-1.5">
+                  <dt className="flex items-center gap-1.5 text-ink-muted">
+                    <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#7fa8e8' }} />
+                    月出 / 月落
+                  </dt>
+                  <dd className="m-0 font-medium text-ink">
+                    {almanac.moon.moonriseAzimuth !== null
+                      ? `${Math.round(almanac.moon.moonriseAzimuth)}°`
+                      : '—'}{' '}
+                    /{' '}
+                    {almanac.moon.moonsetAzimuth !== null
+                      ? `${Math.round(almanac.moon.moonsetAzimuth)}°`
+                      : '—'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-[10px] border border-hairline bg-surface px-3 py-1.5">
+                  <dt className="flex items-center gap-1.5 text-ink-muted">
+                    <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: '#6b9be0' }} />
+                    银心最高方位
+                  </dt>
+                  <dd className="m-0 font-medium text-ink">
+                    {almanac.galacticCenter.peakAzimuth !== null
+                      ? `${almanac.galacticCenter.peakAzimuth.toFixed(1)}° (${almanac.galacticCenter.peakDirection})`
+                      : '—'}
+                  </dd>
+                </div>
+              </dl>
             </div>
           </section>
         </div>

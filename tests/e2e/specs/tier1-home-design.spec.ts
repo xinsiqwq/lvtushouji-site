@@ -55,9 +55,18 @@ async function ensureNavExpanded(page: Page): Promise<Locator> {
   const nav = page.getByRole('navigation', { name: '主导航' });
   const trigger = nav.locator('button.home-nav-trigger');
   if ((await trigger.count()) > 0) {
-    const expanded = await trigger.getAttribute('aria-expanded');
-    if (expanded !== 'true') {
+    const popover = nav.locator('ul.home-nav-popover');
+    const isOpen = await popover.evaluate((el) => {
+      try {
+        return el.matches(':popover-open');
+      } catch {
+        return false;
+      }
+    });
+    if (!isOpen) {
       await trigger.click();
+      await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+      await expect(popover).toBeVisible();
     }
   }
   return nav;
@@ -127,9 +136,13 @@ test('[F1.1] T1-F1.1-01 TopNav landmark, brand link & 6 route links render clean
   const expectedLinks: Array<{ href: string; label: string }> = [
     { href: '/', label: '首页' },
     { href: '/atlas', label: '旅图' },
+    { href: '/gallery', label: '影集' },
     { href: '/observatory', label: '观星台' },
+    { href: '/projects', label: '展柜' },
+    { href: '/toolkit', label: '工具' },
+    { href: '/arcade', label: '游乐' },
     { href: '/vault', label: '密匣' },
-    { href: '/#labs', label: '实验馆' },
+    { href: '/explore/uranus', label: '星历' },
     { href: '/admin', label: '整理台' },
   ];
 
@@ -173,11 +186,9 @@ test('[F1.1] T1-F1.1-02 SPA route navigation updates URL, H1, aria-current & avo
   errors.assertZeroErrors();
 });
 
-test('[F1.1] T1-F1.1-03 Clicking 实验馆 (/#labs) activates Labs anchor without setting aria-current', async ({ page }) => {
+test('[F1.1] T1-F1.1-03 Navigating to /#labs activates Labs anchor without setting aria-current on Home', async ({ page }) => {
   const errors = attachErrorListeners(page);
-  await page.goto('/atlas');
-
-  await clickNavLink(page, '/#labs');
+  await page.goto('/#labs');
 
   await expect.poll(() => {
     const u = new URL(page.url());
@@ -188,7 +199,6 @@ test('[F1.1] T1-F1.1-03 Clicking 实验馆 (/#labs) activates Labs anchor withou
   await expect(labsSection).toBeVisible();
   const nav = await ensureNavExpanded(page);
   await expect(nav.locator('a[href="/"]')).not.toHaveAttribute('aria-current', 'page');
-  await expect(nav.locator('a[href="/#labs"]')).not.toHaveAttribute('aria-current', 'page');
 
   errors.assertZeroErrors();
 });
@@ -316,7 +326,7 @@ test('[F1.2] T1-F1.2-02 OGL WebGL chunk lazy-loads only when visiting Home (/)',
   expect(vaultResources.filter((u) => OGL_CHUNK_PATTERN.test(u))).toEqual([]);
   expect(oglResponses).toEqual([]);
 
-  await page.getByRole('navigation', { name: '主导航' }).locator('a[href="/"]').click();
+  await clickNavLink(page, '/');
   await expect(page.locator('main canvas').first()).toBeVisible({ timeout: 10_000 });
 
   await expect
@@ -767,15 +777,13 @@ test('[F1.5] T1-F1.5-02 Three core module entrances (/atlas, /observatory, /vaul
   errors.assertZeroErrors();
 });
 
-test('[F1.5] T1-F1.5-03 Reserved Labs (#labs) slot renders cleanly and scrolls into view on nav click', async ({ page }) => {
+test('[F1.5] T1-F1.5-03 Reserved Labs (#labs) slot renders cleanly with 8-planet index and scrolls into view on /#labs', async ({ page }) => {
   const errors = attachErrorListeners(page);
-  await page.goto('/');
+  await page.goto('/#labs');
 
   const labs = page.locator('section#labs');
   await expect(labs).toBeVisible();
-  await expect(labs.locator('h2, h3').first()).toContainText(/实验馆|Labs/i);
-
-  await clickNavLink(page, '/#labs');
+  await expect(labs.locator('h2, h3').first()).toContainText(/实验馆|太阳系|Labs/i);
   await expect(labs).toBeInViewport();
 
   errors.assertZeroErrors();
@@ -946,6 +954,7 @@ test('[F1.6] T1-F1.6-05 /observatory maintains color-scheme: only dark (#0B0C0E)
   expect(hostBg).toBe('rgb(255, 255, 255)');
 
   const surface = page.locator('.deep-space, [data-only-dark], .observatory-viewport').first();
+  await expect(surface).toBeVisible({ timeout: 10_000 });
   const res = await assertOnlyDarkSurface(surface, 'rgb(11, 12, 14)');
   expect(res.backgroundColor).toBe('rgb(11, 12, 14)');
   expect(res.luminance).toBeGreaterThan(0.35);

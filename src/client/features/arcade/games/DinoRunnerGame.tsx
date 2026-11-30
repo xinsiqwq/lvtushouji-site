@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Pause, Play, RotateCcw } from 'lucide-react';
 import type { ArcadeGameProps } from '../arcade-catalog';
 import { arcadeSfx } from '../arcade-sfx';
+import { createDailyRng } from '../daily-seed';
 
 type GameStatus = 'ready' | 'playing' | 'paused' | 'gameover';
 
@@ -303,9 +304,17 @@ function formatPaddedScore(n: number): string {
   return String(Math.max(0, Math.floor(n))).padStart(5, '0');
 }
 
-export default function DinoRunnerGame({ onRunFinished, bestScore, muted }: ArcadeGameProps) {
+export default function DinoRunnerGame({
+  onRunFinished,
+  bestScore,
+  muted,
+  dailyMode = false,
+}: ArcadeGameProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const obstacleRngRef = useRef<() => number>(
+    dailyMode ? createDailyRng('dino').next : Math.random,
+  );
 
   const onRunFinishedRef = useRef(onRunFinished);
   onRunFinishedRef.current = onRunFinished;
@@ -436,6 +445,7 @@ export default function DinoRunnerGame({ onRunFinished, bestScore, muted }: Arca
   }, []);
 
   const startNewRun = useCallback(() => {
+    obstacleRngRef.current = dailyMode ? createDailyRng('dino').next : Math.random;
     const s = engineRef.current;
     s.status = 'playing';
     s.dinoY = GROUND_Y - STAND_H;
@@ -480,7 +490,7 @@ export default function DinoRunnerGame({ onRunFinished, bestScore, muted }: Arca
 
     stageRef.current?.focus({ preventScroll: true });
     playSound('click');
-  }, [playSound]);
+  }, [dailyMode, playSound]);
 
   const togglePause = useCallback(() => {
     const s = engineRef.current;
@@ -652,7 +662,8 @@ export default function DinoRunnerGame({ onRunFinished, bestScore, muted }: Arca
     const spawnObstacle = () => {
       const s = engineRef.current;
       const allowAirborne = s.score >= 180;
-      const roll = Math.random();
+      const rng = obstacleRngRef.current;
+      const roll = rng();
 
       let kind: ObstacleKind;
       let w = 24;
@@ -660,7 +671,7 @@ export default function DinoRunnerGame({ onRunFinished, bestScore, muted }: Arca
       let y = GROUND_Y - h;
 
       if (allowAirborne && roll < 0.3) {
-        const tier = Math.random();
+        const tier = rng();
         w = 48;
         h = 24;
         if (tier < 0.36) {
@@ -674,7 +685,7 @@ export default function DinoRunnerGame({ onRunFinished, bestScore, muted }: Arca
           y = GROUND_Y - 72 - h;
         }
       } else {
-        const gRoll = Math.random();
+        const gRoll = rng();
         if (gRoll < 0.28) {
           kind = 'spire_sm';
           w = 24;
@@ -701,11 +712,11 @@ export default function DinoRunnerGame({ onRunFinished, bestScore, muted }: Arca
         y,
         w,
         h,
-        wingPhase: Math.random() * Math.PI * 2,
+        wingPhase: rng() * Math.PI * 2,
       });
 
       const minGap = 215 + s.speed * 0.46;
-      const extraGap = Math.random() * (170 + s.speed * 0.14);
+      const extraGap = rng() * (170 + s.speed * 0.14);
       s.nextSpawnDist = minGap + extraGap;
     };
 

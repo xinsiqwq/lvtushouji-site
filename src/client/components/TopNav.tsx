@@ -1,7 +1,6 @@
 import { useEffect, useId, useRef, useState, type MouseEvent } from 'react';
 import { ChevronDown, Menu, Search } from 'lucide-react';
 import { useRouter } from '../lib/router';
-import { closePopoverGracefully } from '../lib/top-layer';
 import { ThemeToggle } from './ThemeToggle';
 
 type NavItem = {
@@ -94,8 +93,10 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       }
       setMenuOpen(open);
     };
+    el.addEventListener('beforetoggle', onToggle);
     el.addEventListener('toggle', onToggle);
     return () => {
+      el.removeEventListener('beforetoggle', onToggle);
       el.removeEventListener('toggle', onToggle);
     };
   }, [usePopoverNav]);
@@ -115,7 +116,15 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
     }
     event.preventDefault();
     if (closePopover) {
-      void closePopoverGracefully(popoverRef.current);
+      const el = popoverRef.current;
+      if (el) {
+        try {
+          el.hidePopover?.();
+        } catch {
+          el.classList.remove(':popover-open');
+        }
+      }
+      setMenuOpen(false);
     }
     navigate(href);
   };

@@ -16,6 +16,7 @@ import {
   ArrowUpRight,
   Award,
   Blocks,
+  Calendar,
   ChevronDown,
   Crosshair,
   Disc,
@@ -67,6 +68,8 @@ import {
   type ArcadeLocalBests,
 } from './arcade-store';
 import { ScoreBoardPanel } from './ScoreBoardPanel';
+import { SandstormHonorWall } from './SandstormHonorWall';
+import { getTodayDateKey } from './daily-seed';
 
 const DinoRunnerGame = lazy(() => import('./games/DinoRunnerGame'));
 const StarSnakeGame = lazy(() => import('./games/StarSnakeGame'));
@@ -182,9 +185,24 @@ export default function ArcadePage() {
   const ActiveGame = GAME_COMPONENTS[activeGameId];
 
   const [muted, setMuted] = useState<boolean>(() => getArcadeMuted());
+  const [dailyMode, setDailyMode] = useState<boolean>(false);
+  const [leaderboardGameId, setLeaderboardGameId] = useState<ArcadeGameId>(() =>
+    activeGameId === 'minesweeper' ? 'minesweeper-beginner' : activeGameId,
+  );
   const [localBests, setLocalBests] = useState<ArcadeLocalBests>(() => readLocalBests());
   const [pendingRun, setPendingRun] = useState<ArcadeRunResult | null>(null);
   const [isNewLocalBest, setIsNewLocalBest] = useState(false);
+
+  useEffect(() => {
+    setLeaderboardGameId(activeGameId === 'minesweeper' ? 'minesweeper-beginner' : activeGameId);
+  }, [activeGameId]);
+
+  const todayDateKey = useMemo(() => getTodayDateKey(), []);
+  const supportsDailySeed =
+    activeGameId === '2048' ||
+    activeGameId === 'minesweeper' ||
+    activeGameId === 'tetris' ||
+    activeGameId === 'dino';
 
   // Quietly probe active public 3D Sandstorm rooms & recent matches for the Phase 4 flagship launch card
   const [arenaPublicCount, setArenaPublicCount] = useState<number | null>(null);
@@ -284,15 +302,26 @@ export default function ArcadePage() {
       if (!Number.isFinite(result.score) || result.score <= 0) {
         return;
       }
-      const recorded = recordLocalBest(activeGameId, result.score);
+      const targetBoardId = result.gameId ?? leaderboardGameId;
+      const recorded = recordLocalBest(targetBoardId, result.score);
       setLocalBests((prev) => ({
         ...prev,
-        [activeGameId]: recorded.best,
+        [targetBoardId]: recorded.best,
+        ...(targetBoardId.startsWith('minesweeper-')
+          ? { minesweeper: recordLocalBest('minesweeper', result.score).best }
+          : {}),
       }));
-      setPendingRun(result);
+      setPendingRun({
+        ...result,
+        gameId: targetBoardId,
+        meta: {
+          ...(result.meta ?? {}),
+          ...(dailyMode && supportsDailySeed ? { dailySeed: todayDateKey } : {}),
+        },
+      });
       setIsNewLocalBest(recorded.isNewBest);
     },
-    [activeGameId],
+    [dailyMode, leaderboardGameId, supportsDailySeed, todayDateKey],
   );
 
   const handleScoreSubmitted = useCallback(() => {
@@ -315,7 +344,7 @@ export default function ArcadePage() {
     navigate(href);
   };
 
-  const rawBest = localBests[activeGameId];
+  const rawBest = localBests[leaderboardGameId] ?? localBests[activeGameId];
   const currentBest = typeof rawBest === 'number' && Number.isFinite(rawBest) ? rawBest : null;
 
   return (
@@ -338,6 +367,25 @@ export default function ArcadePage() {
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+            {supportsDailySeed && (
+              <button
+                type="button"
+                onClick={() => setDailyMode((prev) => !prev)}
+                aria-pressed={dailyMode}
+                title="开启后使用当日日期确定性随机种子，所有玩家面对完全一致的开局/序列"
+                className={[
+                  'inline-flex min-h-[38px] cursor-pointer items-center gap-2 rounded-full border px-4 text-[13px] font-medium transition-colors',
+                  dailyMode
+                    ? 'border-transparent bg-cta-bg text-cta-text'
+                    : 'border-hairline bg-surface text-ink hover:border-hairline-strong hover:bg-surface-hover',
+                ].join(' ')}
+              >
+                <Calendar className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="tabular-nums-mono">
+                  {dailyMode ? `每日挑战 · ${todayDateKey}` : '每日同种挑战'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleToggleMuted}
@@ -525,12 +573,14 @@ export default function ArcadePage() {
 
             {/* Recessed Playfield Bay */}
             <div className="min-w-0 overflow-x-clip bg-surface p-3.5 sm:p-5">
-              <ErrorBoundary resetKey={activeGameId}>
+              <ErrorBoundary resetKey={`${activeGameId}-${dailyMode ? 'daily' : 'free'}`}>
                 <Suspense fallback={<GameLoadingSkeleton label={activeMeta.name} />}>
                   <ActiveGame
                     onRunFinished={handleRunFinished}
                     bestScore={currentBest}
                     muted={muted}
+                    dailyMode={dailyMode}
+                    onLeaderboardGameChange={setLeaderboardGameId}
                   />
                 </Suspense>
               </ErrorBoundary>
@@ -557,7 +607,7 @@ export default function ArcadePage() {
           {/* Right Dual-Track Leaderboard Column (4 cols on desktop, non-sticky for zero scroll overlap) */}
           <div className="min-w-0 lg:col-span-4">
             <ScoreBoardPanel
-              gameId={activeGameId}
+              gameId={leaderboardGameId}
               localBest={currentBest}
               pendingRun={pendingRun}
               isNewLocalBest={isNewLocalBest}
@@ -790,6 +840,9 @@ export default function ArcadePage() {
                 </span>
               ))}
             </div>
+
+            {/* Personal Career Dashboard + Recent Sandstorm Cloud Matches Honor Wall */}
+            <SandstormHonorWall matches={arenaMatches} />
 
             {/* Recent Sandstorm Cloud Matches Honor Wall */}
             <div className="mt-5 border-t border-hairline pt-5">
