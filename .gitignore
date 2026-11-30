@@ -13,3 +13,4 @@ blob-report/
 tests/e2e/.artifacts/
 wrangler.production.jsonc
 CHECKPOINT.md
+backups/
