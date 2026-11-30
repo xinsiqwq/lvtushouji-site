@@ -209,16 +209,46 @@ export type AuthStatus = {
   sessionId: string | null;
 };
 
+export type SecurityHealthSummary = {
+  setupTokenBound: boolean;
+  cfZoneConfigured: boolean;
+  httpsEnforced: boolean;
+  activeSessions: number;
+};
+
 export type SecuritySnapshot = {
   auth: AuthStatus;
   policy: SecurityPolicy;
   visitors: VisitorSummary[];
   events: SecurityEvent[];
+  eventsTotal?: number;
+  eventsLimit?: number;
+  eventsOffset?: number;
   sessions: AdminSession[];
   blocks: SecurityBlock[];
   totals: { requests: number; visitors: number; denied: number; failedLogins: number };
   sourceMode: 'loopback' | 'signed-proxy';
   proxyConfigured: boolean;
+  securityHealth?: SecurityHealthSummary;
+};
+
+export type AdminMaintenanceCleanupResult = {
+  expiredTickets: number;
+  abandonedUploads: number;
+  orphanR2Objects: number;
+  expiredClipboards: number;
+  reconciledStorageBytes: number;
+  hasMoreOrphans: boolean;
+};
+
+export type AdminClipboardSummary = {
+  code: string;
+  byteSize: number;
+  burnAfterRead: boolean;
+  views: number;
+  maxViews: number;
+  expiresAt: string;
+  createdAt: string;
 };
 
 export type NetworkLookup = {

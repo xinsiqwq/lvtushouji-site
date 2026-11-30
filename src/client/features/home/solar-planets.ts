@@ -191,7 +191,7 @@ export const SOLAR_PLANETS: readonly SolarPlanetSpec[] = [
     hasThinRing: true,
     ringInner: 1.38,
     ringOuter: 1.66,
-    portal: { href: '/explore/uranus', label: '实时星历', placeholder: true },
+    portal: { href: '/explore/uranus', label: '实时星历', placeholder: false },
   },
   {
     id: 'neptune',

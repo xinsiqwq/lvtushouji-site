@@ -1,10 +1,32 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Download, KeyRound, RotateCcw, ShieldBan, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardList,
+  Copy,
+  Database,
+  Download,
+  KeyRound,
+  LogOut,
+  RotateCcw,
+  Search,
+  ShieldBan,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  UserSearch,
+  X,
+} from 'lucide-react';
 import type {
+  AdminClipboardSummary,
+  AdminMaintenanceCleanupResult,
+  SecurityEvent,
   SecurityPolicy,
   SecuritySnapshot,
   TrashItem,
   UsageLimitsSummary,
+  VisitorDetail,
 } from '../../../shared/types';
 import { apiJson, notifyAuthChange } from '../../lib/api';
 
@@ -22,10 +44,28 @@ type PurgeResult = {
   deletedR2Keys?: number | string[];
 };
 
+const EVENTS_PAGE_SIZE = 50;
+
 function formatTrashKind(kind: TrashItem['kind']): string {
   if (kind === 'journey') return '旅程';
   if (kind === 'media') return '影像';
   return '密匣文件';
+}
+
+function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function formatEventKindLabel(kind: SecurityEvent['kind']): string {
+  if (kind === 'auth') return '认证';
+  if (kind === 'blocked') return '拦截';
+  if (kind === 'policy') return '策略';
+  if (kind === 'visit') return '访问';
+  return '请求';
 }
 
 export function OpsAdminPanel({
@@ -37,6 +77,13 @@ export function OpsAdminPanel({
 }: OpsAdminPanelProps) {
   const [usage, setUsage] = useState<UsageLimitsSummary | null>(null);
   const [security, setSecurity] = useState<SecuritySnapshot | null>(null);
+
+  // Usage: maintenance cleanup + clipboard governance
+  const [cleaning, setCleaning] = useState(false);
+  const [cleanupResult, setCleanupResult] = useState<AdminMaintenanceCleanupResult | null>(null);
+  const [clipboards, setClipboards] = useState<AdminClipboardSummary[]>([]);
+  const [loadingClipboards, setLoadingClipboards] = useState(false);
+  const [destroyingCode, setDestroyingCode] = useState<string | null>(null);
 
   // Trash 2-step purge confirmation state
   const [confirmPurgeKey, setConfirmPurgeKey] = useState<string | null>(null);
@@ -59,6 +106,23 @@ export function OpsAdminPanel({
   const [blockIp, setBlockIp] = useState('');
   const [blockReason, setBlockReason] = useState('');
   const [submittingBlock, setSubmittingBlock] = useState(false);
+  const [revokingOthers, setRevokingOthers] = useState(false);
+
+  // Security: audit log filters & pagination
+  const [eventTypeFilter, setEventTypeFilter] = useState<string>('all');
+  const [eventSearchInput, setEventSearchInput] = useState('');
+  const [eventSearchApplied, setEventSearchApplied] = useState('');
+  const [eventsList, setEventsList] = useState<SecurityEvent[]>([]);
+  const [eventsTotal, setEventsTotal] = useState(0);
+  const [loadingEvents, setLoadingEvents] = useState(false);
+
+  // Security: visitor forensics native dialog
+  const forensicsDialogRef = useRef<HTMLDialogElement>(null);
+  const pointerDownOutsideRef = useRef(false);
+  const [forensicsVisitorId, setForensicsVisitorId] = useState<string | null>(null);
+  const [forensicsDetail, setForensicsDetail] = useState<VisitorDetail | null>(null);
+  const [loadingForensics, setLoadingForensics] = useState(false);
+  const [forensicsError, setForensicsError] = useState('');
 
   const loadUsage = useCallback(async () => {
     try {
@@ -69,27 +133,143 @@ export function OpsAdminPanel({
     }
   }, []);
 
-  const loadSecurity = useCallback(async () => {
+  const loadClipboards = useCallback(async () => {
+    setLoadingClipboards(true);
     try {
-      const snap = await apiJson<SecuritySnapshot>('/api/security');
-      setSecurity(snap);
-      setRecordingEnabled(snap.policy.recordingEnabled);
-      setRetentionDays(snap.policy.retentionDays);
-      setRequestsPerMinute(snap.policy.requestsPerMinute);
+      const res = await apiJson<{ items: AdminClipboardSummary[] }>('/api/admin/clipboard');
+      setClipboards(res.items ?? []);
     } catch {
       /* Auth boundary handles 401 */
+    } finally {
+      setLoadingClipboards(false);
     }
   }, []);
 
+  const loadSecurity = useCallback(
+    async (opts?: {
+      type?: string;
+      q?: string;
+      offset?: number;
+      append?: boolean;
+    }) => {
+      const targetType = opts?.type ?? eventTypeFilter;
+      const targetQuery = opts?.q ?? eventSearchApplied;
+      const offset = opts?.offset ?? 0;
+      const append = opts?.append ?? false;
+
+      const params = new URLSearchParams();
+      params.set('limit', String(EVENTS_PAGE_SIZE));
+      params.set('offset', String(offset));
+      if (targetType && targetType !== 'all') params.set('type', targetType);
+      if (targetQuery.trim()) params.set('q', targetQuery.trim());
+
+      setLoadingEvents(true);
+      try {
+        const snap = await apiJson<SecuritySnapshot>(`/api/security?${params.toString()}`);
+        setSecurity(snap);
+        setRecordingEnabled(snap.policy.recordingEnabled);
+        setRetentionDays(snap.policy.retentionDays);
+        setRequestsPerMinute(snap.policy.requestsPerMinute);
+        setEventsTotal(snap.eventsTotal ?? snap.events.length);
+        setEventsList((prev) => {
+          if (!append) return snap.events;
+          const seen = new Set(prev.map((item) => item.id));
+          return [...prev, ...snap.events.filter((item) => !seen.has(item.id))];
+        });
+      } catch {
+        /* Auth boundary handles 401 */
+      } finally {
+        setLoadingEvents(false);
+      }
+    },
+    [eventTypeFilter, eventSearchApplied],
+  );
+
   useEffect(() => {
     if (mode === 'usage') {
-      void loadUsage();
+      void Promise.all([loadUsage(), loadClipboards()]);
     } else {
-      void loadSecurity();
+      void loadSecurity({ offset: 0, append: false });
     }
-  }, [mode, trash.length, loadUsage, loadSecurity]);
+  }, [mode, trash.length, loadUsage, loadClipboards, loadSecurity]);
+
+  // Open/close visitor forensics native <dialog>
+  useEffect(() => {
+    const dialog = forensicsDialogRef.current;
+    if (!dialog) return;
+    if (forensicsVisitorId) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [forensicsVisitorId]);
+
+  const openVisitorForensics = useCallback(async (visitorId: string) => {
+    setForensicsVisitorId(visitorId);
+    setForensicsDetail(null);
+    setForensicsError('');
+    setLoadingForensics(true);
+    try {
+      const detail = await apiJson<VisitorDetail>(
+        `/api/security/visitor?id=${encodeURIComponent(visitorId)}`,
+      );
+      setForensicsDetail(detail);
+    } catch (err) {
+      setForensicsError(err instanceof Error ? err.message : '无法加载访客取证详情');
+    } finally {
+      setLoadingForensics(false);
+    }
+  }, []);
+
+  const closeVisitorForensics = useCallback(() => {
+    setForensicsVisitorId(null);
+    setForensicsDetail(null);
+    setForensicsError('');
+  }, []);
 
   const counterValue = (key: string) => usage?.counters.find((c) => c.key === key)?.value ?? 0;
+
+  const runMaintenanceCleanup = async () => {
+    setCleaning(true);
+    onError('');
+    try {
+      const res = await apiJson<AdminMaintenanceCleanupResult>('/api/admin/maintenance/cleanup', {
+        method: 'POST',
+      });
+      setCleanupResult(res);
+      await Promise.all([loadUsage(), loadClipboards(), onRefresh()]);
+      onStatus(
+        `运维清理完成：清理 ${res.expiredTickets} 张过期票据、${res.abandonedUploads} 个废弃分片上传（释放 ${res.orphanR2Objects} 个 R2 对象）与 ${res.expiredClipboards} 条过期剪贴板。`,
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '一键清理失败');
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const destroyClipboard = async (code: string) => {
+    setDestroyingCode(code);
+    onError('');
+    try {
+      await apiJson(`/api/admin/clipboard/${encodeURIComponent(code)}`, { method: 'DELETE' });
+      setClipboards((prev) => prev.filter((item) => item.code !== code));
+      onStatus(`已紧急销毁剪贴板口令 ${code}。`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '销毁剪贴板失败');
+    } finally {
+      setDestroyingCode(null);
+    }
+  };
+
+  const copyCliCommand = async () => {
+    try {
+      await navigator.clipboard.writeText('node scripts/backup-cloudflare.mjs --remote');
+      onStatus('已复制本地全量备份命令。');
+    } catch {
+      onError('无法访问剪贴板，请手动复制命令。');
+    }
+  };
 
   const restoreTrash = async (key: string) => {
     onError('');
@@ -136,10 +316,27 @@ export function OpsAdminPanel({
     onError('');
     try {
       await apiJson('/api/security/sessions', { method: 'DELETE', json: { id } });
-      await loadSecurity();
+      await loadSecurity({ offset: 0, append: false });
       onStatus('已注销指定会话。');
     } catch (err) {
       onError(err instanceof Error ? err.message : '注销会话失败');
+    }
+  };
+
+  const revokeAllOtherSessions = async () => {
+    setRevokingOthers(true);
+    onError('');
+    try {
+      const res = await apiJson<{ ok: boolean; revoked?: number }>(
+        '/api/security/sessions?scope=others',
+        { method: 'DELETE' },
+      );
+      await loadSecurity({ offset: 0, append: false });
+      onStatus(`已下线全部其他会话（共注销 ${res.revoked ?? 0} 个）。`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '批量下线失败');
+    } finally {
+      setRevokingOthers(false);
     }
   };
 
@@ -172,7 +369,7 @@ export function OpsAdminPanel({
       setNewPassword('');
       setConfirmNewPassword('');
       notifyAuthChange('password');
-      await loadSecurity();
+      await loadSecurity({ offset: 0, append: false });
       onStatus('管理口令已更新，其余旧会话已自动失效。');
     } catch (err) {
       onError(err instanceof Error ? err.message : '修改管理口令失败');
@@ -234,7 +431,10 @@ export function OpsAdminPanel({
         setBlockIp('');
         setBlockReason('');
       }
-      await loadSecurity();
+      await loadSecurity({ offset: 0, append: false });
+      if (forensicsVisitorId) {
+        void openVisitorForensics(forensicsVisitorId);
+      }
       onStatus(`已添加封禁规则（${type === 'ip' ? trimmed : trimmed.slice(0, 12)}）。`);
     } catch (err) {
       onError(err instanceof Error ? err.message : '添加封禁规则失败');
@@ -250,11 +450,26 @@ export function OpsAdminPanel({
         method: 'DELETE',
         json: { type, value },
       });
-      await loadSecurity();
+      await loadSecurity({ offset: 0, append: false });
+      if (forensicsVisitorId) {
+        void openVisitorForensics(forensicsVisitorId);
+      }
       onStatus('已解除该封禁规则。');
     } catch (err) {
       onError(err instanceof Error ? err.message : '解除封禁失败');
     }
+  };
+
+  const handleAuditSearchSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    const nextQ = eventSearchInput.trim();
+    setEventSearchApplied(nextQ);
+    void loadSecurity({ type: eventTypeFilter, q: nextQ, offset: 0, append: false });
+  };
+
+  const handleEventTypeChange = (nextType: string) => {
+    setEventTypeFilter(nextType);
+    void loadSecurity({ type: nextType, q: eventSearchApplied, offset: 0, append: false });
   };
 
   if (mode === 'usage') {
@@ -299,11 +514,39 @@ export function OpsAdminPanel({
       <div className="space-y-8">
         <section className="rounded-[20px] bg-surface p-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="m-0 text-[18px] font-medium text-ink">云端硬预算熔断与用量监控</h2>
-            <a href="/api/admin/backup" download className="pill-cta-primary">
-              <Download className="h-4 w-4" aria-hidden="true" />
-              <span>导出完整备份 (ZIP)</span>
-            </a>
+            <div>
+              <h2 className="m-0 text-[18px] font-medium text-ink">云端硬预算熔断与全量备份</h2>
+              <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
+                免费档超 12 个 R2 对象时请使用轻量 SQL 导出或本地 CLI 脚本备份（零子请求限制）。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <a href="/api/admin/backup?mode=sql" download className="pill-cta-secondary">
+                <Database className="h-4 w-4" aria-hidden="true" />
+                <span>仅导出数据库 (SQL)</span>
+              </a>
+              <a href="/api/admin/backup" download className="pill-cta-primary">
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>导出内联备份 (ZIP)</span>
+              </a>
+            </div>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-hairline bg-paper px-4 py-2.5 text-[12px] text-ink-muted">
+            <div className="min-w-0">
+              <span className="font-medium text-ink">本地 CLI 全量冷备/恢复：</span>
+              <code className="tabular-nums-mono ml-1.5 rounded bg-surface px-1.5 py-0.5 text-[11.5px] text-ink">
+                node scripts/backup-cloudflare.mjs --remote
+              </code>
+            </div>
+            <button
+              type="button"
+              onClick={() => void copyCliCommand()}
+              className="inline-flex min-h-[28px] items-center gap-1 rounded-full bg-surface px-3 text-[11.5px] text-ink hover:bg-surface-hover"
+            >
+              <Copy className="h-3 w-3" aria-hidden="true" />
+              <span>复制命令</span>
+            </button>
           </div>
 
           <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -351,6 +594,139 @@ export function OpsAdminPanel({
               );
             })}
           </div>
+        </section>
+
+        {/* One-click Maintenance Cleanup */}
+        <section className="rounded-[20px] bg-surface p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-accent" aria-hidden="true" />
+                <h2 className="m-0 text-[18px] font-medium text-ink">一键运维清理与存储对账</h2>
+              </div>
+              <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
+                清理已过期的密匣下载票据、超 24 小时未完成的分片上传孤儿 R2 对象、过期剪贴板，并核对当前活跃存储占用。
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={cleaning}
+              onClick={() => void runMaintenanceCleanup()}
+              className="pill-cta-primary disabled:opacity-50"
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span>
+                {cleaning
+                  ? '正在清理…'
+                  : cleanupResult?.hasMoreOrphans
+                    ? '继续清理剩余孤儿分片'
+                    : '立即执行清理'}
+              </span>
+            </button>
+          </div>
+
+          {cleanupResult && (
+            <div className="tabular-nums-mono mt-4 grid gap-3 sm:grid-cols-5">
+              <div className="rounded-[14px] border border-hairline bg-paper p-3">
+                <div className="text-[11.5px] text-ink-muted">过期下载票据</div>
+                <div className="mt-1 text-[17px] font-medium text-ink">
+                  {cleanupResult.expiredTickets}
+                </div>
+              </div>
+              <div className="rounded-[14px] border border-hairline bg-paper p-3">
+                <div className="text-[11.5px] text-ink-muted">废弃分片会话</div>
+                <div className="mt-1 text-[17px] font-medium text-ink">
+                  {cleanupResult.abandonedUploads}
+                </div>
+              </div>
+              <div className="rounded-[14px] border border-hairline bg-paper p-3">
+                <div className="text-[11.5px] text-ink-muted">释放孤儿对象</div>
+                <div className="mt-1 text-[17px] font-medium text-ink">
+                  {cleanupResult.orphanR2Objects}
+                </div>
+              </div>
+              <div className="rounded-[14px] border border-hairline bg-paper p-3">
+                <div className="text-[11.5px] text-ink-muted">过期剪贴板</div>
+                <div className="mt-1 text-[17px] font-medium text-ink">
+                  {cleanupResult.expiredClipboards}
+                </div>
+              </div>
+              <div className="rounded-[14px] border border-hairline bg-paper p-3">
+                <div className="text-[11.5px] text-ink-muted">对账有效存储</div>
+                <div className="mt-1 text-[17px] font-medium text-accent">
+                  {formatBytesCompact(cleanupResult.reconciledStorageBytes)}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Active Clipboard Governance (metadata only, zero plaintext) */}
+        <section className="rounded-[20px] bg-surface p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <ClipboardList className="h-4 w-4 text-accent" aria-hidden="true" />
+                <h2 className="m-0 text-[18px] font-medium text-ink">
+                  有效跨设备剪贴板治理 ({clipboards.length})
+                </h2>
+              </div>
+              <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
+                严格遵守隐私隔离原则：仅展示口令元数据与容量，绝不回传明文正文；支持管理员一键紧急销毁。
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={loadingClipboards}
+              onClick={() => void loadClipboards()}
+              className="min-h-[34px] rounded-full border border-hairline bg-page px-3.5 text-[12.5px] text-ink hover:bg-surface-hover disabled:opacity-50"
+            >
+              {loadingClipboards ? '刷新中…' : '刷新列表'}
+            </button>
+          </div>
+
+          {clipboards.length === 0 ? (
+            <p className="mt-3 mb-0 text-[13px] text-ink-muted">当前无生效中的云端剪贴板口令。</p>
+          ) : (
+            <div className="mt-4 max-h-[320px] space-y-2 overflow-y-auto pr-1">
+              {clipboards.map((clip) => (
+                <div
+                  key={clip.code}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-hairline bg-paper px-4 py-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="tabular-nums-mono text-[13.5px] font-medium text-ink">
+                        {clip.code}
+                      </span>
+                      {clip.burnAfterRead && (
+                        <span className="rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-postmark">
+                          阅后即焚
+                        </span>
+                      )}
+                      <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                        {formatBytesCompact(clip.byteSize)}
+                      </span>
+                    </div>
+                    <div className="tabular-nums-mono mt-0.5 text-[11.5px] text-ink-muted">
+                      提取次数 {clip.views}/{clip.maxViews} · 创建{' '}
+                      {clip.createdAt.slice(0, 16).replace('T', ' ')} · 过期{' '}
+                      {clip.expiresAt.slice(0, 16).replace('T', ' ')}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={destroyingCode === clip.code}
+                    onClick={() => void destroyClipboard(clip.code)}
+                    className="inline-flex min-h-[32px] items-center gap-1 rounded-full bg-surface px-3 text-[12px] text-postmark hover:bg-surface-hover disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{destroyingCode === clip.code ? '销毁中…' : '销毁'}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="rounded-[20px] bg-surface p-6">
@@ -470,10 +846,98 @@ export function OpsAdminPanel({
   }
 
   const nonAuthVisitors = security?.visitors.filter((v) => !v.authenticated) ?? [];
-  const recentEvents = security?.events.slice(0, 20) ?? [];
+  const otherSessionsCount = security?.sessions.filter((s) => !s.current).length ?? 0;
+  const health = security?.securityHealth;
+  const hasMoreEvents = eventsList.length < eventsTotal;
 
   return (
     <div className="space-y-8">
+      {/* Security Health Check */}
+      {health && (
+        <section className="rounded-[20px] bg-surface p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-accent" aria-hidden="true" />
+              <h2 className="m-0 text-[18px] font-medium text-ink">安全态势体检</h2>
+            </div>
+            {otherSessionsCount > 0 && (
+              <button
+                type="button"
+                disabled={revokingOthers}
+                onClick={() => void revokeAllOtherSessions()}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-page px-3.5 text-[12.5px] font-medium text-postmark hover:bg-surface-hover disabled:opacity-50"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {revokingOthers
+                    ? '正在下线…'
+                    : `下线全部其他会话 (${otherSessionsCount})`}
+                </span>
+              </button>
+            )}
+          </div>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-[14px] border border-hairline bg-paper p-3.5">
+              <div className="flex items-center gap-1.5 text-[12px] text-ink-muted">
+                {health.setupTokenBound ? (
+                  <AlertTriangle className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                )}
+                <span>初始化令牌 (SETUP_TOKEN)</span>
+              </div>
+              <div
+                className={[
+                  'mt-1 text-[14px] font-medium',
+                  health.setupTokenBound ? 'text-postmark' : 'text-ink',
+                ].join(' ')}
+              >
+                {health.setupTokenBound ? '仍保留在环境变量' : '已安全移除'}
+              </div>
+              {health.setupTokenBound && (
+                <div className="mt-1 text-[11.5px] text-ink-muted">
+                  建议执行 <code className="text-[11px]">wrangler secret delete SETUP_TOKEN</code>
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-[14px] border border-hairline bg-paper p-3.5">
+              <div className="flex items-center gap-1.5 text-[12px] text-ink-muted">
+                <CheckCircle2
+                  className={`h-3.5 w-3.5 ${health.httpsEnforced ? 'text-accent' : 'text-ink-muted'}`}
+                  aria-hidden="true"
+                />
+                <span>传输加密 / HSTS</span>
+              </div>
+              <div className="mt-1 text-[14px] font-medium text-ink">
+                {health.httpsEnforced ? 'HTTPS + HSTS 已启用' : '本地 HTTP 调试模式'}
+              </div>
+            </div>
+
+            <div className="rounded-[14px] border border-hairline bg-paper p-3.5">
+              <div className="flex items-center gap-1.5 text-[12px] text-ink-muted">
+                <CheckCircle2
+                  className={`h-3.5 w-3.5 ${health.cfZoneConfigured ? 'text-accent' : 'text-ink-muted'}`}
+                  aria-hidden="true"
+                />
+                <span>Cloudflare 监控绑定</span>
+              </div>
+              <div className="mt-1 text-[14px] font-medium text-ink">
+                {health.cfZoneConfigured ? 'Zone + API Token 就绪' : '未配置外部观测 Token'}
+              </div>
+            </div>
+
+            <div className="rounded-[14px] border border-hairline bg-paper p-3.5">
+              <div className="text-[12px] text-ink-muted">活跃管理员会话</div>
+              <div className="tabular-nums-mono mt-1 text-[18px] font-medium text-ink">
+                {health.activeSessions}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Totals & Active Sessions */}
       <section className="rounded-[20px] bg-surface p-6">
         <h2 className="m-0 text-[18px] font-medium text-ink">当前管理员会话与安全概览</h2>
@@ -581,11 +1045,7 @@ export function OpsAdminPanel({
                 className="mt-1 block w-full rounded-[10px] border border-hairline bg-page px-3 py-1.5 text-[13.5px] text-ink"
               />
             </label>
-            <button
-              type="submit"
-              disabled={savingPassword}
-              className="pill-cta-primary"
-            >
+            <button type="submit" disabled={savingPassword} className="pill-cta-primary">
               {savingPassword ? '正在更新…' : '更新管理口令'}
             </button>
           </form>
@@ -735,11 +1195,11 @@ export function OpsAdminPanel({
           )}
         </div>
 
-        {/* Non-authenticated recent visitors quick-block */}
+        {/* Non-authenticated recent visitors quick-block + forensics */}
         {nonAuthVisitors.length > 0 && (
           <div className="mt-5 border-t border-hairline pt-4">
             <h3 className="m-0 mb-2.5 text-[13.5px] font-medium text-ink">
-              近期未登录访客（快捷处置）
+              近期未登录访客（点击可取证排查）
             </h3>
             <div className="space-y-2">
               {nonAuthVisitors.slice(0, 12).map((v) => (
@@ -749,29 +1209,46 @@ export function OpsAdminPanel({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2 text-[13px] text-ink">
-                      <span className="tabular-nums-mono font-medium">{v.address}</span>
+                      <button
+                        type="button"
+                        onClick={() => void openVisitorForensics(v.id)}
+                        className="tabular-nums-mono inline-flex items-center gap-1 font-medium text-accent underline-offset-2 hover:underline"
+                      >
+                        <UserSearch className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{v.address}</span>
+                      </button>
                       <span className="text-ink-muted">
                         {v.device.browser} · {v.device.os}
                       </span>
                     </div>
                     <div className="tabular-nums-mono text-[11.5px] text-ink-muted">
-                      请求 {v.requests} · 拒绝 {v.denied} · 最近 {v.lastSeen.slice(0, 16).replace('T', ' ')}
+                      请求 {v.requests} · 拒绝 {v.denied} · 最近{' '}
+                      {v.lastSeen.slice(0, 16).replace('T', ' ')}
                     </div>
                   </div>
-                  {v.blocked ? (
-                    <span className="rounded-full bg-surface px-3 py-1 text-[11.5px] text-postmark">
-                      已封禁
-                    </span>
-                  ) : (
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled={submittingBlock}
-                      onClick={() => void handleBlockRule('visitor', v.id, '整理台快捷封禁')}
-                      className="min-h-[30px] rounded-full bg-surface px-3 text-[12px] text-postmark hover:bg-surface-hover disabled:opacity-40"
+                      onClick={() => void openVisitorForensics(v.id)}
+                      className="min-h-[30px] rounded-full border border-hairline bg-page px-3 text-[12px] text-ink hover:bg-surface-hover"
                     >
-                      封禁访客
+                      轨迹取证
                     </button>
-                  )}
+                    {v.blocked ? (
+                      <span className="rounded-full bg-surface px-3 py-1 text-[11.5px] text-postmark">
+                        已封禁
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={submittingBlock}
+                        onClick={() => void handleBlockRule('visitor', v.id, '整理台快捷封禁')}
+                        className="min-h-[30px] rounded-full bg-surface px-3 text-[12px] text-postmark hover:bg-surface-hover disabled:opacity-40"
+                      >
+                        封禁访客
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -779,53 +1256,316 @@ export function OpsAdminPanel({
         )}
       </section>
 
-      {/* Recent Security Events Timeline */}
+      {/* Searchable, Filterable, Paginated Security Events Timeline */}
       <section className="rounded-[20px] bg-surface p-6">
-        <h2 className="m-0 text-[18px] font-medium text-ink">近期安全事件时间线</h2>
-        <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">展示最新 20 条审计记录。</p>
-
-        {recentEvents.length === 0 ? (
-          <p className="mt-3 mb-0 text-[13px] text-ink-muted">暂无近期安全事件。</p>
-        ) : (
-          <div className="mt-4 max-h-[440px] space-y-2 overflow-y-auto pr-1">
-            {recentEvents.map((ev) => {
-              const isErrorStatus = ev.status >= 400;
-              return (
-                <div
-                  key={ev.id}
-                  className="flex flex-col gap-1 rounded-[14px] border border-hairline bg-paper px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
-                      <span
-                        className={[
-                          'tabular-nums-mono rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium',
-                          isErrorStatus ? 'text-postmark' : 'text-accent',
-                        ].join(' ')}
-                      >
-                        {ev.status}
-                      </span>
-                      <span className="tabular-nums-mono font-medium text-ink">{ev.method}</span>
-                      <span className="tabular-nums-mono break-all text-ink">{ev.path}</span>
-                    </div>
-                    {ev.reasons.length > 0 && (
-                      <div className="mt-0.5 text-[12px] text-postmark">
-                        {ev.reasons.join(' · ')}
-                      </div>
-                    )}
-                  </div>
-                  <div className="tabular-nums-mono shrink-0 text-[11.5px] text-ink-muted sm:text-right">
-                    <div>
-                      {ev.address} · {ev.device.browser} / {ev.device.os}
-                    </div>
-                    <div>{ev.at.slice(0, 19).replace('T', ' ')}</div>
-                  </div>
-                </div>
-              );
-            })}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="m-0 text-[18px] font-medium text-ink">安全审计事件时间线</h2>
+            <p className="tabular-nums-mono mt-1 mb-0 text-[12.5px] text-ink-muted">
+              当前展示 {eventsList.length} / 匹配共 {eventsTotal} 条 · 点击事件中的 IP 可打开访客取证抽屉
+            </p>
           </div>
+          <form onSubmit={handleAuditSearchSubmit} className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="事件类型筛选"
+              value={eventTypeFilter}
+              onChange={(e) => handleEventTypeChange(e.target.value)}
+              className="min-h-[34px] rounded-full border border-hairline bg-page px-3 text-[12.5px] text-ink"
+            >
+              <option value="all">全部类型</option>
+              <option value="blocked">仅拦截拒绝</option>
+              <option value="auth">仅认证事件</option>
+              <option value="policy">仅策略变更</option>
+              <option value="visit">仅页面访问</option>
+              <option value="access">仅常规 API</option>
+            </select>
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={eventSearchInput}
+                onChange={(e) => setEventSearchInput(e.target.value)}
+                placeholder="搜索路径 / IP / 访客ID…"
+                className="min-h-[34px] w-[200px] rounded-full border border-hairline bg-page pr-3 pl-8 text-[12.5px] text-ink sm:w-[240px]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={loadingEvents}
+              className="min-h-[34px] rounded-full bg-cta-bg px-3.5 text-[12.5px] font-medium text-cta-text disabled:opacity-50"
+            >
+              查询
+            </button>
+          </form>
+        </div>
+
+        {eventsList.length === 0 ? (
+          <p className="mt-4 mb-0 text-[13px] text-ink-muted">
+            {loadingEvents ? '正在查询审计日志…' : '暂无匹配的安全事件。'}
+          </p>
+        ) : (
+          <>
+            <div className="mt-4 max-h-[520px] space-y-2 overflow-y-auto pr-1">
+              {eventsList.map((ev) => {
+                const isErrorStatus = ev.status >= 400;
+                return (
+                  <div
+                    key={ev.id}
+                    className="flex flex-col gap-1 rounded-[14px] border border-hairline bg-paper px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+                        <span
+                          className={[
+                            'tabular-nums-mono rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium',
+                            isErrorStatus ? 'text-postmark' : 'text-accent',
+                          ].join(' ')}
+                        >
+                          {ev.status}
+                        </span>
+                        <span className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] text-ink-muted">
+                          {formatEventKindLabel(ev.kind)}
+                        </span>
+                        <span className="tabular-nums-mono font-medium text-ink">{ev.method}</span>
+                        <span className="tabular-nums-mono break-all text-ink">{ev.path}</span>
+                      </div>
+                      {ev.reasons.length > 0 && (
+                        <div className="mt-0.5 text-[12px] text-postmark">
+                          {ev.reasons.join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                    <div className="tabular-nums-mono shrink-0 text-[11.5px] text-ink-muted sm:text-right">
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => void openVisitorForensics(ev.visitorId)}
+                          className="text-accent underline-offset-2 hover:underline"
+                          title={`查看访客 ${ev.visitorId.slice(0, 12)}… 的完整轨迹`}
+                        >
+                          {ev.address}
+                        </button>{' '}
+                        · {ev.device.browser} / {ev.device.os}
+                      </div>
+                      <div>{ev.at.slice(0, 19).replace('T', ' ')}</div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {hasMoreEvents && (
+              <div className="mt-4 flex justify-center">
+                <button
+                  type="button"
+                  disabled={loadingEvents}
+                  onClick={() =>
+                    void loadSecurity({
+                      type: eventTypeFilter,
+                      q: eventSearchApplied,
+                      offset: eventsList.length,
+                      append: true,
+                    })
+                  }
+                  className="min-h-[36px] rounded-full border border-hairline bg-page px-5 text-[12.5px] font-medium text-ink hover:bg-surface-hover disabled:opacity-50"
+                >
+                  {loadingEvents
+                    ? '正在加载更多…'
+                    : `加载更多（剩余 ${eventsTotal - eventsList.length} 条）`}
+                </button>
+              </div>
+            )}
+          </>
         )}
       </section>
+
+      {/* Native <dialog closedby="any"> Visitor Forensics Drawer */}
+      <dialog
+        ref={forensicsDialogRef}
+        closedby="any"
+        aria-labelledby="visitor-forensics-title"
+        onClose={closeVisitorForensics}
+        onPointerDown={(e) => {
+          pointerDownOutsideRef.current = e.target === forensicsDialogRef.current;
+        }}
+        onPointerUp={(e) => {
+          if (pointerDownOutsideRef.current && e.target === forensicsDialogRef.current) {
+            forensicsDialogRef.current?.close();
+          }
+          pointerDownOutsideRef.current = false;
+        }}
+        className="m-auto max-h-[86vh] w-[min(94vw,720px)] overflow-hidden rounded-[22px] border border-hairline bg-page p-0 text-ink shadow-[0_24px_80px_rgba(0,0,0,0.28)] backdrop:bg-black/45 backdrop:backdrop-blur-[2px]"
+      >
+        <div className="flex items-center justify-between gap-3 border-b border-hairline bg-surface px-5 py-4">
+          <div className="min-w-0">
+            <h3
+              id="visitor-forensics-title"
+              className="m-0 flex items-center gap-2 text-[16px] font-medium text-ink"
+            >
+              <UserSearch className="h-4 w-4 text-accent" aria-hidden="true" />
+              <span>访客轨迹取证</span>
+            </h3>
+            {forensicsVisitorId && (
+              <p className="tabular-nums-mono mt-0.5 mb-0 truncate text-[11.5px] text-ink-muted">
+                Visitor ID: {forensicsVisitorId}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={closeVisitorForensics}
+            aria-label="关闭访客取证窗口"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-page text-ink-muted hover:text-ink"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="max-h-[calc(86vh-74px)] space-y-4 overflow-y-auto p-5">
+          {loadingForensics && (
+            <p className="m-0 text-[13px] text-ink-muted">正在调取该访客历史轨迹…</p>
+          )}
+          {forensicsError && (
+            <p className="m-0 rounded-[12px] bg-surface p-3 text-[13px] text-postmark">
+              {forensicsError}
+            </p>
+          )}
+          {forensicsDetail && (
+            <>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="rounded-[14px] border border-hairline bg-surface p-3">
+                  <div className="text-[11.5px] text-ink-muted">最近地址 / 历史 IP 数</div>
+                  <div className="tabular-nums-mono mt-1 text-[14px] font-medium text-ink">
+                    {forensicsDetail.visitor.address}
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-ink-muted">
+                    共出现 {forensicsDetail.addresses.length} 个 IP · UA 变更{' '}
+                    {forensicsDetail.browserChanges} 次
+                  </div>
+                </div>
+                <div className="rounded-[14px] border border-hairline bg-surface p-3">
+                  <div className="text-[11.5px] text-ink-muted">请求 / 拦截次数</div>
+                  <div className="tabular-nums-mono mt-1 text-[16px] font-medium text-ink">
+                    {forensicsDetail.visitor.requests} /{' '}
+                    <span className="text-postmark">{forensicsDetail.visitor.denied}</span>
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-ink-muted">
+                    {forensicsDetail.visitor.device.browser} · {forensicsDetail.visitor.device.os}
+                  </div>
+                </div>
+                <div className="rounded-[14px] border border-hairline bg-surface p-3">
+                  <div className="text-[11.5px] text-ink-muted">快速处置</div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {forensicsDetail.visitor.blocked ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleUnblock('visitor', forensicsDetail.visitor.id)}
+                        className="min-h-[30px] rounded-full bg-page px-3 text-[12px] text-ink hover:bg-surface-hover"
+                      >
+                        解除访客封禁
+                      </button>
+                    ) : (
+                      !forensicsDetail.visitor.authenticated && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={submittingBlock}
+                            onClick={() =>
+                              void handleBlockRule(
+                                'visitor',
+                                forensicsDetail.visitor.id,
+                                '取证排查封禁访客',
+                              )
+                            }
+                            className="min-h-[30px] rounded-full bg-postmark px-3 text-[12px] font-medium text-white disabled:opacity-50"
+                          >
+                            封禁访客
+                          </button>
+                          <button
+                            type="button"
+                            disabled={submittingBlock}
+                            onClick={() =>
+                              void handleBlockRule(
+                                'ip',
+                                forensicsDetail.visitor.address,
+                                '取证排查封禁 IP',
+                              )
+                            }
+                            className="min-h-[30px] rounded-full border border-hairline bg-page px-3 text-[12px] text-postmark hover:bg-surface-hover disabled:opacity-50"
+                          >
+                            封禁此 IP
+                          </button>
+                        </>
+                      )
+                    )}
+                    {forensicsDetail.visitor.authenticated && (
+                      <span className="rounded-full bg-page px-2.5 py-1 text-[11.5px] text-accent">
+                        已认证管理员
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {forensicsDetail.addresses.length > 1 && (
+                <div className="rounded-[14px] border border-hairline bg-surface p-3">
+                  <div className="text-[12px] font-medium text-ink">历史出现过的全部 IP</div>
+                  <div className="tabular-nums-mono mt-1.5 flex flex-wrap gap-1.5">
+                    {forensicsDetail.addresses.map((addr) => (
+                      <span
+                        key={addr}
+                        className="rounded-full border border-hairline bg-paper px-2.5 py-0.5 text-[11.5px] text-ink"
+                      >
+                        {addr}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <h4 className="m-0 mb-2 text-[13px] font-medium text-ink">
+                  轨迹时间线（最新 {forensicsDetail.events.length} 条）
+                </h4>
+                <div className="space-y-1.5">
+                  {forensicsDetail.events.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-hairline bg-surface px-3.5 py-2 text-[12px]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span
+                          className={[
+                            'tabular-nums-mono mr-2 rounded-full bg-page px-1.5 py-0.5 text-[11px] font-medium',
+                            ev.status >= 400 ? 'text-postmark' : 'text-accent',
+                          ].join(' ')}
+                        >
+                          {ev.status}
+                        </span>
+                        <span className="tabular-nums-mono mr-1.5 font-medium text-ink">
+                          {ev.method}
+                        </span>
+                        <span className="tabular-nums-mono break-all text-ink">{ev.path}</span>
+                        {ev.reasons.length > 0 && (
+                          <div className="mt-0.5 text-[11.5px] text-postmark">
+                            {ev.reasons.join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                      <div className="tabular-nums-mono shrink-0 text-[11px] text-ink-muted">
+                        {ev.address} · {ev.at.slice(0, 19).replace('T', ' ')}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </dialog>
     </div>
   );
 }

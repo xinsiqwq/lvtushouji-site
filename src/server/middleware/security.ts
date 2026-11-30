@@ -733,13 +733,50 @@ async function summaries(env: AppBindings, visitorId?: string): Promise<VisitorS
   }));
 }
 
-async function securitySnapshot(env: AppBindings, ctx: CloudContext): Promise<SecuritySnapshot> {
+async function securitySnapshot(
+  env: AppBindings,
+  ctx: CloudContext,
+  request: Request,
+): Promise<SecuritySnapshot> {
   const now = Date.now();
-  const [visitors, events, sessions, blocks, counts] = await Promise.all([
+  const url = new URL(request.url);
+  const rawType = (url.searchParams.get('type') || '').trim();
+  const allowedTypes = new Set(['access', 'auth', 'blocked', 'policy', 'visit']);
+  const filterType = allowedTypes.has(rawType) ? rawType : null;
+  const rawQuery = (url.searchParams.get('q') || '').trim().slice(0, 120);
+  const limitParam = Number(url.searchParams.get('limit'));
+  const offsetParam = Number(url.searchParams.get('offset'));
+  const eventsLimit = Number.isFinite(limitParam) && limitParam > 0
+    ? Math.min(200, Math.max(1, Math.floor(limitParam)))
+    : 50;
+  const eventsOffset = Number.isFinite(offsetParam) && offsetParam >= 0
+    ? Math.min(5000, Math.floor(offsetParam))
+    : 0;
+
+  const whereClauses: string[] = [];
+  const bindValues: (string | number)[] = [];
+  if (filterType) {
+    whereClauses.push('kind = ?');
+    bindValues.push(filterType);
+  }
+  if (rawQuery) {
+    const escaped = rawQuery.replace(/[\\%_]/g, (m) => `\\${m}`);
+    const likePattern = `%${escaped}%`;
+    whereClauses.push("(data LIKE ? ESCAPE '\\' OR visitor_id LIKE ? ESCAPE '\\')");
+    bindValues.push(likePattern, likePattern);
+  }
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+  const [visitors, events, filteredCountRow, sessions, blocks, counts] = await Promise.all([
     summaries(env),
-    env.DB.prepare('SELECT data FROM security_events ORDER BY at DESC,rowid DESC LIMIT 200').all<{
-      data: string;
-    }>(),
+    env.DB.prepare(
+      `SELECT data FROM security_events ${whereSql} ORDER BY at DESC, rowid DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(...bindValues, eventsLimit, eventsOffset)
+      .all<{ data: string }>(),
+    env.DB.prepare(`SELECT count(*) AS total FROM security_events ${whereSql}`)
+      .bind(...bindValues)
+      .first<{ total: number }>(),
     env.DB.prepare(
       'SELECT * FROM security_sessions WHERE expires_at>? AND last_seen>? ORDER BY created_at DESC',
     )
@@ -769,6 +806,9 @@ async function securitySnapshot(env: AppBindings, ctx: CloudContext): Promise<Se
     policy: ctx.policy,
     visitors,
     events: events.results.map((e) => JSON.parse(e.data) as SecurityEvent),
+    eventsTotal: Number(filteredCountRow?.total ?? 0),
+    eventsLimit,
+    eventsOffset,
     sessions: sessions.results.map((s) => ({
       id: s.id,
       createdAt: iso(s.created_at),
@@ -788,6 +828,12 @@ async function securitySnapshot(env: AppBindings, ctx: CloudContext): Promise<Se
     totals: counts ?? { requests: 0, visitors: 0, denied: 0, failedLogins: 0 },
     sourceMode: 'signed-proxy',
     proxyConfigured: true,
+    securityHealth: {
+      setupTokenBound: Boolean(env.SETUP_TOKEN && env.SETUP_TOKEN.length >= 32),
+      cfZoneConfigured: Boolean(env.CF_ZONE_ID && env.CF_API_TOKEN),
+      httpsEnforced: isHttpsRequest(request),
+      activeSessions: sessions.results.length,
+    },
   };
 }
 
@@ -852,7 +898,7 @@ export async function handleCloudSecurity(
   } else {
     requireCloudAdmin(ctx);
     if (path === '/api/security' && method === 'GET') {
-      return Response.json(await securitySnapshot(env, ctx));
+      return Response.json(await securitySnapshot(env, ctx, request));
     }
     if (path === '/api/security' && method === 'PATCH') {
       const value = await readBoundedJson(request);
@@ -946,7 +992,21 @@ export async function handleCloudSecurity(
       return Response.json({ ok: true });
     }
     if (path === '/api/security/sessions' && ['POST', 'DELETE'].includes(method)) {
-      const value = await readBoundedJson(request);
+      const queryScope = new URL(request.url).searchParams.get('scope');
+      const value =
+        queryScope === 'others'
+          ? { scope: 'others' }
+          : await readBoundedJson(request).catch(() => ({}) as Record<string, unknown>);
+      if (queryScope === 'others' || value.scope === 'others') {
+        if (!ctx.sessionId) {
+          throw new CloudSecurityError('当前会话状态无效', 401);
+        }
+        const res = await env.DB.prepare('DELETE FROM security_sessions WHERE id!=?')
+          .bind(ctx.sessionId)
+          .run();
+        noteSecurityEvent(ctx, 'policy', '下线全部其他管理会话');
+        return Response.json({ ok: true, revoked: Number(res.meta.changes ?? 0) });
+      }
       if (typeof value.id !== 'string' || !/^[a-f0-9-]{36}$/.test(value.id)) {
         throw new CloudSecurityError('无效的会话标识');
       }

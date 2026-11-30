@@ -30,6 +30,7 @@ const ToolkitPage = lazy(() => import('./features/toolkit/ToolkitPage'));
 const ArcadePage = lazy(() => import('./features/arcade/ArcadePage'));
 const ArenaPage = lazy(() => import('./features/arena/ArenaPage'));
 const AmbienceDock = lazy(() => import('./features/toolkit/AmbienceDock'));
+const CommandPalette = lazy(() => import('./components/CommandPalette'));
 const PlanetComingSoonPage = lazy(() => import('./features/explore/PlanetComingSoonPage'));
 
 function readLocation(): RouteState {
@@ -280,8 +281,48 @@ export default function App() {
   const [initialHash] = useState(() => route.hash);
   const [navIntent, setNavIntent] = useState<NavigationIntent | null>(null);
   const [ambienceMounted, setAmbienceMounted] = useState(() => hasAmbienceActivated());
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteEverOpened, setPaletteEverOpened] = useState(false);
   const navSeqRef = useRef(0);
   const routeOrderRef = useRef(routeOrder(route.pathname, route.hash));
+
+  const openCommandPalette = useCallback(() => {
+    setPaletteEverOpened(true);
+    setPaletteOpen(true);
+  }, []);
+
+  useEffect(() => {
+    const onGlobalKey = (event: KeyboardEvent) => {
+      if (route.pathname === '/arcade/arena') return;
+      const isCmdK = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
+      if (isCmdK) {
+        event.preventDefault();
+        setPaletteEverOpened(true);
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (
+        event.key === '/' &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !paletteOpen
+      ) {
+        const active = document.activeElement;
+        const isEditable =
+          active instanceof HTMLInputElement ||
+          active instanceof HTMLTextAreaElement ||
+          active instanceof HTMLSelectElement ||
+          (active instanceof HTMLElement && active.isContentEditable);
+        if (!isEditable) {
+          event.preventDefault();
+          openCommandPalette();
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [openCommandPalette, paletteOpen, route.pathname]);
 
   useEffect(() => {
     if (ambienceMounted) return;
@@ -492,7 +533,7 @@ export default function App() {
         跳到正文
       </a>
       <div className="min-h-dvh flex flex-col">
-        <TopNav />
+        <TopNav onOpenSearch={openCommandPalette} />
         <main id="main-content" tabIndex={-1} className="page-transition-shell flex-1">
           <ErrorBoundary resetKey={routeKey}>
             <Suspense fallback={<RouteSkeleton />}>
@@ -502,6 +543,11 @@ export default function App() {
             </Suspense>
           </ErrorBoundary>
         </main>
+        {paletteEverOpened && (
+          <Suspense fallback={null}>
+            <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+          </Suspense>
+        )}
         {ambienceMounted && route.pathname !== '/arcade/arena' && (
           <Suspense fallback={null}>
             <AmbienceDock />

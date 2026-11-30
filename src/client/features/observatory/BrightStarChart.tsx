@@ -30,7 +30,70 @@ const solarBodies = [
   { body: Body.Neptune, name: '海王星', color: '#9babdf' },
 ];
 
+// Major recognizable asterisms & constellation stick lines (matching English catalog names)
+const CONSTELLATION_LINES: ReadonlyArray<readonly [string, string]> = [
+  // Big Dipper (Ursa Major)
+  ['Dubhe', 'Merak'],
+  ['Merak', 'Phecda'],
+  ['Phecda', 'Megrez'],
+  ['Megrez', 'Dubhe'],
+  ['Megrez', 'Alioth'],
+  ['Alioth', 'Mizar'],
+  ['Mizar', 'Alkaid'],
+  // Orion
+  ['Betelgeuse', 'Bellatrix'],
+  ['Betelgeuse', 'Alnilam'],
+  ['Bellatrix', 'Mintaka'],
+  ['Mintaka', 'Alnilam'],
+  ['Alnilam', 'Alnitak'],
+  ['Alnitak', 'Saiph'],
+  ['Mintaka', 'Rigel'],
+  ['Rigel', 'Saiph'],
+  // Cassiopeia W
+  ['Caph', 'Schedar'],
+  ['Schedar', 'Gamma Cas'],
+  ['Gamma Cas', 'Ruchbah'],
+  ['Ruchbah', 'Segin'],
+  // Summer Triangle
+  ['Vega', 'Deneb'],
+  ['Deneb', 'Altair'],
+  ['Altair', 'Vega'],
+  // Cygnus Cross
+  ['Deneb', 'Sadr'],
+  ['Sadr', 'Albireo'],
+  ['Gienah', 'Sadr'],
+  // Winter Triangle
+  ['Sirius', 'Betelgeuse'],
+  ['Betelgeuse', 'Procyon'],
+  ['Procyon', 'Sirius'],
+];
+
+// Spectral tint approximations for prominent bright stars (O/B blue-white, A white, G yellow, K/M amber-orange)
+const STAR_SPECTRAL_COLORS: Record<string, string> = {
+  Sirius: '#d9ecff',
+  Rigel: '#cde4ff',
+  Spica: '#c4e0ff',
+  Vega: '#e3f0ff',
+  Altair: '#eef4ff',
+  Deneb: '#e6f0ff',
+  Bellatrix: '#c6e2ff',
+  Regulus: '#d0e6ff',
+  Fomalhaut: '#eaf2ff',
+  Procyon: '#f8f5e6',
+  Capella: '#fff1c9',
+  Polaris: '#fbf2d6',
+  Canopus: '#f7f4e8',
+  Arcturus: '#ffd399',
+  Aldebaran: '#ffbe82',
+  Betelgeuse: '#ff9e6b',
+  Antares: '#ff8a5e',
+  Pollux: '#ffdba8',
+  Dubhe: '#ffe1b5',
+  Schedar: '#ffdaa6',
+};
+
 type SkyPoint = {
+  id: string;
   name: string;
   azimuth: number;
   altitude: number;
@@ -81,11 +144,12 @@ export default function BrightStarChart({ lat, lng, date, place }: BrightStarCha
       const h = Horizon(date, observer, eq.ra, eq.dec, 'normal');
       const chineseName = CHINESE_STARS[name];
       return {
+        id: name,
         name: chineseName || name,
         azimuth: h.azimuth,
         altitude: h.altitude,
         magnitude,
-        color: '#edf2ed',
+        color: STAR_SPECTRAL_COLORS[name] || '#edf2ed',
         planet: false,
         hasProperName: Boolean(chineseName) || isNamedStar(name),
       };
@@ -101,6 +165,7 @@ export default function BrightStarChart({ lat, lng, date, place }: BrightStarCha
         mag = body === Body.Sun ? -26.7 : body === Body.Moon ? -12 : 0;
       }
       stars.push({
+        id: `planet-${name}`,
         name,
         azimuth: h.azimuth,
         altitude: h.altitude,
@@ -184,6 +249,32 @@ export default function BrightStarChart({ lat, lng, date, place }: BrightStarCha
                   />
                 );
               })}
+
+              {/* Major constellation & asterism stick lines */}
+              {(() => {
+                const visibleById = new Map<string, SkyPoint>();
+                for (const p of above) {
+                  if (!p.planet) visibleById.set(p.id, p);
+                }
+                return CONSTELLATION_LINES.map(([aId, bId]) => {
+                  const a = visibleById.get(aId);
+                  const b = visibleById.get(bId);
+                  if (!a || !b) return null;
+                  const pa = project(a.azimuth, a.altitude);
+                  const pb = project(b.azimuth, b.altitude);
+                  return (
+                    <line
+                      key={`${aId}-${bId}`}
+                      x1={pa.x}
+                      y1={pa.y}
+                      x2={pb.x}
+                      y2={pb.y}
+                      stroke="rgba(138, 180, 248, 0.28)"
+                      strokeWidth="1"
+                    />
+                  );
+                });
+              })()}
 
               {above
                 .filter((p) => p.altitude >= 90 - 90 / zoom)

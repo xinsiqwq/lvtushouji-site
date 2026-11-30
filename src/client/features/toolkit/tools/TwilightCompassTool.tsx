@@ -620,18 +620,46 @@ function dateToDialHour(date: Date | null, dayStartMs: number): number | null {
 const DIAL_HOUR_MARKS = [0, 3, 6, 9, 12, 15, 18, 21] as const;
 
 export default function TwilightCompassTool() {
-  const { navigate } = useRouter();
+  const { navigate, search } = useRouter();
   const initialPreset = LOCATION_PRESETS[0]!;
+  const queryInit = useMemo(() => {
+    const params = new URLSearchParams(search);
+    const latRaw = params.get('lat');
+    const lngRaw = params.get('lng');
+    const qLat = latRaw !== null ? Number(latRaw) : NaN;
+    const qLng = lngRaw !== null ? Number(lngRaw) : NaN;
+    const hasCoords =
+      latRaw !== null &&
+      lngRaw !== null &&
+      Number.isFinite(qLat) &&
+      Number.isFinite(qLng) &&
+      Math.abs(qLat) <= 89.9 &&
+      Math.abs(qLng) <= 180;
+    const qPlace = params.get('place')?.trim() || '';
+    const qDate = params.get('date')?.trim() || '';
+    return {
+      hasCoords,
+      lat: hasCoords ? qLat : initialPreset.lat,
+      lng: hasCoords ? qLng : initialPreset.lng,
+      place: hasCoords ? qPlace || '旅图站点' : initialPreset.name,
+      tzOffsetMin: hasCoords ? Math.round(qLng / 15) * 60 : initialPreset.tzOffsetMin,
+      dateYmd: /^\d{4}-\d{2}-\d{2}$/.test(qDate)
+        ? qDate
+        : formatTodayYmd(hasCoords ? Math.round(qLng / 15) * 60 : initialPreset.tzOffsetMin),
+    };
+  }, [initialPreset.lat, initialPreset.lng, initialPreset.name, initialPreset.tzOffsetMin, search]);
 
-  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(initialPreset.id);
-  const [placeName, setPlaceName] = useState<string>(initialPreset.name);
-  const [lat, setLat] = useState<number>(initialPreset.lat);
-  const [lng, setLng] = useState<number>(initialPreset.lng);
-  const [latInput, setLatInput] = useState<string>(initialPreset.lat.toFixed(4));
-  const [lngInput, setLngInput] = useState<string>(initialPreset.lng.toFixed(4));
-  const [tzOffsetMin, setTzOffsetMin] = useState<number>(initialPreset.tzOffsetMin);
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(
+    queryInit.hasCoords ? null : initialPreset.id,
+  );
+  const [placeName, setPlaceName] = useState<string>(queryInit.place);
+  const [lat, setLat] = useState<number>(queryInit.lat);
+  const [lng, setLng] = useState<number>(queryInit.lng);
+  const [latInput, setLatInput] = useState<string>(queryInit.lat.toFixed(4));
+  const [lngInput, setLngInput] = useState<string>(queryInit.lng.toFixed(4));
+  const [tzOffsetMin, setTzOffsetMin] = useState<number>(queryInit.tzOffsetMin);
   const [manualTzLocked, setManualTzLocked] = useState<boolean>(false);
-  const [dateYmd, setDateYmd] = useState<string>(() => formatTodayYmd(initialPreset.tzOffsetMin));
+  const [dateYmd, setDateYmd] = useState<string>(queryInit.dateYmd);
 
   const [geoStatus, setGeoStatus] = useState<'idle' | 'locating' | 'error'>('idle');
   const [geoMessage, setGeoMessage] = useState<string>('');

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, type MouseEvent } from 'react';
-import { ArrowLeft, ArrowUpRight, Camera, RotateCcw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { ArrowLeft, ArrowUpRight, Camera, Compass, MapPin, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { formatDay } from '../../../shared/dates';
 import type { ExifSummary, Library, Media } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
@@ -7,6 +7,7 @@ import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDia
 import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { createCardPointerHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
+import { setToolkitHandoff } from '../toolkit/color/media-handoff';
 
 type OrientationFilter = 'all' | 'landscape' | 'portrait';
 
@@ -14,6 +15,7 @@ type GalleryFrame = {
   media: Media;
   journeyId: string;
   journeyTitle: string;
+  stopId: string;
   stopName: string;
   region: string;
   date: string;
@@ -42,16 +44,27 @@ function parseFocalSortValue(focal: string): number {
 }
 
 export default function GalleryPage() {
-  const { navigate } = useRouter();
-  const [library, setLibrary] = useState<Library | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { navigate, search } = useRouter();
+  const initialQuery = useMemo(() => {
+    const params = new URLSearchParams(search);
+    return {
+      photo: params.get('photo')?.trim() || '',
+      camera: params.get('camera')?.trim() || '',
+    };
+  }, [search]);
+  const openedPhotoRef = useRef<string>('');
+  const [library, setLibrary] = useState<Library | null>(() =>
+    getCachedSnapshot<Library>('/api/library'),
+  );
+  const [loading, setLoading] = useState(() => !getCachedSnapshot<Library>('/api/library'));
   const [error, setError] = useState('');
 
   const [journeyFilter, setJourneyFilter] = useState<string>('all');
   const [regionFilter, setRegionFilter] = useState<string>('all');
-  const [cameraFilter, setCameraFilter] = useState<string>('all');
+  const [cameraFilter, setCameraFilter] = useState<string>(initialQuery.camera || 'all');
   const [focalFilter, setFocalFilter] = useState<string>('all');
   const [orientationFilter, setOrientationFilter] = useState<OrientationFilter>('all');
+  const [sendingToGrade, setSendingToGrade] = useState(false);
 
   const [darkroomIndex, setDarkroomIndex] = useState<number | null>(null);
   const [returnFocusEl, setReturnFocusEl] = useState<HTMLElement | null>(null);
@@ -133,6 +146,7 @@ export default function GalleryPage() {
             media,
             journeyId: journey.id,
             journeyTitle: journey.title,
+            stopId: stop.id,
             stopName: stop.name || journey.title,
             region: stop.region?.trim() || '',
             date: media.takenAt || stop.date || journey.startDate,
@@ -156,6 +170,7 @@ export default function GalleryPage() {
             media: cover,
             journeyId: journey.id,
             journeyTitle: journey.title,
+            stopId: journey.stops[0]?.id || '',
             stopName: journey.title,
             region: journey.stops[0]?.region?.trim() || '',
             date: cover.takenAt || journey.startDate,
@@ -270,8 +285,50 @@ export default function GalleryPage() {
       lat: frame.lat,
       lng: frame.lng,
       exif: frame.media.exif,
+      journeyId: frame.journeyId,
+      stopId: frame.stopId,
     }));
   }, [filteredFrames]);
+
+  // Honor ?photo=<mediaId> deep link once frames are loaded
+  useEffect(() => {
+    if (!initialQuery.photo || openedPhotoRef.current === initialQuery.photo) return;
+    const idx = darkroomPhotos.findIndex((p) => p.id === initialQuery.photo);
+    if (idx >= 0) {
+      openedPhotoRef.current = initialQuery.photo;
+      setDarkroomIndex(idx);
+    }
+  }, [darkroomPhotos, initialQuery.photo]);
+
+  const sendPhotoToGrade = useCallback(
+    async (photo: DarkroomPhoto) => {
+      if (sendingToGrade) return;
+      setSendingToGrade(true);
+      try {
+        const res = await fetch(photo.previewUrl, { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const blob = await res.blob();
+        setToolkitHandoff({
+          target: 'grade',
+          blob,
+          fileName: `${photo.title || photo.id}.webp`,
+          sourceLabel: '暗房影集',
+          place: photo.title,
+          caption: photo.caption,
+          takenAt: photo.takenAt ?? null,
+          exifSummary: formatExifLine(photo.exif),
+          createdAt: Date.now(),
+        });
+        setDarkroomIndex(null);
+        navigate('/toolkit?tool=grade');
+      } catch {
+        // Ignore network errors silently
+      } finally {
+        setSendingToGrade(false);
+      }
+    },
+    [navigate, sendingToGrade],
+  );
 
   // Keep dialog index in sync if filters change while closed
   useEffect(() => {
@@ -683,6 +740,64 @@ export default function GalleryPage() {
         onChangeIndex={(idx) => setDarkroomIndex(idx)}
         onClose={() => setDarkroomIndex(null)}
         returnFocusEl={returnFocusEl}
+        renderActions={(photo) => {
+          const atlasHref = photo.journeyId
+            ? `/atlas?journey=${encodeURIComponent(photo.journeyId)}${photo.stopId ? `&stop=${encodeURIComponent(photo.stopId)}` : ''}`
+            : null;
+          const hasCoords =
+            typeof photo.lat === 'number' &&
+            typeof photo.lng === 'number' &&
+            Number.isFinite(photo.lat) &&
+            Number.isFinite(photo.lng);
+          const obsParams = hasCoords
+            ? new URLSearchParams({
+                lat: String(photo.lat),
+                lng: String(photo.lng),
+                place: photo.title,
+                ...(photo.takenAt ? { time: photo.takenAt } : {}),
+              })
+            : null;
+          const obsHref = obsParams ? `/observatory?${obsParams.toString()}` : null;
+          return (
+            <>
+              {atlasHref && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDarkroomIndex(null);
+                    navigate(atlasHref);
+                  }}
+                  className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-2.5 text-[11.5px] text-ink transition-colors hover:bg-surface-hover"
+                >
+                  <MapPin className="h-3 w-3 text-accent" aria-hidden="true" />
+                  <span>定位此地旅图</span>
+                </button>
+              )}
+              {obsHref && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDarkroomIndex(null);
+                    navigate(obsHref);
+                  }}
+                  className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-2.5 text-[11.5px] text-ink transition-colors hover:bg-surface-hover"
+                >
+                  <Compass className="h-3 w-3 text-postmark" aria-hidden="true" />
+                  <span>回望当夜星空</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={sendingToGrade}
+                onClick={() => void sendPhotoToGrade(photo)}
+                className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-2.5 text-[11.5px] text-accent transition-colors hover:bg-surface-hover disabled:opacity-50"
+              >
+                <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
+                <span>{sendingToGrade ? '正在送入…' : '送入调色工坊'}</span>
+              </button>
+            </>
+          );
+        }}
       />
     </div>
   );

@@ -50,9 +50,16 @@ export interface VisiblePlanetInfo {
   target: SkyTarget;
 }
 
+export interface DarkWindowAlmanac {
+  rating: '极佳暗夜' | '轻度月光' | '强月光干扰' | '非天文黑夜';
+  windowLabel: string;
+  durationMinutes: number;
+}
+
 export interface SkyAlmanac {
   moon: MoonAlmanac;
   twilight: TwilightAlmanac;
+  darkWindow: DarkWindowAlmanac;
   visiblePlanets: VisiblePlanetInfo[];
 }
 
@@ -207,7 +214,66 @@ export function computeSkyAlmanac(
     astronomicalDuskLabel = '—';
   }
 
-  // 3. Naked-eye planets currently above the horizon
+  // 3. Moonless astronomical dark window scan (Sun <= -18° and either Moon < 0° or illum < 25%)
+  let darkWindow: DarkWindowAlmanac = {
+    rating: '非天文黑夜',
+    windowLabel: '今夜无无月天文黑夜窗口',
+    durationMinutes: 0,
+  };
+  try {
+    const noonEvent = SearchHourAngle(Body.Sun, observer, 0, safeDate, -1);
+    const startMs = noonEvent.time.date.getTime();
+    let bestStart: Date | null = null;
+    let bestEnd: Date | null = null;
+    let bestLen = 0;
+    let curStart: Date | null = null;
+    let curLen = 0;
+    let totalAstroMin = 0;
+    const stepMin = 15;
+    for (let m = 0; m <= 24 * 60; m += stepMin) {
+      const t = new Date(startMs + m * 60_000);
+      const sEq = Equator(Body.Sun, t, observer, true, true);
+      const sHor = Horizon(t, observer, sEq.ra, sEq.dec, 'normal');
+      const isAstroDark = sHor.altitude <= -18;
+      if (isAstroDark) totalAstroMin += stepMin;
+      let isMoonless = false;
+      if (isAstroDark) {
+        const mEq = Equator(Body.Moon, t, observer, true, true);
+        const mHor = Horizon(t, observer, mEq.ra, mEq.dec, 'normal');
+        const mIll = Illumination(Body.Moon, t);
+        isMoonless = mHor.altitude <= 0 || mIll.phase_fraction < 0.25;
+      }
+      if (isMoonless) {
+        if (!curStart) curStart = t;
+        curLen += stepMin;
+        if (curLen > bestLen) {
+          bestLen = curLen;
+          bestStart = curStart;
+          bestEnd = new Date(t.getTime() + stepMin * 60_000);
+        }
+      } else {
+        curStart = null;
+        curLen = 0;
+      }
+    }
+    if (bestStart && bestEnd && bestLen >= 30) {
+      darkWindow = {
+        rating: bestLen >= 180 ? '极佳暗夜' : '轻度月光',
+        windowLabel: `${formatClockHHMM(bestStart, utcOffsetHours)} – ${formatClockHHMM(bestEnd, utcOffsetHours)}`,
+        durationMinutes: bestLen,
+      };
+    } else if (totalAstroMin > 0) {
+      darkWindow = {
+        rating: '强月光干扰',
+        windowLabel: '月光覆盖天文黑夜',
+        durationMinutes: 0,
+      };
+    }
+  } catch {
+    // Keep fallback darkWindow
+  }
+
+  // 4. Naked-eye planets currently above the horizon
   const visiblePlanets: VisiblePlanetInfo[] = [];
   for (const planet of NAKED_EYE_PLANETS) {
     const eq = Equator(planet.body, safeDate, observer, true, true);
@@ -243,6 +309,7 @@ export function computeSkyAlmanac(
       sunsetLabel,
       astronomicalDuskLabel,
     },
+    darkWindow,
     visiblePlanets,
   };
 }

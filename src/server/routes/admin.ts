@@ -4,6 +4,8 @@ import { ApiError } from '../../shared/errors';
 import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
 import {
   DEFAULT_SITE_SETTINGS,
+  type AdminClipboardSummary,
+  type AdminMaintenanceCleanupResult,
   type AdminSnapshot,
   type HomeShowcaseFrame,
   type Journey,
@@ -998,4 +1000,168 @@ adminRoutes.post('/trash/purge', async (c) => {
 adminRoutes.get('/backup', async (c) => {
   const mode = c.req.query('mode') === 'sql' ? 'sql' : 'zip';
   return createCloudBackup(c.get('costEnv'), mode);
+});
+
+const ABANDONED_UPLOAD_MS = 24 * 60 * 60 * 1000;
+const MAX_ABANDONED_UPLOADS_PER_CLEANUP = 20;
+
+adminRoutes.post('/maintenance/cleanup', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const nowIso = new Date().toISOString();
+  const staleCutoffIso = new Date(Date.now() - ABANDONED_UPLOAD_MS).toISOString();
+
+  const [ticketsRes, clipboardsRes, staleUploadsRes] = await Promise.all([
+    db.prepare('DELETE FROM vault_tickets WHERE expires_at <= ?').bind(nowIso).run(),
+    db.prepare('DELETE FROM clipboard_drops WHERE expires_at <= ?').bind(nowIso).run(),
+    db
+      .prepare(
+        `SELECT id, file_id, total_chunks, received_chunks
+         FROM vault_uploads
+         WHERE state != 'completed' AND updated_at < ?
+         ORDER BY updated_at ASC
+         LIMIT ?`,
+      )
+      .bind(staleCutoffIso, MAX_ABANDONED_UPLOADS_PER_CLEANUP + 1)
+      .all<{
+        id: string;
+        file_id: string;
+        total_chunks: number;
+        received_chunks: string;
+      }>(),
+  ]);
+
+  const staleRows = staleUploadsRes.results;
+  const hasMoreOrphans = staleRows.length > MAX_ABANDONED_UPLOADS_PER_CLEANUP;
+  const toClean = staleRows.slice(0, MAX_ABANDONED_UPLOADS_PER_CLEANUP);
+
+  const orphanKeys = new Set<string>();
+  for (const row of toClean) {
+    let chunks: number[] = [];
+    try {
+      const parsed = JSON.parse(row.received_chunks);
+      if (Array.isArray(parsed)) {
+        chunks = parsed.filter((n): n is number => Number.isInteger(n) && n >= 0 && n < 4096);
+      }
+    } catch {
+      /* Fallback below */
+    }
+    const total = Math.max(1, Math.min(4096, Number(row.total_chunks) || 1));
+    if (chunks.length === 0 && total <= 64) {
+      for (let i = 0; i < total; i += 1) chunks.push(i);
+    }
+    for (const partIndex of chunks) {
+      try {
+        orphanKeys.add(
+          validateSafeR2Key(`vault/${row.file_id}/part-${partIndex}`, `vault/${row.file_id}/`),
+        );
+      } catch {
+        /* Skip malformed key */
+      }
+    }
+  }
+
+  const keysList = [...orphanKeys];
+  if (keysList.length > 0) {
+    for (let i = 0; i < keysList.length; i += 500) {
+      await costEnv.MEDIA.delete(keysList.slice(i, i + 500));
+    }
+  }
+
+  if (toClean.length > 0) {
+    await db.batch(
+      toClean.map((row) => db.prepare('DELETE FROM vault_uploads WHERE id = ?').bind(row.id)),
+    );
+  }
+
+  const [mediaSizeRow, vaultSizeRow, trashRows] = await Promise.all([
+    db
+      .prepare("SELECT COALESCE(SUM(CAST(json_extract(data, '$.size') AS INTEGER)), 0) AS total FROM media")
+      .first<{ total: number }>(),
+    db.prepare('SELECT COALESCE(SUM(size), 0) AS total FROM vault_files').first<{ total: number }>(),
+    db
+      .prepare("SELECT kind, data FROM admin_trash WHERE kind IN ('media', 'vault_file')")
+      .all<{ kind: TrashKind; data: string }>(),
+  ]);
+
+  let trashBytes = 0;
+  for (const row of trashRows.results) {
+    try {
+      const parsed = JSON.parse(row.data) as Record<string, unknown>;
+      if (row.kind === 'vault_file') {
+        const size = Number(parsed.size ?? 0);
+        if (Number.isFinite(size) && size > 0) trashBytes += size;
+      } else if (typeof parsed.data === 'string') {
+        const media = JSON.parse(parsed.data) as { size?: number };
+        if (typeof media.size === 'number' && Number.isFinite(media.size) && media.size > 0) {
+          trashBytes += media.size;
+        }
+      }
+    } catch {
+      /* Ignore corrupted trash row */
+    }
+  }
+
+  const result: AdminMaintenanceCleanupResult = {
+    expiredTickets: Number(ticketsRes.meta.changes ?? 0),
+    abandonedUploads: toClean.length,
+    orphanR2Objects: keysList.length,
+    expiredClipboards: Number(clipboardsRes.meta.changes ?? 0),
+    reconciledStorageBytes:
+      Number(mediaSizeRow?.total ?? 0) + Number(vaultSizeRow?.total ?? 0) + trashBytes,
+    hasMoreOrphans,
+  };
+
+  return c.json(result);
+});
+
+adminRoutes.get('/clipboard', async (c) => {
+  const db = c.get('costEnv').DB;
+  const nowIso = new Date().toISOString();
+  const rows = await db
+    .prepare(
+      `SELECT code,
+              LENGTH(CAST(content AS BLOB)) AS byte_size,
+              burn_after_read,
+              views,
+              max_views,
+              expires_at,
+              created_at
+       FROM clipboard_drops
+       WHERE expires_at > ? AND views < max_views
+       ORDER BY created_at DESC
+       LIMIT 100`,
+    )
+    .bind(nowIso)
+    .all<{
+      code: string;
+      byte_size: number;
+      burn_after_read: number;
+      views: number;
+      max_views: number;
+      expires_at: string;
+      created_at: string;
+    }>();
+
+  const items: AdminClipboardSummary[] = rows.results.map((r) => ({
+    code: r.code,
+    byteSize: Number(r.byte_size ?? 0),
+    burnAfterRead: Number(r.burn_after_read) === 1,
+    views: Number(r.views ?? 0),
+    maxViews: Number(r.max_views ?? 1),
+    expiresAt: r.expires_at,
+    createdAt: r.created_at,
+  }));
+
+  return c.json({ items });
+});
+
+adminRoutes.delete('/clipboard/:code', async (c) => {
+  const rawCode = (c.req.param('code') || '').trim().toUpperCase();
+  if (!/^[A-Z0-9-]{4,32}$/.test(rawCode)) {
+    throw new ApiError('无效的剪贴板提取码', 400);
+  }
+  const db = c.get('costEnv').DB;
+  const res = await db.prepare('DELETE FROM clipboard_drops WHERE code = ?').bind(rawCode).run();
+  return c.json({ ok: true, code: rawCode, deleted: (res.meta.changes ?? 0) > 0 });
 });

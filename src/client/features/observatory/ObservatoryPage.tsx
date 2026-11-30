@@ -2,8 +2,10 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   Bookmark,
   Calendar,
+  Check,
   Compass,
   ImageDown,
+  Link2,
   Minus,
   Plus,
   RotateCcw,
@@ -19,6 +21,7 @@ import { useRouter } from '../../lib/router';
 import {
   findSkyTargets,
   skyPositionLabel,
+  skyTargets,
   validSkyPosition,
   type SkySettings,
   type SkyState,
@@ -202,7 +205,13 @@ export default function ObservatoryPage() {
 
   const [bookmarks, setBookmarks] = useState<SkyBookmark[]>([]);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [copiedSkyLink, setCopiedSkyLink] = useState(false);
   const [exportingPostcard, setExportingPostcard] = useState(false);
+  const queryTargetId = useMemo(
+    () => new URLSearchParams(search).get('target')?.trim() || '',
+    [search],
+  );
+  const appliedQueryTargetRef = useRef('');
   const [almanacMod, setAlmanacMod] = useState<SkyAlmanacModule | null>(null);
 
   useEffect(() => {
@@ -428,6 +437,26 @@ export default function ObservatoryPage() {
     }
   }, [activeDate, fallback, position, post, session, settings]);
 
+  // Honor ?target=... query param (e.g. from Uranus Ephemeris or CommandPalette) once Stellarium is ready
+  useEffect(() => {
+    if (!queryTargetId || status !== 'ready' || fallback) return;
+    if (appliedQueryTargetRef.current === queryTargetId) return;
+    appliedQueryTargetRef.current = queryTargetId;
+    const known =
+      skyTargets.find(
+        (t) =>
+          t.id.toLowerCase() === queryTargetId.toLowerCase() ||
+          t.english.toLowerCase() === queryTargetId.toLowerCase() ||
+          t.name === queryTargetId,
+      ) ?? null;
+    if (known) {
+      setSelectedTarget(known);
+      post('target', { id: known.id, name: known.name });
+    } else {
+      post('target', { id: queryTargetId, name: queryTargetId });
+    }
+  }, [fallback, post, queryTargetId, status]);
+
   useEffect(() => {
     const onVis = () => {
       if (!fallback) post(document.hidden ? 'pause' : 'resume');
@@ -619,6 +648,37 @@ export default function ObservatoryPage() {
               </span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={async () => {
+              const params = new URLSearchParams({
+                lat: position.lat.toFixed(4),
+                lng: position.lng.toFixed(4),
+                time: activeDate.toISOString(),
+                place: position.name,
+              });
+              if (selectedTarget?.id) {
+                params.set('target', selectedTarget.id);
+              }
+              const url = `${window.location.origin}/observatory?${params.toString()}`;
+              try {
+                await navigator.clipboard?.writeText(url);
+                setCopiedSkyLink(true);
+                window.setTimeout(() => setCopiedSkyLink(false), 2000);
+              } catch {
+                // Ignore clipboard failure
+              }
+            }}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3.5 text-[13px] text-ink transition-colors hover:bg-surface-hover"
+          >
+            {copiedSkyLink ? (
+              <Check className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            ) : (
+              <Link2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+            )}
+            <span>{copiedSkyLink ? '已复制星图链接' : '复制此夜链接'}</span>
+          </button>
 
           <button
             type="button"
@@ -1123,7 +1183,7 @@ export default function ObservatoryPage() {
               </div>
             </button>
 
-            {/* Sunset & Astronomical Twilight End (-18°) */}
+            {/* Sunset, Astronomical Twilight (-18°) & Moonless Dark Window */}
             <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-[14px] border border-hairline bg-page/60 px-4 py-2.5 text-[12.5px]">
               <div className="flex items-center gap-1.5 text-ink-muted">
                 <Sunset className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
@@ -1136,6 +1196,21 @@ export default function ObservatoryPage() {
                 <span>天文入夜 (-18°)</span>
                 <strong className="tabular-nums-mono font-medium text-ink">
                   {almanac.twilight.astronomicalDuskLabel}
+                </strong>
+              </div>
+              <div className="flex items-center gap-1.5 text-ink-muted">
+                <span>无月暗夜</span>
+                <strong
+                  className={[
+                    'tabular-nums-mono font-medium',
+                    almanac.darkWindow.rating === '极佳暗夜'
+                      ? 'text-accent'
+                      : almanac.darkWindow.rating === '强月光干扰'
+                        ? 'text-postmark'
+                        : 'text-ink',
+                  ].join(' ')}
+                >
+                  {almanac.darkWindow.rating} · {almanac.darkWindow.windowLabel}
                 </strong>
               </div>
             </div>

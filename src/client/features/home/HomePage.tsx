@@ -165,6 +165,7 @@ export default function HomePage() {
   const { navigate } = useRouter();
   const { resolved } = useTheme();
   const [ringPaused, setRingPaused] = useState(false);
+  const [ephemerisMode, setEphemerisMode] = useState<'cinematic' | 'real'>('cinematic');
   const [sceneReady, setSceneReady] = useState(false);
   const [viewModified, setViewModified] = useState(false);
   const [resetViewTick, setResetViewTick] = useState(0);
@@ -407,6 +408,7 @@ export default function HomePage() {
         <Suspense fallback={null}>
           <StarRingCanvas
             paused={ringPaused}
+            ephemerisMode={ephemerisMode}
             theme={resolved}
             resetViewTick={resetViewTick}
             onViewModifiedChange={setViewModified}
@@ -416,7 +418,7 @@ export default function HomePage() {
         </Suspense>
         <SolarSystemLoader ready={sceneReady} />
 
-        <div className="absolute top-3.5 right-4 z-20 flex items-center gap-2 sm:right-7">
+        <div className="absolute top-3.5 right-4 z-20 flex flex-wrap items-center justify-end gap-2 sm:right-7">
           {viewModified && (
             <button
               type="button"
@@ -428,6 +430,22 @@ export default function HomePage() {
               <span>复位视角</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() =>
+              setEphemerisMode((prev) => (prev === 'cinematic' ? 'real' : 'cinematic'))
+            }
+            aria-pressed={ephemerisMode === 'real'}
+            aria-label="切换太阳系真实天象历元与剧场漫游"
+            className={[
+              'inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium backdrop-blur-md transition-colors',
+              ephemerisMode === 'real'
+                ? 'border-[#8ab4f8]/50 bg-[#1a2742]/70 text-[#d8e7ff]'
+                : 'border-white/15 bg-[#101420]/42 text-[#e3e3e3]/88 hover:border-white/28 hover:bg-[#101420]/62 hover:text-white',
+            ].join(' ')}
+          >
+            <span>{ephemerisMode === 'real' ? '真实天象' : '剧场漫游'}</span>
+          </button>
           <button
             type="button"
             onClick={() => setRingPaused((prev) => !prev)}
@@ -456,15 +474,24 @@ export default function HomePage() {
           </div>
         </div>
 
-        {/* Keyboard & screen-reader accessible portal links synced with SOLAR_PLANETS */}
-        <nav aria-label="太阳系行星快捷入口" className="sr-only">
+        {/* Accessible & touch-friendly compact 8-planet quick dock on hero bottom-right (desktop) / subtle strip */}
+        <nav
+          aria-label="太阳系行星快捷入口"
+          className="absolute right-4 bottom-[66px] z-20 hidden max-w-[460px] flex-wrap justify-end gap-1.5 sm:right-7 sm:bottom-8 md:flex"
+        >
           {SOLAR_PLANETS.map((planet) => (
             <a
               key={planet.id}
               href={planet.portal.href}
               onClick={handleLink(planet.portal.href)}
+              className="inline-flex min-h-[28px] items-center gap-1.5 rounded-full border border-white/12 bg-[#101420]/45 px-2.5 text-[11.5px] text-white/78 no-underline backdrop-blur-md transition-colors hover:border-white/30 hover:bg-[#101420]/75 hover:text-white"
             >
-              {planet.nameZh} · {planet.portal.label}
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: planet.warpTint }}
+              />
+              <span>{planet.nameZh}</span>
             </a>
           ))}
         </nav>

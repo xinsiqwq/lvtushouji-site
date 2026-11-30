@@ -4,6 +4,7 @@ import {
   Body,
   C_AUDAY,
   Ecliptic,
+  Elongation,
   Equator,
   GeoVector,
   HelioVector,
@@ -11,8 +12,11 @@ import {
   KM_PER_AU,
   Observer,
   PlanetOrbitalPeriod,
+  SearchHourAngle,
+  SearchMaxElongation,
   SearchPlanetApsis,
   SearchRelativeLongitude,
+  SearchRiseSet,
 } from 'astronomy-engine';
 import { ArrowLeft, ArrowUpRight, Compass, Orbit } from 'lucide-react';
 import { formatDay } from '../../../shared/dates';
@@ -133,10 +137,41 @@ type LiveTelemetry = {
 type AlmanacEvents = {
   synodicLabel: string;
   synodicDate: string | null;
+  synodicCountdownDays: number | null;
   apsisLabel: string;
   apsisDate: string | null;
   apsisDistAu: number | null;
+  riseLabel: string;
+  transitLabel: string;
+  setLabel: string;
+  elongationDeg: number | null;
 };
+
+type OrbitalNode = {
+  id: PlanetId;
+  nameZh: string;
+  color: string;
+  orbitPx: number;
+  x: number;
+  y: number;
+  angleRad: number;
+};
+
+const LOG_ORBIT_PX: Record<PlanetId, number> = {
+  mercury: 32,
+  venus: 48,
+  earth: 66,
+  mars: 84,
+  jupiter: 112,
+  saturn: 136,
+  uranus: 158,
+  neptune: 178,
+};
+
+function formatLocalHHMM(date: Date | null): string {
+  if (!date || !Number.isFinite(date.getTime())) return '—';
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
 
 function formatRa(hours: number): string {
   const normalized = ((hours % 24) + 24) % 24;
@@ -244,18 +279,59 @@ function computeLiveTelemetry(planet: SolarPlanetSpec, now: Date): LiveTelemetry
 function computeAlmanacEvents(planet: SolarPlanetSpec, dayIso: string): AlmanacEvents {
   const body = PLANET_BODY_MAP[planet.id];
   const anchor = new Date(`${dayIso}T00:00:00Z`);
+  const localDayStart = new Date();
+  localDayStart.setHours(0, 0, 0, 0);
+  const observer = new Observer(39.9042, 116.4074, 0);
   const isInferior = body === Body.Mercury || body === Body.Venus;
   let synodicDate: string | null = null;
+  let synodicCountdownDays: number | null = null;
+  let synodicLabel = body === Body.Earth ? '回归周期' : isInferior ? '下次最大距角' : '下次冲日';
   let apsisLabel = '下次拱点';
   let apsisDate: string | null = null;
   let apsisDistAu: number | null = null;
+  let riseLabel = '—';
+  let transitLabel = '—';
+  let setLabel = '—';
+  let elongationDeg: number | null = null;
 
   if (body !== Body.Earth) {
     try {
-      const eventTime = SearchRelativeLongitude(body, 0, anchor);
-      synodicDate = formatDay(eventTime.date.toISOString());
+      const elong = Elongation(body, new Date());
+      elongationDeg = elong.elongation;
+    } catch {
+      elongationDeg = null;
+    }
+
+    try {
+      if (isInferior) {
+        const maxElong = SearchMaxElongation(body, anchor);
+        synodicDate = formatDay(maxElong.time.date.toISOString());
+        synodicCountdownDays = Math.max(
+          0,
+          Math.ceil((maxElong.time.date.getTime() - Date.now()) / 86_400_000),
+        );
+        synodicLabel = maxElong.visibility === 'evening' ? '下次东大距' : '下次西大距';
+      } else {
+        const eventTime = SearchRelativeLongitude(body, 0, anchor);
+        synodicDate = formatDay(eventTime.date.toISOString());
+        synodicCountdownDays = Math.max(
+          0,
+          Math.ceil((eventTime.date.getTime() - Date.now()) / 86_400_000),
+        );
+      }
     } catch {
       synodicDate = null;
+    }
+
+    try {
+      const rise = SearchRiseSet(body, observer, +1, localDayStart, 1);
+      const set = SearchRiseSet(body, observer, -1, localDayStart, 1);
+      const transit = SearchHourAngle(body, observer, 0, localDayStart, +1);
+      riseLabel = formatLocalHHMM(rise?.date ?? null);
+      transitLabel = formatLocalHHMM(transit?.time.date ?? null);
+      setLabel = formatLocalHHMM(set?.date ?? null);
+    } catch {
+      // Polar or edge case fallback
     }
   }
 
@@ -269,12 +345,37 @@ function computeAlmanacEvents(planet: SolarPlanetSpec, dayIso: string): AlmanacE
   }
 
   return {
-    synodicLabel: body === Body.Earth ? '回归周期' : isInferior ? '下次下合日' : '下次冲日',
+    synodicLabel,
     synodicDate,
+    synodicCountdownDays,
     apsisLabel,
     apsisDate,
     apsisDistAu,
+    riseLabel,
+    transitLabel,
+    setLabel,
+    elongationDeg,
   };
+}
+
+function computeSolarOrbitalNodes(date: Date): OrbitalNode[] {
+  const cx = 200;
+  const cy = 200;
+  return SOLAR_PLANETS.map((p) => {
+    const body = PLANET_BODY_MAP[p.id];
+    const v = HelioVector(body, date);
+    const angleRad = Math.atan2(v.y, v.x);
+    const r = LOG_ORBIT_PX[p.id];
+    return {
+      id: p.id,
+      nameZh: p.nameZh,
+      color: p.warpTint,
+      orbitPx: r,
+      x: cx + Math.cos(angleRad) * r,
+      y: cy - Math.sin(angleRad) * r,
+      angleRad,
+    };
+  });
 }
 
 export default function PlanetComingSoonPage({ slug }: PlanetComingSoonPageProps) {
@@ -304,6 +405,12 @@ export default function PlanetComingSoonPage({ slug }: PlanetComingSoonPageProps
   const almanac = useMemo(
     () => (planet ? computeAlmanacEvents(planet, dayIso) : null),
     [planet, dayIso],
+  );
+
+  const orbitalNodes = useMemo(
+    () => computeSolarOrbitalNodes(now),
+    // Recompute SVG positions once per minute (minute bucket)
+    [Math.floor(now.getTime() / 60_000)],
   );
 
   const handleSpaLink = (href: string) => (event: MouseEvent<HTMLAnchorElement>) => {
@@ -399,6 +506,185 @@ export default function PlanetComingSoonPage({ slug }: PlanetComingSoonPageProps
             {editorial.vignette}
           </p>
         </section>
+
+        {/* Interactive Top-Down Real-Time Solar System Orbital Diagram */}
+        {(() => {
+          const earthNode = orbitalNodes.find((n) => n.id === 'earth');
+          const targetNode = orbitalNodes.find((n) => n.id === planet.id);
+          const observatoryLockHref =
+            planet.id === 'earth'
+              ? '/observatory'
+              : `/observatory?target=${encodeURIComponent(`NAME ${planet.nameEn}`)}`;
+          return (
+            <section
+              aria-label="太阳系实时日心轨道俯视图"
+              className="mt-6 grid grid-cols-1 gap-6 rounded-[28px] border border-hairline bg-surface p-5 sm:p-7 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)] lg:items-center"
+            >
+              <div className="deep-space mx-auto w-full max-w-[380px] overflow-hidden rounded-[22px] border border-hairline p-3">
+                <svg
+                  viewBox="0 0 400 400"
+                  role="img"
+                  aria-label={`太阳系八大行星实时轨道俯视图，当前高亮${planet.nameZh}`}
+                  className="block h-auto w-full"
+                >
+                  <defs>
+                    <radialGradient id="ephem-sun-glow">
+                      <stop offset="0%" stopColor="#ffe7a8" stopOpacity="1" />
+                      <stop offset="45%" stopColor="#f5b856" stopOpacity="0.65" />
+                      <stop offset="100%" stopColor="#f5b856" stopOpacity="0" />
+                    </radialGradient>
+                  </defs>
+                  {/* Concentric log-scaled orbits */}
+                  {orbitalNodes.map((node) => {
+                    const isFocus = node.id === planet.id;
+                    return (
+                      <circle
+                        key={`orbit-${node.id}`}
+                        cx={200}
+                        cy={200}
+                        r={node.orbitPx}
+                        fill="none"
+                        stroke={isFocus ? node.color : 'rgba(227,227,227,0.14)'}
+                        strokeWidth={isFocus ? 1.5 : 0.85}
+                        strokeDasharray={isFocus ? undefined : '2 4'}
+                      />
+                    );
+                  })}
+
+                  {/* Sun-Earth-Target geometry vectors */}
+                  {earthNode && targetNode && planet.id !== 'earth' && (
+                    <>
+                      <line
+                        x1={200}
+                        y1={200}
+                        x2={earthNode.x}
+                        y2={earthNode.y}
+                        stroke="rgba(79,146,242,0.45)"
+                        strokeWidth="1"
+                        strokeDasharray="3 3"
+                      />
+                      <line
+                        x1={earthNode.x}
+                        y1={earthNode.y}
+                        x2={targetNode.x}
+                        y2={targetNode.y}
+                        stroke={targetNode.color}
+                        strokeWidth="1.4"
+                        strokeOpacity="0.85"
+                      />
+                    </>
+                  )}
+
+                  {/* Sun */}
+                  <circle cx={200} cy={200} r={18} fill="url(#ephem-sun-glow)" />
+                  <circle cx={200} cy={200} r={6} fill="#fff3c4" />
+
+                  {/* Clickable planets */}
+                  {orbitalNodes.map((node) => {
+                    const isFocus = node.id === planet.id;
+                    return (
+                      <g
+                        key={node.id}
+                        onClick={() => navigate(`/explore/${node.id}`)}
+                        className="cursor-pointer"
+                      >
+                        {isFocus && (
+                          <circle
+                            cx={node.x}
+                            cy={node.y}
+                            r={11}
+                            fill="none"
+                            stroke={node.color}
+                            strokeWidth="1.2"
+                            strokeOpacity="0.7"
+                          />
+                        )}
+                        <circle
+                          cx={node.x}
+                          cy={node.y}
+                          r={isFocus ? 5.5 : node.id === 'earth' ? 4.2 : 3.4}
+                          fill={node.color}
+                        />
+                        <circle cx={node.x} cy={node.y} r={12} fill="transparent" />
+                        {(isFocus || node.id === 'earth') && (
+                          <text
+                            x={node.x + (node.x > 200 ? 9 : -9)}
+                            y={node.y + 4}
+                            textAnchor={node.x > 200 ? 'start' : 'end'}
+                            fill={isFocus ? '#f1f3f4' : '#8ab4f8'}
+                            fontSize="11"
+                          >
+                            {node.nameZh}
+                          </text>
+                        )}
+                        <title>{node.nameZh}（点击切换星历）</title>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <h2 className="m-0 text-[18px] font-medium text-ink">
+                    日心轨道几何 · 今夜观测窗口
+                  </h2>
+                  <p className="mt-1.5 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
+                    点击左侧俯视图任意行星可实时切换星历。连线示意此刻地球至{planet.nameZh}的光行路径与日地距角（对数比例轨道）。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  <div className="rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
+                    <div className="text-[11.5px] text-ink-muted">今日升起</div>
+                    <div className="tabular-nums-mono mt-0.5 text-[15px] font-medium text-ink">
+                      {almanac?.riseLabel || '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
+                    <div className="text-[11.5px] text-ink-muted">今日中天</div>
+                    <div className="tabular-nums-mono mt-0.5 text-[15px] font-medium text-ink">
+                      {almanac?.transitLabel || '—'}
+                    </div>
+                  </div>
+                  <div className="rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
+                    <div className="text-[11.5px] text-ink-muted">今日落下</div>
+                    <div className="tabular-nums-mono mt-0.5 text-[15px] font-medium text-ink">
+                      {almanac?.setLabel || '—'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-[12.5px] text-ink-muted">
+                  {almanac?.elongationDeg !== null && almanac?.elongationDeg !== undefined && (
+                    <span className="tabular-nums-mono rounded-full border border-hairline bg-paper px-3 py-1 text-ink">
+                      当前距角 {almanac.elongationDeg.toFixed(1)}°
+                    </span>
+                  )}
+                  {almanac?.synodicDate && almanac.synodicCountdownDays !== null && (
+                    <span className="tabular-nums-mono rounded-full border border-hairline bg-paper px-3 py-1 text-postmark">
+                      {almanac.synodicLabel} {almanac.synodicDate}（还有 {almanac.synodicCountdownDays} 天）
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <a
+                    href={observatoryLockHref}
+                    onClick={handleSpaLink(observatoryLockHref)}
+                    {...magneticHandlers}
+                    className="pill-cta-primary min-h-[40px] px-5 text-[13.5px]"
+                  >
+                    <Compass className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {planet.id === 'earth' ? '前往观星台' : `在观星台锁定${planet.nameZh}`}
+                    </span>
+                  </a>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* Live Telemetry Ephemeris Sheet */}
         <section

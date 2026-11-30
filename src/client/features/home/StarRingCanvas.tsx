@@ -13,6 +13,7 @@ import {
   Vec3,
 } from 'ogl';
 import type { ResolvedScheme } from '../../lib/theme';
+import { computeRealHeliocentricAngles } from './solar-ephemeris-lite';
 import {
   SOLAR_PLANETS,
   computePlanetPosition,
@@ -22,6 +23,7 @@ import {
 
 type StarRingCanvasProps = {
   paused: boolean;
+  ephemerisMode?: 'cinematic' | 'real';
   theme?: ResolvedScheme;
   resetViewTick?: number;
   onViewModifiedChange?: (modified: boolean) => void;
@@ -1395,6 +1397,7 @@ function StaticOpticalBackdrop({ onNavigatePlanet }: { onNavigatePlanet: (planet
 /** Photorealistic interactive 3D Solar System (OGL WebGL, depth-tested 8 planets, rings, shadows & dive-warp). */
 export default function StarRingCanvas({
   paused,
+  ephemerisMode = 'cinematic',
   resetViewTick = 0,
   onViewModifiedChange,
   onNavigatePlanet,
@@ -1412,6 +1415,8 @@ export default function StarRingCanvas({
   const warpVeilRef = useRef<HTMLDivElement>(null);
 
   const pausedRef = useRef(paused);
+  const ephemerisModeRef = useRef<'cinematic' | 'real'>(ephemerisMode);
+  const realAnglesRef = useRef(computeRealHeliocentricAngles());
   const navigateRef = useRef(onNavigatePlanet);
   const onReadyRef = useRef(onReady);
   const onViewModifiedRef = useRef(onViewModifiedChange);
@@ -1433,6 +1438,10 @@ export default function StarRingCanvas({
 
   const controlsRef = useRef<{ syncLoop: () => void; resetView: () => void } | null>(null);
   pausedRef.current = paused;
+  ephemerisModeRef.current = ephemerisMode;
+  if (ephemerisMode === 'real') {
+    realAnglesRef.current = computeRealHeliocentricAngles();
+  }
 
   useEffect(() => {
     if (resetViewTick > 0) {
@@ -2258,8 +2267,14 @@ export default function StarRingCanvas({
 
     const updateBodiesAtElapsed = (t: number) => {
       sunMesh.rotation.y = t * 0.04;
+      const isReal = ephemerisModeRef.current === 'real';
+      const realAngles = realAnglesRef.current;
       for (const item of planetRuntimes) {
-        computePlanetPosition(item.spec, t, item.orbitNode.position);
+        if (isReal) {
+          evaluateOrbitPoint(item.spec, realAngles[item.spec.id], item.orbitNode.position);
+        } else {
+          computePlanetPosition(item.spec, t, item.orbitNode.position);
+        }
         const initLon = initialSpinLon[item.spec.id] ?? 0;
         item.spinMesh.rotation.y = initLon + t * item.spec.spinSpeed;
         if (item.moonPivot) {

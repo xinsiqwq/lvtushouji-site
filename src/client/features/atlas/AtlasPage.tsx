@@ -1,5 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Compass, Lock, Pause, Play, Route } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  Download,
+  Link2,
+  Lock,
+  Pause,
+  Play,
+  Route,
+  Sunrise,
+} from 'lucide-react';
 import { formatDay } from '../../../shared/dates';
 import type { Journey, Library, Media, Stop } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
@@ -7,6 +19,7 @@ import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDia
 import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { useRouter } from '../../lib/router';
 import { useTheme } from '../../lib/theme';
+import { buildJourneyGeoJson, buildJourneyGpx, downloadTextFile } from './route-export';
 
 const AtlasMap = lazy(() => import('./AtlasMap'));
 
@@ -46,6 +59,21 @@ function buildObservatoryHref(stop: Stop, media?: Media): string | null {
   return `/observatory?${params.toString()}`;
 }
 
+function buildTwilightHref(stop: Stop, media?: Media): string | null {
+  if (!Number.isFinite(stop.lat) || !Number.isFinite(stop.lng)) return null;
+  const rawDate = (media?.takenAt || stop.date || '').slice(0, 10);
+  const params = new URLSearchParams({
+    tool: 'twilight',
+    lat: stop.lat.toFixed(4),
+    lng: stop.lng.toFixed(4),
+    place: stop.name,
+  });
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+    params.set('date', rawDate);
+  }
+  return `/toolkit?${params.toString()}`;
+}
+
 function formatExifSummary(media?: Media): string {
   if (!media?.exif) return '';
   const { model, focalLength, aperture, shutter, iso } = media.exif;
@@ -80,6 +108,7 @@ export default function AtlasPage() {
   const [isMobile, setIsMobile] = useState(false);
   const [footprintsToggle, setFootprintsToggle] = useState<boolean | null>(null);
   const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({});
+  const [copiedStopId, setCopiedStopId] = useState<string | null>(null);
 
   const [darkroomIndex, setDarkroomIndex] = useState<number | null>(null);
   const [returnFocusEl, setReturnFocusEl] = useState<HTMLElement | null>(null);
@@ -391,8 +420,44 @@ export default function AtlasPage() {
             </button>
           )}
 
-          {stops.length > 0 && (
-            <div className="flex items-center gap-2">
+          {stops.length > 0 && activeJourney && (
+            <div className="flex flex-wrap items-center gap-2">
+              {!(isMobile && drawerOpen) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const safeName = (activeJourney.title || activeJourney.id).replace(/[\\/:*?"<>|]/g, '_');
+                      downloadTextFile(
+                        `${safeName}.gpx`,
+                        buildJourneyGpx(activeJourney),
+                        'application/gpx+xml;charset=utf-8',
+                      );
+                    }}
+                    title="导出 GPX 1.1 轨迹文件"
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12.5px] text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>GPX</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const safeName = (activeJourney.title || activeJourney.id).replace(/[\\/:*?"<>|]/g, '_');
+                      downloadTextFile(
+                        `${safeName}.geojson`,
+                        buildJourneyGeoJson(activeJourney),
+                        'application/geo+json;charset=utf-8',
+                      );
+                    }}
+                    title="导出 GeoJSON 路线集合"
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12.5px] text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>GeoJSON</span>
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 disabled={stops.length <= 1}
@@ -593,6 +658,16 @@ export default function AtlasPage() {
                 const primaryMedia = stop.mediaIds.map((mid) => mediaById.get(mid)).find(Boolean);
                 const exifText = formatExifSummary(primaryMedia);
                 const skyHref = buildObservatoryHref(stop, primaryMedia);
+                const twilightHref = buildTwilightHref(stop, primaryMedia);
+                const prevStop = index > 0 ? stops[index - 1] : null;
+                const segmentKm =
+                  prevStop &&
+                  Number.isFinite(prevStop.lat) &&
+                  Number.isFinite(prevStop.lng) &&
+                  Number.isFinite(stop.lat) &&
+                  Number.isFinite(stop.lng)
+                    ? Math.round(haversineKm(prevStop.lat, prevStop.lng, stop.lat, stop.lng))
+                    : 0;
                 const displayDate = formatDay(primaryMedia?.takenAt || stop.date);
                 const compactMobile = isMobile && drawerOpen;
 
@@ -632,8 +707,18 @@ export default function AtlasPage() {
                               {stop.name}
                             </h2>
                             {stop.region && !compactMobile && (
-                              <span className="mt-0.5 block text-[12.5px] text-ink-muted">
-                                {stop.region}
+                              <span className="mt-0.5 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-muted">
+                                <span>{stop.region}</span>
+                                {segmentKm > 0 && (
+                                  <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2 py-0 text-[11px] text-postmark">
+                                    距上一站 +{segmentKm.toLocaleString('en-US')} km
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                            {!stop.region && !compactMobile && segmentKm > 0 && (
+                              <span className="tabular-nums-mono mt-1 inline-block rounded-full border border-hairline bg-surface px-2 py-0 text-[11px] text-postmark">
+                                距上一站 +{segmentKm.toLocaleString('en-US')} km
                               </span>
                             )}
                           </div>
@@ -705,23 +790,63 @@ export default function AtlasPage() {
                             )}
                           </div>
 
-                          {skyHref && (
-                            <a
-                              href={skyHref}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                event.preventDefault();
-                                navigate(skyHref);
-                              }}
-                              className={[
-                                'inline-flex items-center gap-1 rounded-full bg-surface font-medium text-accent no-underline transition-colors hover:bg-surface-hover',
-                                compactMobile ? 'min-h-[26px] px-2.5 text-[11px]' : 'min-h-[34px] gap-1.5 px-3 text-[12.5px]',
-                              ].join(' ')}
-                            >
-                              <Compass className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>回望此地当夜星空</span>
-                            </a>
-                          )}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {skyHref && (
+                              <a
+                                href={skyHref}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  event.preventDefault();
+                                  navigate(skyHref);
+                                }}
+                                className={[
+                                  'inline-flex items-center gap-1 rounded-full bg-surface font-medium text-accent no-underline transition-colors hover:bg-surface-hover',
+                                  compactMobile ? 'min-h-[26px] px-2.5 text-[11px]' : 'min-h-[32px] gap-1.5 px-3 text-[12px]',
+                                ].join(' ')}
+                              >
+                                <Compass className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>当夜星空</span>
+                              </a>
+                            )}
+                            {!compactMobile && twilightHref && (
+                              <a
+                                href={twilightHref}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  event.preventDefault();
+                                  navigate(twilightHref);
+                                }}
+                                className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[12px] text-ink-muted no-underline transition-colors hover:bg-surface-hover hover:text-ink"
+                              >
+                                <Sunrise className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
+                                <span>晨昏罗盘</span>
+                              </a>
+                            )}
+                            {!compactMobile && activeJourney && (
+                              <button
+                                type="button"
+                                onClick={async (event) => {
+                                  event.stopPropagation();
+                                  const url = `${window.location.origin}/atlas?journey=${encodeURIComponent(activeJourney.id)}&stop=${encodeURIComponent(stop.id)}`;
+                                  try {
+                                    await navigator.clipboard?.writeText(url);
+                                    setCopiedStopId(stop.id);
+                                    window.setTimeout(() => setCopiedStopId((cur) => (cur === stop.id ? null : cur)), 1800);
+                                  } catch {
+                                    // Ignore clipboard failure
+                                  }
+                                }}
+                                className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[12px] text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
+                              >
+                                {copiedStopId === stop.id ? (
+                                  <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+                                ) : (
+                                  <Link2 className="h-3 w-3" aria-hidden="true" />
+                                )}
+                                <span>{copiedStopId === stop.id ? '已复制' : '复制链接'}</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
 

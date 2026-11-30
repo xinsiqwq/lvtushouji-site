@@ -76,6 +76,7 @@ export function VaultAdminPanel({
   const [customPasscode, setCustomPasscode] = useState('');
   const [note, setNote] = useState('');
   const [copiedSlip, setCopiedSlip] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
   const [trashingId, setTrashingId] = useState<string | null>(null);
   const [confirmTrashId, setConfirmTrashId] = useState<string | null>(null);
   const [latestIssued, setLatestIssued] = useState<{
@@ -417,7 +418,7 @@ export function VaultAdminPanel({
               <div className="tabular-nums-mono mt-1.5 break-all text-[12px] text-ink-muted">
                 {directClaimUrl}
               </div>
-              <div className="mt-3">
+              <div className="mt-3 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => void handleCopyClaimSlip()}
@@ -429,6 +430,25 @@ export function VaultAdminPanel({
                     <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
                   <span>{copiedSlip ? '已复制取件签条' : '复制取件签条'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const ok = await copyClaimSlipText(directClaimUrl);
+                    if (ok) {
+                      setCopiedUrl(true);
+                      onStatus('已复制密匣直达链接。');
+                      window.setTimeout(() => setCopiedUrl(false), 2200);
+                    }
+                  }}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3.5 text-[12.5px] font-medium text-accent hover:bg-surface-hover"
+                >
+                  {copiedUrl ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{copiedUrl ? '已复制直链' : '复制直链'}</span>
                 </button>
               </div>
             </div>
