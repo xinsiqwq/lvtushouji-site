@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import {
   generateRoomCode,
+  isValidArenaGameMode,
+  normalizeArenaGameMode,
   normalizeRoomCode,
   sanitizeArenaPlayerName,
   sanitizeRoomName,
@@ -97,8 +99,59 @@ const DEFAULT_STUN_SERVERS: ArenaIceServer[] = [
 const ICE_TURN_TTL_SEC = 3600;
 const ICE_CACHE_TTL_MS = 10 * 60 * 1000;
 const LOBBY_SWEEP_INTERVAL_MS = 60 * 1000;
+const ROOMS_CACHE_TTL_MS = 3_000;
+const WS_UPGRADE_WINDOW_MS = 60_000;
+const WS_UPGRADE_MAX_PER_IP = 60;
+const WS_UPGRADE_MAX_TRACKED_IPS = 2048;
+
 let cachedTurnIce: { expiresAt: number; servers: ArenaIceServer[] } | null = null;
 let lastLobbySweepAt = 0;
+const roomsListCache = new WeakMap<
+  D1Database,
+  { expiresAt: number; payload: ArenaRoomsListResponse }
+>();
+const wsUpgradeByIp = new Map<string, number[]>();
+
+function invalidateRoomsCache(db: D1Database): void {
+  roomsListCache.delete(db);
+}
+
+function checkWsUpgradeRateLimit(ip: string, now = Date.now()): boolean {
+  const cutoff = now - WS_UPGRADE_WINDOW_MS;
+  const existing = wsUpgradeByIp.get(ip);
+  let timestamps: number[];
+  if (existing) {
+    let keepFrom = 0;
+    while (keepFrom < existing.length && existing[keepFrom]! <= cutoff) {
+      keepFrom += 1;
+    }
+    timestamps = keepFrom > 0 ? existing.slice(keepFrom) : existing;
+  } else {
+    timestamps = [];
+  }
+
+  if (timestamps.length >= WS_UPGRADE_MAX_PER_IP) {
+    wsUpgradeByIp.set(ip, timestamps);
+    return false;
+  }
+
+  timestamps.push(now);
+  wsUpgradeByIp.set(ip, timestamps);
+
+  if (wsUpgradeByIp.size > WS_UPGRADE_MAX_TRACKED_IPS) {
+    for (const [key, list] of wsUpgradeByIp) {
+      if (list.length === 0 || list[list.length - 1]! <= cutoff) {
+        wsUpgradeByIp.delete(key);
+      }
+    }
+    while (wsUpgradeByIp.size > WS_UPGRADE_MAX_TRACKED_IPS) {
+      const oldestKey = wsUpgradeByIp.keys().next().value;
+      if (oldestKey === undefined) break;
+      wsUpgradeByIp.delete(oldestKey);
+    }
+  }
+  return true;
+}
 
 function parseRegionHint(raw: unknown): ArenaRegionHint {
   if (raw === undefined || raw === null || raw === '') return 'apac';
@@ -110,10 +163,13 @@ function parseRegionHint(raw: unknown): ArenaRegionHint {
 
 function parseMode(raw: unknown, fallback: ArenaGameMode = 'elimination'): ArenaGameMode {
   if (raw === undefined || raw === null) return fallback;
-  if (raw === 'elimination' || raw === 'deathmatch' || raw === 'armsrace' || raw === 'retake') {
+  if (isValidArenaGameMode(raw)) {
     return raw;
   }
-  throw new ApiError('对局模式必须为 elimination、deathmatch、armsrace 或 retake', 400);
+  throw new ApiError(
+    '对局模式必须为 elimination、deathmatch、armsrace、retake、wingman 或 ffa',
+    400,
+  );
 }
 
 function parseMapId(raw: unknown, fallback: ArenaMapId = 'dust'): ArenaMapId {
@@ -125,7 +181,7 @@ function parseMapId(raw: unknown, fallback: ArenaMapId = 'dust'): ArenaMapId {
 }
 
 function normalizeModeFromRow(raw: string): ArenaGameMode {
-  return raw === 'deathmatch' || raw === 'armsrace' || raw === 'retake' ? raw : 'elimination';
+  return normalizeArenaGameMode(raw, 'elimination');
 }
 
 function normalizeMapIdFromRow(raw: string | undefined): ArenaMapId {
@@ -255,17 +311,28 @@ arenaRoutes.get('/api/arena/ice', async (c) => {
   const turnKeyId = costEnv.CF_TURN_KEY_ID?.trim();
   const turnToken = costEnv.CF_TURN_API_TOKEN?.trim();
   const roomCode = normalizeRoomCode(c.req.query('room'));
+  const suppliedTurnToken = (c.req.query('token') || '').trim();
 
-  // Only issue billable TURN relay credentials when bound to an existing active room
+  // Only issue billable TURN relay credentials when verified via the room DO's per-room turnToken
   let roomAuthorizedForTurn = false;
-  if (turnKeyId && turnToken && roomCode) {
-    const staleCutoff = new Date(Date.now() - STALE_LOBBY_MS).toISOString();
-    const lobby = await costEnv.DB.prepare(
-      'SELECT code FROM arena_lobbies WHERE code = ? AND updated_at > ?',
-    )
-      .bind(roomCode, staleCutoff)
-      .first<{ code: string }>();
-    roomAuthorizedForTurn = Boolean(lobby);
+  if (
+    turnKeyId &&
+    turnToken &&
+    roomCode &&
+    suppliedTurnToken.length >= 16 &&
+    suppliedTurnToken.length <= 128
+  ) {
+    try {
+      const verifyStub = costEnv.ARENA_ROOM.getByName(`room:${roomCode}`);
+      const verifyRes = await verifyStub.fetch('https://arena.internal/verify-turn', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: suppliedTurnToken }),
+      });
+      roomAuthorizedForTurn = verifyRes.ok;
+    } catch {
+      roomAuthorizedForTurn = false;
+    }
   }
 
   if (turnKeyId && turnToken && roomAuthorizedForTurn) {
@@ -330,6 +397,11 @@ arenaRoutes.get('/api/arena/ice', async (c) => {
 arenaRoutes.get('/api/arena/rooms', async (c) => {
   const db = c.get('costEnv').DB;
   const now = Date.now();
+  const cached = roomsListCache.get(db);
+  if (cached && now < cached.expiresAt) {
+    return c.json(cached.payload);
+  }
+
   const staleCutoff = new Date(now - STALE_LOBBY_MS).toISOString();
   const emptyCutoff = new Date(now - STALE_EMPTY_LOBBY_MS).toISOString();
 
@@ -361,6 +433,7 @@ arenaRoutes.get('/api/arena/rooms', async (c) => {
     rooms,
     totalPublic: rooms.length,
   };
+  roomsListCache.set(db, { expiresAt: now + ROOMS_CACHE_TTL_MS, payload: response });
   return c.json(response);
 });
 
@@ -448,6 +521,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     throw new ApiError('生成房间码冲突，请稍后重试', 503);
   }
 
+  invalidateRoomsCache(costEnv.DB);
   const response: ArenaCreateRoomResponse = {
     code: roomCode,
     room: createdRoom,
@@ -480,6 +554,9 @@ arenaRoutes.get('/api/arena/ws', async (c) => {
 
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+  if (!checkWsUpgradeRateLimit(ctx.address)) {
+    return c.json({ error: 'WebSocket 连接过于频繁，请稍后再试' }, 429);
+  }
   const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
 
   const forwardUrl = new URL('https://arena.internal/ws');
@@ -698,6 +775,7 @@ arenaRoutes.delete('/api/admin/arena/rooms/:code', async (c) => {
   const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
   await stub.fetch('https://arena.internal/destroy', { method: 'POST' });
   await deleteArenaLobbyRow(costEnv.DB, code);
+  invalidateRoomsCache(costEnv.DB);
   return c.json({ ok: true, code });
 });
 

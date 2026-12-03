@@ -1091,6 +1091,7 @@ export async function finishCloudResponse(
     (methodUpper === 'GET' || methodUpper === 'HEAD') &&
     (path.startsWith('/api/security') ||
       path === '/api/admin/cloudflare/status' ||
+      path === '/api/arena/rooms' ||
       path.startsWith('/api/files/') ||
       path.startsWith('/api/atlas/tiles/')) &&
     result.status < 400 &&

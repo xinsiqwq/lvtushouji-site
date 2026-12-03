@@ -20,6 +20,7 @@ import {
   ChevronDown,
   Crosshair,
   Disc,
+  Eye,
   Flag,
   Flame,
   Gamepad2,
@@ -33,6 +34,7 @@ import {
   Swords,
   Target,
   Trophy,
+  Users,
   Volume2,
   VolumeX,
   Waypoints,
@@ -127,6 +129,10 @@ function formatArenaModeLabel(mode: ArenaGameMode): string {
       return '军备竞赛';
     case 'retake':
       return '残局回防';
+    case 'wingman':
+      return '2v2 搭档';
+    case 'ffa':
+      return '自由混战';
     default:
       return '5v5 爆破竞技';
   }
@@ -655,12 +661,12 @@ export default function ArcadePage() {
                       color: '#c96a48',
                     }}
                   >
-                    v3.1 · 经典运输船
+                    v4.0 · 全面进化
                   </span>
                 </div>
 
                 <p className="font-editorial-serif mt-3 mb-0 max-w-[820px] text-[14.5px] leading-relaxed text-ink-muted">
-                  五大程序化 PBR 战术战场（炽沙小镇 / 极地科研站 / 黄昏货运港 / 火星「赤岩前哨」/ 经典 CF「运输船」），全面升级枪械后坐力、持枪动态回馈、爆头打击感与行走视角律动；收录 FAMAS、AK-47、M4A1-S、AWP 与蝴蝶/爪子刀等 17 款主战武器 × 9 款 3D 武器皮肤、StatTrak 生涯击杀计数、燃烧弹（烟雾弹可灭火）、Z 键 3D 战术标点与第一人称观战；畅玩 5v5 爆破竞技、团队死斗、军备竞赛、残局回防与靶场 2.0，并支持 Cloudflare Durable Objects 6 位房号 64Hz 云端联机。
+                  五大程序化 PBR 战术战场（炽沙小镇 / 重构极地科研站 / 重构黄昏货运港 / 火星「赤岩前哨」/ 经典 CF「运输船」），升级真 HDR Bloom、动态海洋水体与战术黑板 Bot AI 2.0；收录 AK-47、M4A1-S、AWP 与全新 XM1014、AUG、SG 553、Zeus x27、诱饵弹等 22 款武器装备 × 9 款 3D 武器皮肤、X 键无线电轮盘、自定义键位与零重叠 HUD 2.0；畅玩 5v5 爆破竞技、2v2 搭档、FFA 自由混战、团队死斗、军备竞赛、残局回防、玩法词条与靶场 3.0，并支持 6 位房号 64Hz WebRTC/DO 云端联机、8 秒无损重连与满房观战。
                 </p>
               </div>
 
@@ -727,6 +733,22 @@ export default function ArcadePage() {
                   <span>5v5 爆破竞技</span>
                 </a>
                 <a
+                  href="/arcade/arena?mode=wingman&autostart=1"
+                  onClick={handleSpaLink('/arcade/arena?mode=wingman&autostart=1')}
+                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
+                >
+                  <Users className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>2v2 搭档</span>
+                </a>
+                <a
+                  href="/arcade/arena?mode=ffa&autostart=1"
+                  onClick={handleSpaLink('/arcade/arena?mode=ffa&autostart=1')}
+                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
+                >
+                  <Zap className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>FFA 热身</span>
+                </a>
+                <a
                   href="/arcade/arena?mode=tdm&autostart=1"
                   onClick={handleSpaLink('/arcade/arena?mode=tdm&autostart=1')}
                   className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
@@ -756,7 +778,7 @@ export default function ArcadePage() {
                   className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
                 >
                   <Target className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>压枪靶场</span>
+                  <span>靶场 3.0</span>
                 </a>
               </div>
 
@@ -799,38 +821,60 @@ export default function ArcadePage() {
             {arenaPublicRooms.length > 0 && (
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 <span className="text-[12px] text-ink-muted">公开大厅直达：</span>
-                {arenaPublicRooms.map((room) => (
-                  <a
-                    key={room.code}
-                    href={`/arcade/arena?room=${encodeURIComponent(room.code)}`}
-                    onClick={handleSpaLink(`/arcade/arena?room=${encodeURIComponent(room.code)}`)}
-                    className="inline-flex min-h-[30px] items-center gap-2 rounded-full border border-hairline bg-surface px-3 py-1 text-[12px] text-ink no-underline transition-colors hover:border-hairline-strong hover:bg-surface-hover"
-                  >
-                    <span className="tabular-nums-mono font-medium text-accent">{room.code}</span>
-                    <span className="rounded-full border border-hairline bg-paper px-1.5 py-0 text-[10.5px] text-ink-muted">
-                      {formatArenaMapLabel(room.mapId)}
-                    </span>
-                    <span className="max-w-[130px] truncate">{room.name}</span>
-                    {isArenaLobbyLive(room.phase) && (
-                      <span className="tabular-nums-mono rounded-full bg-paper px-1.5 py-0 text-[10.5px] font-medium text-postmark">
-                        T {room.scoreRed}:{room.scoreBlue} CT
-                      </span>
-                    )}
-                    <span className="tabular-nums-mono text-[11px] text-ink-muted">
-                      {room.humanCount}/{room.maxHumans}
-                    </span>
-                  </a>
-                ))}
+                {arenaPublicRooms.map((room) => {
+                  const isFull = room.humanCount >= room.maxHumans;
+                  const roomHref = `/arcade/arena?room=${encodeURIComponent(room.code)}`;
+                  const specHref = `/arcade/arena?room=${encodeURIComponent(room.code)}&role=spec`;
+                  return (
+                    <div
+                      key={room.code}
+                      className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-surface p-0.5 pl-3 text-[12px] text-ink transition-colors hover:border-hairline-strong"
+                    >
+                      <a
+                        href={isFull ? specHref : roomHref}
+                        onClick={handleSpaLink(isFull ? specHref : roomHref)}
+                        className={`inline-flex items-center gap-2 py-0.5 text-ink no-underline transition-colors hover:text-accent ${
+                          isFull ? 'pr-1' : 'pr-2.5'
+                        }`}
+                      >
+                        <span className="tabular-nums-mono font-medium text-accent">{room.code}</span>
+                        <span className="rounded-full border border-hairline bg-paper px-1.5 py-0 text-[10.5px] text-ink-muted">
+                          {formatArenaMapLabel(room.mapId)}
+                        </span>
+                        <span className="max-w-[130px] truncate">{room.name}</span>
+                        {isArenaLobbyLive(room.phase) && (
+                          <span className="tabular-nums-mono rounded-full bg-paper px-1.5 py-0 text-[10.5px] font-medium text-postmark">
+                            T {room.scoreRed}:{room.scoreBlue} CT
+                          </span>
+                        )}
+                        <span className="tabular-nums-mono text-[11px] text-ink-muted">
+                          {room.humanCount}/{room.maxHumans}
+                        </span>
+                      </a>
+                      {isFull && (
+                        <a
+                          href={specHref}
+                          onClick={handleSpaLink(specHref)}
+                          aria-label={`观战房间 ${room.code}`}
+                          className="inline-flex min-h-[24px] items-center gap-1 rounded-full border border-hairline bg-paper px-2.5 py-0.5 text-[11px] font-medium text-accent no-underline transition-colors hover:border-hairline-strong hover:bg-surface-hover"
+                        >
+                          <Eye className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>观战</span>
+                        </a>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
 
             <div className="mt-4 flex flex-wrap gap-2">
               {[
-                '5 张 PBR 战术地图 · 含经典 CF「运输船」与火星「赤岩前哨」',
-                '真实枪械后坐力 · 持枪惯性 · 爆头火花 · 行走视角律动',
-                '17 款主战武器 × 9 款 3D 皮肤 · StatTrak',
-                '爆破 · 死斗 · 军备竞赛 · 残局回防 · 靶场 2.0',
-                'Durable Objects 6 位房号 64Hz 云端联机',
+                '5 张重构 PBR 战术地图 · 动态海洋水体 · 真 HDR Bloom',
+                '22 款武器装备 × 9 款 3D 皮肤 · 含 XM1014 / AUG / SG 553 / Zeus x27',
+                '爆破 · 2v2 搭档 · FFA 热身 · 死斗 · 军备 · 回防 · 靶场 3.0',
+                '战术黑板 Bot AI 2.0 · X 键无线电轮盘 · 自定义键位与 HUD 2.0',
+                '64Hz WebRTC/DO 混合联机 · 8 秒无损重连 · 满房观战',
               ].map((tag) => (
                 <span
                   key={tag}
@@ -877,7 +921,7 @@ export default function ArcadePage() {
                 <p className="mt-3 mb-0 text-[13px] text-ink-muted">正在读取近期沙暴行动战报……</p>
               ) : arenaMatches.length === 0 ? (
                 <div className="mt-3 rounded-[16px] border border-hairline bg-surface px-4 py-4 text-[13px] leading-relaxed text-ink-muted">
-                  完成一局「沙暴行动」爆破竞技、团队死斗、军备竞赛或残局回防后，地图、比分、全员战绩表与本场 MVP 将自动归档于此。
+                  完成一局「沙暴行动」爆破竞技、2v2 搭档、自由混战、团队死斗、军备竞赛或残局回防后，地图、比分、全员战绩表与本场 MVP 将自动归档于此。
                 </div>
               ) : (
                 <>

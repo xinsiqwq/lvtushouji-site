@@ -13,8 +13,9 @@ type KeyboardLockNavigator = Navigator & {
   };
 };
 
-const ALLOWED_MODES = new Set(['comp', 'tdm', 'range', 'armsrace', 'retake']);
+const ALLOWED_MODES = new Set(['comp', 'tdm', 'range', 'armsrace', 'retake', 'wingman', 'ffa']);
 const ALLOWED_MAPS = new Set(['dust', 'frost', 'harbor', 'mars', 'ship']);
+const ALLOWED_MUTATORS = new Set(['pistol', 'sniper', 'scout', 'hsonly']);
 
 function normalizeRoomCode(raw: string | null | undefined): string {
   if (!raw) return '';
@@ -31,6 +32,8 @@ function buildSandstormSrc(search: string): string {
   const rawMode = (incoming.get('mode') || '').trim().toLowerCase();
   const rawMap = (incoming.get('map') || '').trim().toLowerCase();
   const room = normalizeRoomCode(incoming.get('room'));
+  const rawRole = (incoming.get('role') || '').trim().toLowerCase();
+  const rawMutator = (incoming.get('mutator') || '').trim().toLowerCase();
   const rawAutostart = (incoming.get('autostart') || '').trim().toLowerCase();
   const rawLowGrav = (incoming.get('lowgrav') || '').trim().toLowerCase();
   const rawTest = (incoming.get('test') || '').trim().toLowerCase();
@@ -58,6 +61,20 @@ function buildSandstormSrc(search: string): string {
 
   if (room.length === 6) {
     forwarded.set('room', room);
+  }
+
+  if (rawRole === 'spec') {
+    forwarded.set('role', 'spec');
+  }
+
+  if (rawMutator) {
+    const validMutators = rawMutator
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => ALLOWED_MUTATORS.has(part));
+    if (validMutators.length > 0) {
+      forwarded.set('mutator', [...new Set(validMutators)].join(','));
+    }
   }
 
   if (rawTest === '1' || rawTest === 'true') {
@@ -147,8 +164,16 @@ export default function ArenaPage() {
     const nextCode = extractRoomCodeFromSearch(search);
     if (nextCode === lastSyncedRoomRef.current) return;
     lastSyncedRoomRef.current = nextCode;
+    const nextRole =
+      (new URLSearchParams(search).get('role') || '').trim().toLowerCase() === 'spec'
+        ? 'spec'
+        : undefined;
     iframeRef.current?.contentWindow?.postMessage(
-      { type: 'sandstorm:sync-room', code: nextCode || null },
+      {
+        type: 'sandstorm:sync-room',
+        code: nextCode || null,
+        ...(nextRole ? { role: nextRole } : {}),
+      },
       window.location.origin,
     );
   }, [search]);

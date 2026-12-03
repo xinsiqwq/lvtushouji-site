@@ -25,6 +25,41 @@ const MAP_LABELS: Record<ArenaMapId, string> = {
   ship: '运输船',
 };
 
+const WEAPON_LABELS: Record<string, string> = {
+  ak47: 'AK-47',
+  m4a4: 'M4A4',
+  m4a1s: 'M4A1-S',
+  galil: 'Galil AR',
+  famas: 'FAMAS',
+  aug: 'AUG',
+  sg553: 'SG 553',
+  awp: 'AWP',
+  ssg08: 'SSG 08 鸟狙',
+  p90: 'P90',
+  mp9: 'MP9',
+  nova: 'Nova 霰弹枪',
+  xm1014: 'XM1014',
+  deagle: '沙漠之鹰',
+  usp: 'USP-S',
+  p250: 'P250',
+  glock: 'Glock-18',
+  zeus: 'Zeus x27',
+  knife: '匕首',
+  butterfly: '蝴蝶刀',
+  karambit: '爪子刀',
+  he: '高爆手雷',
+  flash: '闪光弹',
+  smoke: '烟雾弹',
+  molotov: '燃烧弹',
+  decoy: '诱饵弹',
+  c4: 'C4 炸弹',
+};
+
+function formatWeaponName(id: string): string {
+  const key = id.trim().toLowerCase();
+  return WEAPON_LABELS[key] ?? id.toUpperCase();
+}
+
 function readCareer(): SandstormCareerStats | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -55,10 +90,12 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
 
   const favoriteWeapon = useMemo(() => {
     if (!career) return '—';
-    const entries = Object.entries(career.weapons);
+    const entries = Object.entries(career.weapons).filter(
+      ([, count]) => typeof count === 'number' && Number.isFinite(count) && count > 0,
+    );
     if (entries.length === 0) return '—';
     entries.sort((a, b) => b[1] - a[1]);
-    return entries[0]![0].toUpperCase();
+    return formatWeaponName(entries[0]![0]);
   }, [career]);
 
   const mapSummary = useMemo(() => {
