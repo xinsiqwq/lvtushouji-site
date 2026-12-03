@@ -3,27 +3,42 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>沙暴行动 · SANDSTORM</title>
+<title>沙暴行动 · SANDSTORM v4.0</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-<canvas id="game"></canvas>
+<canvas id="game" aria-label="沙暴行动 3D 战场画面"></canvas>
 
-<!-- ============ 战斗 HUD ============ -->
+<!-- ============ 战斗 HUD 2.0 ============ -->
 <div id="hud" class="hidden">
   <canvas id="tags"></canvas>
   <canvas id="crosshair"></canvas>
-  <div id="scope" class="hidden"><div class="ring"></div><div class="lh"></div><div class="lv"></div></div>
+  <div id="scope" class="hidden"><div class="ring"></div><div class="lh"></div><div class="lv"></div><div id="scopeZoom">1×</div></div>
+  <div id="opticScope" class="hidden" aria-hidden="true">
+    <div class="optic-ring">
+      <div class="optic-tick t"></div><div class="optic-tick b"></div>
+      <div class="optic-tick l"></div><div class="optic-tick r"></div>
+      <div class="optic-dot"></div>
+    </div>
+  </div>
   <div id="hitmarker"></div>
   <div id="dmgdir"></div>
 
+  <!-- 准星下方换弹进度条 / 投掷力度胶囊 / 场景交互提示 -->
+  <div id="reloadBar" class="hidden"></div>
+  <div id="nadeThrowPill" class="hidden"></div>
+  <div id="contextPrompt" class="hidden" aria-live="polite"></div>
+
+  <!-- 左上：雷达 2.0 + 经济 + 网络图（流式堆叠零碰撞） -->
   <div id="topleft">
     <div id="radarWrap"><canvas id="radar" width="400" height="400"></canvas><div id="radarLabel"></div></div>
     <div id="money">$800</div>
     <div id="buyhint" class="hidden">按 <b>B</b> 购买</div>
+    <div id="netgraph"></div>
   </div>
 
+  <!-- 顶部比分与计时 -->
   <div id="topbar">
     <div class="side ct"><div class="alive" id="aliveCT"></div><div class="score" id="scoreCT">0</div></div>
     <div id="timerBox"><div id="timer">1:55</div><div id="bombIcon" class="hidden">C4</div></div>
@@ -31,25 +46,34 @@
   </div>
   <div id="arBar" class="hidden"></div>
 
-  <div id="killfeed"></div>
-  <div id="rangePanel" class="hidden">
-    <div class="rp-head">
-      <span class="rp-title">弹道落点分析</span>
-      <span class="rp-acc" id="rpAcc">精准度 --</span>
+  <!-- 右上流式栈：击杀流 + 靶场 3.0 面板 + 无线电播报（零重叠） -->
+  <div id="toprightStack">
+    <div id="killfeed"></div>
+    <div id="rangePanel" class="hidden">
+      <div class="rp-head">
+        <span class="rp-title">靶场 3.0 · 弹道分析</span>
+        <span class="rp-acc" id="rpAcc">精准度 --</span>
+      </div>
+      <div class="rp-canvas-wrap">
+        <canvas id="sprayCanvas" width="140" height="140"></canvas>
+      </div>
+      <div class="rp-challenge" id="rpChallenge"></div>
+      <div class="rp-badges" id="rpBadges"></div>
+      <div class="rp-keys">T 30s挑战 · M 跟枪训练 · H 抛物线 · N 复投上颗雷 · J 动/静靶 · K 弹着 · L 清屏</div>
     </div>
-    <div class="rp-canvas-wrap">
-      <canvas id="sprayCanvas" width="140" height="140"></canvas>
-    </div>
-    <div class="rp-challenge" id="rpChallenge"></div>
-    <div class="rp-badges" id="rpBadges"></div>
-    <div class="rp-keys">T 30s挑战 · J 动/静靶 · K 弹着标记 · L 清屏</div>
+    <div id="radioFeed" aria-live="polite"></div>
   </div>
+
   <div id="center"></div>
   <div id="subcenter"></div>
 
+  <!-- 左下：复活保护 + 血量 / 护甲 -->
   <div id="hpbox">
-    <div class="stat"><span class="ico">HP</span><span id="hp">100</span><div class="bar"><i id="hpbar"></i></div></div>
-    <div class="stat"><span class="ico" id="armorIco">AP</span><span id="armor">0</span><div class="bar"><i id="armorbar"></i></div></div>
+    <div id="spawnProtBadge" class="hidden">复活保护</div>
+    <div class="hp-row">
+      <div class="stat hp-stat"><span class="ico">HP</span><span id="hp">100</span><div class="bar"><i id="hpbar"></i></div></div>
+      <div class="stat ap-stat"><span class="ico" id="armorIco">AP</span><span id="armor">0</span><div class="bar"><i id="armorbar"></i></div></div>
+    </div>
   </div>
 
   <div id="weaponbar"></div>
@@ -59,23 +83,30 @@
   </div>
 
   <div id="progress" class="hidden"><div class="label" id="progressLabel">安放炸弹</div><div class="bar"><i id="progressBar"></i></div></div>
-  <div id="netgraph"></div>
-  <div id="dmgSummary" class="hidden"></div>
-  <div id="deathinfo" class="hidden"></div>
-  <div id="spectate" class="hidden"></div>
+
+  <!-- 底部居中统一 Flex 栈：交火复盘 / 阵亡提示 / 观战条（永不重叠） -->
+  <div id="bottomCenterStack">
+    <div id="dmgSummary" class="hidden"></div>
+    <div id="deathinfo" class="hidden"></div>
+    <div id="spectate" class="hidden"></div>
+  </div>
 </div>
 
+<!-- Phase 5B 战术无线电 6 向轮盘 -->
+<div id="radioWheel" class="hidden" aria-label="战术无线电指令轮盘"></div>
+
 <div id="scoreboard" class="hidden"></div>
+<div id="postMatchBar" class="hidden" role="region" aria-label="赛后结算操作"></div>
 <div id="buymenu" class="hidden"></div>
 <div id="vcursor" class="hidden"></div>
 
 <!-- ============ 主菜单 ============ -->
 <div id="menu" class="hidden">
-  <div class="menu-inner">
-    <div class="brand">
-      <div class="logo">沙暴行动</div>
-      <div class="sub">SANDSTORM v3.1 · 5 张战术地图 · 17 款武器 · 9 款皮肤</div>
-    </div>
+  <main class="menu-inner">
+    <header class="brand">
+      <h1 class="logo">沙暴行动</h1>
+      <div class="sub">SANDSTORM v4.0 · 5 张战术地图 · 21 款武器 · 9 款皮肤 · 7 大模式</div>
+    </header>
     <div id="touchNotice" class="touch-notice hidden" role="note">
       <div class="touch-notice-copy">
         <strong>触屏设备提示：</strong>沙暴行动采用桌面端键鼠 128-Tick 操控，建议在桌面端体验完整对战，或返回火星游乐场畅玩 6 款触屏适配街机。
@@ -85,82 +116,91 @@
         <button id="btnTouchDismiss" class="mini" type="button">继续观摩</button>
       </div>
     </div>
-    <div class="cards" id="modeCards">
-      <div class="card active" data-mode="comp">
+    <div class="cards" id="modeCards" role="group" aria-label="选择游戏模式">
+      <button type="button" class="card active" data-mode="comp" aria-pressed="true">
         <div class="ct">爆破竞技</div><div class="cd">5v5 回合制 · 经济系统 · 安放/拆除 C4 · 先胜 9 局</div>
-      </div>
-      <div class="card" data-mode="tdm">
+      </button>
+      <button type="button" class="card" data-mode="wingman" aria-pressed="false">
+        <div class="ct">2v2 搭档</div><div class="cd">双人单包点快节奏 · 紧凑经济攻防 · 先胜 5 局</div>
+      </button>
+      <button type="button" class="card" data-mode="tdm" aria-pressed="false">
         <div class="ct">团队死斗</div><div class="cd">即时复活 · 自由购买 · 先达 50 击杀</div>
-      </div>
-      <div class="card" data-mode="armsrace">
-        <div class="ct">军备竞赛</div><div class="cd">12 阶武器进阶 · 黄金刀终结</div>
-      </div>
-      <div class="card" data-mode="retake">
+      </button>
+      <button type="button" class="card" data-mode="ffa" aria-pressed="false">
+        <div class="ct">自由混战</div><div class="cd">全员皆敌 · 动态安全复活 · 击杀回血补弹热身</div>
+      </button>
+      <button type="button" class="card" data-mode="armsrace" aria-pressed="false">
+        <div class="ct">军备竞赛</div><div class="cd">多阶武器进阶 · 黄金爪子刀一击终结</div>
+      </button>
+      <button type="button" class="card" data-mode="retake" aria-pressed="false">
         <div class="ct">残局回防</div><div class="cd">40s 已下包残局 · 即时配装攻防</div>
-      </div>
-      <div class="card" data-mode="range">
-        <div class="ct">靶场训练</div><div class="cd">弹道落点分析 · 30s 极速反应挑战</div>
-      </div>
+      </button>
+      <button type="button" class="card" data-mode="range" aria-pressed="false">
+        <div class="ct">靶场训练 3.0</div><div class="cd">弹道分析 · 3D 抛物线复投 · 30s 反应与跟枪</div>
+      </button>
     </div>
     <div class="opts">
-      <div class="opt"><label>战术地图</label><div class="seg" id="optMap"><b data-v="dust" class="on">炽沙小镇</b><b data-v="frost">极地科研站</b><b data-v="harbor">黄昏货运港</b><b data-v="mars" class="mars-pill">赤岩前哨</b><b data-v="ship" class="ship-pill">运输船</b></div></div>
-      <div class="opt"><label>重力环境</label><div class="seg" id="optGrav"><b data-v="0" class="on">标准重力</b><b data-v="1" class="mars-pill">火星低重力 0.48g</b></div></div>
-      <div class="opt"><label>阵营</label><div class="seg" id="optTeam"><b data-v="CT" class="on">反恐精英 CT</b><b data-v="T">恐怖分子 T</b></div></div>
-      <div class="opt"><label>机器人难度</label><div class="seg" id="optDiff"><b data-v="easy">新兵</b><b data-v="normal" class="on">老兵</b><b data-v="hard">精英</b><b data-v="cosmic">宇宙级</b></div></div>
-      <div class="opt"><label>每队人数</label><div class="seg" id="optSize"><b data-v="1">1</b><b data-v="2">2</b><b data-v="3">3</b><b data-v="4">4</b><b data-v="5" class="on">5</b></div></div>
+      <div class="opt"><span class="opt-lbl">战术地图</span><div class="seg" id="optMap" role="group" aria-label="战术地图"><button type="button" data-v="dust" class="on" aria-pressed="true">炽沙小镇</button><button type="button" data-v="frost" aria-pressed="false">极地科研站</button><button type="button" data-v="harbor" aria-pressed="false">黄昏货运港</button><button type="button" data-v="mars" class="mars-pill" aria-pressed="false">赤岩前哨</button><button type="button" data-v="ship" class="ship-pill" aria-pressed="false">运输船</button></div></div>
+      <div class="opt" id="optMutRow"><span class="opt-lbl">玩法词条</span><div class="seg" id="optMutators" role="group" aria-label="玩法词条"><button type="button" data-mut="" class="on" aria-pressed="true">标准</button><button type="button" data-mut="pistol" aria-pressed="false">纯手枪</button><button type="button" data-mut="sniper" aria-pressed="false">纯狙击</button><button type="button" data-mut="scout" aria-pressed="false">飞天鸟狙</button><button type="button" data-mut="hsonly" class="mut-hs" aria-pressed="false">仅限爆头</button></div></div>
+      <div class="opt"><span class="opt-lbl">重力环境</span><div class="seg" id="optGrav" role="group" aria-label="重力环境"><button type="button" data-v="0" class="on" aria-pressed="true">标准重力</button><button type="button" data-v="1" class="mars-pill" aria-pressed="false">火星低重力 0.48g</button></div></div>
+      <div class="opt"><span class="opt-lbl">阵营</span><div class="seg" id="optTeam" role="group" aria-label="阵营"><button type="button" data-v="CT" class="on" aria-pressed="true">反恐精英 CT</button><button type="button" data-v="T" aria-pressed="false">恐怖分子 T</button></div></div>
+      <div class="opt" id="optDiffRow"><span class="opt-lbl">机器人难度</span><div class="seg" id="optDiff" role="group" aria-label="机器人难度"><button type="button" data-v="easy" aria-pressed="false">新兵</button><button type="button" data-v="normal" class="on" aria-pressed="true">老兵</button><button type="button" data-v="hard" aria-pressed="false">精英</button><button type="button" data-v="cosmic" aria-pressed="false">宇宙级</button></div></div>
+      <div class="opt" id="optSizeRow"><span class="opt-lbl">每队人数</span><div class="seg" id="optSize" role="group" aria-label="每队人数"><button type="button" data-v="1" aria-pressed="false">1</button><button type="button" data-v="2" aria-pressed="false">2</button><button type="button" data-v="3" aria-pressed="false">3</button><button type="button" data-v="4" aria-pressed="false">4</button><button type="button" data-v="5" class="on" aria-pressed="true">5</button></div></div>
     </div>
+    <div id="careerBar" class="career-bar" aria-label="个人生涯统计"></div>
     <div class="actions">
-      <button id="btnStart" class="primary">开始游戏</button>
-      <button id="btnArmory">军械库 / 皮肤</button>
-      <button id="btnNet">云端联机</button>
-      <button id="btnSettings">设置</button>
-      <button id="btnHelp">操作说明</button>
-      <button id="btnReturnArcade">返回火星游乐场</button>
+      <button type="button" id="btnStart" class="primary">开始游戏</button>
+      <button type="button" id="btnArmory">军械库 / 皮肤</button>
+      <button type="button" id="btnNet">云端联机</button>
+      <button type="button" id="btnSettings">设置</button>
+      <button type="button" id="btnHelp">操作说明</button>
+      <button type="button" id="btnReturnArcade">返回火星游乐场</button>
     </div>
-    <div class="foot" id="verLabel"></div>
-  </div>
+    <footer class="foot" id="verLabel"></footer>
+  </main>
 </div>
 
 <!-- ============ 云端联机大厅 ============ -->
-<div id="lobby" class="hidden">
+<div id="lobby" class="hidden" role="dialog" aria-modal="true" aria-labelledby="lobbyTitle">
   <div class="panel wide">
-    <div class="ptitle">云端联机大厅 <small>WebRTC P2P 直连 · 云端 6 位房号</small></div>
+    <h2 id="lobbyTitle" class="ptitle">云端联机大厅 <small>WebRTC P2P 直连 · 云端 6 位房号 · 满房观战</small></h2>
     <div id="lbConnect">
       <div class="lbrow">
         <label for="lbName">你的昵称</label>
-        <input id="lbName" maxlength="16" spellcheck="false" autocomplete="off" placeholder="输入游戏代号">
+        <input id="lbName" maxlength="16" spellcheck="false" autocomplete="nickname" placeholder="输入游戏代号">
       </div>
       <div class="lbcard">
         <div class="lbcard-head">
           <span class="lbcard-title">创建云端战局</span>
-          <label class="lbchk"><input type="checkbox" id="lbPublic" checked><span>公开房间（在大厅列表展示）</span></label>
+          <label class="lbchk" for="lbPublic"><input type="checkbox" id="lbPublic" checked><span>公开房间（在大厅列表展示）</span></label>
         </div>
         <div class="lbregion-row">
           <span class="lbregion-label">中继节点</span>
           <div class="seg" id="lbRegion">
-            <b data-r="apac" class="on">亚太 APAC</b>
-            <b data-r="apac-ne">东北亚 日韩</b>
-            <b data-r="apac-se">东南亚 新加坡</b>
-            <b data-r="wnam">美西</b>
+            <b data-r="apac" class="on" tabindex="0">亚太 APAC</b>
+            <b data-r="apac-ne" tabindex="0">东北亚 日韩</b>
+            <b data-r="apac-se" tabindex="0">东南亚 新加坡</b>
+            <b data-r="wnam" tabindex="0">美西</b>
           </div>
         </div>
         <div class="row-actions left tight">
-          <button id="lbHost" class="primary">创建云端房间</button>
+          <button type="button" id="lbHost" class="primary">创建云端房间</button>
           <div class="lbjoinbox">
+            <label for="lbCode" class="visually-hidden">6 位房间码</label>
             <input id="lbCode" maxlength="6" spellcheck="false" autocomplete="off" placeholder="6 位房间码">
-            <button id="lbJoin">加入房间</button>
+            <button type="button" id="lbJoin">加入房间</button>
           </div>
         </div>
       </div>
       <div class="lbpub">
         <div class="lbpub-head">
           <span>公开活跃房间 <small class="lbpub-auto">每 10 秒自动刷新</small></span>
-          <button id="lbRefresh" class="mini">刷新列表</button>
+          <button type="button" id="lbRefresh" class="mini">刷新列表</button>
         </div>
         <div id="lbPublicList" class="lbpub-list"></div>
       </div>
       <div class="row-actions left">
-        <button id="lbBack">返回主菜单</button>
+        <button type="button" id="lbBack">返回主菜单</button>
       </div>
     </div>
     <div id="lbRoom" class="hidden">
@@ -170,114 +210,138 @@
           <strong id="lbRoomCode" class="lbcode-val">------</strong>
         </div>
         <div class="lbcodebar-actions">
-          <button id="lbCopyCode" class="mini">复制房号</button>
-          <button id="lbCopyLink" class="mini">复制邀请直链</button>
+          <button type="button" id="lbCopyCode" class="mini">复制房号</button>
+          <button type="button" id="lbCopyLink" class="mini">复制邀请直链</button>
         </div>
       </div>
       <div class="lbrole" id="lbRole"></div>
       <div class="lbteams" id="lbPlayers"></div>
       <div class="opts" id="lbOpts"></div>
       <div class="row-actions left">
-        <button id="lbStart" class="primary">开始对局</button>
-        <button id="lbJoinGame" class="primary hidden">加入进行中的对局</button>
-        <button id="lbLeave">离开房间</button>
+        <button type="button" id="lbStart" class="primary">开始对局</button>
+        <button type="button" id="lbJoinGame" class="primary hidden">加入进行中的对局</button>
+        <button type="button" id="lbLeave">离开房间</button>
       </div>
     </div>
-    <div class="hint" id="lbStatus"></div>
+    <div class="hint" id="lbStatus" aria-live="polite"></div>
   </div>
 </div>
 
 <!-- ============ 暂停 ============ -->
-<div id="pause" class="hidden">
+<div id="pause" class="hidden" role="dialog" aria-modal="true" aria-labelledby="pauseTitle">
   <div class="panel small">
-    <div class="ptitle">已暂停</div>
-    <button id="btnResume" class="primary">继续游戏</button>
-    <button id="btnPauseArmory">军械库 / 皮肤</button>
-    <button id="btnPauseSettings">设置</button>
-    <button id="btnPauseHelp">操作说明</button>
-    <button id="btnQuit">退出到主菜单</button>
-    <button id="btnPauseReturnArcade">返回火星游乐场</button>
-    <div class="hint" id="pauseHint"></div>
+    <h2 id="pauseTitle" class="ptitle">已暂停</h2>
+    <button type="button" id="btnResume" class="primary">继续游戏</button>
+    <button type="button" id="btnPauseArmory">军械库 / 皮肤</button>
+    <button type="button" id="btnPauseSettings">设置</button>
+    <button type="button" id="btnPauseHelp">操作说明</button>
+    <button type="button" id="btnQuit">退出到主菜单</button>
+    <button type="button" id="btnPauseReturnArcade">返回火星游乐场</button>
+    <div class="hint" id="pauseHint" aria-live="polite"></div>
   </div>
 </div>
 
-<!-- ============ 3D 交互式军械库 / 皮肤工坊 ============ -->
-<div id="armory" class="hidden">
+<!-- ============ 3D 交互式军械库 / 皮肤工坊 2.0 ============ -->
+<div id="armory" class="hidden" role="dialog" aria-modal="true" aria-labelledby="armoryTitle">
   <div class="arm-shell">
     <div class="arm-top">
       <div>
-        <div class="ptitle" style="margin:0">军械库 · 武器皮肤工坊</div>
+        <h2 id="armoryTitle" class="ptitle" style="margin:0">军械库 · 武器皮肤工坊</h2>
         <div class="arm-sub">实时单上下文 PBR 3D 预览 · 左键拖拽 360° 旋转 · 滚轮缩放 · 联机同步可见</div>
       </div>
-      <div class="arm-cats" id="armCats">
-        <b data-cat="all" class="on">全部</b>
-        <b data-cat="rifle">步枪</b>
-        <b data-cat="sniper">狙击</b>
-        <b data-cat="smg">微冲/霰弹</b>
-        <b data-cat="pistol">手枪</b>
-        <b data-cat="knife">近战刀具</b>
+      <div class="arm-cats" id="armCats" role="group" aria-label="武器分类">
+        <button type="button" data-cat="all" class="on" aria-pressed="true">全部</button>
+        <button type="button" data-cat="rifle" aria-pressed="false">步枪</button>
+        <button type="button" data-cat="sniper" aria-pressed="false">狙击</button>
+        <button type="button" data-cat="smg" aria-pressed="false">微冲/霰弹</button>
+        <button type="button" data-cat="pistol" aria-pressed="false">手枪</button>
+        <button type="button" data-cat="knife" aria-pressed="false">近战/特战</button>
       </div>
-      <button id="btnArmoryClose" class="mini primary">完成返回</button>
+      <button type="button" id="btnArmoryClose" class="mini primary">完成返回</button>
     </div>
     <div class="arm-mid">
-      <div class="arm-list" id="armWeapons"></div>
+      <div class="arm-list" id="armWeapons" aria-label="武器列表"></div>
       <div class="arm-stage" id="armStage">
         <div class="arm-hud">
           <div class="arm-wname" id="armTitle">AK-47</div>
           <div class="arm-hud-badges">
             <div class="arm-sbadge" id="armSkinBadge">原厂战术</div>
+            <div class="arm-state equipped" id="armEquipState">已装备</div>
             <div class="arm-st hidden" id="armStatTrak"></div>
           </div>
           <div class="arm-tip">按住左键拖拽 360° 检视 · 滚轮缩放</div>
         </div>
-        <div class="arm-stage-btns">
-          <button id="btnArmInspect" class="mini">检视旋转</button>
-          <button id="btnArmSetKnife" class="mini hidden">设为默认近战刀</button>
+        <div class="arm-stage-foot">
+          <div class="arm-stage-btns">
+            <button type="button" id="btnArmInspect" class="mini">检视旋转</button>
+            <button type="button" id="btnArmSetKnife" class="mini hidden">设为默认近战刀</button>
+          </div>
+          <div class="arm-stats" id="armStats" aria-label="武器属性"></div>
         </div>
       </div>
     </div>
     <div class="arm-bottom">
-      <div class="arm-skins" id="armSkins"></div>
+      <div class="arm-skins" id="armSkins" aria-label="武器皮肤"></div>
       <div class="arm-actions">
-        <span class="hint" id="armStatus"></span>
-        <button id="btnArmApplyAll" class="mini">套用到全部武器</button>
-        <button id="btnArmEquip" class="primary">装备此皮肤</button>
+        <span class="hint" id="armStatus" aria-live="polite"></span>
+        <button type="button" id="btnArmResetSkins" class="mini danger-ghost">重置全部皮肤</button>
+        <button type="button" id="btnArmApplyAll" class="mini">套用到全部武器</button>
+        <button type="button" id="btnArmEquip" class="primary">装备此皮肤</button>
       </div>
     </div>
   </div>
 </div>
 
-<!-- ============ 设置 ============ -->
-<div id="settings" class="hidden">
+<!-- 原生模态确认框：重置全部皮肤（遵守 modern-web-guidance dialog 规范） -->
+<dialog id="armResetDialog" aria-labelledby="armResetTitle">
+  <h1 id="armResetTitle" class="dlg-title">重置全部武器皮肤？</h1>
+  <p class="dlg-desc">将把军械库中全部武器的已装备涂装恢复为「原厂战术」。不会影响你的 StatTrak 击杀记录、默认刀具或按键设置。</p>
+  <form method="dialog" class="dlg-actions">
+    <button type="submit" value="cancel" autofocus>取消</button>
+    <button type="submit" value="confirm" class="danger">确认重置</button>
+  </form>
+</dialog>
+
+<!-- ============ 设置（6 页签 + 键位自定义 + 无障碍） ============ -->
+<div id="settings" class="hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
   <div class="panel wide">
-    <div class="ptitle">设置</div>
-    <div class="tabs" id="setTabs"><b data-t="mouse" class="on">鼠标与移动</b><b data-t="cross">准星</b><b data-t="vm">持枪视角</b><b data-t="gfx">画质</b><b data-t="audio">声音</b></div>
-    <div class="setbody" id="setBody"></div>
-    <div class="row-actions"><button id="btnSetReset">恢复默认</button><button id="btnSetClose" class="primary">完成</button></div>
+    <h2 id="settingsTitle" class="ptitle">设置</h2>
+    <div class="tabs" id="setTabs" role="tablist" aria-label="设置分类">
+      <button type="button" role="tab" id="tab_mouse" data-t="mouse" class="on" aria-selected="true" tabindex="0">鼠标与移动</button>
+      <button type="button" role="tab" id="tab_binds" data-t="binds" aria-selected="false" tabindex="-1">键位自定义</button>
+      <button type="button" role="tab" id="tab_cross" data-t="cross" aria-selected="false" tabindex="-1">准星</button>
+      <button type="button" role="tab" id="tab_vm" data-t="vm" aria-selected="false" tabindex="-1">持枪视角</button>
+      <button type="button" role="tab" id="tab_gfx" data-t="gfx" aria-selected="false" tabindex="-1">画质与特效</button>
+      <button type="button" role="tab" id="tab_audio" data-t="audio" aria-selected="false" tabindex="-1">声音与无障碍</button>
+    </div>
+    <div class="setbody" id="setBody" role="tabpanel" aria-labelledby="tab_mouse" tabindex="0"></div>
+    <div class="row-actions">
+      <button type="button" id="btnSetReset">恢复默认（保留皮肤）</button>
+      <button type="button" id="btnSetClose" class="primary">完成</button>
+    </div>
   </div>
 </div>
 
 <!-- ============ 操作说明 ============ -->
-<div id="help" class="hidden">
+<div id="help" class="hidden" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
   <div class="panel wide">
-    <div class="ptitle">操作说明</div>
+    <h2 id="helpTitle" class="ptitle">操作说明 · v4.0</h2>
     <div class="helpgrid">
-      <div><kbd>W A S D</kbd> 移动</div><div><kbd>鼠标</kbd> 瞄准 / <kbd>左键</kbd> 开火（未锁定时支持拖拽转头）</div>
-      <div><kbd>Shift</kbd> 静步（可改为冲刺）</div><div><kbd>右键</kbd> 狙击开镜 / Glock·FAMAS 三连发 / 刀重击 / 低抛</div>
-      <div><kbd>Ctrl</kbd> 或 <kbd>C</kbd> 蹲下</div><div><kbd>R</kbd> 换弹　<kbd>F</kbd> 检视</div>
-      <div><b>疾跑中按 <kbd>C</kbd>/<kbd>Ctrl</kbd> = 滑铲</b></div><div><kbd>1-5</kbd> 切枪　<kbd>Q</kbd> 快速切换</div>
-      <div><kbd>空格</kbd> 跳跃（滑铲中起跳保留惯性）</div><div><kbd>E</kbd> 拾取 / 安放 / 拆弹</div>
-      <div><kbd>Z</kbd> 或 <kbd>中键</kbd> 战术标点（瞄准敌人为红色警报）</div><div><kbd>V</kbd> 或 <kbd>空格</kbd> 观战第一 / 第三人称切换</div>
-      <div><kbd>B</kbd> 开/关购买菜单（支持右键/点空白关闭）· <kbd>F1</kbd> 快购 · <kbd>F2</kbd> 复购</div><div><kbd>G</kbd> 丢弃武器</div>
-      <div><kbd>Tab</kbd> 计分板（含伤害 / 爆头统计）</div><div><kbd>Esc</kbd> 暂停 / 军械库换肤</div>
-      <div><b>靶场 2.0：</b><kbd>T</kbd> 30s 反应挑战 · <kbd>J</kbd> 动/静靶</div><div><kbd>K</kbd> 开关 3D 弹着标记 · <kbd>L</kbd> 清空弹痕与弹道图</div>
+      <div><kbd>W A S D</kbd> 移动（所有键位均可在设置自定义）</div><div><kbd>鼠标</kbd> 瞄准 / <kbd>左键</kbd> 开火（未锁定拖拽自动防误射）</div>
+      <div><kbd>Shift</kbd> 静步（可改为冲刺）/ 按住开镜切倍率</div><div><kbd>右键</kbd> 开镜 / Glock·FAMAS 三连发 / 刀重击 / 低抛</div>
+      <div><kbd>Ctrl</kbd> 或 <kbd>C</kbd> 蹲下 · <b>高速奔跑中按 = 滑铲</b></div><div><kbd>R</kbd> 换弹　<kbd>F</kbd> 检视　<kbd>G</kbd> 丢弃武器</div>
+      <div><kbd>空格</kbd> 跳跃（滑铲起跳保留惯性）</div><div><kbd>1-5</kbd> 切枪（3 键切换刀/电击枪）· <kbd>Q</kbd> 快速切换</div>
+      <div><kbd>E</kbd> 拾取 / 包点直接安放 C4 / 拆弹</div><div><kbd>X</kbd> 战术无线电 6 向轮盘（指挥队友 / Bot）</div>
+      <div><kbd>Z</kbd> 或 <kbd>中键</kbd> 3D 战术标点（敌方为红标）</div><div><kbd>V</kbd> 或 <kbd>空格</kbd> 观战 1P / 3P 切换</div>
+      <div><kbd>B</kbd> 购买菜单（冻结期右键可原价退款）· <kbd>F1</kbd> 快购 · <kbd>F2</kbd> 复购</div><div><kbd>Tab</kbd> 计分板　<kbd>Esc</kbd> 暂停 / 军械库</div>
+      <div><b>靶场 3.0：</b><kbd>T</kbd> 30s 挑战 · <kbd>M</kbd> 跟枪移动训练</div><div><kbd>H</kbd> 投掷抛物线预览 · <kbd>N</kbd> 复投上颗雷 · <kbd>J/K/L</kbd> 靶标/弹着/清屏</div>
     </div>
     <div class="helptext">
-      <p><b>射击手感与三连发：</b>移动中射击散布极大——松开方向键或按反方向键“急停”后再开枪。步枪连发有固定弹道（AK 先上后左再右），可在设置开启「准星跟随弹道」辅助压枪；<b>Glock-18</b> 与新增 CT 步枪 <b>FAMAS</b> 按右键可切换紧凑三连发。</p>
-      <p><b>燃烧弹与烟雾灭火：</b>新增投掷物<b>燃烧弹</b>落地即铺开 7.5 秒渐强伤害火海用于封点逼位；向火海投掷<b>烟雾弹</b>可瞬间扑灭火焰并腾起浓密白汽！</p>
-      <p><b>武器、StatTrak 与火星低重力：</b>军械库共 17 款武器支持 9 种程序化 PBR 皮肤并自动记录 <b>StatTrak 生涯击杀</b>；在「赤岩前哨」或任意地图开启<b>火星低重力 (0.48g)</b> 可体验高抛滞空身法与更温和的坠落保护。滑铲中起跳保留惯性，滚轮可设为跳跃辅助连跳。</p>
+      <p><b>射击与新武器装备：</b>移动中散布极大，松开方向键或反方向急停后再开火精度最高。v4.0 共 21 款武器，新增连喷 <b>XM1014</b>、半透明红点光学镜步枪 <b>AUG / SG 553</b>、近距高压电击枪 <b>Zeus x27</b> 与 <b>诱饵弹</b>；<b>Glock-18 / FAMAS</b> 右键可切换三连发。</p>
+      <p><b>投掷物三档力度与灭火：</b>拉环后支持 <b>左键高抛</b>、<b>左+右键中抛</b>、<b>右键低抛</b>（准星下方实时提示当前力度）；烟雾弹可瞬间扑灭燃烧弹火海并升起浓密蒸汽。</p>
+      <p><b>新模式、无障碍与联机：</b>新增 <b>2v2 搭档</b>、<b>自由混战 FFA</b> 及 <b>纯手枪/纯狙/飞天鸟狙/仅爆头</b> 玩法词条；设置中提供 <b>自定义键位（含鼠标侧键）</b>、<b>分轨音量/关闭耳鸣</b>、<b>暗色防刺眼闪光弹</b> 与 <b>色弱友好配色</b>。</p>
     </div>
-    <div class="row-actions"><button id="btnHelpClose" class="primary">知道了</button></div>
+    <div class="row-actions"><button type="button" id="btnHelpClose" class="primary">知道了</button></div>
   </div>
 </div>
 
@@ -289,7 +353,7 @@
 </div>
 
 <div id="clickToPlay" class="hidden"><div>点击画面继续操控</div></div>
-<div id="fatal" class="hidden"></div>
+<div id="fatal" class="hidden" role="alert"></div>
 
 <script src="lib/three.min.js"></script>
 <script src="lib/CopyShader.js"></script>
