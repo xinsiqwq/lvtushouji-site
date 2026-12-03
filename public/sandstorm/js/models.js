@@ -41,6 +41,8 @@ const Models = (() => {
       molyLiquid: S({ color: 0xc86414, roughness: 0.18, metalness: 0.05, emissive: 0x3a1400, emissiveIntensity: 0.25 }),
       molyCloth: S({ color: 0x2a2420, roughness: 0.95 }),
       molyFlame: S({ color: 0xffd268, emissive: 0xff6b14, emissiveIntensity: 4.5, roughness: 0.4, transparent: true, opacity: 0.92 }),
+      zeusYellow: S(Object.assign({ color: 0xe6b818, metalness: 0.12, envMapIntensity: 0.65 }, polyT)),
+      zeusGlow: S({ color: 0x70fbff, emissive: 0x00e5ff, emissiveIntensity: 2.6, roughness: 0.18, metalness: 0.1 }),
     };
     return MAT;
   }
@@ -113,10 +115,11 @@ const Models = (() => {
     const sm = (skinId && skinId !== 'default' && typeof Skins !== 'undefined') ? Skins.mats(skinId) : null;
     const M = sm ? Object.assign({}, baseM, {
       gun: sm.primary, gun2: sm.accent, wood: sm.primary, green: sm.primary, mag: sm.accent,
-      bfBlade: sm.blade, bladeMat: sm.blade,
-    }) : Object.assign({}, baseM, { bladeMat: baseM.steel });
+      bfBlade: sm.blade, bladeMat: sm.blade, zeusBody: sm.primary,
+    }) : Object.assign({}, baseM, { bladeMat: baseM.steel, zeusBody: baseM.zeusYellow });
     const g = new THREE.Group();
     const r = { group: g, muzzle: node(g, 0, 0, -0.5), eject: node(g, 0.03, 0.05, -0.1), mag: null, slide: null, bolt: null, pump: null, karambit: null,
+      flame: null, charge: null, spark: null,
       grip: new THREE.Vector3(0, -0.045, 0.0), guard: new THREE.Vector3(0, 0, -0.3), id, skinId, pistol: false };
     const curvedMag = (parent, n, segLen, w, d, step, mat) => {
       let y = 0, z = 0, a = 0;
@@ -148,24 +151,26 @@ const Models = (() => {
       r.muzzle.position.set(0, 0.035, -0.79); r.eject.position.set(0.03, 0.065, -0.12);
       r.guard.set(0, 0.0, -0.37); r.magWell = new THREE.Vector3(0, -0.004, -0.17);
     } else if (id === 'm4a4') {
-      part(g, rbox(0.05, 0.056, 0.25, 0.006), M.dark, 0, 0.045, -0.1);
-      part(g, rbox(0.024, 0.012, 0.33, 0.003), M.gun, 0, 0.078, -0.16);
-      for (let i = 0; i < 10; i++) part(g, rbox(0.026, 0.005, 0.012, 0.001), M.gun, 0, 0.085, -0.31 + i * 0.03);
+      // 修复 M4A4 换肤槽位：上下机匣、护木、枪托采用 M.gun，导轨/弹匣井采用 M.gun2，弹匣采用 M.mag
+      part(g, rbox(0.05, 0.056, 0.25, 0.006), M.gun, 0, 0.045, -0.1);
+      part(g, rbox(0.024, 0.012, 0.33, 0.003), M.gun2, 0, 0.078, -0.16);
+      for (let i = 0; i < 10; i++) part(g, rbox(0.026, 0.005, 0.012, 0.001), M.gun2, 0, 0.085, -0.31 + i * 0.03);
       part(g, rbox(0.03, 0.03, 0.03, 0.004), M.dark, 0, 0.1, -0.005);
       part(g, rbox(0.02, 0.056, 0.024, 0.004), M.dark, 0, 0.085, -0.46);
-      part(g, rbox(0.044, 0.04, 0.2, 0.006), M.dark, 0, 0.005, -0.09);
-      part(g, rbox(0.034, 0.05, 0.075, 0.005), M.dark, 0, -0.025, -0.155);
-      part(g, cylZ(0.03, 0.03, 0.22, 12), M.poly, 0, 0.04, -0.34);
+      part(g, rbox(0.044, 0.04, 0.2, 0.006), M.gun, 0, 0.005, -0.09);
+      part(g, rbox(0.034, 0.05, 0.075, 0.005), M.gun2, 0, -0.025, -0.155);
+      part(g, cylZ(0.03, 0.03, 0.22, 12), M.gun, 0, 0.04, -0.34);
       part(g, cylZ(0.035, 0.035, 0.016, 14), M.dark, 0, 0.04, -0.225);
-      part(g, cylZ(0.009, 0.009, 0.18), M.gun, 0, 0.04, -0.54);
-      part(g, cylZ(0.012, 0.012, 0.05, 8), M.gun, 0, 0.04, -0.645);
+      part(g, cylZ(0.009, 0.009, 0.18), M.dark, 0, 0.04, -0.54);
+      part(g, cylZ(0.012, 0.012, 0.05, 8), M.gun2, 0, 0.04, -0.645);
       part(g, cylZ(0.016, 0.016, 0.18), M.dark, 0, 0.032, 0.11);
-      part(g, rbox(0.044, 0.078, 0.14, 0.012), M.poly, 0, 0.005, 0.2);
+      part(g, rbox(0.044, 0.078, 0.14, 0.012), M.gun, 0, 0.005, 0.2);
+      part(g, rbox(0.046, 0.082, 0.014, 0.005), M.poly, 0, 0.005, 0.272);
       part(g, rbox(0.03, 0.095, 0.042, 0.008), M.poly, 0, -0.045, 0.0, 0.3);
       part(g, rbox(0.006, 0.006, 0.07, 0.002), M.dark, 0, -0.03, -0.065);
-      part(g, rbox(0.03, 0.01, 0.014, 0.003), M.gun, 0, 0.075, 0.03);
-      const mag = node(g, 0, -0.045, -0.155); curvedMag(mag, 4, 0.045, 0.03, 0.068, 0.05, M.dark); r.mag = mag;
-      r.bolt = part(g, rbox(0.014, 0.01, 0.02, 0.003), M.gun, 0.028, 0.055, -0.08);
+      part(g, rbox(0.03, 0.01, 0.014, 0.003), M.gun2, 0, 0.075, 0.03);
+      const mag = node(g, 0, -0.045, -0.155); curvedMag(mag, 4, 0.045, 0.03, 0.068, 0.05, M.mag); r.mag = mag;
+      r.bolt = part(g, rbox(0.014, 0.01, 0.02, 0.003), M.gun2, 0.028, 0.055, -0.08);
       r.muzzle.position.set(0, 0.04, -0.68); r.eject.position.set(0.03, 0.05, -0.08);
       r.guard.set(0, 0.005, -0.33); r.magWell = new THREE.Vector3(0, -0.045, -0.155);
     } else if (id === 'm4a1s') {
@@ -260,6 +265,111 @@ const Models = (() => {
       r.bolt = part(g, rbox(0.01, 0.02, 0.045, 0.002), M.steel, 0.024, 0.042, -0.11);
       r.muzzle.position.set(0, 0.048, -0.75); r.eject.position.set(0.03, 0.045, -0.11);
       r.guard.set(0, 0.002, -0.36); r.magWell = new THREE.Vector3(0, -0.01, -0.14);
+    } else if (id === 'xm1014') {
+      // XM1014 (Benelli M4) 战术连发霰弹枪：棱纹护木 + 顶部导轨 + 侧挂霰弹架 + 伸缩战术枪托
+      part(g, rbox(0.05, 0.068, 0.27, 0.008), M.gun, 0, 0.032, -0.11);
+      // 顶部皮卡汀尼导轨 + 照门/准星
+      part(g, rbox(0.024, 0.01, 0.22, 0.003), M.gun2, 0, 0.071, -0.11);
+      for (let i = 0; i < 8; i++) part(g, rbox(0.026, 0.004, 0.012, 0.001), M.dark, 0, 0.077, -0.205 + i * 0.026);
+      part(g, rbox(0.02, 0.022, 0.018, 0.003), M.dark, 0, 0.086, 0.005);
+      part(g, rbox(0.014, 0.022, 0.016, 0.003), M.dark, 0, 0.074, -0.68);
+      // 重型枪管 + 枪口收束环 + 下挂 7 发管状弹仓 + 抱箍
+      part(g, cylZ(0.014, 0.014, 0.49, 14), M.gun2, 0, 0.05, -0.47);
+      part(g, cylZ(0.0165, 0.0165, 0.045, 14), M.dark, 0, 0.05, -0.71);
+      part(g, cylZ(0.013, 0.013, 0.46, 12), M.dark, 0, 0.016, -0.45);
+      part(g, rbox(0.03, 0.048, 0.022, 0.004), M.gun2, 0, 0.032, -0.58);
+      // 导气式棱纹战术护木（固定不可泵动）
+      part(g, rbox(0.052, 0.058, 0.23, 0.012), M.gun, 0, 0.024, -0.365);
+      for (let i = 0; i < 7; i++) part(g, rbox(0.055, 0.012, 0.012, 0.002), M.dark, 0, 0.024, -0.275 - i * 0.03);
+      // 左侧 4 发 12 号霰弹侧挂架（标志性轮廓）
+      part(g, rbox(0.008, 0.032, 0.11, 0.002), M.poly, -0.028, 0.036, -0.12);
+      for (let i = 0; i < 4; i++) {
+        part(g, cylY(0.0075, 0.0075, 0.046, 8), M.red, -0.035, 0.034, -0.155 + i * 0.024);
+        part(g, cylY(0.008, 0.008, 0.012, 8), M.brass, -0.035, 0.058, -0.155 + i * 0.024);
+      }
+      // 战术可调骨架枪托 + 握把 + 护圈
+      part(g, cylZ(0.015, 0.015, 0.24, 10), M.dark, 0, 0.022, 0.14);
+      part(g, rbox(0.042, 0.068, 0.15, 0.011), M.gun, 0, -0.006, 0.21, 0.08);
+      part(g, rbox(0.046, 0.105, 0.02, 0.006), M.poly, 0, -0.02, 0.285, 0.08);
+      part(g, rbox(0.032, 0.095, 0.044, 0.009), M.poly, 0, -0.046, 0.0, 0.28);
+      part(g, rbox(0.006, 0.006, 0.068, 0.002), M.dark, 0, -0.028, -0.065);
+      // 右侧自动复进拉机柄（随每发射击后坐回膛）
+      r.bolt = part(g, rbox(0.016, 0.012, 0.038, 0.003), M.steel, 0.03, 0.045, -0.10);
+      r.muzzle.position.set(0, 0.05, -0.74); r.eject.position.set(0.032, 0.048, -0.10);
+      r.grip.set(0, -0.045, 0.0); r.guard.set(0, 0.002, -0.36);
+      r.magWell = new THREE.Vector3(0, -0.012, -0.13);
+    } else if (id === 'aug') {
+      // AUG 无托步枪：橄榄绿/可换肤一体无托机身 + 顶部集成瞄准镜 + 前折叠垂直握把 + 后置弹匣
+      part(g, rbox(0.05, 0.094, 0.44, 0.014), M.green, 0, 0.018, 0.05);
+      part(g, rbox(0.046, 0.066, 0.18, 0.012), M.green, 0, 0.026, -0.22);
+      part(g, rbox(0.052, 0.104, 0.024, 0.006), M.poly, 0, 0.014, 0.275); // 托底胶垫
+      // 上机匣与集成光学瞄准镜桥架
+      part(g, rbox(0.044, 0.046, 0.26, 0.008), M.gun2, 0, 0.064, -0.15);
+      part(g, rbox(0.022, 0.044, 0.032, 0.004), M.gun2, 0, 0.096, -0.05, -0.22);
+      part(g, rbox(0.022, 0.044, 0.032, 0.004), M.gun2, 0, 0.096, -0.22, 0.22);
+      part(g, cylZ(0.0155, 0.0155, 0.19, 14), M.gun2, 0, 0.122, -0.135);
+      part(g, cylZ(0.020, 0.016, 0.044, 14), M.dark, 0, 0.122, -0.242);
+      part(g, cylZ(0.016, 0.019, 0.038, 14), M.dark, 0, 0.122, -0.028);
+      const augL1 = new THREE.Mesh(new THREE.CircleGeometry(0.0185, 16), M.lens); augL1.position.set(0, 0.122, -0.265); augL1.rotation.y = Math.PI; g.add(augL1);
+      const augL2 = new THREE.Mesh(new THREE.CircleGeometry(0.0175, 16), M.lens); augL2.position.set(0, 0.122, -0.008); g.add(augL2);
+      // 标志性全包护指环握把 + 前置折叠垂直握把
+      part(g, rbox(0.03, 0.094, 0.044, 0.009), M.green, 0, -0.048, 0.0, 0.22);
+      part(g, rbox(0.01, 0.01, 0.11, 0.003), M.green, 0, -0.088, -0.058);
+      part(g, rbox(0.01, 0.086, 0.012, 0.003), M.green, 0, -0.046, -0.11);
+      part(g, rbox(0.026, 0.092, 0.032, 0.008), M.poly, 0, -0.038, -0.29, 0.12);
+      // 快拆重型枪管 + 郁金香消焰器 + 导气阀
+      part(g, cylZ(0.010, 0.010, 0.28, 12), M.dark, 0, 0.054, -0.43);
+      part(g, cylZ(0.0135, 0.012, 0.055, 10), M.gun2, 0, 0.054, -0.58);
+      part(g, cylZ(0.008, 0.008, 0.06, 8), M.gun2, 0.016, 0.042, -0.35);
+      // 左侧前置拉机柄
+      r.bolt = part(g, rbox(0.016, 0.014, 0.028, 0.003), M.steel, -0.028, 0.068, -0.23);
+      // 后置无托弹匣
+      const mag = node(g, 0, -0.026, 0.125);
+      curvedMag(mag, 4, 0.042, 0.028, 0.064, 0.04, M.mag);
+      r.mag = mag;
+      r.muzzle.position.set(0, 0.054, -0.61); r.eject.position.set(0.028, 0.052, 0.11);
+      r.grip.set(0, -0.048, 0.0); r.guard.set(0, -0.055, -0.29);
+      r.magWell = new THREE.Vector3(0, -0.026, 0.125);
+      r.scope = true;
+    } else if (id === 'sg553') {
+      // SG 553 瑞士战术卡宾步枪：双层机匣 + 镂空折叠枪托 + 顶部 ACOG 瞄具 + 弧形战术弹匣
+      part(g, rbox(0.048, 0.056, 0.28, 0.006), M.gun, 0, 0.042, -0.11);
+      part(g, rbox(0.044, 0.04, 0.22, 0.006), M.gun2, 0, 0.004, -0.10);
+      part(g, rbox(0.034, 0.044, 0.074, 0.005), M.gun2, 0, -0.022, -0.165);
+      // 顶部全长导轨
+      part(g, rbox(0.024, 0.01, 0.30, 0.003), M.dark, 0, 0.074, -0.14);
+      for (let i = 0; i < 9; i++) part(g, rbox(0.026, 0.004, 0.012, 0.001), M.gun2, 0, 0.080, -0.275 + i * 0.032);
+      // 顶部 ACOG 光学瞄准镜（带红色导光光纤管）
+      part(g, rbox(0.026, 0.026, 0.072, 0.004), M.gun2, 0, 0.092, -0.09);
+      part(g, cylZ(0.017, 0.016, 0.135, 14), M.dark, 0, 0.116, -0.09);
+      part(g, cylZ(0.022, 0.017, 0.045, 14), M.dark, 0, 0.116, -0.175);
+      part(g, cylZ(0.017, 0.020, 0.034, 14), M.dark, 0, 0.116, -0.015);
+      part(g, cylZ(0.004, 0.004, 0.07, 8), M.red, 0, 0.136, -0.11); // 光纤瞄点管
+      const sgL1 = new THREE.Mesh(new THREE.CircleGeometry(0.0205, 16), M.lens); sgL1.position.set(0, 0.116, -0.198); sgL1.rotation.y = Math.PI; g.add(sgL1);
+      const sgL2 = new THREE.Mesh(new THREE.CircleGeometry(0.0185, 16), M.lens); sgL2.position.set(0, 0.116, 0.003); g.add(sgL2);
+      // 通风散热棱纹护木 + 导气箍 + 枪管 + 鸟笼消焰器
+      part(g, rbox(0.052, 0.058, 0.22, 0.01), M.gun, 0, 0.036, -0.36);
+      for (let i = 0; i < 5; i++) part(g, rbox(0.055, 0.012, 0.014, 0.002), M.dark, 0, 0.042, -0.285 - i * 0.036);
+      part(g, rbox(0.024, 0.044, 0.03, 0.004), M.gun2, 0, 0.054, -0.49);
+      part(g, cylZ(0.010, 0.010, 0.20, 12), M.dark, 0, 0.042, -0.57);
+      part(g, cylZ(0.0135, 0.0135, 0.048, 10), M.gun2, 0, 0.042, -0.68);
+      // 瑞士标志性镂空侧折叠枪托
+      part(g, rbox(0.044, 0.054, 0.028, 0.005), M.gun2, 0, 0.028, 0.042); // 折叠铰链
+      part(g, rbox(0.022, 0.022, 0.22, 0.005), M.gun, 0, 0.036, 0.16, -0.04);
+      part(g, rbox(0.018, 0.018, 0.23, 0.005), M.gun, 0, -0.024, 0.16, 0.12);
+      part(g, rbox(0.04, 0.098, 0.024, 0.006), M.poly, 0, -0.002, 0.275);
+      // 握把 + 护圈
+      part(g, rbox(0.03, 0.095, 0.044, 0.008), M.poly, 0, -0.046, 0.0, 0.28);
+      part(g, rbox(0.006, 0.006, 0.07, 0.002), M.dark, 0, -0.03, -0.065);
+      // 右侧拉机柄 + 30 发弧形弹匣
+      r.bolt = part(g, rbox(0.016, 0.012, 0.024, 0.003), M.steel, 0.03, 0.052, -0.12);
+      const mag = node(g, 0, -0.032, -0.165);
+      curvedMag(mag, 5, 0.046, 0.029, 0.068, 0.09, M.mag);
+      r.mag = mag;
+      r.muzzle.position.set(0, 0.042, -0.71); r.eject.position.set(0.03, 0.052, -0.10);
+      r.grip.set(0, -0.046, 0.0); r.guard.set(0, 0.004, -0.35);
+      r.magWell = new THREE.Vector3(0, -0.032, -0.165);
+      r.scope = true;
     } else if (id === 'p90') {
       // P90 无托冲锋枪 + 顶部水平弹匣
       part(g, rbox(0.046, 0.078, 0.34, 0.012), M.gun, 0, 0.015, -0.02);
@@ -363,17 +473,47 @@ const Models = (() => {
       r.eject.position.set(0.02, 0.065, -0.05);
       r.grip.set(0, -0.05, 0.03); r.guard.set(-0.012, -0.065, 0.03); r.magWell = new THREE.Vector3(0, -0.1, 0.035);
     } else if (id === 'mp9') {
-      part(g, rbox(0.04, 0.06, 0.24, 0.008), M.poly, 0, 0.03, -0.08);
-      part(g, rbox(0.022, 0.012, 0.2, 0.003), M.dark, 0, 0.066, -0.09);
-      part(g, cylZ(0.01, 0.01, 0.06), M.gun, 0, 0.035, -0.23);
-      part(g, cylZ(0.013, 0.013, 0.025), M.gun, 0, 0.035, -0.27);
-      part(g, rbox(0.026, 0.075, 0.032, 0.008), M.poly, 0, -0.03, -0.17, 0.12);
-      part(g, rbox(0.032, 0.11, 0.045, 0.008), M.poly, 0, -0.05, 0.0, 0.18);
-      part(g, rbox(0.012, 0.02, 0.2, 0.004), M.dark, 0.026, 0.01, 0.06);
+      // 修复 MP9 换肤槽位：主机匣采用 M.gun，顶导轨/前握把/侧折叠托采用 M.gun2，弹匣采用 M.mag
+      part(g, rbox(0.042, 0.062, 0.24, 0.008), M.gun, 0, 0.032, -0.08);
+      part(g, rbox(0.024, 0.012, 0.21, 0.003), M.gun2, 0, 0.068, -0.09);
+      for (let i = 0; i < 6; i++) part(g, rbox(0.026, 0.004, 0.012, 0.001), M.dark, 0, 0.075, -0.175 + i * 0.03);
+      part(g, cylZ(0.01, 0.01, 0.06), M.dark, 0, 0.035, -0.23);
+      part(g, cylZ(0.013, 0.013, 0.025), M.gun2, 0, 0.035, -0.27);
+      part(g, rbox(0.026, 0.075, 0.032, 0.008), M.gun2, 0, -0.03, -0.17, 0.12);
+      part(g, rbox(0.032, 0.11, 0.045, 0.008), M.gun, 0, -0.05, 0.0, 0.18);
+      part(g, rbox(0.012, 0.02, 0.2, 0.004), M.gun2, 0.026, 0.012, 0.06);
+      part(g, rbox(0.024, 0.055, 0.016, 0.004), M.poly, 0.026, 0.006, 0.165);
       part(g, rbox(0.006, 0.006, 0.05, 0.002), M.dark, 0, -0.012, -0.06);
-      const mag = node(g, 0, -0.105, 0.01); part(mag, rbox(0.026, 0.07, 0.038, 0.004), M.dark, 0, -0.02, 0, 0.18); r.mag = mag;
+      r.bolt = part(g, rbox(0.012, 0.01, 0.022, 0.002), M.steel, 0.024, 0.048, -0.07);
+      const mag = node(g, 0, -0.105, 0.01); part(mag, rbox(0.026, 0.078, 0.038, 0.004), M.mag, 0, -0.024, 0, 0.18); r.mag = mag;
       r.muzzle.position.set(0, 0.035, -0.29); r.eject.position.set(0.025, 0.05, -0.06);
       r.guard.set(0, -0.055, -0.168); r.magWell = new THREE.Vector3(0, -0.105, 0.01);
+    } else if (id === 'zeus') {
+      // Zeus x27 战术电击枪：明黄/可换肤外壳 + 黑色防滑下机身 + 双前置金属电极 + 青色高亮充能灯条
+      r.pistol = true;
+      part(g, rbox(0.040, 0.054, 0.19, 0.009), M.zeusBody, 0, 0.048, -0.065);
+      part(g, rbox(0.036, 0.024, 0.165, 0.006), M.poly, 0, 0.018, -0.06);
+      part(g, rbox(0.042, 0.012, 0.11, 0.003), M.dark, 0, 0.042, -0.07);
+      part(g, rbox(0.034, 0.042, 0.022, 0.004), M.gun2, 0, 0.046, 0.032); // 尾部保险/电池盖
+      // 人体工学握把与扳机护圈
+      part(g, rbox(0.032, 0.106, 0.052, 0.009), M.poly, 0, -0.045, 0.016, 0.24);
+      part(g, rbox(0.006, 0.006, 0.055, 0.002), M.dark, 0, -0.028, -0.048);
+      part(g, rbox(0.006, 0.02, 0.008, 0.002), M.zeusBody, 0, -0.012, -0.042);
+      // 前置电击弹匣仓 + 双平行高压金属电极 + 黄铜电极座
+      part(g, rbox(0.038, 0.046, 0.044, 0.005), M.dark, 0, 0.046, -0.178);
+      for (const sx of [-1, 1]) {
+        part(g, cylZ(0.0055, 0.0055, 0.016, 8), M.brass, sx * 0.0115, 0.048, -0.203);
+        part(g, cylZ(0.0026, 0.0018, 0.030, 8), M.steel, sx * 0.0115, 0.048, -0.220);
+      }
+      // 发光青色充能状态指示灯与电极电弧桥（独立动态节点，供 ViewModel 驱动脉动与放电）
+      const charge = node(g, 0, 0, 0);
+      part(charge, rbox(0.014, 0.006, 0.054, 0.002), M.zeusGlow, 0, 0.076, -0.042);
+      for (const sx of [-1, 1]) part(charge, rbox(0.004, 0.008, 0.036, 0.0015), M.zeusGlow, sx * 0.021, 0.056, -0.045);
+      const spark = part(charge, rbox(0.022, 0.0032, 0.0032, 0.001), M.zeusGlow, 0, 0.048, -0.228);
+      r.charge = charge;
+      r.spark = spark;
+      r.muzzle.position.set(0, 0.048, -0.235); r.eject.position.set(0, 0.048, -0.18);
+      r.grip.set(0, -0.048, 0.02); r.guard.set(-0.012, -0.062, 0.02);
     } else if (id === 'knife') {
       const sh = new THREE.Shape();
       sh.moveTo(0, 0); sh.lineTo(0.17, 0.004); sh.quadraticCurveTo(0.2, 0.0, 0.215, -0.012);
@@ -453,9 +593,16 @@ const Models = (() => {
       part(bite, rbox(0.0045, 0.004, 0.03, 0.0012), M.steel, -0.0052, PIN + HH - 0.002, HL - 0.012, 0.12);
       r.bfly = { piv, blade, bite };
       r.grip.set(0, -0.002, 0.012); r.muzzle.position.set(0, 0, -0.19);
-    } else if (id === 'he' || id === 'flash' || id === 'smoke') {
+    } else if (id === 'he' || id === 'flash' || id === 'smoke' || id === 'decoy') {
       if (id === 'he') {
         const b = part(g, new THREE.SphereGeometry(0.032, 16, 12), M.heGreen, 0, 0, 0); b.scale.set(1, 1.18, 1);
+      } else if (id === 'decoy') {
+        // 诱饵弹：紧凑哑光战术圆柱罐体 + 标志性鲜红识别带 + 金属声学端盖
+        part(g, cylY(0.024, 0.024, 0.092, 16), M.dark, 0, 0, 0);
+        part(g, cylY(0.0248, 0.0248, 0.016, 16), M.red, 0, 0.014, 0);
+        part(g, cylY(0.0246, 0.0246, 0.007, 16), M.red, 0, -0.020, 0);
+        part(g, cylY(0.021, 0.024, 0.01, 16), M.gun2, 0, 0.048, 0);
+        part(g, cylY(0.024, 0.021, 0.01, 16), M.gun2, 0, -0.048, 0);
       } else {
         part(g, cylY(0.026, 0.026, 0.1, 16), id === 'flash' ? M.grey : M.smokeG, 0, 0, 0);
         part(g, cylY(0.0265, 0.0265, 0.012, 16), M.dark, 0, id === 'flash' ? 0.025 : -0.02, 0);
@@ -465,16 +612,17 @@ const Models = (() => {
       const pin = new THREE.Mesh(new THREE.TorusGeometry(0.012, 0.0022, 6, 16), M.steel); pin.position.set(-0.018, 0.058, 0); pin.rotation.y = Math.PI / 2; g.add(pin);
       r.pin = pin; r.grip.set(0, 0, 0);
     } else if (id === 'molotov') {
-      // 燃烧弹：玻璃瓶 + 琥珀色燃油核心 + 深色瓶口布条 + 发光燃烧引信焰心
+      // 燃烧弹：玻璃瓶 + 琥珀色燃油核心 + 深色瓶口布条 + 发光燃烧引信焰心（以布条尖端为枢轴摆动）
       part(g, cylY(0.032, 0.032, 0.11, 14), M.molyGlass, 0, -0.005, 0);
       part(g, cylY(0.013, 0.032, 0.038, 14), M.molyGlass, 0, 0.069, 0);
       part(g, cylY(0.012, 0.013, 0.044, 12), M.molyGlass, 0, 0.108, 0);
       part(g, cylY(0.027, 0.027, 0.088, 12), M.molyLiquid, 0, -0.014, 0);
       part(g, cylY(0.0155, 0.0165, 0.032, 12), M.molyCloth, 0, 0.106, 0);
       part(g, rbox(0.012, 0.052, 0.022, 0.004), M.molyCloth, 0.008, 0.145, -0.004, 0.18, 0, -0.22);
-      const fl1 = part(g, cylY(0.001, 0.016, 0.044, 8), M.molyFlame, 0.012, 0.185, -0.008, 0.1, 0, -0.15);
-      part(g, cylY(0.001, 0.01, 0.034, 8), M.molyFlame, 0.016, 0.192, -0.006, -0.1, 0, 0.12);
-      r.flame = fl1;
+      const flame = node(g, 0.012, 0.164, -0.007);
+      part(flame, cylY(0.001, 0.016, 0.044, 8), M.molyFlame, 0, 0.021, -0.001, 0.1, 0, -0.15);
+      part(flame, cylY(0.001, 0.01, 0.034, 8), M.molyFlame, 0.004, 0.028, 0.001, -0.1, 0, 0.12);
+      r.flame = flame;
       r.grip.set(0, -0.01, 0); r.muzzle.position.set(0, 0.19, 0);
     } else if (id === 'c4') {
       part(g, rbox(0.18, 0.05, 0.12, 0.006), M.olive, 0, 0, 0);
@@ -486,8 +634,68 @@ const Models = (() => {
       part(g, cylZ(0.003, 0.003, 0.12, 6), M.blue, 0.075, 0.03, 0);
       r.grip.set(0, -0.03, 0.04);
     }
+    // 按材质合并第一人称静态非动画子网格（保留 mag/bolt/slide/pump/pin/flame/charge/bfly/karambit 独立动画节点）
+    const dynRoots = new Set();
+    for (const d of [r.mag, r.slide, r.bolt, r.pump, r.pin, r.flame, r.charge, r.spark, r.karambit]) {
+      if (d) dynRoots.add(d);
+    }
+    if (r.bfly) { dynRoots.add(r.bfly.piv); dynRoots.add(r.bfly.blade); dynRoots.add(r.bfly.bite); }
+    mergeStaticSubmeshes(g, dynRoots);
+    // 刚体整体运动的动画子节点内部也按材质合批（如弯曲弹匣/泵动护木/套筒/爪子刀）
+    for (const sub of [r.mag, r.slide, r.pump, r.karambit]) {
+      if (sub && !sub.isMesh) mergeStaticSubmeshes(sub, null);
+    }
     g.traverse((o) => { if (o.isMesh) { o.castShadow = true; } });
     return r;
+  }
+
+  // 按材质合并静态子网格，大幅削减 1P ViewModel 绘制调用次数（不破坏动态节点）
+  function mergeStaticSubmeshes(root, excludeSet) {
+    root.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+    const isExcluded = (o) => {
+      if (!excludeSet || !excludeSet.size) return false;
+      for (let cur = o; cur && cur !== root; cur = cur.parent) {
+        if (excludeSet.has(cur)) return true;
+      }
+      return false;
+    };
+    const byMat = new Map();
+    const collect = (nodeObj) => {
+      for (let i = 0; i < nodeObj.children.length; i++) {
+        const ch = nodeObj.children[i];
+        if (excludeSet && excludeSet.has(ch)) continue;
+        if (ch.isMesh) {
+          if (!isExcluded(ch)) {
+            let arr = byMat.get(ch.material);
+            if (!arr) { arr = []; byMat.set(ch.material, arr); }
+            arr.push(ch);
+          }
+        } else if (ch.children && ch.children.length) {
+          collect(ch);
+        }
+      }
+    };
+    collect(root);
+    const disposed = new Set();
+    for (const [mat, list] of byMat) {
+      if (list.length < 2) continue;
+      const items = [];
+      for (const m of list) {
+        items.push({ geo: m.geometry, matrix: new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld) });
+      }
+      const merged = new THREE.Mesh(mergeGeos(items), mat);
+      merged.castShadow = true;
+      root.add(merged);
+      for (const m of list) {
+        if (m.parent) m.parent.remove(m);
+        const geo = m.geometry;
+        if (geo && typeof geo.dispose === 'function' && !(geo.userData && geo.userData.shared) && !disposed.has(geo)) {
+          disposed.add(geo);
+          geo.dispose();
+        }
+      }
+    }
   }
 
   // 合并为每种材质一个网格（第三人称/掉落物）
@@ -502,7 +710,7 @@ const Models = (() => {
       nm.getNormalMatrix(it.matrix);
       for (let i = 0; i < p.count; i++) {
         v.fromBufferAttribute(p, i).applyMatrix4(it.matrix); pos[(vo + i) * 3] = v.x; pos[(vo + i) * 3 + 1] = v.y; pos[(vo + i) * 3 + 2] = v.z;
-        v.fromBufferAttribute(n, i).applyMatrix3(nm).normalize(); nrm[(vo + i) * 3] = v.x; nrm[(vo + i) * 3 + 1] = v.y; nrm[(vo + i) * 3 + 2] = v.z;
+        if (n) { v.fromBufferAttribute(n, i).applyMatrix3(nm).normalize(); nrm[(vo + i) * 3] = v.x; nrm[(vo + i) * 3 + 1] = v.y; nrm[(vo + i) * 3 + 2] = v.z; }
         if (u) { uv[(vo + i) * 2] = u.getX(i); uv[(vo + i) * 2 + 1] = u.getY(i); }
       }
       if (g.index) for (let k = 0; k < g.index.count; k++) idx[io++] = g.index.getX(k) + vo;
@@ -532,15 +740,20 @@ const Models = (() => {
     for (const [mat, items] of byMat) { const mesh = new THREE.Mesh(mergeGeos(items), mat); mesh.castShadow = true; out.push(mesh); }
     return out;
   }
-  // 安全释放非共享几何体（永不释放缓存共享几何体、Models.mats / Skins.mats 材质与纹理）
+  // 安全释放非共享几何体与蒙皮骨骼纹理（永不释放缓存共享几何体、Models.mats / Skins.mats 材质与纹理）
   function disposeObject(obj) {
     if (!obj || typeof obj.traverse !== 'function') return;
-    const seen = new Set();
+    const seenGeo = new Set();
+    const seenSkel = new Set();
     obj.traverse((o) => {
       const g = o.geometry;
-      if (g && typeof g.dispose === 'function' && !(g.userData && g.userData.shared) && !seen.has(g)) {
-        seen.add(g);
+      if (g && typeof g.dispose === 'function' && !(g.userData && g.userData.shared) && !seenGeo.has(g)) {
+        seenGeo.add(g);
         g.dispose();
+      }
+      if (o.isSkinnedMesh && o.skeleton && typeof o.skeleton.dispose === 'function' && !seenSkel.has(o.skeleton)) {
+        seenSkel.add(o.skeleton);
+        o.skeleton.dispose();
       }
     });
   }
@@ -841,7 +1054,7 @@ const Models = (() => {
       this.ragdoll = null;
       this.pitch = 0;
       this.crouch = 0;
-      this._ik = { S: new THREE.Vector3(), T: new THREE.Vector3(), E: new THREE.Vector3(), P: new THREE.Vector3(), d: new THREE.Vector3(), q: new THREE.Quaternion(), m: new THREE.Matrix4() };
+      this._ik = { S: new THREE.Vector3(), T: new THREE.Vector3(), E: new THREE.Vector3(), P: new THREE.Vector3(), d: new THREE.Vector3(), tR: new THREE.Vector3(), q: new THREE.Quaternion(), m: new THREE.Matrix4() };
     }
 
     setWeapon(id, skinId = 'default') {
@@ -920,10 +1133,9 @@ const Models = (() => {
       const w = this.weapon;
       this.gunMount.updateMatrix();
       if (w) {
-        const right = _v3.copy(w.grip).applyMatrix4(this.gunMount.matrix);
-        const tR = right.clone();
+        const tR = this._ik.tR.copy(w.grip).applyMatrix4(this.gunMount.matrix);
         this.solveArm(this.shR, this.elR, tR, 1.0);
-        if (WEAPONS[w.id] && (WEAPONS[w.id].type === 'knife' || WEAPONS[w.id].type === 'grenade' || WEAPONS[w.id].type === 'c4')) {
+        if (WEAPONS[w.id] && (WEAPONS[w.id].type === 'knife' || WEAPONS[w.id].type === 'grenade' || WEAPONS[w.id].type === 'c4' || WEAPONS[w.id].type === 'zeus')) {
           this.solveArm(this.shL, this.elL, _v3.set(-0.26, 0.05, -0.06 + Math.sin(this.phase) * 0.05 * amp), -1.0);
         } else {
           const left = _v3.copy(w.guard).applyMatrix4(this.gunMount.matrix);

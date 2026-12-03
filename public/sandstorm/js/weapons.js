@@ -35,6 +35,22 @@ const FAMAS_PATTERN = [
   [5.6, 0.1], [5.68, -0.55], [5.75, -1.1], [5.8, -1.45], [5.85, -1.55], [5.9, -1.3], [5.95, -0.8],
   [6.0, -0.2], [6.05, 0.35], [6.1, 0.75], [6.12, 0.9], [6.15, 0.7],
 ];
+// AUG：30 发紧致无托弹道（前 6 发稳直上抬 → 轻右偏 → 平滑左拉 → 轻微回中）
+const AUG_PATTERN = [
+  [0, 0], [0.28, 0.02], [0.74, 0.04], [1.32, 0.06], [1.96, 0.08], [2.62, 0.14],
+  [3.24, 0.28], [3.80, 0.48], [4.26, 0.70], [4.62, 0.88], [4.90, 0.96], [5.10, 0.82],
+  [5.26, 0.48], [5.38, 0.04], [5.48, -0.46], [5.56, -0.92], [5.64, -1.26], [5.70, -1.42],
+  [5.75, -1.36], [5.80, -1.08], [5.84, -0.68], [5.88, -0.22], [5.92, 0.24], [5.95, 0.56],
+  [5.98, 0.72], [6.00, 0.68], [6.02, 0.48], [6.04, 0.22], [6.06, -0.02], [6.08, -0.18],
+];
+// SG 553：30 发经典右上斜拉 → 横向大幅左扫 → 尾部回稳
+const SG553_PATTERN = [
+  [0, 0], [0.38, 0.12], [0.96, 0.34], [1.66, 0.62], [2.42, 0.94], [3.20, 1.28],
+  [3.96, 1.62], [4.68, 1.94], [5.32, 2.24], [5.90, 2.48], [6.40, 2.66], [6.82, 2.74],
+  [7.14, 2.52], [7.38, 1.96], [7.56, 1.18], [7.70, 0.32], [7.82, -0.54], [7.92, -1.32],
+  [8.00, -1.96], [8.08, -2.38], [8.14, -2.56], [8.20, -2.44], [8.25, -2.06], [8.30, -1.52],
+  [8.34, -0.94], [8.38, -0.44], [8.41, -0.12], [8.44, -0.04], [8.47, -0.22], [8.50, -0.48],
+];
 function genPattern(n, step, decay, yawAmp, yawFreq, phase = 0) {
   const p = [[0, 0]];
   let pitch = 0;
@@ -105,6 +121,13 @@ const WEAPONS = {
     spread: 6.5, inaccStand: 14, inaccCrouch: 10, inaccMove: 38, inaccJump: 160, inaccLand: 80, inaccFire: 40, recovery: 0.45,
     pattern: genPattern(8, 3.4, 0.14, 0.8, 1.8), recoilRecover: 5.2, viewKick: [4.4, 1.0], tracer: 1, sound: 'nova', vol: 1.05,
   },
+  xm1014: {
+    id: 'xm1014', name: 'XM1014', slot: 1, type: 'shotgun', price: 2000, killReward: 900,
+    damage: 20, pellets: 6, pelletSpread: 32, armorPen: 0.80, rangeMod: 0.72, pen: 0.10, cycle: 0.35, auto: true, mag: 7, reserve: 32,
+    reload: 0.48, shellReload: true, draw: 1.0, speed: 215 * U,
+    spread: 34, inaccStand: 28, inaccCrouch: 22, inaccMove: 40, inaccJump: 130, inaccLand: 40, inaccFire: 35, recovery: 0.42,
+    pattern: genPattern(7, 2.2, 0.14, 0.7, 1.3), recoilRecover: 5.5, viewKick: [2.9, 0.65], tracer: 0, sound: 'xm1014', vol: 1.0,
+  },
   galil: {
     id: 'galil', name: 'Galil AR', slot: 1, type: 'rifle', team: 'T', price: 1800, killReward: 300,
     damage: 30, armorPen: 0.775, rangeMod: 0.98, pen: 0.28, cycle: 0.09, auto: true, mag: 35, reserve: 90,
@@ -128,7 +151,7 @@ const WEAPONS = {
   },
   m4a1s: {
     id: 'm4a1s', name: 'M4A1-S', slot: 1, type: 'rifle', team: 'CT', price: 2900, killReward: 300,
-    damage: 38, armorPen: 0.7, rangeMod: 0.94, pen: 0.28, cycle: 0.1, auto: true, mag: 20, reserve: 80,
+    damage: 38, hsMult: 3.45, armorPen: 0.7, rangeMod: 0.94, pen: 0.28, cycle: 0.1, auto: true, mag: 20, reserve: 80,
     reload: 3.07, draw: 1.0, speed: 225 * U,
     spread: 0.4, inaccStand: 4.2, inaccCrouch: 3.1, inaccMove: 112, inaccJump: 380, inaccLand: 135, inaccFire: 5.8, recovery: 0.32,
     pattern: M4A1S_PATTERN, recoilScale: 0.96, recoilRecover: 56, viewKick: [0.58, 0.25], tracer: 0, sound: 'm4a1s', vol: 0.72, suppressed: true,
@@ -139,6 +162,22 @@ const WEAPONS = {
     reload: 3.07, draw: 1.0, speed: 225 * U,
     spread: 0.5, inaccStand: 5.0, inaccCrouch: 3.7, inaccMove: 120, inaccJump: 400, inaccLand: 140, inaccFire: 7.0, recovery: 0.34,
     pattern: M4_PATTERN, recoilScale: 1.12, recoilRecover: 52, viewKick: [0.74, 0.34], tracer: 1, sound: 'm4', vol: 0.95,
+  },
+  aug: {
+    id: 'aug', name: 'AUG', slot: 1, type: 'rifle', team: 'CT', price: 3300, killReward: 300,
+    damage: 28, armorPen: 0.90, rangeMod: 0.98, pen: 0.28, cycle: 0.09, auto: true, mag: 30, reserve: 90,
+    reload: 3.77, draw: 1.0, speed: 220 * U, scopedSpeed: 150 * U,
+    scope: true, zoom: [45], scopedInacc: 2.2, inaccScoped: 2.2, scopedRecoilMult: 0.75, scopeOverlay: 'dot',
+    spread: 0.5, inaccStand: 4.2, inaccCrouch: 3.0, inaccMove: 108, inaccJump: 165, inaccLand: 45, inaccFire: 9.5, recovery: 0.38,
+    pattern: AUG_PATTERN, recoilRecover: 6.8, viewKick: [1.3, 0.36], tracer: 1, sound: 'aug', vol: 0.95,
+  },
+  sg553: {
+    id: 'sg553', name: 'SG 553', slot: 1, type: 'rifle', team: 'T', price: 3000, killReward: 300,
+    damage: 30, armorPen: 1.00, rangeMod: 0.98, pen: 0.30, cycle: 0.11, auto: true, mag: 30, reserve: 90,
+    reload: 2.80, draw: 1.0, speed: 210 * U, scopedSpeed: 150 * U,
+    scope: true, zoom: [45], scopedInacc: 2.0, inaccScoped: 2.0, scopedRecoilMult: 0.75, scopeOverlay: 'dot',
+    spread: 0.45, inaccStand: 3.8, inaccCrouch: 2.6, inaccMove: 112, inaccJump: 170, inaccLand: 48, inaccFire: 10.5, recovery: 0.40,
+    pattern: SG553_PATTERN, recoilRecover: 6.6, viewKick: [1.45, 0.42], tracer: 1, sound: 'sg553', vol: 0.96,
   },
   ssg08: {
     id: 'ssg08', name: 'SSG 08 鸟狙', slot: 1, type: 'sniper', price: 1700, killReward: 300,
@@ -156,14 +195,25 @@ const WEAPONS = {
     pattern: [[0, 0], [0, 0]], recoilRecover: 2, viewKick: [4.8, 0.9], tracer: 1, sound: 'awp', vol: 1.1,
     scope: true, zoom: [40, 12],
   },
+  zeus: {
+    id: 'zeus', name: 'Zeus x27', short: '电击', slot: 3, type: 'zeus', price: 200, killReward: 100,
+    damage: 500, armorPen: 1.0, rangeMod: 1.0, maxRange: 5.6, cycle: 1.0, auto: false, mag: 1, reserve: 0,
+    draw: 0.65, speed: 220 * U, spread: 0, inaccStand: 0, sound: 'zeus', vol: 1.0,
+  },
   he: { id: 'he', name: '高爆手雷', short: 'HE', slot: 4, type: 'grenade', price: 300, speed: 245 * U, draw: 0.6, max: 1 },
   flash: { id: 'flash', name: '闪光弹', short: '闪光', slot: 4, type: 'grenade', price: 200, speed: 245 * U, draw: 0.6, max: 2 },
   smoke: { id: 'smoke', name: '烟雾弹', short: '烟雾', slot: 4, type: 'grenade', price: 300, speed: 245 * U, draw: 0.6, max: 1 },
   molotov: { id: 'molotov', name: '燃烧弹', short: '火', slot: 4, type: 'grenade', price: 400, speed: 245 * U, draw: 0.65, max: 1 },
+  decoy: { id: 'decoy', name: '诱饵弹', short: '诱饵', slot: 4, type: 'grenade', price: 50, speed: 245 * U, draw: 0.6, max: 1 },
   c4: { id: 'c4', name: 'C4 炸弹', short: 'C4', slot: 5, type: 'c4', speed: 250 * U, draw: 0.8, price: 0 },
 };
-const GRENADE_ORDER = ['he', 'flash', 'smoke', 'molotov'];
-const ARMORY_WEAPONS = ['ak47', 'm4a4', 'm4a1s', 'galil', 'famas', 'awp', 'ssg08', 'p90', 'mp9', 'nova', 'deagle', 'usp', 'p250', 'glock', 'butterfly', 'karambit', 'knife'];
+const GRENADE_ORDER = ['he', 'flash', 'smoke', 'molotov', 'decoy'];
+const ARMORY_WEAPONS = [
+  'ak47', 'm4a4', 'm4a1s', 'aug', 'sg553', 'galil', 'famas',
+  'awp', 'ssg08', 'p90', 'mp9', 'nova', 'xm1014',
+  'deagle', 'usp', 'p250', 'glock', 'zeus',
+  'butterfly', 'karambit', 'knife',
+];
 const ARMS_RACE_LADDER = ['mp9', 'p90', 'nova', 'galil', 'famas', 'm4a1s', 'm4a4', 'ak47', 'ssg08', 'awp', 'deagle', 'karambit'];
 
 const EQUIP = {
@@ -174,11 +224,50 @@ const EQUIP = {
 
 const BUY_MENU = [
   { title: '手枪', items: ['glock', 'usp', 'p250', 'deagle'] },
-  { title: '微冲 / 霰弹', items: ['mp9', 'p90', 'nova'] },
-  { title: '步枪', items: ['galil', 'famas', 'ak47', 'm4a1s', 'm4a4'] },
+  { title: '微冲 / 霰弹', items: ['mp9', 'p90', 'nova', 'xm1014'] },
+  { title: '步枪', items: ['galil', 'famas', 'ak47', 'm4a1s', 'm4a4', 'aug', 'sg553'] },
   { title: '狙击枪', items: ['ssg08', 'awp'] },
-  { title: '装备 / 投掷物', items: ['kevlar', 'helmet', 'defuser', 'he', 'flash', 'smoke', 'molotov'] },
+  { title: '装备 / 投掷物', items: ['kevlar', 'helmet', 'defuser', 'zeus', 'he', 'flash', 'smoke', 'molotov', 'decoy'] },
 ];
+
+// 军械库 2.0 紧凑数值摘要（dmg/rpm/penPct/mag/price/team + 扩展字段）
+function weaponStats(id) {
+  const d = WEAPONS[id];
+  if (!d) return null;
+  const isKnife = d.type === 'knife';
+  const isNade = d.type === 'grenade' || d.type === 'c4';
+  const pellets = d.pellets || 1;
+  const dmg = isKnife ? 55 : isNade ? 0 : Math.round((d.damage || 0) * (pellets > 1 ? pellets : 1));
+  const rpm = isKnife ? 150 : (d.cycle > 0 ? Math.round(60 / d.cycle) : 0);
+  const penPct = Math.round((d.armorPen || 0) * 100);
+  const mag = d.mag || 0;
+  const reserve = d.reserve || 0;
+  const price = d.price || 0;
+  const team = d.team || 'ALL';
+  const mobility = d.speed ? Math.round(d.speed / U) : 250;
+  const baseInacc = d.inaccScoped != null ? d.inaccScoped : (d.scopedInacc != null ? d.scopedInacc : d.inaccStand);
+  const accuracy = baseInacc != null
+    ? Math.round(clamp(100 - (baseInacc * 2.2 + (d.spread || 0) * 1.6), 15, 99))
+    : (d.type === 'zeus' ? 95 : 100);
+  return {
+    id: d.id,
+    name: d.name,
+    type: d.type,
+    dmg,
+    pelletDmg: pellets > 1 ? (d.damage || 0) : dmg,
+    pellets,
+    rpm,
+    penPct,
+    mag,
+    reserve,
+    price,
+    team,
+    mobility,
+    accuracy,
+    scoped: !!(d.scope || d.zoom),
+    suppressed: !!d.suppressed,
+  };
+}
 
 function patternAt(def, idx) {
   const p = def.pattern;
