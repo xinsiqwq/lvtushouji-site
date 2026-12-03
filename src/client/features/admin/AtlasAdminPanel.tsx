@@ -1,18 +1,22 @@
-import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Crosshair,
+  ExternalLink,
   Layers,
   Link2,
   MapPin,
   Plus,
   RefreshCw,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { localDay } from '../../../shared/dates';
@@ -20,6 +24,7 @@ import type { AdminSnapshot, ExifSummary, Journey, Media, Stop } from '../../../
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
 import { apiJson } from '../../lib/api';
 import { processAtlasImage } from '../../lib/exif-webp';
+import { computeJourneyDistanceKm, isValidCoord } from '../atlas/atlas-geo';
 import { AdminMapPicker } from './AdminMapPicker';
 import { clusterMediaIntoStops } from './exif-cluster';
 
@@ -108,6 +113,8 @@ export function AtlasAdminPanel({
   onDirtyChange,
 }: AtlasAdminPanelProps) {
   const [uploading, setUploading] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [collapsedStopIds, setCollapsedStopIds] = useState<Record<string, boolean>>({});
   const [coordsDraft, setCoordsDraft] = useState<
     Record<string, { lat: string; lng: string; caption: string }>
   >({});
@@ -208,9 +215,8 @@ export function AtlasAdminPanel({
     setDarkroomIndex(clickedIndex);
   };
 
-  const handlePhotoUpload = async (event: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files ?? []);
-    event.target.value = '';
+  const uploadImageFiles = async (rawFiles: File[]) => {
+    const files = rawFiles.filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|avif|heic|heif)$/i.test(f.name));
     if (files.length === 0) return;
 
     setUploading(true);
@@ -245,6 +251,20 @@ export function AtlasAdminPanel({
     } finally {
       setUploading(false);
     }
+  };
+
+  const handlePhotoUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? []);
+    event.target.value = '';
+    await uploadImageFiles(files);
+  };
+
+  const handlePhotoDrop = (event: DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    setDragOver(false);
+    if (uploading) return;
+    const files = Array.from(event.dataTransfer.files ?? []);
+    void uploadImageFiles(files);
   };
 
   const saveMediaCaption = async (item: Media) => {
@@ -515,19 +535,40 @@ export function AtlasAdminPanel({
     : '';
   const shareTokenUnsaved =
     (editingJourney.shareToken ?? null) !== (savedEditingJourney?.shareToken ?? null);
+  const editingRouteDistanceKm = computeJourneyDistanceKm(editingJourney.stops);
+  const editingPreviewUrl = editingJourney.shareToken
+    ? `/atlas?journey=${encodeURIComponent(editingJourney.id)}&share=${encodeURIComponent(editingJourney.shareToken)}`
+    : `/atlas?journey=${encodeURIComponent(editingJourney.id)}`;
 
   return (
     <div className="space-y-8">
       {/* Photo upload + Confirmed Media Grid */}
       <section className="rounded-[20px] bg-surface p-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragOver) setDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+            setDragOver(false);
+          }}
+          onDrop={handlePhotoDrop}
+          className={[
+            'flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-dashed p-4 transition-colors',
+            dragOver
+              ? 'border-accent bg-paper'
+              : 'border-hairline bg-paper/45',
+          ].join(' ')}
+        >
           <div>
             <h2 className="m-0 text-[18px] font-medium text-ink">影像入库与 EXIF 预处理</h2>
             <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
-              本地读取 EXIF 与经纬度，自动生成 600px / 1600px WebP 后上传至私有存储。
+              支持拖拽多张照片到此区域，本地读取 EXIF 与经纬度并生成 600px / 1600px WebP 后上传。
             </p>
           </div>
-          <label className="inline-flex min-h-[40px] cursor-pointer items-center rounded-full bg-cta-bg px-5 text-[13.5px] font-medium text-cta-text">
+          <label className="inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-full bg-cta-bg px-5 text-[13.5px] font-medium text-cta-text">
+            <Upload className="h-4 w-4" aria-hidden="true" />
             <span>{uploading ? '正在处理影像…' : '选择摄影作品'}</span>
             <input
               type="file"
@@ -767,7 +808,23 @@ export function AtlasAdminPanel({
       {/* Journey Editor */}
       <section className="rounded-[20px] bg-surface p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="m-0 text-[18px] font-medium text-ink">旅程编排与公开控制</h2>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="m-0 text-[18px] font-medium text-ink">旅程编排与公开控制</h2>
+            <span className="tabular-nums-mono rounded-full border border-hairline bg-paper px-2.5 py-0.5 text-[11.5px] text-ink-muted">
+              {editingJourney.stops.length} 站 · {editingRouteDistanceKm.toLocaleString('en-US')} km
+            </span>
+            {snapshot.library.journeys.some((j) => j.id === editingJourney.id) && (
+              <a
+                href={editingPreviewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-hairline bg-paper px-2.5 text-[11.5px] text-accent no-underline hover:border-accent/50"
+              >
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                <span>前台预览</span>
+              </a>
+            )}
+          </div>
           <div className="flex flex-wrap gap-2">
             {snapshot.library.journeys.map((j) => (
               <button
@@ -1015,12 +1072,21 @@ export function AtlasAdminPanel({
             </div>
           </div>
 
-          {editingJourney.stops.map((stop, idx) => (
+          {editingJourney.stops.map((stop, idx) => {
+            const isCollapsed = Boolean(collapsedStopIds[stop.id]);
+            return (
             <div key={stop.id} className="rounded-[16px] border border-hairline bg-paper p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="tabular-nums-mono text-[12px] text-ink-muted">
-                  第 {idx + 1} 站
-                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                    第 {idx + 1} 站
+                  </span>
+                  {stop.name && (
+                    <span className="truncate text-[13px] font-medium text-ink">
+                      · {stop.name}
+                    </span>
+                  )}
+                </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
@@ -1068,6 +1134,21 @@ export function AtlasAdminPanel({
                   <button
                     type="button"
                     onClick={() =>
+                      setCollapsedStopIds((prev) => ({ ...prev, [stop.id]: !isCollapsed }))
+                    }
+                    aria-label={isCollapsed ? '展开站点详情' : '收起站点详情'}
+                    title={isCollapsed ? '展开站点详情' : '收起站点详情'}
+                    className="rounded-full p-1.5 text-ink-muted hover:text-ink"
+                  >
+                    {isCollapsed ? (
+                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
                       setEditingJourney((p) => ({
                         ...p,
                         stops: p.stops.filter((_, i) => i !== idx),
@@ -1081,6 +1162,8 @@ export function AtlasAdminPanel({
                 </div>
               </div>
 
+              {!isCollapsed && (
+              <>
               <div className="mt-2.5 grid gap-2.5 sm:grid-cols-5">
                 <input
                   type="text"
@@ -1271,8 +1354,11 @@ export function AtlasAdminPanel({
                   </p>
                 )}
               </div>
+              </>
+              )}
             </div>
-          ))}
+            );
+          })}
         </div>
 
         <div className="mt-5 flex flex-wrap gap-3">
@@ -1301,6 +1387,13 @@ export function AtlasAdminPanel({
         title={mapPickerTarget?.title ?? '地图选点'}
         initialLat={mapPickerTarget?.lat ?? null}
         initialLng={mapPickerTarget?.lng ?? null}
+        referenceStops={editingJourney.stops
+          .filter(
+            (s, i) =>
+              isValidCoord(s.lat, s.lng) &&
+              !(mapPickerTarget?.kind === 'stop' && mapPickerTarget.stopIndex === i),
+          )
+          .map((s) => ({ id: s.id, name: s.name || '未命名站点', lat: s.lat, lng: s.lng }))}
         onClose={() => setMapPickerTarget(null)}
         onConfirm={({ lat, lng }) => {
           if (!mapPickerTarget) return;

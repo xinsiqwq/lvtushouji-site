@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { cloudflare } from '@cloudflare/vite-plugin';
@@ -102,6 +102,21 @@ export default defineConfig({
     sandstormBundlePlugin(),
   ],
   server: {
+    fs: {
+      allow: (() => {
+        const roots = [searchForWorkspaceRoot(process.cwd())];
+        try {
+          const nmPath = path.resolve('node_modules');
+          if (fs.existsSync(nmPath)) {
+            const realNm = fs.realpathSync(nmPath);
+            if (!roots.includes(realNm)) roots.push(realNm);
+          }
+        } catch {
+          /* Ignore junction resolution errors */
+        }
+        return roots;
+      })(),
+    },
     watch: {
       ignored: ['**/tests/**', '**/.wrangler/**', '**/dist/**'],
     },

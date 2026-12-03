@@ -424,6 +424,10 @@ export function DarkroomDialog({
               }
             }}
             onPointerDown={(event) => {
+              const evtTarget = event.target as HTMLElement | null;
+              if (evtTarget?.closest('button, a, input, select, textarea')) {
+                return;
+              }
               const target = event.currentTarget;
               pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
               try {
