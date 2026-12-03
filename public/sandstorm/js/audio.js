@@ -3,15 +3,60 @@
 //  audio.js —— 全程序化合成音效（无外部素材）+ HRTF 3D 定位
 // ======================================================================
 const Sound = (() => {
-  let ctx = null, master = null, sfxBus = null, revIn = null, comp = null;
+  let ctx = null, master = null, sfxBus = null, ambBus = null, uiBus = null, revIn = null, comp = null;
   let SR = 44100;
   const B = {};            // name → [AudioBuffer...]
   let voices = 0;
   let windNode = null, windGain = null;
   let ambKind = 'dust', activeAmbKind = null, ambStarted = false;
   const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16 };
-  let tinnitusOsc = null, tinnitusGain = null;
+  let tinnitusOsc = null, tinnitusGain = null, tinnitusTimer = null;
   let muffle = null;       // 闪光/爆炸后的低通
+  const listenerPos = { x: 0, y: 0, z: 0 };
+
+  const NO_PITCH_SOUNDS = new Set([
+    'beep', 'armed', 'defused', 'ui_click', 'ui_buy', 'ui_deny',
+    'round_start', 'round_win', 'round_lose', 'ping', 'ping_danger',
+    'level_up', 'level_down', 'challenge_tick', 'challenge_done',
+    'c4_10s', 'radio',
+  ]);
+
+  function defaultBus(name) {
+    if (name === 'radio' || name.startsWith('ui_') || name.startsWith('round_')
+      || name.startsWith('level_') || name.startsWith('challenge_') || name.startsWith('ping')) {
+      return 'ui';
+    }
+    if (name === 'wind' || name.startsWith('amb_')) return 'amb';
+    return 'sfx';
+  }
+
+  function readVols(d) {
+    const src = d || (typeof Settings !== 'undefined' && Settings.data) || {};
+    const muted = !!src.muted;
+    const mRaw = src.volMaster != null ? src.volMaster : (src.volume != null ? src.volume : 0.7);
+    const m = muted ? 0 : clamp(Number.isFinite(Number(mRaw)) ? Number(mRaw) : 0.7, 0, 1.5);
+    const sfx = clamp(src.volSfx != null && Number.isFinite(Number(src.volSfx)) ? Number(src.volSfx) : 1.0, 0, 1.5);
+    const amb = clamp(src.volAmb != null && Number.isFinite(Number(src.volAmb)) ? Number(src.volAmb) : 0.75, 0, 1.5);
+    const ui = clamp(src.volUi != null && Number.isFinite(Number(src.volUi)) ? Number(src.volUi) : 0.85, 0, 1.5);
+    return { m, sfx, amb, ui };
+  }
+
+  function stopTinnitusNow() {
+    if (tinnitusTimer) { clearTimeout(tinnitusTimer); tinnitusTimer = null; }
+    const osc = tinnitusOsc, gain = tinnitusGain;
+    tinnitusOsc = null; tinnitusGain = null;
+    if (!osc && !gain) return;
+    try {
+      if (gain && ctx) {
+        const t = ctx.currentTime;
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(0, t);
+      }
+      if (osc) osc.stop();
+    } catch (e) { /* noop */ }
+    try { if (osc) osc.disconnect(); } catch (e) { /* noop */ }
+    try { if (gain) gain.disconnect(); } catch (e) { /* noop */ }
+  }
 
   // ---------- 合成基元 ----------
   const len = (sec) => Math.max(1, Math.round(sec * SR));
@@ -105,6 +150,9 @@ const Sound = (() => {
     glock: { dur: 0.9, crack: 0.9, crackHP: 3500, body: 0.8, bodyLP: 3800, bodyDecay: 0.03, mid: 0.35, midF: 1100, midDecay: 0.06, thump: 0.5, f0: 210, f1: 70, thumpDecay: 0.05, tail: 0.15, tailLP: 1000, tailDecay: 0.26, echo: 0.12, echoDelay: 0.09 },
     mp9: { dur: 0.9, crack: 0.85, crackHP: 3200, body: 0.85, bodyLP: 3500, bodyDecay: 0.035, mid: 0.4, midF: 1000, midDecay: 0.06, thump: 0.55, f0: 185, f1: 64, thumpDecay: 0.05, tail: 0.15, tailLP: 1000, tailDecay: 0.25, echo: 0.12, echoDelay: 0.09 },
     p90: { dur: 0.92, crack: 0.88, crackHP: 3300, body: 0.82, bodyLP: 3600, bodyDecay: 0.032, mid: 0.42, midF: 1150, midDecay: 0.065, thump: 0.52, f0: 195, f1: 68, thumpDecay: 0.05, tail: 0.16, tailLP: 1050, tailDecay: 0.26, echo: 0.12, echoDelay: 0.09 },
+    xm1014: { dur: 1.45, crack: 0.98, crackHP: 1850, body: 1.18, bodyLP: 2100, bodyDecay: 0.072, mid: 0.62, midF: 430, midDecay: 0.13, thump: 1.25, f0: 118, f1: 36, thumpDecay: 0.115, tail: 0.28, tailLP: 640, tailDecay: 0.46, echo: 0.22, echoDelay: 0.12 },
+    aug: { dur: 1.18, crack: 1.05, crackHP: 3400, body: 0.92, bodyLP: 3500, bodyDecay: 0.040, mid: 0.52, midF: 1080, midDecay: 0.085, thump: 0.80, f0: 172, f1: 56, thumpDecay: 0.072, tail: 0.21, tailLP: 980, tailDecay: 0.33, echo: 0.17, echoDelay: 0.10 },
+    sg553: { dur: 1.28, crack: 0.96, crackHP: 2450, body: 1.02, bodyLP: 2650, bodyDecay: 0.052, mid: 0.58, midF: 710, midDecay: 0.105, thump: 0.96, f0: 148, f1: 48, thumpDecay: 0.088, tail: 0.24, tailLP: 840, tailDecay: 0.38, echo: 0.19, echoDelay: 0.11 },
   };
   function genShot(p) {
     const out = new Float32Array(len(p.dur));
@@ -137,6 +185,40 @@ const Sound = (() => {
     for (const k in SHOT) reg('shot_' + k, 3, () => genShot(SHOT[k]));
     reg('shot_usp', 3, () => genSuppressed(false));
     reg('shot_m4a1s', 3, () => genSuppressed(true));
+    // Zeus x27 高压电弧击发 + 低频爆裂
+    reg('shot_zeus', 3, () => {
+      const dur = 0.48, n = len(dur), o = new Float32Array(n);
+      mix(o, filt(white(len(0.03)), 'hp', 3600), 0, 1.8, env(0.0002, 0.005));
+      mix(o, tone(0.14, 220, 44, 0.022), 0, 1.15, env(0.0005, 0.045));
+      // 高压电弧调制蜂鸣与电火花噼啪
+      let ph = 0;
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const e = (1 - Math.exp(-t / 0.003)) * Math.exp(-t / 0.11);
+        const f = 135 + 45 * Math.sin(t * 240) + (Math.random() - 0.5) * 30;
+        ph += 2 * Math.PI * f / SR;
+        const buzz = Math.sin(ph) * 0.45 + Math.sin(ph * 3) * 0.3 + Math.sin(ph * 7) * 0.25 + Math.sin(ph * 15) * 0.15;
+        o[i] += buzz * e * 0.72;
+      }
+      const arc = filt(white(len(0.32)), 'bp', 4400, 1.3);
+      mix(o, arc, 0.004, 1.45, env(0.002, 0.095));
+      for (let k = 0; k < 7; k++) mix(o, click(rand(3600, 6800), 3.2, 0.0022, 0.02), rand(0.01, 0.24), rand(0.45, 0.95));
+      return norm(o, 0.94);
+    });
+    // 兼容直接按武器名调用（如 Sound.play('zeus') / Sound.has('xm1014')）
+    B.xm1014 = B.shot_xm1014;
+    B.aug = B.shot_aug;
+    B.sg553 = B.shot_sg553;
+    B.zeus = B.shot_zeus;
+    // 诱饵弹金属罐弹跳 / 爆鸣触发
+    reg('decoy', 3, () => {
+      const o = new Float32Array(len(0.24));
+      mix(o, ring(0.22, [[2150 + rand(-180, 180), 0.7, 0.055], [3420 + rand(-200, 200), 0.5, 0.04], [5180, 0.32, 0.025]]), 0, 1.0);
+      mix(o, click(2800, 3.2, 0.004), 0, 0.95);
+      mix(o, tone(0.09, 190, 76, 0.02), 0.015, 0.55, env(0.001, 0.032));
+      mix(o, filt(white(len(0.07)), 'bp', 1650, 1.4), 0.015, 0.9, env(0.001, 0.022));
+      return norm(o, 0.76);
+    });
 
     // 武器机械
     reg('dry', 1, () => { const o = new Float32Array(len(0.08)); mix(o, click(2800, 5, 0.004), 0, 1); mix(o, click(1400, 3, 0.006), 0.01, 0.5); return norm(o, 0.7); });
@@ -197,6 +279,28 @@ const Sound = (() => {
       mix(o, filt(white(len(0.04)), 'bp', 1500, 1.5), 0, 1.2, env(0.0005, 0.01));
       return norm(o, 0.8);
     });
+    reg('step_snow', 4, () => {
+      const o = new Float32Array(len(0.26));
+      const crunch = filt(white(o.length), 'bp', 1650 + rand(-220, 220), 0.9);
+      const low = filt(white(o.length), 'bp', 440 + rand(-60, 60), 1.1);
+      for (let i = 0; i < o.length; i++) {
+        const t = i / SR;
+        const e = (1 - Math.exp(-t / 0.018)) * Math.exp(-t / 0.068);
+        const grain = Math.random() < 0.09 ? rand(1.1, 2.0) : 0.38;
+        o[i] += (crunch[i] * grain * 1.1 + low[i] * 1.35) * e;
+      }
+      mix(o, tone(0.09, 96, 52, 0.03), 0, 0.42, env(0.006, 0.04));
+      mix(o, filt(white(len(0.11)), 'bp', 2100 + rand(-200, 200), 1.2), 0.055, 0.55, env(0.006, 0.035));
+      return norm(o, 0.78);
+    });
+    reg('step_ice', 4, () => {
+      const o = new Float32Array(len(0.24));
+      mix(o, filt(white(len(0.04)), 'hp', 2900), 0, 1.5, env(0.0004, 0.01));
+      mix(o, ring(0.18, [[2550 + rand(-250, 250), 0.55, 0.035], [4120 + rand(-300, 300), 0.42, 0.026], [6100, 0.25, 0.016]]), 0, 0.72);
+      mix(o, tone(0.05, 195, 105, 0.018), 0, 0.48, env(0.0005, 0.018));
+      for (let k = 0; k < 4; k++) mix(o, click(rand(3200, 6400), 3.4, 0.0025, 0.025), 0.01 + k * 0.022 + rand(0, 0.01), 0.45);
+      return norm(o, 0.8);
+    });
     reg('jump', 2, () => { const o = new Float32Array(len(0.2)); mix(o, filt(white(len(0.2)), 'bp', 2400, 0.6), 0, 0.8, env(0.02, 0.05)); mix(o, click(3000, 4, 0.004), 0.03, 0.3); return norm(o, 0.5); });
     reg('land', 2, () => {
       const o = new Float32Array(len(0.3));
@@ -222,6 +326,21 @@ const Sound = (() => {
     reg('imp_wood', 3, () => { const o = new Float32Array(len(0.2)); mix(o, filt(white(len(0.08)), 'bp', 700, 2), 0, 2, env(0.0005, 0.035)); mix(o, tone(0.1, 240, 180, 0.03), 0, 0.5, env(0.001, 0.04)); mix(o, filt(white(len(0.02)), 'hp', 3000), 0, 0.5, env(0.0002, 0.004)); return norm(o, 0.8); });
     reg('imp_metal', 3, () => { const o = new Float32Array(len(0.3)); mix(o, ring(0.3, [[1800 + rand(-200, 200), 0.6, 0.1], [2650, 0.45, 0.08], [4100, 0.35, 0.05]]), 0, 1); mix(o, click(3000, 2, 0.003), 0, 0.7); return norm(o, 0.75); });
     reg('imp_sand', 3, () => { const o = new Float32Array(len(0.18)); mix(o, filt(white(len(0.18)), 'lp', 1000), 0, 2, env(0.001, 0.045)); mix(o, filt(white(len(0.03)), 'bp', 2500, 1), 0, 0.4, env(0.0003, 0.006)); return norm(o, 0.6); });
+    reg('imp_snow', 3, () => {
+      const o = new Float32Array(len(0.22));
+      mix(o, filt(white(len(0.2)), 'lp', 720), 0, 1.85, env(0.003, 0.055));
+      mix(o, filt(white(len(0.12)), 'bp', 1850 + rand(-200, 200), 1.1), 0.003, 0.95, env(0.002, 0.032));
+      mix(o, tone(0.07, 105, 52, 0.022), 0, 0.38, env(0.002, 0.028));
+      return norm(o, 0.64);
+    });
+    reg('imp_ice', 3, () => {
+      const o = new Float32Array(len(0.3));
+      mix(o, filt(white(len(0.03)), 'hp', 3400), 0, 1.8, env(0.0002, 0.007));
+      mix(o, ring(0.26, [[2850 + rand(-260, 260), 0.72, 0.055], [4620 + rand(-350, 350), 0.56, 0.04], [6900 + rand(-400, 400), 0.38, 0.026]]), 0, 0.9);
+      for (let k = 0; k < 5; k++) mix(o, click(rand(3500, 7400), 3.6, 0.0025, 0.025), 0.006 + rand(0, 0.07), rand(0.35, 0.7));
+      mix(o, filt(white(len(0.14)), 'bp', 2000, 1.1), 0.002, 0.85, env(0.001, 0.032));
+      return norm(o, 0.82);
+    });
     reg('imp_flesh', 3, () => { const o = new Float32Array(len(0.2)); mix(o, tone(0.1, 120, 70, 0.02), 0, 1, env(0.001, 0.04)); mix(o, filt(white(len(0.12)), 'lp', 700), 0, 1.6, env(0.001, 0.05)); mix(o, filt(white(len(0.05)), 'bp', 1200, 2), 0.004, 0.8, env(0.001, 0.02)); return norm(o, 0.8); });
     // 命中反馈（射手听到：强化低频厚重感 + 高频清脆打击感）
     reg('hit_body', 2, () => {
@@ -267,7 +386,15 @@ const Sound = (() => {
       return norm(o, 0.68);
     });
     reg('hurt', 2, () => { const o = new Float32Array(len(0.35)); mix(o, tone(0.3, 85, 42, 0.05), 0, 1, env(0.002, 0.11)); mix(o, filt(white(len(0.3)), 'lp', 320), 0, 2, env(0.002, 0.09)); return norm(o, 0.8); });
-    reg('kill', 1, () => { const o = new Float32Array(len(0.25)); mix(o, ring(0.25, [[1320, 0.6, 0.07], [1980, 0.5, 0.06]]), 0, 1, env(0.002, 1)); return norm(o, 0.35); });
+    reg('armor_break', 2, () => {
+      const o = new Float32Array(len(0.42));
+      mix(o, filt(white(len(0.035)), 'hp', 3100), 0, 1.7, env(0.0002, 0.008));
+      mix(o, ring(0.36, [[1480, 0.8, 0.07], [2420, 0.7, 0.06], [3960, 0.55, 0.045], [5600, 0.35, 0.03]]), 0, 0.95);
+      mix(o, tone(0.14, 195, 58, 0.025), 0, 1.1, env(0.0006, 0.045));
+      mix(o, filt(white(len(0.16)), 'bp', 1420, 1.3), 0.005, 1.45, env(0.002, 0.042));
+      for (let k = 0; k < 4; k++) mix(o, click(rand(2800, 5600), 3.0, 0.003, 0.025), 0.015 + k * 0.024, 0.55);
+      return norm(o, 0.9);
+    });
     reg('whiz', 3, () => { const n = len(0.22); const s = sweepBP(n, rand(2600, 3400), rand(900, 1300), 3); for (let i = 0; i < n; i++) { const t = i / n; s[i] *= Math.pow(Math.sin(Math.PI * Math.pow(t, 0.7)), 2); } return norm(s, 0.6); });
     reg('ricochet', 2, () => { const n = len(0.4); const o = new Float32Array(n); let ph = 0; for (let i = 0; i < n; i++) { const t = i / SR; const f = 1300 + 1300 * Math.exp(-t / 0.12) + 60 * Math.sin(t * 90); ph += 2 * Math.PI * f / SR; o[i] = Math.sin(ph) * Math.exp(-t / 0.13) * (1 - Math.exp(-t / 0.004)); } mix(o, click(3000, 2, 0.003), 0, 0.8); return norm(o, 0.45); });
 
@@ -373,25 +500,57 @@ const Sound = (() => {
       return norm(o, 0.48);
     });
     reg('challenge_done', 1, () => chord([659.25, 880.0, 1046.5, 1318.5], 0.08, 0.30));
-
-    // 多地图程序化环境循环音（首尾平滑交叉淡化）
-    const makeLoop = (f, fadeSec = 1.0, peak = 0.5) => {
-      const x = Math.min(len(fadeSec), f.length >> 2);
-      for (let i = 0; i < x; i++) {
-        const k = i / x;
-        f[i] = f[i] * k + f[f.length - x + i] * (1 - k);
+    // v4.0 燃烧弹打火机、C4 十秒警报、战术无线电
+    reg('lighter', 2, () => {
+      const o = new Float32Array(len(0.44));
+      // 金属防风盖弹开叮响
+      mix(o, click(3900 + rand(-250, 250), 4.2, 0.003), 0, 1.0);
+      mix(o, ring(0.14, [[3150 + rand(-150, 150), 0.55, 0.04], [4880, 0.35, 0.025]]), 0.002, 0.75);
+      // 打火轮摩擦火花
+      mix(o, filt(white(len(0.045)), 'hp', 4200), 0.075, 1.35, env(0.001, 0.014));
+      mix(o, click(5200, 3.0, 0.003), 0.085, 0.9);
+      // 火焰点燃轻呼声
+      const fl = sweepBP(len(0.28), 320, 1280, 1.15);
+      mix(o, fl, 0.11, 1.7, (t) => (1 - Math.exp(-t / 0.025)) * Math.exp(-t / 0.095));
+      mix(o, filt(white(len(0.26)), 'lp', 520), 0.115, 1.15, env(0.02, 0.085));
+      return norm(o, 0.74);
+    });
+    reg('c4_10s', 1, () => {
+      const o = new Float32Array(len(0.86));
+      for (const at of [0, 0.42]) {
+        mix(o, tone(0.18, 112, 68, 0.045), at, 0.85, env(0.004, 0.09));
+        mix(o, ring(0.28, [[880, 0.85, 0.085], [1318.5, 0.48, 0.07], [1760, 0.36, 0.055]]), at, 0.9, env(0.002, 0.16));
       }
-      return norm(f.subarray(0, f.length - x), peak);
-    };
-    reg('amb_dust', 1, () => {
+      return norm(o, 0.58);
+    });
+    reg('radio', 2, () => {
+      const o = new Float32Array(len(0.20));
+      mix(o, filt(white(len(0.032)), 'bp', 2400, 1.8), 0, 0.9, env(0.001, 0.012));
+      mix(o, ring(0.055, [[1360, 0.95, 0.04], [2720, 0.25, 0.02]]), 0.014, 0.85, (t) => (t < 0.04 ? 1 : Math.exp(-(t - 0.04) / 0.008)));
+      mix(o, ring(0.07, [[1780, 1.0, 0.05], [3560, 0.22, 0.02]]), 0.068, 0.9, (t) => (t < 0.05 ? 1 : Math.exp(-(t - 0.05) / 0.008)));
+      mix(o, click(3100, 4.0, 0.0025), 0.145, 0.65);
+      return norm(o, 0.48);
+    });
+  }
+
+  // 多地图程序化环境循环音（按需惰性合成，避免启动时生成全部 5 张地图 ~2.9M 采样）
+  function makeLoop(f, fadeSec = 1.0, peak = 0.5) {
+    const x = Math.min(len(fadeSec), f.length >> 2);
+    for (let i = 0; i < x; i++) {
+      const k = i / x;
+      f[i] = f[i] * k + f[f.length - x + i] * (1 - k);
+    }
+    return norm(f.subarray(0, f.length - x), peak);
+  }
+  const AMB_GEN = {
+    dust() {
       const n = len(12); const o = new Float32Array(n); let b = 0;
       for (let i = 0; i < n; i++) { b = (b + (Math.random() * 2 - 1) * 0.02) * 0.998; o[i] = b; }
       const f = filt(filt(o, 'lp', 650), 'hp', 40);
       for (let i = 0; i < n; i++) { const t = i / SR; f[i] *= 0.55 + 0.25 * Math.sin(t * 0.7) + 0.2 * Math.sin(t * 0.23 + 1.3); }
       return makeLoop(f, 1.0, 0.5);
-    });
-    B.wind = B.amb_dust;
-    reg('amb_snow', 1, () => {
+    },
+    snow() {
       const n = len(11);
       const base = filt(filt(white(n), 'lp', 480), 'hp', 55);
       const w1 = filt(white(n), 'bp', 940, 5.5);
@@ -404,8 +563,8 @@ const Sound = (() => {
         f[i] = base[i] * (0.65 + 0.25 * Math.sin(t * 0.35)) + w1[i] * 1.15 * g1 + w2[i] * 0.72 * g2;
       }
       return makeLoop(f, 1.0, 0.48);
-    });
-    reg('amb_embers', 1, () => {
+    },
+    embers() {
       const n = len(12);
       const surf = filt(filt(white(n), 'lp', 360), 'hp', 35);
       const air = filt(white(n), 'bp', 780, 1.2);
@@ -417,8 +576,8 @@ const Sound = (() => {
         f[i] = surf[i] * 1.5 * wave + air[i] * 0.24 * (0.6 + 0.4 * Math.sin(t * 0.5 + 1.8)) + drone;
       }
       return makeLoop(f, 1.0, 0.5);
-    });
-    reg('amb_mars', 1, () => {
+    },
+    mars() {
       const n = len(12);
       const sub = filt(filt(white(n), 'lp', 220), 'hp', 38);
       const res1 = filt(white(n), 'bp', 285, 6.0);
@@ -432,8 +591,8 @@ const Sound = (() => {
         f[i] = sub[i] * 1.1 * swell + res1[i] * 1.65 * eerie + res2[i] * 1.05 * (0.5 + 0.5 * Math.sin(t * 0.29 + 3.1)) + hiss[i] * 0.48 * swell;
       }
       return makeLoop(f, 1.0, 0.5);
-    });
-    reg('amb_sea', 1, () => {
+    },
+    sea() {
       const n = len(12);
       const surf = filt(filt(white(n), 'lp', 560), 'hp', 48);
       const breeze = filt(white(n), 'bp', 1120, 1.25);
@@ -447,7 +606,16 @@ const Sound = (() => {
         f[i] = surf[i] * 1.45 * wave + breeze[i] * 0.38 * wind + hull[i] * 0.75 + engine;
       }
       return makeLoop(f, 1.0, 0.48);
-    });
+    },
+  };
+  function ensureAmb(kind) {
+    const k = AMB_GEN[kind] ? kind : 'dust';
+    const bk = 'amb_' + k;
+    if (!B[bk] && ctx) {
+      reg(bk, 1, AMB_GEN[k]);
+      if (k === 'dust') B.wind = B.amb_dust;
+    }
+    return B[bk];
   }
 
   function makeIR(sec, decay) {
@@ -468,58 +636,112 @@ const Sound = (() => {
       if (!AC) return;
       try { ctx = new AC({ latencyHint: 'interactive' }); } catch (e) { ctx = new AC(); }
       SR = ctx.sampleRate;
-      master = ctx.createGain(); master.gain.value = Settings.data.volume;
+      const vols = readVols(Settings.data);
+      master = ctx.createGain(); master.gain.value = vols.m;
       comp = ctx.createDynamicsCompressor();
       comp.threshold.value = -12; comp.knee.value = 10; comp.ratio.value = 5; comp.attack.value = 0.002; comp.release.value = 0.2;
       muffle = ctx.createBiquadFilter(); muffle.type = 'lowpass'; muffle.frequency.value = 20000; muffle.Q.value = 0.5;
-      // Route world/SFX audio through muffle -> master -> comp, while tinnitus connects to master -> comp
-      // so master volume / mute controls ALL sounds including flashbang tinnitus.
+      // Split volume buses:
+      // sfxBus + rev -> muffle -> master; ambBus -> muffle -> master; uiBus -> master (bypasses flashbang muffle)
       muffle.connect(master); master.connect(comp); comp.connect(ctx.destination);
-      sfxBus = ctx.createGain(); sfxBus.connect(muffle);
+      sfxBus = ctx.createGain(); sfxBus.gain.value = vols.sfx; sfxBus.connect(muffle);
+      ambBus = ctx.createGain(); ambBus.gain.value = vols.amb; ambBus.connect(muffle);
+      uiBus = ctx.createGain(); uiBus.gain.value = vols.ui; uiBus.connect(master);
       const rev = ctx.createConvolver(); rev.buffer = makeIR(1.8, 3.2);
-      revIn = ctx.createGain(); revIn.gain.value = 0.32; revIn.connect(rev); rev.connect(muffle);
+      revIn = ctx.createGain(); revIn.gain.value = 0.32; revIn.connect(rev); rev.connect(sfxBus);
       synthAll();
       api.ready = true;
     },
     resume() { if (ctx && ctx.state !== 'running') ctx.resume(); },
-    setVolume(v) { if (master) master.gain.setTargetAtTime(v, ctx.currentTime, 0.05); },
-    has(name) { return !!B[name]; },
+    setVolume(v) {
+      if (!ctx || !master) return;
+      const muted = !!(Settings.data && Settings.data.muted);
+      master.gain.setTargetAtTime(muted ? 0 : clamp(Number(v) || 0, 0, 1.5), ctx.currentTime, 0.05);
+    },
+    applySettings(d) {
+      if (!ctx) return;
+      const vols = readVols(d);
+      const t = ctx.currentTime;
+      if (master) master.gain.setTargetAtTime(vols.m, t, 0.05);
+      if (sfxBus) sfxBus.gain.setTargetAtTime(vols.sfx, t, 0.05);
+      if (ambBus) ambBus.gain.setTargetAtTime(vols.amb, t, 0.05);
+      if (uiBus) uiBus.gain.setTargetAtTime(vols.ui, t, 0.05);
+      if (d && d.tinnitusOff) stopTinnitusNow();
+    },
+    has(name) {
+      if (B[name]) return true;
+      if (name === 'wind') return true;
+      if (typeof name === 'string' && name.startsWith('amb_') && AMB_GEN[name.slice(4)]) return true;
+      return false;
+    },
 
-    // o: {pos, vol, rate, delay, lp, ref, roll, rev, noPitch}
+    // o: {pos, vol, rate, delay, lp, ref, roll, rev, noPitch, bus, dist}
     play(name, o = {}) {
-      if (!ctx || !B[name]) return null;
-      if (voices > 72 && o.pos) return null;
+      if (!ctx) return null;
+      if (!B[name]) {
+        if (name === 'wind') ensureAmb('dust');
+        else if (typeof name === 'string' && name.startsWith('amb_') && AMB_GEN[name.slice(4)]) ensureAmb(name.slice(4));
+      }
       const list = B[name];
+      if (!list || !list.length) return null;
+      if (voices > 72 && o.pos) return null;
       const src = ctx.createBufferSource();
       src.buffer = list[(Math.random() * list.length) | 0];
-      src.playbackRate.value = (o.rate || 1) * (o.noPitch ? 1 : 1 + (Math.random() - 0.5) * 0.06);
+      const noPitch = o.noPitch !== undefined ? !!o.noPitch : NO_PITCH_SOUNDS.has(name);
+      src.playbackRate.value = (o.rate || 1) * (noPitch ? 1 : 1 + (Math.random() - 0.5) * 0.06);
       let node = src;
-      if (o.lp && o.lp < 18000) { const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = o.lp; f.Q.value = 0.6; node.connect(f); node = f; }
-      const g = ctx.createGain(); g.gain.value = o.vol == null ? 1 : o.vol; node.connect(g);
-      const revAmt = o.rev == null ? 0.2 : o.rev;
+      let lpFilter = null;
+      if (o.lp && o.lp < 18000) {
+        lpFilter = ctx.createBiquadFilter();
+        lpFilter.type = 'lowpass'; lpFilter.frequency.value = o.lp; lpFilter.Q.value = 0.6;
+        node.connect(lpFilter); node = lpFilter;
+      }
+      const g = ctx.createGain();
+      g.gain.value = o.vol == null ? 1 : o.vol;
+      node.connect(g);
+      const busKind = o.bus || defaultBus(name);
+      const targetBus = busKind === 'ui' ? uiBus : busKind === 'amb' ? ambBus : sfxBus;
+      const revAmt = o.rev != null ? o.rev : (busKind === 'ui' || busKind === 'amb' ? 0 : 0.2);
+      let panner = null, revSend = null;
       if (o.pos) {
-        const p = ctx.createPanner();
-        p.panningModel = 'HRTF'; p.distanceModel = 'inverse';
-        p.refDistance = o.ref || 3; p.rolloffFactor = o.roll || 1; p.maxDistance = 10000;
-        if (p.positionX) { p.positionX.value = o.pos.x; p.positionY.value = o.pos.y; p.positionZ.value = o.pos.z; }
-        else p.setPosition(o.pos.x, o.pos.y, o.pos.z);
-        g.connect(p); p.connect(sfxBus);
+        const d = o.dist != null
+          ? o.dist
+          : Math.hypot(o.pos.x - listenerPos.x, o.pos.y - listenerPos.y, o.pos.z - listenerPos.z);
+        panner = ctx.createPanner();
+        panner.panningModel = d > 20 ? 'equalpower' : 'HRTF';
+        panner.distanceModel = 'inverse';
+        panner.refDistance = o.ref || 3; panner.rolloffFactor = o.roll || 1; panner.maxDistance = 10000;
+        if (panner.positionX) { panner.positionX.value = o.pos.x; panner.positionY.value = o.pos.y; panner.positionZ.value = o.pos.z; }
+        else panner.setPosition(o.pos.x, o.pos.y, o.pos.z);
+        g.connect(panner); panner.connect(targetBus);
         if (revAmt > 0) {
-          const d = o.dist == null ? 5 : o.dist;
-          const s = ctx.createGain(); s.gain.value = revAmt * (o.ref || 3) / ((o.ref || 3) + d * 0.6);
-          g.connect(s); s.connect(revIn);
+          revSend = ctx.createGain();
+          revSend.gain.value = revAmt * (o.ref || 3) / ((o.ref || 3) + d * 0.6);
+          g.connect(revSend); revSend.connect(revIn);
         }
       } else {
-        g.connect(sfxBus);
-        if (revAmt > 0) { const s = ctx.createGain(); s.gain.value = revAmt; g.connect(s); s.connect(revIn); }
+        g.connect(targetBus);
+        if (revAmt > 0) {
+          revSend = ctx.createGain();
+          revSend.gain.value = revAmt;
+          g.connect(revSend); revSend.connect(revIn);
+        }
       }
       src.start(ctx.currentTime + (o.delay || 0));
       voices++;
-      src.onended = () => { voices--; try { g.disconnect(); } catch (e) { /* noop */ } };
+      src.onended = () => {
+        voices = Math.max(0, voices - 1);
+        try { src.disconnect(); } catch (e) { /* noop */ }
+        if (lpFilter) try { lpFilter.disconnect(); } catch (e) { /* noop */ }
+        try { g.disconnect(); } catch (e) { /* noop */ }
+        if (panner) try { panner.disconnect(); } catch (e) { /* noop */ }
+        if (revSend) try { revSend.disconnect(); } catch (e) { /* noop */ }
+      };
       return src;
     },
 
     setListener(pos, fwd, up) {
+      if (pos) { listenerPos.x = pos.x; listenerPos.y = pos.y; listenerPos.z = pos.z; }
       if (!ctx) return;
       const L = ctx.listener;
       if (L.positionX) {
@@ -538,7 +760,7 @@ const Sound = (() => {
       ambKind = next;
       if (!ctx || !ambStarted) return;
       if (windNode && activeAmbKind === next) return;
-      const list = B['amb_' + next] || B.amb_dust || B.wind;
+      const list = ensureAmb(next);
       if (!list || !list[0]) return;
       const t = ctx.currentTime;
       const hadPrev = !!(windNode && windGain);
@@ -549,7 +771,10 @@ const Sound = (() => {
           oldGain.gain.setValueAtTime(Math.max(oldGain.gain.value, 0.0001), t);
           oldGain.gain.setTargetAtTime(0.0001, t, 0.35);
           oldNode.stop(t + 1.6);
-          oldNode.onended = () => { try { oldGain.disconnect(); } catch (e) { /* noop */ } };
+          oldNode.onended = () => {
+            try { oldNode.disconnect(); } catch (e) { /* noop */ }
+            try { oldGain.disconnect(); } catch (e) { /* noop */ }
+          };
         } catch (e) { /* noop */ }
       }
       const nextNode = ctx.createBufferSource();
@@ -558,7 +783,7 @@ const Sound = (() => {
       const nextGain = ctx.createGain();
       nextGain.gain.value = 0.0001;
       nextNode.connect(nextGain);
-      nextGain.connect(muffle);
+      nextGain.connect(ambBus);
       nextNode.start(t);
       const target = AMB_GAIN[next] || 0.16;
       nextGain.gain.setTargetAtTime(target, t, hadPrev ? 0.55 : 1.4);
@@ -574,30 +799,48 @@ const Sound = (() => {
       api.setAmbience(ambKind);
     },
 
-    // 闪光弹耳鸣 & 听觉闷响
+    // 闪光弹耳鸣 & 听觉闷响（15ms 顺滑低通斜坡 + 尊重 tinnitusOff + 结束自动停振）
     deafen(amount, dur) {
       if (!ctx) return;
+      const amt = clamp(Number(amount) || 0, 0, 1);
+      const d = Math.max(0.15, Number(dur) || 1);
       const t = ctx.currentTime;
-      if (!tinnitusOsc) {
-        tinnitusOsc = ctx.createOscillator(); tinnitusOsc.type = 'sine'; tinnitusOsc.frequency.value = 3700;
-        tinnitusGain = ctx.createGain(); tinnitusGain.gain.value = 0;
-        tinnitusOsc.connect(tinnitusGain); tinnitusGain.connect(master); tinnitusOsc.start();
+      if (Settings.data && Settings.data.tinnitusOff) {
+        stopTinnitusNow();
+      } else if (amt > 0.01) {
+        if (!tinnitusOsc) {
+          tinnitusOsc = ctx.createOscillator(); tinnitusOsc.type = 'sine'; tinnitusOsc.frequency.value = 3700;
+          tinnitusGain = ctx.createGain(); tinnitusGain.gain.value = 0.0001;
+          tinnitusOsc.connect(tinnitusGain); tinnitusGain.connect(master); tinnitusOsc.start(t);
+        }
+        tinnitusGain.gain.cancelScheduledValues(t);
+        tinnitusGain.gain.setValueAtTime(Math.max(tinnitusGain.gain.value, 0.0001), t);
+        tinnitusGain.gain.linearRampToValueAtTime(0.09 * amt, t + 0.05);
+        tinnitusGain.gain.setTargetAtTime(0.0001, t + d * 0.5, Math.max(0.05, d * 0.25));
+        if (tinnitusTimer) clearTimeout(tinnitusTimer);
+        const stopDelayMs = Math.round((d * 0.5 + Math.max(0.05, d * 0.25) * 6.5 + 0.15) * 1000);
+        tinnitusTimer = setTimeout(() => { stopTinnitusNow(); }, stopDelayMs);
       }
-      tinnitusGain.gain.cancelScheduledValues(t);
-      tinnitusGain.gain.setValueAtTime(Math.max(tinnitusGain.gain.value, 0.0001), t);
-      tinnitusGain.gain.linearRampToValueAtTime(0.09 * amount, t + 0.05);
-      tinnitusGain.gain.setTargetAtTime(0, t + dur * 0.5, dur * 0.25);
-      muffle.frequency.cancelScheduledValues(t);
-      muffle.frequency.setValueAtTime(lerp(20000, 700, amount), t);
-      muffle.frequency.setTargetAtTime(20000, t + dur * 0.4, dur * 0.3);
+      if (muffle) {
+        const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
+        muffle.frequency.cancelScheduledValues(t);
+        muffle.frequency.setValueAtTime(curFreq, t);
+        muffle.frequency.linearRampToValueAtTime(lerp(20000, 700, amt), t + 0.015);
+        muffle.frequency.setTargetAtTime(20000, t + d * 0.4, Math.max(0.05, d * 0.3));
+      }
     },
     stopAll() {
       if (!ctx) return;
       const t = ctx.currentTime;
-      if (tinnitusGain) { tinnitusGain.gain.cancelScheduledValues(t); tinnitusGain.gain.setValueAtTime(0, t); }
-      if (muffle) { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(20000, t); }
+      stopTinnitusNow();
+      if (muffle) {
+        const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
+        muffle.frequency.cancelScheduledValues(t);
+        muffle.frequency.setValueAtTime(curFreq, t);
+        muffle.frequency.linearRampToValueAtTime(20000, t + 0.015);
+      }
     },
   };
-  Settings.onChange((d) => api.setVolume(d.volume));
+  Settings.onChange((d) => api.applySettings(d));
   return api;
 })();
