@@ -639,7 +639,7 @@ export default function HomePage() {
                     <span className="tabular-nums-mono text-[11.5px] text-postmark">已开放</span>
                   </div>
                   <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
-                    6 款高帧率经典街机、全站双轨英雄榜，以及 5v5 3D 第一人称联机战术射击「沙暴行动 v3.1」。
+                    6 款高帧率经典街机、全站双轨英雄榜，以及 7 大模式 3D 第一人称联机战术射击「沙暴行动 v4.0」。
                   </p>
                 </div>
                 <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent">

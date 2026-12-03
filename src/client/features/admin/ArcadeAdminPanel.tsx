@@ -61,6 +61,10 @@ function formatArenaMode(mode: ArenaGameMode): string {
       return '军备竞赛';
     case 'retake':
       return '残局回防';
+    case 'wingman':
+      return '2v2 搭档';
+    case 'ffa':
+      return '自由混战';
     default:
       return '5v5 爆破竞技';
   }
@@ -691,7 +695,7 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
             <div className="min-w-0">
               <h2 className="m-0 flex items-center gap-2 text-[18px] font-semibold text-ink">
                 <Crosshair className="h-5 w-5 shrink-0 text-postmark" aria-hidden="true" />
-                <span>沙暴行动 · SANDSTORM v3.1（5 图 3D 战术射击）</span>
+                <span>沙暴行动 · SANDSTORM v4.0（5 图 7 模式 3D 战术射击）</span>
               </h2>
               <p className="mt-1.5 mb-0 text-[13.5px] text-ink-muted">
                 实时检视 Cloudflare Durable Objects 64Hz 云端联机房间索引，并管理 D1 对局战报归档（自动保留最新 100 局）。
