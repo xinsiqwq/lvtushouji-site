@@ -279,4 +279,128 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
     expect(rejoinWelcome.rejoined).toBe(true);
     await host.waitForText((s) => s.includes('"t":"rejoin"'));
   });
+
+  it('enforces strict JSON spectator guard, mixed P2P+WS (~| and 0x02) broadcast routing, and spectator notifications during host migration', async () => {
+    const createRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Strict Spec & Mixed P2P Test',
+        hostName: 'AlphaHost',
+        mode: 'wingman',
+        mapId: 'harbor',
+        isPublic: true,
+        maxHumans: 4,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { code } = (await createRes.json()) as ArenaCreateRoomResponse;
+
+    const connectWs = async (query: string) => {
+      const res = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${code}&${query}`, {
+        headers: { origin: ORIGIN, upgrade: 'websocket' },
+      });
+      expect(res.status).toBe(101);
+      const rec = new DualWsRecorder(res.webSocket!);
+      openSockets.push(rec.ws);
+      return rec;
+    };
+
+    const host = await connectWs('name=AlphaHost');
+    host.ws.send(JSON.stringify({ t: 'hello', role: 'host', name: 'AlphaHost' }));
+    const hostWelcome = JSON.parse(
+      (await host.waitForText((s) => s.includes('"t":"welcome"'))).split('|')[1]!,
+    ) as { id: number; role: string; turnToken?: string };
+
+    const guestP2p = await connectWs('name=GuestP2P');
+    guestP2p.ws.send(JSON.stringify({ t: 'hello', role: 'guest', name: 'GuestP2P' }));
+    const p2pWelcome = JSON.parse(
+      (await guestP2p.waitForText((s) => s.includes('"t":"welcome"'))).split('|')[1]!,
+    ) as { id: number; role: string; reconnectToken?: string };
+    await host.waitForText((s) => s.includes('"t":"join"') && s.includes(`"id":${p2pWelcome.id}`));
+
+    const guestWs = await connectWs('name=GuestWS');
+    guestWs.ws.send(JSON.stringify({ t: 'hello', role: 'guest', name: 'GuestWS' }));
+    const wsWelcome = JSON.parse(
+      (await guestWs.waitForText((s) => s.includes('"t":"welcome"'))).split('|')[1]!,
+    ) as { id: number; role: string };
+    await host.waitForText((s) => s.includes('"t":"join"') && s.includes(`"id":${wsWelcome.id}`));
+
+    const spec = await connectWs('name=Observer&role=spec');
+    spec.ws.send(JSON.stringify({ t: 'hello', role: 'spec', name: 'Observer' }));
+    const specWelcome = JSON.parse(
+      (await spec.waitForText((s) => s.includes('"t":"welcome"'))).split('|')[1]!,
+    ) as { id: number; role: string; reconnectToken?: string; turnToken?: string; archiveToken?: string };
+    expect(specWelcome.role).toBe('spec');
+    expect(specWelcome.reconnectToken).toBeUndefined();
+    expect(specWelcome.turnToken).toBeUndefined();
+    expect(specWelcome.archiveToken).toBeUndefined();
+    await host.waitForText((s) => s.includes('"t":"spec_join"') && s.includes(`"id":${specWelcome.id}`));
+
+    // 1. Strict JSON spectator guard: spoofed nested `"t":"pi"` string & binary frames must be dropped;
+    //    only real top-level `pi`, `sync`, `chat` JSON messages pass to host
+    spec.ws.send(JSON.stringify({ t: 'in', fw: 1, spoof: '"t":"pi"' }));
+    spec.ws.send(new Uint8Array([0x01, 0x00, 0x01, 0x53, 0x00, 0x02, 0x00, 0x7b, 0x7d]).buffer);
+    spec.ws.send(JSON.stringify({ t: 'pi', ts: 4242 }));
+    spec.ws.send(JSON.stringify({ t: 'sync' }));
+    spec.ws.send(JSON.stringify({ t: 'chat', m: 'nice shot' }));
+
+    await host.waitForText((s) => s.startsWith(`${specWelcome.id}|`) && s.includes('"t":"pi"'));
+    await host.waitForText((s) => s.startsWith(`${specWelcome.id}|`) && s.includes('"t":"sync"'));
+    await host.waitForText((s) => s.startsWith(`${specWelcome.id}|`) && s.includes('"t":"chat"'));
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(host.textFrames.some((f) => f.includes('"spoof"'))).toBe(false);
+    expect(host.binFrames.length).toBe(0);
+
+    // 2. Mixed P2P+WS routing: host marks guestP2p in p2p_set; `~|` & `0x02` skip guestP2p but reach guestWs + spec!
+    host.ws.send('0|' + JSON.stringify({ t: 'p2p_set', pids: [p2pWelcome.id] }));
+    host.ws.send('~|' + JSON.stringify({ t: 'ev', k: 'ws_and_spec_only' }));
+
+    await Promise.all([
+      guestWs.waitForText((s) => s.includes('ws_and_spec_only')),
+      spec.waitForText((s) => s.includes('ws_and_spec_only')),
+    ]);
+
+    // Binary magic 0x02 broadcast (target 0xffff) skips P2P peers, reaches guestWs + spec, and normalizes byte 0 to 0x01!
+    const bin02 = new Uint8Array([0x02, 0xff, 0xff, 0x53, 0x00, 0x02, 0x00, 0x7b, 0x7d]);
+    host.ws.send(bin02.buffer);
+    const [wsBin, specBin] = await Promise.all([
+      guestWs.waitForBinary((b) => b[0] === 0x01 && b[3] === 0x53),
+      spec.waitForBinary((b) => b[0] === 0x01 && b[3] === 0x53),
+    ]);
+    expect((wsBin[1]! << 8) | wsBin[2]!).toBe(hostWelcome.id);
+    expect((specBin[1]! << 8) | specBin[2]!).toBe(hostWelcome.id);
+
+    // Confirm P2P peer received neither the `~|` text frame nor the `0x02` binary frame
+    await new Promise((r) => setTimeout(r, 60));
+    expect(guestP2p.textFrames.some((f) => f.includes('ws_and_spec_only'))).toBe(false);
+    expect(guestP2p.binFrames.length).toBe(0);
+
+    // Regular `*|start` and `0x01` still reach ALL peers including P2P peer
+    host.ws.send('*|' + JSON.stringify({ t: 'start', opts: { mode: 'wingman', map: 'harbor' } }));
+    const bin01 = new Uint8Array([0x01, 0xff, 0xff, 0x53, 0x00, 0x02, 0x00, 0x7b, 0x7d]);
+    host.ws.send(bin01.buffer);
+    await Promise.all([
+      guestP2p.waitForText((s) => s.includes('"t":"start"')),
+      guestWs.waitForText((s) => s.includes('"t":"start"')),
+      spec.waitForText((s) => s.includes('"t":"start"')),
+      guestP2p.waitForBinary((b) => b[0] === 0x01 && b[3] === 0x53),
+    ]);
+
+    // 3. Host leaves while live -> guests AND spectator get hostleft; oldest guest promoted, gets spec_join, spec gets hostup
+    host.ws.close(1000, 'host_drop');
+    await Promise.all([
+      guestP2p.waitForText((s) => s === '0|{"t":"hostleft"}'),
+      guestWs.waitForText((s) => s === '0|{"t":"hostleft"}'),
+      spec.waitForText((s) => s === '0|{"t":"hostleft"}'),
+      guestP2p.waitForText((s) => s.startsWith('0|') && s.includes('"t":"promoted"')),
+      guestP2p.waitForText(
+        (s) => s.startsWith('0|') && s.includes('"t":"spec_join"') && s.includes(`"id":${specWelcome.id}`),
+      ),
+      spec.waitForText(
+        (s) => s.startsWith('0|') && s.includes('"t":"hostup"') && s.includes(`"hostId":${p2pWelcome.id}`),
+      ),
+    ]);
+  });
 });

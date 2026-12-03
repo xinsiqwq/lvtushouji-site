@@ -1151,4 +1151,258 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       await new Promise((r) => setTimeout(r, 80));
     }
   });
+
+  it('supports Sandstorm v4.0 wingman/ffa modes, /api/arena/ice turnToken verification, D1 lobby debounce, and /api/arena/rooms cache & security polling exemption', async () => {
+    // 1. Create wingman (frost) & ffa (ship) rooms
+    const wingmanRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: '雪原搭档2v2',
+        hostName: '搭档房主',
+        mode: 'wingman',
+        mapId: 'frost',
+        isPublic: true,
+        maxHumans: 4,
+      }),
+    });
+    expect(wingmanRes.status).toBe(201);
+    const wingman = (await wingmanRes.json()) as ArenaCreateRoomResponse;
+    expect(wingman.room.mode).toBe('wingman');
+    expect(wingman.room.mapId).toBe('frost');
+
+    const ffaRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: '运输船个人死斗',
+        hostName: '死斗枪王',
+        mode: 'ffa',
+        mapId: 'ship',
+        isPublic: true,
+        maxHumans: 10,
+      }),
+    });
+    expect(ffaRes.status).toBe(201);
+    const ffa = (await ffaRes.json()) as ArenaCreateRoomResponse;
+    expect(ffa.room.mode).toBe('ffa');
+    expect(ffa.room.mapId).toBe('ship');
+
+    // 2. GET /api/arena/rooms lists both, uses 3s cache cleanly, invalidates on new room, and writes ZERO security_events
+    await env.DB.prepare('DELETE FROM security_events').run();
+    const list1 = (await (await SELF.fetch(`${ORIGIN}/api/arena/rooms`)).json()) as ArenaRoomsListResponse;
+    expect(list1.rooms.some((r) => r.code === wingman.code && r.mode === 'wingman')).toBe(true);
+    expect(list1.rooms.some((r) => r.code === ffa.code && r.mode === 'ffa')).toBe(true);
+
+    // Mutate DB directly within the 3s cache window -> cached response still serves previous data
+    await env.DB.prepare('UPDATE arena_lobbies SET score_blue = 9 WHERE code = ?')
+      .bind(ffa.code)
+      .run();
+    const listCached = (await (await SELF.fetch(`${ORIGIN}/api/arena/rooms`)).json()) as ArenaRoomsListResponse;
+    expect(listCached.rooms.find((r) => r.code === ffa.code)?.scoreBlue).toBe(0);
+
+    // Polling exemption in security.ts: GET /api/arena/rooms must produce 0 security_events rows
+    const pollEvents = await env.DB.prepare(
+      'SELECT COUNT(*) AS cnt FROM security_events',
+    ).first<{ cnt: number }>();
+    expect(Number(pollEvents?.cnt ?? 0)).toBe(0);
+
+    // Creating another room invalidates the rooms cache immediately
+    const thirdRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: '缓存刷新验证房',
+        hostName: '测试员',
+        mode: 'wingman',
+        mapId: 'harbor',
+        isPublic: true,
+      }),
+    });
+    expect(thirdRes.status).toBe(201);
+    const listFresh = (await (await SELF.fetch(`${ORIGIN}/api/arena/rooms`)).json()) as ArenaRoomsListResponse;
+    expect(listFresh.rooms.find((r) => r.code === ffa.code)?.scoreBlue).toBe(9);
+
+    // 3. Archive solo wingman and ffa matches and read them back
+    for (const [mode, mapId, mvp] of [
+      ['wingman', 'frost', '雪原搭档王'],
+      ['ffa', 'ship', '死斗孤狼'],
+    ] as const) {
+      const mRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          source: 'solo',
+          mode,
+          mapId,
+          winnerTeam: 'blue',
+          scoreRed: 3,
+          scoreBlue: 6,
+          mvpName: mvp,
+          mvpKills: 15,
+          mvpDeaths: 4,
+          mvpHeadshots: 7,
+          durationMs: 120000,
+          playerCount: 1,
+          botCount: 3,
+          players: [
+            {
+              id: `p_${mode}`,
+              name: mvp,
+              team: 'blue',
+              isBot: false,
+              kills: 15,
+              deaths: 4,
+              assists: 1,
+              headshots: 7,
+              damage: 1450,
+              score: 300,
+            },
+          ],
+        }),
+      });
+      expect(mRes.status).toBe(201);
+    }
+    const matchesBody = (await (await SELF.fetch(`${ORIGIN}/api/arena/matches?limit=10`)).json()) as ArenaMatchesResponse;
+    expect(matchesBody.matches.some((m) => m.mode === 'wingman' && m.mapId === 'frost')).toBe(true);
+    expect(matchesBody.matches.some((m) => m.mode === 'ffa' && m.mapId === 'ship')).toBe(true);
+
+    // 4. Verify per-room turnToken issuance (host+guest yes, spec NO), DO /verify-turn, and D1 debounce
+    const wsHostRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${wingman.code}`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN },
+    });
+    const wsGuestRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${wingman.code}`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN },
+    });
+    const wsSpecRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${wingman.code}&role=spec`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN },
+    });
+    expect(wsHostRes.status).toBe(101);
+    expect(wsGuestRes.status).toBe(101);
+    expect(wsSpecRes.status).toBe(101);
+
+    const host = new RawWsRecorder(wsHostRes.webSocket!);
+    const guest = new RawWsRecorder(wsGuestRes.webSocket!);
+    const spec = new RawWsRecorder(wsSpecRes.webSocket!);
+
+    try {
+      host.sendRaw(JSON.stringify({ t: 'hello', role: 'host', name: '搭档房主' }));
+      const hostWelcome = JSON.parse(
+        (await host.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number; turnToken?: string; archiveToken?: string };
+      expect(typeof hostWelcome.turnToken).toBe('string');
+      expect(hostWelcome.turnToken!.length).toBeGreaterThanOrEqual(16);
+
+      guest.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '搭档队友' }));
+      const guestWelcome = JSON.parse(
+        (await guest.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number; turnToken?: string; archiveToken?: string };
+      expect(guestWelcome.turnToken).toBe(hostWelcome.turnToken);
+      expect(guestWelcome.archiveToken).toBeUndefined();
+
+      spec.sendRaw(JSON.stringify({ t: 'hello', role: 'spec', name: '观战裁判' }));
+      const specWelcome = JSON.parse(
+        (await spec.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number; turnToken?: string; archiveToken?: string; reconnectToken?: string };
+      expect(specWelcome.turnToken).toBeUndefined();
+      expect(specWelcome.archiveToken).toBeUndefined();
+      expect(specWelcome.reconnectToken).toBeUndefined();
+
+      // DO /verify-turn accepts valid room turnToken and rejects missing/wrong tokens
+      const roomStub = (env as unknown as AppBindings).ARENA_ROOM.getByName(`room:${wingman.code}`);
+      const okTurnRes = await roomStub.fetch('https://arena.internal/verify-turn', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: hostWelcome.turnToken }),
+      });
+      expect(okTurnRes.status).toBe(200);
+      expect(await okTurnRes.json()).toEqual({ ok: true });
+
+      const badTurnRes = await roomStub.fetch('https://arena.internal/verify-turn', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: '00000000000000000000000000000000' }),
+      });
+      expect(badTurnRes.status).toBe(403);
+
+      const emptyTurnRes = await roomStub.fetch('https://arena.internal/verify-turn', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(emptyTurnRes.status).toBe(403);
+
+      // /api/arena/ice falls back cleanly to STUN-only when TURN credentials are not configured or token invalid
+      const iceWithToken = (await (
+        await SELF.fetch(
+          `${ORIGIN}/api/arena/ice?room=${wingman.code}&token=${encodeURIComponent(hostWelcome.turnToken!)}`,
+        )
+      ).json()) as { turnEnabled: boolean; iceServers: unknown[] };
+      expect(iceWithToken.turnEnabled).toBe(false);
+      expect(iceWithToken.iceServers.length).toBeGreaterThanOrEqual(1);
+
+      // Wire mode mapping for ffa + wingman, plus D1 score debounce (2s cooldown)
+      host.sendRaw(
+        '*|' + JSON.stringify({ t: 'lobby', ing: false, opts: { mode: 'ffa', map: 'harbor' } }),
+      );
+      await guest.waitForFrame((f) => f.includes('"mode":"ffa"') && f.includes('"map":"harbor"'));
+      await new Promise((r) => setTimeout(r, 80));
+
+      const afterFfaLobby = await env.DB.prepare(
+        'SELECT mode, map_id, phase FROM arena_lobbies WHERE code = ?',
+      )
+        .bind(wingman.code)
+        .first<{ mode: string; map_id: string; phase: string }>();
+      expect(afterFfaLobby).toEqual({ mode: 'ffa', map_id: 'harbor', phase: 'lobby' });
+
+      // Phase transition (`start`) syncs immediately and resets score cooldown
+      host.sendRaw('*|' + JSON.stringify({ t: 'start', opts: { mode: 'wingman', map: 'frost' } }));
+      await guest.waitForFrame((f) => f.includes('"t":"start"') && f.includes('"mode":"wingman"'));
+      await new Promise((r) => setTimeout(r, 80));
+
+      // First score update writes immediately to D1; rapid subsequent score changes within 2s are debounced
+      host.sendRaw('*|' + JSON.stringify({ t: 'score', sc: [1, 0] }));
+      await guest.waitForFrame((f) => f.includes('"sc":[1,0]'));
+      await new Promise((r) => setTimeout(r, 80));
+
+      host.sendRaw('*|' + JSON.stringify({ t: 'score', sc: [2, 1] }));
+      host.sendRaw('*|' + JSON.stringify({ t: 'score', sc: [3, 1] }));
+      host.sendRaw('*|' + JSON.stringify({ t: 'score', sc: [4, 2] }));
+      await guest.waitForFrame((f) => f.includes('"sc":[4,2]'));
+      await new Promise((r) => setTimeout(r, 80));
+
+      // DO SQLite /status reflects latest authoritative score immediately, while D1 stays debounced at 1:0
+      const doStatus = (await (
+        await roomStub.fetch('https://arena.internal/status')
+      ).json()) as { room: { scoreBlue: number; scoreRed: number; mode: string; mapId: string } };
+      expect(doStatus.room.mode).toBe('wingman');
+      expect(doStatus.room.mapId).toBe('frost');
+      expect(doStatus.room.scoreBlue).toBe(4);
+      expect(doStatus.room.scoreRed).toBe(2);
+
+      const d1Debounced = await env.DB.prepare(
+        'SELECT score_blue, score_red FROM arena_lobbies WHERE code = ?',
+      )
+        .bind(wingman.code)
+        .first<{ score_blue: number; score_red: number }>();
+      expect(d1Debounced).toEqual({ score_blue: 1, score_red: 0 });
+
+      // Phase transition (`end`) bypasses score debounce and syncs D1 immediately
+      host.sendRaw('*|' + JSON.stringify({ t: 'end' }));
+      await guest.waitForFrame((f) => f.includes('"t":"end"'));
+      await new Promise((r) => setTimeout(r, 80));
+
+      const d1AfterEnd = await env.DB.prepare(
+        'SELECT phase, score_blue, score_red FROM arena_lobbies WHERE code = ?',
+      )
+        .bind(wingman.code)
+        .first<{ phase: string; score_blue: number; score_red: number }>();
+      expect(d1AfterEnd).toEqual({ phase: 'lobby', score_blue: 0, score_red: 0 });
+    } finally {
+      host.close();
+      guest.close();
+      spec.close();
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  });
 });

@@ -1,0 +1,710 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { beforeAll, describe, expect, it } from 'vitest';
+
+const SANDSTORM_DIR = path.resolve(process.cwd(), 'public', 'sandstorm');
+
+function makeFakeCanvas(w = 64, h = 64) {
+  const ctx2d: Record<string, unknown> = {
+    canvas: null,
+    createImageData: (cw: number, ch: number) => ({
+      width: cw,
+      height: ch,
+      data: new Uint8ClampedArray(cw * ch * 4),
+    }),
+    putImageData: () => {},
+    getImageData: (_x: number, _y: number, cw: number, ch: number) => ({
+      data: new Uint8ClampedArray(cw * ch * 4),
+    }),
+    fillRect: () => {},
+    strokeRect: () => {},
+    clearRect: () => {},
+    beginPath: () => {},
+    closePath: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    arc: () => {},
+    ellipse: () => {},
+    rect: () => {},
+    clip: () => {},
+    setLineDash: () => {},
+    quadraticCurveTo: () => {},
+    bezierCurveTo: () => {},
+    fill: () => {},
+    stroke: () => {},
+    save: () => {},
+    restore: () => {},
+    translate: () => {},
+    rotate: () => {},
+    scale: () => {},
+    setTransform: () => {},
+    drawImage: () => {},
+    fillText: () => {},
+    measureText: (t: unknown) => ({ width: String(t).length * 7 }),
+    createLinearGradient: () => ({ addColorStop: () => {} }),
+    createRadialGradient: () => ({ addColorStop: () => {} }),
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    globalAlpha: 1,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    lineCap: 'butt',
+    lineJoin: 'miter',
+  };
+  const canvas = {
+    width: w,
+    height: h,
+    style: {},
+    dataset: {},
+    classList: {
+      add() {},
+      remove() {},
+      toggle() {},
+      contains() {
+        return false;
+      },
+    },
+    getContext: () => ctx2d,
+    addEventListener: () => {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    focus: () => {},
+    tabIndex: 0,
+  };
+  ctx2d.canvas = canvas;
+  return canvas;
+}
+
+function makeFakeAudioCtx() {
+  const mkParam = (v = 0) => ({
+    value: v,
+    setValueAtTime: () => {},
+    linearRampToValueAtTime: () => {},
+    setTargetAtTime: () => {},
+    cancelScheduledValues: () => {},
+  });
+  const mkNode = () => ({ connect() {}, disconnect() {} });
+  return {
+    sampleRate: 22050,
+    state: 'running',
+    currentTime: 0,
+    destination: mkNode(),
+    listener: {
+      positionX: mkParam(0),
+      positionY: mkParam(0),
+      positionZ: mkParam(0),
+      forwardX: mkParam(0),
+      forwardY: mkParam(0),
+      forwardZ: mkParam(-1),
+      upX: mkParam(0),
+      upY: mkParam(1),
+      upZ: mkParam(0),
+    },
+    resume: () => Promise.resolve(),
+    createBuffer: (_ch: number, length: number, sr: number) => {
+      const data = new Float32Array(length);
+      return { length, sampleRate: sr, getChannelData: () => data };
+    },
+    createBufferSource: () => ({
+      ...mkNode(),
+      buffer: null,
+      loop: false,
+      playbackRate: mkParam(1),
+      start() {},
+      stop() {},
+      onended: null,
+    }),
+    createGain: () => ({ ...mkNode(), gain: mkParam(1) }),
+    createBiquadFilter: () => ({
+      ...mkNode(),
+      type: 'lowpass',
+      frequency: mkParam(20000),
+      Q: mkParam(1),
+    }),
+    createDynamicsCompressor: () => ({
+      ...mkNode(),
+      threshold: mkParam(-12),
+      knee: mkParam(10),
+      ratio: mkParam(5),
+      attack: mkParam(0.002),
+      release: mkParam(0.2),
+    }),
+    createConvolver: () => ({ ...mkNode(), buffer: null }),
+    createPanner: () => ({
+      ...mkNode(),
+      panningModel: 'HRTF',
+      distanceModel: 'inverse',
+      refDistance: 3,
+      rolloffFactor: 1,
+      maxDistance: 10000,
+      positionX: mkParam(0),
+      positionY: mkParam(0),
+      positionZ: mkParam(0),
+    }),
+    createOscillator: () => ({
+      ...mkNode(),
+      type: 'sine',
+      frequency: mkParam(3700),
+      start() {},
+      stop() {},
+    }),
+  };
+}
+
+function createSandstormVm(relScripts: string[]): vm.Context {
+  const storage = new Map<string, string>();
+  const sandbox: Record<string, unknown> = {
+    console,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+    performance: { now: () => Date.now() },
+    innerWidth: 1366,
+    innerHeight: 768,
+    devicePixelRatio: 1,
+    ImageData: class FakeImageData {
+      data: Uint8ClampedArray;
+      width: number;
+      height: number;
+      constructor(data: Uint8ClampedArray, w: number, h?: number) {
+        this.data = data;
+        this.width = w;
+        this.height = h || w;
+      }
+    },
+    AudioContext: function FakeAudioContext() {
+      return makeFakeAudioCtx();
+    },
+    localStorage: {
+      getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
+      setItem: (k: string, v: string) => storage.set(k, String(v)),
+      removeItem: (k: string) => storage.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k: string) => (storage.has('ss:' + k) ? storage.get('ss:' + k)! : null),
+      setItem: (k: string, v: string) => storage.set('ss:' + k, String(v)),
+      removeItem: (k: string) => storage.delete('ss:' + k),
+    },
+    document: {
+      createElement: (tag: string) =>
+        tag === 'canvas'
+          ? makeFakeCanvas()
+          : {
+              tagName: tag.toUpperCase(),
+              style: {},
+              dataset: {},
+              children: [],
+              classList: {
+                add() {},
+                remove() {},
+                toggle() {},
+                contains() {
+                  return false;
+                },
+              },
+              appendChild() {},
+              prepend() {},
+              remove() {},
+              setAttribute() {},
+              addEventListener() {},
+              querySelectorAll: () => [],
+              querySelector: () => null,
+            },
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      documentElement: { dataset: {}, style: { setProperty() {} } },
+      body: { classList: { add() {}, remove() {}, toggle() {} } },
+      activeElement: null,
+      pointerLockElement: null,
+      fullscreenElement: null,
+    },
+    navigator: { userAgent: 'VitestSandstormCore' },
+    location: {
+      search: '',
+      href: 'http://127.0.0.1:5173/sandstorm/index.html',
+      origin: 'http://127.0.0.1:5173',
+    },
+    requestAnimationFrame: () => 0,
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  for (const rel of relScripts) {
+    const code = fs.readFileSync(path.join(SANDSTORM_DIR, rel), 'utf8');
+    vm.runInContext(code, ctx, { filename: rel });
+  }
+  return ctx;
+}
+
+describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavGrid, Ragdoll, Net Codec, Modes)', () => {
+  let ctx: vm.Context;
+
+  beforeAll(() => {
+    ctx = createSandstormVm([
+      'lib/three.min.js',
+      'js/core.js',
+      'js/world.js',
+      'js/textures.js',
+      'js/audio.js',
+      'js/weapons.js',
+      'js/skins.js',
+      'js/models.js',
+      'js/viewmodel.js',
+      'js/map.js',
+      'js/effects.js',
+      'js/ragdoll.js',
+      'js/nav.js',
+      'js/bot.js',
+      'js/actor.js',
+      'js/game.js',
+      'js/net.js',
+    ]);
+
+    // Pre-seed lightweight CanvasTextures into Tex.sets so all 5 maps & models build in <150ms headlessly
+    vm.runInContext(
+      `(() => {
+        const c = document.createElement('canvas');
+        c.width = 8; c.height = 8;
+        const t = new THREE.CanvasTexture(c);
+        const set = { map: t, normalMap: t, roughnessMap: t };
+        const keys = [
+          'sand', 'sandstone', 'plaster', 'concrete', 'tile', 'crate', 'metal',
+          'door', 'beam', 'trim', 'rock', 'sackcloth', 'snow', 'ice', 'asphalt',
+          'mars_sand', 'mars_rock', 'mars_panel', 'ship_deck', 'water',
+        ];
+        for (const k of keys) Tex.sets[k] = set;
+        Tex.camo = { ct: t, t: t, dark: t };
+        Tex.gun = { metal: t, poly: t };
+        Tex.sprites = { glow: t, smoke: t, fire: t, flash: t, spark: t, ring: t, blood: t, star: t, dot: t, shell: t };
+        // Minimal HUD stub for headless Game/Mode unit tests
+        globalThis.HUD = {
+          bind() {}, update() {}, reset() {}, center() {}, killfeed() {}, hitmarker() {},
+          batchHitmarker() {}, flushHitmarker() {}, damage() {}, damageFromWorld() {},
+          showDeath() {}, hideDeath() {}, spectate() {}, scoreboard() {}, openBuy() {},
+          closeBuy() {}, moneyFlash() {}, setPrompt() {}, radioToast() {}, openRadio() {},
+          closeRadio() {}, showPostMatch() {}, hidePostMatch() {}, updatePostMatch() {},
+          drawRadar() {}, areaName() { return '中路'; },
+          buyOpen: false, radioOpen: false, postMatchHold: false,
+        };
+      })()`,
+      ctx,
+    );
+  }, 20_000);
+
+  it('balances M4A1-S helmet headshot under 100 while preserving 4-shot chest lethality, and exposes v4.0 weapons & wallbang material pens', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const m4s = WEAPONS.m4a1s;
+        const helmetHs = m4s.damage * m4s.hsMult * m4s.armorPen;
+        const chest4 = m4s.damage * m4s.armorPen * 4;
+        return {
+          version: VERSION,
+          m4sHsMult: m4s.hsMult,
+          helmetHs,
+          chest4,
+          woodPen: MATS.wood.pen,
+          metalPen: MATS.metal.pen,
+          iceFriction: MATS.ice.friction,
+          hasXm1014: !!WEAPONS.xm1014,
+          hasAug: !!WEAPONS.aug && WEAPONS.aug.scopeOverlay === 'dot',
+          hasSg553: !!WEAPONS.sg553 && WEAPONS.sg553.scopeOverlay === 'dot',
+          hasZeus: !!WEAPONS.zeus && WEAPONS.zeus.type === 'zeus' && WEAPONS.zeus.maxRange <= 6,
+          hasDecoy: !!WEAPONS.decoy && GRENADE_ORDER.includes('decoy'),
+          augStats: weaponStats('aug'),
+          xmStats: weaponStats('xm1014'),
+        };
+      })()`,
+      ctx,
+    ) as {
+      version: string;
+      m4sHsMult: number;
+      helmetHs: number;
+      chest4: number;
+      woodPen: number;
+      metalPen: number;
+      iceFriction: number;
+      hasXm1014: boolean;
+      hasAug: boolean;
+      hasSg553: boolean;
+      hasZeus: boolean;
+      hasDecoy: boolean;
+      augStats: { id: string; damage: number } | null;
+      xmStats: { id: string; damage: number } | null;
+    };
+
+    expect(res.version).toBe('4.0.0');
+    expect(res.m4sHsMult).toBe(3.45);
+    expect(res.helmetHs).toBeCloseTo(91.77, 1);
+    expect(res.helmetHs).toBeLessThan(100);
+    expect(res.chest4).toBeGreaterThanOrEqual(100);
+    expect(res.woodPen).toBe(4.2);
+    expect(res.metalPen).toBe(0.65);
+    expect(res.iceFriction).toBe(3.4);
+    expect(res.hasXm1014).toBe(true);
+    expect(res.hasAug).toBe(true);
+    expect(res.hasSg553).toBe(true);
+    expect(res.hasZeus).toBe(true);
+    expect(res.hasDecoy).toBe(true);
+    expect(res.augStats?.id).toBe('aug');
+    expect(res.xmStats?.id).toBe('xm1014');
+  });
+
+  it('executes Game.fireBullet real multi-box wallbang across 1.2m wood crate and 0.28m metal container while blocking thick stone', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const testShot = (mat, thickness, weaponId, visualOnly = false) => {
+          const scene = new THREE.Scene();
+          const world = new World();
+          world.add(-20, -1, -20, 20, 0, 20, 'stone');
+          world.add(-2, 0, -5 - thickness, 2, 3, -5, mat);
+          world.build();
+          Effects.init(scene, world);
+
+          const g = Object.create(Game.prototype);
+          g.scene = scene; g.world = world; g.camera = new THREE.PerspectiveCamera();
+          g.vm = { muzzleWorld: (out) => (out ? out.set(0, 1.25, 0) : new THREE.Vector3(0, 1.25, 0)) };
+          g.time = 10; g.tickCount = 1;
+          g.actors = []; g.smokes = []; g.fires = []; g.net = null; g.client = false;
+          g.opts = { mode: 'comp', ff: false, mutators: [] };
+          g.mode = { id: 'comp', phase: 'live', onKill() {} };
+          g.blackboard = { CT: g._newBlackboard(), T: g._newBlackboard() };
+          g.damageCalls = [];
+          g.applyDamage = (vic, att, dmg, part, def, dir, hitPos, wall) => {
+            g.damageCalls.push({ dmg, part, wall, wid: def.id });
+          };
+          g.emit = () => {};
+          g.emitSnd = () => {};
+
+          const shooter = new Actor(g, { name: 'Shooter', team: 'CT', isPlayer: true });
+          const target = new Actor(g, { name: 'Target', team: 'T', isBot: true });
+          g.player = shooter;
+          g.actors = [shooter, target];
+          shooter.alive = true; shooter.pos.set(0, 0, 0); shooter.yaw = 0; shooter.pitch = 0;
+          target.alive = true; target.pos.set(0, 0, -12); target.yaw = Math.PI; target.pitch = 0;
+          target.model = new Models.Humanoid('T');
+          scene.add(target.model.root);
+          g.syncHitbox(target, true);
+
+          const origin = new THREE.Vector3(0, 1.25, 0);
+          const dir = new THREE.Vector3(0, 0, -1);
+          g.fireBullet(shooter, origin, dir, WEAPONS[weaponId], visualOnly ? { visualOnly: true } : undefined);
+          return g.damageCalls;
+        };
+
+        return {
+          akThroughWood120: testShot('wood', 1.2, 'ak47'),
+          awpThroughMetal28: testShot('metal', 0.28, 'awp'),
+          glockBlockedByStone200: testShot('stone', 2.0, 'glock'),
+          visualOnlySkipsDamage: testShot('wood', 0.5, 'ak47', true),
+        };
+      })()`,
+      ctx,
+    ) as {
+      akThroughWood120: Array<{ dmg: number; wall: boolean }>;
+      awpThroughMetal28: Array<{ dmg: number; wall: boolean }>;
+      glockBlockedByStone200: Array<{ dmg: number; wall: boolean }>;
+      visualOnlySkipsDamage: Array<{ dmg: number; wall: boolean }>;
+    };
+
+    expect(res.akThroughWood120.length).toBe(1);
+    expect(res.akThroughWood120[0]?.wall).toBe(true);
+    expect(res.akThroughWood120[0]?.dmg).toBeGreaterThan(10);
+
+    expect(res.awpThroughMetal28.length).toBe(1);
+    expect(res.awpThroughMetal28[0]?.wall).toBe(true);
+    expect(res.awpThroughMetal28[0]?.dmg).toBeGreaterThan(20);
+
+    expect(res.glockBlockedByStone200).toHaveLength(0);
+    expect(res.visualOnlySkipsDamage).toHaveLength(0);
+  });
+
+  it('enforces NavGrid STEP=0.45, 3-ray lineOK corner clearance, vertical nearest fallback, and fire-hazard A* detour', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const w = new World();
+        w.add(-14, -1, -14, 14, 0, 14, 'stone');
+        w.add(-0.5, 0, -0.5, 0.5, 3, 0.5, 'concrete');
+        // Grazing corner pillar at x=0.1..1.5, z=-4.5..-3.5: center ray at x=-0.15 clears it, ±0.40m shoulder ray clips it
+        w.add(0.1, 0, -4.5, 1.5, 3, -3.5, 'concrete');
+        w.build();
+
+        const nav = new NavGrid(w, -16, 32, 0.5);
+        nav.build([new THREE.Vector3(-6, 0, 0)]);
+
+        const stepOk = nav.STEP === 0.45 && nav.STEP < PHYS.stepHeight;
+        const grazingBlocked = nav.lineOK(
+          new THREE.Vector3(-0.15, 0, -8),
+          new THREE.Vector3(-0.15, 0, -1),
+        );
+        const clearLine = nav.lineOK(
+          new THREE.Vector3(-4, 0, -8),
+          new THREE.Vector3(-4, 0, -1),
+        );
+        const highCell = nav.nearest(-4, 3.2, -4);
+
+        const directPath = nav.findPath(new THREE.Vector3(-6, 0, 5), new THREE.Vector3(6, 0, 5));
+        const detourPath = nav.findPath(
+          new THREE.Vector3(-6, 0, 5),
+          new THREE.Vector3(6, 0, 5),
+          [{ x: 0, z: 5, r: 2.8 }],
+        );
+        const minDistToFire = (start, pts) => {
+          const all = [start, ...pts];
+          let best = Infinity;
+          for (let i = 0; i < all.length - 1; i++) {
+            const a = all[i], b = all[i + 1];
+            const vx = b.x - a.x, vz = b.z - a.z;
+            const len2 = vx * vx + vz * vz;
+            const u = len2 > 1e-9 ? clamp(((0 - a.x) * vx + (5 - a.z) * vz) / len2, 0, 1) : 0;
+            const px = a.x + u * vx, pz = a.z + u * vz;
+            const d = Math.hypot(px - 0, pz - 5);
+            if (d < best) best = d;
+          }
+          return best;
+        };
+
+        const pStart = new THREE.Vector3(-6, 0, 5);
+        return {
+          stepOk,
+          grazingBlocked,
+          clearLine,
+          highCell,
+          directMinFireDist: directPath ? minDistToFire(pStart, directPath) : -1,
+          detourMinFireDist: detourPath ? minDistToFire(pStart, detourPath) : -1,
+        };
+      })()`,
+      ctx,
+    ) as {
+      stepOk: boolean;
+      grazingBlocked: boolean;
+      clearLine: boolean;
+      highCell: number;
+      directMinFireDist: number;
+      detourMinFireDist: number;
+    };
+
+    expect(res.stepOk).toBe(true);
+    expect(res.grazingBlocked).toBe(false);
+    expect(res.clearLine).toBe(true);
+    expect(res.highCell).toBeGreaterThanOrEqual(0);
+    expect(res.detourMinFireDist).toBeGreaterThan(res.directMinFireDist + 1.5);
+  });
+
+  it('simulates Ragdoll with framerate-independent Verlet scaling (60Hz vs 144Hz) and -Y ceiling push-out', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const runSim = (hz, withCeiling) => {
+          const scene = new THREE.Scene();
+          const world = new World();
+          world.add(-20, -1, -20, 20, 0, 20, 'stone');
+          if (withCeiling) {
+            world.add(-10, 2.0, -10, 10, 3.0, 10, 'metal');
+          }
+          world.build();
+          const h = new Models.Humanoid('CT');
+          h.root.position.set(0, withCeiling ? 0.5 : 0.2, 0);
+          scene.add(h.root);
+          const origRand = Math.random;
+          Math.random = () => 0.5;
+          const vel = new THREE.Vector3(2.2, withCeiling ? 6.0 : 0.5, 0);
+          const imp = new THREE.Vector3(3.0, withCeiling ? 5.0 : 0.4, 0);
+          const rag = new Ragdoll(h, scene, world, vel, imp, 'chest', -18);
+          Math.random = origRand;
+
+          const totalTime = 0.6;
+          const dt = 1 / hz;
+          const steps = Math.round(totalTime * hz);
+          let maxHeadY = -Infinity;
+          for (let i = 0; i < steps; i++) {
+            rag.update(dt, -18);
+            if (rag.p[2].y > maxHeadY) maxHeadY = rag.p[2].y;
+          }
+          const finalHipX = rag.p[0].x;
+          const finalHipY = rag.p[0].y;
+          rag.dispose();
+          return { finalHipX, finalHipY, maxHeadY };
+        };
+
+        return {
+          r60: runSim(60, false),
+          r144: runSim(144, false),
+          tunnel: runSim(60, true),
+        };
+      })()`,
+      ctx,
+    ) as {
+      r60: { finalHipX: number; finalHipY: number; maxHeadY: number };
+      r144: { finalHipX: number; finalHipY: number; maxHeadY: number };
+      tunnel: { finalHipX: number; finalHipY: number; maxHeadY: number };
+    };
+
+    expect(Math.abs(res.r60.finalHipX - res.r144.finalHipX)).toBeLessThan(0.28);
+    expect(res.r60.finalHipY).toBeGreaterThanOrEqual(0);
+    expect(res.r144.finalHipY).toBeGreaterThanOrEqual(0);
+    expect(res.tunnel.maxHeadY).toBeLessThan(2.15);
+    expect(res.tunnel.finalHipY).toBeLessThan(2.0);
+  });
+
+  it('encodes & decodes binary 0x01/0x02 pose snapshots, wraps Actor.spawnSeq in 1..255, and falls back when meta > 65000B', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const fakeGame = { time: 1, mode: { id: 'comp' }, map: { inSite: () => null } };
+        const actor = new Actor(fakeGame, { name: 'WrapTest', team: 'CT' });
+        actor.spawnSeq = 254;
+        const seqs = [];
+        for (let i = 0; i < 4; i++) {
+          actor.spawnAt(new THREE.Vector3(0, 0, 0), 0);
+          seqs.push(actor.spawnSeq);
+        }
+
+        const samplePacket = {
+          t: 's',
+          sq: 987,
+          ht: 12.345,
+          m: { ph: 'live', tm: 105.5, sc: [4, 3], rd: 8 },
+          A: [
+            [1, 0x05, 12.345, 0.5, -8.125, 1.5, 0, -2.25, 1.571, -0.123, 0.5, 0.0, 100, 255],
+            [2, 0x01, -4.2, 2.75, 15.0, 0, 0, 0, -0.5, 0.25, 1.0, 0.75, 42, 1],
+          ],
+          M: { '2': { rp: 0, cb: 1, bt: 12 } },
+        };
+
+        const buf01 = encodeBinaryPoseFrame(7, samplePacket, 0x01);
+        const dec01 = decodeBinaryPoseFrame(buf01);
+
+        const buf02 = encodeBinaryPoseFrame(0xffff, samplePacket, 0x02);
+        const u8_02 = new Uint8Array(buf02);
+        const rawMagic02 = u8_02[0];
+        const rawTarget02 = (u8_02[1] << 8) | u8_02[2];
+        const rejectedBeforeRewrite = decodeBinaryPoseFrame(buf02);
+        u8_02[0] = 0x01;
+        u8_02[1] = 0x00;
+        u8_02[2] = 0x01;
+        const decAfterRewrite = decodeBinaryPoseFrame(u8_02);
+
+        const oversized = encodeBinaryPoseFrame(0xffff, { ...samplePacket, M: { blob: 'x'.repeat(66000) } }, 0x02);
+
+        return { seqs, dec01, rawMagic02, rawTarget02, rejectedBeforeRewrite, decAfterRewrite, oversized };
+      })()`,
+      ctx,
+    ) as {
+      seqs: number[];
+      dec01: { from: number; msg: { t: string; sq: number; A: number[][] } } | null;
+      rawMagic02: number;
+      rawTarget02: number;
+      rejectedBeforeRewrite: unknown;
+      decAfterRewrite: { from: number; msg: { t: string; sq: number; A: number[][] } } | null;
+      oversized: unknown;
+    };
+
+    expect(res.seqs).toEqual([255, 1, 2, 3]);
+    expect(res.dec01?.from).toBe(7);
+    expect(res.dec01?.msg.sq).toBe(987);
+    expect(res.dec01?.msg.A).toHaveLength(2);
+    expect(res.dec01?.msg.A[0]?.[12]).toBe(100);
+    expect(res.dec01?.msg.A[0]?.[13]).toBe(255);
+    expect(res.dec01?.msg.A[1]?.[12]).toBe(42);
+    expect(res.dec01?.msg.A[1]?.[13]).toBe(1);
+    expect(res.rawMagic02).toBe(0x02);
+    expect(res.rawTarget02).toBe(0xffff);
+    expect(res.rejectedBeforeRewrite).toBeNull();
+    expect(res.decAfterRewrite?.from).toBe(1);
+    expect(res.decAfterRewrite?.msg.A[0]?.[0]).toBe(1);
+    expect(res.oversized).toBeNull();
+  });
+
+  it('validates all 5 maps for inSite Y-height guard, Wingman 2v2 spawns, ModeRetake >=10m actual CT/T spawn separation, and shadowBounds', () => {
+    const results = vm.runInContext(
+      `(() => {
+        const out = [];
+        for (const meta of MapGen.MAPS) {
+          const scene = new THREE.Scene();
+          const world = new World();
+          const map = MapGen.build(world, scene, null, meta.id);
+          Effects.init(scene, world);
+
+          const siteAOk = map.inSite(map.sites.A.center) === 'A';
+          const highA = map.sites.A.center.clone();
+          highA.y += 2.75;
+          const roofRejected = map.inSite(highA) === null;
+
+          // Instantiate real ModeRetake and run 4 rounds (covering both A & B) to verify actual CT/T spawn distances >= 10m
+          const g = Object.create(Game.prototype);
+          g.scene = scene; g.world = world; g.map = map; g.time = 0; g.tickCount = 0;
+          g.nav = new NavGrid(world);
+          g.nav.build([...map.spawns.T, ...map.spawns.CT, map.sites.A.center, map.sites.B.center]);
+          g.actors = []; g.timers = []; g.grenades = []; g.fires = []; g.decoys = [];
+          g.decoyBlips = []; g.pings = []; g.drops = []; g.ragdolls = []; g.smokes = [];
+          g.net = null; g.client = false; g.over = false; g.spectatorOnly = false;
+          g.opts = { mode: 'retake', map: meta.id, size: 5, diff: 'normal', mutators: [] };
+          g.blackboard = { CT: g._newBlackboard(), T: g._newBlackboard() };
+          g.emit = () => {}; g.emitSnd = () => {}; g.broadcastCenter = () => {};
+          for (let i = 0; i < 4; i++) {
+            const ct = new Actor(g, { name: 'CT' + i, team: 'CT', isPlayer: i === 0, isBot: i > 0 });
+            const t = new Actor(g, { name: 'T' + i, team: 'T', isBot: true });
+            if (ct.isBot) ct.brain = new BotBrain(ct, g);
+            t.brain = new BotBrain(t, g);
+            g.actors.push(ct, t);
+          }
+          g.player = g.actors[0];
+          const retake = new ModeRetake(g);
+          g.mode = retake;
+          let minActualRetakeSep = Infinity;
+          for (let r = 0; r < 4; r++) {
+            retake.startRound();
+            const cts = g.actors.filter((a) => a.team === 'CT');
+            const ts = g.actors.filter((a) => a.team === 'T');
+            for (const c of cts) {
+              for (const t of ts) {
+                const d = c.pos.distanceTo(t.pos);
+                if (d < minActualRetakeSep) minActualRetakeSep = d;
+              }
+            }
+          }
+
+          MapGen.updateWater(0.016);
+          const summary = {
+            id: meta.id,
+            siteAOk,
+            roofRejected,
+            minActualRetakeSep,
+            wingmanCT: map.wingmanSpawns?.CT?.length || 0,
+            wingmanT: map.wingmanSpawns?.T?.length || 0,
+            hasShadowBounds: !!(meta.shadowBounds && typeof meta.shadowBounds.l === 'number'),
+          };
+          MapGen.dispose(map, scene);
+          out.push(summary);
+        }
+        return out;
+      })()`,
+      ctx,
+    ) as Array<{
+      id: string;
+      siteAOk: boolean;
+      roofRejected: boolean;
+      minActualRetakeSep: number;
+      wingmanCT: number;
+      wingmanT: number;
+      hasShadowBounds: boolean;
+    }>;
+
+    expect(results.map((r) => r.id)).toEqual(['dust', 'frost', 'harbor', 'mars', 'ship']);
+    for (const r of results) {
+      expect(r.siteAOk, `${r.id} inSite(A.center)`).toBe(true);
+      expect(r.roofRejected, `${r.id} inSite(+2.75m roof)`).toBe(true);
+      expect(r.minActualRetakeSep, `${r.id} ModeRetake actual CT/T min distance`).toBeGreaterThanOrEqual(10);
+      expect(r.wingmanCT, `${r.id} wingman CT spawns`).toBeGreaterThanOrEqual(2);
+      expect(r.wingmanT, `${r.id} wingman T spawns`).toBeGreaterThanOrEqual(2);
+      expect(r.hasShadowBounds, `${r.id} shadowBounds`).toBe(true);
+    }
+  }, 30_000);
+});
