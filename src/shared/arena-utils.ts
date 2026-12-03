@@ -1,4 +1,33 @@
+import type { ArenaGameMode } from './types';
+
 export const ARENA_ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export const ARENA_GAME_MODES: readonly ArenaGameMode[] = [
+  'elimination',
+  'deathmatch',
+  'armsrace',
+  'retake',
+  'wingman',
+  'ffa',
+] as const;
+
+export function isValidArenaGameMode(raw: unknown): raw is ArenaGameMode {
+  return (
+    raw === 'elimination' ||
+    raw === 'deathmatch' ||
+    raw === 'armsrace' ||
+    raw === 'retake' ||
+    raw === 'wingman' ||
+    raw === 'ffa'
+  );
+}
+
+export function normalizeArenaGameMode(
+  raw: unknown,
+  fallback: ArenaGameMode = 'elimination',
+): ArenaGameMode {
+  return isValidArenaGameMode(raw) ? raw : fallback;
+}
 
 export function sanitizeArenaPlayerName(raw: unknown, fallback = '火星特勤'): string {
   if (typeof raw !== 'string') return fallback;

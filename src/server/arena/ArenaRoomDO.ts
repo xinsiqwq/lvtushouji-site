@@ -1,5 +1,9 @@
 import { DurableObject } from 'cloudflare:workers';
-import { sanitizeArenaPlayerName, sanitizeRoomName } from '../../shared/arena-utils';
+import {
+  normalizeArenaGameMode,
+  sanitizeArenaPlayerName,
+  sanitizeRoomName,
+} from '../../shared/arena-utils';
 import type {
   ArenaBotDifficulty,
   ArenaGameMode,
@@ -21,6 +25,10 @@ const MAX_SANDSTORM_GUEST_MESSAGES_PER_SEC = 220;
 const MAX_SANDSTORM_PENDING_MESSAGES_PER_SEC = 20;
 const MAX_SANDSTORM_TEXT_BYTES = 65_536;
 const ARCHIVE_COOLDOWN_MS = 5_000;
+const LOBBY_D1_SYNC_COOLDOWN_MS = 2_000;
+const PHASE_SYNC_BURST_WINDOW_MS = 5_000;
+const PHASE_SYNC_BURST_MAX = 4;
+const MAX_P2P_PIDS = 64;
 const MAX_ARCHIVED_ONLINE_MATCHES = 100;
 const MAX_ARCHIVED_SOLO_MATCHES = 50;
 const MAX_PENDING_SOCKETS = 4;
@@ -53,13 +61,6 @@ type SandstormSocketAttachment = {
   visitorId: string;
   connectedAt: number;
   reconnectToken?: string;
-};
-
-type ReconnectSlot = {
-  pid: number;
-  role: 'guest' | 'spec';
-  name: string;
-  expiresAt: number;
 };
 
 type InitRoomPayload = {
@@ -101,7 +102,7 @@ function normalizeSandstormPhase(raw: unknown): ArenaPhase {
 }
 
 function normalizeArenaMode(raw: unknown): ArenaGameMode {
-  return raw === 'deathmatch' || raw === 'armsrace' || raw === 'retake' ? raw : 'elimination';
+  return normalizeArenaGameMode(raw, 'elimination');
 }
 
 function normalizeArenaMapId(raw: unknown): ArenaMapId {
@@ -113,6 +114,8 @@ function mapSandstormWireMode(raw: unknown): ArenaGameMode | null {
   if (raw === 'tdm' || raw === 'deathmatch') return 'deathmatch';
   if (raw === 'armsrace') return 'armsrace';
   if (raw === 'retake') return 'retake';
+  if (raw === 'wingman') return 'wingman';
+  if (raw === 'ffa') return 'ffa';
   return null;
 }
 
@@ -256,13 +259,19 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private rateLimits = new Map<string, RateBucket>();
   private sandstormPhase: ArenaPhase = 'lobby';
   private archiveToken = '';
+  private turnToken = '';
   private lastArchiveAt = 0;
   private scoreRed = 0;
   private scoreBlue = 0;
   private socketAttachments = new Map<WebSocket, SandstormSocketAttachment>();
   private hostWs: WebSocket | null = null;
   private guestsByPid = new Map<number, WebSocket>();
-  private reconnectSlots = new Map<string, ReconnectSlot>();
+  private p2pPids = new Set<number>();
+  private lastLobbyOptsSyncAt = 0;
+  private lastScoreSyncAt = 0;
+  private phaseSyncTimestamps: number[] = [];
+  private deferredLobbySyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingLobbyD1Sync = false;
   private socketCacheHydrated = false;
   private sqliteInitialized = false;
 
@@ -302,9 +311,18 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         next_pid INTEGER NOT NULL DEFAULT 1,
         phase TEXT NOT NULL DEFAULT 'lobby',
         archive_token TEXT NOT NULL DEFAULT '',
+        turn_token TEXT NOT NULL DEFAULT '',
         last_archive_at INTEGER NOT NULL DEFAULT 0,
         score_red INTEGER NOT NULL DEFAULT 0,
         score_blue INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS sandstorm_reconnect (
+        token TEXT PRIMARY KEY,
+        pid INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
       )
     `);
 
@@ -336,6 +354,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         "ALTER TABLE sandstorm_state ADD COLUMN archive_token TEXT NOT NULL DEFAULT ''",
       );
     }
+    if (!cols.has('turn_token')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sandstorm_state ADD COLUMN turn_token TEXT NOT NULL DEFAULT ''",
+      );
+    }
     if (!cols.has('last_archive_at')) {
       this.ctx.storage.sql.exec(
         'ALTER TABLE sandstorm_state ADD COLUMN last_archive_at INTEGER NOT NULL DEFAULT 0',
@@ -362,17 +385,63 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     const current = rows[0] ? Math.max(1, Number(rows[0].next_pid)) : 1;
     this.ctx.storage.sql.exec(
       `INSERT INTO sandstorm_state (
-         id, next_pid, phase, archive_token, last_archive_at, score_red, score_blue
-       ) VALUES (1, ?, ?, ?, ?, ?, ?)
+         id, next_pid, phase, archive_token, turn_token, last_archive_at, score_red, score_blue
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET next_pid = excluded.next_pid`,
       current + 1,
       this.sandstormPhase,
       this.archiveToken,
+      this.turnToken,
       this.lastArchiveAt,
       this.scoreRed,
       this.scoreBlue,
     );
     return current;
+  }
+
+  private pruneExpiredReconnectSlots(nowMs = Date.now()): void {
+    this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect WHERE expires_at <= ?', nowMs);
+  }
+
+  private saveReconnectSlot(token: string, pid: number, name: string, expiresAt: number): void {
+    this.pruneExpiredReconnectSlots(Date.now());
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO sandstorm_reconnect (token, pid, name, expires_at) VALUES (?, ?, ?, ?)',
+      token,
+      pid,
+      name,
+      expiresAt,
+    );
+  }
+
+  private consumeReconnectSlot(
+    token: string,
+    nowMs = Date.now(),
+  ): { pid: number; name: string; expiresAt: number } | null {
+    this.pruneExpiredReconnectSlots(nowMs);
+    const rows = this.ctx.storage.sql
+      .exec<{ pid: number; name: string; expires_at: number }>(
+        'SELECT pid, name, expires_at FROM sandstorm_reconnect WHERE token = ? AND expires_at > ?',
+        token,
+        nowMs,
+      )
+      .toArray();
+    const row = rows[0];
+    if (!row) return null;
+    this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect WHERE token = ?', token);
+    return {
+      pid: Number(row.pid),
+      name: row.name,
+      expiresAt: Number(row.expires_at),
+    };
+  }
+
+  private ensureTurnToken(): string {
+    if (!this.turnToken) {
+      this.turnToken = crypto.randomUUID().replace(/-/g, '');
+      this.saveSandstormStateToSqlite();
+    }
+    return this.turnToken;
   }
 
   private loadStateFromSqlite(): void {
@@ -399,6 +468,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.meta = null;
       this.sandstormPhase = 'lobby';
       this.archiveToken = '';
+      this.turnToken = '';
       this.lastArchiveAt = 0;
       this.scoreRed = 0;
       this.scoreBlue = 0;
@@ -428,23 +498,26 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       .exec<{
         phase: string;
         archive_token: string;
+        turn_token?: string;
         last_archive_at: number;
         score_red?: number;
         score_blue?: number;
       }>(
-        'SELECT phase, archive_token, last_archive_at, score_red, score_blue FROM sandstorm_state WHERE id = 1',
+        'SELECT phase, archive_token, turn_token, last_archive_at, score_red, score_blue FROM sandstorm_state WHERE id = 1',
       )
       .toArray();
     const state = stateRows[0];
     if (state) {
       this.sandstormPhase = normalizeSandstormPhase(state.phase);
       this.archiveToken = typeof state.archive_token === 'string' ? state.archive_token : '';
+      this.turnToken = typeof state.turn_token === 'string' ? state.turn_token : '';
       this.lastArchiveAt = Math.max(0, Number(state.last_archive_at) || 0);
       this.scoreRed = Math.max(0, Math.trunc(Number(state.score_red) || 0));
       this.scoreBlue = Math.max(0, Math.trunc(Number(state.score_blue) || 0));
     } else {
       this.sandstormPhase = 'lobby';
       this.archiveToken = '';
+      this.turnToken = '';
       this.lastArchiveAt = 0;
       this.scoreRed = 0;
       this.scoreBlue = 0;
@@ -477,16 +550,18 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private saveSandstormStateToSqlite(): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO sandstorm_state (
-         id, next_pid, phase, archive_token, last_archive_at, score_red, score_blue
-       ) VALUES (1, 1, ?, ?, ?, ?, ?)
+         id, next_pid, phase, archive_token, turn_token, last_archive_at, score_red, score_blue
+       ) VALUES (1, 1, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          phase = excluded.phase,
          archive_token = excluded.archive_token,
+         turn_token = excluded.turn_token,
          last_archive_at = excluded.last_archive_at,
          score_red = excluded.score_red,
          score_blue = excluded.score_blue`,
       this.sandstormPhase,
       this.archiveToken,
+      this.turnToken,
       this.lastArchiveAt,
       this.scoreRed,
       this.scoreBlue,
@@ -616,7 +691,31 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     };
   }
 
+  private clearDeferredLobbySync(): void {
+    if (this.deferredLobbySyncTimer !== null) {
+      clearTimeout(this.deferredLobbySyncTimer);
+      this.deferredLobbySyncTimer = null;
+    }
+    this.pendingLobbyD1Sync = false;
+  }
+
+  private scheduleDeferredLobbySync(delayMs: number): void {
+    this.pendingLobbyD1Sync = true;
+    if (this.deferredLobbySyncTimer !== null) return;
+    const waitMs = Math.max(50, Math.min(LOBBY_D1_SYNC_COOLDOWN_MS, Math.ceil(delayMs)));
+    this.deferredLobbySyncTimer = setTimeout(() => {
+      this.deferredLobbySyncTimer = null;
+      if (!this.pendingLobbyD1Sync || !this.meta) return;
+      this.pendingLobbyD1Sync = false;
+      const flushedAt = Date.now();
+      this.lastLobbyOptsSyncAt = flushedAt;
+      this.lastScoreSyncAt = flushedAt;
+      this.ctx.waitUntil(this.syncSandstormLobbyToD1());
+    }, waitMs);
+  }
+
   private async syncSandstormLobbyToD1(excludeWs?: WebSocket): Promise<void> {
+    this.clearDeferredLobbySync();
     const summary = this.buildSandstormLobbySummary(excludeWs);
     if (!summary) return;
     try {
@@ -660,6 +759,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
   private async destroyRoom(reason = '房间已关闭', codeOverride?: number): Promise<void> {
     this.ensureSqliteInitialized();
+    this.clearDeferredLobbySync();
     const code = this.meta?.code ?? null;
     const closeCode = codeOverride ?? 4001;
     for (const ws of this.ctx.getWebSockets()) {
@@ -673,16 +773,22 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       }
     }
     this.clearSocketCache();
+    this.p2pPids.clear();
     this.rateLimits.clear();
     this.meta = null;
     this.sandstormPhase = 'lobby';
     this.archiveToken = '';
+    this.turnToken = '';
     this.lastArchiveAt = 0;
+    this.lastLobbyOptsSyncAt = 0;
+    this.lastScoreSyncAt = 0;
+    this.phaseSyncTimestamps = [];
     this.scoreRed = 0;
     this.scoreBlue = 0;
     try {
       this.ctx.storage.sql.exec('DELETE FROM room_meta');
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_state');
+      this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect');
       await this.ctx.storage.deleteAlarm();
     } catch {
       /* Ignore cleanup error */
@@ -781,16 +887,24 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         createdAt,
         expiresAt,
       };
+      this.clearDeferredLobbySync();
+      this.p2pPids.clear();
       this.sandstormPhase = 'lobby';
       this.archiveToken = '';
+      this.turnToken = crypto.randomUUID().replace(/-/g, '');
       this.lastArchiveAt = 0;
+      this.lastLobbyOptsSyncAt = 0;
+      this.lastScoreSyncAt = 0;
+      this.phaseSyncTimestamps = [];
       this.scoreRed = 0;
       this.scoreBlue = 0;
 
       this.saveMetaToSqlite();
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO sandstorm_state (id, next_pid, phase, archive_token, last_archive_at, score_red, score_blue) VALUES (1, 1, 'lobby', '', 0, 0, 0)",
+        "INSERT OR REPLACE INTO sandstorm_state (id, next_pid, phase, archive_token, turn_token, last_archive_at, score_red, score_blue) VALUES (1, 1, 'lobby', '', ?, 0, 0, 0)",
+        this.turnToken,
       );
+      this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect');
       // Idle reclaim if creator never joins within 90s; refreshed on WS connect
       await this.ctx.storage.setAlarm(Math.min(expiresAt, now + EMPTY_ROOM_IDLE_MS));
       await this.syncSandstormLobbyToD1();
@@ -807,6 +921,21 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         return Response.json({ error: '房间不存在或已过期' }, { status: 404 });
       }
       return Response.json({ room: this.buildSandstormLobbySummary() });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/verify-turn') {
+      if (!this.meta || !this.turnToken) {
+        this.loadStateFromSqlite();
+      }
+      if (!this.meta || Date.now() >= this.meta.expiresAt || !this.turnToken) {
+        return Response.json({ ok: false, error: '房间不存在或已过期' }, { status: 403 });
+      }
+      const body = (await request.json().catch(() => null)) as { token?: unknown } | null;
+      const providedToken = typeof body?.token === 'string' ? body.token.trim() : '';
+      if (!providedToken || !timingSafeEqualText(providedToken, this.turnToken)) {
+        return Response.json({ ok: false, error: 'TURN 房间票据无效' }, { status: 403 });
+      }
+      return Response.json({ ok: true });
     }
 
     if (request.method === 'POST' && url.pathname === '/verify-archive') {
@@ -949,21 +1078,29 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       return;
     }
 
-    // Binary fast-path for authenticated Sandstorm peers (magic byte 0x01 + 2-byte target/source pid)
+    // Binary fast-path for authenticated Sandstorm peers (magic byte 0x01 or host 0x02 + 2-byte target/source pid)
     if (att.role !== 'pending' && typeof message !== 'string') {
+      if (att.role === 'spec') return;
       const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message);
       if (bytes.byteLength > MAX_SANDSTORM_TEXT_BYTES) return;
-      if (bytes.byteLength >= 4 && bytes[0] === 0x01) {
+      if (bytes.byteLength >= 4 && (bytes[0] === 0x01 || bytes[0] === 0x02)) {
         this.ensureSocketCache();
         if (att.role === 'host') {
+          const excludeP2p = bytes[0] === 0x02;
           const targetPid = (bytes[1]! << 8) | bytes[2]!;
           const out = new Uint8Array(bytes.byteLength);
           out.set(bytes);
+          out[0] = 0x01; // Normalize outbound magic to 0x01 so all clients decode uniformly
           out[1] = (att.pid >> 8) & 0xff;
           out[2] = att.pid & 0xff;
           if (targetPid === 0xffff) {
-            for (const peerWs of this.guestsByPid.values()) {
-              if (peerWs !== ws) this.sendRawBinary(peerWs, out);
+            for (const [peerPid, peerWs] of this.guestsByPid) {
+              if (peerWs === ws) continue;
+              if (excludeP2p) {
+                const peerAtt = this.socketAttachments.get(peerWs);
+                if (peerAtt?.role !== 'spec' && this.p2pPids.has(peerPid)) continue;
+              }
+              this.sendRawBinary(peerWs, out);
             }
           } else {
             const peerWs = this.guestsByPid.get(targetPid);
@@ -971,7 +1108,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           }
           return;
         }
-        if (att.role === 'spec') return;
+        if (bytes[0] !== 0x01) return;
         const host = this.hostWs;
         if (host && host !== ws) {
           const out = new Uint8Array(bytes.byteLength);
@@ -994,7 +1131,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       return;
     }
 
-    // 1. Handshake phase (pending -> host | guest)
+    // 1. Handshake phase (pending -> host | guest | spec)
     if (att.role === 'pending') {
       let parsed: Record<string, unknown> | null = null;
       try {
@@ -1023,9 +1160,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       const name = sanitizeArenaPlayerName(parsed.name, '玩家');
       const peers = this.getOpenSandstormSockets();
       const nowMs = Date.now();
-      for (const [tk, slot] of this.reconnectSlots) {
-        if (slot.expiresAt <= nowMs) this.reconnectSlots.delete(tk);
-      }
+      this.pruneExpiredReconnectSlots(nowMs);
 
       if (parsed.role === 'spec') {
         let currentSpecs = 0;
@@ -1050,21 +1185,19 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           }
           return;
         }
-        const reconnectToken = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
         const nextAtt: SandstormSocketAttachment = {
           ...att,
           role: 'spec',
           name,
-          reconnectToken,
         };
         this.setSocketAttachment(ws, nextAtt);
+        // Spectators NEVER receive archiveToken, turnToken, or reconnect slots
         this.sendSandstormSys(ws, {
           t: 'welcome',
           id: att.pid,
           role: 'spec',
           host: hostAtt ? hostAtt.name : null,
           code: this.meta.code,
-          reconnectToken,
         });
         if (hostWs) {
           this.sendSandstormSys(hostWs, { t: 'spec_join', id: att.pid, name });
@@ -1076,6 +1209,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       if (parsed.role === 'host') {
         let existingHost = false;
         const guests: Array<{ ws: WebSocket; att: SandstormSocketAttachment }> = [];
+        const specs: Array<{ ws: WebSocket; att: SandstormSocketAttachment }> = [];
         for (const peerWs of peers) {
           if (peerWs === ws) continue;
           const peerAtt = this.readAttachment(peerWs);
@@ -1086,6 +1220,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           }
           if (peerAtt.role === 'guest') {
             guests.push({ ws: peerWs, att: peerAtt });
+          } else if (peerAtt.role === 'spec') {
+            specs.push({ ws: peerWs, att: peerAtt });
           }
         }
 
@@ -1099,12 +1235,22 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           return;
         }
 
+        this.p2pPids.clear();
         const nextAtt: SandstormSocketAttachment = { ...att, role: 'host', name };
         this.setSocketAttachment(ws, nextAtt);
         this.meta.hostName = name;
         this.saveMetaToSqlite();
+
+        let tokensDirty = false;
         if (!this.archiveToken) {
           this.archiveToken = crypto.randomUUID().replace(/-/g, '');
+          tokensDirty = true;
+        }
+        if (!this.turnToken) {
+          this.turnToken = crypto.randomUUID().replace(/-/g, '');
+          tokensDirty = true;
+        }
+        if (tokensDirty) {
           this.saveSandstormStateToSqlite();
         }
 
@@ -1114,10 +1260,15 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           role: 'host',
           code: this.meta.code,
           archiveToken: this.archiveToken,
+          turnToken: this.turnToken,
         });
         for (const g of guests) {
           this.sendSandstormSys(ws, { t: 'join', id: g.att.pid, name: g.att.name });
-          this.sendSandstormSys(g.ws, { t: 'hostup', name });
+          this.sendSandstormSys(g.ws, { t: 'hostup', name, hostId: att.pid });
+        }
+        for (const s of specs) {
+          this.sendSandstormSys(ws, { t: 'spec_join', id: s.att.pid, name: s.att.name });
+          this.sendSandstormSys(s.ws, { t: 'hostup', name, hostId: att.pid });
         }
         await this.ctx.storage.setAlarm(this.meta.expiresAt);
         await this.syncSandstormLobbyToD1();
@@ -1126,11 +1277,18 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
       // Enforce maxHumans at handshake promotion time (in case concurrent pending sockets raced)
       let currentHumans = 0;
+      let hostWs: WebSocket | null = null;
+      let hostAtt: SandstormSocketAttachment | null = null;
       for (const peerWs of peers) {
         if (peerWs === ws) continue;
         const peerAtt = this.readAttachment(peerWs);
-        if (peerAtt && (peerAtt.role === 'host' || peerAtt.role === 'guest')) {
+        if (!peerAtt) continue;
+        if (peerAtt.role === 'host' || peerAtt.role === 'guest') {
           currentHumans += 1;
+        }
+        if (peerAtt.role === 'host') {
+          hostWs = peerWs;
+          hostAtt = peerAtt;
         }
       }
       if (currentHumans >= this.meta.maxHumans) {
@@ -1143,22 +1301,27 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         return;
       }
 
-      // Check 8-second short-disconnect reconnect grace slot to preserve original pid/stats
+      // Check 8-second SQLite-persisted reconnect grace slot to preserve original pid/stats across hibernation
       const suppliedToken =
         typeof parsed.reconnectToken === 'string' ? parsed.reconnectToken.trim() : '';
-      const graceSlot = suppliedToken ? this.reconnectSlots.get(suppliedToken) : undefined;
       let effectivePid = att.pid;
       let rejoined = false;
-      if (graceSlot && graceSlot.role === 'guest' && graceSlot.expiresAt > nowMs) {
-        this.reconnectSlots.delete(suppliedToken);
-        if (!this.guestsByPid.has(graceSlot.pid)) {
-          effectivePid = graceSlot.pid;
-          rejoined = true;
+      if (suppliedToken) {
+        const graceSlot = this.consumeReconnectSlot(suppliedToken, nowMs);
+        if (graceSlot) {
+          const pidInUse =
+            this.guestsByPid.has(graceSlot.pid) ||
+            (hostAtt !== null && hostAtt.pid === graceSlot.pid);
+          if (!pidInUse) {
+            effectivePid = graceSlot.pid;
+            rejoined = true;
+          }
         }
       }
 
-      // Guest handshake (archiveToken is NEVER exposed to guests)
+      // Guest handshake (archiveToken is NEVER exposed to guests; turnToken IS provided for WebRTC ICE)
       const reconnectToken = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+      const turnToken = this.ensureTurnToken();
       const nextAtt: SandstormSocketAttachment = {
         ...att,
         pid: effectivePid,
@@ -1168,18 +1331,6 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       };
       this.setSocketAttachment(ws, nextAtt);
 
-      let hostWs: WebSocket | null = null;
-      let hostAtt: SandstormSocketAttachment | null = null;
-      for (const peerWs of peers) {
-        if (peerWs === ws) continue;
-        const peerAtt = this.readAttachment(peerWs);
-        if (peerAtt && peerAtt.role === 'host') {
-          hostWs = peerWs;
-          hostAtt = peerAtt;
-          break;
-        }
-      }
-
       this.sendSandstormSys(ws, {
         t: 'welcome',
         id: effectivePid,
@@ -1187,6 +1338,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         host: hostAtt ? hostAtt.name : null,
         code: this.meta.code,
         reconnectToken,
+        turnToken,
         rejoined,
       });
       if (hostWs) {
@@ -1207,11 +1359,35 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       if (sep < 1) return;
       const to = textPayload.slice(0, sep);
       const bodyJson = textPayload.slice(sep + 1);
+
+      // Host-to-DO control frames (e.g. 0|{"t":"p2p_set","pids":[...]})
+      if (to === '0') {
+        try {
+          const raw = JSON.parse(bodyJson) as unknown;
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            const ctrl = raw as { t?: unknown; pids?: unknown };
+            if (ctrl.t === 'p2p_set' && Array.isArray(ctrl.pids)) {
+              this.p2pPids.clear();
+              const maxCount = Math.min(ctrl.pids.length, MAX_P2P_PIDS);
+              for (let i = 0; i < maxCount; i += 1) {
+                const rawPid = ctrl.pids[i];
+                if (typeof rawPid === 'number' && Number.isInteger(rawPid) && rawPid > 0) {
+                  this.p2pPids.add(rawPid);
+                }
+              }
+            }
+          }
+        } catch {
+          /* Ignore malformed host control frame */
+        }
+        return;
+      }
+
       const framed = `${att.pid}|${bodyJson}`;
 
       // Zero-parse fast path for 64Hz `"t":"s"` snapshots & rosters; only inspect rare lobby/start/end/score control broadcasts
       if (
-        to === '*' &&
+        (to === '*' || to === '~') &&
         (bodyJson.includes('"t":"lobby"') ||
           bodyJson.includes('"t":"start"') ||
           bodyJson.includes('"t":"end"') ||
@@ -1254,11 +1430,14 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             }
 
             let dirty = false;
+            let phaseChanged = false;
+            let scoreChanged = false;
             let stateDirty = false;
             let metaDirty = false;
 
             if (nextPhase && nextPhase !== this.sandstormPhase) {
               this.sandstormPhase = nextPhase;
+              phaseChanged = true;
               stateDirty = true;
               dirty = true;
             }
@@ -1269,6 +1448,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             ) {
               this.scoreRed = nextScoreRed;
               this.scoreBlue = nextScoreBlue;
+              scoreChanged = true;
               stateDirty = true;
               dirty = true;
             }
@@ -1291,7 +1471,34 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             }
 
             if (dirty) {
-              this.ctx.waitUntil(this.syncSandstormLobbyToD1());
+              const now = Date.now();
+              if (phaseChanged) {
+                this.phaseSyncTimestamps = this.phaseSyncTimestamps.filter(
+                  (ts) => now - ts < PHASE_SYNC_BURST_WINDOW_MS,
+                );
+                if (this.phaseSyncTimestamps.length < PHASE_SYNC_BURST_MAX) {
+                  this.phaseSyncTimestamps.push(now);
+                  this.lastScoreSyncAt = 0;
+                  this.ctx.waitUntil(this.syncSandstormLobbyToD1());
+                } else {
+                  this.scheduleDeferredLobbySync(LOBBY_D1_SYNC_COOLDOWN_MS);
+                }
+              } else {
+                const lastSyncAt =
+                  scoreChanged && metaDirty
+                    ? Math.max(this.lastScoreSyncAt, this.lastLobbyOptsSyncAt)
+                    : scoreChanged
+                      ? this.lastScoreSyncAt
+                      : this.lastLobbyOptsSyncAt;
+                const elapsed = now - lastSyncAt;
+                if (elapsed >= LOBBY_D1_SYNC_COOLDOWN_MS) {
+                  if (scoreChanged) this.lastScoreSyncAt = now;
+                  if (metaDirty) this.lastLobbyOptsSyncAt = now;
+                  this.ctx.waitUntil(this.syncSandstormLobbyToD1());
+                } else {
+                  this.scheduleDeferredLobbySync(LOBBY_D1_SYNC_COOLDOWN_MS - elapsed);
+                }
+              }
             }
           }
         } catch {
@@ -1306,6 +1513,13 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             this.sendRawText(peerWs, framed);
           }
         }
+      } else if (to === '~') {
+        for (const [peerPid, peerWs] of this.guestsByPid) {
+          if (peerWs === ws) continue;
+          const peerAtt = this.socketAttachments.get(peerWs);
+          if (peerAtt?.role !== 'spec' && this.p2pPids.has(peerPid)) continue;
+          this.sendRawText(peerWs, framed);
+        }
       } else {
         const targetPid = Number(to);
         if (!Number.isInteger(targetPid) || targetPid <= 0) return;
@@ -1317,9 +1531,21 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       return;
     }
 
-    // 3. Spectator read-only guard: spectators can only send ping or chat messages to host
+    // 3. Spectator read-only guard: strictly parse JSON and allow only pi / sync / chat
     if (att.role === 'spec') {
-      if (!textPayload.includes('"t":"pi"') && !textPayload.includes('"t":"chat"')) {
+      let specMsg: Record<string, unknown> | null = null;
+      try {
+        const raw = JSON.parse(textPayload) as unknown;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          specMsg = raw as Record<string, unknown>;
+        }
+      } catch {
+        return;
+      }
+      if (
+        !specMsg ||
+        (specMsg.t !== 'pi' && specMsg.t !== 'sync' && specMsg.t !== 'chat')
+      ) {
         return;
       }
     }
@@ -1377,6 +1603,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     let stateDirty = false;
 
     if (att?.role === 'host') {
+      this.p2pPids.clear();
       const wasLive = this.sandstormPhase !== 'lobby';
       if (wasLive) {
         this.sandstormPhase = 'lobby';
@@ -1386,10 +1613,14 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       }
 
       const remainingGuests: Array<{ ws: WebSocket; att: SandstormSocketAttachment }> = [];
+      const remainingSpecs: Array<{ ws: WebSocket; att: SandstormSocketAttachment }> = [];
       for (const peerWs of remaining) {
         const peerAtt = this.readAttachment(peerWs);
-        if (peerAtt && peerAtt.role === 'guest') {
+        if (!peerAtt) continue;
+        if (peerAtt.role === 'guest') {
           remainingGuests.push({ ws: peerWs, att: peerAtt });
+        } else if (peerAtt.role === 'spec') {
+          remainingSpecs.push({ ws: peerWs, att: peerAtt });
         }
       }
       remainingGuests.sort(
@@ -1399,6 +1630,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       if (wasLive) {
         for (const g of remainingGuests) {
           this.sendSandstormSys(g.ws, { t: 'hostleft' });
+        }
+        for (const s of remainingSpecs) {
+          this.sendSandstormSys(s.ws, { t: 'hostleft' });
         }
       }
 
@@ -1411,6 +1645,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.saveMetaToSqlite();
 
         this.archiveToken = crypto.randomUUID().replace(/-/g, '');
+        if (!this.turnToken) {
+          this.turnToken = crypto.randomUUID().replace(/-/g, '');
+        }
         this.lastArchiveAt = 0;
         stateDirty = true;
 
@@ -1419,9 +1656,18 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           id: nextHost.att.pid,
           code: this.meta.code,
           archiveToken: this.archiveToken,
+          turnToken: this.turnToken,
           wasLive,
           peers: otherGuests.map((g) => ({ id: g.att.pid, name: g.att.name })),
         });
+
+        for (const s of remainingSpecs) {
+          this.sendSandstormSys(nextHost.ws, {
+            t: 'spec_join',
+            id: s.att.pid,
+            name: s.att.name,
+          });
+        }
 
         for (const g of otherGuests) {
           this.sendSandstormSys(g.ws, {
@@ -1430,15 +1676,23 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             hostId: nextHost.att.pid,
           });
         }
+        for (const s of remainingSpecs) {
+          this.sendSandstormSys(s.ws, {
+            t: 'hostup',
+            name: nextHost.att.name,
+            hostId: nextHost.att.pid,
+          });
+        }
       }
     } else if (att?.role === 'guest') {
+      this.p2pPids.delete(att.pid);
       if (att.reconnectToken) {
-        this.reconnectSlots.set(att.reconnectToken, {
-          pid: att.pid,
-          role: 'guest',
-          name: att.name,
-          expiresAt: Date.now() + RECONNECT_GRACE_MS,
-        });
+        this.saveReconnectSlot(
+          att.reconnectToken,
+          att.pid,
+          att.name,
+          Date.now() + RECONNECT_GRACE_MS,
+        );
       }
       for (const peerWs of remaining) {
         const peerAtt = this.readAttachment(peerWs);
@@ -1448,6 +1702,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         }
       }
     } else if (att?.role === 'spec') {
+      // Do NOT save reconnect slots for spectators on disconnect
       for (const peerWs of remaining) {
         const peerAtt = this.readAttachment(peerWs);
         if (peerAtt && peerAtt.role === 'host') {
@@ -1463,16 +1718,20 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     });
 
     if (remainingHumans.length === 0 && this.meta) {
+      this.p2pPids.clear();
+      this.clearDeferredLobbySync();
       if (
         this.sandstormPhase !== 'lobby' ||
         this.scoreRed !== 0 ||
         this.scoreBlue !== 0 ||
-        this.archiveToken !== ''
+        this.archiveToken !== '' ||
+        this.turnToken !== ''
       ) {
         this.sandstormPhase = 'lobby';
         this.scoreRed = 0;
         this.scoreBlue = 0;
         this.archiveToken = '';
+        this.turnToken = '';
         this.lastArchiveAt = 0;
         stateDirty = true;
       }

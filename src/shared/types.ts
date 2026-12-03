@@ -435,9 +435,15 @@ export type ArcadeAdminScoresResponse = {
   counts: Record<ArcadeGameId, number>;
 };
 
-// Mars 3D Tactical Shooter · SANDSTORM (Phase 4 & v3.1)
+// Mars 3D Tactical Shooter · SANDSTORM (Phase 4 & v4.0)
 export type ArenaMapId = 'dust' | 'frost' | 'harbor' | 'mars' | 'ship';
-export type ArenaGameMode = 'elimination' | 'deathmatch' | 'armsrace' | 'retake';
+export type ArenaGameMode =
+  | 'elimination'
+  | 'deathmatch'
+  | 'armsrace'
+  | 'retake'
+  | 'wingman'
+  | 'ffa';
 export type ArenaBotDifficulty = 'rookie' | 'veteran' | 'commander';
 export type ArenaTeam = 'red' | 'blue';
 export type ArenaWeaponId = 'rifle' | 'sniper' | 'pistol' | 'knife';
