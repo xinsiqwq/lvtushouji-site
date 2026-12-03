@@ -1,7 +1,7 @@
 'use strict';
 // ======================================================================
-//  bot.js —— 机器人 AI：感知(视野/通视/听觉/受击) → 状态机 →
-//             导航(A*) → 人类化瞄准(反应时间/误差收敛/压枪) → 急停点射
+//  bot.js —— 机器人 AI 2.0：感知(视野/通视/听觉/黑板/无线电) → 战术状态机 →
+//             火焰绕行导航(A*) → 道具弧线校验 → 人类化瞄准与枪械智能
 // ======================================================================
 const DIFFS = {
   // react 反应(s)  turn 转身(°/s)  err 初始瞄准误差(°)  errDecay 误差收敛  head 瞄头概率  spray 压枪程度
@@ -12,47 +12,183 @@ const DIFFS = {
   cosmic: { label: '宇宙级', react: 0.21, turn: 760, err: 2.2, errDecay: 4.8, head: 0.5,  spray: 0.86, fov: 135, hear: 1.1,  strafe: 1.0,  track: 0.93, stopShoot: 1.0,  slide: 1.0,  first: 0.0 },
 };
 
+const _FIRE_ESCAPE_ANGLES = [
+  Math.PI / 3, -Math.PI / 3,
+  Math.PI / 2, -Math.PI / 2,
+  (2 * Math.PI) / 3, (-2 * Math.PI) / 3,
+];
+
 class BotBrain {
   constructor(actor, game, diff) {
-    this.a = actor; this.g = game; this.d = DIFFS[diff] || DIFFS.normal;
+    this.a = actor; this.g = game;
+    this.diffName = DIFFS[diff] ? diff : 'normal';
+    this.d = DIFFS[this.diffName];
+    this.isSmart = this.diffName === 'hard' || this.diffName === 'cosmic';
     this.path = null; this.pathIdx = 0; this.goal = null; this.repathT = 0;
     this.target = null; this.targetVisible = false; this.acquireT = 0; this.lastSeenT = -99; this.lastKnown = new THREE.Vector3();
     this.errP = 0; this.errY = 0; this.aimPart = 'chest';
-    this.thinkT = Math.random() * 0.1; this.stuckT = 0; this.stuckRef = new THREE.Vector3();
-    this.strafeT = 0; this.strafeMove = false; this.strafeDir = 1; this.burstPause = 0; this.burstLen = 5; this.sprayStart = 0;
+    this.thinkT = Math.random() * 0.1; this.stuckT = 0; this.stuckRef = new THREE.Vector3(); this.stuckCount = 0;
+    this._unstuckT = 0; this._unstuckSide = 1; this._escapeWp = null;
+    this.strafeT = 0; this.strafeMove = false; this.strafeDir = 1; this.burstPause = 0; this.burstLen = 5;
     this.look = new THREE.Vector3(); this.hasLook = false;
     this.task = null; this.hearPos = new THREE.Vector3(); this.hearT = -99;
     this.alertBy = null; this.alertT = -99;
     this.passive = false; this.staticDummy = false; this.holdT = 0; this.crouchSpray = Math.random() < 0.35;
     this.sweep = 0; this.wantScope = false; this.dummyT = 0;
     this.nade = null; this.nadeUsedOn = null;
+    this._defNadeT = -99; this._defuseSmokeDone = false;
+    this._rotPending = null; this._escortSite = null; this._escortLastPos = new THREE.Vector3();
+    this.radioCmd = null; this._lastRadioT = -1; this.dropRequest = null;
+    this._blindSide = 0; this._wasBlind = false;
+    this._unscopeCD = 0; this._scopeCD = 0;
+    this._hazardsBuf = [];
     this._e = new THREE.Vector3(); this._p = new THREE.Vector3(); this._d = new THREE.Vector3();
+    this._vA = new THREE.Vector3(); this._vB = new THREE.Vector3();
   }
 
   reset() {
     this.path = null; this.goal = null; this.target = null; this.targetVisible = false; this.hearT = -99; this.alertBy = null;
-    this.burstPause = 0; this.task = null; this.holdT = 0; this.lastSeenT = -99; this.nade = null;
+    this.burstPause = 0; this.task = null; this.holdT = 0; this.lastSeenT = -99; this.nade = null; this.nadeUsedOn = null;
+    this._defNadeT = -99; this._defuseSmokeDone = false;
+    this._rotPending = null; this._escortSite = null;
+    this.radioCmd = null; this.dropRequest = null;
+    this._blindSide = 0; this._wasBlind = false;
+    this._unscopeCD = 0; this._scopeCD = 0;
+    this.stuckT = 0; this.stuckCount = 0; this._unstuckT = 0; this._escapeWp = null;
   }
 
-  // ---------------- 投掷物 ----------------
-  // 计划把 id 投向 target（自动反解抛物线出手角）
-  planNade(id, target) {
+  // ---------------- 模式 / 敌我 / 武器工具 ----------------
+  isFFA() { return !!(this.g && this.g.mode && this.g.mode.id === 'ffa'); }
+  isObjMode() {
+    const id = this.g && this.g.mode && this.g.mode.id;
+    return id === 'comp' || id === 'retake' || id === 'wingman';
+  }
+  isEnemy(other) {
+    if (!other || other === this.a) return false;
+    return this.isFFA() ? true : other.team !== this.a.team;
+  }
+  hasAmmo(w) {
+    if (!w) return false;
+    if (this.g && this.g.infiniteAmmo) return true;
+    return (w.mag || 0) > 0 || (w.reserve || 0) > 0;
+  }
+  bestLoadedSlot(dist = 99) {
     const a = this.a;
-    if (this.nade || !a.inv.nades[id]) return false;
+    if (a.inv.zeus && a.inv.zeus.mag > 0 && dist <= 5.4) return 'zeus';
+    if (this.hasAmmo(a.inv.primary)) return 'primary';
+    if (this.hasAmmo(a.inv.secondary)) return 'secondary';
+    if (a.inv.zeus && a.inv.zeus.mag > 0) return 'zeus';
+    return 'knife';
+  }
+  isOpticRifle(def) {
+    return !!(def && def.type === 'rifle' && (def.scopeOverlay === 'dot' || (def.zoom && def.zoom.length === 1)));
+  }
+  unscope(c) {
+    if (this.a.scoped > 0 && this._unscopeCD <= 0) {
+      c.attack2Pressed = true;
+      this._unscopeCD = 0.08;
+    }
+  }
+  isFireLethal(f) {
+    if (!f || f.active === false || !f.pos) return false;
+    if (f.life != null && f.t != null && f.t >= f.life) return false;
+    if (!f.owner || f.owner === this.a) return true;
+    if (this.isFFA()) return true;
+    if (f.owner.team === this.a.team && !(this.g && this.g.opts && this.g.opts.ff)) return false;
+    return true;
+  }
+  getFireHazards() {
+    const fires = this.g && this.g.fires;
+    const buf = this._hazardsBuf;
+    buf.length = 0;
+    if (!fires || !fires.length) return null;
+    for (let i = 0; i < fires.length; i++) {
+      const f = fires[i];
+      if (!this.isFireLethal(f)) continue;
+      buf.push({ x: f.pos.x, z: f.pos.z, y: f.pos.y, r: f.r || 3.3 });
+    }
+    return buf.length ? buf : null;
+  }
+
+  // ---------------- 团队经济协同建议（供 game.js botBuy 调用） ----------------
+  static chooseBuyPlan(a, g) {
+    if (!a || !g || !g.mode || g.mode.infiniteMoney) return { mode: 'full', reserve: 0 };
+    const diff = a.brain ? a.brain.diffName : (g.opts && g.opts.diff) || 'normal';
+    if (diff !== 'hard' && diff !== 'cosmic') return { mode: 'full', reserve: 0 };
+    const bb = g.blackboard && g.blackboard[a.team];
+    if (bb && bb.ecoMode) {
+      return { mode: bb.ecoMode, reserve: bb.ecoMode === 'eco' ? 2000 : 0 };
+    }
+    const md = g.mode;
+    const r = md.round || 1, half = md.half || 8, toWin = md.toWin || 9;
+    const isPistol = r === 1 || r === half + 1;
+    const isLast = r === half || (md.score && (md.score.CT >= toWin - 1 || md.score.T >= toWin - 1));
+    if (isPistol || isLast) return { mode: 'force', reserve: 0 };
+    let sum = 0, cnt = 0;
+    for (const o of g.actors) if (o.team === a.team) { sum += o.money || 0; cnt++; }
+    const avg = cnt > 0 ? sum / cnt : a.money;
+    if (avg >= 3600 || a.money >= 4400) return { mode: 'full', reserve: 0 };
+    if (avg < 3100 && a.money < 3700) return { mode: 'eco', reserve: 2000 };
+    return { mode: 'force', reserve: 0 };
+  }
+  shouldEco() {
+    return BotBrain.chooseBuyPlan(this.a, this.g).mode === 'eco';
+  }
+
+  // ---------------- 投掷物（含 6 点抛物线射线校验 + 防 CT 炸自己拆弹包点） ----------------
+  _arcClear(eye, yaw, th, v, grav, D) {
+    const W = this.g && this.g.world;
+    if (!W) return true;
+    const cosT = Math.cos(th), sinT = Math.sin(th);
+    if (cosT < 0.08) return false;
+    const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+    const sx = eye.x + fx * cosT * 0.35;
+    const sy = eye.y + sinT * 0.35;
+    const sz = eye.z + fz * cosT * 0.35;
+    if (!W.clear(eye.x, eye.y, eye.z, sx, sy, sz)) return false;
+    const T = D / (v * cosT);
+    let px = sx, py = sy, pz = sz;
+    for (let k = 1; k <= 6; k++) {
+      const tk = (k / 6) * T * 0.88;
+      const nx = sx + fx * cosT * v * tk;
+      const ny = sy + sinT * v * tk - 0.5 * grav * tk * tk;
+      const nz = sz + fz * cosT * v * tk;
+      if (!W.clear(px, py, pz, nx, ny, nz)) return false;
+      px = nx; py = ny; pz = nz;
+    }
+    return true;
+  }
+
+  // 计划把 id 投向 target（自动反解抛物线出手角，并进行 6 采样点弧线碰撞校验）
+  planNade(id, target) {
+    const a = this.a, g = this.g;
+    if (this.nade || !a.inv.nades || !a.inv.nades[id] || !target) return false;
+    // 禁止 CT 在回防或爆破中向己方待拆 C4 位置投掷燃烧弹
+    if (id === 'molotov' && a.team === 'CT' && g.mode && g.mode.bomb && g.mode.bomb.planted && !g.mode.bomb.defused && !g.mode.bomb.exploded) {
+      const bp = g.mode.bomb.pos;
+      if (bp && Math.hypot(target.x - bp.x, target.z - bp.z) < 5.2) return false;
+    }
     const eye = a.eyePos(this._e);
     const dx = target.x - eye.x, dz = target.z - eye.z, D = Math.hypot(dx, dz), H = target.y + 0.3 - eye.y;
-    const v = 750 * 0.9 * U, g = 0.4 * PHYS.gravity;
+    const minD = id === 'smoke' ? 1.5 : 4.5;
+    if (D < minD || D > 38) return false;
+    const v = 750 * 0.9 * U, grav = 0.4 * PHYS.gravity;
+    const yaw = yawOf(dx, dz);
+    const minDeg = id === 'smoke' && D < 5.0 ? -55 : -15;
     let best = null, bestErr = 1e9;
-    for (let deg = -15; deg <= 65; deg += 1) {
+    for (let deg = minDeg; deg <= 65; deg += 1) {
       const th = deg * DEG, c = Math.cos(th);
-      const y = D * Math.tan(th) - g * D * D / (2 * v * v * c * c);
+      if (c < 0.08) continue;
+      const y = D * Math.tan(th) - grav * D * D / (2 * v * v * c * c);
       const err = Math.abs(y - H);
-      if (err < bestErr) { bestErr = err; best = deg; }
-      if (err < 0.3) break;
+      if (err >= 2.8 || err >= bestErr) continue;
+      if (!this._arcClear(eye, yaw, th, v, grav, D)) continue;
+      bestErr = err; best = deg;
+      if (err < 0.35) break;
     }
-    if (best == null || bestErr > 3) return false;
+    if (best == null || bestErr > 2.8) return false;
     const pitchDeg = best > 10 ? (best - 10) / (80 / 90) : (best - 10) / (100 / 90);
-    this.nade = { id, yaw: yawOf(dx, dz), pitch: pitchDeg * DEG, t: 0, phase: 'draw' };
+    this.nade = { id, yaw, pitch: clamp(pitchDeg * DEG, -1.45, 1.45), t: 0, phase: 'draw' };
     return true;
   }
   runNade(dt) {
@@ -64,7 +200,7 @@ class BotBrain {
       if (!(a.slot === 'nade' && a.weapon && a.weapon.id === n.id)) { a.nadeId = n.id; c.slotReq = 'nade'; return; }
       if (this.g.time < a.drawEnd) return;
       const e = Math.abs(wrapAngle(n.yaw - a.yaw)) + Math.abs(n.pitch - a.pitch);
-      if (e < 0.03) { n.phase = 'pull'; n.t0 = n.t; }
+      if (e < 0.035) { n.phase = 'pull'; n.t0 = n.t; }
       return;
     }
     if (n.phase === 'pull') { c.attack = true; if (n.t - n.t0 > 0.4) { n.phase = 'done'; n.t0 = n.t; } return; }
@@ -77,32 +213,316 @@ class BotBrain {
   }
   onPing(pos, isDanger) {
     const a = this.a;
-    if (!a.alive || this.passive || !pos) return;
+    if (!a.alive || this.passive || !pos || this.isFFA()) return;
     if (this.target && this.targetVisible) return;
-    if (this.task && this.task.urgent && (this.task.type === 'plant' || this.task.type === 'defuse')) return;
+    if (this.task && this.task.urgent && (this.task.type === 'plant' || this.task.type === 'defuse' || this.task.type === 'flee')) return;
     if (a.pos.distanceTo(pos) > 42) return;
     this.hearPos.copy(pos);
     this.hearT = this.g.time + (isDanger ? 2 : 0);
   }
   onDamaged(attacker) {
-    if (!attacker || attacker.team === this.a.team) return;
+    if (!attacker || !this.isEnemy(attacker)) return;
     this.alertBy = attacker; this.alertT = this.g.time;
     if (!this.targetVisible) { this.lastKnown.copy(attacker.pos); this.lastSeenT = this.g.time - 1; }
+  }
+
+  // ---------------- Phase 5B：战术无线电指令响应 ----------------
+  onRadio(cmd, fromPos, site, sender) {
+    const a = this.a, g = this.g;
+    if (!a.alive || this.passive || this.isFFA() || !cmd) return false;
+    if (sender && sender.team && sender.team !== a.team) return false;
+    if (a.defusing || a.planting) return false;
+    const fp = fromPos
+      ? new THREE.Vector3(fromPos.x || 0, fromPos.y || 0, fromPos.z || 0)
+      : (sender && sender.pos ? sender.pos.clone() : a.pos.clone());
+    this._lastRadioT = g.time;
+
+    if (cmd === 'drop') {
+      const canBuy = !!(g.mode && g.mode.canBuy && g.mode.canBuy(a));
+      const hasSpareMoney = canBuy && a.money >= 2700;
+      const hasSparePrimary = !!(a.inv.primary && (canBuy ? a.money >= 1800 : false));
+      if (hasSpareMoney || hasSparePrimary) {
+        this.dropRequest = {
+          active: true,
+          fromPos: fp,
+          sender: sender || (g.player && g.player.team === a.team ? g.player : null),
+          at: g.time,
+          fulfilled: false,
+        };
+        return true;
+      }
+      return false;
+    }
+
+    const map = g.map;
+    if (cmd === 'follow') {
+      const leader = sender || (g.player && g.player.team === a.team ? g.player : null);
+      this.radioCmd = { cmd, fromPos: fp, site: null, at: g.time, expires: g.time + 24 };
+      this.task = { type: 'follow', target: leader, pos: fp, radio: true, expires: g.time + 24 };
+      this.repathT = 0;
+      return true;
+    }
+    if (cmd === 'hold') {
+      const guardPos = a.pos.distanceTo(fp) <= 12 ? fp : a.pos.clone();
+      const lookPt = (map && map.points && map.points.mid)
+        ? map.points.mid.clone().add(this._vA.set(0, 1.4, 0))
+        : guardPos.clone().add(this._vA.set(-Math.sin(a.yaw) * 8, 1.4, -Math.cos(a.yaw) * 8));
+      this.radioCmd = { cmd, fromPos: fp, site: null, at: g.time, expires: g.time + 30 };
+      this.task = { type: 'hold', pos: guardPos, look: lookPt, radio: true, expires: g.time + 30 };
+      this.repathT = 0;
+      return true;
+    }
+    if (cmd === 'goA' || cmd === 'goB') {
+      const sKey = cmd === 'goA' ? 'A' : 'B';
+      const targetSite = (map && map.sites && map.sites[sKey]) ? sKey : (site && map && map.sites && map.sites[site] ? site : 'A');
+      const st = map && map.sites && map.sites[targetSite];
+      if (!st) return false;
+      this.radioCmd = { cmd, fromPos: fp, site: targetSite, at: g.time, expires: g.time + 26 };
+      const holds = map.holds && map.holds[targetSite];
+      const h = holds && holds.length ? holds[a.id % holds.length] : null;
+      const destPos = (a.inv.c4 && a.team === 'T')
+        ? st.center.clone()
+        : (h ? h.pos.clone() : st.center.clone());
+      const lookPt = h && h.look ? h.look.clone() : st.center.clone().add(this._vA.set(0, 1.4, 0));
+      if (a.team === 'T' && map.routes && map.routes[targetSite] && map.routes[targetSite].length && a.pos.distanceTo(st.center) > 24) {
+        const rawRoute = pick(map.routes[targetSite]);
+        const pts = [];
+        for (const k of rawRoute) if (map.points && map.points[k]) pts.push(map.points[k].clone());
+        if (pts.length) {
+          const then = a.inv.c4
+            ? { type: 'plant', pos: st.center.clone(), urgent: true, radio: true }
+            : { type: 'hold', pos: destPos, look: lookPt, grp: targetSite, radio: true };
+          this.task = { type: 'route', pts, i: 0, then, grp: targetSite, radio: true };
+          this.repathT = 0;
+          return true;
+        }
+      }
+      if (a.inv.c4 && a.team === 'T' && !(g.mode && g.mode.bomb && g.mode.bomb.planted)) {
+        this.task = { type: 'plant', pos: st.center.clone(), urgent: true, grp: targetSite, radio: true };
+      } else {
+        this.task = { type: 'hold', pos: destPos, look: lookPt, grp: targetSite, radio: true, expires: g.time + 26 };
+      }
+      this.repathT = 0;
+      return true;
+    }
+    if (cmd === 'backup') {
+      this.radioCmd = { cmd, fromPos: fp, site: site || null, at: g.time, expires: g.time + 16 };
+      this.task = { type: 'backup', pos: fp, look: fp.clone().add(this._vA.set(0, 1.4, 0)), urgent: true, radio: true, expires: g.time + 16 };
+      this.hearPos.copy(fp); this.hearT = g.time + 2;
+      this.repathT = 0;
+      return true;
+    }
+    return false;
+  }
+
+  // ---------------- 战术黑板消费 & 动态转点 / 护包 / 保枪撤离 ----------------
+  inferSite(pos) {
+    const sites = this.g && this.g.map && this.g.map.sites;
+    if (!sites || !pos) return null;
+    let best = null, bd = 20;
+    for (const k of ['A', 'B']) {
+      const s = sites[k];
+      if (!s || !s.center) continue;
+      const d = Math.hypot(pos.x - s.center.x, pos.z - s.center.z);
+      if (d < bd) { bd = d; best = k; }
+    }
+    return best;
+  }
+
+  pickFleePos(bombPos) {
+    const g = this.g, a = this.a, map = g.map;
+    let best = null, bd = -1;
+    const tryPt = (p) => {
+      if (!p) return;
+      const d = Math.hypot(p.x - bombPos.x, p.z - bombPos.z);
+      if (d > bd) { bd = d; best = p; }
+    };
+    if (map && map.points) {
+      for (const p of Object.values(map.points)) tryPt(p);
+    }
+    if (map && map.spawns && map.spawns[a.team]) {
+      for (const p of map.spawns[a.team]) tryPt(p);
+    }
+    if (best && bd >= 18) return best.clone();
+    // 回退：沿远离炸弹方向推 24m 并吸附导航点
+    const dx = a.pos.x - bombPos.x, dz = a.pos.z - bombPos.z;
+    const len = Math.hypot(dx, dz) || 1;
+    return new THREE.Vector3(a.pos.x + (dx / len) * 24, a.pos.y, a.pos.z + (dz / len) * 24);
+  }
+
+  _iterSpots(bb) {
+    if (!bb || !bb.spots) return [];
+    if (Array.isArray(bb.spots)) return bb.spots;
+    if (bb.spots instanceof Map) return Array.from(bb.spots.values());
+    if (typeof bb.spots === 'object') return Object.values(bb.spots);
+    return [];
+  }
+
+  updateTactics() {
+    const a = this.a, g = this.g;
+    if (this.passive || this.isFFA()) return;
+    const bb = (g.blackboard && g.blackboard[a.team]) || null;
+
+    // 1) 消费黑板上的无线电指令队列（兼容 game.js 直接写 blackboard.radioCmds）
+    if (bb && Array.isArray(bb.radioCmds) && bb.radioCmds.length) {
+      for (let i = 0; i < bb.radioCmds.length; i++) {
+        const rc = bb.radioCmds[i];
+        if (!rc || rc.t == null || rc.t <= this._lastRadioT || g.time - rc.t > 4) continue;
+        if (rc.fromId && rc.fromId === a.id) continue;
+        this.onRadio(rc.cmd, rc.fromPos, rc.site, rc.sender || null);
+      }
+    }
+
+    // 清理过期的无线电任务
+    if (this.task && this.task.radio && this.task.expires && g.time >= this.task.expires) {
+      if (this.task.type === 'follow' || this.task.type === 'backup') {
+        this.task = { type: 'hold', pos: a.pos.clone(), look: a.pos.clone().add(this._vA.set(-Math.sin(a.yaw) * 8, 1.4, -Math.cos(a.yaw) * 8)) };
+      } else {
+        this.task.radio = false;
+      }
+    }
+
+    if (!this.isObjMode()) return;
+    const md = g.mode, B = md && md.bomb;
+
+    // 2) C4 倒计时：CT 残局保枪（剩余时间 < 拆弹时间）与全员避爆撤离（timer < 4.5s）
+    if (B && B.planted && !B.defused && !B.exploded) {
+      const defusingMe = B.defuser === a || a.defusing;
+      if (!defusingMe) {
+        const defuseNeed = a.inv.defuser ? 5.0 : 10.0;
+        const distB = a.pos.distanceTo(B.pos);
+        const allyCanMakeIt = !!(B.defuser && B.defuser.alive && (((B.defuser.inv.defuser ? 5.0 : 10.0) - (B.defuseT || 0)) <= B.timer + 0.35));
+        const ctImpossibleSave = a.team === 'CT' && !allyCanMakeIt && B.timer < (defuseNeed - 0.3) && (this.isSmart || B.timer < 4.5);
+        const bombAboutToBlow = B.timer < (this.isSmart && a.team === 'T' ? 5.2 : 4.5) && distB < 21;
+        if (ctImpossibleSave || bombAboutToBlow) {
+          if (!this.task || this.task.type !== 'flee') {
+            this.task = { type: 'flee', pos: this.pickFleePos(B.pos), urgent: true };
+            this.repathT = 0;
+          }
+          return;
+        }
+      }
+      return;
+    }
+
+    const radioLocked = !!(this.task && this.task.radio);
+
+    // 3) CT 动态转点：发现 ≥2 名 T 或队友在某包点阵亡 / 目击 C4 携带者时延迟 1.2~2.5s 转点支援
+    if (a.team === 'CT' && !radioLocked && bb) {
+      const spots = this._iterSpots(bb);
+      const count = { A: 0, B: 0 };
+      const seenIds = { A: new Set(), B: new Set() };
+      for (let i = 0; i < spots.length; i++) {
+        const sp = spots[i];
+        if (!sp || !sp.pos || (sp.t != null && g.time - sp.t > 6)) continue;
+        const sk = sp.site || this.inferSite(sp.pos);
+        if (sk === 'A' || sk === 'B') {
+          const key = sp.id != null ? sp.id : (sp.actor ? sp.actor.id : i);
+          if (!seenIds[sk].has(key)) { seenIds[sk].add(key); count[sk]++; }
+        }
+      }
+      const deaths = { A: 0, B: 0 };
+      if (Array.isArray(bb.deaths)) {
+        for (let i = 0; i < bb.deaths.length; i++) {
+          const dd = bb.deaths[i];
+          if (!dd || !dd.pos || (dd.t != null && g.time - dd.t > 7)) continue;
+          const sk = dd.site || this.inferSite(dd.pos);
+          if (sk === 'A' || sk === 'B') deaths[sk]++;
+        }
+      }
+      let carrierSite = null;
+      if (bb.bombCarrierPos && (!bb.bombCarrierT || g.time - bb.bombCarrierT < 6)) {
+        carrierSite = bb.bombCarrierSite || this.inferSite(bb.bombCarrierPos);
+      }
+
+      let hotSite = null;
+      for (const sk of ['A', 'B']) {
+        if (count[sk] >= 2 || carrierSite === sk || (deaths[sk] >= 1 && (count[sk] >= 1 || this.isSmart))) {
+          if (!hotSite || count[sk] > count[hotSite]) hotSite = sk;
+        }
+      }
+      const curGrp = this.task && this.task.grp;
+      if (hotSite && curGrp !== hotSite && !(this.task && this.task.rotated && curGrp === hotSite)) {
+        if (!this._rotPending || this._rotPending.site !== hotSite) {
+          this._rotPending = { site: hotSite, at: g.time + rand(1.2, 2.5) };
+        } else if (g.time >= this._rotPending.at) {
+          const map = g.map;
+          const holds = map && map.holds && map.holds[hotSite];
+          const st = map && map.sites && map.sites[hotSite];
+          const h = holds && holds.length ? holds[a.id % holds.length] : null;
+          if (h || st) {
+            this.task = {
+              type: 'hold',
+              pos: h ? h.pos.clone() : st.center.clone(),
+              look: h && h.look ? h.look.clone() : st.center.clone().add(this._vA.set(0, 1.4, 0)),
+              grp: hotSite,
+              rotated: true,
+            };
+            this.repathT = 0;
+            this._rotPending = null;
+          }
+        }
+      }
+    }
+
+    // 4) T 方护送人类 C4 携带者前往玩家选定的进攻包点
+    if (a.team === 'T' && !radioLocked && !a.inv.c4 && (!B || !B.dropped)) {
+      const carrier = (B && B.carrier && B.carrier.alive && !B.carrier.isBot)
+        ? B.carrier
+        : g.actors.find((x) => x.alive && !x.isBot && x.team === 'T' && x.inv && x.inv.c4);
+      const cPos = carrier ? carrier.pos : (bb && bb.bombCarrierIsHuman ? bb.bombCarrierPos : null);
+      if (cPos) {
+        const sites = g.map && g.map.sites;
+        let chosenSite = (bb && bb.bombCarrierSite) || null;
+        if (!chosenSite && sites && sites.A && sites.B) {
+          const dA = Math.hypot(cPos.x - sites.A.center.x, cPos.z - sites.A.center.z);
+          const dB = Math.hypot(cPos.x - sites.B.center.x, cPos.z - sites.B.center.z);
+          if (Math.min(dA, dB) < 28 && Math.abs(dA - dB) > 5.5) chosenSite = dA < dB ? 'A' : 'B';
+        }
+        const distToCarrier = Math.hypot(a.pos.x - cPos.x, a.pos.z - cPos.z);
+        if (chosenSite && this._escortSite !== chosenSite) {
+          this._escortSite = chosenSite;
+          const holds = g.map.holds && g.map.holds[chosenSite];
+          const st = sites[chosenSite];
+          const h = holds && holds.length ? holds[a.id % holds.length] : null;
+          this.task = {
+            type: 'hold',
+            pos: h ? h.pos.clone() : st.center.clone(),
+            look: st.center.clone().add(this._vA.set(0, 1.4, 0)),
+            grp: chosenSite,
+            escort: true,
+          };
+          this.repathT = 0;
+        } else if (!chosenSite && distToCarrier > 15 && Math.hypot(cPos.x - this._escortLastPos.x, cPos.z - this._escortLastPos.z) > 4) {
+          this._escortLastPos.set(cPos.x, cPos.y || 0, cPos.z);
+          const ang = (a.id % 5) * 1.25;
+          this.task = {
+            type: 'hold',
+            pos: new THREE.Vector3(cPos.x + Math.cos(ang) * 3.5, cPos.y || 0, cPos.z + Math.sin(ang) * 3.5),
+            look: new THREE.Vector3(cPos.x, (cPos.y || 0) + 1.4, cPos.z - 8),
+            escort: true,
+          };
+          this.repathT = 0;
+        }
+      }
+    }
   }
 
   // ---------------- 感知 ----------------
   think() {
     const a = this.a, g = this.g;
+    this.updateTactics();
     const eye = a.eyePos(this._e);
     const fwd = a.forward(this._d);
     const cosF = Math.cos(this.d.fov * 0.5 * DEG);
     let best = null, bestScore = Infinity;
-    if (a.blind < 0.6) {
+    // 致盲 >= 0.4 时失去正常索敌视野（交由 tick() 致盲恐慌/撤退逻辑接管，消除 0.4~0.6 死区）
+    if (a.blind < 0.4) {
       for (const e of g.actors) {
-        if (!e.alive || e.team === a.team) continue;
+        if (!e.alive || !this.isEnemy(e)) continue;
         const head = g.aimPoint(e, 'head', _v1);
         const dx = head.x - eye.x, dy = head.y - eye.y, dz = head.z - eye.z, dist = Math.hypot(dx, dy, dz);
-        if (dist > 95) continue;
+        if (dist > 95 || dist < 1e-4) continue;
         const known = e === this.target || (e === this.alertBy && g.time - this.alertT < 2.5);
         const dot = (dx * fwd.x + dy * fwd.y + dz * fwd.z) / dist;
         if (!known && dot < cosF) continue;
@@ -141,11 +561,35 @@ class BotBrain {
   pickBurst(dist) {
     const def = this.a.def;
     if (!def.auto) return 1;
-    // 压枪差的机器人打短点射（否则后坐上飘全变成爆头）
     const sp = this.d.spray;
+    if (def.type === 'shotgun') return dist <= 12 ? 7 : randi(2, 4);
+    if (def.type === 'smg') {
+      if (dist > 28) return randi(2, 3 + Math.round(2 * sp));
+      if (dist > 12) return randi(4, 6 + Math.round(5 * sp));
+      return randi(8, 12 + Math.round(14 * sp));
+    }
+    // 压枪差的机器人中远距打短点射（否则后坐上飘全变成爆头）
     if (dist > 30) return randi(1, 2 + Math.round(sp));
     if (dist > 14) return randi(2, 3 + Math.round(3 * sp));
-    return randi(3, 4 + Math.round(12 * sp));
+    return randi(5, 7 + Math.round(14 * sp));
+  }
+
+  _smokeNear(pos, rad = 3.5) {
+    if (typeof Effects === 'undefined' || !Effects.smokes) return false;
+    for (let i = 0; i < Effects.smokes.length; i++) {
+      const s = Effects.smokes[i];
+      if (s && s.r > 1.2 && Math.hypot(s.pos.x - pos.x, s.pos.z - pos.z) < rad) return true;
+    }
+    return false;
+  }
+  _fireNear(pos, rad = 4.0) {
+    const fires = this.g && this.g.fires;
+    if (!fires) return false;
+    for (let i = 0; i < fires.length; i++) {
+      const f = fires[i];
+      if (f && f.pos && Math.hypot(f.pos.x - pos.x, f.pos.z - pos.z) < rad) return true;
+    }
+    return false;
   }
 
   // ---------------- 决策 ----------------
@@ -153,8 +597,21 @@ class BotBrain {
     const a = this.a, g = this.g;
     let goal = null;
     if (this.targetVisible) { this.state = 'combat'; return; }
-    if (this.task && this.task.urgent) { goal = this.taskGoal(); this.state = 'task'; }
-    else if (this.target && g.time - this.lastSeenT < 5 && !(this.task && this.task.type === 'hold' && Math.random() < 0.6)) {
+    if (this.task && this.task.urgent) {
+      goal = this.taskGoal(); this.state = 'task';
+      // CT 拆弹前封烟（灭火或遮蔽视线，且剩余时间充足）
+      if (this.task.type === 'defuse' && a.team === 'CT' && a.inv.nades.smoke && !this.nade && !this._defuseSmokeDone && this.isObjMode()) {
+        const B = g.mode && g.mode.bomb;
+        if (B && B.planted && !B.defused && !B.exploded) {
+          const db = a.pos.distanceTo(B.pos);
+          const minT = a.inv.defuser ? 8.0 : 13.0;
+          const burning = this._fireNear(B.pos, 4.0);
+          if (B.timer > minT && db >= 1.5 && db <= 16 && (burning || !this._smokeNear(B.pos, 3.2))) {
+            if (this.planNade('smoke', B.pos)) this._defuseSmokeDone = true;
+          }
+        }
+      }
+    } else if (this.target && g.time - this.lastSeenT < 5 && !(this.task && this.task.type === 'hold' && (this.task.radio || Math.random() < 0.6))) {
       goal = this.lastKnown; this.state = 'hunt';
       const d = a.pos.distanceTo(this.lastKnown);
       if (this.nadeUsedOn !== this.target && d > 7 && d < 24) {
@@ -164,29 +621,51 @@ class BotBrain {
           if (this.planNade('he', this.lastKnown)) this.nadeUsedOn = this.target;
         }
       }
-    }
-    else if (g.time - this.hearT < 4 && (!this.task || this.task.type !== 'hold' || this.hearT > g.time)) { goal = this.hearPos; this.state = 'investigate'; }
-    else {
+    } else if (g.time - this.hearT < 4 && (!this.task || this.task.type !== 'hold' || this.hearT > g.time) && !(this.task && this.task.radio && this.task.type === 'hold')) {
+      goal = this.hearPos; this.state = 'investigate';
+      // CT 听到前压脚步：向通道投掷防御烟/火拖延
+      if (a.team === 'CT' && this.isObjMode() && !this.nade && g.time - this._defNadeT > 12) {
+        const B = g.mode && g.mode.bomb;
+        if (!(B && B.planted)) {
+          const dh = a.pos.distanceTo(this.hearPos);
+          if (dh > 7.5 && dh < 22 && !this._smokeNear(this.hearPos, 3.8) && !this._fireNear(this.hearPos, 4.0)) {
+            if (a.inv.nades.molotov && Math.random() < 0.45 && this.planNade('molotov', this.hearPos)) this._defNadeT = g.time;
+            else if (a.inv.nades.smoke && Math.random() < 0.4 && this.planNade('smoke', this.hearPos)) this._defNadeT = g.time;
+          }
+        }
+      }
+    } else {
       goal = this.taskGoal(); this.state = 'task';
-      if (a.inv.nades.molotov && !this.nade && g.mode && (g.mode.id === 'comp' || g.mode.id === 'retake')) {
-        const B = g.mode.bomb;
+      if (!this.nade && this.isObjMode()) {
+        const B = g.mode && g.mode.bomb;
         if (B && B.planted && !B.defused && !B.exploded) {
           const db = a.pos.distanceTo(B.pos);
-          if (a.team === 'T' && B.defuser && db > 6 && db < 24 && Math.random() < 0.65) {
+          if (a.team === 'T' && a.inv.nades.molotov && B.defuser && db > 6 && db < 24 && Math.random() < 0.65) {
             this.planNade('molotov', B.pos);
-          } else if (a.team === 'CT' && db > 8 && db < 22 && Math.random() < 0.2 && g.map.holds && g.map.holds[B.site] && g.map.holds[B.site].length) {
+          } else if (a.team === 'CT' && a.inv.nades.molotov && db > 8 && db < 22 && Math.random() < 0.2 && g.map.holds && g.map.holds[B.site] && g.map.holds[B.site].length) {
+            // CT 仅燃烧远离 C4 (>=5.5m) 的 T 藏身点位，绝不烧自己待拆炸弹
             const h = pick(g.map.holds[B.site]);
-            if (h && h.pos) this.planNade('molotov', h.pos);
+            if (h && h.pos && h.pos.distanceTo(B.pos) >= 5.5) this.planNade('molotov', h.pos);
           }
-        } else if (this.task && this.task.type === 'route' && !this.task.molyDone && this.task.pts && this.task.pts.length >= 2 && this.task.i >= this.task.pts.length - 2) {
+        } else if (this.task && this.task.type === 'route' && a.inv.nades.molotov && !this.task.molyDone && this.task.pts && this.task.pts.length >= 2 && this.task.i >= this.task.pts.length - 2) {
           this.task.molyDone = true;
           const dest = this.task.pts[this.task.pts.length - 1];
           if (dest && a.pos.distanceTo(dest) > 7 && a.pos.distanceTo(dest) < 23 && Math.random() < 0.55) this.planNade('molotov', dest);
+        } else if (a.team === 'CT' && this.task && this.task.type === 'hold' && this.task.look && g.time - this._defNadeT > 14 && this.holdT > 1.5 && this.holdT < 8) {
+          // CT 开局架点防御性封烟/火控通道
+          const dl = a.pos.distanceTo(this.task.look);
+          if (dl > 8 && dl < 22 && !this._smokeNear(this.task.look, 4.2) && !this._fireNear(this.task.look, 4.2)) {
+            const pSmoke = this.isSmart ? 0.14 : 0.06;
+            if (a.inv.nades.smoke && Math.random() < pSmoke) {
+              if (this.planNade('smoke', this.task.look)) this._defNadeT = g.time;
+            }
+          }
         }
       }
     }
     if (goal) this.setGoal(goal);
   }
+
   taskGoal() {
     const t = this.task, a = this.a;
     if (!t || t.delay > 0) return null;
@@ -194,45 +673,136 @@ class BotBrain {
       while (t.i < t.pts.length - 1 && a.pos.distanceTo(t.pts[t.i]) < 3.5) t.i++;
       return t.pts[t.i];
     }
+    if (t.type === 'follow') {
+      const tgt = t.target;
+      if (!tgt || !tgt.alive) return t.pos;
+      const d = a.pos.distanceTo(tgt.pos);
+      if (d < 3.2) return null;
+      const ang = ((a.id % 4) - 1.5) * 0.7;
+      const bx = Math.sin(tgt.yaw + ang) * 2.4, bz = Math.cos(tgt.yaw + ang) * 2.4;
+      t.pos.set(tgt.pos.x + bx, tgt.pos.y, tgt.pos.z + bz);
+      return t.pos;
+    }
+    if (t.type === 'backup') {
+      if (a.pos.distanceTo(t.pos) < 3.8) {
+        t.type = 'hold';
+        t.urgent = false;
+      }
+      return t.pos;
+    }
     return t.pos;
   }
+
   setGoal(goal) {
     const g = this.g, a = this.a;
     this.repathT -= 0.1;
     if (!this.goal || this.goal.distanceTo(goal) > 2.0 || this.repathT <= 0 || !this.path) {
       this.goal = this.goal || new THREE.Vector3();
       this.goal.copy(goal);
-      this.path = g.nav.findPath(a.pos, goal);
+      this.path = g.nav.findPath(a.pos, goal, this.getFireHazards());
       this.pathIdx = this.path && this.path.length > 1 ? 1 : 0;
       this.repathT = 4 + Math.random() * 2;
     }
   }
 
-  // ---------------- 燃烧弹火焰规避 ----------------
+  // ---------------- 燃烧弹火焰规避（读权威 g.fires + 忽略非伤友军火 + 沿墙滑移防困死角） ----------------
   avoidFire(c) {
-    if (typeof Effects === 'undefined' || !Effects.fires || !Effects.fires.length) return false;
-    const a = this.a;
+    const fires = this.g && this.g.fires;
+    if (!fires || !fires.length) return false;
+    const a = this.a, W = this.g.world;
     let fx = 0, fz = 0, inFire = false;
-    for (const f of Effects.fires) {
-      if (!f || f.active === false || !f.pos) continue;
+    let nearestF = null, nearestD = Infinity;
+    for (let i = 0; i < fires.length; i++) {
+      const f = fires[i];
+      if (!this.isFireLethal(f)) continue;
       if (Math.abs(a.pos.y - f.pos.y) > 2.0) continue;
       const dx = a.pos.x - f.pos.x, dz = a.pos.z - f.pos.z;
       const d = Math.hypot(dx, dz);
-      const lim = (f.r || 3.3) + 0.5;
+      const lim = (f.r || 3.3) + 0.65;
       if (d < lim) {
         inFire = true;
-        if (d > 1e-3) { fx += dx / d; fz += dz / d; }
+        if (d < nearestD) { nearestD = d; nearestF = f; }
+        const w = 1 + (lim - d) / lim;
+        if (d > 1e-3) { fx += (dx / d) * w; fz += (dz / d) * w; }
         else { fx += -Math.sin(a.yaw); fz += -Math.cos(a.yaw); }
       }
     }
     if (!inFire) return false;
     const fl = Math.hypot(fx, fz) || 1;
-    fx /= fl; fz /= fl;
+    let ex = fx / fl, ez = fz / fl;
+
+    // 检测径向逃离是否顶墙：顶墙时沿墙切向或最优可通行角度滑移脱困
+    if (W) {
+      const tr0 = W.traceHull(a.pos.x, a.pos.y + 0.3, a.pos.z, a.pos.x + ex * 1.2, a.pos.y + 0.3, a.pos.z + ez * 1.2, PHYS.hullHalf, PHYS.standH - 0.35);
+      if (tr0.frac < 0.85) {
+        let bestX = ex, bestZ = ez, bestScore = -1e9;
+        const evalDir = (cx, cz) => {
+          const tr = W.traceHull(a.pos.x, a.pos.y + 0.3, a.pos.z, a.pos.x + cx * 2.0, a.pos.y + 0.3, a.pos.z + cz * 2.0, PHYS.hullHalf, PHYS.standH - 0.35);
+          let sc = tr.frac * 3.0;
+          const nx = a.pos.x + cx * 1.3, nz = a.pos.z + cz * 1.3;
+          if (this.g.nav && !isNaN(this.g.nav.heightAt(nx, nz))) sc += 1.2;
+          if (nearestF) {
+            const dNow = Math.hypot(a.pos.x - nearestF.pos.x, a.pos.z - nearestF.pos.z);
+            const dNext = Math.hypot(nx - nearestF.pos.x, nz - nearestF.pos.z);
+            sc += (dNext - dNow) * 1.6;
+          }
+          if (sc > bestScore) { bestScore = sc; bestX = cx; bestZ = cz; }
+        };
+        // 先试碰撞法线的沿墙切向投影
+        if (Math.hypot(tr0.nx, tr0.nz) > 0.5) {
+          const dot = ex * tr0.nx + ez * tr0.nz;
+          const tx = ex - tr0.nx * dot, tz = ez - tr0.nz * dot;
+          const tl = Math.hypot(tx, tz);
+          if (tl > 0.05) { evalDir(tx / tl, tz / tl); evalDir(-tx / tl, -tz / tl); }
+        }
+        // 再试 ±60°/±90°/±120° 侧翼脱困方向
+        for (let i = 0; i < _FIRE_ESCAPE_ANGLES.length; i++) {
+          const ang = _FIRE_ESCAPE_ANGLES[i];
+          const ca = Math.cos(ang), sa = Math.sin(ang);
+          evalDir(ex * ca - ez * sa, ex * sa + ez * ca);
+        }
+        ex = bestX; ez = bestZ;
+      }
+    }
+
     const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
-    c.fwd = fx * -sy + fz * -cy;
-    c.side = fx * cy + fz * -sy;
+    c.fwd = ex * -sy + ez * -cy;
+    c.side = ex * cy + ez * -sy;
     c.duck = false;
+    c.walk = false;
+    this.repathT = 0;
     return true;
+  }
+
+  // ---------------- 致盲反应（a.blind >= 0.4：恐慌撤退/盲射，无死区） ----------------
+  handleBlind(dt) {
+    const a = this.a, g = this.g, c = a.cmd;
+    if (!this._wasBlind) {
+      this._wasBlind = true;
+      this._blindSide = Math.random() < 0.5 ? -0.75 : 0.75;
+    }
+    this.nade = null;
+    c.attack = false; c.attack2 = false; c.duck = false; c.use = false; c.sprint = false; c.walk = false;
+    // 失明时轻微失向晃动并尝试向后/侧方撤入掩体
+    a.yaw = wrapAngle(a.yaw + Math.sin(g.time * 6.5 + a.id) * 0.9 * dt);
+    a.pitch = clamp(a.pitch + Math.cos(g.time * 4.2 + a.id) * 0.25 * dt, -0.5, 0.5);
+    c.fwd = -0.85;
+    c.side = this._blindSide;
+    this.avoidFire(c);
+
+    // 若刚交火或刚受击，短暂恐慌盲射（且避免误射正前方队友）
+    const w = a.weapon, def = a.def;
+    if ((g.time - this.lastSeenT < 2.2 || g.time - this.alertT < 2.0) && w && def && def.damage && w.mag > 0 && !a.reloading) {
+      const eye = a.eyePos(this._e);
+      const ahead = this._p.copy(eye).addScaledVector(a.forward(this._d), 8);
+      if (this.isFFA() || !g.teammateInLine(a, eye, ahead)) {
+        if (def.auto && !w.burst) {
+          if (Math.sin(g.time * 14 + a.id) > 0.15) c.attack = true;
+        } else if (Math.random() < dt * 3.5) {
+          c.attackPressed = true;
+        }
+      }
+    }
   }
 
   // ---------------- 每 tick ----------------
@@ -243,10 +813,17 @@ class BotBrain {
     c.jumpPressed = false; c.duckPressed = false; c.attackPressed = false; c.attack2Pressed = false; c.usePressed = false; c.reload = false;
     c.walk = false; c.sprint = false;
     if (this.passive) { this.dummy(dt); return; }
+    this._unscopeCD = Math.max(0, this._unscopeCD - dt);
+    this._scopeCD = Math.max(0, this._scopeCD - dt);
     this.thinkT -= dt;
     if (this.thinkT <= 0) { this.thinkT = 0.09 + Math.random() * 0.04; this.think(); }
     this.burstPause = Math.max(0, this.burstPause - dt);
-    const combat = this.target && this.targetVisible;
+
+    // 致盲 >= 0.4 立即接管（恐慌盲射 + 后撤避火，不再冷静走位）
+    if (a.blind >= 0.4) { this.handleBlind(dt); return; }
+    this._wasBlind = false;
+
+    const combat = !!(this.target && this.targetVisible);
     if (this.nade && !combat) {
       const n = this.nade;
       a.yaw = wrapAngle(a.yaw + clamp(wrapAngle(n.yaw - a.yaw), -6 * dt, 6 * dt));
@@ -271,14 +848,49 @@ class BotBrain {
         }
         return;
       }
-      if (a.slot === 'c4' && !this.task) c.slotReq = a.bestSlot();
+      if (a.slot === 'c4' && (!this.task || this.task.type !== 'plant')) c.slotReq = this.bestLoadedSlot();
+      // 逃离即将爆炸的 C4 时切刀加速冲刺
+      if (this.task && this.task.type === 'flee' && a.slot !== 'knife') c.slotReq = 'knife';
+
       this.navigate(dt);
-      this.avoidFire(c);
-      // 空闲时换弹 / 切回主武器
+      const inFire = this.avoidFire(c);
+
+      // hard/cosmic 认知级静步摸点：接近可疑敌情且未交火/未避火时按静步
+      if (this.isSmart && !inFire && !a.sliding && (c.fwd !== 0 || c.side !== 0)) {
+        const B = this.g.mode && this.g.mode.bomb;
+        const tightClock = !!(B && B.planted && B.timer < 18);
+        const fleeOrUrgent = !!(this.task && (this.task.type === 'flee' || this.task.type === 'backup' || this.task.urgent));
+        if (!tightClock && !fleeOrUrgent && this.g.time - this.alertT > 2.5) {
+          let stalkDist = Infinity;
+          if ((this.state === 'hunt' || this.state === 'investigate') && this.goal) {
+            stalkDist = a.pos.distanceTo(this.goal);
+          } else if (this.g.blackboard && this.g.blackboard[a.team]) {
+            const spots = this._iterSpots(this.g.blackboard[a.team]);
+            for (let i = 0; i < spots.length; i++) {
+              const sp = spots[i];
+              if (sp && sp.pos && (sp.t == null || this.g.time - sp.t < 5)) {
+                const sd = Math.hypot(a.pos.x - sp.pos.x, a.pos.z - sp.pos.z);
+                if (sd < stalkDist) stalkDist = sd;
+              }
+            }
+          }
+          if (stalkDist > 3.5 && stalkDist < 16) c.walk = true;
+        }
+      }
+
+      // 空闲时换弹 / 切回有弹主武器 / 自动退镜（修复 1->2->0 双击）
       const w = a.weapon;
-      if (w && w.def.mag && w.mag < w.def.mag * 0.5 && w.reserve > 0 && !a.reloading && this.g.time - this.lastSeenT > 1.5) c.reload = true;
-      if (a.slot === 'knife' && (a.inv.primary || a.inv.secondary) && !(this.task && this.task.knife)) c.slotReq = a.bestSlot();
-      if (a.scoped && this.g.time - this.lastSeenT > 3) c.attack2Pressed = true;
+      if (w && w.def.mag && w.mag === 0 && w.reserve === 0 && !this.g.infiniteAmmo) {
+        const nextSlot = this.bestLoadedSlot();
+        if (nextSlot !== a.slot) c.slotReq = nextSlot;
+      } else if (w && w.def.mag && w.mag < w.def.mag * 0.5 && (w.reserve > 0 || this.g.infiniteAmmo) && !a.reloading && this.g.time - this.lastSeenT > 1.5) {
+        c.reload = true;
+      }
+      if (a.slot === 'knife' && !(this.task && (this.task.knife || this.task.type === 'flee'))) {
+        const loaded = this.bestLoadedSlot();
+        if (loaded !== 'knife') c.slotReq = loaded;
+      }
+      if (a.scoped > 0 && this.g.time - this.lastSeenT > 2.5) this.unscope(c);
     }
   }
 
@@ -298,8 +910,9 @@ class BotBrain {
       this.errP *= k;
       ty += this.errY * DEG; tp += this.errP * DEG;
       const pat = patternAt(a.def, a.recoilIdx);
-      tp -= (pat[0] + a.aimPunchP) * DEG * this.d.spray;
-      ty += pat[1] * DEG * this.d.spray;
+      const recMul = (a.scoped && a.def.scopedRecoilMult) ? a.def.scopedRecoilMult : 1;
+      tp -= (pat[0] * recMul + (a.aimPunchP || 0)) * DEG * this.d.spray;
+      ty += (pat[1] * recMul - (a.aimPunchY || 0)) * DEG * this.d.spray;
     } else {
       if (this.state === 'task' && this.task && this.task.type === 'hold' && this.task.pos.distanceTo(a.pos) < 2.5 && this.task.look) {
         this.sweep += dt * 0.6;
@@ -329,21 +942,74 @@ class BotBrain {
   }
 
   combatMove(dt) {
-    const a = this.a, c = a.cmd, def = a.def;
+    const a = this.a, c = a.cmd, def = a.def, w = a.weapon;
     c.fwd = 0;
     const dist = this.target.pos.distanceTo(a.pos);
+
+    // 弹药彻底耗尽：立刻切手枪或刀/电击枪，杜绝永久发呆
+    if (w && def.mag && w.mag === 0 && w.reserve === 0 && !this.g.infiniteAmmo) {
+      const nextSlot = this.bestLoadedSlot(dist);
+      if (nextSlot !== a.slot) { c.slotReq = nextSlot; this.avoidFire(c); return; }
+    }
+    // 近距离主武器换弹/打空弹匣：立刻拔手枪补枪
+    if (a.slot === 'primary' && (a.reloading || (w && w.mag === 0)) && dist < 14 && a.inv.secondary && a.inv.secondary.mag > 0) {
+      c.slotReq = 'secondary';
+      this.avoidFire(c);
+      return;
+    }
+
     if (a.sliding) { c.fwd = 1; c.side = 0; this.avoidFire(c); return; }   // 滑铲中保持方向
     // 刚发现敌人且正在全速奔跑：滑铲抢位（爆发式滑铲）
     if (!this.slideDecided) { this.slideDecided = true; if (this.slideCheck(dist > 6 && dist < 30 ? 0.55 : 0)) { c.fwd = 1; c.side = 0; this.avoidFire(c); return; } }
+
+    // 狙击枪：7m 内被贴脸自动切手枪；中远距开镜急停
     if (def.type === 'sniper') {
+      if (dist < 7 && a.inv.secondary && this.hasAmmo(a.inv.secondary)) {
+        c.slotReq = 'secondary';
+        this.avoidFire(c);
+        return;
+      }
       c.side = 0;
-      if (!a.scoped && dist > 7 && this.g.time > a.nextFire - 0.1 && !a.reloading) c.attack2Pressed = true;
+      if (!a.scoped && dist > 7 && this.g.time > a.nextFire - 0.1 && !a.reloading && this._scopeCD <= 0) {
+        c.attack2Pressed = true;
+        this._scopeCD = 0.25;
+      } else if (a.scoped === 1 && dist > 38 && !a.reloading && this._scopeCD <= 0 && def.zoom && def.zoom.length > 1) {
+        c.attack2Pressed = true;
+        this._scopeCD = 0.35;
+      } else if (a.scoped > 0 && dist <= 7) {
+        this.unscope(c);
+      }
       this.counterStrafe(c);
       this.avoidFire(c);
       return;
     }
+
+    // 带镜步枪（AUG / SG 553，单段红点镜）：远距开镜，近距自动退镜腰射
+    if (this.isOpticRifle(def)) {
+      if (!a.scoped && dist > 18 && !a.reloading && this._scopeCD <= 0) {
+        c.attack2Pressed = true;
+        this._scopeCD = 0.25;
+      } else if (a.scoped > 0 && dist < 12) {
+        this.unscope(c);
+      }
+    }
+
+    // 电击枪 Zeus x27：高速贴近至 5.3m 内一击电杀
+    if (def.type === 'zeus') {
+      if (w && w.mag <= 0) {
+        c.slotReq = this.bestLoadedSlot(dist);
+      } else {
+        c.fwd = dist > 3.5 ? 1 : 0.3;
+        c.side = Math.sin(this.g.time * 4 + a.id) * 0.45;
+        if (dist > 6) c.sprint = true;
+      }
+      this.avoidFire(c);
+      return;
+    }
+
     if (def.type === 'knife' || def.type === 'grenade' || def.type === 'c4') {
-      if (a.inv.primary || a.inv.secondary) c.slotReq = a.bestSlot();
+      const loaded = this.bestLoadedSlot(dist);
+      if (loaded !== 'knife') c.slotReq = loaded;
       else {
         c.fwd = 1; c.side = 0;
         if (def.type === 'knife') c.sprint = true;
@@ -351,9 +1017,14 @@ class BotBrain {
       this.avoidFire(c);
       return;
     }
+
+    // 霰弹枪（Nova / XM1014）与冲锋枪（MP9 / P90）近战激进推进
+    const isShotgun = def.type === 'shotgun';
+    const isSmg = def.type === 'smg';
     this.strafeT -= dt;
     if (this.strafeT <= 0) {
-      this.strafeMove = !this.strafeMove && Math.random() < this.d.strafe;
+      const strafeProb = isSmg || isShotgun ? Math.min(1, this.d.strafe + 0.3) : this.d.strafe;
+      this.strafeMove = !this.strafeMove && Math.random() < strafeProb;
       if (this.strafeMove) {
         this.strafeDir = Math.random() < 0.5 ? -1 : 1;
         const R = _v1.set(Math.cos(a.yaw), 0, -Math.sin(a.yaw));
@@ -363,12 +1034,23 @@ class BotBrain {
         this.strafeT = rand(0.22, 0.5);
       } else this.strafeT = rand(0.3, 0.75) * (1.25 - this.d.strafe * 0.5);
     }
-    if (this.strafeMove && a.recoilIdx < 2) c.side = this.strafeDir;
-    else this.counterStrafe(c);
-    if (dist > 45 && def.type === 'pistol') c.fwd = 0.6;
-    c.duck = this.crouchSpray && a.recoilIdx > 3 && dist > 10;
+
+    if (isShotgun) {
+      c.fwd = dist > 5.5 ? 1 : (dist < 2.2 ? -0.4 : 0.25);
+      c.side = this.strafeMove ? this.strafeDir : 0;
+    } else if (isSmg) {
+      c.fwd = (dist > 10 && dist < 28) ? 0.85 : 0;
+      c.side = this.strafeMove ? this.strafeDir : 0;
+      if (!this.strafeMove && dist >= 22) this.counterStrafe(c);
+    } else {
+      if (this.strafeMove && a.recoilIdx < 2) c.side = this.strafeDir;
+      else this.counterStrafe(c);
+      if (dist > 45 && def.type === 'pistol') c.fwd = 0.6;
+      c.duck = this.crouchSpray && a.recoilIdx > 3 && dist > 10 && !a.scoped;
+    }
     this.avoidFire(c);
   }
+
   // 满足条件则按下蹲触发滑铲（实际是否滑出由 Actor 物理判定：需接近满速且朝前）
   slideCheck(p, wx, wz, room) {
     const a = this.a, def = a.def;
@@ -395,52 +1077,110 @@ class BotBrain {
   }
 
   shoot(dt) {
-    const a = this.a, g = this.g, c = a.cmd, def = a.def;
+    const a = this.a, g = this.g, c = a.cmd, def = a.def, w = a.weapon;
     c.attack = false; c.attack2 = false;
-    // 军备竞赛终阶黄金刀：近身重刺 / 轻划
-    if (def.type === 'knife' && !a.inv.primary && !a.inv.secondary) {
+    // 近战刀 / 军备竞赛黄金爪子刀：对齐实际命中距离（重刺 1.2m / 轻划 1.45m）
+    if (def.type === 'knife') {
       const dist = this.target.pos.distanceTo(a.pos);
-      if (dist <= 1.5) c.attack2 = true;
-      else if (dist <= 2.1) c.attack = true;
+      if (dist <= 1.2) c.attack2 = true;
+      else if (dist <= 1.45) c.attack = true;
       return;
     }
     if (g.time < this.acquireT + this.d.react) return;
-    if (a.blind > 0.4) { if (Math.random() < 0.5 * dt * 10) c.attack = true; return; }
-    if (!a.weapon || !def.damage) return;
-    if (a.weapon.mag === 0) { c.reload = true; return; }
+    if (!w || !def.damage) return;
+    if (w.mag === 0) {
+      if (w.reserve > 0 || g.infiniteAmmo) c.reload = true;
+      else c.slotReq = this.bestLoadedSlot(this.target.pos.distanceTo(a.pos));
+      return;
+    }
     if (a.reloading) return;
-    const autoFire = def.auto && !a.weapon.burst;
-    if (this.burstPause > 0) { if (autoFire) return; }
+    const autoFire = def.auto && !w.burst;
+    if (this.burstPause > 0 && autoFire) return;
+
     const eye = a.eyePos(this._e);
     const p = g.aimPoint(this.target, this.aimPart, this._p);
     const dx = p.x - eye.x, dy = p.y - eye.y, dz = p.z - eye.z, dist = Math.hypot(dx, dy, dz);
+    if (dist < 1e-4) return;
+
+    // 电击枪 Zeus x27：仅在有效射程内（<= 5.3m）发射
+    if (def.type === 'zeus') {
+      const maxR = def.maxRange ? def.maxRange - 0.3 : 5.3;
+      if (dist > maxR) return;
+    }
+
     const pat = patternAt(def, a.recoilIdx);
-    const dir = dirFromAngles(a.yaw - pat[1] * DEG, a.pitch + (pat[0] + a.aimPunchP) * DEG, this._d);
+    const recMul = (a.scoped && def.scopedRecoilMult) ? def.scopedRecoilMult : 1;
+    const dir = dirFromAngles(
+      a.yaw - (pat[1] * recMul - (a.aimPunchY || 0)) * DEG,
+      a.pitch + (pat[0] * recMul + (a.aimPunchP || 0)) * DEG,
+      this._d,
+    );
     const cosErr = (dir.x * dx + dir.y * dy + dir.z * dz) / dist;
     const err = Math.acos(clamp(cosErr, -1, 1));
     const rad = this.aimPart === 'head' ? 0.12 : 0.2;
-    const tol = Math.atan2(rad, dist) * (1.3 + (1 - this.d.stopShoot) * 1.5) + 0.004;
+    const tol = Math.atan2(rad, dist) * (1.3 + (1 - this.d.stopShoot) * 1.5) + (def.type === 'shotgun' || def.type === 'zeus' ? 0.035 : 0.004);
     const hs = a.hspeed();
-    const accurate = hs <= def.speed * 0.36 || dist < 7 || (def.type === 'smg' && hs < def.speed * 0.7) || Math.random() > this.d.stopShoot;
-    if (def.scope && !a.scoped && dist > 7) return;
+    const accurate = hs <= def.speed * 0.36
+      || dist < 7
+      || (def.type === 'smg' && hs < def.speed * 0.85 && dist < 20)
+      || (def.type === 'shotgun' && dist < 16)
+      || def.type === 'zeus'
+      || Math.random() > this.d.stopShoot;
+    // 仅狙击枪在 >7m 时强制开镜；带镜步枪（AUG/SG553）允许腰射
+    if (def.type === 'sniper' && !a.scoped && dist > 7) return;
     if (err > tol || !accurate) return;
-    if (g.teammateInLine(a, eye, p)) return;
+    if (!this.isFFA() && g.teammateInLine(a, eye, p)) return;
+
     if (autoFire) {
       c.attack = true;
-      if (this.sprayStart === 0) this.sprayStart = a.recoilIdx;
-      if (a.recoilIdx >= this.burstLen) {
-        c.attack = false;
-        this.burstPause = dist > 25 ? rand(0.3, 0.5) : dist > 12 ? rand(0.18, 0.35) : 0.05;
-        this.burstLen = this.pickBurst(dist);
+      // ≤12m 近距离保持全自动扫射（避免 0.05s 无效顿挫）；仅中远距或极低难度才打点射停顿（>=0.16s）
+      if (dist > 12 || this.d.spray < 0.2) {
+        if (a.recoilIdx >= this.burstLen) {
+          c.attack = false;
+          this.burstPause = dist > 25 ? rand(0.28, 0.48) : dist > 12 ? rand(0.18, 0.34) : rand(0.16, 0.24);
+          this.burstLen = this.pickBurst(dist);
+        }
       }
     } else if (g.time >= a.nextFire + (def.type === 'pistol' ? rand(0.02, 0.18) * (1.2 - this.d.track) : 0.05)) {
       c.attackPressed = true;
     }
   }
 
+  _jitterWalkable(base, radius) {
+    const nav = this.g.nav;
+    for (let k = 0; k < 6; k++) {
+      const cx = base.x + rand(-radius, radius);
+      const cz = base.z + rand(-radius, radius);
+      const h = nav.heightAt(cx, cz);
+      if (!isNaN(h)) return new THREE.Vector3(cx, h, cz);
+    }
+    return null;
+  }
+
   navigate(dt) {
     const a = this.a, c = a.cmd;
     c.fwd = 0; c.side = 0;
+    // 临时卡角脱困侧移
+    if (this._unstuckT > 0) {
+      this._unstuckT -= dt;
+      c.fwd = 0.45; c.side = this._unstuckSide * 0.85;
+      return;
+    }
+    // 临时逃逸路点（用于目标任务卡死时先拉离障碍再继续原目标）
+    if (this._escapeWp) {
+      const edx = this._escapeWp.x - a.pos.x, edz = this._escapeWp.z - a.pos.z, ed = Math.hypot(edx, edz);
+      if (ed < 0.85) {
+        this._escapeWp = null;
+        this.repathT = 0;
+      } else {
+        const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
+        const wx = edx / ed, wz = edz / ed;
+        c.fwd = wx * -sy + wz * -cy;
+        c.side = wx * cy + wz * -sy;
+        return;
+      }
+    }
+
     if (!this.path || this.pathIdx >= this.path.length) {
       if (this.task && this.task.type === 'hold') { this.holdT += dt; }
       return;
@@ -448,6 +1188,13 @@ class BotBrain {
     const wp = this.path[this.pathIdx];
     const dx = wp.x - a.pos.x, dz = wp.z - a.pos.z, d = Math.hypot(dx, dz);
     const last = this.pathIdx === this.path.length - 1;
+    // NaN 防护：当水平重合（d < 1e-4）但高度有差时不执行 dx / d
+    if (d < 1e-4) {
+      if (Math.abs(wp.y - a.pos.y) < 1.8 || !last) { this.pathIdx++; return; }
+      c.fwd = 0.5; c.side = (a.id & 1) ? 0.5 : -0.5;
+      this.repathT = 0;
+      return;
+    }
     if (d < (last ? 0.5 : 0.9) && Math.abs(wp.y - a.pos.y) < 1.2) { this.pathIdx++; return; }
     const wx = dx / d, wz = dz / d;
     const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
@@ -455,19 +1202,50 @@ class BotBrain {
     c.side = wx * cy + wz * -sy;
     if (last && d < 2) { c.fwd *= 0.6; c.side *= 0.6; }
     if (a.sliding) { c.fwd = Math.max(c.fwd, 0.7); }
-    else if (!last && d > 5 && Math.abs(wp.y - a.pos.y) < 0.3) {
+    else if (!last && d > 5 && Math.abs(wp.y - a.pos.y) < 0.3 && !c.walk) {
       // 赶路/转点/回防时更爱滑铲
-      const hurry = this.state === 'hunt' || (this.task && (this.task.urgent || this.task.type === 'route'));
+      const hurry = this.state === 'hunt' || (this.task && (this.task.urgent || this.task.type === 'route' || this.task.type === 'flee'));
       if (Math.random() < dt * (hurry ? 0.5 : 0.18)) this.slideCheck(1, wx, wz, d);
     }
-    // 卡住检测
+    // 卡住检测与脱困（覆盖 roam 与 comp/retake/wingman 所有任务类型）
     this.stuckT += dt;
     if (this.stuckT > 0.8) {
       if (this.stuckRef.distanceTo(a.pos) < 0.35) {
         c.jumpPressed = true;
-        this.path = this.g.nav.findPath(a.pos, this.goal || wp);
+        this.stuckCount++;
+        const hz = this.getFireHazards();
+        if (this.stuckCount === 1) {
+          this._unstuckT = 0.35;
+          this._unstuckSide = Math.random() < 0.5 ? -1 : 1;
+        } else if (this.task) {
+          const t = this.task;
+          if (t.type === 'roam') {
+            t.pos = this.g.randomGoal(a);
+          } else if (t.type === 'route' && t.pts && t.pts.length) {
+            const j = this._jitterWalkable(t.pts[t.i], 2.4);
+            if (j) t.pts[t.i] = j;
+            else if (t.i < t.pts.length - 1) t.i++;
+          } else if (t.type === 'hold' || t.type === 'backup' || t.type === 'flee') {
+            if (t.grp && this.g.map && this.g.map.holds && this.g.map.holds[t.grp] && this.g.map.holds[t.grp].length > 1) {
+              const h = pick(this.g.map.holds[t.grp]);
+              t.pos = h.pos.clone();
+              if (h.look) t.look = h.look.clone();
+            } else {
+              const j = this._jitterWalkable(t.pos, 2.6);
+              if (j) t.pos = j;
+            }
+          } else {
+            // plant / defuse / fetch：先切入临时逃逸路点脱卡，不放弃关键目标
+            const esc = this._jitterWalkable(a.pos, 2.8);
+            if (esc) this._escapeWp = esc;
+          }
+          this.stuckCount = 0;
+        }
+        const tgt = this.taskGoal() || this.goal || wp;
+        this.path = this.g.nav.findPath(a.pos, tgt, hz);
         this.pathIdx = this.path && this.path.length > 1 ? 1 : 0;
-        if (Math.random() < 0.3 && this.task && this.task.type === 'roam') this.task.pos = this.g.randomGoal(a);
+      } else {
+        this.stuckCount = 0;
       }
       this.stuckRef.copy(a.pos); this.stuckT = 0;
     }
