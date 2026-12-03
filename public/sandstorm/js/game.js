@@ -1,9 +1,18 @@
 'use strict';
 // ======================================================================
 //  game.js —— 对局：子弹（穿透/命中盒/距离衰减/护甲）、伤害与击杀、
-//              投掷物、掉落物、观战、模式（爆破/死斗/靶场）、经济
+//              投掷物（含诱饵弹）、电击枪、掉落物、无线电、战术黑板、
+//              观战、模式（爆破/搭档/死斗/混战/军备/回防/靶场 3.0）、经济
 // ======================================================================
 const GROUP_MULT = { head: 4, chest: 1, stomach: 1.25, arm: 1, leg: 0.75 };
+const RADIO_LABELS = {
+  follow: '跟我走',
+  hold: '守住此点',
+  goA: '进攻 A 点',
+  goB: '进攻 B 点',
+  backup: '需要支援',
+  drop: '请求发枪',
+};
 const _ginv = new THREE.Matrix4(), _glo = new THREE.Vector3(), _gld = new THREE.Vector3();
 const _g1 = new THREE.Vector3(), _g2 = new THREE.Vector3(), _g3 = new THREE.Vector3(), _g4 = new THREE.Vector3();
 const _gq = new THREE.Quaternion();
@@ -24,30 +33,147 @@ const safeEsc = (s) => (typeof escHtml === 'function'
   ? escHtml(s)
   : String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
 const disposeObj = (obj) => { if (obj && typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(obj); };
+const _r3 = (x) => Math.round((x || 0) * 1000) / 1000;
+const _r2 = (x) => Math.round((x || 0) * 100) / 100;
+const _nv = (v) => [_r3(v.x), _r3(v.y), _r3(v.z)];
+const _vn = (a, out = new THREE.Vector3()) => out.set(a[0], a[1], a[2]);
+const _fxEnc = (x) => (x && x.isVector3 ? { V: _nv(x) } : x);
 
 class Game {
   constructor(eng, opts) {
-    this.eng = eng; this.opts = opts;
+    this.eng = eng;
+    this.opts = Object.assign({}, opts || {});
+    // 统一词条格式（兼容数组 ['scout','hsonly'] 与对象 { scout:true, hsonly:true }）
+    const rawMuts = this.opts.mutators;
+    this.mut = { pistol: false, sniper: false, scout: false, hsonly: false };
+    if (Array.isArray(rawMuts)) {
+      for (const k of rawMuts) if (Object.prototype.hasOwnProperty.call(this.mut, k)) this.mut[k] = true;
+    } else if (rawMuts && typeof rawMuts === 'object') {
+      for (const k of Object.keys(this.mut)) if (rawMuts[k]) this.mut[k] = true;
+    }
+    if (this.mut.scout) this.opts.lowGrav = true;
+
     this.scene = eng.scene; this.world = eng.world; this.map = eng.map; this.nav = eng.nav; this.camera = eng.camera; this.vm = eng.vm;
-    this.time = 0; this.actors = []; this.timers = []; this.grenades = []; this.fires = []; this.pings = []; this.drops = []; this.ragdolls = [];
+    this.time = 0; this.tickCount = 0;
+    this.actors = []; this.timers = []; this.grenades = []; this.fires = []; this.decoys = []; this.decoyBlips = [];
+    this.pings = []; this.drops = []; this.ragdolls = [];
     this.frozen = false; this.noFire = false; this.infiniteAmmo = false;
     this.shake = 0; this.flashAmt = 0; this.flashHold = 0; this.dmgFlash = 0; this.heartT = 0;
     this.headBob = 0; this.camLand = 0; this.camLandV = 0; this.strafeRoll = 0; this.shotFov = 0; this.killPulse = 0;
     this.fps = 60; this.spectating = false; this.specFirstPerson = Settings.data.specFirstPerson !== false;
-    this.viewTarget = null; this._hiddenSpec = null; this.deathT = 0; this.deathHeader = null; this.over = false; this.overT = 0; this._archived = false;
-    this.spotT = 0; this.crouchToggle = false; this.killer = null;
+    this.spectatorOnly = !!this.opts.spec;
+    this.viewTarget = null; this._hiddenSpec = null; this.deathT = 0; this.deathHeader = null;
+    this.over = false; this.overT = 0; this.postMatchRem = 0; this._archived = false; this._careerSaved = false;
+    this.spotT = 0; this._bbT = 0; this._decoyRadarT = 0; this._radioOpenT = -9;
+    this.crouchToggle = false; this.killer = null;
     this._rh = {};
+    this.blackboard = { CT: this._newBlackboard(), T: this._newBlackboard() };
     // 联机：net = NetHost（房主，权威对局）或 NetClient（加入者，照快照显示）
-    this.net = opts.net || null; this.client = !!(this.net && this.net.client);
-    const modes = { tdm: ModeTDM, comp: ModeComp, range: ModeRange, armsrace: ModeArmsRace, retake: ModeRetake };
-    const M = this.client ? ModeMirror : (modes[opts.mode] || ModeComp);
-    this.mode = new M(this, opts.mode);
-    this.player = this.createActor(opts.team, false, opts.name || '你');
-    this.vm.setTeam(opts.team);
+    this.net = this.opts.net || null; this.client = !!(this.net && this.net.client);
+    const modes = { tdm: ModeTDM, ffa: ModeFFA, comp: ModeComp, wingman: ModeWingman, range: ModeRange, armsrace: ModeArmsRace, retake: ModeRetake };
+    const M = this.client ? ModeMirror : (modes[this.opts.mode] || ModeComp);
+    this.mode = new M(this, this.opts.mode);
+    this.player = this.createActor(this.opts.team || 'CT', false, this.opts.name || '你');
+    this.vm.setTeam(this.player.team);
     if (this.net) this.net.attach(this);
-    if (!this.client) for (const h of opts.humans || []) this.createActor(h.team, false, h.name, h);
+    if (!this.client) for (const h of this.opts.humans || []) this.createActor(h.team, false, h.name, h);
     if (!this.client) this.mode.setup();
     this.camera.layers.set(0);
+  }
+
+  // ---------------- 阵营 / 战术黑板 ----------------
+  isEnemy(a, b) {
+    if (!a || !b || a === b) return false;
+    if (this.mode && this.mode.id === 'ffa') return true;
+    return a.team !== b.team;
+  }
+  _newBlackboard() {
+    return {
+      spots: [],
+      deaths: [],
+      bombCarrierPos: null,
+      bombCarrierT: -99,
+      bombCarrierSite: null,
+      bombCarrierIsHuman: false,
+      radioCmds: [],
+      ecoMode: null,
+    };
+  }
+  resetBlackboard() {
+    this.blackboard = { CT: this._newBlackboard(), T: this._newBlackboard() };
+  }
+  _inferSite(pos) {
+    const sites = this.map && this.map.sites;
+    if (!sites || !pos) return null;
+    let best = null, bd = 20;
+    for (const k of ['A', 'B']) {
+      const s = sites[k];
+      if (!s || !s.center) continue;
+      const d = Math.hypot(pos.x - s.center.x, pos.z - s.center.z);
+      if (d < bd) { bd = d; best = k; }
+    }
+    return best;
+  }
+  _recordSpot(observerTeam, enemy) {
+    const bb = this.blackboard && this.blackboard[observerTeam];
+    if (!bb || !enemy || !enemy.pos) return;
+    const site = this._inferSite(enemy.pos);
+    const existing = bb.spots.find((s) => s.id === enemy.id);
+    if (existing) {
+      existing.pos.copy(enemy.pos);
+      existing.site = site;
+      existing.t = this.time;
+      existing.actor = enemy;
+    } else {
+      bb.spots.push({ id: enemy.id, actor: enemy, pos: enemy.pos.clone(), site, t: this.time });
+    }
+  }
+  updateBlackboard(dt) {
+    this._bbT -= dt;
+    if (this._bbT > 0) return;
+    this._bbT = 0.15;
+    const now = this.time;
+    for (const tm of ['CT', 'T']) {
+      const bb = this.blackboard[tm];
+      if (!bb) continue;
+      for (let i = bb.spots.length - 1; i >= 0; i--) {
+        if (!bb.spots[i].actor || !bb.spots[i].actor.alive || now - bb.spots[i].t > 6.5) bb.spots.splice(i, 1);
+      }
+      for (let i = bb.deaths.length - 1; i >= 0; i--) {
+        if (now - bb.deaths[i].t > 8.0) bb.deaths.splice(i, 1);
+      }
+      for (let i = bb.radioCmds.length - 1; i >= 0; i--) {
+        if (now - bb.radioCmds[i].t > 6.0) bb.radioCmds.splice(i, 1);
+      }
+    }
+    // 汇总机器人视野目击的敌人到各自队伍黑板
+    if (!(this.mode && this.mode.id === 'ffa')) {
+      for (const a of this.actors) {
+        if (!a.alive || !a.brain || !a.brain.target || !a.brain.targetVisible) continue;
+        if (this.isEnemy(a, a.brain.target)) this._recordSpot(a.team, a.brain.target);
+      }
+      // 更新 C4 携带者黑板信息
+      const B = this.mode && this.mode.bomb;
+      const carrier = (B && B.carrier && B.carrier.alive) ? B.carrier
+        : this.actors.find((x) => x.alive && x.team === 'T' && x.inv && x.inv.c4);
+      if (carrier) {
+        const site = this._inferSite(carrier.pos);
+        const bbT = this.blackboard.T;
+        bbT.bombCarrierPos = bbT.bombCarrierPos ? bbT.bombCarrierPos.copy(carrier.pos) : carrier.pos.clone();
+        bbT.bombCarrierT = now;
+        bbT.bombCarrierSite = site;
+        bbT.bombCarrierIsHuman = !carrier.isBot;
+        if (now - (carrier.spottedT != null ? carrier.spottedT : -99) < 1.2) {
+          const bbCT = this.blackboard.CT;
+          bbCT.bombCarrierPos = bbCT.bombCarrierPos ? bbCT.bombCarrierPos.copy(carrier.pos) : carrier.pos.clone();
+          bbCT.bombCarrierT = now;
+          bbCT.bombCarrierSite = site;
+        }
+      } else {
+        this.blackboard.T.bombCarrierPos = null;
+        this.blackboard.T.bombCarrierIsHuman = false;
+      }
+    }
   }
 
   // ---------------- 角色 ----------------
@@ -65,13 +191,48 @@ class Game {
   // 房主：对局中途有人加入 / 离开
   addRemote(h) {
     const a = this.createActor(h.team, false, h.name, h), md = this.mode;
-    if (md.id === 'tdm' || md.id === 'armsrace') {
+    if (md.id === 'tdm' || md.id === 'ffa' || md.id === 'armsrace') {
       if (md.id === 'armsrace') { a.arLevel = 0; a.arProgress = 0; a.overrideSkin = null; }
       md.loadout(a); md.spawn(a);
-    } else { a.money = 800; a.stripForNewGame(); a.alive = false; }   // 爆破 / 回防：下一回合出生
+    } else { a.money = 800; a.stripForNewGame(); a.alive = false; }   // 爆破 / 搭档 / 回防：下一回合出生
     return a;
   }
   removeRemote(pid) { const a = this.actors.find((x) => x.remote && x.pid === pid); if (a) this.removeActor(a); }
+  // 房主 8s 断线重连宽限期：冻结并保护该远端角色，不删战绩/金钱/武器
+  setRemoteDisconnected(pid, disconnected) {
+    const a = this.actors.find((x) => x.remote && x.pid === pid);
+    if (!a) return false;
+    a.disconnected = !!disconnected;
+    if (a.disconnected) {
+      a.cmd = newCmd();
+      a.vel.set(0, 0, 0);
+      a.planting = false; a.plantT = 0;
+      a.defusing = false; a.defuseT = 0;
+      a.spawnProtect = Math.max(a.spawnProtect || 0, 9.0);
+      if (a.model && !a.model.ragdoll) a.model.root.visible = false;
+    } else {
+      a.spawnProtect = Math.min(a.spawnProtect || 0, 1.0);
+      a._netInit = false;
+      a._lastNetT = this.time;
+      if (a.alive && a.model && !a.model.ragdoll) a.model.root.visible = true;
+    }
+    if (this.net && this.net.host && this.net.forceStateSync) this.net.forceStateSync();
+    return true;
+  }
+  // 房主：加入者局内更换默认近战刀同步
+  updateRemoteKnife(pid, knifeId) {
+    const a = this.actors.find((x) => x.remote && x.pid === pid);
+    if (!a) return false;
+    const kid = normKnife(knifeId);
+    if (a.inv.knife && a.inv.knife.id === kid) return true;
+    a.inv.knife = new WeaponInst(kid);
+    if (a.slot === 'knife') {
+      a.weapon = a.inv.knife;
+      if (a.model) a.model.setWeapon(kid, a.skinOf ? a.skinOf(kid) : 'default');
+    }
+    if (this.net && this.net.host && this.net.forceStateSync) this.net.forceStateSync();
+    return true;
+  }
   removeActor(a) {
     if (a.alive && a.inv.c4 && this.mode.dropBomb) { a.inv.c4 = false; this.mode.dropBomb(a); }
     a.alive = false;
@@ -93,15 +254,15 @@ class Game {
     return a;
   }
 
-  // ---------------- 联机广播（只有房主发） ----------------
+  // ---------------- 联机广播与中途加入世界快照 ----------------
   emit(ev) { if (this.net && this.net.host) this.net.emit(ev); }
   emitSnd(name, pos, o) {
     if (!(this.net && this.net.host)) return;
     const oo = Object.assign({}, o); delete oo.src; delete oo.net;
-    this.net.emit({ t: 'snd', n: name, p: nv(pos), o: oo, s: o.src });
+    this.net.emit({ t: 'snd', n: name, p: _nv(pos), o: oo, s: o.src });
   }
   // 本机播放并同步给所有人的特效
-  fx(name, ...args) { Effects[name](...args); this.emit({ t: 'fx', f: name, a: args.map(fxEnc) }); }
+  fx(name, ...args) { Effects[name](...args); if (this.net && this.net.host) this.emit({ t: 'fx', f: name, a: args.map(_fxEnc) }); }
   // 按每个玩家的视角各说各的：spec 为参数数组，或 (角色) => 参数数组 / null
   center(spec) {
     const f = typeof spec === 'function' ? spec : () => spec;
@@ -113,9 +274,125 @@ class Game {
     for (const a of this.actors) if (a.isPlayer || a.remote) { const r = f(a); if (r) a.sfx(r[0], r[1]); }
   }
   openBuyAll() {
-    HUD.openBuy(this);
+    if ((typeof Settings === 'undefined' || !Settings.data || Settings.data.autoOpenBuy !== false) && !this.spectatorOnly) {
+      HUD.openBuy(this);
+    }
     if (this.net && this.net.host) for (const a of this.actors) if (a.remote) this.net.tell(a, { t: 'ob' });
   }
+  // 中途加入 / 断线重连世界状态快照（掉落物、烟雾、火焰、标点、回合与包点）
+  worldSnapshot() {
+    const drops = [];
+    for (const d of this.drops) {
+      const wid = d.c4 ? 'c4' : (d.inst ? d.inst.id : '');
+      if (!wid) continue;
+      const skId = (!d.c4 && d.skinId) ? d.skinId : 'default';
+      drops.push({
+        n: d.nid,
+        w: wid,
+        sk: (d.c4 || typeof Skins === 'undefined') ? 0 : Skins.indexOf(skId),
+        c4: d.c4 ? 1 : 0,
+        p: _nv(d.pos),
+        v: _nv(d.vel),
+        ry: _r3(d.ry || 0),
+        sp: _r3(d.spin || 0),
+        rest: d.rest ? 1 : 0,
+      });
+    }
+    const rawSmokes = (typeof Effects !== 'undefined' && ((typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes)) || [];
+    const smokes = [];
+    for (const s of rawSmokes) {
+      if (!s || !s.pos || s.t >= (s.life || 18)) continue;
+      smokes.push({ p: _nv(s.pos), t: _r2(s.t || 0), life: _r2(s.life || 18) });
+    }
+    const fires = [];
+    for (const f of this.fires) {
+      if (!f || !f.pos || f.t >= (f.life || 7.5)) continue;
+      fires.push({ p: _nv(f.pos), t: _r2(f.t || 0), life: _r2(f.life || 7.5), r: _r2(f.r || 3.3) });
+    }
+    const pings = [];
+    for (const p of this.pings) {
+      if (!p || !p.pos || p.t >= (p.ttl || 5.5)) continue;
+      pings.push({ p: _nv(p.pos), tm: p.team === 'T' ? 1 : 0, l: p.label || '', dg: p.danger ? 1 : 0, by: p.by || '', t: _r2(p.t || 0), ttl: _r2(p.ttl || 5.5) });
+    }
+    const md = this.mode;
+    return {
+      drops,
+      smokes,
+      fires,
+      pings,
+      round: (md && md.round) || 0,
+      site: (md && md.bomb && md.bomb.site) || '',
+    };
+  }
+  applyWorldSnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    if (Array.isArray(snap.drops)) {
+      for (const d of snap.drops) {
+        if (!d || !Array.isArray(d.p) || !d.w) continue;
+        if (d.n != null && this.drops.some((x) => x.nid === d.n)) continue;
+        const isC4 = !!d.c4 || d.w === 'c4';
+        if (!isC4 && !WEAPONS[d.w]) continue;
+        const skId = (!isC4 && typeof Skins !== 'undefined' && d.sk != null) ? Skins.byIndex(d.sk) : 'default';
+        const mdl = Models.thirdPerson(isC4 ? 'c4' : d.w, skId);
+        this.scene.add(mdl.group);
+        const dropObj = {
+          inst: isC4 ? null : new WeaponInst(d.w),
+          skinId: skId,
+          c4: isC4,
+          mesh: mdl.group,
+          pos: _vn(d.p, new THREE.Vector3()),
+          vel: Array.isArray(d.v) ? _vn(d.v, new THREE.Vector3()) : new THREE.Vector3(),
+          ry: Number(d.ry) || 0,
+          spin: Number(d.sp) || 0,
+          rest: !!d.rest,
+          t: 0,
+          owner: null,
+          nid: d.n,
+        };
+        dropObj.mesh.position.copy(dropObj.pos);
+        this.drops.push(dropObj);
+        if (this.net && this.net.drops instanceof Map && d.n != null) this.net.drops.set(d.n, dropObj);
+      }
+    }
+    if (Array.isArray(snap.smokes) && typeof Effects !== 'undefined' && Effects.smoke) {
+      const curSmokes = (typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes || [];
+      for (const s of snap.smokes) {
+        if (!s || !Array.isArray(s.p)) continue;
+        const pos = _vn(s.p, new THREE.Vector3());
+        if (curSmokes.some((x) => x && x.pos && x.pos.distanceTo(pos) < 0.7)) continue;
+        const rem = Math.max(0.5, (Number(s.life) || 18) - (Number(s.t) || 0));
+        const sm = Effects.smoke(pos);
+        if (sm) { sm.life = rem; sm.t = 0; }
+      }
+    }
+    if (Array.isArray(snap.fires)) {
+      for (const f of snap.fires) {
+        if (!f || !Array.isArray(f.p)) continue;
+        const pos = _vn(f.p, new THREE.Vector3());
+        if (this.fires.some((x) => x && x.pos && x.pos.distanceTo(pos) < 0.7)) continue;
+        const life = Number(f.life) || 7.5;
+        const elapsed = Number(f.t) || 0;
+        const rem = Math.max(0.4, life - elapsed);
+        const rad = Number(f.r) || 3.3;
+        const fx = (typeof Effects !== 'undefined' && Effects.fire) ? Effects.fire(pos, rem, rad) : null;
+        this.fires.push({ pos, owner: null, t: elapsed, life, r: rad, fx, tick: 0, sfxT: 0 });
+      }
+    }
+    if (Array.isArray(snap.pings)) {
+      for (const p of snap.pings) {
+        if (!p || !Array.isArray(p.p)) continue;
+        const pos = _vn(p.p, new THREE.Vector3());
+        const team = p.tm ? 'T' : 'CT';
+        if (this.pings.some((x) => x.team === team && x.pos && x.pos.distanceTo(pos) < 0.5)) continue;
+        this.pings.push({ pos, team, label: p.l || '', danger: !!p.dg, by: p.by || '', t: Number(p.t) || 0, ttl: Number(p.ttl) || 5.5 });
+      }
+    }
+    if (this.mode) {
+      if (snap.round != null && Number.isFinite(Number(snap.round))) this.mode.round = Number(snap.round);
+      if (snap.site && this.mode.bomb) this.mode.bomb.site = snap.site;
+    }
+  }
+
   resetModel(a, force) {
     const h = a.model;
     if (force || h.ragdoll || h.hips.parent !== h.root) {
@@ -127,15 +404,44 @@ class Game {
       a.model = nh; this.scene.add(nh.root);
       if (a.weapon) nh.setWeapon(a.weapon.id, a.skinOf ? a.skinOf(a.weapon.id) : 'default');
     }
-    a.model.root.visible = true;
+    a.model.root.visible = !a.disconnected;
     a.model.gunMount.visible = true;
+    a._hbSyncTick = -1;
   }
   botName(team, i) { const l = BOT_NAMES[team]; return 'BOT ' + l[i % l.length]; }
 
   later(dt, fn) { this.timers.push({ t: this.time + dt, fn }); }
+
+  // 128Hz 精确命中盒惰性同步（供 rayActors / aimPoint / syncModels / NetHost.rewind 共用）
+  syncHitbox(a, force) {
+    if (!a || !a.alive || !a.model || a.model.ragdoll) return;
+    const h = a.model, r = h.root;
+    const c = Math.max(a.duckAmt || 0, a.slideAmt || 0);
+    const pt = a.pitch || 0;
+    if (!force && a._hbSyncTick === this.tickCount &&
+      r.position.x === a.pos.x && r.position.y === a.pos.y && r.position.z === a.pos.z &&
+      r.rotation.y === a.yaw && Math.abs((h._hbCrouch || 0) - c) < 1e-4 && Math.abs((h._hbPitch || 0) - pt) < 1e-4) {
+      return;
+    }
+    r.position.copy(a.pos);
+    r.rotation.y = a.yaw;
+    if (h.hips) {
+      h.crouch = c;
+      h._hbCrouch = c;
+      h._hbPitch = pt;
+      const slideDrop = (a.slideAmt || 0) * 0.18;
+      h.hips.position.y = lerp(0.95, 0.62, c) - slideDrop;
+      if (h.spine) h.spine.rotation.x = pt * 0.65 + c * 0.12;
+      if (h.neck) h.neck.rotation.x = pt * 0.3 - c * 0.1;
+    }
+    r.updateMatrixWorld(true);
+    a._hbSyncTick = this.tickCount;
+  }
+
   aimPoint(a, part, out = new THREE.Vector3()) {
     const h = a.model;
-    if (h && !h.ragdoll && h.root.visible) {
+    if (h && !h.ragdoll && !a.disconnected && h.root.visible) {
+      this.syncHitbox(a);
       if (part === 'head') return out.set(0, 0.1, -0.01).applyMatrix4(h.head.matrixWorld);
       return out.set(0, part === 'body' ? 0.2 : 0.3, 0).applyMatrix4(h.spine.matrixWorld);
     }
@@ -143,17 +449,21 @@ class Game {
   }
   visible(a, b) { return this.world.clear(a.x, a.y, a.z, b.x, b.y, b.z) && !Effects.smokeBlocks(a, b); }
   teammateInLine(a, eye, p) {
+    if (this.mode && this.mode.id === 'ffa') return false;
     const dx = p.x - eye.x, dy = p.y - eye.y, dz = p.z - eye.z, L = Math.hypot(dx, dy, dz);
+    if (L < 1e-4) return false;
     for (const o of this.actors) {
-      if (o === a || !o.alive || o.team !== a.team) continue;
+      if (o === a || !o.alive || o.disconnected || o.team !== a.team) continue;
       const t = slab(o.pos.x - 0.35, o.pos.y, o.pos.z - 0.35, o.pos.x + 0.35, o.pos.y + o.hullH(), o.pos.z + 0.35, eye.x, eye.y, eye.z, dx / L, dy / L, dz / L);
       if (t !== Infinity && t < L) return true;
     }
     return false;
   }
   noise(src, pos, radius) {
+    const isFFA = this.mode && this.mode.id === 'ffa';
     for (const a of this.actors) {
-      if (!a.brain || !a.alive || a.team === src.team) continue;
+      if (!a.brain || !a.alive || a === src) continue;
+      if (!isFFA && src && a.team === src.team) continue;
       const d = a.pos.distanceTo(pos);
       if (d < radius * a.brain.d.hear) a.brain.hear(pos);
     }
@@ -161,7 +471,7 @@ class Game {
   randomGoal(a) {
     const pts = Object.values(this.map.points);
     if (Math.random() < 0.5) {
-      const en = this.actors.filter((o) => o.alive && o.team !== a.team);
+      const en = this.actors.filter((o) => o.alive && !o.disconnected && this.isEnemy(a, o));
       if (en.length) { const e = pick(en); return e.pos.clone().add(_g1.set(rand(-6, 6), 0, rand(-6, 6))); }
     }
     return pick(pts).clone();
@@ -180,14 +490,15 @@ class Game {
     Sound.play(name, { pos, vol, ref: o.ref || 3, roll: o.roll || 1, lp: Math.max(lp, 650), delay: (o.delay || 0) + d / 343, dist: d, rev: o.rev });
   }
 
-  // ---------------- 射击 ----------------
+  // ---------------- 射击 / 电击枪 / 刀 ----------------
   rayActors(ox, oy, oz, d, maxT, exclude) {
     let best = null, bt = maxT;
     for (const a of this.actors) {
-      if (!a.alive || exclude.has(a)) continue;
+      if (!a.alive || a.disconnected || exclude.has(a)) continue;
       const p = a.pos;
       const t0 = slab(p.x - 0.7, p.y - 0.2, p.z - 0.7, p.x + 0.7, p.y + 2.1, p.z + 0.7, ox, oy, oz, d.x, d.y, d.z);
       if (t0 === Infinity || t0 > bt) continue;
+      this.syncHitbox(a);
       for (const hb of a.model.hitboxes) {
         _ginv.copy(hb.bone.matrixWorld).invert();
         _glo.set(ox, oy, oz).applyMatrix4(_ginv);
@@ -200,10 +511,15 @@ class Game {
   }
   fireBullet(sh, o, d, def, opts) {
     const visualOnly = !!(opts && opts.visualOnly);
+    const wasScoped = opts && opts.wasScoped != null ? opts.wasScoped : (sh ? sh.scoped : 0);
     let dmg = def.damage, traveled = 0, pens = 0, wall = false;
     let ox = o.x, oy = o.y, oz = o.z;
     const maxRange = 220, exclude = new Set([sh]);
     let tracerEnd = null, hitSomeone = false, hitHead = false;
+    const shAir = !!(sh && !sh.onGround);
+    const shBlind = !!(sh && (sh.isPlayer ? this.flashAmt > 0.45 : (sh.blind || 0) > 0.6));
+    const shNoscope = !!(def.type === 'sniper' && !wasScoped);
+
     for (let iter = 0; iter < 6; iter++) {
       const remaining = maxRange - traveled;
       if (remaining <= 0) break;
@@ -213,21 +529,36 @@ class Game {
       const ah = this.rayActors(ox, oy, oz, d, segEnd, exclude);
       if (ah) {
         const dist = traveled + ah.t;
-        let damage = dmg * Math.pow(def.rangeMod || 1, (dist / U) / 500) * GROUP_MULT[ah.group];
+        // 支持武器独立爆头倍率 def.hsMult（如 M4A1-S hsMult=3.45 -> 有头盔 ~91 伤害）
+        const grpMult = (ah.group === 'head' && def.hsMult) ? def.hsMult : (GROUP_MULT[ah.group] || 1);
+        const damage = dmg * Math.pow(def.rangeMod || 1, (dist / U) / 500) * grpMult;
         const pt = _g1.set(ox + d.x * ah.t, oy + d.y * ah.t, oz + d.z * ah.t);
         if (!tracerEnd) tracerEnd = pt.clone();
         const v = ah.actor;
-        const friendly = v.team === sh.team;
+        const enemy = this.isEnemy(sh, v);
+        const hsBlocked = !!(this.mut && this.mut.hsonly && ah.group !== 'head');
         if (!visualOnly) {
-          if ((!friendly || this.opts.ff) && !(v.isPlayer && v.alive)) {
-            Effects.blood(pt, d, ah.group === 'head');
-            if (ah.group === 'head' && Effects.headshotSpark) Effects.headshotSpark(pt, d, !!(v.armor > 0 && v.helmet));
-            this.playAt('imp_flesh', pt, { vol: 0.72, ref: 2, maxDist: 35, rev: 0, net: false });
+          if (hsBlocked) {
+            if ((enemy || this.opts.ff) && !(v.spawnProtect > 0)) {
+              this.playAt('ricochet', pt, { vol: 0.26, ref: 2, maxDist: 22, net: false });
+              if (sh && sh.isPlayer) Sound.play('ricochet', { vol: 0.22, rate: 1.35 });
+            }
+          } else {
+            if ((enemy || this.opts.ff) && !(v.isPlayer && v.alive) && !(v.spawnProtect > 0)) {
+              Effects.blood(pt, d, ah.group === 'head');
+              if (ah.group === 'head' && Effects.headshotSpark) Effects.headshotSpark(pt, d, !!(v.armor > 0 && v.helmet));
+              this.playAt('imp_flesh', pt, { vol: 0.72, ref: 2, maxDist: 35, rev: 0, net: false });
+            }
+            const thruSmoke = !!(typeof Effects !== 'undefined' && Effects.smokeBlocks && Effects.smokeBlocks(o, pt));
+            this.applyDamage(v, sh, damage, ah.group, def, d, pt, wall, false, {
+              wall, smoke: thruSmoke, noscope: shNoscope, air: shAir, blind: shBlind,
+            });
           }
-          this.applyDamage(v, sh, damage, ah.group, def, d, pt, wall);
         }
-        hitSomeone = true;
-        if (ah.group === 'head' && !friendly) hitHead = true;
+        if (!hsBlocked) {
+          hitSomeone = true;
+          if (ah.group === 'head' && enemy) hitHead = true;
+        }
         exclude.add(v);
         dmg *= 0.55;
         traveled += ah.t + 0.05; ox = pt.x + d.x * 0.05; oy = pt.y + d.y * 0.05; oz = pt.z + d.z * 0.05;
@@ -244,27 +575,42 @@ class Game {
         this.playAt(mat.snd, hp, { vol: 0.5, ref: 1.5, maxDist: 30, rev: 0, net: false });
         if (mat.fx !== 'sand' && Math.random() < 0.12) this.playAt('ricochet', hp, { vol: 0.35, ref: 2, maxDist: 30, net: false });
       }
-      // 穿透
-      const maxThick = (def.pen || 0) * mat.pen;
-      if (pens >= 3 || maxThick < 0.01) break;
-      let thick = this.world.exitT(whBox, ox, oy, oz, d.x, d.y, d.z) - whT;
-      let px = hp.x + d.x * thick, py = hp.y + d.y * thick, pz = hp.z + d.z * thick;
-      for (let k = 0; k < 4 && thick <= maxThick; k++) {
+      // 多盒穿透：按每个碰撞盒各自材质的 mat.pen 与 mat.dmg 扣减剩余穿透预算
+      const penPower = def.pen || 0;
+      const max1 = penPower * mat.pen;
+      if (pens >= 3 || max1 < 0.01) break;
+      const t1 = Math.max(0, this.world.exitT(whBox, ox, oy, oz, d.x, d.y, d.z) - whT);
+      let usedFrac = t1 / max1;
+      let dmgMul = mat.dmg;
+      let lastMatKey = whBox.mat;
+      let exitBox = whBox;
+      let totalThick = t1;
+      let px = hp.x + d.x * t1, py = hp.y + d.y * t1, pz = hp.z + d.z * t1;
+      let blocked = usedFrac > 1;
+      for (let k = 0; k < 4 && !blocked; k++) {
         const b2 = this.world.pointSolid(px + d.x * 0.003, py + d.y * 0.003, pz + d.z * 0.003);
         if (!b2) break;
-        const t2 = this.world.exitT(b2, px, py, pz, d.x, d.y, d.z);
-        thick += t2; px += d.x * t2; py += d.y * t2; pz += d.z * t2;
+        const m2 = MATS[b2.mat] || MATS.stone;
+        const max2 = penPower * m2.pen;
+        if (max2 < 0.01) { blocked = true; break; }
+        const t2 = Math.max(0, this.world.exitT(b2, px, py, pz, d.x, d.y, d.z));
+        usedFrac += t2 / max2;
+        if (usedFrac > 1) { blocked = true; break; }
+        if (b2.mat !== lastMatKey) { dmgMul *= m2.dmg; lastMatKey = b2.mat; }
+        exitBox = b2;
+        totalThick += t2;
+        px += d.x * t2; py += d.y * t2; pz += d.z * t2;
       }
-      if (thick > maxThick) break;
-      dmg *= mat.dmg * (1 - 0.45 * thick / maxThick);
+      if (blocked || usedFrac > 1) break;
+      dmg *= dmgMul * (1 - 0.45 * usedFrac);
       if (dmg < 3) break;
-      Effects.impact(_g4.set(px, py, pz), _g3.set(-nx, -ny, -nz), whBox.mat, d, whBox.noDecal);
+      Effects.impact(_g4.set(px, py, pz), _g3.set(-nx, -ny, -nz), exitBox.mat, d, exitBox.noDecal);
       wall = true; pens++;
-      traveled += whT + thick + 0.01;
+      traveled += whT + totalThick + 0.01;
       ox = px + d.x * 0.01; oy = py + d.y * 0.01; oz = pz + d.z * 0.01;
     }
     if (!tracerEnd) tracerEnd = new THREE.Vector3(o.x + d.x * 100, o.y + d.y * 100, o.z + d.z * 100);
-    // 靶场 2.0：记录弹道相对准星偏移 & 3D 弹着标记
+    // 靶场 3.0：记录弹道相对准星偏移 & 3D 弹着标记
     if (sh === this.player && this.mode && this.mode.id === 'range') {
       const F = dirFromAngles(sh.yaw, sh.pitch, _g2);
       const R = _g3.set(Math.cos(sh.yaw), 0, -Math.sin(sh.yaw));
@@ -272,7 +618,7 @@ class Game {
       const df = d.dot(F);
       const dxDeg = Math.atan2(d.dot(R), df) / DEG;
       const dyDeg = Math.atan2(d.dot(Up), df) / DEG;
-      if (this.mode.recordShot) this.mode.recordShot(dxDeg, dyDeg, hitSomeone, hitHead, sh.lastShot, sh.recoilIdx);
+      if (this.mode.recordShot) this.mode.recordShot(dxDeg, dyDeg, hitSomeone, hitHead, sh.lastShot, sh.recoilIdx, def);
       if (this.mode.showImpacts && Effects.impactMarker) Effects.impactMarker(tracerEnd, hitSomeone);
     }
     // 曳光
@@ -294,6 +640,51 @@ class Game {
     }
   }
 
+  fireZeus(sh, o, d, def) {
+    const maxRange = (def && def.maxRange) || 5.6;
+    const wh = this.world.raycast(o.x, o.y, o.z, d.x, d.y, d.z, maxRange, this._rh);
+    const lim = wh ? wh.t : maxRange;
+    const ah = this.rayActors(o.x, o.y, o.z, d, lim, new Set([sh]));
+    const endDist = ah ? ah.t : lim;
+    const end = new THREE.Vector3(o.x + d.x * endDist, o.y + d.y * endDist, o.z + d.z * endDist);
+    let arcStart;
+    if (sh.isPlayer && this.vm && this.vm.muzzleWorld) {
+      arcStart = this.vm.muzzleWorld(_g1).add(this.camera.position).clone();
+    } else if (sh.model && sh.model.weapon && sh.model.weapon.muzzle) {
+      arcStart = sh.model.weapon.muzzle.getWorldPosition(new THREE.Vector3());
+    } else {
+      arcStart = o.clone();
+    }
+    if (typeof Effects !== 'undefined' && Effects.zeusArc) Effects.zeusArc(arcStart, end);
+    if (sh.isPlayer) {
+      Sound.play('shot_zeus', { vol: 0.78, rev: 0.25 });
+      this.shotFov = Math.min(2.6, this.shotFov + 1.0);
+      this.shake = Math.max(this.shake, 0.22);
+    } else {
+      this.playAt('shot_zeus', o, { vol: 1.25, ref: 6, roll: 0.9, rev: 0.35, net: false });
+    }
+    this.emit({ t: 'zeus', a: _nv(o), b: _nv(end), id: sh.id });
+    this.noise(sh, sh.pos, 48);
+
+    if (ah && ah.actor) {
+      const v = ah.actor;
+      const dist = ah.t;
+      const dmg = dist <= 4.2 ? 500 : Math.round(500 * Math.pow(clamp(1 - (dist - 4.2) / Math.max(0.1, maxRange - 4.2), 0, 1), 1.6));
+      if (dmg >= 1) {
+        if ((this.isEnemy(sh, v) || this.opts.ff) && !(v.spawnProtect > 0)) {
+          Effects.blood(end, d, true);
+        }
+        this.applyDamage(v, sh, dmg, 'chest', def || WEAPONS.zeus, d, end, false, false, {
+          air: !sh.onGround,
+          blind: sh.isPlayer ? this.flashAmt > 0.45 : (sh.blind || 0) > 0.6,
+        });
+      }
+    } else if (wh) {
+      Effects.impact(end, _g3.set(wh.nx, wh.ny, wh.nz), wh.box.mat, d, wh.box.noDecal);
+    }
+    if (sh.isPlayer && typeof HUD !== 'undefined' && HUD.flushHitmarker) HUD.flushHitmarker();
+  }
+
   weaponFired(a, def) {
     const cam = this.camera;
     if (a.isPlayer) {
@@ -301,33 +692,42 @@ class Game {
       const fovKick = def.type === 'sniper' ? 1.55
         : def.type === 'shotgun' ? 1.4
           : def.id === 'deagle' ? 1.1
-            : (def.id === 'ak47' || def.id === 'galil') ? 0.62
+            : (def.id === 'ak47' || def.id === 'galil' || def.id === 'sg553') ? 0.62
               : def.type === 'rifle' ? 0.48
                 : 0.32;
       this.shotFov = Math.min(2.6, this.shotFov + fovKick);
       const microShake = def.type === 'sniper' ? 0.36
         : def.type === 'shotgun' ? 0.28
           : def.id === 'deagle' ? 0.22
-            : (def.id === 'ak47' || def.id === 'galil') ? 0.085
+            : (def.id === 'ak47' || def.id === 'galil' || def.id === 'sg553') ? 0.085
               : def.type === 'rifle' ? 0.058
                 : 0.036;
       this.shake = Math.max(this.shake, microShake);
       const m = this.vm.muzzleWorld(_g1).add(cam.position);
-      if (!def.suppressed) Effects.light(m, 2.4, 0.06);
-      const r = _g2.set(1, 0, 0).applyQuaternion(cam.quaternion), u = _g3.set(0, 1, 0).applyQuaternion(cam.quaternion), f = _g4.set(0, 0, -1).applyQuaternion(cam.quaternion);
-      const ej = cam.position.clone().addScaledVector(r, 0.1).addScaledVector(u, -0.09).addScaledVector(f, 0.32);
-      const vel = new THREE.Vector3().addScaledVector(r, rand(1.6, 2.6)).addScaledVector(u, rand(1.0, 2.0)).addScaledVector(f, rand(-0.4, 0.2)).add(a.vel);
-      Effects.shell(ej, vel, def.type === 'sniper');
+      if (!def.suppressed && def.type !== 'zeus') Effects.light(m, 2.4, 0.06);
+      if (def.type !== 'zeus') {
+        // 遵循左/右手持枪抛壳方向（vm.ejectSign() / vm.ejectWorld()）
+        const sx = (this.vm && this.vm.ejectSign) ? this.vm.ejectSign() : 1;
+        const r = _g2.set(1, 0, 0).applyQuaternion(cam.quaternion), u = _g3.set(0, 1, 0).applyQuaternion(cam.quaternion), f = _g4.set(0, 0, -1).applyQuaternion(cam.quaternion);
+        let ej;
+        if (this.vm && this.vm.ejectWorld && this.vm.cur && this.vm.cur.eject) {
+          ej = this.vm.ejectWorld(new THREE.Vector3()).add(cam.position);
+        } else {
+          ej = cam.position.clone().addScaledVector(r, 0.1 * sx).addScaledVector(u, -0.09).addScaledVector(f, 0.32);
+        }
+        const vel = new THREE.Vector3().addScaledVector(r, rand(1.6, 2.6) * sx).addScaledVector(u, rand(1.0, 2.0)).addScaledVector(f, rand(-0.4, 0.2)).add(a.vel);
+        Effects.shell(ej, vel, def.type === 'sniper' || def.type === 'shotgun');
+      }
     } else {
       const m = a.model.weapon ? a.model.weapon.muzzle.getWorldPosition(_g1) : a.eyePos(_g1);
       this.playAt('shot_' + def.sound, m, { vol: def.vol * 1.3, ref: def.suppressed ? 2.5 : 6, roll: 0.9, rev: 0.4, net: false });
-      if (!def.suppressed) {
+      if (!def.suppressed && def.type !== 'zeus') {
         Effects.muzzle(m, def.type === 'sniper' ? 1.6 : def.type === 'pistol' ? 0.7 : 1);
         if (m.distanceTo(cam.position) < 35) Effects.light(m, 1.8, 0.05);
       }
-      if (m.distanceTo(cam.position) < 18) {
+      if (def.type !== 'zeus' && m.distanceTo(cam.position) < 18) {
         const f = a.forward(_g2), r = _g3.set(Math.cos(a.yaw), 0, -Math.sin(a.yaw));
-        Effects.shell(m.clone().addScaledVector(f, -0.45), new THREE.Vector3().addScaledVector(r, rand(1.5, 2.5)).add(_g4.set(0, rand(1, 2), 0)).add(a.vel), def.type === 'sniper');
+        Effects.shell(m.clone().addScaledVector(f, -0.45), new THREE.Vector3().addScaledVector(r, rand(1.5, 2.5)).add(_g4.set(0, rand(1, 2), 0)).add(a.vel), def.type === 'sniper' || def.type === 'shotgun');
       }
       if (def.type === 'sniper') this.playAt('awpbolt', a.pos, { vol: 0.5, ref: 2, delay: 0.35, maxDist: 25, net: false });
     }
@@ -354,8 +754,9 @@ class Game {
       const back = af.dot(vf) > 0.5;
       const dmg = heavy ? (back ? 180 : 65) : (back ? 90 : combo ? 25 : 40);
       const pt = eye.clone().addScaledVector(best.d, best.t);
-      this.applyDamage(v, a, dmg, back ? 'chest' : best.group === 'head' ? 'chest' : best.group, a.def.type === 'knife' ? a.def : WEAPONS.knife, best.d, pt, false, true);
-      if (v.team !== a.team || this.opts.ff) {
+      // 刀击全部位统一按护甲减伤计算（不再出现砍腿绕过防弹衣导致伤害更高的异常）
+      this.applyDamage(v, a, dmg, 'chest', a.def.type === 'knife' ? a.def : WEAPONS.knife, best.d, pt, false, true);
+      if ((this.isEnemy(a, v) || this.opts.ff) && !(v.spawnProtect > 0)) {
         this.fx('blood', pt, best.d, heavy);
         this.playAt('knife_flesh', pt, { vol: 0.8, ref: 2 });
       }
@@ -367,26 +768,45 @@ class Game {
   }
 
   // ---------------- 伤害 / 击杀 ----------------
-  applyDamage(v, att, dmg, group, def, dir, point, wall, melee) {
+  applyDamage(v, att, dmg, group, def, dir, point, wall, melee, flags) {
     // 加入者不结算伤害：只把自己的坠落伤害报给房主
     if (this.client) { if (v === this.player && group === 'fall' && v.alive) this.net.send({ t: 'fall', d: dmg }); return; }
-    if (!v.alive || this.over) return;
+    if (!v.alive || v.disconnected || this.over) return;
     const ff = this.opts.ff;
-    if (att && att !== v && att.team === v.team && !ff) return;
+    if (att && att !== v && !this.isEnemy(att, v) && !ff) return;
     if (v.spawnProtect > 0 && group !== 'fall') return;
+    // 仅限爆头词条：忽略子弹非头部伤害（刀/电击枪/手雷/燃烧弹/C4/坠落保持正常伤害）
+    if (this.mut && this.mut.hsonly && def && !melee &&
+      def.type !== 'knife' && def.type !== 'zeus' && def.type !== 'grenade' && def.type !== 'c4' &&
+      group !== 'fall' && group !== 'head') {
+      return;
+    }
+
     let d = dmg;
-    const armored = def && v.armor > 0 && group !== 'leg' && group !== 'fall' && (group !== 'head' || v.helmet);
+    const prevArmor = v.armor;
+    const armored = !!(def && v.armor > 0 && group !== 'fall' && (melee || (group !== 'leg' && (group !== 'head' || v.helmet))));
     if (armored) {
       let toH = d * (def.armorPen || 0.5), toA = (d - toH) * 0.5;
       if (toA > v.armor) { toA = v.armor; toH = d - toA * 2; }
       v.armor = Math.max(0, v.armor - toA); d = toH;
     }
     d = Math.max(1, Math.floor(d));
-    v.hp -= d;
+    // 靶场跟枪训练假人保持不死以持续统计锁定率与命中
+    const isTrackingDummy = !!(this.mode && this.mode.id === 'range' && this.mode.tracking && this.mode.tracking.active && this.mode.tracking.target === v);
+    if (isTrackingDummy) {
+      v.hp = 99999;
+    } else {
+      v.hp -= d;
+    }
+    if (prevArmor > 0 && v.armor <= 0) {
+      if (v.isPlayer) Sound.play('armor_break', { vol: 0.72 });
+      else this.playAt('armor_break', v.pos, { vol: 0.78, ref: 3, maxDist: 26 });
+    }
+    const enemyHit = !!(att && att !== v && this.isEnemy(att, v));
     if (att && att !== v) {
       v.damageBy.set(att, (v.damageBy.get(att) || 0) + d);
       v.lastAttacker = att;
-      if (att.team !== v.team) {
+      if (enemyHit) {
         att.damageDealt = (att.damageDealt || 0) + d;
         if (!att.dmgTo) att.dmgTo = new Map();
         if (!v.dmgFrom) v.dmgFrom = new Map();
@@ -403,31 +823,36 @@ class Game {
       v.flinch = Math.min(1, (v.flinch || 0) + (group === 'head' ? 0.95 : 0.62));
       if (group === 'head') v.flinchHead = 1;
       v.flinchSide = Math.random() < 0.5 ? -1 : 1;
-    }
-    if (def && def.type !== 'knife' && group !== 'fall') v.velMod = Math.min(v.velMod, group === 'leg' ? 0.62 : 0.5);
-    if (v.isPlayer || v.remote) {
+      // 消除人机不对称：受击准星上跳（aimPunch）同样作用于机器人
       v.aimPunchP += (armored ? 1.0 : 2.6) * rand(0.6, 1.1) * (def && def.type === 'sniper' ? 2 : 1);
       v.aimPunchY += rand(-1, 1) * 1.3;
     }
-    if (this.net) this.emit({ t: 'dmg', v: v.id, k: att ? att.id : 0, d, g: group, ar: armored ? 1 : 0, e: att && att !== v && v.team !== att.team ? 1 : 0, kl: v.hp <= 0 ? 1 : 0 });
+    if (def && def.type !== 'knife' && group !== 'fall') v.velMod = Math.min(v.velMod, group === 'leg' ? 0.62 : 0.5);
+    if (this.net) this.emit({ t: 'dmg', v: v.id, k: att ? att.id : 0, d, g: group, ar: armored ? 1 : 0, e: enemyHit ? 1 : 0, kl: v.hp <= 0 ? 1 : 0 });
     if (v.isPlayer) {
       this.dmgFlash = Math.min(1, this.dmgFlash + d / 60 + 0.25);
       Sound.play('hurt', { vol: 0.55 });
       if (att && att !== v) {
         const dx = att.pos.x - v.pos.x, dz = att.pos.z - v.pos.z;
-        HUD.damageFrom(-wrapAngle(yawOf(dx, dz) - v.yaw));
+        const wy = yawOf(dx, dz);
+        if (HUD.damageFromWorld) HUD.damageFromWorld(wy);
+        else HUD.damageFrom(-wrapAngle(wy - v.yaw));
       }
       if (group === 'head') Sound.play(v.helmet && armored ? 'hs_helmet' : 'hs_flesh', { vol: 0.4 });
     }
-    if (att && att.isPlayer && att !== v && v.team !== att.team) {
-      if (group === 'head') {
-        Sound.play(armored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 });
-        Sound.play('hs_dink', { vol: 0.56 });
-      } else Sound.play('hit_body', { vol: 0.62 });
-      HUD.hitmarker(v.hp <= 0, group === 'head');
+    if (att && att.isPlayer && enemyHit) {
+      const isHs = group === 'head', isKill = v.hp <= 0;
+      const playHitSnd = () => {
+        if (isHs) {
+          Sound.play(armored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 });
+          Sound.play('hs_dink', { vol: 0.56 });
+        } else Sound.play('hit_body', { vol: 0.62 });
+      };
+      if (HUD.batchHitmarker) HUD.batchHitmarker(isHs, isKill, playHitSnd);
+      else { playHitSnd(); HUD.hitmarker(isKill, isHs); }
     }
     if (v.brain) v.brain.onDamaged(att);
-    if (v.hp <= 0) this.kill(v, att, def, group === 'head', dir, wall, group, melee);
+    if (v.hp <= 0) this.kill(v, att, def, group === 'head', dir, wall, group, melee, flags);
   }
 
   getCombatSummary(a = this.player) {
@@ -451,21 +876,77 @@ class Game {
     return { given: toList(a.dmgTo), taken: toList(a.dmgFrom) };
   }
 
-  kill(v, att, def, hs, dir, wall, group, melee) {
+  kill(v, att, def, hs, dir, wall, group, melee, flags) {
     v.alive = false; v.hp = 0; v.deaths++;
-    v.sliding = false; v.planting = false; v.defusing = false; v.scoped = 0; v.reloading = false;
+    v.sliding = false; v.planting = false; v.plantT = 0; v.defusing = false; v.defuseT = 0; v.scoped = 0; v.reloading = false;
     const md = this.mode;
     const isMelee = !!melee || !!(def && def.type === 'knife');
+    const enemyKill = !!(att && att !== v && this.isEnemy(att, v));
     if (att && att !== v) {
-      if (att.team !== v.team) {
+      if (enemyKill) {
         att.kills++; att.roundKills++;
         if (hs) att.headshots = (att.headshots || 0) + 1;
+        if (!att.weaponKills) att.weaponKills = {};
+        if (def && def.id) att.weaponKills[def.id] = (att.weaponKills[def.id] || 0) + 1;
         if (!md.infiniteMoney) { const rw = (def && def.killReward) || 300; att.money = Math.min(16000, att.money + rw); if (att.isPlayer) HUD.moneyFlash(); }
       } else att.kills--;
     }
-    for (const [o, dd] of v.damageBy) if (o !== att && dd >= 41 && o.team !== v.team) o.assists++;
-    HUD.killfeed({ killer: att && att !== v ? att : null, victim: v, weapon: def ? def.name : '坠落', hs, wallbang: wall, mine: (att && att.isPlayer) || v.isPlayer });
-    if (att && att.isPlayer && att !== v && v.team !== att.team) {
+    // 伤害助攻（>=41）与闪光助攻（3.5s 内有效致盲）
+    let dmgAssister = null, maxAssistDmg = 40;
+    for (const [o, dd] of v.damageBy) {
+      if (o !== att && o !== v && dd >= 41 && this.isEnemy(o, v)) {
+        o.assists++;
+        if (dd > maxAssistDmg) { maxAssistDmg = dd; dmgAssister = o; }
+      }
+    }
+    let flashAssister = null;
+    if (v.lastFlashedBy && v.lastFlashedBy !== att && v.lastFlashedBy !== v && this.isEnemy(v.lastFlashedBy, v)) {
+      const fAge = this.time - (v.lastFlashTime != null ? v.lastFlashTime : -99);
+      const wasStillBlind = v.isPlayer ? this.flashAmt > 0.25 : (v.blind || 0) > 0.25;
+      if (fAge <= 3.5 && (wasStillBlind || fAge <= 2.2)) {
+        flashAssister = v.lastFlashedBy;
+      }
+    }
+    let assister = dmgAssister;
+    let flashAssist = false;
+    if (flashAssister) {
+      if (!assister) {
+        assister = flashAssister;
+        flashAssist = true;
+        flashAssister.assists++;
+      } else if (assister === flashAssister) {
+        flashAssist = true;
+      }
+    }
+
+    // 记录队友阵亡到黑板供 CT 动态转点
+    if (this.blackboard && this.blackboard[v.team] && md.id !== 'ffa') {
+      this.blackboard[v.team].deaths.push({ pos: v.pos.clone(), site: this._inferSite(v.pos), t: this.time });
+    }
+
+    const f = flags || {};
+    const wb = !!(wall || f.wall);
+    const kfSmoke = !!f.smoke;
+    const kfNoscope = !!f.noscope;
+    const kfAir = !!f.air;
+    const kfBlind = !!f.blind;
+
+    HUD.killfeed({
+      killer: att && att !== v ? att : null,
+      victim: v,
+      weapon: def ? def.name : '坠落',
+      hs,
+      wall: wb,
+      wallbang: wb,
+      smoke: kfSmoke,
+      noscope: kfNoscope,
+      air: kfAir,
+      blind: kfBlind,
+      assister,
+      flashAssist,
+      mine: (att && att.isPlayer) || v.isPlayer || (assister && assister.isPlayer),
+    });
+    if (att && att.isPlayer && enemyKill) {
       const streakRate = 1 + Math.min(4, Math.max(0, (att.roundKills || 1) - 1)) * 0.075;
       Sound.play(hs ? 'kill_hs' : 'kill_confirm', { vol: hs ? 0.64 : 0.56, rate: streakRate });
       this.killPulse = Math.max(this.killPulse, hs ? 1.0 : 0.68);
@@ -475,7 +956,14 @@ class Game {
       if (st && md.phase === 'live' && !this.over) HUD.center(st[0], 'win-' + att.team.toLowerCase(), 1.8, st[1]);
     }
     // 先广播：加入者要在武器掉落之前用同一个姿态生成布娃娃
-    if (this.net) this.emit({ t: 'kill', v: v.id, k: att ? att.id : 0, w: def ? def.name : '坠落', wid: def && def.id ? def.id : '', hs: hs ? 1 : 0, wb: wall ? 1 : 0, dir: dir ? nv(dir) : null, g: group });
+    if (this.net) {
+      this.emit({
+        t: 'kill', v: v.id, k: att ? att.id : 0, w: def ? def.name : '坠落', wid: def && def.id ? def.id : '',
+        hs: hs ? 1 : 0, wb: wb ? 1 : 0, smk: kfSmoke ? 1 : 0, ns: kfNoscope ? 1 : 0, air: kfAir ? 1 : 0, bld: kfBlind ? 1 : 0,
+        as: assister ? assister.id : 0, fa: flashAssist ? 1 : 0,
+        dir: dir ? _nv(dir) : null, g: group,
+      });
+    }
     // 掉落
     if (v.inv.primary) v.lastPrimary = v.inv.primary.id;
     const drop = v.inv.primary || v.inv.secondary;
@@ -483,10 +971,10 @@ class Game {
     if (v.inv.c4) { v.inv.c4 = false; md.dropBomb && md.dropBomb(v); }
     this.makeRagdoll(v, dir, group, hs);
     if (v.brain) v.brain.reset();
-    if (v.isPlayer) this.playerDied(att && att !== v ? att : null, def ? def.name : '', hs, wall);
+    if (v.isPlayer) this.playerDied(att && att !== v ? att : null, def ? def.name : '', hs, wb);
     md.onKill(v, att, hs, isMelee);
   }
-  // 布娃娃（房主和加入者共用）
+  // 布娃娃（房主和加入者共用，统一低重力参数）
   makeRagdoll(v, dir, group, hs) {
     const h = v.model;
     if (!h || h.ragdoll) return;
@@ -495,7 +983,8 @@ class Game {
     const imp = (dir ? dir.clone() : new THREE.Vector3()).multiplyScalar(group === 'head' ? 5.2 : 3.6 + Math.random() * 1.2).add(_g1.set(0, 1.0, 0));
     if (group === 'fall') imp.set(0, 0, 0);
     h.root.visible = true;
-    h.ragdoll = new Ragdoll(h, this.scene, this.world, v.vel, imp, group);
+    const rGrav = -PHYS.gravity * ((this.opts && this.opts.lowGrav) ? 0.48 : 1);
+    h.ragdoll = new Ragdoll(h, this.scene, this.world, v.vel, imp, group, rGrav);
     this.ragdolls.push(h.ragdoll);
     if (this.ragdolls.length > 14) { const r = this.ragdolls.shift(); r.dispose(); }
     if (hs || Math.random() < 0.4) this.later(1.2, () => { if (!v.alive && h.ragdoll) Effects.bloodPool(h.ragdoll.p[1]); });
@@ -518,7 +1007,6 @@ class Game {
   playerDied(killer, wname, hs, wall) {
     const v = this.player;
     this.deathT = 0; this.killer = killer;
-    // 死亡视角：从自己眼睛位置拉到尸体后上方，鼠标可自由环绕（不再自动锁定击杀者）
     this.deathYaw = v.yaw; this.deathPitch = -0.42; this.deathEye = v.eyePos(new THREE.Vector3()); this.deathQuat = this.camera.quaternion.clone();
     this.deathHeader = {
       killerName: killer ? killer.name : '',
@@ -534,17 +1022,22 @@ class Game {
   }
 
   // ---------------- 掉落物 ----------------
-  dropWeapon(a, inst, isC4) {
+  dropWeapon(a, inst, isC4, dirOverride) {
     const skId = (!isC4 && a.skinOf) ? a.skinOf(inst.id) : 'default';
     const mdl = Models.thirdPerson(isC4 ? 'c4' : inst.id, skId);
     this.scene.add(mdl.group);
-    const eye = a.eyePos(new THREE.Vector3()), f = a.forward(new THREE.Vector3());
-    const d = { inst, c4: !!isC4, mesh: mdl.group, pos: eye.clone().addScaledVector(f, 0.35).add(_g1.set(0, -0.35, 0)),
-      vel: f.multiplyScalar(a.alive ? 4.2 : 0.8).add(a.vel), ry: Math.random() * 6.28, spin: rand(4, 9), rest: false, t: 0, owner: a };
+    const eye = a.eyePos(new THREE.Vector3());
+    const f = dirOverride ? dirOverride.clone().normalize() : a.forward(new THREE.Vector3());
+    const d = {
+      inst, skinId: skId, c4: !!isC4, mesh: mdl.group,
+      pos: eye.clone().addScaledVector(f, 0.35).add(_g1.set(0, -0.35, 0)),
+      vel: f.multiplyScalar(a.alive ? (dirOverride ? 5.2 : 4.2) : 0.8).add(a.vel),
+      ry: Math.random() * 6.28, spin: rand(4, 9), rest: false, t: 0, owner: a,
+    };
     if (this.world.pointSolid(d.pos.x, d.pos.y, d.pos.z)) d.pos.copy(a.pos).add(_g1.set(0, 0.5, 0));
     d.nid = this._dropSeq = (this._dropSeq || 0) + 1;
     this.drops.push(d);
-    this.emit({ t: 'drop', n: d.nid, w: isC4 ? 'c4' : inst.id, sk: isC4 || typeof Skins === 'undefined' ? 0 : Skins.indexOf(skId), c4: isC4 ? 1 : 0, p: nv(d.pos), v: nv(d.vel), ry: r3(d.ry), sp: r3(d.spin) });
+    this.emit({ t: 'drop', n: d.nid, w: isC4 ? 'c4' : inst.id, sk: isC4 || typeof Skins === 'undefined' ? 0 : Skins.indexOf(skId), c4: isC4 ? 1 : 0, p: _nv(d.pos), v: _nv(d.vel), ry: _r3(d.ry), sp: _r3(d.spin) });
     if (this.drops.length > 22) { const i = this.drops.findIndex((x) => !x.c4); if (i >= 0) this.removeDrop(i); }
     return d;
   }
@@ -556,12 +1049,27 @@ class Game {
     else return;
     a.weapon = null; a.switchTo(a.bestSlot());
   }
+  hasSwappableDropNear(a) {
+    if (!a || !a.alive) return null;
+    let best = null, bd = 1.21;
+    for (const d of this.drops) {
+      if (d.c4 || !d.inst) continue;
+      if (d.owner === a && d.t < 2.5) continue;
+      const dx = d.pos.x - a.pos.x, dz = d.pos.z - a.pos.z, d2 = dx * dx + dz * dz;
+      if (d2 > bd || Math.abs(d.pos.y - a.pos.y - 0.3) > 1.2) continue;
+      const def = d.inst.def;
+      const has = def.slot === 1 ? a.inv.primary : a.inv.secondary;
+      if (has && has.id !== def.id) { bd = d2; best = d; }
+    }
+    return best;
+  }
   updateDrops(dt) {
+    const gMul = (this.opts && this.opts.lowGrav) ? 0.48 : 1;
     for (let i = this.drops.length - 1; i >= 0; i--) {
       const d = this.drops[i];
       d.t += dt;
       if (!d.rest) {
-        d.vel.y -= 15 * dt;
+        d.vel.y -= 15 * gMul * dt;
         d.pos.addScaledVector(d.vel, dt);
         const top = this.world.surfaceTop(d.pos.x, d.pos.z, d.pos.y + 0.4);
         if (d.pos.y < top + 0.04) { d.pos.y = top + 0.04; d.vel.set(0, 0, 0); d.rest = true; }
@@ -575,7 +1083,7 @@ class Game {
     // 拾取（只在房主 / 单机结算）
     if (this.client) return;
     for (const a of this.actors) {
-      if (!a.alive || a.mirror) continue;
+      if (!a.alive || a.mirror || a.disconnected) continue;
       for (let i = this.drops.length - 1; i >= 0; i--) {
         const d = this.drops[i];
         if (d.owner === a && d.t < 2.5) continue;
@@ -585,7 +1093,12 @@ class Game {
           if (a.team === 'T' && this.mode.pickupBomb) { this.mode.pickupBomb(a); this.removeDrop(i); }
           continue;
         }
-        const def = d.inst.def, has = def.slot === 1 ? a.inv.primary : a.inv.secondary;
+        const def = d.inst.def;
+        // 词条禁拾武器约束
+        if (this.mut.pistol && def.slot === 1) continue;
+        if (this.mut.sniper && def.slot === 1 && def.id !== 'awp' && def.id !== 'ssg08') continue;
+        if (this.mut.scout && def.slot === 1 && def.id !== 'ssg08') continue;
+        const has = def.slot === 1 ? a.inv.primary : a.inv.secondary;
         if (!has) { this.take(a, d, i); continue; }
         if ((a.isPlayer || a.remote) && a.cmd.usePressed) {
           const cur = def.slot === 1 ? a.inv.primary : a.inv.secondary;
@@ -613,20 +1126,31 @@ class Game {
     this.drops.splice(i, 1);
   }
 
-  // ---------------- 投掷物 & 燃烧弹火焰 & 战术标点 ----------------
+  // ---------------- 投掷物 / 火焰 / 诱饵弹 / 战术标点 / 无线电 ----------------
   spawnGrenade(id, pos, vel, owner) {
-    this.emit({ t: 'nade', id, p: nv(pos), v: nv(vel), a: owner.id });
+    this.emit({ t: 'nade', id, p: _nv(pos), v: _nv(vel), a: owner ? owner.id : 0 });
     const mdl = Models.thirdPerson(id);
     this.scene.add(mdl.group);
-    this.grenades.push({ id, pos: pos.clone(), vel: vel.clone(), owner, t: 0, mesh: mdl.group, rest: false, shatter: false, still: 0, spin: new THREE.Vector3(rand(-12, 12), rand(-12, 12), rand(-12, 12)), done: false });
+    let fakeWeapon = 'ak47';
+    if (id === 'decoy' && owner) {
+      fakeWeapon = (owner.inv && owner.inv.primary && owner.inv.primary.id)
+        || (owner.inv && owner.inv.secondary && owner.inv.secondary.id)
+        || (owner.team === 'T' ? 'ak47' : 'm4a4');
+    }
+    this.grenades.push({
+      id, pos: pos.clone(), vel: vel.clone(), owner, fakeWeapon,
+      t: 0, mesh: mdl.group, rest: false, shatter: false, still: 0,
+      spin: new THREE.Vector3(rand(-12, 12), rand(-12, 12), rand(-12, 12)), done: false,
+    });
   }
   updateGrenades(dt) {
     const W = this.world;
+    const gMul = (this.opts && this.opts.lowGrav) ? 0.48 : 1;
     for (let i = this.grenades.length - 1; i >= 0; i--) {
       const g = this.grenades[i];
       g.t += dt;
       if (!g.rest) {
-        g.vel.y -= 0.4 * PHYS.gravity * dt;
+        g.vel.y -= 0.4 * PHYS.gravity * gMul * dt;
         let remaining = dt;
         for (let k = 0; k < 3 && remaining > 0; k++) {
           const sp = g.vel.length(); if (sp < 1e-4) break;
@@ -643,23 +1167,31 @@ class Game {
           const vn = g.vel.dot(n);
           g.vel.addScaledVector(n, -1.45 * vn);
           g.vel.multiplyScalar(0.72);
-          if (Math.abs(vn) > 1.5) this.playAt('bounce', g.pos, { vol: clamp(Math.abs(vn) / 10, 0.1, 0.6), ref: 2, rate: 1.0, maxDist: 30, net: false });
+          if (Math.abs(vn) > 1.5) this.playAt(g.id === 'decoy' ? 'decoy' : 'bounce', g.pos, { vol: clamp(Math.abs(vn) / 10, 0.1, 0.6), ref: 2, rate: 1.0, maxDist: 30, net: false });
           if (n.y > 0.7 && g.vel.length() < 0.6) { g.rest = true; g.vel.set(0, 0, 0); break; }
           g.spin.multiplyScalar(0.6);
         }
-        g.mesh.rotation.x += g.spin.x * dt; g.mesh.rotation.y += g.spin.y * dt; g.mesh.rotation.z += g.spin.z * dt;
+        if (g.mesh && g.spin) { g.mesh.rotation.x += g.spin.x * dt; g.mesh.rotation.y += g.spin.y * dt; g.mesh.rotation.z += g.spin.z * dt; }
         if (W.pointSolid(g.pos.x, g.pos.y, g.pos.z)) { const top = W.surfaceTop(g.pos.x, g.pos.z, g.pos.y + 0.5); if (isFinite(top)) g.pos.y = top + 0.04; }
       }
-      g.mesh.position.copy(g.pos);
+      if (g.mesh) g.mesh.position.copy(g.pos);
       if (g.rest) g.still += dt;
       let det = false;
       if (g.id === 'molotov') {
-        if (g.shatter || g.t >= 2.2) {
-          if (!g.shatter) {
-            const top = W.surfaceTop(g.pos.x, g.pos.z, g.pos.y + 0.5);
-            if (isFinite(top) && top <= g.pos.y + 0.25) g.pos.y = top + 0.04;
-          }
+        if (g.shatter) {
           det = true;
+        } else if (g.t >= 2.2) {
+          // 空中超时：仅距离实心地面 <= 0.9m 才点燃，否则空中熄灭雾化（禁止瞬移 10m 落地起火）
+          const top = W.surfaceTop(g.pos.x, g.pos.z, g.pos.y + 0.35);
+          if (isFinite(top) && g.pos.y - top >= -0.25 && g.pos.y - top <= 0.9) {
+            g.pos.y = top + 0.04;
+            det = true;
+          } else {
+            g.done = true;
+            if (g.mesh) g.mesh.visible = false;
+            if (Effects.steamPuff) Effects.steamPuff(g.pos, 1.2);
+            this.playAt('fire_extinguish', g.pos, { vol: 0.6, ref: 4, maxDist: 25, net: false });
+          }
         }
       } else if (g.id === 'he' || g.id === 'flash') {
         det = g.t >= 1.6;
@@ -667,70 +1199,201 @@ class Game {
         det = (g.rest && g.still > 0.6) || g.t > 4;
       }
       if (det && !g.done) { g.done = true; this.detonate(g); }
-      if (g.done && (g.id !== 'smoke' || g.t > 4.5)) { this.scene.remove(g.mesh); disposeObj(g.mesh); this.grenades.splice(i, 1); }
+      const keepMesh = (g.id === 'smoke' && g.t <= 4.5) || (g.id === 'decoy' && this.client && g.t <= 16.5);
+      if (g.done && !keepMesh) {
+        if (g.mesh) { this.scene.remove(g.mesh); disposeObj(g.mesh); }
+        this.grenades.splice(i, 1);
+      }
     }
   }
   detonate(g) {
     const p = g.pos;
     if (g.id === 'he') {
-      g.mesh.visible = false;
+      if (g.mesh) g.mesh.visible = false;
       Effects.explosion(p);
       this.playAt('explode', p, { vol: 1.6, ref: 10, roll: 0.8, rev: 0.6, net: false });
       for (const a of this.actors) {
-        if (!a.alive) continue;
-        const c = _g2.set(a.pos.x, a.pos.y + 0.9, a.pos.z);
-        const d = c.distanceTo(p);
+        if (!a.alive || a.disconnected) continue;
+        // 双射线腰部 + 胸部检测，避免小台阶/路沿吞掉 100% 近距离 HE 伤害
+        const cWaist = _g2.set(a.pos.x, a.pos.y + 0.65, a.pos.z);
+        const cChest = _g3.set(a.pos.x, a.pos.y + 1.25, a.pos.z);
+        const d = Math.min(cWaist.distanceTo(p), cChest.distanceTo(p));
         if (d > 9.5) continue;
-        if (!this.world.clear(p.x, p.y + 0.15, p.z, c.x, c.y, c.z)) continue;
+        const clearW = this.world.clear(p.x, p.y + 0.15, p.z, cWaist.x, cWaist.y, cWaist.z);
+        const clearC = clearW || this.world.clear(p.x, p.y + 0.15, p.z, cChest.x, cChest.y, cChest.z);
+        if (!clearC) continue;
         const dmg = 98 * Math.pow(1 - d / 9.5, 1.4);
-        if (a !== g.owner && a.team === g.owner.team && !this.opts.ff) continue;
-        this.applyDamage(a, g.owner, a === g.owner ? dmg * 0.6 : dmg, 'chest', { id: 'he', armorPen: 0.5, type: 'grenade', name: '高爆手雷', killReward: 300 }, _g3.subVectors(c, p).normalize(), c, false);
+        if (g.owner && a !== g.owner && !this.isEnemy(g.owner, a) && !this.opts.ff) continue;
+        const hitPos = clearW ? cWaist : cChest;
+        this.applyDamage(a, g.owner, a === g.owner ? dmg * 0.6 : dmg, 'chest', { id: 'he', armorPen: 0.5, type: 'grenade', name: '高爆手雷', killReward: 300 }, _g4.subVectors(hitPos, p).normalize(), hitPos, false);
       }
       const dc = this.camera.position.distanceTo(p);
       this.shake = Math.max(this.shake, clamp(1.5 - dc / 14, 0, 1.2));
       if (dc < 8) Sound.deafen(clamp(1 - dc / 8, 0.2, 0.7), 1.2);
       this.noise(g.owner, p, 40);
     } else if (g.id === 'flash') {
-      g.mesh.visible = false;
+      if (g.mesh) g.mesh.visible = false;
       Effects.flashPop(p);
       this.playAt('flashbang', p, { vol: 1.4, ref: 8, roll: 0.8, rev: 0.5, net: false });
       for (const a of this.actors) {
-        if (!a.alive) continue;
+        if (!a.alive || a.disconnected) continue;
         const eye = a.eyePos(_g2), d = eye.distanceTo(p);
         if (d > 32 || !this.world.clear(p.x, p.y + 0.1, p.z, eye.x, eye.y, eye.z) || Effects.smokeBlocks(p, eye)) continue;
         const f = a.forward(_g3), dir = _g4.subVectors(p, eye).normalize();
         const dot = f.dot(dir);
-        const ang = dot > 0.6 ? 1 : dot > 0 ? 0.55 + dot * 0.75 : dot > -0.4 ? 0.3 : 0.12;
+        const ang = dot > 0.6 ? 1 : dot > 0 ? 0.55 + dot * 0.75 : dot > -0.2 ? 0.36 + (dot + 0.2) * 0.95 : clamp(0.12 + (dot + 1.0) * 0.25, 0.12, 0.32);
         const dist = clamp(1.15 - d / 30, 0, 1);
         const dur = 4.6 * ang * dist;
         if (dur < 0.25) continue;
+        // 记录闪光助攻来源
+        if (g.owner && a !== g.owner && this.isEnemy(g.owner, a) && dur >= 0.85) {
+          a.lastFlashedBy = g.owner;
+          a.lastFlashTime = this.time;
+        }
         if (a.isPlayer) {
-          this.flashHold = Math.max(this.flashHold, dur * 0.55); this.flashAmt = 1;
-          Sound.deafen(clamp(ang * dist, 0.3, 1), dur);
-        } else a.blind = Math.max(a.blind, dur);
+          // 180° 背身防闪按 ang 等比缩放遮罩强度，不再固定 1.0 全白
+          const peakAmt = dot < -0.2 ? clamp(ang * dist * 1.45, 0.18, 0.55) : clamp(0.55 + ang * dist * 0.65, 0.55, 1.0);
+          this.flashHold = Math.max(this.flashHold, dot < -0.2 ? dur * 0.22 : dur * 0.55);
+          this.flashAmt = Math.max(this.flashAmt, peakAmt);
+          Sound.deafen(clamp(ang * dist, 0.15, 1), dur);
+        } else {
+          a.blind = Math.max(a.blind, dur);
+          a.blindMax = Math.max(a.blindMax || 0, dur);
+        }
       }
     } else if (g.id === 'smoke') {
       Effects.smoke(p);
       this.playAt('smokepop', p, { vol: 1.0, ref: 4, net: false });
       if (!this.client) this.extinguishFiresAt(p, 4.4);
     } else if (g.id === 'molotov') {
-      g.mesh.visible = false;
+      if (g.mesh) g.mesh.visible = false;
       if (!this.client) this.spawnFire(p, g.owner);
+    } else if (g.id === 'decoy') {
+      this.playAt('decoy', p, { vol: 0.85, ref: 4, maxDist: 28, net: false });
+      if (!this.client) {
+        const mesh = g.mesh;
+        g.mesh = null; // 移交模型给 decoys 生命周期管理
+        this.decoys.push({
+          pos: p.clone(),
+          mesh,
+          owner: g.owner,
+          team: g.owner ? g.owner.team : 'T',
+          weaponId: g.fakeWeapon || 'ak47',
+          t: 0,
+          life: 15.0,
+          nextShotT: rand(0.45, 0.95),
+          burstLeft: 0,
+          burstTimer: 0,
+          lastBlipT: -99,
+        });
+      }
     }
   }
+
+  addDecoyBlip(pos, team) {
+    if (!pos) return;
+    this.decoyBlips.push({ pos: pos.clone(), team: team || 'T', t: this.time });
+    if (this.decoyBlips.length > 16) this.decoyBlips.shift();
+  }
+  updateDecoys(dt) {
+    for (let i = this.decoyBlips.length - 1; i >= 0; i--) {
+      if (this.time - this.decoyBlips[i].t > 0.85) this.decoyBlips.splice(i, 1);
+    }
+    if (this.client) return;
+    for (let i = this.decoys.length - 1; i >= 0; i--) {
+      const d = this.decoys[i];
+      d.t += dt;
+      if (d.t >= d.life) {
+        // 15s 结束后微小爆鸣（最高 5 点伤害）
+        Effects.impact(d.pos, _g1.set(0, 1, 0), 'metal', _g2.set(0, -1, 0), true);
+        this.playAt('decoy', d.pos, { vol: 1.0, ref: 6, maxDist: 32 });
+        const decoyDef = { id: 'decoy', armorPen: 0.5, type: 'grenade', name: '诱饵弹', killReward: 300 };
+        for (const a of this.actors) {
+          if (!a.alive || a.disconnected) continue;
+          const dist = a.pos.distanceTo(d.pos);
+          if (dist <= 3.2) {
+            const dmg = Math.max(1, Math.round(5 * (1 - dist / 3.2)));
+            this.applyDamage(a, d.owner, dmg, 'chest', decoyDef, _g3.subVectors(a.pos, d.pos).normalize(), a.pos, false);
+          }
+        }
+        if (d.mesh) { this.scene.remove(d.mesh); disposeObj(d.mesh); }
+        this.decoys.splice(i, 1);
+        continue;
+      }
+      const def = WEAPONS[d.weaponId] || WEAPONS.ak47;
+      if (d.burstLeft > 0) {
+        d.burstTimer -= dt;
+        if (d.burstTimer <= 0) {
+          d.burstLeft--;
+          d.burstTimer = Math.max(0.08, def.cycle || 0.1);
+          this._emitDecoyShot(d, def);
+        }
+      } else {
+        d.nextShotT -= dt;
+        if (d.nextShotT <= 0) {
+          d.nextShotT = rand(1.2, 2.2);
+          d.burstLeft = def.auto ? randi(1, 3) : 0;
+          d.burstTimer = Math.max(0.08, def.cycle || 0.1);
+          this._emitDecoyShot(d, def);
+        }
+      }
+    }
+  }
+  _emitDecoyShot(d, def) {
+    this.playAt('shot_' + def.sound, d.pos, { vol: (def.vol || 0.9) * 1.15, ref: def.suppressed ? 3 : 6, roll: 0.9, rev: 0.35, net: false });
+    if (!def.suppressed) Effects.muzzle(_g1.copy(d.pos).add(_g2.set(0, 0.15, 0)), 0.65);
+    d.lastBlipT = this.time;
+    this.addDecoyBlip(d.pos, d.team);
+    this.noise(d.owner || { team: d.team }, d.pos, 55);
+    this.emit({ t: 'decoy', p: _nv(d.pos), w: d.weaponId, team: d.team });
+  }
+  _drawDecoyRadarOverlay(a) {
+    if (!this.decoyBlips.length || typeof $ !== 'function') return;
+    const radarEl = $('radar');
+    if (!radarEl || !radarEl.getContext || !this.map) return;
+    const isFFA = this.mode && this.mode.id === 'ffa';
+    const active = this.decoyBlips.filter((b) => (this.time - b.t < 0.75) && (isFFA || b.team !== this.player.team));
+    if (!active.length) return;
+    // 先重绘一帧雷达底图确保零残影，再叠加伪装红点
+    if (typeof HUD !== 'undefined' && HUD.drawRadar) HUD.drawRadar(this, a);
+    const c = radarEl.getContext('2d');
+    const HALF = 200;
+    const S = Settings.data || {};
+    const zoom = clamp(Number(S.radarZoom) || 1.0, 0.65, 1.6);
+    const northLock = !!S.radarNorthLock;
+    const ppm = (200 / 34) * zoom;
+    const yaw = a.yaw || 0, rot = northLock ? 0 : yaw;
+    const px = a.renderPos.x, pz = a.renderPos.z;
+    const cs = Math.cos(rot), sn = Math.sin(rot);
+    const pal = (typeof CB_PALETTES !== 'undefined' && CB_PALETTES[S.colorblind]) || { enemy: '#ff4a3d' };
+    c.save();
+    for (const b of active) {
+      const rx = b.pos.x - px, rz = b.pos.z - pz;
+      let sx = HALF + (rx * cs - rz * sn) * ppm;
+      let sy = HALF + (rx * sn + rz * cs) * ppm;
+      const dx = sx - HALF, dy = sy - HALF, dd = Math.hypot(dx, dy);
+      const clamped = dd > 190;
+      if (clamped) { sx = HALF + (dx / dd) * 190; sy = HALF + (dy / dd) * 190; }
+      c.beginPath(); c.arc(sx, sy, clamped ? 5.5 : 7.2, 0, Math.PI * 2);
+      c.fillStyle = pal.enemy; c.fill();
+      c.lineWidth = 2; c.strokeStyle = 'rgba(0,0,0,0.75)'; c.stroke();
+    }
+    c.restore();
+  }
+
   spawnFire(p, owner) {
     const pos = p.clone();
     // 落入已展开的烟雾弹内时直接熄灭
     if (Effects.smokes && Effects.smokes.some((s) => s.r > 1.5 && Math.hypot(s.pos.x - pos.x, s.pos.z - pos.z) < s.r + 0.6 && Math.abs(s.pos.y - pos.y) < 2.5)) {
       if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
       this.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
-      this.emit({ t: 'ext', p: nv(pos), f: 1 });
+      this.emit({ t: 'ext', p: _nv(pos), f: 1 });
       return;
     }
     this.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
     if (Effects.fire) Effects.fire(pos, 7.5, 3.3);
     this.fires.push({ pos, r: 3.3, t: 0, life: 7.5, tickT: 0, crackleT: 0.4, owner });
-    this.emit({ t: 'fire', p: nv(pos) });
+    this.emit({ t: 'fire', p: _nv(pos) });
     this.noise(owner || this.player, pos, 32);
   }
   extinguishFiresAt(p, radius = 4.4) {
@@ -745,7 +1408,7 @@ class Game {
     const fxExt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(p, radius) : 0;
     if (ext > 0 || fxExt > 0) {
       this.playAt('fire_extinguish', p, { vol: 1.15, ref: 6, roll: 0.9, rev: 0.25, net: false });
-      this.emit({ t: 'ext', p: nv(p) });
+      this.emit({ t: 'ext', p: _nv(p) });
     }
     return ext + fxExt;
   }
@@ -765,10 +1428,12 @@ class Game {
         f.tickT -= 0.25;
         const dmg = lerp(32, 56, clamp(f.t / 3, 0, 1)) * 0.25;
         for (const a of this.actors) {
-          if (!a.alive) continue;
+          if (!a.alive || a.disconnected) continue;
           const dx = a.pos.x - f.pos.x, dz = a.pos.z - f.pos.z;
           if (dx * dx + dz * dz > f.r * f.r) continue;
           if (Math.abs(a.pos.y - f.pos.y) >= 1.8) continue;
+          // 隔墙不灼烧（world.clear LOS 校验）
+          if (!this.world.clear(f.pos.x, f.pos.y + 0.35, f.pos.z, a.pos.x, a.pos.y + 0.5, a.pos.z)) continue;
           const dir = _g3.set(dx, 0.5, dz).normalize();
           this.applyDamage(a, f.owner, a === f.owner ? dmg * 0.75 : dmg, 'chest', fireDef, dir, a.pos, false);
         }
@@ -779,26 +1444,28 @@ class Game {
     const P = this.player;
     if (!P.alive) return;
     if (this.client) {
-      if (this.time - (P._lastPingT || -9) < 0.6) return;
+      if (this.time - (P._lastPingT != null ? P._lastPingT : -9) < 0.6) return;
       P._lastPingT = this.time;
       const eye = P.eyePos(_g1), dir = P.forward(_g2);
-      this.net.send({ t: 'ping', o: nv(eye), d: nv(dir) });
+      this.net.send({ t: 'ping', o: _nv(eye), d: _nv(dir) });
       return;
     }
     this.placePing(P);
   }
   placePing(a, eyeOpt, dirOpt) {
-    if (!a || !a.alive) return null;
-    if (this.time - (a._lastPingT || -9) < 0.6) return null;
+    if (!a || !a.alive || a.disconnected) return null;
+    if (this.time - (a._lastPingT != null ? a._lastPingT : -9) < 0.6) return null;
     a._lastPingT = this.time;
-    const eye = eyeOpt ? eyeOpt.clone() : a.eyePos(new THREE.Vector3());
-    const dir = dirOpt ? dirOpt.clone().normalize() : a.forward(new THREE.Vector3());
+    const realEye = a.eyePos(new THREE.Vector3());
+    // 校验远端标点起点：偏离真实眼位 > 1.2m 时强制回退真实眼位（防穿墙标点）
+    const eye = (eyeOpt && eyeOpt.distanceTo(realEye) <= 1.2) ? eyeOpt.clone() : realEye;
+    const dir = (dirOpt && dirOpt.lengthSq() > 1e-6) ? dirOpt.clone().normalize() : a.forward(new THREE.Vector3());
     const maxD = 120;
     const wh = this.world.raycast(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, maxD, {});
     const lim = wh ? wh.t : maxD;
     const ah = this.rayActors(eye.x, eye.y, eye.z, dir, lim, new Set([a]));
     let hitPt, danger = false;
-    if (ah && ah.actor && ah.actor.team !== a.team && !Effects.smokeBlocks(eye, _g1.copy(eye).addScaledVector(dir, ah.t))) {
+    if (ah && ah.actor && this.isEnemy(a, ah.actor) && !Effects.smokeBlocks(eye, _g1.copy(eye).addScaledVector(dir, ah.t))) {
       danger = true;
       hitPt = eye.clone().addScaledVector(dir, ah.t);
     } else if (wh) {
@@ -810,10 +1477,10 @@ class Game {
     const label = danger ? ('发现敌人 · ' + area) : area;
     const ping = this.addPing({ pos: hitPt, team: a.team, label, danger, by: a.name });
     for (const o of this.actors) {
-      if (o.alive && o.team === a.team && o.brain && o.brain.onPing) o.brain.onPing(hitPt, danger);
+      if (o.alive && !this.isEnemy(a, o) && o.brain && o.brain.onPing) o.brain.onPing(hitPt, danger);
     }
     if (this.net && this.net.host) {
-      this.emit({ t: 'ping', p: nv(hitPt), tm: a.team === 'T' ? 1 : 0, l: label, dg: danger ? 1 : 0, by: a.name });
+      this.emit({ t: 'ping', p: _nv(hitPt), tm: a.team === 'T' ? 1 : 0, l: label, dg: danger ? 1 : 0, by: a.name });
     }
     return ping;
   }
@@ -831,29 +1498,146 @@ class Game {
     return p;
   }
 
-  // ---------------- 购买 ----------------
+  // ---------------- Phase 5B 战术无线电 ----------------
+  sendRadio(cmdId, a = this.player) {
+    if (!a || !a.alive || !Object.prototype.hasOwnProperty.call(RADIO_LABELS, cmdId)) return false;
+    if (this.time - (a._lastRadioT != null ? a._lastRadioT : -9) < 1.2) return false;
+    a._lastRadioT = this.time;
+    if (this.client && a === this.player) {
+      this.net.send({ t: 'radio', cmd: cmdId });
+      return true;
+    }
+    const label = RADIO_LABELS[cmdId];
+    const siteHint = cmdId === 'goA' ? 'A' : cmdId === 'goB' ? 'B' : this._inferSite(a.pos);
+    const viewTeam = (this.viewTarget || this.player).team;
+    if ((this.mode && this.mode.id !== 'ffa') && a.team === viewTeam) {
+      if (typeof HUD !== 'undefined' && HUD.radioToast) HUD.radioToast(a.name, a.team, label);
+      Sound.play('radio', { vol: 0.55, bus: 'ui' });
+    }
+    if (this.blackboard && this.blackboard[a.team]) {
+      const cmds = this.blackboard[a.team].radioCmds;
+      cmds.push({ cmd: cmdId, fromPos: a.pos.clone(), site: siteHint, fromId: a.id, sender: a, t: this.time });
+      if (cmds.length > 10) cmds.shift();
+    }
+    let dropFulfilled = false;
+    for (const o of this.actors) {
+      if (o === a || !o.alive || !o.brain || o.team !== a.team) continue;
+      if (cmdId === 'drop' && dropFulfilled) continue;
+      const accepted = o.brain.onRadio && o.brain.onRadio(cmdId, a.pos.clone(), siteHint, a);
+      if (cmdId === 'drop' && accepted) {
+        dropFulfilled = this._fulfillBotDrop(o, a);
+      }
+    }
+    this.emit({ t: 'radio', from: a.id, name: a.name, team: a.team, cmd: cmdId, p: _nv(a.pos) });
+    return true;
+  }
+  _fulfillBotDrop(bot, req) {
+    if (!bot || !req || !bot.alive || !req.alive || this.mut.scout) return false;
+    const md = this.mode;
+    const canBuy = !!(md && md.canBuy && md.canBuy(bot));
+    const dir = _g1.subVectors(req.pos, bot.pos);
+    dir.y = 0.25;
+    if (dir.lengthSq() < 1e-4) dir.set(0, 0.2, -1);
+    dir.normalize();
+
+    let dropId = null;
+    if (this.mut.pistol) dropId = 'deagle';
+    else if (this.mut.sniper) dropId = bot.money >= 5200 ? 'awp' : 'ssg08';
+    else dropId = bot.team === 'T' ? (bot.money >= 2700 ? 'ak47' : 'galil') : (bot.money >= 3100 ? 'm4a4' : bot.money >= 2900 ? 'm4a1s' : 'famas');
+    const def = WEAPONS[dropId];
+    if (!def) return false;
+
+    let droppedInst = null;
+    if (canBuy && (md.infiniteMoney || bot.money >= def.price)) {
+      if (!md.infiniteMoney) bot.money -= def.price;
+      droppedInst = new WeaponInst(dropId);
+    } else if (canBuy && bot.inv.primary && bot.money >= 1800) {
+      droppedInst = bot.inv.primary;
+      bot.inv.primary = null;
+      const repl = bot.team === 'T' ? 'galil' : 'famas';
+      if (WEAPONS[repl] && bot.money >= WEAPONS[repl].price) {
+        bot.money -= WEAPONS[repl].price;
+        bot.inv.primary = new WeaponInst(repl);
+      }
+    }
+    if (!droppedInst) return false;
+    this.dropWeapon(bot, droppedInst, false, dir);
+    if (bot.brain && bot.brain.dropRequest) {
+      bot.brain.dropRequest.fulfilled = true;
+      bot.brain.dropRequest.active = false;
+    }
+    const viewTeam = (this.viewTarget || this.player).team;
+    if (bot.team === viewTeam && typeof HUD !== 'undefined' && HUD.radioToast) {
+      HUD.radioToast(bot.name, bot.team, `已为你发枪：${droppedInst.def.name}`);
+    }
+    return true;
+  }
+
+  // ---------------- 词条装备 & 经济系统 ----------------
+  applyMutatorLoadout(a, opts = {}) {
+    if (!a || !this.mut) return;
+    if (this.mut.scout) {
+      a.inv.primary = new WeaponInst('ssg08');
+      a.inv.secondary = null;
+      return;
+    }
+    if (this.mut.pistol) {
+      a.inv.primary = null;
+      if (opts.freeGear) {
+        a.inv.secondary = new WeaponInst(a.isBot ? pick(['deagle', 'p250', a.team === 'T' ? 'glock' : 'usp']) : 'deagle');
+      } else if (!a.inv.secondary) {
+        a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp');
+      }
+      return;
+    }
+    if (this.mut.sniper && opts.freeGear) {
+      a.inv.primary = new WeaponInst(a.isBot ? (Math.random() < 0.65 ? 'awp' : 'ssg08') : 'awp');
+      if (!a.inv.secondary) a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp');
+    }
+  }
+
   buyState(a, id) {
     if (typeof id !== 'string') return { ok: false, own: false, price: 0 };
     const it = (Object.prototype.hasOwnProperty.call(WEAPONS, id) && WEAPONS[id]) ||
       (Object.prototype.hasOwnProperty.call(EQUIP, id) && EQUIP[id]);
     if (!it) return { ok: false, own: false, price: 0 };
     const md = this.mode;
-    const price = md.infiniteMoney ? 0 : it.price;
+    let price = md.infiniteMoney ? 0 : it.price;
+    if (id === 'helmet' && a.armor >= 100 && !a.helmet && !md.infiniteMoney) price = 350;
     let own = false, ok = a.money >= price || md.infiniteMoney;
     if (it.team && it.team !== a.team && !(md.id === 'range' && WEAPONS[id])) ok = false;
     if (WEAPONS[id]) {
       const def = WEAPONS[id];
-      if (def.type === 'grenade') {
-        const curN = a.inv.nades[id] || 0;
-        own = curN > 0;
-        if (curN >= def.max) ok = false;
-        const tot = (a.inv.nades.he || 0) + (a.inv.nades.flash || 0) + (a.inv.nades.smoke || 0) + (a.inv.nades.molotov || 0);
-        if (tot >= 4) ok = false;
+      // 词条购买限制（靶场模式不受限制）
+      if (md.id !== 'range') {
+        if (this.mut.pistol && (def.slot === 1 || def.type === 'zeus')) ok = false;
+        if (this.mut.sniper && def.slot === 1 && id !== 'awp' && id !== 'ssg08') ok = false;
+        if (this.mut.scout && def.slot === 1) ok = false;
       }
-      else { const cur = def.slot === 1 ? a.inv.primary : a.inv.secondary; own = !!cur && cur.id === id; if (own) ok = false; }
-    } else if (id === 'kevlar') { own = a.armor >= 100; if (own) ok = false; }
-    else if (id === 'helmet') { own = a.armor >= 100 && a.helmet; if (own) ok = false; if (a.armor >= 100 && !a.helmet && !md.infiniteMoney) ok = a.money >= 350; }
-    else if (id === 'defuser') { own = a.inv.defuser; if (own) ok = false; }
+      if (def.type === 'grenade') {
+        const curN = (a.inv.nades && a.inv.nades[id]) || 0;
+        own = curN > 0;
+        if (curN >= (def.max || 1)) ok = false;
+        const tot = GRENADE_ORDER.reduce((acc, k) => acc + ((a.inv.nades && a.inv.nades[k]) || 0), 0);
+        if (tot >= 4) ok = false;
+      } else if (def.type === 'zeus') {
+        own = !!a.inv.zeus;
+        if (own) ok = false;
+      } else {
+        const cur = def.slot === 1 ? a.inv.primary : a.inv.secondary;
+        own = !!cur && cur.id === id;
+        if (own) ok = false;
+      }
+    } else if (id === 'kevlar') {
+      own = a.armor >= 100;
+      if (own) ok = false;
+    } else if (id === 'helmet') {
+      own = a.armor >= 100 && a.helmet;
+      if (own) ok = false;
+    } else if (id === 'defuser') {
+      own = a.inv.defuser;
+      if (own) ok = false;
+    }
     return { ok, own, price };
   }
   buy(a, id, ui) {
@@ -862,100 +1646,264 @@ class Game {
     const st = this.buyState(a, id);
     if (!st.ok) { if (ui) Sound.play('ui_deny'); return false; }
     if (this.client) { this.net.send({ t: 'buy', id }); if (ui) Sound.play('ui_buy', { vol: 0.6 }); return true; }
-    let price = st.price;
-    if (id === 'helmet' && a.armor >= 100 && !a.helmet && !md.infiniteMoney) price = 350;
+    const price = st.price;
+    const prevArmor = a.armor, prevHelmet = a.helmet;
+    let prevId = null;
     if (!md.infiniteMoney) a.money -= price;
     if (WEAPONS[id]) {
       const def = WEAPONS[id];
-      if (def.type !== 'grenade') {
+      if (def.type !== 'grenade' && def.type !== 'zeus') {
         const cur = def.slot === 1 ? a.inv.primary : a.inv.secondary;
+        prevId = cur ? cur.id : null;
         if (cur && md.id !== 'range') this.dropWeapon(a, cur);
       }
       a.giveWeapon(id);
-      if (def.type === 'grenade' && a.isPlayer && a.slot !== 'nade') { /* 不自动切出 */ }
-    } else if (id === 'kevlar') a.armor = 100;
-    else if (id === 'helmet') { a.armor = 100; a.helmet = true; }
-    else if (id === 'defuser') a.inv.defuser = true;
+    } else if (id === 'kevlar') {
+      a.armor = 100;
+    } else if (id === 'helmet') {
+      a.armor = 100; a.helmet = true;
+    } else if (id === 'defuser') {
+      a.inv.defuser = true;
+    }
     if (ui) { Sound.play('ui_buy', { vol: 0.6 }); HUD.moneyFlash(); }
-    if (a.isPlayer && !this._rebuying) {
-      if (!this.roundPurchases) this.roundPurchases = [];
-      if (this.roundPurchases[this.roundPurchases.length - 1] !== id || (WEAPONS[id] && WEAPONS[id].type === 'grenade')) {
-        this.roundPurchases.push(id);
-      }
-      this.lastPurchases = this.roundPurchases.slice(0, 8);
+    // 按角色独立记录本回合购买栈（支持单机与联机客端冻结期退款 + F2 复购）
+    if (!a.roundPurchases) a.roundPurchases = [];
+    a.roundPurchases.push({ id, price, prevId, prevArmor, prevHelmet });
+    if (!this._rebuying) {
+      const seq = a.roundPurchases.map((x) => x.id);
+      a.lastPurchases = seq.slice(-8);
+      if (a === this.player) this.lastPurchases = a.lastPurchases.slice();
     }
     return true;
   }
-  quickBuy(a, ui) {
+  quickBuy(a = this.player, ui) {
     const md = this.mode;
-    if (!(md.canBuy && md.canBuy(a))) return false;
+    if (!a || !(md.canBuy && md.canBuy(a))) {
+      if (ui) Sound.play('ui_deny');
+      return false;
+    }
+    if (this.client && a === this.player) {
+      this.net.send({ t: 'qbuy' });
+      return true;
+    }
     let bought = false;
-    if (!a.helmet || a.armor < 100) bought = this.buy(a, 'helmet', ui) || bought;
-    const prims = a.team === 'T' ? ['ak47', 'galil', 'p90', 'nova', 'mp9'] : ['m4a4', 'm4a1s', 'famas', 'p90', 'nova', 'mp9'];
-    if (!a.inv.primary || !prims.includes(a.inv.primary.id)) {
-      for (const pid of prims) if (WEAPONS[pid] && this.buy(a, pid, ui)) { bought = true; break; }
+    // 智能护甲：已戴头盔但甲不满时只花 $650 补防弹衣，绝不浪费 $1000；满甲缺头盔自动 $350 升级头盔
+    if (!a.helmet) {
+      if (this.buy(a, 'helmet', false)) bought = true;
+      else if (a.armor < 100 && this.buy(a, 'kevlar', false)) bought = true;
+    } else if (a.armor < 100) {
+      if (this.buy(a, 'kevlar', false)) bought = true;
     }
-    if (a.team === 'CT' && !a.inv.defuser) bought = this.buy(a, 'defuser', ui) || bought;
-    for (const nd of ['he', 'flash', 'smoke', 'molotov']) if (WEAPONS[nd] && (a.inv.nades[nd] || 0) === 0 && (md.infiniteMoney || a.money >= WEAPONS[nd].price)) {
-      if (this.buy(a, nd, ui)) bought = true;
+    if (this.mut.pistol) {
+      if (!a.inv.secondary || (a.inv.secondary.id !== 'deagle' && a.inv.secondary.id !== 'p250')) {
+        if (this.buy(a, 'deagle', false) || this.buy(a, 'p250', false)) bought = true;
+      }
+    } else if (this.mut.sniper) {
+      if (!a.inv.primary || (a.inv.primary.id !== 'awp' && a.inv.primary.id !== 'ssg08')) {
+        if (this.buy(a, 'awp', false) || this.buy(a, 'ssg08', false)) bought = true;
+      }
+    } else if (!this.mut.scout) {
+      const prims = a.team === 'T' ? ['ak47', 'galil', 'p90', 'nova', 'mp9'] : ['m4a4', 'm4a1s', 'famas', 'p90', 'nova', 'mp9'];
+      if (!a.inv.primary || !prims.includes(a.inv.primary.id)) {
+        for (const pid of prims) if (WEAPONS[pid] && this.buy(a, pid, false)) { bought = true; break; }
+      }
     }
-    if (!bought && ui) Sound.play('ui_deny');
+    if (a.team === 'CT' && !a.inv.defuser && this.buy(a, 'defuser', false)) bought = true;
+    for (const nd of ['he', 'flash', 'smoke', 'molotov']) {
+      if (WEAPONS[nd] && (a.inv.nades[nd] || 0) === 0 && (md.infiniteMoney || a.money >= WEAPONS[nd].price)) {
+        if (this.buy(a, nd, false)) bought = true;
+      }
+    }
+    if (ui) {
+      Sound.play(bought ? 'ui_buy' : 'ui_deny', { vol: 0.6 });
+      if (bought) HUD.moneyFlash();
+    } else if (a.remote) {
+      a.sfx(bought ? 'ui_buy' : 'ui_deny', 0.6);
+    }
     return bought;
   }
-  rebuyLast(a, ui) {
+  rebuyLast(a = this.player, ui) {
     const md = this.mode;
-    if (!(md.canBuy && md.canBuy(a)) || !this.lastPurchases || !this.lastPurchases.length) {
+    if (!a || !(md.canBuy && md.canBuy(a))) {
       if (ui) Sound.play('ui_deny');
+      return false;
+    }
+    if (this.client && a === this.player) {
+      this.net.send({ t: 'rebuy' });
+      return true;
+    }
+    const list = (a.lastPurchases && a.lastPurchases.length) ? a.lastPurchases : (a === this.player ? this.lastPurchases : null);
+    if (!list || !list.length) {
+      if (ui) Sound.play('ui_deny');
+      else if (a.remote) a.sfx('ui_deny', 0.6);
       return false;
     }
     let bought = false;
     this._rebuying = true;
     try {
-      for (const id of this.lastPurchases) if (this.buy(a, id, false)) bought = true;
+      for (const id of list) if (this.buy(a, id, false)) bought = true;
     } finally { this._rebuying = false; }
     if (ui) { Sound.play(bought ? 'ui_buy' : 'ui_deny', { vol: 0.6 }); if (bought) HUD.moneyFlash(); }
+    else if (a.remote) a.sfx(bought ? 'ui_buy' : 'ui_deny', 0.6);
     return bought;
   }
+  refund(id, a = this.player) {
+    if (!a || !a.alive || typeof id !== 'string') return false;
+    const md = this.mode;
+    if (!(md && md.canBuy && md.canBuy(a))) return false;
+    if (this.client && a === this.player) {
+      this.net.send({ t: 'refund', id });
+      return true;
+    }
+    if (!Array.isArray(a.roundPurchases) || !a.roundPurchases.length) return false;
+    let idx = -1;
+    for (let i = a.roundPurchases.length - 1; i >= 0; i--) {
+      if (a.roundPurchases[i].id === id) { idx = i; break; }
+    }
+    if (idx < 0) return false;
+    const entry = a.roundPurchases[idx];
+    if (WEAPONS[id]) {
+      const def = WEAPONS[id];
+      if (def.type === 'grenade') {
+        if (!a.inv.nades || (a.inv.nades[id] || 0) <= 0) return false;
+        a.inv.nades[id]--;
+        if (a.slot === 'nade' && a.weapon && a.weapon.id === id && a.inv.nades[id] <= 0) {
+          a.weapon = null;
+          if (!a.switchTo('nade', true)) a.switchTo(a.bestSlot(), true);
+        }
+      } else if (def.type === 'zeus') {
+        if (!a.inv.zeus || a.inv.zeus.mag <= 0) return false;
+        a.inv.zeus = null;
+        if (a.slot === 'zeus') { a.weapon = null; a.switchTo(a.bestSlot(), true); }
+      } else if (def.slot === 1) {
+        if (!a.inv.primary || a.inv.primary.id !== id) return false;
+        a.inv.primary = entry.prevId && WEAPONS[entry.prevId] ? new WeaponInst(entry.prevId) : null;
+        if (a.slot === 'primary') { a.weapon = null; a.switchTo(a.inv.primary ? 'primary' : a.bestSlot(), true); }
+      } else if (def.slot === 2) {
+        if (!a.inv.secondary || a.inv.secondary.id !== id) return false;
+        a.inv.secondary = entry.prevId && WEAPONS[entry.prevId] ? new WeaponInst(entry.prevId) : null;
+        if (a.slot === 'secondary') { a.weapon = null; a.switchTo(a.inv.secondary ? 'secondary' : a.bestSlot(), true); }
+      } else return false;
+    } else if (id === 'defuser') {
+      if (!a.inv.defuser) return false;
+      a.inv.defuser = false;
+    } else if (id === 'kevlar') {
+      if (a.armor <= 0) return false;
+      a.armor = entry.prevArmor != null ? entry.prevArmor : 0;
+    } else if (id === 'helmet') {
+      if (!a.helmet) return false;
+      a.armor = entry.prevArmor != null ? entry.prevArmor : 0;
+      a.helmet = !!entry.prevHelmet;
+    } else {
+      return false;
+    }
+    a.roundPurchases.splice(idx, 1);
+    a.lastPurchases = a.roundPurchases.map((x) => x.id).slice(-8);
+    if (a === this.player) this.lastPurchases = a.lastPurchases.slice();
+    if (!md.infiniteMoney) a.money = Math.min(16000, a.money + (entry.price || 0));
+    if (a.remote) a.sfx('ui_buy', 0.45);
+    return true;
+  }
+
   botBuy(a) {
-    const m = () => a.money;
+    const plan = (typeof BotBrain !== 'undefined' && BotBrain.chooseBuyPlan) ? BotBrain.chooseBuyPlan(a, this) : { mode: 'full', reserve: 0 };
+    if (this.blackboard && this.blackboard[a.team]) this.blackboard[a.team].ecoMode = plan.mode;
+    const res = plan.reserve || 0;
+    const m = () => a.money - res;
+
+    if (this.mut.scout) {
+      if (!a.helmet && m() >= 1000) this.buy(a, 'helmet');
+      else if (a.armor < 100 && m() >= 650) this.buy(a, 'kevlar');
+      if (a.team === 'CT' && m() >= 400 && Math.random() < 0.65) this.buy(a, 'defuser');
+      return;
+    }
+    if (this.mut.pistol) {
+      if (m() >= 700 && Math.random() < 0.65 && !(a.inv.secondary && a.inv.secondary.id === 'deagle')) this.buy(a, 'deagle');
+      else if (m() >= 300 && Math.random() < 0.6 && !(a.inv.secondary && a.inv.secondary.id === 'p250')) this.buy(a, 'p250');
+      if (m() >= 1000 && !a.helmet) this.buy(a, 'helmet');
+      else if (m() >= 650 && a.armor < 100) this.buy(a, 'kevlar');
+      if (a.team === 'CT' && m() >= 400 && Math.random() < 0.6) this.buy(a, 'defuser');
+      for (const n of shuffle(['smoke', 'flash', 'he', 'molotov'])) if (m() >= 400 && Math.random() < 0.55) this.buy(a, n);
+      return;
+    }
+    if (this.mut.sniper) {
+      if (!a.inv.primary) {
+        if (m() >= 4750 + 650) this.buy(a, 'awp');
+        else if (m() >= 1700) this.buy(a, 'ssg08');
+      }
+      if (m() >= 1000 && !a.helmet) this.buy(a, 'helmet');
+      else if (m() >= 650 && a.armor < 100) this.buy(a, 'kevlar');
+      if (a.team === 'CT' && m() >= 400 && Math.random() < 0.6) this.buy(a, 'defuser');
+      for (const n of shuffle(['smoke', 'flash', 'he'])) if (m() >= 400 && Math.random() < 0.5) this.buy(a, n);
+      return;
+    }
+
+    if (plan.mode === 'eco') {
+      // 团队存钱局：最多买一把 P250 / 1 颗烟闪，保底 2000 下局全起
+      if (m() >= 300 && Math.random() < 0.45 && !(a.inv.secondary && a.inv.secondary.id === 'p250')) this.buy(a, 'p250');
+      if (m() >= 300 && Math.random() < 0.4) this.buy(a, 'smoke');
+      else if (m() >= 200 && Math.random() < 0.4) this.buy(a, 'flash');
+      return;
+    }
+
     const rifle = a.team === 'T'
-      ? (Math.random() < 0.72 ? 'ak47' : 'galil')
-      : (Math.random() < 0.42 ? 'm4a4' : (Math.random() < 0.78 || !WEAPONS.famas ? 'm4a1s' : 'famas'));
-    const eco = Math.random() < 0.4 ? 'nova' : Math.random() < 0.7 ? 'mp9' : 'p90';
+      ? (Math.random() < 0.64 ? 'ak47' : (Math.random() < 0.5 && WEAPONS.sg553 ? 'sg553' : 'galil'))
+      : (Math.random() < 0.36 ? 'm4a4' : Math.random() < 0.66 ? 'm4a1s' : (Math.random() < 0.55 && WEAPONS.aug ? 'aug' : 'famas'));
+    const eco = Math.random() < 0.25 ? 'nova' : Math.random() < 0.5 && WEAPONS.xm1014 ? 'xm1014' : Math.random() < 0.78 ? 'mp9' : 'p90';
     if (!a.inv.primary) {
       if (m() >= 4750 + 1000 && Math.random() < 0.2) this.buy(a, 'awp');
-      else if (m() >= 2700 + 650 && Math.random() < 0.16) this.buy(a, 'ssg08');
+      else if (m() >= 2700 + 650 && Math.random() < 0.14) this.buy(a, 'ssg08');
       else if (WEAPONS[rifle] && m() >= WEAPONS[rifle].price + 650) this.buy(a, rifle);
       else if (a.team === 'T' && m() >= 1800 + 650) this.buy(a, 'galil');
       else if (a.team === 'CT' && WEAPONS.famas && m() >= WEAPONS.famas.price + 650) this.buy(a, 'famas');
-      else if (m() >= WEAPONS[eco].price + 650 && Math.random() < 0.65) this.buy(a, eco);
+      else if (WEAPONS[eco] && m() >= WEAPONS[eco].price + 650 && Math.random() < 0.65) this.buy(a, eco);
       else if (m() >= 1050 && Math.random() < 0.35) this.buy(a, 'nova');
       else if (m() >= 700 && Math.random() < 0.4 && !(a.inv.secondary && a.inv.secondary.id === 'deagle')) this.buy(a, 'deagle');
       else if (m() >= 300 && Math.random() < 0.45 && !(a.inv.secondary && a.inv.secondary.id === 'p250')) this.buy(a, 'p250');
     }
-    if (m() >= 1000 && !a.helmet) this.buy(a, 'helmet'); else if (m() >= 650 && a.armor < 100) this.buy(a, 'kevlar');
-    if (a.team === 'CT' && m() >= 400 && Math.random() < 0.6) this.buy(a, 'defuser');
-    const nadePool = WEAPONS.molotov ? ['he', 'flash', 'smoke', 'molotov', 'flash'] : ['he', 'flash', 'smoke', 'flash'];
-    const nades = shuffle(nadePool);
-    for (const n of nades) if (m() >= 900 && Math.random() < 0.5) this.buy(a, n);
+    if (!a.helmet && m() >= (a.armor >= 100 ? 350 : 1000)) this.buy(a, 'helmet');
+    else if (a.armor < 100 && m() >= 650) this.buy(a, 'kevlar');
+    if (a.team === 'CT' && m() >= 400 && Math.random() < 0.65) this.buy(a, 'defuser');
+    // CT/T 在爆破与搭档优先配齐烟雾弹、燃烧弹、闪光弹与高爆雷供 AI 2.0 战术道具系统使用
+    const utilOrder = a.team === 'CT' ? ['smoke', 'molotov', 'flash', 'he'] : ['smoke', 'flash', 'molotov', 'he'];
+    let boughtAnyUtil = false;
+    for (const n of utilOrder) {
+      if (!WEAPONS[n] || m() < WEAPONS[n].price) continue;
+      const prob = (!boughtAnyUtil && n === 'smoke') ? 1.0 : (n === 'smoke' ? 0.85 : 0.62);
+      if (Math.random() < prob && this.buy(a, n)) boughtAnyUtil = true;
+    }
   }
 
-  // ---------------- 主循环 ----------------
+  // ---------------- 主循环与自定义键位 ----------------
   buildPlayerCmd() {
     const P = this.player, c = P.cmd, I = Input, S = Settings.data;
     const ui = HUD.buyOpen;
-    c.jumpPressed = false; c.duckPressed = false; c.attackPressed = false; c.attack2Pressed = false; c.usePressed = false; c.reload = false;
-    if (I.wasPressed('KeyB') && !this.over) { if (ui) HUD.closeBuy(); else if (this.mode.canBuy && this.mode.canBuy(P)) HUD.openBuy(this); }
-    if (I.wasPressed('F1') && this.mode.canBuy && this.mode.canBuy(P)) this.quickBuy(P, true);
-    if (I.wasPressed('F2') && this.mode.canBuy && this.mode.canBuy(P)) this.rebuyLast(P, true);
-    if (this.mode.id === 'range' && !ui) {
+    const radio = HUD.radioOpen;
+    c.jumpPressed = false; c.duckPressed = false; c.attackPressed = false; c.attack2Pressed = false;
+    c.scopeZoomPressed = false; c.usePressed = false; c.reload = false;
+
+    const bDown = (act, fb) => (I.bindDown ? I.bindDown(act) : (fb ? I.isDown(fb) : false));
+    const bPress = (act, fb) => (I.bindPressed ? I.bindPressed(act) : (fb ? I.wasPressed(fb) : false));
+
+    if (bPress('buy', 'KeyB') && !this.over && !this.spectatorOnly) {
+      if (ui) HUD.closeBuy();
+      else if (this.mode.canBuy && this.mode.canBuy(P)) HUD.openBuy(this);
+    }
+    if (bPress('quickBuy', 'F1') && this.mode.canBuy && this.mode.canBuy(P)) this.quickBuy(P, true);
+    if (bPress('rebuy', 'F2') && this.mode.canBuy && this.mode.canBuy(P)) this.rebuyLast(P, true);
+
+    if (this.mode.id === 'range' && !ui && !radio) {
       if (I.wasPressed('KeyT') && this.mode.startChallenge) this.mode.startChallenge();
       if (I.wasPressed('KeyJ') && this.mode.toggleStatic) this.mode.toggleStatic();
       if (I.wasPressed('KeyK') && this.mode.toggleImpacts) this.mode.toggleImpacts();
       if (I.wasPressed('KeyL') && this.mode.clearAllRange) this.mode.clearAllRange();
+      if (I.wasPressed('KeyH') && this.mode.toggleTraj) this.mode.toggleTraj();
+      if (I.wasPressed('KeyN') && this.mode.rethrowLastNade) this.mode.rethrowLastNade();
+      if (I.wasPressed('KeyM') && this.mode.toggleTracking) this.mode.toggleTracking();
     }
-    if (!P.alive) {
-      if (this.spectating) {
+
+    if (!P.alive || this.spectatorOnly) {
+      if (this.spectating || this.spectatorOnly) {
         if (I.mPressed[0]) this.nextSpectate(1);
         if (I.mPressed[2]) this.nextSpectate(-1);
         if (I.wasPressed('KeyV') || I.wasPressed('Space')) {
@@ -967,69 +1915,119 @@ class Game {
       }
       return;
     }
-    const k = (code) => I.isDown(code);
-    c.fwd = (k('KeyW') ? 1 : 0) - (k('KeyS') ? 1 : 0);
-    c.side = (k('KeyD') ? 1 : 0) - (k('KeyA') ? 1 : 0);
-    const shift = k('ShiftLeft') || k('ShiftRight');
-    const sprint = S.moveMode === 'sprint';
-    c.walk = sprint ? (k('AltLeft') || k('AltRight')) : shift;
-    c.sprint = sprint && shift;
-    const duckDown = k('ControlLeft') || k('ControlRight') || k('KeyC');
-    const duckEdge = I.wasPressed('ControlLeft') || I.wasPressed('ControlRight') || I.wasPressed('KeyC');
+
+    // 战术无线电轮盘开关（支持按住甩选松开确认 + 短按后 1-6/左键直发）
+    if (!ui && !this.over && typeof HUD.openRadio === 'function') {
+      if (bPress('radio', 'KeyX')) {
+        if (!radio) { HUD.openRadio(this); this._radioOpenT = this.time; }
+        else HUD.closeRadio(false, this);
+      } else if (HUD.radioOpen && !bDown('radio', 'KeyX') && (this.time - this._radioOpenT) > 0.18) {
+        HUD.closeRadio(true, this);
+      }
+    }
+
+    c.fwd = (bDown('fwd', 'KeyW') ? 1 : 0) - (bDown('back', 'KeyS') ? 1 : 0);
+    c.side = (bDown('right', 'KeyD') ? 1 : 0) - (bDown('left', 'KeyA') ? 1 : 0);
+    const walkKey = bDown('walk', 'ShiftLeft');
+    const sprintMode = S.moveMode === 'sprint';
+    c.walk = sprintMode ? (I.isDown('AltLeft') || I.isDown('AltRight')) : walkKey;
+    c.sprint = sprintMode && walkKey;
+    const duckDown = bDown('duck', 'ControlLeft');
+    const duckEdge = bPress('duck', 'ControlLeft');
     if (S.toggleCrouch) { if (duckEdge) this.crouchToggle = !this.crouchToggle; c.duck = this.crouchToggle; if (P.sliding) this.crouchToggle = false; }
     else c.duck = duckDown;
     c.duckPressed = duckEdge;
-    c.jump = k('Space'); c.jumpPressed = I.wasPressed('Space');
+    c.jump = bDown('jump', 'Space'); c.jumpPressed = bPress('jump', 'Space');
+
     if (ui) {
       c.attack = false; c.attack2 = false;
       if (I.mPressed[0]) HUD.buyClick(this);
-      if (I.mPressed[2]) { HUD.closeBuy(); Sound.play('ui_click', { vol: 0.35 }); }
+      if (I.mPressed[2]) {
+        if (HUD.buyRightClick) HUD.buyRightClick(this);
+        else { HUD.closeBuy(); Sound.play('ui_click', { vol: 0.35 }); }
+      }
       for (let n = 1; n <= 9; n++) if (I.wasPressed('Digit' + n)) HUD.buyKey(this, n);
       if (I.wasPressed('Escape')) { Input.lastBuyEscT = performance.now(); HUD.closeBuy(); }
+    } else if (HUD.radioOpen) {
+      c.attack = false; c.attack2 = false;
+      if (I.mPressed[0]) HUD.radioConfirm(this);
+      if (I.mPressed[2]) HUD.closeRadio(false, this);
+      for (let n = 1; n <= 6; n++) if (I.wasPressed('Digit' + n)) HUD.radioKey(this, n);
     } else {
       c.attack = I.mouse[0]; c.attackPressed = I.mPressed[0];
       c.attack2 = I.mouse[2]; c.attack2Pressed = I.mPressed[2];
-      if (I.wasPressed('KeyZ') || I.mPressed[1]) this.requestPing();
-      const slots = { Digit1: 'primary', Digit2: 'secondary', Digit3: 'knife', Digit4: 'nade', Digit5: 'c4', KeyQ: 'last' };
-      for (const key in slots) if (I.wasPressed(key)) c.slotReq = slots[key];
+      c.scopeZoomPressed = bPress('scopeZoom', 'ShiftLeft');
+      if (bPress('ping', 'KeyZ') || I.mPressed[1]) this.requestPing();
+      if (I.wasPressed('Digit1')) c.slotReq = 'primary';
+      else if (I.wasPressed('Digit2')) c.slotReq = 'secondary';
+      else if (I.wasPressed('Digit3')) c.slotReq = (P.inv.zeus && P.slot === 'knife') ? 'zeus' : 'knife';
+      else if (I.wasPressed('Digit4')) c.slotReq = 'nade';
+      else if (I.wasPressed('Digit5')) c.slotReq = 'c4';
+      else if (bPress('lastWeapon', 'KeyQ')) c.slotReq = 'last';
+      else if (bPress('nadeHe')) c.slotReq = 'nade:he';
+      else if (bPress('nadeFlash')) c.slotReq = 'nade:flash';
+      else if (bPress('nadeSmoke')) c.slotReq = 'nade:smoke';
+      else if (bPress('nadeMoly')) c.slotReq = 'nade:molotov';
+      else if (bPress('nadeDecoy')) c.slotReq = 'nade:decoy';
+
       if (I.wheel) {
         if (S.wheelMode === 'jump') {
           c.jump = true; c.jumpPressed = true;
         } else {
-          const order = ['primary', 'secondary', 'knife', 'nade', 'c4'].filter((s) => s === 'nade' ? GRENADE_ORDER.some((n) => P.inv.nades[n] > 0) : !!P.slotWeapon(s));
+          const order = ['primary', 'secondary', 'knife', 'zeus', 'nade', 'c4'].filter((s) => s === 'nade' ? GRENADE_ORDER.some((n) => P.inv.nades[n] > 0) : !!P.slotWeapon(s));
           let i = order.indexOf(P.slot); if (i < 0) i = 0;
-          c.slotReq = order[(i + (I.wheel > 0 ? 1 : -1) + order.length) % order.length];
+          if (order.length) c.slotReq = order[(i + (I.wheel > 0 ? 1 : -1) + order.length) % order.length];
         }
       }
     }
-    c.reload = I.wasPressed('KeyR');
-    c.use = k('KeyE'); c.usePressed = I.wasPressed('KeyE');
-    if (I.wasPressed('KeyF')) c.inspect = true;
-    if (I.wasPressed('KeyG')) c.drop = true;
+    c.reload = bPress('reload', 'KeyR');
+    c.use = bDown('use', 'KeyE'); c.usePressed = bPress('use', 'KeyE');
+    if (bPress('inspect', 'KeyF')) c.inspect = true;
+    if (bPress('drop', 'KeyG')) c.drop = true;
   }
   applyLook(mx, my) {
     const P = this.player;
-    if (HUD.buyOpen) return;
+    if (HUD.buyOpen || HUD.radioOpen) return;
     const S = Settings.data;
-    if (!P.alive) {
+    if (!P.alive || this.spectatorOnly) {
       const k = S.sens * 0.022 * DEG;
       this.deathYaw = wrapAngle((this.deathYaw || 0) - mx * k);
       this.deathPitch = clamp((this.deathPitch || 0) - my * k * (S.invertY ? -1 : 1), -1.3, 0.5);
       return;
     }
     let sens = S.sens * 0.022 * DEG;
-    if (P.scoped && P.def.zoom) sens *= S.zoomSens * P.def.zoom[P.scoped - 1] / 90;
+    if (P.scoped && P.def.zoom && P.def.zoom.length) {
+      const zFov = P.def.zoom[Math.min(P.scoped - 1, P.def.zoom.length - 1)] || 45;
+      sens *= S.zoomSens * zFov / 90;
+    }
     P.yaw = wrapAngle(P.yaw - mx * sens);
     P.pitch = clamp(P.pitch - my * sens * (S.invertY ? -1 : 1), -89 * DEG, 89 * DEG);
   }
 
   tick(dt) {
     this.time += dt;
-    for (let i = this.timers.length - 1; i >= 0; i--) if (this.time >= this.timers[i].t) { const f = this.timers[i].fn; this.timers.splice(i, 1); f(); }
+    this.tickCount++;
+    // 防重入安全定时器派发（回调内调用 clearRoundFx() / later() 不越界不漏触发）
+    if (this.timers.length) {
+      const due = [];
+      for (let i = this.timers.length - 1; i >= 0; i--) {
+        if (this.time >= this.timers[i].t) {
+          due.push(this.timers[i].fn);
+          this.timers.splice(i, 1);
+        }
+      }
+      const gen = this._timerGen || 0;
+      for (let i = due.length - 1; i >= 0; i--) {
+        if ((this._timerGen || 0) !== gen) break;
+        due[i]();
+      }
+    }
     if (this.client) return this.tickClient(dt);
     if (this.net) this.net.preTick();
-    for (const a of this.actors) if (a.brain && a.alive) a.brain.tick(dt);
+    this.updateBlackboard(dt);
+    for (const a of this.actors) if (a.brain && a.alive && !a.disconnected) a.brain.tick(dt);
     for (const a of this.actors) {
+      if (a.disconnected) continue;
       if (a.remote) a.netSim(dt); else a.simulate(dt);
       a.updateWeapon(dt);
       if (!a.isPlayer && !a.remote) {
@@ -1038,49 +2036,77 @@ class Game {
         } else a.events.length = 0;   // 机器人没有第一人称动画，非第一人称观战目标直接丢掉事件
       }
     }
-    // 角色之间的软碰撞（远端玩家的位置以对方本机为准，这里不推它）
+    // 角色之间的软碰撞（含完全重合 d < 1e-4 确定性分离方向；远端玩家以对方本机为准不推它）
     const al = this.actors;
     for (let i = 0; i < al.length; i++) {
-      const a = al[i]; if (!a.alive) continue;
+      const a = al[i]; if (!a.alive || a.disconnected) continue;
       for (let j = i + 1; j < al.length; j++) {
-        const b = al[j]; if (!b.alive) continue;
+        const b = al[j]; if (!b.alive || b.disconnected) continue;
         const dx = b.pos.x - a.pos.x, dz = b.pos.z - a.pos.z, d = Math.hypot(dx, dz);
-        if (d >= 0.8 || Math.abs(b.pos.y - a.pos.y) > 1.6 || d < 1e-4) continue;
-        const push = (0.8 - d) * 0.5, nx = dx / d * push, nz = dz / d * push;
+        if (d >= 0.8 || Math.abs(b.pos.y - a.pos.y) > 1.6) continue;
+        let ux, uz;
+        if (d < 1e-4) {
+          const ang = (a.id * 2.39996 + b.id * 1.1) % (Math.PI * 2);
+          ux = Math.cos(ang); uz = Math.sin(ang);
+        } else {
+          ux = dx / d; uz = dz / d;
+        }
+        const push = (0.8 - d) * 0.5, nx = ux * push, nz = uz * push;
         if (!a.remote && !this.world.overlapHull(a.pos.x - nx, a.pos.y, a.pos.z - nz, PHYS.hullHalf, a.hullH())) { a.pos.x -= nx; a.pos.z -= nz; }
         if (!b.remote && !this.world.overlapHull(b.pos.x + nx, b.pos.y, b.pos.z + nz, PHYS.hullHalf, b.hullH())) { b.pos.x += nx; b.pos.z += nz; }
       }
     }
     this.updateGrenades(dt);
+    this.updateDecoys(dt);
     this.updateFires(dt);
     this.updateDrops(dt);
     this.mode.tick(dt);
     if (this.net) this.net.postTick();
-    if (this.over) { this.overT += dt; if (this.overT > 9) this.eng.quitToMenu(); }
+    if (this.over) {
+      const hold = typeof HUD !== 'undefined' && HUD.postMatchHold;
+      if (!hold) this.overT += dt;
+      const limit = 15;
+      this.postMatchRem = Math.max(0, limit - this.overT);
+      if (!hold && this.overT >= limit) this.eng.quitToMenu();
+    }
   }
   // 加入者：只模拟自己的移动；手雷 / 掉落物照房主给的初速度本地演算
   tickClient(dt) {
     const P = this.player;
-    P.simulate(dt);
-    if (P.alive) {
+    if (!this.spectatorOnly) P.simulate(dt);
+    if (P.alive && !this.spectatorOnly) {
       for (const b of this.actors) {
-        if (b === P || !b.alive) continue;
+        if (b === P || !b.alive || b.disconnected) continue;
         const dx = b.pos.x - P.pos.x, dz = b.pos.z - P.pos.z, d = Math.hypot(dx, dz);
-        if (d >= 0.8 || Math.abs(b.pos.y - P.pos.y) > 1.6 || d < 1e-4) continue;
-        const nx = dx / d * (0.8 - d) * 0.5, nz = dz / d * (0.8 - d) * 0.5;
+        if (d >= 0.8 || Math.abs(b.pos.y - P.pos.y) > 1.6) continue;
+        let ux, uz;
+        if (d < 1e-4) {
+          const ang = (P.id * 2.39996 + b.id * 1.1) % (Math.PI * 2);
+          ux = Math.cos(ang); uz = Math.sin(ang);
+        } else {
+          ux = dx / d; uz = dz / d;
+        }
+        const push = (0.8 - d) * 0.5, nx = ux * push, nz = uz * push;
         if (!this.world.overlapHull(P.pos.x - nx, P.pos.y, P.pos.z - nz, PHYS.hullHalf, P.hullH())) { P.pos.x -= nx; P.pos.z -= nz; }
       }
     }
     this.updateGrenades(dt);
+    this.updateDecoys(dt);
     this.updateDrops(dt);
-    if (this.net && this.net.predictWeapon) this.net.predictWeapon(dt);
-    this.net.sendInput();
+    if (!this.spectatorOnly && this.net && this.net.predictWeapon) this.net.predictWeapon(dt);
+    if (!this.spectatorOnly && this.net && this.net.sendInput) this.net.sendInput();
+    if (this.over) {
+      const hold = typeof HUD !== 'undefined' && HUD.postMatchHold;
+      if (!hold) this.overT += dt;
+      this.postMatchRem = Math.max(0, 15 - this.overT);
+    }
   }
   // 后台不渲染时也要让命中盒跟着角色走（机器人开枪按模型骨骼判定）
   syncModels() {
     for (const a of this.actors) {
-      if (!a.alive || !a.model || a.model.ragdoll) continue;
-      const r = a.model.root; r.position.copy(a.pos); a.renderPos.copy(a.pos); r.rotation.y = a.yaw; r.updateMatrixWorld(true);
+      if (!a.alive || a.disconnected || !a.model || a.model.ragdoll) continue;
+      a.renderPos.copy(a.pos);
+      this.syncHitbox(a, true);
     }
   }
   idleCmd() { const c = this.player.cmd; Object.assign(c, newCmd(), { duck: this.crouchToggle && c.duck }); }
@@ -1089,12 +2115,15 @@ class Game {
   clearRoundFx() {
     Effects.clearRound();
     for (const d of this.drops) { this.scene.remove(d.mesh); disposeObj(d.mesh); } this.drops.length = 0;
-    for (const gr of this.grenades) { this.scene.remove(gr.mesh); disposeObj(gr.mesh); } this.grenades.length = 0;
+    for (const gr of this.grenades) { if (gr.mesh) { this.scene.remove(gr.mesh); disposeObj(gr.mesh); } } this.grenades.length = 0;
+    for (const dc of this.decoys) { if (dc.mesh) { this.scene.remove(dc.mesh); disposeObj(dc.mesh); } } this.decoys.length = 0;
+    this.decoyBlips.length = 0;
     this.fires.length = 0;
     this.pings.length = 0;
     for (const r of this.ragdolls) r.dispose(); this.ragdolls.length = 0;
     if (this.mode.clearBomb) this.mode.clearBomb(); else if (this.mode.clearMesh) this.mode.clearMesh();
     this.timers.length = 0;
+    this._timerGen = (this._timerGen || 0) + 1;
     this.emit({ t: 'clr' });
   }
   bombModel(pos, yaw) {
@@ -1112,7 +2141,7 @@ class Game {
     const dc = this.camera.position.distanceTo(pos);
     this.shake = clamp(2 - dc / 30, 0.3, 2);
     if (dc < 25) { this.flashAmt = Math.max(this.flashAmt, clamp(1 - dc / 25, 0, 0.8)); this.flashHold = 0.1; Sound.deafen(clamp(1 - dc / 30, 0.2, 0.9), 2.5); }
-    this.emit({ t: 'c4x', p: nv(pos) });
+    this.emit({ t: 'c4x', p: _nv(pos) });
   }
 
   setSpecHidden(target) {
@@ -1133,11 +2162,50 @@ class Game {
     }
   }
   nextSpectate(dir) {
-    const list = this.actors.filter((a) => a.alive && a.team === this.player.team && a !== this.player);
+    const isFFA = this.mode && this.mode.id === 'ffa';
+    let list = this.actors.filter((a) => a.alive && !a.disconnected && a !== this.player && (this.spectatorOnly || isFFA || a.team === this.player.team));
+    if (!list.length && this.spectatorOnly) list = this.actors.filter((a) => a.alive && !a.disconnected);
     if (!list.length) { this.viewTarget = null; return; }
     let i = list.indexOf(this.viewTarget);
     i = (i + dir + list.length) % list.length;
     this.viewTarget = list[i];
+  }
+
+  updateContextPrompt() {
+    if (typeof HUD === 'undefined' || !HUD.setPrompt) return;
+    const P = this.player, md = this.mode;
+    if (!P || !P.alive || this.spectatorOnly || this.over || HUD.buyOpen || HUD.radioOpen) {
+      HUD.setPrompt('');
+      return;
+    }
+    const useKey = (typeof formatKeyCode === 'function' && Input.codeFor) ? formatKeyCode(Input.codeFor('use') || 'KeyE') : 'E';
+    const B = md && md.bomb;
+    // 1) 拆弹提示（需通过 LOS 校验）
+    if (P.team === 'CT' && B && B.planted && !B.defused && !B.exploded && !P.defusing) {
+      const dx = P.pos.x - B.pos.x, dz = P.pos.z - B.pos.z;
+      if (dx * dx + dz * dz < 1.8 * 1.8 && Math.abs(P.pos.y - B.pos.y) < 1.2) {
+        const eye = P.eyePos(_g1);
+        if (this.world.clear(eye.x, eye.y, eye.z, B.pos.x, B.pos.y + 0.12, B.pos.z)) {
+          HUD.setPrompt(`[${useKey}] 按住拆除 C4 (${P.inv.defuser ? '5s' : '10s'})`);
+          return;
+        }
+      }
+    }
+    // 2) 安放 C4 提示
+    if (P.team === 'T' && P.inv.c4 && !P.planting && md && md.canPlant && this.map) {
+      const site = this.map.inSite(P.pos);
+      if (site && md.canPlant(P, site)) {
+        HUD.setPrompt(`[${useKey}] 按住安放 C4 (${site} 点)`);
+        return;
+      }
+    }
+    // 3) 地上武器交换提示
+    const nearDrop = this.hasSwappableDropNear(P);
+    if (nearDrop && nearDrop.inst) {
+      HUD.setPrompt(`[${useKey}] 交换 ${nearDrop.inst.def.name}`);
+      return;
+    }
+    HUD.setPrompt('');
   }
 
   render(dt, alpha, mx, my) {
@@ -1147,7 +2215,7 @@ class Game {
       if (a.alive) a.renderPos.lerpVectors(a.prevPos, a.pos, alpha);
       const h = a.model;
       if (!h) continue;
-      if (a.alive) {
+      if (a.alive && !a.disconnected) {
         if (a.mirror && (a.flinch > 0.001 || a.flinchHead > 0.001)) {
           a.flinch = damp(a.flinch || 0, 0, 12, dt);
           a.flinchHead = damp(a.flinchHead || 0, 0, 14, dt);
@@ -1158,23 +2226,31 @@ class Game {
         h.update(dt, { speed: a.hspeed(), crouch: a.ducked || a.sliding, pitch: a.pitch, reloading: a.reloading, flinch: a.flinch || 0, flinchHead: a.flinchHead || 0, flinchSide: a.flinchSide || 1 });
         h.root.updateMatrixWorld(true);
         if (a.isPlayer || a === this._hiddenSpec) h.skeleton.update();   // 第一人称或第一人称观战时主相机看不到该模型，需手动刷新骨骼供阴影使用
+      } else if (a.disconnected && !h.ragdoll) {
+        h.root.visible = false;
       }
     }
-    for (const r of this.ragdolls) r.update(dt);
-    // 雷达发现（联机时两队都要算，加入者直接用房主的结果）
+    const rGrav = -PHYS.gravity * ((this.opts && this.opts.lowGrav) ? 0.48 : 1);
+    for (const r of this.ragdolls) r.update(dt, rGrav);
+    // 雷达发现（联机 / FFA 时全员互测，加入者直接用房主的结果）
     this.spotT -= dt;
     if (this.spotT <= 0 && !this.client) {
       this.spotT = 0.15;
+      const isFFA = this.mode && this.mode.id === 'ffa';
       for (const e of this.actors) {
-        if (!e.alive || (e.team === P.team && !this.net)) continue;
+        if (!e.alive || e.disconnected || (!isFFA && e.team === P.team && !this.net)) continue;
         const head = this.aimPoint(e, 'head', _g1);
         for (const t of this.actors) {
-          if (!t.alive || t.team === e.team) continue;
+          if (!t.alive || t.disconnected || !this.isEnemy(t, e)) continue;
           const eye = t.eyePos(_g2);
           if (eye.distanceTo(head) > 80) continue;
           if (t.isPlayer || t.remote) { const f = t.forward(_g3); if (f.dot(_g4.subVectors(head, eye).normalize()) < 0.5) continue; }
           else if (!(t.brain && t.brain.target === e && t.brain.targetVisible)) continue;
-          if (this.visible(eye, head)) { e.spottedT = this.time; break; }
+          if (this.visible(eye, head)) {
+            e.spottedT = this.time;
+            if (!isFFA) this._recordSpot(t.team, e);
+            break;
+          }
         }
       }
     }
@@ -1183,9 +2259,11 @@ class Game {
       if (this.pings[i].t >= this.pings[i].ttl) this.pings.splice(i, 1);
     }
     this.updateCamera(dt);
+    // 靶场 3.0 抛物线实时预览
+    if (this.mode && this.mode.renderTraj) this.mode.renderTraj();
     Effects.update(dt, cam);
-    const spec1P = !P.alive && this.spectating && this.specFirstPerson && this.viewTarget && this.viewTarget.alive;
-    const view = P.alive ? P : (spec1P ? this.viewTarget : null);
+    const spec1P = (!P.alive || this.spectatorOnly) && this.spectating && this.specFirstPerson && this.viewTarget && this.viewTarget.alive;
+    const view = (P.alive && !this.spectatorOnly) ? P : (spec1P ? this.viewTarget : null);
     const sunVis = this.sunVisibility(cam.position);
     if (view) {
       this.vm.update(dt, view, cam.quaternion, view === P ? mx : 0, view === P ? my : 0, sunVis);
@@ -1200,17 +2278,34 @@ class Game {
     this.shake = Math.max(0, this.shake - dt * 1.9);
     this.shotFov = damp(this.shotFov, 0, 22, dt);
     this.killPulse = damp(this.killPulse, 0, 12, dt);
-    if (P.alive && P.hp <= 25) { this.heartT -= dt; if (this.heartT <= 0) { this.heartT = 0.85; Sound.play('heart', { vol: 0.45 }); } }
+    if (P.alive && !this.spectatorOnly && P.hp <= 25) { this.heartT -= dt; if (this.heartT <= 0) { this.heartT = 0.85; Sound.play('heart', { vol: 0.45 }); } }
     // 听者
     const f = _g1.set(0, 0, -1).applyQuaternion(cam.quaternion), u = _g2.set(0, 1, 0).applyQuaternion(cam.quaternion);
     Sound.setListener(cam.position, f, u);
+    this.updateContextPrompt();
     HUD.update(dt, this);
-    HUD.scoreboard(Input.isDown('Tab') || this.over, this);
-    if (!P.alive) {
+    // 隐藏回防/军备竞赛中无意义的金钱显示
+    if (typeof $ === 'function') {
+      const mEl = $('money');
+      if (mEl) mEl.classList.toggle('hidden', !!(this.mode && this.mode.showMoney === false));
+    }
+    // 活跃诱饵弹假红点雷达叠加（30Hz 同步防闪烁）
+    if (this.decoyBlips.length) {
+      this._decoyRadarT -= dt;
+      if (this._decoyRadarT <= 0) {
+        this._decoyRadarT = 1 / 30;
+        this._drawDecoyRadarOverlay(this.viewTarget || P);
+      }
+    }
+    const scoreDown = Input.bindDown ? Input.bindDown('score') : Input.isDown('Tab');
+    HUD.scoreboard(scoreDown || this.over, this);
+    if (!P.alive || this.spectatorOnly) {
       const t = this.viewTarget && this.viewTarget.alive ? this.viewTarget : null;
       const pov = this.specFirstPerson ? '第一人称' : '第三人称';
-      const waitMsg = (this.mode.id === 'comp' || this.mode.id === 'retake') ? '等待下一回合…' : '等待复活…';
-      HUD.spectate(this.deathT > 2.5 ? (t ? `观战：${t.name} [${pov}]  ·  V / 空格切换视角 · 左/右键切队友` : waitMsg) : '');
+      const mid = this.mode.id;
+      const waitMsg = (mid === 'comp' || mid === 'wingman' || mid === 'retake') ? '等待下一回合…' : '等待复活…';
+      const showSpec = this.spectatorOnly || this.deathT > 2.5;
+      HUD.spectate(showSpec ? (t ? `观战：${t.name} [${pov}]  ·  V / 空格切换视角 · 左/右键切视角` : waitMsg) : '');
     } else HUD.spectate('');
   }
 
@@ -1236,7 +2331,7 @@ class Game {
     this.camLandV += (-150 * this.camLand - 17 * this.camLandV) * dtC;
     this.camLand = clamp(this.camLand + this.camLandV * dtC, -0.55, 0.25);
     let fov = hToV(Settings.data.fov || 92);
-    if (P.alive) {
+    if (P.alive && !this.spectatorOnly) {
       cam.layers.disable(1);
       this.setSpecHidden(null);
       this.spectating = false; this.viewTarget = null;
@@ -1267,12 +2362,16 @@ class Game {
       const yaw = P.yaw - (P.recoilY * vf + P.punchY - P.aimPunchY * 0.7) * DEG;
       const roll = P.slideAmt * 4.5 * DEG * P.slideRollDir + this.strafeRoll + bobRoll + (P.punchR || 0) * DEG * 0.78;
       cam.rotation.set(clamp(pitch, -1.55, 1.55), yaw, roll, 'YXZ');
-      if (P.scoped && P.def.zoom) fov = hToV(P.def.zoom[P.scoped - 1]) + this.shotFov * 0.35;
-      else fov += P.slideAmt * 5 + (P.sprinting ? 3.2 : 0) + this.shotFov + this.killPulse * 1.15;
+      if (P.scoped && P.def.zoom && P.def.zoom.length) {
+        const zFov = P.def.zoom[Math.min(P.scoped - 1, P.def.zoom.length - 1)] || 45;
+        fov = hToV(zFov) + this.shotFov * 0.35;
+      } else {
+        fov += P.slideAmt * 5 + (P.sprinting ? 3.2 : 0) + this.shotFov + this.killPulse * 1.15;
+      }
     } else {
       this.deathT += dt;
       cam.layers.enable(1);
-      if (this.deathT < 2.5 || !this.mode.spectateAllowed) {
+      if (!this.spectatorOnly && (this.deathT < 2.5 || !this.mode.spectateAllowed)) {
         this.setSpecHidden(null);
         const base = _g3.copy(P.model && P.model.ragdoll ? P.model.ragdoll.p[1] : P.pos); base.y += 0.25;
         const k = easeInOut(clamp(this.deathT / 1.1, 0, 1));
@@ -1287,7 +2386,7 @@ class Game {
         if (this.deathQuat && k < 1) cam.quaternion.slerpQuaternions(this.deathQuat, _gq.copy(cam.quaternion), k);
       } else {
         this.spectating = true;
-        if (!this.viewTarget || !this.viewTarget.alive) this.nextSpectate(1);
+        if (!this.viewTarget || !this.viewTarget.alive || this.viewTarget.disconnected) this.nextSpectate(1);
         const T = this.viewTarget;
         if (T && T.alive) {
           if (this.specFirstPerson) {
@@ -1306,9 +2405,14 @@ class Game {
             const vf = 0.58;
             const pitch = T.pitch + ((T.recoilP || 0) * vf + (T.punchP || 0)) * DEG + sbP;
             const yaw = T.yaw - ((T.recoilY || 0) * vf + (T.punchY || 0)) * DEG;
-            const roll = sbR + (T.punchR || 0) * DEG * 0.72;
+            // 第一人称观战补齐滑铲滚转与 FOV 动态缩放
+            const roll = (T.slideAmt || 0) * 4.5 * DEG * (T.slideRollDir || 1) + sbR + (T.punchR || 0) * DEG * 0.72;
             cam.rotation.set(clamp(pitch, -1.55, 1.55), yaw, roll, 'YXZ');
-            if (T.scoped && T.def && T.def.zoom) fov = hToV(T.def.zoom[T.scoped - 1]);
+            if (T.scoped && T.def && T.def.zoom && T.def.zoom.length) {
+              fov = hToV(T.def.zoom[Math.min(T.scoped - 1, T.def.zoom.length - 1)] || 45);
+            } else {
+              fov += (T.slideAmt || 0) * 5 + (T.sprinting ? 3.2 : 0);
+            }
             this.setSpecHidden(T);
           } else {
             this.setSpecHidden(null);
@@ -1327,7 +2431,7 @@ class Game {
         }
       }
     }
-    if (this.shake > 0 && Settings.data.motionFx !== false) {
+    if (this.shake > 0 && Settings.data.motionFx !== false && Settings.data.fxShake !== false) {
       cam.rotation.x += (Math.random() - 0.5) * 0.02 * this.shake;
       cam.rotation.y += (Math.random() - 0.5) * 0.02 * this.shake;
       cam.rotation.z += (Math.random() - 0.5) * 0.012 * this.shake;
@@ -1336,10 +2440,65 @@ class Game {
     cam.updateProjectionMatrix();
   }
 
+  // 本机生涯统计持久化（幂等：单机/房主与联机加入者均按武器击杀映射 weaponKills 精确累计）
+  recordCareerLocal(forcedWinner) {
+    if (this._careerSaved || this.spectatorOnly) return;
+    const md = this.mode;
+    if (!md || md.id === 'range') return;
+    const me = this.actors.find((a) => a.isPlayer);
+    if (!me) return;
+    this._careerSaved = true;
+    try {
+      const CAREER_KEY = 'sandstorm_career_v1';
+      const raw = localStorage.getItem(CAREER_KEY);
+      const career = raw ? JSON.parse(raw) : {};
+      const mapId = (this.map && this.map.id) || (this.opts && this.opts.map) || 'dust';
+      let won = false;
+      if (md.id === 'ffa') {
+        const top = this.actors.slice().sort((x, y) => (y.kills - x.kills) || ((y.damageDealt || 0) - (x.damageDealt || 0)) || (x.deaths - y.deaths))[0];
+        won = top === me;
+      } else if (forcedWinner === 'CT' || forcedWinner === 'T') {
+        won = me.team === forcedWinner;
+      } else {
+        const scCT = (md.score && md.score.CT) || 0;
+        const scT = (md.score && md.score.T) || 0;
+        won = scCT !== scT && ((me.team === 'CT' && scCT > scT) || (me.team === 'T' && scT > scCT));
+      }
+      career.matches = (career.matches || 0) + 1;
+      career.wins = (career.wins || 0) + (won ? 1 : 0);
+      career.kills = (career.kills || 0) + Math.max(0, Math.round(me.kills || 0));
+      career.deaths = (career.deaths || 0) + Math.max(0, Math.round(me.deaths || 0));
+      career.assists = (career.assists || 0) + Math.max(0, Math.round(me.assists || 0));
+      career.headshots = (career.headshots || 0) + Math.max(0, Math.round(me.headshots || 0));
+      career.damage = (career.damage || 0) + Math.max(0, Math.round(me.damageDealt || 0));
+      career.weapons = career.weapons || {};
+      const wk = me.weaponKills || {};
+      let recordedAny = false;
+      for (const wid of Object.keys(wk)) {
+        const cnt = Math.max(0, Math.round(wk[wid] || 0));
+        if (cnt > 0 && WEAPONS[wid]) {
+          career.weapons[wid] = (career.weapons[wid] || 0) + cnt;
+          recordedAny = true;
+        }
+      }
+      if (!recordedAny && (me.kills || 0) > 0) {
+        const primaryWep = (me.inv && me.inv.primary && me.inv.primary.id) || (me.weapon && me.weapon.id) || 'ak47';
+        career.weapons[primaryWep] = (career.weapons[primaryWep] || 0) + Math.round(me.kills);
+      }
+      career.maps = career.maps || {};
+      const ms = career.maps[mapId] || { played: 0, wins: 0 };
+      ms.played += 1;
+      if (won) ms.wins += 1;
+      career.maps[mapId] = ms;
+      career.updatedAt = new Date().toISOString();
+      localStorage.setItem(CAREER_KEY, JSON.stringify(career));
+    } catch (e) { /* Ignore localStorage errors */ }
+  }
+
   archiveMatch(forcedWinner) {
     if (this._archived || this.client) return;
     const md = this.mode;
-    const modeMap = { comp: 'elimination', tdm: 'deathmatch', armsrace: 'armsrace', retake: 'retake' };
+    const modeMap = { comp: 'elimination', wingman: 'wingman', tdm: 'deathmatch', ffa: 'ffa', armsrace: 'armsrace', retake: 'retake' };
     if (!md || !modeMap[md.id]) return;
     this._archived = true;
 
@@ -1385,34 +2544,7 @@ class Game {
 
     const archiveToken = this.net && typeof Lobby !== 'undefined' && Lobby.conn && Lobby.conn.archiveToken ? Lobby.conn.archiveToken : '';
 
-    // Persist personal career dashboard statistics in localStorage (consumed by /arcade SandstormHonorWall)
-    try {
-      const me = this.actors.find((a) => a.isPlayer);
-      if (me) {
-        const CAREER_KEY = 'sandstorm_career_v1';
-        const raw = localStorage.getItem(CAREER_KEY);
-        const career = raw ? JSON.parse(raw) : {};
-        const myTeam = me.team === 'T' ? 'red' : 'blue';
-        const won = winnerTeam === myTeam;
-        const primaryWep = (me.inv && me.inv.primary && me.inv.primary.id) || (me.weapon && me.weapon.id) || 'ak47';
-        career.matches = (career.matches || 0) + 1;
-        career.wins = (career.wins || 0) + (won ? 1 : 0);
-        career.kills = (career.kills || 0) + Math.max(0, Math.round(me.kills || 0));
-        career.deaths = (career.deaths || 0) + Math.max(0, Math.round(me.deaths || 0));
-        career.assists = (career.assists || 0) + Math.max(0, Math.round(me.assists || 0));
-        career.headshots = (career.headshots || 0) + Math.max(0, Math.round(me.headshots || 0));
-        career.damage = (career.damage || 0) + Math.max(0, Math.round(me.damageDealt || 0));
-        career.weapons = career.weapons || {};
-        career.weapons[primaryWep] = (career.weapons[primaryWep] || 0) + Math.max(1, Math.round(me.kills || 0));
-        career.maps = career.maps || {};
-        const ms = career.maps[mapId] || { played: 0, wins: 0 };
-        ms.played += 1;
-        if (won) ms.wins += 1;
-        career.maps[mapId] = ms;
-        career.updatedAt = new Date().toISOString();
-        localStorage.setItem(CAREER_KEY, JSON.stringify(career));
-      }
-    } catch (e) { /* Ignore localStorage errors */ }
+    this.recordCareerLocal(forcedWinner);
 
     fetch('/api/arena/matches', {
       method: 'POST',
@@ -1438,6 +2570,21 @@ class Game {
     }).catch(() => {});
   }
 
+  rematch() {
+    if (this.net) {
+      if (typeof Lobby !== 'undefined' && Lobby.role === 'host' && Lobby.hostStart) {
+        Lobby.hostStart();
+        return true;
+      }
+      return false;
+    }
+    if (this.eng && this.eng.startGame) {
+      this.eng.startGame();
+      return true;
+    }
+    return false;
+  }
+
   dispose() {
     this.setSpecHidden(null);
     for (const r of this.ragdolls) r.dispose();
@@ -1451,14 +2598,24 @@ class Game {
     }
     for (const d of this.drops) { this.scene.remove(d.mesh); disposeObj(d.mesh); }
     this.drops.length = 0;
-    for (const g of this.grenades) { this.scene.remove(g.mesh); disposeObj(g.mesh); }
+    for (const g of this.grenades) { if (g.mesh) { this.scene.remove(g.mesh); disposeObj(g.mesh); } }
     this.grenades.length = 0;
+    for (const dc of this.decoys) { if (dc.mesh) { this.scene.remove(dc.mesh); disposeObj(dc.mesh); } }
+    this.decoys.length = 0;
+    this.decoyBlips.length = 0;
     this.fires.length = 0;
     this.pings.length = 0;
     if (this.mode.dispose) this.mode.dispose();
     if (this.net) this.net.detach();
     Effects.clearAll();
-    HUD.closeBuy();
+    if (typeof HUD !== 'undefined') {
+      HUD.closeBuy();
+      if (HUD.setPrompt) HUD.setPrompt('');
+    }
+    if (typeof $ === 'function') {
+      const mEl = $('money');
+      if (mEl) mEl.classList.remove('hidden');
+    }
   }
 }
 
@@ -1466,7 +2623,11 @@ class Game {
 //  模式：团队死斗
 // ======================================================================
 class ModeTDM {
-  constructor(g) { this.g = g; this.id = 'tdm'; this.title = '团队死斗'; this.infiniteMoney = true; this.score = { CT: 0, T: 0 }; this.limit = 50; this.total = 480; this.t = 0; this.phase = 'live'; this.spectateAllowed = false; }
+  constructor(g) {
+    this.g = g; this.id = 'tdm'; this.title = '团队死斗';
+    this.infiniteMoney = true; this.showMoney = true;
+    this.score = { CT: 0, T: 0 }; this.limit = 50; this.total = 480; this.t = 0; this.phase = 'live'; this.spectateAllowed = false;
+  }
   setup() {
     const g = this.g, n = g.opts.size;
     for (const team of ['CT', 'T']) {
@@ -1478,17 +2639,19 @@ class ModeTDM {
     g.sound2d(['round_start', 0.5]);
   }
   loadout(a) {
+    const g = this.g;
     a.stripForNewGame();
     a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp');
     if (a.isBot) {
       const r = Math.random();
       const primPool = a.team === 'T'
-        ? ['ak47', 'galil', 'p90', 'nova', 'ssg08', 'awp', 'mp9']
-        : ['m4a4', 'm4a1s', WEAPONS.famas ? 'famas' : 'm4a4', 'p90', 'nova', 'ssg08', 'awp', 'mp9'];
+        ? ['ak47', 'galil', WEAPONS.sg553 ? 'sg553' : 'ak47', 'p90', 'nova', WEAPONS.xm1014 ? 'xm1014' : 'nova', 'ssg08', 'awp', 'mp9']
+        : ['m4a4', 'm4a1s', WEAPONS.aug ? 'aug' : 'm4a4', WEAPONS.famas ? 'famas' : 'm4a4', 'p90', 'nova', WEAPONS.xm1014 ? 'xm1014' : 'nova', 'ssg08', 'awp', 'mp9'];
       a.inv.primary = new WeaponInst(r < 0.12 ? 'awp' : r < 0.24 ? 'ssg08' : pick(primPool));
       a.inv.nades.he = Math.random() < 0.4 ? 1 : 0;
       if (WEAPONS.molotov) a.inv.nades.molotov = Math.random() < 0.22 ? 1 : 0;
     } else a.inv.primary = new WeaponInst(a.team === 'T' ? 'ak47' : 'm4a4');
+    g.applyMutatorLoadout(a, { freeGear: true });
     a.armor = 100; a.helmet = true;
   }
   spawn(a) {
@@ -1501,9 +2664,13 @@ class ModeTDM {
       for (const o of g.actors) if (o.alive && o !== a) near = Math.min(near, o.pos.distanceTo(p));
       if (near > bs) { bs = near; best = p; }
     }
+    if (g.mut.scout || g.mut.pistol || g.mut.sniper) {
+      g.applyMutatorLoadout(a, { freeGear: true });
+    } else {
+      if (!a.inv.primary && a.lastPrimary) a.inv.primary = new WeaponInst(a.lastPrimary);
+      if (!a.inv.secondary) a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp');
+    }
     for (const s of ['primary', 'secondary']) if (a.inv[s]) { const w = a.inv[s]; w.mag = w.def.mag; w.reserve = w.def.reserve; }
-    if (!a.inv.primary && a.lastPrimary) a.inv.primary = new WeaponInst(a.lastPrimary);
-    if (!a.inv.secondary) a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp');
     a.armor = 100; a.helmet = true;
     a.spawnAt(best, a.team === 'T' ? 0 : Math.PI);
     a.spawnTime = g.time;
@@ -1511,7 +2678,7 @@ class ModeTDM {
     if (a.isPlayer) { HUD.hideDeath(); g.flashAmt = 0; }
   }
   canBuy(a) { return a.alive && this.g.time - (a.spawnTime || 0) < 20; }
-  buyTimeLeft() { return Math.max(0, 20 - (this.g.time - (this.g.player.spawnTime || 0))); }
+  buyTimeLeft(a = this.g.player) { return Math.max(0, 20 - (this.g.time - ((a && a.spawnTime) || 0))); }
   timeLeft() { return this.total - this.t; }
   tick(dt) {
     const g = this.g;
@@ -1534,6 +2701,7 @@ class ModeTDM {
   }
   finish() {
     const g = this.g;
+    if (this.phase === 'over') return;
     this.phase = 'over'; g.over = true; g.frozen = true; g.noFire = true;
     const w = this.score.CT === this.score.T ? null : this.score.CT > this.score.T ? 'CT' : 'T';
     g.center([w ? (w === 'CT' ? '反恐精英获胜！' : '恐怖分子获胜！') : '平局', w ? (w === 'CT' ? 'win-ct' : 'win-t') : '', 9, `${this.score.CT} : ${this.score.T}`]);
@@ -1543,18 +2711,168 @@ class ModeTDM {
 }
 
 // ======================================================================
-//  模式：靶场 2.0（弹道分析 + 3D 弹着标记 + 30s 极速反应挑战）
+//  模式：自由混战热身 FFA（全员皆敌 · 击杀瞬满弹匣 + 回血 · 30 杀制胜）
+// ======================================================================
+class ModeFFA extends ModeTDM {
+  constructor(g) {
+    super(g);
+    this.id = 'ffa';
+    this.title = '自由混战';
+    this.limit = 30;
+    this.total = 480;
+    this.infiniteMoney = true;
+    this.showMoney = true;
+    this.spectateAllowed = false;
+  }
+  setup() {
+    const g = this.g;
+    const wantTotal = clamp((g.opts.size || 5) * 2, 4, 10);
+    const curHumans = g.actors.filter((a) => !a.isBot).length;
+    const needBots = Math.max(0, wantTotal - curHumans);
+    for (let i = 0; i < needBots; i++) {
+      const tm = (i % 2 === 0) ? 'T' : 'CT';
+      g.createActor(tm, true, g.botName(tm, i));
+    }
+    for (const a of g.actors) { this.loadout(a); this.spawn(a); }
+    g.center(['自由混战热身', '', 3.2, `全员皆敌 · 击杀回血补弹 · 先达 ${this.limit} 击杀获胜 · 按 B 免费换枪`]);
+    g.sound2d(['round_start', 0.5]);
+  }
+  _spawnCandidates() {
+    if (this._ffaSpots && this._ffaSpots.length) return this._ffaSpots;
+    const g = this.g, map = g.map;
+    const raw = [];
+    if (map.spawns) {
+      for (const p of map.spawns.CT || []) raw.push(p.clone());
+      for (const p of map.spawns.T || []) raw.push(p.clone());
+    }
+    if (map.points) {
+      for (const p of Object.values(map.points)) {
+        if (!p) continue;
+        const c = p.clone();
+        const h = g.nav && g.nav.heightAt ? g.nav.heightAt(c.x, c.z) : c.y;
+        if (Number.isFinite(h)) c.y = h;
+        if (!g.world.overlapHull(c.x, c.y + 0.02, c.z, PHYS.hullHalf + 0.08, PHYS.standH)) raw.push(c);
+      }
+    }
+    this._ffaSpots = raw.length ? raw : [new THREE.Vector3(0, 0, 0)];
+    return this._ffaSpots;
+  }
+  spawn(a) {
+    const g = this.g;
+    const pool = this._spawnCandidates();
+    const others = g.actors.filter((o) => o.alive && o !== a && !o.disconnected);
+    // 动态安全出生点：最大化与所有存活敌人的最小距离并优先规避敌人直视 LOS
+    let best = pool[0], bestScore = -1e9;
+    const tries = Math.min(pool.length, 24);
+    for (let k = 0; k < tries; k++) {
+      const p = tries === pool.length ? pool[k] : pick(pool);
+      let minD = 1e9, exposed = false;
+      const pEyeY = p.y + PHYS.standEye;
+      for (const o of others) {
+        const d = o.pos.distanceTo(p);
+        if (d < minD) minD = d;
+        if (!exposed && d < 42) {
+          const oEye = o.eyePos(_g1);
+          if (g.world.clear(oEye.x, oEye.y, oEye.z, p.x, pEyeY, p.z)) exposed = true;
+        }
+      }
+      if (!others.length) minD = 30;
+      const score = (exposed ? 0 : 1000) + Math.min(minD, 60) + Math.random() * 1.5;
+      if (score > bestScore) { bestScore = score; best = p; }
+    }
+    if (g.mut.scout || g.mut.pistol || g.mut.sniper) {
+      g.applyMutatorLoadout(a, { freeGear: true });
+    } else {
+      if (!a.inv.primary && a.lastPrimary) a.inv.primary = new WeaponInst(a.lastPrimary);
+      if (!a.inv.secondary) a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp');
+    }
+    for (const s of ['primary', 'secondary']) if (a.inv[s]) { const w = a.inv[s]; w.mag = w.def.mag; w.reserve = w.def.reserve; }
+    a.armor = 100; a.helmet = true;
+    const yaw = yawOf(-best.x, -best.z);
+    a.spawnAt(best, yaw);
+    a.spawnTime = g.time;
+    if (a.brain) { a.brain.reset(); a.brain.task = { type: 'roam', pos: g.randomGoal(a) }; }
+    if (a.isPlayer) { HUD.hideDeath(); g.flashAmt = 0; }
+  }
+  tick(dt) {
+    const g = this.g;
+    if (this.phase !== 'live') return;
+    this.t += dt;
+    let leader = null;
+    for (const a of g.actors) {
+      if (!a.alive && a.respawnAt && g.time >= a.respawnAt) { a.respawnAt = 0; this.spawn(a); }
+      if (a.alive && a.brain && a.brain.task && a.brain.task.type === 'roam') {
+        const t = a.brain.task;
+        t.timer = (t.timer || 0) + dt;
+        if (a.pos.distanceTo(t.pos) < 3 || t.timer > 22) { t.pos = g.randomGoal(a); t.timer = 0; }
+      }
+      if (!leader || a.kills > leader.kills) leader = a;
+    }
+    if ((leader && leader.kills >= this.limit) || this.t >= this.total) this.finish(leader);
+  }
+  onKill(v, k, hs) {
+    const g = this.g;
+    v.respawnAt = g.time + 2.0;
+    if (v.isPlayer) g.showDeathHeader('2 秒后复活');
+    if (k && k !== v && k.alive) {
+      // 击杀即时满弹匣 + 回血（普通 +25 / 爆头 +50，上限 100）
+      if (k.weapon && k.weapon.def && k.weapon.def.mag) {
+        k.weapon.mag = k.weapon.def.mag;
+        k.reloading = false;
+      }
+      k.hp = Math.min(100, k.hp + (hs ? 50 : 25));
+      this.score[k.team] = Math.max(this.score[k.team], k.kills);
+      if (k.kills >= this.limit) this.finish(k);
+    }
+  }
+  finish(winnerActor) {
+    const g = this.g;
+    if (this.phase === 'over') return;
+    this.phase = 'over'; g.over = true; g.frozen = true; g.noFire = true;
+    let win = winnerActor;
+    if (!win) {
+      for (const a of g.actors) {
+        if (!win || a.kills > win.kills || (a.kills === win.kills && (a.damageDealt || 0) > (win.damageDealt || 0))) win = a;
+      }
+    }
+    const title = win ? `${win.name} 称霸自由混战！` : '自由混战结束';
+    const sub = win ? `${win.kills} 击杀 · ${win.headshots || 0} 爆头 · ${Math.round(win.damageDealt || 0)} 伤害` : '';
+    g.center([title, win && win.isPlayer ? 'win-ct' : 'win-t', 9, sub]);
+    g.sound2d((a) => [win && a === win ? 'round_win' : 'round_lose', 0.6]);
+    g.archiveMatch(win ? win.team : null);
+  }
+}
+
+// ======================================================================
+//  模式：靶场 3.0（5 雷自动补给 + 3D 抛物线预览 + 复投 + 20s 跟枪训练）
 // ======================================================================
 class ModeRange {
   constructor(g) {
-    this.g = g; this.id = 'range'; this.title = '靶场训练'; this.infiniteMoney = true;
+    this.g = g; this.id = 'range'; this.title = '靶场训练';
+    this.infiniteMoney = true; this.showMoney = true;
     this.score = { CT: 0, T: 0 }; this.phase = 'live'; this.spectateAllowed = false; g.infiniteAmmo = true;
-    this.sprayHits = []; this.sprayAcc = 100; this.sprayLastShotT = -1;
+    this.sprayHits = []; this.sprayAcc = 100; this.sprayLastShotT = -9; this._sprayWid = '';
     this.staticDummies = false; this.showImpacts = true;
+    this.showTraj = false;
+    this.lastNade = null;
+    this._trajPts = [];
+    for (let i = 0; i < 96; i++) this._trajPts.push(new THREE.Vector3());
     this.challenge = {
       active: false, dur: 30, timeLeft: 30, kills: 0, shots: 0, hits: 0, headshots: 0,
       targetSpawnT: 0, reactSum: 0, reactCount: 0, lastResult: null, lastSpotIdx: -1, activeTarget: null, _lastSec: 30,
     };
+    this.tracking = {
+      active: false, dur: 20, timeLeft: 20, totalT: 0, onTargetT: 0, acc: 0, hits: 0,
+      target: null, lastResult: null, _jukeT: 0, _dir: 1, _lastSec: 20, _home: new THREE.Vector3(),
+    };
+  }
+  _replenishNades(P) {
+    if (!P || !P.inv || !P.inv.nades) return;
+    P.inv.nades.he = 1;
+    P.inv.nades.flash = 2;
+    P.inv.nades.smoke = 1;
+    P.inv.nades.molotov = WEAPONS.molotov ? 1 : 0;
+    P.inv.nades.decoy = WEAPONS.decoy ? 1 : 0;
   }
   setup() {
     const g = this.g, P = g.player;
@@ -1564,25 +2882,37 @@ class ModeRange {
     this.anchorPos = new THREE.Vector3(...anchor.pos);
     this.anchorYaw = anchor.yaw || 0;
     this.spots = rawSpots.map((p) => new THREE.Vector3(...p));
-    this.spots.forEach((p, i) => { const b = g.createActor(enemy, true, '靶子 ' + (i + 1)); b.brain.passive = true; b.brain.staticDummy = this.staticDummies; b.home = p.clone(); b.baseHome = p.clone(); });
+    this.spots.forEach((p, i) => {
+      const b = g.createActor(enemy, true, '靶子 ' + (i + 1));
+      b.brain.passive = true; b.brain.staticDummy = this.staticDummies;
+      b.home = p.clone(); b.baseHome = p.clone();
+    });
     P.stripForNewGame();
-    P.inv.secondary = new WeaponInst('deagle'); P.inv.primary = new WeaponInst(P.team === 'T' ? 'ak47' : 'm4a4');
-    P.inv.nades = { he: 1, flash: 2, smoke: 1, molotov: WEAPONS.molotov ? 1 : 0 }; P.armor = 100; P.helmet = true;
+    P.inv.secondary = new WeaponInst('deagle');
+    P.inv.primary = new WeaponInst(P.team === 'T' ? 'ak47' : 'm4a4');
+    this._replenishNades(P);
+    P.armor = 100; P.helmet = true;
     P.spawnAt(this.anchorPos.clone(), this.anchorYaw); P.spawnTime = 0;
     for (const a of g.actors) if (a !== P) this.spawnDummy(a);
-    HUD.center('靶场训练 2.0 · ' + ((g.map && g.map.name) || ''), '', 4, '无限弹药 · B 换枪 · T 30s 反应挑战 · J 动/静靶 · K 弹着标记 · L 清屏');
+    HUD.center('靶场训练 3.0 · ' + ((g.map && g.map.name) || ''), '', 4.2, '无限弹药与 5 种投掷物 · T 30s挑战 · M 跟枪训练 · H 抛物线 · N 复投 · L 清屏');
   }
   spawnDummy(a) {
     a.inv.primary = null; a.inv.secondary = new WeaponInst('glock');
-    a.armor = this.challenge.active ? 0 : (Math.random() < 0.5 ? 100 : 0);
+    a.armor = (this.challenge.active || this.tracking.active) ? 0 : (Math.random() < 0.5 ? 100 : 0);
     a.helmet = a.armor > 0 && Math.random() < 0.5;
     a.spawnAt(a.home, Math.PI);
     a.brain.task = { type: 'dummy', pos: a.home };
     a.brain.staticDummy = this.staticDummies;
   }
-  recordShot(dxDeg, dyDeg, hit, hs, shotT, recoilIdx) {
-    // 每次新连射（首枪 recoilIdx 在 fire() 中先 +1 故此时 <= 1.15）重置弹道记录
-    if (this.sprayLastShotT !== shotT && recoilIdx <= 1.15) this.sprayHits.length = 0;
+  recordShot(dxDeg, dyDeg, hit, hs, shotT, recoilIdx, def) {
+    const wid = def ? def.id : '';
+    const gap = shotT - (this.sprayLastShotT != null ? this.sprayLastShotT : -9);
+    // 修复沙鹰/AWP 单发点射每次都清空弹道图的问题：仅切枪、停顿 >1.8s 或全自动新一轮连射时重置
+    const newAutoBurst = !!(def && def.auto && recoilIdx <= 1.15 && gap > 0.35);
+    if (this.sprayLastShotT !== shotT && (wid !== this._sprayWid || gap > 1.8 || newAutoBurst)) {
+      this.sprayHits.length = 0;
+    }
+    this._sprayWid = wid;
     this.sprayLastShotT = shotT;
     this.sprayHits.push({ dx: dxDeg, dy: dyDeg, x: dxDeg, y: dyDeg, hit: !!hit, hs: !!hs });
     if (this.sprayHits.length > 30) this.sprayHits.shift();
@@ -1594,9 +2924,124 @@ class ModeRange {
       this.challenge.shots++;
       if (hit) this.challenge.hits++;
     }
+    if (this.tracking.active && hit) {
+      this.tracking.hits++;
+    }
+  }
+  // H：切换 3D 投掷物抛物线预览（复用精确反弹物理，最多 96 步）
+  toggleTraj() {
+    this.showTraj = !this.showTraj;
+    if (!this.showTraj && typeof Effects !== 'undefined' && Effects.clearTraj) Effects.clearTraj();
+    Sound.play('ui_click', { vol: 0.45 });
+  }
+  renderTraj() {
+    if (typeof Effects === 'undefined' || !Effects.drawTraj) return;
+    const g = this.g, P = g.player;
+    if (!this.showTraj || !P || !P.alive || !P.weapon || !P.weapon.def || P.weapon.def.type !== 'grenade') {
+      Effects.clearTraj();
+      return;
+    }
+    const id = P.weapon.id;
+    const str = P.nadeHold === 1 ? 1 : P.nadeHold === 3 ? 0.62 : P.nadeHold === 2 ? 0.34 : 1.0;
+    const { src, vel } = P.computeThrow(str);
+    const W = g.world;
+    const gMul = (g.opts && g.opts.lowGrav) ? 0.48 : 1;
+    const stepDt = 0.035;
+    const maxTime = (id === 'he' || id === 'flash') ? 1.6 : id === 'molotov' ? 2.2 : 3.2;
+    const pos = src.clone();
+    const v = vel.clone();
+    const pts = this._trajPts;
+    const used = [];
+    pts[0].copy(pos);
+    used.push(pts[0]);
+    let t = 0, impact = null, rest = false;
+    for (let s = 1; s < 96 && t < maxTime; s++) {
+      t += stepDt;
+      if (!rest) {
+        v.y -= 0.4 * PHYS.gravity * gMul * stepDt;
+        let rem = stepDt;
+        for (let k = 0; k < 3 && rem > 0; k++) {
+          const sp = v.length(); if (sp < 1e-4) break;
+          const dist = sp * rem;
+          const h = W.raycast(pos.x, pos.y, pos.z, v.x / sp, v.y / sp, v.z / sp, dist + 0.05, g._rh);
+          if (!h || h.t > dist) { pos.addScaledVector(v, rem); break; }
+          const tt = Math.max(0, h.t - 0.04);
+          pos.addScaledVector(v, tt / sp);
+          rem -= tt / sp;
+          const nx = h.nx, ny = h.ny, nz = h.nz;
+          if (id === 'molotov' && ny > 0.55) {
+            rest = true; impact = pos.clone(); break;
+          }
+          const vn = v.x * nx + v.y * ny + v.z * nz;
+          v.x -= 1.45 * vn * nx; v.y -= 1.45 * vn * ny; v.z -= 1.45 * vn * nz;
+          v.multiplyScalar(0.72);
+          if (ny > 0.7 && v.length() < 0.6) { rest = true; impact = pos.clone(); break; }
+        }
+      }
+      pts[s].copy(pos);
+      used.push(pts[s]);
+      if (rest) break;
+    }
+    Effects.drawTraj(used, impact || used[used.length - 1]);
+  }
+  // N：原位复投上一颗手雷（便于跑去落点侧观察烟/闪/火效果）
+  rethrowLastNade() {
+    const ln = this.lastNade;
+    if (!ln) {
+      Sound.play('ui_deny', { vol: 0.45 });
+      HUD.center('尚无上次投掷记录', '', 1.6, '请先投掷任意一颗投掷物，再按 N 原位复投');
+      return;
+    }
+    this.g.spawnGrenade(ln.id, ln.pos.clone(), ln.vel.clone(), this.g.player);
+    Sound.play('throw', { vol: 0.45 });
+    const wname = WEAPONS[ln.id] ? WEAPONS[ln.id].name : ln.id;
+    HUD.center(`原位复投 · ${wname}`, 'win-ct', 1.4, '可前往落点观察遮蔽 / 致盲效果');
+  }
+  // M：20s 移动跟枪训练（Strafe Tracking Drill）
+  toggleTracking() {
+    if (this.tracking.active) { this.finishTracking(true); return; }
+    const g = this.g, tr = this.tracking;
+    if (this.challenge.active) { this.challenge.active = false; this.challenge.activeTarget = null; }
+    const dummies = g.actors.filter((a) => !a.isPlayer);
+    if (!dummies.length) return;
+    for (const d of dummies) {
+      d.alive = false; d.respawnAt = 0;
+      if (d.model && !d.model.ragdoll) d.model.root.visible = false;
+    }
+    const target = dummies[0];
+    const spot = this.spots[0] ? this.spots[0].clone() : this.anchorPos.clone().add(new THREE.Vector3(0, 0, -14));
+    tr._home.copy(spot);
+    target.home = spot.clone();
+    tr.active = true; tr.timeLeft = tr.dur; tr.totalT = 0; tr.onTargetT = 0; tr.acc = 0; tr.hits = 0;
+    tr._jukeT = 0.6; tr._dir = 1; tr._lastSec = Math.ceil(tr.dur);
+    this.spawnDummy(target);
+    target.hp = 99999; target.armor = 0; target.helmet = false;
+    target.brain.staticDummy = true;
+    tr.target = target;
+    Sound.play('challenge_tick', { vol: 0.55 });
+    HUD.center('20s 跟枪训练开始！', 'win-ct', 1.8, '紧跟移动靶心保持准星锁定 · 再次按 M 结束');
+  }
+  finishTracking(cancelled) {
+    const g = this.g, tr = this.tracking;
+    tr.active = false; tr.timeLeft = 0; tr.target = null;
+    tr.acc = tr.totalT > 0 ? Math.round((tr.onTargetT / tr.totalT) * 100) : 0;
+    if (!cancelled) {
+      tr.lastResult = { acc: tr.acc, hits: tr.hits };
+      Sound.play('challenge_done', { vol: 0.65 });
+      HUD.center('20s 跟枪训练完成', 'win-ct', 3.6, `准星锁定率 ${tr.acc}% · 命中 ${tr.hits} 次`);
+    } else {
+      Sound.play('ui_click', { vol: 0.45 });
+    }
+    for (const a of g.actors) {
+      if (!a.isPlayer) {
+        if (a.baseHome) a.home = a.baseHome.clone();
+        this.spawnDummy(a);
+      }
+    }
   }
   startChallenge() {
     const ch = this.challenge;
+    if (this.tracking.active) this.finishTracking(true);
     ch.active = true; ch.timeLeft = ch.dur; ch.kills = 0; ch.shots = 0; ch.hits = 0; ch.headshots = 0;
     ch.reactSum = 0; ch.reactCount = 0; ch.lastSpotIdx = -1; ch._lastSec = Math.ceil(ch.dur);
     this.sprayHits.length = 0; this.sprayAcc = 100;
@@ -1654,7 +3099,7 @@ class ModeRange {
   }
   toggleStatic() {
     this.staticDummies = !this.staticDummies;
-    for (const a of this.g.actors) if (a.brain) a.brain.staticDummy = this.staticDummies;
+    for (const a of this.g.actors) if (a.brain && !(this.tracking.active && this.tracking.target === a)) a.brain.staticDummy = this.staticDummies;
     Sound.play('ui_click', { vol: 0.45 });
   }
   toggleImpacts() {
@@ -1665,19 +3110,65 @@ class ModeRange {
   clearAllRange() {
     const g = this.g;
     this.sprayHits.length = 0; this.sprayAcc = 100;
-    for (const gr of g.grenades) { g.scene.remove(gr.mesh); disposeObj(gr.mesh); }
+    for (const gr of g.grenades) { if (gr.mesh) { g.scene.remove(gr.mesh); disposeObj(gr.mesh); } }
     g.grenades.length = 0;
+    for (const dc of g.decoys) { if (dc.mesh) { g.scene.remove(dc.mesh); disposeObj(dc.mesh); } }
+    g.decoys.length = 0;
+    g.decoyBlips.length = 0;
     g.fires.length = 0;
     g.pings.length = 0;
+    // 同时清理靶场遗留布娃娃尸体
+    for (const r of g.ragdolls) r.dispose();
+    g.ragdolls.length = 0;
+    for (const a of g.actors) {
+      if (!a.isPlayer && !a.alive && a.model && a.model.ragdoll) {
+        a.model.ragdoll = null;
+        g.resetModel(a, true);
+        a.model.root.visible = false;
+      }
+    }
     if (Effects.clearImpactMarkers) Effects.clearImpactMarkers();
+    if (Effects.clearTraj) Effects.clearTraj();
     Effects.clearAll();
     Sound.play('ui_click', { vol: 0.45 });
   }
   canBuy(a) { return a.alive; }
-  timeLeft() { return this.challenge.active ? this.challenge.timeLeft : null; }
+  timeLeft() {
+    if (this.tracking.active) return this.tracking.timeLeft;
+    if (this.challenge.active) return this.challenge.timeLeft;
+    return null;
+  }
   tick(dt) {
-    const g = this.g, ch = this.challenge;
-    if (ch.active) {
+    const g = this.g, ch = this.challenge, tr = this.tracking, P = g.player;
+    this._replenishNades(P);
+    if (tr.active) {
+      tr.timeLeft -= dt;
+      tr.totalT += dt;
+      const sec = Math.ceil(tr.timeLeft);
+      if (sec <= 5 && sec > 0 && sec !== tr._lastSec) { tr._lastSec = sec; Sound.play('challenge_tick', { vol: 0.5 }); }
+      const tgt = tr.target;
+      if (tgt && tgt.alive) {
+        // 连续急停变向横移驱动
+        tr._jukeT -= dt;
+        const R = _g1.set(Math.cos(tgt.yaw), 0, -Math.sin(tgt.yaw));
+        const off = _g2.subVectors(tgt.pos, tr._home);
+        const lat = off.x * R.x + off.z * R.z;
+        if (Math.abs(lat) > 4.2) { tr._dir = -Math.sign(lat); tr._jukeT = rand(0.45, 1.1); }
+        else if (tr._jukeT <= 0) { tr._dir = Math.random() < 0.78 ? -tr._dir : tr._dir; tr._jukeT = rand(0.42, 1.25); }
+        tgt.cmd.side = tr._dir;
+        tgt.cmd.fwd = 0;
+        tgt.cmd.duck = false;
+        // 检测玩家准星是否精确停留在跟枪目标命中盒上
+        if (P && P.alive) {
+          const eye = P.eyePos(_g3), fwd = P.forward(_g4);
+          const wh = g.world.raycast(eye.x, eye.y, eye.z, fwd.x, fwd.y, fwd.z, 65, g._rh);
+          const ah = g.rayActors(eye.x, eye.y, eye.z, fwd, wh ? wh.t : 65, new Set([P]));
+          if (ah && ah.actor === tgt) tr.onTargetT += dt;
+        }
+        tr.acc = tr.totalT > 0 ? Math.round((tr.onTargetT / tr.totalT) * 100) : 0;
+      }
+      if (tr.timeLeft <= 0) { this.finishTracking(false); return; }
+    } else if (ch.active) {
       ch.timeLeft -= dt;
       const sec = Math.ceil(ch.timeLeft);
       if (sec <= 5 && sec > 0 && sec !== ch._lastSec) { ch._lastSec = sec; Sound.play('challenge_tick', { vol: 0.5 }); }
@@ -1685,7 +3176,7 @@ class ModeRange {
     }
     for (const a of g.actors) {
       if (a.isPlayer) { if (!a.alive && a.respawnAt && g.time > a.respawnAt) { a.respawnAt = 0; a.spawnAt(this.anchorPos.clone(), this.anchorYaw); HUD.hideDeath(); } continue; }
-      if (!ch.active && !a.alive && a.respawnAt && g.time > a.respawnAt) { a.respawnAt = 0; this.spawnDummy(a); }
+      if (!ch.active && !tr.active && !a.alive && a.respawnAt && g.time > a.respawnAt) { a.respawnAt = 0; this.spawnDummy(a); }
     }
   }
   onKill(v, k, hs) {
@@ -1720,8 +3211,19 @@ class ModeArmsRace {
     this.t = 0;
     this.phase = 'live';
     this.infiniteMoney = true;
+    this.showMoney = false;
     this.spectateAllowed = false;
     this.score = { CT: 0, T: 0 };
+  }
+  syncScores() {
+    let ct = 0, t = 0;
+    for (const a of this.g.actors) {
+      const lv = Math.min(a.arLevel || 0, this.ladder.length);
+      if (a.team === 'CT' && lv > ct) ct = lv;
+      if (a.team === 'T' && lv > t) t = lv;
+    }
+    this.score.CT = ct;
+    this.score.T = t;
   }
   setup() {
     const g = this.g, n = g.opts.size;
@@ -1734,6 +3236,7 @@ class ModeArmsRace {
       this.loadout(a);
       this.spawn(a);
     }
+    this.syncScores();
     g.center(['军备竞赛', '', 3.5, '每 2 击杀升阶（爆头/刀杀直接升阶）· 终阶黄金爪子刀制胜']);
     g.sound2d(['round_start', 0.5]);
   }
@@ -1749,7 +3252,8 @@ class ModeArmsRace {
     const def = WEAPONS[wid];
     a.inv.primary = null;
     a.inv.secondary = null;
-    a.inv.nades = { he: 0, flash: 0, smoke: 0, molotov: 0 };
+    a.inv.zeus = null;
+    a.inv.nades = emptyNades();
     a.inv.c4 = false;
     a.overrideSkin = null;
     if (lvl === this.ladder.length - 1 || (def && def.type === 'knife')) {
@@ -1832,8 +3336,9 @@ class ModeArmsRace {
     if (k.arProgress >= this.killsPerLevel) {
       k.arLevel = (k.arLevel || 0) + 1;
       k.arProgress = 0;
-      this.score[k.team] = Math.max(this.score[k.team], Math.min(k.arLevel, this.ladder.length));
+      this.syncScores();
       if (k.arLevel >= this.ladder.length) {
+        if (g.net && g.net.host && g.net.forceStateSync) g.net.forceStateSync();
         this.finish(k);
         return;
       }
@@ -1842,8 +3347,10 @@ class ModeArmsRace {
       const nw = WEAPONS[this.ladder[k.arLevel]];
       const sub = k.arLevel === this.ladder.length - 1 ? '终极黄金爪子刀！一击终结对局！' : `当前武器：${nw ? nw.name : ''}`;
       g.center((P) => P === k ? [`武器升阶 · ${k.arLevel + 1}/${this.ladder.length}`, 'win-' + k.team.toLowerCase(), 2.2, sub] : null);
+    } else {
+      this.syncScores();
     }
-    this.score[k.team] = Math.max(this.score[k.team], k.arLevel || 0);
+    if (g.net && g.net.host && g.net.forceStateSync) g.net.forceStateSync();
   }
   finish(winnerActor) {
     const g = this.g;
@@ -1869,10 +3376,12 @@ class ModeArmsRace {
 // ======================================================================
 class ModeComp {
   constructor(g) {
-    this.g = g; this.id = 'comp'; this.title = '爆破竞技'; this.infiniteMoney = false; this.spectateAllowed = true;
+    this.g = g; this.id = 'comp'; this.title = '爆破竞技';
+    this.infiniteMoney = false; this.showMoney = true; this.spectateAllowed = true;
     this.score = { CT: 0, T: 0 }; this.round = 0; this.phase = 'freeze'; this.t = 0; this.roundTime = 115; this.freezeTime = 8; this.buyWindow = 18;
     this.toWin = 9; this.half = 8; this.lossStreak = { CT: 0, T: 0 };
     this.bomb = null; this.bombMesh = null; this.bombLight = null;
+    this.lockedSite = null;
   }
   setup() {
     const g = this.g, n = g.opts.size;
@@ -1883,34 +3392,53 @@ class ModeComp {
     for (const a of g.actors) { a.money = 800; a.stripForNewGame(); }
     this.startRound();
   }
-  defaultPistol(a) { if (!a.inv.secondary) a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp'); }
+  getSpawns(team) {
+    const g = this.g;
+    return (g.map && g.map.spawns && g.map.spawns[team]) ? g.map.spawns[team] : [new THREE.Vector3()];
+  }
+  inBuyZone(team, pos) {
+    return this.g.map ? this.g.map.inBuyZone(team, pos) : true;
+  }
+  defaultPistol(a) {
+    if (this.g.mut.scout) { a.inv.primary = new WeaponInst('ssg08'); a.inv.secondary = null; return; }
+    if (this.g.mut.pistol) a.inv.primary = null;
+    if (!a.inv.secondary) a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp');
+  }
   startRound() {
     const g = this.g;
     this.round++;
     const isHalf = this.round === this.half + 1;
     if (isHalf) this.halftime();
     g.clearRoundFx();
+    g.resetBlackboard();
     g.roundPurchases = [];
-    const pts = { CT: shuffle(g.map.spawns.CT.slice()), T: shuffle(g.map.spawns.T.slice()) };
+    const pts = { CT: shuffle(this.getSpawns('CT').slice()), T: shuffle(this.getSpawns('T').slice()) };
     for (const a of g.actors) {
-      if (!a.alive) { a.inv.primary = null; a.inv.secondary = null; a.inv.nades = { he: 0, flash: 0, smoke: 0, molotov: 0 }; a.armor = 0; a.helmet = false; a.inv.defuser = false; }
+      a.roundPurchases = [];
+      if (!a.alive) { a.inv.primary = null; a.inv.secondary = null; a.inv.zeus = null; a.inv.nades = emptyNades(); a.armor = 0; a.helmet = false; a.inv.defuser = false; }
       a.inv.c4 = false;
       this.defaultPistol(a);
       for (const s of ['primary', 'secondary']) if (a.inv[s]) { const w = a.inv[s]; w.mag = w.def.mag; w.reserve = w.def.reserve; }
       a.reloading = false;
-      a.spawnAt(pts[a.team].pop() || g.map.spawns[a.team][0], a.team === 'T' ? 0 : Math.PI);
+      const sp = pts[a.team].pop() || this.getSpawns(a.team)[0];
+      a.spawnAt(sp, a.team === 'T' ? 0 : Math.PI);
       a.roundKills = 0;
     }
     // 炸弹
     const ts = g.actors.filter((a) => a.team === 'T');
-    if (ts.length) { const c = pick(ts); c.inv.c4 = true; this.bomb = { carrier: c, dropped: false, planted: false, pos: new THREE.Vector3(), timer: 40, defuseT: 0, beepT: 0, exploded: false, defused: false }; }
+    if (ts.length) {
+      const c = pick(ts);
+      c.inv.c4 = true;
+      this.bomb = { carrier: c, dropped: false, planted: false, pos: new THREE.Vector3(), timer: 40, defuseT: 0, beepT: 0, exploded: false, defused: false, _c410Played: false };
+    }
     this.phase = 'freeze'; this.t = this.freezeTime; g.frozen = true; g.noFire = true;
     for (const a of g.actors) if (a.isBot) g.botBuy(a);
     this.assignTasks();
     HUD.hideDeath(); g.flashAmt = 0; g.deathT = 0;
     const halfTag = isHalf ? '交换攻守 · ' : '';
     const last = this.round === this.half ? '（上半场最后一局）' : this.score.CT === this.toWin - 1 || this.score.T === this.toWin - 1 ? '（赛点）' : '';
-    g.center((P) => [`${halfTag}第 ${this.round} 回合${last}`, '', 3.2, P.team === 'T' ? (P.inv.c4 ? '你携带着 C4 —— 前往 A 或 B 包点安放' : '与队友一起攻占包点并安放 C4') : '守住 A / B 包点，阻止 C4 被安放']);
+    const siteTip = this.lockedSite ? `${this.lockedSite} 包点` : 'A 或 B 包点';
+    g.center((P) => [`${halfTag}第 ${this.round} 回合${last}`, '', 3.2, P.team === 'T' ? (P.inv.c4 ? `你携带着 C4 —— 前往 ${siteTip} 安放` : `与队友一起攻占 ${siteTip} 并安放 C4`) : `守住 ${siteTip}，阻止 C4 被安放`]);
     g.openBuyAll();
   }
   halftime() {
@@ -1927,8 +3455,8 @@ class ModeComp {
   assignTasks() {
     const g = this.g, map = g.map;
     const bots = (t) => g.actors.filter((a) => a.isBot && a.alive && a.team === t);
-    // T：选包点与路线
-    const site = Math.random() < 0.55 ? 'A' : 'B';
+    // T：选包点与路线（搭档模式锁定单包点）
+    const site = this.lockedSite || (Math.random() < 0.55 ? 'A' : 'B');
     this.tSite = site;
     const ts = bots('T');
     ts.forEach((a, i) => {
@@ -1939,22 +3467,26 @@ class ModeComp {
       const h = holds[i % holds.length];
       const lookPt = map.points[site === 'A' ? 'ct_to_a' : 'b_doors'] || map.points.mid || s.center;
       const then = a.inv.c4 ? { type: 'plant', pos: this.snap(plantPos, s.center), urgent: true } : { type: 'hold', pos: h.pos.clone(), look: lookPt.clone().add(_g1.set(0, 1.5, 0)) };
-      a.brain.task = { type: 'route', pts: route, i: 0, then, delay: i * 0.6 };
+      a.brain.task = { type: 'route', pts: route, i: 0, then, delay: i * 0.6, grp: site };
     });
     // CT：分防
     const cs = shuffle(bots('CT'));
-    const groups = ['A', 'B', 'mid', 'A', 'B'];
+    const groups = this.lockedSite ? [this.lockedSite, this.lockedSite] : ['A', 'B', 'mid', 'A', 'B'];
     cs.forEach((a, i) => {
       const grp = groups[i % groups.length];
-      const h = pick(map.holds[grp]);
+      const h = pick(map.holds[grp] || map.holds.A);
       a.brain.task = { type: 'hold', pos: h.pos.clone(), look: h.look.clone(), grp };
     });
   }
   snap(p, fallback) { const h = this.g.nav.heightAt(p.x, p.z); if (isNaN(h)) return fallback.clone(); return new THREE.Vector3(p.x, h, p.z); }
-  canBuy(a) { return a.alive && (this.phase === 'freeze' || (this.phase === 'live' && this.roundTime - this.t < this.buyWindow - this.freezeTime)) && this.g.map.inBuyZone(a.team, a.pos); }
+  canBuy(a) { return a.alive && (this.phase === 'freeze' || (this.phase === 'live' && this.roundTime - this.t < this.buyWindow - this.freezeTime)) && this.inBuyZone(a.team, a.pos); }
   buyTimeLeft() { return this.phase === 'freeze' ? this.t + (this.buyWindow - this.freezeTime) : Math.max(0, (this.buyWindow - this.freezeTime) - (this.roundTime - this.t)); }
   timeLeft() { if (this.phase === 'freeze') return this.t; if (this.bomb && this.bomb.planted && !this.bomb.defused && !this.bomb.exploded) return null; return this.phase === 'live' ? this.t : 0; }
-  canPlant(a) { return this.phase === 'live' && this.bomb && !this.bomb.planted && a.team === 'T'; }
+  canPlant(a, site) {
+    if (this.phase !== 'live' || !this.bomb || this.bomb.planted || a.team !== 'T') return false;
+    if (this.lockedSite && site && site !== this.lockedSite) return false;
+    return true;
+  }
 
   tick(dt) {
     const g = this.g;
@@ -1975,9 +3507,19 @@ class ModeComp {
     // live
     const B = this.bomb;
     if (!(B && B.planted)) this.t -= dt;
+    // 持续同步掉落 C4 的精确落地位置（直至拾取，不再在 1.5s 后失效）
+    if (B && B.dropped && B.drop) {
+      B.pos.copy(B.drop.pos);
+    }
     this.updateBots(dt);
     if (B && B.planted && !B.exploded && !B.defused) {
+      const prevTimer = B.timer;
       B.timer -= dt;
+      // 剩余 10 秒倒计时关键音效（全员 2D 播报一次）
+      if (prevTimer > 10 && B.timer <= 10 && !B._c410Played) {
+        B._c410Played = true;
+        g.sound2d(['c4_10s', 0.65]);
+      }
       B.beepT -= dt;
       const frac = clamp(B.timer / 40, 0, 1);
       if (B.beepT <= 0) {
@@ -1985,13 +3527,20 @@ class ModeComp {
         g.playAt('beep', B.pos, { vol: 0.8, ref: 4, roll: 0.9, rev: 0.1 });
         if (this.bombLight) { this.bombLight.material.color.setRGB(8, 0.4, 0.3); setTimeout(() => this.bombLight && this.bombLight.material.color.setRGB(0.6, 0.02, 0.02), 90); }
       }
-      // 拆弹
-      let defuser = null;
-      for (const a of g.actors) {
-        a.defusing = false;
-        if (!a.alive || a.team !== 'CT' || !a.cmd.use) continue;
+      // 拆弹：校验 world.clear 视线通视（防穿墙拆弹），并优先保留当前拆弹者进度（防止第二名 CT 抢 E 重置进度）
+      const canDefuseActor = (a) => {
+        if (!a || !a.alive || a.disconnected || a.team !== 'CT' || !a.cmd.use || !a.onGround) return false;
         const dx = a.pos.x - B.pos.x, dz = a.pos.z - B.pos.z;
-        if (dx * dx + dz * dz < 1.6 * 1.6 && Math.abs(a.pos.y - B.pos.y) < 1.2 && a.onGround) { defuser = a; break; }
+        if (dx * dx + dz * dz >= 1.6 * 1.6 || Math.abs(a.pos.y - B.pos.y) >= 1.2) return false;
+        const eye = a.eyePos(_g1);
+        return g.world.clear(eye.x, eye.y, eye.z, B.pos.x, B.pos.y + 0.12, B.pos.z);
+      };
+      for (const a of g.actors) a.defusing = false;
+      let defuser = (B.defuser && canDefuseActor(B.defuser)) ? B.defuser : null;
+      if (!defuser) {
+        for (const a of g.actors) {
+          if (canDefuseActor(a)) { defuser = a; break; }
+        }
       }
       if (defuser) {
         if (B.defuser !== defuser) { B.defuser = defuser; B.defuseT = 0; g.playAt('keypad', B.pos, { vol: 0.6, ref: 3 }); }
@@ -2012,15 +3561,16 @@ class ModeComp {
   updateBots(dt) {
     const g = this.g, map = g.map, B = this.bomb;
     for (const a of g.actors) {
-      if (!a.isBot || !a.alive || !a.brain.task) continue;
+      if (!a.isBot || !a.alive || !a.brain || !a.brain.task) continue;
       const t = a.brain.task;
       if (t.type === 'route') {
         if (t.delay > 0) { t.delay -= dt; continue; }
         // 进点前道具：闪光弹丢进包点，烟雾弹封 CT 回防口
-        const site = this.tSite, st = map.sites[site];
+        const site = this.tSite || this.lockedSite || 'A', st = map.sites[site];
         if (!t.smokeDone && t.pts.length >= 3 && t.i >= t.pts.length - 3 && !a.brain.target && !a.brain.nade) {
           t.smokeDone = true;
-          if (a.inv.nades.smoke && Math.random() < 0.85) a.brain.planNade('smoke', map.points[site === 'A' ? 'ct_to_a' : 'b_doors'].clone());
+          const choke = map.points[site === 'A' ? 'ct_to_a' : 'b_doors'];
+          if (choke && a.inv.nades.smoke && Math.random() < 0.85) a.brain.planNade('smoke', choke.clone());
         }
         if (!t.utilDone && t.pts.length >= 2 && t.i >= t.pts.length - 2 && !a.brain.target && !a.brain.nade) {
           t.utilDone = true;
@@ -2032,21 +3582,25 @@ class ModeComp {
       }
       if (t.type === 'hold') {
         t.timer = (t.timer || 0) + dt;
-        if (t.timer > rand(14, 30) && t.grp && a.team === 'CT' && !(B && B.planted)) { const h = pick(map.holds[t.grp]); t.pos = h.pos.clone(); t.look = h.look.clone(); t.timer = 0; }
+        if (t.timer > rand(14, 30) && t.grp && a.team === 'CT' && !(B && B.planted) && !t.radio) {
+          const pool = map.holds[t.grp];
+          if (pool && pool.length) { const h = pick(pool); t.pos = h.pos.clone(); t.look = h.look.clone(); t.timer = 0; }
+        }
       }
     }
     // 掉落的炸弹：最近的 T 去捡
     if (B && B.dropped && !B.planted) {
       let best = null, bd = 1e9;
-      for (const a of g.actors) if (a.isBot && a.alive && a.team === 'T') { const d = a.pos.distanceTo(B.pos); if (d < bd) { bd = d; best = a; } }
+      for (const a of g.actors) if (a.isBot && a.alive && a.brain && a.team === 'T') { const d = a.pos.distanceTo(B.pos); if (d < bd) { bd = d; best = a; } }
       if (best && (!best.brain.task || best.brain.task.type !== 'fetch')) best.brain.task = { type: 'fetch', pos: B.pos.clone(), urgent: true };
+      else if (best && best.brain.task && best.brain.task.type === 'fetch') best.brain.task.pos.copy(B.pos);
     }
     // 已安放的炸弹：若原本负责拆弹的 CT 阵亡，立刻指派最近的存活 CT 前往拆弹
     if (B && B.planted && !B.defused && !B.exploded) {
       let hasDefuser = false, bestCT = null, bd = 1e9;
       for (const a of g.actors) {
-        if (!a.isBot || !a.alive || a.team !== 'CT') continue;
-        if (a.brain && a.brain.task && a.brain.task.type === 'defuse') { hasDefuser = true; break; }
+        if (!a.isBot || !a.alive || !a.brain || a.team !== 'CT') continue;
+        if (a.brain.task && a.brain.task.type === 'defuse') { hasDefuser = true; break; }
         const d = a.pos.distanceTo(B.pos);
         if (d < bd) { bd = d; bestCT = a; }
       }
@@ -2057,8 +3611,7 @@ class ModeComp {
   dropBomb(a) {
     const g = this.g, B = this.bomb; if (!B) return;
     const d = g.dropWeapon(a, null, true);
-    B.dropped = true; B.carrier = null; B.drop = d; B.pos.copy(a.pos);
-    g.later(1.5, () => { if (B.drop && B.drop.rest) B.pos.copy(B.drop.pos); });
+    B.dropped = true; B.carrier = null; B.drop = d; B.pos.copy(d.pos);
     g.center((P) => P.team === 'T' ? ['炸弹已掉落', '', 2] : null);
   }
   pickupBomb(a) {
@@ -2066,18 +3619,20 @@ class ModeComp {
     a.inv.c4 = true; B.dropped = false; B.carrier = a; B.drop = null;
     g.center((P) => P === a ? ['你捡起了 C4', '', 2] : null); a.sfx('magin', 0.4);
     if (a.isBot) {
-      const site = this.tSite || 'A', s = this.g.map.sites[site];
+      const site = this.lockedSite || this.tSite || 'A', s = this.g.map.sites[site];
       a.brain.task = { type: 'route', pts: [s.center.clone()], i: 0, then: { type: 'plant', pos: s.center.clone(), urgent: true } };
     }
   }
   plantBomb(a, site) {
     const g = this.g, B = this.bomb;
-    B.planted = true; B.dropped = false; B.carrier = null; B.timer = 40; B.beepT = 0; B.site = site;
+    B.planted = true; B.dropped = false; B.carrier = null; B.drop = null; B.timer = 40; B.beepT = 0; B.site = site; B._c410Played = false;
     B.pos.set(a.pos.x, a.pos.y, a.pos.z); B.yaw = a.yaw;
     const m = g.bombModel(B.pos, a.yaw);
     this.bombMesh = m.group; this.bombLight = m.light;
     g.playAt('armed', B.pos, { vol: 0.8, ref: 5 });
-    a.money += 300; a.mvpFlag = true;
+    a.money = Math.min(16000, a.money + 300);
+    if (a.isPlayer) HUD.moneyFlash();
+    a.mvpFlag = true;
     g.center(['炸弹已安放', 'win-t', 3, `${site} 包点 · 40 秒后爆炸`]);
     // 机器人：CT 回防拆弹，T 守包
     const cts = g.actors.filter((x) => x.isBot && x.alive && x.team === 'CT').sort((p, q) => p.pos.distanceTo(B.pos) - q.pos.distanceTo(B.pos));
@@ -2117,8 +3672,23 @@ class ModeComp {
       else a.money += (reason === 'time' && a.alive) ? 0 : lossPay + (a.team === 'T' && this.bomb && this.bomb.planted ? 800 : 0);
       a.money = Math.min(16000, a.money);
     }
+    // 严格比较器：保证安包/拆弹 mvpFlag 不受遍历顺序覆盖，平手按回合击杀与总伤害决出
     let mvp = null;
-    for (const a of g.actors) if (a.team === winner && (a.mvpFlag || !mvp || a.roundKills > mvp.roundKills)) { if (!mvp || a.mvpFlag || a.roundKills > mvp.roundKills) mvp = a; }
+    for (const a of g.actors) {
+      if (a.team !== winner) continue;
+      if (!mvp) { mvp = a; continue; }
+      const aObj = !!(a.mvpFlag && (reason === 'bomb' || reason === 'defuse'));
+      const mObj = !!(mvp.mvpFlag && (reason === 'bomb' || reason === 'defuse'));
+      if (aObj !== mObj) {
+        if (aObj) mvp = a;
+      } else if (!!a.mvpFlag !== !!mvp.mvpFlag) {
+        if (a.mvpFlag) mvp = a;
+      } else if ((a.roundKills || 0) !== (mvp.roundKills || 0)) {
+        if ((a.roundKills || 0) > (mvp.roundKills || 0)) mvp = a;
+      } else if ((a.damageDealt || 0) > (mvp.damageDealt || 0)) {
+        mvp = a;
+      }
+    }
     if (mvp) mvp.mvp++;
     for (const a of g.actors) a.mvpFlag = false;
     const why = { elim: '全歼敌方', time: '时间耗尽', bomb: '目标已摧毁', defuse: '炸弹已拆除' }[reason];
@@ -2128,6 +3698,7 @@ class ModeComp {
   }
   finish() {
     const g = this.g;
+    if (this.phase === 'over') return;
     this.phase = 'over'; g.over = true; g.frozen = true; g.noFire = true;
     const w = this.score.CT > this.score.T ? 'CT' : 'T';
     g.center((P) => [P.team === w ? '胜利！' : '失败', w === 'CT' ? 'win-ct' : 'win-t', 9, `${w === 'CT' ? '反恐精英' : '恐怖分子'} ${this.score[w]} : ${this.score[w === 'CT' ? 'T' : 'CT']}`]);
@@ -2139,6 +3710,48 @@ class ModeComp {
 }
 
 // ======================================================================
+//  模式：2v2 搭档 Wingman（单包点锁定 · 紧凑出生点 · 90s 快节奏）
+// ======================================================================
+class ModeWingman extends ModeComp {
+  constructor(g) {
+    super(g);
+    this.id = 'wingman';
+    this.title = '2v2 搭档';
+    this.toWin = 9;
+    this.half = 8;
+    this.roundTime = 90;
+    this.freezeTime = 6;
+    this.buyWindow = 16;
+    this.lockedSite = (g.map && g.map.wingmanSite) || 'A';
+  }
+  setup() {
+    const g = this.g;
+    const n = 2; // 严格 2v2 搭档人数
+    for (const team of ['CT', 'T']) {
+      const cnt = Math.max(0, n - g.humans(team));
+      for (let i = 0; i < cnt; i++) g.createActor(team, true, g.botName(team, i));
+    }
+    for (const a of g.actors) { a.money = 800; a.stripForNewGame(); }
+    this.startRound();
+  }
+  getSpawns(team) {
+    const map = this.g.map;
+    if (map && map.wingmanSpawns && map.wingmanSpawns[team] && map.wingmanSpawns[team].length) {
+      return map.wingmanSpawns[team];
+    }
+    return super.getSpawns(team);
+  }
+  inBuyZone(team, pos) {
+    const map = this.g.map;
+    if (map && map.wingmanBuyZones && map.wingmanBuyZones[team]) {
+      const z = map.wingmanBuyZones[team];
+      return pos.x >= z.min[0] && pos.x <= z.max[0] && pos.z >= z.min[1] && pos.z <= z.max[1];
+    }
+    return super.inBuyZone(team, pos);
+  }
+}
+
+// ======================================================================
 //  模式：残局回防（已下包 40s 攻防 · 即时配装 · 先赢 7 局）
 // ======================================================================
 class ModeRetake extends ModeComp {
@@ -2147,6 +3760,7 @@ class ModeRetake extends ModeComp {
     this.id = 'retake';
     this.title = '残局回防';
     this.infiniteMoney = false;
+    this.showMoney = false;
     this.spectateAllowed = true;
     this.toWin = 7;
     this.half = 6;
@@ -2178,10 +3792,44 @@ class ModeRetake extends ModeComp {
     return fb;
   }
 
+  // CT 回防出生校验：保证与所有 T 出生点距离 >= 10m 且冻结期内无直视通视（防开局直视秒杀）
+  safeSpotCT(ctBases, fallbackPool, usedCT, tPositions) {
+    const g = this.g;
+    const isValid = (p, requireNoLOS) => {
+      if (!p || !isFinite(p.x) || !isFinite(p.y) || !isFinite(p.z)) return false;
+      if (g.world.overlapHull(p.x, p.y, p.z, PHYS.hullHalf, PHYS.standH)) return false;
+      for (const u of usedCT) if (u.distanceTo(p) < 1.25) return false;
+      for (const tp of tPositions) {
+        if (p.distanceTo(tp) < 10.0) return false;
+        if (requireNoLOS && g.world.clear(p.x, p.y + PHYS.standEye, p.z, tp.x, tp.y + PHYS.standEye, tp.z)) return false;
+      }
+      return true;
+    };
+    const rings = [[0, 0], [1.4, 0], [-1.4, 0], [0, 1.4], [0, -1.4], [2.2, 2.2], [-2.2, -2.2]];
+    const allBases = ctBases.concat(fallbackPool || []);
+    // 第一遍：严格满足 >= 10m 且无直视 LOS
+    for (const base of allBases) {
+      for (const [ox, oz] of rings) {
+        const cand = this.snap(new THREE.Vector3(base.x + ox, base.y, base.z + oz), base);
+        if (isValid(cand, true)) { usedCT.push(cand.clone()); return cand; }
+      }
+    }
+    // 第二遍：极端几何保底（满足 >= 10m）
+    for (const base of allBases) {
+      for (const [ox, oz] of rings) {
+        const cand = this.snap(new THREE.Vector3(base.x + ox, base.y, base.z + oz), base);
+        if (isValid(cand, false)) { usedCT.push(cand.clone()); return cand; }
+      }
+    }
+    const fb = this.safeSpot(allBases[allBases.length - 1] || new THREE.Vector3(), allBases[0] || new THREE.Vector3(), usedCT);
+    return fb;
+  }
+
   giveRetakeLoadout(a, idx, awpFlag) {
+    const g = this.g;
     const hr = ((this.round - 1) % this.half) + 1;
     a.stripForNewGame();
-    a.inv.nades = { he: 0, flash: 0, smoke: 0, molotov: 0 };
+    a.inv.nades = emptyNades();
     a.inv.c4 = false;
     const nadePool = WEAPONS.molotov ? ['smoke', 'flash', 'he', 'molotov'] : ['smoke', 'flash', 'he'];
     if (hr === 1) {
@@ -2191,8 +3839,8 @@ class ModeRetake extends ModeComp {
       a.inv.defuser = a.team === 'CT' && (a.isPlayer || idx % 2 === 0);
     } else if (hr === 2) {
       const smgs = a.team === 'T'
-        ? ['galil', 'mp9', 'p90', 'nova']
-        : [WEAPONS.famas ? 'famas' : 'm4a1s', 'mp9', 'p90', 'nova'];
+        ? ['galil', 'mp9', 'p90', 'nova', WEAPONS.xm1014 ? 'xm1014' : 'nova']
+        : [WEAPONS.famas ? 'famas' : 'm4a1s', 'mp9', 'p90', 'nova', WEAPONS.xm1014 ? 'xm1014' : 'nova'];
       a.inv.primary = new WeaponInst(pick(smgs));
       a.inv.secondary = new WeaponInst(Math.random() < 0.25 ? 'p250' : (a.team === 'T' ? 'glock' : 'usp'));
       a.armor = 100; a.helmet = true;
@@ -2207,8 +3855,8 @@ class ModeRetake extends ModeComp {
         a.inv.secondary = new WeaponInst(Math.random() < 0.55 ? 'deagle' : 'p250');
       } else {
         const rifles = a.team === 'T'
-          ? ['ak47', 'ak47', 'galil']
-          : ['m4a4', 'm4a1s', WEAPONS.famas ? 'famas' : 'm4a4'];
+          ? ['ak47', 'ak47', WEAPONS.sg553 ? 'sg553' : 'ak47', 'galil']
+          : ['m4a4', 'm4a1s', WEAPONS.aug ? 'aug' : 'm4a4', WEAPONS.famas ? 'famas' : 'm4a4'];
         a.inv.primary = new WeaponInst(pick(rifles));
         a.inv.secondary = new WeaponInst(Math.random() < 0.25 ? 'deagle' : Math.random() < 0.4 ? 'p250' : (a.team === 'T' ? 'glock' : 'usp'));
       }
@@ -2217,6 +3865,7 @@ class ModeRetake extends ModeComp {
       for (const nd of picked) a.inv.nades[nd] = 1;
       a.inv.defuser = a.team === 'CT';
     }
+    g.applyMutatorLoadout(a, { freeGear: true });
     for (const s of ['primary', 'secondary']) {
       if (a.inv[s]) { a.inv[s].mag = a.inv[s].def.mag; a.inv[s].reserve = a.inv[s].def.reserve; }
     }
@@ -2228,6 +3877,7 @@ class ModeRetake extends ModeComp {
     const isHalf = this.round === this.half + 1;
     if (isHalf) this.halftime();
     g.clearRoundFx();
+    g.resetBlackboard();
     g.roundPurchases = [];
 
     const site = Math.random() < 0.5 ? 'A' : 'B';
@@ -2255,33 +3905,49 @@ class ModeRetake extends ModeComp {
       : ['b_doors', 'b_window', 'ct_mid', 'b_exit', 'lower_tunnel', 'mid_doors', 'ct_spawn'];
     const ctBases = [];
     for (const k of ctKeys) if (pts[k]) ctBases.push(pts[k].clone());
-    if (!ctBases.length) ctBases.push(...map.spawns.CT.map((p) => p.clone()));
+    const ctFallback = map.spawns.CT.map((p) => p.clone());
+    if (!ctBases.length) ctBases.push(...ctFallback);
     shuffle(tBases);
     shuffle(ctBases);
 
     const usedT = [plantPos.clone()], usedCT = [];
+    const tPositions = [];
     const lookForT = pts[site === 'A' ? 'ct_to_a' : 'b_doors'] || pts.mid || map.spawns.CT[0] || plantPos;
     const awpT = { v: false }, awpCT = { v: false };
     let ti = 0, ci = 0;
 
+    // 先部署 T 守包位置
     for (const a of g.actors) {
-      const isT = a.team === 'T';
-      this.giveRetakeLoadout(a, isT ? ti : ci, isT ? awpT : awpCT);
-      const base = isT ? (tBases[ti % tBases.length] || s.center) : (ctBases[ci % ctBases.length] || map.spawns.CT[0]);
-      const fallback = isT ? s.center : (map.spawns.CT[ci % map.spawns.CT.length] || s.center);
-      const sp = this.safeSpot(base, fallback, isT ? usedT : usedCT);
-      const look = isT ? lookForT : plantPos;
-      const yaw = yawOf(look.x - sp.x, look.z - sp.z);
+      if (a.team !== 'T') continue;
+      a.roundPurchases = [];
+      this.giveRetakeLoadout(a, ti, awpT);
+      const base = tBases[ti % tBases.length] || s.center;
+      const sp = this.safeSpot(base, s.center, usedT);
+      tPositions.push(sp.clone());
+      const yaw = yawOf(lookForT.x - sp.x, lookForT.z - sp.z);
       a.spawnAt(sp, yaw);
       a.roundKills = 0;
       if (a.brain) { a.brain.reset(); a.brain._retakeNadeDone = false; }
-      if (isT) ti++; else ci++;
+      ti++;
+    }
+    // 再部署 CT 回防位置（严格满足距所有 T >= 10m 且无直视 LOS）
+    for (const a of g.actors) {
+      if (a.team !== 'CT') continue;
+      a.roundPurchases = [];
+      this.giveRetakeLoadout(a, ci, awpCT);
+      const rotated = ctBases.slice(ci % ctBases.length).concat(ctBases.slice(0, ci % ctBases.length));
+      const sp = this.safeSpotCT(rotated, ctFallback, usedCT, tPositions);
+      const yaw = yawOf(plantPos.x - sp.x, plantPos.z - sp.z);
+      a.spawnAt(sp, yaw);
+      a.roundKills = 0;
+      if (a.brain) { a.brain.reset(); a.brain._retakeNadeDone = false; }
+      ci++;
     }
 
     // 回合开始即在目标包点安放好 C4（40s 倒计时在冻结结束后开始）
     this.bomb = {
       carrier: null, dropped: false, planted: true, pos: plantPos.clone(), yaw: 0,
-      timer: 40, defuseT: 0, beepT: 0.4, exploded: false, defused: false, site,
+      timer: 40, defuseT: 0, beepT: 0.4, exploded: false, defused: false, site, _c410Played: false,
     };
     const m = g.bombModel(this.bomb.pos, 0);
     this.bombMesh = m.group; this.bombLight = m.light;
@@ -2345,7 +4011,6 @@ class ModeRetake extends ModeComp {
       if (a.team === 'CT' && d > 8 && d < 22) {
         a.brain._retakeNadeDone = true;
         if (a.inv.nades.flash && Math.random() < 0.7) a.brain.planNade('flash', B.pos.clone().add(_g1.set(rand(-2, 2), 1.5, rand(-2, 2))));
-        else if (a.inv.nades.molotov && Math.random() < 0.55) a.brain.planNade('molotov', B.pos.clone().add(_g1.set(rand(-3, 3), 0, rand(-3, 3))));
         else if (a.inv.nades.smoke && Math.random() < 0.55) a.brain.planNade('smoke', B.pos.clone());
       } else if (a.team === 'T' && d < 16 && B.timer < 28) {
         const nearCT = g.actors.find((o) => o.alive && o.team === 'CT' && o.pos.distanceTo(B.pos) < 18);

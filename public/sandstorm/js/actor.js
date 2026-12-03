@@ -1,7 +1,7 @@
 'use strict';
 // ======================================================================
-//  actor.js —— 玩家与机器人共用：经典 FPS 移动物理、蹲/跳/滑铲、
-//                武器状态机（开火/后坐/散布/换弹/切枪/刀/投掷/C4）
+//  actor.js —— 玩家与机器人共用：经典 FPS 移动物理、蹲/跳/滑铲、冰面摩擦、
+//                武器状态机（开火/后坐/散布/换弹/切枪/刀/电击枪/投掷/C4）
 // ======================================================================
 let ACTOR_SEQ = 0;
 const BOT_NAMES = {
@@ -11,10 +11,13 @@ const BOT_NAMES = {
 
 function normKnife(k) { return (k === 'knife' || k === 'karambit' || k === 'butterfly') ? k : 'butterfly'; }
 
+function emptyNades() { return { he: 0, flash: 0, smoke: 0, molotov: 0, decoy: 0 }; }
+const _anv = (v) => [Math.round((v.x || 0) * 1000) / 1000, Math.round((v.y || 0) * 1000) / 1000, Math.round((v.z || 0) * 1000) / 1000];
+
 function newCmd() {
   return { fwd: 0, side: 0, jump: false, jumpPressed: false, duck: false, duckPressed: false, walk: false, sprint: false,
-    attack: false, attackPressed: false, attack2: false, attack2Pressed: false, reload: false, use: false, usePressed: false,
-    inspect: false, slotReq: null, drop: false };
+    attack: false, attackPressed: false, attack2: false, attack2Pressed: false, scopeZoomPressed: false,
+    reload: false, use: false, usePressed: false, inspect: false, slotReq: null, drop: false };
 }
 
 class Actor {
@@ -24,6 +27,7 @@ class Actor {
     this.name = o.name; this.team = o.team; this.isBot = !!o.isBot; this.isPlayer = !!o.isPlayer;
     // 联机：remote = 房主侧代表加入者的角色（位置来自对方本机模拟），pid = 对方连接 id
     this.remote = !!o.remote; this.pid = o.pid || 0; this.spawnSeq = 0; this.inq = []; this.viewT = null; this.ping = null; this._vy = 0;
+    this.disconnected = false; this._lastNetT = 0; this._netCorrected = false;
     this.skins = (o.skins && typeof o.skins === 'object') ? Object.assign({}, o.skins) : null;
     this.pos = new THREE.Vector3(); this.prevPos = new THREE.Vector3(); this.vel = new THREE.Vector3();
     this.renderPos = new THREE.Vector3();
@@ -34,12 +38,15 @@ class Actor {
     this.sprinting = false; this.sprintRecover = 0;
     this.stamina = 0; this.velMod = 1; this.landInacc = 0; this.stepOffset = 0; this.stepDist = 0;
     this.hp = 100; this.armor = 0; this.helmet = false; this.alive = false;
-    this.money = 800; this.kills = 0; this.deaths = 0; this.assists = 0; this.headshots = 0; this.damageDealt = 0; this.mvp = 0; this.roundKills = 0; this.damageBy = new Map();
+    this.money = 800; this.kills = 0; this.deaths = 0; this.assists = 0; this.headshots = 0; this.damageDealt = 0; this.mvp = 0; this.roundKills = 0;
+    this.weaponKills = {};
+    this.roundPurchases = []; this.lastPurchases = [];
+    this.damageBy = new Map();
     this.dmgTo = new Map(); this.dmgFrom = new Map();
     this.arLevel = 0; this.arProgress = 0; this.overrideSkin = null;
     this.burstQueue = 0; this.burstTimer = 0;
     const initKnife = this.isPlayer ? normKnife(Settings.data.knife) : this.remote ? normKnife(o.knife) : pick(['knife', 'butterfly', 'karambit']);
-    this.inv = { primary: null, secondary: null, knife: new WeaponInst(initKnife), nades: { he: 0, flash: 0, smoke: 0, molotov: 0 }, c4: false, defuser: false };
+    this.inv = { primary: null, secondary: null, knife: new WeaponInst(initKnife), zeus: null, nades: emptyNades(), c4: false, defuser: false };
     this.slot = 'knife'; this.lastSlot = 'knife'; this.weapon = this.inv.knife; this.nadeId = 'he';
     this.drawEnd = 0; this.nextFire = 0; this.reloadEnd = 0; this.reloading = false;
     this.recoilIdx = 0; this.lastShot = -9; this.fireInacc = 0; this.recoilP = 0; this.recoilY = 0;
@@ -49,6 +56,8 @@ class Actor {
     this.nadeHold = 0; this.pinTime = 0; this.throwAt = 0; this.throwStrength = 1;
     this.planting = false; this.plantT = 0; this.defusing = false; this.defuseT = 0;
     this.knifeCombo = 0; this.blind = 0; this.blindMax = 0;
+    this.lastFlashedBy = null; this.lastFlashTime = -99;
+    this._throwTok = 0; this._knifeTok = 0; this._useHoldT = 0; this._hbSyncTick = -1;
     this.cmd = newCmd();
     this.events = [];          // 第一人称动画事件
     this.model = null;
@@ -59,7 +68,7 @@ class Actor {
     this._eye = new THREE.Vector3();
   }
 
-  get def() { return this.weapon ? this.weapon.def : WEAPONS.knife; }
+  get def() { return (this.weapon && this.weapon.def) ? this.weapon.def : WEAPONS.knife; }
   hullH() { return this.ducked ? PHYS.crouchH : PHYS.standH; }
   eyeHeight() {
     const e = lerp(PHYS.standEye, PHYS.crouchEye, this.duckAmt);
@@ -81,17 +90,24 @@ class Actor {
   }
   spawnAt(p, yaw) {
     this.pos.copy(p); this.prevPos.copy(p); this.renderPos.copy(p); this.vel.set(0, 0, 0);
-    this.yaw = yaw; this.pitch = 0; this.spawnSeq++;
+    this.yaw = yaw; this.pitch = 0;
+    // 严格回绕至 1..255，保证 JSON 与二进制 uint8 spawnSeq 永不分叉
+    this.spawnSeq = ((this.spawnSeq || 0) + 1) & 0xff || 1;
+    this._netInit = true; this._lastNetT = this.game ? this.game.time : 0; this._netCorrected = false;
+    this._hbSyncTick = -1;
+    this._throwTok++; this._knifeTok++; this._useHoldT = 0;
     this.hp = 100; this.alive = true; this.ducked = false; this.duckAmt = 0; this.sliding = false; this.slideAmt = 0; this.jumpBufT = 0;
     this.velMod = 1; this.stamina = 0; this.stepOffset = 0; this.landInacc = 0; this.fireInacc = 0; this.recoilIdx = 0;
     this.recoilP = this.recoilY = this.punchP = this.punchY = this.punchR = this.aimPunchP = this.aimPunchY = 0;
     this.flinch = 0; this.flinchHead = 0; this.flinchSide = 0;
-    this.scoped = 0; this.rezoom = 0; this.reloading = false; this.planting = false; this.defusing = false;
-    this.nadeHold = 0; this.throwAt = 0; this.blind = 0; this.onGround = true;
+    this.scoped = 0; this.rezoom = 0; this.reloading = false; this.planting = false; this.plantT = 0; this.defusing = false; this.defuseT = 0;
+    this.nadeHold = 0; this.throwAt = 0; this.blind = 0; this.blindMax = 0; this.onGround = true;
+    this.lastFlashedBy = null; this.lastFlashTime = -99;
     this.damageBy.clear(); this.dmgTo.clear(); this.dmgFrom.clear(); this.lastAttacker = null; this.roundKills = 0;
     this.burstQueue = 0; this.burstTimer = 0;
     this.cmd = newCmd();
-    this.spawnProtect = this.game.mode && this.game.mode.id === 'tdm' ? 2.0 : 0;
+    const mid = this.game && this.game.mode && this.game.mode.id;
+    this.spawnProtect = (mid === 'tdm' || mid === 'ffa') ? 2.0 : 0;
     if (this.model) { this.game.resetModel(this); }
     if (this.isPlayer) { const kid = normKnife(Settings.data.knife); if (this.inv.knife.id !== kid) this.inv.knife = new WeaponInst(kid); }
     const best = this.inv.primary ? 'primary' : this.inv.secondary ? 'secondary' : 'knife';
@@ -99,9 +115,15 @@ class Actor {
   }
   giveWeapon(id) {
     const def = WEAPONS[id];
+    if (!def) return;
     if (def.type === 'grenade') {
       const cur = this.inv.nades[id] || 0;
-      if (cur < def.max) this.inv.nades[id] = cur + 1;
+      if (cur < (def.max || 1)) this.inv.nades[id] = cur + 1;
+      return;
+    }
+    if (def.type === 'zeus') {
+      this.inv.zeus = new WeaponInst('zeus');
+      this.switchTo('zeus');
       return;
     }
     const w = new WeaponInst(id);
@@ -109,7 +131,7 @@ class Actor {
     else if (def.slot === 2) { this.inv.secondary = w; this.switchTo('secondary'); }
   }
   stripForNewGame() {
-    this.inv.primary = null; this.inv.secondary = null; this.inv.nades = { he: 0, flash: 0, smoke: 0, molotov: 0 };
+    this.inv.primary = null; this.inv.secondary = null; this.inv.zeus = null; this.inv.nades = emptyNades();
     this.inv.c4 = false; this.inv.defuser = false; this.armor = 0; this.helmet = false;
   }
 
@@ -119,9 +141,18 @@ class Actor {
     if (slot === 'primary') return I.primary;
     if (slot === 'secondary') return I.secondary;
     if (slot === 'knife') return I.knife;
+    if (slot === 'zeus') return I.zeus;
     if (slot === 'c4') return I.c4 ? (this._c4inst || (this._c4inst = new WeaponInst('c4'))) : null;
+    if (typeof slot === 'string' && slot.startsWith('nade:')) {
+      const nid = slot.slice(5);
+      if (I.nades && I.nades[nid] > 0 && WEAPONS[nid]) {
+        this.nadeId = nid;
+        return new WeaponInst(nid);
+      }
+      return null;
+    }
     if (slot === 'nade') {
-      const avail = GRENADE_ORDER.filter((k) => I.nades[k] > 0);
+      const avail = GRENADE_ORDER.filter((k) => I.nades && I.nades[k] > 0);
       if (!avail.length) return null;
       let id = avail[0];
       if (this.slot === 'nade' && this.weapon) { const i = avail.indexOf(this.weapon.id); id = avail[(i + 1) % avail.length]; }
@@ -132,13 +163,25 @@ class Actor {
     return null;
   }
   switchTo(slot, instant) {
+    let normSlot = slot;
+    let directNadeId = null;
+    if (typeof slot === 'string' && slot.startsWith('nade:')) {
+      directNadeId = slot.slice(5);
+      normSlot = 'nade';
+    }
     const w = this.slotWeapon(slot);
     if (!w) return false;
-    if (w === this.weapon || (this.weapon && slot === 'nade' && this.slot === 'nade' && w.id === this.weapon.id)) return false;
-    if (this.slot !== slot) this.lastSlot = this.slot;
-    this.slot = slot; this.weapon = w;
-    this.reloading = false; this.scoped = 0; this.rezoom = 0; this.nadeHold = 0; this.throwAt = 0; this.planting = false;
+    if (w === this.weapon || (this.weapon && normSlot === 'nade' && this.slot === 'nade' && w.id === this.weapon.id)) return false;
+    if (this.slot !== normSlot) this.lastSlot = this.slot;
+    this.slot = normSlot; this.weapon = w;
+    if (directNadeId) this.nadeId = directNadeId;
+    this.reloading = false; this.scoped = 0; this.rezoom = 0; this.nadeHold = 0; this.throwAt = 0;
+    this.planting = false; this.plantT = 0;
     this.burstQueue = 0; this.burstTimer = 0;
+    this.cmd.inspect = false;
+    // 取消任何未结算的延迟刀击 / 投掷后自动切枪计时
+    this._throwTok++;
+    this._knifeTok++;
     const now = this.game.time;
     this.drawEnd = now + (instant ? 0.05 : (w.def.draw || 1) * 0.85);
     this.nextFire = Math.max(this.nextFire, this.drawEnd);
@@ -156,6 +199,8 @@ class Actor {
     if (!this.alive) return;
     const c = this.cmd, g = this.game, W = g.world;
     this.prevPos.copy(this.pos);
+    // 松开 E 立即解除拆弹锁定（假拆心理博弈零延迟响应）
+    if (this.defusing && !c.use) { this.defusing = false; this.defuseT = 0; }
     W.unstick(this.pos, PHYS.hullHalf, this.hullH());
     this.slideCD = Math.max(0, this.slideCD - dt);
     this.stamina = Math.max(0, this.stamina - 60 * dt);
@@ -244,7 +289,10 @@ class Actor {
     const v = this.vel, sp = Math.hypot(v.x, v.z);
     if (sp < 0.002) { v.x = 0; v.z = 0; return; }
     const control = sp < PHYS.stopSpeed ? PHYS.stopSpeed : sp;
-    const drop = control * PHYS.friction * dt;
+    // 读取冰面等特殊材质摩擦系数（如 MATS.ice.friction = 3.4）
+    const mat = this.groundBox ? MATS[this.groundBox.mat] : null;
+    const fr = (mat && typeof mat.friction === 'number') ? mat.friction : PHYS.friction;
+    const drop = control * fr * dt;
     const ns = Math.max(0, sp - drop) / sp;
     v.x *= ns; v.z *= ns;
   }
@@ -380,7 +428,9 @@ class Actor {
   slideFriction(dt, wx, wz) {
     const v = this.vel, s = Math.hypot(v.x, v.z);
     this.slideT += dt;
-    const ns = Math.max(0, s - (1.0 + 0.9 * s) * dt);
+    const mat = this.groundBox ? MATS[this.groundBox.mat] : null;
+    const frMul = (mat && typeof mat.friction === 'number') ? clamp(mat.friction / PHYS.friction, 0.55, 1.2) : 1;
+    const ns = Math.max(0, s - (1.0 + 0.9 * s) * frMul * dt);
     if (s > 0.01) {
       let dx = v.x / s, dz = v.z / s;
       if (wx || wz) { dx += wx * 1.5 * dt; dz += wz * 1.5 * dt; const l = Math.hypot(dx, dz); dx /= l; dz /= l; }
@@ -409,45 +459,106 @@ class Actor {
   }
 
   // ================= 联机（房主侧的远端玩家） =================
-  // 位置 / 姿态照搬加入者本机模拟的结果，顺带补出跳跃、落地、滑铲的声音
+  // 位置 / 姿态照搬加入者本机模拟的结果，同时执行房主侧移动锁、限速与速度/落地散布一致性反作弊校验
   netApply(m) {
     if (!m || !Array.isArray(m.p) || m.p.length < 3 || !Array.isArray(m.v) || m.v.length < 3) return;
+    if (this.disconnected) return;
+    const g = this.game;
     const px = Number(m.p[0]), py = Number(m.p[1]), pz = Number(m.p[2]);
-    const vx = Number(m.v[0]), vyIn = Number(m.v[1]), vz = Number(m.v[2]);
+    let vx = Number(m.v[0]), vyIn = Number(m.v[1]), vz = Number(m.v[2]);
     const yw = Number(m.yw), pt = Number(m.pt);
     if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) return;
     if (!Number.isFinite(vx) || !Number.isFinite(vyIn) || !Number.isFinite(vz)) return;
     if (!Number.isFinite(yw) || !Number.isFinite(pt)) return;
-    // Anti-teleport / out-of-bounds sanity clamp on host authority
+
     const clampedX = clamp(px, -256, 256);
     const clampedY = clamp(py, -64, 128);
     const clampedZ = clamp(pz, -256, 256);
-    const dx = clampedX - this.pos.x, dy = clampedY - this.pos.y, dz = clampedZ - this.pos.z;
-    const stepDist = Math.hypot(dx, dy, dz);
-    if (this._netInit && stepDist > 12) {
-      // Soft clamp runaway teleport spikes while tolerating high-latency catch-up
-      const scale = 12 / stepDist;
-      this.pos.set(this.pos.x + dx * scale, this.pos.y + dy * scale, this.pos.z + dz * scale);
-    } else {
-      this.pos.set(clampedX, clampedY, clampedZ);
-      this._netInit = true;
-    }
-    const wasGround = this.onGround, wasSlide = this.sliding, vy = this._vy;
-    this.vel.set(clamp(vx, -30, 30), clamp(vyIn, -30, 30), clamp(vz, -30, 30));
-    this.yaw = wrapAngle(yw); this.pitch = clamp(pt, -89 * DEG, 89 * DEG);
     const f = Number(m.f) | 0;
-    this.ducked = !!(f & 1); this.sliding = !!(f & 2); this.onGround = !!(f & 4); this.sprinting = !!(f & 8); this.sprintRecover = f & 16 ? 0.05 : 0;
-    this.duckAmt = clamp(Number(m.da) || 0, 0, 1); this.slideAmt = clamp(Number(m.sa) || 0, 0, 1); this.landInacc = clamp(Number(m.li) || 0, 0, 120);
+    if (this.defusing && !this.cmd.use) { this.defusing = false; this.defuseT = 0; }
+    const wasGround = this.onGround, wasSlide = this.sliding, prevVy = this._vy;
+    const locked = !!(g.frozen || this.planting || this.defusing);
+
+    const nowT = g ? g.time : 0;
+    const prevNetT = this._lastNetT != null ? this._lastNetT : nowT;
+    const dtNet = clamp(nowT - prevNetT, TICK, 0.25);
+    this._lastNetT = nowT;
+
+    const baseSpd = Math.max((this.def && this.def.speed) || 250 * U, 250 * U);
+    const maxHorizSpd = Math.max(baseSpd * PHYS.sprintMul, 9.6);
+    let obsSpd = 0;
+    let dx = 0, dz = 0;
+
+    if (locked) {
+      // 冻结 / 安包 / 拆弹期间始终禁止水平位移与速度伪造（含出生后首包）
+      vx = 0; vz = 0; vyIn = clamp(vyIn, -12, 2);
+      const dyLock = clamp(clampedY - this.pos.y, -0.5, 0.05);
+      this.pos.y += dyLock;
+      this._netInit = true;
+      this._netCorrected = Math.hypot(clampedX - this.pos.x, clampedZ - this.pos.z) > 0.15;
+    } else {
+      dx = clampedX - this.pos.x;
+      dz = clampedZ - this.pos.z;
+      const dh = Math.hypot(dx, dz);
+      const maxStepH = Math.max(0.45, maxHorizSpd * 1.8 * dtNet);
+      if (this._netInit && dh > maxStepH) {
+        const scale = maxStepH / dh;
+        this.pos.set(
+          this.pos.x + dx * scale,
+          clamp(clampedY, this.pos.y - 6, this.pos.y + 4),
+          this.pos.z + dz * scale,
+        );
+        dx *= scale; dz *= scale;
+        this._netCorrected = true;
+      } else {
+        this.pos.set(clampedX, clampedY, clampedZ);
+        this._netInit = true;
+        this._netCorrected = false;
+      }
+      obsSpd = Math.hypot(dx, dz) / Math.max(dtNet, TICK);
+      // 防止客户端冲刺/跑动时上报零速度以骗取静止精准度
+      const repH = Math.hypot(vx, vz);
+      if (this._netInit && obsSpd > 0.8 && repH < obsSpd * 0.65) {
+        const cap = maxHorizSpd * 1.25;
+        const mag = Math.min(obsSpd, cap);
+        const inv = 1 / Math.max(1e-5, Math.hypot(dx, dz));
+        vx = dx * inv * mag;
+        vz = dz * inv * mag;
+      } else if ((f & 8) && obsSpd > 0.5 && repH < baseSpd * 0.78) {
+        const mag = Math.min(Math.max(obsSpd, baseSpd), maxHorizSpd);
+        const inv = 1 / Math.max(1e-5, Math.hypot(dx, dz));
+        vx = dx * inv * mag;
+        vz = dz * inv * mag;
+      }
+    }
+
+    this.vel.set(clamp(vx, -16, 16), clamp(vyIn, -24, 24), clamp(vz, -16, 16));
+    this.yaw = wrapAngle(yw); this.pitch = clamp(pt, -89 * DEG, 89 * DEG);
+    this.ducked = !!(f & 1); this.sliding = !locked && !!(f & 2); this.onGround = !!(f & 4);
+    this.sprinting = !locked && !!(f & 8); this.sprintRecover = (f & 16) ? 0.05 : 0;
+    this.duckAmt = clamp(Number(m.da) || 0, 0, 1);
+    this.slideAmt = locked ? 0 : clamp(Number(m.sa) || 0, 0, 1);
+
+    // 落地散布一致性：从空中落地时强制保留与落地速度匹配的最低 landInacc
+    let li = clamp(Number(m.li) || 0, 0, 120);
+    if (!wasGround && this.onGround && -prevVy > 1.5) {
+      const expLi = (this.def.inaccLand || 0) * clamp(-prevVy / 7, 0.25, 1);
+      if (li < expLi * 0.85) li = expLi * 0.85;
+    }
+    this.landInacc = li;
+
     if (wasGround && !this.onGround && this.vel.y > 1) this.sound('jump', 0.3, 0.5);
-    if (!wasGround && this.onGround && -vy > 2) this.sound('land', clamp(-vy / 8, 0.2, 0.8), 0.6);
+    if (!wasGround && this.onGround && -prevVy > 2) this.sound('land', clamp(-prevVy / 8, 0.2, 0.8), 0.6);
     if (this.sliding && !wasSlide) { this.sound('slidemove', 0.55, 0.8); this.game.noise(this, this.pos, 16); }
     this._vy = this.vel.y;
   }
   // 代替 simulate：只推进计时器和脚步声（机器人靠脚步声“听见”人）
   netSim(dt) {
-    if (!this.alive) return;
+    if (!this.alive || this.disconnected) return;
+    if (this.defusing && !this.cmd.use) { this.defusing = false; this.defuseT = 0; }
     this.spawnProtect = Math.max(0, this.spawnProtect - dt);
     this.velMod = Math.min(1, this.velMod + dt * 0.5);
+    this.landInacc *= Math.exp(-dt * 7);
     if (this.blind > 0) this.blind = Math.max(0, this.blind - dt);
     if (this.onGround && !this.sliding) {
       const s = this.hspeed();
@@ -468,8 +579,17 @@ class Actor {
     const def = this.def;
     if (!def.inaccStand) return 0;
     let base;
-    if (def.scope) base = this.scoped ? (this.ducked ? def.inaccCrouch : def.inaccScoped) + Math.max(0, 0.28 - this.zoomT) * 140 : def.inaccStand;
-    else base = this.ducked && this.onGround ? def.inaccCrouch : def.inaccStand;
+    if (def.scope) {
+      const scBase = def.inaccScoped != null ? def.inaccScoped : (def.scopedInacc != null ? def.scopedInacc : def.inaccStand);
+      if (this.scoped) {
+        const settle = def.type === 'sniper' ? Math.max(0, 0.28 - this.zoomT) * 140 : Math.max(0, 0.14 - this.zoomT) * 20;
+        base = (this.ducked && this.onGround ? Math.min(def.inaccCrouch != null ? def.inaccCrouch : scBase, scBase * 0.88) : scBase) + settle;
+      } else {
+        base = this.ducked && this.onGround ? (def.inaccCrouch != null ? def.inaccCrouch : def.inaccStand) : def.inaccStand;
+      }
+    } else {
+      base = this.ducked && this.onGround ? def.inaccCrouch : def.inaccStand;
+    }
     const hs = this.hspeed(), ms = def.speed, acc = ms * PHYS.accurateFrac;
     let move = 0;
     if (hs > acc) move = def.inaccMove * clamp((hs - acc) / (ms * 0.95 - acc), 0, 1);
@@ -480,18 +600,35 @@ class Actor {
   }
 
   updateWeapon(dt) {
-    if (!this.alive) return;
+    if (!this.alive || this.disconnected) return;
     const g = this.game, now = g.time, c = this.cmd;
+    // 每 tick 消费检视请求，避免在换弹/投掷/C4 期间积压导致切枪后误触发
+    const wantInspect = !!c.inspect;
+    c.inspect = false;
     if (c.slotReq) { const s = c.slotReq; c.slotReq = null; if (s === 'last') this.quickSwitch(); else this.switchTo(s); }
     if (c.drop) { c.drop = false; g.dropActive(this); }
+
+    // 包点内携带 C4 时按住 E 自动切出 C4 并开始安放（避开脚边短按 E 换枪）
+    if (c.use) this._useHoldT += dt; else this._useHoldT = 0;
+    if (c.use && this.inv.c4 && this.slot !== 'c4' && !this.defusing && this.onGround && !g.frozen && g.map && g.mode && g.mode.canPlant) {
+      const site = g.map.inSite(this.pos);
+      if (site && g.mode.canPlant(this, site)) {
+        const nearSwapDrop = g.hasSwappableDropNear && g.hasSwappableDropNear(this);
+        if (!nearSwapDrop || this._useHoldT >= 0.14) {
+          this.switchTo('c4', false);
+        }
+      }
+    }
+
     const w = this.weapon; if (!w) return;
     const def = w.def;
     const rec = (this.ducked ? 0.85 : 1) * (def.recovery || 0.35);
     this.fireInacc *= Math.exp(-dt * 3 / rec);
     if (now - this.lastShot > (def.cycle || 0.1) * 1.25 + 0.02) this.recoilIdx = Math.max(0, this.recoilIdx - dt * (def.recoilRecover || 50));
     const pat = patternAt(def, this.recoilIdx);
-    this.recoilP = damp(this.recoilP, pat[0], 30, dt);
-    this.recoilY = damp(this.recoilY, pat[1], 30, dt);
+    const recMul = (this.scoped && def.scopedRecoilMult) ? def.scopedRecoilMult : 1;
+    this.recoilP = damp(this.recoilP, pat[0] * recMul, 30, dt);
+    this.recoilY = damp(this.recoilY, pat[1] * recMul, 30, dt);
     this.punchP = damp(this.punchP, 0, 12, dt); this.punchY = damp(this.punchY, 0, 12, dt);
     this.punchR = damp(this.punchR, 0, 16, dt);
     this.aimPunchP = damp(this.aimPunchP, 0, 9, dt); this.aimPunchY = damp(this.aimPunchY, 0, 9, dt);
@@ -508,10 +645,21 @@ class Actor {
           this.reloadEnd = now + def.reload;
           this.events.push({ t: 'shellLoad', id: def.id });
           this.sfx('magin', 0.48, 1.15);
+          const mi = { vol: 0.55, ref: 2, roll: 1.5, maxDist: 20, src: this.id };
+          if (this.isPlayer) g.emitSnd('magin', this.pos, mi);
+          else g.playAt('magin', this.pos, mi);
+          g.noise(this, this.pos, 10);
         } else {
           this.reloading = false;
           this.events.push({ t: 'pump', id: def.id });
-          this.sfx('nova_pump', 0.45);
+          if (def.id === 'nova') {
+            // Nova 换弹收尾拉泵硬直，由 actor.js 统一播报 nova_pump 避免与 viewmodel 双响
+            this.nextFire = Math.max(this.nextFire, now + 0.34);
+            this.sound('nova_pump', 0.45, 0.65);
+          } else {
+            // XM1014 半自动/全自动逐发装填无拉泵延迟
+            this.sfx('bolt', 0.36, 1.15);
+          }
         }
       } else {
         const need = def.mag - w.mag, take = g.infiniteAmmo ? need : Math.min(need, w.reserve);
@@ -519,15 +667,20 @@ class Actor {
         this.reloading = false;
       }
     }
-    if (this.rezoom && now >= this.nextFire - 0.05 && !this.reloading) { this.scoped = this.rezoom; this.rezoom = 0; this.zoomT = 0; }
+    if (this.rezoom && now >= this.nextFire - 0.05 && !this.reloading && !this.defusing && !this.planting) {
+      this.scoped = this.rezoom; this.rezoom = 0; this.zoomT = 0;
+    }
     const type = def.type;
     if (type === 'grenade') return this.updateNade(dt);
     if (type === 'c4') return this.updateC4(dt);
-    if (type === 'knife') return this.updateKnife();
-    if (c.inspect && !this.reloading && now >= this.nextFire) { c.inspect = false; this.events.push({ t: 'inspect' }); }
+    if (type === 'knife') return this.updateKnife(wantInspect);
+    if (type === 'zeus') return this.updateZeus(wantInspect);
+    if (wantInspect && !this.reloading && !this.defusing && !this.planting && now >= this.nextFire) {
+      this.events.push({ t: 'inspect' });
+    }
     const trigger = w.burst ? c.attackPressed : (def.auto ? c.attack : c.attackPressed);
     // 霰弹枪逐发填装过程中开火可立即中断换弹并射击
-    if (trigger && this.reloading && def.shellReload && w.mag > 0 && now >= this.nextFire && !g.noFire) {
+    if (trigger && this.reloading && def.shellReload && w.mag > 0 && now >= this.nextFire && !g.noFire && !this.defusing && !this.planting) {
       this.reloading = false;
     }
     const autoReloadPref = this.isPlayer
@@ -535,9 +688,12 @@ class Actor {
       : this.remote
         ? this.prefAutoReload !== false
         : true;
-    const autoEmpty = autoReloadPref && w.mag === 0 && this.burstQueue === 0 && now >= this.nextFire && !trigger;
-    if ((c.reload || (w.mag === 0 && c.attackPressed) || autoEmpty) && !this.reloading && w.mag < def.mag && (w.reserve > 0 || g.infiniteAmmo)) this.startReload();
-    if (def.burstMode && !this.reloading && c.attack2Pressed) {
+    // 按住自动武器左键打空弹匣时同样立即触发自动换弹
+    const autoEmpty = autoReloadPref && w.mag === 0 && (w.reserve > 0 || g.infiniteAmmo) && this.burstQueue === 0 && now >= this.nextFire;
+    if ((c.reload || (w.mag === 0 && c.attackPressed) || autoEmpty) && !this.reloading && !this.defusing && !this.planting && w.mag < def.mag && (w.reserve > 0 || g.infiniteAmmo)) {
+      this.startReload();
+    }
+    if (def.burstMode && !this.reloading && !this.defusing && !this.planting && c.attack2Pressed) {
       w.burst = !w.burst;
       this.burstQueue = 0;
       this.burstTimer = 0;
@@ -546,7 +702,8 @@ class Actor {
     const holdScope = this.isPlayer
       ? Settings.data.scopeMode === 'hold'
       : Boolean(this.remote && this.prefHoldScope);
-    if (def.scope && !this.reloading) {
+    if (def.scope && !this.reloading && !this.defusing && !this.planting) {
+      const maxStages = (def.zoom && def.zoom.length) ? def.zoom.length : 1;
       if (holdScope) {
         const want = !!c.attack2;
         if (!want) {
@@ -554,15 +711,20 @@ class Actor {
           if (this.scoped) { this.scoped = 0; this.zoomT = 0; this.sfx('dry', 0.2, 1.3); }
         } else if (!this.scoped && !this.rezoom && now >= this.nextFire - 0.05) {
           this.scoped = 1; this.zoomT = 0; this.sfx('dry', 0.25, 1.6);
+        } else if (this.scoped && maxStages > 1 && c.scopeZoomPressed) {
+          // 按住开镜模式：按 scopeZoom（默认 Shift）切换 1× ↔ 2×
+          this.scoped = this.scoped >= maxStages ? 1 : this.scoped + 1;
+          this.zoomT = 0;
+          this.sfx('dry', 0.25, this.scoped > 1 ? 1.85 : 1.45);
         }
       } else if (c.attack2Pressed) {
-        this.scoped = (this.scoped + 1) % 3; this.rezoom = 0; this.zoomT = 0;
-        this.sfx('dry', 0.25, 1.6);
+        this.scoped = (this.scoped + 1) % (maxStages + 1); this.rezoom = 0; this.zoomT = 0;
+        this.sfx('dry', 0.25, this.scoped > 0 ? (this.scoped > 1 ? 1.85 : 1.6) : 1.3);
       }
     }
     // 三连发队列推进（0.055s 间隔）
     if (this.burstQueue > 0) {
-      if (this.reloading || g.noFire || w.mag <= 0 || !w.burst) {
+      if (this.reloading || this.defusing || this.planting || g.noFire || w.mag <= 0 || !w.burst) {
         this.burstQueue = 0;
         this.burstTimer = 0;
       } else {
@@ -580,7 +742,7 @@ class Actor {
         }
       }
     }
-    const canFire = !this.reloading && this.burstQueue === 0 && now >= this.nextFire && this.sprintRecover <= 0 && !this.sprinting && !g.noFire;
+    const canFire = !this.reloading && !this.defusing && !this.planting && this.burstQueue === 0 && now >= this.nextFire && this.sprintRecover <= 0 && !this.sprinting && !g.noFire;
     if (trigger && canFire) {
       if (w.mag > 0) {
         if (w.burst) {
@@ -597,15 +759,17 @@ class Actor {
 
   fire(now, isBurst) {
     const w = this.weapon, def = w.def, g = this.game;
+    this.spawnProtect = 0;
     w.mag--;
     this.nextFire = now + def.cycle;
     this.lastShot = now;
     const bMul = isBurst ? 0.72 : 1;
+    const recMul = (this.scoped && def.scopedRecoilMult) ? def.scopedRecoilMult : 1;
     const inacc = (this.inaccuracy() / 1000) * bMul;
     const pat = patternAt(def, this.recoilIdx);
     const jit = this.recoilIdx > 1 ? 0.1 : 0;
-    const bp = this.pitch + (pat[0] + rand(-jit, jit) * 0.5 + this.aimPunchP) * DEG;
-    const by = this.yaw - (pat[1] + rand(-jit, jit) - this.aimPunchY) * DEG;
+    const bp = this.pitch + (pat[0] * recMul + rand(-jit, jit) * 0.5 + this.aimPunchP) * DEG;
+    const by = this.yaw - (pat[1] * recMul + rand(-jit, jit) - this.aimPunchY) * DEG;
     const baseDir = dirFromAngles(by, bp, new THREE.Vector3());
     const cyw = Math.cos(by), syw = Math.sin(by), sp = Math.sin(bp), cp = Math.cos(bp);
     const eye = this.eyePos(this._t.b);
@@ -628,20 +792,23 @@ class Actor {
       dirs.push(d.clone());
     }
     this.recoilIdx += 1;
-    this.fireInacc = Math.min(this.fireInacc + def.inaccFire, def.inaccFire * 12);
-    this.punchP += def.viewKick[0] * rand(0.9, 1.15);
-    const kickYaw = rand(-1, 1) * def.viewKick[1];
+    this.fireInacc = Math.min(this.fireInacc + def.inaccFire * (this.scoped && def.scopedRecoilMult ? def.scopedRecoilMult : 1), def.inaccFire * 12);
+    this.punchP += def.viewKick[0] * rand(0.9, 1.15) * recMul;
+    const kickYaw = rand(-1, 1) * def.viewKick[1] * recMul;
     this.punchY += kickYaw;
-    this.punchR += (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * 0.45);
-    if (def.scope && this.scoped) { this.rezoom = this.scoped; this.scoped = 0; }
+    this.punchR += (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * 0.45 * recMul);
+    const wasScoped = this.scoped;
+    // 仅拉栓狙击枪开火后退镜回栓；AUG / SG 553 光学镜步枪保持开镜连射
+    if (def.scope && def.type === 'sniper' && this.scoped) { this.rezoom = this.scoped; this.scoped = 0; }
     if (g.net && g.net.host) {
       g.net.emit(dirs.length > 1
-        ? { t: 'shot', a: this.id, o: nv(eye), ds: dirs.map(nv), w: def.id }
-        : { t: 'shot', a: this.id, o: nv(eye), d: nv(dirs[0]), w: def.id });
+        ? { t: 'shot', a: this.id, o: _anv(eye), ds: dirs.map(_anv), w: def.id }
+        : { t: 'shot', a: this.id, o: _anv(eye), d: _anv(dirs[0]), w: def.id });
     }
-    const shootAll = () => { for (const d of dirs) g.fireBullet(this, eye, d, def); };
+    const shootAll = () => { for (const d of dirs) g.fireBullet(this, eye, d, def, { wasScoped }); };
     if (this.remote && g.net) g.net.rewind(this, shootAll);
     else shootAll();
+    if (this.isPlayer && typeof HUD !== 'undefined' && HUD.flushHitmarker) HUD.flushHitmarker();
     g.weaponFired(this, def);
     this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0 });
   }
@@ -655,8 +822,17 @@ class Actor {
     this.events.push({ t: 'reload', dur: def.reload, empty: this.weapon.mag === 0, id: def.id });
     if (def.shellReload) {
       const mi = { vol: 0.55, ref: 2, roll: 1.5, delay: def.reload * 0.5, maxDist: 20, src: this.id };
-      if (!this.isPlayer) this.game.playAt('magin', this.pos, mi);
-      else this.game.emitSnd('magin', this.pos, mi);
+      if (this.isPlayer) {
+        Sound.play('magin', { vol: 0.48, rate: 1.15, delay: def.reload * 0.5 });
+        this.game.emitSnd('magin', this.pos, mi);
+      } else {
+        this.game.playAt('magin', this.pos, mi);
+        if (this.remote) {
+          this.game.later(def.reload * 0.5, () => {
+            if (this.alive && this.reloading && this.def && this.def.shellReload) this.sfx('magin', 0.48, 1.15);
+          });
+        }
+      }
     } else {
       const mo = { vol: 0.6, ref: 2, roll: 1.5, delay: def.reload * 0.2, maxDist: 20, src: this.id }, mi = Object.assign({}, mo, { delay: def.reload * 0.62 });
       if (!this.isPlayer) { this.game.playAt('magout', this.pos, mo); this.game.playAt('magin', this.pos, mi); }
@@ -665,9 +841,51 @@ class Actor {
     this.game.noise(this, this.pos, 10);
   }
 
-  updateKnife() {
+  updateZeus(wantInspect) {
+    const c = this.cmd, g = this.game, now = g.time;
+    if (wantInspect && !this.defusing && !this.planting && now >= this.nextFire) {
+      this.events.push({ t: 'inspect' });
+    }
+    if (this.defusing || this.planting || g.noFire || now < this.nextFire || this.sprintRecover > 0 || this.sprinting) return;
+    if (c.attackPressed) {
+      const w = this.weapon;
+      if (!w || w.mag <= 0) { this.sfx('dry', 0.5); this.nextFire = now + 0.2; return; }
+      this.fireZeus(now);
+    }
+  }
+  fireZeus(now) {
+    const w = this.weapon, def = w.def, g = this.game;
+    this.spawnProtect = 0;
+    w.mag = 0;
+    this.nextFire = now + (def.cycle || 1.0);
+    this.lastShot = now;
+    const eye = this.eyePos(this._t.b).clone();
+    const dir = dirFromAngles(this.yaw, this.pitch, new THREE.Vector3());
+    this.punchP += 2.2;
+    this.punchY += rand(-0.6, 0.6);
+    const doZap = () => g.fireZeus(this, eye, dir, def);
+    if (this.remote && g.net && g.net.host && g.net.rewind) g.net.rewind(this, doZap);
+    else doZap();
+    this.events.push({ t: 'fire', id: 'zeus', empty: true });
+    if (g.infiniteAmmo && g.mode && g.mode.id === 'range') {
+      g.later(1.0, () => { if (this.alive && this.inv.zeus) this.inv.zeus.mag = 1; });
+    } else {
+      this.inv.zeus = null;
+      const tok = ++this._throwTok;
+      const expectedSlot = this.slot;
+      g.later(0.28, () => {
+        if (!this.alive || this._throwTok !== tok || this.slot !== expectedSlot) return;
+        this.weapon = null;
+        const next = this.inv.secondary ? 'secondary' : this.inv.primary ? 'primary' : 'knife';
+        this.switchTo(next);
+      });
+    }
+  }
+
+  updateKnife(wantInspect) {
     const c = this.cmd, now = this.game.time;
-    if (c.inspect && now >= this.nextFire) { c.inspect = false; this.events.push({ t: 'inspect' }); }
+    if (this.defusing || this.planting) return;
+    if (wantInspect && now >= this.nextFire) { this.events.push({ t: 'inspect' }); }
     if (now < this.nextFire || this.game.noFire) return;
     if (c.attack) {
       const combo = now - this.lastShot < 0.8;
@@ -677,52 +895,77 @@ class Actor {
   }
   knifeAttack(heavy, combo) {
     const g = this.game;
+    this.spawnProtect = 0;
     this.lastShot = g.time;
     this.knifeCombo = combo ? this.knifeCombo + 1 : 0;
     this.events.push({ t: heavy ? 'stab' : 'slash', n: this.knifeCombo });
     this.sound('knife_swing', 0.5, 0.6);
+    const tok = ++this._knifeTok;
     const delay = heavy ? 0.18 : 0.08;
-    g.later(delay, () => { if (this.alive) g.knifeHit(this, heavy, combo); });
+    g.later(delay, () => {
+      if (!this.alive || this._knifeTok !== tok || this.slot !== 'knife' || this.defusing || this.planting) return;
+      const doHit = () => g.knifeHit(this, heavy, combo);
+      if (this.remote && g.net && g.net.host && g.net.rewind) g.net.rewind(this, doHit);
+      else doHit();
+    });
+  }
+
+  computeThrow(strength = 1) {
+    const g = this.game;
+    let pdeg = -this.pitch / DEG;
+    pdeg = pdeg < 0 ? -10 + pdeg * (80 / 90) : -10 + pdeg * (100 / 90);
+    const ang = -pdeg * DEG;
+    const dir = dirFromAngles(this.yaw, ang, new THREE.Vector3());
+    const spd = clamp(750 * 0.9 * strength, 15, 750) * U;
+    const eye = this.eyePos(new THREE.Vector3());
+    const src = eye.clone().addScaledVector(dir, 0.35);
+    if (g && g.world && g.world.pointSolid(src.x, src.y, src.z)) src.copy(eye);
+    const vel = dir.multiplyScalar(spd).addScaledVector(this.vel, 1.25);
+    return { src, vel };
   }
 
   updateNade(dt) {
     const c = this.cmd, now = this.game.time;
+    if (this.defusing || this.planting) { this.nadeHold = 0; this.throwAt = 0; return; }
+    const wid = this.weapon ? this.weapon.id : '';
+    const count = (this.inv.nades && this.inv.nades[wid]) || 0;
     if (this.throwAt) {
       if (now >= this.throwAt) { this.throwAt = 0; this.throwNade(); }
       return;
     }
+    if (count <= 0) { this.nadeHold = 0; return; }
     if (this.game.noFire) return;
     if ((c.attack || c.attack2) && !this.nadeHold) {
       this.nadeHold = c.attack ? 1 : 2; this.pinTime = now;
-      this.events.push({ t: 'pin' });
-      this.sfx('pin', 0.5);
+      this.events.push({ t: 'pin', id: wid });
+      this.sfx(wid === 'molotov' ? 'lighter' : 'pin', 0.5);
     }
     if (this.nadeHold) {
       if (c.attack && c.attack2) this.nadeHold = 3;
       if (!c.attack && !c.attack2 && now - this.pinTime > 0.3) {
         this.throwStrength = this.nadeHold === 1 ? 1 : this.nadeHold === 3 ? 0.62 : 0.34;
         this.throwAt = now + 0.12; this.nadeHold = 0;
-        this.events.push({ t: 'throw' });
+        this.events.push({ t: 'throw', id: wid });
         this.sound('throw', 0.4, 0.5);
       }
     }
   }
   throwNade() {
-    const g = this.game, id = this.weapon.id;
-    let pdeg = -this.pitch / DEG;
-    pdeg = pdeg < 0 ? -10 + pdeg * (80 / 90) : -10 + pdeg * (100 / 90);
-    const ang = -pdeg * DEG;
-    const dir = dirFromAngles(this.yaw, ang, new THREE.Vector3());
-    const spd = clamp(750 * 0.9 * this.throwStrength, 15, 750) * U;
-    const eye = this.eyePos(new THREE.Vector3());
-    const src = eye.clone().addScaledVector(dir, 0.35);
-    if (g.world.pointSolid(src.x, src.y, src.z)) src.copy(eye);
-    const vel = dir.multiplyScalar(spd).addScaledVector(this.vel, 1.25);
+    const g = this.game, id = this.weapon && this.weapon.id;
+    if (!id || !this.inv.nades || (this.inv.nades[id] || 0) <= 0) return;
+    this.spawnProtect = 0;
+    const { src, vel } = this.computeThrow(this.throwStrength);
     g.spawnGrenade(id, src, vel, this);
-    this.inv.nades[id] = Math.max(0, this.inv.nades[id] - 1);
+    if (this.isPlayer && g.mode && g.mode.id === 'range') {
+      g.mode.lastNade = { id, pos: src.clone(), vel: vel.clone(), strength: this.throwStrength };
+    } else {
+      this.inv.nades[id] = Math.max(0, this.inv.nades[id] - 1);
+    }
+    const tok = ++this._throwTok;
+    const expectedSlot = this.slot;
     g.later(0.35, () => {
-      if (!this.alive) return;
-      if (this.inv.nades[id] > 0) { this.weapon = null; this.switchTo('nade'); }
+      if (!this.alive || this._throwTok !== tok || this.slot !== expectedSlot) return;
+      if ((this.inv.nades[id] || 0) > 0) { this.weapon = null; this.nadeId = id; this.switchTo('nade'); }
       else if (!this.switchTo(this.lastSlot !== 'nade' ? this.lastSlot : this.bestSlot())) this.switchTo(this.bestSlot());
     });
   }
@@ -730,7 +973,7 @@ class Actor {
   updateC4(dt) {
     const c = this.cmd, g = this.game;
     const site = g.map.inSite(this.pos);
-    const want = (c.attack || c.use) && this.onGround && site && g.mode.canPlant && g.mode.canPlant(this);
+    const want = (c.attack || c.use) && this.onGround && site && g.mode.canPlant && g.mode.canPlant(this, site);
     if (want) {
       if (!this.planting) { this.planting = true; this.plantT = 0; this.events.push({ t: 'plant' }); }
       const before = this.plantT;
