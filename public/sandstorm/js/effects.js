@@ -1,11 +1,11 @@
 'use strict';
 // ======================================================================
 //  effects.js —— 粒子（实例化公告板）、弹孔/血迹贴花、曳光、弹壳、
-//                 枪口焰、动态光、爆炸、烟雾弹体积
+//                 枪口焰、动态光、爆炸、烟雾弹体积、抛物线预览、电击弧
 // ======================================================================
 class ParticleSys {
   constructor(scene, max, additive, tex, softNear) {
-    this.max = max; this.n = 0; this.additive = additive;
+    this.max = max; this.n = 0; this.prevN = 0; this.additive = additive;
     const base = new THREE.PlaneGeometry(1, 1);
     const g = new THREE.InstancedBufferGeometry();
     g.index = base.index; g.setAttribute('position', base.attributes.position); g.setAttribute('uv', base.attributes.uv);
@@ -57,51 +57,79 @@ class ParticleSys {
     this.p = F(3); this.v = F(3); this.life = F(1); this.maxLife = F(1); this.s0 = F(1); this.s1 = F(1);
     this.rot = F(1); this.rv = F(1); this.a0 = F(1); this.col = F(3); this.drag = F(1); this.grav = F(1); this.atlas = F(1); this.fin = F(1);
   }
-  spawn(x, y, z, vx, vy, vz, o) {
+  spawnRaw(x, y, z, vx, vy, vz, life, s0, s1, rot, rv, a, r, g, b, drag, grav, atlas, fin) {
     let i;
     if (this.n < this.max) i = this.n++;
     else i = (Math.random() * this.max) | 0;
-    this.p[i * 3] = x; this.p[i * 3 + 1] = y; this.p[i * 3 + 2] = z;
-    this.v[i * 3] = vx; this.v[i * 3 + 1] = vy; this.v[i * 3 + 2] = vz;
-    this.life[i] = 0; this.maxLife[i] = o.life || 1;
-    this.s0[i] = o.s0 == null ? 0.2 : o.s0; this.s1[i] = o.s1 == null ? this.s0[i] : o.s1;
-    this.rot[i] = o.rot == null ? Math.random() * 6.28 : o.rot; this.rv[i] = o.rv || 0;
-    this.a0[i] = o.a == null ? 1 : o.a;
-    const c = o.c || [1, 1, 1]; this.col[i * 3] = c[0]; this.col[i * 3 + 1] = c[1]; this.col[i * 3 + 2] = c[2];
-    this.drag[i] = o.drag || 0; this.grav[i] = o.grav || 0; this.atlas[i] = o.atlas || 0; this.fin[i] = o.fin || 0;
+    const k = i * 3;
+    this.p[k] = x; this.p[k + 1] = y; this.p[k + 2] = z;
+    this.v[k] = vx; this.v[k + 1] = vy; this.v[k + 2] = vz;
+    this.life[i] = 0; this.maxLife[i] = life || 1;
+    this.s0[i] = s0; this.s1[i] = s1;
+    this.rot[i] = rot < 0 ? Math.random() * 6.2831853 : rot; this.rv[i] = rv;
+    this.a0[i] = a;
+    this.col[k] = r; this.col[k + 1] = g; this.col[k + 2] = b;
+    this.drag[i] = drag; this.grav[i] = grav; this.atlas[i] = atlas; this.fin[i] = fin;
+  }
+  spawn(x, y, z, vx, vy, vz, o) {
+    const s0 = o.s0 == null ? 0.2 : o.s0;
+    const s1 = o.s1 == null ? s0 : o.s1;
+    const c = o.c;
+    this.spawnRaw(
+      x, y, z, vx, vy, vz,
+      o.life || 1, s0, s1,
+      o.rot == null ? -1 : o.rot, o.rv || 0,
+      o.a == null ? 1 : o.a,
+      c ? c[0] : 1, c ? c[1] : 1, c ? c[2] : 1,
+      o.drag || 0, o.grav || 0, o.atlas || 0, o.fin || 0,
+    );
   }
   update(dt) {
     let n = this.n;
+    const p = this.p, v = this.v, col = this.col;
+    const life = this.life, maxLife = this.maxLife, s0 = this.s0, s1 = this.s1;
+    const rot = this.rot, rv = this.rv, a0 = this.a0, drag = this.drag, grav = this.grav, atlas = this.atlas, fin = this.fin;
     for (let i = 0; i < n; i++) {
-      this.life[i] += dt;
-      if (this.life[i] >= this.maxLife[i]) {
+      life[i] += dt;
+      if (life[i] >= maxLife[i]) {
         n--;
         if (i !== n) this.copy(n, i);
         i--; continue;
       }
       const k = i * 3;
-      const dr = Math.exp(-this.drag[i] * dt);
-      this.v[k] *= dr; this.v[k + 1] = this.v[k + 1] * dr - this.grav[i] * dt; this.v[k + 2] *= dr;
-      this.p[k] += this.v[k] * dt; this.p[k + 1] += this.v[k + 1] * dt; this.p[k + 2] += this.v[k + 2] * dt;
-      this.rot[i] += this.rv[i] * dt;
+      const dr = Math.exp(-drag[i] * dt);
+      v[k] *= dr; v[k + 1] = v[k + 1] * dr - grav[i] * dt; v[k + 2] *= dr;
+      p[k] += v[k] * dt; p[k + 1] += v[k + 1] * dt; p[k + 2] += v[k + 2] * dt;
+      rot[i] += rv[i] * dt;
     }
     this.n = n;
-    for (let i = 0; i < n; i++) {
-      const t = this.life[i] / this.maxLife[i];
-      const k = i * 3, k4 = i * 4;
-      this.aPos[k] = this.p[k]; this.aPos[k + 1] = this.p[k + 1]; this.aPos[k + 2] = this.p[k + 2];
-      const fade = this.fin[i] > 0 ? Math.min(1, t / this.fin[i]) * (1 - smoothstep(0.78, 1, t)) : (1 - t) * (1 - t * 0.3);
-      this.aCol[k4] = this.col[k]; this.aCol[k4 + 1] = this.col[k + 1]; this.aCol[k4 + 2] = this.col[k + 2]; this.aCol[k4 + 3] = this.a0[i] * fade;
-      this.aSR[k] = this.s0[i] + (this.s1[i] - this.s0[i]) * Math.sqrt(t); this.aSR[k + 1] = this.rot[i]; this.aSR[k + 2] = this.atlas[i];
+    if (n > 0) {
+      const aPos = this.aPos, aCol = this.aCol, aSR = this.aSR;
+      for (let i = 0; i < n; i++) {
+        const t = life[i] / maxLife[i];
+        const k = i * 3, k4 = i * 4;
+        aPos[k] = p[k]; aPos[k + 1] = p[k + 1]; aPos[k + 2] = p[k + 2];
+        const fade = fin[i] > 0 ? Math.min(1, t / fin[i]) * (1 - smoothstep(0.78, 1, t)) : (1 - t) * (1 - t * 0.3);
+        aCol[k4] = col[k]; aCol[k4 + 1] = col[k + 1]; aCol[k4 + 2] = col[k + 2]; aCol[k4 + 3] = a0[i] * fade;
+        aSR[k] = s0[i] + (s1[i] - s0[i]) * Math.sqrt(t); aSR[k + 1] = rot[i]; aSR[k + 2] = atlas[i];
+      }
+      this.bPos.needsUpdate = true; this.bCol.needsUpdate = true; this.bSR.needsUpdate = true;
     }
-    this.geo.instanceCount = n;
-    this.bPos.needsUpdate = true; this.bCol.needsUpdate = true; this.bSR.needsUpdate = true;
+    if (n > 0 || this.prevN > 0) this.geo.instanceCount = n;
+    this.prevN = n;
   }
   copy(a, b) {
-    for (const arr of [this.p, this.v, this.col]) { arr[b * 3] = arr[a * 3]; arr[b * 3 + 1] = arr[a * 3 + 1]; arr[b * 3 + 2] = arr[a * 3 + 2]; }
-    for (const arr of [this.life, this.maxLife, this.s0, this.s1, this.rot, this.rv, this.a0, this.drag, this.grav, this.atlas, this.fin]) arr[b] = arr[a];
+    const a3 = a * 3, b3 = b * 3;
+    this.p[b3] = this.p[a3]; this.p[b3 + 1] = this.p[a3 + 1]; this.p[b3 + 2] = this.p[a3 + 2];
+    this.v[b3] = this.v[a3]; this.v[b3 + 1] = this.v[a3 + 1]; this.v[b3 + 2] = this.v[a3 + 2];
+    this.col[b3] = this.col[a3]; this.col[b3 + 1] = this.col[a3 + 1]; this.col[b3 + 2] = this.col[a3 + 2];
+    this.life[b] = this.life[a]; this.maxLife[b] = this.maxLife[a];
+    this.s0[b] = this.s0[a]; this.s1[b] = this.s1[a];
+    this.rot[b] = this.rot[a]; this.rv[b] = this.rv[a];
+    this.a0[b] = this.a0[a]; this.drag[b] = this.drag[a];
+    this.grav[b] = this.grav[a]; this.atlas[b] = this.atlas[a]; this.fin[b] = this.fin[a];
   }
-  clear() { this.n = 0; this.geo.instanceCount = 0; }
+  clear() { this.n = 0; this.prevN = 0; this.geo.instanceCount = 0; }
 }
 
 class DecalSet {
@@ -138,12 +166,27 @@ class DecalSet {
 const Effects = (() => {
   let scene, curWorld, P, PA, smokeSys, holes, blood, scorch;
   let weatherKind = 'dust';
-  const tracers = [], shells = [], flashes = [], lights = [];
-  let shellMesh = null; const SHELL_MAX = 96;
+  let wAcc1 = 0, wAcc2 = 0;
+  const tracers = [], flashes = [], lights = [];
+  const SHELL_MAX = 96;
+  const shellPool = [];
+  let shellCount = 0, prevShellCount = 0;
+  let shellMesh = null;
   let fireLight = null;
   let impactMesh = null, impactIdx = 0, impactCount = 0; const IMPACT_MAX = 80;
+  // Phase 5C: 靶场 3.0 3D 投掷物抛物线预览
+  const TRAJ_MAX = 96;
+  let trajLine = null, trajGeo = null, trajPos = null, trajCol = null, trajPosAttr = null, trajColAttr = null;
+  let trajRing = null, trajPulseT = 0;
+  // Phase 5E: Zeus x27 高压电击弧池
+  const ZEUS_POOL = 4, ZEUS_VERTS = 15;
+  const zeusArcs = [];
   const smokes = [], fires = [];
   const tmpHit = {};
+  const WHITE_RGB = [1, 1, 1];
+  const BLOOD_POOL_RGB = [0.8, 0.8, 0.8];
+  const SCORCH_FIRE_RGB = [0.95, 0.85, 0.78];
+  const SEA_DUST_RGB = [0.68, 0.74, 0.80];
   const DUST = {
     stone: [0.62, 0.55, 0.46],
     sand: [0.6, 0.5, 0.36],
@@ -162,6 +205,39 @@ const Effects = (() => {
     wood: [0.8, 0.65, 0.5],
     metal: [0.6, 0.62, 0.66],
   };
+  const _zDir = new THREE.Vector3(), _zU = new THREE.Vector3(), _zV = new THREE.Vector3();
+
+  function fillZeusBolt(arr, from, to, u, v, amp) {
+    const N = ZEUS_VERTS - 1;
+    for (let i = 0; i <= N; i++) {
+      const t = i / N;
+      const env = (i === 0 || i === N) ? 0 : Math.sin(t * Math.PI);
+      const ju = (Math.random() - 0.5) * 2 * amp * env;
+      const jv = (Math.random() - 0.5) * 2 * amp * env;
+      const k = i * 3;
+      arr[k] = from.x + (to.x - from.x) * t + u.x * ju + v.x * jv;
+      arr[k + 1] = from.y + (to.y - from.y) * t + u.y * ju + v.y * jv;
+      arr[k + 2] = from.z + (to.z - from.z) * t + u.z * ju + v.z * jv;
+    }
+  }
+
+  function jitterZeusArc(arc) {
+    _zDir.subVectors(arc.to, arc.from);
+    const L = _zDir.length();
+    if (L < 1e-4) return;
+    _zDir.multiplyScalar(1 / L);
+    if (Math.abs(_zDir.y) < 0.92) _zU.set(0, 1, 0).cross(_zDir).normalize();
+    else _zU.set(1, 0, 0).cross(_zDir).normalize();
+    _zV.crossVectors(_zDir, _zU).normalize();
+    const ampCore = Math.min(0.24, Math.max(0.05, L * 0.065));
+    const ampSub = Math.min(0.42, Math.max(0.09, L * 0.12));
+    fillZeusBolt(arc.corePos, arc.from, arc.to, _zU, _zV, ampCore);
+    fillZeusBolt(arc.sub1Pos, arc.from, arc.to, _zU, _zV, ampSub);
+    fillZeusBolt(arc.sub2Pos, arc.from, arc.to, _zU, _zV, ampSub * 0.85);
+    arc.coreAttr.needsUpdate = true;
+    arc.sub1Attr.needsUpdate = true;
+    arc.sub2Attr.needsUpdate = true;
+  }
 
   const api = {
     smokes,
@@ -171,7 +247,7 @@ const Effects = (() => {
       const S = Tex.sprites;
       P = new ParticleSys(scene, 3000, false, S.atlas, false);
       PA = new ParticleSys(scene, 1500, true, S.atlas, false);
-      smokeSys = new ParticleSys(scene, 600, false, S.atlas, true);
+      smokeSys = new ParticleSys(scene, 1200, false, S.atlas, true);
       smokeSys.mesh.renderOrder = 12;
       holes = new DecalSet(scene, S.hole, 320);
       blood = new DecalSet(scene, S.blood, 80, { roughness: 0.35 });
@@ -183,11 +259,20 @@ const Effects = (() => {
         scene.add(m);
         tracers.push({ mesh: m, start: new THREE.Vector3(), dir: new THREE.Vector3(), len: 0, head: 0, active: false, speed: 380 });
       }
-      // 弹壳
+      // 弹壳池（预分配对象，零运行时 GC）
       const sg = new THREE.CylinderGeometry(0.0055, 0.0055, 0.039, 8); sg.rotateZ(Math.PI / 2);
       shellMesh = new THREE.InstancedMesh(sg, new THREE.MeshStandardMaterial({ color: 0xd8aa52, roughness: 0.28, metalness: 1 }), SHELL_MAX);
       shellMesh.count = 0; shellMesh.frustumCulled = false; shellMesh.castShadow = false;
       scene.add(shellMesh);
+      shellPool.length = 0;
+      for (let i = 0; i < SHELL_MAX; i++) {
+        shellPool.push({
+          p: new THREE.Vector3(), v: new THREE.Vector3(),
+          r: new THREE.Euler(), w: new THREE.Vector3(),
+          life: 0, bounces: 0, rest: false, big: false,
+        });
+      }
+      shellCount = 0; prevShellCount = 0;
       // 第三人称枪口焰
       for (let i = 0; i < 10; i++) {
         const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: S.flash, color: new THREE.Color(6, 4.5, 2.5), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
@@ -208,10 +293,72 @@ const Effects = (() => {
       impactMesh.count = 0; impactMesh.frustumCulled = false; impactMesh.renderOrder = 9;
       impactMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(IMPACT_MAX * 3).fill(1), 3);
       scene.add(impactMesh);
+      // Phase 5C：靶场 3.0 3D 抛物线预览线 + 落点光环（预分配固定缓冲，零逐帧几何分配）
+      trajPos = new Float32Array(TRAJ_MAX * 3);
+      trajCol = new Float32Array(TRAJ_MAX * 3);
+      trajGeo = new THREE.BufferGeometry();
+      trajPosAttr = new THREE.BufferAttribute(trajPos, 3).setUsage(THREE.DynamicDrawUsage);
+      trajColAttr = new THREE.BufferAttribute(trajCol, 3).setUsage(THREE.DynamicDrawUsage);
+      trajGeo.setAttribute('position', trajPosAttr);
+      trajGeo.setAttribute('color', trajColAttr);
+      trajGeo.setDrawRange(0, 0);
+      const trajMat = new THREE.LineBasicMaterial({
+        vertexColors: true, transparent: true, opacity: 0.92,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      });
+      trajLine = new THREE.Line(trajGeo, trajMat);
+      trajLine.visible = false; trajLine.frustumCulled = false; trajLine.renderOrder = 14;
+      scene.add(trajLine);
+
+      const outerRG = new THREE.RingGeometry(0.32, 0.44, 32);
+      outerRG.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(1.85, 1.32, 0.42), transparent: true, opacity: 0.85,
+        blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false,
+      });
+      trajRing = new THREE.Mesh(outerRG, ringMat);
+      const innerRG = new THREE.RingGeometry(0.06, 0.13, 20);
+      innerRG.rotateX(-Math.PI / 2);
+      const innerMesh = new THREE.Mesh(innerRG, new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.45, 1.75, 2.2), transparent: true, opacity: 0.85,
+        blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false,
+      }));
+      trajRing.add(innerMesh);
+      trajRing.visible = false; trajRing.frustumCulled = false; trajRing.renderOrder = 14;
+      scene.add(trajRing);
+
+      // Phase 5E：Zeus x27 高压电弧池（预分配 4 组 × 3 条折线）
+      zeusArcs.length = 0;
+      for (let i = 0; i < ZEUS_POOL; i++) {
+        const makeLine = (col, op) => {
+          const arr = new Float32Array(ZEUS_VERTS * 3);
+          const geo = new THREE.BufferGeometry();
+          const attr = new THREE.BufferAttribute(arr, 3).setUsage(THREE.DynamicDrawUsage);
+          geo.setAttribute('position', attr);
+          const mat = new THREE.LineBasicMaterial({
+            color: col, transparent: true, opacity: op,
+            blending: THREE.AdditiveBlending, depthWrite: false,
+          });
+          const line = new THREE.Line(geo, mat);
+          line.visible = false; line.frustumCulled = false; line.renderOrder = 14;
+          scene.add(line);
+          return { line, arr, attr, mat, baseOp: op };
+        };
+        const core = makeLine(new THREE.Color(5.5, 10.5, 15.0), 1.0);
+        const sub1 = makeLine(new THREE.Color(1.8, 6.2, 12.5), 0.78);
+        const sub2 = makeLine(new THREE.Color(3.2, 8.2, 14.0), 0.65);
+        zeusArcs.push({
+          coreLine: core.line, corePos: core.arr, coreAttr: core.attr, coreMat: core.mat,
+          sub1Line: sub1.line, sub1Pos: sub1.arr, sub1Attr: sub1.attr, sub1Mat: sub1.mat,
+          sub2Line: sub2.line, sub2Pos: sub2.arr, sub2Attr: sub2.attr, sub2Mat: sub2.mat,
+          from: new THREE.Vector3(), to: new THREE.Vector3(),
+          t: 0, dur: 0.22, jitterT: 0, active: false,
+        });
+      }
     },
 
     setWorld(w) { curWorld = w; },
-    setWeather(kind) { weatherKind = kind || 'dust'; },
+    setWeather(kind) { weatherKind = kind || 'dust'; wAcc1 = 0; wAcc2 = 0; },
 
     light(pos, intensity, dur, color = 0xffb45a, dist = 9) {
       let best = lights[0];
@@ -224,83 +371,100 @@ const Effects = (() => {
       const fx = (MATS[matKey] || MATS.stone).fx;
       const nx = normal.x, ny = normal.y, nz = normal.z;
       const dust = DUST[fx] || DUST.stone;
-      const amb = 1.0;
+      const d0 = dust[0], d1 = dust[1], d2 = dust[2];
       const isDusty = fx === 'sand' || fx === 'mars';
+      const px = point.x, py = point.y, pz = point.z;
       // 碎屑
       const nChips = fx === 'metal' ? 2 : isDusty ? 7 : 6;
       for (let i = 0; i < nChips; i++) {
         const s = 2 + Math.random() * 4;
-        P.spawn(point.x + nx * 0.02, point.y + ny * 0.02, point.z + nz * 0.02,
+        const sz = rand(0.012, 0.03);
+        P.spawnRaw(px + nx * 0.02, py + ny * 0.02, pz + nz * 0.02,
           (nx + rand(-0.7, 0.7)) * s, (ny + rand(-0.2, 1.0)) * s, (nz + rand(-0.7, 0.7)) * s,
-          { life: rand(0.4, 0.8), s0: rand(0.012, 0.03), atlas: 3, c: [dust[0] * 0.8, dust[1] * 0.8, dust[2] * 0.8], grav: 9.8, drag: 0.5, rv: rand(-12, 12) });
+          rand(0.4, 0.8), sz, sz, -1, rand(-12, 12), 1, d0 * 0.8, d1 * 0.8, d2 * 0.8, 0.5, 9.8, 3, 0);
       }
       // 尘雾
       const puffs = fx === 'metal' ? 1 : isDusty ? 4 : 3;
+      const puffA = isDusty ? 0.55 : 0.42;
       for (let i = 0; i < puffs; i++) {
         const s = rand(0.4, 1.3);
-        P.spawn(point.x + nx * 0.05, point.y + ny * 0.05, point.z + nz * 0.05, nx * s + rand(-0.2, 0.2), ny * s + rand(0, 0.4), nz * s + rand(-0.2, 0.2),
-          { life: rand(0.7, 1.4), s0: 0.08, s1: rand(0.45, 0.8), atlas: 1, a: isDusty ? 0.55 : 0.42, c: [dust[0] * amb, dust[1] * amb, dust[2] * amb], drag: 2.2, grav: -0.15, rv: rand(-0.6, 0.6) });
+        P.spawnRaw(px + nx * 0.05, py + ny * 0.05, pz + nz * 0.05,
+          nx * s + rand(-0.2, 0.2), ny * s + rand(0, 0.4), nz * s + rand(-0.2, 0.2),
+          rand(0.7, 1.4), 0.08, rand(0.45, 0.8), -1, rand(-0.6, 0.6), puffA, d0, d1, d2, 2.2, -0.15, 1, 0);
       }
       if (fx === 'metal' || (fx === 'stone' && Math.random() < 0.35)) {
         const n = fx === 'metal' ? 9 : 3;
         for (let i = 0; i < n; i++) {
           const s = rand(3, 9);
-          PA.spawn(point.x, point.y, point.z, (nx + rand(-0.8, 0.8)) * s, (ny + rand(-0.3, 0.9)) * s, (nz + rand(-0.8, 0.8)) * s,
-            { life: rand(0.12, 0.35), s0: rand(0.018, 0.035), s1: 0.006, atlas: 2, c: [9, 5.5, 2.2], grav: 9.8, drag: 1.0 });
+          PA.spawnRaw(px, py, pz, (nx + rand(-0.8, 0.8)) * s, (ny + rand(-0.3, 0.9)) * s, (nz + rand(-0.8, 0.8)) * s,
+            rand(0.12, 0.35), rand(0.018, 0.035), 0.006, -1, 0, 1, 9, 5.5, 2.2, 1.0, 9.8, 2, 0);
         }
-        PA.spawn(point.x + nx * 0.03, point.y + ny * 0.03, point.z + nz * 0.03, 0, 0, 0, { life: 0.06, s0: 0.12, s1: 0.18, atlas: 2, c: [6, 4, 2] });
+        PA.spawnRaw(px + nx * 0.03, py + ny * 0.03, pz + nz * 0.03, 0, 0, 0, 0.06, 0.12, 0.18, -1, 0, 1, 6, 4, 2, 0, 0, 2, 0);
       }
       if (fx === 'wood') {
         for (let i = 0; i < 4; i++) {
           const s = rand(2, 5);
-          P.spawn(point.x, point.y, point.z, (nx + rand(-0.6, 0.6)) * s, (ny + rand(0, 1)) * s, (nz + rand(-0.6, 0.6)) * s,
-            { life: rand(0.5, 1.0), s0: rand(0.02, 0.045), atlas: 3, c: [0.55, 0.4, 0.24], grav: 9.8, drag: 0.4, rv: rand(-20, 20) });
+          const sz = rand(0.02, 0.045);
+          P.spawnRaw(px, py, pz, (nx + rand(-0.6, 0.6)) * s, (ny + rand(0, 1)) * s, (nz + rand(-0.6, 0.6)) * s,
+            rand(0.5, 1.0), sz, sz, -1, rand(-20, 20), 1, 0.55, 0.4, 0.24, 0.4, 9.8, 3, 0);
         }
       }
       if (!noDecal) holes.add(point, normal, fx === 'metal' ? rand(0.05, 0.065) : rand(0.06, 0.09), HOLE_TINT[fx] || HOLE_TINT.stone);
     },
 
     blood(point, dir, big) {
+      const px = point.x, py = point.y, pz = point.z;
+      const dx = dir.x, dy = dir.y, dz = dir.z;
       const n = big ? 14 : 7;
       for (let i = 0; i < n; i++) {
         const s = rand(1, 4.5);
-        P.spawn(point.x, point.y, point.z, (dir.x + rand(-0.5, 0.5)) * s, (dir.y + rand(-0.3, 0.6)) * s, (dir.z + rand(-0.5, 0.5)) * s,
-          { life: rand(0.3, 0.7), s0: rand(0.015, 0.035), atlas: 0, c: [0.35, 0.02, 0.015], a: 0.95, grav: 9.8, drag: 0.6 });
+        const sz = rand(0.015, 0.035);
+        P.spawnRaw(px, py, pz, (dx + rand(-0.5, 0.5)) * s, (dy + rand(-0.3, 0.6)) * s, (dz + rand(-0.5, 0.5)) * s,
+          rand(0.3, 0.7), sz, sz, -1, 0, 0.95, 0.35, 0.02, 0.015, 0.6, 9.8, 0, 0);
       }
-      for (let i = 0; i < (big ? 4 : 2); i++) {
-        P.spawn(point.x, point.y, point.z, dir.x * 0.8 + rand(-0.3, 0.3), dir.y * 0.8 + rand(-0.1, 0.3), dir.z * 0.8 + rand(-0.3, 0.3),
-          { life: rand(0.35, 0.6), s0: 0.06, s1: big ? 0.5 : 0.32, atlas: 1, c: [0.32, 0.03, 0.02], a: 0.75, drag: 3 });
+      const mistN = big ? 4 : 2;
+      const mistS1 = big ? 0.5 : 0.32;
+      for (let i = 0; i < mistN; i++) {
+        P.spawnRaw(px, py, pz, dx * 0.8 + rand(-0.3, 0.3), dy * 0.8 + rand(-0.1, 0.3), dz * 0.8 + rand(-0.3, 0.3),
+          rand(0.35, 0.6), 0.06, mistS1, -1, 0, 0.75, 0.32, 0.03, 0.02, 3, 0, 1, 0);
       }
-      // 墙上溅血
-      const h = curWorld.raycast(point.x, point.y, point.z, dir.x, dir.y - 0.15, dir.z, 2.6, tmpHit, true);
-      if (h && !h.box.noDecal) {
-        const p = _v2.set(point.x + dir.x * h.t, point.y + (dir.y - 0.15) * h.t, point.z + dir.z * h.t);
-        blood.add(p, _v3.set(h.nx, h.ny, h.nz), rand(0.35, big ? 0.9 : 0.6), [1, 1, 1]);
+      // 墙上溅血（先归一化方向，确保射线距离与落点精确）
+      if (curWorld) {
+        const bdy = dy - 0.15;
+        const blen = Math.hypot(dx, bdy, dz) || 1;
+        const rdx = dx / blen, rdy = bdy / blen, rdz = dz / blen;
+        const h = curWorld.raycast(px, py, pz, rdx, rdy, rdz, 2.6, tmpHit, true);
+        if (h && !h.box.noDecal) {
+          const p = _v2.set(px + rdx * h.t, py + rdy * h.t, pz + rdz * h.t);
+          blood.add(p, _v3.set(h.nx, h.ny, h.nz), rand(0.35, big ? 0.9 : 0.6), WHITE_RGB);
+        }
       }
     },
     bloodPool(pos) {
-      blood.add(_v2.set(pos.x, pos.y + 0.01, pos.z), _v3.set(0, 1, 0), rand(0.8, 1.3), [0.8, 0.8, 0.8]);
+      blood.add(_v2.set(pos.x, pos.y + 0.01, pos.z), _v3.set(0, 1, 0), rand(0.8, 1.3), BLOOD_POOL_RGB);
     },
     headshotSpark(point, dir, armored) {
       if (!point) return;
+      const px = point.x, py = point.y, pz = point.z;
       const dx = dir ? dir.x : 0, dy = dir ? dir.y : 0.2, dz = dir ? dir.z : 1;
       if (armored) {
         // 头盔击穿火花 + 瞬时高光，强化爆头视觉反馈
         for (let i = 0; i < 12; i++) {
           const s = rand(3.5, 9.5);
-          PA.spawn(point.x, point.y, point.z,
+          PA.spawnRaw(px, py, pz,
             (-dx * 0.4 + rand(-0.9, 0.9)) * s, rand(0.3, 1.1) * s, (-dz * 0.4 + rand(-0.9, 0.9)) * s,
-            { life: rand(0.12, 0.30), s0: rand(0.022, 0.044), s1: 0.006, atlas: 2, c: [11, 7.8, 2.8], grav: 9.8, drag: 1.2 });
+            rand(0.12, 0.30), rand(0.022, 0.044), 0.006, -1, 0, 1, 11, 7.8, 2.8, 1.2, 9.8, 2, 0);
         }
-        PA.spawn(point.x, point.y, point.z, 0, 0, 0, { life: 0.075, s0: 0.16, s1: 0.32, atlas: 2, c: [10, 7.5, 3.2] });
+        PA.spawnRaw(px, py, pz, 0, 0, 0, 0.075, 0.16, 0.32, -1, 0, 1, 10, 7.5, 3.2, 0, 0, 2, 0);
       } else {
-        PA.spawn(point.x, point.y, point.z, 0, 0, 0, { life: 0.065, s0: 0.12, s1: 0.24, atlas: 0, c: [6.5, 1.2, 0.8] });
+        PA.spawnRaw(px, py, pz, 0, 0, 0, 0.065, 0.12, 0.24, -1, 0, 1, 6.5, 1.2, 0.8, 0, 0, 0, 0);
       }
       for (let i = 0; i < 8; i++) {
         const s = rand(2.2, 6.0);
-        P.spawn(point.x, point.y, point.z,
+        const sz = rand(0.022, 0.045);
+        P.spawnRaw(px, py, pz,
           (dx + rand(-0.6, 0.6)) * s, (dy + rand(0.0, 0.75)) * s, (dz + rand(-0.6, 0.6)) * s,
-          { life: rand(0.28, 0.58), s0: rand(0.022, 0.045), atlas: 0, c: [0.55, 0.02, 0.015], a: 0.98, grav: 9.8, drag: 0.5 });
+          rand(0.28, 0.58), sz, sz, -1, 0, 0.98, 0.55, 0.02, 0.015, 0.5, 9.8, 0, 0);
       }
     },
 
@@ -313,8 +477,20 @@ const Effects = (() => {
     },
 
     shell(pos, vel, big) {
-      if (shells.length >= SHELL_MAX) shells.shift();
-      shells.push({ p: pos.clone(), v: vel.clone(), r: new THREE.Euler(rand(0, 6), rand(0, 6), rand(0, 6)), w: new THREE.Vector3(rand(-25, 25), rand(-25, 25), rand(-25, 25)), life: 0, bounces: 0, rest: false, big: !!big });
+      let s;
+      if (shellCount < SHELL_MAX) {
+        s = shellPool[shellCount++];
+      } else {
+        let oldest = 0, maxLife = -1;
+        for (let i = 0; i < SHELL_MAX; i++) {
+          if (shellPool[i].life > maxLife) { maxLife = shellPool[i].life; oldest = i; }
+        }
+        s = shellPool[oldest];
+      }
+      s.p.copy(pos); s.v.copy(vel);
+      s.r.set(rand(0, 6), rand(0, 6), rand(0, 6));
+      s.w.set(rand(-25, 25), rand(-25, 25), rand(-25, 25));
+      s.life = 0; s.bounces = 0; s.rest = false; s.big = !!big;
     },
 
     muzzle(pos, scale = 1) {
@@ -324,75 +500,91 @@ const Effects = (() => {
     },
 
     slideDust(pos, vel) {
-      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? [0.68, 0.74, 0.80] : DUST.sand;
+      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? SEA_DUST_RGB : DUST.sand;
       for (let i = 0; i < 2; i++) {
-        P.spawn(pos.x + rand(-0.2, 0.2), pos.y + 0.05, pos.z + rand(-0.2, 0.2), vel.x * 0.25 + rand(-0.3, 0.3), rand(0.2, 0.6), vel.z * 0.25 + rand(-0.3, 0.3),
-          { life: rand(0.6, 1.1), s0: 0.15, s1: rand(0.6, 0.9), atlas: 1, a: 0.32, c: col, drag: 2.0, grav: -0.1 });
+        P.spawnRaw(pos.x + rand(-0.2, 0.2), pos.y + 0.05, pos.z + rand(-0.2, 0.2),
+          vel.x * 0.25 + rand(-0.3, 0.3), rand(0.2, 0.6), vel.z * 0.25 + rand(-0.3, 0.3),
+          rand(0.6, 1.1), 0.15, rand(0.6, 0.9), -1, 0, 0.32, col[0], col[1], col[2], 2.0, -0.1, 1, 0);
       }
     },
     landDust(pos, k) {
-      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? [0.68, 0.74, 0.80] : DUST.sand;
+      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? SEA_DUST_RGB : DUST.sand;
       for (let i = 0; i < 6; i++) {
         const a = i / 6 * 6.28;
-        P.spawn(pos.x, pos.y + 0.05, pos.z, Math.cos(a) * 1.2 * k, 0.2, Math.sin(a) * 1.2 * k, { life: 0.7, s0: 0.12, s1: 0.5, atlas: 1, a: 0.25 * k, c: col, drag: 3 });
+        P.spawnRaw(pos.x, pos.y + 0.05, pos.z, Math.cos(a) * 1.2 * k, 0.2, Math.sin(a) * 1.2 * k,
+          0.7, 0.12, 0.5, -1, 0, 0.25 * k, col[0], col[1], col[2], 3, 0, 1, 0);
       }
     },
 
     explosion(pos) {
+      const px = pos.x, py = pos.y, pz = pos.z;
       for (let i = 0; i < 26; i++) {
         const d = _v1.set(rand(-1, 1), rand(0.1, 1.2), rand(-1, 1)).normalize(); const s = rand(2, 9);
-        PA.spawn(pos.x, pos.y + 0.2, pos.z, d.x * s, d.y * s, d.z * s, { life: rand(0.25, 0.6), s0: rand(0.5, 0.9), s1: rand(1.4, 2.4), atlas: 1, c: [9, 4.2, 1.2], drag: 4, rv: rand(-2, 2) });
+        PA.spawnRaw(px, py + 0.2, pz, d.x * s, d.y * s, d.z * s,
+          rand(0.25, 0.6), rand(0.5, 0.9), rand(1.4, 2.4), -1, rand(-2, 2), 1, 9, 4.2, 1.2, 4, 0, 1, 0);
       }
       for (let i = 0; i < 22; i++) {
         const d = _v1.set(rand(-1, 1), rand(0.2, 1.4), rand(-1, 1)).normalize(); const s = rand(1, 5);
-        P.spawn(pos.x, pos.y + 0.3, pos.z, d.x * s, d.y * s, d.z * s, { life: rand(1.8, 3.2), s0: rand(0.8, 1.2), s1: rand(2.6, 4.2), atlas: 1, a: 0.6, c: [0.16, 0.15, 0.14], drag: 2.2, grav: -0.35, rv: rand(-0.5, 0.5) });
+        P.spawnRaw(px, py + 0.3, pz, d.x * s, d.y * s, d.z * s,
+          rand(1.8, 3.2), rand(0.8, 1.2), rand(2.6, 4.2), -1, rand(-0.5, 0.5), 0.6, 0.16, 0.15, 0.14, 2.2, -0.35, 1, 0);
       }
       for (let i = 0; i < 26; i++) {
         const d = _v1.set(rand(-1, 1), rand(0.3, 1.5), rand(-1, 1)).normalize(); const s = rand(5, 14);
-        P.spawn(pos.x, pos.y + 0.2, pos.z, d.x * s, d.y * s, d.z * s, { life: rand(0.8, 1.6), s0: rand(0.03, 0.08), atlas: 3, c: [0.3, 0.26, 0.2], grav: 9.8, drag: 0.6, rv: rand(-15, 15) });
+        const sz = rand(0.03, 0.08);
+        P.spawnRaw(px, py + 0.2, pz, d.x * s, d.y * s, d.z * s,
+          rand(0.8, 1.6), sz, sz, -1, rand(-15, 15), 1, 0.3, 0.26, 0.2, 0.6, 9.8, 3, 0);
       }
       for (let i = 0; i < 20; i++) {
         const d = _v1.set(rand(-1, 1), rand(0, 1.5), rand(-1, 1)).normalize(); const s = rand(8, 20);
-        PA.spawn(pos.x, pos.y + 0.2, pos.z, d.x * s, d.y * s, d.z * s, { life: rand(0.3, 0.8), s0: 0.04, s1: 0.01, atlas: 2, c: [10, 6, 2.5], grav: 9.8, drag: 1.2 });
+        PA.spawnRaw(px, py + 0.2, pz, d.x * s, d.y * s, d.z * s,
+          rand(0.3, 0.8), 0.04, 0.01, -1, 0, 1, 10, 6, 2.5, 1.2, 9.8, 2, 0);
       }
-      api.light(_v2.set(pos.x, pos.y + 0.8, pos.z), 30, 0.35, 0xffa040, 22);
-      const h = curWorld.raycast(pos.x, pos.y + 0.3, pos.z, 0, -1, 0, 2, tmpHit, true);
-      if (h) scorch.add(_v2.set(pos.x, pos.y + 0.3 - h.t, pos.z), _v3.set(0, 1, 0), rand(2.4, 3.2), [1, 1, 1]);
+      api.light(_v2.set(px, py + 0.8, pz), 30, 0.35, 0xffa040, 22);
+      if (curWorld) {
+        const h = curWorld.raycast(px, py + 0.3, pz, 0, -1, 0, 2, tmpHit, true);
+        if (h) scorch.add(_v2.set(px, py + 0.3 - h.t, pz), _v3.set(0, 1, 0), rand(2.4, 3.2), WHITE_RGB);
+      }
     },
     flashPop(pos) {
-      PA.spawn(pos.x, pos.y, pos.z, 0, 0, 0, { life: 0.12, s0: 1.5, s1: 4, atlas: 0, c: [30, 30, 28] });
-      for (let i = 0; i < 12; i++) { const d = _v1.set(rand(-1, 1), rand(-0.5, 1), rand(-1, 1)).normalize(); PA.spawn(pos.x, pos.y, pos.z, d.x * 9, d.y * 9, d.z * 9, { life: 0.25, s0: 0.05, atlas: 2, c: [12, 12, 10], drag: 2 }); }
-      for (let i = 0; i < 6; i++) P.spawn(pos.x, pos.y, pos.z, rand(-0.5, 0.5), rand(0, 0.6), rand(-0.5, 0.5), { life: 2.5, s0: 0.2, s1: 1.2, atlas: 1, a: 0.35, c: [0.7, 0.7, 0.7], drag: 2 });
+      const px = pos.x, py = pos.y, pz = pos.z;
+      PA.spawnRaw(px, py, pz, 0, 0, 0, 0.12, 1.5, 4, -1, 0, 1, 30, 30, 28, 0, 0, 0, 0);
+      for (let i = 0; i < 12; i++) {
+        const d = _v1.set(rand(-1, 1), rand(-0.5, 1), rand(-1, 1)).normalize();
+        PA.spawnRaw(px, py, pz, d.x * 9, d.y * 9, d.z * 9, 0.25, 0.05, 0.05, -1, 0, 1, 12, 12, 10, 2, 0, 2, 0);
+      }
+      for (let i = 0; i < 6; i++) {
+        P.spawnRaw(px, py, pz, rand(-0.5, 0.5), rand(0, 0.6), rand(-0.5, 0.5), 2.5, 0.2, 1.2, -1, 0, 0.35, 0.7, 0.7, 0.7, 2, 0, 1, 0);
+      }
       api.light(pos, 60, 0.15, 0xffffff, 26);
     },
     smoke(pos) {
-      const s = { pos: pos.clone(), r: 0, maxR: 3.6, t: 0, life: 18, parts: [] };
+      const s = { pos: pos.clone(), r: 0, maxR: 3.6, t: 0, life: 18, emitAcc: 0, parts: [] };
       smokes.push(s);
       return s;
     },
     fire(pos, dur = 7.5, radius = 3.3) {
       if (!pos) return null;
-      const f = { pos: pos.clone(), r: radius, t: 0, life: dur, active: true };
+      const f = { pos: pos.clone(), r: radius, t: 0, life: dur, active: true, flameAcc: 0, sparkAcc: 0, smokeAcc: 0 };
       fires.push(f);
       const h = curWorld ? curWorld.raycast(pos.x, pos.y + 0.4, pos.z, 0, -1, 0, 2.4, tmpHit, true) : null;
       const gy = h ? pos.y + 0.4 - h.t : pos.y + 0.01;
-      scorch.add(_v2.set(pos.x, gy, pos.z), _v3.set(0, 1, 0), rand(radius * 0.9, radius * 1.15), [0.95, 0.85, 0.78]);
+      scorch.add(_v2.set(pos.x, gy, pos.z), _v3.set(0, 1, 0), rand(radius * 0.9, radius * 1.15), SCORCH_FIRE_RGB);
       for (let i = 0; i < 18; i++) {
         const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * radius * 0.65;
-        PA.spawn(pos.x + Math.cos(a) * rr * 0.3, gy + 0.15, pos.z + Math.sin(a) * rr * 0.3,
+        PA.spawnRaw(pos.x + Math.cos(a) * rr * 0.3, gy + 0.15, pos.z + Math.sin(a) * rr * 0.3,
           Math.cos(a) * rand(1.4, 3.6), rand(1.0, 2.8), Math.sin(a) * rand(1.4, 3.6),
-          { life: rand(0.3, 0.65), s0: rand(0.35, 0.65), s1: rand(0.9, 1.6), atlas: 1, c: [8.5, 3.6, 0.7], drag: 3.2, grav: -1.6, rv: rand(-2, 2) });
+          rand(0.3, 0.65), rand(0.35, 0.65), rand(0.9, 1.6), -1, rand(-2, 2), 1, 8.5, 3.6, 0.7, 3.2, -1.6, 1, 0);
       }
       for (let i = 0; i < 14; i++) {
         const d = _v1.set(rand(-1, 1), rand(0.3, 1.5), rand(-1, 1)).normalize(); const s = rand(3.5, 9.5);
-        PA.spawn(pos.x, gy + 0.25, pos.z, d.x * s, d.y * s, d.z * s,
-          { life: rand(0.3, 0.75), s0: 0.035, s1: 0.008, atlas: 2, c: [10, 5.5, 1.8], grav: 9.8, drag: 1.0 });
+        PA.spawnRaw(pos.x, gy + 0.25, pos.z, d.x * s, d.y * s, d.z * s,
+          rand(0.3, 0.75), 0.035, 0.008, -1, 0, 1, 10, 5.5, 1.8, 1.0, 9.8, 2, 0);
       }
       for (let i = 0; i < 6; i++) {
         const a = Math.random() * 6.28, rr = rand(0, radius * 0.45);
-        P.spawn(pos.x + Math.cos(a) * rr, gy + 0.3, pos.z + Math.sin(a) * rr,
+        P.spawnRaw(pos.x + Math.cos(a) * rr, gy + 0.3, pos.z + Math.sin(a) * rr,
           Math.cos(a) * 0.8, rand(1.0, 2.2), Math.sin(a) * 0.8,
-          { life: rand(1.2, 2.0), s0: 0.55, s1: rand(1.5, 2.3), atlas: 1, a: 0.48, c: [0.15, 0.13, 0.12], drag: 1.6, grav: -0.45, rv: rand(-0.6, 0.6) });
+          rand(1.2, 2.0), 0.55, rand(1.5, 2.3), -1, rand(-0.6, 0.6), 0.48, 0.15, 0.13, 0.12, 1.6, -0.45, 1, 0);
       }
       api.light(_v2.set(pos.x, gy + 0.7, pos.z), 16, 0.35, 0xff6a18, 16);
       return f;
@@ -401,9 +593,9 @@ const Effects = (() => {
       if (!pos) return;
       for (let k = 0; k < 20; k++) {
         const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * radius * 0.9;
-        P.spawn(pos.x + Math.cos(a) * rr, pos.y + 0.25, pos.z + Math.sin(a) * rr,
+        P.spawnRaw(pos.x + Math.cos(a) * rr, pos.y + 0.25, pos.z + Math.sin(a) * rr,
           Math.cos(a) * rand(0.3, 1.2), rand(1.2, 2.8), Math.sin(a) * rand(0.3, 1.2),
-          { life: rand(1.2, 2.3), s0: rand(0.55, 0.9), s1: rand(1.9, 3.0), atlas: 1, a: 0.66, c: [0.92, 0.95, 0.98], drag: 1.8, grav: -0.55, fin: 0.08, rv: rand(-0.4, 0.4) });
+          rand(1.2, 2.3), rand(0.55, 0.9), rand(1.9, 3.0), -1, rand(-0.4, 0.4), 0.66, 0.92, 0.95, 0.98, 1.8, -0.55, 1, 0.08);
       }
     },
     extinguishFiresNear(pos, radius = 4.2) {
@@ -442,114 +634,273 @@ const Effects = (() => {
       if (impactMesh) impactMesh.count = 0;
     },
 
+    // Phase 5C：靶场 3.0 3D 投掷物抛物线预览
+    drawTraj(points, impactPos) {
+      if (!trajLine || !points || points.length < 2) { api.clearTraj(); return; }
+      const n = Math.min(points.length, TRAJ_MAX);
+      const denom = Math.max(1, n - 1);
+      for (let i = 0; i < n; i++) {
+        const pt = points[i];
+        const k = i * 3;
+        if (Array.isArray(pt)) {
+          trajPos[k] = pt[0]; trajPos[k + 1] = pt[1]; trajPos[k + 2] = pt[2];
+        } else {
+          trajPos[k] = pt.x; trajPos[k + 1] = pt.y; trajPos[k + 2] = pt.z;
+        }
+        // 起点电青 -> 落点琥珀金渐变
+        const t = i / denom;
+        trajCol[k] = lerp(0.32, 2.2, t);
+        trajCol[k + 1] = lerp(1.75, 1.32, t);
+        trajCol[k + 2] = lerp(2.25, 0.35, t);
+      }
+      trajGeo.setDrawRange(0, n);
+      trajPosAttr.needsUpdate = true;
+      trajColAttr.needsUpdate = true;
+      trajLine.visible = true;
+
+      if (trajRing) {
+        const ip = impactPos || points[n - 1];
+        if (Array.isArray(ip)) trajRing.position.set(ip[0], ip[1] + 0.035, ip[2]);
+        else trajRing.position.set(ip.x, ip.y + 0.035, ip.z);
+        trajRing.visible = true;
+      }
+    },
+    clearTraj() {
+      if (trajLine) { trajLine.visible = false; trajGeo.setDrawRange(0, 0); }
+      if (trajRing) trajRing.visible = false;
+    },
+
+    // Phase 5E：Zeus x27 高压电击弧 VFX
+    zeusArc(from, to) {
+      if (!from || !to) return;
+      let arc = null;
+      for (let i = 0; i < zeusArcs.length; i++) {
+        if (!zeusArcs[i].active) { arc = zeusArcs[i]; break; }
+        if (!arc || zeusArcs[i].t > arc.t) arc = zeusArcs[i];
+      }
+      if (arc) {
+        arc.from.set(from.x, from.y, from.z);
+        arc.to.set(to.x, to.y, to.z);
+        arc.t = 0; arc.dur = 0.22; arc.jitterT = 0; arc.active = true;
+        jitterZeusArc(arc);
+        arc.coreMat.opacity = 1.0; arc.sub1Mat.opacity = 0.78; arc.sub2Mat.opacity = 0.65;
+        arc.coreLine.visible = true; arc.sub1Line.visible = true; arc.sub2Line.visible = true;
+      }
+      // 沿电弧与击中点迸发高能电青火花
+      if (PA) {
+        for (let i = 0; i < 8; i++) {
+          const t = (i + 0.5) / 8;
+          const mx = lerp(from.x, to.x, t) + rand(-0.12, 0.12);
+          const my = lerp(from.y, to.y, t) + rand(-0.12, 0.12);
+          const mz = lerp(from.z, to.z, t) + rand(-0.12, 0.12);
+          PA.spawnRaw(mx, my, mz, rand(-1.8, 1.8), rand(-1.2, 2.2), rand(-1.8, 1.8),
+            rand(0.10, 0.24), rand(0.024, 0.05), 0.006, -1, 0, 1, 2.8, 8.8, 14.0, 2.5, 4.0, 2, 0);
+        }
+        for (let i = 0; i < 16; i++) {
+          const s = rand(2.5, 8.5);
+          PA.spawnRaw(to.x, to.y, to.z, rand(-1, 1) * s, rand(-0.3, 1.2) * s, rand(-1, 1) * s,
+            rand(0.14, 0.36), rand(0.022, 0.048), 0.005, -1, 0, 1, 3.2, 9.5, 15.0, 1.6, 8.5, 2, 0);
+        }
+        PA.spawnRaw(to.x, to.y, to.z, 0, 0, 0, 0.09, 0.18, 0.46, -1, 0, 1, 4.0, 10.5, 16.0, 0, 0, 0, 0);
+        PA.spawnRaw(from.x, from.y, from.z, 0, 0, 0, 0.07, 0.10, 0.24, -1, 0, 0.9, 3.0, 9.0, 14.0, 0, 0, 2, 0);
+      }
+      api.light(_v1.set(lerp(from.x, to.x, 0.72), lerp(from.y, to.y, 0.72), lerp(from.z, to.z, 0.72)), 18, 0.16, 0x38d8ff, 12);
+    },
+
     update(dt, cam) {
-      // 环境天气粒子：低画质或关闭镜头特效时停用以保帧率
-      if (Settings.data.quality !== 'low' && Settings.data.motionFx !== false) {
+      const dtC = Math.min(dt, 0.1);
+      // 环境天气粒子：使用确定性 dt 累加器确保 20 FPS ~ 240 FPS 密度一致
+      if (Settings.data.quality !== 'low' && Settings.data.motionFx !== false && Settings.data.fxWeather !== false) {
         const c = cam.position;
         if (weatherKind === 'snow') {
-          if (Math.random() < dt * 36) {
-            P.spawn(c.x + rand(-11, 11), c.y + rand(2.5, 6.5), c.z + rand(-11, 11), rand(-0.35, 0.45), rand(-1.3, -0.7), rand(-0.3, 0.35),
-              { life: rand(4.5, 7.5), s0: rand(0.014, 0.028), atlas: 0, a: 0.72, c: [0.95, 0.98, 1.05], fin: 0.2, drag: 0.18, grav: 0.12 });
+          wAcc1 += dtC * 36;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 8) n1 = 8;
+          for (let i = 0; i < n1; i++) {
+            const sz = rand(0.014, 0.028);
+            P.spawnRaw(c.x + rand(-11, 11), c.y + rand(2.5, 6.5), c.z + rand(-11, 11),
+              rand(-0.35, 0.45), rand(-1.3, -0.7), rand(-0.3, 0.35),
+              rand(4.5, 7.5), sz, sz, -1, 0, 0.72, 0.95, 0.98, 1.05, 0.18, 0.12, 0, 0.2);
           }
         } else if (weatherKind === 'embers') {
-          if (Math.random() < dt * 14) {
-            P.spawn(c.x + rand(-8, 8), c.y + rand(-1.0, 2.5), c.z + rand(-8, 8), rand(0.15, 0.5), rand(0.02, 0.12), rand(-0.15, 0.2),
-              { life: rand(3.5, 6), s0: rand(0.01, 0.02), atlas: 0, a: 0.48, c: [1.5, 1.1, 0.85], fin: 0.2, drag: 0.15 });
+          wAcc1 += dtC * 14; wAcc2 += dtC * 5;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
+          let n2 = wAcc2 | 0; wAcc2 -= n2; if (n2 > 4) n2 = 4;
+          for (let i = 0; i < n1; i++) {
+            const sz = rand(0.01, 0.02);
+            P.spawnRaw(c.x + rand(-8, 8), c.y + rand(-1.0, 2.5), c.z + rand(-8, 8),
+              rand(0.15, 0.5), rand(0.02, 0.12), rand(-0.15, 0.2),
+              rand(3.5, 6), sz, sz, -1, 0, 0.48, 1.5, 1.1, 0.85, 0.15, 0, 0, 0.2);
           }
-          if (Math.random() < dt * 5) {
-            PA.spawn(c.x + rand(-8, 8), c.y + rand(-0.8, 1.6), c.z + rand(-8, 8), rand(0.15, 0.6), rand(0.15, 0.5), rand(-0.2, 0.2),
-              { life: rand(2.2, 4.2), s0: rand(0.012, 0.024), s1: 0.005, atlas: 2, a: 0.85, c: [4.5, 1.8, 0.4], fin: 0.15, drag: 0.2 });
+          for (let i = 0; i < n2; i++) {
+            PA.spawnRaw(c.x + rand(-8, 8), c.y + rand(-0.8, 1.6), c.z + rand(-8, 8),
+              rand(0.15, 0.6), rand(0.15, 0.5), rand(-0.2, 0.2),
+              rand(2.2, 4.2), rand(0.012, 0.024), 0.005, -1, 0, 0.85, 4.5, 1.8, 0.4, 0.2, 0, 2, 0.15);
           }
         } else if (weatherKind === 'mars') {
-          if (Math.random() < dt * 24) {
-            P.spawn(c.x + rand(-10, 10), c.y + rand(-1.0, 3.2), c.z + rand(-10, 10), rand(0.9, 2.2), rand(-0.12, 0.14), rand(-0.35, 0.35),
-              { life: rand(3.2, 5.5), s0: rand(0.012, 0.026), atlas: 0, a: 0.62, c: [1.35, 0.62, 0.36], fin: 0.2, drag: 0.14 });
+          wAcc1 += dtC * 24; wAcc2 += dtC * 7;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 8) n1 = 8;
+          let n2 = wAcc2 | 0; wAcc2 -= n2; if (n2 > 4) n2 = 4;
+          for (let i = 0; i < n1; i++) {
+            const sz = rand(0.012, 0.026);
+            P.spawnRaw(c.x + rand(-10, 10), c.y + rand(-1.0, 3.2), c.z + rand(-10, 10),
+              rand(0.9, 2.2), rand(-0.12, 0.14), rand(-0.35, 0.35),
+              rand(3.2, 5.5), sz, sz, -1, 0, 0.62, 1.35, 0.62, 0.36, 0.14, 0, 0, 0.2);
           }
-          if (Math.random() < dt * 7) {
-            P.spawn(c.x + rand(-12, 12), c.y + rand(-1.4, 0.4), c.z + rand(-12, 12), rand(2.2, 4.2), rand(-0.04, 0.08), rand(-0.4, 0.4),
-              { life: rand(2.4, 4.0), s0: rand(0.5, 0.9), s1: rand(1.6, 2.5), atlas: 1, a: 0.16, c: [0.82, 0.40, 0.24], fin: 0.25, drag: 0.28, rv: rand(-0.2, 0.2) });
+          for (let i = 0; i < n2; i++) {
+            P.spawnRaw(c.x + rand(-12, 12), c.y + rand(-1.4, 0.4), c.z + rand(-12, 12),
+              rand(2.2, 4.2), rand(-0.04, 0.08), rand(-0.4, 0.4),
+              rand(2.4, 4.0), rand(0.5, 0.9), rand(1.6, 2.5), -1, rand(-0.2, 0.2), 0.16, 0.82, 0.40, 0.24, 0.28, 0, 1, 0.25);
           }
         } else if (weatherKind === 'sea') {
-          if (Math.random() < dt * 16) {
-            P.spawn(c.x + rand(-10, 10), c.y + rand(-0.8, 3.2), c.z + rand(-10, 10), rand(0.65, 1.55), rand(-0.04, 0.14), rand(-0.35, 0.35),
-              { life: rand(3.2, 5.6), s0: rand(0.010, 0.022), atlas: 0, a: 0.44, c: [0.90, 0.96, 1.05], fin: 0.25, drag: 0.12 });
+          wAcc1 += dtC * 16; wAcc2 += dtC * 4;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
+          let n2 = wAcc2 | 0; wAcc2 -= n2; if (n2 > 4) n2 = 4;
+          for (let i = 0; i < n1; i++) {
+            const sz = rand(0.010, 0.022);
+            P.spawnRaw(c.x + rand(-10, 10), c.y + rand(-0.8, 3.2), c.z + rand(-10, 10),
+              rand(0.65, 1.55), rand(-0.04, 0.14), rand(-0.35, 0.35),
+              rand(3.2, 5.6), sz, sz, -1, 0, 0.44, 0.90, 0.96, 1.05, 0.12, 0, 0, 0.25);
           }
-          if (Math.random() < dt * 4) {
-            P.spawn(c.x + rand(-14, 14), c.y + rand(-1.2, 0.5), c.z + rand(-14, 14), rand(1.4, 2.8), rand(0.02, 0.12), rand(-0.3, 0.3),
-              { life: rand(2.2, 3.6), s0: rand(0.45, 0.8), s1: rand(1.5, 2.3), atlas: 1, a: 0.10, c: [0.82, 0.91, 0.98], fin: 0.3, drag: 0.3, rv: rand(-0.15, 0.15) });
+          for (let i = 0; i < n2; i++) {
+            P.spawnRaw(c.x + rand(-14, 14), c.y + rand(-1.2, 0.5), c.z + rand(-14, 14),
+              rand(1.4, 2.8), rand(0.02, 0.12), rand(-0.3, 0.3),
+              rand(2.2, 3.6), rand(0.45, 0.8), rand(1.5, 2.3), -1, rand(-0.15, 0.15), 0.10, 0.82, 0.91, 0.98, 0.3, 0, 1, 0.3);
           }
-        } else if (Math.random() < dt * 14) {
-          P.spawn(c.x + rand(-7, 7), c.y + rand(-1.2, 2.5), c.z + rand(-7, 7), rand(0.05, 0.25), rand(-0.03, 0.06), rand(-0.1, 0.1),
-            { life: rand(4, 7), s0: rand(0.008, 0.016), atlas: 0, a: 0.55, c: [1.6, 1.45, 1.2], fin: 0.25, drag: 0.1 });
+        } else {
+          wAcc1 += dtC * 14;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
+          for (let i = 0; i < n1; i++) {
+            const sz = rand(0.008, 0.016);
+            P.spawnRaw(c.x + rand(-7, 7), c.y + rand(-1.2, 2.5), c.z + rand(-7, 7),
+              rand(0.05, 0.25), rand(-0.03, 0.06), rand(-0.1, 0.1),
+              rand(4, 7), sz, sz, -1, 0, 0.55, 1.6, 1.45, 1.2, 0.1, 0, 0, 0.25);
+          }
         }
       }
       P.update(dt); PA.update(dt); smokeSys.update(dt);
-      // 曳光
-      for (const t of tracers) {
+      // 曳光（归一化前测量真实相机距离，随距离从 0.020 平滑放大至 0.055）
+      for (let i = 0; i < tracers.length; i++) {
+        const t = tracers[i];
         if (!t.active) continue;
         t.head += t.speed * dt;
         const tail = Math.max(0, t.head - 3.5), head = Math.min(t.head, t.len);
         if (tail >= t.len) { t.active = false; t.mesh.visible = false; continue; }
         const segL = head - tail; if (segL <= 0.01) { t.mesh.visible = false; continue; }
         t.mesh.visible = true;
-        const c = _v1.copy(t.start).addScaledVector(t.dir, (tail + head) / 2);
-        const w = _v2.subVectors(cam.position, c); w.addScaledVector(t.dir, -w.dot(t.dir)).normalize();
+        const c = _v1.copy(t.start).addScaledVector(t.dir, (tail + head) * 0.5);
+        const w = _v2.subVectors(cam.position, c);
+        const camDist = w.length();
+        w.addScaledVector(t.dir, -w.dot(t.dir));
+        if (w.lengthSq() < 1e-8) w.set(0, 1, 0).addScaledVector(t.dir, -t.dir.y);
+        w.normalize();
         const y = _v3.crossVectors(w, t.dir).normalize();
         const m = t.mesh.matrix;
-        const wid = 0.022 + Math.min(0.03, w.length() * 0);
+        const wid = 0.020 + Math.min(0.035, camDist * 0.0007);
         m.set(t.dir.x * segL, y.x * wid, w.x, c.x, t.dir.y * segL, y.y * wid, w.y, c.y, t.dir.z * segL, y.z * wid, w.z, c.z, 0, 0, 0, 1);
         t.mesh.matrixWorldNeedsUpdate = true;
       }
-      // 弹壳
+      // 弹壳（O(1) swap-remove + 预分配对象池 + pointSolid skipRamp=true）
       const m4 = _shellM4, q = _shellQ;
-      for (let i = shells.length - 1; i >= 0; i--) {
-        const s = shells[i];
+      for (let i = 0; i < shellCount; ) {
+        const s = shellPool[i];
         s.life += dt;
-        if (s.life > 9) { shells.splice(i, 1); continue; }
+        if (s.life > 9) {
+          const last = --shellCount;
+          if (i !== last) {
+            shellPool[i] = shellPool[last];
+            shellPool[last] = s;
+          }
+          continue;
+        }
         if (!s.rest) {
           s.v.y -= 9.8 * dt;
           s.p.addScaledVector(s.v, dt);
           s.r.x += s.w.x * dt; s.r.y += s.w.y * dt; s.r.z += s.w.z * dt;
-          const top = curWorld.surfaceTop(s.p.x, s.p.z, s.p.y + 0.3);
-          if (s.p.y < top + 0.006) {
-            s.p.y = top + 0.006;
-            if (Math.abs(s.v.y) < 0.6 || s.bounces > 3) { s.rest = true; s.r.x = 0; s.r.z = 0; }
-            else {
-              s.v.y = -s.v.y * 0.32; s.v.x *= 0.55; s.v.z *= 0.55; s.w.multiplyScalar(0.5); s.bounces++;
-              if (s.bounces <= 2 && Math.random() < 0.8) Sound.play('bounce', { pos: s.p, vol: 0.12, rate: s.big ? 1.1 : 1.6, ref: 1.5, rev: 0 });
+          if (curWorld) {
+            const top = curWorld.surfaceTop(s.p.x, s.p.z, s.p.y + 0.3);
+            if (s.p.y < top + 0.006) {
+              s.p.y = top + 0.006;
+              if (Math.abs(s.v.y) < 0.6 || s.bounces > 3) { s.rest = true; s.r.x = 0; s.r.z = 0; }
+              else {
+                s.v.y = -s.v.y * 0.32; s.v.x *= 0.55; s.v.z *= 0.55; s.w.multiplyScalar(0.5); s.bounces++;
+                if (s.bounces <= 2 && Math.random() < 0.8) Sound.play('bounce', { pos: s.p, vol: 0.12, rate: s.big ? 1.1 : 1.6, ref: 1.5, rev: 0 });
+              }
             }
+            if (curWorld.pointSolid(s.p.x, s.p.y, s.p.z, true)) { s.v.x *= -0.3; s.v.z *= -0.3; s.p.addScaledVector(s.v, dt * 2); }
           }
-          if (curWorld.pointSolid(s.p.x, s.p.y, s.p.z)) { s.v.x *= -0.3; s.v.z *= -0.3; s.p.addScaledVector(s.v, dt * 2); }
         }
         q.setFromEuler(s.r);
         m4.compose(s.p, q, _shellS.set(s.big ? 1.25 : 1, 1, 1));
         shellMesh.setMatrixAt(i, m4);
+        i++;
       }
-      shellMesh.count = shells.length; shellMesh.instanceMatrix.needsUpdate = true;
+      if (shellCount > 0 || prevShellCount > 0) {
+        shellMesh.count = shellCount;
+        shellMesh.instanceMatrix.needsUpdate = true;
+      }
+      prevShellCount = shellCount;
       // 枪口焰
-      for (const f of flashes) if (f.sp.visible) { f.t += dt; if (f.t > 0.05) f.sp.visible = false; }
-      // 光
-      for (const L of lights) {
+      for (let i = 0; i < flashes.length; i++) {
+        const f = flashes[i];
+        if (f.sp.visible) { f.t += dt; if (f.t > 0.05) f.sp.visible = false; }
+      }
+      // 动态光
+      for (let i = 0; i < lights.length; i++) {
+        const L = lights[i];
         if (L.t < L.dur) { L.t += dt; L.l.intensity = L.peak * Math.max(0, 1 - L.t / L.dur); } else L.l.intensity = 0;
       }
-      // 烟雾弹
+      // Zeus x27 电弧更新
+      for (let i = 0; i < zeusArcs.length; i++) {
+        const arc = zeusArcs[i];
+        if (!arc.active) continue;
+        arc.t += dt;
+        if (arc.t >= arc.dur) {
+          arc.active = false;
+          arc.coreLine.visible = false; arc.sub1Line.visible = false; arc.sub2Line.visible = false;
+          continue;
+        }
+        arc.jitterT += dt;
+        if (arc.jitterT >= 0.04) { arc.jitterT = 0; jitterZeusArc(arc); }
+        const fade = 1 - arc.t / arc.dur;
+        arc.coreMat.opacity = fade;
+        arc.sub1Mat.opacity = fade * 0.78;
+        arc.sub2Mat.opacity = fade * 0.65;
+      }
+      // 抛物线落点光环呼吸
+      if (trajRing && trajRing.visible) {
+        trajPulseT += dt;
+        trajRing.scale.setScalar(1 + Math.sin(trajPulseT * 6) * 0.07);
+      }
+      // 烟雾弹（确定性 dt 累加器：90 puff/s × 2.4s = 216 puff/烟，20~240 FPS 遮蔽完全一致）
       for (let i = smokes.length - 1; i >= 0; i--) {
         const s = smokes[i];
+        const prevT = s.t;
         s.t += dt;
         s.r = s.maxR * smoothstep(0, 2.2, s.t) * (s.t > s.life - 2 ? smoothstep(s.life + 1, s.life - 2, s.t) : 1);
-        if (s.t < 2.4 && Math.random() < dt * 45) {
-          for (let k = 0; k < 2; k++) {
+        if (prevT < 2.4) {
+          const activeDt = Math.min(Math.min(s.t, 2.4) - prevT, 0.1);
+          s.emitAcc = (s.emitAcc || 0) + activeDt * 90;
+          let count = s.emitAcc | 0;
+          s.emitAcc -= count;
+          if (count > 16) count = 16;
+          for (let k = 0; k < count; k++) {
             // 半球分布：向四周与上方翻涌，最终约 3.6m 半径、3m 高
-            const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * s.maxR * 0.95, yy = Math.pow(Math.random(), 0.7) * s.maxR * 0.95;
+            const a = Math.random() * 6.2831853;
+            const rr = Math.sqrt(Math.random()) * s.maxR * 0.95;
+            const yy = Math.pow(Math.random(), 0.7) * s.maxR * 0.95;
             const g = 0.62 + Math.random() * 0.14;
-            smokeSys.spawn(s.pos.x + Math.cos(a) * rr * 0.2, s.pos.y + 0.4, s.pos.z + Math.sin(a) * rr * 0.2,
-              Math.cos(a) * rr * 1.1, yy * 1.25, Math.sin(a) * rr * 1.1,
-              { life: s.life - s.t + rand(-1, 1.5), s0: 1.2, s1: rand(2.6, 3.6), atlas: 1, a: 0.88, c: [g, g, g * 0.98], drag: 1.35, fin: 0.06, rv: rand(-0.15, 0.15) });
+            const ca = Math.cos(a), sa = Math.sin(a);
+            smokeSys.spawnRaw(
+              s.pos.x + ca * rr * 0.2, s.pos.y + 0.4, s.pos.z + sa * rr * 0.2,
+              ca * rr * 1.1, yy * 1.25, sa * rr * 1.1,
+              s.life - s.t + rand(-1, 1.5), 1.2, rand(2.6, 3.6), -1, rand(-0.15, 0.15),
+              0.88, g, g, g * 0.98, 1.35, 0, 1, 0.06,
+            );
           }
         }
         if (s.t > s.life + 1) smokes.splice(i, 1);
       }
-      // 燃烧弹火焰体积
+      // 燃烧弹火焰体积（确定性累加器）
       let nearFire = null, nearD2 = Infinity, nearK = 0;
       for (let i = fires.length - 1; i >= 0; i--) {
         const f = fires[i];
@@ -557,26 +908,32 @@ const Effects = (() => {
         if (!f.active || f.t >= f.life) { f.active = false; fires.splice(i, 1); continue; }
         const k = smoothstep(0, 0.35, f.t) * (f.t > f.life - 1.1 ? smoothstep(f.life, f.life - 1.1, f.t) : 1);
         const rad = f.r * (0.28 + 0.72 * smoothstep(0, 0.55, f.t));
-        const flameCount = Math.min(5, Math.floor(dt * 52 * k + Math.random()));
+        f.flameAcc = (f.flameAcc || 0) + dtC * 52 * k;
+        let flameCount = f.flameAcc | 0; f.flameAcc -= flameCount; if (flameCount > 6) flameCount = 6;
         for (let m = 0; m < flameCount; m++) {
-          const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * rad * 0.92;
+          const a = Math.random() * 6.2831853, rr = Math.sqrt(Math.random()) * rad * 0.92;
           const hot = Math.random();
-          PA.spawn(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.12, f.pos.z + Math.sin(a) * rr,
+          PA.spawnRaw(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.12, f.pos.z + Math.sin(a) * rr,
             rand(-0.45, 0.45), rand(1.1, 2.3), rand(-0.45, 0.45),
-            { life: rand(0.28, 0.58), s0: rand(0.32, 0.62), s1: rand(0.72, 1.3), atlas: 1, a: 0.75 * k,
-              c: [7.5 + hot * 2.0, 2.2 + hot * 2.4, 0.35 + hot * 0.3], drag: 1.6, grav: -1.7, fin: 0.12, rv: rand(-1.4, 1.4) });
+            rand(0.28, 0.58), rand(0.32, 0.62), rand(0.72, 1.3), -1, rand(-1.4, 1.4), 0.75 * k,
+            7.5 + hot * 2.0, 2.2 + hot * 2.4, 0.35 + hot * 0.3, 1.6, -1.7, 1, 0.12);
         }
-        if (Math.random() < dt * 16 * k) {
-          const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * rad * 0.85;
-          PA.spawn(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.25, f.pos.z + Math.sin(a) * rr,
+        f.sparkAcc = (f.sparkAcc || 0) + dtC * 16 * k;
+        let sparkCount = f.sparkAcc | 0; f.sparkAcc -= sparkCount; if (sparkCount > 3) sparkCount = 3;
+        for (let m = 0; m < sparkCount; m++) {
+          const a = Math.random() * 6.2831853, rr = Math.sqrt(Math.random()) * rad * 0.85;
+          PA.spawnRaw(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.25, f.pos.z + Math.sin(a) * rr,
             rand(-0.7, 0.7), rand(2.2, 4.4), rand(-0.7, 0.7),
-            { life: rand(0.4, 0.85), s0: 0.032, s1: 0.008, atlas: 2, a: 0.95 * k, c: [10, 5.2, 1.4], drag: 0.8, grav: 0.8 });
+            rand(0.4, 0.85), 0.032, 0.008, -1, 0, 0.95 * k, 10, 5.2, 1.4, 0.8, 0.8, 2, 0);
         }
-        if (Math.random() < dt * 15 * k) {
-          const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * rad * 0.78;
-          P.spawn(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.45, f.pos.z + Math.sin(a) * rr,
+        f.smokeAcc = (f.smokeAcc || 0) + dtC * 15 * k;
+        let smokeCount = f.smokeAcc | 0; f.smokeAcc -= smokeCount; if (smokeCount > 3) smokeCount = 3;
+        for (let m = 0; m < smokeCount; m++) {
+          const a = Math.random() * 6.2831853, rr = Math.sqrt(Math.random()) * rad * 0.78;
+          P.spawnRaw(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.45, f.pos.z + Math.sin(a) * rr,
             rand(-0.35, 0.35), rand(1.1, 2.1), rand(-0.35, 0.35),
-            { life: rand(1.0, 1.8), s0: rand(0.45, 0.72), s1: rand(1.4, 2.3), atlas: 1, a: 0.34 * k, c: [0.14, 0.12, 0.11], drag: 1.4, grav: -0.45, fin: 0.14, rv: rand(-0.4, 0.4) });
+            rand(1.0, 1.8), rand(0.45, 0.72), rand(1.4, 2.3), -1, rand(-0.4, 0.4), 0.34 * k,
+            0.14, 0.12, 0.11, 1.4, -0.45, 1, 0.14);
         }
         const d2 = f.pos.distanceToSquared(cam.position);
         if (d2 < nearD2) { nearD2 = d2; nearFire = f; nearK = k; }
@@ -610,13 +967,32 @@ const Effects = (() => {
       for (const sys of [P, PA, smokeSys]) { sys.mat.uniforms.fogColor.value.copy(color); sys.mat.uniforms.fogDensity.value = density; }
     },
     clearRound() {
-      smokes.length = 0; smokeSys.clear(); shells.length = 0;
+      smokes.length = 0;
+      if (smokeSys) smokeSys.clear();
+      if (P) P.clear();
+      if (PA) PA.clear();
+      shellCount = 0; prevShellCount = 0;
+      if (shellMesh) shellMesh.count = 0;
       fires.length = 0;
       if (fireLight) fireLight.intensity = 0;
+      for (let i = 0; i < lights.length; i++) { lights[i].t = lights[i].dur; lights[i].l.intensity = 0; }
+      for (let i = 0; i < flashes.length; i++) { flashes[i].sp.visible = false; flashes[i].t = 0; }
+      for (let i = 0; i < tracers.length; i++) { tracers[i].active = false; tracers[i].mesh.visible = false; }
+      for (let i = 0; i < zeusArcs.length; i++) {
+        const arc = zeusArcs[i];
+        arc.active = false;
+        arc.coreLine.visible = false; arc.sub1Line.visible = false; arc.sub2Line.visible = false;
+      }
+      wAcc1 = 0; wAcc2 = 0;
       api.clearImpactMarkers();
-      for (const t of tracers) { t.active = false; t.mesh.visible = false; }
+      api.clearTraj();
     },
-    clearAll() { api.clearRound(); holes.clear(); blood.clear(); scorch.clear(); P.clear(); PA.clear(); },
+    clearAll() {
+      api.clearRound();
+      if (holes) holes.clear();
+      if (blood) blood.clear();
+      if (scorch) scorch.clear();
+    },
   };
   const _shellM4 = new THREE.Matrix4(), _shellQ = new THREE.Quaternion(), _shellS = new THREE.Vector3();
   const _impM4 = new THREE.Matrix4(), _impCol = new THREE.Color();

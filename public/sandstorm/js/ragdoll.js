@@ -3,8 +3,10 @@
 //  ragdoll.js —— Verlet 布娃娃：15 个质点 + 距离约束，驱动骨骼
 // ======================================================================
 class Ragdoll {
-  constructor(h, scene, world, vel, impulse, hitGroup) {
+  constructor(h, scene, world, vel, impulse, hitGroup, grav) {
     this.h = h; this.world = world; this.t = 0; this.sleep = false; this.still = 0;
+    this.prevH = 1 / 60;
+    this.grav = (typeof grav === 'number' && Number.isFinite(grav)) ? grav : null;
     h.root.updateMatrixWorld(true);
     const W = (o, x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z).applyMatrix4(o.matrixWorld);
     const P = this.p = [
@@ -14,7 +16,7 @@ class Ragdoll {
       W(h.hipL), W(h.knL), W(h.knL, 0, -0.42, 0),
       W(h.hipR), W(h.knR), W(h.knR, 0, -0.42, 0),
     ];
-    const dt0 = 1 / 60;
+    const dt0 = this.prevH;
     this.q = P.map((p) => p.clone().addScaledVector(vel, -dt0));
     const hitIdx = { head: [2, 1], chest: [1, 3, 6], stomach: [0, 1], arm: [4, 7, 5, 8], leg: [10, 13, 11, 14] }[hitGroup] || [1];
     for (let i = 0; i < P.length; i++) this.q[i].addScaledVector(impulse, -dt0 * 0.35);
@@ -45,13 +47,13 @@ class Ragdoll {
     this._m = new THREE.Matrix4(); this._x = new THREE.Vector3(); this._y = new THREE.Vector3(); this._z = new THREE.Vector3();
   }
 
-  collide(i) {
+  collide(i, fric = 0.35) {
     const p = this.p[i], r = this.r[i], q = this.q[i];
     const list = this.world.query(p.x - r, p.y - r, p.z - r, p.x + r, p.y + r, p.z + r);
     for (let k = 0; k < list.length; k++) {
       const b = list[k];
       const cx = clamp(p.x, b.minX, b.maxX), cy = clamp(p.y, b.minY, b.maxY), cz = clamp(p.z, b.minZ, b.maxZ);
-      let dx = p.x - cx, dy = p.y - cy, dz = p.z - cz;
+      const dx = p.x - cx, dy = p.y - cy, dz = p.z - cz;
       const d2 = dx * dx + dy * dy + dz * dz;
       if (d2 >= r * r) continue;
       let ny;
@@ -59,41 +61,71 @@ class Ragdoll {
         const d = Math.sqrt(d2), k2 = (r - d) / d;
         p.x += dx * k2; p.y += dy * k2; p.z += dz * k2; ny = dy / d;
       } else {
-        // 在盒内：沿最短轴推出（优先向上）
+        // 在盒内：沿最短轴推出（含 -Y 天花板推出，防止暗道/集装箱内阵亡被顶上屋顶）
         const up = b.maxY - p.y;
-        const opts = [[up * 0.6, 0, 1, 0], [p.x - b.minX, -1, 0, 0], [b.maxX - p.x, 1, 0, 0], [p.z - b.minZ, 0, 0, -1], [b.maxZ - p.z, 0, 0, 1]];
-        let best = opts[0];
-        for (const o of opts) if (o[0] < best[0]) best = o;
-        const d = (best === opts[0] ? up : best[0]) + r;
-        p.x += best[1] * d; p.y += best[2] * d; p.z += best[3] * d; ny = best[2];
+        const down = p.y - b.minY;
+        const lx = p.x - b.minX, rx = b.maxX - p.x;
+        const lz = p.z - b.minZ, rz = b.maxZ - p.z;
+        const upScore = (up <= down && q.y >= b.minY) ? up * 0.6 : up;
+        let bestScore = upScore, dist = up, ox = 0, oy = 1, oz = 0;
+        if (down < bestScore) { bestScore = down; dist = down; ox = 0; oy = -1; oz = 0; }
+        if (lx < bestScore) { bestScore = lx; dist = lx; ox = -1; oy = 0; oz = 0; }
+        if (rx < bestScore) { bestScore = rx; dist = rx; ox = 1; oy = 0; oz = 0; }
+        if (lz < bestScore) { bestScore = lz; dist = lz; ox = 0; oy = 0; oz = -1; }
+        if (rz < bestScore) { bestScore = rz; dist = rz; ox = 0; oy = 0; oz = 1; }
+        const d = dist + r;
+        p.x += ox * d; p.y += oy * d; p.z += oz * d; ny = oy;
       }
-      if (ny > 0.5) { q.x = lerp(q.x, p.x, 0.35); q.z = lerp(q.z, p.z, 0.35); }
+      if (ny > 0.5) {
+        q.x = lerp(q.x, p.x, fric);
+        q.z = lerp(q.z, p.z, fric);
+      } else if (ny < -0.5 && q.y < p.y) {
+        q.y = p.y;
+      }
     }
   }
 
-  update(dt) {
-    if (this.sleep) return;
+  update(dt, grav) {
+    if (this.sleep || !(dt > 0)) return;
     this.t += dt;
-    const steps = 2, h = Math.min(dt, 1 / 30) / steps;
+    let gY;
+    if (typeof grav === 'number' && Number.isFinite(grav)) {
+      gY = grav;
+    } else if (this.grav != null) {
+      gY = this.grav;
+    } else {
+      const baseG = (typeof PHYS !== 'undefined' && PHYS.gravity) ? -PHYS.gravity : -18;
+      const low = (typeof Engine !== 'undefined' && Engine && Engine.game && Engine.game.opts)
+        ? !!Engine.game.opts.lowGrav
+        : (typeof Settings !== 'undefined' && Settings.data ? !!Settings.data.lowGrav : false);
+      gY = low ? baseG * 0.48 : baseG;
+    }
+    const steps = 2;
+    const h = Math.max(1e-5, Math.min(dt, 1 / 30) / steps);
+    const damp = Math.pow(0.992, h * 120);
+    const fric = 1 - Math.pow(0.65, h * 120);
     const P = this.p, Q = this.q;
     let motion = 0;
     for (let s = 0; s < steps; s++) {
+      const ratio = clamp(h / (this.prevH || h), 0.02, 4.0);
+      const scale = ratio * damp;
       for (let i = 0; i < P.length; i++) {
         const p = P[i], q = Q[i];
-        const vx = (p.x - q.x) * 0.992, vy = (p.y - q.y) * 0.992, vz = (p.z - q.z) * 0.992;
+        const vx = (p.x - q.x) * scale, vy = (p.y - q.y) * scale, vz = (p.z - q.z) * scale;
         q.copy(p);
-        p.x += vx; p.y += vy - 13 * h * h; p.z += vz;
+        p.x += vx; p.y += vy + gY * h * h; p.z += vz;
         motion += Math.abs(vx) + Math.abs(vy) + Math.abs(vz);
       }
       for (let it = 0; it < 7; it++) {
-        for (const [a, b, L] of this.c) this.solve(a, b, L, 0);
-        for (const [a, b, L] of this.minC) this.solve(a, b, L, 1);
-        if (it % 3 === 2) for (let i = 0; i < P.length; i++) this.collide(i);
+        for (let k = 0; k < this.c.length; k++) { const c = this.c[k]; this.solve(c[0], c[1], c[2], 0); }
+        for (let k = 0; k < this.minC.length; k++) { const c = this.minC[k]; this.solve(c[0], c[1], c[2], 1); }
+        if (it % 3 === 2) for (let i = 0; i < P.length; i++) this.collide(i, fric);
       }
-      for (let i = 0; i < P.length; i++) this.collide(i);
+      for (let i = 0; i < P.length; i++) this.collide(i, fric);
+      this.prevH = h;
     }
     this.apply();
-    if (motion < 0.004) this.still += dt; else this.still = 0;
+    if ((motion / h) < 0.48) this.still += dt; else this.still = 0;
     if (this.still > 0.6 || this.t > 7) this.sleep = true;
   }
   solve(a, b, L, minOnly) {
