@@ -93,6 +93,12 @@ const Tex = (() => {
       if (srgb) t.encoding = THREE.sRGBEncoding;
       return t;
     };
+    if (opts.outRaw) {
+      opts.outRaw.size = size;
+      opts.outRaw.alb = alb.buffer;
+      opts.outRaw.nrm = nrm.buffer;
+      opts.outRaw.rgh = opts.noRough ? null : rgh.buffer;
+    }
     return { map: mk(alb, true), normalMap: mk(nrm, false), roughnessMap: opts.noRough ? null : mk(rgh, false) };
   }
 
@@ -112,19 +118,19 @@ const Tex = (() => {
     }],
     // 砂岩砌块 (世界 4m，块 1m×0.5m)
     sandstone: [3.2, (u, v, x, y, o) => {
-      const S = SIZE, bw = S / 4, bh = S / 8;
+      const S = SIZE, sc = S / 512, bw = S / 4, bh = S / 8;
       const row = Math.floor(y / bh), off = (row % 2) * bw / 2;
       const xx = (x + off) % S, col = Math.floor(xx / bw);
       const lx = xx % bw, ly = y % bh;
-      const chip = (vnoise(u * 64, v * 64, 64, 3) - 0.5) * 5;
+      const chip = (vnoise(u * 64, v * 64, 64, 3) - 0.5) * 5 * sc;
       const d = Math.min(lx, bw - lx, ly, bh - ly) + chip;
-      const mortar = 3;
+      const mortar = 3 * sc;
       const br = hash2(col, row, 7), surf = fbm(u, v, 8, 4, 1), fine = vnoise(u * 200, v * 200, 200, 9);
       const stain = fbm(u, v, 2, 4, 55);
       if (d < mortar) {
         o.r = 0.52; o.g = 0.45; o.b = 0.36; o.h = 0.15 + fine * 0.05; o.ro = 0.98;
       } else {
-        const bev = smoothstep(mortar, mortar + 6, d);
+        const bev = smoothstep(mortar, mortar + 6 * sc, d);
         const k = (0.86 + 0.2 * br) * (0.82 + 0.3 * surf) * (0.95 + 0.08 * fine) * (0.85 + 0.2 * stain);
         o.r = 0.74 * k; o.g = 0.61 * k; o.b = 0.45 * k;
         o.h = 0.45 + 0.35 * bev + 0.18 * surf + 0.05 * fine;
@@ -135,14 +141,14 @@ const Tex = (() => {
     plaster: [1.6, (u, v, x, y, o) => {
       const large = fbm(u, v, 3, 5, 31), fine = vnoise(u * 180, v * 180, 180, 2), speck = vnoise(u * 400, v * 400, 400, 8);
       const patch = fbm(u, v, 3, 4, 99);
-      const S = SIZE;
+      const S = SIZE, sc = S / 512;
       if (patch > 0.64) {
         const bw = S / 16, bh = S / 40;
         const row = Math.floor(y / bh), off = (row % 2) * bw / 2, xx = (x + off) % S;
         const lx = xx % bw, ly = y % bh, d = Math.min(lx, bw - lx, ly, bh - ly);
         const br = hash2(Math.floor(xx / bw), row, 5);
         const rim = smoothstep(0.64, 0.67, patch);
-        if (d < 1.5) { o.r = 0.48; o.g = 0.42; o.b = 0.35; o.h = 0.1; }
+        if (d < 1.5 * sc) { o.r = 0.48; o.g = 0.42; o.b = 0.35; o.h = 0.1; }
         else { const k = 0.8 + 0.3 * br; o.r = 0.58 * k; o.g = 0.38 * k; o.b = 0.27 * k; o.h = 0.25 + 0.05 * fine; }
         o.h *= rim; o.ro = 0.92;
         if (rim < 1) { o.r = lerp(0.82, o.r, rim); o.g = lerp(0.76, o.g, rim); o.b = lerp(0.64, o.b, rim); }
@@ -152,16 +158,17 @@ const Tex = (() => {
         o.h = 0.55 + 0.06 * fine + 0.1 * large + (patch > 0.6 ? (patch - 0.6) * 3 : 0);
         o.ro = 0.9;
       }
-      // 裂纹
+      // 裂纹（按分辨率缩放，避免低分辨率裂纹过粗）
       const cr = Math.abs(fbm(u, v, 6, 4, 202) - 0.5);
-      if (cr < 0.006 && large > 0.45) { o.r *= 0.55; o.g *= 0.55; o.b *= 0.55; o.h -= 0.25; }
+      if (cr < 0.006 * (0.75 + 0.25 * sc) && large > 0.45) { o.r *= 0.55; o.g *= 0.55; o.b *= 0.55; o.h -= 0.25; }
     }],
     // 混凝土 (世界 4m)
     concrete: [1.5, (u, v, x, y, o) => {
       const large = fbm(u, v, 4, 5, 41), fine = vnoise(u * 220, v * 220, 220, 4);
       const streak = 0.6 * vnoise2(u * 48, v * 3, 48, 3, 61) + 0.4 * vnoise2(u * 96, v * 6, 96, 6, 62);
       const pore = vnoise(u * 300, v * 300, 300, 12) > 0.86;
-      const seam = (y % (SIZE / 2)) < 2 || (x % (SIZE / 2)) < 2;
+      const seamW = 2 * (SIZE / 512);
+      const seam = (y % (SIZE / 2)) < seamW || (x % (SIZE / 2)) < seamW;
       const k = (0.8 + 0.25 * large) * (0.95 + 0.08 * fine) * (0.9 + 0.12 * streak);
       o.r = 0.56 * k; o.g = 0.545 * k; o.b = 0.52 * k;
       o.h = 0.55 + 0.1 * large + 0.08 * fine - (pore ? 0.3 : 0) - (seam ? 0.2 : 0);
@@ -253,9 +260,9 @@ const Tex = (() => {
       const k = 0.7 + 0.4 * a;
       o.r = 0.62 * k; o.g = 0.48 * k; o.b = 0.34 * k; o.h = a * 0.7 + b * 0.3; o.ro = 0.95;
     }],
-    // 沙袋布
+    // 沙袋布（周期性编织，无平铺接缝）
     sackcloth: [2.0, (u, v, x, y, o) => {
-      const weave = (Math.sin(x * 1.6) * Math.sin(y * 1.6)) * 0.5 + 0.5;
+      const weave = (Math.sin(u * Math.PI * 2 * 64) * Math.sin(v * Math.PI * 2 * 64)) * 0.5 + 0.5;
       const large = fbm(u, v, 4, 4, 1200);
       const k = (0.85 + 0.2 * large) * (0.9 + 0.1 * weave);
       o.r = 0.62 * k; o.g = 0.53 * k; o.b = 0.38 * k; o.h = weave * 0.5 + large * 0.3; o.ro = 0.95;
@@ -274,7 +281,8 @@ const Tex = (() => {
     ice: [2.4, (u, v, x, y, o) => {
       const vein = fbm(u, v, 5, 4, 1705);
       const scratch = vnoise2(u * 14, v * 140, 14, 140, 1720) > 0.88 ? 0.18 : 0;
-      const seam = (x % (SIZE / 2)) < 2 || (y % (SIZE / 2)) < 2;
+      const seamW = 2 * (SIZE / 512);
+      const seam = (x % (SIZE / 2)) < seamW || (y % (SIZE / 2)) < seamW;
       const k = 0.84 + 0.16 * vein + scratch - (seam ? 0.14 : 0);
       o.r = 0.54 * k; o.g = 0.76 * k; o.b = 0.9 * k;
       o.h = 0.5 + 0.18 * vein - (seam ? 0.2 : 0) - scratch * 0.4;
@@ -404,6 +412,20 @@ const Tex = (() => {
         o.ro = clamp(lerp(0.56 + 0.16 * grime, 0.92, rust), 0.40, 0.95);
       }
     }],
+    // 远洋/港湾动态水体法线贴图（全周期无缝平铺）
+    water: [3.6, (u, v, x, y, o) => {
+      const w1 = fbm(u, v, 4, 4, 2601);
+      const w2 = fbm(u, v, 12, 3, 2621);
+      const swell = 0.5 + 0.5 * Math.sin((u * 3 + v * 2 + (w1 - 0.5) * 0.45) * Math.PI * 2);
+      const ripple = 0.5 + 0.5 * Math.sin((u * 7 - v * 5 + (w2 - 0.5) * 0.5) * Math.PI * 2);
+      const h = 0.42 * w1 + 0.24 * w2 + 0.22 * swell + 0.12 * ripple;
+      const foam = smoothstep(0.74, 0.92, h) * 0.22;
+      o.r = lerp(0.08 + 0.05 * w1, 0.55, foam);
+      o.g = lerp(0.24 + 0.09 * w1, 0.72, foam);
+      o.b = lerp(0.38 + 0.12 * w2, 0.84, foam);
+      o.h = clamp(h, 0, 1);
+      o.ro = clamp(0.12 + 0.12 * (1 - w2) + foam * 0.35, 0.08, 0.55);
+    }],
   };
 
   // 枪械：磨损金属 / 聚合物（小尺寸，乘以材质颜色）
@@ -436,7 +458,7 @@ const Tex = (() => {
       } else {
         const n = fbm(u, v, 4, 3, 1500); o.r = o.g = o.b = 0.1 + 0.06 * n;
       }
-      const weave = (Math.sin(x * 2.2) * Math.sin(y * 2.2)) * 0.5 + 0.5;
+      const weave = (Math.sin(u * Math.PI * 2 * 64) * Math.sin(v * Math.PI * 2 * 64)) * 0.5 + 0.5;
       o.r *= 0.9 + 0.12 * weave; o.g *= 0.9 + 0.12 * weave; o.b *= 0.9 + 0.12 * weave;
       o.h = weave * 0.4; o.ro = 0.92;
     }, 1.2);
@@ -572,18 +594,19 @@ const Tex = (() => {
     });
   }
 
-  const COMMON_KEYS = ['beam', 'crate', 'metal', 'concrete', 'plaster', 'door', 'trim', 'tile', 'sackcloth'];
+  const COMMON_KEYS = ['beam', 'crate', 'metal', 'concrete'];
   const MAP_TEXTURE_KEYS = {
-    dust: [...COMMON_KEYS, 'sand', 'sandstone', 'rock'],
-    frost: [...COMMON_KEYS, 'snow', 'ice', 'sandstone', 'rock'],
-    harbor: [...COMMON_KEYS, 'asphalt', 'sand', 'rock'],
-    mars: [...COMMON_KEYS, 'mars_sand', 'mars_rock', 'mars_panel'],
-    ship: [...COMMON_KEYS, 'ship_deck', 'asphalt', 'rock'],
+    dust:   [...COMMON_KEYS, 'sand', 'sandstone', 'plaster', 'tile', 'door', 'trim', 'sackcloth', 'rock'],
+    frost:  [...COMMON_KEYS, 'snow', 'ice'],
+    harbor: [...COMMON_KEYS, 'asphalt', 'sackcloth', 'rock', 'water'],
+    mars:   [...COMMON_KEYS, 'mars_sand', 'mars_rock', 'mars_panel'],
+    ship:   [...COMMON_KEYS, 'ship_deck', 'water'],
   };
 
   const _sets = Object.create(null);
   const PBR_CACHE_DB = 'sandstorm-pbr-cache-v1';
   const PBR_CACHE_STORE = 'textures';
+  const PBR_CACHE_VER = 'v2';
   let _cacheDbPromise = null;
 
   function openPbrCacheDb() {
@@ -624,7 +647,7 @@ const Tex = (() => {
   async function readCachedSet(key) {
     const db = await openPbrCacheDb();
     if (!db) return null;
-    const cacheKey = `v1:${SIZE}:${key}`;
+    const cacheKey = `${PBR_CACHE_VER}:${SIZE}:${key}`;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(PBR_CACHE_STORE, 'readonly');
@@ -645,22 +668,15 @@ const Tex = (() => {
     });
   }
 
-  function writeCachedSetAsync(key, setObj) {
+  function writeCachedSetAsync(key, raw) {
+    if (!raw || !raw.alb || !raw.nrm) return;
+    const size = raw.size || SIZE;
+    const rec = { id: `${PBR_CACHE_VER}:${size}:${key}`, size, alb: raw.alb, nrm: raw.nrm, rgh: raw.rgh || null };
     openPbrCacheDb().then((db) => {
-      if (!db || !setObj || !setObj.map || !setObj.normalMap) return;
+      if (!db) return;
       try {
-        const extract = (tex) => {
-          if (!tex || !tex.image) return null;
-          const ctx = tex.image.getContext('2d');
-          if (!ctx) return null;
-          return ctx.getImageData(0, 0, SIZE, SIZE).data.buffer.slice(0);
-        };
-        const alb = extract(setObj.map);
-        const nrm = extract(setObj.normalMap);
-        const rgh = extract(setObj.roughnessMap);
-        if (!alb || !nrm) return;
         const tx = db.transaction(PBR_CACHE_STORE, 'readwrite');
-        tx.objectStore(PBR_CACHE_STORE).put({ id: `v1:${SIZE}:${key}`, size: SIZE, alb, nrm, rgh });
+        tx.objectStore(PBR_CACHE_STORE).put(rec);
       } catch (e) { /* Ignore IDB quota/privacy errors */ }
     });
   }
@@ -669,8 +685,9 @@ const Tex = (() => {
     if (_sets[k]) return _sets[k];
     if (!DEF[k]) return undefined;
     const [ns, fn] = DEF[k];
-    _sets[k] = generate(SIZE, fn, ns * SIZE / 512);
-    writeCachedSetAsync(k, _sets[k]);
+    const raw = {};
+    _sets[k] = generate(SIZE, fn, ns * SIZE / 512, { outRaw: raw });
+    writeCachedSetAsync(k, raw);
     return _sets[k];
   }
 
@@ -728,6 +745,7 @@ const Tex = (() => {
       this.sprites = sprites();
     },
     setAnisotropy(a) { anisotropy = a; },
+    get aniso() { return anisotropy; },
     hash2, vnoise, fbm,
   };
   return api;

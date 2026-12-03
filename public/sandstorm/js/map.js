@@ -17,14 +17,14 @@ const MapGen = (() => {
   };
   const FACE_KEYS = ['px', 'nx', 'pz', 'nz', 'py', 'ny'];
   const TEXS = {
-    sand: 4, snow: 4, ice: 4, asphalt: 4, mars_sand: 4, mars_rock: 4, mars_panel: 4, ship_deck: 4,
+    sand: 4, snow: 4, ice: 4, asphalt: 4, mars_sand: 4, mars_rock: 4, mars_panel: 4, ship_deck: 4, ship_floor: 4,
     sandstone: 4, plaster: 4, concrete: 4, tile: 4, metal: 3, beam: 2.5, trim: 2,
     sack: 1.2, paint: 2, glass: 2, darkmetal: 2, rubber: 2, cloth: 2, lamp: 1,
   };
   const FACEUV = { crate: true, door: true };
   const PHYS_MAT = {
     sand: 'sand', snow: 'snow', ice: 'ice', asphalt: 'asphalt',
-    mars_sand: 'mars_sand', mars_rock: 'mars_rock', mars_panel: 'mars_panel', ship_deck: 'ship_deck',
+    mars_sand: 'mars_sand', mars_rock: 'mars_rock', mars_panel: 'mars_panel', ship_deck: 'ship_deck', ship_floor: 'ship_deck',
     sandstone: 'stone', plaster: 'plaster', concrete: 'concrete', tile: 'tile',
     crate: 'wood', metal: 'metal', door: 'wood', beam: 'wood', trim: 'stone',
     sack: 'sand', paint: 'metal', darkmetal: 'metal', glass: 'metal', rubber: 'wood', cloth: 'wood',
@@ -75,6 +75,7 @@ const MapGen = (() => {
       en: 'SANDSTORM · DUST',
       desc: '经典双道沙漠爆破图 · 长通道与中门对狙',
       weather: 'dust',
+      shadowBounds: { l: -48, r: 48, t: 48, b: -48 },
       lighting: {
         el: 34, az: 215,
         exposure: 0.50, env: 0.42, sun: 3.4, sunColor: 0xffe4c0,
@@ -89,8 +90,9 @@ const MapGen = (() => {
       id: 'frost',
       name: '极地科研站',
       en: 'ARCTIC LAB · FROST',
-      desc: '低温反应釜与科研机库 · 冷阳积雪与飘雪视野',
+      desc: '室内低温核心厅、高架连廊与折角雪壕冰桥 · 非对称极地攻防',
       weather: 'snow',
+      shadowBounds: { l: -48, r: 48, t: 48, b: -48 },
       lighting: {
         el: 24, az: 145,
         exposure: 0.48, env: 0.46, sun: 3.0, sunColor: 0xdff0ff,
@@ -105,8 +107,9 @@ const MapGen = (() => {
       id: 'harbor',
       name: '黄昏货运港',
       en: 'SUNSET DOCK · HARBOR',
-      desc: '龙门吊栈桥与货仓巷战 · 落日余晖与火星微光',
+      desc: 'S 型中路货柜场、东侧龙门天桥与 L 型海关栈桥 · 夕阳波光港湾',
       weather: 'embers',
+      shadowBounds: { l: -48, r: 48, t: 48, b: -48 },
       lighting: {
         el: 16, az: 262,
         exposure: 0.52, env: 0.44, sun: 3.3, sunColor: 0xffae6c,
@@ -123,6 +126,7 @@ const MapGen = (() => {
       en: 'ARES OUTPOST · MARS',
       desc: '火星赤铁矿峡谷与加压科研穹顶 · 橘红沙暴天穹',
       weather: 'mars',
+      shadowBounds: { l: -48, r: 48, t: 48, b: -48 },
       lighting: {
         el: 22, az: 240,
         exposure: 0.50, env: 0.44, sun: 3.2, sunColor: 0xffb88c,
@@ -139,6 +143,7 @@ const MapGen = (() => {
       en: 'TRANSPORT SHIP · CF',
       desc: '经典海上货轮对称激战 · 贯穿集装箱、木箱穿点、东舷狙击台与西舷暗道',
       weather: 'sea',
+      shadowBounds: { l: -26, r: 26, t: 46, b: -46 },
       lighting: {
         el: 44, az: 168,
         exposure: 0.50, env: 0.48, sun: 3.5, sunColor: 0xfff0d8,
@@ -151,6 +156,95 @@ const MapGen = (() => {
     },
   ];
   const MAP_BY_ID = Object.fromEntries(MAPS.map((m) => [m.id, m]));
+  // 支持 MapGen.MAPS[id] 按 ID 索引同时保持 Array 迭代纯净
+  for (const m of MAPS) Object.defineProperty(MAPS, m.id, { value: m, enumerable: false });
+
+  const activeWaterMats = new Set();
+  function createWaterMaterial(meta, waterTex) {
+    const L = meta.lighting;
+    const isHarbor = meta.id === 'harbor';
+    const el = L.el * DEG, az = L.az * DEG;
+    const sunDir = new THREE.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).normalize();
+    const sunCol = new THREE.Color(L.sunColor || 0xffe4c0);
+    if (sunCol.convertSRGBToLinear) sunCol.convertSRGBToLinear();
+    const skyCol = new THREE.Color(L.hemiSky || 0x9cd2ff);
+    if (skyCol.convertSRGBToLinear) skyCol.convertSRGBToLinear();
+    const fogCol = new THREE.Color(L.fogColor[0], L.fogColor[1], L.fogColor[2]);
+    const deepCol = isHarbor ? new THREE.Color(0.022, 0.042, 0.068) : new THREE.Color(0.014, 0.052, 0.115);
+    const shallowCol = isHarbor ? new THREE.Color(0.075, 0.118, 0.145) : new THREE.Color(0.038, 0.155, 0.275);
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uNormalMap: { value: waterTex ? waterTex.normalMap : null },
+        uSunDir: { value: sunDir },
+        uSunColor: { value: sunCol },
+        uSkyColor: { value: skyCol },
+        uHorizonColor: { value: fogCol.clone() },
+        uDeepColor: { value: deepCol },
+        uShallowColor: { value: shallowCol },
+        uFogColor: { value: fogCol },
+        uFogDensity: { value: L.fogDensity || 0.0025 },
+        uWaveScale: { value: isHarbor ? 0.055 : 0.042 },
+      },
+      vertexShader: `
+        varying vec3 vWorldPos;
+        varying float vFogDepth;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          vec4 mv = viewMatrix * wp;
+          vFogDepth = -mv.z;
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform float uTime, uFogDensity, uWaveScale;
+        uniform sampler2D uNormalMap;
+        uniform vec3 uSunDir, uSunColor, uSkyColor, uHorizonColor, uDeepColor, uShallowColor, uFogColor;
+        varying vec3 vWorldPos;
+        varying float vFogDepth;
+        void main() {
+          vec2 wp = vWorldPos.xz;
+          vec2 uv1 = wp * uWaveScale + vec2(uTime * 0.034, uTime * 0.021);
+          mat2 rot2 = mat2(0.7986, -0.6018, 0.6018, 0.7986);
+          vec2 uv2 = (rot2 * wp) * (uWaveScale * 2.27) + vec2(-uTime * 0.027, uTime * 0.043);
+          vec3 n1 = texture2D(uNormalMap, uv1).xyz * 2.0 - 1.0;
+          vec3 n2 = texture2D(uNormalMap, uv2).xyz * 2.0 - 1.0;
+          float swellX = sin(wp.x * 0.055 + wp.y * 0.031 + uTime * 0.78) * 0.055;
+          float swellZ = cos(wp.y * 0.047 - wp.x * 0.026 + uTime * 0.64) * 0.055;
+          float dist = length(cameraPosition - vWorldPos);
+          float detailFade = 1.0 / (1.0 + dist * 0.0042);
+          vec3 N = normalize(vec3(
+            (n1.x * 0.56 + n2.x * 0.44) * 0.44 * detailFade + swellX,
+            1.0,
+            (n1.y * 0.56 + n2.y * 0.44) * 0.44 * detailFade + swellZ
+          ));
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          float NoV = clamp(dot(N, V), 0.0, 1.0);
+          float fresnel = 0.03 + 0.97 * pow(1.0 - NoV, 4.2);
+          float crest = clamp((n1.x + n2.y) * 0.35 + 0.5, 0.0, 1.0);
+          vec3 waterBody = mix(uDeepColor, uShallowColor, 0.32 + 0.48 * crest);
+          vec3 R = reflect(-V, N);
+          vec3 reflSky = mix(uHorizonColor * 0.86, uSkyColor * 0.96, pow(clamp(R.y, 0.0, 1.0), 0.52));
+          float NoL = max(dot(N, uSunDir), 0.0);
+          vec3 col = mix(waterBody * (0.52 + 0.68 * NoL), reflSky, clamp(fresnel * 0.92, 0.0, 0.92));
+          vec3 H = normalize(uSunDir + V);
+          float NoH = max(dot(N, H), 0.0);
+          float specBroad = pow(NoH, 34.0) * 0.36;
+          float specGlint = pow(NoH, 260.0) * 2.15 * detailFade;
+          col += uSunColor * (specBroad + specGlint) * (0.35 + 0.65 * fresnel);
+          float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+          gl_FragColor = vec4(col, 1.0);
+        }`,
+    });
+    return mat;
+  }
+  function updateWater(dt) {
+    if (!Number.isFinite(dt) || dt <= 0 || !activeWaterMats.size) return;
+    for (const m of activeWaterMats) {
+      if (m && m.uniforms && m.uniforms.uTime) m.uniforms.uTime.value += dt;
+    }
+  }
 
   function injectAO(m) {
     m.onBeforeCompile = (sh) => {
@@ -202,6 +296,7 @@ const MapGen = (() => {
       mars_rock: () => std(T.mars_rock),
       mars_panel: () => std(T.mars_panel, { metalness: 0.34 }),
       ship_deck: () => std(T.ship_deck, { metalness: 0.36 }),
+      ship_floor: () => getMat('ship_deck'),
       sandstone: () => std(T.sandstone),
       plaster: () => std(T.plaster),
       concrete: () => std(T.concrete),
@@ -346,7 +441,10 @@ const MapGen = (() => {
         }
       }
     };
-    const palm = (x, z, h) => props.palms.push({ x, z, h });
+    const palm = (x, z, h) => {
+      solid(x - 0.24, 0, z - 0.24, x + 0.24, Math.min(h, 3.6), z + 0.24, 'wood', { noVis: true, noDecal: true });
+      props.palms.push({ x, z, h });
+    };
     const wire = (a, b2, sag = 0.8) => props.wires.push({ a, b: b2, sag });
     const lamp = (x, y, z) => props.lamps.push({ x, y, z });
 
@@ -361,8 +459,11 @@ const MapGen = (() => {
     let windowStyle = 'mediterranean';
     let points = {}, sites = {}, buyZones = {}, holds = {}, routes = {}, callouts = [];
     let spawns = { T: [], CT: [] };
+    let wingmanSite = 'A';
+    let wingmanSpawns = { T: [], CT: [] };
+    let wingmanBuyZones = null;
     let rangeAnchor = { pos: [0, 0, 24], yaw: 0 };
-    let rangeSpots = [[2.5, 0, 4], [-2.5, 0, -4], [1.5, 0, -12], [-1.5, 0, -17], [3, 0, -28], [-3.2, 0, 9.5]];
+    let rangeSpots = [[2.5, 0, 4], [-2.5, 0, -4], [1.5, 0, -12], [-1.5, 0, -17], [1.2, 0, -28], [2.2, 0, 10.5]];
 
     if (mapId === 'ship') {
       // ================================================================
@@ -375,7 +476,7 @@ const MapGen = (() => {
       carve(14, 4, 33, 43);
       floorMat = (c, r) => {
         if (c >= 19 && c <= 28 && (r <= 8 || r >= 39)) return 'concrete';
-        return 'ship_deck';
+        return 'ship_floor';
       };
 
       // ---- 船体舷墙、水线外板与栏杆（让玩家可远眺蔚蓝海面但不可掉下甲板） ----
@@ -384,10 +485,10 @@ const MapGen = (() => {
       solid(-21.2, 2.35, -42.5, -20.0, 6.2, 42.5, 'metal', { noVis: true, noDecal: true });
       solid(20.0, 2.35, -42.5, 21.2, 6.2, 42.5, 'metal', { noVis: true, noDecal: true });
       // 船体水下红锈水线与深蓝干舷（海面在 y = -2.2）
-      decor(-21.8, -2.5, -43.5, -19.9, -0.7, 43.5, 'paint', { tint: [0.58, 0.20, 0.16], ao: false, cull: false });
-      decor(19.9, -2.5, -43.5, 21.8, -0.7, 43.5, 'paint', { tint: [0.58, 0.20, 0.16], ao: false, cull: false });
-      decor(-21.8, -0.7, -43.5, -19.9, 0.02, 43.5, 'paint', { tint: [0.16, 0.22, 0.30], ao: false, cull: false });
-      decor(19.9, -0.7, -43.5, 21.8, 0.02, 43.5, 'paint', { tint: [0.16, 0.22, 0.30], ao: false, cull: false });
+      decor(-21.8, -2.5, -43.5, -19.9, -0.7, 43.5, 'paint', { tint: [0.58, 0.20, 0.16], ao: false, cull: false, noShadow: true });
+      decor(19.9, -2.5, -43.5, 21.8, -0.7, 43.5, 'paint', { tint: [0.58, 0.20, 0.16], ao: false, cull: false, noShadow: true });
+      decor(-21.8, -0.7, -43.5, -19.9, 0.02, 43.5, 'paint', { tint: [0.16, 0.22, 0.30], ao: false, cull: false, noShadow: true });
+      decor(19.9, -0.7, -43.5, 21.8, 0.02, 43.5, 'paint', { tint: [0.16, 0.22, 0.30], ao: false, cull: false, noShadow: true });
       // 两舷安全栏杆与加强钢肋
       for (const sx of [-20.18, 20.18]) {
         decor(sx - 0.05, 2.82, -40, sx + 0.05, 2.90, 40, 'darkmetal', { tint: [0.78, 0.82, 0.86], ao: false });
@@ -499,24 +600,30 @@ const MapGen = (() => {
       wire(V(-14, 6.45, 0), V(-14, 6.45, 18), 0.7);
       wire(V(14, 6.45, 0), V(14, 6.45, 18), 0.7);
 
-      // ---- 远海货轮轮廓装饰（增强海上纵深感） ----
+      // ---- 远海货轮轮廓装饰（增强海上纵深感，不投阴影） ----
       for (const [sx, sz, rotScale] of [[-155, -70, 1], [175, 45, 1.15], [140, -165, 0.85]]) {
         const L = 44 * rotScale, W = 12 * rotScale;
-        decor(sx - W / 2, -2.5, sz - L / 2, sx + W / 2, 2.8 * rotScale, sz + L / 2, 'paint', { tint: [0.16, 0.22, 0.30], ao: false, cull: false });
-        decor(sx - W * 0.44, 2.8 * rotScale, sz - L * 0.42, sx + W * 0.44, 8.2 * rotScale, sz - L * 0.22, 'paint', { tint: [0.88, 0.90, 0.94], ao: false, cull: false });
-        decor(sx - W * 0.4, 2.8 * rotScale, sz - L * 0.1, sx + W * 0.4, 5.4 * rotScale, sz + L * 0.32, 'paint', { tint: [0.68, 0.24, 0.18], ao: false, cull: false });
+        decor(sx - W / 2, -2.5, sz - L / 2, sx + W / 2, 2.8 * rotScale, sz + L / 2, 'paint', { tint: [0.16, 0.22, 0.30], ao: false, cull: false, noShadow: true });
+        decor(sx - W * 0.44, 2.8 * rotScale, sz - L * 0.42, sx + W * 0.44, 8.2 * rotScale, sz - L * 0.22, 'paint', { tint: [0.88, 0.90, 0.94], ao: false, cull: false, noShadow: true });
+        decor(sx - W * 0.4, 2.8 * rotScale, sz - L * 0.1, sx + W * 0.4, 5.4 * rotScale, sz + L * 0.32, 'paint', { tint: [0.68, 0.24, 0.18], ao: false, cull: false, noShadow: true });
       }
 
       for (let x = -8.5; x <= 8.5; x += 2.4) for (let z = -38.5; z <= -32.5; z += 2.6) spawns.CT.push(V(x, 0, z));
       for (let x = -8.5; x <= 8.5; x += 2.4) for (let z = 32.5; z <= 38.5; z += 2.6) spawns.T.push(V(x, 0, z));
+      wingmanSite = 'A';
+      wingmanSpawns = {
+        CT: [V(7.5, 0, -35.5), V(4.0, 0, -35.5), V(17.5, 1.15, -31.5), V(12.0, 0, -34.0)],
+        T: [V(17.5, 1.15, 29.5), V(11.5, 0, 26.0), V(6.0, 0, 26.0), V(2.0, 0, 20.0)],
+      };
+      wingmanBuyZones = { CT: { min: [0, -40], max: [20, -26] }, T: { min: [0, 16], max: [20, 36] } };
 
       points = {
         t_spawn: V(0, 0, 35.5), ct_spawn: V(0, 0, -35.5),
-        top_mid: V(0, 0, 20), mid: V(0, 0, 0), xbox: V(-2.2, 0, 4.5), mid_doors: V(0, 0, -20), ct_mid: V(0, 0, -27),
-        outside_long: V(11.5, 0, 26), long_doors: V(17.5, 1.15, 29.5), long: V(17.8, 0, 0), long_corner: V(17.5, 0, -11),
-        a_ramp: V(17.5, 0.55, -22.5), a_site: V(15.2, 0, -14.5), a_short: V(10.5, 0, -7.5), short: V(2.5, 0, -5.0), ct_to_a: V(12.2, 0, -27.5),
-        upper_tunnel: V(-17.8, 0, 26), b_tunnel: V(-17.8, 0, 0), lower_tunnel: V(-6.2, 0, -3.5), b_exit: V(-17.8, 0, -24.5),
-        b_site: V(-6.5, 0, -16.5), b_plat: V(-14.0, 0, -17.0), b_doors: V(-12.2, 0, -28.0), b_window: V(-13.8, 0, 0),
+        top_mid: V(0, 0, 20), mid: V(0, 0, 0), xbox: V(-2.2, 0, 4.5), mid_doors: V(0, 0, -27.5), ct_mid: V(0, 0, -32.0),
+        outside_long: V(11.5, 0, 26), long_doors: V(17.5, 1.15, 29.5), long: V(17.8, 0, 10), long_corner: V(17.8, 0, 1.5),
+        a_ramp: V(17.5, 0.55, -22.5), a_site: V(15.2, 0, -14.5), a_short: V(6.2, 0, -1.5), short: V(1.5, 0, -3.5), ct_to_a: V(9.5, 0, -32.5),
+        upper_tunnel: V(-17.8, 0, 26), b_tunnel: V(-17.8, 0, 4), lower_tunnel: V(-6.2, 0, 1.0), b_exit: V(-17.8, 0, -28.0),
+        b_site: V(-6.5, 0, -16.5), b_plat: V(-14.0, 0, -17.0), b_doors: V(-11.5, 0, -32.5), b_window: V(-17.8, 0, -2.0),
       };
       sites = {
         A: { min: [6, -22], max: [19, -9], center: V(15.2, 0, -14.5) },
@@ -524,8 +631,8 @@ const MapGen = (() => {
       };
       buyZones = { T: { min: [-14, 29], max: [14, 40] }, CT: { min: [-14, -40], max: [14, -29] } };
       holds = {
-        A: [hold(17.5, 1.15, -27.5, 17.8, 0, 6), hold(16.0, 0, -15.5, 17.8, 0, 4), hold(11.0, 0, -22.0, 10.5, 0, -4), hold(6.5, 0, -14.5, 6.2, 0, 4)],
-        B: [hold(-14.0, 0, -17.0, -17.8, 0, 0), hold(-6.5, 0, -18.5, -6.2, 0, -2), hold(-12.5, 0, -28.0, -17.8, 0, -16), hold(-4.0, 0, -13.5, -6.2, 0, 2)],
+        A: [hold(16.5, 0, -15.5, 17.8, 0, 4), hold(14.2, 0, -19.8, 12.0, 0, -29), hold(7.8, 0, -16.5, 6.2, 0, 2), hold(17.6, 0, -11.5, 17.8, 0, 6)],
+        B: [hold(-13.8, 0, -16.5, -17.8, 0, 0), hold(-6.8, 0, -18.5, -6.2, 0, -2), hold(-5.2, 0, -12.8, -6.2, 0, 2), hold(-10.8, 0, -11.5, -14.0, 0, 2)],
         mid: [hold(0, 0, -21, 0, 0, 10), hold(-2.2, 0, -18, 2.2, 0, 8)],
       };
       routes = {
@@ -590,9 +697,10 @@ const MapGen = (() => {
       solid(26, 0, -39, 39, 1.0, -25, 'mars_panel', { top: 'mars_panel', tint: [0.94, 0.96, 1.0] });
       ramp(32, -25, 39, -20, 0, 1.0, 'z', -1, 'mars_panel');
       stairs(22, -35, 26, -30, 0, 1.0, 'x', 1, 5, 'mars_panel');
-      // 穹顶加压弧梁与天窗格栅
+      // 穹顶加压弧梁与天窗格栅（延展至两侧岩壁与纵向纵梁，消除悬空缝隙）
+      decor(15.9, 5.4, -42.1, 16.65, 6.0, -19.35, 'mars_panel', { tint: [0.88, 0.90, 0.94], ao: false });
       for (const z of [-38, -32, -26, -20]) {
-        decor(17, 5.4, z, 41, 6.0, z + 0.65, 'mars_panel', { tint: [0.9, 0.92, 0.96], ao: false });
+        decor(15.9, 5.4, z, 42.1, 6.0, z + 0.65, 'mars_panel', { tint: [0.9, 0.92, 0.96], ao: false });
       }
       decor(22, 5.9, -38.5, 23.2, 6.25, -19.5, 'darkmetal', { tint: [0.75, 0.78, 0.84], ao: false });
       decor(35, 5.9, -38.5, 36.2, 6.25, -19.5, 'darkmetal', { tint: [0.75, 0.78, 0.84], ao: false });
@@ -603,8 +711,8 @@ const MapGen = (() => {
       crate(22.5, -21, 1.6, 0, [0.9, 0.92, 0.96]);
       solid(19.5, 0, -34, 20.5, 1.1, -30, 'mars_panel', { tint: [0.96, 0.56, 0.24] });
       barrel(39.8, -22, 0, [0.88, 0.42, 0.12]); barrel(39.8, -21.1, 0, [0.22, 0.66, 0.82]);
-      props.signs.push({ tex: SP.siteA, x: 32, y: 2.9, z: -41.96, ry: 0, s: 2.2 });
-      props.signs.push({ tex: SP.siteA, x: 33, y: 2.3, z: -14.04, ry: Math.PI, s: 1.5 });
+      props.signs.push({ tex: SP.siteA, x: 31.0, y: 2.9, z: -41.96, ry: 0, s: 2.2 });
+      props.signs.push({ tex: SP.siteA, x: 41.96, y: 2.5, z: -17.0, ry: -Math.PI / 2, s: 1.6 });
 
       // A 东岩峡道 + 空中连廊天桥
       solid(16, 0, -13.5, 27, 1.2, -9.5, 'mars_panel', { top: 'mars_panel', tint: [0.9, 0.92, 0.96] });
@@ -642,13 +750,13 @@ const MapGen = (() => {
       crate(-31.2, 5.5, 1.5, 0, [0.9, 0.9, 0.92]);
       crate(-37.5, -5.5, 1.5, 0, [0.9, 0.9, 0.92]);
       barrel(-38.8, 16, 0, [0.88, 0.42, 0.12]);
-      solid(-26, 3.9, -2, -12, 4.4, 6, 'mars_panel', { tint: [0.86, 0.88, 0.92] });
+      solid(-26, 3.9, -2.1, -12, 4.4, 6.1, 'mars_panel', { tint: [0.86, 0.88, 0.92] });
       lamp(-19, 3.55, 2);
 
       // 中路气闸大道（中轴 x ∈ [-5.4, 5.4] 保持通透，兼作靶场 2.0 射击长廊）
-      solid(-10, 4.8, -6, 10, 5.4, -2, 'mars_panel', { tint: [0.92, 0.94, 0.98] });
+      solid(-10.1, 4.8, -6, 10.1, 5.4, -2, 'mars_panel', { tint: [0.92, 0.94, 0.98] });
       lamp(-4, 4.5, -4); lamp(4, 4.5, -4);
-      solid(-10, 4.8, 10, 10, 5.4, 13, 'mars_panel', { tint: [0.92, 0.94, 0.98] });
+      solid(-10.1, 4.8, 10, 10.1, 5.4, 13, 'mars_panel', { tint: [0.92, 0.94, 0.98] });
       lamp(0, 4.5, 11.5);
       container(-9.4, -13, -6.8, -7, 2.2, [0.86, 0.42, 0.18]);
       crate(7.6, 2.5, 1.5, 0, [0.92, 0.92, 0.94]);
@@ -669,20 +777,26 @@ const MapGen = (() => {
       for (const [bx, bz] of [[-6, 33.5], [6, 33.5], [-6, 42.5], [6, 42.5]]) {
         decor(bx - 0.25, 0.01, bz - 0.25, bx + 0.25, 0.12, bz + 0.25, 'lamp', { tint: [1, 1, 1], ao: false });
       }
-      wire(V(-10, 6.2, -16), V(10, 6.0, -16), 0.9);
-      wire(V(-10, 6.0, 16), V(10, 6.2, 16), 0.9);
-      wire(V(30, 6.4, 4), V(42, 6.2, 4), 1.0);
+      wire(V(-10, 4.4, -16), V(10, 4.4, -16), 0.75);
+      wire(V(-10, 4.4, 16), V(10, 4.4, 16), 0.75);
+      wire(V(30, 4.4, 4), V(42, 4.4, 4), 0.8);
 
       for (let x = -11; x <= 11; x += 2.6) for (let z = -42.5; z <= -33.5; z += 2.6) spawns.CT.push(V(x, 0, z));
       for (let x = -14; x <= 13; x += 3) for (let z = 33.5; z <= 42.5; z += 2.8) spawns.T.push(V(x, 0, z));
+      wingmanSite = 'A';
+      wingmanSpawns = {
+        CT: [V(14.0, 0, -37.5), V(14.0, 0, -34.0), V(22.0, 0, -39.0), V(25.0, 0, -36.5)],
+        T: [V(36.0, 0, 12.0), V(37.5, 0, 17.5), V(4.0, 0, 2.0), V(7.0, 0, -3.0)],
+      };
+      wingmanBuyZones = { CT: { min: [8, -43], max: [28, -30] }, T: { min: [0, -6], max: [42, 22] } };
 
       points = {
         t_spawn: V(0, 0, 38), ct_spawn: V(0, 0, -37),
         top_mid: V(0, 0, 22), mid: V(0, 0, 0), xbox: V(-4.5, 0, 5), mid_doors: V(0, 0, -22), ct_mid: V(0, 0, -29),
         outside_long: V(28, 0, 32), long_doors: V(36, 0, 18), long: V(36, 0, 0), long_corner: V(36, 0, -13),
-        a_ramp: V(35, 0.5, -22.5), a_site: V(32, 1.0, -31), a_short: V(21, 1.2, -11.5), short: V(13.5, 0.5, -11.5), ct_to_a: V(15, 0, -36),
+        a_ramp: V(35, 0.5, -22.5), a_site: V(32, 1.0, -31), a_short: V(21, 1.2, -11.5), short: V(13.5, 0.5, -11.5), ct_to_a: V(13.5, 0, -36),
         upper_tunnel: V(-34, 0, 32), b_tunnel: V(-34, 0, 0), lower_tunnel: V(-18, 0, 2), b_exit: V(-34, 0, -14),
-        b_site: V(-28, 0.95, -27), b_plat: V(-35.5, 0.95, -34), b_doors: V(-15, 0, -36), b_window: V(-14, 0, -22),
+        b_site: V(-28, 0.95, -27), b_plat: V(-35.5, 0.95, -34), b_doors: V(-14.5, 0, -36), b_window: V(-14, 0, -22),
       };
       sites = {
         A: { min: [21, -40], max: [41, -18], center: V(32, 1.0, -31) },
@@ -690,8 +804,8 @@ const MapGen = (() => {
       };
       buyZones = { T: { min: [-18, 30], max: [16, 44] }, CT: { min: [-14, -44], max: [14, -32] } };
       holds = {
-        A: [hold(32, 1.0, -32, 36, 0, -14), hold(27.5, 1.0, -28, 21, 1.2, -11.5), hold(37.5, 1.0, -37, 35, 0.5, -22), hold(18.5, 0, -36, 28, 1.0, -25)],
-        B: [hold(-35.5, 0.95, -34, -34, 0, -15), hold(-27, 0.95, -33, -34, 0, -16), hold(-24, 0, -39, -16, 0, -24), hold(-19, 0, -22, -34, 0, -15)],
+        A: [hold(32, 1.0, -32, 36, 0, -14), hold(27.5, 1.0, -28, 21, 1.2, -11.5), hold(37.5, 1.0, -37, 35, 0.5, -22), hold(28.5, 1.0, -38.5, 14, 0, -36)],
+        B: [hold(-35.5, 0.95, -34, -34, 0, -15), hold(-27, 0.95, -33, -34, 0, -16), hold(-27.5, 0.95, -25.5, -14, 0, -22), hold(-35.5, 0.95, -26.5, -34, 0, -15)],
         mid: [hold(0, 0, -28, 0, 0, 0), hold(-3.5, 0, -27, 0, 0, -6)],
       };
       routes = {
@@ -713,232 +827,314 @@ const MapGen = (() => {
 
     } else if (mapId === 'frost') {
       // ================================================================
-      //  极地科研站（ARCTIC LAB · FROST）
+      //  极地科研站（ARCTIC LAB · FROST — 非对称室内核心厅 + 折角雪壕冰桥）
       // ================================================================
       STYLES = FROST_STYLES;
       borderStyle = { mat: 'ice', tint: [0.85, 0.92, 0.98] };
       borderH = 10;
       windowStyle = 'arctic';
 
-      carve(18, 2, 29, 7);    // CT 北停机坪 / 主实验楼
-      carve(21, 8, 26, 12);   // CT 中门通道
-      carve(19, 13, 28, 34);  // 中央冰桥广场
-      carve(20, 35, 27, 39);  // T 中路入口
-      carve(16, 40, 31, 45);  // T 南破冰补给站
-      // 东侧 A 区：低温反应釜广场
-      carve(33, 4, 44, 15);
-      carve(30, 4, 32, 8);    // CT → A 通道
-      carve(32, 35, 44, 42);  // T → A 外场
-      carve(39, 16, 44, 34);  // A 东侧大道
-      carve(29, 16, 38, 19);  // 中路 → A 小道
-      // 西侧 B 区：科研机库
-      carve(3, 4, 14, 15);
-      carve(15, 4, 17, 7);    // CT → B 门
-      carve(15, 11, 18, 13);  // CT → B 观察窗
-      carve(5, 36, 15, 41);   // T → B 外廊
-      carve(5, 16, 9, 35);    // B 实验室长廊
-      carve(10, 22, 18, 25);  // 中路 → B 连廊
+      // 非对称指挥停机坪 & 南侧破冰补给站
+      carve(19, 3, 30, 8);    // CT 北指挥停机坪 (x: -10..14, z: -42..-30)
+      carve(23, 9, 28, 15);   // CT 中路气闸走廊 (x: -2..10, z: -30..-16)
+      carve(18, 16, 29, 28);  // 中央室内低温核心厅 Cryo-Core Hall (x: -12..12, z: -16..10)
+      carve(22, 29, 27, 38);  // T 中路进厅通道 (x: -4..8, z: 10..30)
+      carve(14, 39, 29, 44);  // T 南破冰补给站 (x: -20..12, z: 30..42)
+      // 东侧 A 区：折角雪壕 + 冻结冰桥 + A 反应釜广场（打破 60m 直通线）
+      carve(34, 4, 44, 13);   // A 反应釜广场 (x: 20..42, z: -40..-20)
+      carve(31, 4, 33, 8);    // CT → A 闸口 (x: 14..20, z: -40..-30)
+      carve(29, 11, 33, 13);  // 中路北侧 → A 小道 (x: 10..20, z: -26..-20)
+      carve(30, 38, 37, 42);  // T → 东雪壕南口 (x: 12..28, z: 28..38)
+      carve(34, 28, 37, 37);  // 下雪壕南段 (x: 20..28, z: 8..28)
+      carve(34, 22, 43, 27);  // 折角冻结冰桥枢纽 (x: 20..40, z: -4..8)
+      carve(30, 22, 33, 25);  // 核心厅东出口 → 冰桥 (x: 12..20, z: -4..4)
+      carve(41, 14, 44, 21);  // 上雪壕北段 (x: 34..42, z: -20..-4)
+      // 西侧 B 区：全封闭多入口科研机库 + 中路高架俯瞰连廊 (+1.2m)
+      carve(4, 5, 14, 18);    // B 科研机库主厅 (x: -40..-18, z: -38..-10)
+      carve(15, 5, 18, 8);    // CT → B 西北气闸门 (x: -18..-10, z: -38..-30)
+      carve(15, 10, 22, 12);  // CT 中路 → B 观察走廊 (x: -18..-2, z: -28..-22)
+      carve(15, 16, 17, 18);  // 核心厅 → B 高架俯瞰连廊 (x: -18..-12, z: -16..-10)
+      carve(5, 36, 13, 41);   // T → B 西雪场 (x: -38..-20, z: 24..36)
+      carve(5, 19, 9, 35);    // B 西实验长廊 (x: -38..-28, z: -10..24)
+      carve(10, 24, 17, 27);  // 核心厅西下层检修道 → B 长廊 (x: -28..-12, z: 0..8)
 
       floorMat = (c, r) => {
-        if (c >= 33 && c <= 44 && r >= 4 && r <= 15) return 'concrete';
-        if (c >= 3 && c <= 14 && r >= 4 && r <= 15) return 'concrete';
-        if (c >= 19 && c <= 28 && r >= 13 && r <= 34) return 'ice';
-        if (c >= 18 && c <= 29 && r >= 2 && r <= 7) return 'concrete';
-        if (c >= 5 && c <= 9 && r >= 16 && r <= 35) return 'concrete';
+        if (c >= 34 && c <= 44 && r >= 4 && r <= 13) return 'concrete';
+        if (c >= 4 && c <= 14 && r >= 5 && r <= 18) return 'concrete';
+        if (c >= 19 && c <= 30 && r >= 3 && r <= 8) return 'concrete';
+        if (c >= 18 && c <= 29 && r >= 16 && r <= 28) return 'concrete';
+        if (c >= 5 && c <= 9 && r >= 19 && r <= 32) return 'concrete';
+        if (c >= 10 && c <= 17 && r >= 24 && r <= 27) return 'concrete';
+        // 冻结冰桥与中北滑冰区（微低摩擦冰面质感）
+        if (c >= 32 && c <= 42 && r >= 22 && r <= 27) return 'ice';
+        if (c >= 23 && c <= 28 && r >= 10 && r <= 15) return 'ice';
         return 'snow';
       };
 
-      // A 低温反应釜广场
-      solid(28, 0, -36, 38, 0.85, -24, 'concrete', { top: 'ice', tint: [0.88, 0.94, 1.0] });
-      ramp(28, -24, 38, -20, 0, 0.85, 'z', -1, 'concrete');
-      stairs(24, -33, 28, -28, 0, 0.85, 'x', 1, 4, 'concrete');
-      container(31, -35, 34, -29, 2.2, [0.22, 0.56, 0.78], 0.85);
-      crate(24, -22, 1.6, 0, [0.84, 0.9, 0.98]);
-      barrel(39, -24, 0, [0.16, 0.45, 0.72]); barrel(39, -23.1, 0, [0.82, 0.42, 0.14]);
-      container(33, 4, 37.5, 10, 2.5, [0.24, 0.44, 0.64]);
-      crate(38, 24, 1.63, 0, [0.85, 0.92, 0.98]);
-      solid(14, 0, -14, 16.5, 1.1, -11.5, 'ice', { tint: [0.82, 0.92, 1] });
-      props.signs.push({ tex: SP.siteA, x: 33, y: 2.8, z: -39.96, ry: 0, s: 2.2 });
-      props.signs.push({ tex: SP.siteA, x: 34, y: 2.2, z: -16.05, ry: Math.PI, s: 1.4 });
+      // ---- 中央室内低温核心厅（全顶棚 + 发光低温核心柱 + 东侧通透靶场走廊 x ∈ [1, 8]） ----
+      solid(-12.1, 4.2, -16.1, 12.1, 4.6, 10.1, 'metal', { tint: [0.74, 0.82, 0.90] });
+      for (const lz of [-12, -3, 6]) { lamp(-5.0, 3.82, lz); lamp(5.0, 3.82, lz); }
+      // 低温反应核心柱（偏西放置，保证东侧通道供快速对枪与靶场长廊）
+      solid(-5.5, 0, -4.5, -2.5, 0.85, -1.5, 'concrete', { tint: [0.86, 0.92, 0.98] });
+      solid(-4.9, 0.85, -3.9, -3.1, 4.2, -2.1, 'ice', { tint: [0.76, 0.92, 1.0] });
+      decor(-5.05, 1.85, -4.05, -2.95, 2.25, -1.95, 'lamp', { tint: [1, 1, 1], ao: false });
+      crate(-2.0, 14.0, 1.5, 0, [0.84, 0.92, 0.98]);
+      crate(9.8, -9.0, 1.5, 0, [0.84, 0.92, 0.98]);
+      barrel(10.2, 6.2, 0, [0.16, 0.45, 0.72]); barrel(-1.8, -21.5, 0, [0.82, 0.42, 0.14]);
+      solid(-1.5, 0, -25.8, -0.7, 1.0, -22.2, 'ice', { tint: [0.82, 0.92, 1.0] });
 
-      // B 科研机库（半室内顶棚）
-      solid(-41, 4.2, -39, -21, 4.7, -19, 'metal', { tint: [0.74, 0.82, 0.9] });
-      for (let z = -37; z <= -21; z += 6) lamp(-31, 3.9, z);
-      container(-37, -34, -32, -26, 2.3, [0.82, 0.36, 0.18]);
-      crate(-25, -35, 1.63, 0, [0.85, 0.92, 0.98]);
-      crate(-26, -24, 1.63, 0, [0.85, 0.92, 0.98]); crate(-26, -24, 1.2, 1.63, [0.85, 0.92, 0.98]);
-      barrel(-39, -22, 0, [0.16, 0.45, 0.72]);
-      // B 实验室长廊顶灯
-      solid(-38, 3.6, -12, -30, 4.0, 22, 'metal', { tint: [0.76, 0.84, 0.92] });
-      for (let z = -8; z <= 20; z += 7) lamp(-34, 3.25, z);
-      crate(-33, 4, 1.4, 0, [0.84, 0.9, 0.98]);
+      // ---- 中路 → B 高架俯瞰连廊 (+1.2m 冰面高台 + 双斜坡 + 俯瞰护栏) ----
+      solid(-12.0, 0, -16.0, -7.8, 1.2, -4.0, 'concrete', { top: 'ice', tint: [0.88, 0.94, 1.0] });
+      ramp(-12.0, -4.0, -7.8, 1.2, 0, 1.2, 'z', -1, 'concrete');
+      solid(-18.0, 0, -16.0, -12.0, 1.2, -10.0, 'concrete', { top: 'ice', tint: [0.88, 0.94, 1.0] });
+      solid(-18.1, 4.2, -16.1, -11.9, 4.6, -9.9, 'metal', { tint: [0.74, 0.82, 0.90] });
+      lamp(-15.0, 3.82, -13.0);
+      solid(-22.0, 0, -16.0, -18.0, 1.2, -10.0, 'concrete', { top: 'ice', tint: [0.88, 0.94, 1.0] });
+      solid(-22.0, 1.2, -16.0, -18.0, 2.05, -15.65, 'darkmetal', { tint: [0.72, 0.80, 0.90] });
+      ramp(-27.2, -15.4, -22.0, -10.6, 0, 1.2, 'x', 1, 'concrete');
 
-      // 中央冰桥（保持正中 x ∈ [-5, 5] 通透供靶场）
-      crate(-7.2, -6, 1.5, 0, [0.82, 0.92, 1.0]);
-      crate(7.2, 5, 1.5, 0, [0.82, 0.92, 1.0]);
-      barrel(-6.8, 12, 0, [0.82, 0.42, 0.14]); barrel(6.8, -14, 0, [0.16, 0.45, 0.72]);
-      sandbags(-7.5, -27.5, -4.2, -26.8, 0.95, 'ice');
-      sandbags(4.2, 26.5, 7.5, 27.2, 0.95, 'ice');
+      // ---- 东侧折角雪壕、冻结冰桥 & A 反应釜广场 ----
+      solid(26.0, 0, -36.0, 37.0, 0.9, -25.0, 'concrete', { top: 'ice', tint: [0.88, 0.94, 1.0] });
+      ramp(31.0, -25.0, 37.0, -20.5, 0, 0.9, 'z', -1, 'concrete');
+      stairs(22.5, -34.0, 26.0, -29.0, 0, 0.9, 'x', 1, 5, 'concrete');
+      container(29.5, -35.2, 33.5, -31.8, 2.3, [0.20, 0.54, 0.78], 0.9);
+      crate(35.2, -27.2, 1.45, 0.9, [0.86, 0.92, 0.98]);
+      crate(22.2, -23.0, 1.55, 0, [0.86, 0.92, 0.98]);
+      barrel(39.8, -22.5, 0, [0.16, 0.45, 0.72]); barrel(39.8, -21.6, 0, [0.82, 0.42, 0.14]);
+      // 冰桥护栏与折角掩体
+      solid(25.5, 0, 7.3, 35.5, 0.95, 7.9, 'darkmetal', { tint: [0.68, 0.78, 0.88] });
+      solid(25.5, 0, -3.9, 32.5, 0.95, -3.3, 'darkmetal', { tint: [0.68, 0.78, 0.88] });
+      crate(29.5, 2.0, 1.55, 0, [0.84, 0.92, 0.98]);
+      container(20.6, 15.0, 23.2, 21.5, 2.4, [0.24, 0.44, 0.64]);
+      crate(35.8, -11.5, 1.5, 0, [0.84, 0.92, 0.98]);
+      barrel(26.8, 27.5, 0, [0.82, 0.42, 0.14]);
+      props.signs.push({ tex: SP.siteA, x: 31.0, y: 2.7, z: -39.96, ry: 0, s: 2.1 });
+      props.signs.push({ tex: SP.siteA, x: 41.96, y: 2.6, z: -22.5, ry: -Math.PI / 2, s: 1.6 });
 
-      // CT & T 出生点装饰
-      car(-7, -39, true, [0.86, 0.92, 0.98]);
-      container(4, -41, 10, -37, 2.4, [0.22, 0.52, 0.76]);
-      container(-12, 35, -6, 38, 2.4, [0.82, 0.36, 0.18]);
-      car(9, 36, true, [0.35, 0.45, 0.56]);
-      wire(V(-9, 5.8, -16), V(9, 5.6, -16), 0.9);
-      wire(V(-9, 5.8, 12), V(9, 5.8, 12), 0.9);
-      props.signs.push({ tex: SP.siteB, x: -41.96, y: 2.8, z: -28, ry: Math.PI / 2, s: 2.2 });
+      // ---- 西侧全封闭 B 科研机库 & 实验长廊（顶棚严密锚入两侧墙体） ----
+      solid(-40.1, 4.2, -38.1, -17.9, 4.6, -9.9, 'metal', { tint: [0.74, 0.82, 0.90] });
+      for (let z = -34; z <= -14; z += 7) { lamp(-34.0, 3.82, z); lamp(-24.0, 3.82, z); }
+      container(-37.0, -35.0, -32.5, -28.0, 2.3, [0.82, 0.36, 0.18]);
+      crate(-24.8, -34.0, 1.55, 0, [0.85, 0.92, 0.98]);
+      crate(-29.5, -21.0, 1.55, 0, [0.85, 0.92, 0.98]); crate(-29.5, -21.0, 1.15, 1.55, [0.85, 0.92, 0.98]);
+      barrel(-38.8, -22.5, 0, [0.16, 0.45, 0.72]);
+      solid(-15.5, 0, -25.8, -14.8, 1.0, -23.4, 'ice', { tint: [0.82, 0.92, 1.0] });
+      props.signs.push({ tex: SP.siteB, x: -39.96, y: 2.7, z: -28.0, ry: Math.PI / 2, s: 2.2 });
+      // 西实验长廊 + 下层检修连道顶棚
+      solid(-38.1, 3.8, -10.1, -27.9, 4.2, 18.1, 'metal', { tint: [0.76, 0.84, 0.92] });
+      for (let z = -6; z <= 15; z += 7) lamp(-33.0, 3.42, z);
+      crate(-30.5, 10.5, 1.45, 0, [0.84, 0.90, 0.98]);
+      crate(-36.2, -3.5, 1.45, 0, [0.84, 0.90, 0.98]);
+      solid(-28.1, 3.8, -0.1, -11.9, 4.2, 8.1, 'metal', { tint: [0.76, 0.84, 0.92] });
+      lamp(-20.0, 3.42, 4.0);
 
-      for (let x = -10; x <= 10; x += 2.5) for (let z = -42.5; z <= -34; z += 2.6) spawns.CT.push(V(x, 0, z));
-      for (let x = -13; x <= 13; x += 3) for (let z = 34; z <= 42; z += 3) spawns.T.push(V(x, 0, z));
+      // ---- CT & T 出生点载具与雪地掩体 + 严密锚墙架空缆线 ----
+      car(-4.5, -39.0, true, [0.86, 0.92, 0.98]);
+      container(6.5, -40.8, 12.2, -37.6, 2.35, [0.22, 0.52, 0.76]);
+      container(-15.5, 35.0, -10.0, 38.0, 2.35, [0.82, 0.36, 0.18]);
+      car(6.5, 37.5, true, [0.35, 0.45, 0.56]);
+      sandbags(-1.0, 24.5, 2.2, 25.2, 0.95, 'ice');
+      wire(V(-2, 4.4, -22), V(10, 4.4, -22), 0.75);
+      wire(V(-4, 4.4, 20), V(8, 4.4, 20), 0.75);
+      wire(V(20, 4.4, 16), V(28, 4.4, 16), 0.65);
+
+      for (let x = -8.0; x <= 11.5; x += 2.6) for (let z = -40.5; z <= -32.0; z += 2.6) spawns.CT.push(V(x, 0, z));
+      for (let x = -17.5; x <= 9.5; x += 3.0) for (let z = 32.0; z <= 40.5; z += 2.8) spawns.T.push(V(x, 0, z));
+      wingmanSite = 'A';
+      wingmanSpawns = {
+        CT: [V(16.0, 0, -37.5), V(16.0, 0, -33.5), V(23.5, 0, -38.0), V(26.5, 0, -37.5)],
+        T: [V(24.5, 0, 14.0), V(24.5, 0, 18.5), V(6.5, 0, 6.0), V(4.0, 0, 10.5)],
+      };
+      wingmanBuyZones = { CT: { min: [12, -41], max: [30, -30] }, T: { min: [0, 2], max: [28, 22] } };
 
       points = {
-        t_spawn: V(0, 0, 38), ct_spawn: V(0, 0, -38),
-        top_mid: V(0, 0, 22), mid: V(0, 0, 0), xbox: V(-5, 0, -6), mid_doors: V(0, 0, -24), ct_mid: V(0, 0, -30),
-        outside_long: V(28, 0, 32), long_doors: V(36, 0, 18), long: V(36, 0, 0), long_corner: V(36, 0, -13),
-        a_ramp: V(33, 0.4, -22), a_site: V(29, 0.85, -30), a_short: V(22, 0, -13), short: V(13, 0, -13), ct_to_a: V(15, 0, -36),
-        upper_tunnel: V(-34, 0, 32), b_tunnel: V(-34, 0, 0), lower_tunnel: V(-18, 0, -1), b_exit: V(-34, 0, -14),
-        b_site: V(-29, 0, -29), b_plat: V(-38, 0, -36), b_doors: V(-16, 0, -37), b_window: V(-15, 0, -24),
+        t_spawn: V(-4, 0, 36), ct_spawn: V(2, 0, -36),
+        top_mid: V(4, 0, 20), mid: V(3, 0, -2), xbox: V(-9.5, 1.2, -10), mid_doors: V(4, 0, -14), ct_mid: V(4, 0, -24),
+        outside_long: V(24, 0, 31), long_doors: V(25.5, 0, 18), long: V(31, 0, 2), long_corner: V(38, 0, -12),
+        a_ramp: V(34, 0.45, -22.5), a_site: V(31, 0.9, -29), a_short: V(15, 0, -22.5), short: V(15, 0, 0), ct_to_a: V(15.5, 0, -34.5),
+        upper_tunnel: V(-33, 0, 28), b_tunnel: V(-33, 0, 4), lower_tunnel: V(-20, 0, 4), b_exit: V(-33, 0, -8),
+        b_site: V(-30, 0, -27), b_plat: V(-20, 1.2, -13), b_doors: V(-14, 0, -34), b_window: V(-12, 0, -25),
       };
       sites = {
-        A: { min: [21, -39], max: [41, -19], center: V(30, 0.85, -30) },
-        B: { min: [-41, -39], max: [-21, -19], center: V(-30, 0, -29) },
+        A: { min: [21, -39], max: [41, -21], center: V(31, 0.9, -29) },
+        B: { min: [-39, -37], max: [-20, -17], center: V(-30, 0, -27) },
       };
-      buyZones = { T: { min: [-16, 30], max: [16, 44] }, CT: { min: [-12, -44], max: [12, -32] } };
+      buyZones = { T: { min: [-20, 29], max: [12, 42] }, CT: { min: [-10, -42], max: [14, -30] } };
       holds = {
-        A: [hold(29, 0.85, -33, 36, 0, -14), hold(25, 0.85, -28, 22, 0, -14), hold(38, 0, -36, 36, 0, -20), hold(18, 0, -36, 28, 0, -24)],
-        B: [hold(-38, 0, -36, -34, 0, -16), hold(-23, 0, -31, -34, 0, -18), hold(-26, 0, -39, -18, 0, -25), hold(-20, 0, -21, -34, 0, -15)],
-        mid: [hold(0, 0, -28, 0, 0, 0), hold(-4, 0, -26, 0, 0, -6)],
+        A: [hold(31.5, 0.9, -29.0, 38, 0, -14), hold(27.5, 0.9, -27.0, 16, 0, -22), hold(38.5, 0, -35.5, 38, 0, -18), hold(27.5, 0.9, -34.5, 16, 0, -34)],
+        B: [hold(-37.5, 0, -36.5, -33, 0, -14), hold(-28.0, 0, -35.0, -33, 0, -14), hold(-37.5, 0, -25.0, -22, 0, -24), hold(-29.0, 0, -26.5, -20, 1.2, -13)],
+        mid: [hold(4.0, 0, -23.0, 4.0, 0, 4.0), hold(-9.5, 1.2, -11.5, 4.0, 0, 4.0)],
       };
       routes = {
-        A: [['outside_long', 'long_doors', 'long', 'long_corner', 'a_ramp', 'a_site'], ['top_mid', 'mid', 'short', 'a_short', 'a_site']],
-        B: [['upper_tunnel', 'b_tunnel', 'b_exit', 'b_site'], ['top_mid', 'lower_tunnel', 'b_tunnel', 'b_exit', 'b_site']],
+        A: [['outside_long', 'long_doors', 'long', 'long_corner', 'a_ramp', 'a_site'], ['top_mid', 'mid', 'short', 'long', 'long_corner', 'a_site'], ['top_mid', 'mid', 'a_short', 'a_site']],
+        B: [['upper_tunnel', 'b_tunnel', 'b_exit', 'b_site'], ['top_mid', 'lower_tunnel', 'b_tunnel', 'b_exit', 'b_site'], ['top_mid', 'xbox', 'b_plat', 'b_site']],
       };
       callouts = [
-        { name: 'CT 停机坪', x0: -14, x1: 14, z0: -46, z1: -32 },
-        { name: 'T 破冰补给站', x0: -18, x1: 18, z0: 32, z1: 46 },
-        { name: 'A 反应釜广场', x0: 18, x1: 44, z0: -42, z1: -16 },
-        { name: 'B 科研机库', x0: -44, x1: -18, z0: -42, z1: -16 },
-        { name: 'A 东外走廊', x0: 28, x1: 44, z0: -16, z1: 36 },
-        { name: 'B 实验长廊', x0: -40, x1: -28, z0: -16, z1: 36 },
-        { name: '中路冰桥', x0: -14, x1: 14, z0: -32, z1: 32 },
+        { name: 'CT 指挥停机坪', x0: -10, x1: 14, z0: -42, z1: -30 },
+        { name: 'T 破冰补给站', x0: -20, x1: 12, z0: 30, z1: 42 },
+        { name: 'A 反应釜广场', x0: 20, x1: 42, z0: -40, z1: -20 },
+        { name: 'B 科研机库', x0: -40, x1: -18, z0: -38, z1: -10 },
+        { name: '低温核心厅', x0: -12, x1: 12, z0: -16, z1: 10 },
+        { name: 'B 高架俯瞰廊', x0: -26, x1: -8, z0: -16, z1: -6 },
+        { name: '冻结冰桥', x0: 14, x1: 40, z0: -4, z1: 8 },
+        { name: '东折角雪壕', x0: 20, x1: 42, z0: -20, z1: 36 },
+        { name: 'B 实验长廊', x0: -38, x1: -28, z0: -10, z1: 30 },
       ];
-      rangeAnchor = { pos: [0, 0, 22], yaw: 0 };
-      rangeSpots = [[-4.5, 0, 6], [4.5, 0, -2], [-2.5, 0, -10], [3.2, 0, -16], [0, 0, -20], [4.0, 0, 12]];
+      rangeAnchor = { pos: [4.5, 0, 22], yaw: 0 };
+      rangeSpots = [[2.5, 0, 8], [6.5, 0, 2], [2.2, 0, -6], [6.2, 0, -12], [4.0, 0, -20], [5.8, 0, 14]];
 
     } else if (mapId === 'harbor') {
       // ================================================================
-      //  黄昏货运港（SUNSET DOCK · HARBOR）
+      //  黄昏货运港（SUNSET DOCK · HARBOR — S 型中路货柜场 + 龙门天桥 + L 型栈桥）
       // ================================================================
       STYLES = HARBOR_STYLES;
       borderStyle = { mat: 'concrete', tint: [0.76, 0.72, 0.68] };
       borderH = 9.5;
       windowStyle = 'industrial';
 
-      carve(18, 2, 29, 7);    // CT 海关调度广场
-      carve(21, 8, 26, 13);   // CT 中路闸口
-      carve(19, 14, 28, 33);  // 中路港口主干道
-      carve(20, 34, 27, 39);  // T 南码头大道
-      carve(15, 40, 32, 45);  // T 南码头入口
-      // 东侧 A 区：龙门吊露天堆场
-      carve(32, 3, 45, 15);
-      carve(30, 4, 31, 8);    // CT → A 闸口
-      carve(33, 35, 44, 41);  // T → A 外码头
-      carve(38, 16, 44, 34);  // A 栈桥走廊
-      carve(29, 17, 37, 20);  // 中路 → A 联通路
-      // 西侧 B 区：海关一号货仓
-      carve(3, 3, 15, 15);
-      carve(16, 4, 17, 7);    // CT → B 卷帘门
-      carve(16, 11, 18, 13);  // CT → B 侧窗
-      carve(4, 36, 14, 41);   // T → B 货场外道
-      carve(4, 16, 9, 35);    // B 西侧通道
-      carve(10, 23, 18, 26);  // 中路 → B 叉车通道
+      // CT 北海关调度场 & T 南货运入口
+      carve(19, 2, 30, 7);    // CT 海关调度广场 (x: -10..14, z: -44..-32)
+      carve(24, 8, 30, 17);   // 中路北段（偏东 x: 0..14, z: -32..-12）
+      carve(18, 18, 30, 31);  // 中路错位货柜场 (x: -12..14, z: -12..16)
+      carve(18, 30, 24, 39);  // 中路南段（偏西 x: -12..2, z: 12..32）
+      carve(15, 40, 30, 45);  // T 南货运码头 (x: -18..14, z: 32..44)
+      // 东侧 A 区：龙门吊露天堆场 + 东侧高架龙门天桥 (+1.3m 双斜坡)
+      carve(33, 3, 45, 16);   // A 龙门吊码头堆场 (x: 18..44, z: -42..-14)
+      carve(31, 3, 32, 7);    // CT → A 海关闸口 (x: 14..18, z: -42..-32)
+      carve(31, 17, 36, 21);  // 中路 → A 龙门天桥南口 (x: 14..26, z: -14..-4)
+      carve(31, 38, 43, 43);  // T → 东外码头 (x: 14..40, z: 28..40)
+      carve(39, 17, 44, 37);  // 东侧货柜栈桥大道 (x: 30..42, z: -14..28)
+      // 西侧 B 区：L 型海关栈桥与一号装卸仓（含海关视窗开口与叉车通道）
+      carve(3, 4, 15, 13);    // B 一号装卸仓北翼 (x: -42..-16, z: -40..-20)
+      carve(3, 14, 10, 21);   // B 西海关栈桥南翼（构成 L 型）(x: -42..-26, z: -20..-4)
+      carve(16, 4, 18, 7);    // CT → B 卷帘门 (x: -16..-10, z: -40..-32)
+      carve(11, 18, 17, 19);  // 中路 ↔ B 海关视窗切口廊 (x: -26..-12, z: -12..-8)
+      carve(5, 36, 14, 42);   // T → 西货场入口 (x: -38..-18, z: 24..38)
+      carve(5, 22, 10, 35);   // 西栈桥货运通道 (x: -38..-26, z: -4..24)
+      carve(11, 26, 17, 29);  // 南中路 → 西栈桥叉车通道 (x: -26..-12, z: 4..12)
 
       floorMat = (c, r) => {
-        if (c >= 32 && c <= 45 && r >= 3 && r <= 15) return 'concrete';
-        if (c >= 3 && c <= 15 && r >= 3 && r <= 15) return 'concrete';
-        if (c >= 18 && c <= 29 && r >= 2 && r <= 7) return 'concrete';
+        if (c >= 33 && c <= 45 && r >= 3 && r <= 16) return 'concrete';
+        if (c >= 3 && c <= 15 && r >= 4 && r <= 13) return 'concrete';
+        if (c >= 3 && c <= 10 && r >= 14 && r <= 21) return 'concrete';
+        if (c >= 19 && c <= 30 && r >= 2 && r <= 7) return 'concrete';
         return 'asphalt';
       };
 
-      // A 龙门吊露天堆场
-      solid(28, 0, -40, 42, 0.9, -28, 'concrete', { top: 'concrete', tint: [0.84, 0.8, 0.76] });
-      ramp(35, -28, 42, -23.5, 0, 0.9, 'z', -1, 'concrete');
-      stairs(24, -36, 28, -31, 0, 0.9, 'x', 1, 5, 'concrete');
-      container(31, -39, 36.5, -36.6, 2.4, [0.16, 0.44, 0.48], 0.9); // 青绿集装箱
-      container(32, -39, 36.5, -36.6, 2.2, [0.76, 0.36, 0.16], 3.3); // 上层红橙箱
-      container(37, -33.5, 39.5, -29, 2.3, [0.18, 0.32, 0.56], 0.9);
-      crate(29.5, -31, 1.5, 0.9);
-      // 标志性港口橙色龙门吊横梁 + 立柱
-      decor(23, 7.6, -41.5, 44.5, 8.4, -39.2, 'paint', { tint: [0.86, 0.32, 0.12], ao: false });
-      decor(23, 0, -41.4, 24.1, 7.6, -39.3, 'paint', { tint: [0.82, 0.3, 0.12] });
-      decor(43.2, 0, -41.4, 44.3, 7.6, -39.3, 'paint', { tint: [0.82, 0.3, 0.12] });
-      // A 东侧大道集装箱
-      container(31, -8, 33.4, -2, 2.5, [0.74, 0.52, 0.16]);
-      crate(39, 10); crate(37, -16);
-      barrel(41.5, 4, 0, [0.76, 0.24, 0.12]); barrel(41.5, 4.9, 0, [0.18, 0.36, 0.62]);
-      props.signs.push({ tex: SP.siteA, x: 35, y: 2.8, z: -41.96, ry: 0, s: 2.2 });
+      // ---- 东侧高架龙门天桥 (+1.3m，双斜坡 + 战术护栏缺口俯瞰 A 堆场) ----
+      solid(18.0, 0, -28.0, 23.0, 1.3, -15.0, 'concrete', { top: 'metal', tint: [0.68, 0.72, 0.76] });
+      ramp(18.4, -15.0, 22.8, -10.0, 0, 1.3, 'z', -1, 'concrete');
+      ramp(18.4, -33.0, 22.8, -28.0, 0, 1.3, 'z', 1, 'concrete');
+      solid(22.65, 1.3, -27.5, 23.0, 2.2, -23.5, 'darkmetal', { tint: [0.74, 0.78, 0.82] });
+      solid(22.65, 1.3, -20.8, 23.0, 2.2, -15.5, 'darkmetal', { tint: [0.74, 0.78, 0.82] });
 
-      // B 海关一号货仓
-      solid(-41.5, 4.5, -41.5, -18.5, 4.9, -18.5, 'concrete', { tint: [0.72, 0.7, 0.68] });
-      for (let z = -39; z <= -21; z += 6) lamp(-30, 4.15, z);
-      container(-38, -37, -32, -34.5, 2.4, [0.68, 0.22, 0.18]);
-      crate(-28, -32); crate(-28, -32, 1.2, 1.63);
-      crate(-34, -24); crate(-23, -24);
-      barrel(-40, -25, 0, [0.76, 0.24, 0.12]);
-      // B 西通道堆货
-      crate(-35, 2); crate(-35, 2, 1.2, 1.63);
-      barrel(-37, 26, 0, [0.74, 0.52, 0.16]);
-      props.signs.push({ tex: SP.siteB, x: -41.96, y: 2.8, z: -29, ry: Math.PI / 2, s: 2.2 });
+      // ---- A 龙门吊露天堆场（双组橙色龙门吊 + 实心碰撞立柱 + 锚梁照明灯） ----
+      solid(29.0, 0, -36.5, 41.0, 0.9, -26.5, 'concrete', { top: 'concrete', tint: [0.84, 0.80, 0.76] });
+      ramp(34.5, -26.5, 40.5, -22.0, 0, 0.9, 'z', -1, 'concrete');
+      stairs(25.5, -34.0, 29.0, -29.0, 0, 0.9, 'x', 1, 5, 'concrete');
+      container(31.5, -36.0, 37.0, -33.6, 2.4, [0.16, 0.44, 0.48], 0.9);
+      container(32.5, -36.0, 37.0, -33.6, 2.2, [0.76, 0.36, 0.16], 3.3);
+      container(38.0, -31.8, 40.4, -27.4, 2.3, [0.18, 0.32, 0.56], 0.9);
+      crate(30.5, -28.8, 1.45, 0.9);
+      // 龙门吊北跨（实心立柱带完整碰撞）
+      decor(18.2, 7.6, -39.5, 43.6, 8.5, -37.3, 'paint', { tint: [0.88, 0.34, 0.12], ao: false });
+      solid(18.2, 0, -39.4, 19.4, 7.6, -37.4, 'paint', { tint: [0.82, 0.30, 0.12] });
+      solid(42.4, 0, -39.4, 43.6, 7.6, -37.4, 'paint', { tint: [0.82, 0.30, 0.12] });
+      lamp(26.0, 7.20, -38.4); lamp(36.0, 7.20, -38.4);
+      // 龙门吊南跨（西柱落于天桥面 y=1.3，东柱落于码头地坪）
+      decor(18.0, 7.6, -24.0, 43.6, 8.35, -22.0, 'paint', { tint: [0.88, 0.34, 0.12], ao: false });
+      solid(18.0, 1.3, -23.9, 18.9, 7.6, -22.1, 'paint', { tint: [0.82, 0.30, 0.12] });
+      solid(42.5, 0, -23.9, 43.6, 7.6, -22.1, 'paint', { tint: [0.82, 0.30, 0.12] });
+      lamp(28.0, 7.20, -23.0); lamp(37.5, 7.20, -23.0);
+      // 东栈桥错位货柜（打破直线狙击）
+      container(30.6, 9.0, 33.4, 16.0, 2.5, [0.74, 0.52, 0.16]);
+      container(38.6, -6.0, 41.4, 1.0, 2.5, [0.16, 0.44, 0.48]);
+      crate(39.0, 17.5); crate(32.5, -12.0);
+      barrel(41.2, 5.5, 0, [0.76, 0.24, 0.12]); barrel(41.2, 6.4, 0, [0.18, 0.36, 0.62]);
+      props.signs.push({ tex: SP.siteA, x: 34.0, y: 2.8, z: -41.96, ry: 0, s: 2.2 });
+      props.signs.push({ tex: SP.siteA, x: 43.96, y: 2.6, z: -18.0, ry: -Math.PI / 2, s: 1.6 });
 
-      // 中路港口主干道（两侧集装箱与车辆，中轴留空供狙击/靶场）
-      container(-8.5, -9, -6.1, -3, 2.4, [0.18, 0.32, 0.56]);
-      container(6.1, 2, 8.5, 8, 2.4, [0.16, 0.44, 0.48]);
-      crate(-7.2, 11); crate(7.2, -13);
-      sandbags(-7.8, -26.5, -4.4, -25.9, 0.95);
-      car(-7, -38.5, true, [0.24, 0.34, 0.44]);
-      car(9, 36.5, true, [0.74, 0.22, 0.16]);
-      container(-12, 34, -6, 36.6, 2.4, [0.74, 0.52, 0.16]);
-      lamp(0, 4.6, -24); lamp(26, 4.6, -12); lamp(-24, 4.6, -12);
-      wire(V(-9, 6.2, -14), V(9, 6.0, -14), 1.0);
-      wire(V(-9, 6.0, 14), V(9, 6.2, 14), 1.0);
+      // ---- 西侧 L 型海关栈桥 & B 一号装卸仓（屋顶严密衔接墙体） ----
+      solid(-42.1, 4.2, -40.1, -15.9, 4.6, -19.9, 'concrete', { tint: [0.72, 0.70, 0.68] });
+      solid(-42.1, 3.8, -20.5, -25.9, 4.6, -19.9, 'darkmetal', { tint: [0.58, 0.60, 0.64] });
+      for (let z = -36; z <= -24; z += 6) { lamp(-34.0, 3.82, z); lamp(-24.0, 3.82, z); }
+      container(-39.0, -37.0, -33.0, -34.4, 2.4, [0.68, 0.22, 0.18]);
+      crate(-27.8, -31.5); crate(-27.8, -31.5, 1.2, 1.63);
+      crate(-34.8, -24.5); crate(-22.5, -24.5);
+      barrel(-40.2, -26.5, 0, [0.76, 0.24, 0.12]);
+      props.signs.push({ tex: SP.siteB, x: -41.96, y: 2.8, z: -30.0, ry: Math.PI / 2, s: 2.2 });
+      // 西栈桥南翼 + 海关视窗切口 + 叉车通道
+      container(-40.2, -15.5, -37.4, -9.0, 2.4, [0.18, 0.34, 0.56]);
+      crate(-30.5, -13.5, 1.5);
+      crate(-34.2, 4.0); crate(-34.2, 4.0, 1.2, 1.63);
+      barrel(-36.5, 22.0, 0, [0.74, 0.52, 0.16]);
+      // 海关视窗切口（顶梁 + 半高柜台窗口 + 旁侧通道）
+      solid(-26.1, 3.2, -12.1, -11.9, 4.4, -7.9, 'concrete', { tint: [0.78, 0.76, 0.74] });
+      lamp(-19.0, 2.82, -10.0);
+      solid(-19.6, 0, -12.0, -18.8, 1.0, -9.6, 'concrete', { tint: [0.76, 0.72, 0.68] });
+      // 叉车通道顶棚与吸顶灯
+      solid(-26.1, 4.0, 3.9, -11.9, 4.4, 12.1, 'concrete', { tint: [0.74, 0.72, 0.70] });
+      lamp(-19.0, 3.62, 8.0);
 
-      for (let x = -10; x <= 10; x += 2.5) for (let z = -42.5; z <= -34; z += 2.6) spawns.CT.push(V(x, 0, z));
-      for (let x = -13; x <= 13; x += 3) for (let z = 34; z <= 42; z += 3) spawns.T.push(V(x, 0, z));
+      // ---- S 型错位中路货柜场（南偏西/北偏东 + 交错集装箱掩体，中东通道 x ∈ [2, 11.5] 留作靶场长廊） ----
+      container(-3.5, 6.0, 13.5, 9.2, 2.7, [0.16, 0.44, 0.48]);
+      container(-11.5, -5.5, 1.5, -2.2, 2.7, [0.76, 0.34, 0.14]);
+      crate(-9.5, 9.5, 1.5);
+      crate(12.2, -2.0, 1.5);
+      crate(-3.8, 1.5, 1.4);
+      sandbags(-9.5, 19.5, -6.0, 20.2, 0.95);
+      sandbags(1.2, -30.5, 4.8, -29.8, 0.95);
+      car(-4.5, -39.5, true, [0.24, 0.34, 0.44]);
+      car(7.5, 37.5, true, [0.74, 0.22, 0.16]);
+      container(-13.5, 35.0, -7.8, 37.6, 2.4, [0.74, 0.52, 0.16]);
+      wire(V(0, 4.4, -22), V(14, 4.4, -22), 0.75);
+      wire(V(-12, 4.4, 18), V(2, 4.4, 18), 0.75);
+      wire(V(30, 4.4, 4), V(42, 4.4, 4), 0.75);
+
+      for (let x = -8.0; x <= 11.5; x += 2.6) for (let z = -42.5; z <= -34.0; z += 2.6) spawns.CT.push(V(x, 0, z));
+      for (let x = -15.5; x <= 11.5; x += 3.0) for (let z = 34.0; z <= 42.5; z += 2.8) spawns.T.push(V(x, 0, z));
+      wingmanSite = 'A';
+      wingmanSpawns = {
+        CT: [V(15.5, 0, -38.5), V(15.5, 0, -34.5), V(23.5, 0, -39.5), V(26.5, 0, -38.5)],
+        T: [V(36.0, 0, 12.0), V(36.5, 0, 17.5), V(8.0, 0, -2.0), V(10.5, 0, -7.0)],
+      };
+      wingmanBuyZones = { CT: { min: [12, -43], max: [29, -32] }, T: { min: [4, -10], max: [42, 22] } };
 
       points = {
-        t_spawn: V(0, 0, 38), ct_spawn: V(0, 0, -38),
-        top_mid: V(0, 0, 22), mid: V(0, 0, 0), xbox: V(4, 0, 5), mid_doors: V(0, 0, -22), ct_mid: V(0, 0, -29),
-        outside_long: V(28, 0, 32), long_doors: V(35, 0, 18), long: V(35, 0, 0), long_corner: V(35, 0, -14),
-        a_ramp: V(38, 0.45, -25), a_site: V(32, 0.9, -32), a_short: V(22, 0, -11), short: V(13, 0, -11), ct_to_a: V(15, 0, -36),
-        upper_tunnel: V(-35, 0, 32), b_tunnel: V(-35, 0, 0), lower_tunnel: V(-18, 0, 1), b_exit: V(-35, 0, -14),
-        b_site: V(-30, 0, -30), b_plat: V(-38, 0, -32), b_doors: V(-15, 0, -37), b_window: V(-14, 0, -24),
+        t_spawn: V(-2, 0, 38), ct_spawn: V(2, 0, -38),
+        top_mid: V(-4, 0, 20), mid: V(0, 0, 2), xbox: V(-6, 0, 4), mid_doors: V(6, 0, -16), ct_mid: V(6, 0, -26),
+        outside_long: V(28, 0, 33), long_doors: V(36, 0, 16), long: V(35, 0, 0), long_corner: V(36, 0, -10.5),
+        a_ramp: V(37.5, 0.45, -24.5), a_site: V(33, 0.9, -30), a_short: V(16, 0, -8.5), short: V(10, 0, -8.5), ct_to_a: V(15, 0, -36.5),
+        upper_tunnel: V(-32, 0, 30), b_tunnel: V(-32, 0, 4), lower_tunnel: V(-18, 0, 8), b_exit: V(-33.5, 0, -9.5),
+        b_site: V(-31, 0, -29), b_plat: V(-38.5, 0, -31), b_doors: V(-14, 0, -36), b_window: V(-15, 0, -10),
       };
       sites = {
-        A: { min: [22, -41], max: [42, -19], center: V(32, 0.9, -32) },
-        B: { min: [-42, -41], max: [-18, -19], center: V(-30, 0, -30) },
+        A: { min: [24, -40], max: [42, -21], center: V(33, 0.9, -30) },
+        B: { min: [-41, -39], max: [-19, -21], center: V(-31, 0, -29) },
       };
-      buyZones = { T: { min: [-18, 30], max: [18, 44] }, CT: { min: [-12, -44], max: [12, -32] } };
+      buyZones = { T: { min: [-18, 31], max: [14, 44] }, CT: { min: [-10, -44], max: [14, -32] } };
       holds = {
-        A: [hold(30, 0.9, -34, 35, 0, -14), hold(26, 0.9, -29, 22, 0, -12), hold(40, 0.9, -36, 36, 0, -20), hold(18, 0, -36, 28, 0, -24)],
-        B: [hold(-39, 0, -30, -35, 0, -16), hold(-22, 0, -30, -35, 0, -18), hold(-26, 0, -39, -18, 0, -25), hold(-20, 0, -22, -35, 0, -16)],
-        mid: [hold(0, 0, -28, 0, 0, 0), hold(3, 0, -26, -2, 0, -8)],
+        A: [hold(32.0, 0.9, -30.5, 36, 0, -14), hold(29.5, 0.9, -34.5, 16, 0, -36), hold(39.0, 0.9, -34.5, 37, 0, -20), hold(20.5, 1.3, -25.5, 34, 0.9, -28)],
+        B: [hold(-39.0, 0, -30.5, -33, 0, -14), hold(-28.0, 0, -36.5, -16, 0, -36), hold(-28.5, 0, -25.5, -34, 0, -14), hold(-36.5, 0, -22.5, -33, 0, -10)],
+        mid: [hold(6.0, 0, -24.0, 4.0, 0, 0.0), hold(10.0, 0, -16.0, -2.0, 0, 4.0)],
       };
       routes = {
         A: [['outside_long', 'long_doors', 'long', 'long_corner', 'a_ramp', 'a_site'], ['top_mid', 'mid', 'short', 'a_short', 'a_site']],
-        B: [['upper_tunnel', 'b_tunnel', 'b_exit', 'b_site'], ['top_mid', 'lower_tunnel', 'b_tunnel', 'b_exit', 'b_site']],
+        B: [['upper_tunnel', 'b_tunnel', 'b_exit', 'b_site'], ['top_mid', 'lower_tunnel', 'b_tunnel', 'b_exit', 'b_site'], ['top_mid', 'mid', 'b_window', 'b_exit', 'b_site']],
       };
       callouts = [
-        { name: '海关调度场', x0: -14, x1: 14, z0: -46, z1: -32 },
-        { name: '南码头入口', x0: -18, x1: 18, z0: 32, z1: 46 },
-        { name: 'A 龙门吊堆场', x0: 18, x1: 44, z0: -42, z1: -16 },
-        { name: 'B 一号货仓', x0: -44, x1: -16, z0: -42, z1: -16 },
-        { name: '东栈桥大道', x0: 28, x1: 44, z0: -16, z1: 36 },
-        { name: '西货场巷道', x0: -40, x1: -28, z0: -16, z1: 36 },
-        { name: '港口中路大道', x0: -14, x1: 14, z0: -32, z1: 32 },
+        { name: '海关调度场', x0: -10, x1: 14, z0: -44, z1: -32 },
+        { name: '南货运码头', x0: -18, x1: 14, z0: 32, z1: 44 },
+        { name: 'A 龙门吊堆场', x0: 23, x1: 44, z0: -42, z1: -14 },
+        { name: 'A 龙门高架天桥', x0: 16, x1: 23.5, z0: -33, z1: -10 },
+        { name: 'B 一号装卸仓', x0: -42, x1: -16, z0: -40, z1: -20 },
+        { name: '西海关栈桥', x0: -42, x1: -26, z0: -20, z1: 24 },
+        { name: '海关视窗切口', x0: -26, x1: -12, z0: -12, z1: -8 },
+        { name: '东栈桥大道', x0: 30, x1: 42, z0: -14, z1: 36 },
+        { name: 'S 型中路货柜场', x0: -12, x1: 14, z0: -32, z1: 32 },
       ];
-      rangeAnchor = { pos: [0, 0, 22], yaw: 0 };
-      rangeSpots = [[-4.2, 0, 8], [4.2, 0, 0], [-2.5, 0, -9], [3.0, 0, -16], [0, 0, -20], [-4.5, 0, 14]];
+      rangeAnchor = { pos: [6.5, 0, 3.5], yaw: 0 };
+      rangeSpots = [[3.5, 0, -6], [9.5, 0, -10], [4.0, 0, -16], [9.5, 0, -21], [6.5, 0, -27], [8.5, 0, -3]];
 
     } else {
       // ================================================================
@@ -984,7 +1180,7 @@ const MapGen = (() => {
       barrel(40.9, -22.5, 0, [0.2, 0.32, 0.5]); barrel(41.0, -21.6, 0, [0.2, 0.32, 0.5]);
       sandbags(18.3, -30.6, 21.5, -30.0, 0.95);
       props.signs.push({ tex: SP.siteA, x: 30, y: 2.9, z: -41.98, ry: 0, s: 2.2 });
-      props.signs.push({ tex: SP.siteA, x: 32.0, y: 2.0, z: -17.98, ry: Math.PI, s: 1.4 });
+      props.signs.push({ tex: SP.siteA, x: 27.0, y: 2.0, z: -18.02, ry: Math.PI, s: 1.4 });
       // A 大道 / 大门 / 大外
       container(30.4, -9, 32.84, -3, 2.6, [0.34, 0.5, 0.68]);
       crate(40.3, 9.8); crate(31.3, -15.7);
@@ -1036,24 +1232,30 @@ const MapGen = (() => {
       crate(-9.2, 31.8); crate(-7.55, 31.8); crate(-8.4, 31.8, 1.2, 1.63);
       sandbags(-3, 30.0, 1.5, 30.6);
       palm(-15.5, 42.5, 7); palm(13.5, 30.5, 8); palm(-16, 30, 6);
-      wire(V(-4, 6.2, -2), V(4, 5.6, 3), 0.9);
-      wire(V(-4, 6.0, 4), V(4, 6.4, 6), 0.7);
-      wire(V(30, 6.4, 6), V(42, 6.2, 4), 1.2);
-      wire(V(14, 6.0, 26), V(14, 6.2, 32), 0.6);
-      wire(V(-18, 6.0, 33), V(-6, 6.4, 28), 1.0);
-      wire(V(-12, 6.0, -44), V(12, 6.0, -44), 1.6);
-      lamp(0, 3.0, -21.5); lamp(37, 3.0, 17);
+      wire(V(-4, 4.4, -2), V(4, 4.4, 3), 0.7);
+      wire(V(-4, 4.4, 4), V(4, 4.4, 6), 0.6);
+      wire(V(30, 4.4, 6), V(42, 4.4, 4), 0.85);
+      wire(V(14, 4.4, 26), V(14, 4.4, 32), 0.5);
+      wire(V(-18, 4.4, 33), V(-6, 4.4, 28), 0.75);
+      wire(V(-12, 4.5, -44), V(12, 4.5, -44), 1.1);
+      lamp(0, 2.58, -21.5); lamp(37, 2.78, 17);
 
       for (let x = -13; x <= 11; x += 3) for (let z = 33; z <= 42; z += 3) spawns.T.push(V(x, 0, z));
       for (let x = -10; x <= 10; x += 2.5) for (let z = -42.5; z <= -34; z += 2.6) spawns.CT.push(V(x, 0, z));
+      wingmanSite = 'A';
+      wingmanSpawns = {
+        CT: [V(14.0, 0, -37.5), V(14.0, 0, -34.5), V(21.0, 0, -39.5), V(23.5, 0, -37.5)],
+        T: [V(36.0, 0, 12.0), V(38.0, 0, 17.5), V(2.0, 0, 4.0), V(2.0, 0, -2.0)],
+      };
+      wingmanBuyZones = { CT: { min: [8, -44], max: [26, -32] }, T: { min: [-2, -6], max: [42, 22] } };
 
       points = {
         t_spawn: V(0, 0, 38), ct_spawn: V(0, 0, -38),
         top_mid: V(0, 0, 20), mid: V(0, 0, 0), xbox: V(-1, 0, 12), mid_doors: V(1, 0, -22), ct_mid: V(0, 0, -28),
         outside_long: V(25, 0, 27), long_doors: V(38, 0, 17), long: V(36, 0, 0), long_corner: V(36, 0, -13),
-        a_ramp: V(39, 0.55, -28), a_site: V(32, 1.1, -35), a_short: V(21, 0, -14), short: V(12, 0, -13), ct_to_a: V(15, 0, -36),
+        a_ramp: V(39, 0.55, -28), a_site: V(32, 1.1, -35), a_short: V(21, 0, -14), short: V(12, 0, -13), ct_to_a: V(13.5, 0, -36),
         upper_tunnel: V(-27, 0, 33), b_tunnel: V(-33, 0, 0), lower_tunnel: V(-18, 0, 6), b_exit: V(-33, 0, -14),
-        b_site: V(-28, 0, -30), b_plat: V(-38, 0.9, -36), b_doors: V(-15, 0, -37), b_window: V(-12, 0, -26),
+        b_site: V(-28, 0, -30), b_plat: V(-38, 0.9, -36), b_doors: V(-14.5, 0, -37.5), b_window: V(-12, 0, -26),
       };
       sites = {
         A: { min: [24, -42], max: [42, -24], center: V(33, 1.1, -35) },
@@ -1061,8 +1263,8 @@ const MapGen = (() => {
       };
       buyZones = { T: { min: [-18, 28], max: [16, 44] }, CT: { min: [-12, -44], max: [12, -32] } };
       holds = {
-        A: [hold(34, 1.1, -33, 36, 0, -12), hold(27, 1.1, -40, 21, 0, -15), hold(40, 1.1, -38, 38, 0, -24), hold(20, 0, -36, 26, 0, -24)],
-        B: [hold(-37, 0.9, -36, -33, 0, -16), hold(-24, 0, -33, -33, 0, -18), hold(-28, 0, -41, -20, 0, -26), hold(-20, 0, -22, -33, 0, -16)],
+        A: [hold(34, 1.1, -33, 36, 0, -12), hold(27, 1.1, -40, 21, 0, -15), hold(40, 1.1, -38, 38, 0, -24), hold(27.5, 1.1, -31.5, 14, 0, -36)],
+        B: [hold(-37, 0.9, -36, -33, 0, -16), hold(-26.5, 0, -31.5, -33, 0, -18), hold(-28, 0, -41, -20, 0, -26), hold(-34.5, 0, -26.5, -33, 0, -16)],
         mid: [hold(0, 0, -29, 0, 0, 0), hold(3, 0, -29.5, -1, 0, -10)],
       };
       routes = {
@@ -1187,10 +1389,10 @@ const MapGen = (() => {
       let h = 1;
       outer2: while (r + h < N) { for (let i = 0; i < w; i++) if (isSolid(c + i, r + h) || fv[(r + h) * N + c + i] || floorMat(c + i, r + h) !== m) break outer2; h++; }
       for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) fv[(r + j) * N + c + i] = 1;
-      solid(cx0(c), -1, cx0(r), cx0(c + w), 0, cx0(r + h), m, { faces: ['py'] });
+      solid(cx0(c), -1, cx0(r), cx0(c + w), 0, cx0(r + h), m, { faces: ['py'], noShadow: true });
     }
 
-    // ---------------- 远景建筑轮廓（运输船位于远海，跳过陆地剪影） ----------------
+    // ---------------- 远景建筑轮廓（运输船位于远海，跳过陆地剪影；不投阴影以节省阴影贴图开销） ----------------
     const skyline = [];
     if (mapId !== 'ship') {
       for (let i = 0; i < 64; i++) {
@@ -1200,8 +1402,8 @@ const MapGen = (() => {
         if (Math.abs(x) < 50 && Math.abs(z) < 50) continue;
         const w = 6 + Math.random() * 10, d = 6 + Math.random() * 10, h = 9 + Math.random() * 14;
         const st = STYLES[i % STYLES.length];
-        decor(x - w / 2, 0, z - d / 2, x + w / 2, h, z + d / 2, st.mat, { tint: st.tint, ao: false, cull: false, skipTop: false });
-        decor(x - w / 2 - 0.15, h - 0.3, z - d / 2 - 0.15, x + w / 2 + 0.15, h, z + d / 2 + 0.15, mapId === 'frost' ? 'metal' : mapId === 'mars' ? 'darkmetal' : 'trim', { tint: st.tint, ao: false, cull: false });
+        decor(x - w / 2, 0, z - d / 2, x + w / 2, h, z + d / 2, st.mat, { tint: st.tint, ao: false, cull: false, skipTop: false, noShadow: true });
+        decor(x - w / 2 - 0.15, h - 0.3, z - d / 2 - 0.15, x + w / 2 + 0.15, h, z + d / 2 + 0.15, mapId === 'frost' ? 'metal' : mapId === 'mars' || mapId === 'harbor' ? 'darkmetal' : 'trim', { tint: st.tint, ao: false, cull: false, noShadow: true });
         skyline.push({ x, z, h });
       }
     }
@@ -1211,12 +1413,15 @@ const MapGen = (() => {
 
     // ================= 几何生成 =================
     const batches = {};
-    const batch = (k) => batches[k] || (batches[k] = { pos: [], nrm: [], uv: [], col: [], aoF: [], idx: [], n: 0 });
+    const batch = (matKey, noShadow) => {
+      const bk = noShadow ? (matKey + '__ns') : matKey;
+      return batches[bk] || (batches[bk] = { matKey, noShadow: !!noShadow, pos: [], nrm: [], uv: [], col: [], aoF: [], idx: [], n: 0 });
+    };
     const splits = (len, step) => { const n = Math.max(1, Math.ceil(len / step - 1e-6)); const s = []; for (let i = 0; i <= n; i++) s.push(len * i / n); return s; };
     const wallSplits = (dv) => { const s = [0]; for (const h of [0.3, 0.8, 1.6, 2.6, 3.8, 5.2, 6.8, 8.5]) if (h < dv - 0.05) s.push(h); s.push(dv); return s; };
 
     function addFace(key, o, f, du, dv, opt) {
-      const B = batch(key);
+      const B = batch(key, opt.noShadow);
       const us = splits(du, opt.stepU || 1.0);
       const vs = f.vert ? wallSplits(dv) : splits(dv, opt.stepV || 1.0);
       const vmap = new Map();
@@ -1246,7 +1451,7 @@ const MapGen = (() => {
       }
     }
     function addTri(key, p0, p1, p2, tint) {
-      const B = batch(key);
+      const B = batch(key, false);
       const e1 = _v1.subVectors(p1, p0), e2 = _v2.subVectors(p2, p0);
       const n = _v3.crossVectors(e1, e2).normalize();
       const s = TEXS[key] || 2;
@@ -1276,7 +1481,8 @@ const MapGen = (() => {
         const du = mx[ua] - mn[ua], dv = mx[va] - mn[va];
         if (du < 1e-3 || dv < 1e-3) continue;
         const noAO = v.ao === false || (fk === 'py' && v.topNoAO);
-        addFace(key, o, f, du, dv, { tint: v.tint, ao: !noAO, cull: v.cull, stepU: noAO ? 8 : 1.0, stepV: noAO ? 8 : 1.0 });
+        const isGroundFace = fk === 'py' && v.y1 <= 0.01;
+        addFace(key, o, f, du, dv, { tint: v.tint, ao: !noAO, cull: v.cull, noShadow: !!v.noShadow || isGroundFace || key === 'ship_floor', stepU: noAO ? 8 : 1.0, stepV: noAO ? 8 : 1.0 });
       }
     }
     const rampSideMat = mapId === 'dust' ? 'sandstone' : mapId === 'mars' ? 'mars_panel' : mapId === 'ship' ? 'ship_deck' : 'concrete';
@@ -1338,9 +1544,10 @@ const MapGen = (() => {
 
     const group = new THREE.Group(); group.name = 'map_' + mapId;
     let totalV = 0;
-    for (const k in batches) {
-      const B = batches[k];
+    for (const bk in batches) {
+      const B = batches[bk];
       if (!B.idx.length) continue;
+      const k = B.matKey;
       const ao = new Float32Array(B.n);
       for (let i = 0; i < B.n; i++) ao[i] = B.aoF[i] ? aoAt(B.pos[i * 3], B.pos[i * 3 + 1], B.pos[i * 3 + 2], B.nrm[i * 3], B.nrm[i * 3 + 1], B.nrm[i * 3 + 2]) : 1;
       const g = new THREE.BufferGeometry();
@@ -1351,33 +1558,36 @@ const MapGen = (() => {
       g.setAttribute('ao', new THREE.BufferAttribute(ao, 1));
       g.setIndex(B.n > 65535 ? new THREE.Uint32BufferAttribute(B.idx, 1) : new THREE.Uint16BufferAttribute(B.idx, 1));
       g.computeBoundingSphere();
-      const mesh = new THREE.Mesh(g, M[k] || M.plaster);
-      mesh.castShadow = k !== 'sand' && k !== 'snow' && k !== 'mars_sand' && k !== 'asphalt' && k !== 'ship_deck' && k !== 'glass' && k !== 'lamp';
+      const mesh = new THREE.Mesh(g, M[k] || M.concrete);
+      mesh.castShadow = !B.noShadow && k !== 'sand' && k !== 'snow' && k !== 'mars_sand' && k !== 'asphalt' && k !== 'ship_floor' && k !== 'glass' && k !== 'lamp';
       mesh.receiveShadow = true;
-      mesh.name = 'batch_' + k;
+      mesh.name = 'batch_' + bk;
       group.add(mesh);
       totalV += B.n;
     }
     scene.add(group);
     progress && progress(0.7, '布置道具');
 
-    // ---------------- 独立道具网格 ----------------
-    const rockTex = mapId === 'mars' ? T.mars_rock : mapId === 'frost' ? T.snow : T.rock;
+    // ---------------- 独立道具网格（按地图需要惰性创建贴图材质，避免绕过 ensureForMap） ----------------
     const P = {
       barrel: trackMat(new THREE.MeshStandardMaterial({ map: T.metal.map, normalMap: T.metal.normalMap, roughnessMap: T.metal.roughnessMap, metalness: 0.45, roughness: 1, envMapIntensity: 0.8 })),
       rubber: trackMat(new THREE.MeshStandardMaterial({ color: 0x141414, roughness: 0.92 })),
       rim: trackMat(new THREE.MeshStandardMaterial({ color: 0x777777, roughness: 0.4, metalness: 0.8 })),
-      bark: trackMat(new THREE.MeshStandardMaterial({ map: T.beam.map, normalMap: T.beam.normalMap, color: 0xd2b896, roughness: 0.95 })),
-      leaf: trackMat(new THREE.MeshStandardMaterial({ map: SP.leaf, alphaTest: 0.45, side: THREE.DoubleSide, roughness: 0.75, color: 0xd8e0b0 })),
+      bark: props.palms.length ? trackMat(new THREE.MeshStandardMaterial({ map: T.beam.map, normalMap: T.beam.normalMap, color: 0xd2b896, roughness: 0.95 })) : null,
+      leaf: props.palms.length ? trackMat(new THREE.MeshStandardMaterial({ map: SP.leaf, alphaTest: 0.45, side: THREE.DoubleSide, roughness: 0.75, color: 0xd8e0b0 })) : null,
       wire: trackMat(new THREE.MeshStandardMaterial({ color: 0x0e0e0e, roughness: 0.6 })),
       glow: trackMat(new THREE.MeshBasicMaterial({ color: mapId === 'mars' ? new THREE.Color(2.2, 4.6, 5.4) : mapId === 'frost' ? new THREE.Color(2.6, 4.2, 5.2) : mapId === 'ship' ? new THREE.Color(4.5, 4.9, 5.4) : mapId === 'harbor' ? new THREE.Color(5, 3.2, 1.8) : new THREE.Color(5, 3.9, 2.4) })),
-      rock: trackMat(new THREE.MeshStandardMaterial({
+      rock: null,
+    };
+    if (mapId !== 'ship') {
+      const rockTex = mapId === 'mars' ? T.mars_rock : mapId === 'frost' ? T.snow : T.rock;
+      P.rock = trackMat(new THREE.MeshStandardMaterial({
         map: rockTex.map,
         normalMap: rockTex.normalMap,
         roughness: 1,
         color: mapId === 'mars' ? 0xdc8c64 : mapId === 'frost' ? 0xc0d4e8 : mapId === 'harbor' ? 0x9c8e82 : 0xd9c2a0,
-      })),
-    };
+      }));
+    }
 
     if (props.barrels.length) {
       const g = new THREE.CylinderGeometry(0.29, 0.29, 0.9, 20, 1); g.translate(0, 0.45, 0);
@@ -1465,24 +1675,17 @@ const MapGen = (() => {
       m.position.set(s.x, s.y, s.z); m.rotation.y = s.ry; m.receiveShadow = true; group.add(m);
     }
 
-    // 远山与远景地面 / 运输船远海海面
+    // 远山与远景地面 / 运输船与货运港动态水体着色器
+    const waterMats = [];
     if (mapId === 'ship') {
       const seaGeo = new THREE.CircleGeometry(980, 64);
       seaGeo.rotateX(-Math.PI / 2);
-      const suv = seaGeo.attributes.uv, sp = seaGeo.attributes.position;
-      for (let i = 0; i < suv.count; i++) suv.setXY(i, sp.getX(i) / 10, sp.getZ(i) / 10);
-      const seaMat = trackMat(new THREE.MeshStandardMaterial({
-        map: T.ice.map,
-        normalMap: T.ice.normalMap,
-        roughness: 0.16,
-        metalness: 0.36,
-        color: 0x164a78,
-        envMapIntensity: 1.15,
-      }));
+      const seaMat = trackMat(createWaterMaterial(meta, T.water));
+      waterMats.push(seaMat);
+      activeWaterMats.add(seaMat);
       const sea = new THREE.Mesh(seaGeo, seaMat);
       sea.name = 'ocean';
       sea.position.y = -2.2;
-      sea.receiveShadow = true;
       group.add(sea);
     } else {
       const segs = 96, rings = 6;
@@ -1504,21 +1707,33 @@ const MapGen = (() => {
       const mt = new THREE.Mesh(g, P.rock); mt.name = 'mountains'; group.add(mt);
 
       const gg = new THREE.RingGeometry(48, 900, 64, 1); gg.rotateX(-Math.PI / 2);
-      const guv = gg.attributes.uv, gp = gg.attributes.position;
-      for (let i = 0; i < guv.count; i++) guv.setXY(i, gp.getX(i) / 4, gp.getZ(i) / 4);
-      const outerTex = mapId === 'mars' ? T.mars_sand : mapId === 'frost' ? T.snow : mapId === 'harbor' ? T.ice : T.sand;
-      const outerMat = trackMat(new THREE.MeshStandardMaterial({
-        map: outerTex.map,
-        normalMap: outerTex.normalMap,
-        roughness: mapId === 'harbor' ? 0.22 : 1,
-        metalness: mapId === 'harbor' ? 0.35 : 0,
-        color: mapId === 'mars' ? 0xd47e58 : mapId === 'frost' ? 0xdce8f4 : mapId === 'harbor' ? 0x2c4256 : 0xe8dcc8,
-      }));
-      const ground = new THREE.Mesh(gg, outerMat);
-      ground.position.y = -0.02; ground.receiveShadow = true; group.add(ground);
+      let ground;
+      if (mapId === 'harbor') {
+        const waterMat = trackMat(createWaterMaterial(meta, T.water));
+        waterMats.push(waterMat);
+        activeWaterMats.add(waterMat);
+        ground = new THREE.Mesh(gg, waterMat);
+        ground.name = 'harbor_water';
+        ground.position.y = -0.35;
+      } else {
+        const guv = gg.attributes.uv, gp = gg.attributes.position;
+        for (let i = 0; i < guv.count; i++) guv.setXY(i, gp.getX(i) / 4, gp.getZ(i) / 4);
+        const outerTex = mapId === 'mars' ? T.mars_sand : mapId === 'frost' ? T.snow : T.sand;
+        const outerMat = trackMat(new THREE.MeshStandardMaterial({
+          map: outerTex.map,
+          normalMap: outerTex.normalMap,
+          roughness: 1,
+          metalness: 0,
+          color: mapId === 'mars' ? 0xd47e58 : mapId === 'frost' ? 0xdce8f4 : 0xe8dcc8,
+        }));
+        ground = new THREE.Mesh(gg, outerMat);
+        ground.position.y = -0.02;
+        ground.receiveShadow = true;
+      }
+      group.add(ground);
     }
 
-    // ---------------- 雷达图 ----------------
+    // ---------------- 雷达图（仅绘制清爽半透明包点区域框，正向 A/B 字母交由 HUD.drawRadar 绘制） ----------------
     const RS = 4, RC = document.createElement('canvas'); RC.width = RC.height = 96 * RS;
     {
       const g = RC.getContext('2d');
@@ -1540,21 +1755,32 @@ const MapGen = (() => {
                         : b.mat === 'tile' ? '#8f8270'
                           : b.mat === 'concrete' ? '#7e7a72' : '#8a7a62';
         }
-        else if (b.maxY <= 1.3 && (b.maxX - b.minX) * (b.maxZ - b.minZ) > 20) col = mapId === 'ship' ? '#8ba5be' : mapId === 'mars' ? '#b8c0ca' : mapId === 'frost' ? '#aec2d6' : '#a39478';
+        else if (b.maxY <= 1.35 && (b.maxX - b.minX) * (b.maxZ - b.minZ) > 20) col = mapId === 'ship' ? '#8ba5be' : mapId === 'mars' ? '#b8c0ca' : mapId === 'frost' ? '#aec2d6' : '#a39478';
         else if (b.maxY <= 3.5) col = mapId === 'ship' ? '#2e4e6e' : mapId === 'mars' ? '#5e3426' : mapId === 'frost' ? '#3f5060' : '#4e4840';
         else col = mapId === 'ship' ? '#1a3048' : mapId === 'mars' ? '#2e1812' : mapId === 'frost' ? '#1e2c3a' : '#262420';
         g.fillStyle = col;
         g.fillRect((b.minX - O) * RS, (b.minZ - O) * RS, (b.maxX - b.minX) * RS, (b.maxZ - b.minZ) * RS);
       }
-      g.font = 'bold 44px "Inter", "Noto Sans SC", system-ui, sans-serif'; g.fillStyle = 'rgba(255,90,70,0.9)'; g.textAlign = 'center'; g.textBaseline = 'middle';
-      const scA = sites.A.center, scB = sites.B.center;
-      g.fillText('A', (scA.x - O) * RS, (scA.z - O) * RS);
-      g.fillText('B', (scB.x - O) * RS, (scB.z - O) * RS);
+      for (const [k, fill, stroke] of [['A', 'rgba(255,95,70,0.22)', 'rgba(255,115,85,0.58)'], ['B', 'rgba(255,185,65,0.20)', 'rgba(255,200,85,0.55)']]) {
+        const s = sites[k];
+        if (!s) continue;
+        const rx = (s.min[0] - O) * RS, rz = (s.min[1] - O) * RS;
+        const rw = (s.max[0] - s.min[0]) * RS, rh = (s.max[1] - s.min[1]) * RS;
+        g.fillStyle = fill;
+        g.fillRect(rx, rz, rw, rh);
+        g.strokeStyle = stroke;
+        g.lineWidth = 2;
+        g.strokeRect(rx + 1, rz + 1, rw - 2, rh - 2);
+      }
     }
 
     const freeSpawn = (arr) => arr.filter((p) => !world.overlapHull(p.x, p.y + 0.02, p.z, PHYS.hullHalf + 0.1, PHYS.standH));
     spawns.T = freeSpawn(spawns.T);
     spawns.CT = freeSpawn(spawns.CT);
+    wingmanSpawns.T = freeSpawn(wingmanSpawns.T);
+    wingmanSpawns.CT = freeSpawn(wingmanSpawns.CT);
+    if (!wingmanSpawns.T.length) wingmanSpawns.T = spawns.T.slice(0, 4);
+    if (!wingmanSpawns.CT.length) wingmanSpawns.CT = spawns.CT.slice(0, 4);
 
     return {
       id: meta.id,
@@ -1563,15 +1789,20 @@ const MapGen = (() => {
       desc: meta.desc,
       weather: meta.weather,
       lighting: meta.lighting,
+      shadowBounds: meta.shadowBounds,
       group,
       materials: M,
       _mats: ownedMats,
+      _waterMats: waterMats,
       _textures: [],
       radar: RC,
       radarScale: RS,
       origin: O,
       size: 96,
       spawns,
+      wingmanSite,
+      wingmanSpawns,
+      wingmanBuyZones: wingmanBuyZones || buyZones,
       points,
       callouts,
       sites,
@@ -1585,7 +1816,8 @@ const MapGen = (() => {
       inSite(p) {
         for (const k of ['A', 'B']) {
           const s = this.sites[k];
-          if (p.x >= s.min[0] && p.x <= s.max[0] && p.z >= s.min[1] && p.z <= s.max[1]) return k;
+          if (p.x >= s.min[0] && p.x <= s.max[0] && p.z >= s.min[1] && p.z <= s.max[1]
+            && Math.abs(p.y - s.center.y) < 1.5) return k;
         }
         return null;
       },
@@ -1598,10 +1830,17 @@ const MapGen = (() => {
 
   function dispose(map, scene) {
     if (!map) return;
+    if (Array.isArray(map._waterMats)) {
+      for (const wm of map._waterMats) activeWaterMats.delete(wm);
+      map._waterMats.length = 0;
+    }
     if (map.group && scene) scene.remove(map.group);
     const seenGeo = new Set();
     if (map.group) {
       map.group.traverse((o) => {
+        if (o.isInstancedMesh && typeof o.dispose === 'function') {
+          o.dispose();
+        }
         if (o.geometry && o.geometry.dispose && !seenGeo.has(o.geometry)) {
           seenGeo.add(o.geometry);
           o.geometry.dispose();
@@ -1627,5 +1866,5 @@ const MapGen = (() => {
     }
   }
 
-  return { MAPS, build, dispose, injectAO };
+  return { MAPS, MAP_BY_ID, build, dispose, injectAO, updateWater };
 })();
