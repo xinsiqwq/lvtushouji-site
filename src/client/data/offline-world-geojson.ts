@@ -27,6 +27,74 @@ function createGraticuleFeatures(): FeatureCollection<Geometry, GeoJsonPropertie
   return features;
 }
 
+export type VectorBasemapStyle = 'paper' | 'relief';
+
+export interface BasemapPlaceAnchor {
+  name: string;
+  lng: number;
+  lat: number;
+  minZoom: number;
+  role: string;
+}
+
+let cachedRichBasemap: FeatureCollection<Geometry, GeoJsonProperties> | null = null;
+let inflightRichBasemap: Promise<FeatureCollection<Geometry, GeoJsonProperties> | null> | null = null;
+
+/**
+ * Loads the self-hosted 50m/DataV GeoJSON basemap from `/atlas/basemap-v1.json` once
+ * and caches it across Atlas and AdminMapPicker instances.
+ */
+export function loadRichBasemapGeoJson(): Promise<FeatureCollection<Geometry, GeoJsonProperties> | null> {
+  if (cachedRichBasemap) return Promise.resolve(cachedRichBasemap);
+  if (typeof fetch !== 'function') return Promise.resolve(null);
+  if (inflightRichBasemap) return inflightRichBasemap;
+
+  inflightRichBasemap = fetch('/atlas/basemap-v1.json', { cache: 'force-cache' })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      const data = (await res.json()) as Partial<FeatureCollection<Geometry, GeoJsonProperties>>;
+      if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
+        return null;
+      }
+      cachedRichBasemap = data as FeatureCollection<Geometry, GeoJsonProperties>;
+      return cachedRichBasemap;
+    })
+    .catch(() => null)
+    .finally(() => {
+      inflightRichBasemap = null;
+    });
+
+  return inflightRichBasemap;
+}
+
+export function extractBasemapAnchors(
+  collection: FeatureCollection<Geometry, GeoJsonProperties> | null | undefined,
+): BasemapPlaceAnchor[] {
+  if (!collection) return [];
+  const anchors: BasemapPlaceAnchor[] = [];
+  for (const feat of collection.features) {
+    if (feat.properties?.kind !== 'place-anchor' || feat.geometry?.type !== 'Point') continue;
+    const coords = feat.geometry.coordinates;
+    const name = feat.properties.name;
+    if (
+      typeof name === 'string' &&
+      Array.isArray(coords) &&
+      coords.length >= 2 &&
+      Number.isFinite(coords[0]) &&
+      Number.isFinite(coords[1])
+    ) {
+      anchors.push({
+        name,
+        lng: Number(coords[0]),
+        lat: Number(coords[1]),
+        minZoom: Number(feat.properties.minZoom ?? 4),
+        role: String(feat.properties.role ?? 'city'),
+      });
+    }
+  }
+  return anchors;
+}
+
 /** Simplified offline landmass + China coastal/border contours + graticules for MapLibre fallback. */
 export const OFFLINE_WORLD_GEOJSON: FeatureCollection<Geometry, GeoJsonProperties> = {
   type: 'FeatureCollection',

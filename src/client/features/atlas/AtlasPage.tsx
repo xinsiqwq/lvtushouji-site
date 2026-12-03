@@ -1,72 +1,76 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import {
   ChevronDown,
   ChevronUp,
   Compass,
   Download,
-  Link2,
-  Lock,
-  Pause,
-  Play,
+  Globe2,
+  Images,
+  Layers,
+  MapPin,
+  Palette,
   Route,
+  Search,
+  Sparkles,
   Sunrise,
+  X,
 } from 'lucide-react';
-import { formatDay } from '../../../shared/dates';
+import { localDay } from '../../../shared/dates';
 import type { Journey, Library, Media, Stop } from '../../../shared/types';
-import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
 import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { useRouter } from '../../lib/router';
 import { useTheme } from '../../lib/theme';
+import { setToolkitHandoff } from '../toolkit/color/media-handoff';
+import {
+  computeJourneyDistanceKm,
+  haversineKm,
+  isValidCoord,
+  resolveMediaFullUrl,
+} from './atlas-geo';
+import { downloadAtlasPostcard } from './atlas-postcard';
+import { AtlasFootprintsOverview } from './AtlasFootprintsOverview';
+import { AtlasStopCard } from './AtlasStopCard';
+import { AtlasTimelineBar, type PlaybackSpeed } from './AtlasTimelineBar';
+import { DEMO_JOURNEY_ID, DEMO_SAMPLE_JOURNEY, DEMO_SAMPLE_MEDIA } from './demo-journey';
 import { buildJourneyGeoJson, buildJourneyGpx, downloadTextFile } from './route-export';
 
-const AtlasMap = lazy(() => import('./AtlasMap'));
+const LazyAtlasMap = lazy(() => import('./AtlasMap'));
 
-function withShareParam(url: string, shareToken: string): string {
-  if (!shareToken || !url.startsWith('/api/files/')) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}share=${encodeURIComponent(shareToken)}`;
-}
-
-function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const sinLat = Math.sin(dLat / 2);
-  const sinLng = Math.sin(dLng / 2);
-  const a = sinLat * sinLat + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * sinLng * sinLng;
-  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-function formatLatitudeTag(lat: number): string {
-  return `${Math.abs(lat).toFixed(1)}° ${lat >= 0 ? 'N' : 'S'}`;
-}
-
-function buildObservatoryHref(stop: Stop, media?: Media): string | null {
-  const lat = stop.lat;
-  const lng = stop.lng;
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
-    return null;
-  }
-  const timeSource = media?.takenAt || `${stop.date}T21:30:00`;
+function buildDarkroomObservatoryHref(photo: DarkroomPhoto, fallbackStop?: Stop): string | null {
+  const lat = typeof photo.lat === 'number' && Number.isFinite(photo.lat) ? photo.lat : fallbackStop?.lat;
+  const lng = typeof photo.lng === 'number' && Number.isFinite(photo.lng) ? photo.lng : fallbackStop?.lng;
+  if (!isValidCoord(lat, lng)) return null;
+  const place = photo.title || fallbackStop?.name || '旅途坐标';
+  const time = photo.takenAt || (fallbackStop?.date ? `${fallbackStop.date}T21:30:00` : '');
   const params = new URLSearchParams({
     lat: String(lat),
     lng: String(lng),
-    time: timeSource,
-    place: stop.name,
+    place,
   });
+  if (time) params.set('time', time);
   return `/observatory?${params.toString()}`;
 }
 
-function buildTwilightHref(stop: Stop, media?: Media): string | null {
-  if (!Number.isFinite(stop.lat) || !Number.isFinite(stop.lng)) return null;
-  const rawDate = (media?.takenAt || stop.date || '').slice(0, 10);
+function buildDarkroomTwilightHref(photo: DarkroomPhoto, fallbackStop?: Stop): string | null {
+  const lat = typeof photo.lat === 'number' && Number.isFinite(photo.lat) ? photo.lat : fallbackStop?.lat;
+  const lng = typeof photo.lng === 'number' && Number.isFinite(photo.lng) ? photo.lng : fallbackStop?.lng;
+  if (!isValidCoord(lat, lng)) return null;
+  const rawDate = (photo.takenAt || fallbackStop?.date || '').slice(0, 10);
   const params = new URLSearchParams({
     tool: 'twilight',
-    lat: stop.lat.toFixed(4),
-    lng: stop.lng.toFixed(4),
-    place: stop.name,
+    lat: Number(lat).toFixed(4),
+    lng: Number(lng).toFixed(4),
+    place: photo.title || fallbackStop?.name || '旅途坐标',
   });
   if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
     params.set('date', rawDate);
@@ -74,837 +78,1169 @@ function buildTwilightHref(stop: Stop, media?: Media): string | null {
   return `/toolkit?${params.toString()}`;
 }
 
-function formatExifSummary(media?: Media): string {
-  if (!media?.exif) return '';
-  const { model, focalLength, aperture, shutter, iso } = media.exif;
-  return [model, focalLength, aperture, shutter, iso ? `ISO ${iso}` : undefined]
-    .filter(Boolean)
-    .join(' · ');
-}
+export function AtlasPage() {
+  const { search, navigate: onNavigate } = useRouter();
+  const shareToken = useMemo(() => new URLSearchParams(search).get('share') ?? '', [search]);
+  const { resolved: theme } = useTheme();
+  const libraryUrl = shareToken
+    ? `/api/library?share=${encodeURIComponent(shareToken)}`
+    : '/api/library';
+  const cachedInitial = useMemo(() => getCachedSnapshot<Library>(libraryUrl), [libraryUrl]);
 
-export default function AtlasPage() {
-  const { navigate, search } = useRouter();
-  const { resolved } = useTheme();
+  const [library, setLibrary] = useState<Library | null>(() => cachedInitial ?? null);
+  const [loading, setLoading] = useState(() => !cachedInitial);
+  const [error, setError] = useState('');
 
-  const shareToken = useMemo(() => new URLSearchParams(search).get('share')?.trim() ?? '', [search]);
-  const queryJourneyId = useMemo(
-    () => new URLSearchParams(search).get('journey')?.trim() ?? '',
-    [search],
-  );
-  const queryStopId = useMemo(
-    () => new URLSearchParams(search).get('stop')?.trim() ?? '',
-    [search],
-  );
-
-  const [library, setLibrary] = useState<Library | null>(() =>
-    shareToken ? null : getCachedSnapshot<Library>('/api/library'),
-  );
-  const [loading, setLoading] = useState(() => (shareToken ? true : !getCachedSnapshot<Library>('/api/library')));
-  const [loadError, setLoadError] = useState('');
-  const [selectedJourneyId, setSelectedJourneyId] = useState<string>('');
+  const [previewDemo, setPreviewDemo] = useState(false);
+  const [activeJourneyId, setActiveJourneyId] = useState<string>('');
   const [activeStopIndex, setActiveStopIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [isMobile, setIsMobile] = useState(false);
-  const [footprintsToggle, setFootprintsToggle] = useState<boolean | null>(null);
-  const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({});
-  const [copiedStopId, setCopiedStopId] = useState<string | null>(null);
+  const [playbackSpeed, setPlaybackSpeed] = useState<PlaybackSpeed>(1);
 
+  const [overviewOpen, setOverviewOpen] = useState(false);
+  const [overviewMapMode, setOverviewMapMode] = useState(false);
+  const [mapMode, setMapMode] = useState<'split' | 'theater'>('split');
+
+  const [selectedRegion, setSelectedRegion] = useState<string | null>(null);
+  const [filterQuery, setFilterQuery] = useState('');
+
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
+  );
+  const [drawerOpen, setDrawerOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
+
+  const [copiedStopId, setCopiedStopId] = useState<string | null>(null);
+  const [exportingPostcardStopId, setExportingPostcardStopId] = useState<string | null>(null);
   const [darkroomIndex, setDarkroomIndex] = useState<number | null>(null);
-  const [returnFocusEl, setReturnFocusEl] = useState<HTMLElement | null>(null);
-  const playbackTimerRef = useRef<number | null>(null);
-  const stopCardRefs = useRef<Record<string, HTMLElement | null>>({});
+  const [gradeBusyId, setGradeBusyId] = useState<string | null>(null);
+  const [gradeError, setGradeError] = useState('');
+  const darkroomReturnFocusRef = useRef<HTMLElement | null>(null);
+  const stopCardRefs = useRef<Map<string, HTMLElement>>(new Map());
+
+  // Tablist scroll-edge detection & roving keyboard refs
+  const tabScrollerRef = useRef<HTMLDivElement>(null);
+  const tabStartSentinelRef = useRef<HTMLSpanElement>(null);
+  const tabEndSentinelRef = useRef<HTMLSpanElement>(null);
+  const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const [tabScrollState, setTabScrollState] = useState({
+    scrollable: false,
+    fadeStart: false,
+    fadeEnd: false,
+  });
 
   useEffect(() => {
-    const mq =
-      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-        ? window.matchMedia('(max-width: 1023px)')
-        : null;
-    if (!mq) return;
-    const sync = () => setIsMobile(mq.matches);
-    sync();
-    mq.addEventListener('change', sync);
-    return () => mq.removeEventListener('change', sync);
+    const syncViewport = () => {
+      const mobile = window.innerWidth < 1024;
+      setIsMobile(mobile);
+      setDrawerOpen(!mobile);
+      if (mobile) {
+        setMapMode('split');
+      }
+    };
+    window.addEventListener('resize', syncViewport);
+    return () => window.removeEventListener('resize', syncViewport);
   }, []);
 
-  const applyLibrarySelection = useCallback(
-    (data: Library) => {
+  const loadLibrary = useCallback(async () => {
+    const cached = getCachedSnapshot<Library>(libraryUrl);
+    if (cached) {
+      setLibrary(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+    setError('');
+    try {
+      const data = await fetchCachedJson<Library>(libraryUrl, {
+        onRevalidated: (fresh) => {
+          setLibrary(fresh as Library);
+        },
+      });
       setLibrary(data);
-      if (data.journeys.length === 0) {
-        setSelectedJourneyId('');
-        setActiveStopIndex(0);
-        return;
+    } catch (err) {
+      if (!cached) {
+        setError(err instanceof Error ? err.message : '加载旅图档案失败');
       }
-      const queryMatch = queryJourneyId
-        ? data.journeys.find((j) => j.id === queryJourneyId)
-        : undefined;
-      const sharedPrivate = shareToken
-        ? data.journeys.find((j) => j.visibility === 'private')
-        : undefined;
-      const targetJourney = queryMatch ?? sharedPrivate ?? data.journeys[0]!;
-      setSelectedJourneyId((prev) =>
-        queryMatch
-          ? queryMatch.id
-          : prev && data.journeys.some((j) => j.id === prev)
-            ? prev
-            : targetJourney.id,
-      );
-      if (queryStopId) {
-        const stopIdx = targetJourney.stops.findIndex((s) => s.id === queryStopId);
-        if (stopIdx >= 0) {
-          setActiveStopIndex(stopIdx);
-        }
-      }
-    },
-    [queryJourneyId, queryStopId, shareToken],
-  );
-
-  const loadLibrary = useCallback(
-    async (forceRefresh = false) => {
-      const libraryUrl = shareToken
-        ? `/api/library?share=${encodeURIComponent(shareToken)}`
-        : '/api/library';
-      const cached = !forceRefresh && !shareToken ? getCachedSnapshot<Library>(libraryUrl) : null;
-      if (cached) {
-        applyLibrarySelection(cached);
-        setLoading(false);
-      } else {
-        setLoading(true);
-      }
-      setLoadError('');
-      try {
-        const data = await fetchCachedJson<Library>(libraryUrl, {
-          forceRefresh: forceRefresh || Boolean(shareToken),
-          onRevalidated: (fresh) => applyLibrarySelection(fresh as Library),
-        });
-        applyLibrarySelection(data);
-      } catch (err) {
-        if (!cached) {
-          setLoadError(err instanceof Error ? err.message : '旅图数据暂时无法加载，请稍后重试。');
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [applyLibrarySelection, shareToken],
-  );
+    } finally {
+      setLoading(false);
+    }
+  }, [libraryUrl]);
 
   useEffect(() => {
     void loadLibrary();
   }, [loadLibrary]);
 
-  const journeys = library?.journeys ?? [];
-  const activeJourney: Journey | null = useMemo(() => {
-    if (journeys.length === 0) return null;
-    return journeys.find((j) => j.id === selectedJourneyId) ?? journeys[0] ?? null;
-  }, [journeys, selectedJourneyId]);
+  const realJourneys = library?.journeys ?? [];
+  const demoActive = previewDemo && realJourneys.length === 0;
+  const journeys: Journey[] = useMemo(() => {
+    if (realJourneys.length > 0) return realJourneys;
+    if (demoActive) return [DEMO_SAMPLE_JOURNEY];
+    return [];
+  }, [demoActive, realJourneys]);
 
-  const isSharedPrivateView = Boolean(shareToken) && activeJourney?.visibility === 'private';
+  const mediaList: readonly Media[] = useMemo(() => {
+    if (realJourneys.length > 0) return library?.media ?? [];
+    if (demoActive) return DEMO_SAMPLE_MEDIA;
+    return library?.media ?? [];
+  }, [demoActive, library?.media, realJourneys.length]);
 
   const mediaById = useMemo(() => {
     const map = new Map<string, Media>();
-    for (const m of library?.media ?? []) {
-      map.set(m.id, m);
+    for (const item of mediaList) {
+      map.set(item.id, item);
     }
     return map;
-  }, [library?.media]);
+  }, [mediaList]);
 
-  const footprints = useMemo(() => {
-    let totalStops = 0;
-    const uniquePhotos = new Set<string>();
-    let totalKm = 0;
-    let maxLat = -Infinity;
-    let minLat = Infinity;
+  const mediaByIdRecord = useMemo(() => {
+    const rec: Record<string, Media> = {};
+    for (const item of mediaList) {
+      rec[item.id] = item;
+    }
+    return rec;
+  }, [mediaList]);
 
-    for (const journey of journeys) {
-      totalStops += journey.stops.length;
-      let prevValid: { lat: number; lng: number } | null = null;
-      for (const stop of journey.stops) {
-        for (const mid of stop.mediaIds) {
-          uniquePhotos.add(mid);
+  // Synchronize initial journey/stop selection from URL search parameters without overriding manual tab switches
+  const syncedQueryRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (journeys.length === 0) {
+      setActiveJourneyId('');
+      setActiveStopIndex(0);
+      return;
+    }
+    const params = new URLSearchParams(search);
+    const journeyParam = params.get('journey');
+    const stopParam = params.get('stop');
+    const querySig = `${journeyParam ?? ''}::${stopParam ?? ''}`;
+    const hasNewQuery = querySig !== syncedQueryRef.current;
+
+    const targetJourney =
+      (hasNewQuery && journeyParam && journeys.find((j) => j.id === journeyParam)) || null;
+
+    if (targetJourney) {
+      setActiveJourneyId(targetJourney.id);
+    } else {
+      setActiveJourneyId((prev) =>
+        prev && journeys.some((j) => j.id === prev) ? prev : journeys[0]!.id,
+      );
+    }
+
+    if (hasNewQuery) {
+      syncedQueryRef.current = querySig;
+      const stopContainer = targetJourney ?? journeys[0];
+      if (stopContainer && stopParam) {
+        const idx = stopContainer.stops.findIndex((s) => s.id === stopParam);
+        if (idx >= 0) {
+          setActiveStopIndex(idx);
         }
-        const valid =
-          Number.isFinite(stop.lat) &&
-          Number.isFinite(stop.lng) &&
-          Math.abs(stop.lat) <= 90 &&
-          Math.abs(stop.lng) <= 180;
-        if (valid) {
-          if (stop.lat > maxLat) maxLat = stop.lat;
-          if (stop.lat < minLat) minLat = stop.lat;
-          if (prevValid) {
-            totalKm += haversineKm(prevValid.lat, prevValid.lng, stop.lat, stop.lng);
+      }
+    }
+  }, [journeys, search]);
+
+  const activeJourney = useMemo(
+    () => journeys.find((j) => j.id === activeJourneyId) ?? journeys[0] ?? null,
+    [activeJourneyId, journeys],
+  );
+
+  const stops = activeJourney?.stops ?? [];
+  const clampedStopIndex =
+    stops.length > 0 ? Math.max(0, Math.min(stops.length - 1, activeStopIndex)) : 0;
+
+  // Compute global footprints statistics for AtlasFootprintsOverview
+  const footprintsStats = useMemo(() => {
+    let stopCount = 0;
+    let photoCount = 0;
+    let distanceKm = 0;
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    const regionCounts = new Map<string, number>();
+    const cameraCounts = new Map<string, number>();
+    const seenMedia = new Set<string>();
+
+    for (const j of journeys) {
+      stopCount += j.stops.length;
+      distanceKm += computeJourneyDistanceKm(j.stops);
+      for (const s of j.stops) {
+        if (isValidCoord(s.lat, s.lng)) {
+          if (s.lat < minLat) minLat = s.lat;
+          if (s.lat > maxLat) maxLat = s.lat;
+        }
+        if (s.region) {
+          regionCounts.set(s.region, (regionCounts.get(s.region) ?? 0) + 1);
+        }
+        for (const mid of s.mediaIds) {
+          if (!seenMedia.has(mid)) {
+            seenMedia.add(mid);
+            photoCount += 1;
+            const cam = mediaById.get(mid)?.exif?.model;
+            if (cam) {
+              cameraCounts.set(cam, (cameraCounts.get(cam) ?? 0) + 1);
+            }
           }
-          prevValid = { lat: stop.lat, lng: stop.lng };
         }
       }
     }
 
     const latSpan =
       Number.isFinite(minLat) && Number.isFinite(maxLat)
-        ? Math.abs(maxLat - minLat) < 0.05
-          ? formatLatitudeTag(maxLat)
-          : `${formatLatitudeTag(minLat)} – ${formatLatitudeTag(maxLat)}`
-        : '—';
+        ? `${minLat.toFixed(1)}°N ~ ${maxLat.toFixed(1)}°N`
+        : '--';
+
+    const regions = Array.from(regionCounts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count);
+
+    const cameras = Array.from(cameraCounts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count);
 
     return {
       journeyCount: journeys.length,
-      stopCount: totalStops,
-      photoCount: uniquePhotos.size,
-      distanceKm: Math.round(totalKm),
+      stopCount,
+      photoCount,
+      distanceKm,
       latSpan,
+      regions,
+      cameras,
     };
-  }, [journeys]);
+  }, [journeys, mediaById]);
 
-  const showFootprints = footprintsToggle ?? !isMobile;
-
-  const stops = activeJourney?.stops ?? [];
-  const clampedStopIndex = stops.length > 0 ? Math.min(activeStopIndex, stops.length - 1) : 0;
-
-  const stopPlayback = useCallback(() => {
-    setPlaying(false);
-    if (playbackTimerRef.current !== null) {
-      window.clearTimeout(playbackTimerRef.current);
-      playbackTimerRef.current = null;
-    }
-  }, []);
-
+  // Tablist IntersectionObserver + ResizeObserver for scroll edge fades (Safari/Firefox fallback alongside Chromium scroll())
   useEffect(() => {
-    if (!playing || stops.length <= 1) return;
-    if (clampedStopIndex >= stops.length - 1) {
-      setPlaying(false);
-      return;
+    const scroller = tabScrollerRef.current;
+    const startEl = tabStartSentinelRef.current;
+    const endEl = tabEndSentinelRef.current;
+    if (!scroller || !startEl || !endEl) return;
+
+    const updateScrollability = () => {
+      const scrollable = scroller.scrollWidth > scroller.clientWidth + 4;
+      setTabScrollState((prev) =>
+        prev.scrollable === scrollable
+          ? prev
+          : {
+              scrollable,
+              fadeStart: scrollable ? scroller.scrollLeft > 4 : false,
+              fadeEnd: scrollable ? scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 4 : false,
+            },
+      );
+    };
+
+    updateScrollability();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollability) : null;
+    ro?.observe(scroller);
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        (entries) => {
+          setTabScrollState((prev) => {
+            let nextStart = prev.fadeStart;
+            let nextEnd = prev.fadeEnd;
+            for (const entry of entries) {
+              if (entry.target === startEl) nextStart = !entry.isIntersecting;
+              if (entry.target === endEl) nextEnd = !entry.isIntersecting;
+            }
+            if (nextStart === prev.fadeStart && nextEnd === prev.fadeEnd) return prev;
+            return { ...prev, fadeStart: nextStart, fadeEnd: nextEnd };
+          });
+        },
+        { root: scroller, threshold: 0.99 },
+      );
+      io.observe(startEl);
+      io.observe(endEl);
     }
-    playbackTimerRef.current = window.setTimeout(() => {
-      setActiveStopIndex((prev) => {
-        const next = prev + 1;
-        if (next >= stops.length - 1) {
-          setPlaying(false);
-        }
-        return Math.min(stops.length - 1, next);
-      });
-    }, 2000);
 
     return () => {
-      if (playbackTimerRef.current !== null) {
-        window.clearTimeout(playbackTimerRef.current);
-        playbackTimerRef.current = null;
-      }
+      ro?.disconnect();
+      io?.disconnect();
     };
-  }, [clampedStopIndex, playing, stops.length]);
+  }, [journeys.length]);
 
-  const darkroomPhotos = useMemo<DarkroomPhoto[]>(() => {
-    const items: DarkroomPhoto[] = [];
+  // Playback timer
+  useEffect(() => {
+    if (!playing || stops.length <= 1) return;
+    const delayMs = Math.round(2800 / playbackSpeed);
+    const id = window.setInterval(() => {
+      setActiveStopIndex((prev) => {
+        if (prev >= stops.length - 1) {
+          setPlaying(false);
+          return prev;
+        }
+        return prev + 1;
+      });
+    }, delayMs);
+    return () => window.clearInterval(id);
+  }, [playbackSpeed, playing, stops.length]);
+
+  // Smoothly scroll the selected stop card into view only when switching stops after initial paint
+  const lastScrolledStopKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const stop = stops[clampedStopIndex];
+    if (!stop) return;
+    const stopKey = `${activeJourney?.id ?? ''}:${stop.id}`;
+    if (lastScrolledStopKeyRef.current === null) {
+      lastScrolledStopKeyRef.current = stopKey;
+      if (clampedStopIndex === 0) return;
+    }
+    if (lastScrolledStopKeyRef.current === stopKey) return;
+    lastScrolledStopKeyRef.current = stopKey;
+    if (isMobile && !drawerOpen) return;
+    const el = stopCardRefs.current.get(stop.id);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    // Intentionally exclude drawerOpen/isMobile so expanding/collapsing mobile drawer never scrolls the toggle offscreen.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeJourney?.id, clampedStopIndex, stops]);
+
+  // Collect all photos across active journey stops for Lightbox / Darkroom Dialog
+  const { darkroomPhotos, photoIndexByMediaId, stopByMediaId } = useMemo(() => {
+    const photos: DarkroomPhoto[] = [];
+    const idxMap = new Map<string, number>();
+    const stopMap = new Map<string, Stop>();
     for (const stop of stops) {
       for (const mediaId of stop.mediaIds) {
+        if (idxMap.has(mediaId)) continue;
         const m = mediaById.get(mediaId);
         if (!m) continue;
-        items.push({
+        idxMap.set(mediaId, photos.length);
+        stopMap.set(mediaId, stop);
+        photos.push({
           id: m.id,
           title: stop.name,
           caption: m.caption || stop.note,
-          previewUrl: withShareParam(m.preview || `/api/files/${m.id}?variant=preview`, shareToken),
+          previewUrl: resolveMediaFullUrl(m, shareToken),
           takenAt: m.takenAt || stop.date,
-          lat: stop.lat,
-          lng: stop.lng,
+          lat: m.lat ?? stop.lat,
+          lng: m.lng ?? stop.lng,
           exif: m.exif,
+          journeyId: activeJourney?.id,
+          stopId: stop.id,
         });
       }
     }
-    return items;
-  }, [mediaById, shareToken, stops]);
+    return { darkroomPhotos: photos, photoIndexByMediaId: idxMap, stopByMediaId: stopMap };
+  }, [activeJourney?.id, mediaById, shareToken, stops]);
 
-  const photoIndexByMediaId = useMemo(() => {
-    const map = new Map<string, number>();
-    darkroomPhotos.forEach((p, idx) => map.set(p.id, idx));
-    return map;
-  }, [darkroomPhotos]);
-
-  const handleSelectJourney = (journeyId: string) => {
-    stopPlayback();
-    setSelectedJourneyId(journeyId);
-    setActiveStopIndex(0);
-  };
-
-  useEffect(() => {
-    const activeStop = stops[clampedStopIndex];
-    if (!activeStop) return;
-    if (!playing && isMobile && !drawerOpen) return;
-    const el = stopCardRefs.current[activeStop.id];
-    if (el && typeof el.scrollIntoView === 'function') {
-      const reduced =
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      el.scrollIntoView({
-        behavior: reduced ? 'auto' : 'smooth',
-        block: 'nearest',
-      });
+  // Distinct regions & filtered stops within active journey
+  const journeyRegions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of stops) {
+      if (s.region) {
+        counts.set(s.region, (counts.get(s.region) ?? 0) + 1);
+      }
     }
-  }, [clampedStopIndex, drawerOpen, isMobile, playing, stops]);
+    return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
+  }, [stops]);
 
-  const progressRatio = stops.length > 1 ? ((clampedStopIndex + 1) / stops.length) * 100 : 100;
+  const filteredStopEntries = useMemo(() => {
+    const query = filterQuery.trim().toLowerCase();
+    return stops
+      .map((stop, index) => ({ stop, index }))
+      .filter(({ stop }) => {
+        if (selectedRegion && stop.region !== selectedRegion) return false;
+        if (!query) return true;
+        return (
+          stop.name.toLowerCase().includes(query) ||
+          (stop.region && stop.region.toLowerCase().includes(query)) ||
+          (stop.note && stop.note.toLowerCase().includes(query))
+        );
+      });
+  }, [filterQuery, selectedRegion, stops]);
+
+  const activeJourneyDistanceKm = useMemo(() => computeJourneyDistanceKm(stops), [stops]);
+  const activeJourneyDateRange = useMemo(() => {
+    if (!activeJourney) return '';
+    const formatZh = (raw?: string | null) => {
+      const day = localDay(raw);
+      if (!day) return '';
+      const [y, m, d] = day.split('-');
+      return y && m && d ? `${y}年${Number(m)}月${Number(d)}日` : day;
+    };
+    const a = formatZh(activeJourney.startDate);
+    const b = formatZh(activeJourney.endDate);
+    if (!a) return b;
+    if (!b || a === b) return a;
+    return `${a} — ${b}`;
+  }, [activeJourney]);
+
+  const handleSelectJourney = useCallback((journeyId: string) => {
+    setPlaying(false);
+    setOverviewMapMode(false);
+    setSelectedRegion(null);
+    setFilterQuery('');
+    setActiveJourneyId(journeyId);
+    setActiveStopIndex(0);
+    const btn = tabButtonRefs.current.get(journeyId);
+    btn?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+  }, []);
+
+  const handleTabKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (journeys.length <= 1) return;
+      const currentIdx = Math.max(
+        0,
+        journeys.findIndex((j) => j.id === activeJourney?.id),
+      );
+      let nextIdx = -1;
+      if (event.key === 'ArrowRight') nextIdx = (currentIdx + 1) % journeys.length;
+      else if (event.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + journeys.length) % journeys.length;
+      else if (event.key === 'Home') nextIdx = 0;
+      else if (event.key === 'End') nextIdx = journeys.length - 1;
+      else return;
+
+      event.preventDefault();
+      const target = journeys[nextIdx];
+      if (!target) return;
+      handleSelectJourney(target.id);
+      tabButtonRefs.current.get(target.id)?.focus();
+    },
+    [activeJourney?.id, handleSelectJourney, journeys],
+  );
+
+  const handleSelectStop = useCallback((index: number) => {
+    setPlaying(false);
+    setOverviewMapMode(false);
+    setActiveStopIndex(index);
+  }, []);
+
+  const handleManualInteract = useCallback(() => {
+    setPlaying(false);
+  }, []);
+
+  const handleStartPlayback = useCallback(() => {
+    if (stops.length <= 1) return;
+    setOverviewMapMode(false);
+    if (activeStopIndex >= stops.length - 1) {
+      setActiveStopIndex(0);
+    }
+    setPlaying(true);
+  }, [activeStopIndex, stops.length]);
+
+  const handleStopPlayback = useCallback(() => {
+    setPlaying(false);
+  }, []);
+
+  const handleCycleSpeed = useCallback(() => {
+    setPlaybackSpeed((prev) => (prev === 1 ? 1.5 : prev === 1.5 ? 2 : 1));
+  }, []);
+
+  const handleToggleTheater = useCallback(() => {
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const apply = () => setMapMode((prev) => (prev === 'split' ? 'theater' : 'split'));
+    const docWithVt = document as Document & {
+      startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+    };
+    if (!reducedMotion && typeof docWithVt.startViewTransition === 'function') {
+      docWithVt.startViewTransition(apply);
+    } else {
+      apply();
+    }
+  }, []);
+
+  const handleCopyLink = useCallback(
+    async (stopId: string) => {
+      if (!activeJourney || typeof window === 'undefined') return;
+      const params = new URLSearchParams(window.location.search);
+      params.set('journey', activeJourney.id);
+      params.set('stop', stopId);
+      const url = `${window.location.origin}/atlas?${params.toString()}`;
+      try {
+        await navigator.clipboard.writeText(url);
+      } catch {
+        /* Fallback ignore */
+      }
+      setCopiedStopId(stopId);
+      window.setTimeout(() => {
+        setCopiedStopId((curr) => (curr === stopId ? null : curr));
+      }, 2000);
+    },
+    [activeJourney],
+  );
+
+  const handleExportPostcard = useCallback(
+    async (stop: Stop, index: number, media?: Media) => {
+      if (!activeJourney) return;
+      setExportingPostcardStopId(stop.id);
+      try {
+        const previewSrc = media ? resolveMediaFullUrl(media, shareToken) : null;
+        await downloadAtlasPostcard({
+          journey: activeJourney,
+          stop,
+          stopIndex: index,
+          media,
+          previewSrc,
+        });
+      } finally {
+        setExportingPostcardStopId((curr) => (curr === stop.id ? null : curr));
+      }
+    },
+    [activeJourney, shareToken],
+  );
+
+  const handleSendToPhotoGrade = useCallback(
+    async (photo: DarkroomPhoto) => {
+      setGradeBusyId(photo.id);
+      setGradeError('');
+      try {
+        const res = await fetch(photo.previewUrl, { credentials: 'include' });
+        if (!res.ok) {
+          throw new Error('影像加载失败，请稍后再试');
+        }
+        const blob = await res.blob();
+        const exif = photo.exif;
+        const exifSummary = [
+          exif?.model,
+          exif?.focalLength,
+          exif?.aperture,
+          exif?.shutter,
+          exif?.iso ? `ISO ${exif.iso}` : undefined,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+
+        setToolkitHandoff({
+          target: 'grade',
+          blob,
+          fileName: `${photo.title || 'atlas-frame'}.webp`,
+          sourceLabel: '旅图暗房',
+          place: photo.title,
+          caption: photo.caption,
+          takenAt: photo.takenAt,
+          exifSummary: exifSummary || undefined,
+          createdAt: Date.now(),
+        });
+        setDarkroomIndex(null);
+        onNavigate('/toolkit?tool=grade');
+      } catch (err) {
+        setGradeError(err instanceof Error ? err.message : '无法传入调色工坊');
+      } finally {
+        setGradeBusyId(null);
+      }
+    },
+    [onNavigate],
+  );
+
+  const activeStop = stops[clampedStopIndex] ?? null;
+
+  const mobileExpanded = isMobile && drawerOpen;
 
   return (
-    <div className="relative overflow-x-clip">
-      <CelestialFieldBackdrop variant="subtle-header" />
-      <div className={isMobile && drawerOpen ? 'relative z-10 mx-auto max-w-[1440px] px-3 py-2' : 'relative z-10 mx-auto max-w-[1440px] px-3 py-4 sm:px-6 sm:py-6'}>
-      {/* Compact Atlas header & journey switcher */}
-      <div className={isMobile && drawerOpen ? 'mb-2 flex flex-wrap items-center justify-between gap-2' : 'mb-4 flex flex-wrap items-end justify-between gap-3'}>
+    <div className={mobileExpanded ? 'mx-auto max-w-[1380px] px-3 pt-2 pb-10' : 'mx-auto max-w-[1380px] px-4 pt-3.5 pb-16 sm:px-6 sm:pt-6 lg:px-8'}>
+      {/* Masthead · Earth Orbit */}
+      <header
+        className={
+          mobileExpanded
+            ? 'mb-2 flex items-center justify-between gap-2 border-b border-hairline pb-2'
+            : 'mb-3 flex flex-wrap items-end justify-between gap-2.5 border-b border-hairline pb-3 sm:mb-5 sm:gap-4 sm:pb-4'
+        }
+      >
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h1
-              tabIndex={-1}
-              className={
-                isMobile && drawerOpen
-                  ? 'display-h1 truncate text-[20px] text-ink'
-                  : 'display-h1 break-words text-[26px] text-ink sm:text-[32px]'
-              }
-            >
-              {activeJourney ? activeJourney.title : '旅图'}
+          {!mobileExpanded && (
+            <p className="m-0 text-[12px] tracking-[0.06em] text-ink-muted">
+              地球轨道 · Earth · 1.00 AU
+            </p>
+          )}
+          <div className="mt-0.5 flex flex-wrap items-baseline gap-2.5">
+            <h1 className={mobileExpanded ? 'display-h1 m-0 text-[20px] text-ink' : 'display-h1 m-0 text-ink'}>
+              旅图志
             </h1>
-            {isSharedPrivateView && (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-postmark/35 bg-paper px-2.5 py-0.5 text-[11.5px] font-medium text-postmark">
-                <Lock className="h-3 w-3" aria-hidden="true" />
-                <span>同行私密阅览</span>
+            {demoActive && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-postmark/35 bg-surface px-2.5 py-0.5 text-[11.5px] font-medium text-postmark">
+                <Sparkles className="h-3 w-3" aria-hidden="true" />
+                <span>漫游示例（只读）</span>
               </span>
             )}
           </div>
-          {!(isMobile && drawerOpen) && activeJourney?.subtitle && (
-            <p className="mt-1 mb-0 max-w-[680px] break-words text-[14px] text-ink-muted">
-              {activeJourney.subtitle}
+          {!mobileExpanded && (
+            <p className="mt-1.5 mb-0 hidden max-w-[60ch] text-[14px] text-ink-muted sm:block">
+              以经纬为经、光影为注，串联沿途停驻、山地起伏与每一帧拍摄当刻。
             </p>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {journeys.length > 1 && (
-            <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="切换公开旅程">
-              {journeys.map((j) => {
-                const selected = j.id === activeJourney?.id;
-                return (
-                  <button
-                    key={j.id}
-                    type="button"
-                    role="tab"
-                    onClick={() => handleSelectJourney(j.id)}
-                    aria-selected={selected}
-                    className={[
-                      'min-h-[36px] rounded-full px-3.5 text-[13px] transition-colors',
-                      selected
-                        ? 'bg-cta-bg font-medium text-cta-text'
-                        : 'bg-surface text-ink-muted hover:bg-surface-hover hover:text-ink',
-                    ].join(' ')}
-                  >
-                    {j.title}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+        {/* Action Cluster */}
+        {journeys.length > 0 && !mobileExpanded && (
+          <div className="flex flex-wrap items-center gap-2">
+            {demoActive && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewDemo(false);
+                  setOverviewOpen(false);
+                  setOverviewMapMode(false);
+                }}
+                className="pill-cta-secondary min-h-[34px] px-3 text-[12px]"
+              >
+                退出示例
+              </button>
+            )}
 
-          {journeys.length > 0 && !(isMobile && drawerOpen) && (
             <button
               type="button"
-              onClick={() => setFootprintsToggle(!showFootprints)}
-              aria-expanded={showFootprints}
+              onClick={() => {
+                setOverviewOpen((prev) => {
+                  const next = !prev;
+                  if (!next) setOverviewMapMode(false);
+                  return next;
+                });
+              }}
+              aria-expanded={overviewOpen}
               aria-controls="atlas-footprints-overview"
               className={[
-                'inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-[13px] transition-colors',
-                showFootprints
-                  ? 'border-hairline-strong bg-paper text-ink'
-                  : 'border-hairline bg-surface text-ink-muted hover:bg-surface-hover hover:text-ink',
+                'inline-flex min-h-[34px] items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors',
+                overviewOpen
+                  ? 'border-accent/55 bg-surface text-ink'
+                  : 'border-hairline bg-paper text-ink-muted hover:border-hairline-strong hover:text-ink',
               ].join(' ')}
             >
-              <Route className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
-              <span>足迹总览</span>
+              <Globe2 className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
+              <span>全局足迹</span>
             </button>
-          )}
 
-          {stops.length > 0 && activeJourney && (
-            <div className="flex flex-wrap items-center gap-2">
-              {!(isMobile && drawerOpen) && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const safeName = (activeJourney.title || activeJourney.id).replace(/[\\/:*?"<>|]/g, '_');
-                      downloadTextFile(
-                        `${safeName}.gpx`,
-                        buildJourneyGpx(activeJourney),
-                        'application/gpx+xml;charset=utf-8',
-                      );
-                    }}
-                    title="导出 GPX 1.1 轨迹文件"
-                    className="inline-flex min-h-[36px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12.5px] text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>GPX</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const safeName = (activeJourney.title || activeJourney.id).replace(/[\\/:*?"<>|]/g, '_');
-                      downloadTextFile(
-                        `${safeName}.geojson`,
-                        buildJourneyGeoJson(activeJourney),
-                        'application/geo+json;charset=utf-8',
-                      );
-                    }}
-                    title="导出 GeoJSON 路线集合"
-                    className="inline-flex min-h-[36px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12.5px] text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>GeoJSON</span>
-                  </button>
-                </>
-              )}
+            {darkroomPhotos.length > 0 && (
               <button
                 type="button"
-                disabled={stops.length <= 1}
-                onClick={() => {
-                  if (!playing && stops.length > 1) {
-                    if (clampedStopIndex >= stops.length - 1) setActiveStopIndex(0);
-                    setPlaying(true);
-                  }
+                onClick={(event) => {
+                  darkroomReturnFocusRef.current = event.currentTarget;
+                  const activePhotoIdx =
+                    activeStop?.mediaIds[0] !== undefined
+                      ? (photoIndexByMediaId.get(activeStop.mediaIds[0]) ?? 0)
+                      : 0;
+                  setGradeError('');
+                  setDarkroomIndex(activePhotoIdx);
                 }}
-                aria-pressed={playing}
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[13px] font-medium text-cta-text transition-opacity hover:opacity-90 disabled:opacity-45"
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
               >
-                <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>沿途回放</span>
+                <Images className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                <span>暗房影集</span>
+                <span className="tabular-nums-mono text-[11px]">{darkroomPhotos.length}</span>
               </button>
-              {playing && (
+            )}
+
+            {activeJourney && (
+              <>
                 <button
                   type="button"
-                  onClick={stopPlayback}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-surface px-3.5 text-[13px] font-medium text-ink transition-colors hover:bg-surface-hover"
+                  onClick={() =>
+                    downloadTextFile(
+                      `${activeJourney.title || 'journey'}.gpx`,
+                      buildJourneyGpx(activeJourney),
+                      'application/gpx+xml;charset=utf-8',
+                    )
+                  }
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
                 >
-                  <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>暂停</span>
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>GPX</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadTextFile(
+                      `${activeJourney.title || 'journey'}.geojson`,
+                      buildJourneyGeoJson(activeJourney),
+                      'application/geo+json;charset=utf-8',
+                    )
+                  }
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
+                >
+                  <Route className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>GeoJSON</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </header>
+
+      {error && (
+        <div
+          role="alert"
+          className="mb-4 rounded-[18px] border border-postmark/40 bg-surface px-4 py-3 text-[13.5px] text-postmark"
+        >
+          {error}
+        </div>
+      )}
+
+      {/* Loading skeleton */}
+      {loading && journeys.length === 0 ? (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1.58fr)_minmax(0,1fr)]">
+          <div className="h-[440px] rounded-[24px] bg-surface" />
+          <div className="space-y-4">
+            <div className="h-44 rounded-[24px] bg-surface" />
+            <div className="h-44 rounded-[24px] bg-surface" />
+          </div>
+        </div>
+      ) : journeys.length === 0 ? (
+        /* Compliant calm empty state WITH persistent AtlasMap canvas AND non-persistent read-only demo toggle */
+        <div className="space-y-5">
+          <section className="rounded-[24px] border border-hairline bg-surface/90 p-6 sm:p-8">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="max-w-[54ch]">
+                <p className="m-0 text-[12px] tracking-[0.04em] text-postmark">行迹尚待落笔</p>
+                <h2 className="mt-1 mb-0 text-[20px] font-medium tracking-[-0.02em] text-ink">
+                  暂无公开旅图
+                </h2>
+                <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
+                  当前展馆尚未发布公开的旅途坐标，你可以随时在后台开启新旅程并上传沿途影像，也可以先漫游一组内置高山秋色样例。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewDemo(true);
+                    setActiveJourneyId(DEMO_JOURNEY_ID);
+                    setActiveStopIndex(0);
+                  }}
+                  className="pill-cta-primary"
+                >
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  <span>漫游山海样例</span>
+                </button>
+                <a
+                  href="/gallery"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onNavigate('/gallery');
+                  }}
+                  className="pill-cta-secondary no-underline"
+                >
+                  前往暗房影集
+                </a>
+              </div>
+            </div>
+          </section>
+
+          <div className="h-[340px] w-full sm:h-[440px]">
+            <Suspense fallback={<div className="h-full w-full rounded-[24px] bg-surface" />}>
+              <LazyAtlasMap
+                stops={[]}
+                activeStopIndex={0}
+                theme={theme}
+                onSelectStop={() => {}}
+                onManualInteract={() => {}}
+              />
+            </Suspense>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Optional Global Footprints Overview */}
+          {overviewOpen && (
+            <AtlasFootprintsOverview
+              journeys={journeys}
+              mediaById={mediaById}
+              activeJourneyId={activeJourney?.id ?? ''}
+              overviewMapMode={overviewMapMode}
+              stats={footprintsStats}
+              onSelectJourney={(id) => {
+                handleSelectJourney(id);
+              }}
+              onToggleOverviewMapMode={() => {
+                setPlaying(false);
+                setOverviewMapMode((prev) => !prev);
+              }}
+            />
+          )}
+
+          {/* Single-Row Accessible Journey Switcher with Scroll-Edge Fade + Roving Arrow Nav */}
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div
+              ref={tabScrollerRef}
+              role="tablist"
+              aria-label="切换旅程路线"
+              data-scrollable={tabScrollState.scrollable ? 'true' : 'false'}
+              data-fade-start={tabScrollState.fadeStart ? 'true' : 'false'}
+              data-fade-end={tabScrollState.fadeEnd ? 'true' : 'false'}
+              onKeyDown={handleTabKeyDown}
+              className="atlas-tablist-scroller flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-hairline pb-0.5"
+            >
+              <span ref={tabStartSentinelRef} className="inline-block h-1 w-px shrink-0" aria-hidden="true" />
+              {journeys.map((journey) => {
+                const selected = journey.id === activeJourney?.id;
+                return (
+                  <button
+                    key={journey.id}
+                    ref={(el) => {
+                      if (el) tabButtonRefs.current.set(journey.id, el);
+                      else tabButtonRefs.current.delete(journey.id);
+                    }}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    tabIndex={selected ? 0 : -1}
+                    onClick={() => handleSelectJourney(journey.id)}
+                    className={[
+                      'inline-flex shrink-0 items-center gap-2 border-b-2 px-3.5 py-2.5 text-[13.5px] whitespace-nowrap transition-colors',
+                      selected
+                        ? 'border-accent font-medium text-ink'
+                        : 'border-transparent text-ink-muted hover:text-ink',
+                    ].join(' ')}
+                  >
+                    <span>{journey.title}</span>
+                    <span className="tabular-nums-mono rounded-full bg-surface px-1.5 py-0.5 text-[10.5px] text-ink-muted">
+                      {journey.stops.length}
+                    </span>
+                  </button>
+                );
+              })}
+              <span ref={tabEndSentinelRef} className="inline-block h-1 w-px shrink-0" aria-hidden="true" />
+            </div>
+
+            {!isMobile && (
+              <button
+                type="button"
+                onClick={handleToggleTheater}
+                className="inline-flex min-h-[32px] shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
+              >
+                <Layers className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                <span>{mapMode === 'theater' ? '返回分栏手记' : '全幅地图剧场'}</span>
+              </button>
+            )}
+          </div>
+
+          {/* Active Journey Summary Strip & Filter Bar */}
+          {activeJourney && !mobileExpanded && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-[20px] border border-hairline bg-surface/75 px-3.5 py-2.5 sm:mb-4 sm:px-4 sm:py-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  {activeJourney.subtitle && (
+                    <span className="font-editorial-serif text-[14px] text-ink">
+                      {activeJourney.subtitle}
+                    </span>
+                  )}
+                  <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                    {activeJourneyDateRange || '未标注日期'} · {stops.length} 站
+                    {activeJourneyDistanceKm > 0
+                      ? ` · ${activeJourneyDistanceKm.toLocaleString('en-US')} km`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+
+              {(journeyRegions.length >= 2 || stops.length >= 4) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {journeyRegions.length >= 2 && (
+                    <div className="flex flex-wrap items-center gap-1" role="group" aria-label="按地域筛选站点">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedRegion(null)}
+                        className={[
+                          'rounded-full border px-2.5 py-1 text-[11.5px] transition-colors',
+                          selectedRegion === null
+                            ? 'border-accent/55 bg-paper font-medium text-ink'
+                            : 'border-hairline bg-transparent text-ink-muted hover:text-ink',
+                        ].join(' ')}
+                      >
+                        全部地域
+                      </button>
+                      {journeyRegions.slice(0, 5).map((r) => (
+                        <button
+                          key={r.name}
+                          type="button"
+                          onClick={() => setSelectedRegion((prev) => (prev === r.name ? null : r.name))}
+                          className={[
+                            'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors',
+                            selectedRegion === r.name
+                              ? 'border-accent/55 bg-paper font-medium text-ink'
+                              : 'border-hairline bg-transparent text-ink-muted hover:text-ink',
+                          ].join(' ')}
+                        >
+                          <MapPin className="h-3 w-3 text-postmark" aria-hidden="true" />
+                          <span>{r.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {stops.length >= 4 && (
+                    <label className="relative inline-flex items-center">
+                      <Search
+                        className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-muted"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={filterQuery}
+                        onChange={(e) => setFilterQuery(e.target.value)}
+                        placeholder="搜索站点或手记…"
+                        aria-label="筛选本站旅程卡片"
+                        className="h-8 w-[158px] rounded-full border border-hairline bg-paper pr-7 pl-7 text-[12px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none sm:w-[186px]"
+                      />
+                      {filterQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setFilterQuery('')}
+                          aria-label="清除搜索"
+                          className="absolute right-2 inline-flex h-5 w-5 items-center justify-center rounded-full text-ink-muted hover:text-ink"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      )}
+                    </label>
+                  )}
+                </div>
               )}
             </div>
           )}
-        </div>
-      </div>
 
-      {/* Collapsible Footprints Overview Bar */}
-      {journeys.length > 0 && showFootprints && !(isMobile && drawerOpen) && (
-        <div
-          id="atlas-footprints-overview"
-          aria-label="足迹总览"
-          className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-2 rounded-[18px] border border-hairline bg-surface/85 px-4 py-2.5 text-[12.5px] text-ink-muted"
-        >
-          <span className="font-medium text-ink">足迹总览</span>
-          <span className="inline-flex items-baseline gap-1.5">
-            <span>旅程</span>
-            <strong className="tabular-nums-mono font-medium text-ink">
-              {footprints.journeyCount}
-            </strong>
-          </span>
-          <span className="inline-flex items-baseline gap-1.5">
-            <span>停驻</span>
-            <strong className="tabular-nums-mono font-medium text-ink">
-              {footprints.stopCount}
-            </strong>
-          </span>
-          <span className="inline-flex items-baseline gap-1.5">
-            <span>影像</span>
-            <strong className="tabular-nums-mono font-medium text-ink">
-              {footprints.photoCount}
-            </strong>
-          </span>
-          <span className="inline-flex items-baseline gap-1.5">
-            <span>累计航迹</span>
-            <strong className="tabular-nums-mono font-medium text-ink">
-              {footprints.distanceKm.toLocaleString('en-US')} km
-            </strong>
-          </span>
-          <span className="inline-flex items-baseline gap-1.5">
-            <span>纬度跨度</span>
-            <strong className="tabular-nums-mono font-medium text-ink">
-              {footprints.latSpan}
-            </strong>
-          </span>
-        </div>
-      )}
-
-      {/* Progress bar & active stop indicator */}
-      {stops.length > 0 && (
-        <div className={isMobile && drawerOpen ? 'mb-2 flex items-center gap-3' : 'mb-4 flex items-center gap-3'}>
-          <div
-            aria-label="路线进度"
-            className="h-1 flex-1 overflow-hidden rounded-full bg-surface"
-          >
-            <div
-              className="h-full rounded-full bg-accent transition-[width] duration-300"
-              style={{ width: `${progressRatio}%` }}
-            />
-          </div>
-          <span className="tabular-nums-mono shrink-0 text-[12px] text-ink-muted">
-            第 {clampedStopIndex + 1} / {stops.length} 站
-          </span>
-        </div>
-      )}
-
-      {/* Asymmetric Split: ~62% Map left, ~38% Journal Cards right on desktop; Map top + Drawer bottom on mobile */}
-      <div className={isMobile && drawerOpen ? 'grid grid-cols-1 gap-2 lg:grid-cols-[minmax(0,62fr)_minmax(0,38fr)]' : 'grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,62fr)_minmax(0,38fr)]'}>
-        {/* Left: 2.5D Interactive Map */}
-        <div
-          className={
-            isMobile
-              ? drawerOpen
-                ? 'h-[164px] min-h-[164px] overflow-hidden rounded-[24px]'
-                : 'h-[360px] min-h-[360px] overflow-hidden rounded-[24px]'
-              : 'h-[44vh] min-h-[260px] overflow-hidden rounded-[24px] lg:sticky lg:top-[76px] lg:h-[calc(100dvh-140px)]'
-          }
-        >
-          <Suspense
-            fallback={
-              <div className="flex h-full min-h-[260px] items-center justify-center rounded-[24px] bg-surface text-[14px] text-ink-muted">
-                正在铺开地图轮廓……
-              </div>
-            }
-          >
-            <AtlasMap
+          {/* Desktop Timeline Playback Scrubber (Top / Main Workspace Control) */}
+          {!isMobile && (
+            <AtlasTimelineBar
               stops={stops}
               activeStopIndex={clampedStopIndex}
-              theme={resolved}
-              onSelectStop={(idx) => {
-                stopPlayback();
-                setActiveStopIndex(idx);
-              }}
-              onManualInteract={stopPlayback}
+              playing={playing}
+              speed={playbackSpeed}
+              showStationPills
+              onSelectStop={handleSelectStop}
+              onStartPlayback={handleStartPlayback}
+              onStopPlayback={handleStopPlayback}
+              onCycleSpeed={handleCycleSpeed}
             />
-          </Suspense>
-        </div>
-
-        {/* Right / Bottom Drawer: Mounted Bone-White Journal Cards */}
-        <div className="min-w-0">
-          {isMobile && stops.length > 0 && (
-            <div className="mb-3 flex items-center justify-between rounded-[16px] bg-surface px-4 py-2.5">
-              <span className="text-[13px] font-medium text-ink">
-                第 {clampedStopIndex + 1} / {stops.length} 站 · {stops[clampedStopIndex]?.name}
-              </span>
-              <button
-                type="button"
-                onClick={() => setDrawerOpen((prev) => !prev)}
-                aria-expanded={drawerOpen}
-                className="inline-flex min-h-[34px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12.5px] font-medium text-cta-text"
-              >
-                <span>{drawerOpen ? '收起手记' : '展开手记'}</span>
-                {drawerOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                ) : (
-                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-              </button>
-            </div>
           )}
 
-          {loading ? (
-            <div className="rounded-[24px] bg-surface p-8 text-[14px] text-ink-muted">
-              正在读取旅途手记……
+          {/* Main Interactive Split Workspace (61% Map + 39% Journal Rail on Desktop; Map + Collapsible Drawer on Mobile) */}
+          <div
+            className={
+              isMobile
+                ? 'flex flex-col gap-3'
+                : mapMode === 'theater'
+                  ? 'grid grid-cols-1 gap-5'
+                  : 'grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1.58fr)_minmax(0,1fr)]'
+            }
+          >
+            {/* Map Pane */}
+            <div
+              className={
+                isMobile
+                  ? drawerOpen
+                    ? 'h-[164px] w-full'
+                    : 'h-[280px] w-full'
+                  : mapMode === 'theater'
+                    ? 'h-[calc(100vh-220px)] min-h-[520px] max-h-[760px] w-full'
+                    : 'lg:sticky lg:top-[84px] h-[calc(100vh-195px)] min-h-[480px] max-h-[720px] w-full'
+              }
+            >
+              <Suspense fallback={<div className="h-full w-full rounded-[24px] bg-surface" />}>
+                <LazyAtlasMap
+                  stops={stops}
+                  activeStopIndex={clampedStopIndex}
+                  theme={theme}
+                  onSelectStop={handleSelectStop}
+                  onManualInteract={handleManualInteract}
+                  allJourneys={journeys}
+                  activeJourneyId={activeJourney?.id}
+                  overviewMode={overviewMapMode}
+                  playing={playing}
+                  mediaById={mediaByIdRecord}
+                  shareToken={shareToken}
+                  onSelectJourney={handleSelectJourney}
+                  mapMode={mapMode}
+                  onToggleTheater={!isMobile ? handleToggleTheater : undefined}
+                />
+              </Suspense>
             </div>
-          ) : loadError ? (
-            <div className="rounded-[24px] border border-hairline bg-surface p-8">
-              <p className="m-0 text-[15px] font-medium text-ink">旅图暂时无法加载</p>
-              <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
-                {loadError}
-              </p>
-              <button
-                type="button"
-                onClick={() => void loadLibrary(true)}
-                className="mt-4 inline-flex min-h-[36px] items-center rounded-full bg-cta-bg px-4 text-[13px] font-medium text-cta-text transition-opacity hover:opacity-90"
-              >
-                重新加载
-              </button>
-            </div>
-          ) : stops.length === 0 ? (
-            <div className="rounded-[24px] border border-hairline bg-surface p-8">
-              <p className="m-0 text-[15px] font-medium text-ink">暂无公开旅图。</p>
-              <p className="font-editorial-serif mt-2.5 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
-                沿途胶片与轨迹尚在安静整理之中。你可以先去观星台望一眼今夜天穹，或移步整理台编排第一段山海路线。
-              </p>
-              <div className="mt-5 flex flex-wrap items-center gap-2.5">
-                <a
-                  href="/observatory"
-                  onClick={(event) => {
-                    event.preventDefault();
-                    navigate('/observatory');
-                  }}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-paper px-4 text-[13px] font-medium text-ink no-underline transition-colors hover:bg-surface-hover"
-                >
-                  <Compass className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                  <span>前往观星台</span>
-                </a>
-                <a
-                  href="/admin"
-                  onClick={(event) => {
-                    event.preventDefault();
-                    navigate('/admin');
-                  }}
-                  className="inline-flex min-h-[36px] items-center rounded-full border border-hairline bg-page/60 px-4 text-[13px] text-ink-muted no-underline transition-colors hover:bg-surface-hover hover:text-ink"
-                >
-                  前往整理台
-                </a>
-              </div>
-            </div>
-          ) : (
-            <div className={isMobile && drawerOpen ? 'space-y-1.5' : 'space-y-4'}>
-              {stops.map((stop, index) => {
-                const isActive = index === clampedStopIndex;
-                const hideOnCollapsedMobile = isMobile && !drawerOpen && !isActive;
-                const primaryMedia = stop.mediaIds.map((mid) => mediaById.get(mid)).find(Boolean);
-                const exifText = formatExifSummary(primaryMedia);
-                const skyHref = buildObservatoryHref(stop, primaryMedia);
-                const twilightHref = buildTwilightHref(stop, primaryMedia);
-                const prevStop = index > 0 ? stops[index - 1] : null;
-                const segmentKm =
-                  prevStop &&
-                  Number.isFinite(prevStop.lat) &&
-                  Number.isFinite(prevStop.lng) &&
-                  Number.isFinite(stop.lat) &&
-                  Number.isFinite(stop.lng)
-                    ? Math.round(haversineKm(prevStop.lat, prevStop.lng, stop.lat, stop.lng))
-                    : 0;
-                const displayDate = formatDay(primaryMedia?.takenAt || stop.date);
-                const compactMobile = isMobile && drawerOpen;
 
-                const noteExpanded = Boolean(expandedNotes[stop.id]);
-                const isLongNote = Boolean(stop.note && stop.note.length > 56);
-
-                return (
-                  <article
-                    key={stop.id}
-                    ref={(node) => {
-                      stopCardRefs.current[stop.id] = node;
-                    }}
-                    hidden={hideOnCollapsedMobile}
-                    aria-hidden={hideOnCollapsedMobile || undefined}
-                    aria-current={isActive ? 'step' : undefined}
-                    onClick={() => {
-                      stopPlayback();
-                      setActiveStopIndex(index);
-                    }}
-                    className={[
-                      'cursor-pointer rounded-[24px]',
-                      compactMobile ? 'p-2.5' : 'p-5 sm:p-6',
-                      isActive ? 'bg-paper ring-1 ring-accent/40' : 'bg-paper',
-                    ].join(' ')}
+            {/* Mobile compact Drawer toggle + Timeline playback strip */}
+            {isMobile && (
+              <div>
+                {stops.length > 1 && (
+                  <button
+                    type="button"
+                    aria-expanded={drawerOpen}
+                    onClick={() => setDrawerOpen((prev) => !prev)}
+                    className="mb-2 flex w-full items-center justify-between rounded-[16px] border border-hairline bg-surface px-4 py-2 text-[13px] font-medium text-ink"
                   >
-                    <div className={stop.mediaIds.length > 0 ? 'flex items-start justify-between gap-3' : ''}>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0 text-left">
-                            <h2
-                              className={
-                                compactMobile
-                                  ? 'm-0 truncate text-[15px] font-medium text-ink'
-                                  : 'm-0 text-[18px] font-medium text-ink'
-                              }
-                            >
-                              {stop.name}
-                            </h2>
-                            {stop.region && !compactMobile && (
-                              <span className="mt-0.5 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-muted">
-                                <span>{stop.region}</span>
-                                {segmentKm > 0 && (
-                                  <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2 py-0 text-[11px] text-postmark">
-                                    距上一站 +{segmentKm.toLocaleString('en-US')} km
-                                  </span>
-                                )}
-                              </span>
-                            )}
-                            {!stop.region && !compactMobile && segmentKm > 0 && (
-                              <span className="tabular-nums-mono mt-1 inline-block rounded-full border border-hairline bg-surface px-2 py-0 text-[11px] text-postmark">
-                                距上一站 +{segmentKm.toLocaleString('en-US')} km
-                              </span>
-                            )}
-                          </div>
+                    <span>
+                      {drawerOpen
+                        ? `收起手记（共 ${stops.length} 站）`
+                        : `展开手记（第 ${clampedStopIndex + 1} / ${stops.length} 站）`}
+                    </span>
+                    {drawerOpen ? (
+                      <ChevronDown className="h-4 w-4 text-ink-muted" aria-hidden="true" />
+                    ) : (
+                      <ChevronUp className="h-4 w-4 text-ink-muted" aria-hidden="true" />
+                    )}
+                  </button>
+                )}
 
-                          {displayDate && (
-                            <span
-                              aria-label={`邮戳日期 ${displayDate}`}
-                              className={
-                                compactMobile
-                                  ? 'tabular-nums-mono inline-flex h-6 shrink-0 items-center justify-center rounded-full border border-postmark px-2 text-center text-[10px] font-medium text-postmark'
-                                  : 'tabular-nums-mono inline-flex h-16 w-16 shrink-0 items-center justify-center rounded-full border border-postmark px-1 text-center text-[9.5px] leading-tight font-medium tracking-tight text-postmark'
-                              }
-                            >
-                              {displayDate}
-                            </span>
-                          )}
-                        </div>
+                <AtlasTimelineBar
+                  stops={stops}
+                  activeStopIndex={clampedStopIndex}
+                  playing={playing}
+                  speed={playbackSpeed}
+                  compact
+                  showStationPills={!mobileExpanded}
+                  onSelectStop={handleSelectStop}
+                  onStartPlayback={handleStartPlayback}
+                  onStopPlayback={handleStopPlayback}
+                  onCycleSpeed={handleCycleSpeed}
+                />
+              </div>
+            )}
 
-                        {stop.note && (
-                          <div>
-                            <p
-                              className={[
-                                'font-editorial-serif mb-0 break-words leading-relaxed text-ink',
-                                compactMobile
-                                  ? 'mt-1 line-clamp-1 text-[12.5px]'
-                                  : noteExpanded
-                                    ? 'mt-3 text-[14.5px]'
-                                    : 'mt-3 line-clamp-2 text-[14.5px]',
-                              ].join(' ')}
-                            >
-                              {stop.note}
-                            </p>
-                            {!compactMobile && isLongNote && (
-                              <button
-                                type="button"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  setExpandedNotes((prev) => ({
-                                    ...prev,
-                                    [stop.id]: !prev[stop.id],
-                                  }));
-                                }}
-                                className="mt-1 inline-flex items-center text-[12px] font-medium text-accent hover:underline"
-                              >
-                                {noteExpanded ? '收起全文' : '展开全文'}
-                              </button>
-                            )}
-                          </div>
-                        )}
+            {/* Journal Story Rail */}
+            <div
+              role="region"
+              aria-label="沿途手记卡片"
+              className={
+                mobileExpanded
+                  ? 'space-y-1.5'
+                  : mapMode === 'theater' && !isMobile
+                    ? 'grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3'
+                    : 'space-y-4'
+              }
+            >
+              {filteredStopEntries.length === 0 ? (
+                <div className="rounded-[24px] border border-hairline bg-surface p-6 text-center">
+                  <p className="m-0 text-[14px] text-ink-muted">没有找到符合当前筛选条件的停驻站点。</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedRegion(null);
+                      setFilterQuery('');
+                    }}
+                    className="pill-cta-secondary mt-3"
+                  >
+                    清除筛选条件
+                  </button>
+                </div>
+              ) : (
+                filteredStopEntries.map(({ stop, index }) => {
+                  const isActive = index === clampedStopIndex;
+                  const hideOnCollapsedMobile = isMobile && !drawerOpen && !isActive;
+                  const compactMobile = isMobile;
+                  const prevStop = index > 0 ? stops[index - 1] : undefined;
+                  const segmentKm =
+                    prevStop &&
+                    isValidCoord(prevStop.lat, prevStop.lng) &&
+                    isValidCoord(stop.lat, stop.lng)
+                      ? Math.round(haversineKm(prevStop, stop))
+                      : 0;
 
-                        <div
-                          className={[
-                            'flex flex-wrap items-center justify-between gap-2 border-t border-hairline',
-                            compactMobile ? 'mt-1.5 pt-1.5' : 'mt-3 pt-2.5',
-                          ].join(' ')}
-                        >
-                          <div
-                            className={[
-                              'tabular-nums-mono flex min-w-0 flex-wrap items-center gap-2 text-ink-muted',
-                              compactMobile ? 'max-w-[200px] truncate text-[10.5px]' : 'text-[12px]',
-                            ].join(' ')}
-                          >
-                            {exifText && <span className={compactMobile ? 'truncate' : ''}>{exifText}</span>}
-                            {Number.isFinite(stop.lat) && Number.isFinite(stop.lng) && !compactMobile && (
-                              <span>
-                                {Math.abs(stop.lat).toFixed(4)}° {stop.lat >= 0 ? 'N' : 'S'} /{' '}
-                                {Math.abs(stop.lng).toFixed(4)}° {stop.lng >= 0 ? 'E' : 'W'}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {skyHref && (
-                              <a
-                                href={skyHref}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  event.preventDefault();
-                                  navigate(skyHref);
-                                }}
-                                className={[
-                                  'inline-flex items-center gap-1 rounded-full bg-surface font-medium text-accent no-underline transition-colors hover:bg-surface-hover',
-                                  compactMobile ? 'min-h-[26px] px-2.5 text-[11px]' : 'min-h-[32px] gap-1.5 px-3 text-[12px]',
-                                ].join(' ')}
-                              >
-                                <Compass className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>当夜星空</span>
-                              </a>
-                            )}
-                            {!compactMobile && twilightHref && (
-                              <a
-                                href={twilightHref}
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  event.preventDefault();
-                                  navigate(twilightHref);
-                                }}
-                                className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[12px] text-ink-muted no-underline transition-colors hover:bg-surface-hover hover:text-ink"
-                              >
-                                <Sunrise className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
-                                <span>晨昏罗盘</span>
-                              </a>
-                            )}
-                            {!compactMobile && activeJourney && (
-                              <button
-                                type="button"
-                                onClick={async (event) => {
-                                  event.stopPropagation();
-                                  const url = `${window.location.origin}/atlas?journey=${encodeURIComponent(activeJourney.id)}&stop=${encodeURIComponent(stop.id)}`;
-                                  try {
-                                    await navigator.clipboard?.writeText(url);
-                                    setCopiedStopId(stop.id);
-                                    window.setTimeout(() => setCopiedStopId((cur) => (cur === stop.id ? null : cur)), 1800);
-                                  } catch {
-                                    // Ignore clipboard failure
-                                  }
-                                }}
-                                className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[12px] text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink"
-                              >
-                                {copiedStopId === stop.id ? (
-                                  <Check className="h-3 w-3 text-accent" aria-hidden="true" />
-                                ) : (
-                                  <Link2 className="h-3 w-3" aria-hidden="true" />
-                                )}
-                                <span>{copiedStopId === stop.id ? '已复制' : '复制链接'}</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {stop.mediaIds.length > 0 && (
-                        <div className={compactMobile ? 'w-[72px] shrink-0 space-y-1' : 'w-[144px] shrink-0 space-y-2 sm:w-[164px]'}>
-                          {stop.mediaIds.map((mediaId) => {
-                            const media = mediaById.get(mediaId);
-                            if (!media) return null;
-                            const photoIdx = photoIndexByMediaId.get(media.id) ?? 0;
-                            const imgSrc = withShareParam(
-                              media.thumbnail || `/api/files/${media.id}?variant=thumbnail`,
-                              shareToken,
-                            );
-                            return (
-                              <button
-                                key={media.id}
-                                type="button"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  stopPlayback();
-                                  setReturnFocusEl(event.currentTarget);
-                                  setDarkroomIndex(photoIdx);
-                                }}
-                                aria-label="在暗房查看摄影原件"
-                                className="flex w-full justify-center overflow-hidden rounded-[12px] bg-paper p-1 text-left transition-opacity hover:opacity-95"
-                              >
-                                <img
-                                  src={imgSrc}
-                                  alt={media.caption || stop.name}
-                                  loading="lazy"
-                                  className={
-                                    compactMobile
-                                      ? 'block h-auto max-h-[48px] w-auto max-w-full rounded-[8px]'
-                                      : 'block h-auto w-auto max-w-full rounded-[8px]'
-                                  }
-                                />
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
+                  return (
+                    <AtlasStopCard
+                      key={stop.id}
+                      stop={stop}
+                      index={index}
+                      isActive={isActive}
+                      hideOnCollapsedMobile={hideOnCollapsedMobile}
+                      compactMobile={compactMobile}
+                      segmentKm={segmentKm}
+                      shareToken={shareToken}
+                      journeyId={activeJourney?.id ?? ''}
+                      mediaById={mediaById}
+                      photoIndexByMediaId={photoIndexByMediaId}
+                      copiedStopId={copiedStopId}
+                      exportingPostcardStopId={exportingPostcardStopId}
+                      cardRef={(el) => {
+                        if (el) stopCardRefs.current.set(stop.id, el);
+                        else stopCardRefs.current.delete(stop.id);
+                      }}
+                      onSelectStop={() => handleSelectStop(index)}
+                      onOpenDarkroom={(photoIdx, triggerEl) => {
+                        darkroomReturnFocusRef.current = triggerEl;
+                        setGradeError('');
+                        setDarkroomIndex(photoIdx);
+                      }}
+                      onNavigate={onNavigate}
+                      onCopyLink={(stopId) => void handleCopyLink(stopId)}
+                      onExportPostcard={(s, i, media) => void handleExportPostcard(s, i, media)}
+                    />
+                  );
+                })
+              )}
             </div>
-          )}
-        </div>
-      </div>
+          </div>
+        </>
+      )}
 
+      {/* Darkroom Full-Frame Photo Viewer with Observatory + PhotoGrade + Gallery Handoff */}
       <DarkroomDialog
         photos={darkroomPhotos}
         activeIndex={darkroomIndex}
-        onChangeIndex={(idx) => setDarkroomIndex(idx)}
-        onClose={() => setDarkroomIndex(null)}
-        returnFocusEl={returnFocusEl}
+        onChangeIndex={setDarkroomIndex}
+        onClose={() => {
+          setDarkroomIndex(null);
+          setGradeError('');
+        }}
+        returnFocusEl={darkroomReturnFocusRef.current}
+        renderActions={(photo) => {
+          const stop = stopByMediaId.get(photo.id);
+          const obsHref = buildDarkroomObservatoryHref(photo, stop);
+          const twilightHref = buildDarkroomTwilightHref(photo, stop);
+          const busy = gradeBusyId === photo.id;
+          return (
+            <div className="flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {obsHref && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDarkroomIndex(null);
+                      onNavigate(obsHref);
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-3.5 text-[12px] font-medium text-white transition-colors hover:bg-white/18"
+                  >
+                    <Compass className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>回望当夜星空</span>
+                  </button>
+                )}
+
+                {twilightHref && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDarkroomIndex(null);
+                      onNavigate(twilightHref);
+                    }}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-3.5 text-[12px] font-medium text-white transition-colors hover:bg-white/18"
+                  >
+                    <Sunrise className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>晨昏光影</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleSendToPhotoGrade(photo)}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-white px-3.5 text-[12px] font-medium text-[#131314] transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  <Palette className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{busy ? '正在送入调色工坊…' : '在调色工坊打开'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDarkroomIndex(null);
+                    onNavigate('/gallery');
+                  }}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-white/15 bg-transparent px-3 text-[12px] text-white/80 transition-colors hover:border-white/30 hover:text-white"
+                >
+                  <Images className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>暗房影集</span>
+                </button>
+              </div>
+              {gradeError && (
+                <p role="alert" className="m-0 text-[12px] text-[#f2b8b5]">
+                  {gradeError}
+                </p>
+              )}
+            </div>
+          );
+        }}
       />
-      </div>
     </div>
   );
 }
+
+export default AtlasPage;

@@ -106,7 +106,6 @@
   font-weight: 500;
   text-decoration: none;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
-  transition: top 140ms var(--ease-editorial);
 }
 
 .skip-link:focus-visible {
@@ -1045,4 +1044,81 @@ input.cf-native-switch[type='checkbox']:disabled {
 
 .cf-copy-tip-visible {
   opacity: 1;
+}
+
+/* Atlas horizontal tablist edge-fade scroll-driven enhancement (Chromium scroll() + IO data-attribute fallback) */
+@property --atlas-fade-start {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --atlas-fade-end {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+.atlas-tablist-scroller {
+  scrollbar-width: none;
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black var(--atlas-fade-start, 0px),
+    black calc(100% - var(--atlas-fade-end, 0px)),
+    transparent
+  );
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    black var(--atlas-fade-start, 0px),
+    black calc(100% - var(--atlas-fade-end, 0px)),
+    transparent
+  );
+}
+
+.atlas-tablist-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.atlas-tablist-scroller[data-fade-start='true'] {
+  --atlas-fade-start: 28px;
+}
+
+.atlas-tablist-scroller[data-fade-end='true'] {
+  --atlas-fade-end: 28px;
+}
+
+@supports (animation-timeline: scroll()) {
+  @keyframes atlas-tablist-fade-edges {
+    0% {
+      --atlas-fade-start: 0px;
+      --atlas-fade-end: 28px;
+    }
+    8%,
+    92% {
+      --atlas-fade-start: 28px;
+      --atlas-fade-end: 28px;
+    }
+    100% {
+      --atlas-fade-start: 28px;
+      --atlas-fade-end: 0px;
+    }
+  }
+
+  .atlas-tablist-scroller[data-scrollable='true'] {
+    animation: atlas-tablist-fade-edges linear both;
+    animation-timeline: scroll(self inline);
+  }
+}
+
+/* Atlas journal card container query & active transition polish */
+.atlas-stop-card {
+  container-type: inline-size;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atlas-tablist-scroller[data-scrollable='true'] {
+    animation: none;
+  }
 }
