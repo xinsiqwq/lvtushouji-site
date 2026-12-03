@@ -11,7 +11,7 @@
  */
 	class UnrealBloomPass extends THREE.Pass {
 
-		constructor( resolution, strength, radius, threshold ) {
+		constructor( resolution, strength, radius, threshold, rtType ) {
 
 			super();
 			this.strength = strength !== undefined ? strength : 1;
@@ -22,27 +22,50 @@
 			// create color only once here, reuse it later inside the render function
 			this.clearColor = new THREE.Color( 0, 0, 0 );
 
+			// Use HalfFloatType when supported for true HDR bloom (safe fallback to UnsignedByteType)
+			let targetType = THREE.UnsignedByteType;
+			if ( typeof rtType === 'number' ) {
+
+				targetType = rtType;
+
+			} else if ( rtType && rtType.capabilities ) {
+
+				const gl = rtType.getContext ? rtType.getContext() : null;
+				if ( rtType.capabilities.isWebGL2 && gl && ( gl.getExtension( 'EXT_color_buffer_float' ) || gl.getExtension( 'EXT_color_buffer_half_float' ) ) ) {
+
+					targetType = THREE.HalfFloatType;
+
+				}
+
+			} else if ( rtType && rtType.type !== undefined ) {
+
+				targetType = rtType.type;
+
+			}
+			this.renderTargetType = targetType;
+			const rtParams = { type: targetType };
+
 			// render targets
 			this.renderTargetsHorizontal = [];
 			this.renderTargetsVertical = [];
 			this.nMips = 5;
-			let resx = Math.round( this.resolution.x / 2 );
-			let resy = Math.round( this.resolution.y / 2 );
-			this.renderTargetBright = new THREE.WebGLRenderTarget( resx, resy );
+			let resx = Math.max( 1, Math.round( this.resolution.x / 2 ) );
+			let resy = Math.max( 1, Math.round( this.resolution.y / 2 ) );
+			this.renderTargetBright = new THREE.WebGLRenderTarget( resx, resy, rtParams );
 			this.renderTargetBright.texture.name = 'UnrealBloomPass.bright';
 			this.renderTargetBright.texture.generateMipmaps = false;
 			for ( let i = 0; i < this.nMips; i ++ ) {
 
-				const renderTargetHorizonal = new THREE.WebGLRenderTarget( resx, resy );
+				const renderTargetHorizonal = new THREE.WebGLRenderTarget( resx, resy, rtParams );
 				renderTargetHorizonal.texture.name = 'UnrealBloomPass.h' + i;
 				renderTargetHorizonal.texture.generateMipmaps = false;
 				this.renderTargetsHorizontal.push( renderTargetHorizonal );
-				const renderTargetVertical = new THREE.WebGLRenderTarget( resx, resy );
+				const renderTargetVertical = new THREE.WebGLRenderTarget( resx, resy, rtParams );
 				renderTargetVertical.texture.name = 'UnrealBloomPass.v' + i;
 				renderTargetVertical.texture.generateMipmaps = false;
 				this.renderTargetsVertical.push( renderTargetVertical );
-				resx = Math.round( resx / 2 );
-				resy = Math.round( resy / 2 );
+				resx = Math.max( 1, Math.round( resx / 2 ) );
+				resy = Math.max( 1, Math.round( resy / 2 ) );
 
 			}
 
@@ -63,14 +86,14 @@
 			// Gaussian Blur Materials
 			this.separableBlurMaterials = [];
 			const kernelSizeArray = [ 3, 5, 7, 9, 11 ];
-			resx = Math.round( this.resolution.x / 2 );
-			resy = Math.round( this.resolution.y / 2 );
+			resx = Math.max( 1, Math.round( this.resolution.x / 2 ) );
+			resy = Math.max( 1, Math.round( this.resolution.y / 2 ) );
 			for ( let i = 0; i < this.nMips; i ++ ) {
 
 				this.separableBlurMaterials.push( this.getSeperableBlurMaterial( kernelSizeArray[ i ] ) );
 				this.separableBlurMaterials[ i ].uniforms[ 'texSize' ].value = new THREE.Vector2( resx, resy );
-				resx = Math.round( resx / 2 );
-				resy = Math.round( resy / 2 );
+				resx = Math.max( 1, Math.round( resx / 2 ) );
+				resy = Math.max( 1, Math.round( resy / 2 ) );
 
 			}
 
@@ -140,27 +163,27 @@
 
 			}
 
+			if ( this.materialHighPassFilter ) this.materialHighPassFilter.dispose();
 			this.compositeMaterial.dispose();
 			this.materialCopy.dispose();
 			this.basic.dispose();
 
-			//
-
-			this.fsQuad.dispose();
+			// Keep shared FullScreenQuad geometry intact across composer rebuilds
+			if ( this.fsQuad ) this.fsQuad.material = null;
 
 		}
 		setSize( width, height ) {
 
-			let resx = Math.round( width / 2 );
-			let resy = Math.round( height / 2 );
+			let resx = Math.max( 1, Math.round( width / 2 ) );
+			let resy = Math.max( 1, Math.round( height / 2 ) );
 			this.renderTargetBright.setSize( resx, resy );
 			for ( let i = 0; i < this.nMips; i ++ ) {
 
 				this.renderTargetsHorizontal[ i ].setSize( resx, resy );
 				this.renderTargetsVertical[ i ].setSize( resx, resy );
-				this.separableBlurMaterials[ i ].uniforms[ 'texSize' ].value = new THREE.Vector2( resx, resy );
-				resx = Math.round( resx / 2 );
-				resy = Math.round( resy / 2 );
+				this.separableBlurMaterials[ i ].uniforms[ 'texSize' ].value.set( resx, resy );
+				resx = Math.max( 1, Math.round( resx / 2 ) );
+				resy = Math.max( 1, Math.round( resy / 2 ) );
 
 			}
 

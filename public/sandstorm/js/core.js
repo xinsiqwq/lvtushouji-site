@@ -1,8 +1,8 @@
 'use strict';
 // ======================================================================
-//  core.js —— 常量 / 数学工具 / 设置 / 输入
+//  core.js —— 常量 / 数学工具 / 设置 / 键位映射 / 输入 (Sandstorm v4.0)
 // ======================================================================
-const VERSION = '3.1.0';
+const VERSION = '4.0.0';
 
 const U = 0.0254;                 // 英寸 → 米（沿用经典 FPS 的英制单位制）
 const DEG = Math.PI / 180;
@@ -28,7 +28,7 @@ const PHYS = {
   walkMul: 0.52,
   duckMul: 0.34,
   sprintMul: 1.28,
-  accurateFrac: 0.34,            // 低于最大速度 34% 视为“静止精度”
+  accurateFrac: 0.34,             // 低于最大速度 34% 视为“静止精度”
 };
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
@@ -67,10 +67,82 @@ function escHtml(s) {
     .replace(/'/g, '&#39;');
 }
 
+// 键码友好显示
+function formatKeyCode(code) {
+  if (!code) return '未绑定';
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  const map = {
+    Space: '空格',
+    ControlLeft: 'Ctrl',
+    ControlRight: 'RCtrl',
+    ShiftLeft: 'Shift',
+    ShiftRight: 'RShift',
+    AltLeft: 'Alt',
+    AltRight: 'RAlt',
+    Tab: 'Tab',
+    CapsLock: 'Caps',
+    Backquote: '`',
+    Minus: '-',
+    Equal: '=',
+    BracketLeft: '[',
+    BracketRight: ']',
+    Backslash: '\\',
+    Semicolon: ';',
+    Quote: "'",
+    Comma: ',',
+    Period: '.',
+    Slash: '/',
+    ArrowUp: '↑',
+    ArrowDown: '↓',
+    ArrowLeft: '←',
+    ArrowRight: '→',
+    Mouse0: '鼠标左键',
+    Mouse1: '鼠标中键',
+    Mouse2: '鼠标右键',
+    Mouse3: '鼠标侧键 4',
+    Mouse4: '鼠标侧键 5',
+  };
+  return map[code] || code;
+}
+
 // ======================================================================
 //  设置（localStorage 仅作便利，失败不影响运行）
 // ======================================================================
 const SETTINGS_KEY = 'sandstorm_fps_settings_v1';
+const VALID_MODES = ['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake', 'range'];
+const VALID_DIFFS = ['easy', 'normal', 'hard', 'cosmic'];
+const VALID_COLORBLIND = ['default', 'protanopia', 'deuteranopia', 'tritanopia'];
+const VALID_MUTATORS = ['pistol', 'sniper', 'scout', 'hsonly'];
+
+const DEFAULT_BINDS = {
+  fwd: 'KeyW',
+  back: 'KeyS',
+  left: 'KeyA',
+  right: 'KeyD',
+  jump: 'Space',
+  duck: 'ControlLeft',
+  duckAlt: 'KeyC',
+  walk: 'ShiftLeft',
+  reload: 'KeyR',
+  use: 'KeyE',
+  drop: 'KeyG',
+  inspect: 'KeyF',
+  ping: 'KeyZ',
+  radio: 'KeyX',
+  buy: 'KeyB',
+  quickBuy: 'F1',
+  rebuy: 'F2',
+  lastWeapon: 'KeyQ',
+  score: 'Tab',
+  nadeHe: '',
+  nadeFlash: '',
+  nadeSmoke: '',
+  nadeMoly: '',
+  nadeDecoy: '',
+  scopeZoom: 'ShiftLeft',
+};
+
 const DEFAULT_SETTINGS = {
   sens: 1.6, zoomSens: 1.0, rawInput: true, invertY: false,
   moveMode: 'walk', slide: true, toggleCrouch: false, kbLock: false, knife: 'butterfly',
@@ -79,12 +151,23 @@ const DEFAULT_SETTINGS = {
   crossStyle: 'static', crossSize: 5, crossGap: 3, crossThick: 2, crossColor: '#3dff7f', crossDot: false, crossOutline: true, crossFollow: false,
   hitmarker: true,
   vmFov: 68, vmX: 1, vmY: 1, vmZ: -1, vmBob: true, camBob: 1.0, leftHand: false,
-  volume: 0.7,
+  // 音频分轨与无障碍
+  volume: 0.7, volSfx: 1.0, volAmb: 0.75, volUi: 0.85, muted: false, tinnitusOff: false,
+  // 画面与分拆特效
   quality: 'high', renderScale: 1.0, fov: 92, sharpness: 0.35, showFps: true, motionFx: true,
+  fxShake: true, fxGrain: true, fxVignette: true, fxWeather: true,
+  // 无障碍与 HUD 偏好
+  darkFlash: false, hudScale: 1.0, radarZoom: 1.0, radarNorthLock: false, autoOpenBuy: true, colorblind: 'default',
+  // 自定义键位
+  binds: Object.assign({}, DEFAULT_BINDS),
+  // 主菜单选项持久化
+  lastMode: 'comp', lastTeam: 'CT', lastDiff: 'normal', lastSize: 5, mutators: [],
+  // 持久进度与藏品（Settings.reset 不清除）
   skins: {},
   stattrak: {},
   rangeBest: { kills: 0, hsRate: 0, avgMs: 0 },
 };
+
 function normRangeBest(rb) {
   const o = rb && typeof rb === 'object' ? rb : {};
   return {
@@ -102,40 +185,134 @@ function normStatTrak(st) {
   }
   return out;
 }
+function normBinds(b) {
+  const out = Object.assign({}, DEFAULT_BINDS);
+  if (b && typeof b === 'object') {
+    for (const k of Object.keys(DEFAULT_BINDS)) {
+      if (typeof b[k] === 'string') out[k] = b[k].slice(0, 24);
+    }
+  }
+  return out;
+}
+function normMutators(m) {
+  if (!Array.isArray(m)) return [];
+  const out = [];
+  let hasWeaponMut = false;
+  for (const x of m) {
+    if (typeof x !== 'string' || !VALID_MUTATORS.includes(x) || out.includes(x)) continue;
+    if (x === 'pistol' || x === 'sniper' || x === 'scout') {
+      if (hasWeaponMut) continue;
+      hasWeaponMut = true;
+    }
+    out.push(x);
+  }
+  return out;
+}
+
 const Settings = {
-  data: Object.assign({}, DEFAULT_SETTINGS, { skins: {}, stattrak: {}, rangeBest: { kills: 0, hsRate: 0, avgMs: 0 } }),
+  defaults: DEFAULT_SETTINGS,
+  defaultBinds: DEFAULT_BINDS,
+  data: Object.assign({}, DEFAULT_SETTINGS, {
+    binds: Object.assign({}, DEFAULT_BINDS),
+    mutators: [],
+    skins: {},
+    stattrak: {},
+    rangeBest: { kills: 0, hsRate: 0, avgMs: 0 },
+  }),
   listeners: [],
   load() {
     try {
       const s = localStorage.getItem(SETTINGS_KEY);
+      let parsed = null;
       if (s) {
-        const parsed = JSON.parse(s);
+        parsed = JSON.parse(s);
         Object.assign(this.data, parsed);
         this.data.skins = Object.assign({}, (parsed && parsed.skins && typeof parsed.skins === 'object') ? parsed.skins : {});
         this.data.stattrak = normStatTrak(parsed && parsed.stattrak);
         this.data.rangeBest = normRangeBest(parsed && parsed.rangeBest);
+        this.data.binds = normBinds(parsed && parsed.binds);
+        this.data.mutators = normMutators(parsed && parsed.mutators);
+        // 兼容旧版单一 motionFx 开关：若用户旧档关闭了 motionFx 且尚未独立配置分项，则继承关闭
+        if (parsed && parsed.motionFx === false) {
+          if (parsed.fxShake === undefined) this.data.fxShake = false;
+          if (parsed.fxGrain === undefined) this.data.fxGrain = false;
+          if (parsed.fxVignette === undefined) this.data.fxVignette = false;
+          if (parsed.fxWeather === undefined) this.data.fxWeather = false;
+        }
       }
       // 早期版本的取值已废弃，未知值回落到默认
       if (this.data.moveMode !== 'walk' && this.data.moveMode !== 'sprint') this.data.moveMode = DEFAULT_SETTINGS.moveMode;
       if (this.data.scopeMode !== 'toggle' && this.data.scopeMode !== 'hold') this.data.scopeMode = DEFAULT_SETTINGS.scopeMode;
       if (this.data.wheelMode !== 'weapon' && this.data.wheelMode !== 'jump') this.data.wheelMode = DEFAULT_SETTINGS.wheelMode;
+      if (!VALID_COLORBLIND.includes(this.data.colorblind)) this.data.colorblind = 'default';
+      if (!VALID_MODES.includes(this.data.lastMode)) this.data.lastMode = 'comp';
+      if (this.data.lastTeam !== 'CT' && this.data.lastTeam !== 'T') this.data.lastTeam = 'CT';
+      if (!VALID_DIFFS.includes(this.data.lastDiff)) this.data.lastDiff = 'normal';
+      const ls = Math.round(Number(this.data.lastSize));
+      this.data.lastSize = Number.isFinite(ls) ? clamp(ls, 1, 5) : 5;
       if (!this.data.skins || typeof this.data.skins !== 'object') this.data.skins = {};
       this.data.stattrak = normStatTrak(this.data.stattrak);
       this.data.rangeBest = normRangeBest(this.data.rangeBest);
+      this.data.binds = normBinds(this.data.binds);
+      this.data.mutators = normMutators(this.data.mutators);
       this.data.lowGrav = !!this.data.lowGrav;
       this.data.specFirstPerson = this.data.specFirstPerson !== false;
-      const cb = Number(this.data.camBob);
-      this.data.camBob = Number.isFinite(cb) ? clamp(cb, 0, 1.5) : DEFAULT_SETTINGS.camBob;
+      this.data.fxShake = this.data.fxShake !== false;
+      this.data.fxGrain = this.data.fxGrain !== false;
+      this.data.fxVignette = this.data.fxVignette !== false;
+      this.data.fxWeather = this.data.fxWeather !== false;
+      this.data.darkFlash = !!this.data.darkFlash;
+      this.data.muted = !!this.data.muted;
+      this.data.tinnitusOff = !!this.data.tinnitusOff;
+      this.data.radarNorthLock = !!this.data.radarNorthLock;
+      this.data.autoOpenBuy = this.data.autoOpenBuy !== false;
+      this.data.motionFx = !!(this.data.fxShake || this.data.fxGrain || this.data.fxVignette || this.data.fxWeather);
+
+      const numClamp = (k, mn, mx, def) => {
+        const n = Number(this.data[k]);
+        this.data[k] = Number.isFinite(n) ? clamp(n, mn, mx) : def;
+      };
+      numClamp('camBob', 0, 1.5, DEFAULT_SETTINGS.camBob);
+      numClamp('volume', 0, 1, DEFAULT_SETTINGS.volume);
+      numClamp('volSfx', 0, 1, DEFAULT_SETTINGS.volSfx);
+      numClamp('volAmb', 0, 1, DEFAULT_SETTINGS.volAmb);
+      numClamp('volUi', 0, 1, DEFAULT_SETTINGS.volUi);
+      numClamp('hudScale', 0.75, 1.35, DEFAULT_SETTINGS.hudScale);
+      numClamp('radarZoom', 0.65, 1.6, DEFAULT_SETTINGS.radarZoom);
+      numClamp('crossGap', -2, 20, DEFAULT_SETTINGS.crossGap);
+      numClamp('crossSize', 0, 20, DEFAULT_SETTINGS.crossSize);
+      numClamp('crossThick', 1, 6, DEFAULT_SETTINGS.crossThick);
     } catch (e) { /* 隐私模式等 */ }
   },
   save() {
+    this.data.motionFx = !!(this.data.fxShake || this.data.fxGrain || this.data.fxVignette || this.data.fxWeather);
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.data)); } catch (e) { /* ignore */ }
     for (const f of this.listeners) f(this.data);
   },
+  // 重置玩法/画质/音频/键位/HUD，但永不清空玩家已装备皮肤、刀具、StatTrak、靶场纪录与自动画质检测标记
   reset() {
+    const keepSkins = Object.assign({}, (this.data && this.data.skins) || {});
+    const keepKnife = (this.data && this.data.knife) ? this.data.knife : DEFAULT_SETTINGS.knife;
     const keepSt = normStatTrak(this.data && this.data.stattrak);
     const keepRb = normRangeBest(this.data && this.data.rangeBest);
-    this.data = Object.assign({}, DEFAULT_SETTINGS, { skins: {}, stattrak: keepSt, rangeBest: keepRb });
+    const keepQC = !!(this.data && this.data.qualityChosen);
+    this.data = Object.assign({}, DEFAULT_SETTINGS, {
+      binds: Object.assign({}, DEFAULT_BINDS),
+      mutators: [],
+      skins: keepSkins,
+      knife: keepKnife,
+      stattrak: keepSt,
+      rangeBest: keepRb,
+      qualityChosen: keepQC,
+    });
+    this.save();
+  },
+  resetBinds() {
+    this.data.binds = Object.assign({}, DEFAULT_BINDS);
+    this.save();
+  },
+  resetSkins() {
+    this.data.skins = {};
     this.save();
   },
   onChange(f) { this.listeners.push(f); },
@@ -163,34 +340,40 @@ const StatTrak = {
 };
 
 // ======================================================================
-//  输入
+//  输入（支持自定义键位、Mouse4/Mouse5 侧键、防误射拖拽转头与买菜滚轮）
 // ======================================================================
 const GAME_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight',
-  'KeyC', 'KeyR', 'KeyF', 'KeyE', 'KeyQ', 'KeyG', 'KeyB', 'KeyZ', 'KeyV', 'KeyT', 'KeyJ', 'KeyK', 'KeyL', 'Tab', 'AltLeft', 'AltRight',
-  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'F1', 'F2',
+  'KeyC', 'KeyR', 'KeyF', 'KeyE', 'KeyQ', 'KeyG', 'KeyB', 'KeyZ', 'KeyX', 'KeyV', 'KeyT', 'KeyJ', 'KeyK', 'KeyL', 'KeyH', 'KeyN', 'KeyM',
+  'Tab', 'AltLeft', 'AltRight', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'F1', 'F2',
   'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0']);
 
 const Input = {
   down: new Set(),
   pressed: new Set(),      // 本 tick 尚未消费的按下沿
-  mouse: [false, false, false],
-  mPressed: [false, false, false],
-  mReleased: [false, false, false],
+  mouse: [false, false, false, false, false],
+  mPressed: [false, false, false, false, false],
+  mReleased: [false, false, false, false, false],
   dx: 0, dy: 0, wheel: 0,
   locked: false,
   softActive: false,       // 未触发 Pointer Lock 时的平滑拖拽/键盘兜底模式
   dragging: false,
   dragBtn: -1,
   dragX: 0, dragY: 0,
+  dragStartX: 0, dragStartY: 0,
+  softFireArmed: false,
+  _softFireTimer: null,
   canvas: null,
   skipMoves: 0,
   uiKeyHandler: null,      // 菜单层可拦截按键
+  keyCapture: null,        // 设置页键位绑定捕获回调：(code, event) => boolean
   onUnlock: null,
   onLock: null,
   onSoftPause: null,
   onLockCooldown: null,
+  onLockFail: null,
   cursorX: 0, cursorY: 0,  // 虚拟光标(购买菜单)
   lastBuyEscT: -1e9,
+  _lastUnlockT: -1e9,
 
   isTyping() {
     const el = document.activeElement;
@@ -201,22 +384,41 @@ const Input = {
   isInteractive() {
     return this.locked || (this.softActive && !this.isTyping());
   },
+  isBoundKey(code) {
+    if (GAME_KEYS.has(code)) return true;
+    const b = Settings.data && Settings.data.binds;
+    if (!b) return false;
+    for (const k in b) if (b[k] === code) return true;
+    return false;
+  },
   focusCanvas() {
     try { window.focus(); } catch (e) { /* ignore */ }
     try { if (this.canvas && this.canvas.focus) this.canvas.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+  },
+  _clearSoftFire() {
+    this.softFireArmed = false;
+    if (this._softFireTimer) { clearTimeout(this._softFireTimer); this._softFireTimer = null; }
   },
 
   init(canvas) {
     this.canvas = canvas;
     if (canvas && canvas.tabIndex < 0) canvas.tabIndex = 0;
     this.cursorX = innerWidth / 2; this.cursorY = innerHeight / 2;
+
     window.addEventListener('keydown', (e) => {
+      if (this.keyCapture) {
+        if (this.keyCapture(e.code, e)) { e.preventDefault(); e.stopPropagation(); return; }
+      }
       if (this.uiKeyHandler && this.uiKeyHandler(e, true)) { e.preventDefault(); return; }
       if (e.ctrlKey || e.code === 'ControlLeft' || e.code === 'ControlRight') this.lastCtrlT = performance.now();
       if (!this.isInteractive()) return;
       if (e.code === 'Escape') {
         e.preventDefault();
         if (e.repeat) return;
+        if (typeof HUD !== 'undefined' && HUD.radioOpen) {
+          HUD.closeRadio(false);
+          return;
+        }
         if (typeof HUD !== 'undefined' && HUD.buyOpen) {
           this.lastBuyEscT = performance.now();
           HUD.closeBuy();
@@ -226,20 +428,33 @@ const Input = {
         else if (this.onSoftPause) this.onSoftPause();
         return;
       }
-      if (GAME_KEYS.has(e.code) || (this.locked && (e.ctrlKey || e.altKey || e.metaKey))) e.preventDefault();
+      if (this.isBoundKey(e.code) || (this.locked && (e.ctrlKey || e.altKey || e.metaKey))) e.preventDefault();
       if (!e.repeat) { this.down.add(e.code); this.pressed.add(e.code); }
     }, true);
+
     window.addEventListener('keyup', (e) => {
+      if (this.keyCapture) return;
       if (this.uiKeyHandler && this.uiKeyHandler(e, false)) { e.preventDefault(); }
-      if (this.isInteractive() && (GAME_KEYS.has(e.code) || (this.locked && e.altKey))) e.preventDefault();
+      if (this.isInteractive() && (this.isBoundKey(e.code) || (this.locked && e.altKey))) e.preventDefault();
       this.down.delete(e.code);
     }, true);
+
     document.addEventListener('mousemove', (e) => {
       if (this.locked) {
         if (this.skipMoves > 0) { this.skipMoves--; return; }
         const mx = e.movementX || 0, my = e.movementY || 0;
         // Chromium 偶发的指针锁定尖峰过滤
         if (Math.abs(mx) > 1600 || Math.abs(my) > 1600) return;
+        if (typeof HUD !== 'undefined' && HUD.radioOpen) {
+          HUD.radioMove(mx, my);
+          return;
+        }
+        if (typeof HUD !== 'undefined' && HUD.buyOpen) {
+          const cScale = clamp(0.72 + (Settings.data.sens || 1.6) * 0.14, 0.75, 1.45);
+          this.cursorX = clamp(this.cursorX + mx * cScale, 0, innerWidth);
+          this.cursorY = clamp(this.cursorY + my * cScale, 0, innerHeight);
+          return;
+        }
         this.dx += mx; this.dy += my;
         this.cursorX = clamp(this.cursorX + mx, 0, innerWidth);
         this.cursorY = clamp(this.cursorY + my, 0, innerHeight);
@@ -248,59 +463,170 @@ const Input = {
       if (!this.softActive) return;
       this.cursorX = clamp(e.clientX, 0, innerWidth);
       this.cursorY = clamp(e.clientY, 0, innerHeight);
-      if (this.dragging) {
-        const mx = e.clientX - this.dragX;
-        const my = e.clientY - this.dragY;
-        this.dragX = e.clientX; this.dragY = e.clientY;
-        if (Math.abs(mx) <= 800 && Math.abs(my) <= 800) {
-          this.dx += mx * 1.45; this.dy += my * 1.45;
+      if (typeof HUD !== 'undefined' && HUD.radioOpen) {
+        HUD.radioPoint(e.clientX, e.clientY);
+        return;
+      }
+      if (this.dragBtn === 0 || this.dragBtn === 2) {
+        if (!this.dragging) {
+          const dist = Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY);
+          if (dist > 6) {
+            // 超过 6px 拖拽阈值：进入转头模式，禁止同时开火或误切开镜
+            this.dragging = true;
+            this._clearSoftFire();
+            this.mouse[0] = false; this.mPressed[0] = false;
+            this.mouse[2] = false; this.mPressed[2] = false;
+            this.dragX = e.clientX; this.dragY = e.clientY;
+          }
+        }
+        if (this.dragging) {
+          const mx = e.clientX - this.dragX;
+          const my = e.clientY - this.dragY;
+          this.dragX = e.clientX; this.dragY = e.clientY;
+          if (Math.abs(mx) <= 800 && Math.abs(my) <= 800) {
+            this.dx += mx * 1.45; this.dy += my * 1.45;
+          }
         }
       }
     });
+
     document.addEventListener('mousedown', (e) => {
+      if (this.keyCapture) {
+        if (e.button >= 1 && e.button < 5) {
+          if (this.keyCapture('Mouse' + e.button, e)) { e.preventDefault(); e.stopPropagation(); return; }
+        }
+        return;
+      }
+      // 阻止浏览器侧键（Mouse4 / Mouse5）在游戏交互中触发前进/后退
+      if ((e.button === 3 || e.button === 4) && (this.locked || this.softActive)) {
+        e.preventDefault();
+      }
       if (this.locked) {
         this.focusCanvas();
         e.preventDefault();
-        if (e.button < 3) { this.mouse[e.button] = true; this.mPressed[e.button] = true; }
+        if (e.button >= 0 && e.button < 5) { this.mouse[e.button] = true; this.mPressed[e.button] = true; }
         return;
       }
       if (!this.softActive || e.target !== this.canvas) return;
       this.focusCanvas();
       e.preventDefault();
-      if (e.button === 0 || e.button === 2) {
-        this.dragging = true; this.dragBtn = e.button;
-        this.dragX = e.clientX; this.dragY = e.clientY;
+      if (e.button === 0) {
+        this.dragBtn = 0;
+        this.dragging = false;
+        this.dragStartX = this.dragX = e.clientX;
+        this.dragStartY = this.dragY = e.clientY;
+        this._clearSoftFire();
+        this.softFireArmed = true;
+        // 静止按住 >130ms 时才进入连发，确保快速左键拖拽转头不会误射一发
+        this._softFireTimer = setTimeout(() => {
+          this._softFireTimer = null;
+          if (this.softFireArmed && !this.dragging && this.dragBtn === 0) {
+            this.softFireArmed = false;
+            this.mouse[0] = true;
+            this.mPressed[0] = true;
+          }
+        }, 130);
+        return;
       }
-      if (e.button < 3) { this.mouse[e.button] = true; this.mPressed[e.button] = true; }
+      if (e.button === 2) {
+        this.dragBtn = 2;
+        this.dragging = false;
+        this.dragStartX = this.dragX = e.clientX;
+        this.dragStartY = this.dragY = e.clientY;
+        return;
+      }
+      if (e.button >= 0 && e.button < 5) { this.mouse[e.button] = true; this.mPressed[e.button] = true; }
     });
+
     document.addEventListener('mouseup', (e) => {
+      if ((e.button === 3 || e.button === 4) && (this.locked || this.softActive)) {
+        e.preventDefault();
+      }
+      if (this.softActive && !this.locked && e.button === this.dragBtn) {
+        const wasDrag = this.dragging;
+        const wasArmed = this.softFireArmed;
+        this._clearSoftFire();
+        this.dragging = false;
+        this.dragBtn = -1;
+        if (!wasDrag) {
+          if (e.button === 0 && wasArmed) {
+            // 短促点击（<=6px 且 <130ms）：触发干净单发
+            this.mPressed[0] = true;
+            this.mReleased[0] = true;
+            this.mouse[0] = false;
+            return;
+          }
+          if (e.button === 2) {
+            // 右键未拖拽：触发开镜/重击/低抛
+            this.mPressed[2] = true;
+            this.mReleased[2] = true;
+            this.mouse[2] = false;
+            return;
+          }
+        }
+      }
       if (this.dragging && e.button === this.dragBtn) { this.dragging = false; this.dragBtn = -1; }
-      if (e.button < 3) { if (this.mouse[e.button]) this.mReleased[e.button] = true; this.mouse[e.button] = false; }
+      if (e.button >= 0 && e.button < 5) {
+        if (this.mouse[e.button]) this.mReleased[e.button] = true;
+        this.mouse[e.button] = false;
+      }
     });
+
     document.addEventListener('wheel', (e) => {
+      if (typeof HUD !== 'undefined' && HUD.buyOpen && this.locked) {
+        const bm = document.querySelector('#buymenu .bm');
+        if (bm) bm.scrollTop += e.deltaY;
+        e.preventDefault();
+        return;
+      }
       if (this.locked || (this.softActive && e.target === this.canvas)) {
         this.wheel += Math.sign(e.deltaY);
         e.preventDefault();
       }
     }, { passive: false });
-    document.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // 仅在游戏画布、指针锁定态或战内购买/轮盘面板拦截右键菜单，允许大厅输入框与报错框正常右键粘贴/复制
+    document.addEventListener('contextmenu', (e) => {
+      const t = e.target;
+      const inEditable = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable || (t.closest && t.closest('#fatal')));
+      if (inEditable && !this.locked) return;
+      if (this.locked || t === this.canvas || (t && t.closest && t.closest('#buymenu, #radioWheel'))) {
+        e.preventDefault();
+      }
+    });
+
     document.addEventListener('pointerlockchange', () => {
       const was = this.locked;
       this.locked = document.pointerLockElement === this.canvas;
       if (this.locked) {
         this.skipMoves = 1;
+        this._clearSoftFire();
         this.dragging = false; this.dragBtn = -1;
         if (this.onLock) this.onLock();
       } else {
+        this._lastUnlockT = performance.now();
+        this._clearSoftFire();
         this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1;
         if (was && this.onUnlock) this.onUnlock();
       }
     });
+
+    document.addEventListener('pointerlockerror', () => {
+      if (performance.now() - this._lastUnlockT < 1450) {
+        if (this.onLockCooldown) this.onLockCooldown();
+      } else if (this.onLockFail) {
+        this.onLockFail();
+      }
+    });
+
     document.addEventListener('fullscreenchange', () => {
       const on = !!document.fullscreenElement && !!Settings.data.kbLock;
       this.syncKeyboardLock(on);
     });
-    window.addEventListener('blur', () => { this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1; });
+    window.addEventListener('blur', () => {
+      this._clearSoftFire();
+      this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1;
+    });
   },
 
   lastCtrlT: -1e9,
@@ -367,6 +693,44 @@ const Input = {
   },
   unlock() { if (document.pointerLockElement) document.exitPointerLock(); },
 
+  codeFor(action) {
+    const b = Settings.data && Settings.data.binds;
+    if (b && typeof b[action] === 'string') return b[action];
+    return DEFAULT_BINDS[action] || '';
+  },
+  _codeState(code, isEdge) {
+    if (!code) return false;
+    if (code.startsWith('Mouse')) {
+      const idx = parseInt(code.slice(5), 10);
+      if (idx >= 0 && idx < 5) return isEdge ? this.mPressed[idx] : this.mouse[idx];
+      return false;
+    }
+    const set = isEdge ? this.pressed : this.down;
+    if (set.has(code)) return true;
+    // 默认左修饰键同时兼容右侧修饰键
+    if (code === 'ControlLeft' && set.has('ControlRight')) return true;
+    if (code === 'ShiftLeft' && set.has('ShiftRight')) return true;
+    if (code === 'AltLeft' && set.has('AltRight')) return true;
+    return false;
+  },
+  bindDown(action) {
+    const code = this.codeFor(action);
+    if (this._codeState(code, false)) return true;
+    if (action === 'duck') {
+      const alt = this.codeFor('duckAlt');
+      if (alt && this._codeState(alt, false)) return true;
+    }
+    return false;
+  },
+  bindPressed(action) {
+    const code = this.codeFor(action);
+    if (this._codeState(code, true)) return true;
+    if (action === 'duck') {
+      const alt = this.codeFor('duckAlt');
+      if (alt && this._codeState(alt, true)) return true;
+    }
+    return false;
+  },
   isDown(code) { return this.down.has(code); },
   wasPressed(code) { return this.pressed.has(code); },
   takeMouse() { const r = [this.dx, this.dy]; this.dx = 0; this.dy = 0; return r; },
