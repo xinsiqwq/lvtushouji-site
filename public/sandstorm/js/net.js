@@ -1383,7 +1383,14 @@ class NetClient {
       if (g.player) {
         g.player.alive = false;
         g.player.hp = 0;
-        if (g.player.model) g.player.model.root.visible = false;
+        if (g.player.model) {
+          g.player.model.root.visible = false;
+          if (g.scene) g.scene.remove(g.player.model.root);
+        }
+        if (Array.isArray(g.actors)) {
+          const idx = g.actors.indexOf(g.player);
+          if (idx >= 0) g.actors.splice(idx, 1);
+        }
       }
       if (g.mode) g.mode.spectateAllowed = true;
       g.spectating = true;
@@ -3481,6 +3488,7 @@ const Lobby = {
         opts: Object.assign({}, this.opts, m.opts || {}, {
           team: team || 'CT',
           name: this.name,
+          spec: isSpec,
           spectatorOnly: isSpec,
         }),
         ctx,
