@@ -170,9 +170,6 @@ export function AdminMapPicker({
       .then((data) => {
         if (!cancelled && data && typeof data.tiandituConfigured === 'boolean') {
           setTiandituConfigured(data.tiandituConfigured);
-          if (data.tiandituConfigured) {
-            setTiandituMode((prev) => prev ?? 'vec');
-          }
         }
       })
       .catch(() => {});
@@ -391,8 +388,14 @@ export function AdminMapPicker({
             }
           });
         });
-        created.on('error', () => {
-          /* Keep offline contours intact on tile error. */
+        created.on('error', (event: unknown) => {
+          const srcId =
+            event && typeof event === 'object' && 'sourceId' in event
+              ? String((event as { sourceId?: unknown }).sourceId ?? '')
+              : '';
+          if (srcId.startsWith('picker-tianditu-')) {
+            setTiandituMode((prev) => (prev ? null : prev));
+          }
         });
 
         if (typeof ResizeObserver !== 'undefined') {
@@ -645,7 +648,7 @@ export function AdminMapPicker({
                     tiandituMode === null ? 'bg-cta-bg font-medium text-cta-text' : 'text-ink-muted hover:text-ink',
                   ].join(' ')}
                 >
-                  离线精简矢量
+                  纸面矢量
                 </button>
                 {tiandituConfigured &&
                   (['vec', 'img', 'ter'] as const).map((m) => (

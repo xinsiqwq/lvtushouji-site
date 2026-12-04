@@ -284,6 +284,7 @@ export default function AtlasMap({
   const [tiandituConfigured, setTiandituConfigured] = useState(false);
   const [vectorStyle, setVectorStyle] = useState<VectorBasemapStyle>('paper');
   const [tiandituMode, setTiandituMode] = useState<TiandituMode | null>(null);
+  const [tiandituNotice, setTiandituNotice] = useState<string | null>(null);
   const [pinStyle, setPinStyle] = useState<'number' | 'photo'>('number');
   const [is3d, setIs3d] = useState(true);
   const [hoveredStopIndex, setHoveredStopIndex] = useState<number | null>(null);
@@ -370,9 +371,6 @@ export default function AtlasMap({
       .then((data) => {
         if (!cancelled && data && typeof data.tiandituConfigured === 'boolean') {
           setTiandituConfigured(data.tiandituConfigured);
-          if (data.tiandituConfigured) {
-            setTiandituMode((prev) => prev ?? 'vec');
-          }
         }
       })
       .catch(() => {});
@@ -649,8 +647,15 @@ export default function AtlasMap({
         });
         created.on('dragstart', () => onManualInteractRef.current());
         created.on('wheel', () => onManualInteractRef.current());
-        created.on('error', () => {
-          // Non-fatal tile/source error: keep offline GeoJSON contours intact.
+        created.on('error', (event: unknown) => {
+          const srcId =
+            event && typeof event === 'object' && 'sourceId' in event
+              ? String((event as { sourceId?: unknown }).sourceId ?? '')
+              : '';
+          if (srcId.startsWith('tianditu-')) {
+            setTiandituMode((prev) => (prev ? null : prev));
+            setTiandituNotice('天地图上游访问受限，已保留本地矢量底图');
+          }
         });
       } catch {
         if (!disposed) {
@@ -1393,6 +1398,7 @@ export default function AtlasMap({
               key={item.id}
               type="button"
               onClick={() => {
+                setTiandituNotice(null);
                 setTiandituMode(null);
                 setVectorStyle(item.id);
               }}
@@ -1416,7 +1422,10 @@ export default function AtlasMap({
               <button
                 key={mode}
                 type="button"
-                onClick={() => setTiandituMode(mode)}
+                onClick={() => {
+                  setTiandituNotice(null);
+                  setTiandituMode(mode);
+                }}
                 className={[
                   'min-h-[26px] rounded-full px-2.5 text-[11.5px] transition-colors',
                   active
@@ -1429,6 +1438,16 @@ export default function AtlasMap({
             );
           })}
       </div>
+
+      {/* Temporary fallback notice if Tianditu upstream blocks edge IP */}
+      {tiandituNotice && (
+        <div
+          role="status"
+          className="pointer-events-none absolute bottom-12 left-3 z-20 rounded-full border border-hairline bg-page/92 px-3 py-1 text-[11.5px] text-postmark shadow-xs backdrop-blur-md"
+        >
+          {tiandituNotice}
+        </div>
+      )}
 
       {/* Bottom-right scale bar + center coordinate & zoom HUD */}
       <div className="pointer-events-none absolute right-3 bottom-3 z-10 hidden items-center gap-2.5 rounded-full border border-hairline bg-page/88 px-3 py-1 text-[11px] text-ink-muted backdrop-blur-md sm:inline-flex">
