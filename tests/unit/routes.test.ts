@@ -365,4 +365,58 @@ describe('Hono routes & isolation smoke tests', () => {
       DEFAULT_SITE_SETTINGS,
     );
   });
+
+  it('reports Tianditu browser-direct vs proxy config without exposing server TIANDITU_KEY', async () => {
+    const baseEnv = env as unknown as AppBindings;
+
+    const noneEnv = { ...baseEnv, TIANDITU_KEY: '', TIANDITU_BROWSER_KEY: '' } as AppBindings;
+    const noneCfg = await app.fetch(new Request('http://127.0.0.1:5173/api/atlas/config'), noneEnv);
+    expect(noneCfg.status).toBe(200);
+    expect(await noneCfg.json()).toEqual({ tiandituConfigured: false, tiandituMode: 'none' });
+    const noneTok = await app.fetch(
+      new Request('http://127.0.0.1:5173/api/atlas/browser-token'),
+      noneEnv,
+    );
+    expect(noneTok.status).toBe(404);
+
+    const serverOnlyEnv = {
+      ...baseEnv,
+      TIANDITU_KEY: 'secret-server-key-never-leak',
+      TIANDITU_BROWSER_KEY: '',
+    } as AppBindings;
+    const proxyCfg = await app.fetch(
+      new Request('http://127.0.0.1:5173/api/atlas/config'),
+      serverOnlyEnv,
+    );
+    expect(proxyCfg.status).toBe(200);
+    const proxyText = await proxyCfg.text();
+    expect(JSON.parse(proxyText)).toEqual({ tiandituConfigured: true, tiandituMode: 'proxy' });
+    expect(proxyText).not.toContain('secret-server-key-never-leak');
+    const blockedTok = await app.fetch(
+      new Request('http://127.0.0.1:5173/api/atlas/browser-token'),
+      serverOnlyEnv,
+    );
+    expect(blockedTok.status).toBe(404);
+
+    const browserEnv = {
+      ...baseEnv,
+      TIANDITU_KEY: 'secret-server-key-never-leak',
+      TIANDITU_BROWSER_KEY: 'public-browser-key-123',
+    } as AppBindings;
+    const browserCfg = await app.fetch(
+      new Request('http://127.0.0.1:5173/api/atlas/config'),
+      browserEnv,
+    );
+    expect(browserCfg.status).toBe(200);
+    const browserCfgText = await browserCfg.text();
+    expect(JSON.parse(browserCfgText)).toEqual({ tiandituConfigured: true, tiandituMode: 'browser' });
+    expect(browserCfgText).not.toContain('public-browser-key-123');
+    expect(browserCfgText).not.toContain('secret-server-key-never-leak');
+    const browserTok = await app.fetch(
+      new Request('http://127.0.0.1:5173/api/atlas/browser-token'),
+      browserEnv,
+    );
+    expect(browserTok.status).toBe(200);
+    expect(await browserTok.json()).toEqual({ token: 'public-browser-key-123' });
+  });
 });

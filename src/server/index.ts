@@ -33,9 +33,9 @@ const CSP_POLICY = [
   "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='",
   "style-src 'self' 'unsafe-inline'",
   "worker-src 'self' blob:",
-  "img-src 'self' data: blob:",
+  "img-src 'self' data: blob: https://*.tianditu.gov.cn",
   "font-src 'self'",
-  "connect-src 'self'",
+  "connect-src 'self' https://*.tianditu.gov.cn",
 ].join('; ');
 
 function applySecurityHeaders(response: Response, request: Request): Response {

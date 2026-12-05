@@ -5,6 +5,14 @@ import type { Map as MapLibreMap, Marker as MapLibreMarker } from 'maplibre-gl';
 import { loadRichBasemapGeoJson, OFFLINE_WORLD_GEOJSON } from '../../data/offline-world-geojson';
 import { useTheme, type ResolvedScheme } from '../../lib/theme';
 import { buildBezierSegments, isValidCoord } from '../atlas/atlas-geo';
+import {
+  fetchTiandituRuntimeState,
+  getMapErrorSourceId,
+  syncTiandituOverlayLayers,
+  TIANDITU_LAYERS,
+  type TiandituMode,
+  type TiandituRuntimeState,
+} from '../atlas/tianditu-tiles';
 
 export type ReferenceStopPin = {
   id: string;
@@ -21,14 +29,6 @@ type AdminMapPickerProps = {
   referenceStops?: ReferenceStopPin[];
   onConfirm: (coords: { lat: number; lng: number }) => void;
   onClose: () => void;
-};
-
-type TiandituMode = 'vec' | 'img' | 'ter';
-
-const TIANDITU_LAYERS: Record<TiandituMode, { base: string; label: string; title: string }> = {
-  vec: { base: 'vec_w', label: 'cva_w', title: '矢量' },
-  img: { base: 'img_w', label: 'cia_w', title: '卫星' },
-  ter: { base: 'ter_w', label: 'cta_w', title: '地形' },
 };
 
 const DEFAULT_LAT = 30.2741;
@@ -129,7 +129,11 @@ export function AdminMapPicker({
   const [lngInput, setLngInput] = useState(() => String(Number(startLng.toFixed(5))));
   const [mapReady, setMapReady] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
-  const [tiandituConfigured, setTiandituConfigured] = useState(false);
+  const [tiandituState, setTiandituState] = useState<TiandituRuntimeState>({
+    configured: false,
+    directToken: null,
+  });
+  const tiandituConfigured = tiandituState.configured;
   const [tiandituMode, setTiandituMode] = useState<TiandituMode | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -165,12 +169,9 @@ export function AdminMapPicker({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    fetch('/api/atlas/config', { cache: 'no-store' })
-      .then((res) => (res.ok ? (res.json() as Promise<{ tiandituConfigured?: boolean }>) : null))
-      .then((data) => {
-        if (!cancelled && data && typeof data.tiandituConfigured === 'boolean') {
-          setTiandituConfigured(data.tiandituConfigured);
-        }
+    void fetchTiandituRuntimeState()
+      .then((state) => {
+        if (!cancelled) setTiandituState(state);
       })
       .catch(() => {});
     return () => {
@@ -389,11 +390,7 @@ export function AdminMapPicker({
           });
         });
         created.on('error', (event: unknown) => {
-          const srcId =
-            event && typeof event === 'object' && 'sourceId' in event
-              ? String((event as { sourceId?: unknown }).sourceId ?? '')
-              : '';
-          if (srcId.startsWith('picker-tianditu-')) {
+          if (getMapErrorSourceId(event).startsWith('picker-tianditu-')) {
             setTiandituMode((prev) => (prev ? null : prev));
           }
         });
@@ -435,63 +432,23 @@ export function AdminMapPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // Add Tianditu raster overlay when configured
+  // Add Tianditu raster overlay (browser-direct when TIANDITU_BROWSER_KEY is configured, otherwise proxy)
   useEffect(() => {
     const map = mapRef.current;
     if (!open || !map || !mapReady) return;
-
     try {
-      for (const layerId of ['picker-tianditu-label-layer', 'picker-tianditu-base-layer']) {
-        if (map.getLayer(layerId)) map.removeLayer(layerId);
-      }
-      for (const sourceId of ['picker-tianditu-label', 'picker-tianditu-base']) {
-        if (map.getSource(sourceId)) map.removeSource(sourceId);
-      }
-
-      if (!tiandituConfigured || !tiandituMode) return;
-      const spec = TIANDITU_LAYERS[tiandituMode];
-      const baseOpacity = tiandituMode === 'img' ? (theme === 'dark' ? 0.78 : 0.92) : theme === 'dark' ? 0.38 : 0.84;
-
-      map.addSource('picker-tianditu-base', {
-        type: 'raster',
-        tiles: [`/api/atlas/tiles/${spec.base}/{z}/{y}/{x}`],
-        tileSize: 256,
+      syncTiandituOverlayLayers(map, {
+        sourcePrefix: 'picker-',
+        beforeLayerId: 'reference-route-line',
+        mode: tiandituMode,
+        theme,
+        configured: tiandituState.configured,
+        directToken: tiandituState.directToken,
       });
-      map.addLayer(
-        {
-          id: 'picker-tianditu-base-layer',
-          type: 'raster',
-          source: 'picker-tianditu-base',
-          paint: {
-            'raster-opacity': baseOpacity,
-            'raster-brightness-max': theme === 'dark' ? (tiandituMode === 'img' ? 0.85 : 0.72) : 1,
-            'raster-contrast': theme === 'dark' ? 0.14 : 0,
-          },
-        },
-        'reference-route-line',
-      );
-
-      map.addSource('picker-tianditu-label', {
-        type: 'raster',
-        tiles: [`/api/atlas/tiles/${spec.label}/{z}/{y}/{x}`],
-        tileSize: 256,
-      });
-      map.addLayer(
-        {
-          id: 'picker-tianditu-label-layer',
-          type: 'raster',
-          source: 'picker-tianditu-label',
-          paint: {
-            'raster-opacity': theme === 'dark' ? 0.68 : 0.92,
-            'raster-brightness-max': theme === 'dark' ? 0.82 : 1,
-          },
-        },
-        'reference-route-line',
-      );
     } catch {
       /* Fallback gracefully to offline contours. */
     }
-  }, [open, mapReady, tiandituConfigured, tiandituMode, theme]);
+  }, [open, mapReady, tiandituState, tiandituMode, theme]);
 
   // Keep map colors synced on theme switch
   useEffect(() => {
@@ -661,7 +618,7 @@ export function AdminMapPicker({
                         tiandituMode === m ? 'bg-cta-bg font-medium text-cta-text' : 'text-ink-muted hover:text-ink',
                       ].join(' ')}
                     >
-                      {TIANDITU_LAYERS[m].title}
+                      {TIANDITU_LAYERS[m].shortTitle}
                     </button>
                   ))}
               </div>

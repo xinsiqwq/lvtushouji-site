@@ -13,6 +13,7 @@ import {
 import { DEMO_JOURNEY_ID, DEMO_SAMPLE_JOURNEY, DEMO_SAMPLE_MEDIA } from '../../src/client/features/atlas/demo-journey';
 import { buildJourneyGeoJson, buildJourneyGpx } from '../../src/client/features/atlas/route-export';
 import { extractBasemapAnchors } from '../../src/client/data/offline-world-geojson';
+import { buildTiandituTileUrls, getMapErrorSourceId } from '../../src/client/features/atlas/tianditu-tiles';
 
 describe('Atlas cartographic & editorial helpers', () => {
   it('validates coordinates safely including poles and antimeridian edges', () => {
@@ -123,5 +124,19 @@ describe('Atlas cartographic & editorial helpers', () => {
       ],
     });
     expect(anchors).toEqual([{ name: '拉萨', lng: 91.172, lat: 29.652, minZoom: 4, role: 'city' }]);
+  });
+
+  it('builds direct sharded Tianditu WMTS URLs when a browser key is given and proxy fallback otherwise', () => {
+    const proxyUrls = buildTiandituTileUrls('vec_w', null);
+    expect(proxyUrls).toEqual(['/api/atlas/tiles/vec_w/{z}/{y}/{x}']);
+
+    const directUrls = buildTiandituTileUrls('img_w', 'browser-demo-key');
+    expect(directUrls.length).toBe(8);
+    expect(directUrls[0]).toBe(
+      'https://t0.tianditu.gov.cn/img_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=img&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk=browser-demo-key',
+    );
+    expect(directUrls[7]).toContain('https://t7.tianditu.gov.cn/img_w/wmts');
+    expect(getMapErrorSourceId({ sourceId: 'tianditu-base' })).toBe('tianditu-base');
+    expect(getMapErrorSourceId(null)).toBe('');
   });
 });

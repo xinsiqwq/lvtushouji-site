@@ -355,7 +355,24 @@ atlasRoutes.get('/api/library', async (c) => {
 });
 
 atlasRoutes.get('/api/atlas/config', (c) => {
-  return c.json({ tiandituConfigured: Boolean(c.env.TIANDITU_KEY) });
+  const hasBrowserKey = Boolean(c.env.TIANDITU_BROWSER_KEY?.trim());
+  const hasServerKey = Boolean(c.env.TIANDITU_KEY?.trim());
+  return c.json({
+    tiandituConfigured: hasBrowserKey || hasServerKey,
+    tiandituMode: hasBrowserKey ? 'browser' : hasServerKey ? 'proxy' : 'none',
+  });
+});
+
+atlasRoutes.get('/api/atlas/browser-token', (c) => {
+  const browserKey = c.env.TIANDITU_BROWSER_KEY?.trim();
+  if (!browserKey) {
+    return c.json({ error: '未配置前端天地图密钥' }, 404);
+  }
+  return c.json(
+    { token: browserKey },
+    200,
+    { 'Cache-Control': 'private, max-age=300' },
+  );
 });
 
 atlasRoutes.get('/api/atlas/tiles/:layer/:z/:y/:x', async (c) => {

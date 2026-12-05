@@ -28,14 +28,14 @@ import {
   isValidCoord,
   resolveMediaThumbUrl,
 } from './atlas-geo';
-
-type TiandituMode = 'vec' | 'img' | 'ter';
-
-const TIANDITU_LAYERS: Record<TiandituMode, { base: string; label: string; title: string }> = {
-  vec: { base: 'vec_w', label: 'cva_w', title: '天地图矢量' },
-  img: { base: 'img_w', label: 'cia_w', title: '卫星影像' },
-  ter: { base: 'ter_w', label: 'cta_w', title: '地形晕渲' },
-};
+import {
+  fetchTiandituRuntimeState,
+  getMapErrorSourceId,
+  syncTiandituOverlayLayers,
+  TIANDITU_LAYERS,
+  type TiandituMode,
+  type TiandituRuntimeState,
+} from './tianditu-tiles';
 
 type AtlasMapProps = {
   stops: Stop[];
@@ -281,7 +281,11 @@ export default function AtlasMap({
 
   const [mapReady, setMapReady] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
-  const [tiandituConfigured, setTiandituConfigured] = useState(false);
+  const [tiandituState, setTiandituState] = useState<TiandituRuntimeState>({
+    configured: false,
+    directToken: null,
+  });
+  const tiandituConfigured = tiandituState.configured;
   const [vectorStyle, setVectorStyle] = useState<VectorBasemapStyle>('paper');
   const [tiandituMode, setTiandituMode] = useState<TiandituMode | null>(null);
   const [tiandituNotice, setTiandituNotice] = useState<string | null>(null);
@@ -366,12 +370,9 @@ export default function AtlasMap({
 
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/atlas/config', { cache: 'no-store' })
-      .then((res) => (res.ok ? (res.json() as Promise<{ tiandituConfigured?: boolean }>) : null))
-      .then((data) => {
-        if (!cancelled && data && typeof data.tiandituConfigured === 'boolean') {
-          setTiandituConfigured(data.tiandituConfigured);
-        }
+    void fetchTiandituRuntimeState()
+      .then((state) => {
+        if (!cancelled) setTiandituState(state);
       })
       .catch(() => {});
     return () => {
@@ -648,11 +649,7 @@ export default function AtlasMap({
         created.on('dragstart', () => onManualInteractRef.current());
         created.on('wheel', () => onManualInteractRef.current());
         created.on('error', (event: unknown) => {
-          const srcId =
-            event && typeof event === 'object' && 'sourceId' in event
-              ? String((event as { sourceId?: unknown }).sourceId ?? '')
-              : '';
-          if (srcId.startsWith('tianditu-')) {
+          if (getMapErrorSourceId(event).startsWith('tianditu-')) {
             setTiandituMode((prev) => (prev ? null : prev));
             setTiandituNotice('天地图上游访问受限，已保留本地矢量底图');
           }
@@ -684,67 +681,23 @@ export default function AtlasMap({
     };
   }, [recomputeLabelsAndHud]);
 
-  // Optional Tianditu raster overlay (with dark-mode tone grading)
+  // Optional Tianditu raster overlay (browser-direct when TIANDITU_BROWSER_KEY is set, otherwise proxy fallback)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
-
     try {
-      for (const layerId of ['tianditu-label-layer', 'tianditu-base-layer']) {
-        if (map.getLayer(layerId)) map.removeLayer(layerId);
-      }
-      for (const sourceId of ['tianditu-label', 'tianditu-base']) {
-        if (map.getSource(sourceId)) map.removeSource(sourceId);
-      }
-
-      if (!tiandituConfigured || !tiandituMode) return;
-
-      const spec = TIANDITU_LAYERS[tiandituMode];
-      const baseOpacity = tiandituMode === 'img' ? (theme === 'dark' ? 0.78 : 0.94) : theme === 'dark' ? 0.38 : 0.82;
-      const labelOpacity = theme === 'dark' ? 0.68 : 0.92;
-      const darkBrightness = tiandituMode === 'img' ? 0.85 : 0.72;
-
-      map.addSource('tianditu-base', {
-        type: 'raster',
-        tiles: [`/api/atlas/tiles/${spec.base}/{z}/{y}/{x}`],
-        tileSize: 256,
+      syncTiandituOverlayLayers(map, {
+        sourcePrefix: '',
+        beforeLayerId: 'overview-routes-line',
+        mode: tiandituMode,
+        theme,
+        configured: tiandituState.configured,
+        directToken: tiandituState.directToken,
       });
-      map.addLayer(
-        {
-          id: 'tianditu-base-layer',
-          type: 'raster',
-          source: 'tianditu-base',
-          paint: {
-            'raster-opacity': baseOpacity,
-            'raster-brightness-max': theme === 'dark' ? darkBrightness : 1,
-            'raster-contrast': theme === 'dark' ? 0.14 : 0,
-            'raster-saturation': theme === 'dark' ? -0.25 : 0,
-          },
-        },
-        'overview-routes-line',
-      );
-
-      map.addSource('tianditu-label', {
-        type: 'raster',
-        tiles: [`/api/atlas/tiles/${spec.label}/{z}/{y}/{x}`],
-        tileSize: 256,
-      });
-      map.addLayer(
-        {
-          id: 'tianditu-label-layer',
-          type: 'raster',
-          source: 'tianditu-label',
-          paint: {
-            'raster-opacity': labelOpacity,
-            'raster-brightness-max': theme === 'dark' ? 0.82 : 1,
-          },
-        },
-        'overview-routes-line',
-      );
     } catch {
       /* Keep offline contours cleanly active if tile layers fail. */
     }
-  }, [mapReady, tiandituConfigured, tiandituMode, theme]);
+  }, [mapReady, tiandituState, tiandituMode, theme]);
 
   // Sync day/night and paper/relief palette colors cleanly without remounting
   useEffect(() => {
@@ -1417,7 +1370,7 @@ export default function AtlasMap({
         {tiandituConfigured &&
           (['vec', 'img', 'ter'] as const).map((mode) => {
             const active = tiandituMode === mode;
-            const shortTitle = mode === 'vec' ? '矢量' : mode === 'img' ? '卫星' : '地形';
+            const shortTitle = TIANDITU_LAYERS[mode].shortTitle;
             return (
               <button
                 key={mode}

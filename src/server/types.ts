@@ -5,6 +5,7 @@ export type AppBindings = Env & {
   SESSION_SECRET: string;
   SETUP_TOKEN?: string;
   TIANDITU_KEY?: string;
+  TIANDITU_BROWSER_KEY?: string;
   CF_API_TOKEN?: string;
   CF_ACCOUNT_ID?: string;
   CF_ZONE_ID?: string;
