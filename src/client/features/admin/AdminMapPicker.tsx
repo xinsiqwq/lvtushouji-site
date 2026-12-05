@@ -1,10 +1,25 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import type { FeatureCollection, GeoJsonProperties, Geometry } from 'geojson';
-import { Crosshair, MapPin, Minus, Plus, X } from 'lucide-react';
+import { Crosshair, Loader2, MapPin, Minus, Plus, Search, X } from 'lucide-react';
 import type { Map as MapLibreMap, Marker as MapLibreMarker } from 'maplibre-gl';
-import { loadRichBasemapGeoJson, OFFLINE_WORLD_GEOJSON } from '../../data/offline-world-geojson';
+import {
+  extractBasemapAnchors,
+  loadRichBasemapGeoJson,
+  OFFLINE_WORLD_GEOJSON,
+  type BasemapPlaceAnchor,
+} from '../../data/offline-world-geojson';
+import { apiJson } from '../../lib/api';
 import { useTheme, type ResolvedScheme } from '../../lib/theme';
-import { buildBezierSegments, isValidCoord } from '../atlas/atlas-geo';
+import { buildBezierSegments, haversineKm, isValidCoord } from '../atlas/atlas-geo';
 import {
   fetchTiandituRuntimeState,
   getMapErrorSourceId,
@@ -13,6 +28,7 @@ import {
   type TiandituMode,
   type TiandituRuntimeState,
 } from '../atlas/tianditu-tiles';
+import { searchOfflinePlaces, type PlaceCandidate } from './place-gazetteer';
 
 export type ReferenceStopPin = {
   id: string;
@@ -21,18 +37,69 @@ export type ReferenceStopPin = {
   lng: number;
 };
 
-type AdminMapPickerProps = {
+export type AdminMapPickerProps = {
   open: boolean;
   title?: string;
+  subtitle?: string;
+  confirmLabel?: string;
   initialLat?: number | null;
   initialLng?: number | null;
+  defaultPlaceQuery?: string;
   referenceStops?: ReferenceStopPin[];
-  onConfirm: (coords: { lat: number; lng: number }) => void;
+  onConfirm: (coords: { lat: number; lng: number; placeName?: string; region?: string }) => void;
   onClose: () => void;
+};
+
+type SelectedPlaceMeta = {
+  name: string;
+  region: string;
+  lat: number;
+  lng: number;
 };
 
 const DEFAULT_LAT = 30.2741;
 const DEFAULT_LNG = 120.1551;
+
+function normalizePlaceName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[\s·\-_()（）【】[\]]+/g, '')
+    .replace(/(特别行政区|自治区|风景区|景区|古镇|古城|市|省|县|区)$/u, '');
+}
+
+function isSimilarPlaceName(a: string, b: string): boolean {
+  const na = normalizePlaceName(a);
+  const nb = normalizePlaceName(b);
+  if (!na || !nb) return false;
+  return na === nb || na.includes(nb) || nb.includes(na);
+}
+
+function mergePlaceCandidates(
+  online: readonly PlaceCandidate[],
+  offline: readonly PlaceCandidate[],
+  limit = 10,
+): PlaceCandidate[] {
+  const merged: PlaceCandidate[] = [];
+  const pushUnique = (candidate: PlaceCandidate) => {
+    if (!isValidCoord(candidate.lat, candidate.lng)) return;
+    const existingIdx = merged.findIndex(
+      (existing) =>
+        haversineKm(existing, candidate) < 5 && isSimilarPlaceName(existing.name, candidate.name),
+    );
+    if (existingIdx >= 0) {
+      const existing = merged[existingIdx]!;
+      if (!existing.region.trim() && candidate.region.trim()) {
+        merged[existingIdx] = { ...existing, region: candidate.region };
+      }
+      return;
+    }
+    merged.push(candidate);
+  };
+  for (const item of online) pushUnique(item);
+  for (const item of offline) pushUnique(item);
+  return merged.slice(0, limit);
+}
 
 function getPickerPalette(theme: ResolvedScheme) {
   if (theme === 'dark') {
@@ -101,8 +168,11 @@ function buildReferenceGeoJson(stops?: ReferenceStopPin[]): FeatureCollection<Ge
 export function AdminMapPicker({
   open,
   title = '地图选点',
+  subtitle,
+  confirmLabel = '确认选点',
   initialLat,
   initialLng,
+  defaultPlaceQuery,
   referenceStops,
   onConfirm,
   onClose,
@@ -136,13 +206,48 @@ export function AdminMapPicker({
   const tiandituConfigured = tiandituState.configured;
   const [tiandituMode, setTiandituMode] = useState<TiandituMode | null>(null);
 
+  const [basemapAnchors, setBasemapAnchors] = useState<BasemapPlaceAnchor[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [onlineResults, setOnlineResults] = useState<PlaceCandidate[]>([]);
+  const [searchingOnline, setSearchingOnline] = useState(false);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [activeResultIndex, setActiveResultIndex] = useState(0);
+  const [selectedPlace, setSelectedPlace] = useState<SelectedPlaceMeta | null>(null);
+
   const containerRef = useRef<HTMLDivElement>(null);
+  const searchBoxRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const markerRef = useRef<MapLibreMarker | null>(null);
   const refMarkersRef = useRef<MapLibreMarker[]>([]);
+  const userSwitchedLayerRef = useRef(false);
+  const tiandituStateRef = useRef(tiandituState);
+  const tiandituModeRef = useRef<TiandituMode | null>(null);
+  const dropdownOpenRef = useRef(false);
+  const selectedPlaceRef = useRef<SelectedPlaceMeta | null>(null);
 
-  const referenceRouteGeo = useMemo(() => buildReferenceGeoJson(referenceStops), [referenceStops]);
+  useEffect(() => {
+    tiandituStateRef.current = tiandituState;
+  }, [tiandituState]);
 
+  useEffect(() => {
+    tiandituModeRef.current = tiandituMode;
+  }, [tiandituMode]);
+
+  useEffect(() => {
+    dropdownOpenRef.current = dropdownOpen;
+  }, [dropdownOpen]);
+
+  const validReferenceStops = useMemo(
+    () => (referenceStops ?? []).filter((s) => isValidCoord(s.lat, s.lng)),
+    [referenceStops],
+  );
+
+  const referenceRouteGeo = useMemo(
+    () => buildReferenceGeoJson(validReferenceStops),
+    [validReferenceStops],
+  );
+
+  // Reset session state on open
   useEffect(() => {
     if (!open) return;
     const nextLat = hasValidInitial ? initialLat : DEFAULT_LAT;
@@ -152,26 +257,62 @@ export function AdminMapPicker({
     setLatInput(String(clamped.lat));
     setLngInput(String(clamped.lng));
     setWebglFailed(false);
-  }, [open, hasValidInitial, initialLat, initialLng]);
+    const initialQuery = defaultPlaceQuery?.trim() ?? '';
+    setSearchQuery(initialQuery);
+    setOnlineResults([]);
+    setSearchingOnline(false);
+    setActiveResultIndex(0);
+    setDropdownOpen(Boolean(initialQuery && !hasValidInitial));
+    selectedPlaceRef.current = null;
+    setSelectedPlace(null);
+  }, [open, hasValidInitial, initialLat, initialLng, defaultPlaceQuery]);
 
+  // Escape key handling (close dropdown first if open, otherwise close modal)
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        if (dropdownOpenRef.current) {
+          setDropdownOpen(false);
+        } else {
+          onClose();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
+  // Dismiss search dropdown on outside click
+  useEffect(() => {
+    if (!open || !dropdownOpen) return;
+    const onMouseDown = (event: globalThis.MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(event.target as Node)) {
+        setDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    return () => document.removeEventListener('mousedown', onMouseDown);
+  }, [open, dropdownOpen]);
+
+  // Fetch Tianditu runtime state and auto-default to 'vec' when configured
   useEffect(() => {
     if (!open) return;
+    userSwitchedLayerRef.current = false;
+    if (tiandituStateRef.current.configured) {
+      setTiandituMode('vec');
+    }
     let cancelled = false;
     void fetchTiandituRuntimeState()
       .then((state) => {
-        if (!cancelled) setTiandituState(state);
+        if (cancelled) return;
+        setTiandituState(state);
+        if (state.configured && !userSwitchedLayerRef.current) {
+          setTiandituMode('vec');
+        } else if (!state.configured) {
+          setTiandituMode(null);
+        }
       })
       .catch(() => {});
     return () => {
@@ -179,11 +320,179 @@ export function AdminMapPicker({
     };
   }, [open]);
 
-  const updatePoint = (lat: number, lng: number) => {
+  // Load offline basemap place anchors for instant local search
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void loadRichBasemapGeoJson()
+      .then((rich) => {
+        if (!cancelled && rich) {
+          setBasemapAnchors(extractBasemapAnchors(rich));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  // Instant local gazetteer search
+  const offlineResults = useMemo(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) return [];
+    return searchOfflinePlaces(trimmed, basemapAnchors, 8);
+  }, [searchQuery, basemapAnchors]);
+
+  // Debounced online geocode query
+  useEffect(() => {
+    if (!open) return;
+    const trimmed = searchQuery.trim().slice(0, 80);
+    if (!trimmed) {
+      setOnlineResults([]);
+      setSearchingOnline(false);
+      return;
+    }
+    if (selectedPlaceRef.current && selectedPlaceRef.current.name === trimmed && !dropdownOpen) {
+      setSearchingOnline(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    setSearchingOnline(true);
+
+    const timer = window.setTimeout(() => {
+      void apiJson<{ results?: PlaceCandidate[]; provider?: 'tianditu' | 'offline' }>(
+        `/api/atlas/geocode?q=${encodeURIComponent(trimmed)}`,
+        { signal: controller.signal },
+      )
+        .then((res) => {
+          if (!active) return;
+          const valid = Array.isArray(res?.results)
+            ? res.results.filter(
+                (item): item is PlaceCandidate =>
+                  Boolean(item) &&
+                  typeof item.name === 'string' &&
+                  isValidCoord(item.lat, item.lng),
+              )
+            : [];
+          setOnlineResults(valid);
+        })
+        .catch(() => {
+          if (!active) return;
+          setOnlineResults([]);
+        })
+        .finally(() => {
+          if (active) setSearchingOnline(false);
+        });
+    }, 280);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, searchQuery, dropdownOpen]);
+
+  const mergedResults = useMemo(
+    () => mergePlaceCandidates(onlineResults, offlineResults, 10),
+    [onlineResults, offlineResults],
+  );
+
+  useEffect(() => {
+    setActiveResultIndex(0);
+  }, [mergedResults]);
+
+  const handleSelectLayerMode = useCallback((mode: TiandituMode | null) => {
+    userSwitchedLayerRef.current = true;
+    setTiandituMode(mode);
+  }, []);
+
+  const updatePoint = useCallback((lat: number, lng: number) => {
     const next = clampCoords(lat, lng);
     setPicked(next);
     setLatInput(String(next.lat));
     setLngInput(String(next.lng));
+    if (selectedPlaceRef.current && haversineKm(selectedPlaceRef.current, next) > 5) {
+      selectedPlaceRef.current = null;
+      setSelectedPlace(null);
+    }
+  }, []);
+
+  const snapToReferenceStop = useCallback(
+    (refStop: ReferenceStopPin) => {
+      const clamped = clampCoords(refStop.lat, refStop.lng);
+      const safeLat = Math.max(-84.9, Math.min(84.9, clamped.lat));
+      updatePoint(clamped.lat, clamped.lng);
+      setDropdownOpen(false);
+      markerRef.current?.setLngLat([clamped.lng, safeLat]);
+      const map = mapRef.current;
+      if (map) {
+        const targetZoom = tiandituModeRef.current !== null ? 10 : 7.5;
+        map.flyTo({
+          center: [clamped.lng, safeLat],
+          zoom: Math.max(map.getZoom(), targetZoom),
+          duration: 450,
+        });
+      }
+    },
+    [updatePoint],
+  );
+
+  const selectPlaceCandidate = useCallback((candidate: PlaceCandidate) => {
+    const clamped = clampCoords(candidate.lat, candidate.lng);
+    const safeLat = Math.max(-84.9, Math.min(84.9, clamped.lat));
+    const remembered: SelectedPlaceMeta = {
+      name: candidate.name,
+      region: candidate.region || '',
+      lat: clamped.lat,
+      lng: clamped.lng,
+    };
+    selectedPlaceRef.current = remembered;
+    setSelectedPlace(remembered);
+    setPicked(clamped);
+    setLatInput(String(clamped.lat));
+    setLngInput(String(clamped.lng));
+    setSearchQuery(candidate.name);
+    setDropdownOpen(false);
+
+    markerRef.current?.setLngLat([clamped.lng, safeLat]);
+    const map = mapRef.current;
+    if (map) {
+      const minTargetZoom =
+        tiandituModeRef.current !== null || candidate.source === 'tianditu' ? 10.5 : 7.5;
+      map.flyTo({
+        center: [clamped.lng, safeLat],
+        zoom: Math.max(map.getZoom(), minTargetZoom),
+        duration: 550,
+      });
+    }
+  }, []);
+
+  const handleSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'ArrowDown') {
+      if (mergedResults.length > 0) {
+        event.preventDefault();
+        setDropdownOpen(true);
+        setActiveResultIndex((prev) => (dropdownOpen ? (prev + 1) % mergedResults.length : 0));
+      }
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      if (mergedResults.length > 0) {
+        event.preventDefault();
+        setDropdownOpen(true);
+        setActiveResultIndex((prev) => (prev - 1 + mergedResults.length) % mergedResults.length);
+      }
+      return;
+    }
+    if (event.key === 'Enter') {
+      if (mergedResults.length > 0) {
+        event.preventDefault();
+        const chosen = mergedResults[activeResultIndex] ?? mergedResults[0];
+        if (chosen) selectPlaceCandidate(chosen);
+      }
+    }
   };
 
   useEffect(() => {
@@ -321,14 +630,13 @@ export function AdminMapPicker({
         mapInstance = created;
         mapRef.current = created;
 
-        // Reference sibling stop pins (warm ochre dots)
-        if (referenceStops && referenceStops.length > 0) {
-          referenceStops.forEach((refStop, idx) => {
-            if (!isValidCoord(refStop.lat, refStop.lng)) return;
+        // Reference sibling stop pins (warm ochre dots) — clickable to snap active pin
+        if (validReferenceStops.length > 0) {
+          validReferenceStops.forEach((refStop, idx) => {
             const dot = document.createElement('button');
             dot.type = 'button';
-            dot.title = `${idx + 1}. ${refStop.name}`;
-            dot.setAttribute('aria-label', `参考站点 ${refStop.name}`);
+            dot.title = `点击吸附至参考站点：${idx + 1}. ${refStop.name}`;
+            dot.setAttribute('aria-label', `参考站点 ${refStop.name}，点击吸附至此坐标`);
             dot.style.width = '18px';
             dot.style.height = '18px';
             dot.style.borderRadius = '9999px';
@@ -342,6 +650,11 @@ export function AdminMapPicker({
             dot.style.justifyContent = 'center';
             dot.style.cursor = 'pointer';
             dot.textContent = String(idx + 1);
+
+            dot.addEventListener('click', (event) => {
+              event.stopPropagation();
+              snapToReferenceStop(refStop);
+            });
 
             const m = new maplibregl.Marker({ element: dot })
               .setLngLat([refStop.lng, Math.max(-84.9, Math.min(84.9, refStop.lat))])
@@ -373,6 +686,7 @@ export function AdminMapPicker({
         created.on('click', (event) => {
           const { lat, lng } = event.lngLat;
           marker.setLngLat([lng, lat]);
+          setDropdownOpen(false);
           updatePoint(lat, lng);
         });
 
@@ -391,6 +705,7 @@ export function AdminMapPicker({
         });
         created.on('error', (event: unknown) => {
           if (getMapErrorSourceId(event).startsWith('picker-tianditu-')) {
+            userSwitchedLayerRef.current = true;
             setTiandituMode((prev) => (prev ? null : prev));
           }
         });
@@ -473,16 +788,20 @@ export function AdminMapPicker({
   }, [open, mapReady, palette]);
 
   const applyManualInputs = () => {
-    const lat = Number(latInput);
-    const lng = Number(lngInput);
+    const latTrim = latInput.trim();
+    const lngTrim = lngInput.trim();
+    if (!latTrim || !lngTrim) return;
+    const lat = Number(latTrim);
+    const lng = Number(lngTrim);
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
       return;
     }
     const next = clampCoords(lat, lng);
-    setPicked(next);
-    markerRef.current?.setLngLat([next.lng, next.lat]);
+    updatePoint(next.lat, next.lng);
+    const safeLat = Math.max(-84.9, Math.min(84.9, next.lat));
+    markerRef.current?.setLngLat([next.lng, safeLat]);
     mapRef.current?.flyTo({
-      center: [next.lng, Math.max(-84.9, Math.min(84.9, next.lat))],
+      center: [next.lng, safeLat],
       zoom: Math.max(mapRef.current.getZoom(), 5.5),
       duration: 500,
     });
@@ -500,39 +819,196 @@ export function AdminMapPicker({
 
   if (!open) return null;
 
-  return (
+  const trimmedQuery = searchQuery.trim();
+  const showResultsDropdown = dropdownOpen && Boolean(trimmedQuery);
+
+  const dialog = (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[90vh] w-full max-w-[780px] flex-col overflow-hidden rounded-[24px] border border-hairline bg-surface shadow-2xl">
-        <div className="flex items-center justify-between gap-3 border-b border-hairline px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <MapPin className="h-4 w-4 text-accent" aria-hidden="true" />
-            <h3 className="m-0 text-[16px] font-medium text-ink">{title}</h3>
+      <div className="flex max-h-[92vh] w-full max-w-[820px] flex-col overflow-hidden rounded-[24px] border border-hairline bg-surface shadow-2xl">
+        {/* Header */}
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline px-5 py-3.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <MapPin className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
+              <h3 className="m-0 truncate text-[16px] font-medium text-ink">{title}</h3>
+            </div>
+            {subtitle && (
+              <p className="mt-0.5 mb-0 truncate text-[12px] text-ink-muted">{subtitle}</p>
+            )}
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="关闭地图选点"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-paper text-ink-muted hover:text-ink"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-paper text-ink-muted hover:text-ink"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="relative h-[360px] w-full bg-paper sm:h-[420px]">
+        {/* Place-name Search Bar & Quick-Jump Reference Stops */}
+        <div
+          ref={searchBoxRef}
+          className="relative z-20 shrink-0 border-b border-hairline bg-paper/80 px-5 py-2.5"
+        >
+          <div className="relative">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-ink-muted"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              maxLength={80}
+              value={searchQuery}
+              onFocus={() => {
+                if (searchQuery.trim()) setDropdownOpen(true);
+              }}
+              onChange={(e) => {
+                const value = e.target.value;
+                setSearchQuery(value);
+                setDropdownOpen(Boolean(value.trim()));
+              }}
+              onKeyDown={handleSearchKeyDown}
+              placeholder="搜索城市、景点或地名（支持离线常用地标与天地图）"
+              aria-label="搜索城市、景点或地名"
+              aria-expanded={showResultsDropdown}
+              aria-autocomplete="list"
+              className="w-full rounded-full border border-hairline bg-page py-2 pr-14 pl-10 text-[13px] text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
+            />
+            <div className="absolute top-1/2 right-2.5 flex -translate-y-1/2 items-center gap-1">
+              {searchingOnline && (
+                <Loader2
+                  className="h-3.5 w-3.5 animate-spin text-accent"
+                  aria-label="正在搜索在线地标"
+                />
+              )}
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setOnlineResults([]);
+                    setDropdownOpen(false);
+                  }}
+                  aria-label="清空地名搜索"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-ink-muted hover:bg-surface-hover hover:text-ink"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            {showResultsDropdown && (
+              <div
+                role="listbox"
+                aria-label="地名搜索结果"
+                className="absolute top-full right-0 left-0 z-30 mt-1.5 max-h-[248px] overflow-y-auto rounded-[16px] border border-hairline-strong bg-page p-1.5 shadow-xl"
+              >
+                {mergedResults.length === 0 ? (
+                  <div className="px-3 py-3 text-center text-[12.5px] text-ink-muted">
+                    {searchingOnline
+                      ? '正在检索地名坐标…'
+                      : '未找到匹配地名，可直接点击地图或输入经纬度定位'}
+                  </div>
+                ) : (
+                  mergedResults.map((item, idx) => {
+                    const active = idx === activeResultIndex;
+                    return (
+                      <button
+                        key={`${item.source}-${item.name}-${item.lat.toFixed(4)}-${item.lng.toFixed(4)}-${idx}`}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        onMouseEnter={() => setActiveResultIndex(idx)}
+                        onClick={() => selectPlaceCandidate(item)}
+                        className={[
+                          'flex w-full items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-left transition-colors',
+                          active ? 'bg-surface-hover text-ink' : 'text-ink hover:bg-surface',
+                        ].join(' ')}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <MapPin
+                            className={[
+                              'h-3.5 w-3.5 shrink-0',
+                              item.source === 'tianditu' ? 'text-accent' : 'text-postmark',
+                            ].join(' ')}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0">
+                            <div className="truncate text-[13px] font-medium text-ink">
+                              {item.name}
+                            </div>
+                            {item.region && (
+                              <div className="truncate text-[11.5px] text-ink-muted">
+                                {item.region}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="tabular-nums-mono hidden text-[11px] text-ink-muted sm:inline">
+                            {item.lat.toFixed(2)}, {item.lng.toFixed(2)}
+                          </span>
+                          <span
+                            className={[
+                              'rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                              item.source === 'tianditu'
+                                ? 'bg-accent/12 text-accent'
+                                : 'border border-hairline bg-surface text-ink-muted',
+                            ].join(' ')}
+                          >
+                            {item.source === 'tianditu' ? '天地图' : '离线地标'}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
+
+          {!trimmedQuery && validReferenceStops.length > 0 && (
+            <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              <span className="shrink-0 text-[11px] text-ink-muted">参考站点：</span>
+              {validReferenceStops.map((refStop, idx) => (
+                <button
+                  key={refStop.id}
+                  type="button"
+                  onClick={() => snapToReferenceStop(refStop)}
+                  title={`点击吸附至参考站点：${idx + 1}. ${refStop.name}`}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-page px-2.5 py-0.5 text-[11.5px] text-ink transition-colors hover:border-accent/50 hover:bg-surface-hover"
+                >
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full bg-postmark"
+                    aria-hidden="true"
+                  />
+                  <span className="max-w-[120px] truncate">
+                    {idx + 1}. {refStop.name}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Map Canvas / SVG Fallback */}
+        <div className="relative h-[340px] w-full bg-paper sm:h-[400px]">
           {webglFailed ? (
             <div className="flex h-full w-full flex-col items-center justify-center p-4">
               <svg
                 viewBox="0 0 360 180"
                 onClick={handleFallbackSvgClick}
-                className="h-auto max-h-[300px] w-full max-w-[600px] cursor-crosshair rounded-[14px] border border-hairline"
+                className="h-auto max-h-[290px] w-full max-w-[600px] cursor-crosshair rounded-[14px] border border-hairline"
                 role="img"
                 aria-label="点击离线轮廓图选择经纬度"
               >
@@ -542,17 +1018,22 @@ export function AdminMapPicker({
                   fill={palette.land}
                   stroke={palette.landStroke}
                 />
-                {referenceStops?.map((rs) =>
-                  isValidCoord(rs.lat, rs.lng) ? (
-                    <circle
-                      key={rs.id}
-                      cx={((rs.lng + 180) / 360) * 360}
-                      cy={((90 - rs.lat) / 180) * 180}
-                      r={3.5}
-                      fill={palette.refPin}
-                    />
-                  ) : null,
-                )}
+                {validReferenceStops.map((rs, idx) => (
+                  <circle
+                    key={rs.id}
+                    cx={((rs.lng + 180) / 360) * 360}
+                    cy={((90 - rs.lat) / 180) * 180}
+                    r={4}
+                    fill={palette.refPin}
+                    className="cursor-pointer"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      updatePoint(rs.lat, rs.lng);
+                    }}
+                  >
+                    <title>{`点击吸附至参考站点：${idx + 1}. ${rs.name}`}</title>
+                  </circle>
+                ))}
                 <circle
                   cx={((picked.lng + 180) / 360) * 360}
                   cy={((90 - picked.lat) / 180) * 180}
@@ -563,14 +1044,14 @@ export function AdminMapPicker({
                 />
               </svg>
               <p className="mt-2 mb-0 text-[12px] text-ink-muted">
-                当前环境未启用 WebGL，可点击轮廓图或直接输入经纬度微调。
+                当前环境未启用 WebGL，可点击轮廓图、使用地名搜索或直接输入经纬度微调。
               </p>
             </div>
           ) : (
             <>
               <div ref={containerRef} className="h-full w-full" />
               <div className="pointer-events-none absolute top-3 left-3 rounded-full bg-page/88 px-3 py-1 text-[11.5px] text-ink-muted backdrop-blur-xs">
-                点击地图或拖拽蓝点定位
+                点击地图、拖拽蓝点或点击参考站点定位
               </div>
 
               <div className="absolute top-3 right-3 z-10 flex flex-col gap-1.5">
@@ -599,7 +1080,7 @@ export function AdminMapPicker({
               >
                 <button
                   type="button"
-                  onClick={() => setTiandituMode(null)}
+                  onClick={() => handleSelectLayerMode(null)}
                   className={[
                     'rounded-full px-2.5 py-0.5 text-[11px]',
                     tiandituMode === null ? 'bg-cta-bg font-medium text-cta-text' : 'text-ink-muted hover:text-ink',
@@ -612,7 +1093,7 @@ export function AdminMapPicker({
                     <button
                       key={m}
                       type="button"
-                      onClick={() => setTiandituMode(m)}
+                      onClick={() => handleSelectLayerMode(m)}
                       className={[
                         'rounded-full px-2.5 py-0.5 text-[11px]',
                         tiandituMode === m ? 'bg-cta-bg font-medium text-cta-text' : 'text-ink-muted hover:text-ink',
@@ -626,7 +1107,8 @@ export function AdminMapPicker({
           )}
         </div>
 
-        <div className="flex flex-wrap items-end justify-between gap-3 border-t border-hairline bg-paper px-5 py-4">
+        {/* Footer */}
+        <div className="flex shrink-0 flex-wrap items-end justify-between gap-3 border-t border-hairline bg-paper px-5 py-3.5">
           <div className="flex flex-wrap items-end gap-2.5">
             <label className="text-[12px] text-ink-muted">
               纬度
@@ -656,6 +1138,15 @@ export function AdminMapPicker({
               <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
               <span>移至坐标</span>
             </button>
+            {selectedPlace && (
+              <span className="inline-flex min-h-[34px] max-w-[200px] items-center gap-1 rounded-full border border-accent/35 bg-page px-2.5 text-[11.5px] text-accent">
+                <MapPin className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {selectedPlace.name}
+                  {selectedPlace.region ? ` · ${selectedPlace.region}` : ''}
+                </span>
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -669,22 +1160,33 @@ export function AdminMapPicker({
             <button
               type="button"
               onClick={() => {
-                const lat = Number(latInput);
-                const lng = Number(lngInput);
+                const latTrim = latInput.trim();
+                const lngTrim = lngInput.trim();
+                const lat = latTrim !== '' ? Number(latTrim) : Number.NaN;
+                const lng = lngTrim !== '' ? Number(lngTrim) : Number.NaN;
                 const finalCoords =
                   Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180
                     ? clampCoords(lat, lng)
                     : picked;
-                onConfirm(finalCoords);
+                const activePlace =
+                  selectedPlace && haversineKm(selectedPlace, finalCoords) <= 5 ? selectedPlace : null;
+                onConfirm({
+                  lat: finalCoords.lat,
+                  lng: finalCoords.lng,
+                  ...(activePlace?.name ? { placeName: activePlace.name } : {}),
+                  ...(activePlace?.region ? { region: activePlace.region } : {}),
+                });
                 onClose();
               }}
               className="min-h-[36px] rounded-full bg-cta-bg px-4 text-[13px] font-medium text-cta-text"
             >
-              确认选点
+              {confirmLabel}
             </button>
           </div>
         </div>
       </div>
     </div>
   );
+
+  return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
 }

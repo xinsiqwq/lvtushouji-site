@@ -1,6 +1,15 @@
 import { exifTakenAt } from '../../shared/dates';
 import type { ExifSummary } from '../../shared/types';
 
+export type InspectedImageMeta = {
+  file: File;
+  takenAt: string | null;
+  lat: number | null;
+  lng: number | null;
+  orientation: number;
+  exif?: ExifSummary;
+};
+
 export type ProcessedAtlasImage = {
   file: File;
   thumbnail: Blob;
@@ -137,15 +146,20 @@ async function encodeScaledWebp(
   return { blob, width: outW, height: outH };
 }
 
-/** Lazy-loads exifr, extracts authentic EXIF/GPS (without fabricating missing coords), handles orientation 6/8, and encodes 600px/1600px WebP variants without upscaling. */
-export async function processAtlasImage(file: File): Promise<ProcessedAtlasImage> {
+/**
+ * Fast local EXIF/GPS pre-inspection that lazy-loads `exifr` without decoding ImageBitmap
+ * or encoding WebP, enabling near-instant batch pre-scans of 30+ photos. Never fabricates GPS.
+ */
+export async function inspectAtlasImageMeta(file: File): Promise<InspectedImageMeta> {
   const exifrMod = await import('exifr');
   const parseExif = exifrMod.parse ?? exifrMod.default?.parse;
+  const exifInput: File | ArrayBuffer =
+    typeof FileReader !== 'undefined' ? file : await file.arrayBuffer();
 
   let tags: Record<string, unknown> | null = null;
   try {
     tags =
-      (await parseExif(file, {
+      (await parseExif(exifInput, {
         reviveValues: false,
         translateKeys: true,
         translateValues: false,
@@ -159,34 +173,32 @@ export async function processAtlasImage(file: File): Promise<ProcessedAtlasImage
 
   let lat: number | null = null;
   let lng: number | null = null;
-  if (tags) {
-    let parsedLat = typeof tags.latitude === 'number' ? tags.latitude : NaN;
-    let parsedLng = typeof tags.longitude === 'number' ? tags.longitude : NaN;
+  let parsedLat = tags && typeof tags.latitude === 'number' ? tags.latitude : NaN;
+  let parsedLng = tags && typeof tags.longitude === 'number' ? tags.longitude : NaN;
 
-    if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) {
-      try {
-        const gpsFn = exifrMod.gps ?? exifrMod.default?.gps;
-        if (typeof gpsFn === 'function') {
-          const gps = await gpsFn(file);
-          if (gps && Number.isFinite(gps.latitude) && Number.isFinite(gps.longitude)) {
-            parsedLat = gps.latitude;
-            parsedLng = gps.longitude;
-          }
+  if (!Number.isFinite(parsedLat) || !Number.isFinite(parsedLng)) {
+    try {
+      const gpsFn = exifrMod.gps ?? exifrMod.default?.gps;
+      if (typeof gpsFn === 'function') {
+        const gps = await gpsFn(exifInput);
+        if (gps && Number.isFinite(gps.latitude) && Number.isFinite(gps.longitude)) {
+          parsedLat = gps.latitude;
+          parsedLng = gps.longitude;
         }
-      } catch {
-        /* Ignore GPS fallback failure. */
       }
+    } catch {
+      /* Ignore GPS fallback failure. */
     }
+  }
 
-    if (
-      Number.isFinite(parsedLat) &&
-      Number.isFinite(parsedLng) &&
-      Math.abs(parsedLat) <= 90 &&
-      Math.abs(parsedLng) <= 180
-    ) {
-      lat = Number(parsedLat.toFixed(6));
-      lng = Number(parsedLng.toFixed(6));
-    }
+  if (
+    Number.isFinite(parsedLat) &&
+    Number.isFinite(parsedLng) &&
+    Math.abs(parsedLat) <= 90 &&
+    Math.abs(parsedLng) <= 180
+  ) {
+    lat = Number(parsedLat.toFixed(6));
+    lng = Number(parsedLng.toFixed(6));
   }
 
   const rawDate = tags?.DateTimeOriginal ?? tags?.CreateDate ?? tags?.ModifyDate;
@@ -218,6 +230,20 @@ export async function processAtlasImage(file: File): Promise<ProcessedAtlasImage
     }
   }
 
+  return {
+    file,
+    takenAt,
+    lat,
+    lng,
+    orientation,
+    ...(Object.keys(exif).length > 0 ? { exif } : {}),
+  };
+}
+
+/** Lazy-loads exifr, extracts authentic EXIF/GPS (without fabricating missing coords), handles orientation 6/8, and encodes 600px/1600px WebP variants without upscaling. */
+export async function processAtlasImage(file: File): Promise<ProcessedAtlasImage> {
+  const meta = await inspectAtlasImageMeta(file);
+
   let bitmap: ImageBitmap;
   let autoOrientedByBitmap = true;
   try {
@@ -228,8 +254,8 @@ export async function processAtlasImage(file: File): Promise<ProcessedAtlasImage
   }
 
   try {
-    const thumb = await encodeScaledWebp(bitmap, orientation, autoOrientedByBitmap, 600, 0.82);
-    const preview = await encodeScaledWebp(bitmap, orientation, autoOrientedByBitmap, 1600, 0.86);
+    const thumb = await encodeScaledWebp(bitmap, meta.orientation, autoOrientedByBitmap, 600, 0.82);
+    const preview = await encodeScaledWebp(bitmap, meta.orientation, autoOrientedByBitmap, 1600, 0.86);
 
     return {
       file,
@@ -237,11 +263,11 @@ export async function processAtlasImage(file: File): Promise<ProcessedAtlasImage
       preview: preview.blob,
       width: preview.width,
       height: preview.height,
-      takenAt,
-      lat,
-      lng,
-      confirmed: lat !== null && lng !== null,
-      ...(Object.keys(exif).length > 0 ? { exif } : {}),
+      takenAt: meta.takenAt,
+      lat: meta.lat,
+      lng: meta.lng,
+      confirmed: meta.lat !== null && meta.lng !== null,
+      ...(meta.exif ? { exif: meta.exif } : {}),
     };
   } finally {
     bitmap.close();

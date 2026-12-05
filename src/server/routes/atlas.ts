@@ -56,6 +56,54 @@ type MediaRow = {
 
 const TIANDITU_LAYERS = new Set(['vec_w', 'cva_w', 'img_w', 'cia_w', 'ter_w', 'cta_w']);
 
+type GeocodePlaceResult = {
+  name: string;
+  region: string;
+  lat: number;
+  lng: number;
+  source: 'tianditu' | 'offline';
+};
+
+function cleanShortText(value: unknown, maxLen = 120): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLen);
+}
+
+function parseTiandituNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function parseTiandituLonLat(raw: unknown): { lat: number; lng: number } | null {
+  if (typeof raw !== 'string') return null;
+  const parts = raw.trim().split(/[,\s]+/).filter(Boolean);
+  if (parts.length < 2) return null;
+  const lng = parseTiandituNumber(parts[0]);
+  const lat = parseTiandituNumber(parts[1]);
+  if (lat === null || lng === null || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    return null;
+  }
+  return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) };
+}
+
+function joinUniqueParts(parts: readonly string[], sep = ' · '): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.join(sep);
+}
+
 function parseSiteSettings(data?: string): SiteSettings {
   if (!data) return { ...DEFAULT_SITE_SETTINGS };
   try {
@@ -443,6 +491,220 @@ atlasRoutes.get('/api/atlas/tiles/:layer/:z/:y/:x', async (c) => {
     return response;
   } catch {
     return c.json({ error: '地图瓦片请求超时' }, 504);
+  }
+});
+
+atlasRoutes.get('/api/atlas/geocode', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const q = (c.req.query('q') || '').trim();
+  if (!q) {
+    return c.json({ results: [] as GeocodePlaceResult[], provider: 'offline' as const });
+  }
+  if (q.length > 80) {
+    throw new ApiError('搜索关键词不能超过 80 个字符', 400);
+  }
+
+  const key = c.env.TIANDITU_KEY?.trim() || c.env.TIANDITU_BROWSER_KEY?.trim() || '';
+  if (!key) {
+    return c.json({ results: [] as GeocodePlaceResult[], provider: 'offline' as const });
+  }
+
+  const results: GeocodePlaceResult[] = [];
+  const seenKeys = new Set<string>();
+  const pushResult = (candidate: GeocodePlaceResult) => {
+    if (results.length >= 8) return;
+    const dedupeKey = `${candidate.name.toLowerCase()}|${candidate.lat.toFixed(3)}|${candidate.lng.toFixed(3)}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    results.push(candidate);
+  };
+
+  let upstreamSucceeded = false;
+
+  try {
+    const postStr = JSON.stringify({
+      keyWord: q,
+      level: 12,
+      mapBound: '-180,-90,180,90',
+      queryType: 1,
+      start: 0,
+      count: 8,
+    });
+    const searchUrl = `https://api.tianditu.gov.cn/v2/search?postStr=${encodeURIComponent(postStr)}&type=query&tk=${encodeURIComponent(key)}`;
+    const res = await fetch(searchUrl, {
+      signal: AbortSignal.timeout(4000),
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok) {
+      const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        upstreamSucceeded = true;
+
+        const area = payload.area as Record<string, unknown> | undefined;
+        if (area && typeof area === 'object') {
+          const coords = parseTiandituLonLat(area.lonlat);
+          const name = cleanShortText(area.name);
+          if (coords && name) {
+            pushResult({
+              name,
+              region: cleanShortText(area.adminCode ? '' : area.address),
+              lat: coords.lat,
+              lng: coords.lng,
+              source: 'tianditu',
+            });
+          }
+        }
+
+        const pois = Array.isArray(payload.pois) ? payload.pois : [];
+        for (const rawPoi of pois) {
+          if (!rawPoi || typeof rawPoi !== 'object') continue;
+          const poi = rawPoi as Record<string, unknown>;
+          const coords = parseTiandituLonLat(poi.lonlat);
+          const name = cleanShortText(poi.name);
+          if (!coords || !name) continue;
+          const region = joinUniqueParts([
+            cleanShortText(poi.province),
+            cleanShortText(poi.city),
+            cleanShortText(poi.county),
+            cleanShortText(poi.address),
+          ]);
+          pushResult({
+            name,
+            region,
+            lat: coords.lat,
+            lng: coords.lng,
+            source: 'tianditu',
+          });
+        }
+      }
+    }
+  } catch {
+    /* Fall through to geocoder fallback or offline response. */
+  }
+
+  if (results.length === 0) {
+    try {
+      const ds = JSON.stringify({ keyWord: q });
+      const fallbackUrl = `https://api.tianditu.gov.cn/geocoder?ds=${encodeURIComponent(ds)}&tk=${encodeURIComponent(key)}`;
+      const res = await fetch(fallbackUrl, {
+        signal: AbortSignal.timeout(4000),
+        headers: { Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          upstreamSucceeded = true;
+          const loc = payload.location as Record<string, unknown> | undefined;
+          if (loc && typeof loc === 'object') {
+            const lat = parseTiandituNumber(loc.lat);
+            const lng = parseTiandituNumber(loc.lon ?? loc.lng);
+            if (lat !== null && lng !== null && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+              pushResult({
+                name: cleanShortText(loc.keyWord) || q,
+                region: cleanShortText(loc.level),
+                lat: Number(lat.toFixed(6)),
+                lng: Number(lng.toFixed(6)),
+                source: 'tianditu',
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      /* Gracefully degrade to offline fallback below. */
+    }
+  }
+
+  if (!upstreamSucceeded && results.length === 0) {
+    return c.json({ results: [] as GeocodePlaceResult[], provider: 'offline' as const });
+  }
+
+  return c.json({ results, provider: 'tianditu' as const });
+});
+
+atlasRoutes.get('/api/atlas/regeo', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const rawLat = c.req.query('lat');
+  const rawLng = c.req.query('lng');
+  if (
+    rawLat === undefined ||
+    rawLng === undefined ||
+    rawLat.trim() === '' ||
+    rawLng.trim() === ''
+  ) {
+    throw new ApiError('请提供有效的经纬度坐标', 400);
+  }
+  const lat = Number(rawLat);
+  const lng = Number(rawLng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+    throw new ApiError('经纬度超出有效范围', 400);
+  }
+
+  const key = c.env.TIANDITU_KEY?.trim() || c.env.TIANDITU_BROWSER_KEY?.trim() || '';
+  if (!key) {
+    return c.json({
+      name: null,
+      region: null,
+      address: null,
+      provider: 'offline' as const,
+    });
+  }
+
+  try {
+    const postStr = JSON.stringify({ lon: lng, lat, ver: 1 });
+    const regeoUrl = `https://api.tianditu.gov.cn/geocoder?postStr=${encodeURIComponent(postStr)}&type=geocode&tk=${encodeURIComponent(key)}`;
+    const res = await fetch(regeoUrl, {
+      signal: AbortSignal.timeout(4000),
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      return c.json({ name: null, region: null, address: null, provider: 'offline' as const });
+    }
+    const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return c.json({ name: null, region: null, address: null, provider: 'offline' as const });
+    }
+
+    const resultObj =
+      payload.result && typeof payload.result === 'object' && !Array.isArray(payload.result)
+        ? (payload.result as Record<string, unknown>)
+        : null;
+    const comp =
+      resultObj?.addressComponent &&
+      typeof resultObj.addressComponent === 'object' &&
+      !Array.isArray(resultObj.addressComponent)
+        ? (resultObj.addressComponent as Record<string, unknown>)
+        : null;
+
+    if (!comp) {
+      return c.json({ name: null, region: null, address: null, provider: 'tianditu' as const });
+    }
+
+    const poi = cleanShortText(comp.poi);
+    const compAddress = cleanShortText(comp.address, 200);
+    const city = cleanShortText(comp.city);
+    const province = cleanShortText(comp.province);
+    const county = cleanShortText(comp.county);
+    const nation = cleanShortText(comp.nation);
+    const town = cleanShortText(comp.town);
+    const road = cleanShortText(comp.road);
+    const formattedAddress = cleanShortText(resultObj?.formatted_address, 200);
+
+    const name = poi || county || city || town || province || null;
+    const regionStr = joinUniqueParts(
+      nation && nation !== '中国' ? [nation, province, city, county] : [province, city, county],
+    );
+    const region = regionStr || null;
+    const address = formattedAddress || compAddress || road || null;
+
+    return c.json({
+      name,
+      region,
+      address,
+      provider: 'tianditu' as const,
+    });
+  } catch {
+    return c.json({ name: null, region: null, address: null, provider: 'offline' as const });
   }
 });
 
