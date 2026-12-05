@@ -805,7 +805,7 @@ class Actor {
         ? { t: 'shot', a: this.id, o: _anv(eye), ds: dirs.map(_anv), w: def.id }
         : { t: 'shot', a: this.id, o: _anv(eye), d: _anv(dirs[0]), w: def.id });
     }
-    const shootAll = () => { for (const d of dirs) g.fireBullet(this, eye, d, def, { wasScoped }); };
+    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, pelletIdx: i }); };
     if (this.remote && g.net) g.net.rewind(this, shootAll);
     else shootAll();
     if (this.isPlayer && typeof HUD !== 'undefined' && HUD.flushHitmarker) HUD.flushHitmarker();
@@ -814,29 +814,37 @@ class Actor {
   }
 
   startReload() {
-    const def = this.def;
+    const w = this.weapon, def = this.def;
     this.reloading = true;
     this.reloadEnd = this.game.time + def.reload;
     this.scoped = 0; this.rezoom = 0;
     this.burstQueue = 0; this.burstTimer = 0;
-    this.events.push({ t: 'reload', dur: def.reload, empty: this.weapon.mag === 0, id: def.id });
+    this.events.push({ t: 'reload', dur: def.reload, empty: w.mag === 0, id: def.id });
+    const stillReloading = () => this.alive && this.reloading && this.weapon === w;
     if (def.shellReload) {
-      const mi = { vol: 0.55, ref: 2, roll: 1.5, delay: def.reload * 0.5, maxDist: 20, src: this.id };
-      if (this.isPlayer) {
-        Sound.play('magin', { vol: 0.48, rate: 1.15, delay: def.reload * 0.5 });
-        this.game.emitSnd('magin', this.pos, mi);
-      } else {
-        this.game.playAt('magin', this.pos, mi);
-        if (this.remote) {
-          this.game.later(def.reload * 0.5, () => {
-            if (this.alive && this.reloading && this.def && this.def.shellReload) this.sfx('magin', 0.48, 1.15);
-          });
+      const mi = { vol: 0.55, ref: 2, roll: 1.5, maxDist: 20, src: this.id };
+      this.game.later(def.reload * 0.5, () => {
+        if (!stillReloading()) return;
+        if (this.isPlayer) {
+          Sound.play('magin', { vol: 0.48, rate: 1.15 });
+          this.game.emitSnd('magin', this.pos, mi);
+        } else {
+          this.game.playAt('magin', this.pos, mi);
+          if (this.remote) this.sfx('magin', 0.48, 1.15);
         }
-      }
+      });
     } else {
-      const mo = { vol: 0.6, ref: 2, roll: 1.5, delay: def.reload * 0.2, maxDist: 20, src: this.id }, mi = Object.assign({}, mo, { delay: def.reload * 0.62 });
-      if (!this.isPlayer) { this.game.playAt('magout', this.pos, mo); this.game.playAt('magin', this.pos, mi); }
-      else { this.game.emitSnd('magout', this.pos, mo); this.game.emitSnd('magin', this.pos, mi); }
+      const mo = { vol: 0.6, ref: 2, roll: 1.5, maxDist: 20, src: this.id };
+      this.game.later(def.reload * 0.2, () => {
+        if (!stillReloading()) return;
+        if (!this.isPlayer) this.game.playAt('magout', this.pos, mo);
+        else this.game.emitSnd('magout', this.pos, mo);
+      });
+      this.game.later(def.reload * 0.62, () => {
+        if (!stillReloading()) return;
+        if (!this.isPlayer) this.game.playAt('magin', this.pos, mo);
+        else this.game.emitSnd('magin', this.pos, mo);
+      });
     }
     this.game.noise(this, this.pos, 10);
   }

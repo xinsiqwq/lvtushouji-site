@@ -21,7 +21,7 @@ const NET_HIST_STRIDE = 8;       // [t, x, y, z, yaw, pitch, duckAmt, slideAmt]
 const NET_SLOTS = ['primary', 'secondary', 'knife', 'nade', 'c4', 'zeus'];
 const NET_BINARY_META_MAX = 65000;
 // 自己身上的这些声音由本机模拟产生，房主转发回来的同名声音要跳过
-const NET_SELF_LOCAL = /^(step_|jump$|land$|slidemove$|magout$|magin$)/;
+const NET_SELF_LOCAL = /^(step_|jump$|land$|slidemove$|magout$|magin$|armor_break$)/;
 const NET_WS_PING_MS = 15_000;   // DO Hibernation 零计费保活心跳间隔
 const NET_MAX_RECONNECT = 3;
 
@@ -1982,7 +1982,7 @@ class NetClient {
           d.x += cyw * sx + syw * sp * sy; d.y += cp * sy; d.z += -syw * sx + cyw * sp * sy;
           d.normalize();
         }
-        g.fireBullet(P, eye, d, def, { visualOnly: true });
+        g.fireBullet(P, eye, d, def, { visualOnly: true, pelletIdx: i });
       }
     }
 
@@ -2181,7 +2181,7 @@ class NetClient {
         g.weaponFired(a, def);
         // 所有远端开火必须传 { visualOnly: true }：避免未命中时客户端本地飙假血
         const vis = { visualOnly: true };
-        if (Array.isArray(ev.ds)) { for (const dv of ev.ds) g.fireBullet(a, vn(ev.o), vn(dv), def, vis); }
+        if (Array.isArray(ev.ds)) { for (let i = 0; i < ev.ds.length; i++) g.fireBullet(a, vn(ev.o), vn(ev.ds[i]), def, { visualOnly: true, pelletIdx: i }); }
         else g.fireBullet(a, vn(ev.o), vn(ev.d), def, vis);
         // 1P 观战镜像角色时直接从 shot 事件驱动持枪后坐与闪光动画
         if (a.mirror && g.spectating && g.specFirstPerson && g.viewTarget === a) {

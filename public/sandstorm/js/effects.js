@@ -823,7 +823,9 @@ const Effects = (() => {
               if (Math.abs(s.v.y) < 0.6 || s.bounces > 3) { s.rest = true; s.r.x = 0; s.r.z = 0; }
               else {
                 s.v.y = -s.v.y * 0.32; s.v.x *= 0.55; s.v.z *= 0.55; s.w.multiplyScalar(0.5); s.bounces++;
-                if (s.bounces <= 2 && Math.random() < 0.8) Sound.play('bounce', { pos: s.p, vol: 0.12, rate: s.big ? 1.1 : 1.6, ref: 1.5, rev: 0 });
+                if (s.bounces <= 2 && Math.random() < 0.7 && cam && cam.position && s.p.distanceToSquared(cam.position) < 81) {
+                  Sound.play('shell_clink', { pos: s.p, vol: 0.14, rate: s.big ? 0.92 : 1.18, ref: 1.4, rev: 0.05 });
+                }
               }
             }
             if (curWorld.pointSolid(s.p.x, s.p.y, s.p.z, true)) { s.v.x *= -0.3; s.v.z *= -0.3; s.p.addScaledVector(s.v, dt * 2); }

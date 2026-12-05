@@ -487,7 +487,14 @@ class Game {
     let vol = o.vol == null ? 1 : o.vol;
     let lp = 20000 * Math.exp(-d / 38);
     if (d > 2.5 && !this.world.clear(cam.x, cam.y, cam.z, pos.x, pos.y + 0.3, pos.z)) { lp = Math.min(lp, 1100); vol *= 0.6; }
-    Sound.play(name, { pos, vol, ref: o.ref || 3, roll: o.roll || 1, lp: Math.max(lp, 650), delay: (o.delay || 0) + d / 343, dist: d, rev: o.rev });
+    Sound.play(name, {
+      pos, vol,
+      ref: o.ref || 3, roll: o.roll || 1,
+      lp: Math.max(lp, 650),
+      delay: (o.delay || 0) + d / 343,
+      dist: d, rev: o.rev,
+      rate: o.rate, noPitch: o.noPitch, bus: o.bus,
+    });
   }
 
   // ---------------- 射击 / 电击枪 / 刀 ----------------
@@ -511,6 +518,8 @@ class Game {
   }
   fireBullet(sh, o, d, def, opts) {
     const visualOnly = !!(opts && opts.visualOnly);
+    const pelletIdx = (opts && opts.pelletIdx) || 0;
+    const pelletAudioOk = pelletIdx < 2;
     const wasScoped = opts && opts.wasScoped != null ? opts.wasScoped : (sh ? sh.scoped : 0);
     let dmg = def.damage, traveled = 0, pens = 0, wall = false;
     let ox = o.x, oy = o.y, oz = o.z;
@@ -547,7 +556,7 @@ class Game {
             if ((enemy || this.opts.ff) && !(v.isPlayer && v.alive) && !(v.spawnProtect > 0)) {
               Effects.blood(pt, d, ah.group === 'head');
               if (ah.group === 'head' && Effects.headshotSpark) Effects.headshotSpark(pt, d, !!(v.armor > 0 && v.helmet));
-              this.playAt('imp_flesh', pt, { vol: 0.72, ref: 2, maxDist: 35, rev: 0, net: false });
+              if (pelletAudioOk) this.playAt('imp_flesh', pt, { vol: pelletIdx ? 0.45 : 0.72, ref: 2, maxDist: 35, rev: 0, delay: pelletIdx * 0.018, net: false });
             }
             const thruSmoke = !!(typeof Effects !== 'undefined' && Effects.smokeBlocks && Effects.smokeBlocks(o, pt));
             this.applyDamage(v, sh, damage, ah.group, def, d, pt, wall, false, {
@@ -571,9 +580,9 @@ class Game {
       Effects.impact(hp, n, whBox.mat, d, whBox.noDecal);
       if (!tracerEnd) tracerEnd = hp.clone();
       const mat = MATS[whBox.mat] || MATS.stone;
-      if (hp.distanceToSquared(this.camera.position) < 900) {
-        this.playAt(mat.snd, hp, { vol: 0.5, ref: 1.5, maxDist: 30, rev: 0, net: false });
-        if (mat.fx !== 'sand' && Math.random() < 0.12) this.playAt('ricochet', hp, { vol: 0.35, ref: 2, maxDist: 30, net: false });
+      if (pelletAudioOk && hp.distanceToSquared(this.camera.position) < 900) {
+        this.playAt(mat.snd, hp, { vol: pelletIdx ? 0.34 : 0.5, ref: 1.5, maxDist: 30, rev: 0, delay: pelletIdx * 0.018, net: false });
+        if (pelletIdx === 0 && mat.fx !== 'sand' && Math.random() < 0.12) this.playAt('ricochet', hp, { vol: 0.35, ref: 2, maxDist: 30, net: false });
       }
       // 多盒穿透：按每个碰撞盒各自材质的 mat.pen 与 mat.dmg 扣减剩余穿透预算
       const penPower = def.pen || 0;
@@ -630,7 +639,7 @@ class Game {
     }
     // 近失呼啸
     const P = this.player;
-    if (sh !== P && P.alive && !hitSomeone) {
+    if (pelletIdx === 0 && sh !== P && P.alive && !hitSomeone) {
       const eye = P.eyePos(_g4);
       const L = o.distanceTo(tracerEnd);
       const t = clamp((eye.x - o.x) * d.x + (eye.y - o.y) * d.y + (eye.z - o.z) * d.z, 0, L);
@@ -798,9 +807,10 @@ class Game {
     } else {
       v.hp -= d;
     }
-    if (prevArmor > 0 && v.armor <= 0) {
+    const armorBroken = prevArmor > 0 && v.armor <= 0;
+    if (armorBroken) {
       if (v.isPlayer) Sound.play('armor_break', { vol: 0.72 });
-      else this.playAt('armor_break', v.pos, { vol: 0.78, ref: 3, maxDist: 26 });
+      else this.playAt('armor_break', v.pos, { vol: 0.78, ref: 3, maxDist: 26, src: v.id });
     }
     const enemyHit = !!(att && att !== v && this.isEnemy(att, v));
     if (att && att !== v) {
@@ -828,7 +838,7 @@ class Game {
       v.aimPunchY += rand(-1, 1) * 1.3;
     }
     if (def && def.type !== 'knife' && group !== 'fall') v.velMod = Math.min(v.velMod, group === 'leg' ? 0.62 : 0.5);
-    if (this.net) this.emit({ t: 'dmg', v: v.id, k: att ? att.id : 0, d, g: group, ar: armored ? 1 : 0, e: enemyHit ? 1 : 0, kl: v.hp <= 0 ? 1 : 0 });
+    if (this.net) this.emit({ t: 'dmg', v: v.id, k: att ? att.id : 0, d, g: group, ar: armored ? 1 : 0, ab: armorBroken ? 1 : 0, e: enemyHit ? 1 : 0, kl: v.hp <= 0 ? 1 : 0 });
     if (v.isPlayer) {
       this.dmgFlash = Math.min(1, this.dmgFlash + d / 60 + 0.25);
       Sound.play('hurt', { vol: 0.55 });

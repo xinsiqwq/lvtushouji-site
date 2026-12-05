@@ -12,7 +12,28 @@ const Sound = (() => {
   const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16 };
   let tinnitusOsc = null, tinnitusGain = null, tinnitusTimer = null;
   let muffle = null;       // 闪光/爆炸后的低通
+  let muffleEndT = 0;      // 当前闷响预期恢复时间，防止弱次级闪光提前打断强闪光闷响
   const listenerPos = { x: 0, y: 0, z: 0 };
+  let listenerInit = false;
+  const lastPlayT = Object.create(null);
+
+  // 高频并发战斗音效的最小触发间隔（秒），防止霰弹 8 弹丸/密集弹壳同帧相干叠加爆音
+  const SOUND_COOLDOWN = {
+    shell_clink: 0.055,
+    bounce: 0.045,
+    ricochet: 0.055,
+    whiz: 0.045,
+    fire_crackle: 0.18,
+  };
+  function cooldownFor(name) {
+    if (SOUND_COOLDOWN[name] != null) return SOUND_COOLDOWN[name];
+    if (name.startsWith('imp_')) return 0.032;
+    return 0;
+  }
+  function isLowPriority3D(name) {
+    return name === 'shell_clink' || name === 'bounce' || name === 'ricochet' || name === 'whiz'
+      || name.startsWith('imp_') || name.startsWith('step_');
+  }
 
   const NO_PITCH_SOUNDS = new Set([
     'beep', 'armed', 'defused', 'ui_click', 'ui_buy', 'ui_deny',
@@ -33,7 +54,7 @@ const Sound = (() => {
   function readVols(d) {
     const src = d || (typeof Settings !== 'undefined' && Settings.data) || {};
     const muted = !!src.muted;
-    const mRaw = src.volMaster != null ? src.volMaster : (src.volume != null ? src.volume : 0.7);
+    const mRaw = src.volume != null ? src.volume : (src.volMaster != null ? src.volMaster : 0.7);
     const m = muted ? 0 : clamp(Number.isFinite(Number(mRaw)) ? Number(mRaw) : 0.7, 0, 1.5);
     const sfx = clamp(src.volSfx != null && Number.isFinite(Number(src.volSfx)) ? Number(src.volSfx) : 1.0, 0, 1.5);
     const amb = clamp(src.volAmb != null && Number.isFinite(Number(src.volAmb)) ? Number(src.volAmb) : 0.75, 0, 1.5);
@@ -46,16 +67,27 @@ const Sound = (() => {
     const osc = tinnitusOsc, gain = tinnitusGain;
     tinnitusOsc = null; tinnitusGain = null;
     if (!osc && !gain) return;
+    const cleanup = () => {
+      try { if (osc) osc.disconnect(); } catch (e) { /* noop */ }
+      try { if (gain) gain.disconnect(); } catch (e) { /* noop */ }
+    };
     try {
-      if (gain && ctx) {
+      if (gain && ctx && ctx.state === 'running') {
         const t = ctx.currentTime;
-        gain.gain.cancelScheduledValues(t);
-        gain.gain.setValueAtTime(0, t);
+        const cur = clamp(gain.gain.value || 0, 0, 1);
+        if (gain.gain.cancelAndHoldAtTime) gain.gain.cancelAndHoldAtTime(t);
+        else { gain.gain.cancelScheduledValues(t); gain.gain.setValueAtTime(cur, t); }
+        gain.gain.linearRampToValueAtTime(0, t + 0.018);
+        if (osc) {
+          osc.onended = cleanup;
+          osc.stop(t + 0.022);
+          return;
+        }
+      } else if (osc) {
+        osc.stop();
       }
-      if (osc) osc.stop();
     } catch (e) { /* noop */ }
-    try { if (osc) osc.disconnect(); } catch (e) { /* noop */ }
-    try { if (gain) gain.disconnect(); } catch (e) { /* noop */ }
+    cleanup();
   }
 
   // ---------- 合成基元 ----------
@@ -113,12 +145,17 @@ const Sound = (() => {
     const o = Math.round(at * SR);
     for (let i = 0; i < src.length && i + o < out.length; i++) out[i + o] += src[i] * gain * (envFn ? envFn(i / SR) : 1);
   }
-  function norm(x, peak = 0.9) {
+  function norm(x, peak = 0.9, isLoop = false) {
     let m = 0; for (let i = 0; i < x.length; i++) { const v = Math.abs(x[i]); if (v > m) m = v; }
     if (m > 0) { const k = peak / m; for (let i = 0; i < x.length; i++) x[i] *= k; }
-    // 尾部淡出防爆音
-    const f = Math.min(x.length, len(0.01));
-    for (let i = 0; i < f; i++) x[x.length - 1 - i] *= i / f;
+    if (!isLoop) {
+      // 0.8ms 极短起音斜坡消除随机相位导致的采样 0 阶跃爆音，同时保持枪声瞬态利落
+      const fi = Math.min(x.length >> 2, len(0.0008));
+      for (let i = 0; i < fi; i++) x[i] *= 0.5 * (1 - Math.cos(Math.PI * i / fi));
+      // 尾部淡出防爆音
+      const f = Math.min(x.length, len(0.01));
+      for (let i = 0; i < f; i++) x[x.length - 1 - i] *= i / f;
+    }
     return x;
   }
   const click = (f, q, dec, sec = 0.04) => {
@@ -231,6 +268,14 @@ const Sound = (() => {
     reg('pin', 1, () => { const o = new Float32Array(len(0.3)); mix(o, click(3000, 5, 0.004), 0, 1); mix(o, ring(0.25, [[2400, 0.4, 0.06], [3500, 0.3, 0.05]]), 0.002, 1); mix(o, click(2000, 3, 0.01), 0.12, 0.5); return norm(o, 0.7); });
     reg('throw', 1, () => { const n = len(0.3); const s = sweepBP(n, 500, 1800, 1.5); for (let i = 0; i < n; i++) s[i] *= Math.sin(Math.PI * i / n); return norm(s, 0.6); });
     reg('bounce', 3, () => { const o = new Float32Array(len(0.2)); mix(o, ring(0.2, [[1900 + rand(-200, 200), 0.6, 0.04], [2900, 0.4, 0.03], [4300, 0.3, 0.02]]), 0, 1); mix(o, click(1200, 2, 0.006), 0, 0.6); return norm(o, 0.7); });
+    // 弹壳落地轻脆铜响（避免复用高响度手雷 bounce 金属嗡鸣）
+    reg('shell_clink', 4, () => {
+      const o = new Float32Array(len(0.095));
+      const f0 = 3350 + rand(-350, 350);
+      mix(o, ring(0.09, [[f0, 0.55, 0.014], [f0 * 1.62, 0.32, 0.010], [f0 * 2.35, 0.16, 0.007]]), 0, 0.9);
+      mix(o, click(4600 + rand(-500, 500), 3.5, 0.002, 0.018), 0, 0.55);
+      return norm(o, 0.38);
+    });
     reg('knife_swing', 3, () => { const n = len(0.24); const s = sweepBP(n, rand(800, 1000), rand(2400, 3000), 1.2); for (let i = 0; i < n; i++) s[i] *= Math.pow(Math.sin(Math.PI * i / n), 2); return norm(s, 0.6); });
     reg('knife_wall', 2, () => { const o = new Float32Array(len(0.25)); mix(o, click(2200, 2, 0.01), 0, 1); mix(o, ring(0.25, [[1500, 0.5, 0.06], [2300, 0.4, 0.05], [3700, 0.3, 0.03]]), 0, 1); return norm(o, 0.8); });
     reg('bfly_click', 4, () => { const o = new Float32Array(len(0.14)); mix(o, click(rand(3800, 4600), 3, 0.003), 0, 1); mix(o, ring(0.12, [[rand(2900, 3300), 0.5, 0.03], [rand(5200, 5800), 0.35, 0.02], [rand(7600, 8200), 0.2, 0.012]]), 0, 0.7); mix(o, click(rand(2400, 2800), 4, 0.002), rand(0.012, 0.02), 0.5); return norm(o, 0.5); });
@@ -540,7 +585,7 @@ const Sound = (() => {
       const k = i / x;
       f[i] = f[i] * k + f[f.length - x + i] * (1 - k);
     }
-    return norm(f.subarray(0, f.length - x), peak);
+    return norm(f.subarray(0, f.length - x), peak, true);
   }
   const AMB_GEN = {
     dust() {
@@ -634,7 +679,7 @@ const Sound = (() => {
       if (ctx) return;
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
-      try { ctx = new AC({ latencyHint: 'interactive' }); } catch (e) { ctx = new AC(); }
+      try { ctx = new AC({ latencyHint: 'balanced' }); } catch (e) { ctx = new AC(); }
       SR = ctx.sampleRate;
       const vols = readVols(Settings.data);
       master = ctx.createGain(); master.gain.value = vols.m;
@@ -649,10 +694,30 @@ const Sound = (() => {
       uiBus = ctx.createGain(); uiBus.gain.value = vols.ui; uiBus.connect(master);
       const rev = ctx.createConvolver(); rev.buffer = makeIR(1.8, 3.2);
       revIn = ctx.createGain(); revIn.gain.value = 0.32; revIn.connect(rev); rev.connect(sfxBus);
+      if ('onstatechange' in ctx) {
+        ctx.onstatechange = () => {
+          if (ctx && ctx.state === 'running' && ambStarted && !windNode) api.setAmbience(ambKind);
+        };
+      }
       synthAll();
       api.ready = true;
     },
-    resume() { if (ctx && ctx.state !== 'running') ctx.resume(); },
+    resume() {
+      if (!ctx) return Promise.resolve();
+      if (ctx.state === 'running') {
+        if (ambStarted && !windNode) api.setAmbience(ambKind);
+        return Promise.resolve();
+      }
+      try {
+        const p = ctx.resume();
+        if (p && typeof p.then === 'function') {
+          return p.then(() => {
+            if (ctx && ctx.state === 'running' && ambStarted && !windNode) api.setAmbience(ambKind);
+          }).catch(() => {});
+        }
+      } catch (e) { /* noop */ }
+      return Promise.resolve();
+    },
     setVolume(v) {
       if (!ctx || !master) return;
       const muted = !!(Settings.data && Settings.data.muted);
@@ -677,38 +742,53 @@ const Sound = (() => {
 
     // o: {pos, vol, rate, delay, lp, ref, roll, rev, noPitch, bus, dist}
     play(name, o = {}) {
-      if (!ctx) return null;
+      if (!ctx || ctx.state !== 'running') return null;
       if (!B[name]) {
         if (name === 'wind') ensureAmb('dust');
         else if (typeof name === 'string' && name.startsWith('amb_') && AMB_GEN[name.slice(4)]) ensureAmb(name.slice(4));
       }
       const list = B[name];
       if (!list || !list.length) return null;
-      if (voices > 72 && o.pos) return null;
+      const delay = Math.max(0, Number.isFinite(Number(o.delay)) ? Number(o.delay) : 0);
+      const nowT = ctx.currentTime + delay;
+      const cd = cooldownFor(name);
+      if (cd > 0) {
+        const prevT = lastPlayT[name];
+        if (prevT != null && Math.abs(nowT - prevT) < cd) return null;
+        lastPlayT[name] = prevT != null ? Math.max(prevT, nowT) : nowT;
+      }
+      if (o.pos) {
+        if (voices >= 48) return null;
+        if (voices >= 32 && isLowPriority3D(name)) return null;
+      }
       const src = ctx.createBufferSource();
       src.buffer = list[(Math.random() * list.length) | 0];
       const noPitch = o.noPitch !== undefined ? !!o.noPitch : NO_PITCH_SOUNDS.has(name);
-      src.playbackRate.value = (o.rate || 1) * (noPitch ? 1 : 1 + (Math.random() - 0.5) * 0.06);
+      const baseRate = clamp(Number.isFinite(Number(o.rate)) && Number(o.rate) > 0 ? Number(o.rate) : 1, 0.25, 4);
+      src.playbackRate.value = baseRate * (noPitch ? 1 : 1 + (Math.random() - 0.5) * 0.06);
       let node = src;
       let lpFilter = null;
-      if (o.lp && o.lp < 18000) {
+      if (o.lp && Number.isFinite(o.lp) && o.lp < 18000) {
         lpFilter = ctx.createBiquadFilter();
-        lpFilter.type = 'lowpass'; lpFilter.frequency.value = o.lp; lpFilter.Q.value = 0.6;
+        lpFilter.type = 'lowpass'; lpFilter.frequency.value = clamp(o.lp, 120, 18000); lpFilter.Q.value = 0.6;
         node.connect(lpFilter); node = lpFilter;
       }
       const g = ctx.createGain();
-      g.gain.value = o.vol == null ? 1 : o.vol;
+      const vol = o.vol == null ? 1 : clamp(Number.isFinite(Number(o.vol)) ? Number(o.vol) : 1, 0, 3);
+      g.gain.value = vol;
       node.connect(g);
       const busKind = o.bus || defaultBus(name);
       const targetBus = busKind === 'ui' ? uiBus : busKind === 'amb' ? ambBus : sfxBus;
-      const revAmt = o.rev != null ? o.rev : (busKind === 'ui' || busKind === 'amb' ? 0 : 0.2);
+      const revAmt = o.rev != null ? clamp(Number(o.rev) || 0, 0, 1.5) : (busKind === 'ui' || busKind === 'amb' ? 0 : 0.2);
       let panner = null, revSend = null;
-      if (o.pos) {
-        const d = o.dist != null
+      const hasValidPos = !!(o.pos && Number.isFinite(o.pos.x) && Number.isFinite(o.pos.y) && Number.isFinite(o.pos.z));
+      if (hasValidPos) {
+        const d = (o.dist != null && Number.isFinite(o.dist))
           ? o.dist
           : Math.hypot(o.pos.x - listenerPos.x, o.pos.y - listenerPos.y, o.pos.z - listenerPos.z);
         panner = ctx.createPanner();
-        panner.panningModel = d > 20 ? 'equalpower' : 'HRTF';
+        // 全距离统一使用 HRTF 双耳定位，避免 >20m 切 equalpower 时侧向单耳静音与响度跳变
+        panner.panningModel = 'HRTF';
         panner.distanceModel = 'inverse';
         panner.refDistance = o.ref || 3; panner.rolloffFactor = o.roll || 1; panner.maxDistance = 10000;
         if (panner.positionX) { panner.positionX.value = o.pos.x; panner.positionY.value = o.pos.y; panner.positionZ.value = o.pos.z; }
@@ -727,7 +807,7 @@ const Sound = (() => {
           g.connect(revSend); revSend.connect(revIn);
         }
       }
-      src.start(ctx.currentTime + (o.delay || 0));
+      src.start(nowT);
       voices++;
       src.onended = () => {
         voices = Math.max(0, voices - 1);
@@ -741,14 +821,24 @@ const Sound = (() => {
     },
 
     setListener(pos, fwd, up) {
-      if (pos) { listenerPos.x = pos.x; listenerPos.y = pos.y; listenerPos.z = pos.z; }
-      if (!ctx) return;
+      if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y) && Number.isFinite(pos.z)) {
+        listenerPos.x = pos.x; listenerPos.y = pos.y; listenerPos.z = pos.z;
+      } else return;
+      if (!ctx || ctx.state !== 'running') return;
+      if (!fwd || !up || !Number.isFinite(fwd.x) || !Number.isFinite(up.x)) return;
       const L = ctx.listener;
       if (L.positionX) {
         const t = ctx.currentTime;
-        L.positionX.setValueAtTime(pos.x, t); L.positionY.setValueAtTime(pos.y, t); L.positionZ.setValueAtTime(pos.z, t);
-        L.forwardX.setValueAtTime(fwd.x, t); L.forwardY.setValueAtTime(fwd.y, t); L.forwardZ.setValueAtTime(fwd.z, t);
-        L.upX.setValueAtTime(up.x, t); L.upY.setValueAtTime(up.y, t); L.upZ.setValueAtTime(up.z, t);
+        if (!listenerInit) {
+          listenerInit = true;
+          L.positionX.setValueAtTime(pos.x, t); L.positionY.setValueAtTime(pos.y, t); L.positionZ.setValueAtTime(pos.z, t);
+          L.forwardX.setValueAtTime(fwd.x, t); L.forwardY.setValueAtTime(fwd.y, t); L.forwardZ.setValueAtTime(fwd.z, t);
+          L.upX.setValueAtTime(up.x, t); L.upY.setValueAtTime(up.y, t); L.upZ.setValueAtTime(up.z, t);
+        } else {
+          L.positionX.setTargetAtTime(pos.x, t, 0.012); L.positionY.setTargetAtTime(pos.y, t, 0.012); L.positionZ.setTargetAtTime(pos.z, t, 0.012);
+          L.forwardX.setTargetAtTime(fwd.x, t, 0.012); L.forwardY.setTargetAtTime(fwd.y, t, 0.012); L.forwardZ.setTargetAtTime(fwd.z, t, 0.012);
+          L.upX.setTargetAtTime(up.x, t, 0.012); L.upY.setTargetAtTime(up.y, t, 0.012); L.upZ.setTargetAtTime(up.z, t, 0.012);
+        }
       } else {
         L.setPosition(pos.x, pos.y, pos.z);
         L.setOrientation(fwd.x, fwd.y, fwd.z, up.x, up.y, up.z);
@@ -758,7 +848,7 @@ const Sound = (() => {
     setAmbience(weatherKind) {
       const next = (weatherKind === 'snow' || weatherKind === 'embers' || weatherKind === 'mars' || weatherKind === 'sea') ? weatherKind : 'dust';
       ambKind = next;
-      if (!ctx || !ambStarted) return;
+      if (!ctx || !ambStarted || ctx.state !== 'running') return;
       if (windNode && activeAmbKind === next) return;
       const list = ensureAmb(next);
       if (!list || !list[0]) return;
@@ -801,7 +891,7 @@ const Sound = (() => {
 
     // 闪光弹耳鸣 & 听觉闷响（15ms 顺滑低通斜坡 + 尊重 tinnitusOff + 结束自动停振）
     deafen(amount, dur) {
-      if (!ctx) return;
+      if (!ctx || ctx.state !== 'running') return;
       const amt = clamp(Number(amount) || 0, 0, 1);
       const d = Math.max(0.15, Number(dur) || 1);
       const t = ctx.currentTime;
@@ -813,9 +903,10 @@ const Sound = (() => {
           tinnitusGain = ctx.createGain(); tinnitusGain.gain.value = 0.0001;
           tinnitusOsc.connect(tinnitusGain); tinnitusGain.connect(master); tinnitusOsc.start(t);
         }
-        tinnitusGain.gain.cancelScheduledValues(t);
-        tinnitusGain.gain.setValueAtTime(Math.max(tinnitusGain.gain.value, 0.0001), t);
-        tinnitusGain.gain.linearRampToValueAtTime(0.09 * amt, t + 0.05);
+        const curG = Math.max(tinnitusGain.gain.value || 0.0001, 0.0001);
+        if (tinnitusGain.gain.cancelAndHoldAtTime) tinnitusGain.gain.cancelAndHoldAtTime(t);
+        else { tinnitusGain.gain.cancelScheduledValues(t); tinnitusGain.gain.setValueAtTime(curG, t); }
+        tinnitusGain.gain.linearRampToValueAtTime(Math.max(curG, 0.09 * amt), t + 0.05);
         tinnitusGain.gain.setTargetAtTime(0.0001, t + d * 0.5, Math.max(0.05, d * 0.25));
         if (tinnitusTimer) clearTimeout(tinnitusTimer);
         const stopDelayMs = Math.round((d * 0.5 + Math.max(0.05, d * 0.25) * 6.5 + 0.15) * 1000);
@@ -823,20 +914,25 @@ const Sound = (() => {
       }
       if (muffle) {
         const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
-        muffle.frequency.cancelScheduledValues(t);
-        muffle.frequency.setValueAtTime(curFreq, t);
-        muffle.frequency.linearRampToValueAtTime(lerp(20000, 700, amt), t + 0.015);
-        muffle.frequency.setTargetAtTime(20000, t + d * 0.4, Math.max(0.05, d * 0.3));
+        const targetFreq = Math.min(curFreq, lerp(20000, 700, amt));
+        const newEnd = Math.max(muffleEndT, t + d);
+        muffleEndT = newEnd;
+        const effD = Math.max(d, newEnd - t);
+        if (muffle.frequency.cancelAndHoldAtTime) muffle.frequency.cancelAndHoldAtTime(t);
+        else { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(curFreq, t); }
+        muffle.frequency.linearRampToValueAtTime(targetFreq, t + 0.015);
+        muffle.frequency.setTargetAtTime(20000, t + effD * 0.4, Math.max(0.05, effD * 0.3));
       }
     },
     stopAll() {
       if (!ctx) return;
       const t = ctx.currentTime;
+      muffleEndT = 0;
       stopTinnitusNow();
       if (muffle) {
         const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
-        muffle.frequency.cancelScheduledValues(t);
-        muffle.frequency.setValueAtTime(curFreq, t);
+        if (muffle.frequency.cancelAndHoldAtTime) muffle.frequency.cancelAndHoldAtTime(t);
+        else { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(curFreq, t); }
         muffle.frequency.linearRampToValueAtTime(20000, t + 0.015);
       }
     },
