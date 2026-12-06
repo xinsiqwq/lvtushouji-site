@@ -1620,11 +1620,15 @@ const Engine = {
       if (label) label.textContent = '点击画面继续操控';
       $('clickToPlay').classList.add('hidden');
     };
-    Input.onLockCooldown = () => {
+    Input.onLockCooldown = (err) => {
       if (!self.game || self.paused || self.game.over) return;
       Input.softActive = false;
       const label = $('clickToPlay') && $('clickToPlay').firstElementChild;
-      if (label) label.textContent = '鼠标锁定冷却中 · 请再点击一次画面';
+      if (label) {
+        label.textContent = err && err.name === 'NotAllowedError'
+          ? '点击画面锁定鼠标并开始操控'
+          : '鼠标锁定冷却中 · 请再点击一次画面';
+      }
       if (!HUD.buyOpen) $('clickToPlay').classList.remove('hidden');
     };
     Input.onLockFail = () => {

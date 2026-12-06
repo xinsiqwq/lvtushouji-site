@@ -762,24 +762,28 @@ const Input = {
   lock() {
     const c = this.canvas;
     const handleLockErr = (err) => {
-      // Chromium 退出指针锁定后有 ~1.25s 冷却期会抛 SecurityError，不应降级为拖拽模式
-      if (err && err.name === 'SecurityError') {
-        if (this.onLockCooldown) this.onLockCooldown();
+      // Chromium 退出指针锁定后有 ~1.25s 冷却期会抛 SecurityError；桌面端若仅因用户手势过期抛 NotAllowedError，
+      // 同样交由 onLockCooldown 提示点击画面重新锁定，避免静默落入拖拽兜底模式
+      const isFinePointer = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(pointer: fine)').matches
+        : true;
+      if (err && (err.name === 'SecurityError' || (err.name === 'NotAllowedError' && isFinePointer && c && typeof c.requestPointerLock === 'function'))) {
+        if (this.onLockCooldown) this.onLockCooldown(err);
         return;
       }
-      if (this.onLockFail) this.onLockFail();
+      if (this.onLockFail) this.onLockFail(err);
     };
-    // 先发起全屏与键盘锁意图书签，再在同一用户手势内申请 Pointer Lock，减少视口突变打断锁定
-    this.fullscreen();
     if (!c || typeof c.requestPointerLock !== 'function') {
       handleLockErr(new Error('PointerLock unsupported'));
       return;
     }
+    // 必须先申请 Pointer Lock 再进入全屏：Chromium 中 requestFullscreen() 会立即消耗用户激活态，
+    // 若倒置顺序会导致紧随其后的 requestPointerLock() 抛出 NotAllowedError
     try {
       const p = Settings.data.rawInput ? c.requestPointerLock({ unadjustedMovement: true }) : c.requestPointerLock();
       if (p && p.catch) {
         p.catch((err) => {
-          if (err && err.name === 'SecurityError') { handleLockErr(err); return; }
+          if (err && (err.name === 'SecurityError' || err.name === 'NotAllowedError')) { handleLockErr(err); return; }
           // 不支持原始输入时回退标准指针锁定
           try {
             const p2 = c.requestPointerLock();
@@ -793,6 +797,7 @@ const Input = {
         if (p2 && p2.catch) p2.catch(handleLockErr);
       } catch (e2) { handleLockErr(e2); }
     }
+    this.fullscreen();
   },
   unlock() { if (document.pointerLockElement) document.exitPointerLock(); },
 

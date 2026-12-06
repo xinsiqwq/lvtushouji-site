@@ -1238,8 +1238,8 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     expect(afterLineScroll.w).toBe(-1);
   });
 
-  it('orders fullscreen before pointer lock at top-level and avoids iframe keyboard.lock race via postMessage', async () => {
-    // Top-level context
+  it('orders pointer lock before fullscreen at top-level, avoids iframe keyboard.lock race via postMessage, and routes desktop NotAllowedError to cooldown prompt', async () => {
+    // Top-level context: pointer lock MUST run before fullscreen so requestFullscreen() does not consume transient activation
     const top = createCoreInputHarness({ inIframe: false });
     vm.runInContext('Settings.data.kbLock = true; Input.lock();', top.ctx);
     await Promise.resolve();
@@ -1247,12 +1247,12 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
 
     const fsIdxTop = top.opLog.indexOf('documentElement.requestFullscreen');
     const lockIdxTop = top.opLog.indexOf('canvas.requestPointerLock');
-    expect(fsIdxTop).toBeGreaterThan(-1);
-    expect(lockIdxTop).toBeGreaterThan(fsIdxTop);
+    expect(lockIdxTop).toBeGreaterThan(-1);
+    expect(fsIdxTop).toBeGreaterThan(lockIdxTop);
     expect(top.kbLockCalls.length).toBeGreaterThanOrEqual(1);
     expect(top.getKbUnlockCount()).toBe(1);
 
-    // Embedded iframe context: must notify parent BEFORE requestFullscreen and skip iframe navigator.keyboard.lock
+    // Embedded iframe context: fullscreen() still notifies parent BEFORE requestFullscreen and skips iframe navigator.keyboard.lock
     const frame = createCoreInputHarness({ inIframe: true });
     vm.runInContext('Settings.data.kbLock = true; Input.lock();', frame.ctx);
 
@@ -1262,5 +1262,35 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     expect(fsIdx).toBeGreaterThan(postIdx);
     expect(frame.kbLockCalls).toHaveLength(0);
     expect(frame.parentMessages[0]?.msg).toEqual({ type: 'sandstorm:kblock', enabled: true });
+
+    // Fine-pointer desktop NotAllowedError goes to onLockCooldown (prompt click-to-lock), whereas coarse/unsupported goes to onLockFail
+    const errHarness = createCoreInputHarness({ inIframe: true });
+    const errRes = await vm.runInContext(
+      `(async () => {
+        let cooldownErr = null;
+        let failErr = null;
+        window.matchMedia = () => ({ matches: true });
+        Input.onLockCooldown = (e) => { cooldownErr = e && e.name; };
+        Input.onLockFail = (e) => { failErr = e && e.name; };
+        __testCanvas.requestPointerLock = () => Promise.reject(Object.assign(new Error('gesture'), { name: 'NotAllowedError' }));
+        Input.lock();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const desktopNotAllowedCooldown = cooldownErr;
+        cooldownErr = null;
+        failErr = null;
+        window.matchMedia = () => ({ matches: false });
+        __testCanvas.requestPointerLock = () => Promise.reject(Object.assign(new Error('unsupported'), { name: 'NotSupportedError' }));
+        Input.lock();
+        await Promise.resolve();
+        await Promise.resolve();
+        return { desktopNotAllowedCooldown, coarseUnsupportedFail: failErr };
+      })()`,
+      errHarness.ctx,
+    ) as { desktopNotAllowedCooldown: string | null; coarseUnsupportedFail: string | null };
+
+    expect(errRes.desktopNotAllowedCooldown).toBe('NotAllowedError');
+    expect(errRes.coarseUnsupportedFail).toBe('NotSupportedError');
   });
 });
