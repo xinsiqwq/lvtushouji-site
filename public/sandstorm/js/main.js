@@ -235,7 +235,8 @@ const Engine = {
     r.setSize(innerWidth, innerHeight);
     this.isGL2 = r.capabilities.isWebGL2;
     const gl = r.getContext();
-    this.hasHalfFloatRT = !!(this.isGL2 && gl && (gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')));
+    this.hasColorBufferFloat = !!(this.isGL2 && gl && gl.getExtension('EXT_color_buffer_float'));
+    this.hasHalfFloatRT = !!(this.isGL2 && gl && (this.hasColorBufferFloat || gl.getExtension('EXT_color_buffer_half_float')));
     this.hdrType = this.hasHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType;
     // 首次运行：按显卡自动选择画质（集显/软件渲染降档）
     try {
@@ -554,7 +555,7 @@ const Engine = {
 
     const rt1 = new THREE.WebGLRenderTarget(size.x, size.y, { type: this.hdrType });
     rt1.texture.name = 'EffectComposer.rt1';
-    if (this.isGL2 && Q.msaa) rt1.samples = Q.msaa;
+    if (this.isGL2 && Q.msaa && (this.hdrType === THREE.UnsignedByteType || this.hasColorBufferFloat)) rt1.samples = Q.msaa;
     const comp = this.composer = new THREE.EffectComposer(r, rt1);
     // 消除 renderTarget2 冗余 MSAA：仅 renderTarget1 保留 MSAA + HDR 承接 3D 渲染，renderTarget2 为非 MSAA sRGB 中间缓冲
     if (comp.renderTarget2) {
@@ -700,6 +701,7 @@ const Engine = {
       if (Sound.setAmbience) Sound.setAmbience((this.map && this.map.weather) || 'dust');
       if (net) { opts.net = net.ctx; $('lobby').classList.add('hidden'); }
       this.game = new Game(this, opts);
+      this.syncParentMatchState(true);
       HUD.bind(this.game);
       if (Settings.data.autoOpenBuy !== false && (this.game.mode.id === 'comp' || this.game.mode.id === 'wingman') && !this.game.spectatorOnly) {
         HUD.openBuy(this.game);
@@ -719,6 +721,14 @@ const Engine = {
       if (token === this._startToken) this._starting = false;
     }
   },
+  syncParentMatchState(active) {
+    try {
+      if (typeof window !== 'undefined' && window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
+        const origin = window.location && window.location.origin && window.location.origin !== 'null' ? window.location.origin : '*';
+        window.parent.postMessage({ type: 'sandstorm:match-state', active: !!active }, origin);
+      }
+    } catch {}
+  },
   // silent：网络那头已经结束了对局（房主散场 / 掉线），不用再通知
   quitToMenu(silent) {
     this._startToken++;
@@ -727,6 +737,7 @@ const Engine = {
     $('loading').classList.add('hidden');
     const wasNet = !!(this.game && this.game.net);
     if (this.game) { const g = this.game; this.game = null; g.dispose(); }
+    this.syncParentMatchState(false);
     Input.softActive = false;
     Input.unlock(); Input.exitFullscreen();
     $('hud').classList.add('hidden'); $('pause').classList.add('hidden'); $('pause').classList.remove('under-modal');
@@ -800,6 +811,7 @@ const Engine = {
     if (g) {
       if (g.over && !this._matchOverUnlocked) {
         this._matchOverUnlocked = true;
+        this.syncParentMatchState(false);
         if (Input.locked) Input.unlock();
         Input.softActive = false;
         $('clickToPlay').classList.add('hidden');
@@ -1592,8 +1604,8 @@ const Engine = {
       // 刚按过 Ctrl 就丢失指针锁定 → 多半是浏览器快捷键(Ctrl+W/D 等)抢走了焦点
       if (performance.now() - Input.lastCtrlT < 400 && !document.fullscreenElement) {
         $('pauseHint').textContent = Settings.data.kbLock
-          ? '浏览器快捷键打断了游戏（Ctrl 组合键）。点「继续游戏」会进入全屏并锁定键盘，之后不会再被打断'
-          : '浏览器快捷键打断了游戏（Ctrl 组合键）。建议在设置里开启「全屏 + 键盘锁定」，或改用 C 下蹲';
+          ? '浏览器快捷键打断了游戏（Ctrl 组合键）。Chromium 内核（Chrome/Edge）点「继续游戏」将尝试全屏并锁定键盘；Firefox/Safari 无法锁定浏览器快捷键，建议改用 C 下蹲'
+          : '浏览器快捷键打断了游戏（Ctrl 组合键）。建议改用 C 下蹲，或在 Chrome/Edge 设置中开启「全屏 + 键盘锁定」';
       }
     };
     Input.onSoftPause = () => {
@@ -1681,7 +1693,14 @@ const Engine = {
         }
         const buyCode = Input.codeFor('buy') || 'KeyB';
         if (e.code === buyCode && !Input.isTyping()) {
-          if (!e.repeat) { HUD.closeBuy(); Sound.play('ui_click', { vol: 0.35 }); }
+          if (!e.repeat) {
+            HUD.closeBuy();
+            Sound.play('ui_click', { vol: 0.35 });
+            if (!Input.locked && !Input.softActive && !self.paused && !self.forceRun && self.game && !self.game.over) {
+              Input.focusCanvas();
+              Input.lock();
+            }
+          }
           return true;
         }
       }
@@ -1745,6 +1764,19 @@ const Engine = {
       btnEl.classList.add('listening');
       btnEl.textContent = '按下按键… (Esc 取消)';
     }
+    const RESERVED_KEYS = new Set([
+      '', 'Unidentified', 'MetaLeft', 'MetaRight', 'OSLeft', 'OSRight', 'ContextMenu',
+      'CapsLock', 'NumLock', 'ScrollLock', 'Pause', 'PrintScreen', 'F5', 'F11', 'F12',
+    ]);
+    const FIXED_KEYS = new Set([
+      'Mouse0', 'Mouse1', 'Mouse2',
+      'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+      'KeyV', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9',
+    ]);
+    const OPTIONAL_BINDS = new Set();
+    for (const g of BIND_GROUPS) {
+      for (const it of g.items) if (it.optional) OPTIONAL_BINDS.add(it.k);
+    }
     Input.keyCapture = (code, ev) => {
       if (!this._rebinding) { Input.keyCapture = null; return false; }
       if (code === 'Escape') {
@@ -1754,8 +1786,7 @@ const Engine = {
       }
       if (code === 'Backspace' || code === 'Delete') {
         // 允许删除可选绑定
-        const isOpt = BIND_GROUPS.some((g) => g.items.some((it) => it.k === action && it.optional));
-        if (isOpt) {
+        if (OPTIONAL_BINDS.has(action)) {
           Settings.data.binds[action] = '';
           this._rebinding = null; Input.keyCapture = null;
           this.applySettings();
@@ -1764,15 +1795,33 @@ const Engine = {
           return true;
         }
       }
-      // 检测冲突：若同组内其他独占动作已使用该键码，进行对调避免按键锁死
+      if (RESERVED_KEYS.has(code)) {
+        if (btnEl) btnEl.textContent = '系统保留键，请重按…';
+        Sound.play('ui_click', { vol: 0.25 });
+        return true;
+      }
+      if (FIXED_KEYS.has(code)) {
+        if (btnEl) btnEl.textContent = '固定功能键，请重按…';
+        Sound.play('ui_click', { vol: 0.25 });
+        return true;
+      }
+      // 检测冲突：walk 与 scopeZoom 允许共用 Shift；其余独占动作冲突时对调，必需键不可被无旧键的可选动作清空
       const b = Settings.data.binds;
       const prev = b[action];
-      if (code !== 'ShiftLeft' && code !== 'ShiftRight') {
-        for (const k of Object.keys(b)) {
-          if (k !== action && k !== 'scopeZoom' && b[k] === code) {
-            b[k] = prev || '';
-          }
-        }
+      const allowShiftShare = (action === 'walk' || action === 'scopeZoom') && (code === 'ShiftLeft' || code === 'ShiftRight');
+      const conflicts = [];
+      for (const k of Object.keys(b)) {
+        if (k === action || b[k] !== code) continue;
+        if (allowShiftShare && (k === 'walk' || k === 'scopeZoom')) continue;
+        conflicts.push(k);
+      }
+      if (!prev && conflicts.some((k) => !OPTIONAL_BINDS.has(k))) {
+        if (btnEl) btnEl.textContent = '与必选键冲突，请重按…';
+        Sound.play('ui_click', { vol: 0.25 });
+        return true;
+      }
+      for (const k of conflicts) {
+        b[k] = prev || '';
       }
       b[action] = code;
       this._rebinding = null;
@@ -1796,7 +1845,7 @@ const Engine = {
       { k: 'moveMode', l: 'Shift 键行为', t: 'select', o: [['walk', '静步（Alt 无效）'], ['sprint', '冲刺（Alt 静步）']] },
       { k: 'slide', l: '滑铲', t: 'bool', d: '高速奔跑中按蹲下键 (C / Ctrl) 触发战术滑铲' },
       { k: 'toggleCrouch', l: '切换式下蹲', t: 'bool' },
-      { k: 'kbLock', l: '全屏 + 键盘锁定', t: 'bool', d: '开局自动全屏并接管 Ctrl+W / Ctrl+D 等浏览器快捷键，避免 Ctrl 下蹲误触退出。长按 Esc 退出全屏' },
+      { k: 'kbLock', l: '全屏 + 键盘锁定', t: 'bool', d: '开局自动全屏；Chrome/Edge 下尝试接管 Ctrl+W/D 等快捷键（Firefox/Safari 仅全屏），避免误触退出。长按 Esc 退出全屏' },
       { k: 'specFirstPerson', l: '默认第一人称观战', t: 'bool', d: '阵亡观战队友时默认第一人称视角（按 V 或空格可随时切换 1P/3P）' },
       { k: 'lowGrav', l: '火星低重力模式 (0.48g)', t: 'bool', d: '单机/训练启用火星 0.48g 低重力与更高坠落安全高度（与主菜单同步）' },
       { k: 'knife', l: '默认近战武器', t: 'select', o: [['butterfly', '蝴蝶刀'], ['karambit', '爪子刀'], ['knife', '默认匕首']], d: '下次出生生效；按 F 检视' },

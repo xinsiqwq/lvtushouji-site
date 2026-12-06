@@ -829,3 +829,438 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.forwardedBus).toBe('sfx');
   }, 20_000);
 });
+
+describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
+  const THREE_SCRIPT = fs.readFileSync(path.join(SANDSTORM_DIR, 'lib/three.min.js'), 'utf8');
+  function createCoreInputHarness(opts: { inIframe?: boolean } = {}) {
+    type ListenerEntry = { fn: (e: Record<string, unknown>) => unknown; capture: boolean };
+    const makeListenerStore = () => {
+      const map = new Map<string, ListenerEntry[]>();
+      return {
+        add(type: string, fn: (e: Record<string, unknown>) => unknown, rawOpts?: boolean | { capture?: boolean }) {
+          const capture = typeof rawOpts === 'boolean' ? rawOpts : !!(rawOpts && rawOpts.capture);
+          const arr = map.get(type) || [];
+          arr.push({ fn, capture });
+          map.set(type, arr);
+        },
+        list(type: string, capture: boolean) {
+          return (map.get(type) || []).filter((x) => x.capture === capture);
+        },
+      };
+    };
+
+    const stores = {
+      window: makeListenerStore(),
+      document: makeListenerStore(),
+      canvas: makeListenerStore(),
+    };
+    const opLog: string[] = [];
+    const parentMessages: Array<{ msg: unknown; origin: string }> = [];
+    const kbLockCalls: unknown[] = [];
+    let kbUnlockCount = 0;
+
+    const canvas: Record<string, unknown> = {
+      tagName: 'CANVAS',
+      width: 1366,
+      height: 768,
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      addEventListener: (t: string, fn: (e: Record<string, unknown>) => unknown, o?: boolean | { capture?: boolean }) =>
+        stores.canvas.add(t, fn, o),
+      focus() {
+        opLog.push('canvas.focus');
+      },
+      requestPointerLock() {
+        opLog.push('canvas.requestPointerLock');
+        doc.pointerLockElement = canvas;
+        return Promise.resolve();
+      },
+      requestFullscreen() {
+        opLog.push('canvas.requestFullscreen');
+        doc.fullscreenElement = canvas;
+        return Promise.resolve();
+      },
+      webkitRequestFullscreen() {
+        opLog.push('canvas.webkitRequestFullscreen');
+        doc.webkitFullscreenElement = canvas;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1366, height: 768 }),
+      contains: (el: unknown) => el === canvas,
+    };
+
+    const buymenuEl = {
+      tagName: 'DIV',
+      scrollTop: 0,
+      scrollHeight: 600,
+      clientHeight: 300,
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {},
+        contains: (cls: string) => cls === 'hidden',
+      },
+      closest: () => null,
+    };
+
+    const doc: Record<string, unknown> = {
+      pointerLockElement: null,
+      fullscreenElement: null,
+      webkitFullscreenElement: null,
+      hidden: false,
+      activeElement: null,
+      documentElement: {
+        dataset: {},
+        style: { setProperty() {} },
+        requestFullscreen() {
+          opLog.push('documentElement.requestFullscreen');
+          doc.fullscreenElement = doc.documentElement;
+          return Promise.resolve();
+        },
+        webkitRequestFullscreen() {
+          opLog.push('documentElement.webkitRequestFullscreen');
+          doc.webkitFullscreenElement = doc.documentElement;
+        },
+      },
+      body: { classList: { add() {}, remove() {}, toggle() {} } },
+      addEventListener: (t: string, fn: (e: Record<string, unknown>) => unknown, o?: boolean | { capture?: boolean }) =>
+        stores.document.add(t, fn, o),
+      exitPointerLock() {
+        opLog.push('document.exitPointerLock');
+        doc.pointerLockElement = null;
+      },
+      exitFullscreen() {
+        opLog.push('document.exitFullscreen');
+        doc.fullscreenElement = null;
+        return Promise.resolve();
+      },
+      webkitExitFullscreen() {
+        opLog.push('document.webkitExitFullscreen');
+        doc.webkitFullscreenElement = null;
+      },
+      elementFromPoint: () => null,
+      getElementById: (id: string) => (id === 'buymenu' ? buymenuEl : null),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => makeFakeCanvas(),
+    };
+
+    const storage = new Map<string, string>();
+    const sandbox: Record<string, unknown> = {
+      console,
+      setTimeout,
+      clearTimeout,
+      queueMicrotask,
+      performance: { now: () => 10_000 },
+      innerWidth: 1366,
+      innerHeight: 768,
+      devicePixelRatio: 1,
+      localStorage: {
+        getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
+        setItem: (k: string, v: string) => storage.set(k, String(v)),
+        removeItem: (k: string) => storage.delete(k),
+      },
+      sessionStorage: {
+        getItem: (k: string) => (storage.has('ss:' + k) ? storage.get('ss:' + k)! : null),
+        setItem: (k: string, v: string) => storage.set('ss:' + k, String(v)),
+        removeItem: (k: string) => storage.delete('ss:' + k),
+      },
+      document: doc,
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/131.0.0.0',
+        keyboard: {
+          lock: (keys: unknown) => {
+            opLog.push('navigator.keyboard.lock');
+            kbLockCalls.push(keys);
+            return Promise.resolve();
+          },
+          unlock: () => {
+            opLog.push('navigator.keyboard.unlock');
+            kbUnlockCount++;
+          },
+        },
+      },
+      location: {
+        search: '',
+        href: 'https://lvtushouji.xyz/sandstorm/index.html',
+        origin: 'https://lvtushouji.xyz',
+      },
+      HUD: { buyOpen: false, radioOpen: false },
+      Engine: { game: null, paused: false, forceRun: false },
+      addEventListener: (t: string, fn: (e: Record<string, unknown>) => unknown, o?: boolean | { capture?: boolean }) =>
+        stores.window.add(t, fn, o),
+      postMessage: () => {},
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.parent = opts.inIframe
+      ? {
+          postMessage(msg: unknown, origin: string) {
+            opLog.push('parent.postMessage:' + (msg as { type?: string })?.type);
+            parentMessages.push({ msg, origin });
+          },
+        }
+      : sandbox;
+
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(THREE_SCRIPT, ctx, { filename: 'lib/three.min.js' });
+    const code = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/core.js'), 'utf8');
+    vm.runInContext(code, ctx, { filename: 'js/core.js' });
+    vm.runInContext('Settings.load();', ctx);
+    (ctx as Record<string, unknown>).__testCanvas = canvas;
+    vm.runInContext('Input.init(__testCanvas);', ctx);
+
+    const dispatch = (
+      target: 'window' | 'document' | 'canvas',
+      type: string,
+      init: Record<string, unknown> = {},
+    ) => {
+      let stopped = false;
+      const ev: Record<string, unknown> = {
+        type,
+        defaultPrevented: false,
+        target: init.target ?? (target === 'canvas' ? canvas : target === 'document' ? doc : sandbox),
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+        stopPropagation() {
+          stopped = true;
+        },
+        ...init,
+      };
+      const pathOrder: Array<'window' | 'document' | 'canvas'> =
+        target === 'canvas'
+          ? ['window', 'document', 'canvas']
+          : target === 'document'
+            ? ['window', 'document']
+            : ['window'];
+      for (const node of pathOrder) {
+        for (const h of stores[node].list(type, true)) {
+          h.fn(ev);
+          if (stopped) return ev;
+        }
+      }
+      for (const node of [...pathOrder].reverse()) {
+        for (const h of stores[node].list(type, false)) {
+          h.fn(ev);
+          if (stopped) return ev;
+        }
+      }
+      return ev;
+    };
+
+    return { ctx, doc, canvas, opLog, parentMessages, kbLockCalls, getKbUnlockCount: () => kbUnlockCount, dispatch };
+  }
+
+  it('defaults crouch to KeyC with ControlLeft alt and resolves Left/Right modifiers symmetrically', () => {
+    const h = createCoreInputHarness();
+    const res = vm.runInContext(
+      `(() => {
+        const duckDef = DEFAULT_BINDS.duck;
+        const duckAltDef = DEFAULT_BINDS.duckAlt;
+        const labels = ['Backspace', 'Delete', 'Enter', 'Numpad1', 'PageUp'].map((k) => formatKeyCode(k));
+
+        Input.down.add('ControlRight');
+        const ctrlRightActivatesAlt = Input.bindDown('duckAlt');
+        Input.down.clear();
+
+        Settings.data.binds.duckAlt = 'ControlRight';
+        Input.down.add('ControlLeft');
+        const ctrlLeftActivatesRightBind = Input.bindDown('duckAlt');
+        Input.down.clear();
+
+        Input.down.add('ShiftRight');
+        const shiftRightActivatesWalk = Input.bindDown('walk');
+        Input.down.clear();
+
+        Settings.data.binds.walk = 'ShiftRight';
+        Input.down.add('ShiftLeft');
+        const shiftLeftActivatesRightBind = Input.bindDown('walk');
+
+        return {
+          duckDef,
+          duckAltDef,
+          labels,
+          ctrlRightActivatesAlt,
+          ctrlLeftActivatesRightBind,
+          shiftRightActivatesWalk,
+          shiftLeftActivatesRightBind,
+        };
+      })()`,
+      h.ctx,
+    ) as {
+      duckDef: string;
+      duckAltDef: string;
+      labels: string[];
+      ctrlRightActivatesAlt: boolean;
+      ctrlLeftActivatesRightBind: boolean;
+      shiftRightActivatesWalk: boolean;
+      shiftLeftActivatesRightBind: boolean;
+    };
+
+    expect(res.duckDef).toBe('KeyC');
+    expect(res.duckAltDef).toBe('ControlLeft');
+    expect(res.labels.every((l) => typeof l === 'string' && l.length > 0)).toBe(true);
+    expect(res.ctrlRightActivatesAlt).toBe(true);
+    expect(res.ctrlLeftActivatesRightBind).toBe(true);
+    expect(res.shiftRightActivatesWalk).toBe(true);
+    expect(res.shiftLeftActivatesRightBind).toBe(true);
+  });
+
+  it('guards IME composition, prevents Alt/F1/F2 in active match while leaving DevTools free, and cleans keyup during keyCapture', () => {
+    const h = createCoreInputHarness();
+    vm.runInContext('Engine.game = { over: false }; Engine.paused = false;', h.ctx);
+
+    const compEv = h.dispatch('window', 'keydown', { code: 'KeyW', isComposing: true });
+    const ime229Ev = h.dispatch('window', 'keydown', { code: 'KeyD', keyCode: 229 });
+    const wDownAfterIme = vm.runInContext("Input.isDown('KeyW') || Input.isDown('KeyD')", h.ctx);
+
+    const altDown = h.dispatch('window', 'keydown', { code: 'AltLeft' });
+    const altUp = h.dispatch('window', 'keyup', { code: 'AltLeft' });
+    const f1Down = h.dispatch('window', 'keydown', { code: 'F1' });
+    const f2Down = h.dispatch('window', 'keydown', { code: 'F2' });
+    const f12Down = h.dispatch('window', 'keydown', { code: 'F12' });
+    const devtoolsDown = h.dispatch('window', 'keydown', { code: 'KeyI', ctrlKey: true, shiftKey: true });
+
+    vm.runInContext('Input.locked = true;', h.ctx);
+    h.dispatch('window', 'keydown', { code: 'KeyW' });
+    const heldBefore = vm.runInContext("Input.isDown('KeyW')", h.ctx);
+    vm.runInContext('Input.keyCapture = () => true;', h.ctx);
+    h.dispatch('window', 'keyup', { code: 'KeyW' });
+    const heldAfterCaptureKeyup = vm.runInContext("Input.isDown('KeyW')", h.ctx);
+
+    expect(compEv.defaultPrevented).toBe(false);
+    expect(ime229Ev.defaultPrevented).toBe(false);
+    expect(wDownAfterIme).toBe(false);
+    expect(altDown.defaultPrevented).toBe(true);
+    expect(altUp.defaultPrevented).toBe(true);
+    expect(f1Down.defaultPrevented).toBe(true);
+    expect(f2Down.defaultPrevented).toBe(true);
+    expect(f12Down.defaultPrevented).toBe(false);
+    expect(devtoolsDown.defaultPrevented).toBe(false);
+    expect(heldBefore).toBe(true);
+    expect(heldAfterCaptureKeyup).toBe(false);
+  });
+
+  it('blocks Mouse3/4 side-button navigation in match/auxclick and avoids Edge right-drag gestures in softActive', () => {
+    const h = createCoreInputHarness();
+
+    // Outside active match, side buttons are not blocked
+    const idleAux = h.dispatch('canvas', 'auxclick', { button: 3 });
+
+    // Inside active match (even without pointer lock), side buttons must be prevented across mousedown/mouseup/auxclick
+    vm.runInContext('Engine.game = { over: false }; Engine.paused = false;', h.ctx);
+    const activeDown = h.dispatch('canvas', 'mousedown', { button: 3 });
+    const activeUp = h.dispatch('canvas', 'mouseup', { button: 4 });
+    const activeAux3 = h.dispatch('canvas', 'auxclick', { button: 3 });
+    const activeAux4 = h.dispatch('canvas', 'auxclick', { button: 4 });
+
+    // In softActive, right-button press acts immediately as mPressed[2]/mouse[2] and never uses right-drag look
+    vm.runInContext('Input.softActive = true; Input.endTick();', h.ctx);
+    h.dispatch('canvas', 'mousedown', { button: 2, clientX: 600, clientY: 360 });
+    h.dispatch('canvas', 'mousemove', { clientX: 680, clientY: 390, buttons: 2 });
+    const rightClickState = vm.runInContext('({ down: !!Input.mouse[2], pressed: !!Input.mPressed[2], dx: Input.dx })', h.ctx) as {
+      down: boolean;
+      pressed: boolean;
+      dx: number;
+    };
+    h.dispatch('canvas', 'mouseup', { button: 2 });
+
+    // Left-drag past 6px threshold arms drag mode without a jump, then subsequent movement turns view without triggering fire
+    vm.runInContext('Input.endTick();', h.ctx);
+    h.dispatch('canvas', 'mousedown', { button: 0, clientX: 600, clientY: 360 });
+    h.dispatch('canvas', 'mousemove', { clientX: 630, clientY: 360, buttons: 1 });
+    h.dispatch('canvas', 'mousemove', { clientX: 650, clientY: 360, buttons: 1 });
+    const leftDragState = vm.runInContext('({ dx: Input.dx, fireDown: !!Input.mouse[0] })', h.ctx) as {
+      dx: number;
+      fireDown: boolean;
+    };
+
+    expect(idleAux.defaultPrevented).toBe(false);
+    expect(activeDown.defaultPrevented).toBe(true);
+    expect(activeUp.defaultPrevented).toBe(true);
+    expect(activeAux3.defaultPrevented).toBe(true);
+    expect(activeAux4.defaultPrevented).toBe(true);
+    expect(rightClickState.down).toBe(true);
+    expect(rightClickState.pressed).toBe(true);
+    expect(rightClickState.dx).toBe(0);
+    expect(leftDragState.dx).not.toBe(0);
+    expect(leftDragState.fireDown).toBe(false);
+  });
+
+  it('clamps virtual cursor inside viewport bounds and smooths precision touchpad wheel deltas', () => {
+    const h = createCoreInputHarness();
+    vm.runInContext('Engine.game = { over: false }; Engine.paused = false;', h.ctx);
+
+    // Edge clamp when unlocked (softActive)
+    vm.runInContext('Engine.game = { over: false }; Engine.paused = false; Input.softActive = true;', h.ctx);
+    h.dispatch('canvas', 'mousemove', { clientX: 1366, clientY: 768 });
+    const maxUnlocked = vm.runInContext('({ x: Input.cursorX, y: Input.cursorY })', h.ctx) as { x: number; y: number };
+
+    // Edge clamp when locked (also verifying >1600 Chromium spike filter leaves cursor untouched)
+    h.doc.pointerLockElement = h.canvas;
+    vm.runInContext('Input.locked = true;', h.ctx);
+    h.dispatch('canvas', 'mousemove', { movementX: -5000, movementY: -5000 });
+    const afterSpike = vm.runInContext('({ x: Input.cursorX, y: Input.cursorY })', h.ctx) as { x: number; y: number };
+    h.dispatch('canvas', 'mousemove', { movementX: -900, movementY: -900 });
+    h.dispatch('canvas', 'mousemove', { movementX: -900, movementY: -900 });
+    const minLocked = vm.runInContext('({ x: Input.cursorX, y: Input.cursorY })', h.ctx) as { x: number; y: number };
+    h.dispatch('canvas', 'mousemove', { movementX: 900, movementY: 900 });
+    h.dispatch('canvas', 'mousemove', { movementX: 900, movementY: 900 });
+    const maxLocked = vm.runInContext('({ x: Input.cursorX, y: Input.cursorY })', h.ctx) as { x: number; y: number };
+
+    // Micro pixel wheel events (< 28px threshold) accumulate without firing immediately
+    vm.runInContext('Input.endTick();', h.ctx);
+    h.dispatch('canvas', 'wheel', { deltaMode: 0, deltaY: 10 });
+    h.dispatch('canvas', 'wheel', { deltaMode: 0, deltaY: 10 });
+    const afterTwoMicro = vm.runInContext('({ w: Input.wheel, acc: Input.wheelAcc })', h.ctx) as {
+      w: number;
+      acc: number;
+    };
+
+    h.dispatch('canvas', 'wheel', { deltaMode: 0, deltaY: 10 });
+    const afterThirdMicro = vm.runInContext('({ w: Input.wheel, acc: Input.wheelAcc })', h.ctx) as {
+      w: number;
+      acc: number;
+    };
+
+    // Firefox DOM_DELTA_LINE (deltaMode=1) normalizes line height and fires on single notch
+    vm.runInContext('Input.endTick();', h.ctx);
+    h.dispatch('canvas', 'wheel', { deltaMode: 1, deltaY: -1 });
+    const afterLineScroll = vm.runInContext('({ w: Input.wheel })', h.ctx) as { w: number };
+
+    expect(maxUnlocked).toEqual({ x: 1365, y: 767 });
+    expect(afterSpike).toEqual({ x: 1365, y: 767 });
+    expect(minLocked).toEqual({ x: 0, y: 0 });
+    expect(maxLocked).toEqual({ x: 1365, y: 767 });
+    expect(afterTwoMicro.w).toBe(0);
+    expect(afterTwoMicro.acc).toBe(20);
+    expect(afterThirdMicro.w).toBe(1);
+    expect(afterLineScroll.w).toBe(-1);
+  });
+
+  it('orders fullscreen before pointer lock at top-level and avoids iframe keyboard.lock race via postMessage', async () => {
+    // Top-level context
+    const top = createCoreInputHarness({ inIframe: false });
+    vm.runInContext('Settings.data.kbLock = true; Input.lock();', top.ctx);
+    await Promise.resolve();
+    vm.runInContext('Input.syncKeyboardLock(false);', top.ctx);
+
+    const fsIdxTop = top.opLog.indexOf('documentElement.requestFullscreen');
+    const lockIdxTop = top.opLog.indexOf('canvas.requestPointerLock');
+    expect(fsIdxTop).toBeGreaterThan(-1);
+    expect(lockIdxTop).toBeGreaterThan(fsIdxTop);
+    expect(top.kbLockCalls.length).toBeGreaterThanOrEqual(1);
+    expect(top.getKbUnlockCount()).toBe(1);
+
+    // Embedded iframe context: must notify parent BEFORE requestFullscreen and skip iframe navigator.keyboard.lock
+    const frame = createCoreInputHarness({ inIframe: true });
+    vm.runInContext('Settings.data.kbLock = true; Input.lock();', frame.ctx);
+
+    const postIdx = frame.opLog.indexOf('parent.postMessage:sandstorm:kblock');
+    const fsIdx = frame.opLog.indexOf('documentElement.requestFullscreen');
+    expect(postIdx).toBeGreaterThan(-1);
+    expect(fsIdx).toBeGreaterThan(postIdx);
+    expect(frame.kbLockCalls).toHaveLength(0);
+    expect(frame.parentMessages[0]?.msg).toEqual({ type: 'sandstorm:kblock', enabled: true });
+  });
+});

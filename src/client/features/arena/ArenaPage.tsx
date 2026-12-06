@@ -7,6 +7,7 @@ type SandstormMessage =
   | { type: 'sandstorm:navigate'; to?: unknown }
   | { type: 'sandstorm:room'; code?: unknown }
   | { type: 'sandstorm:kblock'; enabled?: unknown }
+  | { type: 'sandstorm:match-state'; active?: unknown }
   | { type: 'sandstorm:require-auth'; reason?: unknown }
   | { type: 'sandstorm:request-auth-state' }
   | { type: 'sandstorm:profile-updated'; profile?: unknown };
@@ -105,6 +106,7 @@ export default function ArenaPage() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const lastSyncedRoomRef = useRef<string>(extractRoomCodeFromSearch(search));
   const kbLockWantedRef = useRef<boolean>(false);
+  const matchActiveRef = useRef<boolean>(false);
 
   const pushAuthStateToIframe = useCallback(() => {
     if (loading && !user) return;
@@ -142,6 +144,12 @@ export default function ArenaPage() {
 
     const handleFullscreenChange = () => {
       syncTopKeyboardLock(kbLockWantedRef.current && Boolean(document.fullscreenElement));
+    };
+
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!matchActiveRef.current) return;
+      event.preventDefault();
+      event.returnValue = '';
     };
 
     const handleMessage = (event: MessageEvent<unknown>) => {
@@ -185,6 +193,11 @@ export default function ArenaPage() {
         return;
       }
 
+      if (payload.type === 'sandstorm:match-state') {
+        matchActiveRef.current = Boolean(payload.active);
+        return;
+      }
+
       if (payload.type === 'sandstorm:room') {
         const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
         const normalized = code.length === 6 ? code : '';
@@ -200,10 +213,19 @@ export default function ArenaPage() {
 
     window.addEventListener('message', handleMessage);
     document.addEventListener('fullscreenchange', handleFullscreenChange);
+    window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('message', handleMessage);
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
       syncTopKeyboardLock(false);
+      if (document.fullscreenElement && document.fullscreenElement === iframeRef.current) {
+        try {
+          void document.exitFullscreen?.().catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
     };
   }, [navigate, openAuthDialog, pushAuthStateToIframe, setSandstormProfile]);
 
@@ -238,7 +260,7 @@ export default function ArenaPage() {
         src={iframeSrc}
         onLoad={pushAuthStateToIframe}
         title="沙暴行动 · SANDSTORM 3D 战术射击"
-        allow="fullscreen; autoplay"
+        allow="fullscreen; autoplay; clipboard-write"
         className="block h-full w-full border-0"
       />
     </div>

@@ -72,6 +72,10 @@ function formatKeyCode(code) {
   if (!code) return '未绑定';
   if (code.startsWith('Key')) return code.slice(3);
   if (code.startsWith('Digit')) return code.slice(5);
+  if (code.startsWith('Numpad')) {
+    if (code === 'NumpadEnter') return '小键盘回车';
+    return 'Num ' + code.slice(6);
+  }
   const map = {
     Space: '空格',
     ControlLeft: 'Ctrl',
@@ -82,6 +86,14 @@ function formatKeyCode(code) {
     AltRight: 'RAlt',
     Tab: 'Tab',
     CapsLock: 'Caps',
+    Enter: '回车',
+    Backspace: '退格',
+    Delete: 'Del',
+    Insert: 'Ins',
+    Home: 'Home',
+    End: 'End',
+    PageUp: 'PgUp',
+    PageDown: 'PgDn',
     Backquote: '`',
     Minus: '-',
     Equal: '=',
@@ -121,8 +133,8 @@ const DEFAULT_BINDS = {
   left: 'KeyA',
   right: 'KeyD',
   jump: 'Space',
-  duck: 'ControlLeft',
-  duckAlt: 'KeyC',
+  duck: 'KeyC',
+  duckAlt: 'ControlLeft',
   walk: 'ShiftLeft',
   reload: 'KeyR',
   use: 'KeyE',
@@ -401,7 +413,7 @@ const Input = {
   mouse: [false, false, false, false, false],
   mPressed: [false, false, false, false, false],
   mReleased: [false, false, false, false, false],
-  dx: 0, dy: 0, wheel: 0,
+  dx: 0, dy: 0, wheel: 0, wheelAcc: 0,
   locked: false,
   softActive: false,       // 未触发 Pointer Lock 时的平滑拖拽/键盘兜底模式
   dragging: false,
@@ -432,7 +444,11 @@ const Input = {
   isInteractive() {
     return this.locked || (this.softActive && !this.isTyping());
   },
+  isGameActive() {
+    return typeof Engine !== 'undefined' && !!Engine.game && !Engine.game.over;
+  },
   isBoundKey(code) {
+    if (!code) return false;
     if (GAME_KEYS.has(code)) return true;
     const b = Settings.data && Settings.data.binds;
     if (!b) return false;
@@ -454,12 +470,20 @@ const Input = {
     this.cursorX = innerWidth / 2; this.cursorY = innerHeight / 2;
 
     window.addEventListener('keydown', (e) => {
+      const composing = e.isComposing || e.keyCode === 229;
       if (this.keyCapture) {
+        if (composing || !e.code || e.code === 'Unidentified') return;
         if (this.keyCapture(e.code, e)) { e.preventDefault(); e.stopPropagation(); return; }
       }
-      if (this.uiKeyHandler && this.uiKeyHandler(e, true)) { e.preventDefault(); return; }
+      if (!composing && this.uiKeyHandler && this.uiKeyHandler(e, true)) { e.preventDefault(); return; }
       if (e.ctrlKey || e.code === 'ControlLeft' || e.code === 'ControlRight') this.lastCtrlT = performance.now();
-      if (!this.isInteractive()) return;
+      if (!this.isInteractive()) {
+        if (this.isGameActive() && !this.isTyping() && (e.code === 'AltLeft' || e.code === 'AltRight' || e.code === 'F1' || e.code === 'F2')) {
+          e.preventDefault();
+        }
+        return;
+      }
+      if (!e.code || e.code === 'Unidentified') return;
       if (e.code === 'Escape') {
         e.preventDefault();
         if (e.repeat) return;
@@ -476,18 +500,25 @@ const Input = {
         else if (this.onSoftPause) this.onSoftPause();
         return;
       }
-      if (this.isBoundKey(e.code) || (this.locked && (e.ctrlKey || e.altKey || e.metaKey))) e.preventDefault();
+      // 保留浏览器开发者工具热键
+      if (e.code === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.code === 'KeyI' || e.code === 'KeyJ'))) {
+        return;
+      }
+      if (this.isBoundKey(e.code) || (this.isInteractive() && (e.ctrlKey || e.altKey || e.metaKey))) e.preventDefault();
       if (!e.repeat) { this.down.add(e.code); this.pressed.add(e.code); }
     }, true);
 
     window.addEventListener('keyup', (e) => {
+      if (e.code) this.down.delete(e.code);
       if (this.keyCapture) return;
-      if (this.uiKeyHandler && this.uiKeyHandler(e, false)) { e.preventDefault(); }
-      if (this.isInteractive() && (this.isBoundKey(e.code) || (this.locked && e.altKey))) e.preventDefault();
-      this.down.delete(e.code);
+      if (!e.isComposing && e.keyCode !== 229 && this.uiKeyHandler && this.uiKeyHandler(e, false)) { e.preventDefault(); }
+      const isAltKey = e.code === 'AltLeft' || e.code === 'AltRight' || e.altKey;
+      if ((this.isInteractive() || this.isGameActive()) && !this.isTyping() && (this.isBoundKey(e.code) || isAltKey)) e.preventDefault();
     }, true);
 
     document.addEventListener('mousemove', (e) => {
+      const maxX = Math.max(0, innerWidth - 1);
+      const maxY = Math.max(0, innerHeight - 1);
       if (this.locked) {
         if (this.skipMoves > 0) { this.skipMoves--; return; }
         const mx = e.movementX || 0, my = e.movementY || 0;
@@ -499,31 +530,31 @@ const Input = {
         }
         if (typeof HUD !== 'undefined' && HUD.buyOpen) {
           const cScale = clamp(0.72 + (Settings.data.sens || 1.6) * 0.14, 0.75, 1.45);
-          this.cursorX = clamp(this.cursorX + mx * cScale, 0, innerWidth);
-          this.cursorY = clamp(this.cursorY + my * cScale, 0, innerHeight);
+          this.cursorX = clamp(this.cursorX + mx * cScale, 0, maxX);
+          this.cursorY = clamp(this.cursorY + my * cScale, 0, maxY);
           return;
         }
         this.dx += mx; this.dy += my;
-        this.cursorX = clamp(this.cursorX + mx, 0, innerWidth);
-        this.cursorY = clamp(this.cursorY + my, 0, innerHeight);
+        this.cursorX = clamp(this.cursorX + mx, 0, maxX);
+        this.cursorY = clamp(this.cursorY + my, 0, maxY);
         return;
       }
       if (!this.softActive) return;
-      this.cursorX = clamp(e.clientX, 0, innerWidth);
-      this.cursorY = clamp(e.clientY, 0, innerHeight);
+      this.cursorX = clamp(e.clientX, 0, maxX);
+      this.cursorY = clamp(e.clientY, 0, maxY);
       if (typeof HUD !== 'undefined' && HUD.radioOpen) {
         HUD.radioPoint(e.clientX, e.clientY);
         return;
       }
-      if (this.dragBtn === 0 || this.dragBtn === 2) {
+      // 非锁定模式仅使用左键拖拽转头，避免右键拖拽触发 Edge 原生鼠标手势退出网页
+      if (this.dragBtn === 0) {
         if (!this.dragging) {
           const dist = Math.hypot(e.clientX - this.dragStartX, e.clientY - this.dragStartY);
           if (dist > 6) {
-            // 超过 6px 拖拽阈值：进入转头模式，禁止同时开火或误切开镜
+            // 超过 6px 拖拽阈值：进入转头模式，禁止同时开火
             this.dragging = true;
             this._clearSoftFire();
             this.mouse[0] = false; this.mPressed[0] = false;
-            this.mouse[2] = false; this.mPressed[2] = false;
             this.dragX = e.clientX; this.dragY = e.clientY;
           }
         }
@@ -538,6 +569,10 @@ const Input = {
       }
     });
 
+    const isSideBackForwardBlocked = (e) =>
+      (e.button === 3 || e.button === 4) &&
+      (this.locked || this.softActive || !!this.keyCapture || this.isGameActive());
+
     document.addEventListener('mousedown', (e) => {
       if (this.keyCapture) {
         if (e.button >= 1 && e.button < 5) {
@@ -545,8 +580,8 @@ const Input = {
         }
         return;
       }
-      // 阻止浏览器侧键（Mouse4 / Mouse5）在游戏交互中触发前进/后退
-      if ((e.button === 3 || e.button === 4) && (this.locked || this.softActive)) {
+      // 阻止浏览器侧键（Mouse4 / Mouse5）在对局期间触发前进/后退
+      if (isSideBackForwardBlocked(e)) {
         e.preventDefault();
       }
       if (this.locked) {
@@ -576,41 +611,25 @@ const Input = {
         }, 130);
         return;
       }
-      if (e.button === 2) {
-        this.dragBtn = 2;
-        this.dragging = false;
-        this.dragStartX = this.dragX = e.clientX;
-        this.dragStartY = this.dragY = e.clientY;
-        return;
-      }
       if (e.button >= 0 && e.button < 5) { this.mouse[e.button] = true; this.mPressed[e.button] = true; }
     });
 
     document.addEventListener('mouseup', (e) => {
-      if ((e.button === 3 || e.button === 4) && (this.locked || this.softActive)) {
+      if (isSideBackForwardBlocked(e)) {
         e.preventDefault();
       }
-      if (this.softActive && !this.locked && e.button === this.dragBtn) {
+      if (this.softActive && !this.locked && e.button === 0 && this.dragBtn === 0) {
         const wasDrag = this.dragging;
         const wasArmed = this.softFireArmed;
         this._clearSoftFire();
         this.dragging = false;
         this.dragBtn = -1;
-        if (!wasDrag) {
-          if (e.button === 0 && wasArmed) {
-            // 短促点击（<=6px 且 <130ms）：触发干净单发
-            this.mPressed[0] = true;
-            this.mReleased[0] = true;
-            this.mouse[0] = false;
-            return;
-          }
-          if (e.button === 2) {
-            // 右键未拖拽：触发开镜/重击/低抛
-            this.mPressed[2] = true;
-            this.mReleased[2] = true;
-            this.mouse[2] = false;
-            return;
-          }
+        if (!wasDrag && wasArmed) {
+          // 短促点击（<=6px 且 <130ms）：触发干净单发
+          this.mPressed[0] = true;
+          this.mReleased[0] = true;
+          this.mouse[0] = false;
+          return;
         }
       }
       if (this.dragging && e.button === this.dragBtn) { this.dragging = false; this.dragBtn = -1; }
@@ -620,15 +639,35 @@ const Input = {
       }
     });
 
+    document.addEventListener('auxclick', (e) => {
+      if (isSideBackForwardBlocked(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+
     document.addEventListener('wheel', (e) => {
+      const lineScale = e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? innerHeight * 0.8 : 1;
       if (typeof HUD !== 'undefined' && HUD.buyOpen && this.locked) {
         const bm = document.querySelector('#buymenu .bm');
-        if (bm) bm.scrollTop += e.deltaY;
+        if (bm) bm.scrollTop += e.deltaY * lineScale;
         e.preventDefault();
         return;
       }
       if (this.locked || (this.softActive && e.target === this.canvas)) {
-        this.wheel += Math.sign(e.deltaY);
+        const dyPx = e.deltaY * (e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 120 : 1);
+        if (Math.abs(dyPx) >= 24 || e.deltaMode !== 0) {
+          this.wheel += Math.sign(dyPx);
+          this.wheelAcc = 0;
+        } else if (dyPx !== 0) {
+          // 触控板 / 精密滚轮平滑累积阈值，防止单次轻滑连续狂切武器
+          if (this.wheelAcc !== 0 && Math.sign(this.wheelAcc) !== Math.sign(dyPx)) this.wheelAcc = 0;
+          this.wheelAcc += dyPx;
+          if (Math.abs(this.wheelAcc) >= 28) {
+            this.wheel += Math.sign(this.wheelAcc);
+            this.wheelAcc = 0;
+          }
+        }
         e.preventDefault();
       }
     }, { passive: false });
@@ -649,12 +688,12 @@ const Input = {
       if (this.locked) {
         this.skipMoves = 1;
         this._clearSoftFire();
-        this.dragging = false; this.dragBtn = -1;
+        this.dragging = false; this.dragBtn = -1; this.wheelAcc = 0;
         if (this.onLock) this.onLock();
       } else {
         this._lastUnlockT = performance.now();
         this._clearSoftFire();
-        this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1;
+        this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1; this.wheelAcc = 0;
         if (was && this.onUnlock) this.onUnlock();
       }
     });
@@ -668,12 +707,13 @@ const Input = {
     });
 
     document.addEventListener('fullscreenchange', () => {
-      const on = !!document.fullscreenElement && !!Settings.data.kbLock;
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      const on = !!fsEl && !!Settings.data.kbLock;
       this.syncKeyboardLock(on);
     });
     window.addEventListener('blur', () => {
       this._clearSoftFire();
-      this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1;
+      this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1; this.wheelAcc = 0;
     });
   },
 
@@ -682,11 +722,13 @@ const Input = {
     try {
       if (window.parent && window.parent !== window) {
         window.parent.postMessage({ type: 'sandstorm:kblock', enabled: !!enable }, location.origin);
+        return;
       }
     } catch (e) { /* ignore */ }
     try {
       if (!navigator.keyboard) return;
-      if (enable && document.fullscreenElement) {
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+      if (enable && fsEl) {
         if (navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});
       } else if (!enable && navigator.keyboard.unlock) {
         navigator.keyboard.unlock();
@@ -694,20 +736,28 @@ const Input = {
     } catch (e) { /* 不支持 */ }
   },
   // 全屏 + Keyboard Lock：浏览器在全屏下才允许网页接管 Esc / Ctrl+W / Ctrl+D 等系统快捷键，
-  // 嵌入同源 iframe 时同时通知顶层页面执行 keyboard.lock()，避免短按 Esc 直接退出全屏
+  // 先同步通知顶层记录 kblock 意图以消除 fullscreenchange 竞态，再发起全屏请求
   fullscreen() {
     if (!Settings.data.kbLock) { this.syncKeyboardLock(false); return; }
     const el = document.documentElement;
     const kb = () => { this.syncKeyboardLock(true); };
-    if (document.fullscreenElement) { kb(); return; }
+    kb();
+    if (document.fullscreenElement || document.webkitFullscreenElement) return;
     try {
-      const p = el.requestFullscreen && el.requestFullscreen({ navigationUI: 'hide' });
-      if (p && p.then) p.then(kb).catch(() => {});
+      if (el.requestFullscreen) {
+        const p = el.requestFullscreen({ navigationUI: 'hide' });
+        if (p && p.then) p.then(kb).catch(() => {});
+      } else if (el.webkitRequestFullscreen) {
+        el.webkitRequestFullscreen();
+      }
     } catch (e) { /* 不支持全屏 */ }
   },
   exitFullscreen() {
     this.syncKeyboardLock(false);
-    try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch (e) { /* ignore */ }
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+      else if (document.webkitFullscreenElement && document.webkitExitFullscreen) document.webkitExitFullscreen();
+    } catch (e) { /* ignore */ }
   },
   lock() {
     const c = this.canvas;
@@ -719,6 +769,12 @@ const Input = {
       }
       if (this.onLockFail) this.onLockFail();
     };
+    // 先发起全屏与键盘锁意图书签，再在同一用户手势内申请 Pointer Lock，减少视口突变打断锁定
+    this.fullscreen();
+    if (!c || typeof c.requestPointerLock !== 'function') {
+      handleLockErr(new Error('PointerLock unsupported'));
+      return;
+    }
     try {
       const p = Settings.data.rawInput ? c.requestPointerLock({ unadjustedMovement: true }) : c.requestPointerLock();
       if (p && p.catch) {
@@ -737,7 +793,6 @@ const Input = {
         if (p2 && p2.catch) p2.catch(handleLockErr);
       } catch (e2) { handleLockErr(e2); }
     }
-    this.fullscreen();
   },
   unlock() { if (document.pointerLockElement) document.exitPointerLock(); },
 
@@ -755,10 +810,13 @@ const Input = {
     }
     const set = isEdge ? this.pressed : this.down;
     if (set.has(code)) return true;
-    // 默认左修饰键同时兼容右侧修饰键
+    // 左右修饰键双向兼容
     if (code === 'ControlLeft' && set.has('ControlRight')) return true;
+    if (code === 'ControlRight' && set.has('ControlLeft')) return true;
     if (code === 'ShiftLeft' && set.has('ShiftRight')) return true;
+    if (code === 'ShiftRight' && set.has('ShiftLeft')) return true;
     if (code === 'AltLeft' && set.has('AltRight')) return true;
+    if (code === 'AltRight' && set.has('AltLeft')) return true;
     return false;
   },
   bindDown(action) {

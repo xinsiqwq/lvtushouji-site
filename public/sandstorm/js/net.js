@@ -2713,13 +2713,25 @@ const Lobby = {
     } catch (e) { /* ignore */ }
     const regEl = $('lbRegion');
     if (regEl) {
-      regEl.querySelectorAll('b[data-r]').forEach((b) => b.classList.toggle('on', b.dataset.r === this.region));
-      regEl.addEventListener('click', (e) => {
-        const b = e.target.closest('b[data-r]'); if (!b) return;
+      const syncRegionBtns = () => regEl.querySelectorAll('b[data-r]').forEach((x) => {
+        const on = x.dataset.r === this.region;
+        x.classList.toggle('on', on);
+        x.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      syncRegionBtns();
+      const selectRegion = (el) => {
+        const b = el && el.closest ? el.closest('b[data-r]') : null; if (!b) return;
         this.region = b.dataset.r;
-        regEl.querySelectorAll('b[data-r]').forEach((x) => x.classList.toggle('on', x === b));
+        syncRegionBtns();
         try { localStorage.setItem(REGION_KEY, this.region); } catch (err) { /* ignore */ }
         Sound.play('ui_click');
+      };
+      regEl.addEventListener('click', (e) => selectRegion(e.target));
+      regEl.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ' && e.code !== 'Space') return;
+        const b = e.target && e.target.closest ? e.target.closest('b[data-r]') : null; if (!b) return;
+        e.preventDefault();
+        selectRegion(b);
       });
     }
     $('lbName').addEventListener('change', () => this.myName());
@@ -2762,8 +2774,8 @@ const Lobby = {
         this.joinRoom(code, 'guest');
       }
     });
-    $('lbOpts').addEventListener('click', (e) => {
-      const b = e.target.closest('b[data-k]'); if (!b || this.role !== 'host') return;
+    const applyLobbyOptBtn = (b) => {
+      if (!b || this.role !== 'host') return;
       const k = b.dataset.k, v = b.dataset.v;
       if (k === 'mut') {
         const cur = new Set(normLobbyMutators(this.opts.mutators));
@@ -2788,6 +2800,16 @@ const Lobby = {
       }
       this.opts = normLobbyOpts(this.opts);
       Sound.play('ui_click'); this.broadcast(); this.render();
+    };
+    $('lbOpts').addEventListener('click', (e) => applyLobbyOptBtn(e.target.closest('b[data-k]')));
+    $('lbOpts').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ' && e.code !== 'Space') return;
+      const b = e.target && e.target.closest ? e.target.closest('b[data-k]') : null; if (!b || this.role !== 'host') return;
+      e.preventDefault();
+      const k = b.dataset.k, v = b.dataset.v;
+      applyLobbyOptBtn(b);
+      const next = $('lbOpts').querySelector(`b[data-k="${k}"][data-v="${v}"]`);
+      if (next) next.focus();
     });
     $('lbPlayers').addEventListener('click', (e) => {
       if (this.role === 'spec') return;
@@ -3696,7 +3718,7 @@ const Lobby = {
         isOn = String(O[k] === true ? '1' : O[k] === false ? '0' : O[k]) === String(v);
       }
       const cls = [extraCls || '', isOn ? 'on' : ''].filter(Boolean).join(' ');
-      return `<b data-k="${k}" data-v="${v}" class="${cls}">${l}</b>`;
+      return `<b data-k="${k}" data-v="${v}" class="${cls}" role="button"${host ? ' tabindex="0"' : ''} aria-pressed="${isOn ? 'true' : 'false'}">${l}</b>`;
     }).join('')}</div></div>`;
     const sizeHtml = O.mode === 'wingman'
       ? `<div class="opt"><label>每队人数（空位补 AI）</label><div class="seg ro"><b class="on">2v2 搭档固定</b></div></div>`

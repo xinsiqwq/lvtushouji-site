@@ -59,7 +59,7 @@ html, body {
   user-select: none;
   -webkit-user-select: none;
 }
-#game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; background: #000; outline: none; }
+#game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; background: #000; outline: none; touch-action: none; }
 .hidden { display: none !important; }
 button { font-family: var(--font); font-weight: 500; }
 
@@ -745,11 +745,11 @@ button.danger-ghost:hover { background: rgba(220, 50, 40, 0.2); border-color: rg
 #pause, #settings, #help, #lobby {
   position: fixed; inset: 0;
   display: flex; align-items: center; justify-content: center;
-  background: rgba(5,6,8,.68); backdrop-filter: blur(4px);
+  background: rgba(5,6,8,.68); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
   z-index: 20; padding: 12px;
 }
 #settings, #help { z-index: 25; }
-#pause.under-modal { backdrop-filter: none; background: transparent; pointer-events: none; }
+#pause.under-modal { -webkit-backdrop-filter: none; backdrop-filter: none; background: transparent; pointer-events: none; }
 #pause.under-modal .panel { opacity: 0; }
 .panel {
   background: rgba(16,18,22,.96); border: 1px solid var(--line); border-radius: 10px;
@@ -774,6 +774,7 @@ dialog {
 dialog:modal { overscroll-behavior: contain; }
 dialog::backdrop {
   background: rgba(4, 6, 9, 0.72);
+  -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
   overflow: hidden;
   overscroll-behavior: contain;

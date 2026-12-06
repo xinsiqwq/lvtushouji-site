@@ -1919,13 +1919,15 @@ class Game {
     if (bPress('rebuy', 'F2') && this.mode.canBuy && this.mode.canBuy(P)) this.rebuyLast(P, true);
 
     if (this.mode.id === 'range' && !ui && !radio) {
-      if (I.wasPressed('KeyT') && this.mode.startChallenge) this.mode.startChallenge();
-      if (I.wasPressed('KeyJ') && this.mode.toggleStatic) this.mode.toggleStatic();
-      if (I.wasPressed('KeyK') && this.mode.toggleImpacts) this.mode.toggleImpacts();
-      if (I.wasPressed('KeyL') && this.mode.clearAllRange) this.mode.clearAllRange();
-      if (I.wasPressed('KeyH') && this.mode.toggleTraj) this.mode.toggleTraj();
-      if (I.wasPressed('KeyN') && this.mode.rethrowLastNade) this.mode.rethrowLastNade();
-      if (I.wasPressed('KeyM') && this.mode.toggleTracking) this.mode.toggleTracking();
+      const boundCodes = new Set(Object.values((typeof Settings !== 'undefined' && Settings.data && Settings.data.binds) || {}));
+      const rangePress = (code) => !boundCodes.has(code) && I.wasPressed(code);
+      if (rangePress('KeyT') && this.mode.startChallenge) this.mode.startChallenge();
+      if (rangePress('KeyJ') && this.mode.toggleStatic) this.mode.toggleStatic();
+      if (rangePress('KeyK') && this.mode.toggleImpacts) this.mode.toggleImpacts();
+      if (rangePress('KeyL') && this.mode.clearAllRange) this.mode.clearAllRange();
+      if (rangePress('KeyH') && this.mode.toggleTraj) this.mode.toggleTraj();
+      if (rangePress('KeyN') && this.mode.rethrowLastNade) this.mode.rethrowLastNade();
+      if (rangePress('KeyM') && this.mode.toggleTracking) this.mode.toggleTracking();
     }
 
     if (!P.alive || this.spectatorOnly) {
