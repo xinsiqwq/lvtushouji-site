@@ -8,41 +8,52 @@ const Models = (() => {
   function mats() {
     if (MAT) return MAT;
     const S = (o) => new THREE.MeshStandardMaterial(Object.assign({ envMapIntensity: 1.0 }, o));
-    const woodTex = Tex.sets.beam.map;
+    const woodSet = (Tex.gun && Tex.gun.wood) || Tex.sets.beam;
+    const woodTex = woodSet.map;
+    const woodNrm = woodSet.normalMap || null;
     const GM = Tex.gun.metal, GP = Tex.gun.poly;
-    const metal = { map: GM.map, roughnessMap: GM.roughnessMap, normalMap: GM.normalMap, normalScale: new THREE.Vector2(0.4, 0.4), roughness: 1 };
-    const polyT = { map: GP.map, roughnessMap: GP.roughnessMap, normalMap: GP.normalMap, normalScale: new THREE.Vector2(0.5, 0.5), roughness: 1 };
+    const metal = { map: GM.map, roughnessMap: GM.roughnessMap, normalMap: GM.normalMap, normalScale: new THREE.Vector2(0.45, 0.45), roughness: 0.84 };
+    const metalMachined = { map: GM.map, roughnessMap: GM.roughnessMap, normalMap: GM.normalMap, normalScale: new THREE.Vector2(0.36, 0.36), roughness: 0.64 };
+    const polyT = { map: GP.map, roughnessMap: GP.roughnessMap, normalMap: GP.normalMap, normalScale: new THREE.Vector2(0.6, 0.6), roughness: 0.88 };
     MAT = {
-      gun: S(Object.assign({ color: 0x2c2d30, metalness: 0.62, envMapIntensity: 0.45 }, metal)),
-      gun2: S(Object.assign({ color: 0x38393c, metalness: 0.6, envMapIntensity: 0.45 }, metal)),
-      dark: S(Object.assign({ color: 0x232426, metalness: 0.4, envMapIntensity: 0.45 }, metal)),
-      poly: S(Object.assign({ color: 0x1c1d1e, metalness: 0.05, envMapIntensity: 0.6 }, polyT)),
-      wood: S({ map: woodTex, color: 0xe08a4a, roughness: 0.42, metalness: 0 }),
-      mag: S(Object.assign({ color: 0x2e2b28, metalness: 0.5, envMapIntensity: 0.45 }, metal)),
-      green: S(Object.assign({ color: 0x46583a, metalness: 0.05, envMapIntensity: 0.6 }, polyT)),
-      steel: S({ color: 0xc2c6ca, roughness: 0.16, metalness: 1.0 }),
-      brass: S({ color: 0xd2a650, roughness: 0.28, metalness: 1.0 }),
-      lens: S({ color: 0x050a12, roughness: 0.05, metalness: 0.4, emissive: 0x0a1a30, emissiveIntensity: 0.25 }),
-      olive: S({ color: 0x4d5236, roughness: 0.7 }),
-      clay: S({ color: 0xc9bd96, roughness: 0.85 }),
-      screen: S({ color: 0x0b1a0b, emissive: 0x47ff6a, emissiveIntensity: 0.8, roughness: 0.3 }),
-      red: S({ color: 0x8a1010, roughness: 0.5 }), blue: S({ color: 0x10308a, roughness: 0.5 }),
-      heGreen: S({ color: 0x3b4a2a, roughness: 0.55, metalness: 0.2 }),
-      grey: S({ color: 0x6e7175, roughness: 0.45, metalness: 0.5 }),
-      smokeG: S({ color: 0x55605a, roughness: 0.5, metalness: 0.3 }),
-      glove: S({ map: Tex.camo.dark.map, color: 0x8a8a8a, roughness: 0.85 }),
-      sleeveCT: S({ map: Tex.camo.ct.map, normalMap: Tex.camo.ct.normalMap, color: 0x7d7f84, roughness: 1, envMapIntensity: 0.3 }),
-      sleeveT: S({ map: Tex.camo.t.map, normalMap: Tex.camo.t.normalMap, color: 0x9c958a, roughness: 1, envMapIntensity: 0.3 }),
-      skin: S({ color: 0xc69676, roughness: 0.7 }),
-      bfBlade: S({ color: 0xd4d8dc, roughness: 0.13, metalness: 1.0, envMapIntensity: 1.1 }),
-      bfHandle: S(Object.assign({ color: 0x2b2d31, metalness: 0.8, envMapIntensity: 0.6 }, metal, { roughness: 0.85 })),
-      bfGroove: S({ color: 0x5c6066, roughness: 0.35, metalness: 1.0 }),
-      molyGlass: S({ color: 0x7ab882, roughness: 0.1, metalness: 0.08, transparent: true, opacity: 0.56, envMapIntensity: 1.4 }),
-      molyLiquid: S({ color: 0xc86414, roughness: 0.18, metalness: 0.05, emissive: 0x3a1400, emissiveIntensity: 0.25 }),
-      molyCloth: S({ color: 0x2a2420, roughness: 0.95 }),
+      // 哑光磷化/喷砂军用钢机匣 vs 精加工枪铁（滑套/导轨/消音器/机匣盖）的 CS2 材质层次对比
+      gun: S(Object.assign({ color: 0x282b30, metalness: 0.78, envMapIntensity: 0.92 }, metal)),
+      gun2: S(Object.assign({ color: 0x4f545c, metalness: 0.88, envMapIntensity: 1.28 }, metalMachined)),
+      dark: S(Object.assign({ color: 0x222428, metalness: 0.45, envMapIntensity: 0.68 }, metal, { roughness: 0.96 })),
+      poly: S(Object.assign({ color: 0x202226, metalness: 0.04, envMapIntensity: 0.75 }, polyT)),
+      wood: S(Object.assign({ map: woodTex, color: 0xd07c42, roughness: 0.34, metalness: 0.03, envMapIntensity: 0.92 }, woodNrm ? { normalMap: woodNrm, normalScale: new THREE.Vector2(0.24, 0.24) } : {})),
+      mag: S(Object.assign({ color: 0x36312d, metalness: 0.72, envMapIntensity: 0.96 }, metal, { roughness: 0.78 })),
+      green: S(Object.assign({ color: 0x4d6240, metalness: 0.05, envMapIntensity: 0.78 }, polyT, { roughness: 0.84 })),
+      steel: S({ color: 0xd6dce2, roughness: 0.34, metalness: 1.0, envMapIntensity: 1.55, roughnessMap: GM.roughnessMap, normalMap: GM.normalMap, normalScale: new THREE.Vector2(0.16, 0.16) }),
+      brass: S({ color: 0xe2b454, roughness: 0.24, metalness: 1.0, envMapIntensity: 1.48 }),
+      // 深烟色多层增透镀膜光学镜片（抑制日光镜面泛白，保留细微冷绿反光）
+      lens: S({ color: 0x040b10, roughness: 0.07, metalness: 0.35, envMapIntensity: 1.0, emissive: 0x01060a, emissiveIntensity: 0.05 }),
+      // 透明镀膜全息/反射瞄具玻璃（双面可见）
+      reflexLens: S({ color: 0x52c8e8, roughness: 0.03, metalness: 0.18, transparent: true, opacity: 0.32, depthWrite: false, side: THREE.DoubleSide, envMapIntensity: 2.0, emissive: 0x0d2b38, emissiveIntensity: 0.18 }),
+      // 氚光/光纤准星与红点发光点
+      sightGreen: S({ color: 0x7eff98, emissive: 0x24ff5e, emissiveIntensity: 2.6, roughness: 0.2, metalness: 0.05 }),
+      sightRed: S({ color: 0xff5a4a, emissive: 0xff2218, emissiveIntensity: 3.4, roughness: 0.15, metalness: 0.05, side: THREE.DoubleSide }),
+      olive: S({ color: 0x4f5638, roughness: 0.74, envMapIntensity: 0.55 }),
+      clay: S({ color: 0xc9bd96, roughness: 0.86, envMapIntensity: 0.45 }),
+      screen: S({ color: 0x0b1a0b, emissive: 0x47ff6a, emissiveIntensity: 1.2, roughness: 0.24, envMapIntensity: 1.0 }),
+      red: S({ color: 0x9c1616, roughness: 0.44, metalness: 0.08, envMapIntensity: 0.7 }),
+      blue: S({ color: 0x163ca0, roughness: 0.44, metalness: 0.08, envMapIntensity: 0.7 }),
+      heGreen: S({ color: 0x3e4f2d, roughness: 0.52, metalness: 0.24, envMapIntensity: 0.8 }),
+      grey: S({ color: 0x767a80, roughness: 0.38, metalness: 0.62, envMapIntensity: 1.05 }),
+      smokeG: S({ color: 0x58655e, roughness: 0.46, metalness: 0.36, envMapIntensity: 0.85 }),
+      glove: S(Object.assign({ map: Tex.camo.dark.map, color: 0x9c9ea4, roughness: 0.76, metalness: 0.06, envMapIntensity: 0.68 }, Tex.camo.dark.normalMap ? { normalMap: Tex.camo.dark.normalMap, normalScale: new THREE.Vector2(0.75, 0.75) } : {})),
+      sleeveCT: S({ map: Tex.camo.ct.map, normalMap: Tex.camo.ct.normalMap, normalScale: new THREE.Vector2(0.8, 0.8), color: 0x8e96a4, roughness: 0.92, metalness: 0.02, envMapIntensity: 0.52 }),
+      sleeveT: S({ map: Tex.camo.t.map, normalMap: Tex.camo.t.normalMap, normalScale: new THREE.Vector2(0.8, 0.8), color: 0xb0a492, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.5 }),
+      skin: S({ color: 0xc69676, roughness: 0.68, envMapIntensity: 0.55 }),
+      bfBlade: S({ color: 0xe2e7ed, roughness: 0.24, metalness: 1.0, envMapIntensity: 1.65, roughnessMap: GM.roughnessMap, normalMap: GM.normalMap, normalScale: new THREE.Vector2(0.12, 0.12) }),
+      bfHandle: S(Object.assign({ color: 0x34373e, metalness: 0.86, envMapIntensity: 1.18 }, metalMachined, { roughness: 0.72 })),
+      bfGroove: S({ color: 0x565b63, roughness: 0.32, metalness: 0.96, envMapIntensity: 1.2 }),
+      molyGlass: S({ color: 0x7ec288, roughness: 0.08, metalness: 0.1, transparent: true, opacity: 0.54, envMapIntensity: 1.6 }),
+      molyLiquid: S({ color: 0xd06814, roughness: 0.16, metalness: 0.05, emissive: 0x3a1400, emissiveIntensity: 0.3 }),
+      molyCloth: S({ color: 0x2a2420, roughness: 0.95, envMapIntensity: 0.35 }),
       molyFlame: S({ color: 0xffd268, emissive: 0xff6b14, emissiveIntensity: 4.5, roughness: 0.4, transparent: true, opacity: 0.92 }),
-      zeusYellow: S(Object.assign({ color: 0xe6b818, metalness: 0.12, envMapIntensity: 0.65 }, polyT)),
-      zeusGlow: S({ color: 0x70fbff, emissive: 0x00e5ff, emissiveIntensity: 2.6, roughness: 0.18, metalness: 0.1 }),
+      zeusYellow: S(Object.assign({ color: 0xf2c21a, metalness: 0.08, envMapIntensity: 0.88 }, polyT, { roughness: 0.72 })),
+      zeusGlow: S({ color: 0x70fbff, emissive: 0x00e5ff, emissiveIntensity: 2.8, roughness: 0.16, metalness: 0.1 }),
     };
     return MAT;
   }
@@ -139,15 +150,16 @@ const Models = (() => {
       part(g, cylZ(0.0105, 0.0105, 0.28), M.gun, 0, 0.035, -0.6);
       part(g, rbox(0.022, 0.05, 0.03, 0.004), M.gun, 0, 0.058, -0.69);
       part(g, rbox(0.004, 0.026, 0.004, 0.001), M.gun, 0, 0.095, -0.69);
+      part(g, rbox(0.0036, 0.0038, 0.0046, 0.0008), M.sightGreen, 0, 0.107, -0.689); // 氚光准星点
       part(g, cylZ(0.014, 0.014, 0.045), M.gun2, 0, 0.035, -0.765);
       part(g, rbox(0.006, 0.006, 0.07, 0.002), M.gun, 0, -0.036, -0.06);
-      part(g, rbox(0.005, 0.022, 0.007, 0.002), M.gun, 0, -0.02, -0.07);
+      part(g, rbox(0.005, 0.022, 0.007, 0.002), M.steel, 0, -0.02, -0.07);
       part(g, rbox(0.032, 0.1, 0.046, 0.009), M.wood, 0, -0.045, -0.005, 0.28);
       part(g, rbox(0.042, 0.068, 0.27, 0.012), M.wood, 0, -0.008, 0.16, 0.1);
       part(g, rbox(0.046, 0.1, 0.014, 0.005), M.dark, 0, -0.03, 0.295, 0.1);
-      part(g, rbox(0.03, 0.012, 0.012, 0.003), M.gun2, 0.03, 0.062, -0.2);
+      part(g, rbox(0.024, 0.012, 0.065, 0.003), M.steel, 0.024, 0.062, -0.145);
       const mag = node(g, 0, -0.004, -0.17); curvedMag(mag, 5, 0.052, 0.028, 0.074, 0.13, M.mag); r.mag = mag;
-      r.bolt = part(g, rbox(0.012, 0.012, 0.02, 0.003), M.gun2, 0.032, 0.062, -0.2);
+      r.bolt = part(g, rbox(0.016, 0.012, 0.022, 0.003), M.steel, 0.032, 0.062, -0.2);
       r.muzzle.position.set(0, 0.035, -0.79); r.eject.position.set(0.03, 0.065, -0.12);
       r.guard.set(0, 0.0, -0.37); r.magWell = new THREE.Vector3(0, -0.004, -0.17);
     } else if (id === 'm4a4') {
@@ -156,7 +168,9 @@ const Models = (() => {
       part(g, rbox(0.024, 0.012, 0.33, 0.003), M.gun2, 0, 0.078, -0.16);
       for (let i = 0; i < 10; i++) part(g, rbox(0.026, 0.005, 0.012, 0.001), M.gun2, 0, 0.085, -0.31 + i * 0.03);
       part(g, rbox(0.03, 0.03, 0.03, 0.004), M.dark, 0, 0.1, -0.005);
+      for (const sx of [-1, 1]) part(g, rbox(0.0032, 0.0032, 0.003, 0.0008), M.sightGreen, sx * 0.0065, 0.109, 0.010);
       part(g, rbox(0.02, 0.056, 0.024, 0.004), M.dark, 0, 0.085, -0.46);
+      part(g, rbox(0.0036, 0.004, 0.0044, 0.0008), M.sightGreen, 0, 0.112, -0.459); // 氚光准星点
       part(g, rbox(0.044, 0.04, 0.2, 0.006), M.gun, 0, 0.005, -0.09);
       part(g, rbox(0.034, 0.05, 0.075, 0.005), M.gun2, 0, -0.025, -0.155);
       part(g, cylZ(0.03, 0.03, 0.22, 12), M.gun, 0, 0.04, -0.34);
@@ -178,6 +192,9 @@ const Models = (() => {
       part(g, rbox(0.024, 0.012, 0.34, 0.003), M.gun2, 0, 0.077, -0.16);
       for (let i = 0; i < 10; i++) part(g, rbox(0.026, 0.005, 0.012, 0.001), M.gun2, 0, 0.084, -0.31 + i * 0.03);
       part(g, rbox(0.028, 0.028, 0.034, 0.004), M.dark, 0, 0.098, -0.005);
+      for (const sx of [-1, 1]) part(g, rbox(0.003, 0.003, 0.003, 0.0008), M.sightGreen, sx * 0.006, 0.107, 0.012);
+      part(g, rbox(0.016, 0.044, 0.02, 0.003), M.dark, 0, 0.082, -0.455);
+      part(g, rbox(0.0034, 0.0038, 0.0042, 0.0008), M.sightGreen, 0, 0.103, -0.454); // 氚光准星点
       part(g, rbox(0.042, 0.038, 0.2, 0.006), M.dark, 0, 0.005, -0.09);
       part(g, rbox(0.032, 0.046, 0.068, 0.005), M.dark, 0, -0.024, -0.155);
       part(g, cylZ(0.026, 0.026, 0.23, 12), M.gun, 0, 0.04, -0.34);
@@ -202,6 +219,7 @@ const Models = (() => {
       part(g, cylZ(0.009, 0.009, 0.28), M.dark, 0, 0.036, -0.59);
       part(g, cylZ(0.012, 0.012, 0.045), M.gun2, 0, 0.036, -0.74);
       part(g, rbox(0.02, 0.046, 0.024, 0.003), M.gun, 0, 0.06, -0.68);
+      part(g, rbox(0.0036, 0.0038, 0.0044, 0.0008), M.sightGreen, 0, 0.084, -0.679); // 氚光准星点
       // 管状金属折叠托
       part(g, cylZ(0.008, 0.008, 0.25, 8), M.gun2, 0, 0.024, 0.16, -0.06);
       part(g, cylZ(0.008, 0.008, 0.25, 8), M.gun2, 0, -0.036, 0.16, 0.08);
@@ -227,6 +245,7 @@ const Models = (() => {
       part(g, rbox(0.022, 0.046, 0.024, 0.003), M.dark, 0, 0.095, -0.06);        // 中加强柱
       part(g, rbox(0.014, 0.022, 0.016, 0.002), M.dark, 0, 0.142, 0.105);        // 照门
       part(g, rbox(0.005, 0.02, 0.008, 0.001), M.dark, 0, 0.142, -0.225);        // 准星
+      part(g, rbox(0.0036, 0.0038, 0.0044, 0.0008), M.sightGreen, 0, 0.151, -0.224); // 氚光准星点
       // 提把下方居中拉机柄
       r.bolt = part(g, rbox(0.014, 0.014, 0.038, 0.003), M.steel, 0, 0.088, -0.14);
       // 护木散热槽 & 两侧折叠两脚架杆
@@ -253,6 +272,7 @@ const Models = (() => {
       part(g, cylZ(0.0135, 0.0135, 0.50, 14), M.gun2, 0, 0.048, -0.49);
       part(g, cylZ(0.012, 0.012, 0.42, 12), M.dark, 0, 0.016, -0.45);
       part(g, rbox(0.012, 0.014, 0.018, 0.003), M.gun, 0, 0.066, -0.72);
+      part(g, rbox(0.0042, 0.0042, 0.006, 0.0012), M.sightRed, 0, 0.074, -0.72); // 红色光纤珠状准星
       // 可滑动泵动护木 r.pump
       const pump = node(g, 0, 0.012, -0.36);
       part(pump, cylZ(0.025, 0.025, 0.17, 12), M.gun2, 0, 0, 0);
@@ -272,7 +292,9 @@ const Models = (() => {
       part(g, rbox(0.024, 0.01, 0.22, 0.003), M.gun2, 0, 0.071, -0.11);
       for (let i = 0; i < 8; i++) part(g, rbox(0.026, 0.004, 0.012, 0.001), M.dark, 0, 0.077, -0.205 + i * 0.026);
       part(g, rbox(0.02, 0.022, 0.018, 0.003), M.dark, 0, 0.086, 0.005);
+      for (const sx of [-1, 1]) part(g, rbox(0.003, 0.003, 0.003, 0.0008), M.sightGreen, sx * 0.0058, 0.093, 0.014);
       part(g, rbox(0.014, 0.022, 0.016, 0.003), M.dark, 0, 0.074, -0.68);
+      part(g, rbox(0.004, 0.004, 0.005, 0.001), M.sightRed, 0, 0.086, -0.679); // 光纤准星点
       // 重型枪管 + 枪口收束环 + 下挂 7 发管状弹仓 + 抱箍
       part(g, cylZ(0.014, 0.014, 0.49, 14), M.gun2, 0, 0.05, -0.47);
       part(g, cylZ(0.0165, 0.0165, 0.045, 14), M.dark, 0, 0.05, -0.71);
@@ -344,7 +366,7 @@ const Models = (() => {
       part(g, cylZ(0.017, 0.016, 0.135, 14), M.dark, 0, 0.116, -0.09);
       part(g, cylZ(0.022, 0.017, 0.045, 14), M.dark, 0, 0.116, -0.175);
       part(g, cylZ(0.017, 0.020, 0.034, 14), M.dark, 0, 0.116, -0.015);
-      part(g, cylZ(0.004, 0.004, 0.07, 8), M.red, 0, 0.136, -0.11); // 光纤瞄点管
+      part(g, cylZ(0.004, 0.004, 0.07, 8), M.sightRed, 0, 0.136, -0.11); // 光纤瞄点管
       const sgL1 = new THREE.Mesh(new THREE.CircleGeometry(0.0205, 16), M.lens); sgL1.position.set(0, 0.116, -0.198); sgL1.rotation.y = Math.PI; g.add(sgL1);
       const sgL2 = new THREE.Mesh(new THREE.CircleGeometry(0.0185, 16), M.lens); sgL2.position.set(0, 0.116, 0.003); g.add(sgL2);
       // 通风散热棱纹护木 + 导气箍 + 枪管 + 鸟笼消焰器
@@ -378,8 +400,23 @@ const Models = (() => {
       part(g, rbox(0.034, 0.085, 0.044, 0.01), M.dark, 0, -0.04, 0.02, 0.2);
       part(g, rbox(0.048, 0.1, 0.032, 0.008), M.dark, 0, -0.005, 0.16);
       part(g, cylZ(0.011, 0.011, 0.12), M.gun2, 0, 0.032, -0.36);
-      part(g, rbox(0.026, 0.038, 0.08, 0.005), M.gun2, 0, 0.095, -0.24); // 红点瞄准桥
-      const ret = new THREE.Mesh(new THREE.PlaneGeometry(0.016, 0.016), M.lens); ret.position.set(0, 0.105, -0.24); g.add(ret);
+      // 镂空反射式红点瞄准桥（底座导轨 + 左右护壁 + 顶罩 + 双面镀膜反射镜片 + 发光红点准星）
+      part(g, rbox(0.032, 0.038, 0.084, 0.004), M.gun2, 0, 0.065, -0.258);          // 瞄具桥座立柱
+      part(g, rbox(0.030, 0.010, 0.076, 0.002), M.dark, 0, 0.087, -0.256);          // 瞄具底座导轨
+      for (const sx of [-1, 1]) {
+        part(g, rbox(0.005, 0.010, 0.056, 0.001), M.dark, sx * 0.018, 0.072, -0.262); // 两侧辅助皮轨
+        part(g, rbox(0.0045, 0.024, 0.056, 0.0012), M.gun2, sx * 0.01275, 0.103, -0.256); // 光学护罩侧壁
+      }
+      part(g, rbox(0.030, 0.0045, 0.056, 0.0015), M.gun2, 0, 0.11625, -0.256);      // 光学护罩顶檐
+      part(g, rbox(0.006, 0.003, 0.006, 0.0008), M.dark, 0, 0.0925, -0.236);        // 底部红点发射器
+      const ret = new THREE.Mesh(new THREE.PlaneGeometry(0.020, 0.020), M.reflexLens);
+      ret.name = 'p90_reflex_lens';
+      ret.position.set(0, 0.103, -0.256);
+      g.add(ret);
+      const retDot = new THREE.Mesh(new THREE.CircleGeometry(0.0018, 12), M.sightRed);
+      retDot.name = 'p90_red_dot';
+      retDot.position.set(0, 0.103, -0.255);
+      g.add(retDot);
       const mag = node(g, 0, 0.068, -0.08);
       part(mag, rbox(0.038, 0.024, 0.24, 0.006), M.mag, 0, 0, 0);
       r.mag = mag;
@@ -427,7 +464,7 @@ const Models = (() => {
       const lens2 = new THREE.Mesh(new THREE.CircleGeometry(0.025, 20), M.lens); lens2.position.set(0, 0.118, 0.141); g.add(lens2);
       const amag = node(g, 0, -0.02, -0.08); part(amag, rbox(0.04, 0.05, 0.08, 0.006), M.dark, 0, 0, 0);
       const bolt = node(g, 0.024, 0.055, 0.03);
-      part(bolt, cylZ(0.005, 0.005, 0.05, 8), M.gun, 0.022, -0.012, 0, 0, Math.PI / 2 - 0.4, 0);
+      part(bolt, cylZ(0.005, 0.005, 0.05, 8), M.steel, 0.022, -0.012, 0, 0, Math.PI / 2 - 0.4, 0);
       part(bolt, new THREE.SphereGeometry(0.012, 10, 8), M.gun2, 0.044, -0.026, 0);
       r.bolt = bolt;
       r.mag = amag;
@@ -446,9 +483,15 @@ const Models = (() => {
         part(g, rbox(0.034, 0.12, 0.056, 0.01), M.poly, 0, -0.055, 0.03, 0.22);
         part(g, rbox(0.01, 0.02, 0.015, 0.002), M.gun, 0, 0.075, 0.035);
         part(slide, rbox(0.004, 0.012, 0.006, 0.001), M.gun, 0, 0.081, -0.22);
+        part(slide, rbox(0.0034, 0.0034, 0.004, 0.0008), M.sightGreen, 0, 0.0855, -0.219);
+        for (const sx of [-1, 1]) part(slide, rbox(0.0028, 0.0028, 0.0028, 0.0006), M.sightGreen, sx * 0.0065, 0.078, 0.026);
         r.muzzle.position.set(0, 0.055, -0.235);
       } else if (id === 'usp') {
         part(slide, rbox(0.027, 0.033, 0.19, 0.004), M.gun, 0, 0.05, -0.07);
+        part(slide, rbox(0.004, 0.01, 0.006, 0.001), M.dark, 0, 0.071, -0.156); // 消音加高准星
+        part(slide, rbox(0.0032, 0.0032, 0.0036, 0.0008), M.sightGreen, 0, 0.0745, -0.155);
+        part(slide, rbox(0.018, 0.008, 0.008, 0.0015), M.dark, 0, 0.070, 0.017);
+        for (const sx of [-1, 1]) part(slide, rbox(0.0026, 0.0026, 0.0026, 0.0006), M.sightGreen, sx * 0.0055, 0.072, 0.021);
         part(g, rbox(0.026, 0.02, 0.16, 0.004), M.poly, 0, 0.025, -0.07);
         part(g, cylZ(0.016, 0.016, 0.17, 16), M.gun2, 0, 0.05, -0.25);
         part(g, rbox(0.03, 0.105, 0.05, 0.009), M.poly, 0, -0.045, 0.02, 0.22);
@@ -457,12 +500,17 @@ const Models = (() => {
       } else if (id === 'p250') {
         part(slide, rbox(0.028, 0.035, 0.195, 0.005), M.gun, 0, 0.052, -0.072);
         part(slide, rbox(0.005, 0.008, 0.006, 0.001), M.gun2, 0, 0.074, -0.16);
+        part(slide, rbox(0.0032, 0.0032, 0.0036, 0.0008), M.sightGreen, 0, 0.0775, -0.159);
+        for (const sx of [-1, 1]) part(slide, rbox(0.0026, 0.0026, 0.0026, 0.0006), M.sightGreen, sx * 0.0055, 0.072, 0.019);
         part(g, rbox(0.026, 0.022, 0.17, 0.004), M.gun2, 0, 0.024, -0.075);
         part(g, rbox(0.031, 0.108, 0.052, 0.009), M.poly, 0, -0.046, 0.022, 0.23);
         part(g, rbox(0.006, 0.006, 0.055, 0.002), M.poly, 0, -0.028, -0.05);
         r.muzzle.position.set(0, 0.052, -0.19);
       } else {
         part(slide, rbox(0.026, 0.032, 0.185, 0.004), M.gun, 0, 0.05, -0.07);
+        part(slide, rbox(0.004, 0.007, 0.006, 0.001), M.dark, 0, 0.0695, -0.154);
+        part(slide, rbox(0.003, 0.003, 0.0034, 0.0007), M.sightGreen, 0, 0.0725, -0.153);
+        for (const sx of [-1, 1]) part(slide, rbox(0.0024, 0.0024, 0.0024, 0.0005), M.sightGreen, sx * 0.0052, 0.0695, 0.017);
         part(g, rbox(0.025, 0.02, 0.16, 0.004), M.poly, 0, 0.025, -0.07);
         part(g, rbox(0.03, 0.105, 0.05, 0.009), M.poly, 0, -0.045, 0.02, 0.25);
         part(g, rbox(0.006, 0.006, 0.055, 0.002), M.poly, 0, -0.028, -0.05);
@@ -477,6 +525,9 @@ const Models = (() => {
       part(g, rbox(0.042, 0.062, 0.24, 0.008), M.gun, 0, 0.032, -0.08);
       part(g, rbox(0.024, 0.012, 0.21, 0.003), M.gun2, 0, 0.068, -0.09);
       for (let i = 0; i < 6; i++) part(g, rbox(0.026, 0.004, 0.012, 0.001), M.dark, 0, 0.075, -0.175 + i * 0.03);
+      part(g, rbox(0.005, 0.01, 0.008, 0.001), M.dark, 0, 0.081, -0.188);
+      part(g, rbox(0.0034, 0.0034, 0.004, 0.0008), M.sightGreen, 0, 0.085, -0.187);
+      for (const sx of [-1, 1]) part(g, rbox(0.0028, 0.0028, 0.003, 0.0007), M.sightGreen, sx * 0.0055, 0.081, 0.008);
       part(g, cylZ(0.01, 0.01, 0.06), M.dark, 0, 0.035, -0.23);
       part(g, cylZ(0.013, 0.013, 0.025), M.gun2, 0, 0.035, -0.27);
       part(g, rbox(0.026, 0.075, 0.032, 0.008), M.gun2, 0, -0.03, -0.17, 0.12);
@@ -775,22 +826,23 @@ const Models = (() => {
     return { group: g, muzzle, grip: c.grip, guard: c.guard, pistol: c.pistol, id, skinId: skinId || 'default' };
   }
 
-  // ---------------- 角色（刚性蒙皮 SkinnedMesh：每个角色 2 次绘制调用） ----------------
+  // ---------------- 角色（刚性蒙皮 SkinnedMesh：哑光布料 / 软装具 / 半光泽头盔护具 3 层材质对比） ----------------
   const charMatCache = {};
   function charMats(team) {
     if (charMatCache[team]) return charMatCache[team];
     const camo = team === 'CT' ? Tex.camo.ct : Tex.camo.t;
-    // 两队配色刻意拉开：CT 冷色深蓝灰 + 黑色装具 + 头盔；T 暖色沙土 + 棕色胸挂 + 暗红头巾
+    // CS2 风格阵营辨识度：CT 冷色深蓝灰迷彩 + 半光泽暗蓝战术头盔/插板/镜片/战靴；T 暖色沙土迷彩 + 棕色胸挂 + 绯红头巾/琥珀护目镜
     const r = {
-      cloth: new THREE.MeshStandardMaterial({ map: camo.map, normalMap: camo.normalMap, normalScale: new THREE.Vector2(0.6, 0.6), vertexColors: true, roughness: 0.95, envMapIntensity: 0.55 }),
-      plain: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.74, metalness: 0.04, envMapIntensity: 0.55 }),
+      cloth: new THREE.MeshStandardMaterial({ map: camo.map, normalMap: camo.normalMap, normalScale: new THREE.Vector2(0.74, 0.74), vertexColors: true, roughness: 0.94, metalness: 0.0, envMapIntensity: 0.62 }),
+      plain: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.78, metalness: 0.03, envMapIntensity: 0.68 }),
+      gear:  new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.34, metalness: 0.24, envMapIntensity: 1.32 }),
       col: team === 'CT'
-        ? { shirt: [0.92, 0.95, 1.05], pants: [0.82, 0.86, 0.95], vest: [0.075, 0.08, 0.088], pouch: [0.1, 0.105, 0.115], strap: [0.06, 0.065, 0.07],
-            skin: [0.5, 0.36, 0.28], helmet: [0.15, 0.17, 0.19], lens: [0.025, 0.03, 0.035], headset: [0.1, 0.11, 0.1], boots: [0.06, 0.06, 0.065],
-            sole: [0.03, 0.03, 0.03], glove: [0.07, 0.07, 0.075], knee: [0.08, 0.085, 0.09], band: [0.1, 0.32, 0.9], belt: [0.05, 0.05, 0.055], hair: [0.12, 0.09, 0.07] }
-        : { shirt: [1.0, 0.95, 0.85], pants: [0.78, 0.72, 0.62], vest: [0.26, 0.21, 0.14], pouch: [0.3, 0.25, 0.17], strap: [0.2, 0.16, 0.11],
-            skin: [0.42, 0.29, 0.2], wrap: [0.36, 0.08, 0.06], wrap2: [0.28, 0.06, 0.05], lens: [0.04, 0.035, 0.03], goggle: [0.33, 0.28, 0.2], boots: [0.27, 0.2, 0.13],
-            sole: [0.08, 0.06, 0.05], glove: [0.42, 0.29, 0.2], band: [0.9, 0.38, 0.06], belt: [0.18, 0.14, 0.1], pack: [0.32, 0.28, 0.2] },
+        ? { shirt: [0.84, 0.94, 1.12], pants: [0.72, 0.80, 0.96], vest: [0.11, 0.135, 0.17], pouch: [0.14, 0.16, 0.19], strap: [0.085, 0.095, 0.11],
+            skin: [0.54, 0.39, 0.30], helmet: [0.18, 0.22, 0.27], lens: [0.06, 0.15, 0.24], headset: [0.16, 0.18, 0.20], boots: [0.09, 0.095, 0.105],
+            sole: [0.04, 0.042, 0.045], glove: [0.095, 0.105, 0.12], knee: [0.115, 0.13, 0.15], band: [0.12, 0.44, 1.0], belt: [0.07, 0.075, 0.085], hair: [0.12, 0.09, 0.07] }
+        : { shirt: [1.02, 0.92, 0.78], pants: [0.76, 0.68, 0.54], vest: [0.28, 0.21, 0.13], pouch: [0.34, 0.27, 0.17], strap: [0.22, 0.17, 0.11],
+            skin: [0.46, 0.32, 0.22], wrap: [0.46, 0.10, 0.07], wrap2: [0.34, 0.075, 0.055], lens: [0.18, 0.11, 0.04], goggle: [0.36, 0.30, 0.20], boots: [0.26, 0.19, 0.12],
+            sole: [0.08, 0.06, 0.05], glove: [0.28, 0.20, 0.13], band: [0.98, 0.44, 0.06], belt: [0.20, 0.15, 0.10], pack: [0.34, 0.29, 0.20] },
     };
     return (charMatCache[team] = r);
   }
@@ -798,10 +850,14 @@ const Models = (() => {
   // 放样体：沿 Y 轴的一串（超）椭圆截面 → 平滑的躯干/四肢/头部
   // ring = [y, rx, rz, cx=0, cz=0, p=2]；p>2 更方，p<2 更尖
   function loft(rings, seg = 14) {
+    // 统一按 Y 递增排序，避免传入递减截面时产生负有向体积与反面法线（修复四肢内外翻转）
+    if (rings.length >= 2 && rings[rings.length - 1][0] < rings[0][0]) {
+      rings = rings.slice().reverse();
+    }
     // ≥3 个截面的放样体两端自动加圆顶（关节处不露平切面）
     if (rings.length >= 3) {
       const r0 = rings[0], r1 = rings[rings.length - 1];
-      const d0 = Math.sign(r0[0] - rings[1][0]), d1 = Math.sign(r1[0] - rings[rings.length - 2][0]);
+      const d0 = Math.sign(r0[0] - rings[1][0]) || -1, d1 = Math.sign(r1[0] - rings[rings.length - 2][0]) || 1;
       const m0 = Math.min(r0[1], r0[2]), m1 = Math.min(r1[1], r1[2]);
       rings = [[r0[0] + d0 * m0 * 0.55, r0[1] * 0.55, r0[2] * 0.55, r0[3], r0[4], r0[5]], [r0[0] + d0 * m0 * 0.3, r0[1] * 0.88, r0[2] * 0.88, r0[3], r0[4], r0[5]], ...rings,
         [r1[0] + d1 * m1 * 0.3, r1[1] * 0.88, r1[2] * 0.88, r1[3], r1[4], r1[5]], [r1[0] + d1 * m1 * 0.55, r1[1] * 0.55, r1[2] * 0.55, r1[3], r1[4], r1[5]]];
@@ -876,12 +932,12 @@ const Models = (() => {
   // 角色几何（绑定姿态，骨骼局部坐标；角色面朝 -Z）
   function buildBody(H, team, add) {
     const C = charMats(team).col, CT = team === 'CT';
-    const S = 'cloth', P = 'plain';
+    const S = 'cloth', P = 'plain', G = 'gear';
     // ---- 骨盆 / 腰带 ----
     const pw = CT ? 1 : 1.04;
     add(H.hips, loft([[-0.15, 0.1, 0.08], [-0.1, 0.15 * pw, 0.1], [-0.04, 0.17 * pw, 0.108], [0.03, 0.168 * pw, 0.106], [0.08, 0.158, 0.1]], 16), S, C.pants, 0, 0, 0);
     add(H.hips, loft([[0.02, 0.172 * pw, 0.111, 0, 0, 2.4], [0.065, 0.17 * pw, 0.11, 0, 0, 2.4]], 18), P, C.belt, 0, 0, 0);
-    add(H.hips, rbox(0.05, 0.04, 0.012, 0.004), P, CT ? [0.25, 0.25, 0.26] : [0.45, 0.38, 0.2], 0, 0.043, -0.112);
+    add(H.hips, rbox(0.05, 0.04, 0.012, 0.004), G, CT ? [0.32, 0.34, 0.38] : [0.56, 0.46, 0.24], 0, 0.043, -0.112);
     for (const sx of [-1, 1]) add(H.hips, rbox(0.05, 0.07, 0.07, 0.012), P, C.pouch, sx * 0.165, 0.0, 0.03);
     // ---- 躯干 ----
     const tw = CT ? 1 : 1.03;
@@ -890,8 +946,8 @@ const Models = (() => {
       [0.35, 0.192, 0.117, 0, -0.006], [0.41, 0.186, 0.108], [0.455, 0.15, 0.092], [0.485, 0.085, 0.07], [0.5, 0.06, 0.058]], 18), S, C.shirt, 0, 0, 0);
     if (CT) {
       // 防弹插板背心 + 腰封 + 肩带 + 弹匣包 + 无线电
-      add(H.spine, rbox(0.31, 0.3, 0.05, 0.02), P, C.vest, 0, 0.28, -0.118);
-      add(H.spine, rbox(0.31, 0.32, 0.045, 0.02), P, C.vest, 0, 0.29, 0.115);
+      add(H.spine, rbox(0.31, 0.3, 0.05, 0.02), G, C.vest, 0, 0.28, -0.118);
+      add(H.spine, rbox(0.31, 0.32, 0.045, 0.02), G, C.vest, 0, 0.29, 0.115);
       add(H.spine, loft([[0.1, 0.176, 0.12, 0, 0, 2.6], [0.24, 0.19, 0.125, 0, 0, 2.6]], 18), P, C.vest, 0, 0, 0);
       for (const sx of [-1, 1]) add(H.spine, rbox(0.075, 0.03, 0.26, 0.012), P, C.strap, sx * 0.105, 0.445, 0);
       for (let i = 0; i < 3; i++) {
@@ -900,8 +956,8 @@ const Models = (() => {
       }
       add(H.spine, rbox(0.2, 0.08, 0.03, 0.01), P, C.pouch, 0, 0.36, -0.152);
       add(H.spine, rbox(0.06, 0.045, 0.006, 0.003), P, C.band, -0.06, 0.37, -0.168);          // 胸前臂章
-      add(H.spine, rbox(0.05, 0.14, 0.04, 0.01), P, C.pouch, 0.16, 0.25, 0.06);                // 无线电
-      add(H.spine, cylY(0.004, 0.004, 0.16, 5), P, C.strap, 0.17, 0.39, 0.07);                  // 天线
+      add(H.spine, rbox(0.05, 0.14, 0.04, 0.01), G, C.pouch, 0.16, 0.25, 0.06);                // 无线电
+      add(H.spine, cylY(0.004, 0.004, 0.16, 5), G, C.strap, 0.17, 0.39, 0.07);                  // 天线
       add(H.spine, rbox(0.22, 0.16, 0.05, 0.015), P, C.pouch, 0, 0.27, 0.16);                  // 背部水袋
     } else {
       // 胸挂（AK 长弹匣包）+ 交叉背带 + 小背包
@@ -931,33 +987,33 @@ const Models = (() => {
     add(H.head, rbox(0.024, 0.04, 0.026, 0.009), P, skin, 0, 0.083, -0.095, -0.28);             // 鼻
     add(H.head, rbox(0.118, 0.016, 0.02, 0.006), P, [skin[0] * 0.7, skin[1] * 0.7, skin[2] * 0.7], 0, 0.128, -0.093); // 眉骨
     for (const sx of [-1, 1]) {
-      add(H.head, sphere(0.012, 8, 6), P, [0.05, 0.04, 0.035], sx * 0.032, 0.11, -0.089);      // 眼
+      add(H.head, sphere(0.012, 8, 6), G, [0.05, 0.04, 0.035], sx * 0.032, 0.11, -0.089);      // 眼
       add(H.head, sphere(0.024, 8, 6), P, skin, sx * 0.079, 0.1, 0.008, 0, 0.45, 1, 0.7);       // 耳
     }
     if (CT) {
-      // FAST 头盔 + 侧导轨 + 夜视支架 + 降噪耳机 + 防弹眼镜
-      add(H.head, sphere(0.119, 20, 10, 0, Math.PI * 0.54), P, C.helmet, 0, 0.12, 0.006, 0, 0.94, 0.95, 1.04);
-      add(H.head, loft([[0.11, 0.113, 0.126, 0, 0.006], [0.122, 0.113, 0.126, 0, 0.006]], 20), P, C.lens, 0, 0, 0);
+      // FAST 头盔 + 侧导轨 + 夜视支架 + 降噪耳机 + 防弹眼镜（半光泽硬质护具）
+      add(H.head, sphere(0.119, 20, 10, 0, Math.PI * 0.54), G, C.helmet, 0, 0.12, 0.006, 0, 0.94, 0.95, 1.04);
+      add(H.head, loft([[0.11, 0.113, 0.126, 0, 0.006], [0.122, 0.113, 0.126, 0, 0.006]], 20), G, C.strap, 0, 0, 0);
       for (const sx of [-1, 1]) {
-        add(H.head, rbox(0.012, 0.028, 0.11, 0.004), P, C.lens, sx * 0.112, 0.15, 0.0);
-        add(H.head, cylY(0.034, 0.034, 0.028, 14), P, C.headset, sx * 0.088, 0.1, 0.006, 0, 1, 1, 1, Math.PI / 2);
+        add(H.head, rbox(0.012, 0.028, 0.11, 0.004), G, C.strap, sx * 0.112, 0.15, 0.0);
+        add(H.head, cylY(0.034, 0.034, 0.028, 14), G, C.headset, sx * 0.088, 0.1, 0.006, 0, 1, 1, 1, Math.PI / 2);
       }
-      add(H.head, rbox(0.045, 0.035, 0.022, 0.006), P, C.lens, 0, 0.2, -0.118);                 // 夜视支架
-      add(H.head, rbox(0.135, 0.032, 0.022, 0.01), P, C.lens, 0, 0.11, -0.1);                   // 眼镜
+      add(H.head, rbox(0.045, 0.035, 0.022, 0.006), G, C.headset, 0, 0.2, -0.118);             // 夜视支架
+      add(H.head, rbox(0.135, 0.032, 0.022, 0.01), G, C.lens, 0, 0.11, -0.1);                  // 防弹镜片
     } else {
       // 头巾包裹 + 蒙面，只露眼部；额头挂护目镜
       add(H.head, sphere(0.107, 18, 12, 0, Math.PI * 0.62), P, C.wrap, 0, 0.115, 0.006, 0, 0.84, 1.0, 1.0);
       add(H.head, loft([[-0.012, 0.036, 0.036, 0, -0.045], [0.02, 0.062, 0.062, 0, -0.03], [0.06, 0.078, 0.085, 0, -0.012], [0.098, 0.085, 0.094, 0, 0]], 14), P, C.wrap2, 0, 0, 0);
       add(H.head, rbox(0.06, 0.1, 0.02, 0.01), P, C.wrap2, 0, 0.07, 0.095, 0.3);                // 头巾尾
-      add(H.head, rbox(0.17, 0.022, 0.03, 0.01), P, C.goggle, 0, 0.165, -0.085, -0.25);
-      for (const sx of [-1, 1]) add(H.head, rbox(0.05, 0.03, 0.02, 0.01), P, C.lens, sx * 0.03, 0.168, -0.098, -0.25);
+      add(H.head, rbox(0.17, 0.022, 0.03, 0.01), G, C.goggle, 0, 0.165, -0.085, -0.25);
+      for (const sx of [-1, 1]) add(H.head, rbox(0.05, 0.03, 0.02, 0.01), G, C.lens, sx * 0.03, 0.168, -0.098, -0.25);
     }
     // ---- 手臂 ----
     for (const [sh, el, sx] of [[H.shL, H.elL, -1], [H.shR, H.elR, 1]]) {
       add(sh, loft([[0.045, 0.045, 0.045], [0.02, 0.064, 0.062], [-0.05, 0.06, 0.058], [-0.15, 0.05, 0.05], [-0.25, 0.046, 0.046], [-0.3, 0.044, 0.044]], 12), S, C.shirt, 0, 0, 0);
       add(sh, loft([[-0.075, 0.062, 0.06], [-0.115, 0.06, 0.058]], 12), P, C.band, 0, 0, 0);   // 阵营臂章
       if (CT) {
-        add(sh, rbox(0.012, 0.06, 0.07, 0.004), P, [0.18, 0.19, 0.2], sx * 0.06, -0.03, 0);
+        add(sh, rbox(0.012, 0.06, 0.07, 0.004), G, [0.2, 0.22, 0.25], sx * 0.06, -0.03, 0);
         add(el, loft([[0.03, 0.047, 0.047], [-0.06, 0.048, 0.046], [-0.16, 0.04, 0.036], [-0.225, 0.035, 0.03]], 12), S, C.shirt, 0, 0, 0);
         add(el, loft([[-0.2, 0.039, 0.034], [-0.24, 0.039, 0.034]], 12), P, C.glove, 0, 0, 0);
       } else {
@@ -975,13 +1031,13 @@ const Models = (() => {
       add(hp, loft([[0.07, 0.085, 0.09], [-0.04, 0.089 * lw, 0.093 * lw], [-0.18, 0.077 * lw, 0.082 * lw], [-0.34, 0.06 * lw, 0.064 * lw], [-0.44, 0.056 * lw, 0.06 * lw]], 14), S, C.pants, 0, 0, 0);
       add(hp, rbox(0.03, 0.12, 0.1, 0.012), S, C.pants, sx * 0.08, -0.2, 0);                    // 侧袋
       add(kn, loft([[0.03, 0.057 * lw, 0.06 * lw], [-0.09, 0.058 * lw, 0.066 * lw, 0, 0.006], [-0.24, 0.046 * lw, 0.05 * lw], [-0.33, 0.042, 0.044]], 14), S, C.pants, 0, 0, 0);
-      if (CT) add(kn, rbox(0.085, 0.11, 0.035, 0.012), P, C.knee, 0, -0.01, -0.058);
-      // 战术靴
-      add(kn, rbox(0.1, 0.11, 0.11, 0.025), P, C.boots, 0, -0.36, 0.0);
-      add(kn, rbox(0.096, 0.07, 0.24, 0.025), P, C.boots, 0, -0.42, -0.055);
+      if (CT) add(kn, rbox(0.085, 0.11, 0.035, 0.012), G, C.knee, 0, -0.01, -0.058);
+      // 战术靴（半光泽皮革靴面 + 哑光橡胶鞋底）
+      add(kn, rbox(0.1, 0.11, 0.11, 0.025), G, C.boots, 0, -0.36, 0.0);
+      add(kn, rbox(0.096, 0.07, 0.24, 0.025), G, C.boots, 0, -0.42, -0.055);
       add(kn, rbox(0.104, 0.022, 0.26, 0.008), P, C.sole, 0, -0.455, -0.055);
     }
-    if (CT) add(H.hipR, rbox(0.04, 0.16, 0.08, 0.012), P, C.pouch, 0.1, -0.13, 0.0);           // 腿挂枪套
+    if (CT) add(H.hipR, rbox(0.04, 0.16, 0.08, 0.012), G, C.pouch, 0.1, -0.13, 0.0);           // 腿挂枪套
   }
 
   class Humanoid {
@@ -1004,7 +1060,7 @@ const Models = (() => {
       R.updateMatrixWorld(true);
       // 几何按阵营缓存（绑定姿态相同）
       if (!skinGeoCache[team]) {
-        const groups = { cloth: [], plain: [] }, tmp = new THREE.Object3D();
+        const groups = { cloth: [], plain: [], gear: [] }, tmp = new THREE.Object3D();
         const add = (bone, geo, kind, color, x, y, z, rx = 0, sx = 1, sy = 1, sz = 1, rz = 0) => {
           tmp.position.set(x, y, z); tmp.rotation.set(rx, 0, rz); tmp.scale.set(sx, sy, sz); tmp.updateMatrix();
           groups[kind].push({ geo, matrix: new THREE.Matrix4().multiplyMatrices(bone.matrixWorld, tmp.matrix), bi: bones.indexOf(bone), color });
@@ -1012,11 +1068,13 @@ const Models = (() => {
         buildBody(this, team, add);
         const clothGeo = buildSkinned(groups.cloth);
         const plainGeo = buildSkinned(groups.plain);
+        const gearGeo = buildSkinned(groups.gear);
         clothGeo.userData.shared = true;
         plainGeo.userData.shared = true;
-        skinGeoCache[team] = { cloth: clothGeo, plain: plainGeo };
+        gearGeo.userData.shared = true;
+        skinGeoCache[team] = { cloth: clothGeo, plain: plainGeo, gear: gearGeo };
         const tmpSeen = new Set();
-        for (const list of [groups.cloth, groups.plain]) {
+        for (const list of [groups.cloth, groups.plain, groups.gear]) {
           for (const it of list) {
             const gg = it.geo;
             if (gg && typeof gg.dispose === 'function' && !(gg.userData && gg.userData.shared) && !tmpSeen.has(gg)) {
@@ -1027,8 +1085,10 @@ const Models = (() => {
       }
       this.skeleton = new THREE.Skeleton(bones);
       this.meshes = [];
-      for (const kind of ['cloth', 'plain']) {
-        const mesh = new THREE.SkinnedMesh(skinGeoCache[team][kind], opts.shadowOnly ? SHADOW_ONLY : M[kind]);
+      for (const kind of ['cloth', 'plain', 'gear']) {
+        const geo = skinGeoCache[team][kind];
+        if (!geo || !geo.attributes.position || !geo.attributes.position.count) continue;
+        const mesh = new THREE.SkinnedMesh(geo, opts.shadowOnly ? SHADOW_ONLY : M[kind]);
         mesh.castShadow = true; mesh.frustumCulled = false;
         R.add(mesh);
         this.meshes.push(mesh);

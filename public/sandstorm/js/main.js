@@ -18,8 +18,8 @@ const QUALITY = {
 const FinalShader = {
   uniforms: {
     tDiffuse: { value: null }, exposure: { value: 0.9 }, time: { value: 0 }, flash: { value: 0 }, darkFlash: { value: 0 }, damage: { value: 0 },
-    vignette: { value: 0.32 }, grain: { value: 0.020 }, chroma: { value: 0.005 }, blur: { value: 0 }, lowhp: { value: 0 },
-    sat: { value: 1.08 }, contrast: { value: 1.06 }, sharpness: { value: 0.35 },
+    vignette: { value: 0.18 }, grain: { value: 0.0085 }, chroma: { value: 0.0 }, blur: { value: 0 }, lowhp: { value: 0 },
+    sat: { value: 1.07 }, contrast: { value: 1.045 }, sharpness: { value: 0.35 },
     tintHi: { value: new THREE.Vector3(0.014, 0.006, -0.012) },
     tintLo: { value: new THREE.Vector3(-0.01, 0.0, 0.014) },
     res: { value: new THREE.Vector2(1920, 1080) },
@@ -31,6 +31,8 @@ const FinalShader = {
     uniform vec3 tintHi, tintLo;
     uniform vec2 res;
     varying vec2 vUv;
+
+    const vec3 LUMA709 = vec3(0.2126, 0.7152, 0.0722);
 
     vec3 RRTAndODTFit(vec3 v){
       vec3 a = v * (v + 0.0245786) - 0.000090537;
@@ -47,7 +49,7 @@ const FinalShader = {
       return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
     }
     vec3 tonemapSRGB(vec3 hdr){
-      return toSRGB(ACES(max(hdr, vec3(0.0)) * exposure / 0.6));
+      return toSRGB(ACES(max(hdr, vec3(0.0)) * (exposure / 0.57)));
     }
     void main(){
       vec2 uv = vUv;
@@ -80,21 +82,35 @@ const FinalShader = {
           vec3 nS = tonemapSRGB(texture2D(tDiffuse, uv - vec2(0.0, px.y)).rgb);
           vec3 nE = tonemapSRGB(texture2D(tDiffuse, uv + vec2(px.x, 0.0)).rgb);
           vec3 nW = tonemapSRGB(texture2D(tDiffuse, uv - vec2(px.x, 0.0)).rgb);
-          vec3 mn = min(col, min(min(nN, nS), min(nE, nW)));
-          vec3 mx = max(col, max(max(nN, nS), max(nE, nW)));
-          vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0));
-          vec3 w = -amp * mix(0.0, 0.19, clamp(sharpness, 0.0, 1.0));
-          col = clamp((col + (nN + nS + nE + nW) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+          float lC = dot(col, LUMA709);
+          float lN = dot(nN, LUMA709);
+          float lS = dot(nS, LUMA709);
+          float lE = dot(nE, LUMA709);
+          float lW = dot(nW, LUMA709);
+          float mnL = min(lC, min(min(lN, lS), min(lE, lW)));
+          float mxL = max(lC, max(max(lN, lS), max(lE, lW)));
+          float amp = sqrt(clamp(min(mnL, 1.0 - mxL) / max(mxL, 0.0001), 0.0, 1.0));
+          float haloGuard = 1.0 - 0.38 * smoothstep(0.42, 0.88, mxL - mnL);
+          float w = -amp * haloGuard * mix(0.0, 0.175, clamp(sharpness, 0.0, 1.0));
+          vec3 sharpCol = (col + (nN + nS + nE + nW) * w) / (1.0 + 4.0 * w);
+          vec3 mnC = min(col, min(min(nN, nS), min(nE, nW)));
+          vec3 mxC = max(col, max(max(nN, nS), max(nE, nW)));
+          col = clamp(sharpCol, max(mnC - 0.035, 0.0), min(mxC + 0.035, 1.0));
         }
       }
-      float l = dot(col, vec3(0.299, 0.587, 0.114));
+      // CS2 Source 2 暗部通透提亮（保持纯黑不发灰，消除室内/掩体暗部死黑）
+      float l0 = dot(col, LUMA709);
+      float invL = 1.0 - clamp(l0, 0.0, 1.0);
+      col *= 1.0 + 0.18 * invL * invL * invL;
+      float l = dot(col, LUMA709);
       col = mix(vec3(l), col, sat);
-      col = (col - 0.5) * contrast + 0.5;
-      col += tintHi * smoothstep(0.45, 1.0, l) + tintLo * (1.0 - smoothstep(0.0, 0.35, l));
-      float v = smoothstep(0.9, 0.28, length(d * vec2(1.0, 0.82)));
+      col = mix(col, (col - 0.46) * contrast + 0.46, smoothstep(0.05, 0.30, l));
+      float loMask = (1.0 - smoothstep(0.04, 0.36, l)) * smoothstep(0.0, 0.05, l);
+      col += tintHi * smoothstep(0.48, 1.0, l) + tintLo * loMask;
+      float v = 1.0 - smoothstep(0.34, 0.96, length(d * vec2(1.0, 0.82)));
       col *= mix(1.0 - vignette, 1.0, v);
-      col = mix(col, vec3(0.5, 0.02, 0.0), damage * (1.0 - v) * 0.9);
-      float g = dot(col, vec3(0.3, 0.59, 0.11));
+      col = mix(col, vec3(0.54, 0.02, 0.0), damage * (1.0 - v) * 0.88);
+      float g = dot(col, LUMA709);
       col = mix(col, vec3(g) * vec3(1.05, 0.9, 0.9), lowhp * 0.55);
       if (grain > 0.0001) {
         float n = fract(sin(dot(uv * res + fract(time) * 97.0, vec2(12.9898, 78.233))) * 43758.5453);
@@ -378,6 +394,24 @@ const Engine = {
     document.documentElement.style.setProperty('--hud-scale', String(S.hudScale || 1));
   },
 
+  syncSunShadowBias(mapSize) {
+    if (!this.sun) return;
+    const ms = mapSize || (this.sun.shadow.mapSize ? this.sun.shadow.mapSize.x : 4096);
+    if (ms >= 4096) {
+      this.sun.shadow.bias = -0.00026;
+      this.sun.shadow.normalBias = 0.028;
+      this.sun.shadow.radius = 1.6;
+    } else if (ms >= 2048) {
+      this.sun.shadow.bias = -0.00034;
+      this.sun.shadow.normalBias = 0.040;
+      this.sun.shadow.radius = 1.8;
+    } else {
+      this.sun.shadow.bias = -0.00048;
+      this.sun.shadow.normalBias = 0.065;
+      this.sun.shadow.radius = 2.0;
+    }
+  },
+
   updateSunShadowFrustum() {
     if (!this.sun) return;
     const meta = this.map && MapGen.MAPS ? MapGen.MAPS.find((m) => m.id === this.map.id) : null;
@@ -396,8 +430,11 @@ const Engine = {
     } else {
       sc.left = -48; sc.right = 48; sc.top = 48; sc.bottom = -48;
     }
-    sc.near = 20; sc.far = 340;
+    // 实测 5 张地图全部投射阴影顶点光照空间深度在 [94.7, 221.1]，收紧至 [60, 260] 大幅提升 24-bit 深度精度且留足 34m+ 余量
+    sc.near = (sb && typeof sb === 'object' && sb.near != null) ? sb.near : 60;
+    sc.far = (sb && typeof sb === 'object' && sb.far != null) ? sb.far : 260;
     sc.updateProjectionMatrix();
+    this.sun.shadow.needsUpdate = true;
   },
 
   setupSky(skipBake) {
@@ -431,7 +468,7 @@ const Engine = {
     this.updateSunShadowFrustum();
     const Q = QUALITY[Settings.data.quality] || QUALITY.high;
     sun.shadow.mapSize.set(Q.shadow, Q.shadow);
-    sun.shadow.bias = -0.0002; sun.shadow.normalBias = 0.04;
+    this.syncSunShadowBias(Q.shadow);
     this.hemi = new THREE.HemisphereLight(L.hemiSky || 0xb9cfff, L.hemiGround || 0x9b7e5c, L.hemi); scene.add(this.hemi);
     scene.fog = new THREE.FogExp2(new THREE.Color(L.fogColor[0], L.fogColor[1], L.fogColor[2]), L.fogDensity);
     if (!skipBake) this.bakeEnv();
@@ -457,6 +494,7 @@ const Engine = {
       this.scene.fog.density = L.fogDensity;
       Effects.setFog(this.scene.fog.color, this.scene.fog.density);
     }
+    if (typeof Effects !== 'undefined' && Effects.setLighting) Effects.setLighting(this.sunDir, L);
     Effects.setWeather(weather || 'dust');
     if (typeof Sound !== 'undefined' && Sound.setAmbience) Sound.setAmbience(weather || 'dust');
     this.bakeEnv();
@@ -494,7 +532,7 @@ const Engine = {
     return this.map;
   },
 
-  // 环境贴图（天空 + 地面反弹）—— 烘焙后立即释放全部临时几何与材质，杜绝 GPU 泄漏
+  // 环境贴图（CS2 Source 2 风格天空 + 地平线过渡 + 太阳高光热点 + 地面反弹）—— 烘焙后立即释放全部临时 GPU 资源
   bakeEnv() {
     const L = this.light, scene = this.scene;
     const u = this.sky.material.uniforms;
@@ -502,29 +540,138 @@ const Engine = {
     u.sunPosition.value.copy(this.sunDir);
     const pm = new THREE.PMREMGenerator(this.renderer);
     const es = new THREE.Scene();
-    const envSky = this.mkSky(900, L.env);
+    const envSky = this.mkSky(900, L.env * 1.06);
     es.add(envSky);
-    const g = L.ground;
-    const gndGeo = new THREE.CircleGeometry(90, 32);
-    const gndMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(g[0] * L.env * 2, g[1] * L.env * 2, g[2] * L.env * 2) });
-    const gnd = new THREE.Mesh(gndGeo, gndMat);
-    gnd.rotation.x = -Math.PI / 2; gnd.position.y = -3; es.add(gnd);
-    const rt = pm.fromScene(es, 0.03);
+
+    // 地面半球反弹 + 清晰地平线雾带（提升金属枪械/瞄具/集装箱的水平反射层次）
+    const g = L.ground || [0.4, 0.31, 0.2];
+    const fogC = L.fogColor || [0.8, 0.78, 0.72];
+    const gndGeo = new THREE.SphereGeometry(400, 32, 16);
+    const gndMat = new THREE.ShaderMaterial({
+      uniforms: {
+        gndCol: { value: new THREE.Color(g[0] * L.env * 2.15, g[1] * L.env * 2.15, g[2] * L.env * 2.15) },
+        horzCol: { value: new THREE.Color(fogC[0] * L.env * 1.38, fogC[1] * L.env * 1.38, fogC[2] * L.env * 1.38) },
+        sunDir: { value: this.sunDir.clone() },
+      },
+      vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: `
+        uniform vec3 gndCol, horzCol, sunDir;
+        varying vec3 vDir;
+        void main(){
+          vec3 d = normalize(vDir);
+          if (d.y > 0.14) discard;
+          float hdLen = length(d.xz);
+          vec2 hd = hdLen > 1e-4 ? d.xz / hdLen : vec2(1.0, 0.0);
+          float hsLen = length(sunDir.xz);
+          vec2 hs = hsLen > 1e-4 ? sunDir.xz / hsLen : vec2(1.0, 0.0);
+          float sunSide = max(0.0, dot(hd, hs));
+          float nadir = mix(0.76, 1.0, smoothstep(-1.0, -0.04, d.y));
+          vec3 ground = gndCol * nadir * (0.86 + 0.28 * sunSide);
+          float hBlend = smoothstep(-0.18, 0.02, d.y);
+          vec3 col = mix(ground, horzCol, hBlend * 0.85);
+          float alpha = 1.0 - smoothstep(-0.01, 0.13, d.y);
+          gl_FragColor = vec4(col, alpha);
+        }`,
+      side: THREE.BackSide, transparent: true, depthWrite: false,
+    });
+    const envGnd = new THREE.Mesh(gndGeo, gndMat);
+    es.add(envGnd);
+
+    // 定向太阳镜面高光热点 + 柔和米氏光晕 + 对向冷天反光（让不锈钢/刀刃/瞄具镜片呈现锐利 CS2 高光）
+    const sunCol = new THREE.Color(L.sunColor || 0xffe4c0);
+    const skyCol = new THREE.Color(L.hemiSky || 0xb9cfff);
+    const sunGeo = new THREE.SphereGeometry(380, 32, 16);
+    const sunMat = new THREE.ShaderMaterial({
+      uniforms: {
+        sunDir: { value: this.sunDir.clone() },
+        sunCol: { value: sunCol },
+        skyCol: { value: skyCol },
+        envScale: { value: L.env },
+      },
+      vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: `
+        uniform vec3 sunDir, sunCol, skyCol;
+        uniform float envScale;
+        varying vec3 vDir;
+        void main(){
+          vec3 d = normalize(vDir);
+          float above = smoothstep(-0.06, 0.08, d.y);
+          if (above <= 0.001) discard;
+          float sd = max(0.0001, dot(d, normalize(sunDir)));
+          float hotCore = pow(sd, 160.0) * 2.6;
+          float corona = pow(sd, 16.0) * 0.46;
+          vec3 oppDir = normalize(vec3(-sunDir.x, max(0.35, sunDir.y * 0.75 + 0.25), -sunDir.z));
+          float oppRim = pow(max(0.0001, dot(d, oppDir)), 5.0) * 0.14;
+          vec3 col = (sunCol * (hotCore + corona) + skyCol * oppRim) * envScale * above;
+          gl_FragColor = vec4(col, 1.0);
+        }`,
+      side: THREE.BackSide, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const envSun = new THREE.Mesh(sunGeo, sunMat);
+    es.add(envSun);
+
+    const rt = pm.fromScene(es, 0.02);
     // 清理临时环境场景 GPU 资源
-    es.remove(envSky); es.remove(gnd);
+    es.remove(envSky); es.remove(envGnd); es.remove(envSun);
     if (envSky.geometry) envSky.geometry.dispose();
     if (envSky.material) envSky.material.dispose();
-    gndGeo.dispose();
-    gndMat.dispose();
+    gndGeo.dispose(); gndMat.dispose();
+    sunGeo.dispose(); sunMat.dispose();
     pm.dispose();
 
     if (this.envRT) this.envRT.dispose();
     this.envRT = rt;
     scene.environment = rt.texture;
     if (this.vm) this.vm.setEnv(rt.texture, this.sunDir, this.light);
-    if (this.armory) this.armory.scene.environment = rt.texture;
+    if (this.armory) this.armory.scene.environment = this.armoryEnvRT ? this.armoryEnvRT.texture : rt.texture;
     this.sun.intensity = L.sun; this.hemi.intensity = L.hemi;
     if (this.final) this.final.uniforms.exposure.value = L.exposure;
+  },
+  bakeArmoryEnv() {
+    if (!this.renderer || !this.armory) return;
+    const pm = new THREE.PMREMGenerator(this.renderer);
+    const es = new THREE.Scene();
+    const disposables = [];
+    // 中性深灰摄影棚渐变穹顶（消除橙红/昏暗地图色偏，让原厂金属/印花集/渐变/多普勒皮肤均精准显色）
+    const domeGeo = new THREE.SphereGeometry(24, 32, 16);
+    const domeMat = new THREE.ShaderMaterial({
+      vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: `
+        varying vec3 vDir;
+        void main(){
+          float y = normalize(vDir).y;
+          vec3 floorC = vec3(0.16, 0.175, 0.21);
+          vec3 midC   = vec3(0.28, 0.31, 0.37);
+          vec3 ceilC  = vec3(0.42, 0.48, 0.58);
+          vec3 col = y < 0.0 ? mix(midC, floorC, smoothstep(0.0, 0.7, -y)) : mix(midC, ceilC, smoothstep(0.0, 0.85, y));
+          gl_FragColor = vec4(col, 1.0);
+        }`,
+      side: THREE.BackSide, depthWrite: false,
+    });
+    es.add(new THREE.Mesh(domeGeo, domeMat));
+    disposables.push(domeGeo, domeMat);
+
+    // CS2 检视棚柔光箱阵列：顶部主灯条 + 右前暖白主柔光 + 左后冷青轮廓灯条 + 前下微弱补光
+    const addPanel = (w, h, px, py, pz, r, g, b) => {
+      const pg = new THREE.PlaneGeometry(w, h);
+      const pmat = new THREE.MeshBasicMaterial({ color: new THREE.Color(r, g, b), side: THREE.DoubleSide });
+      const m = new THREE.Mesh(pg, pmat);
+      m.position.set(px, py, pz);
+      m.lookAt(0, 0, 0);
+      es.add(m);
+      disposables.push(pg, pmat);
+    };
+    addPanel(10, 3.2, 0, 8.5, 1.2, 2.35, 2.30, 2.22);       // 顶部通长柔光灯带（枪管/滑套高光线）
+    addPanel(5.5, 5.0, 7.2, 4.2, 6.4, 2.10, 1.92, 1.68);    // 右前暖白主柔光箱
+    addPanel(6.0, 4.2, -7.8, 3.4, -5.8, 1.15, 1.85, 2.75);  // 左后冷钢蓝轮廓光条
+    addPanel(5.0, 3.0, -6.5, -1.2, 6.2, 0.85, 0.96, 1.15);  // 左前冷柔补光（握把/弹匣暗部层次）
+
+    const rt = pm.fromScene(es, 0.02);
+    for (const d of disposables) d.dispose();
+    pm.dispose();
+    if (this.armoryEnvRT) this.armoryEnvRT.dispose();
+    this.armoryEnvRT = rt;
+    this.armory.scene.environment = rt.texture;
   },
   tune(o) { Object.assign(this.light, o); this.bakeEnv(); },
 
@@ -589,8 +736,16 @@ const Engine = {
     }
     comp.addPass(new VMPass());
     if (Q.bloom) {
-      // 真 HDR HalfFloat Bloom：阈值 1.18，避免日光雪地/天空过曝泛白，突出枪口焰/火花/赛博霓虹
-      this.bloom = new THREE.UnrealBloomPass(new THREE.Vector2(size.x, size.y), 0.30, 0.45, 1.18, this.hdrType);
+      // 真 HDR HalfFloat Bloom（阈值 1.38 + 平滑过渡 0.22）：保持日光雪地/砂岩锐利不泛白，突出自发光灯具/枪口焰/曳光/火花/霓虹
+      // UnsignedByteType LDR 回退：rt1 截断至 [0,1]，自适应降阈值至 0.88 与轻强度 0.18，避免 1.18 阈值产出零泛光却空耗全套高斯模糊
+      const isHDR = this.hdrType !== THREE.UnsignedByteType;
+      const bloomStrength = isHDR ? 0.26 : 0.18;
+      const bloomRadius = isHDR ? 0.42 : 0.36;
+      const bloomThreshold = isHDR ? 1.38 : 0.88;
+      this.bloom = new THREE.UnrealBloomPass(new THREE.Vector2(size.x, size.y), bloomStrength, bloomRadius, bloomThreshold, this.hdrType);
+      if (this.bloom.highPassUniforms && this.bloom.highPassUniforms.smoothWidth) {
+        this.bloom.highPassUniforms.smoothWidth.value = isHDR ? 0.22 : 0.08;
+      }
       comp.addPass(this.bloom);
     } else {
       this.bloom = null;
@@ -625,6 +780,7 @@ const Engine = {
         this.sun.shadow.mapSize.set(ms, ms);
         if (this.sun.shadow.map) { this.sun.shadow.map.dispose(); this.sun.shadow.map = null; }
       }
+      this.syncSunShadowBias(ms);
     }
   },
 
@@ -806,7 +962,7 @@ const Engine = {
     fu.darkFlash.value = S.darkFlash ? 1.0 : 0.0;
     const fxVig = S.fxVignette !== false;
     const fxGr = S.fxGrain !== false;
-    let grainAmt = fxGr ? 0.020 : 0;
+    let grainAmt = fxGr ? 0.0085 : 0;
 
     if (g) {
       if (g.over && !this._matchOverUnlocked) {
@@ -847,8 +1003,14 @@ const Engine = {
       fu.lowhp.value = P.alive && P.hp <= 25 ? 0.6 + 0.4 * Math.sin(now / 300) : 0;
       const isSniperScoped = !!(P.alive && P.scoped && P.def && P.def.scope && P.def.scopeOverlay !== 'dot');
       fu.blur.value = isSniperScoped ? clamp((P.inaccuracy() - (P.def.inaccScoped || 0)) / 60, 0, 1) * 0.6 : 0;
-      fu.vignette.value = fxVig ? (P.alive && P.scoped ? 0.1 : 0.30) : 0.08;
-      fu.chroma.value = fxVig ? 0.005 : 0;
+      fu.vignette.value = fxVig ? (P.alive && P.scoped ? 0.08 : 0.17) : 0.04;
+      let chromaAmt = 0;
+      if (fxVig) {
+        const flashEdge = g.flashAmt > 0.01 && g.flashAmt < 0.98 ? Math.sin(clamp(g.flashAmt, 0, 1) * Math.PI) * 0.0055 : 0;
+        const speedEdge = P.alive ? (P.sliding ? 0.0032 : P.sprinting ? 0.0014 : 0) : 0;
+        chromaAmt = clamp(g.dmgFlash * 0.0085 + flashEdge + speedEdge, 0, 0.012);
+      }
+      fu.chroma.value = chromaAmt;
       fu.sharpness.value = S.sharpness != null ? S.sharpness : 0.35;
     } else {
       // 菜单：环绕飞行镜头
@@ -859,7 +1021,7 @@ const Engine = {
       cam.fov = 60; cam.updateProjectionMatrix();
       Effects.update(dt, cam);
       fu.flash.value = 0; fu.damage.value = 0; fu.lowhp.value = 0; fu.blur.value = 0;
-      fu.vignette.value = fxVig ? 0.32 : 0.10;
+      fu.vignette.value = fxVig ? 0.20 : 0.05;
       fu.chroma.value = 0;
       fu.sharpness.value = S.sharpness != null ? S.sharpness : 0.35;
     }
@@ -871,7 +1033,7 @@ const Engine = {
       fu.flash.value = 0;
       fu.blur.value = 0;
       fu.chroma.value = 0;
-      fu.vignette.value = 0.18;
+      fu.vignette.value = 0.12;
       grainAmt = 0;
       this.updateArmory(dt);
     }
@@ -900,16 +1062,18 @@ const Engine = {
     const pivot = new THREE.Group();
     pivot.position.set(0, 0, 0);
     scene.add(pivot);
-    const hemi = new THREE.HemisphereLight(0xdce8ff, 0x5c4836, 0.85);
-    const key = new THREE.DirectionalLight(0xfff0d8, 2.2); key.position.set(2.5, 3, 2.5);
-    const rim = new THREE.DirectionalLight(0x8ac4ff, 1.2); rim.position.set(-2.5, 1.5, -2.5);
-    scene.add(hemi, key, rim);
+    const hemi = new THREE.HemisphereLight(0xeaf2ff, 0x3a3e48, 0.72);
+    const key = new THREE.DirectionalLight(0xfff4e4, 2.35); key.position.set(2.4, 3.2, 2.8);
+    const rim = new THREE.DirectionalLight(0x7cc4ff, 1.55); rim.position.set(-2.8, 1.8, -2.4);
+    const fill = new THREE.DirectionalLight(0xd4e2f8, 0.65); fill.position.set(-2.2, -0.6, 2.2);
+    scene.add(hemi, key, rim, fill);
     this.armory = {
       open: false, fromPause: false, scene, cam, pivot, model: null,
       wid: 'ak47', skinId: Skins.forWeapon('ak47'), cat: 'all',
       yaw: 0.65, pitch: 0.14, zoom: 1.0, spinT: 0, dragging: false, lx: 0, ly: 0,
       _vpKey: '', _stageScale: 1,
     };
+    this.bakeArmoryEnv();
   },
   updateArmoryViewport(force) {
     const A = this.armory;

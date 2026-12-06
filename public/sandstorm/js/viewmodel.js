@@ -19,8 +19,19 @@ class ViewModel {
     this.scene.add(this.hemi);
     this.sun = new THREE.DirectionalLight(0xffe0b4, 2.4);
     this.scene.add(this.sun); this.scene.add(this.sun.target);
+    // 相机空间轮廓缘光与地面反弹补光：确保任意朝向与室内阴影区下枪械金属倒角均有 CS2 级立体质感
+    this.rimLight = new THREE.DirectionalLight(0xdcebff, 0.82);
+    this.rimLight.position.set(-1.6, 1.85, -1.75);
+    this.rimLight.target.position.set(0, -0.12, -0.35);
+    this.camera.add(this.rimLight); this.camera.add(this.rimLight.target);
+    this.fillLight = new THREE.DirectionalLight(0xffe1c0, 0.42);
+    this.fillLight.position.set(1.45, -0.55, 0.85);
+    this.fillLight.target.position.set(0, -0.12, -0.35);
+    this.camera.add(this.fillLight); this.camera.add(this.fillLight.target);
     this._sunBase = 2.4;
     this._hemiBase = 0.55;
+    this._rimBase = 0.82;
+    this._fillBase = 0.42;
     this.mflight = new THREE.PointLight(0xffb060, 0, 2.5, 2); this.root.add(this.mflight);
     this.models = {};
     this.cur = null; this.curId = null; this.curSkin = 'default';
@@ -59,6 +70,18 @@ class ViewModel {
       if (lightCfg.hemiGround != null) this.hemi.groundColor.setHex(lightCfg.hemiGround);
       if (typeof lightCfg.sun === 'number') this._sunBase = clamp(lightCfg.sun * 0.72, 1.6, 3.0);
       if (typeof lightCfg.hemi === 'number') this._hemiBase = clamp(0.34 + lightCfg.hemi * 1.25, 0.35, 0.75);
+      // 同步地图天光/地面反弹色到 1P 缘光与补光
+      if (this.rimLight) {
+        if (lightCfg.hemiSky != null) this.rimLight.color.setHex(lightCfg.hemiSky).lerp(_vmWhite, 0.38);
+        else if (lightCfg.sunColor != null) this.rimLight.color.setHex(lightCfg.sunColor).lerp(_vmWhite, 0.5);
+        this._rimBase = clamp(0.55 + (typeof lightCfg.env === 'number' ? lightCfg.env : 0.45) * 0.65, 0.65, 1.05);
+      }
+      if (this.fillLight) {
+        if (lightCfg.hemiGround != null) this.fillLight.color.setHex(lightCfg.hemiGround);
+        if (lightCfg.sunColor != null) this.fillLight.color.lerp(_vmTmpCol.setHex(lightCfg.sunColor), 0.36);
+        else this.fillLight.color.lerp(_vmWhite, 0.25);
+        this._fillBase = clamp(0.32 + (typeof lightCfg.hemi === 'number' ? lightCfg.hemi : 0.14) * 0.75, 0.34, 0.58);
+      }
     }
   }
   setFov(hfov4x3, aspect) {
@@ -68,8 +91,30 @@ class ViewModel {
 
   buildArms() {
     const M = Models.mats();
-    const cap = new THREE.CapsuleGeometry(0.036, 0.26, 4, 12);
+    // 渐缩前臂战术袖管（肘粗腕细 + 袖口压褶，总长严格等于 0.332m 以匹配 placeArm 缩放）
+    const sleevePts = [
+      new THREE.Vector2(0.0, -0.166),
+      new THREE.Vector2(0.026, -0.162),
+      new THREE.Vector2(0.042, -0.145),
+      new THREE.Vector2(0.045, -0.105),
+      new THREE.Vector2(0.042, -0.025),
+      new THREE.Vector2(0.036, 0.065),
+      new THREE.Vector2(0.033, 0.112),
+      new THREE.Vector2(0.0355, 0.122),
+      new THREE.Vector2(0.035, 0.144),
+      new THREE.Vector2(0.031, 0.156),
+      new THREE.Vector2(0.018, 0.164),
+      new THREE.Vector2(0.0, 0.166),
+    ];
+    const cap = new THREE.LatheGeometry(sleevePts, 18);
+    cap.computeVertexNormals();
+    const uv = cap.attributes.uv;
+    if (uv) {
+      for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 1.15, uv.getY(i) * 1.35);
+      uv.needsUpdate = true;
+    }
     this.armR = new THREE.Mesh(cap, M.sleeveCT); this.armL = new THREE.Mesh(cap, M.sleeveCT);
+    this.armR.frustumCulled = false; this.armL.frustumCulled = false;
     this.handR = new THREE.Group(); this.handL = new THREE.Group();
     // 独立构建对称左/右手握拳与辅手网格并按材质合批（零负缩放、法线绕序正确、大幅降 Draw Call）
     this.fistR = this.buildFistMesh(M.glove, 1);
@@ -98,9 +143,10 @@ class ViewModel {
       const dx = sbx - sax, dz = bz - az, L = Math.hypot(dx, dz);
       addBox(th, h, L + th * 0.6, th * 0.45, (sax + sbx) / 2, y, (az + bz) / 2, 0, Math.atan2(dx, dz));
     };
-    // 手背 + 掌根
-    addBox(0.024, 0.085, 0.07, 0.01, 0.026 * side, -0.004, 0.012, 0, -0.12 * side);
-    addBox(0.03, 0.07, 0.03, 0.012, 0.004 * side, -0.012, 0.03, 0, 0);
+    // 手背 + 掌根 + 战术指关节护甲条
+    addBox(0.025, 0.086, 0.072, 0.01, 0.026 * side, -0.004, 0.012, 0, -0.12 * side);
+    addBox(0.012, 0.078, 0.024, 0.005, 0.036 * side, -0.002, -0.008, 0, -0.1 * side);
+    addBox(0.03, 0.072, 0.032, 0.012, 0.004 * side, -0.012, 0.03, 0, 0);
     // 四指：近节(前方横过) → 中节(内侧) → 远节(收回掌心)
     const ys = [0.028, 0.008, -0.012, -0.031], sc = [1, 1.04, 0.98, 0.84];
     for (let i = 0; i < 4; i++) {
@@ -112,8 +158,8 @@ class ViewModel {
     // 拇指：从掌根内上方绕过来压在食指中节上
     segm(0.006, 0.032, -0.02, 0.012, 0.042, 0.021, 0.02);
     segm(-0.02, 0.012, -0.028, -0.012, 0.045, 0.018, 0.018);
-    // 手腕护口
-    addBox(0.05, 0.03, 0.055, 0.012, 0.022 * side, -0.04, 0.045, 0.4, 0);
+    // 手腕战术护口（衔接袖管消除缝隙）
+    addBox(0.054, 0.038, 0.062, 0.014, 0.02 * side, -0.038, 0.048, 0.38, 0);
     const mesh = new THREE.Mesh(Models.mergeGeos(items), mat);
     mesh.frustumCulled = false;
     return mesh;
@@ -122,13 +168,21 @@ class ViewModel {
   buildSupportHandMesh(mat, side = 1) {
     const items = [];
     const tmp = new THREE.Object3D();
-    const addBox = (w, h, d, r, x, y, z) => {
-      tmp.position.set(x, y, z); tmp.rotation.set(0, 0, 0); tmp.scale.set(1, 1, 1); tmp.updateMatrix();
+    const addBox = (w, h, d, r, x, y, z, rx = 0, ry = 0, rz = 0) => {
+      tmp.position.set(x, y, z); tmp.rotation.set(rx, ry, rz); tmp.scale.set(1, 1, 1); tmp.updateMatrix();
       items.push({ geo: Models.rbox(w, h, d, r, 2), matrix: tmp.matrix.clone() });
     };
-    addBox(0.07, 0.03, 0.1, 0.012, 0, -0.022, 0);
-    addBox(0.02, 0.05, 0.085, 0.009, 0.035 * side, 0.0, 0);
-    addBox(0.02, 0.045, 0.06, 0.009, -0.035 * side, 0.002, 0.01);
+    // 掌心托底 + 腕口
+    addBox(0.072, 0.028, 0.102, 0.012, 0, -0.023, 0.004);
+    addBox(0.058, 0.034, 0.048, 0.013, -0.006 * side, -0.026, 0.056, 0.22, 0, 0);
+    // 外侧四指逐节包握护木（增强 1P 辅手轮廓层次）
+    for (let i = 0; i < 4; i++) {
+      const z = -0.034 + i * 0.021;
+      const h = i === 3 ? 0.044 : 0.052;
+      addBox(0.021, h, 0.0185, 0.0075, 0.035 * side, 0.001, z, 0, 0, 0.12 * side);
+    }
+    // 内侧拇指扣握护木上沿
+    addBox(0.022, 0.046, 0.064, 0.009, -0.034 * side, 0.004, 0.008, -0.12, 0, -0.14 * side);
     const mesh = new THREE.Mesh(Models.mergeGeos(items), mat);
     mesh.frustumCulled = false;
     return mesh;
@@ -142,7 +196,10 @@ class ViewModel {
     this.flash = new THREE.Group();
     this.flashFront = mk(S.flash, 0.16, 0.16); this.flash.add(this.flashFront);
     const s1 = mk(S.flashSide, 0.22, 0.09); s1.position.z = -0.1; s1.rotation.y = Math.PI / 2; this.flash.add(s1);
-    const s2 = mk(S.flashSide, 0.22, 0.09); s2.position.z = -0.1; s2.rotation.set(0, Math.PI / 2, Math.PI / 2); this.flash.add(s2);
+    // 使用 ZYX 欧拉顺序（先绕 Y 转 90° 使火焰沿 -Z 向前延伸，再绕 Z 滚转 90° 形成正交水平十字面）
+    const s2 = mk(S.flashSide, 0.22, 0.09); s2.position.z = -0.1; s2.rotation.order = 'ZYX'; s2.rotation.set(0, Math.PI / 2, Math.PI / 2); this.flash.add(s2);
+    this.flashSide1 = s1;
+    this.flashSide2 = s2;
     this.flash.visible = false;
     this.root.add(this.flash);
   }
@@ -298,12 +355,17 @@ class ViewModel {
 
   update(dt, actor, camQuat, mdx, mdy, sunVis) {
     this.t += dt;
+    const lhLight = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
+    if (this.rimLight) this.rimLight.position.x = lhLight ? 1.6 : -1.6;
+    if (this.fillLight) this.fillLight.position.x = lhLight ? -1.45 : 1.45;
     this.camera.quaternion.copy(camQuat);
     this.camera.updateMatrixWorld(true);
     if (this.sunDir) { this.sun.position.copy(this.sunDir).multiplyScalar(10); }
     const sv = sunVis != null ? sunVis : 1;
-    this.sun.intensity = this._sunBase * (0.22 + 0.78 * sv);
-    this.hemi.intensity = this._hemiBase * (0.76 + 0.32 * sv);
+    this.sun.intensity = this._sunBase * (0.26 + 0.74 * sv);
+    this.hemi.intensity = this._hemiBase * (0.78 + 0.28 * sv);
+    if (this.rimLight) this.rimLight.intensity = this._rimBase * (0.68 + 0.32 * sv);
+    if (this.fillLight) this.fillLight.intensity = this._fillBase * (0.72 + 0.28 * sv);
     if (actor.team && this.team !== actor.team) this.setTeam(actor.team);
     if (this._lastActor !== actor) {
       this._lastActor = actor;
@@ -729,6 +791,7 @@ ViewModel.POSE = {
 };
 const _vmP = new THREE.Vector3(), _vmR = new THREE.Vector3(), _vmL = new THREE.Vector3(), _vmT = new THREE.Vector3(), _vmT2 = new THREE.Vector3(), _vmT3 = new THREE.Vector3();
 const _vmA = new THREE.Vector3(), _vmB = new THREE.Vector3(), _vmC = new THREE.Vector3(), _vmD = new THREE.Vector3();
+const _vmWhite = new THREE.Color(0xffffff), _vmTmpCol = new THREE.Color();
 
 // 关键帧采样：keys = [[t, ch1, ch2, ...]]，段内 smoothstep 缓动
 function sampleKeys(keys, t, out) {

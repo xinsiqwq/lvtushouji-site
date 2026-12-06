@@ -16,9 +16,22 @@ class ParticleSys {
     g.setAttribute('iPos', this.bPos); g.setAttribute('iCol', this.bCol); g.setAttribute('iSR', this.bSR);
     g.instanceCount = 0;
     this.geo = g;
+    const uniforms = {
+      map: { value: tex },
+      fogColor: { value: new THREE.Color(0xd8c8b0) },
+      fogDensity: { value: 0.004 },
+      softNear: { value: softNear ? 1 : 0 },
+    };
+    if (!additive) {
+      uniforms.sunDir = { value: new THREE.Vector3(0.45, 0.72, 0.52).normalize() };
+      uniforms.sunCol = { value: new THREE.Color(0xffe4c0) };
+      uniforms.skyCol = { value: new THREE.Color(0xb9cfff) };
+      uniforms.gndCol = { value: new THREE.Color(0x9b7e5c) };
+      uniforms.volShade = { value: softNear ? 1.0 : 0.48 };
+    }
     this.mat = new THREE.ShaderMaterial({
-      uniforms: { map: { value: tex }, fogColor: { value: new THREE.Color(0xd8c8b0) }, fogDensity: { value: 0.004 }, softNear: { value: softNear ? 1 : 0 } },
-      vertexShader: `
+      uniforms,
+      vertexShader: additive ? `
         attribute vec3 iPos; attribute vec4 iCol; attribute vec3 iSR;
         uniform float fogDensity; uniform float softNear;
         varying vec2 vUv; varying vec4 vCol; varying float vFog;
@@ -33,9 +46,31 @@ class ParticleSys {
           vCol = iCol;
           float d = -mv.z;
           vFog = 1.0 - exp(-fogDensity * fogDensity * d * d);
-          if (softNear > 0.5) vCol.a *= smoothstep(0.25, 1.8, d);
+          if (softNear > 0.5) vCol.a *= smoothstep(0.32, 2.0, d);
+        }` : `
+        attribute vec3 iPos; attribute vec4 iCol; attribute vec3 iSR;
+        uniform float fogDensity; uniform float softNear;
+        uniform vec3 sunDir;
+        varying vec2 vUv; varying vec4 vCol; varying float vFog;
+        varying vec2 vLocal; varying vec3 vSunView; varying vec3 vUpView; varying float vPuff;
+        void main(){
+          vec4 mv = modelViewMatrix * vec4(iPos, 1.0);
+          float c = cos(iSR.y), s = sin(iSR.y);
+          vec2 rotPos = vec2(c * position.x - s * position.y, s * position.x + c * position.y);
+          mv.xy += rotPos * iSR.x;
+          gl_Position = projectionMatrix * mv;
+          float cx = mod(iSR.z, 2.0), cy = floor(iSR.z / 2.0);
+          vUv = uv * 0.5 + vec2(cx * 0.5, (1.0 - cy) * 0.5);
+          vCol = iCol;
+          vLocal = rotPos * 2.0;
+          vSunView = normalize((viewMatrix * vec4(sunDir, 0.0)).xyz);
+          vUpView = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+          vPuff = step(0.5, iSR.z) * step(iSR.z, 1.5);
+          float d = -mv.z;
+          vFog = 1.0 - exp(-fogDensity * fogDensity * d * d);
+          if (softNear > 0.5) vCol.a *= smoothstep(0.32, 2.0, d);
         }`,
-      fragmentShader: `
+      fragmentShader: additive ? `
         uniform sampler2D map; uniform vec3 fogColor;
         varying vec2 vUv; varying vec4 vCol; varying float vFog;
         void main(){
@@ -43,7 +78,32 @@ class ParticleSys {
           float a = t.a * vCol.a;
           if (a < 0.004) discard;
           vec3 col = vCol.rgb * t.rgb;
-          ${additive ? 'gl_FragColor = vec4(col * a * (1.0 - vFog), 1.0);' : 'gl_FragColor = vec4(mix(col, fogColor, vFog), a);'}
+          gl_FragColor = vec4(col * a * (1.0 - vFog), 1.0);
+        }` : `
+        uniform sampler2D map; uniform vec3 fogColor;
+        uniform vec3 sunCol, skyCol, gndCol;
+        uniform float volShade;
+        varying vec2 vUv; varying vec4 vCol; varying float vFog;
+        varying vec2 vLocal; varying vec3 vSunView; varying vec3 vUpView; varying float vPuff;
+        void main(){
+          vec4 t = texture2D(map, vUv);
+          float a = t.a * vCol.a;
+          if (a < 0.004) discard;
+          vec3 col = vCol.rgb * t.rgb;
+          float vs = volShade * vPuff;
+          if (vs > 0.001) {
+            float r2 = clamp(dot(vLocal, vLocal), 0.0, 1.0);
+            vec3 puffN = normalize(vec3(vLocal.x, vLocal.y, sqrt(max(0.12, 1.0 - r2 * 0.82))));
+            float hemi = clamp(dot(puffN, vUpView) * 0.5 + 0.5, 0.0, 1.0);
+            float sunWrap = clamp(dot(puffN, vSunView) * 0.5 + 0.5, 0.0, 1.0);
+            float cloudLift = 0.88 + 0.24 * t.r;
+            vec3 ambTint = mix(gndCol * 0.72 + vec3(0.24), skyCol * 0.52 + vec3(0.54), hemi);
+            vec3 sunTint = mix(vec3(0.86), sunCol * 0.42 + vec3(0.76), sunWrap);
+            float rim = pow(max(0.0001, 1.0 - clamp(puffN.z, 0.0, 1.0)), 1.8) * (0.25 + 0.75 * sunWrap);
+            vec3 lit = col * ambTint * sunTint * cloudLift + col * sunCol * (rim * 0.14);
+            col = mix(col, lit, vs);
+          }
+          gl_FragColor = vec4(mix(col, fogColor, vFog), a);
         }`,
       transparent: true, depthWrite: false,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
@@ -129,13 +189,21 @@ class ParticleSys {
     this.a0[b] = this.a0[a]; this.drag[b] = this.drag[a];
     this.grav[b] = this.grav[a]; this.atlas[b] = this.atlas[a]; this.fin[b] = this.fin[a];
   }
+  setLighting(sunDir, sunColor, hemiSky, hemiGround) {
+    if (this.additive || !this.mat || !this.mat.uniforms) return;
+    const u = this.mat.uniforms;
+    if (sunDir && u.sunDir) u.sunDir.value.copy(sunDir).normalize();
+    if (sunColor != null && u.sunCol) u.sunCol.value.setHex(sunColor);
+    if (hemiSky != null && u.skyCol) u.skyCol.value.setHex(hemiSky);
+    if (hemiGround != null && u.gndCol) u.gndCol.value.setHex(hemiGround);
+  }
   clear() { this.n = 0; this.prevN = 0; this.geo.instanceCount = 0; }
 }
 
 class DecalSet {
   constructor(scene, tex, max, opts = {}) {
     this.max = max; this.count = 0; this.i = 0;
-    const mat = new THREE.MeshStandardMaterial(Object.assign({ map: tex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4, roughness: 0.9, metalness: 0 }, opts));
+    const mat = new THREE.MeshStandardMaterial(Object.assign({ map: tex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4, roughness: 0.94, metalness: 0, envMapIntensity: 0.16 }, opts));
     this.mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), mat, max);
     this.mesh.count = 0; this.mesh.frustumCulled = false; this.mesh.receiveShadow = true;
     this.mesh.renderOrder = 2;
@@ -145,11 +213,11 @@ class DecalSet {
     this.col = new THREE.Color();
   }
   add(pos, normal, size, color, rot) {
-    this.n.copy(normal);
+    this.n.copy(normal).normalize();
     this.q.setFromUnitVectors(_v1.set(0, 0, 1), this.n);
     this.q2.setFromAxisAngle(_v1.set(0, 0, 1), rot == null ? Math.random() * 6.28 : rot);
     this.q.multiply(this.q2);
-    this.p.copy(pos).addScaledVector(this.n, 0.004);
+    this.p.copy(pos).addScaledVector(this.n, 0.0055);
     this.s.set(size, size, size);
     this.m4.compose(this.p, this.q, this.s);
     const i = this.i % this.max;
@@ -184,8 +252,8 @@ const Effects = (() => {
   const smokes = [], fires = [];
   const tmpHit = {};
   const WHITE_RGB = [1, 1, 1];
-  const BLOOD_POOL_RGB = [0.8, 0.8, 0.8];
-  const SCORCH_FIRE_RGB = [0.95, 0.85, 0.78];
+  const BLOOD_POOL_RGB = [0.76, 0.76, 0.76];
+  const SCORCH_FIRE_RGB = [0.78, 0.70, 0.64];
   const SEA_DUST_RGB = [0.68, 0.74, 0.80];
   const DUST = {
     stone: [0.62, 0.55, 0.46],
@@ -197,13 +265,13 @@ const Effects = (() => {
     metal: [0.35, 0.34, 0.33],
   };
   const HOLE_TINT = {
-    stone: [1, 1, 1],
-    sand: [0.9, 0.85, 0.8],
-    mars: [0.86, 0.56, 0.44],
-    snow: [0.82, 0.9, 1.0],
-    ice: [0.72, 0.88, 1.0],
-    wood: [0.8, 0.65, 0.5],
-    metal: [0.6, 0.62, 0.66],
+    stone: [0.88, 0.86, 0.84],
+    sand: [0.84, 0.76, 0.68],
+    mars: [0.76, 0.46, 0.34],
+    snow: [0.68, 0.78, 0.92],
+    ice: [0.60, 0.78, 0.94],
+    wood: [0.72, 0.56, 0.42],
+    metal: [0.48, 0.52, 0.58],
   };
   const _zDir = new THREE.Vector3(), _zU = new THREE.Vector3(), _zV = new THREE.Vector3();
 
@@ -249,12 +317,12 @@ const Effects = (() => {
       PA = new ParticleSys(scene, 1500, true, S.atlas, false);
       smokeSys = new ParticleSys(scene, 1200, false, S.atlas, true);
       smokeSys.mesh.renderOrder = 12;
-      holes = new DecalSet(scene, S.hole, 320);
-      blood = new DecalSet(scene, S.blood, 80, { roughness: 0.35 });
-      scorch = new DecalSet(scene, S.scorch, 24);
-      // 曳光
+      holes = new DecalSet(scene, S.hole, 320, { roughness: 0.95, envMapIntensity: 0.14 });
+      blood = new DecalSet(scene, S.blood, 80, { roughness: 0.28, envMapIntensity: 0.65 });
+      scorch = new DecalSet(scene, S.scorch, 24, { roughness: 0.96, envMapIntensity: 0.12 });
+      // 曳光（高能 HDR 金白光芯，锐利触发 Bloom 且双面防掠射消失）
       for (let i = 0; i < 40; i++) {
-        const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: S.tracer, color: new THREE.Color(7, 5, 2.6), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+        const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: S.tracer, color: new THREE.Color(9.5, 6.8, 3.2), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
         m.visible = false; m.frustumCulled = false; m.matrixAutoUpdate = false; m.renderOrder = 13;
         scene.add(m);
         tracers.push({ mesh: m, start: new THREE.Vector3(), dir: new THREE.Vector3(), len: 0, head: 0, active: false, speed: 380 });
@@ -275,7 +343,7 @@ const Effects = (() => {
       shellCount = 0; prevShellCount = 0;
       // 第三人称枪口焰
       for (let i = 0; i < 10; i++) {
-        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: S.flash, color: new THREE.Color(6, 4.5, 2.5), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: S.flash, color: new THREE.Color(8.5, 6.0, 2.8), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
         sp.visible = false; scene.add(sp); flashes.push({ sp, t: 0 });
       }
       // 动态点光源池（常驻，避免着色器重编译）
@@ -344,7 +412,7 @@ const Effects = (() => {
           scene.add(line);
           return { line, arr, attr, mat, baseOp: op };
         };
-        const core = makeLine(new THREE.Color(5.5, 10.5, 15.0), 1.0);
+        const core = makeLine(new THREE.Color(7.5, 13.0, 18.0), 1.0);
         const sub1 = makeLine(new THREE.Color(1.8, 6.2, 12.5), 0.78);
         const sub2 = makeLine(new THREE.Color(3.2, 8.2, 14.0), 0.65);
         zeusArcs.push({
@@ -392,14 +460,29 @@ const Effects = (() => {
           nx * s + rand(-0.2, 0.2), ny * s + rand(0, 0.4), nz * s + rand(-0.2, 0.2),
           rand(0.7, 1.4), 0.08, rand(0.45, 0.8), -1, rand(-0.6, 0.6), puffA, d0, d1, d2, 2.2, -0.15, 1, 0);
       }
-      if (fx === 'metal' || (fx === 'stone' && Math.random() < 0.35)) {
-        const n = fx === 'metal' ? 9 : 3;
-        for (let i = 0; i < n; i++) {
-          const s = rand(3, 9);
-          PA.spawnRaw(px, py, pz, (nx + rand(-0.8, 0.8)) * s, (ny + rand(-0.3, 0.9)) * s, (nz + rand(-0.8, 0.8)) * s,
-            rand(0.12, 0.35), rand(0.018, 0.035), 0.006, -1, 0, 1, 9, 5.5, 2.2, 1.0, 9.8, 2, 0);
+      if (fx === 'metal' || (fx === 'stone' && Math.random() < 0.42)) {
+        const isMetal = fx === 'metal';
+        const n = isMetal ? 12 : 4;
+        // 融合入射反射方向与表面法线，令金属跳弹火花呈现 CS2 真实飞溅扇面
+        let rx = nx, ry = ny, rz = nz;
+        if (dir) {
+          const dn = dir.x * nx + dir.y * ny + dir.z * nz;
+          rx = nx * 0.55 + (dir.x - 2 * dn * nx) * 0.45;
+          ry = ny * 0.55 + (dir.y - 2 * dn * ny) * 0.45;
+          rz = nz * 0.55 + (dir.z - 2 * dn * nz) * 0.45;
         }
-        PA.spawnRaw(px + nx * 0.03, py + ny * 0.03, pz + nz * 0.03, 0, 0, 0, 0.06, 0.12, 0.18, -1, 0, 1, 6, 4, 2, 0, 0, 2, 0);
+        for (let i = 0; i < n; i++) {
+          const hot = i < (n >> 1);
+          const s = isMetal ? rand(4.0, 11.0) : rand(3.0, 8.0);
+          PA.spawnRaw(px + nx * 0.015, py + ny * 0.015, pz + nz * 0.015,
+            (rx + rand(-0.75, 0.75)) * s, (ry + rand(-0.2, 0.95)) * s, (rz + rand(-0.75, 0.75)) * s,
+            hot ? rand(0.11, 0.28) : rand(0.16, 0.42),
+            hot ? rand(0.020, 0.038) : rand(0.016, 0.032), 0.005, -1, 0, 1,
+            hot ? 13.5 : 11.0, hot ? 9.8 : 5.4, hot ? 4.6 : 1.6, 1.0, 9.8, 2, 0);
+        }
+        PA.spawnRaw(px + nx * 0.03, py + ny * 0.03, pz + nz * 0.03, 0, 0, 0,
+          0.065, isMetal ? 0.11 : 0.09, isMetal ? 0.24 : 0.18, -1, 0, 1,
+          isMetal ? 9.5 : 7.5, isMetal ? 6.8 : 5.2, isMetal ? 3.2 : 2.4, 0, 0, 2, 0);
       }
       if (fx === 'wood') {
         for (let i = 0; i < 4; i++) {
@@ -448,20 +531,25 @@ const Effects = (() => {
       const px = point.x, py = point.y, pz = point.z;
       const dx = dir ? dir.x : 0, dy = dir ? dir.y : 0.2, dz = dir ? dir.z : 1;
       if (armored) {
-        // 头盔击穿火花 + 瞬时高光，强化爆头视觉反馈
-        for (let i = 0; i < 12; i++) {
-          const s = rand(3.5, 9.5);
+        // CS2 风格头盔击穿金白炽热火花 + 双层核心闪光，通透触发 HDR Bloom
+        for (let i = 0; i < 16; i++) {
+          const hot = i < 8;
+          const s = rand(4.0, 10.5);
           PA.spawnRaw(px, py, pz,
-            (-dx * 0.4 + rand(-0.9, 0.9)) * s, rand(0.3, 1.1) * s, (-dz * 0.4 + rand(-0.9, 0.9)) * s,
-            rand(0.12, 0.30), rand(0.022, 0.044), 0.006, -1, 0, 1, 11, 7.8, 2.8, 1.2, 9.8, 2, 0);
+            (-dx * 0.45 + rand(-0.9, 0.9)) * s, rand(0.25, 1.15) * s, (-dz * 0.45 + rand(-0.9, 0.9)) * s,
+            hot ? rand(0.12, 0.26) : rand(0.16, 0.36),
+            hot ? rand(0.024, 0.048) : rand(0.018, 0.036), 0.005, -1, 0, 1,
+            hot ? 16.0 : 13.5, hot ? 12.5 : 7.6, hot ? 6.2 : 2.2, 1.15, 9.8, 2, 0);
         }
-        PA.spawnRaw(px, py, pz, 0, 0, 0, 0.075, 0.16, 0.32, -1, 0, 1, 10, 7.5, 3.2, 0, 0, 2, 0);
+        PA.spawnRaw(px, py, pz, 0, 0, 0, 0.075, 0.14, 0.34, -1, 0, 1, 14.5, 11.2, 5.4, 0, 0, 2, 0);
+        PA.spawnRaw(px, py, pz, 0, 0, 0, 0.10, 0.20, 0.42, -1, 0, 0.85, 8.0, 5.2, 1.8, 0, 0, 0, 0);
       } else {
-        PA.spawnRaw(px, py, pz, 0, 0, 0, 0.065, 0.12, 0.24, -1, 0, 1, 6.5, 1.2, 0.8, 0, 0, 0, 0);
+        PA.spawnRaw(px, py, pz, 0, 0, 0, 0.07, 0.13, 0.26, -1, 0, 1, 7.5, 1.6, 1.0, 0, 0, 0, 0);
       }
-      for (let i = 0; i < 8; i++) {
-        const s = rand(2.2, 6.0);
-        const sz = rand(0.022, 0.045);
+      const bloodN = armored ? 8 : 10;
+      for (let i = 0; i < bloodN; i++) {
+        const s = rand(2.2, 6.2);
+        const sz = rand(0.022, 0.046);
         P.spawnRaw(px, py, pz,
           (dx + rand(-0.6, 0.6)) * s, (dy + rand(0.0, 0.75)) * s, (dz + rand(-0.6, 0.6)) * s,
           rand(0.28, 0.58), sz, sz, -1, 0, 0.98, 0.55, 0.02, 0.015, 0.5, 9.8, 0, 0);
@@ -495,7 +583,8 @@ const Effects = (() => {
 
     muzzle(pos, scale = 1) {
       const f = flashes.find((x) => !x.sp.visible) || flashes[0];
-      f.sp.position.copy(pos); f.sp.scale.setScalar(0.45 * scale * rand(0.8, 1.2)); f.sp.material.rotation = Math.random() * 6.28;
+      f.sp.position.copy(pos); f.sp.scale.setScalar(0.45 * scale * rand(0.85, 1.2)); f.sp.material.rotation = Math.random() * 6.28;
+      f.sp.material.opacity = 1;
       f.sp.visible = true; f.t = 0;
     },
 
@@ -518,15 +607,16 @@ const Effects = (() => {
 
     explosion(pos) {
       const px = pos.x, py = pos.y, pz = pos.z;
+      PA.spawnRaw(px, py + 0.35, pz, 0, 0, 0, 0.11, 0.85, 2.7, -1, 0, 1, 16, 10.5, 4.2, 0, 0, 0, 0);
       for (let i = 0; i < 26; i++) {
         const d = _v1.set(rand(-1, 1), rand(0.1, 1.2), rand(-1, 1)).normalize(); const s = rand(2, 9);
         PA.spawnRaw(px, py + 0.2, pz, d.x * s, d.y * s, d.z * s,
-          rand(0.25, 0.6), rand(0.5, 0.9), rand(1.4, 2.4), -1, rand(-2, 2), 1, 9, 4.2, 1.2, 4, 0, 1, 0);
+          rand(0.25, 0.6), rand(0.5, 0.9), rand(1.4, 2.4), -1, rand(-2, 2), 1, 9.5, 4.5, 1.3, 4, 0, 1, 0);
       }
       for (let i = 0; i < 22; i++) {
         const d = _v1.set(rand(-1, 1), rand(0.2, 1.4), rand(-1, 1)).normalize(); const s = rand(1, 5);
         P.spawnRaw(px, py + 0.3, pz, d.x * s, d.y * s, d.z * s,
-          rand(1.8, 3.2), rand(0.8, 1.2), rand(2.6, 4.2), -1, rand(-0.5, 0.5), 0.6, 0.16, 0.15, 0.14, 2.2, -0.35, 1, 0);
+          rand(1.8, 3.2), rand(0.8, 1.2), rand(2.6, 4.2), -1, rand(-0.5, 0.5), 0.62, 0.18, 0.17, 0.16, 2.2, -0.35, 1, 0);
       }
       for (let i = 0; i < 26; i++) {
         const d = _v1.set(rand(-1, 1), rand(0.3, 1.5), rand(-1, 1)).normalize(); const s = rand(5, 14);
@@ -537,7 +627,7 @@ const Effects = (() => {
       for (let i = 0; i < 20; i++) {
         const d = _v1.set(rand(-1, 1), rand(0, 1.5), rand(-1, 1)).normalize(); const s = rand(8, 20);
         PA.spawnRaw(px, py + 0.2, pz, d.x * s, d.y * s, d.z * s,
-          rand(0.3, 0.8), 0.04, 0.01, -1, 0, 1, 10, 6, 2.5, 1.2, 9.8, 2, 0);
+          rand(0.3, 0.8), 0.042, 0.01, -1, 0, 1, 13.0, 7.6, 2.6, 1.2, 9.8, 2, 0);
       }
       api.light(_v2.set(px, py + 0.8, pz), 30, 0.35, 0xffa040, 22);
       if (curWorld) {
@@ -778,12 +868,12 @@ const Effects = (() => {
         }
       }
       P.update(dt); PA.update(dt); smokeSys.update(dt);
-      // 曳光（归一化前测量真实相机距离，随距离从 0.020 平滑放大至 0.055）
+      // 曳光（归一化前测量真实相机距离，近距锐利纤细、远距清晰可读）
       for (let i = 0; i < tracers.length; i++) {
         const t = tracers[i];
         if (!t.active) continue;
         t.head += t.speed * dt;
-        const tail = Math.max(0, t.head - 3.5), head = Math.min(t.head, t.len);
+        const tail = Math.max(0, t.head - 4.4), head = Math.min(t.head, t.len);
         if (tail >= t.len) { t.active = false; t.mesh.visible = false; continue; }
         const segL = head - tail; if (segL <= 0.01) { t.mesh.visible = false; continue; }
         t.mesh.visible = true;
@@ -795,7 +885,7 @@ const Effects = (() => {
         w.normalize();
         const y = _v3.crossVectors(w, t.dir).normalize();
         const m = t.mesh.matrix;
-        const wid = 0.020 + Math.min(0.035, camDist * 0.0007);
+        const wid = 0.016 + Math.min(0.030, camDist * 0.00062);
         m.set(t.dir.x * segL, y.x * wid, w.x, c.x, t.dir.y * segL, y.y * wid, w.y, c.y, t.dir.z * segL, y.z * wid, w.z, c.z, 0, 0, 0, 1);
         t.mesh.matrixWorldNeedsUpdate = true;
       }
@@ -841,10 +931,14 @@ const Effects = (() => {
         shellMesh.instanceMatrix.needsUpdate = true;
       }
       prevShellCount = shellCount;
-      // 枪口焰
+      // 枪口焰（平滑衰减避免硬闪消失）
       for (let i = 0; i < flashes.length; i++) {
         const f = flashes[i];
-        if (f.sp.visible) { f.t += dt; if (f.t > 0.05) f.sp.visible = false; }
+        if (f.sp.visible) {
+          f.t += dt;
+          if (f.t > 0.055) f.sp.visible = false;
+          else f.sp.material.opacity = 1 - f.t / 0.055;
+        }
       }
       // 动态光
       for (let i = 0; i < lights.length; i++) {
@@ -886,17 +980,18 @@ const Effects = (() => {
           s.emitAcc -= count;
           if (count > 16) count = 16;
           for (let k = 0; k < count; k++) {
-            // 半球分布：向四周与上方翻涌，最终约 3.6m 半径、3m 高
+            // 半球分布：向四周与上方翻涌，最终约 3.6m 半径、3m 高；按高度分层明暗配合体积着色营造 CS2 烟团层次
             const a = Math.random() * 6.2831853;
             const rr = Math.sqrt(Math.random()) * s.maxR * 0.95;
             const yy = Math.pow(Math.random(), 0.7) * s.maxR * 0.95;
-            const g = 0.62 + Math.random() * 0.14;
+            const hFrac = clamp(yy / (s.maxR * 0.95), 0, 1);
+            const g = 0.64 + hFrac * 0.22 + Math.random() * 0.08;
             const ca = Math.cos(a), sa = Math.sin(a);
             smokeSys.spawnRaw(
               s.pos.x + ca * rr * 0.2, s.pos.y + 0.4, s.pos.z + sa * rr * 0.2,
               ca * rr * 1.1, yy * 1.25, sa * rr * 1.1,
-              s.life - s.t + rand(-1, 1.5), 1.2, rand(2.6, 3.6), -1, rand(-0.15, 0.15),
-              0.88, g, g, g * 0.98, 1.35, 0, 1, 0.06,
+              s.life - s.t + rand(-1, 1.5), 1.35, rand(2.8, 3.85), -1, rand(-0.15, 0.15),
+              0.90, g, g * 0.995, g * 0.975, 1.35, 0, 1, 0.06,
             );
           }
         }
@@ -917,8 +1012,8 @@ const Effects = (() => {
           const hot = Math.random();
           PA.spawnRaw(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.12, f.pos.z + Math.sin(a) * rr,
             rand(-0.45, 0.45), rand(1.1, 2.3), rand(-0.45, 0.45),
-            rand(0.28, 0.58), rand(0.32, 0.62), rand(0.72, 1.3), -1, rand(-1.4, 1.4), 0.75 * k,
-            7.5 + hot * 2.0, 2.2 + hot * 2.4, 0.35 + hot * 0.3, 1.6, -1.7, 1, 0.12);
+            rand(0.28, 0.58), rand(0.32, 0.62), rand(0.72, 1.3), -1, rand(-1.4, 1.4), 0.78 * k,
+            8.0 + hot * 2.8, 2.3 + hot * 3.3, 0.35 + hot * 0.95, 1.6, -1.7, 1, 0.12);
         }
         f.sparkAcc = (f.sparkAcc || 0) + dtC * 16 * k;
         let sparkCount = f.sparkAcc | 0; f.sparkAcc -= sparkCount; if (sparkCount > 3) sparkCount = 3;
@@ -926,7 +1021,7 @@ const Effects = (() => {
           const a = Math.random() * 6.2831853, rr = Math.sqrt(Math.random()) * rad * 0.85;
           PA.spawnRaw(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.25, f.pos.z + Math.sin(a) * rr,
             rand(-0.7, 0.7), rand(2.2, 4.4), rand(-0.7, 0.7),
-            rand(0.4, 0.85), 0.032, 0.008, -1, 0, 0.95 * k, 10, 5.2, 1.4, 0.8, 0.8, 2, 0);
+            rand(0.4, 0.85), 0.032, 0.008, -1, 0, 0.95 * k, 12.5, 6.8, 1.8, 0.8, 0.8, 2, 0);
         }
         f.smokeAcc = (f.smokeAcc || 0) + dtC * 15 * k;
         let smokeCount = f.smokeAcc | 0; f.smokeAcc -= smokeCount; if (smokeCount > 3) smokeCount = 3;
@@ -966,7 +1061,14 @@ const Effects = (() => {
     },
 
     setFog(color, density) {
-      for (const sys of [P, PA, smokeSys]) { sys.mat.uniforms.fogColor.value.copy(color); sys.mat.uniforms.fogDensity.value = density; }
+      for (const sys of [P, PA, smokeSys]) { if (!sys) continue; sys.mat.uniforms.fogColor.value.copy(color); sys.mat.uniforms.fogDensity.value = density; }
+    },
+    setLighting(sunDir, lightCfg) {
+      const sc = lightCfg && lightCfg.sunColor != null ? lightCfg.sunColor : 0xffe4c0;
+      const sk = lightCfg && lightCfg.hemiSky != null ? lightCfg.hemiSky : 0xb9cfff;
+      const gn = lightCfg && lightCfg.hemiGround != null ? lightCfg.hemiGround : 0x9b7e5c;
+      if (P) P.setLighting(sunDir, sc, sk, gn);
+      if (smokeSys) smokeSys.setLighting(sunDir, sc, sk, gn);
     },
     clearRound() {
       smokes.length = 0;
