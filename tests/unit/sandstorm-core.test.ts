@@ -707,4 +707,125 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
       expect(r.hasShadowBounds, `${r.id} shadowBounds`).toBe(true);
     }
   }, 30_000);
+
+  it('keeps combat audio click-free, HRTF-consistent across distances, cooldown-deduped, and safe when AudioContext is suspended', () => {
+    const res = vm.runInContext(
+      `(() => {
+        Sound.init();
+        const ac = Sound.ctx;
+        const panners = [];
+        const origCreatePanner = ac.createPanner.bind(ac);
+        ac.createPanner = () => {
+          const p = origCreatePanner();
+          panners.push(p);
+          return p;
+        };
+
+        // 1. Suspended AudioContext must never queue combat sounds
+        ac.state = 'suspended';
+        ac.currentTime = 1.0;
+        const suspShot = Sound.play('shot_ak', { pos: { x: 5, y: 1.6, z: -5 }, dist: 7 });
+        ac.state = 'running';
+
+        // 2. Consistent HRTF at both d=10m and d=35m (no >20m equalpower hard-pan jump)
+        ac.currentTime = 2.0;
+        Sound.setListener({ x: 0, y: 1.6, z: 0 }, { x: 0, y: 0, z: -1 }, { x: 0, y: 1, z: 0 });
+        const nearSrc = Sound.play('shot_ak', { pos: { x: -10, y: 1.6, z: 0 }, dist: 10 });
+        const farSrc = Sound.play('shot_ak', { pos: { x: -35, y: 1.6, z: 0 }, dist: 35 });
+        const nearModel = panners[0] ? panners[0].panningModel : null;
+        const farModel = panners[1] ? panners[1].panningModel : null;
+
+        // 3. Burst cooldown deduplicates 8 simultaneous shotgun imp_stone calls into 1
+        ac.currentTime = 3.0;
+        let impAccepted = 0;
+        for (let i = 0; i < 8; i++) {
+          if (Sound.play('imp_stone', { pos: { x: 2, y: 1.2, z: -4 }, dist: 4.5 })) impAccepted++;
+        }
+        ac.currentTime = 3.05;
+        const impAfterCooldown = !!Sound.play('imp_stone', { pos: { x: 2, y: 1.2, z: -4 }, dist: 4.5 });
+
+        // 4. Dedicated shell_clink exists & non-loop buffers have smooth sample-0 attack (no step clicks)
+        const hasShellClink = Sound.has('shell_clink');
+        const clickKeys = ['decoy', 'step_wood', 'step_metal', 'imp_ice', 'hs_helmet', 'defused', 'ui_click', 'shell_clink'];
+        let maxStartJump = 0, maxEndJump = 0;
+        ac.currentTime = 4.0;
+        for (const k of clickKeys) {
+          ac.currentTime += 0.2;
+          const s = Sound.play(k, { vol: 0.5 });
+          if (s && s.buffer) {
+            const d = s.buffer.getChannelData(0);
+            maxStartJump = Math.max(maxStartJump, Math.abs(d[0]));
+            maxEndJump = Math.max(maxEndJump, Math.abs(d[d.length - 1]));
+          }
+        }
+
+        // 5. Ambient loops do not zero-fade tail sample (seamless crossfade preserved)
+        const ambSrc = Sound.play('amb_dust', { vol: 0.1 });
+        const ambData = ambSrc && ambSrc.buffer ? ambSrc.buffer.getChannelData(0) : null;
+        const ambSeamDiff = ambData ? Math.abs(ambData[0] - ambData[ambData.length - 1]) : 99;
+
+        // 6. playAt forwards rate, noPitch, and bus to Sound.play
+        let forwarded = null;
+        const origPlay = Sound.play;
+        Sound.play = (name, o) => { forwarded = { name, o }; return null; };
+        const fakeGame = {
+          camera: { position: new THREE.Vector3(0, 1.6, 0) },
+          world: { clear: () => true },
+          emitSnd: () => {},
+        };
+        Game.prototype.playAt.call(fakeGame, 'bounce', new THREE.Vector3(0, 1.6, -5), {
+          vol: 0.5, rate: 1.25, noPitch: true, bus: 'sfx', net: false,
+        });
+        Sound.play = origPlay;
+
+        return {
+          suspShotNull: suspShot === null,
+          nearPlayed: !!nearSrc,
+          farPlayed: !!farSrc,
+          nearModel,
+          farModel,
+          impAccepted,
+          impAfterCooldown,
+          hasShellClink,
+          maxStartJump,
+          maxEndJump,
+          ambSeamDiff,
+          forwardedRate: forwarded && forwarded.o ? forwarded.o.rate : null,
+          forwardedNoPitch: forwarded && forwarded.o ? forwarded.o.noPitch : null,
+          forwardedBus: forwarded && forwarded.o ? forwarded.o.bus : null,
+        };
+      })()`,
+      ctx,
+    ) as {
+      suspShotNull: boolean;
+      nearPlayed: boolean;
+      farPlayed: boolean;
+      nearModel: string | null;
+      farModel: string | null;
+      impAccepted: number;
+      impAfterCooldown: boolean;
+      hasShellClink: boolean;
+      maxStartJump: number;
+      maxEndJump: number;
+      ambSeamDiff: number;
+      forwardedRate: number | null;
+      forwardedNoPitch: boolean | null;
+      forwardedBus: string | null;
+    };
+
+    expect(res.suspShotNull).toBe(true);
+    expect(res.nearPlayed).toBe(true);
+    expect(res.farPlayed).toBe(true);
+    expect(res.nearModel).toBe('HRTF');
+    expect(res.farModel).toBe('HRTF');
+    expect(res.impAccepted).toBe(1);
+    expect(res.impAfterCooldown).toBe(true);
+    expect(res.hasShellClink).toBe(true);
+    expect(res.maxStartJump).toBeLessThan(0.02);
+    expect(res.maxEndJump).toBeLessThan(0.01);
+    expect(res.ambSeamDiff).toBeLessThan(0.05);
+    expect(res.forwardedRate).toBe(1.25);
+    expect(res.forwardedNoPitch).toBe(true);
+    expect(res.forwardedBus).toBe('sfx');
+  }, 20_000);
 });

@@ -293,13 +293,17 @@ const Engine = {
     await this.step(0.97, '合成音效');
     Sound.init();
     const wake = () => {
-      Sound.resume();
-      Sound.startAmbience();
-      if (Sound.setAmbience) Sound.setAmbience((this.map && this.map.weather) || 'dust');
-      if (Sound.ctx && Sound.ctx.state === 'running') {
-        window.removeEventListener('pointerdown', wake);
-        window.removeEventListener('keydown', wake);
-      }
+      const done = () => {
+        Sound.startAmbience();
+        if (Sound.setAmbience) Sound.setAmbience((this.map && this.map.weather) || 'dust');
+        if (Sound.ctx && Sound.ctx.state === 'running') {
+          window.removeEventListener('pointerdown', wake);
+          window.removeEventListener('keydown', wake);
+        }
+      };
+      const p = Sound.resume();
+      if (p && typeof p.then === 'function') p.then(done);
+      else done();
     };
     window.addEventListener('pointerdown', wake); window.addEventListener('keydown', wake);
     await this.step(1, '完成');
