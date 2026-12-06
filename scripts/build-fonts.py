@@ -107,7 +107,11 @@ def make_options() -> subset.Options:
 
 def collect_core_cjk() -> set[int]:
     texts = [CORE_UI_COPY]
-    for path in [ROOT / "PROJECT_BLUEPRINT.md", ROOT / "EXPANSION_BLUEPRINT.md", CATALOG_JS]:
+    for path in [
+        ROOT / "docs" / "PROJECT_BLUEPRINT.md",
+        ROOT / "docs" / "EXPANSION_BLUEPRINT.md",
+        CATALOG_JS,
+    ]:
         if path.exists():
             texts.append(path.read_text(encoding="utf-8", errors="ignore"))
     joined = "".join(texts)

@@ -1,16 +1,35 @@
+# Dependencies & build outputs
 node_modules/
 dist/
 .cache/
 .wrangler/
+*.tsbuildinfo
+
+# Local secrets & environment overrides
 .dev.vars
 .env*
 !.dev.vars.example
+*.local
+.local-console/
+wrangler.production.jsonc
+
+# Test & audit artifacts
 test-results/
 playwright-report/
 blob-report/
-*.local
-.local-console/
+coverage/
 tests/e2e/.artifacts/
-wrangler.production.jsonc
+
+# Scratch notes & local backup snapshots (keep backups/milky-way/ reference)
 CHECKPOINT.md
-backups/
+backups/*
+!backups/milky-way/
+!backups/milky-way/**
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# OS noise
+.DS_Store
+Thumbs.db
