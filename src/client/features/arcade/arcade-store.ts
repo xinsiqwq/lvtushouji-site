@@ -4,9 +4,16 @@ import type {
   ArcadeLeaderboardResponse,
   ArcadeScoreEntry,
   ArcadeSubmitResponse,
+  ArcadeUserBestEntry,
+  ArcadeUserBestsResponse,
 } from '../../../shared/types';
 import { apiJson } from '../../lib/api';
-import { ARCADE_GAMES, isArcadeGameId, isBetterArcadeScore } from './arcade-catalog';
+import {
+  ALL_ARCADE_LEADERBOARD_GAMES,
+  ARCADE_GAMES,
+  isArcadeGameId,
+  isBetterArcadeScore,
+} from './arcade-catalog';
 
 const ARCADE_BEST_STORAGE_KEY = 'lvtushouji:arcade-best:v1';
 const ARCADE_CALLSIGN_STORAGE_KEY = 'lvtushouji:arcade-callsign:v1';
@@ -15,11 +22,39 @@ export type ArcadeLocalBests = Partial<Record<ArcadeGameId, number>>;
 
 export type ArcadeSubmitPayload = {
   gameId: ArcadeGameId;
-  playerName: string;
+  playerName?: string;
   score: number;
   durationMs: number;
   meta?: Record<string, string | number | boolean>;
 };
+
+const SCORE_BOUNDS: Record<ArcadeGameId, { min: number; max: number }> = {
+  dino: { min: 1, max: 999_999 },
+  snake: { min: 1, max: 50_000 },
+  tetris: { min: 1, max: 2_000_000 },
+  '2048': { min: 4, max: 4_000_000 },
+  minesweeper: { min: 1_000, max: 3_600_000 },
+  'minesweeper-beginner': { min: 1_000, max: 3_600_000 },
+  'minesweeper-intermediate': { min: 3_000, max: 3_600_000 },
+  'minesweeper-expert': { min: 10_000, max: 3_600_000 },
+  breakout: { min: 1, max: 500_000 },
+};
+
+export function isValidArcadeMergeScore(gameId: ArcadeGameId, score: number): boolean {
+  const bounds = SCORE_BOUNDS[gameId];
+  return Boolean(bounds && Number.isInteger(score) && score >= bounds.min && score <= bounds.max);
+}
+
+export function filterValidLocalBestsForMerge(bests: ArcadeLocalBests): ArcadeLocalBests {
+  const out: ArcadeLocalBests = {};
+  for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
+    const val = bests[game.id];
+    if (typeof val === 'number' && isValidArcadeMergeScore(game.id, Math.round(val))) {
+      out[game.id] = Math.round(val);
+    }
+  }
+  return out;
+}
 
 export function sanitizeCallsign(raw: string): string {
   return raw
@@ -121,17 +156,36 @@ export async function fetchArcadeLeaderboard(gameId: ArcadeGameId): Promise<Arca
 export async function submitArcadeScore(
   payload: ArcadeSubmitPayload,
 ): Promise<ArcadeSubmitResponse> {
-  const cleanedName = sanitizeCallsign(payload.playerName);
+  const cleanedName = payload.playerName ? sanitizeCallsign(payload.playerName) : '';
   return apiJson<ArcadeSubmitResponse>('/api/arcade/scores', {
     method: 'POST',
     json: {
       gameId: payload.gameId,
-      playerName: cleanedName,
+      ...(cleanedName ? { playerName: cleanedName } : {}),
       score: Math.round(payload.score),
       durationMs: Math.max(0, Math.round(payload.durationMs)),
       ...(payload.meta ? { meta: payload.meta } : {}),
     },
   });
+}
+
+export async function fetchArcadeUserBests(): Promise<
+  Partial<Record<ArcadeGameId, ArcadeUserBestEntry>>
+> {
+  const res = await apiJson<ArcadeUserBestsResponse>('/api/arcade/bests', {
+    cache: 'no-store',
+  });
+  return res.bests ?? {};
+}
+
+export async function mergeArcadeUserBests(
+  bests: ArcadeLocalBests,
+): Promise<Partial<Record<ArcadeGameId, ArcadeUserBestEntry>>> {
+  const res = await apiJson<ArcadeUserBestsResponse>('/api/arcade/bests/merge', {
+    method: 'POST',
+    json: { bests },
+  });
+  return res.bests ?? {};
 }
 
 export async function fetchAdminArcadeScores(): Promise<ArcadeAdminScoresResponse> {

@@ -90,6 +90,8 @@
   dialog::backdrop {
     overflow: hidden;
     overscroll-behavior: contain;
+    background: rgba(7, 10, 18, 0.62);
+    backdrop-filter: blur(8px);
   }
 }
 
@@ -804,8 +806,9 @@ progress.solar-loader-progress:indeterminate {
   }
 }
 
-/* Home Top-Layer Native Popover Menu */
-.home-nav-popover[popover] {
+/* Home & Account Top-Layer Native Popover Menus */
+.home-nav-popover[popover],
+.account-nav-popover[popover] {
   inline-size: min(240px, calc(100dvw - 24px));
   max-block-size: calc(100dvh - var(--nav-height) - 24px);
   overflow: auto;
@@ -817,36 +820,46 @@ progress.solar-loader-progress:indeterminate {
   transition-behavior: allow-discrete;
 }
 
+.account-nav-popover[popover] {
+  inline-size: min(268px, calc(100dvw - 24px));
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  .home-nav-popover[popover] {
+  .home-nav-popover[popover],
+  .account-nav-popover[popover] {
     transform: translateY(-6px) scale(0.97);
   }
 }
 
-.home-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])) {
+.home-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])),
+.account-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])) {
   opacity: 1;
 }
 
 @starting-style {
-  .home-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])) {
+  .home-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])),
+  .account-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])) {
     opacity: 0;
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .home-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])) {
+  .home-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])),
+  .account-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])) {
     transform: translateY(0) scale(1);
   }
 
   @starting-style {
-    .home-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])) {
+    .home-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])),
+    .account-nav-popover:is(:popover-open, .\:popover-open):where(:not([data-closing])) {
       transform: translateY(-6px) scale(0.97);
     }
   }
 }
 
 @supports (position-area: block-end) {
-  .home-nav-popover[popover] {
+  .home-nav-popover[popover],
+  .account-nav-popover[popover] {
     inset: auto;
     margin: 0;
     margin-block-start: 8px;
@@ -856,7 +869,8 @@ progress.solar-loader-progress:indeterminate {
 }
 
 @supports not (position-area: block-end) {
-  .home-nav-popover[popover] {
+  .home-nav-popover[popover],
+  .account-nav-popover[popover] {
     position: fixed;
     inset-block-start: calc(var(--nav-height) + 8px);
     inset-inline-end: 16px;
@@ -867,17 +881,20 @@ progress.solar-loader-progress:indeterminate {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .home-nav-popover[popover] {
+  .home-nav-popover[popover],
+  .account-nav-popover[popover] {
     transition-duration: 0.1s;
   }
 }
 
 @media (forced-colors: active) {
-  .home-nav-popover[popover] {
+  .home-nav-popover[popover],
+  .account-nav-popover[popover] {
     border: 1px solid CanvasText;
   }
 
-  .home-nav-popover [aria-current='page'] .home-nav-active-bar {
+  .home-nav-popover [aria-current='page'] .home-nav-active-bar,
+  .account-nav-popover [aria-current='page'] .home-nav-active-bar {
     background-color: Highlight;
   }
 }
@@ -1120,5 +1137,97 @@ input.cf-native-switch[type='checkbox']:disabled {
 @media (prefers-reduced-motion: reduce) {
   .atlas-tablist-scroller[data-scrollable='true'] {
     animation: none;
+  }
+}
+
+/* Auth modal <dialog> top-layer transition & optional Turnstile loading indicator */
+dialog.auth-dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: var(--ease-editorial);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.auth-dialog {
+    transform: translateY(6px) scale(0.975);
+  }
+}
+
+dialog.auth-dialog[open] {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.auth-dialog[open] {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.auth-dialog[open] {
+    transform: translateY(0) scale(1);
+  }
+
+  @starting-style {
+    dialog.auth-dialog[open] {
+      transform: translateY(6px) scale(0.975);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.auth-dialog {
+    transition-duration: 0.1s;
+  }
+}
+
+@keyframes turnstile-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.turnstile-spin {
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  border-radius: 9999px;
+  border: 2px solid var(--color-hairline-strong);
+  border-top-color: var(--color-accent);
+  animation: turnstile-spin 0.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turnstile-spin {
+    animation-duration: 2.4s;
+  }
+}
+
+/* Account Center subtle surface cards & rank meter */
+.account-panel-card {
+  border-radius: var(--card-radius);
+  border: 1px solid var(--color-hairline);
+  background-color: var(--color-surface);
+}
+
+.rank-progress-track {
+  height: 8px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 9999px;
+  background-color: var(--color-hairline);
+}
+
+.rank-progress-fill {
+  height: 100%;
+  border-radius: 9999px;
+  transition: width 320ms var(--ease-editorial);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rank-progress-fill {
+    transition: none;
   }
 }

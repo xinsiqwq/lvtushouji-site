@@ -9,6 +9,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import {
+  Bookmark,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -16,17 +17,33 @@ import {
   Globe2,
   Images,
   Layers,
+  LogIn,
   MapPin,
+  MessageSquare,
   Palette,
   Route,
   Search,
+  Send,
   Sparkles,
   Sunrise,
+  Trash2,
   X,
 } from 'lucide-react';
 import { localDay } from '../../../shared/dates';
-import type { Journey, Library, Media, Stop } from '../../../shared/types';
+import { AVATAR_PRESET_META } from '../../../shared/sandstorm-ranks';
+import type {
+  Journey,
+  JourneyCommentItem,
+  JourneyCommentsResponse,
+  Library,
+  Media,
+  Stop,
+  UserBookmarkItem,
+  UserBookmarksResponse,
+} from '../../../shared/types';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
+import { apiJson } from '../../lib/api';
+import { useAuth } from '../../lib/auth-context';
 import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { useRouter } from '../../lib/router';
 import { useTheme } from '../../lib/theme';
@@ -80,6 +97,7 @@ function buildDarkroomTwilightHref(photo: DarkroomPhoto, fallbackStop?: Stop): s
 
 export function AtlasPage() {
   const { search, navigate: onNavigate } = useRouter();
+  const { user, isAdmin, openAuthDialog } = useAuth();
   const shareToken = useMemo(() => new URLSearchParams(search).get('share') ?? '', [search]);
   const { resolved: theme } = useTheme();
   const libraryUrl = shareToken
@@ -118,6 +136,19 @@ export function AtlasPage() {
   const [gradeError, setGradeError] = useState('');
   const darkroomReturnFocusRef = useRef<HTMLElement | null>(null);
   const stopCardRefs = useRef<Map<string, HTMLElement>>(new Map());
+
+  // User bookmarks & journey comments
+  const [bookmarkedJourneyIds, setBookmarkedJourneyIds] = useState<Set<string>>(() => new Set());
+  const [bookmarkedMediaIds, setBookmarkedMediaIds] = useState<Set<string>>(() => new Set());
+  const [bookmarkBusy, setBookmarkBusy] = useState(false);
+  const [photoBookmarkBusyId, setPhotoBookmarkBusyId] = useState<string | null>(null);
+  const [comments, setComments] = useState<JourneyCommentItem[]>([]);
+  const [commentsLoading, setCommentsLoading] = useState(false);
+  const [commentsError, setCommentsError] = useState('');
+  const [commentDraft, setCommentDraft] = useState('');
+  const [commentSubmitting, setCommentSubmitting] = useState(false);
+  const [commentSubmitError, setCommentSubmitError] = useState('');
+  const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
 
   // Tablist scroll-edge detection & roving keyboard refs
   const tabScrollerRef = useRef<HTMLDivElement>(null);
@@ -242,6 +273,191 @@ export function AtlasPage() {
   const activeJourney = useMemo(
     () => journeys.find((j) => j.id === activeJourneyId) ?? journeys[0] ?? null,
     [activeJourneyId, journeys],
+  );
+
+  const canSocializeJourney = Boolean(
+    activeJourney && activeJourney.id !== DEMO_JOURNEY_ID && activeJourney.visibility === 'public',
+  );
+
+  const applyBookmarkList = useCallback((items: readonly UserBookmarkItem[]) => {
+    const jIds = new Set<string>();
+    const mIds = new Set<string>();
+    for (const item of items) {
+      if (item.kind === 'journey') jIds.add(item.targetId);
+      else if (item.kind === 'media') mIds.add(item.targetId);
+    }
+    setBookmarkedJourneyIds(jIds);
+    setBookmarkedMediaIds(mIds);
+  }, []);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setBookmarkedJourneyIds(new Set());
+      setBookmarkedMediaIds(new Set());
+      return;
+    }
+    let cancelled = false;
+    apiJson<UserBookmarksResponse>('/api/account/bookmarks', { cache: 'no-store' })
+      .then((res) => {
+        if (!cancelled) {
+          applyBookmarkList(Array.isArray(res.bookmarks) ? res.bookmarks : []);
+        }
+      })
+      .catch(() => {
+        /* Ignore bookmark load failures so atlas browsing stays resilient */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyBookmarkList, user?.id]);
+
+  useEffect(() => {
+    if (!activeJourney || activeJourney.id === DEMO_JOURNEY_ID || activeJourney.visibility !== 'public') {
+      setComments([]);
+      setCommentsLoading(false);
+      setCommentsError('');
+      setCommentSubmitError('');
+      return;
+    }
+    let cancelled = false;
+    setCommentsLoading(true);
+    setCommentsError('');
+    setCommentSubmitError('');
+    apiJson<JourneyCommentsResponse>(
+      `/api/journeys/${encodeURIComponent(activeJourney.id)}/comments`,
+      { cache: 'no-store' },
+    )
+      .then((res) => {
+        if (!cancelled) {
+          setComments(Array.isArray(res.comments) ? res.comments : []);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setComments([]);
+          setCommentsError(err instanceof Error ? err.message : '加载旅途足迹留言失败');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCommentsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeJourney]);
+
+  const handleToggleJourneyBookmark = useCallback(async () => {
+    if (!activeJourney || activeJourney.id === DEMO_JOURNEY_ID || activeJourney.visibility !== 'public') {
+      return;
+    }
+    if (!user) {
+      openAuthDialog({ reason: '登录后即可收藏喜欢的旅途路线' });
+      return;
+    }
+    if (bookmarkBusy) return;
+    setBookmarkBusy(true);
+    try {
+      const res = await apiJson<{ bookmarked: boolean; bookmarks: UserBookmarkItem[] }>(
+        '/api/account/bookmarks/toggle',
+        {
+          method: 'POST',
+          json: { kind: 'journey', targetId: activeJourney.id },
+        },
+      );
+      if (Array.isArray(res.bookmarks)) {
+        applyBookmarkList(res.bookmarks);
+      }
+    } catch {
+      /* ignore transient error */
+    } finally {
+      setBookmarkBusy(false);
+    }
+  }, [activeJourney, applyBookmarkList, bookmarkBusy, openAuthDialog, user]);
+
+  const handleToggleMediaBookmark = useCallback(
+    async (photo: DarkroomPhoto) => {
+      if (!canSocializeJourney) return;
+      if (!user) {
+        openAuthDialog({ reason: '登录后即可收藏喜欢的摄影作品' });
+        return;
+      }
+      if (photoBookmarkBusyId === photo.id) return;
+      setPhotoBookmarkBusyId(photo.id);
+      try {
+        const res = await apiJson<{ bookmarked: boolean; bookmarks: UserBookmarkItem[] }>(
+          '/api/account/bookmarks/toggle',
+          {
+            method: 'POST',
+            json: { kind: 'media', targetId: photo.id },
+          },
+        );
+        if (Array.isArray(res.bookmarks)) {
+          applyBookmarkList(res.bookmarks);
+        }
+      } catch {
+        /* ignore transient error */
+      } finally {
+        setPhotoBookmarkBusyId(null);
+      }
+    },
+    [applyBookmarkList, canSocializeJourney, openAuthDialog, photoBookmarkBusyId, user],
+  );
+
+  const handlePostComment = useCallback(
+    async (event: React.FormEvent) => {
+      event.preventDefault();
+      if (!activeJourney || !canSocializeJourney || commentSubmitting) return;
+      if (!user) {
+        openAuthDialog({ reason: '登录后即可在公开旅途下留下足迹留言' });
+        return;
+      }
+      const trimmed = commentDraft.trim();
+      const charCount = [...trimmed].length;
+      if (charCount < 1 || charCount > 300) {
+        setCommentSubmitError('留言内容需为 1～300 个字符。');
+        return;
+      }
+      setCommentSubmitting(true);
+      setCommentSubmitError('');
+      try {
+        const res = await apiJson<{ comment: JourneyCommentItem }>(
+          `/api/journeys/${encodeURIComponent(activeJourney.id)}/comments`,
+          {
+            method: 'POST',
+            json: { content: trimmed },
+          },
+        );
+        if (res?.comment) {
+          setComments((prev) => [res.comment, ...prev]);
+          setCommentDraft('');
+        }
+      } catch (err) {
+        setCommentSubmitError(err instanceof Error ? err.message : '留言发布失败，请稍后重试');
+      } finally {
+        setCommentSubmitting(false);
+      }
+    },
+    [activeJourney, canSocializeJourney, commentDraft, commentSubmitting, openAuthDialog, user],
+  );
+
+  const handleDeleteComment = useCallback(
+    async (commentId: string) => {
+      if (!activeJourney || !canSocializeJourney || deletingCommentId) return;
+      setDeletingCommentId(commentId);
+      setCommentsError('');
+      try {
+        await apiJson<{ ok: boolean }>(
+          `/api/journeys/${encodeURIComponent(activeJourney.id)}/comments/${encodeURIComponent(commentId)}`,
+          { method: 'DELETE' },
+        );
+        setComments((prev) => prev.filter((item) => item.id !== commentId));
+      } catch (err) {
+        setCommentsError(err instanceof Error ? err.message : '删除留言失败');
+      } finally {
+        setDeletingCommentId(null);
+      }
+    },
+    [activeJourney, canSocializeJourney, deletingCommentId],
   );
 
   const stops = activeJourney?.stops ?? [];
@@ -725,6 +941,26 @@ export function AtlasPage() {
 
             {activeJourney && (
               <>
+                {canSocializeJourney && (
+                  <button
+                    type="button"
+                    disabled={bookmarkBusy}
+                    aria-pressed={bookmarkedJourneyIds.has(activeJourney.id)}
+                    onClick={() => void handleToggleJourneyBookmark()}
+                    className={[
+                      'inline-flex min-h-[34px] items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors disabled:opacity-50',
+                      bookmarkedJourneyIds.has(activeJourney.id)
+                        ? 'border-postmark/50 bg-postmark/10 text-postmark'
+                        : 'border-hairline bg-paper text-ink-muted hover:border-hairline-strong hover:text-ink',
+                    ].join(' ')}
+                  >
+                    <Bookmark
+                      className={`h-3.5 w-3.5 ${bookmarkedJourneyIds.has(activeJourney.id) ? 'fill-current' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{bookmarkedJourneyIds.has(activeJourney.id) ? '已收藏' : '收藏旅途'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
@@ -1159,6 +1395,160 @@ export function AtlasPage() {
               )}
             </div>
           </div>
+
+          {/* Public Journey Footprints / Comments */}
+          {canSocializeJourney && activeJourney && (
+            <section
+              aria-label="旅途足迹留言"
+              className="mt-6 rounded-[24px] border border-hairline bg-surface/85 p-5 sm:p-6"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3.5">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex h-7 w-7 items-center justify-center rounded-[9px] border border-hairline bg-paper">
+                    <MessageSquare className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                  </span>
+                  <h2 className="m-0 text-[16px] font-medium text-ink">旅途足迹留言</h2>
+                  <span className="tabular-nums-mono rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11px] text-ink-muted">
+                    {comments.length}
+                  </span>
+                </div>
+                <span className="text-[12px] text-ink-muted">
+                  「{activeJourney.title}」公开手记共鸣板
+                </span>
+              </div>
+
+              {user ? (
+                <form onSubmit={(e) => void handlePostComment(e)} className="mt-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 text-[12px] text-ink-muted">
+                    <span>
+                      以 <strong className="font-medium text-ink">{user.displayName}</strong>{' '}
+                      的身份留言
+                    </span>
+                    <span className="tabular-nums-mono">
+                      {[...commentDraft.trim()].length} / 300
+                    </span>
+                  </div>
+                  <textarea
+                    value={commentDraft}
+                    onChange={(e) => {
+                      setCommentDraft(e.target.value);
+                      if (commentSubmitError) setCommentSubmitError('');
+                    }}
+                    rows={3}
+                    maxLength={320}
+                    placeholder="记录你对这段路线、某处山口或当夜光影的感受……"
+                    className="block w-full resize-y rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5 text-[13.5px] leading-relaxed text-ink outline-none transition-colors placeholder:text-ink-muted/75 focus:border-accent"
+                  />
+                  {commentSubmitError && (
+                    <p role="alert" className="m-0 text-[12.5px] text-postmark">
+                      {commentSubmitError}
+                    </p>
+                  )}
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={commentSubmitting || !commentDraft.trim()}
+                      className="pill-cta-primary min-h-[36px] px-4 text-[13px] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{commentSubmitting ? '正在发送…' : '留下足迹'}</span>
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-hairline bg-paper/80 px-4 py-3">
+                  <span className="text-[13px] text-ink-muted">
+                    登录后即可在这段旅途下留下你的足迹与同路笔记。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openAuthDialog({ reason: '登录后即可发表旅途足迹留言' })
+                    }
+                    className="pill-cta-primary min-h-[34px] px-4 text-[12.5px]"
+                  >
+                    <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>登录后留下足迹</span>
+                  </button>
+                </div>
+              )}
+
+              {commentsError && (
+                <p role="alert" className="mt-3 mb-0 text-[12.5px] text-postmark">
+                  {commentsError}
+                </p>
+              )}
+
+              <div className="mt-4">
+                {commentsLoading ? (
+                  <p className="m-0 text-[13px] text-ink-muted">正在读取旅途足迹留言……</p>
+                ) : comments.length === 0 ? (
+                  <p className="m-0 rounded-[14px] border border-hairline bg-paper/65 px-4 py-5 text-center text-[13px] text-ink-muted">
+                    还没有旅人在这里留下足迹，成为第一位写下感言的人。
+                  </p>
+                ) : (
+                  <ul className="m-0 list-none space-y-2.5 p-0">
+                    {comments.map((comment) => {
+                      const presetMeta = AVATAR_PRESET_META[comment.avatarPreset];
+                      const canDelete = Boolean((user && comment.userId === user.id) || isAdmin);
+                      const busyDeleting = deletingCommentId === comment.id;
+                      return (
+                        <li
+                          key={comment.id}
+                          className="rounded-[16px] border border-hairline bg-paper px-4 py-3"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span
+                                aria-hidden="true"
+                                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold"
+                                style={{
+                                  borderColor: `color-mix(in srgb, ${presetMeta.accent} 45%, transparent)`,
+                                  backgroundColor: `color-mix(in srgb, ${presetMeta.accent} 14%, transparent)`,
+                                  color: presetMeta.accent,
+                                }}
+                              >
+                                {[...comment.displayName][0] ?? '旅'}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-baseline gap-1.5">
+                                  <span className="truncate text-[13.5px] font-medium text-ink">
+                                    {comment.displayName}
+                                  </span>
+                                  <span className="tabular-nums-mono text-[11px] text-ink-muted">
+                                    @{comment.username}
+                                  </span>
+                                </div>
+                                <div className="tabular-nums-mono text-[11px] text-ink-muted">
+                                  {new Date(comment.createdAt).toLocaleString('zh-CN')}
+                                </div>
+                              </div>
+                            </div>
+
+                            {canDelete && (
+                              <button
+                                type="button"
+                                disabled={busyDeleting}
+                                onClick={() => void handleDeleteComment(comment.id)}
+                                aria-label="删除留言"
+                                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink-muted transition-colors hover:border-postmark/40 hover:text-postmark disabled:opacity-50"
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                <span>{busyDeleting ? '删除中' : '删除'}</span>
+                              </button>
+                            )}
+                          </div>
+                          <p className="mt-2 mb-0 text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-ink">
+                            {comment.content}
+                          </p>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            </section>
+          )}
         </>
       )}
 
@@ -1172,6 +1562,11 @@ export function AtlasPage() {
           setGradeError('');
         }}
         returnFocusEl={darkroomReturnFocusRef.current}
+        isBookmarked={canSocializeJourney ? (photo) => bookmarkedMediaIds.has(photo.id) : undefined}
+        onToggleBookmark={
+          canSocializeJourney ? (photo) => void handleToggleMediaBookmark(photo) : undefined
+        }
+        bookmarkBusyId={photoBookmarkBusyId}
         renderActions={(photo) => {
           const stop = stopByMediaId.get(photo.id);
           const obsHref = buildDarkroomObservatoryHref(photo, stop);

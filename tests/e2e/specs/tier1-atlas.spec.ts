@@ -239,11 +239,22 @@ async function authenticateAdminPage(page: Page, api: ApiClient): Promise<void> 
     await page.context().addCookies(cookieList);
   }
   await page.goto('/admin', { waitUntil: 'domcontentloaded' });
-  const passwordInput = page.locator('input[type="password"]').first();
+  const main = page.locator('#main-content');
+  const pwd = process.env.E2E_ADMIN_PASSWORD || 'AtlasVaultStarlight2026!';
+  const legacySummary = main.locator('summary').filter({ hasText: /使用旧版单口令登录/ }).first();
+  if (await legacySummary.isVisible({ timeout: 2500 }).catch(() => false)) {
+    await legacySummary.click();
+    const legacyDetails = main.locator('details').filter({ hasText: /使用旧版单口令登录/ }).first();
+    const legacyInput = legacyDetails.locator('input[type="password"]').first();
+    await legacyInput.fill(pwd);
+    await legacyDetails.getByRole('button', { name: /登录|进入|确认|提交/ }).first().click();
+    await expect(legacyInput).toBeHidden({ timeout: 10_000 });
+    return;
+  }
+  const passwordInput = main.locator('input[type="password"]').first();
   if (await passwordInput.isVisible({ timeout: 2500 }).catch(() => false)) {
-    const pwd = process.env.E2E_ADMIN_PASSWORD || 'AtlasVaultStarlight2026!';
     await passwordInput.fill(pwd);
-    const submitBtn = page.getByRole('button', { name: /登录|进入|确认|提交/ }).first();
+    const submitBtn = main.getByRole('button', { name: /登录|进入|确认|提交/ }).first();
     await submitBtn.click();
     await expect(passwordInput).toBeHidden({ timeout: 10_000 });
   }

@@ -1,4 +1,4 @@
-import type { AuthStatus } from '../../shared/types';
+import type { AccountMeResponse, AuthStatus } from '../../shared/types';
 
 export const AUTH_REQUIRED_EVENT = 'travel:auth-required';
 export const AUTH_CHANGE_EVENT = 'travel:auth-change';
@@ -18,15 +18,25 @@ export class ApiClientError extends Error {
 
 let cachedCsrfToken: string | null = null;
 let inflightAuthPromise: Promise<AuthStatus> | null = null;
+let inflightAccountMePromise: Promise<AccountMeResponse> | null = null;
+
+export function setCachedCsrfToken(token: string | null): void {
+  cachedCsrfToken = token ?? null;
+}
 
 export function invalidateCsrfCache(): void {
   cachedCsrfToken = null;
 }
 
 export function notifyAuthChange(
-  kind: 'setup' | 'login' | 'logout' | 'password' | 'revoke',
+  kind: 'setup' | 'login' | 'logout' | 'password' | 'revoke' | 'register' | 'recover' | 'profile',
+  nextCsrfToken?: string | null,
 ): void {
-  invalidateCsrfCache();
+  if (nextCsrfToken !== undefined) {
+    cachedCsrfToken = nextCsrfToken ?? null;
+  } else {
+    invalidateCsrfCache();
+  }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(AUTH_CHANGE_EVENT, { detail: { kind } }));
   }
@@ -51,6 +61,28 @@ export async function readAuthStatus(): Promise<AuthStatus> {
     return await inflightAuthPromise;
   } finally {
     inflightAuthPromise = null;
+  }
+}
+
+export async function readAccountMe(): Promise<AccountMeResponse> {
+  if (inflightAccountMePromise) return inflightAccountMePromise;
+  inflightAccountMePromise = (async () => {
+    const res = await fetch('/api/account/me', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      throw new ApiClientError('无法读取当前账号状态', res.status);
+    }
+    const me = (await res.json()) as AccountMeResponse;
+    cachedCsrfToken = me.csrfToken ?? null;
+    return me;
+  })();
+  try {
+    return await inflightAccountMePromise;
+  } finally {
+    inflightAccountMePromise = null;
   }
 }
 
@@ -95,7 +127,12 @@ export async function apiFetch(input: string, options: RequestInit = {}): Promis
 
   let response = await doFetch(headers);
 
-  const isAuthEndpoint = input === '/api/security/auth';
+  const isAuthEndpoint =
+    input === '/api/security/auth' ||
+    input === '/api/account/login' ||
+    input === '/api/account/register' ||
+    input === '/api/account/recover' ||
+    input === '/api/account/passkeys/login/verify';
   const streamBody =
     typeof ReadableStream !== 'undefined' && options.body instanceof ReadableStream;
 

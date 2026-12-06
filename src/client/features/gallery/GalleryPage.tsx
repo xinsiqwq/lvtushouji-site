@@ -1,9 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import { ArrowLeft, ArrowUpRight, Camera, Compass, MapPin, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Bookmark,
+  Camera,
+  Compass,
+  MapPin,
+  RotateCcw,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { formatDay } from '../../../shared/dates';
-import type { ExifSummary, Library, Media } from '../../../shared/types';
+import type {
+  ExifSummary,
+  Library,
+  Media,
+  UserBookmarkItem,
+  UserBookmarksResponse,
+} from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
+import { apiJson } from '../../lib/api';
+import { useAuth } from '../../lib/auth-context';
 import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { createCardPointerHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
@@ -45,6 +62,7 @@ function parseFocalSortValue(focal: string): number {
 
 export default function GalleryPage() {
   const { navigate, search } = useRouter();
+  const { user, openAuthDialog } = useAuth();
   const initialQuery = useMemo(() => {
     const params = new URLSearchParams(search);
     return {
@@ -64,7 +82,11 @@ export default function GalleryPage() {
   const [cameraFilter, setCameraFilter] = useState<string>(initialQuery.camera || 'all');
   const [focalFilter, setFocalFilter] = useState<string>('all');
   const [orientationFilter, setOrientationFilter] = useState<OrientationFilter>('all');
+  const [bookmarkedOnly, setBookmarkedOnly] = useState(false);
   const [sendingToGrade, setSendingToGrade] = useState(false);
+
+  const [bookmarkedMediaIds, setBookmarkedMediaIds] = useState<Set<string>>(() => new Set());
+  const [bookmarkBusyId, setBookmarkBusyId] = useState<string | null>(null);
 
   const [darkroomIndex, setDarkroomIndex] = useState<number | null>(null);
   const [returnFocusEl, setReturnFocusEl] = useState<HTMLElement | null>(null);
@@ -116,6 +138,62 @@ export default function GalleryPage() {
   useEffect(() => {
     void loadLibrary();
   }, [loadLibrary]);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setBookmarkedMediaIds(new Set());
+      setBookmarkedOnly(false);
+      return;
+    }
+    let cancelled = false;
+    apiJson<UserBookmarksResponse>('/api/account/bookmarks', { cache: 'no-store' })
+      .then((res) => {
+        if (cancelled) return;
+        const next = new Set<string>();
+        for (const item of res.bookmarks ?? []) {
+          if (item.kind === 'media') next.add(item.targetId);
+        }
+        setBookmarkedMediaIds(next);
+      })
+      .catch(() => {
+        /* Ignore bookmark load failures */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
+  const handleTogglePhotoBookmark = useCallback(
+    async (mediaId: string) => {
+      if (!user) {
+        openAuthDialog({ reason: '登录后即可收藏喜欢的摄影作品' });
+        return;
+      }
+      if (bookmarkBusyId === mediaId) return;
+      setBookmarkBusyId(mediaId);
+      try {
+        const res = await apiJson<{ bookmarked: boolean; bookmarks: UserBookmarkItem[] }>(
+          '/api/account/bookmarks/toggle',
+          {
+            method: 'POST',
+            json: { kind: 'media', targetId: mediaId },
+          },
+        );
+        if (Array.isArray(res.bookmarks)) {
+          const next = new Set<string>();
+          for (const item of res.bookmarks) {
+            if (item.kind === 'media') next.add(item.targetId);
+          }
+          setBookmarkedMediaIds(next);
+        }
+      } catch {
+        /* Ignore transient error */
+      } finally {
+        setBookmarkBusyId(null);
+      }
+    },
+    [bookmarkBusyId, openAuthDialog, user],
+  );
 
   // Flatten all public image media joined with their journey/stop context (zero duplicate storage)
   const allFrames = useMemo<GalleryFrame[]>(() => {
@@ -245,6 +323,7 @@ export default function GalleryPage() {
 
   const filteredFrames = useMemo(() => {
     return allFrames.filter((frame) => {
+      if (bookmarkedOnly && !bookmarkedMediaIds.has(frame.media.id)) return false;
       if (journeyFilter !== 'all' && frame.journeyId !== journeyFilter) return false;
       if (regionFilter !== 'all' && frame.region !== regionFilter) return false;
       if (cameraFilter !== 'all' && frame.media.exif?.model?.trim() !== cameraFilter) {
@@ -258,9 +337,19 @@ export default function GalleryPage() {
       }
       return true;
     });
-  }, [allFrames, cameraFilter, focalFilter, journeyFilter, orientationFilter, regionFilter]);
+  }, [
+    allFrames,
+    bookmarkedMediaIds,
+    bookmarkedOnly,
+    cameraFilter,
+    focalFilter,
+    journeyFilter,
+    orientationFilter,
+    regionFilter,
+  ]);
 
   const hasActiveFilter =
+    bookmarkedOnly ||
     journeyFilter !== 'all' ||
     regionFilter !== 'all' ||
     cameraFilter !== 'all' ||
@@ -268,6 +357,7 @@ export default function GalleryPage() {
     orientationFilter !== 'all';
 
   const resetFilters = () => {
+    setBookmarkedOnly(false);
     setJourneyFilter('all');
     setRegionFilter('all');
     setCameraFilter('all');
@@ -533,6 +623,26 @@ export default function GalleryPage() {
                 </label>
               )}
 
+              {user && bookmarkedMediaIds.size > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={bookmarkedOnly}
+                  onClick={() => setBookmarkedOnly((prev) => !prev)}
+                  className={[
+                    'inline-flex min-h-[32px] items-center gap-1.5 rounded-full border px-3 text-[12px] transition-colors',
+                    bookmarkedOnly
+                      ? 'border-postmark/50 bg-postmark/10 font-medium text-postmark'
+                      : 'border-hairline bg-page text-ink-muted hover:border-hairline-strong hover:text-ink',
+                  ].join(' ')}
+                >
+                  <Bookmark
+                    className={`h-3 w-3 ${bookmarkedOnly ? 'fill-current' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>仅看收藏</span>
+                </button>
+              )}
+
               {hasActiveFilter && (
                 <button
                   type="button"
@@ -651,13 +761,38 @@ export default function GalleryPage() {
                         {/* Film Contact-Sheet Header Margin */}
                         <div className="tabular-nums-mono mb-2.5 flex items-center justify-between gap-2 text-[11.5px]">
                           <span className="text-ink-muted">{frameNo}</span>
-                          {postmarkDay ? (
-                            <span className="text-postmark">{postmarkDay}</span>
-                          ) : (
-                            <span className="text-ink-muted">
-                              {frame.orientation === 'portrait' ? '竖幅' : '横幅'}
-                            </span>
-                          )}
+                          <div className="flex items-center gap-2">
+                            {postmarkDay ? (
+                              <span className="text-postmark">{postmarkDay}</span>
+                            ) : (
+                              <span className="text-ink-muted">
+                                {frame.orientation === 'portrait' ? '竖幅' : '横幅'}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={bookmarkBusyId === frame.media.id}
+                              onClick={() => void handleTogglePhotoBookmark(frame.media.id)}
+                              aria-pressed={bookmarkedMediaIds.has(frame.media.id)}
+                              aria-label={
+                                bookmarkedMediaIds.has(frame.media.id)
+                                  ? `取消收藏 ${frame.stopName}`
+                                  : `收藏 ${frame.stopName}`
+                              }
+                              title={bookmarkedMediaIds.has(frame.media.id) ? '取消收藏' : '收藏此片'}
+                              className={[
+                                'inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border transition-colors disabled:opacity-50',
+                                bookmarkedMediaIds.has(frame.media.id)
+                                  ? 'border-postmark/45 bg-postmark/10 text-postmark'
+                                  : 'border-hairline bg-surface/70 text-ink-muted hover:border-hairline-strong hover:text-ink',
+                              ].join(' ')}
+                            >
+                              <Bookmark
+                                className={`h-3 w-3 ${bookmarkedMediaIds.has(frame.media.id) ? 'fill-current' : ''}`}
+                                aria-hidden="true"
+                              />
+                            </button>
+                          </div>
                         </div>
 
                         {/* Natural Aspect-Ratio Mounted Print Button */}
@@ -740,6 +875,9 @@ export default function GalleryPage() {
         onChangeIndex={(idx) => setDarkroomIndex(idx)}
         onClose={() => setDarkroomIndex(null)}
         returnFocusEl={returnFocusEl}
+        isBookmarked={(photo) => bookmarkedMediaIds.has(photo.id)}
+        onToggleBookmark={(photo) => void handleTogglePhotoBookmark(photo.id)}
+        bookmarkBusyId={bookmarkBusyId}
         renderActions={(photo) => {
           const atlasHref = photo.journeyId
             ? `/atlas?journey=${encodeURIComponent(photo.journeyId)}${photo.stopId ? `&stop=${encodeURIComponent(photo.stopId)}` : ''}`

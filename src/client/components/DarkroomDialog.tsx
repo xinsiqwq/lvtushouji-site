@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, X } from 'lucide-react';
+import { Bookmark, ChevronLeft, ChevronRight, Minus, Plus, RotateCcw, X } from 'lucide-react';
 import type { ExifSummary } from '../../shared/types';
 import { formatDay } from '../../shared/dates';
 
@@ -23,6 +23,9 @@ type DarkroomDialogProps = {
   onClose: () => void;
   returnFocusEl?: HTMLElement | null;
   renderActions?: (photo: DarkroomPhoto) => ReactNode;
+  isBookmarked?: (photo: DarkroomPhoto) => boolean;
+  onToggleBookmark?: (photo: DarkroomPhoto) => void;
+  bookmarkBusyId?: string | null;
 };
 
 let cachedDisplayTransitionSupport: boolean | undefined;
@@ -87,6 +90,9 @@ export function DarkroomDialog({
   onClose,
   returnFocusEl,
   renderActions,
+  isBookmarked,
+  onToggleBookmark,
+  bookmarkBusyId,
 }: DarkroomDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -397,6 +403,28 @@ export function DarkroomDialog({
                     <ChevronRight className="h-4 w-4" aria-hidden="true" />
                   </button>
                 </>
+              )}
+
+              {onToggleBookmark && (
+                <button
+                  type="button"
+                  disabled={bookmarkBusyId === activePhoto.id}
+                  onClick={() => onToggleBookmark(activePhoto)}
+                  aria-pressed={isBookmarked?.(activePhoto) ?? false}
+                  aria-label={isBookmarked?.(activePhoto) ? '取消收藏摄影作品' : '收藏摄影作品'}
+                  className={[
+                    'inline-flex h-11 items-center gap-1 rounded-full border px-3 text-[12.5px] font-medium transition-colors disabled:opacity-50 sm:h-9',
+                    isBookmarked?.(activePhoto)
+                      ? 'border-postmark/50 bg-postmark/15 text-postmark hover:bg-postmark/20'
+                      : 'border-hairline bg-surface text-ink hover:bg-surface-hover',
+                  ].join(' ')}
+                >
+                  <Bookmark
+                    className={`h-3.5 w-3.5 ${isBookmarked?.(activePhoto) ? 'fill-current' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{isBookmarked?.(activePhoto) ? '已收藏' : '收藏'}</span>
+                </button>
               )}
 
               <button

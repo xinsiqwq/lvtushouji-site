@@ -3,24 +3,49 @@ import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
 import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
 import {
+  computeSandstormRank,
+  EMPTY_CAREER,
+  evaluateSandstormMedals,
+  isAvatarPreset,
+  normalizeCareerStats,
+  normalizeRangeBest,
+} from '../../shared/sandstorm-ranks';
+import {
   DEFAULT_SITE_SETTINGS,
+  type AccountRole,
+  type AccountStatus,
   type AdminClipboardSummary,
   type AdminMaintenanceCleanupResult,
   type AdminSnapshot,
+  type AdminUserDetailResponse,
+  type AdminUserSummary,
+  type AdminUsersListResponse,
+  type DeviceInfo,
   type HomeShowcaseFrame,
   type Journey,
+  type JourneyCommentItem,
   type Library,
   type Media,
+  type RegistrationInvite,
+  type SandstormProfile,
   type SiteSettings,
   type TrashItem,
   type TrashKind,
+  type UserSessionSummary,
   type VaultFileRecord,
   type VaultVisibility,
 } from '../../shared/types';
 import { id, object, text } from '../../shared/validators';
 import { buildSyncJourneyMediaStatements, extractJourneyMediaIds } from '../db/schema';
+import { getRegistrationPolicy, saveRegistrationPolicy } from '../lib/anti-abuse';
+import { mapPasskeyRow, type PasskeyRow } from '../lib/webauthn';
 import { COST_LIMITS, currentUsageMonth } from '../middleware/cost-limits';
-import { requireCloudAdmin } from '../middleware/security';
+import {
+  hashPasswordRecord,
+  noteSecurityEvent,
+  requireCloudAdmin,
+  USER_SESSION_IDLE_MS,
+} from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 import { listAllProjects } from './projects';
 
@@ -256,9 +281,19 @@ const BACKUP_TABLES = [
   },
   {
     name: 'arcade_scores',
-    columns: ['id', 'game_id', 'player_name', 'score', 'duration_ms', 'meta_json', 'visitor_id', 'created_at'],
+    columns: [
+      'id',
+      'game_id',
+      'player_name',
+      'score',
+      'duration_ms',
+      'meta_json',
+      'visitor_id',
+      'created_at',
+      'user_id',
+    ],
     schema:
-      "CREATE TABLE IF NOT EXISTS arcade_scores (id TEXT PRIMARY KEY, game_id TEXT NOT NULL, player_name TEXT NOT NULL, score INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}', visitor_id TEXT NOT NULL, created_at TEXT NOT NULL);",
+      "CREATE TABLE IF NOT EXISTS arcade_scores (id TEXT PRIMARY KEY, game_id TEXT NOT NULL, player_name TEXT NOT NULL, score INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}', visitor_id TEXT NOT NULL, created_at TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '');",
   },
   {
     name: 'arena_matches',
@@ -281,9 +316,10 @@ const BACKUP_TABLES = [
       'players_json',
       'visitor_id',
       'created_at',
+      'user_id',
     ],
     schema:
-      "CREATE TABLE IF NOT EXISTS arena_matches (id TEXT PRIMARY KEY, room_code TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('online', 'solo')), mode TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'dust', winner_team TEXT NOT NULL, score_red INTEGER NOT NULL DEFAULT 0, score_blue INTEGER NOT NULL DEFAULT 0, mvp_name TEXT NOT NULL, mvp_kills INTEGER NOT NULL DEFAULT 0, mvp_deaths INTEGER NOT NULL DEFAULT 0, mvp_headshots INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, player_count INTEGER NOT NULL DEFAULT 1, bot_count INTEGER NOT NULL DEFAULT 0, players_json TEXT NOT NULL DEFAULT '[]', visitor_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);",
+      "CREATE TABLE IF NOT EXISTS arena_matches (id TEXT PRIMARY KEY, room_code TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('online', 'solo')), mode TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'dust', winner_team TEXT NOT NULL, score_red INTEGER NOT NULL DEFAULT 0, score_blue INTEGER NOT NULL DEFAULT 0, mvp_name TEXT NOT NULL, mvp_kills INTEGER NOT NULL DEFAULT 0, mvp_deaths INTEGER NOT NULL DEFAULT 0, mvp_headshots INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, player_count INTEGER NOT NULL DEFAULT 1, bot_count INTEGER NOT NULL DEFAULT 0, players_json TEXT NOT NULL DEFAULT '[]', visitor_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '');",
   },
   {
     name: 'security_blocks',
@@ -296,6 +332,137 @@ const BACKUP_TABLES = [
     columns: ['media_id', 'journey_id'],
     schema:
       'CREATE TABLE IF NOT EXISTS journey_media (media_id TEXT NOT NULL, journey_id TEXT NOT NULL, PRIMARY KEY (media_id, journey_id));',
+  },
+  {
+    name: 'users',
+    columns: [
+      'id',
+      'username',
+      'username_lower',
+      'display_name',
+      'avatar_preset',
+      'bio',
+      'role',
+      'status',
+      'ban_reason',
+      'password_hash',
+      'recovery_codes_json',
+      'registered_ip',
+      'registered_visitor_id',
+      'invite_code_used',
+      'last_login_at',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL, username_lower TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, avatar_preset TEXT NOT NULL DEFAULT 'orbit', bio TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user','admin')), status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','banned')), ban_reason TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL, recovery_codes_json TEXT NOT NULL DEFAULT '[]', registered_ip TEXT NOT NULL DEFAULT '', registered_visitor_id TEXT NOT NULL DEFAULT '', invite_code_used TEXT NOT NULL DEFAULT '', last_login_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+  },
+  {
+    name: 'user_passkeys',
+    columns: [
+      'id',
+      'user_id',
+      'public_key',
+      'credential_type',
+      'device_type',
+      'backed_up',
+      'aaguid',
+      'name',
+      'transports_json',
+      'counter',
+      'registered_at',
+      'last_used_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS user_passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, public_key TEXT NOT NULL, credential_type TEXT NOT NULL DEFAULT 'public-key', device_type TEXT NOT NULL DEFAULT 'singleDevice', backed_up INTEGER NOT NULL DEFAULT 0, aaguid TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '通行密钥', transports_json TEXT NOT NULL DEFAULT '[]', counter INTEGER NOT NULL DEFAULT 0, registered_at INTEGER NOT NULL, last_used_at INTEGER);",
+  },
+  {
+    name: 'registration_invites',
+    columns: [
+      'code',
+      'note',
+      'created_by',
+      'max_uses',
+      'uses',
+      'expires_at',
+      'revoked_at',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS registration_invites (code TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', max_uses INTEGER NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0, expires_at INTEGER, revoked_at INTEGER, created_at INTEGER NOT NULL);",
+  },
+  {
+    name: 'sandstorm_profiles',
+    columns: [
+      'user_id',
+      'settings_json',
+      'career_total_json',
+      'career_online_json',
+      'online_matches',
+      'online_wins',
+      'online_kills',
+      'online_deaths',
+      'online_headshots',
+      'online_mvps',
+      'online_rating',
+      'total_matches',
+      'total_wins',
+      'total_kills',
+      'total_deaths',
+      'total_headshots',
+      'total_mvps',
+      'total_xp',
+      'medals_json',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS sandstorm_profiles (user_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL DEFAULT '{}', career_total_json TEXT NOT NULL DEFAULT '{}', career_online_json TEXT NOT NULL DEFAULT '{}', online_matches INTEGER NOT NULL DEFAULT 0, online_wins INTEGER NOT NULL DEFAULT 0, online_kills INTEGER NOT NULL DEFAULT 0, online_deaths INTEGER NOT NULL DEFAULT 0, online_headshots INTEGER NOT NULL DEFAULT 0, online_mvps INTEGER NOT NULL DEFAULT 0, online_rating INTEGER NOT NULL DEFAULT 1000, total_matches INTEGER NOT NULL DEFAULT 0, total_wins INTEGER NOT NULL DEFAULT 0, total_kills INTEGER NOT NULL DEFAULT 0, total_deaths INTEGER NOT NULL DEFAULT 0, total_headshots INTEGER NOT NULL DEFAULT 0, total_mvps INTEGER NOT NULL DEFAULT 0, total_xp INTEGER NOT NULL DEFAULT 0, medals_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'arena_match_participants',
+    columns: [
+      'match_id',
+      'user_id',
+      'source',
+      'won',
+      'kills',
+      'deaths',
+      'headshots',
+      'is_mvp',
+      'created_at',
+    ],
+    schema:
+      'CREATE TABLE IF NOT EXISTS arena_match_participants (match_id TEXT NOT NULL, user_id TEXT NOT NULL, source TEXT NOT NULL, won INTEGER NOT NULL DEFAULT 0, kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, headshots INTEGER NOT NULL DEFAULT 0, is_mvp INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, PRIMARY KEY (match_id, user_id));',
+  },
+  {
+    name: 'arcade_user_bests',
+    columns: ['user_id', 'game_id', 'best_score', 'duration_ms', 'updated_at'],
+    schema:
+      'CREATE TABLE IF NOT EXISTS arcade_user_bests (user_id TEXT NOT NULL, game_id TEXT NOT NULL, best_score INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (user_id, game_id));',
+  },
+  {
+    name: 'user_bookmarks',
+    columns: ['user_id', 'kind', 'target_id', 'created_at'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS user_bookmarks (user_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('journey','media')), target_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (user_id, kind, target_id));",
+  },
+  {
+    name: 'user_sky_spots',
+    columns: ['id', 'user_id', 'name', 'lat', 'lng', 'yaw', 'pitch', 'fov', 'note', 'created_at'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS user_sky_spots (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL, yaw REAL NOT NULL DEFAULT 0, pitch REAL NOT NULL DEFAULT 0.35, fov REAL NOT NULL DEFAULT 60, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'user_preferences',
+    columns: ['user_id', 'prefs_json', 'updated_at'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS user_preferences (user_id TEXT PRIMARY KEY, prefs_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'journey_comments',
+    columns: ['id', 'journey_id', 'user_id', 'content', 'status', 'created_at'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS journey_comments (id TEXT PRIMARY KEY, journey_id TEXT NOT NULL, user_id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'visible' CHECK(status IN ('visible','hidden')), created_at TEXT NOT NULL);",
   },
 ] as const;
 
@@ -322,6 +489,15 @@ async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'):
     'CREATE INDEX IF NOT EXISTS arcade_scores_desc ON arcade_scores(game_id, score DESC, created_at ASC);',
     'CREATE INDEX IF NOT EXISTS arcade_scores_asc ON arcade_scores(game_id, score ASC, created_at ASC);',
     'CREATE INDEX IF NOT EXISTS arena_matches_created ON arena_matches(created_at DESC);',
+    'CREATE INDEX IF NOT EXISTS arena_matches_user ON arena_matches(user_id);',
+    'CREATE INDEX IF NOT EXISTS users_created_at ON users(created_at DESC);',
+    'CREATE INDEX IF NOT EXISTS user_passkeys_user ON user_passkeys(user_id);',
+    'CREATE INDEX IF NOT EXISTS sandstorm_profiles_online ON sandstorm_profiles(online_rating DESC, online_kills DESC);',
+    'CREATE INDEX IF NOT EXISTS sandstorm_profiles_total ON sandstorm_profiles(total_xp DESC, total_kills DESC);',
+    'CREATE INDEX IF NOT EXISTS arena_match_participants_user ON arena_match_participants(user_id, created_at DESC);',
+    'CREATE INDEX IF NOT EXISTS user_bookmarks_user ON user_bookmarks(user_id, created_at DESC);',
+    'CREATE INDEX IF NOT EXISTS user_sky_spots_user ON user_sky_spots(user_id, created_at DESC);',
+    'CREATE INDEX IF NOT EXISTS journey_comments_journey ON journey_comments(journey_id, status, created_at DESC);',
     ...BACKUP_TABLES.flatMap((table) =>
       (rowsByName.get(table.name) ?? []).map(
         (row) =>
@@ -1008,8 +1184,9 @@ const MAX_ABANDONED_UPLOADS_PER_CLEANUP = 20;
 adminRoutes.post('/maintenance/cleanup', async (c) => {
   const costEnv = c.get('costEnv');
   const db = costEnv.DB;
-  const nowIso = new Date().toISOString();
-  const staleCutoffIso = new Date(Date.now() - ABANDONED_UPLOAD_MS).toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const staleCutoffIso = new Date(nowMs - ABANDONED_UPLOAD_MS).toISOString();
 
   const [ticketsRes, clipboardsRes, staleUploadsRes] = await Promise.all([
     db.prepare('DELETE FROM vault_tickets WHERE expires_at <= ?').bind(nowIso).run(),
@@ -1029,6 +1206,11 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
         total_chunks: number;
         received_chunks: string;
       }>(),
+    db.prepare('DELETE FROM auth_challenges WHERE expires_at <= ?').bind(nowMs).run(),
+    db
+      .prepare('DELETE FROM user_sessions WHERE expires_at <= ? OR last_seen <= ?')
+      .bind(nowMs, nowMs - USER_SESSION_IDLE_MS)
+      .run(),
   ]);
 
   const staleRows = staleUploadsRes.results;
@@ -1164,4 +1346,770 @@ adminRoutes.delete('/clipboard/:code', async (c) => {
   const db = c.get('costEnv').DB;
   const res = await db.prepare('DELETE FROM clipboard_drops WHERE code = ?').bind(rawCode).run();
   return c.json({ ok: true, code: rawCode, deleted: (res.meta.changes ?? 0) > 0 });
+});
+
+type AdminUserRow = {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_preset: string;
+  bio: string;
+  role: 'user' | 'admin';
+  status: 'active' | 'banned';
+  ban_reason: string;
+  registered_ip: string;
+  invite_code_used: string;
+  last_login_at: number | null;
+  created_at: number;
+  updated_at: number;
+  online_rating: number | null;
+  total_xp: number | null;
+  passkey_count: number | null;
+  session_count: number | null;
+};
+
+type InviteDbRow = {
+  code: string;
+  note: string;
+  created_by: string;
+  max_uses: number;
+  uses: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+  created_at: number;
+};
+
+type UserSessionDbRow = {
+  id: string;
+  user_id: string;
+  auth_method: string;
+  address: string;
+  device: string;
+  created_at: number;
+  last_seen: number;
+  expires_at: number;
+};
+
+type SandstormProfileDbRow = {
+  user_id: string;
+  settings_json: string;
+  career_total_json: string;
+  career_online_json: string;
+  online_matches: number;
+  online_wins: number;
+  online_kills: number;
+  online_deaths: number;
+  online_headshots: number;
+  online_mvps: number;
+  online_rating: number;
+  total_matches: number;
+  total_wins: number;
+  total_kills: number;
+  total_deaths: number;
+  total_headshots: number;
+  total_mvps: number;
+  total_xp: number;
+  medals_json: string;
+  updated_at: string;
+};
+
+type AdminCommentDbRow = {
+  id: string;
+  journey_id: string;
+  user_id: string;
+  content: string;
+  status: 'visible' | 'hidden';
+  created_at: string;
+  username: string | null;
+  display_name: string | null;
+  avatar_preset: string | null;
+  journey_data: string | null;
+};
+
+const INVITE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+function isoFromMs(ms: number): string {
+  return new Date(Number(ms)).toISOString();
+}
+
+function cleanUserText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, maxLen);
+}
+
+function sanitizeAdminDisplayName(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new ApiError('昵称需为 1～16 个字符', 400);
+  }
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const len = [...cleaned].length;
+  if (len < 1 || len > 16) {
+    throw new ApiError('昵称需为 1～16 个字符', 400);
+  }
+  return cleaned;
+}
+
+function generateReadableInviteCode(): string {
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  let code = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    code += INVITE_ALPHABET[bytes[i]! % INVITE_ALPHABET.length]!;
+  }
+  return code;
+}
+
+function mapAdminUserRow(row: AdminUserRow): AdminUserSummary {
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    avatarPreset: isAvatarPreset(row.avatar_preset) ? row.avatar_preset : 'orbit',
+    bio: row.bio || '',
+    role: row.role === 'admin' ? 'admin' : 'user',
+    status: row.status === 'banned' ? 'banned' : 'active',
+    banReason: row.ban_reason || '',
+    registeredIp: row.registered_ip || '',
+    inviteCodeUsed: row.invite_code_used || '',
+    passkeyCount: Number(row.passkey_count ?? 0),
+    sessionCount: Number(row.session_count ?? 0),
+    onlineRating: Number(row.online_rating ?? 1000),
+    totalXp: Number(row.total_xp ?? 0),
+    lastLoginAt: row.last_login_at ? isoFromMs(row.last_login_at) : null,
+    createdAt: isoFromMs(row.created_at),
+    updatedAt: isoFromMs(row.updated_at),
+  };
+}
+
+function mapInviteRow(row: InviteDbRow): RegistrationInvite {
+  return {
+    code: row.code,
+    note: row.note || '',
+    createdBy: row.created_by || '',
+    maxUses: Number(row.max_uses),
+    uses: Number(row.uses),
+    expiresAt: row.expires_at ? isoFromMs(row.expires_at) : null,
+    revokedAt: row.revoked_at ? isoFromMs(row.revoked_at) : null,
+    createdAt: isoFromMs(row.created_at),
+  };
+}
+
+function mapUserSessionRow(row: UserSessionDbRow, currentSessionId: string | null): UserSessionSummary {
+  let device: DeviceInfo = {
+    browser: '未知',
+    os: '未知',
+    type: 'unknown',
+    userAgent: '',
+    language: '',
+  };
+  try {
+    device = JSON.parse(row.device) as DeviceInfo;
+  } catch {
+    /* Fallback to unknown device */
+  }
+  return {
+    id: row.id,
+    authMethod: row.auth_method,
+    address: row.address,
+    device,
+    createdAt: isoFromMs(row.created_at),
+    lastSeen: isoFromMs(row.last_seen),
+    expiresAt: isoFromMs(row.expires_at),
+    current: Boolean(currentSessionId && row.id === currentSessionId),
+  };
+}
+
+function mapAdminSandstormProfile(row: SandstormProfileDbRow): SandstormProfile {
+  let settings: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.settings_json) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      settings = parsed as Record<string, unknown>;
+    }
+  } catch {
+    settings = {};
+  }
+
+  let careerTotal = { ...EMPTY_CAREER, weapons: {}, maps: {} };
+  try {
+    careerTotal = normalizeCareerStats(JSON.parse(row.career_total_json));
+  } catch {
+    /* fallback */
+  }
+
+  let careerOnline = { ...EMPTY_CAREER, weapons: {}, maps: {} };
+  try {
+    careerOnline = normalizeCareerStats(JSON.parse(row.career_online_json));
+  } catch {
+    /* fallback */
+  }
+
+  let existingMedals: string[] = [];
+  try {
+    const parsedMedals = JSON.parse(row.medals_json) as unknown;
+    if (Array.isArray(parsedMedals)) {
+      existingMedals = parsedMedals.filter((m): m is string => typeof m === 'string');
+    }
+  } catch {
+    existingMedals = [];
+  }
+
+  const rangeBest = normalizeRangeBest(settings.rangeBest);
+  const medals = evaluateSandstormMedals(
+    {
+      matches: Number(row.total_matches),
+      wins: Number(row.total_wins),
+      kills: Number(row.total_kills),
+      headshots: Number(row.total_headshots),
+      mvps: Number(row.total_mvps),
+    },
+    {
+      matches: Number(row.online_matches),
+      wins: Number(row.online_wins),
+      kills: Number(row.online_kills),
+      headshots: Number(row.online_headshots),
+      mvps: Number(row.online_mvps),
+    },
+    rangeBest,
+    existingMedals,
+  );
+
+  const totalXp = Math.max(0, Number(row.total_xp));
+  return {
+    userId: row.user_id,
+    settings,
+    careerTotal,
+    careerOnline,
+    onlineMatches: Number(row.online_matches),
+    onlineWins: Number(row.online_wins),
+    onlineKills: Number(row.online_kills),
+    onlineDeaths: Number(row.online_deaths),
+    onlineHeadshots: Number(row.online_headshots),
+    onlineMvps: Number(row.online_mvps),
+    onlineRating: Number(row.online_rating),
+    totalMatches: Number(row.total_matches),
+    totalWins: Number(row.total_wins),
+    totalKills: Number(row.total_kills),
+    totalDeaths: Number(row.total_deaths),
+    totalHeadshots: Number(row.total_headshots),
+    totalMvps: Number(row.total_mvps),
+    totalXp,
+    rank: computeSandstormRank(totalXp),
+    medals,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function fetchAdminUserSummary(
+  db: D1Database,
+  userId: string,
+  nowMs: number,
+): Promise<AdminUserSummary | null> {
+  const row = await db
+    .prepare(
+      `SELECT u.id, u.username, u.display_name, u.avatar_preset, u.bio, u.role, u.status,
+              u.ban_reason, u.registered_ip, u.invite_code_used, u.last_login_at, u.created_at, u.updated_at,
+              COALESCE(sp.online_rating, 1000) AS online_rating,
+              COALESCE(sp.total_xp, 0) AS total_xp,
+              (SELECT COUNT(*) FROM user_passkeys pk WHERE pk.user_id = u.id) AS passkey_count,
+              (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND us.expires_at > ? AND us.last_seen > ?) AS session_count
+       FROM users u
+       LEFT JOIN sandstorm_profiles sp ON sp.user_id = u.id
+       WHERE u.id = ?
+       LIMIT 1`,
+    )
+    .bind(nowMs, nowMs - USER_SESSION_IDLE_MS, userId)
+    .first<AdminUserRow>();
+  return row ? mapAdminUserRow(row) : null;
+}
+
+adminRoutes.get('/users', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const nowMs = Date.now();
+
+  const rawQuery = cleanUserText(c.req.query('q') || '', 64);
+  const roleParam = (c.req.query('role') || 'all').trim();
+  const statusParam = (c.req.query('status') || 'all').trim();
+  const limitRaw = Number(c.req.query('limit'));
+  const offsetRaw = Number(c.req.query('offset'));
+  const limit =
+    Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.floor(limitRaw)) : 50;
+  const offset =
+    Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.min(10_000, Math.floor(offsetRaw)) : 0;
+
+  const whereClauses: string[] = [];
+  const bindValues: (string | number)[] = [];
+
+  if (rawQuery) {
+    const escaped = rawQuery.replace(/[\\%_]/g, (m) => `\\${m}`);
+    const pattern = `%${escaped}%`;
+    whereClauses.push(
+      "(u.username_lower LIKE ? ESCAPE '\\' OR LOWER(u.display_name) LIKE ? ESCAPE '\\')",
+    );
+    bindValues.push(pattern.toLowerCase(), pattern.toLowerCase());
+  }
+  if (roleParam === 'user' || roleParam === 'admin') {
+    whereClauses.push('u.role = ?');
+    bindValues.push(roleParam);
+  }
+  if (statusParam === 'active' || statusParam === 'banned') {
+    whereClauses.push('u.status = ?');
+    bindValues.push(statusParam);
+  }
+
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const activeCutoff = nowMs - USER_SESSION_IDLE_MS;
+
+  const [usersRes, totalRow, policy, invitesRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT u.id, u.username, u.display_name, u.avatar_preset, u.bio, u.role, u.status,
+                u.ban_reason, u.registered_ip, u.invite_code_used, u.last_login_at, u.created_at, u.updated_at,
+                COALESCE(sp.online_rating, 1000) AS online_rating,
+                COALESCE(sp.total_xp, 0) AS total_xp,
+                (SELECT COUNT(*) FROM user_passkeys pk WHERE pk.user_id = u.id) AS passkey_count,
+                (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND us.expires_at > ? AND us.last_seen > ?) AS session_count
+         FROM users u
+         LEFT JOIN sandstorm_profiles sp ON sp.user_id = u.id
+         ${whereSql}
+         ORDER BY u.created_at DESC, u.rowid DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .bind(nowMs, activeCutoff, ...bindValues, limit, offset)
+      .all<AdminUserRow>(),
+    db
+      .prepare(`SELECT COUNT(*) AS total FROM users u ${whereSql}`)
+      .bind(...bindValues)
+      .first<{ total: number }>(),
+    getRegistrationPolicy(db),
+    db
+      .prepare(
+        `SELECT code, note, created_by, max_uses, uses, expires_at, revoked_at, created_at
+         FROM registration_invites
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 100`,
+      )
+      .all<InviteDbRow>(),
+  ]);
+
+  const turnstileConfigured = Boolean(
+    costEnv.TURNSTILE_SITE_KEY?.trim() && costEnv.TURNSTILE_SECRET?.trim(),
+  );
+
+  const response: AdminUsersListResponse & { turnstileConfigured: boolean } = {
+    users: usersRes.results.map(mapAdminUserRow),
+    total: Number(totalRow?.total ?? 0),
+    policy,
+    invites: invitesRes.results.map(mapInviteRow),
+    turnstileConfigured,
+  };
+  return c.json(response);
+});
+
+adminRoutes.patch('/users/policy', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const body = object(await c.req.json().catch(() => null));
+  const policy = await saveRegistrationPolicy(db, body);
+  noteSecurityEvent(ctx, 'policy', '更新用户注册防刷策略');
+  return c.json({ policy });
+});
+
+adminRoutes.post('/users/invites', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const body = object(await c.req.json().catch(() => ({})));
+
+  let code = '';
+  const hasCustomCode = typeof body.code === 'string' && body.code.trim().length > 0;
+  if (hasCustomCode) {
+    code = String(body.code).trim().toUpperCase();
+    if (!/^[A-Z0-9]{6,24}$/.test(code)) {
+      throw new ApiError('自定义邀请码需为 6～24 位大写字母或数字', 400);
+    }
+  } else {
+    code = generateReadableInviteCode();
+  }
+
+  const note = cleanUserText(body.note ?? '', 120);
+
+  let maxUses = 1;
+  if (body.maxUses !== undefined && body.maxUses !== null) {
+    const n = Number(body.maxUses);
+    if (!Number.isInteger(n) || n < 1 || n > 1000) {
+      throw new ApiError('邀请码可用次数需为 1～1000 的整数', 400);
+    }
+    maxUses = n;
+  }
+
+  const nowMs = Date.now();
+  let expiresAt: number | null = null;
+  if (body.expiresInDays !== undefined && body.expiresInDays !== null && body.expiresInDays !== '') {
+    const days = Number(body.expiresInDays);
+    if (!Number.isFinite(days) || days < 1 || days > 3650) {
+      throw new ApiError('邀请码有效天数需为 1～3650 天', 400);
+    }
+    expiresAt = nowMs + Math.round(days * 86_400_000);
+  }
+
+  const createdBy = ctx.user?.username || 'legacy-admin';
+
+  if (hasCustomCode) {
+    const existing = await db
+      .prepare('SELECT code FROM registration_invites WHERE code = ?')
+      .bind(code)
+      .first<{ code: string }>();
+    if (existing) {
+      throw new ApiError('该邀请码已存在，请更换后重试', 409);
+    }
+  } else {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const clash = await db
+        .prepare('SELECT code FROM registration_invites WHERE code = ?')
+        .bind(code)
+        .first<{ code: string }>();
+      if (!clash) break;
+      code = generateReadableInviteCode();
+    }
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO registration_invites (code, note, created_by, max_uses, uses, expires_at, revoked_at, created_at)
+       VALUES (?, ?, ?, ?, 0, ?, NULL, ?)`,
+    )
+    .bind(code, note, createdBy, maxUses, expiresAt, nowMs)
+    .run();
+
+  noteSecurityEvent(ctx, 'policy', '创建注册邀请码');
+
+  const invite: RegistrationInvite = {
+    code,
+    note,
+    createdBy,
+    maxUses,
+    uses: 0,
+    expiresAt: expiresAt ? isoFromMs(expiresAt) : null,
+    revokedAt: null,
+    createdAt: isoFromMs(nowMs),
+  };
+  return c.json({ invite }, 201);
+});
+
+adminRoutes.delete('/users/invites/:code', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const code = (c.req.param('code') || '').trim().toUpperCase();
+  if (!/^[A-Z0-9_-]{4,32}$/.test(code)) {
+    throw new ApiError('无效的邀请码格式', 400);
+  }
+
+  const nowMs = Date.now();
+  const res = await db
+    .prepare('UPDATE registration_invites SET revoked_at = COALESCE(revoked_at, ?) WHERE code = ?')
+    .bind(nowMs, code)
+    .run();
+  if (!res.meta.changes) {
+    throw new ApiError('邀请码不存在', 404);
+  }
+  noteSecurityEvent(ctx, 'policy', '吊销注册邀请码');
+  return c.json({ ok: true });
+});
+
+adminRoutes.get('/users/:id', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const userId = id(c.req.param('id'));
+  const nowMs = Date.now();
+
+  const user = await fetchAdminUserSummary(db, userId, nowMs);
+  if (!user) {
+    throw new ApiError('未找到该用户账号', 404);
+  }
+
+  const [sessionsRes, passkeysRes, profileRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id, user_id, auth_method, address, device, created_at, last_seen, expires_at
+         FROM user_sessions
+         WHERE user_id = ? AND expires_at > ? AND last_seen > ?
+         ORDER BY last_seen DESC, created_at DESC`,
+      )
+      .bind(userId, nowMs, nowMs - USER_SESSION_IDLE_MS)
+      .all<UserSessionDbRow>(),
+    db
+      .prepare('SELECT * FROM user_passkeys WHERE user_id = ? ORDER BY registered_at DESC')
+      .bind(userId)
+      .all<PasskeyRow>(),
+    db
+      .prepare('SELECT * FROM sandstorm_profiles WHERE user_id = ?')
+      .bind(userId)
+      .first<SandstormProfileDbRow>(),
+  ]);
+
+  const response: AdminUserDetailResponse = {
+    user,
+    sessions: sessionsRes.results.map((r) => mapUserSessionRow(r, ctx.userSessionId)),
+    passkeys: passkeysRes.results.map(mapPasskeyRow),
+    sandstormProfile: profileRow ? mapAdminSandstormProfile(profileRow) : null,
+  };
+  return c.json(response);
+});
+
+adminRoutes.patch('/users/:id', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const userId = id(c.req.param('id'));
+  const body = object(await c.req.json().catch(() => null));
+
+  const target = await db
+    .prepare('SELECT id, role, status, ban_reason, display_name FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{
+      id: string;
+      role: AccountRole;
+      status: AccountStatus;
+      ban_reason: string;
+      display_name: string;
+    }>();
+  if (!target) {
+    throw new ApiError('未找到该用户账号', 404);
+  }
+
+  let nextStatus: AccountStatus = target.status === 'banned' ? 'banned' : 'active';
+  if (body.status !== undefined) {
+    if (body.status !== 'active' && body.status !== 'banned') {
+      throw new ApiError('账号状态必须为 active 或 banned', 400);
+    }
+    nextStatus = body.status;
+  }
+
+  let nextRole: AccountRole = target.role === 'admin' ? 'admin' : 'user';
+  if (body.role !== undefined) {
+    if (body.role !== 'user' && body.role !== 'admin') {
+      throw new ApiError('账号角色必须为 user 或 admin', 400);
+    }
+    nextRole = body.role;
+  }
+
+  let nextBanReason = target.ban_reason || '';
+  if (body.banReason !== undefined) {
+    if (typeof body.banReason !== 'string') {
+      throw new ApiError('封禁原因格式无效', 400);
+    }
+    nextBanReason = cleanUserText(body.banReason, 200);
+  } else if (nextStatus === 'active' && target.status === 'banned') {
+    nextBanReason = '';
+  }
+
+  const nextDisplayName =
+    body.displayName !== undefined
+      ? sanitizeAdminDisplayName(body.displayName)
+      : target.display_name;
+
+  if (nextStatus === 'banned' && ctx.user && target.id === ctx.user.id) {
+    throw new ApiError('不能封禁当前登录的管理员账号', 409);
+  }
+
+  const removingActiveAdmin =
+    target.role === 'admin' &&
+    target.status === 'active' &&
+    (nextStatus === 'banned' || nextRole === 'user');
+
+  if (removingActiveAdmin) {
+    const adminCountRow = await db
+      .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND status = 'active'")
+      .first<{ cnt: number }>();
+    if (Number(adminCountRow?.cnt ?? 0) <= 1) {
+      throw new ApiError('不能封禁或降级最后一位管理员', 409);
+    }
+  }
+
+  const nowMs = Date.now();
+  const statements: D1PreparedStatement[] = [];
+  if (removingActiveAdmin) {
+    statements.push(
+      guard(
+        db,
+        "(SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active' AND id != ?) >= 1",
+        target.id,
+      ),
+    );
+  }
+  statements.push(
+    db
+      .prepare(
+        'UPDATE users SET status = ?, ban_reason = ?, role = ?, display_name = ?, updated_at = ? WHERE id = ?',
+      )
+      .bind(nextStatus, nextBanReason, nextRole, nextDisplayName, nowMs, target.id),
+  );
+  if (nextStatus === 'banned') {
+    statements.push(db.prepare('DELETE FROM user_sessions WHERE user_id = ?').bind(target.id));
+  }
+
+  await commitBatch(db, statements);
+  noteSecurityEvent(ctx, 'policy', '更新用户账号状态或角色');
+
+  const updated = await fetchAdminUserSummary(db, target.id, nowMs);
+  return c.json({ user: updated });
+});
+
+adminRoutes.post('/users/:id/reset-password', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const ctx = c.get('cloudCtx');
+  const userId = id(c.req.param('id'));
+  const body = object(await c.req.json().catch(() => null));
+
+  const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+  if (newPassword.length < 8 || newPassword.length > 256) {
+    throw new ApiError('新密码长度需为 8～256 个字符', 400);
+  }
+
+  const existing = await db
+    .prepare('SELECT id FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ id: string }>();
+  if (!existing) {
+    throw new ApiError('未找到该用户账号', 404);
+  }
+
+  const passwordHash = await hashPasswordRecord(newPassword, costEnv.SESSION_SECRET);
+  const nowMs = Date.now();
+
+  await db.batch([
+    db
+      .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+      .bind(passwordHash, nowMs, userId),
+    db.prepare('DELETE FROM user_sessions WHERE user_id = ?').bind(userId),
+  ]);
+
+  noteSecurityEvent(ctx, 'policy', '管理员重置用户密码');
+  return c.json({ ok: true });
+});
+
+adminRoutes.delete('/users/:id/sessions/:sessionId', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const userId = id(c.req.param('id'));
+  const sessionId = (c.req.param('sessionId') || '').trim();
+  if (!/^[a-f0-9-]{36}$/i.test(sessionId)) {
+    throw new ApiError('无效的会话标识', 400);
+  }
+  if (ctx.userSessionId && sessionId === ctx.userSessionId) {
+    throw new ApiError('不能在此下线当前正在使用的管理员会话', 409);
+  }
+  const res = await db
+    .prepare('DELETE FROM user_sessions WHERE id = ? AND user_id = ?')
+    .bind(sessionId, userId)
+    .run();
+  if (!res.meta.changes) {
+    throw new ApiError('未找到该用户会话', 404);
+  }
+  noteSecurityEvent(ctx, 'policy', '下线指定用户会话');
+  return c.json({ ok: true });
+});
+
+adminRoutes.delete('/users/:id/sessions', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const userId = id(c.req.param('id'));
+  const keepSessionId = ctx.user?.id === userId && ctx.userSessionId ? ctx.userSessionId : '';
+  const res = await db
+    .prepare('DELETE FROM user_sessions WHERE user_id = ? AND id != ?')
+    .bind(userId, keepSessionId)
+    .run();
+  noteSecurityEvent(ctx, 'policy', '清空用户全部其他会话');
+  return c.json({ ok: true, revoked: Number(res.meta.changes ?? 0) });
+});
+
+adminRoutes.get('/comments', async (c) => {
+  const db = c.get('costEnv').DB;
+  const statusParam = (c.req.query('status') || 'all').trim();
+  const limitRaw = Number(c.req.query('limit'));
+  const limit =
+    Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.floor(limitRaw)) : 100;
+
+  const whereSql =
+    statusParam === 'visible' || statusParam === 'hidden' ? 'WHERE c.status = ?' : '';
+  const bindArgs =
+    statusParam === 'visible' || statusParam === 'hidden' ? [statusParam, limit] : [limit];
+
+  const rows = await db
+    .prepare(
+      `SELECT c.id, c.journey_id, c.user_id, c.content, c.status, c.created_at,
+              u.username, u.display_name, u.avatar_preset,
+              j.data AS journey_data
+       FROM journey_comments c
+       LEFT JOIN users u ON u.id = c.user_id
+       LEFT JOIN journeys j ON j.id = c.journey_id
+       ${whereSql}
+       ORDER BY c.created_at DESC, c.rowid DESC
+       LIMIT ?`,
+    )
+    .bind(...bindArgs)
+    .all<AdminCommentDbRow>();
+
+  const comments: Array<JourneyCommentItem & { journeyTitle: string }> = rows.results.map((row) => {
+    let journeyTitle = row.journey_id;
+    if (row.journey_data) {
+      try {
+        const parsed = JSON.parse(row.journey_data) as Partial<Journey>;
+        if (typeof parsed.title === 'string' && parsed.title.trim()) {
+          journeyTitle = parsed.title;
+        }
+      } catch {
+        /* fallback to journey_id */
+      }
+    }
+    return {
+      id: row.id,
+      journeyId: row.journey_id,
+      journeyTitle,
+      userId: row.user_id,
+      username: row.username || 'unknown',
+      displayName: row.display_name || '已注销用户',
+      avatarPreset: isAvatarPreset(row.avatar_preset) ? row.avatar_preset : 'orbit',
+      content: row.content,
+      status: row.status === 'hidden' ? 'hidden' : 'visible',
+      createdAt: row.created_at,
+    };
+  });
+
+  return c.json({ comments });
+});
+
+adminRoutes.patch('/comments/:id', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const commentId = id(c.req.param('id'));
+  const body = object(await c.req.json().catch(() => null));
+  if (body.status !== 'visible' && body.status !== 'hidden') {
+    throw new ApiError('留言状态必须为 visible 或 hidden', 400);
+  }
+  const res = await db
+    .prepare('UPDATE journey_comments SET status = ? WHERE id = ?')
+    .bind(body.status, commentId)
+    .run();
+  if (!res.meta.changes) {
+    throw new ApiError('未找到该旅程留言', 404);
+  }
+  noteSecurityEvent(ctx, 'policy', body.status === 'hidden' ? '隐藏旅程留言' : '恢复旅程留言');
+  return c.json({ ok: true, id: commentId, status: body.status });
+});
+
+adminRoutes.delete('/comments/:id', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const commentId = id(c.req.param('id'));
+  const res = await db.prepare('DELETE FROM journey_comments WHERE id = ?').bind(commentId).run();
+  if (!res.meta.changes) {
+    throw new ApiError('未找到该旅程留言', 404);
+  }
+  noteSecurityEvent(ctx, 'policy', '删除旅程留言');
+  return c.json({ ok: true, id: commentId });
 });

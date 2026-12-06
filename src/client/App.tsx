@@ -10,7 +10,9 @@ import {
 } from 'react';
 import { flushSync } from 'react-dom';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AuthDialog } from './components/AuthDialog';
 import { TopNav } from './components/TopNav';
+import { AuthProvider } from './lib/auth-context';
 import { RouterContext, type RouteState } from './lib/router';
 import HomePage from './features/home/HomePage';
 import {
@@ -24,6 +26,7 @@ const AtlasPage = lazy(() => import('./features/atlas/AtlasPage'));
 const ObservatoryPage = lazy(() => import('./features/observatory/ObservatoryPage'));
 const VaultPage = lazy(() => import('./features/vault/VaultPage'));
 const AdminPage = lazy(() => import('./features/admin/AdminPage'));
+const AccountPage = lazy(() => import('./features/account/AccountPage'));
 const ProjectsPage = lazy(() => import('./features/projects/ProjectsPage'));
 const GalleryPage = lazy(() => import('./features/gallery/GalleryPage'));
 const ToolkitPage = lazy(() => import('./features/toolkit/ToolkitPage'));
@@ -236,6 +239,8 @@ function routeOrder(pathname: string, hash: string): number {
       return 7;
     case '/labs':
       return 8;
+    case '/account':
+      return 8;
     case '/admin':
       return 9;
     default:
@@ -266,6 +271,8 @@ function resolveDocumentTitle(pathname: string): string {
       return '沙暴行动 SANDSTORM · 旅途手记';
     case '/vault':
       return '文件密匣 · 旅途手记';
+    case '/account':
+      return '个人中心 · 旅途手记';
     case '/admin':
       return '整理台 · 旅途手记';
     default:
@@ -306,7 +313,8 @@ export default function App() {
         !event.metaKey &&
         !event.ctrlKey &&
         !event.altKey &&
-        !paletteOpen
+        !paletteOpen &&
+        !document.querySelector('dialog[open]')
       ) {
         const active = document.activeElement;
         const isEditable =
@@ -405,6 +413,7 @@ export default function App() {
           nextState.pathname === '/atlas' ||
           nextState.pathname === '/observatory' ||
           nextState.pathname === '/gallery' ||
+          nextState.pathname === '/account' ||
           nextState.pathname === '/admin') &&
         opts?.replace
       ) {
@@ -506,6 +515,8 @@ export default function App() {
         return <ArenaPage />;
       case '/vault':
         return <VaultPage />;
+      case '/account':
+        return <AccountPage />;
       case '/admin':
         return <AdminPage />;
       default:
@@ -523,37 +534,41 @@ export default function App() {
     route.pathname === '/atlas' ||
     route.pathname === '/observatory' ||
     route.pathname === '/gallery' ||
+    route.pathname === '/account' ||
     route.pathname === '/admin'
       ? route.pathname
       : `${route.pathname}${route.search}`;
 
   return (
-    <RouterContext.Provider value={routerValue}>
-      <a href="#main-content" className="skip-link">
-        跳到正文
-      </a>
-      <div className="min-h-dvh flex flex-col">
-        <TopNav onOpenSearch={openCommandPalette} />
-        <main id="main-content" tabIndex={-1} className="page-transition-shell flex-1">
-          <ErrorBoundary resetKey={routeKey}>
-            <Suspense fallback={<RouteSkeleton />}>
-              <RouteFocusBoundary key={routeKey} intent={navIntent} initialHash={initialHash}>
-                {renderPage()}
-              </RouteFocusBoundary>
+    <AuthProvider>
+      <RouterContext.Provider value={routerValue}>
+        <a href="#main-content" className="skip-link">
+          跳到正文
+        </a>
+        <div className="min-h-dvh flex flex-col">
+          <TopNav onOpenSearch={openCommandPalette} />
+          <main id="main-content" tabIndex={-1} className="page-transition-shell flex-1">
+            <ErrorBoundary resetKey={routeKey}>
+              <Suspense fallback={<RouteSkeleton />}>
+                <RouteFocusBoundary key={routeKey} intent={navIntent} initialHash={initialHash}>
+                  {renderPage()}
+                </RouteFocusBoundary>
+              </Suspense>
+            </ErrorBoundary>
+          </main>
+          {paletteEverOpened && (
+            <Suspense fallback={null}>
+              <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
             </Suspense>
-          </ErrorBoundary>
-        </main>
-        {paletteEverOpened && (
-          <Suspense fallback={null}>
-            <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
-          </Suspense>
-        )}
-        {ambienceMounted && route.pathname !== '/arcade/arena' && (
-          <Suspense fallback={null}>
-            <AmbienceDock />
-          </Suspense>
-        )}
-      </div>
-    </RouterContext.Provider>
+          )}
+          {ambienceMounted && route.pathname !== '/arcade/arena' && (
+            <Suspense fallback={null}>
+              <AmbienceDock />
+            </Suspense>
+          )}
+          <AuthDialog />
+        </div>
+      </RouterContext.Provider>
+    </AuthProvider>
   );
 }

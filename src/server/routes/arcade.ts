@@ -6,9 +6,16 @@ import type {
   ArcadeLeaderboardResponse,
   ArcadeScoreEntry,
   ArcadeSubmitResponse,
+  ArcadeUserBestEntry,
+  ArcadeUserBestsResponse,
 } from '../../shared/types';
 import { id, object } from '../../shared/validators';
-import { countRateLimit, requireCloudAdmin } from '../middleware/security';
+import {
+  countRateLimit,
+  readBoundedJson,
+  requireCloudAdmin,
+  requireCloudUser,
+} from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
 export const arcadeRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
@@ -22,6 +29,14 @@ type ArcadeScoreRow = {
   meta_json: string;
   visitor_id: string;
   created_at: string;
+  user_id?: string | null;
+};
+
+type ArcadeUserBestRow = {
+  game_id: string;
+  best_score: number;
+  duration_ms: number;
+  updated_at: string;
 };
 
 type GameRule = {
@@ -128,6 +143,7 @@ function parseStoredMeta(raw: string): Record<string, string | number | boolean>
 }
 
 function mapScoreRow(row: ArcadeScoreRow, includeVisitorPrefix: boolean): ArcadeScoreEntry {
+  const userId = typeof row.user_id === 'string' && row.user_id.length > 0 ? row.user_id : undefined;
   const entry: ArcadeScoreEntry = {
     id: row.id,
     gameId: row.game_id,
@@ -136,7 +152,11 @@ function mapScoreRow(row: ArcadeScoreRow, includeVisitorPrefix: boolean): Arcade
     durationMs: Number(row.duration_ms),
     meta: parseStoredMeta(row.meta_json),
     createdAt: row.created_at,
+    verified: Boolean(userId),
   };
+  if (userId) {
+    entry.userId = userId;
+  }
   if (includeVisitorPrefix) {
     entry.visitorPrefix = (row.visitor_id || '').slice(0, 8);
   }
@@ -152,7 +172,7 @@ async function fetchGameScores(
   const dir = GAME_RULES[gameId].sortDirection === 'asc' ? 'ASC' : 'DESC';
   const rows = await db
     .prepare(
-      `SELECT id, game_id, player_name, score, duration_ms, meta_json, visitor_id, created_at
+      `SELECT id, game_id, player_name, score, duration_ms, meta_json, visitor_id, created_at, user_id
        FROM arcade_scores
        WHERE game_id = ?
        ORDER BY score ${dir}, created_at ASC, rowid ASC
@@ -161,6 +181,32 @@ async function fetchGameScores(
     .bind(gameId, limit)
     .all<ArcadeScoreRow>();
   return rows.results.map((row) => mapScoreRow(row, includeVisitorPrefix));
+}
+
+async function fetchUserArcadeBests(
+  db: D1Database,
+  userId: string,
+): Promise<Partial<Record<ArcadeGameId, ArcadeUserBestEntry>>> {
+  const rows = await db
+    .prepare(
+      `SELECT game_id, best_score, duration_ms, updated_at
+       FROM arcade_user_bests
+       WHERE user_id = ?`,
+    )
+    .bind(userId)
+    .all<ArcadeUserBestRow>();
+  const bests: Partial<Record<ArcadeGameId, ArcadeUserBestEntry>> = {};
+  for (const row of rows.results) {
+    if (!Object.prototype.hasOwnProperty.call(GAME_RULES, row.game_id)) continue;
+    const gameId = row.game_id as ArcadeGameId;
+    bests[gameId] = {
+      gameId,
+      bestScore: Number(row.best_score),
+      durationMs: Number(row.duration_ms),
+      updatedAt: row.updated_at,
+    };
+  }
+  return bests;
 }
 
 arcadeRoutes.get('/api/arcade/scores', async (c) => {
@@ -188,6 +234,7 @@ arcadeRoutes.get('/api/arcade/scores', async (c) => {
 arcadeRoutes.post('/api/arcade/scores', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
 
   const contentType = c.req.header('content-type') || '';
   if (!contentType.toLowerCase().includes('application/json')) {
@@ -207,7 +254,8 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
 
   const gameId = parseGameId(body.gameId);
   const rule = GAME_RULES[gameId];
-  const playerName = sanitizePlayerName(body.playerName);
+  // Enforce authenticated account callsign; ignore client-supplied playerName
+  const playerName = sanitizePlayerName(user.displayName || user.username.slice(0, 16));
 
   if (
     typeof body.score !== 'number' ||
@@ -241,13 +289,22 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
   const metaJson = JSON.stringify(meta);
   const entryId = `as_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const createdAt = new Date().toISOString();
+  const cmp = rule.sortDirection === 'asc' ? '<' : '>';
 
-  await costEnv.DB.prepare(
-    `INSERT INTO arcade_scores (id, game_id, player_name, score, duration_ms, meta_json, visitor_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(entryId, gameId, playerName, score, durationMs, metaJson, ctx.visitorId, createdAt)
-    .run();
+  await costEnv.DB.batch([
+    costEnv.DB.prepare(
+      `INSERT INTO arcade_scores (id, game_id, player_name, score, duration_ms, meta_json, visitor_id, created_at, user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(entryId, gameId, playerName, score, durationMs, metaJson, ctx.visitorId, createdAt, user.id),
+    costEnv.DB.prepare(
+      `INSERT INTO arcade_user_bests (user_id, game_id, best_score, duration_ms, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, game_id) DO UPDATE SET
+         best_score = CASE WHEN excluded.best_score ${cmp} arcade_user_bests.best_score THEN excluded.best_score ELSE arcade_user_bests.best_score END,
+         duration_ms = CASE WHEN excluded.best_score ${cmp} arcade_user_bests.best_score THEN excluded.duration_ms ELSE arcade_user_bests.duration_ms END,
+         updated_at = CASE WHEN excluded.best_score ${cmp} arcade_user_bests.best_score THEN excluded.updated_at ELSE arcade_user_bests.updated_at END`,
+    ).bind(user.id, gameId, score, durationMs, createdAt),
+  ]);
 
   const dir = rule.sortDirection === 'asc' ? 'ASC' : 'DESC';
   const orderedIds = await costEnv.DB.prepare(
@@ -284,6 +341,8 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
     durationMs,
     meta,
     createdAt,
+    userId: user.id,
+    verified: true,
   };
 
   const response: ArcadeSubmitResponse = {
@@ -293,6 +352,62 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
     leaderboard,
   };
   return c.json(response, 201);
+});
+
+arcadeRoutes.get('/api/arcade/bests', async (c) => {
+  const user = requireCloudUser(c.get('cloudCtx'));
+  const db = c.get('costEnv').DB;
+  const bests = await fetchUserArcadeBests(db, user.id);
+  const response: ArcadeUserBestsResponse = { bests };
+  return c.json(response);
+});
+
+arcadeRoutes.post('/api/arcade/bests/merge', async (c) => {
+  const costEnv = c.get('costEnv');
+  const user = requireCloudUser(c.get('cloudCtx'));
+  const body = await readBoundedJson(c.req.raw, 8192);
+  const rawBests = object(body.bests);
+
+  const entries = Object.entries(rawBests);
+  if (entries.length > 32) {
+    throw new ApiError('街机最佳纪录字段过多', 400);
+  }
+
+  const nowIso = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [];
+
+  for (const [rawGameId, rawScore] of entries) {
+    const gameId = parseGameId(rawGameId);
+    const rule = GAME_RULES[gameId];
+    if (
+      typeof rawScore !== 'number' ||
+      !Number.isInteger(rawScore) ||
+      rawScore < rule.minScore ||
+      rawScore > rule.maxScore
+    ) {
+      throw new ApiError(`游戏「${gameId}」成绩数值超出允许范围（${rule.minScore}～${rule.maxScore}）`, 400);
+    }
+    const cmp = rule.sortDirection === 'asc' ? '<' : '>';
+    const durationMs = rule.sortDirection === 'asc' ? rawScore : 0;
+    stmts.push(
+      costEnv.DB.prepare(
+        `INSERT INTO arcade_user_bests (user_id, game_id, best_score, duration_ms, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, game_id) DO UPDATE SET
+           best_score = CASE WHEN excluded.best_score ${cmp} arcade_user_bests.best_score THEN excluded.best_score ELSE arcade_user_bests.best_score END,
+           duration_ms = CASE WHEN excluded.best_score ${cmp} arcade_user_bests.best_score THEN excluded.duration_ms ELSE arcade_user_bests.duration_ms END,
+           updated_at = CASE WHEN excluded.best_score ${cmp} arcade_user_bests.best_score THEN excluded.updated_at ELSE arcade_user_bests.updated_at END`,
+      ).bind(user.id, gameId, rawScore, durationMs, nowIso),
+    );
+  }
+
+  if (stmts.length > 0) {
+    await costEnv.DB.batch(stmts);
+  }
+
+  const bests = await fetchUserArcadeBests(costEnv.DB, user.id);
+  const response: ArcadeUserBestsResponse = { bests };
+  return c.json(response);
 });
 
 arcadeRoutes.get('/api/admin/arcade/scores', async (c) => {

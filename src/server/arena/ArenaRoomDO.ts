@@ -41,6 +41,9 @@ type RoomMeta = {
   code: string;
   name: string;
   hostName: string;
+  hostUserId: string;
+  hostRankId: string;
+  hostAvatar: string;
   mode: ArenaGameMode;
   mapId: ArenaMapId;
   isPublic: boolean;
@@ -59,6 +62,9 @@ type SandstormSocketAttachment = {
   role: 'pending' | 'host' | 'guest' | 'spec';
   name: string;
   visitorId: string;
+  userId: string;
+  rankId: string;
+  avatarPreset: string;
   connectedAt: number;
   reconnectToken?: string;
 };
@@ -67,6 +73,9 @@ type InitRoomPayload = {
   code: string;
   name: string;
   hostName: string;
+  hostUserId?: string;
+  hostRankId?: string;
+  hostAvatar?: string;
   mode: ArenaGameMode;
   mapId?: ArenaMapId;
   isPublic: boolean;
@@ -200,6 +209,7 @@ export async function insertArenaMatchAndPrune(
   db: D1Database,
   record: ArenaMatchRecord,
   visitorId: string,
+  userId = '',
 ): Promise<void> {
   await ensureSchema(db);
   await db.batch([
@@ -208,8 +218,8 @@ export async function insertArenaMatchAndPrune(
         `INSERT OR REPLACE INTO arena_matches (
            id, room_code, source, mode, map_id, winner_team, score_red, score_blue,
            mvp_name, mvp_kills, mvp_deaths, mvp_headshots, duration_ms,
-           player_count, bot_count, players_json, visitor_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           player_count, bot_count, players_json, visitor_id, created_at, user_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         record.id,
@@ -230,6 +240,7 @@ export async function insertArenaMatchAndPrune(
         JSON.stringify(record.players),
         visitorId,
         record.createdAt,
+        userId,
       ),
     db
       .prepare(
@@ -293,6 +304,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         code TEXT NOT NULL,
         name TEXT NOT NULL,
         host_name TEXT NOT NULL,
+        host_user_id TEXT NOT NULL DEFAULT '',
+        host_rank_id TEXT NOT NULL DEFAULT 'private',
+        host_avatar TEXT NOT NULL DEFAULT 'orbit',
         mode TEXT NOT NULL,
         map_id TEXT NOT NULL DEFAULT 'dust',
         is_public INTEGER NOT NULL,
@@ -322,7 +336,18 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         token TEXT PRIMARY KEY,
         pid INTEGER NOT NULL,
         name TEXT NOT NULL,
+        user_id TEXT NOT NULL DEFAULT '',
+        rank_id TEXT NOT NULL DEFAULT 'private',
+        avatar_preset TEXT NOT NULL DEFAULT 'orbit',
         expires_at INTEGER NOT NULL
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS sandstorm_participants (
+        pid INTEGER PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        rank_id TEXT NOT NULL
       )
     `);
 
@@ -335,6 +360,43 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     if (!metaCols.has('map_id')) {
       this.ctx.storage.sql.exec(
         "ALTER TABLE room_meta ADD COLUMN map_id TEXT NOT NULL DEFAULT 'dust'",
+      );
+    }
+    if (!metaCols.has('host_user_id')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE room_meta ADD COLUMN host_user_id TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!metaCols.has('host_rank_id')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE room_meta ADD COLUMN host_rank_id TEXT NOT NULL DEFAULT 'private'",
+      );
+    }
+    if (!metaCols.has('host_avatar')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE room_meta ADD COLUMN host_avatar TEXT NOT NULL DEFAULT 'orbit'",
+      );
+    }
+
+    const reconnectCols = new Set(
+      this.ctx.storage.sql
+        .exec<{ name: string }>('PRAGMA table_info(sandstorm_reconnect)')
+        .toArray()
+        .map((col) => col.name),
+    );
+    if (!reconnectCols.has('user_id')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sandstorm_reconnect ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!reconnectCols.has('rank_id')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sandstorm_reconnect ADD COLUMN rank_id TEXT NOT NULL DEFAULT 'private'",
+      );
+    }
+    if (!reconnectCols.has('avatar_preset')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sandstorm_reconnect ADD COLUMN avatar_preset TEXT NOT NULL DEFAULT 'orbit'",
       );
     }
 
@@ -403,13 +465,24 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect WHERE expires_at <= ?', nowMs);
   }
 
-  private saveReconnectSlot(token: string, pid: number, name: string, expiresAt: number): void {
+  private saveReconnectSlot(
+    token: string,
+    pid: number,
+    name: string,
+    expiresAt: number,
+    userId = '',
+    rankId = 'private',
+    avatarPreset = 'orbit',
+  ): void {
     this.pruneExpiredReconnectSlots(Date.now());
     this.ctx.storage.sql.exec(
-      'INSERT OR REPLACE INTO sandstorm_reconnect (token, pid, name, expires_at) VALUES (?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO sandstorm_reconnect (token, pid, name, user_id, rank_id, avatar_preset, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
       token,
       pid,
       name,
+      userId,
+      rankId,
+      avatarPreset,
       expiresAt,
     );
   }
@@ -417,23 +490,74 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private consumeReconnectSlot(
     token: string,
     nowMs = Date.now(),
-  ): { pid: number; name: string; expiresAt: number } | null {
+    expectedUserId = '',
+  ): { pid: number; name: string; userId: string; rankId: string; avatarPreset: string; expiresAt: number } | null {
     this.pruneExpiredReconnectSlots(nowMs);
     const rows = this.ctx.storage.sql
-      .exec<{ pid: number; name: string; expires_at: number }>(
-        'SELECT pid, name, expires_at FROM sandstorm_reconnect WHERE token = ? AND expires_at > ?',
+      .exec<{
+        pid: number;
+        name: string;
+        user_id?: string;
+        rank_id?: string;
+        avatar_preset?: string;
+        expires_at: number;
+      }>(
+        'SELECT pid, name, user_id, rank_id, avatar_preset, expires_at FROM sandstorm_reconnect WHERE token = ? AND expires_at > ?',
         token,
         nowMs,
       )
       .toArray();
     const row = rows[0];
     if (!row) return null;
+    const slotUserId = typeof row.user_id === 'string' ? row.user_id : '';
+    if ((slotUserId || expectedUserId) && slotUserId !== expectedUserId) {
+      return null;
+    }
     this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect WHERE token = ?', token);
     return {
       pid: Number(row.pid),
       name: row.name,
+      userId: slotUserId,
+      rankId: typeof row.rank_id === 'string' && row.rank_id ? row.rank_id : 'private',
+      avatarPreset:
+        typeof row.avatar_preset === 'string' && row.avatar_preset ? row.avatar_preset : 'orbit',
       expiresAt: Number(row.expires_at),
     };
+  }
+
+  private recordSandstormParticipant(
+    pid: number,
+    userId: string,
+    displayName: string,
+    rankId: string,
+  ): void {
+    if (!userId) return;
+    this.ctx.storage.sql.exec(
+      'INSERT OR REPLACE INTO sandstorm_participants (pid, user_id, display_name, rank_id) VALUES (?, ?, ?, ?)',
+      pid,
+      userId,
+      displayName,
+      rankId || 'private',
+    );
+  }
+
+  private listSandstormParticipants(): Array<{
+    pid: number;
+    userId: string;
+    displayName: string;
+    rankId: string;
+  }> {
+    return this.ctx.storage.sql
+      .exec<{ pid: number; user_id: string; display_name: string; rank_id: string }>(
+        "SELECT pid, user_id, display_name, rank_id FROM sandstorm_participants WHERE user_id != '' ORDER BY pid ASC",
+      )
+      .toArray()
+      .map((r) => ({
+        pid: Number(r.pid),
+        userId: r.user_id,
+        displayName: r.display_name,
+        rankId: r.rank_id || 'private',
+      }));
   }
 
   private ensureTurnToken(): string {
@@ -450,6 +574,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         code: string;
         name: string;
         host_name: string;
+        host_user_id?: string;
+        host_rank_id?: string;
+        host_avatar?: string;
         mode: string;
         map_id?: string;
         is_public: number;
@@ -479,6 +606,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       code: row.code,
       name: row.name,
       hostName: row.host_name,
+      hostUserId: typeof row.host_user_id === 'string' ? row.host_user_id : '',
+      hostRankId: typeof row.host_rank_id === 'string' && row.host_rank_id ? row.host_rank_id : 'private',
+      hostAvatar: typeof row.host_avatar === 'string' && row.host_avatar ? row.host_avatar : 'orbit',
       mode: normalizeArenaMode(row.mode),
       mapId: normalizeArenaMapId(row.map_id),
       isPublic: Number(row.is_public) === 1,
@@ -528,12 +658,15 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     if (!this.meta) return;
     this.ctx.storage.sql.exec(
       `INSERT OR REPLACE INTO room_meta (
-         id, code, name, host_name, mode, map_id, is_public, max_humans, bot_count,
+         id, code, name, host_name, host_user_id, host_rank_id, host_avatar, mode, map_id, is_public, max_humans, bot_count,
          bot_difficulty, rounds_to_win, target_kills, created_at, expires_at
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       this.meta.code,
       this.meta.name,
       this.meta.hostName,
+      this.meta.hostUserId || '',
+      this.meta.hostRankId || 'private',
+      this.meta.hostAvatar || 'orbit',
       this.meta.mode,
       this.meta.mapId,
       this.meta.isPublic ? 1 : 0,
@@ -789,6 +922,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.ctx.storage.sql.exec('DELETE FROM room_meta');
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_state');
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect');
+      this.ctx.storage.sql.exec('DELETE FROM sandstorm_participants');
       await this.ctx.storage.deleteAlarm();
     } catch {
       /* Ignore cleanup error */
@@ -870,6 +1004,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         code: payload.code.toUpperCase(),
         name: sanitizeRoomName(payload.name),
         hostName: sanitizeArenaPlayerName(payload.hostName),
+        hostUserId: typeof payload.hostUserId === 'string' ? payload.hostUserId.trim().slice(0, 64) : '',
+        hostRankId: typeof payload.hostRankId === 'string' && payload.hostRankId ? payload.hostRankId.trim().slice(0, 32) : 'private',
+        hostAvatar: typeof payload.hostAvatar === 'string' && payload.hostAvatar ? payload.hostAvatar.trim().slice(0, 24) : 'orbit',
         mode: normalizeArenaMode(payload.mode),
         mapId: normalizeArenaMapId(payload.mapId),
         isPublic: Boolean(payload.isPublic),
@@ -905,6 +1042,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.turnToken,
       );
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect');
+      this.ctx.storage.sql.exec('DELETE FROM sandstorm_participants');
       // Idle reclaim if creator never joins within 90s; refreshed on WS connect
       await this.ctx.storage.setAlarm(Math.min(expiresAt, now + EMPTY_ROOM_IDLE_MS));
       await this.syncSandstormLobbyToD1();
@@ -965,7 +1103,12 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
       this.lastArchiveAt = now;
       this.saveSandstormStateToSqlite();
-      return Response.json({ ok: true });
+      const participants = this.listSandstormParticipants();
+      return Response.json({
+        ok: true,
+        hostUserId: this.meta.hostUserId || '',
+        participants,
+      });
     }
 
     if (request.method === 'POST' && url.pathname === '/destroy') {
@@ -1029,12 +1172,23 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       const server = pair[1];
       this.ctx.acceptWebSocket(server, ['sandstorm']);
 
+      const userId = (request.headers.get('x-arena-user-id') || '').trim().slice(0, 64);
+      const trustedDisplayName = request.headers.get('x-arena-display-name') || '';
+      const rankId = (request.headers.get('x-arena-rank-id') || 'private').trim().slice(0, 32) || 'private';
+      const avatarPreset = (request.headers.get('x-arena-avatar') || 'orbit').trim().slice(0, 24) || 'orbit';
+      const resolvedName = trustedDisplayName
+        ? sanitizeArenaPlayerName(trustedDisplayName, '火星特勤')
+        : sanitizeArenaPlayerName(url.searchParams.get('name'), '玩家');
+
       const attachment: SandstormSocketAttachment = {
         kind: 'sandstorm',
         pid,
         role: 'pending',
-        name: sanitizeArenaPlayerName(url.searchParams.get('name'), '玩家'),
+        name: resolvedName,
         visitorId: request.headers.get('x-arena-visitor-id') || '',
+        userId,
+        rankId,
+        avatarPreset,
         connectedAt: now,
       };
       this.setSocketAttachment(server, attachment);
@@ -1157,7 +1311,13 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         return;
       }
 
-      const name = sanitizeArenaPlayerName(parsed.name, '玩家');
+      // ALWAYS use server-verified displayName when authenticated; never let client parsed.name override it
+      const name = att.userId
+        ? sanitizeArenaPlayerName(att.name, '火星特勤')
+        : att.name && att.name !== '玩家'
+          ? att.name
+          : sanitizeArenaPlayerName(parsed.name, '玩家');
+      const verified = Boolean(att.userId);
       const peers = this.getOpenSandstormSockets();
       const nowMs = Date.now();
       this.pruneExpiredReconnectSlots(nowMs);
@@ -1198,12 +1358,48 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           role: 'spec',
           host: hostAtt ? hostAtt.name : null,
           code: this.meta.code,
+          userId: att.userId,
+          rankId: att.rankId,
+          avatarPreset: att.avatarPreset,
+          verified,
         });
         if (hostWs) {
-          this.sendSandstormSys(hostWs, { t: 'spec_join', id: att.pid, name });
+          this.sendSandstormSys(hostWs, {
+            t: 'spec_join',
+            id: att.pid,
+            name,
+            userId: att.userId,
+            rankId: att.rankId,
+            avatarPreset: att.avatarPreset,
+            verified,
+          });
         }
         await this.ctx.storage.setAlarm(this.meta.expiresAt);
         return;
+      }
+
+      if (att.userId) {
+        for (const peerWs of peers) {
+          if (peerWs === ws) continue;
+          const peerAtt = this.readAttachment(peerWs);
+          if (!peerAtt) continue;
+          if (
+            (peerAtt.role === 'host' || peerAtt.role === 'guest') &&
+            peerAtt.userId === att.userId
+          ) {
+            this.sendSandstormSys(ws, {
+              t: 'error',
+              code: 'duplicate_user',
+              msg: '该账号已在当前房间中，请勿重复连接',
+            });
+            try {
+              ws.close(1008, 'duplicate_user');
+            } catch {
+              /* ignore */
+            }
+            return;
+          }
+        }
       }
 
       if (parsed.role === 'host') {
@@ -1239,7 +1435,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         const nextAtt: SandstormSocketAttachment = { ...att, role: 'host', name };
         this.setSocketAttachment(ws, nextAtt);
         this.meta.hostName = name;
+        this.meta.hostUserId = att.userId;
+        this.meta.hostRankId = att.rankId;
+        this.meta.hostAvatar = att.avatarPreset;
         this.saveMetaToSqlite();
+        this.recordSandstormParticipant(att.pid, att.userId, name, att.rankId);
 
         let tokensDirty = false;
         if (!this.archiveToken) {
@@ -1261,14 +1461,50 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           code: this.meta.code,
           archiveToken: this.archiveToken,
           turnToken: this.turnToken,
+          userId: att.userId,
+          rankId: att.rankId,
+          avatarPreset: att.avatarPreset,
+          verified,
         });
         for (const g of guests) {
-          this.sendSandstormSys(ws, { t: 'join', id: g.att.pid, name: g.att.name });
-          this.sendSandstormSys(g.ws, { t: 'hostup', name, hostId: att.pid });
+          this.sendSandstormSys(ws, {
+            t: 'join',
+            id: g.att.pid,
+            name: g.att.name,
+            userId: g.att.userId,
+            rankId: g.att.rankId,
+            avatarPreset: g.att.avatarPreset,
+            verified: Boolean(g.att.userId),
+          });
+          this.sendSandstormSys(g.ws, {
+            t: 'hostup',
+            name,
+            hostId: att.pid,
+            hostUserId: att.userId,
+            hostRankId: att.rankId,
+            hostAvatar: att.avatarPreset,
+            verified,
+          });
         }
         for (const s of specs) {
-          this.sendSandstormSys(ws, { t: 'spec_join', id: s.att.pid, name: s.att.name });
-          this.sendSandstormSys(s.ws, { t: 'hostup', name, hostId: att.pid });
+          this.sendSandstormSys(ws, {
+            t: 'spec_join',
+            id: s.att.pid,
+            name: s.att.name,
+            userId: s.att.userId,
+            rankId: s.att.rankId,
+            avatarPreset: s.att.avatarPreset,
+            verified: Boolean(s.att.userId),
+          });
+          this.sendSandstormSys(s.ws, {
+            t: 'hostup',
+            name,
+            hostId: att.pid,
+            hostUserId: att.userId,
+            hostRankId: att.rankId,
+            hostAvatar: att.avatarPreset,
+            verified,
+          });
         }
         await this.ctx.storage.setAlarm(this.meta.expiresAt);
         await this.syncSandstormLobbyToD1();
@@ -1307,7 +1543,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       let effectivePid = att.pid;
       let rejoined = false;
       if (suppliedToken) {
-        const graceSlot = this.consumeReconnectSlot(suppliedToken, nowMs);
+        const graceSlot = this.consumeReconnectSlot(suppliedToken, nowMs, att.userId);
         if (graceSlot) {
           const pidInUse =
             this.guestsByPid.has(graceSlot.pid) ||
@@ -1330,6 +1566,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         reconnectToken,
       };
       this.setSocketAttachment(ws, nextAtt);
+      this.recordSandstormParticipant(effectivePid, att.userId, name, att.rankId);
 
       this.sendSandstormSys(ws, {
         t: 'welcome',
@@ -1340,12 +1577,20 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         reconnectToken,
         turnToken,
         rejoined,
+        userId: att.userId,
+        rankId: att.rankId,
+        avatarPreset: att.avatarPreset,
+        verified,
       });
       if (hostWs) {
         this.sendSandstormSys(hostWs, {
           t: rejoined ? 'rejoin' : 'join',
           id: effectivePid,
           name,
+          userId: att.userId,
+          rankId: att.rankId,
+          avatarPreset: att.avatarPreset,
+          verified,
         });
       }
       await this.ctx.storage.setAlarm(this.meta.expiresAt);
@@ -1642,6 +1887,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
         this.setSocketAttachment(nextHost.ws, { ...nextHost.att, role: 'host' });
         this.meta.hostName = nextHost.att.name;
+        this.meta.hostUserId = nextHost.att.userId;
+        this.meta.hostRankId = nextHost.att.rankId;
+        this.meta.hostAvatar = nextHost.att.avatarPreset;
         this.saveMetaToSqlite();
 
         this.archiveToken = crypto.randomUUID().replace(/-/g, '');
@@ -1658,7 +1906,18 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           archiveToken: this.archiveToken,
           turnToken: this.turnToken,
           wasLive,
-          peers: otherGuests.map((g) => ({ id: g.att.pid, name: g.att.name })),
+          userId: nextHost.att.userId,
+          rankId: nextHost.att.rankId,
+          avatarPreset: nextHost.att.avatarPreset,
+          verified: Boolean(nextHost.att.userId),
+          peers: otherGuests.map((g) => ({
+            id: g.att.pid,
+            name: g.att.name,
+            userId: g.att.userId,
+            rankId: g.att.rankId,
+            avatarPreset: g.att.avatarPreset,
+            verified: Boolean(g.att.userId),
+          })),
         });
 
         for (const s of remainingSpecs) {
@@ -1666,6 +1925,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             t: 'spec_join',
             id: s.att.pid,
             name: s.att.name,
+            userId: s.att.userId,
+            rankId: s.att.rankId,
+            avatarPreset: s.att.avatarPreset,
+            verified: Boolean(s.att.userId),
           });
         }
 
@@ -1674,6 +1937,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             t: 'hostup',
             name: nextHost.att.name,
             hostId: nextHost.att.pid,
+            hostUserId: nextHost.att.userId,
+            hostRankId: nextHost.att.rankId,
+            hostAvatar: nextHost.att.avatarPreset,
+            verified: Boolean(nextHost.att.userId),
           });
         }
         for (const s of remainingSpecs) {
@@ -1681,6 +1948,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             t: 'hostup',
             name: nextHost.att.name,
             hostId: nextHost.att.pid,
+            hostUserId: nextHost.att.userId,
+            hostRankId: nextHost.att.rankId,
+            hostAvatar: nextHost.att.avatarPreset,
+            verified: Boolean(nextHost.att.userId),
           });
         }
       }
@@ -1692,6 +1963,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           att.pid,
           att.name,
           Date.now() + RECONNECT_GRACE_MS,
+          att.userId,
+          att.rankId,
+          att.avatarPreset,
         );
       }
       for (const peerWs of remaining) {

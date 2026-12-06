@@ -9,6 +9,7 @@ import {
   finishCloudResponse,
   isHttpsRequest,
 } from './middleware/security';
+import { accountRoutes } from './routes/account';
 import { adminRoutes } from './routes/admin';
 import { arcadeRoutes } from './routes/arcade';
 import { arenaRoutes } from './routes/arena';
@@ -17,6 +18,8 @@ import { authRoutes } from './routes/auth';
 import { clipboardRoutes } from './routes/clipboard';
 import { cloudflareRoutes } from './routes/cloudflare';
 import { projectsRoutes } from './routes/projects';
+import { sandstormRoutes } from './routes/sandstorm';
+import { userFeaturesRoutes } from './routes/user-features';
 import { vaultRoutes } from './routes/vault';
 import type { AppBindings, AppVariables } from './types';
 
@@ -24,21 +27,40 @@ export { ArenaRoomDO } from './arena/ArenaRoomDO';
 
 const app = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
-const CSP_POLICY = [
+const BASE_CSP_DIRECTIVES = [
   "default-src 'self'",
   "base-uri 'self'",
   "object-src 'none'",
   "frame-ancestors 'self'",
   "form-action 'self'",
-  "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='",
   "style-src 'self' 'unsafe-inline'",
   "worker-src 'self' blob:",
   "img-src 'self' data: blob: https://*.tianditu.gov.cn",
   "font-src 'self'",
-  "connect-src 'self' https://*.tianditu.gov.cn",
-].join('; ');
+];
 
-function applySecurityHeaders(response: Response, request: Request): Response {
+function buildCspPolicy(env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>): string {
+  const hasTurnstile = Boolean(env?.TURNSTILE_SITE_KEY?.trim());
+  const directives = [
+    ...BASE_CSP_DIRECTIVES,
+    hasTurnstile
+      ? "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4=' https://challenges.cloudflare.com"
+      : "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='",
+    hasTurnstile
+      ? "connect-src 'self' https://*.tianditu.gov.cn https://challenges.cloudflare.com"
+      : "connect-src 'self' https://*.tianditu.gov.cn",
+  ];
+  if (hasTurnstile) {
+    directives.push("frame-src 'self' https://challenges.cloudflare.com");
+  }
+  return directives.join('; ');
+}
+
+function applySecurityHeaders(
+  response: Response,
+  request: Request,
+  env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>,
+): Response {
   if (response.status === 101) {
     return response;
   }
@@ -62,7 +84,7 @@ function applySecurityHeaders(response: Response, request: Request): Response {
     'camera=(), microphone=(), payment=(), usb=(), geolocation=(self)',
   );
   if (!headers.has('Content-Security-Policy')) {
-    headers.set('Content-Security-Policy', CSP_POLICY);
+    headers.set('Content-Security-Policy', buildCspPolicy(env));
   }
   if (isHttpsRequest(request)) {
     headers.set('Strict-Transport-Security', 'max-age=15552000');
@@ -98,6 +120,7 @@ app.use('*', async (c, next) => {
     return applySecurityHeaders(
       new Response(null, { status: 308, headers: { Location: url.toString() } }),
       c.req.raw,
+      c.env,
     );
   }
 
@@ -105,9 +128,9 @@ app.use('*', async (c, next) => {
   if (path !== '/__setup' && !path.startsWith('/api/')) {
     if (c.env.ASSETS) {
       const assetRes = await c.env.ASSETS.fetch(c.req.raw);
-      return applySecurityHeaders(assetRes, c.req.raw);
+      return applySecurityHeaders(assetRes, c.req.raw, c.env);
     }
-    return applySecurityHeaders(c.json({ error: 'Not Found' }, 404), c.req.raw);
+    return applySecurityHeaders(c.json({ error: 'Not Found' }, 404), c.req.raw, c.env);
   }
 
   await ensureSchema(c.env.DB);
@@ -118,7 +141,9 @@ app.use('*', async (c, next) => {
     path === '/api/security/auth' ||
     path.startsWith('/api/security') ||
     path.startsWith('/api/admin/') ||
-    path.startsWith('/api/vault/shares');
+    path.startsWith('/api/vault/shares') ||
+    path === '/api/account/me' ||
+    path === '/api/account/login';
   const isCfStatusPoll =
     c.req.method === 'GET' &&
     path === '/api/admin/cloudflare/status' &&
@@ -141,7 +166,7 @@ app.use('*', async (c, next) => {
       c.res,
       getWaitUntil(c),
     );
-    c.res = applySecurityHeaders(finishedSetup, c.req.raw);
+    c.res = applySecurityHeaders(finishedSetup, c.req.raw, costEnv);
     return;
   }
 
@@ -152,13 +177,16 @@ app.use('*', async (c, next) => {
   await next();
 
   const finished = await finishCloudResponse(c.req.raw, costEnv, ctx, c.res, getWaitUntil(c));
-  c.res = applySecurityHeaders(finished, c.req.raw);
+  c.res = applySecurityHeaders(finished, c.req.raw, costEnv);
 });
 
 app.route('/', authRoutes);
+app.route('/', accountRoutes);
 app.route('/', projectsRoutes);
 app.route('/', arcadeRoutes);
 app.route('/', arenaRoutes);
+app.route('/', sandstormRoutes);
+app.route('/', userFeaturesRoutes);
 app.route('/api/admin/cloudflare', cloudflareRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/', atlasRoutes);
@@ -185,7 +213,7 @@ app.onError(async (error, c) => {
       response = Response.json({ error: '云端服务额度或存储暂不可用，请稍后重试' }, { status: 503 });
     }
   }
-  return applySecurityHeaders(response, c.req.raw);
+  return applySecurityHeaders(response, c.req.raw, costEnv ?? c.env);
 });
 
 export default app;

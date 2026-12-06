@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   Check,
   Clock,
+  Cloud,
   Copy,
   Download,
   Flame,
   KeyRound,
   Link2,
+  LogIn,
+  RefreshCw,
   Send,
   ShieldAlert,
   Trash2,
@@ -17,12 +20,23 @@ import type {
   ClipboardCreateResponse,
 } from '../../../../shared/types';
 import { apiJson } from '../../../lib/api';
+import { useAuth } from '../../../lib/auth-context';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../../lib/pointer-fx';
 import { readSessionDraft, writeSessionDraft } from '../shared/draft-store';
 import { qrToSvgPath } from '../../../lib/qr-svg';
 import { useRouter } from '../../../lib/router';
 
 type Mode = 'send' | 'claim';
+
+type MyClipboardDropSummary = {
+  code: string;
+  byteSize: number;
+  burnAfterRead: boolean;
+  views: number;
+  maxViews: number;
+  expiresAt: string;
+  createdAt: string;
+};
 
 const MAX_BYTES = 32_768;
 const CODE_RE = /^[A-Za-z0-9]{6}$/;
@@ -82,6 +96,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
 
 export default function ClipboardDropTool() {
   const { search } = useRouter();
+  const { user, openAuthDialog } = useAuth();
 
   const [mode, setMode] = useState<Mode>(() => {
     const params = new URLSearchParams(search);
@@ -119,6 +134,12 @@ export default function ClipboardDropTool() {
   const [claimError, setClaimError] = useState('');
   const [claimedSlip, setClaimedSlip] = useState<ClipboardClaimResponse | null>(null);
 
+  // Account cloud drops state
+  const [myDrops, setMyDrops] = useState<MyClipboardDropSummary[]>([]);
+  const [myDropsLoading, setMyDropsLoading] = useState(false);
+  const [myDropsError, setMyDropsError] = useState('');
+  const [destroyingMineCode, setDestroyingMineCode] = useState<string | null>(null);
+
   // Copy feedback + live countdown tick
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -141,10 +162,34 @@ export default function ClipboardDropTool() {
   }, []);
 
   useEffect(() => {
-    if (!createdSlip && !claimedSlip) return;
+    if (!createdSlip && !claimedSlip && myDrops.length === 0) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [createdSlip, claimedSlip]);
+  }, [createdSlip, claimedSlip, myDrops.length]);
+
+  const loadMyDrops = useCallback(async () => {
+    if (!user?.id) {
+      setMyDrops([]);
+      setMyDropsError('');
+      return;
+    }
+    setMyDropsLoading(true);
+    setMyDropsError('');
+    try {
+      const res = await apiJson<{ drops: MyClipboardDropSummary[] }>('/api/clipboard/mine', {
+        cache: 'no-store',
+      });
+      setMyDrops(Array.isArray(res.drops) ? res.drops : []);
+    } catch (err) {
+      setMyDropsError(err instanceof Error ? err.message : '加载我的云端闪传失败');
+    } finally {
+      setMyDropsLoading(false);
+    }
+  }, [user?.id]);
+
+  useEffect(() => {
+    void loadMyDrops();
+  }, [loadMyDrops]);
 
   const triggerCopied = useCallback((key: string) => {
     setCopiedKey(key);
@@ -162,32 +207,38 @@ export default function ClipboardDropTool() {
     [triggerCopied],
   );
 
-  const claimClipboard = useCallback(async (rawInput: string) => {
-    const normalized = rawInput.trim().toUpperCase();
-    if (!CODE_RE.test(normalized)) {
-      setClaimError('请输入完整的 6 位字母或数字闪传口令。');
-      return;
-    }
+  const claimClipboard = useCallback(
+    async (rawInput: string) => {
+      const normalized = rawInput.trim().toUpperCase();
+      if (!CODE_RE.test(normalized)) {
+        setClaimError('请输入完整的 6 位字母或数字闪传口令。');
+        return;
+      }
 
-    setClaiming(true);
-    setClaimError('');
-    try {
-      const data = await apiJson<ClipboardClaimResponse>(
-        `/api/clipboard/${encodeURIComponent(normalized)}`,
-        {
-          method: 'GET',
-          cache: 'no-store',
-        },
-      );
-      setClaimedSlip(data);
-      setNowMs(Date.now());
-    } catch (err) {
-      setClaimedSlip(null);
-      setClaimError(err instanceof Error ? err.message : '闪传口令不存在或已失效。');
-    } finally {
-      setClaiming(false);
-    }
-  }, []);
+      setClaiming(true);
+      setClaimError('');
+      try {
+        const data = await apiJson<ClipboardClaimResponse>(
+          `/api/clipboard/${encodeURIComponent(normalized)}`,
+          {
+            method: 'GET',
+            cache: 'no-store',
+          },
+        );
+        setClaimedSlip(data);
+        setNowMs(Date.now());
+        if (user?.id) {
+          void loadMyDrops();
+        }
+      } catch (err) {
+        setClaimedSlip(null);
+        setClaimError(err instanceof Error ? err.message : '闪传口令不存在或已失效。');
+      } finally {
+        setClaiming(false);
+      }
+    },
+    [loadMyDrops, user?.id],
+  );
 
   const [prefilledNotice, setPrefilledNotice] = useState(false);
 
@@ -231,6 +282,9 @@ export default function ClipboardDropTool() {
       });
       setCreatedSlip(res);
       setNowMs(Date.now());
+      if (user?.id) {
+        void loadMyDrops();
+      }
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : '创建闪传失败，请稍后重试。');
     } finally {
@@ -252,6 +306,9 @@ export default function ClipboardDropTool() {
       );
       setDestroyedCode(createdSlip.code);
       setCreatedSlip(null);
+      if (user?.id) {
+        void loadMyDrops();
+      }
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : '销毁口令失败，可能已过期或被提取完毕。');
     } finally {
@@ -273,6 +330,26 @@ export default function ClipboardDropTool() {
     link.download = `clipboard-${claimedSlip.code}.txt`;
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDestroyMine = async (code: string) => {
+    if (!user || destroyingMineCode) return;
+    setDestroyingMineCode(code);
+    setMyDropsError('');
+    try {
+      await apiJson<{ ok: boolean; code: string }>(`/api/clipboard/${encodeURIComponent(code)}`, {
+        method: 'DELETE',
+      });
+      setMyDrops((prev) => prev.filter((item) => item.code !== code));
+      if (createdSlip?.code === code) {
+        setCreatedSlip(null);
+      }
+      setDestroyedCode(code);
+    } catch (err) {
+      setMyDropsError(err instanceof Error ? err.message : '销毁闪传失败，可能已过期或被提取完毕。');
+    } finally {
+      setDestroyingMineCode(null);
+    }
   };
 
   const directShareUrl = useMemo(() => {
@@ -781,6 +858,151 @@ export default function ClipboardDropTool() {
               )}
             </section>
           )}
+        </div>
+      )}
+
+      {/* Logged-in Account Cross-Device Cloud Drops Panel OR Subtle Login Hint */}
+      {user ? (
+        <section
+          aria-label="我的云端闪传"
+          className="rounded-[24px] border border-hairline bg-surface p-5 sm:p-6"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3.5">
+            <div className="flex items-center gap-2">
+              <Cloud className="h-4 w-4 text-accent" aria-hidden="true" />
+              <h2 className="m-0 text-[15px] font-medium text-ink">我的云端闪传</h2>
+              <span className="tabular-nums-mono rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11px] text-ink-muted">
+                {myDrops.length}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadMyDrops()}
+              disabled={myDropsLoading}
+              className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${myDropsLoading ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>刷新列表</span>
+            </button>
+          </div>
+
+          {myDropsError && (
+            <p role="alert" className="mt-3 mb-0 text-[12.5px] text-postmark">
+              {myDropsError}
+            </p>
+          )}
+
+          <div className="mt-3.5">
+            {myDropsLoading && myDrops.length === 0 ? (
+              <p className="m-0 text-[13px] text-ink-muted">正在读取名下有效云端闪传……</p>
+            ) : myDrops.length === 0 ? (
+              <p className="m-0 text-[13px] text-ink-muted">
+                当前账号下暂无未过期的云端闪传记录；发送新的闪传后将在此跨设备同步显示。
+              </p>
+            ) : (
+              <ul className="m-0 list-none space-y-2.5 p-0">
+                {myDrops.map((drop) => {
+                  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+                  const shareUrl = `${origin}/toolkit?tool=clipboard&code=${drop.code}`;
+                  const busy = destroyingMineCode === drop.code;
+                  return (
+                    <li
+                      key={drop.code}
+                      className="flex flex-col gap-3 rounded-[16px] border border-hairline bg-paper px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[13px] font-semibold tracking-[0.14em] text-ink">
+                            {drop.code}
+                          </span>
+                          {drop.burnAfterRead ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-postmark/30 bg-postmark/10 px-2.5 py-0.5 text-[11px] font-medium text-postmark">
+                              <Flame className="h-3 w-3" aria-hidden="true" />
+                              <span>阅后即焚</span>
+                            </span>
+                          ) : (
+                            <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                              已提取 {drop.views} / {drop.maxViews} 次
+                            </span>
+                          )}
+                          <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                            {formatByteCount(drop.byteSize)} B
+                          </span>
+                        </div>
+                        <div className="tabular-nums-mono mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] text-ink-muted">
+                          <span>{formatCountdown(drop.expiresAt, nowMs)}</span>
+                          <span>创建于 {new Date(drop.createdAt).toLocaleString('zh-CN')}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(`mine-code-${drop.code}`, drop.code)}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink transition-colors hover:bg-surface-hover"
+                        >
+                          {copiedKey === `mine-code-${drop.code}` ? (
+                            <>
+                              <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+                              <span>已复制口令</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" aria-hidden="true" />
+                              <span>复制口令</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(`mine-link-${drop.code}`, shareUrl)}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink transition-colors hover:bg-surface-hover"
+                        >
+                          {copiedKey === `mine-link-${drop.code}` ? (
+                            <>
+                              <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+                              <span>已复制链接</span>
+                            </>
+                          ) : (
+                            <>
+                              <Link2 className="h-3 w-3" aria-hidden="true" />
+                              <span>复制链接</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDestroyMine(drop.code)}
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-postmark/35 bg-transparent px-3 text-[12px] font-medium text-postmark transition-colors hover:bg-postmark/10 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" aria-hidden="true" />
+                          <span>{busy ? '销毁中…' : '立即销毁'}</span>
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </section>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[16px] border border-hairline bg-surface/75 px-4 py-2.5 text-[12.5px] text-ink-muted">
+          <span>登录后可跨设备查看并管理自己的云端闪传</span>
+          <button
+            type="button"
+            onClick={() =>
+              openAuthDialog({ reason: '登录后可跨设备查看并管理自己的云端闪传' })
+            }
+            className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 text-[12px] font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover"
+          >
+            <LogIn className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <span>登录账号</span>
+          </button>
         </div>
       )}
     </div>

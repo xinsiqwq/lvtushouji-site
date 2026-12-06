@@ -1,6 +1,17 @@
 import { useEffect, useId, useRef, useState, type MouseEvent } from 'react';
-import { ChevronDown, Menu, Search } from 'lucide-react';
+import {
+  ChevronDown,
+  Gamepad2,
+  LogOut,
+  Menu,
+  Search,
+  Settings,
+  UserCircle2,
+  UserRound,
+} from 'lucide-react';
+import { useAuth } from '../lib/auth-context';
 import { useRouter } from '../lib/router';
+import { AvatarBadge } from './AvatarBadge';
 import { ThemeToggle } from './ThemeToggle';
 
 type NavItem = {
@@ -28,11 +39,15 @@ export type TopNavProps = {
 
 export function TopNav({ onOpenSearch }: TopNavProps) {
   const { pathname, hash, navigate } = useRouter();
+  const { user, isAdmin, sandstormProfile, openAuthDialog, logout } = useAuth();
   const isHome = pathname === '/';
   const rawId = useId().replace(/[:]/g, '');
   const menuId = `site-nav-menu-${rawId}`;
+  const accountMenuId = `account-nav-menu-${rawId}`;
   const popoverRef = useRef<HTMLUListElement>(null);
+  const accountPopoverRef = useRef<HTMLDivElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [overHero, setOverHero] = useState(isHome);
   const [isCompactViewport, setIsCompactViewport] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -101,9 +116,66 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
     };
   }, [usePopoverNav]);
 
+  useEffect(() => {
+    if (!user) {
+      setAccountMenuOpen(false);
+      return;
+    }
+    const el = accountPopoverRef.current;
+    if (!el) return;
+    const onToggle = (event: Event) => {
+      const next = (event as Event & { newState?: string }).newState;
+      let open = next === 'open';
+      if (next === undefined) {
+        try {
+          open = el.matches(':popover-open') || el.classList.contains(':popover-open');
+        } catch {
+          open = el.classList.contains(':popover-open');
+        }
+      }
+      setAccountMenuOpen(open);
+    };
+    el.addEventListener('beforetoggle', onToggle);
+    el.addEventListener('toggle', onToggle);
+    return () => {
+      el.removeEventListener('beforetoggle', onToggle);
+      el.removeEventListener('toggle', onToggle);
+    };
+  }, [user]);
+
   const isCosmicFloating = isHome && overHero;
 
-  const handleClick = (href: string, closePopover = false) => (event: MouseEvent<HTMLAnchorElement>) => {
+  const hidePopoverElement = (el: HTMLElement | null) => {
+    if (!el) return;
+    try {
+      el.hidePopover?.();
+    } catch {
+      el.classList.remove(':popover-open');
+    }
+  };
+
+  const handleClick =
+    (href: string, closePopover = false) =>
+    (event: MouseEvent<HTMLAnchorElement>) => {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey ||
+        event.button !== 0
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (closePopover) {
+        hidePopoverElement(popoverRef.current);
+        setMenuOpen(false);
+      }
+      navigate(href);
+    };
+
+  const handleAccountLinkClick = (href: string) => (event: MouseEvent<HTMLAnchorElement>) => {
     if (
       event.defaultPrevented ||
       event.metaKey ||
@@ -115,18 +187,15 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       return;
     }
     event.preventDefault();
-    if (closePopover) {
-      const el = popoverRef.current;
-      if (el) {
-        try {
-          el.hidePopover?.();
-        } catch {
-          el.classList.remove(':popover-open');
-        }
-      }
-      setMenuOpen(false);
-    }
+    hidePopoverElement(accountPopoverRef.current);
+    setAccountMenuOpen(false);
     navigate(href);
+  };
+
+  const handleAccountLogout = async () => {
+    hidePopoverElement(accountPopoverRef.current);
+    setAccountMenuOpen(false);
+    await logout();
   };
 
   const resolveActive = (href: string) => {
@@ -136,6 +205,9 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
         : pathname === href || pathname.startsWith(`${href}/`);
     return { isActive };
   };
+
+  const rankName = sandstormProfile?.rank.rank.name ?? null;
+  const rankColor = sandstormProfile?.rank.rank.color ?? null;
 
   return (
     <header
@@ -161,8 +233,8 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       <div
         className={
           isCosmicFloating
-            ? 'flex h-full w-full items-center justify-between gap-3 px-4 sm:px-7'
-            : 'mx-auto flex h-full max-w-[1280px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6'
+            ? 'flex h-full w-full items-center justify-between gap-1.5 px-2.5 min-[380px]:gap-3 min-[380px]:px-4 sm:px-7'
+            : 'mx-auto flex h-full max-w-[1280px] items-center justify-between gap-1.5 px-2.5 min-[380px]:gap-2 min-[380px]:px-3 sm:gap-3 sm:px-6'
         }
       >
         <a
@@ -170,14 +242,20 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
           onClick={handleClick('/', usePopoverNav)}
           className={
             isCosmicFloating
-              ? 'inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-full border border-white/15 bg-[#101420]/45 px-4 text-[14px] font-medium tracking-[0.01em] text-[#f1f3f4] no-underline shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 sm:h-10 sm:px-[18px] sm:text-[15px]'
-              : 'shrink-0 whitespace-nowrap text-[14px] font-medium tracking-[-0.02em] text-ink no-underline sm:text-[15px]'
+              ? 'inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-full border border-white/15 bg-[#101420]/45 px-3 text-[13px] font-medium tracking-[0.01em] text-[#f1f3f4] no-underline shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 min-[380px]:px-4 min-[380px]:text-[14px] sm:h-10 sm:px-[18px] sm:text-[15px]'
+              : 'shrink-0 whitespace-nowrap text-[13.5px] font-medium tracking-[-0.02em] text-ink no-underline min-[380px]:text-[14px] sm:text-[15px]'
           }
         >
           旅途手记
         </a>
 
-        <div className={`flex min-w-0 items-center ${isCosmicFloating ? 'gap-2 sm:gap-3' : 'flex-1 justify-end gap-2 sm:gap-3.5'}`}>
+        <div
+          className={`flex min-w-0 items-center ${
+            isCosmicFloating
+              ? 'gap-1 min-[380px]:gap-2 sm:gap-3'
+              : 'flex-1 justify-end gap-1 min-[380px]:gap-2 sm:gap-3'
+          }`}
+        >
           {usePopoverNav ? (
             <nav aria-label="主导航" className="relative flex items-center">
               <button
@@ -188,18 +266,18 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
                 aria-expanded={menuOpen}
                 className={
                   isCosmicFloating
-                    ? 'home-nav-trigger inline-flex h-9 items-center gap-2 rounded-full border border-white/15 bg-[#101420]/45 px-4 text-[13.5px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 sm:h-10 sm:px-[18px] sm:text-[14px]'
-                    : 'home-nav-trigger inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-surface/85 px-3.5 text-[13px] font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover'
+                    ? 'home-nav-trigger inline-flex h-9 items-center gap-1 rounded-full border border-white/15 bg-[#101420]/45 px-2.5 text-[13px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 min-[380px]:gap-2 min-[380px]:px-4 min-[380px]:text-[13.5px] sm:h-10 sm:px-[18px] sm:text-[14px]'
+                    : 'home-nav-trigger inline-flex min-h-[34px] items-center gap-1 rounded-full border border-hairline bg-surface/85 px-2.5 text-[12.5px] font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover min-[380px]:gap-1.5 min-[380px]:px-3.5 min-[380px]:text-[13px]'
                 }
               >
                 <Menu
-                  className={`${isCosmicFloating ? 'h-4 w-4 text-white/75' : 'h-3.5 w-3.5 text-ink-muted'}`}
+                  className={`${isCosmicFloating ? 'h-3.5 w-3.5 text-white/75 min-[380px]:h-4 min-[380px]:w-4' : 'h-3.5 w-3.5 text-ink-muted'}`}
                   aria-hidden="true"
                 />
                 <span>导航</span>
                 <ChevronDown
                   className={`transition-transform duration-200 ${
-                    isCosmicFloating ? 'h-4 w-4 text-white/75' : 'h-3.5 w-3.5 text-ink-muted'
+                    isCosmicFloating ? 'h-3.5 w-3.5 text-white/75 min-[380px]:h-4 min-[380px]:w-4' : 'h-3.5 w-3.5 text-ink-muted'
                   } ${menuOpen ? 'rotate-180' : ''}`}
                   aria-hidden="true"
                 />
@@ -241,7 +319,7 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
           ) : (
             <nav
               aria-label="主导航"
-              className="top-nav-links flex min-w-0 items-center gap-2.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] md:gap-3.5 lg:gap-5 [&::-webkit-scrollbar]:hidden"
+              className="top-nav-links flex min-w-0 items-center gap-2.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] md:gap-3 lg:gap-4.5 [&::-webkit-scrollbar]:hidden"
             >
               {NAV_ITEMS.map((item) => {
                 const { isActive } = resolveActive(item.href);
@@ -279,13 +357,143 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
               title="全局检索 (⌘K / Ctrl+K)"
               className={
                 isCosmicFloating
-                  ? 'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-[#101420]/45 px-3 text-[12.5px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 sm:h-10 sm:px-3.5'
-                  : 'inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-surface/85 px-2.5 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-hover hover:text-ink sm:px-3'
+                  ? 'inline-flex h-9 w-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-white/15 bg-[#101420]/45 p-0 text-[12.5px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 sm:h-10 sm:w-auto sm:px-3.5'
+                  : 'inline-flex min-h-[34px] w-[34px] shrink-0 items-center justify-center gap-1.5 rounded-full border border-hairline bg-surface/85 p-0 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-hover hover:text-ink sm:w-auto sm:px-3'
               }
             >
               <Search className="h-3.5 w-3.5" aria-hidden="true" />
               <span className="hidden sm:inline tabular-nums-mono text-[11px] opacity-80">⌘K</span>
             </button>
+          )}
+
+          {/* Account control */}
+          {!user ? (
+            <button
+              type="button"
+              onClick={() => openAuthDialog({ tab: 'login' })}
+              className={
+                isCosmicFloating
+                  ? 'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-[#101420]/45 px-2.5 text-[12.5px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 min-[380px]:px-3.5 sm:h-10 sm:px-4 sm:text-[13px]'
+                  : 'inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-surface/85 px-2.5 text-[12.5px] font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover min-[380px]:px-3 sm:px-3.5 sm:text-[13px]'
+              }
+            >
+              <UserRound className="hidden h-3.5 w-3.5 min-[380px]:inline" aria-hidden="true" />
+              <span>登录</span>
+            </button>
+          ) : (
+            <div className="relative flex items-center">
+              <button
+                type="button"
+                popoverTarget={accountMenuId}
+                popoverTargetAction="toggle"
+                aria-controls={accountMenuId}
+                aria-expanded={accountMenuOpen}
+                aria-label={`账号菜单：${user.displayName}`}
+                className={
+                  isCosmicFloating
+                    ? 'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-[#101420]/45 py-1 pr-2 pl-1.5 text-[12.5px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 sm:h-10 sm:pr-3 sm:pl-2 sm:text-[13px]'
+                    : 'inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-surface/85 py-1 pr-2 pl-1.5 text-[12.5px] font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover sm:pr-3 sm:pl-2 sm:text-[13px]'
+                }
+              >
+                <AvatarBadge preset={user.avatarPreset} size="xs" />
+                <span className="max-w-[44px] truncate min-[380px]:max-w-[84px] sm:max-w-[116px]">
+                  {user.displayName}
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                    isCosmicFloating ? 'text-white/75' : 'text-ink-muted'
+                  } ${accountMenuOpen ? 'rotate-180' : ''}`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              <div
+                id={accountMenuId}
+                ref={accountPopoverRef}
+                popover="auto"
+                className="account-nav-popover rounded-[18px] border border-hairline-strong bg-surface/95 p-2 shadow-xl backdrop-blur-xl"
+              >
+                <div className="flex items-center gap-2.5 rounded-[12px] border border-hairline bg-paper px-3 py-2.5">
+                  <AvatarBadge preset={user.avatarPreset} size="md" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13.5px] font-medium text-ink">
+                      {user.displayName}
+                    </div>
+                    <div className="truncate text-[11.5px] text-ink-muted">@{user.username}</div>
+                    {rankName && (
+                      <div className="mt-1 inline-flex items-center gap-1 rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] font-medium text-ink">
+                        <span
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: rankColor || 'var(--color-accent)' }}
+                          aria-hidden="true"
+                        />
+                        <span>沙暴 · {rankName}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-1.5 space-y-0.5">
+                  <a
+                    href="/account"
+                    onClick={handleAccountLinkClick('/account')}
+                    aria-current={pathname === '/account' ? 'page' : undefined}
+                    className={[
+                      'flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13.5px] no-underline transition-colors',
+                      pathname === '/account'
+                        ? 'bg-surface-hover/85 font-medium text-ink'
+                        : 'text-ink-muted hover:bg-surface-hover/70 hover:text-ink',
+                    ].join(' ')}
+                  >
+                    <UserCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>个人中心</span>
+                  </a>
+
+                  <a
+                    href="/arcade"
+                    onClick={handleAccountLinkClick('/arcade')}
+                    aria-current={pathname === '/arcade' ? 'page' : undefined}
+                    className={[
+                      'flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13.5px] no-underline transition-colors',
+                      pathname === '/arcade'
+                        ? 'bg-surface-hover/85 font-medium text-ink'
+                        : 'text-ink-muted hover:bg-surface-hover/70 hover:text-ink',
+                    ].join(' ')}
+                  >
+                    <Gamepad2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>游乐与沙暴档案</span>
+                  </a>
+
+                  {isAdmin && (
+                    <a
+                      href="/admin"
+                      onClick={handleAccountLinkClick('/admin')}
+                      aria-current={pathname === '/admin' ? 'page' : undefined}
+                      className={[
+                        'flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13.5px] no-underline transition-colors',
+                        pathname === '/admin'
+                          ? 'bg-surface-hover/85 font-medium text-ink'
+                          : 'text-ink-muted hover:bg-surface-hover/70 hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>整理台</span>
+                    </a>
+                  )}
+                </div>
+
+                <div className="mt-1.5 border-t border-hairline pt-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleAccountLogout()}
+                    className="flex w-full items-center gap-2.5 rounded-[12px] px-3 py-2 text-left text-[13.5px] text-postmark transition-colors hover:bg-surface-hover/70"
+                  >
+                    <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>退出登录</span>
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
 
           <ThemeToggle variant={isCosmicFloating ? 'cosmic-glass' : 'default'} />

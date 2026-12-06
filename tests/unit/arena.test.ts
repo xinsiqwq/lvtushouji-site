@@ -2,6 +2,7 @@ import { env, SELF } from 'cloudflare:test';
 import { unzipSync } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetTestDatabase } from './test-db';
+import { createSha256Hasher } from '../../src/client/features/toolkit/shared/streaming-hash';
 import { applySchema, resetSchemaReadyForTests } from '../../src/server/db/schema';
 import type { AppBindings } from '../../src/server/types';
 import {
@@ -13,6 +14,7 @@ import {
   sanitizeRoomName,
 } from '../../src/shared/arena-utils';
 import type {
+  AccountSessionUser,
   ArenaAdminSnapshotResponse,
   ArenaCreateRoomResponse,
   ArenaMatchesResponse,
@@ -20,6 +22,107 @@ import type {
 } from '../../src/shared/types';
 
 const ORIGIN = 'http://127.0.0.1:5173';
+
+function solvePowSync(nonce: string, difficulty: number): string {
+  const fullBytes = Math.floor(difficulty / 8);
+  const remBits = difficulty % 8;
+  const mask = remBits > 0 ? 0xff << (8 - remBits) : 0;
+  const encoder = new TextEncoder();
+
+  for (let i = 0; i < 200_000; i += 1) {
+    const candidate = i.toString(36);
+    const hasher = createSha256Hasher();
+    hasher.update(encoder.encode(`${nonce}:${candidate}`));
+    const hex = hasher.digestHex();
+    let ok = true;
+    for (let b = 0; b < fullBytes; b += 1) {
+      if (hex.slice(b * 2, b * 2 + 2) !== '00') {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && remBits > 0) {
+      const byteVal = Number.parseInt(hex.slice(fullBytes * 2, fullBytes * 2 + 2), 16);
+      if ((byteVal & mask) !== 0) ok = false;
+    }
+    if (ok) return candidate;
+  }
+  throw new Error('PoW solve failed within iteration bound');
+}
+
+function mergeCookieHeader(existing: string, setCookies: string[]): string {
+  const jar = new Map<string, string>();
+  for (const part of existing.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq > 0) jar.set(trimmed.slice(0, eq), trimmed.slice(eq + 1));
+  }
+  for (const raw of setCookies) {
+    const nv = raw.split(';')[0]?.trim() || '';
+    const eq = nv.indexOf('=');
+    if (eq <= 0) continue;
+    const name = nv.slice(0, eq);
+    const val = nv.slice(eq + 1);
+    if (raw.includes('Max-Age=0') || val === '') jar.delete(name);
+    else jar.set(name, val);
+  }
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+async function registerArenaUser(username: string, displayName: string) {
+  await env.DB.prepare(
+    `INSERT INTO security_settings (key, value) VALUES ('registration_policy', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  )
+    .bind(
+      JSON.stringify({
+        mode: 'open',
+        dailyCap: 500,
+        powBits: 10,
+        maxPerIp24h: 100,
+        maxPerSubnet24h: 200,
+        maxPerVisitor24h: 100,
+        minFormMs: 0,
+      }),
+    )
+    .run();
+
+  const chalRes = await SELF.fetch(`${ORIGIN}/api/account/register-challenge`);
+  expect(chalRes.status).toBe(200);
+  const chalCookies = mergeCookieHeader('', chalRes.headers.getSetCookie());
+  const chal = (await chalRes.json()) as { challengeId: string; nonce: string; difficulty: number };
+  const powSolution = solvePowSync(chal.nonce, chal.difficulty);
+
+  const regRes = await SELF.fetch(`${ORIGIN}/api/account/register`, {
+    method: 'POST',
+    headers: {
+      origin: ORIGIN,
+      cookie: chalCookies,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      username,
+      displayName,
+      password: 'arena-user-password-2026',
+      challengeId: chal.challengeId,
+      powSolution,
+    }),
+  });
+  expect(regRes.status).toBe(201);
+  const cookies = mergeCookieHeader(chalCookies, regRes.headers.getSetCookie());
+  const json = (await regRes.json()) as { csrfToken: string; user: AccountSessionUser };
+  return { cookies, csrfToken: json.csrfToken, user: json.user };
+}
+
+function userHeaders(auth: { cookies: string; csrfToken: string }, withJson = true) {
+  return {
+    origin: ORIGIN,
+    cookie: auth.cookies,
+    'x-travel-csrf': auth.csrfToken,
+    ...(withJson ? { 'content-type': 'application/json' } : {}),
+  };
+}
 
 async function clearArenaTables() {
   await resetTestDatabase(env.DB);
@@ -161,14 +264,39 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     await env.DB.prepare('DELETE FROM arena_matches').run();
   });
 
-  it('relays 64Hz M-map snapshots across 10-player DO room above 320 msg/s with zero D1 ticks, issues host-only archiveToken, and prevents spoofed online matches', async () => {
-    // 1. Create a 10-player (5v5) public Sandstorm room
+  it('relays 64Hz M-map snapshots across 10-player DO room above 320 msg/s with zero D1 ticks, issues host-only archiveToken, enforces auth & anti-spoof, and prevents spoofed online matches', async () => {
+    // 0. Unauthenticated POST /api/arena/rooms & POST /api/arena/matches must return 401
+    expect(
+      (
+        await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+          method: 'POST',
+          headers: { origin: ORIGIN, 'content-type': 'application/json' },
+          body: JSON.stringify({ name: '未登录房间', hostName: '匿名者', mode: 'elimination' }),
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
+          method: 'POST',
+          headers: { origin: ORIGIN, 'content-type': 'application/json' },
+          body: JSON.stringify({ source: 'solo', mode: 'elimination' }),
+        })
+      ).status,
+    ).toBe(401);
+
+    const hostUser = await registerArenaUser('ss_host1', '沙暴房主');
+    const guest1User = await registerArenaUser('ss_guest1', '沙暴一号');
+    const guest2User = await registerArenaUser('ss_guest2', '沙暴二号');
+    const dupUser = await registerArenaUser('ss_dup1', '冒牌用户');
+
+    // 1. Create a 10-player (5v5) public Sandstorm room; spoofed hostName is ignored
     const createRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(hostUser),
       body: JSON.stringify({
         name: '沙暴行动测试房',
-        hostName: '沙暴房主',
+        hostName: '伪造黑客房主',
         mode: 'elimination',
         isPublic: true,
         maxHumans: 10,
@@ -179,34 +307,40 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     const created = (await createRes.json()) as ArenaCreateRoomResponse;
     expect(created.code).toMatch(/^[A-Z0-9]{6}$/);
     expect(created.room.maxHumans).toBe(10);
+    expect(created.room.hostName).toBe('沙暴房主');
 
-    // 2. Listed in public rooms + rejects missing upgrade (426) / foreign origin (403)
+    // 2. Listed in public rooms + rejects missing upgrade (426), foreign origin (403), and unauth WS (401)
     const roomsRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`);
     expect(roomsRes.status).toBe(200);
     const roomsBody = (await roomsRes.json()) as ArenaRoomsListResponse;
     expect(roomsBody.rooms.some((r) => r.code === created.code)).toBe(true);
 
     const noUpgrade = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
-      headers: { origin: ORIGIN },
+      headers: { origin: ORIGIN, cookie: hostUser.cookies },
     });
     expect(noUpgrade.status).toBe(426);
 
     const badOrigin = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
-      headers: { upgrade: 'websocket', origin: 'https://evil.example' },
+      headers: { upgrade: 'websocket', origin: 'https://evil.example', cookie: hostUser.cookies },
     });
     expect(badOrigin.status).toBe(403);
 
-    // 3. Connect Host, Guest 1, Guest 2
+    const unauthWs = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN },
+    });
+    expect(unauthWs.status).toBe(401);
+
+    // 3. Connect Host, Guest 1, Guest 2 (distinct authenticated users)
     const wsHostRes = await SELF.fetch(
       `${ORIGIN}/api/arena/ws?room=${created.code}&proto=sandstorm`,
-      { headers: { upgrade: 'websocket', origin: ORIGIN } },
+      { headers: { upgrade: 'websocket', origin: ORIGIN, cookie: hostUser.cookies } },
     );
     expect(wsHostRes.status).toBe(101);
     const host = new RawWsRecorder(wsHostRes.webSocket!);
 
     const wsGuest1Res = await SELF.fetch(
       `${ORIGIN}/api/arena/ws?room=${created.code}&proto=sandstorm`,
-      { headers: { upgrade: 'websocket', origin: ORIGIN } },
+      { headers: { upgrade: 'websocket', origin: ORIGIN, cookie: guest1User.cookies } },
     );
     expect(wsGuest1Res.status).toBe(101);
     const guest1 = new RawWsRecorder(wsGuest1Res.webSocket!);
@@ -214,15 +348,16 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     // Also confirm /ws accepts sockets cleanly even without explicit &proto=sandstorm
     const wsGuest2Res = await SELF.fetch(
       `${ORIGIN}/api/arena/ws?room=${created.code}`,
-      { headers: { upgrade: 'websocket', origin: ORIGIN } },
+      { headers: { upgrade: 'websocket', origin: ORIGIN, cookie: guest2User.cookies } },
     );
     expect(wsGuest2Res.status).toBe(101);
     const guest2 = new RawWsRecorder(wsGuest2Res.webSocket!);
 
     let dupHost: RawWsRecorder | null = null;
+    let sameUserClone: RawWsRecorder | null = null;
     try {
-      // Host hello -> 0|{"t":"welcome",...,archiveToken}
-      host.sendRaw(JSON.stringify({ t: 'hello', role: 'host', name: '沙暴房主' }));
+      // Host hello -> server/DO ignores spoofed hello.name and enforces account displayName ('沙暴房主')
+      host.sendRaw(JSON.stringify({ t: 'hello', role: 'host', name: '篡改房主名' }));
       const hostWelcomeRaw = await host.waitForFrame(
         (f) => f.startsWith('0|') && f.includes('"t":"welcome"'),
       );
@@ -231,19 +366,36 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
         id: number;
         role: string;
         code: string;
+        userId?: string;
+        verified?: boolean;
         archiveToken?: string;
       };
       expect(hostWelcome.t).toBe('welcome');
       expect(hostWelcome.role).toBe('host');
       expect(hostWelcome.code).toBe(created.code);
       expect(hostWelcome.id).toBeGreaterThanOrEqual(1);
+      expect(hostWelcome.userId).toBe(hostUser.user.id);
+      expect(hostWelcome.verified).toBe(true);
       expect(typeof hostWelcome.archiveToken).toBe('string');
       expect(hostWelcome.archiveToken!.length).toBeGreaterThanOrEqual(16);
 
-      // Duplicate host rejected
+      // Same user attempting a second active human connection is rejected with duplicate_user
+      const wsSameUserRes = await SELF.fetch(
+        `${ORIGIN}/api/arena/ws?room=${created.code}&proto=sandstorm`,
+        { headers: { upgrade: 'websocket', origin: ORIGIN, cookie: hostUser.cookies } },
+      );
+      expect(wsSameUserRes.status).toBe(101);
+      sameUserClone = new RawWsRecorder(wsSameUserRes.webSocket!);
+      sameUserClone.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '分身' }));
+      const dupUserErr = await sameUserClone.waitForFrame(
+        (f) => f.startsWith('0|') && f.includes('"code":"duplicate_user"'),
+      );
+      expect(dupUserErr).toContain('duplicate_user');
+
+      // Duplicate host from another user rejected
       const wsDupRes = await SELF.fetch(
         `${ORIGIN}/api/arena/ws?room=${created.code}&proto=sandstorm`,
-        { headers: { upgrade: 'websocket', origin: ORIGIN } },
+        { headers: { upgrade: 'websocket', origin: ORIGIN, cookie: dupUser.cookies } },
       );
       expect(wsDupRes.status).toBe(101);
       dupHost = new RawWsRecorder(wsDupRes.webSocket!);
@@ -253,8 +405,8 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       );
       expect(dupErr).toContain('房间已有房主');
 
-      // Guest 1 & Guest 2 hello -> archiveToken must NEVER be exposed to guests
-      guest1.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '沙暴一号' }));
+      // Guest 1 & Guest 2 hello -> archiveToken must NEVER be exposed to guests, spoofed hello.name ignored
+      guest1.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '伪造一号名' }));
       const g1WelcomeRaw = await guest1.waitForFrame(
         (f) => f.startsWith('0|') && f.includes('"t":"welcome"'),
       );
@@ -264,16 +416,21 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
         role: string;
         host: string | null;
         code: string;
+        userId?: string;
+        verified?: boolean;
         archiveToken?: string;
       };
       expect(g1Welcome.role).toBe('guest');
       expect(g1Welcome.host).toBe('沙暴房主');
+      expect(g1Welcome.userId).toBe(guest1User.user.id);
+      expect(g1Welcome.verified).toBe(true);
       expect(g1Welcome.archiveToken).toBeUndefined();
-      await host.waitForFrame(
+      const g1JoinFrame = await host.waitForFrame(
         (f) => f.startsWith('0|') && f.includes('"t":"join"') && f.includes(`"id":${g1Welcome.id}`),
       );
+      expect(JSON.parse(g1JoinFrame.slice(2)).name).toBe('沙暴一号');
 
-      guest2.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '沙暴二号' }));
+      guest2.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '伪造二号名' }));
       const g2WelcomeRaw = await guest2.waitForFrame(
         (f) => f.startsWith('0|') && f.includes('"t":"welcome"'),
       );
@@ -284,9 +441,10 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       };
       expect(g2Welcome.role).toBe('guest');
       expect(g2Welcome.archiveToken).toBeUndefined();
-      await host.waitForFrame(
+      const g2JoinFrame = await host.waitForFrame(
         (f) => f.startsWith('0|') && f.includes('"t":"join"') && f.includes(`"id":${g2Welcome.id}`),
       );
+      expect(JSON.parse(g2JoinFrame.slice(2)).name).toBe('沙暴二号');
 
       // Host `*|` broadcast (`start`) -> persisted in DO SQLite & synced to D1 as `'live'`
       host.sendRaw('*|' + JSON.stringify({ t: 'start', opts: { mode: 'comp' } }));
@@ -383,14 +541,14 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
 
       const missingTokenRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(hostUser),
         body: JSON.stringify(sampleMatchPayload),
       });
       expect(missingTokenRes.status).toBe(403);
 
       const wrongTokenRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(hostUser),
         body: JSON.stringify({
           ...sampleMatchPayload,
           archiveToken: '00000000000000000000000000000000',
@@ -400,7 +558,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
 
       const validArchiveRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(hostUser),
         body: JSON.stringify({
           ...sampleMatchPayload,
           archiveToken: hostWelcome.archiveToken,
@@ -410,7 +568,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
 
       const replayArchiveRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(hostUser),
         body: JSON.stringify({
           ...sampleMatchPayload,
           archiveToken: hostWelcome.archiveToken,
@@ -441,7 +599,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       expect(typeof promotedG1.archiveToken).toBe('string');
       expect(promotedG1.archiveToken.length).toBeGreaterThanOrEqual(16);
       expect(promotedG1.archiveToken).not.toBe(hostWelcome.archiveToken);
-      expect(promotedG1.peers).toEqual([{ id: g2Welcome.id, name: '沙暴二号' }]);
+      expect(promotedG1.peers).toMatchObject([{ id: g2Welcome.id, name: '沙暴二号' }]);
 
       const hostUpG2Raw = await guest2.waitForFrame(
         (f) => f.startsWith('0|') && f.includes('"t":"hostup"'),
@@ -467,7 +625,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       // Departed host token MUST be invalidated after rotation
       const oldHostTokenAfterMigration = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(hostUser),
         body: JSON.stringify({
           ...sampleMatchPayload,
           archiveToken: hostWelcome.archiveToken,
@@ -498,7 +656,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       // Promoted Guest 2's fresh archiveToken works cleanly (lastArchiveAt reset on migration)
       const g2ArchiveRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(guest2User),
         body: JSON.stringify({
           ...sampleMatchPayload,
           archiveToken: promotedG2.archiveToken,
@@ -506,6 +664,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       });
       expect(g2ArchiveRes.status).toBe(201);
     } finally {
+      sameUserClone?.close();
       dupHost?.close();
       host.close();
       guest1.close();
@@ -514,11 +673,14 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     }
   });
 
-  it('archives solo matches, supports admin force-close room (DELETE /api/admin/arena/rooms/:code), includes arena_matches in SQL backup, and protects admin routes', async () => {
-    // 1. Submit solo match without archiveToken -> 201
+  it('archives solo matches (ignoring spoofed name), supports admin force-close room (DELETE /api/admin/arena/rooms/:code), includes arena_matches in SQL backup, and protects admin routes', async () => {
+    const shooter = await registerArenaUser('ss_shooter', '沙暴神射');
+    const closeHostUser = await registerArenaUser('ss_closehost', '测试房主');
+
+    // 1. Submit solo match without archiveToken -> 201; spoofed player/mvp name is overwritten by verified displayName
     const postMatch = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(shooter),
       body: JSON.stringify({
         roomCode: 'SOLO99',
         source: 'solo',
@@ -526,7 +688,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
         winnerTeam: 'red',
         scoreRed: 5,
         scoreBlue: 2,
-        mvpName: '沙暴神射',
+        mvpName: '伪造枪神',
         mvpKills: 9,
         mvpDeaths: 2,
         mvpHeadshots: 5,
@@ -536,7 +698,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
         players: [
           {
             id: 'h1',
-            name: '沙暴神射',
+            name: '伪造枪神',
             team: 'red',
             isBot: false,
             kills: 9,
@@ -562,8 +724,13 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       }),
     });
     expect(postMatch.status).toBe(201);
-    const saved = (await postMatch.json()) as { match: { id: string; mvpName: string } };
+    const saved = (await postMatch.json()) as {
+      match: { id: string; mvpName: string; players: Array<{ name: string; userId?: string; verified?: boolean }> };
+    };
     expect(saved.match.mvpName).toBe('沙暴神射');
+    expect(saved.match.players[0]?.name).toBe('沙暴神射');
+    expect(saved.match.players[0]?.userId).toBe(shooter.user.id);
+    expect(saved.match.players[0]?.verified).toBe(true);
 
     // 2. Public matches list never leaks visitor_id / visitorPrefix
     const publicMatchesRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`);
@@ -607,7 +774,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     const auth = await setupAdmin();
     const createRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(closeHostUser),
       body: JSON.stringify({
         name: '待查封房间',
         hostName: '测试房主',
@@ -620,7 +787,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
 
     const wsRes = await SELF.fetch(
       `${ORIGIN}/api/arena/ws?room=${roomCreated.code}&proto=sandstorm`,
-      { headers: { upgrade: 'websocket', origin: ORIGIN } },
+      { headers: { upgrade: 'websocket', origin: ORIGIN, cookie: closeHostUser.cookies } },
     );
     expect(wsRes.status).toBe(101);
     const hostWs = new RawWsRecorder(wsRes.webSocket!);
@@ -719,16 +886,19 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     );
 
     // 2. Reject invalid mapId / mode on room creation
+    const commanderUser = await registerArenaUser('ss_cmd', '火星指挥官');
+    const pioneerUser = await registerArenaUser('ss_pio', '火星先锋');
+
     const badMapRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(commanderUser),
       body: JSON.stringify({ name: '非法地图', mode: 'armsrace', mapId: 'pluto' }),
     });
     expect(badMapRes.status).toBe(400);
 
     const badModeRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(commanderUser),
       body: JSON.stringify({ name: '非法模式', mode: 'battle_royale', mapId: 'mars' }),
     });
     expect(badModeRes.status).toBe(400);
@@ -736,7 +906,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     // 3. Create public Mars Arms Race room and verify GET /api/arena/rooms returns mapId & mode
     const createMarsRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(commanderUser),
       body: JSON.stringify({
         name: '火星赤岩前哨测试房',
         hostName: '火星指挥官',
@@ -763,14 +933,14 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     // 4. Connect Host + Guest, verify lobby/start/score/end sync + ZERO D1 writes on 64Hz "t":"s" bursts
     const wsHostRes = await SELF.fetch(
       `${ORIGIN}/api/arena/ws?room=${createdMars.code}&proto=sandstorm`,
-      { headers: { upgrade: 'websocket', origin: ORIGIN } },
+      { headers: { upgrade: 'websocket', origin: ORIGIN, cookie: commanderUser.cookies } },
     );
     expect(wsHostRes.status).toBe(101);
     const host = new RawWsRecorder(wsHostRes.webSocket!);
 
     const wsGuestRes = await SELF.fetch(
       `${ORIGIN}/api/arena/ws?room=${createdMars.code}&proto=sandstorm`,
-      { headers: { upgrade: 'websocket', origin: ORIGIN } },
+      { headers: { upgrade: 'websocket', origin: ORIGIN, cookie: pioneerUser.cookies } },
     );
     expect(wsGuestRes.status).toBe(101);
     const guest = new RawWsRecorder(wsGuestRes.webSocket!);
@@ -887,7 +1057,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       // 5. Round-trip online Retake match on Mars + solo Arms Race match defaulting to dust
       const retakeArchiveRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(commanderUser),
         body: JSON.stringify({
           roomCode: createdMars.code,
           source: 'online',
@@ -941,7 +1111,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
 
       const armsRaceArchiveRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(commanderUser),
         body: JSON.stringify({
           source: 'solo',
           mode: 'armsrace',
@@ -980,7 +1150,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
 
       const shipMatchRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(commanderUser),
         body: JSON.stringify({
           source: 'solo',
           mode: 'deathmatch',
@@ -1070,17 +1240,20 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     expect(iceBody.iceServers.length).toBeGreaterThanOrEqual(1);
     expect(JSON.stringify(iceBody.iceServers)).toContain('stun.cloudflare.com');
 
+    const apacHostUser = await registerArenaUser('ss_apach', '亚太房主');
+    const apacGuestUser = await registerArenaUser('ss_apacg', '亚太队员');
+
     // 2. Reject invalid region hint and accept valid APAC sub-region hint
     const badRegionRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(apacHostUser),
       body: JSON.stringify({ name: '非法区服房', region: 'mars-orbit' }),
     });
     expect(badRegionRes.status).toBe(400);
 
     const apacRoomRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(apacHostUser),
       body: JSON.stringify({
         name: '亚太直连测试房',
         hostName: '亚太房主',
@@ -1094,10 +1267,10 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     const created = (await apacRoomRes.json()) as ArenaCreateRoomResponse;
 
     const wsHostRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
-      headers: { upgrade: 'websocket', origin: ORIGIN },
+      headers: { upgrade: 'websocket', origin: ORIGIN, cookie: apacHostUser.cookies },
     });
     const wsGuestRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
-      headers: { upgrade: 'websocket', origin: ORIGIN },
+      headers: { upgrade: 'websocket', origin: ORIGIN, cookie: apacGuestUser.cookies },
     });
     expect(wsHostRes.status).toBe(101);
     expect(wsGuestRes.status).toBe(101);
@@ -1153,10 +1326,14 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
   });
 
   it('supports Sandstorm v4.0 wingman/ffa modes, /api/arena/ice turnToken verification, D1 lobby debounce, and /api/arena/rooms cache & security polling exemption', async () => {
+    const wingmanHost = await registerArenaUser('ss_whost', '搭档房主');
+    const wingmanGuest = await registerArenaUser('ss_wguest', '搭档队友');
+    const wingmanSpec = await registerArenaUser('ss_wspec', '观战裁判');
+
     // 1. Create wingman (frost) & ffa (ship) rooms
     const wingmanRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(wingmanHost),
       body: JSON.stringify({
         name: '雪原搭档2v2',
         hostName: '搭档房主',
@@ -1173,7 +1350,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
 
     const ffaRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(wingmanHost),
       body: JSON.stringify({
         name: '运输船个人死斗',
         hostName: '死斗枪王',
@@ -1210,7 +1387,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     // Creating another room invalidates the rooms cache immediately
     const thirdRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(wingmanHost),
       body: JSON.stringify({
         name: '缓存刷新验证房',
         hostName: '测试员',
@@ -1230,7 +1407,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
     ] as const) {
       const mRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(wingmanHost),
         body: JSON.stringify({
           source: 'solo',
           mode,
@@ -1269,13 +1446,13 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
 
     // 4. Verify per-room turnToken issuance (host+guest yes, spec NO), DO /verify-turn, and D1 debounce
     const wsHostRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${wingman.code}`, {
-      headers: { upgrade: 'websocket', origin: ORIGIN },
+      headers: { upgrade: 'websocket', origin: ORIGIN, cookie: wingmanHost.cookies },
     });
     const wsGuestRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${wingman.code}`, {
-      headers: { upgrade: 'websocket', origin: ORIGIN },
+      headers: { upgrade: 'websocket', origin: ORIGIN, cookie: wingmanGuest.cookies },
     });
     const wsSpecRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${wingman.code}&role=spec`, {
-      headers: { upgrade: 'websocket', origin: ORIGIN },
+      headers: { upgrade: 'websocket', origin: ORIGIN, cookie: wingmanSpec.cookies },
     });
     expect(wsHostRes.status).toBe(101);
     expect(wsGuestRes.status).toBe(101);

@@ -169,10 +169,21 @@ async function uploadAndShareVaultFile(
 async function loginAdminInBrowser(page: Page, api: ApiClient): Promise<void> {
   await api.ensureAdminSession(ADMIN_PASSWORD);
   await page.goto('/admin', { waitUntil: 'networkidle' });
-  const passwordInput = page.locator('input[type="password"]').first();
+  const main = page.locator('#main-content');
+  const legacySummary = main.locator('summary').filter({ hasText: /使用旧版单口令登录/ }).first();
+  if (await legacySummary.isVisible({ timeout: 3000 }).catch(() => false)) {
+    await legacySummary.click();
+    const legacyDetails = main.locator('details').filter({ hasText: /使用旧版单口令登录/ }).first();
+    const legacyInput = legacyDetails.locator('input[type="password"]').first();
+    await legacyInput.fill(ADMIN_PASSWORD);
+    await legacyDetails.getByRole('button', { name: /登录|进入|确认|提交/i }).first().click();
+    await expect(legacyInput).toBeHidden({ timeout: 10_000 });
+    return;
+  }
+  const passwordInput = main.locator('input[type="password"]').first();
   if (await passwordInput.isVisible({ timeout: 3000 }).catch(() => false)) {
     await passwordInput.fill(ADMIN_PASSWORD);
-    const submitBtn = page.getByRole('button', { name: /登录|进入|确认|提交/i }).first();
+    const submitBtn = main.getByRole('button', { name: /登录|进入|确认|提交/i }).first();
     await submitBtn.click();
     await expect(passwordInput).toBeHidden({ timeout: 10_000 });
   }

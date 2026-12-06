@@ -1,10 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { SandstormProfile } from '../../../shared/types';
+import { useAuth } from '../../lib/auth-context';
 import { useRouter } from '../../lib/router';
 
 type SandstormMessage =
   | { type: 'sandstorm:navigate'; to?: unknown }
   | { type: 'sandstorm:room'; code?: unknown }
-  | { type: 'sandstorm:kblock'; enabled?: unknown };
+  | { type: 'sandstorm:kblock'; enabled?: unknown }
+  | { type: 'sandstorm:require-auth'; reason?: unknown }
+  | { type: 'sandstorm:request-auth-state' }
+  | { type: 'sandstorm:profile-updated'; profile?: unknown };
 
 type KeyboardLockNavigator = Navigator & {
   keyboard?: {
@@ -92,12 +97,33 @@ function extractRoomCodeFromSearch(search: string): string {
 
 export default function ArenaPage() {
   const { search, navigate } = useRouter();
+  const { user, loading, csrfToken, sandstormProfile, openAuthDialog, setSandstormProfile } =
+    useAuth();
 
   // Freeze initial iframe URL so sandstorm:room history.replaceState updates never reload WebGL
   const [iframeSrc] = useState<string>(() => buildSandstormSrc(search));
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const lastSyncedRoomRef = useRef<string>(extractRoomCodeFromSearch(search));
   const kbLockWantedRef = useRef<boolean>(false);
+
+  const pushAuthStateToIframe = useCallback(() => {
+    if (loading && !user) return;
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage(
+      {
+        type: 'sandstorm:auth-state',
+        user: user ?? null,
+        profile: sandstormProfile ?? null,
+        csrfToken: csrfToken ?? '',
+      },
+      window.location.origin,
+    );
+  }, [loading, user, sandstormProfile, csrfToken]);
+
+  useEffect(() => {
+    pushAuthStateToIframe();
+  }, [pushAuthStateToIframe]);
 
   useEffect(() => {
     const syncTopKeyboardLock = (shouldLock: boolean) => {
@@ -123,6 +149,27 @@ export default function ArenaPage() {
       if (!event.data || typeof event.data !== 'object') return;
 
       const payload = event.data as SandstormMessage;
+
+      if (payload.type === 'sandstorm:request-auth-state') {
+        pushAuthStateToIframe();
+        return;
+      }
+
+      if (payload.type === 'sandstorm:require-auth') {
+        const reason =
+          typeof payload.reason === 'string' && payload.reason.trim()
+            ? payload.reason.trim()
+            : '登录账号即可同步云端档案、皮肤库存并开启 6 位房间码联机';
+        openAuthDialog({ tab: 'login', reason });
+        return;
+      }
+
+      if (payload.type === 'sandstorm:profile-updated') {
+        if (payload.profile && typeof payload.profile === 'object' && !Array.isArray(payload.profile)) {
+          setSandstormProfile(payload.profile as SandstormProfile);
+        }
+        return;
+      }
 
       if (payload.type === 'sandstorm:navigate') {
         const target = typeof payload.to === 'string' ? payload.to.trim() : '';
@@ -158,7 +205,7 @@ export default function ArenaPage() {
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
       syncTopKeyboardLock(false);
     };
-  }, [navigate]);
+  }, [navigate, openAuthDialog, pushAuthStateToIframe, setSandstormProfile]);
 
   useEffect(() => {
     const nextCode = extractRoomCodeFromSearch(search);
@@ -189,6 +236,7 @@ export default function ArenaPage() {
       <iframe
         ref={iframeRef}
         src={iframeSrc}
+        onLoad={pushAuthStateToIframe}
         title="沙暴行动 · SANDSTORM 3D 战术射击"
         allow="fullscreen; autoplay"
         className="block h-full w-full border-0"

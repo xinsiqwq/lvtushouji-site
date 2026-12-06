@@ -179,6 +179,19 @@ class Game {
   // ---------------- 角色 ----------------
   createActor(team, isBot, name, remote) {
     const a = new Actor(this, { name, team, isBot, isPlayer: !isBot && !remote, remote: !!remote, pid: remote && remote.pid, knife: remote && remote.knife, skins: remote && remote.skins });
+    if (remote) {
+      a.userId = typeof remote.userId === 'string' ? remote.userId : '';
+      a.rankId = typeof remote.rankId === 'string' ? remote.rankId : '';
+      a.verified = Boolean(remote.verified || remote.userId);
+    } else if (!isBot && !remote && typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated()) {
+      a.userId = SandstormAccount.getUserId();
+      a.rankId = SandstormAccount.getMyRankProgress().rank.id;
+      a.verified = true;
+    } else {
+      a.userId = '';
+      a.rankId = '';
+      a.verified = false;
+    }
     a.model = new Models.Humanoid(team);
     if (!isBot && !remote) { a.model.layer = 1; a.model.root.traverse((o) => o.layers.set(1)); }
     a.model.root.visible = false;
@@ -246,6 +259,9 @@ class Game {
   // 加入者：按房主名单建出的镜像角色（不跑 AI、不跑物理）
   createMirror(r) {
     const a = new Actor(this, { name: r.name, team: r.team, isBot: !!r.bot, isPlayer: false });
+    a.userId = typeof r.userId === 'string' ? r.userId : '';
+    a.rankId = typeof r.rankId === 'string' ? r.rankId : '';
+    a.verified = !!r.verified;
     a.mirror = true;
     a.model = new Models.Humanoid(r.team);
     a.model.root.visible = false;
@@ -2440,7 +2456,7 @@ class Game {
     cam.updateProjectionMatrix();
   }
 
-  // 本机生涯统计持久化（幂等：单机/房主与联机加入者均按武器击杀映射 weaponKills 精确累计）
+  // 本机生涯统计持久化（幂等：已登录用户同步更新带属主的本地缓存；未登录访客额外记录 guestDelta 待登录后迁移）
   recordCareerLocal(forcedWinner) {
     if (this._careerSaved || this.spectatorOnly) return;
     const md = this.mode;
@@ -2453,10 +2469,10 @@ class Game {
       const raw = localStorage.getItem(CAREER_KEY);
       const career = raw ? JSON.parse(raw) : {};
       const mapId = (this.map && this.map.id) || (this.opts && this.opts.map) || 'dust';
+      const rankedTop = this.actors.slice().sort((x, y) => (y.kills - x.kills) || ((y.damageDealt || 0) - (x.damageDealt || 0)) || (x.deaths - y.deaths))[0];
       let won = false;
       if (md.id === 'ffa') {
-        const top = this.actors.slice().sort((x, y) => (y.kills - x.kills) || ((y.damageDealt || 0) - (x.damageDealt || 0)) || (x.deaths - y.deaths))[0];
-        won = top === me;
+        won = rankedTop === me;
       } else if (forcedWinner === 'CT' || forcedWinner === 'T') {
         won = me.team === forcedWinner;
       } else {
@@ -2464,26 +2480,37 @@ class Game {
         const scT = (md.score && md.score.T) || 0;
         won = scCT !== scT && ((me.team === 'CT' && scCT > scT) || (me.team === 'T' && scT > scCT));
       }
+      const kAdd = Math.max(0, Math.round(me.kills || 0));
+      const dAdd = Math.max(0, Math.round(me.deaths || 0));
+      const aAdd = Math.max(0, Math.round(me.assists || 0));
+      const hAdd = Math.max(0, Math.round(me.headshots || 0));
+      const dmgAdd = Math.max(0, Math.round(me.damageDealt || 0));
+      const mvpAdd = (rankedTop === me && (kAdd > 0 || this.actors.length === 1)) ? 1 : 0;
+
       career.matches = (career.matches || 0) + 1;
       career.wins = (career.wins || 0) + (won ? 1 : 0);
-      career.kills = (career.kills || 0) + Math.max(0, Math.round(me.kills || 0));
-      career.deaths = (career.deaths || 0) + Math.max(0, Math.round(me.deaths || 0));
-      career.assists = (career.assists || 0) + Math.max(0, Math.round(me.assists || 0));
-      career.headshots = (career.headshots || 0) + Math.max(0, Math.round(me.headshots || 0));
-      career.damage = (career.damage || 0) + Math.max(0, Math.round(me.damageDealt || 0));
+      career.kills = (career.kills || 0) + kAdd;
+      career.deaths = (career.deaths || 0) + dAdd;
+      career.assists = (career.assists || 0) + aAdd;
+      career.headshots = (career.headshots || 0) + hAdd;
+      career.damage = (career.damage || 0) + dmgAdd;
+      career.mvps = (career.mvps || 0) + mvpAdd;
       career.weapons = career.weapons || {};
       const wk = me.weaponKills || {};
+      const matchWeapons = {};
       let recordedAny = false;
       for (const wid of Object.keys(wk)) {
         const cnt = Math.max(0, Math.round(wk[wid] || 0));
         if (cnt > 0 && WEAPONS[wid]) {
           career.weapons[wid] = (career.weapons[wid] || 0) + cnt;
+          matchWeapons[wid] = cnt;
           recordedAny = true;
         }
       }
-      if (!recordedAny && (me.kills || 0) > 0) {
+      if (!recordedAny && kAdd > 0) {
         const primaryWep = (me.inv && me.inv.primary && me.inv.primary.id) || (me.weapon && me.weapon.id) || 'ak47';
-        career.weapons[primaryWep] = (career.weapons[primaryWep] || 0) + Math.round(me.kills);
+        career.weapons[primaryWep] = (career.weapons[primaryWep] || 0) + kAdd;
+        matchWeapons[primaryWep] = kAdd;
       }
       career.maps = career.maps || {};
       const ms = career.maps[mapId] || { played: 0, wins: 0 };
@@ -2491,6 +2518,27 @@ class Game {
       if (won) ms.wins += 1;
       career.maps[mapId] = ms;
       career.updatedAt = new Date().toISOString();
+
+      const isAuth = typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated();
+      if (isAuth) {
+        career._ownerUserId = SandstormAccount.getUserId();
+      } else {
+        delete career._ownerUserId;
+        if (!this.net && typeof SandstormAccount !== 'undefined') {
+          SandstormAccount.recordGuestDelta({
+            matches: 1,
+            wins: won ? 1 : 0,
+            kills: kAdd,
+            deaths: dAdd,
+            assists: aAdd,
+            headshots: hAdd,
+            damage: dmgAdd,
+            mvps: mvpAdd,
+            weapons: matchWeapons,
+            maps: { [mapId]: { played: 1, wins: won ? 1 : 0 } },
+          });
+        }
+      }
       localStorage.setItem(CAREER_KEY, JSON.stringify(career));
     } catch (e) { /* Ignore localStorage errors */ }
   }
@@ -2512,6 +2560,7 @@ class Game {
     const mode = modeMap[md.id];
     const mapId = (this.map && this.map.id) || (this.opts && this.opts.map) || 'dust';
 
+    const isNet = !!this.net;
     const players = this.actors.slice(0, 18).map((a, idx) => {
       const kills = Math.min(200, Math.max(0, Math.round(a.kills || 0)));
       const deaths = Math.min(200, Math.max(0, Math.round(a.deaths || 0)));
@@ -2520,8 +2569,12 @@ class Game {
       const damage = Math.min(100000, Math.max(0, Math.round(a.damageDealt || 0)));
       const score = Math.min(2000, Math.max(0, Math.round(kills * 100 + assists * 35 + (a.mvp || 0) * 120)));
       const nm = String(a.name || ('特勤' + (idx + 1))).replace(/[<>]/g, '').trim().slice(0, 16) || ('特勤' + (idx + 1));
+      const netPid = isNet && !a.isBot
+        ? (a.isPlayer ? (typeof Lobby !== 'undefined' && Lobby.conn ? Lobby.conn.id : 0) : (a.pid || 0))
+        : 0;
       return {
-        id: 'p_' + (a.id || idx + 1),
+        id: (isNet && !a.isBot && netPid > 0) ? ('pid_' + netPid) : ('p_' + (a.id || idx + 1)),
+        ...(a.userId && !a.isBot ? { userId: a.userId } : {}),
         name: nm,
         team: a.team === 'T' ? 'red' : 'blue',
         isBot: !!a.isBot,
@@ -2546,28 +2599,54 @@ class Game {
 
     this.recordCareerLocal(forcedWinner);
 
-    fetch('/api/arena/matches', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        roomCode,
-        source: this.net ? 'online' : 'solo',
-        ...(this.net && archiveToken ? { archiveToken } : {}),
-        mode,
-        mapId,
-        winnerTeam,
-        scoreRed,
-        scoreBlue,
-        mvpName: mvp.name,
-        mvpKills: mvp.kills,
-        mvpDeaths: mvp.deaths,
-        mvpHeadshots: mvp.headshots,
-        durationMs,
-        playerCount: humanCount,
-        botCount,
-        players,
-      }),
-    }).catch(() => {});
+    const isAuth = typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated();
+    if (!isAuth) {
+      this.guestArchiveHint = true;
+      return;
+    }
+    this.guestArchiveHint = false;
+
+    (async () => {
+      try {
+        const csrf = await SandstormAccount.ensureCsrfToken();
+        const res = await fetch('/api/arena/matches', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'content-type': 'application/json',
+            ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+          },
+          body: JSON.stringify({
+            roomCode,
+            source: this.net ? 'online' : 'solo',
+            ...(this.net && archiveToken ? { archiveToken } : {}),
+            mode,
+            mapId,
+            winnerTeam,
+            scoreRed,
+            scoreBlue,
+            mvpName: mvp.name,
+            mvpKills: mvp.kills,
+            mvpDeaths: mvp.deaths,
+            mvpHeadshots: mvp.headshots,
+            durationMs,
+            playerCount: humanCount,
+            botCount,
+            players,
+          }),
+        });
+        if (res.ok) {
+          const json = await res.json().catch(() => null);
+          if (json && json.profile && SandstormAccount.isAuthenticated()) {
+            SandstormAccount._applyProfileToLocal(json.profile, SandstormAccount.getUserId(), false);
+            SandstormAccount._notifyParentProfileUpdated(json.profile);
+            SandstormAccount._emit();
+          } else {
+            void SandstormAccount.refreshProfile();
+          }
+        }
+      } catch (e) { /* ignore archive network error */ }
+    })();
   }
 
   rematch() {

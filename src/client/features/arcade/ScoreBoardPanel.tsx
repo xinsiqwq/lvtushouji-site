@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState, type CSSProperties, type FormEvent } from 'react';
-import { Award, CheckCircle2, RefreshCw, Send, Trophy } from 'lucide-react';
-import type { ArcadeScoreEntry, ArcadeSubmitResponse } from '../../../shared/types';
+import { Award, BadgeCheck, CheckCircle2, LogIn, RefreshCw, Send, Trophy } from 'lucide-react';
+import type {
+  AccountSessionUser,
+  ArcadeScoreEntry,
+  ArcadeSubmitResponse,
+} from '../../../shared/types';
+import { useAuth } from '../../lib/auth-context';
 import {
   formatArcadeDuration,
   formatArcadeScore,
@@ -12,9 +17,6 @@ import {
   fetchArcadeLeaderboard,
   formatArcadeMetaTags,
   formatArcadeTimestamp,
-  readSavedCallsign,
-  sanitizeCallsign,
-  saveCallsign,
   submitArcadeScore,
 } from './arcade-store';
 
@@ -148,13 +150,13 @@ export function ScoreBoardPanel({
   onScoreSubmitted,
 }: ScoreBoardPanelProps) {
   const gameMeta = getArcadeGameMeta(gameId);
+  const { user, openAuthDialog } = useAuth();
 
   const [entries, setEntries] = useState<ArcadeScoreEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState('');
 
-  const [callsign, setCallsign] = useState<string>(() => readSavedCallsign());
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [submittedRun, setSubmittedRun] = useState<ArcadeRunResult | null>(null);
@@ -226,44 +228,51 @@ export function ScoreBoardPanel({
   const isCurrentRunSubmitted = pendingRun !== null && submittedRun === pendingRun;
   const pendingMetaTags = pendingRun ? formatArcadeMetaTags(gameId, pendingRun.meta) : [];
 
+  const submitRunForUser = useCallback(
+    async (run: ArcadeRunResult, targetUser: AccountSessionUser) => {
+      if (submitting) return;
+      setSubmitting(true);
+      setSubmitError('');
+      try {
+        const response = await submitArcadeScore({
+          gameId,
+          playerName: targetUser.displayName,
+          score: Math.round(run.score),
+          durationMs: Math.max(0, Math.round(run.durationMs)),
+          meta: run.meta,
+        });
+
+        setSubmittedRun(run);
+        setSubmitOutcome(response);
+        setHighlightedId(response.entry.id);
+        if (Array.isArray(response.leaderboard)) {
+          setEntries(response.leaderboard);
+        } else {
+          void loadLeaderboard(true);
+        }
+        onScoreSubmitted?.();
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : '提交成绩失败，请稍后再试。');
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [gameId, loadLeaderboard, onScoreSubmitted, submitting],
+  );
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!pendingRun || !isRunEligible || isCurrentRunSubmitted || submitting) return;
-
-    const cleanedName = sanitizeCallsign(callsign);
-    if (!cleanedName) {
-      setSubmitError('请输入 1–16 字的玩家代号。');
+    if (!user) {
+      openAuthDialog({
+        reason: '登录账号后即可将街机成绩记入全服排行榜',
+        onSuccess: (loggedInUser) => {
+          void submitRunForUser(pendingRun, loggedInUser);
+        },
+      });
       return;
     }
-
-    setSubmitting(true);
-    setSubmitError('');
-    try {
-      saveCallsign(cleanedName);
-      setCallsign(cleanedName);
-
-      const response = await submitArcadeScore({
-        gameId,
-        playerName: cleanedName,
-        score: Math.round(pendingRun.score),
-        durationMs: Math.max(0, Math.round(pendingRun.durationMs)),
-        meta: pendingRun.meta,
-      });
-
-      setSubmittedRun(pendingRun);
-      setSubmitOutcome(response);
-      setHighlightedId(response.entry.id);
-      if (Array.isArray(response.leaderboard)) {
-        setEntries(response.leaderboard);
-      } else {
-        void loadLeaderboard(true);
-      }
-      onScoreSubmitted?.();
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : '提交成绩失败，请稍后再试。');
-    } finally {
-      setSubmitting(false);
-    }
+    await submitRunForUser(pendingRun, user);
   };
 
   return (
@@ -287,7 +296,7 @@ export function ScoreBoardPanel({
                 <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[8px] border border-hairline bg-paper">
                   <Award className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
                 </span>
-                <span>本地个人最佳</span>
+                <span>{user ? '个人最佳纪录' : '本地个人最佳'}</span>
               </div>
               <div className="tabular-nums-mono mt-2.5 text-[28px] leading-tight font-semibold tracking-tight text-ink">
                 {localBest !== null ? formatScoreWithUnit(gameId, localBest) : '暂无纪录'}
@@ -363,39 +372,67 @@ export function ScoreBoardPanel({
               )}
             </div>
 
-            <form onSubmit={handleSubmit} className="mt-4 space-y-3">
-              <label className="block text-[12.5px] text-ink-muted">
-                玩家代号（1–16 字）
-                <input
-                  type="text"
-                  value={callsign}
-                  onChange={(e) => {
-                    setCallsign(e.target.value.slice(0, 16));
-                    if (submitError) setSubmitError('');
-                  }}
-                  maxLength={16}
-                  autoComplete="nickname"
-                  placeholder="输入你的代号，例如 旅人零七"
+            {user ? (
+              <form onSubmit={handleSubmit} className="mt-4 space-y-3">
+                <div className="flex items-center justify-between gap-2 rounded-[12px] border border-hairline bg-surface px-3.5 py-2.5">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-ink-muted">认证玩家代号</div>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[14px] font-medium text-ink">
+                      <span className="truncate">{user.displayName}</span>
+                      <BadgeCheck
+                        className="h-4 w-4 shrink-0 text-accent"
+                        aria-label="已认证账号"
+                      />
+                    </div>
+                  </div>
+                  <span className="tabular-nums-mono shrink-0 rounded-full border border-hairline bg-paper px-2.5 py-0.5 text-[11px] text-ink-muted">
+                    @{user.username}
+                  </span>
+                </div>
+
+                <button
+                  type="submit"
                   disabled={submitting}
-                  className="mt-1.5 block w-full rounded-[12px] border border-hairline bg-surface px-3.5 py-2.5 text-[14px] text-ink transition-[border-color,box-shadow] placeholder:text-ink-muted/70 focus:border-accent focus:ring-2 focus:ring-accent/15 focus:outline-none disabled:opacity-60"
-                />
-              </label>
+                  className="pill-cta-primary inline-flex w-full items-center justify-center gap-2 transition-[transform,opacity] duration-150 hover:-translate-y-[0.5px] active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{submitting ? '正在提交榜单…' : '登上全站英雄榜'}</span>
+                </button>
 
-              <button
-                type="submit"
-                disabled={submitting}
-                className="pill-cta-primary inline-flex w-full items-center justify-center gap-2 transition-[transform,opacity] duration-150 hover:-translate-y-[0.5px] active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{submitting ? '正在提交榜单…' : '登上全站英雄榜'}</span>
-              </button>
-
-              {submitError && (
-                <p role="alert" className="mb-0 text-[12.5px] text-postmark">
-                  {submitError}
+                {submitError && (
+                  <p role="alert" className="mb-0 text-[12.5px] text-postmark">
+                    {submitError}
+                  </p>
+                )}
+              </form>
+            ) : (
+              <div className="mt-4 space-y-3">
+                <p className="m-0 text-[12.5px] leading-relaxed text-ink-muted">
+                  登录账号后即可使用认证玩家代号将本局成绩记入全服排行榜并跨设备同步个人最佳。
                 </p>
-              )}
-            </form>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() =>
+                    openAuthDialog({
+                      reason: '登录账号后即可将街机成绩记入全服排行榜',
+                      onSuccess: (loggedInUser) => {
+                        void submitRunForUser(pendingRun, loggedInUser);
+                      },
+                    })
+                  }
+                  className="pill-cta-primary inline-flex w-full items-center justify-center gap-2 transition-[transform,opacity] duration-150 hover:-translate-y-[0.5px] active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{submitting ? '正在提交成绩…' : '登录账号并提交成绩'}</span>
+                </button>
+                {submitError && (
+                  <p role="alert" className="mb-0 text-[12.5px] text-postmark">
+                    {submitError}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </section>
       ) : submitOutcome ? (
@@ -521,6 +558,15 @@ export function ScoreBoardPanel({
                           <span className="truncate text-[13.5px] font-medium text-ink">
                             {entry.playerName}
                           </span>
+                          {entry.verified && (
+                            <span
+                              title="已认证账号玩家"
+                              aria-label="已认证账号玩家"
+                              className="inline-flex shrink-0 items-center text-accent"
+                            >
+                              <BadgeCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                            </span>
+                          )}
                           {isHighlighted && (
                             <span className="shrink-0 rounded-full bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
                               新上榜

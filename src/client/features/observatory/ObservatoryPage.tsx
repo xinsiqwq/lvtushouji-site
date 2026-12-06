@@ -6,16 +6,26 @@ import {
   Compass,
   ImageDown,
   Link2,
+  MapPin,
   Minus,
   Plus,
   RotateCcw,
   Search,
+  Star,
   Sunset,
+  Trash2,
   X,
 } from 'lucide-react';
 import { formatDay } from '../../../shared/dates';
-import type { Library, Media } from '../../../shared/types';
+import type {
+  Library,
+  Media,
+  UserSkySpot,
+  UserSkySpotsResponse,
+} from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { apiJson } from '../../lib/api';
+import { useAuth } from '../../lib/auth-context';
 import { fetchCachedJson } from '../../lib/data-cache';
 import { useRouter } from '../../lib/router';
 import {
@@ -182,6 +192,7 @@ function formatDiurnalClock(minutesFrom19: number): string {
 
 export default function ObservatoryPage() {
   const { search } = useRouter();
+  const { user, openAuthDialog } = useAuth();
   const initial = useMemo(() => parseInitialParams(search), [search]);
 
   const [position, setPosition] = useState({
@@ -205,8 +216,18 @@ export default function ObservatoryPage() {
 
   const [bookmarks, setBookmarks] = useState<SkyBookmark[]>([]);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const [skySpots, setSkySpots] = useState<UserSkySpot[]>([]);
+  const [skySpotsOpen, setSkySpotsOpen] = useState(false);
+  const [skySpotsLoading, setSkySpotsLoading] = useState(false);
+  const [spotFormOpen, setSpotFormOpen] = useState(false);
+  const [spotNameDraft, setSpotNameDraft] = useState('');
+  const [spotNoteDraft, setSpotNoteDraft] = useState('');
+  const [spotSaving, setSpotSaving] = useState(false);
+  const [spotError, setSpotError] = useState('');
+  const [deletingSpotId, setDeletingSpotId] = useState<string | null>(null);
   const [copiedSkyLink, setCopiedSkyLink] = useState(false);
   const [exportingPostcard, setExportingPostcard] = useState(false);
+  const pendingSpotViewRef = useRef<{ yaw: number; pitch: number; fov: number } | null>(null);
   const queryTargetId = useMemo(
     () => new URLSearchParams(search).get('target')?.trim() || '',
     [search],
@@ -309,6 +330,32 @@ export default function ObservatoryPage() {
     setDisplayDayOverride(initial.displayClock ? initial.displayDay : null);
   }, [initial]);
 
+  useEffect(() => {
+    if (!user?.id) {
+      setSkySpots([]);
+      setSpotFormOpen(false);
+      setSpotError('');
+      return;
+    }
+    let cancelled = false;
+    setSkySpotsLoading(true);
+    apiJson<UserSkySpotsResponse>('/api/account/sky-spots', { cache: 'no-store' })
+      .then((res) => {
+        if (!cancelled) {
+          setSkySpots(Array.isArray(res.spots) ? res.spots : []);
+        }
+      })
+      .catch(() => {
+        /* Ignore sky-spot fetch errors */
+      })
+      .finally(() => {
+        if (!cancelled) setSkySpotsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
   // Quietly load public Atlas stops for bidirectional "快门下的星空" bookmarks
   useEffect(() => {
     let cancelled = false;
@@ -398,6 +445,10 @@ export default function ObservatoryPage() {
       if (msg.type === 'ready') {
         bootedRef.current = true;
         post('configure', configRef.current);
+        if (pendingSpotViewRef.current) {
+          post('view', pendingSpotViewRef.current);
+          pendingSpotViewRef.current = null;
+        }
         post(document.hidden ? 'pause' : 'resume');
       } else if (msg.type === 'state' && isSkyState(msg.state)) {
         setSkyState(msg.state);
@@ -434,6 +485,10 @@ export default function ObservatoryPage() {
   useEffect(() => {
     if (bootedRef.current && !fallback) {
       post('configure', configRef.current);
+      if (pendingSpotViewRef.current) {
+        post('view', pendingSpotViewRef.current);
+        pendingSpotViewRef.current = null;
+      }
     }
   }, [activeDate, fallback, position, post, session, settings]);
 
@@ -542,6 +597,87 @@ export default function ObservatoryPage() {
     setNotice(`已切换至「${bm.stopName}」当夜星空。`);
   };
 
+  const openSaveCurrentSkySpot = () => {
+    if (!user) {
+      openAuthDialog({ reason: '登录账号后即可保存你的专属观星坐标与视角' });
+      return;
+    }
+    setCoordOpen(false);
+    setBookmarksOpen(false);
+    setSkySpotsOpen(true);
+    setSpotFormOpen(true);
+    setSpotError('');
+    setSpotNameDraft(position.name.slice(0, 60));
+    const targetName = skyState?.selected?.name || selectedTarget?.name || '';
+    setSpotNoteDraft(targetName ? `观测目标：${targetName}`.slice(0, 200) : '');
+  };
+
+  const handleSaveSkySpot = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!user || spotSaving) return;
+    const trimmedName = spotNameDraft.trim();
+    if (!trimmedName || [...trimmedName].length > 60) {
+      setSpotError('观星点名称需为 1～60 个字符。');
+      return;
+    }
+    const trimmedNote = spotNoteDraft.trim();
+    if ([...trimmedNote].length > 200) {
+      setSpotError('观测备注不能超过 200 个字符。');
+      return;
+    }
+    setSpotSaving(true);
+    setSpotError('');
+    try {
+      const res = await apiJson<{ spot: UserSkySpot }>('/api/account/sky-spots', {
+        method: 'POST',
+        json: {
+          name: trimmedName,
+          lat: Number(position.lat.toFixed(6)),
+          lng: Number(position.lng.toFixed(6)),
+          yaw: Number((skyState?.yaw ?? 180).toFixed(2)),
+          pitch: Number((skyState?.pitch ?? 42).toFixed(2)),
+          fov: Number((skyState?.fov ?? 85).toFixed(2)),
+          note: trimmedNote,
+        },
+      });
+      if (res?.spot) {
+        setSkySpots((prev) => [res.spot, ...prev]);
+        setSpotFormOpen(false);
+        setNotice(`已收藏观星点「${res.spot.name}」。`);
+      }
+    } catch (err) {
+      setSpotError(err instanceof Error ? err.message : '保存观星点失败，请稍后重试');
+    } finally {
+      setSpotSaving(false);
+    }
+  };
+
+  const handleJumpToSkySpot = (spot: UserSkySpot) => {
+    pendingSpotViewRef.current = { yaw: spot.yaw, pitch: spot.pitch, fov: spot.fov };
+    setSelectedTarget(null);
+    setPosition({ lat: spot.lat, lng: spot.lng, name: spot.name });
+    setDraftLat(String(spot.lat));
+    setDraftLng(String(spot.lng));
+    setSkySpotsOpen(false);
+    setNotice(`已前往观星点「${spot.name}」并恢复保存视角。`);
+  };
+
+  const handleDeleteSkySpot = async (spotId: string) => {
+    if (!user || deletingSpotId) return;
+    setDeletingSpotId(spotId);
+    setSpotError('');
+    try {
+      await apiJson<{ ok: boolean }>(`/api/account/sky-spots/${encodeURIComponent(spotId)}`, {
+        method: 'DELETE',
+      });
+      setSkySpots((prev) => prev.filter((item) => item.id !== spotId));
+    } catch (err) {
+      setSpotError(err instanceof Error ? err.message : '移除观星点失败');
+    } finally {
+      setDeletingSpotId(null);
+    }
+  };
+
   const activeInfo = skyState?.selected ?? null;
   const activeDisplayDay = displayDayOverride
     ? displayDayOverride
@@ -622,6 +758,7 @@ export default function ObservatoryPage() {
             type="button"
             onClick={() => {
               setBookmarksOpen(false);
+              setSkySpotsOpen(false);
               setCoordOpen((v) => !v);
             }}
             aria-expanded={coordOpen}
@@ -631,11 +768,41 @@ export default function ObservatoryPage() {
             <span>设置位置</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              setCoordOpen(false);
+              setBookmarksOpen(false);
+              setSkySpotsOpen((v) => !v);
+              setSpotFormOpen(false);
+            }}
+            aria-expanded={skySpotsOpen}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3.5 text-[13px] text-ink hover:bg-surface-hover"
+          >
+            <MapPin className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <span>我的观星点</span>
+            {user && skySpots.length > 0 && (
+              <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                {skySpots.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={openSaveCurrentSkySpot}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3.5 text-[13px] text-ink hover:bg-surface-hover"
+          >
+            <Star className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
+            <span>收藏当前视角</span>
+          </button>
+
           {bookmarks.length > 0 && (
             <button
               type="button"
               onClick={() => {
                 setCoordOpen(false);
+                setSkySpotsOpen(false);
                 setBookmarksOpen((v) => !v);
               }}
               aria-expanded={bookmarksOpen}
@@ -741,6 +908,169 @@ export default function ObservatoryPage() {
             <span role="alert" className="text-[12.5px] text-postmark">
               {coordError}
             </span>
+          )}
+        </div>
+      )}
+
+      {/* My Saved Sky Spots Drawer */}
+      {skySpotsOpen && (
+        <div
+          aria-label="我的观星点"
+          className="mb-4 rounded-[20px] border border-hairline bg-surface p-4"
+        >
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <MapPin className="h-4 w-4 text-accent" aria-hidden="true" />
+              <span className="text-[13.5px] font-medium text-ink">
+                我的观星点（跨设备云端同步 · 最多 30 处）
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {user && !spotFormOpen && (
+                <button
+                  type="button"
+                  onClick={openSaveCurrentSkySpot}
+                  className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text"
+                >
+                  <Star className="h-3 w-3" aria-hidden="true" />
+                  <span>收藏当前视角</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSkySpotsOpen(false)}
+                aria-label="关闭我的观星点"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-page/70 text-ink-muted hover:bg-surface-hover hover:text-ink"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          {!user ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-hairline bg-paper px-4 py-3">
+              <span className="text-[13px] text-ink-muted">
+                登录后即可保存当前观测地坐标与相机仰角视野，并在任意设备一键跳转回望。
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  openAuthDialog({ reason: '登录账号后即可保存和管理你的观星点' })
+                }
+                className="pill-cta-primary min-h-[34px] px-4 text-[12.5px]"
+              >
+                登录同步观星点
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {spotFormOpen && (
+                <form
+                  onSubmit={(e) => void handleSaveSkySpot(e)}
+                  className="rounded-[16px] border border-hairline bg-paper p-3.5"
+                >
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className="text-[12px] text-ink-muted">
+                      观星点名称（1–60 字）
+                      <input
+                        type="text"
+                        value={spotNameDraft}
+                        onChange={(e) => setSpotNameDraft(e.target.value.slice(0, 60))}
+                        maxLength={60}
+                        placeholder="例如：冷湖赛什腾山 3 号台"
+                        className="mt-1 block w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
+                      />
+                    </label>
+                    <label className="text-[12px] text-ink-muted">
+                      观测备注（可选）
+                      <input
+                        type="text"
+                        value={spotNoteDraft}
+                        onChange={(e) => setSpotNoteDraft(e.target.value.slice(0, 200))}
+                        maxLength={200}
+                        placeholder="例如：冬季银河核心、猎户座大星云方向"
+                        className="mt-1 block w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
+                      />
+                    </label>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                      坐标 {position.lat.toFixed(4)}°, {position.lng.toFixed(4)}° · 方位{' '}
+                      {(skyState?.yaw ?? 180).toFixed(1)}° · 仰角 {(skyState?.pitch ?? 42).toFixed(1)}° · FOV{' '}
+                      {(skyState?.fov ?? 85).toFixed(0)}°
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSpotFormOpen(false)}
+                        className="rounded-full border border-hairline bg-surface px-3 py-1 text-[12px] text-ink-muted hover:text-ink"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={spotSaving}
+                        className="rounded-full bg-cta-bg px-3.5 py-1 text-[12px] font-medium text-cta-text disabled:opacity-50"
+                      >
+                        {spotSaving ? '保存中…' : '保存观星点'}
+                      </button>
+                    </div>
+                  </div>
+                  {spotError && (
+                    <p role="alert" className="mt-2 mb-0 text-[12px] text-postmark">
+                      {spotError}
+                    </p>
+                  )}
+                </form>
+              )}
+
+              {spotError && !spotFormOpen && (
+                <p role="alert" className="m-0 text-[12px] text-postmark">
+                  {spotError}
+                </p>
+              )}
+
+              {skySpotsLoading ? (
+                <p className="m-0 text-[12.5px] text-ink-muted">正在读取已保存的观星点……</p>
+              ) : skySpots.length === 0 ? (
+                <p className="m-0 text-[12.5px] text-ink-muted">
+                  暂无保存的观星点，调整好星空角度后点击「收藏当前视角」即可记录。
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {skySpots.map((spot) => (
+                    <div
+                      key={spot.id}
+                      className="inline-flex max-w-full items-center gap-2 rounded-[14px] border border-hairline bg-paper px-3 py-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToSkySpot(spot)}
+                        className="min-w-0 text-left transition-colors hover:text-accent"
+                      >
+                        <div className="truncate text-[13px] font-medium text-ink">
+                          {spot.name}
+                        </div>
+                        <div className="tabular-nums-mono truncate text-[11px] text-ink-muted">
+                          {spot.lat.toFixed(2)}°, {spot.lng.toFixed(2)}° · 视角 {spot.yaw.toFixed(0)}°/
+                          {spot.pitch.toFixed(0)}°
+                          {spot.note ? ` · ${spot.note}` : ''}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingSpotId === spot.id}
+                        onClick={() => void handleDeleteSkySpot(spot.id)}
+                        aria-label={`删除观星点 ${spot.name}`}
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-hairline bg-surface text-ink-muted transition-colors hover:border-postmark/40 hover:text-postmark disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -1120,6 +1450,32 @@ export default function ObservatoryPage() {
                   {notice}
                 </p>
               )}
+
+              {/* Compact sidebar action for saving or browsing sky spots */}
+              <div className="mt-auto flex flex-col gap-2 border-t border-hairline pt-3">
+                <button
+                  type="button"
+                  onClick={openSaveCurrentSkySpot}
+                  className="inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-full border border-hairline bg-page/80 px-3 text-[12.5px] font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover"
+                >
+                  <Star className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
+                  <span>收藏当前视角</span>
+                </button>
+                {user && skySpots.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCoordOpen(false);
+                      setBookmarksOpen(false);
+                      setSpotFormOpen(false);
+                      setSkySpotsOpen(true);
+                    }}
+                    className="tabular-nums-mono text-center text-[11.5px] text-ink-muted transition-colors hover:text-accent"
+                  >
+                    查看已收藏的 {skySpots.length} 处观星点 →
+                  </button>
+                )}
+              </div>
             </aside>
           </div>
         )}

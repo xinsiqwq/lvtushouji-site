@@ -17,6 +17,23 @@ const TABLES = [
   'security_blocks',
   'security_limits',
   'usage_limits',
+  'projects',
+  'clipboard_drops',
+  'arcade_scores',
+  'arena_lobbies',
+  'arena_matches',
+  'users',
+  'user_sessions',
+  'user_passkeys',
+  'auth_challenges',
+  'registration_invites',
+  'sandstorm_profiles',
+  'arena_match_participants',
+  'arcade_user_bests',
+  'user_bookmarks',
+  'user_sky_spots',
+  'user_preferences',
+  'journey_comments',
 ];
 
 export async function resetTestDatabase(db: D1Database): Promise<void> {

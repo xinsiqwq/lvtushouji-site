@@ -104,7 +104,10 @@
 <div id="menu" class="hidden">
   <main class="menu-inner">
     <header class="brand">
-      <h1 class="logo">沙暴行动</h1>
+      <div class="brand-top">
+        <h1 class="logo">沙暴行动</h1>
+        <div id="accountBar" class="account-bar" aria-label="账号档案与云同步"></div>
+      </div>
       <div class="sub">SANDSTORM v4.0 · 5 张战术地图 · 21 款武器 · 9 款皮肤 · 7 大模式</div>
     </header>
     <div id="touchNotice" class="touch-notice hidden" role="note">
@@ -167,7 +170,10 @@
     <div id="lbConnect">
       <div class="lbrow">
         <label for="lbName">你的昵称</label>
-        <input id="lbName" maxlength="16" spellcheck="false" autocomplete="nickname" placeholder="输入游戏代号">
+        <div class="lbname-wrap">
+          <input id="lbName" maxlength="16" spellcheck="false" autocomplete="nickname" placeholder="输入游戏代号">
+          <span id="lbVerifiedBadge" class="lb-verified hidden"></span>
+        </div>
       </div>
       <div class="lbcard">
         <div class="lbcard-head">
@@ -366,6 +372,7 @@
 <script src="lib/Sky.js"></script>
 
 <script src="js/core.js"></script>
+<script src="js/account.js"></script>
 <script src="js/audio.js"></script>
 <script src="js/textures.js"></script>
 <script src="js/skins.js"></script>

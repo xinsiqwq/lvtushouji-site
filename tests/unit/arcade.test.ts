@@ -2,8 +2,10 @@ import { env, SELF } from 'cloudflare:test';
 import { unzipSync } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetTestDatabase } from './test-db';
+import { createSha256Hasher } from '../../src/client/features/toolkit/shared/streaming-hash';
 import type { AppBindings } from '../../src/server/types';
 import type {
+  AccountSessionUser,
   ArcadeAdminScoresResponse,
   ArcadeGameId,
   ArcadeLeaderboardResponse,
@@ -12,6 +14,107 @@ import type {
 } from '../../src/shared/types';
 
 const ORIGIN = 'http://127.0.0.1:5173';
+
+function solvePowSync(nonce: string, difficulty: number): string {
+  const fullBytes = Math.floor(difficulty / 8);
+  const remBits = difficulty % 8;
+  const mask = remBits > 0 ? 0xff << (8 - remBits) : 0;
+  const encoder = new TextEncoder();
+
+  for (let i = 0; i < 200_000; i += 1) {
+    const candidate = i.toString(36);
+    const hasher = createSha256Hasher();
+    hasher.update(encoder.encode(`${nonce}:${candidate}`));
+    const hex = hasher.digestHex();
+    let ok = true;
+    for (let b = 0; b < fullBytes; b += 1) {
+      if (hex.slice(b * 2, b * 2 + 2) !== '00') {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && remBits > 0) {
+      const byteVal = Number.parseInt(hex.slice(fullBytes * 2, fullBytes * 2 + 2), 16);
+      if ((byteVal & mask) !== 0) ok = false;
+    }
+    if (ok) return candidate;
+  }
+  throw new Error('PoW solve failed within iteration bound');
+}
+
+function mergeCookieHeader(existing: string, setCookies: string[]): string {
+  const jar = new Map<string, string>();
+  for (const part of existing.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq > 0) jar.set(trimmed.slice(0, eq), trimmed.slice(eq + 1));
+  }
+  for (const raw of setCookies) {
+    const nv = raw.split(';')[0]?.trim() || '';
+    const eq = nv.indexOf('=');
+    if (eq <= 0) continue;
+    const name = nv.slice(0, eq);
+    const val = nv.slice(eq + 1);
+    if (raw.includes('Max-Age=0') || val === '') jar.delete(name);
+    else jar.set(name, val);
+  }
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+async function registerArcadeUser(username: string, displayName: string) {
+  await env.DB.prepare(
+    `INSERT INTO security_settings (key, value) VALUES ('registration_policy', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  )
+    .bind(
+      JSON.stringify({
+        mode: 'open',
+        dailyCap: 500,
+        powBits: 10,
+        maxPerIp24h: 100,
+        maxPerSubnet24h: 200,
+        maxPerVisitor24h: 100,
+        minFormMs: 0,
+      }),
+    )
+    .run();
+
+  const chalRes = await SELF.fetch(`${ORIGIN}/api/account/register-challenge`);
+  expect(chalRes.status).toBe(200);
+  const chalCookies = mergeCookieHeader('', chalRes.headers.getSetCookie());
+  const chal = (await chalRes.json()) as { challengeId: string; nonce: string; difficulty: number };
+  const powSolution = solvePowSync(chal.nonce, chal.difficulty);
+
+  const regRes = await SELF.fetch(`${ORIGIN}/api/account/register`, {
+    method: 'POST',
+    headers: {
+      origin: ORIGIN,
+      cookie: chalCookies,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      username,
+      displayName,
+      password: 'arcade-user-password-2026',
+      challengeId: chal.challengeId,
+      powSolution,
+    }),
+  });
+  expect(regRes.status).toBe(201);
+  const cookies = mergeCookieHeader(chalCookies, regRes.headers.getSetCookie());
+  const json = (await regRes.json()) as { csrfToken: string; user: AccountSessionUser };
+  return { cookies, csrfToken: json.csrfToken, user: json.user };
+}
+
+function userHeaders(auth: { cookies: string; csrfToken: string }, withJson = true) {
+  return {
+    origin: ORIGIN,
+    cookie: auth.cookies,
+    'x-travel-csrf': auth.csrfToken,
+    ...(withJson ? { 'content-type': 'application/json' } : {}),
+  };
+}
 
 async function clearArcade() {
   await resetTestDatabase(env.DB);
@@ -56,13 +159,33 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     await env.DB.prepare('DELETE FROM arcade_scores').run();
   });
 
-  it('submits desc scores, ranks Top 10 cleanly, strips XSS chars from playerName, and never leaks visitor_id publicly', async () => {
-    const submit1 = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+  it('requires user auth + CSRF, ignores spoofed playerName in favor of verified displayName, ranks Top 10 cleanly, and never leaks visitor_id publicly', async () => {
+    // Unauthenticated POST /api/arcade/scores must return 401
+    const unauthRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
       headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ gameId: 'dino', playerName: '匿名路人', score: 300, durationMs: 25000 }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const pilot = await registerArcadeUser('arcade_pilot', 'MarsPilot');
+    const rover = await registerArcadeUser('arcade_rover', '星际漫游者');
+
+    // Missing X-Travel-CSRF -> 403
+    const noCsrfRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, cookie: pilot.cookies, 'content-type': 'application/json' },
+      body: JSON.stringify({ gameId: 'dino', playerName: 'MarsPilot', score: 300, durationMs: 25000 }),
+    });
+    expect(noCsrfRes.status).toBe(403);
+
+    // Client-supplied spoofed playerName is ignored; server stamps verified account displayName & userId
+    const submit1 = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+      method: 'POST',
+      headers: userHeaders(pilot),
       body: JSON.stringify({
         gameId: 'dino',
-        playerName: '  <Mars>Pilot  ',
+        playerName: '  <Fake>Spoofer  ',
         score: 420,
         durationMs: 32500,
         meta: { maxSpeed: 12.5 },
@@ -71,6 +194,8 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     expect(submit1.status).toBe(201);
     const body1 = (await submit1.json()) as ArcadeSubmitResponse;
     expect(body1.entry.playerName).toBe('MarsPilot');
+    expect(body1.entry.userId).toBe(pilot.user.id);
+    expect(body1.entry.verified).toBe(true);
     expect(body1.rank).toBe(1);
     expect(body1.madeTop10).toBe(true);
     expect(body1.entry.visitorPrefix).toBeUndefined();
@@ -79,10 +204,10 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
 
     const submit2 = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(rover),
       body: JSON.stringify({
         gameId: 'dino',
-        playerName: '星际漫游者',
+        playerName: '冒充榜首',
         score: 1280,
         durationMs: 91000,
         meta: { maxSpeed: 18 },
@@ -90,6 +215,9 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     });
     expect(submit2.status).toBe(201);
     const body2 = (await submit2.json()) as ArcadeSubmitResponse;
+    expect(body2.entry.playerName).toBe('星际漫游者');
+    expect(body2.entry.userId).toBe(rover.user.id);
+    expect(body2.entry.verified).toBe(true);
     expect(body2.rank).toBe(1);
     expect(body2.leaderboard.map((e) => e.score)).toEqual([1280, 420]);
 
@@ -114,9 +242,12 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
   });
 
   it('ranks minesweeper scores ASC by completion milliseconds (lower time is better)', async () => {
+    const steadyUser = await registerArcadeUser('ms_steady', 'Steady');
+    const swiftUser = await registerArcadeUser('ms_swift', 'Swift');
+
     const slow = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(steadyUser),
       body: JSON.stringify({
         gameId: 'minesweeper',
         playerName: 'Steady',
@@ -130,7 +261,7 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
 
     const fast = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(swiftUser),
       body: JSON.stringify({
         gameId: 'minesweeper',
         playerName: 'Swift',
@@ -153,22 +284,35 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     expect(mineJson.entries.map((e) => e.score)).toEqual([14320, 48200]);
   });
 
-  it('rejects out-of-bounds scores, invalid gameId/playerName/meta, and missing Origin', async () => {
+  it('rejects out-of-bounds scores, invalid gameId/meta, and missing Origin while ignoring invalid client playerName', async () => {
+    const userAuth = await registerArcadeUser('arcade_val', '校验特勤');
+
     // Missing Origin -> 403
     expect(
       (
         await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            cookie: userAuth.cookies,
+            'x-travel-csrf': userAuth.csrfToken,
+            'content-type': 'application/json',
+          },
           body: JSON.stringify({ gameId: 'dino', playerName: 'A', score: 100 }),
         })
       ).status,
     ).toBe(403);
 
+    // Invalid/spoofed client playerName is ignored cleanly and replaced by account displayName
+    const spoofedRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+      method: 'POST',
+      headers: userHeaders(userAuth),
+      body: JSON.stringify({ gameId: 'dino', playerName: '   <>  ', score: 100 }),
+    });
+    expect(spoofedRes.status).toBe(201);
+    expect(((await spoofedRes.json()) as ArcadeSubmitResponse).entry.playerName).toBe('校验特勤');
+
     const invalidCases = [
       { gameId: 'invalid', playerName: 'A', score: 100 },
-      { gameId: 'dino', playerName: '   <>  ', score: 100 },
-      { gameId: 'dino', playerName: 'a'.repeat(17), score: 100 },
       { gameId: 'dino', playerName: 'A', score: 0 },
       { gameId: 'dino', playerName: 'A', score: 1_000_000 },
       { gameId: 'dino', playerName: 'A', score: 12.5 },
@@ -196,7 +340,7 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     for (const payload of invalidCases) {
       const res = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
         method: 'POST',
-        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        headers: userHeaders(userAuth),
         body: JSON.stringify(payload),
       });
       expect(res.status).toBe(400);
@@ -204,6 +348,9 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
   });
 
   it('prunes scores beyond Top 50 per game while keeping exact ranking and Top 10 intact', async () => {
+    const champUser = await registerArcadeUser('snake_champ', 'Champion');
+    const rookieUser = await registerArcadeUser('snake_rookie', 'Rookie');
+
     // Seed 50 snake scores: 100, 200, ..., 5000
     const stmts = Array.from({ length: 50 }, (_, i) =>
       env.DB.prepare(
@@ -221,7 +368,7 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     // Submit a new #1 score (9999) -> rank 1, madeTop10=true, total rows stays 50 (score 100 pruned)
     const topRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(champUser),
       body: JSON.stringify({ gameId: 'snake', playerName: 'Champion', score: 9999, durationMs: 60000 }),
     });
     expect(topRes.status).toBe(201);
@@ -240,7 +387,7 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     // Submit a low score (50) -> rank 51, madeTop10=false, pruned immediately so count stays 50
     const lowRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(rookieUser),
       body: JSON.stringify({ gameId: 'snake', playerName: 'Rookie', score: 50, durationMs: 2000 }),
     });
     expect(lowRes.status).toBe(201);
@@ -255,31 +402,20 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
   });
 
   it('enforces per-visitor submit rate limit (20 per 15 min -> 429)', async () => {
-    let visitorCookie = '';
+    const rateUser = await registerArcadeUser('arcade_ratelimit', '速通测试员');
+
     for (let i = 0; i < 20; i += 1) {
       const res = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
         method: 'POST',
-        headers: {
-          origin: ORIGIN,
-          'content-type': 'application/json',
-          ...(visitorCookie ? { cookie: visitorCookie } : {}),
-        },
+        headers: userHeaders(rateUser),
         body: JSON.stringify({ gameId: 'breakout', playerName: `R${i}`, score: 100 + i }),
       });
       expect(res.status).toBe(201);
-      if (!visitorCookie) {
-        const setCookie = res.headers.getSetCookie().find((c) => c.startsWith('travel_visitor='));
-        if (setCookie) visitorCookie = setCookie.split(';')[0]!;
-      }
     }
 
     const blocked = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: {
-        origin: ORIGIN,
-        'content-type': 'application/json',
-        cookie: visitorCookie,
-      },
+      headers: userHeaders(rateUser),
       body: JSON.stringify({ gameId: 'breakout', playerName: 'Over', score: 500 }),
     });
     expect(blocked.status).toBe(429);
@@ -288,23 +424,31 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
   it('protects admin moderation endpoints, exposes only 8-char visitorPrefix, supports delete/reset, and backs up arcade_scores', async () => {
     expect((await SELF.fetch(`${ORIGIN}/api/admin/arcade/scores`)).status).toBe(401);
 
+    const tetrisUser = await registerArcadeUser('mod_tetris', 'TetMaster');
+    const g2048User = await registerArcadeUser('mod_2048', 'Supernova');
+    const dinoUser = await registerArcadeUser('mod_dino', 'Runner');
+
     const s1 = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(tetrisUser),
       body: JSON.stringify({ gameId: 'tetris', playerName: 'TetMaster', score: 15000, durationMs: 120000 }),
     });
+    expect(s1.status).toBe(201);
     const entry1 = ((await s1.json()) as ArcadeSubmitResponse).entry;
 
-    await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+    const s2 = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(g2048User),
       body: JSON.stringify({ gameId: '2048', playerName: 'Supernova', score: 20480, durationMs: 180000 }),
     });
-    await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+    expect(s2.status).toBe(201);
+
+    const s3 = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(dinoUser),
       body: JSON.stringify({ gameId: 'dino', playerName: 'Runner', score: 888, durationMs: 45000 }),
     });
+    expect(s3.status).toBe(201);
 
     const auth = await setupAdmin();
 

@@ -1,4 +1,6 @@
+import { isAvatarPreset } from '../../shared/sandstorm-ranks';
 import type {
+  AccountSessionUser,
   AuthStatus,
   DeviceInfo,
   NetworkLookup,
@@ -32,6 +34,10 @@ const DEFAULT_POLICY: SecurityPolicy = {
 
 const SESSION_MS = 12 * 3600_000;
 const IDLE_MS = 30 * 60_000;
+export const USER_SESSION_MS = 30 * 86400_000;
+export const USER_SESSION_IDLE_MS = 30 * 86400_000;
+const USER_LAST_SEEN_DEBOUNCE_MS = 60_000;
+export const USER_SESSION_COOKIE_NAME = 'travel_user_session';
 const encoder = new TextEncoder();
 const metadata = new WeakMap<
   CloudContext,
@@ -47,9 +53,9 @@ const iso = (value: number): string => new Date(value).toISOString();
 const hex = (value: ArrayBuffer | Uint8Array): string =>
   [...new Uint8Array(value)].map((v) => v.toString(16).padStart(2, '0')).join('');
 
-const randomHex = (): string => hex(crypto.getRandomValues(new Uint8Array(32)));
+export const randomHex = (): string => hex(crypto.getRandomValues(new Uint8Array(32)));
 
-const digestHex = async (value: string): Promise<string> =>
+export const digestHex = async (value: string): Promise<string> =>
   hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
 
 export async function hmacHex(secret: string, value: string): Promise<string> {
@@ -103,7 +109,7 @@ export const formatCookie = (
 ): string =>
   `${name}=${value}; Path=/;${isHttps ? ' Secure;' : ''} HttpOnly; SameSite=Strict; Max-Age=${seconds}`;
 
-function parseDevice(request: Request): DeviceInfo {
+export function parseDevice(request: Request): DeviceInfo {
   const ua = clean(request.headers.get('user-agent'), 512);
   const browser = /Edg\//i.test(ua)
     ? 'Edge'
@@ -215,11 +221,14 @@ function asObject(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-async function readBoundedJson(request: Request): Promise<Record<string, unknown>> {
+export async function readBoundedJson(
+  request: Request,
+  maxBytes = 16384,
+): Promise<Record<string, unknown>> {
   if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
     throw new CloudSecurityError('请求必须使用 JSON', 415);
   }
-  if (Number(request.headers.get('content-length') || 0) > 16384) {
+  if (Number(request.headers.get('content-length') || 0) > maxBytes) {
     throw new CloudSecurityError('请求内容过大', 413);
   }
   const reader = request.body?.getReader();
@@ -231,7 +240,7 @@ async function readBoundedJson(request: Request): Promise<Record<string, unknown
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > 16384) {
+      if (length > maxBytes) {
         await reader.cancel();
         throw new CloudSecurityError('请求内容过大', 413);
       }
@@ -292,6 +301,21 @@ export async function countRateLimit(
   return Number(count) > maximum;
 }
 
+type JoinedUserSessionRow = {
+  session_id: string;
+  session_last_seen: number;
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_preset: string;
+  bio: string;
+  role: 'user' | 'admin';
+  status: 'active' | 'banned';
+  last_login_at: number | null;
+  created_at: number;
+  updated_at: number;
+};
+
 export async function beginCloudRequest(request: Request, env: AppBindings): Promise<CloudContext> {
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) {
     throw new CloudSecurityError('服务尚未完成安全配置', 503);
@@ -309,6 +333,8 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
 
   const token = cookieValue(request, 'travel_session');
   const hasSessionToken = /^[a-f0-9]{64}$/.test(token);
+  const userToken = cookieValue(request, USER_SESSION_COOKIE_NAME);
+  const hasUserSessionToken = /^[a-f0-9]{64}$/.test(userToken);
   const now = Date.now();
   const limitWindowCutoff = now - 60_000;
 
@@ -336,6 +362,7 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   let password: string | null = null;
   let storedPolicy: string | null = null;
   let sessionRow: { id: string } | null = null;
+  let userSessionRow: JoinedUserSessionRow | null = null;
   let preloadedBlock: { id: string } | null = null;
   let preloadedVisitorCount: number | null = null;
   let preloadedIpCount: number | null = null;
@@ -347,46 +374,80 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     (reqUrlForMode.pathname.startsWith('/api/files/') ||
       reqUrlForMode.pathname.startsWith('/api/atlas/tiles/'));
 
-  if (hasSessionToken) {
-    const tokenHash = await digestHex(token);
-    const sessionStmt = env.DB.prepare(
-      'SELECT id FROM security_sessions WHERE token_hash=? AND expires_at>? AND last_seen>?',
-    ).bind(tokenHash, now, now - IDLE_MS);
-    const [settingsRes, sessionRes] = await env.DB.batch([settingsStmt, sessionStmt]);
-    for (const row of (settingsRes?.results ?? []) as Array<{ key: string; value: string }>) {
-      if (row.key === 'password') password = row.value;
-      else if (row.key === 'policy') storedPolicy = row.value;
-    }
-    sessionRow = ((sessionRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
+  const [tokenHash, userTokenHash] = await Promise.all([
+    hasSessionToken ? digestHex(token) : Promise.resolve(null),
+    hasUserSessionToken ? digestHex(userToken) : Promise.resolve(null),
+  ]);
+
+  const batchStmts: D1PreparedStatement[] = [settingsStmt];
+  let sessionIdx = -1;
+  let blocksIdx = -1;
+  let visitorLimitIdx = -1;
+  let ipLimitIdx = -1;
+  let userSessionIdx = -1;
+
+  if (tokenHash) {
+    sessionIdx = batchStmts.length;
+    batchStmts.push(
+      env.DB.prepare(
+        'SELECT id FROM security_sessions WHERE token_hash=? AND expires_at>? AND last_seen>?',
+      ).bind(tokenHash, now, now - IDLE_MS),
+    );
   } else if (isStaticMediaOrTileRead) {
-    // Public media/tile reads only check settings & blocks (zero D1 writes on read path)
-    const [settingsRes, blocksRes] = await env.DB.batch([settingsStmt, blocksStmt]);
-    for (const row of (settingsRes?.results ?? []) as Array<{ key: string; value: string }>) {
-      if (row.key === 'password') password = row.value;
-      else if (row.key === 'policy') storedPolicy = row.value;
-    }
-    preloadedBlock = ((blocksRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
+    blocksIdx = batchStmts.length;
+    batchStmts.push(blocksStmt);
+  } else {
+    blocksIdx = batchStmts.length;
+    batchStmts.push(blocksStmt);
+    visitorLimitIdx = batchStmts.length;
+    batchStmts.push(visitorLimitStmt);
+    ipLimitIdx = batchStmts.length;
+    batchStmts.push(ipLimitStmt);
+  }
+
+  if (userTokenHash) {
+    userSessionIdx = batchStmts.length;
+    batchStmts.push(
+      env.DB.prepare(
+        `SELECT s.id AS session_id, s.last_seen AS session_last_seen,
+                u.id, u.username, u.display_name, u.avatar_preset, u.bio,
+                u.role, u.status, u.last_login_at, u.created_at, u.updated_at
+         FROM user_sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash=? AND s.expires_at>? AND s.last_seen>?
+         LIMIT 1`,
+      ).bind(userTokenHash, now, now - USER_SESSION_IDLE_MS),
+    );
+  }
+
+  const batchResults = await env.DB.batch(batchStmts);
+  const settingsRes = batchResults[0];
+  for (const row of (settingsRes?.results ?? []) as Array<{ key: string; value: string }>) {
+    if (row.key === 'password') password = row.value;
+    else if (row.key === 'policy') storedPolicy = row.value;
+  }
+
+  if (sessionIdx >= 0) {
+    sessionRow = ((batchResults[sessionIdx]?.results ?? [])[0] as { id: string } | undefined) ?? null;
+  } else if (isStaticMediaOrTileRead) {
+    preloadedBlock =
+      ((batchResults[blocksIdx]?.results ?? [])[0] as { id: string } | undefined) ?? null;
     preloadedVisitorCount = 0;
     preloadedIpCount = 0;
   } else {
-    // Collapse 3 sequential D1 round-trips (settings -> blocks -> rate limits) into 1 batch for visitors
-    const [settingsRes, blocksRes, visitorLimitRes, ipLimitRes] = await env.DB.batch([
-      settingsStmt,
-      blocksStmt,
-      visitorLimitStmt,
-      ipLimitStmt,
-    ]);
-    for (const row of (settingsRes?.results ?? []) as Array<{ key: string; value: string }>) {
-      if (row.key === 'password') password = row.value;
-      else if (row.key === 'policy') storedPolicy = row.value;
-    }
-    preloadedBlock = ((blocksRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
+    preloadedBlock =
+      ((batchResults[blocksIdx]?.results ?? [])[0] as { id: string } | undefined) ?? null;
     preloadedVisitorCount = Number(
-      ((visitorLimitRes?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
+      ((batchResults[visitorLimitIdx]?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
     );
     preloadedIpCount = Number(
-      ((ipLimitRes?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
+      ((batchResults[ipLimitIdx]?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
     );
+  }
+
+  if (userSessionIdx >= 0) {
+    userSessionRow =
+      ((batchResults[userSessionIdx]?.results ?? [])[0] as JoinedUserSessionRow | undefined) ?? null;
   }
 
   const ctx: CloudContext = {
@@ -398,6 +459,9 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     address,
     policy: { ...DEFAULT_POLICY, ...(storedPolicy ? JSON.parse(storedPolicy) : {}) },
     cookies: [],
+    user: null,
+    userSessionId: null,
+    isAdmin: false,
   };
   metadata.set(ctx, { reasons: [] });
 
@@ -412,20 +476,74 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     );
   }
 
+  const isPassivePoll =
+    reqMethodUpper === 'GET' &&
+    (reqUrlForMode.pathname === '/api/security/auth' ||
+      reqUrlForMode.pathname === '/api/account/me' ||
+      (reqUrlForMode.pathname === '/api/admin/cloudflare/status' &&
+        reqUrlForMode.searchParams.get('poll') === '1'));
+
+  if (userSessionRow) {
+    if (userSessionRow.status === 'banned') {
+      ctx.cookies.push(formatCookie(USER_SESSION_COOKIE_NAME, '', 0, https));
+    } else if (userSessionRow.status === 'active') {
+      ctx.user = {
+        id: userSessionRow.id,
+        username: userSessionRow.username,
+        displayName: userSessionRow.display_name,
+        avatarPreset: isAvatarPreset(userSessionRow.avatar_preset)
+          ? userSessionRow.avatar_preset
+          : 'orbit',
+        bio: userSessionRow.bio || '',
+        role: userSessionRow.role === 'admin' ? 'admin' : 'user',
+        status: 'active',
+        lastLoginAt: userSessionRow.last_login_at ? iso(Number(userSessionRow.last_login_at)) : null,
+        createdAt: iso(Number(userSessionRow.created_at)),
+        updatedAt: iso(Number(userSessionRow.updated_at)),
+      };
+      ctx.userSessionId = userSessionRow.session_id;
+      if (ctx.user.role === 'admin') {
+        ctx.authenticated = true;
+        ctx.isAdmin = true;
+      }
+    }
+  }
+
   if (ctx.configured && sessionRow) {
     ctx.authenticated = true;
+    ctx.isAdmin = true;
     ctx.sessionId = sessionRow.id;
-    ctx.csrfToken = await hmacHex(env.SESSION_SECRET, `csrf:${sessionRow.id}`);
-    const reqUrl = new URL(request.url);
-    const isPassivePoll =
-      request.method === 'GET' &&
-      (reqUrl.pathname === '/api/security/auth' ||
-        (reqUrl.pathname === '/api/admin/cloudflare/status' && reqUrl.searchParams.get('poll') === '1'));
-    if (!isPassivePoll) {
-      await env.DB.prepare('UPDATE security_sessions SET last_seen=? WHERE id=?')
-        .bind(now, sessionRow.id)
-        .run();
-    }
+  }
+
+  if (ctx.sessionId || ctx.userSessionId) {
+    ctx.csrfToken = await hmacHex(env.SESSION_SECRET, `csrf:${ctx.sessionId || ctx.userSessionId}`);
+  }
+
+  const touchUpdates: D1PreparedStatement[] = [];
+  if (ctx.configured && sessionRow && !isPassivePoll) {
+    touchUpdates.push(
+      env.DB.prepare('UPDATE security_sessions SET last_seen=? WHERE id=?').bind(now, sessionRow.id),
+    );
+  }
+  if (
+    ctx.userSessionId &&
+    userSessionRow &&
+    !isPassivePoll &&
+    !isStaticMediaOrTileRead &&
+    now - Number(userSessionRow.session_last_seen) > USER_LAST_SEEN_DEBOUNCE_MS
+  ) {
+    touchUpdates.push(
+      env.DB.prepare('UPDATE user_sessions SET last_seen=?, expires_at=? WHERE id=?').bind(
+        now,
+        now + USER_SESSION_MS,
+        ctx.userSessionId,
+      ),
+    );
+  }
+  if (touchUpdates.length === 1) {
+    await touchUpdates[0]!.run();
+  } else if (touchUpdates.length > 1) {
+    await env.DB.batch(touchUpdates);
   }
 
   try {
@@ -468,8 +586,21 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   return ctx;
 }
 
+export function requireCloudUser(ctx: CloudContext): AccountSessionUser {
+  if (!ctx.user) {
+    deny(ctx, '请先登录账号', 401);
+  }
+  if (ctx.user.status === 'banned') {
+    deny(ctx, '该账号已被停用', 403);
+  }
+  return ctx.user;
+}
+
 export function requireCloudAdmin(ctx: CloudContext): void {
-  if (!ctx.configured || !ctx.authenticated || !ctx.sessionId) {
+  const hasAdminUser =
+    ctx.isAdmin && Boolean(ctx.user && ctx.user.role === 'admin' && ctx.userSessionId);
+  const hasLegacyAdmin = ctx.configured && ctx.authenticated && Boolean(ctx.sessionId);
+  if (!hasAdminUser && !hasLegacyAdmin) {
     deny(
       ctx,
       ctx.configured ? '请先登录管理后台' : '请先通过安全初始化入口设置管理口令',
@@ -478,10 +609,16 @@ export function requireCloudAdmin(ctx: CloudContext): void {
   }
 }
 
-const PUBLIC_PLAY_MUTATION_PATHS = new Set([
-  '/api/arena/rooms',
-  '/api/arena/matches',
-  '/api/arcade/scores',
+const PUBLIC_MUTATION_PATHS = new Set([
+  '/api/account/register',
+  '/api/account/login',
+  '/api/account/recover',
+  '/api/account/passkeys/login/options',
+  '/api/account/passkeys/login/verify',
+  '/api/clipboard',
+  '/api/vault/redeem',
+  '/api/vault/shares/redeem',
+  '/api/security/visit',
 ]);
 
 export async function authorizeCloudMutation(request: Request, ctx: CloudContext): Promise<void> {
@@ -496,7 +633,12 @@ export async function authorizeCloudMutation(request: Request, ctx: CloudContext
     /* Missing or invalid origin. */
   }
   if (!sameOrigin) deny(ctx, '请求来源校验失败');
-  if (ctx.authenticated && !PUBLIC_PLAY_MUTATION_PATHS.has(pathname)) {
+  const hasActiveSession = ctx.authenticated || Boolean(ctx.user && ctx.userSessionId);
+  const skipCsrf =
+    PUBLIC_MUTATION_PATHS.has(pathname) ||
+    ((pathname === '/api/security/auth' || pathname === '/api/account/bootstrap-admin') &&
+      !ctx.authenticated);
+  if (hasActiveSession && !skipCsrf) {
     const suppliedCsrf = request.headers.get('x-travel-csrf') || '';
     if (!ctx.csrfToken || !(await timingSafeEqualText(suppliedCsrf, ctx.csrfToken))) {
       deny(ctx, '安全校验失败，请刷新后重试');
@@ -509,6 +651,9 @@ const authStatus = (ctx: CloudContext): AuthStatus => ({
   authenticated: ctx.authenticated,
   sessionId: ctx.sessionId,
   csrfToken: ctx.csrfToken,
+  user: ctx.user,
+  isAdmin: ctx.isAdmin,
+  hasLegacyPassword: ctx.configured,
 });
 
 function passwordValue(value: unknown, isNew: boolean): string {
@@ -540,6 +685,42 @@ async function derivePasswordDigest(
   );
 }
 
+export async function hashPasswordRecord(password: string, secret: string): Promise<string> {
+  const salt = randomHex();
+  return JSON.stringify({
+    algorithm: 'pbkdf2-sha256-v1',
+    iterations: 100000,
+    salt,
+    digest: await derivePasswordDigest(password, salt, secret),
+  });
+}
+
+export async function verifyPasswordRecord(
+  password: string,
+  storedJson: string,
+  secret: string,
+): Promise<boolean> {
+  try {
+    const encoded = JSON.parse(storedJson) as {
+      algorithm?: string;
+      salt?: string;
+      digest?: string;
+    };
+    if (
+      !encoded ||
+      encoded.algorithm !== 'pbkdf2-sha256-v1' ||
+      typeof encoded.salt !== 'string' ||
+      typeof encoded.digest !== 'string'
+    ) {
+      return false;
+    }
+    const computed = await derivePasswordDigest(password, encoded.salt, secret);
+    return timingSafeEqualText(computed, encoded.digest);
+  } catch {
+    return false;
+  }
+}
+
 async function handleAuthAction(
   request: Request,
   env: AppBindings,
@@ -555,10 +736,21 @@ async function handleAuthAction(
   if (action === 'logout' || action === 'password') requireCloudAdmin(ctx);
 
   if (action === 'logout') {
-    await env.DB.prepare('DELETE FROM security_sessions WHERE id=?').bind(ctx.sessionId).run();
-    ctx.authenticated = false;
+    if (ctx.sessionId) {
+      await env.DB.prepare('DELETE FROM security_sessions WHERE id=?').bind(ctx.sessionId).run();
+    }
     ctx.sessionId = null;
-    ctx.csrfToken = null;
+    if (!ctx.user || ctx.user.role !== 'admin') {
+      ctx.authenticated = false;
+      ctx.isAdmin = false;
+      ctx.csrfToken = ctx.userSessionId
+        ? await hmacHex(env.SESSION_SECRET, `csrf:${ctx.userSessionId}`)
+        : null;
+    } else {
+      ctx.csrfToken = ctx.userSessionId
+        ? await hmacHex(env.SESSION_SECRET, `csrf:${ctx.userSessionId}`)
+        : null;
+    }
     ctx.cookies.push(formatCookie('travel_session', '', 0, https));
     return authStatus(ctx);
   }
@@ -595,26 +787,13 @@ async function handleAuthAction(
 
   const stored = await getSetting(env, 'password');
   if (action !== 'setup') {
-    let valid = false;
-    if (stored) {
-      const encoded = JSON.parse(stored) as { algorithm: string; salt: string; digest: string };
-      if (encoded.algorithm === 'pbkdf2-sha256-v1') {
-        const computed = await derivePasswordDigest(suppliedPassword, encoded.salt, env.SESSION_SECRET);
-        valid = await timingSafeEqualText(computed, encoded.digest);
-      }
-    }
+    const valid = stored ? await verifyPasswordRecord(suppliedPassword, stored, env.SESSION_SECRET) : false;
     if (!valid) throw new CloudSecurityError('口令错误', 401);
   }
 
   let nextPassword = stored ?? '';
   if (action !== 'login') {
-    const salt = randomHex();
-    nextPassword = JSON.stringify({
-      algorithm: 'pbkdf2-sha256-v1',
-      iterations: 100000,
-      salt,
-      digest: await derivePasswordDigest(newPassword, salt, env.SESSION_SECRET),
-    });
+    nextPassword = await hashPasswordRecord(newPassword, env.SESSION_SECRET);
   }
 
   const sessionId = crypto.randomUUID();
@@ -681,6 +860,7 @@ async function handleAuthAction(
 
   ctx.configured = true;
   ctx.authenticated = true;
+  ctx.isAdmin = true;
   ctx.sessionId = sessionId;
   ctx.csrfToken = await hmacHex(env.SESSION_SECRET, `csrf:${sessionId}`);
   ctx.cookies.push(formatCookie('travel_session', token, SESSION_MS / 1000, https));
@@ -1012,9 +1192,14 @@ export async function handleCloudSecurity(
       }
       await env.DB.prepare('DELETE FROM security_sessions WHERE id=?').bind(value.id).run();
       if (value.id === ctx.sessionId) {
-        ctx.authenticated = false;
         ctx.sessionId = null;
-        ctx.csrfToken = null;
+        if (!ctx.user || ctx.user.role !== 'admin') {
+          ctx.authenticated = false;
+          ctx.isAdmin = false;
+        }
+        ctx.csrfToken = ctx.userSessionId
+          ? await hmacHex(env.SESSION_SECRET, `csrf:${ctx.userSessionId}`)
+          : null;
         ctx.cookies.push(formatCookie('travel_session', '', 0, isHttpsRequest(request)));
       }
       noteSecurityEvent(ctx, 'policy', '撤销管理会话');
@@ -1090,6 +1275,7 @@ export async function finishCloudResponse(
   const polling =
     (methodUpper === 'GET' || methodUpper === 'HEAD') &&
     (path.startsWith('/api/security') ||
+      path === '/api/account/me' ||
       path === '/api/admin/cloudflare/status' ||
       path === '/api/arena/rooms' ||
       path.startsWith('/api/files/') ||
@@ -1161,6 +1347,11 @@ export async function finishCloudResponse(
         now,
         now - IDLE_MS,
       ),
+      env.DB.prepare('DELETE FROM user_sessions WHERE expires_at<=? OR last_seen<=?').bind(
+        now,
+        now - USER_SESSION_IDLE_MS,
+      ),
+      env.DB.prepare('DELETE FROM auth_challenges WHERE expires_at<=?').bind(now),
       env.DB.prepare('DELETE FROM security_events WHERE at<?').bind(
         now - ctx.policy.retentionDays * 86400_000,
       ),

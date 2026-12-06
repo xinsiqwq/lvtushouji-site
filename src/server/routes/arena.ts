@@ -27,8 +27,9 @@ import type {
 } from '../../shared/types';
 import { id, object } from '../../shared/validators';
 import { deleteArenaLobbyRow, insertArenaMatchAndPrune } from '../arena/ArenaRoomDO';
-import { countRateLimit, requireCloudAdmin } from '../middleware/security';
+import { countRateLimit, requireCloudAdmin, requireCloudUser } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
+import { getUserSandstormRankId, recordSandstormMatchResults } from './sandstorm';
 
 export const arenaRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
@@ -440,6 +441,7 @@ arenaRoutes.get('/api/arena/rooms', async (c) => {
 arenaRoutes.post('/api/arena/rooms', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
 
   const contentType = c.req.header('content-type') || '';
   if (!contentType.toLowerCase().includes('application/json')) {
@@ -458,7 +460,8 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
   const body = object(rawBody ?? {});
 
   const name = sanitizeRoomName(body.name, '沙暴行动房间');
-  const hostName = sanitizeArenaPlayerName(body.hostName, '火星特勤');
+  const hostName = sanitizeArenaPlayerName(user.displayName, '火星特勤');
+  const hostRankId = await getUserSandstormRankId(costEnv.DB, user.id);
   const mode = parseMode(body.mode, 'elimination');
   const mapId = parseMapId(body.mapId, 'dust');
   const region = parseRegionHint(body.region);
@@ -493,6 +496,9 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         code: candidate,
         name,
         hostName,
+        hostUserId: user.id,
+        hostRankId,
+        hostAvatar: user.avatarPreset,
         mode,
         mapId,
         isPublic,
@@ -554,9 +560,11 @@ arenaRoutes.get('/api/arena/ws', async (c) => {
 
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
   if (!checkWsUpgradeRateLimit(ctx.address)) {
     return c.json({ error: 'WebSocket 连接过于频繁，请稍后再试' }, 429);
   }
+  const rankId = await getUserSandstormRankId(costEnv.DB, user.id);
   const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
 
   const forwardUrl = new URL('https://arena.internal/ws');
@@ -567,6 +575,10 @@ arenaRoutes.get('/api/arena/ws', async (c) => {
 
   const headers = new Headers(c.req.raw.headers);
   headers.set('x-arena-visitor-id', ctx.visitorId);
+  headers.set('x-arena-user-id', user.id);
+  headers.set('x-arena-display-name', user.displayName);
+  headers.set('x-arena-rank-id', rankId);
+  headers.set('x-arena-avatar', user.avatarPreset);
 
   return stub.fetch(
     new Request(forwardUrl.toString(), {
@@ -595,6 +607,7 @@ arenaRoutes.get('/api/arena/matches', async (c) => {
 arenaRoutes.post('/api/arena/matches', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
 
   const contentType = c.req.header('content-type') || '';
   if (!contentType.toLowerCase().includes('application/json')) {
@@ -622,7 +635,7 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
 
   const scoreRed = parseIntInRange(body.scoreRed, '红队比分', 0, 100);
   const scoreBlue = parseIntInRange(body.scoreBlue, '蓝队比分', 0, 100);
-  const mvpName = sanitizeArenaPlayerName(body.mvpName, '火星特勤');
+  let mvpName = sanitizeArenaPlayerName(body.mvpName, '火星特勤');
   const mvpKills = parseIntInRange(body.mvpKills, 'MVP 击杀数', 0, 200);
   const mvpDeaths = parseIntInRange(body.mvpDeaths, 'MVP 阵亡数', 0, 200);
   const mvpHeadshots = parseIntInRange(body.mvpHeadshots, 'MVP 爆头数', 0, mvpKills);
@@ -634,6 +647,7 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     throw new ApiError('对局玩家统计必须包含 1～18 条记录', 400);
   }
 
+  const playerUserIdHints: string[] = [];
   const players: ArenaMatchPlayerStat[] = body.players.map((raw, idx) => {
     const p = object(raw);
     const team: ArenaTeam | null = p.team === 'red' || p.team === 'blue' ? p.team : null;
@@ -647,6 +661,7 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     const score = parseIntInRange(p.score, '个人积分', 0, 2_000);
     const playerId =
       typeof p.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(p.id) ? p.id : `p_${idx + 1}`;
+    playerUserIdHints.push(typeof p.userId === 'string' ? p.userId.trim() : '');
     return {
       id: playerId,
       name: sanitizeArenaPlayerName(p.name, `特勤${idx + 1}`),
@@ -702,9 +717,92 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
         verifyRes.status === 429 ? 429 : 403,
       );
     }
+    const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      hostUserId?: string;
+      participants?: Array<{
+        pid?: number;
+        userId?: string;
+        displayName?: string;
+        rankId?: string;
+      }>;
+    };
+    const verifiedHostUserId =
+      typeof verifyJson.hostUserId === 'string' ? verifyJson.hostUserId.trim() : '';
+    const verifiedParticipants = Array.isArray(verifyJson.participants)
+      ? verifyJson.participants.filter(
+          (vp): vp is { pid: number; userId: string; displayName: string; rankId: string } =>
+            Boolean(
+              vp &&
+                typeof vp.pid === 'number' &&
+                typeof vp.userId === 'string' &&
+                vp.userId.trim().length > 0,
+            ),
+        )
+      : [];
+
+    if (
+      (verifiedHostUserId || verifiedParticipants.length > 0) &&
+      verifiedHostUserId !== user.id &&
+      !verifiedParticipants.some((vp) => vp.userId === user.id)
+    ) {
+      throw new ApiError('仅该局联机参与者可提交线上战报', 403);
+    }
+
+    const claimedPids = new Set<number>();
+    for (let idx = 0; idx < players.length; idx += 1) {
+      const player = players[idx];
+      if (!player || player.isBot) continue;
+      const pidMatch = /^pid_(\d+)$/.exec(player.id);
+      const pidNum = pidMatch ? Number(pidMatch[1]) : null;
+      const userHint = playerUserIdHints[idx] ?? '';
+
+      let matched =
+        pidNum !== null
+          ? verifiedParticipants.find((vp) => vp.pid === pidNum && !claimedPids.has(vp.pid))
+          : undefined;
+      if (!matched && userHint) {
+        matched = verifiedParticipants.find(
+          (vp) => vp.userId === userHint && !claimedPids.has(vp.pid),
+        );
+      }
+      if (!matched) {
+        matched = verifiedParticipants.find(
+          (vp) =>
+            sanitizeArenaPlayerName(vp.displayName, '') === player.name &&
+            !claimedPids.has(vp.pid),
+        );
+      }
+
+      if (matched) {
+        claimedPids.add(matched.pid);
+        const verifiedName = sanitizeArenaPlayerName(matched.displayName, player.name);
+        if (mvpName === player.name) {
+          mvpName = verifiedName;
+        }
+        player.name = verifiedName;
+        player.userId = matched.userId;
+        player.rankId =
+          typeof matched.rankId === 'string' && matched.rankId ? matched.rankId : 'private';
+        player.verified = true;
+      }
+    }
+
     roomCode = normalizedOnlineCode;
   } else {
     roomCode = normalizeRoomCode(body.roomCode) ?? 'SOLO01';
+    const callerRankId = await getUserSandstormRankId(costEnv.DB, user.id);
+    const firstHuman = players.find((p) => !p.isBot);
+    if (firstHuman) {
+      const verifiedName = sanitizeArenaPlayerName(user.displayName, firstHuman.name);
+      if (mvpName === firstHuman.name) {
+        mvpName = verifiedName;
+      }
+      firstHuman.name = verifiedName;
+      firstHuman.userId = user.id;
+      firstHuman.rankId = callerRankId;
+      firstHuman.verified = true;
+    }
   }
 
   const matchSource: 'online' | 'solo' = isOnline ? 'online' : 'solo';
@@ -731,8 +829,13 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     createdAt,
   };
 
-  await insertArenaMatchAndPrune(costEnv.DB, record, ctx.visitorId);
-  return c.json({ match: record }, 201);
+  await insertArenaMatchAndPrune(costEnv.DB, record, ctx.visitorId, user.id);
+  const { profile, newlyEarnedMedals } = await recordSandstormMatchResults(
+    costEnv.DB,
+    record,
+    user.id,
+  );
+  return c.json({ match: record, profile, newlyEarnedMedals }, 201);
 });
 
 arenaRoutes.get('/api/admin/arena/snapshot', async (c) => {
@@ -792,7 +895,10 @@ arenaRoutes.delete('/api/admin/arena/matches/:id', async (c) => {
     throw new ApiError('战报记录不存在', 404);
   }
 
-  await db.prepare('DELETE FROM arena_matches WHERE id = ?').bind(matchId).run();
+  await db.batch([
+    db.prepare('DELETE FROM arena_match_participants WHERE match_id = ?').bind(matchId),
+    db.prepare('DELETE FROM arena_matches WHERE id = ?').bind(matchId),
+  ]);
   return c.json({ ok: true, id: matchId });
 });
 
@@ -802,14 +908,17 @@ arenaRoutes.post('/api/admin/arena/matches/reset', async (c) => {
   const body = object(await c.req.json().catch(() => null));
 
   if (body.all === true) {
-    const res = await db.prepare('DELETE FROM arena_matches').run();
+    const [, res] = await db.batch([
+      db.prepare('DELETE FROM arena_match_participants'),
+      db.prepare('DELETE FROM arena_matches'),
+    ]);
     return c.json({ ok: true, deleted: Number(res.meta.changes ?? 0) });
   }
   if (body.source === 'online' || body.source === 'solo') {
-    const res = await db
-      .prepare('DELETE FROM arena_matches WHERE source = ?')
-      .bind(body.source)
-      .run();
+    const [, res] = await db.batch([
+      db.prepare('DELETE FROM arena_match_participants WHERE source = ?').bind(body.source),
+      db.prepare('DELETE FROM arena_matches WHERE source = ?').bind(body.source),
+    ]);
     return c.json({ ok: true, deleted: Number(res.meta.changes ?? 0) });
   }
   throw new ApiError('请指定要清理的战报来源（online/solo）或设置 all: true', 400);

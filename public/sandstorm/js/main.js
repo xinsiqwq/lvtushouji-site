@@ -259,6 +259,7 @@ const Engine = {
     scene.add(cam);
 
     const params = new URLSearchParams(location.search);
+    if (typeof SandstormAccount !== 'undefined') SandstormAccount.init();
     const qMap = (params.get('map') || '').trim().toLowerCase();
     if (MapGen.MAPS.some((m) => m.id === qMap)) {
       this.opts.map = qMap;
@@ -284,6 +285,7 @@ const Engine = {
     Effects.init(scene, this.world);
     this.applyMapLighting(this.map.lighting, this.map.weather);
     HUD.init();
+    this.installHudAccountDecorator();
     Input.init(canvas);
     this.buildComposer();
     await this.step(0.93, '预编译着色器');
@@ -303,6 +305,14 @@ const Engine = {
     await this.step(1, '完成');
     this.bindUI();
     Lobby.init();
+    if (typeof SandstormAccount !== 'undefined') {
+      SandstormAccount.onChange(() => {
+        this.applyAccessibilityUI();
+        this.renderAccountBar();
+        this.renderCareerStrip();
+        if (this.armory && this.armory.open) this.renderArmoryUI();
+      });
+    }
     this.startBgPump();
     window.addEventListener('resize', () => this.resize());
     this.camera.aspect = innerWidth / innerHeight;
@@ -338,12 +348,18 @@ const Engine = {
       this.opts.lowGrav = !!S.lowGrav;
     }
     this.syncMenuUI();
+    this.renderAccountBar();
     this.renderCareerStrip();
 
     const qRoom = typeof normalizeRoomCode === 'function' ? normalizeRoomCode(params.get('room')) : '';
     const qRole = (params.get('role') || '').trim().toLowerCase();
     if (qRoom.length === 6) {
-      Lobby.openWithRoom(qRoom, qRole === 'spec' ? 'spec' : undefined);
+      const enterRoom = () => Lobby.openWithRoom(qRoom, qRole === 'spec' ? 'spec' : undefined);
+      if (typeof SandstormAccount !== 'undefined') {
+        SandstormAccount.whenReady(1600).then(enterRoom);
+      } else {
+        enterRoom();
+      }
     } else if (params.get('autostart') === '1') {
       this.startGame();
     }
@@ -716,6 +732,7 @@ const Engine = {
     if (HUD.hidePostMatch) HUD.hidePostMatch();
     document.body.classList.remove('match-over');
     $('menu').classList.remove('hidden');
+    this.renderAccountBar();
     this.renderCareerStrip();
     this.camera.layers.set(0);
     this.camera.fov = 73.74; this.camera.updateProjectionMatrix();
@@ -1121,35 +1138,202 @@ const Engine = {
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
   },
+  installHudAccountDecorator() {
+    if (this._hudDecorated || typeof HUD === 'undefined') return;
+    this._hudDecorated = true;
+
+    const origScoreboard = typeof HUD.scoreboard === 'function' ? HUD.scoreboard.bind(HUD) : null;
+    if (origScoreboard) {
+      HUD.scoreboard = (on, g) => {
+        origScoreboard(on, g);
+        if (!on || !g || !Array.isArray(g.actors) || typeof SandstormAccount === 'undefined') return;
+        const sb = $('scoreboard');
+        if (!sb) return;
+        const md = g.mode;
+        const isFFA = md && md.id === 'ffa';
+        const isAR = md && md.id === 'armsrace';
+        let ordered = [];
+        if (isFFA) {
+          ordered = g.actors.slice().sort((x, y) => (y.kills - x.kills) || ((y.damageDealt || 0) - (x.damageDealt || 0)) || (x.deaths - y.deaths));
+        } else {
+          const byTeam = (t) => g.actors.filter((x) => x.team === t).sort((x, y) => (isAR ? ((y.arLevel || 0) - (x.arLevel || 0)) || ((y.arProgress || 0) - (x.arProgress || 0)) : 0) || (y.kills - x.kills) || (x.deaths - y.deaths));
+          ordered = [...byTeam('CT'), ...byTeam('T')];
+        }
+        const rows = sb.querySelectorAll('tbody tr');
+        rows.forEach((tr, idx) => {
+          const a = ordered[idx];
+          if (!a || a.isBot) return;
+          const td = tr.querySelector('td');
+          if (!td) return;
+          if ((a.verified || a.userId) && !td.querySelector('.sb-ver')) {
+            const ver = document.createElement('span');
+            ver.className = 'sb-ver';
+            ver.title = '已认证账号';
+            ver.textContent = '✓';
+            td.appendChild(ver);
+          }
+          if (a.rankId && !td.querySelector('.sb-rank')) {
+            const rm = SandstormAccount.getRankMeta(a.rankId);
+            const rk = document.createElement('span');
+            rk.className = 'sb-rank';
+            rk.style.color = rm.color;
+            rk.textContent = rm.name;
+            td.appendChild(rk);
+          }
+        });
+      };
+    }
+
+    const pmBar = $('postMatchBar');
+    if (pmBar) {
+      pmBar.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest && e.target.closest('[data-pm-guest-login]');
+        if (!btn || typeof SandstormAccount === 'undefined') return;
+        SandstormAccount.requireAuth('登录账号即可同步云端生涯与冲榜', () => {
+          const note = pmBar.querySelector('.pm-guest-note');
+          if (note) note.remove();
+          this.renderAccountBar();
+          this.renderCareerStrip();
+        });
+      });
+    }
+
+    const origRenderPostMatch = typeof HUD.renderPostMatch === 'function' ? HUD.renderPostMatch.bind(HUD) : null;
+    if (origRenderPostMatch) {
+      HUD.renderPostMatch = (g, remSec) => {
+        origRenderPostMatch(g, remSec);
+        if (!g || !pmBar || typeof SandstormAccount === 'undefined') return;
+        const inner = pmBar.querySelector('.pm-inner');
+        if (!inner) return;
+        const showHint = Boolean(g.guestArchiveHint && !SandstormAccount.isAuthenticated());
+        const existing = inner.querySelector('.pm-guest-note');
+        if (showHint && !existing) {
+          const note = document.createElement('div');
+          note.className = 'pm-guest-note';
+          note.innerHTML = '<span>本局成绩已暂存本机，登录账号即可同步云端并冲榜</span><button type="button" class="mini primary" data-pm-guest-login="1">立即登录</button>';
+          inner.appendChild(note);
+        } else if (!showHint && existing) {
+          existing.remove();
+        }
+      };
+    }
+  },
+  renderAccountBar() {
+    const el = $('accountBar');
+    if (!el || typeof SandstormAccount === 'undefined') return;
+    if (SandstormAccount.isAuthenticated()) {
+      const rankProg = SandstormAccount.getMyRankProgress();
+      const rank = rankProg.rank;
+      const profile = SandstormAccount.profile;
+      const ratingTxt = profile ? ` · 天梯 ${profile.onlineRating}` : '';
+      const syncCls = SandstormAccount.syncStatus === 'syncing'
+        ? 'acc-sync syncing'
+        : SandstormAccount.syncStatus === 'error'
+          ? 'acc-sync err'
+          : 'acc-sync';
+      const syncLabel = SandstormAccount.syncStatus === 'syncing'
+        ? '同步中…'
+        : SandstormAccount.syncStatus === 'error'
+          ? '待重试'
+          : '云端已同步';
+      const xpTxt = `XP ${rankProg.currentXp}${rankProg.nextRank ? ' / ' + rankProg.nextRank.minXp : ' · 满阶'}${ratingTxt}`;
+      el.innerHTML =
+        SandstormAccount.getAvatarSvg(SandstormAccount.getAvatarPreset(), 30) +
+        `<div class="acc-info">` +
+        `<div class="acc-name-row">` +
+        `<span class="acc-name">${escHtml(SandstormAccount.getDisplayName())}</span>` +
+        `<span class="lp-ver" title="已认证账号">✓</span>` +
+        `<span class="acc-rank" style="color:${escHtml(rank.color)}">${escHtml(rank.name)}</span>` +
+        `<span class="${syncCls}">${syncLabel}</span>` +
+        `</div>` +
+        `<div class="acc-meta"><span>${escHtml(xpTxt)}</span></div>` +
+        `</div>` +
+        `<div class="acc-actions"><button type="button" class="acc-btn" id="btnAccCenter">个人档案</button></div>`;
+      const btn = $('btnAccCenter');
+      if (btn) btn.addEventListener('click', () => SandstormAccount.navigateToAccount('profile'));
+      return;
+    }
+
+    const delta = SandstormAccount.getGuestDelta();
+    const pendingMatches = delta && typeof delta.matches === 'number' ? delta.matches : 0;
+    const guestSub = pendingMatches > 0
+      ? `本机待同步 ${pendingMatches} 局 · 登录后自动上云`
+      : '登录以同步云端档案、皮肤库存与 6 位码联机';
+    el.innerHTML =
+      SandstormAccount.getAvatarSvg('orbit', 28) +
+      `<div class="acc-info">` +
+      `<div class="acc-name-row">` +
+      `<span class="acc-name">访客特勤</span>` +
+      `<span class="acc-rank" style="color:#94a3b8">未登录</span>` +
+      `</div>` +
+      `<div class="acc-meta"><span>${escHtml(guestSub)}</span></div>` +
+      `</div>` +
+      `<div class="acc-actions"><button type="button" class="acc-btn primary" id="btnAccLogin">登录同步 / 联机</button></div>`;
+    const btn = $('btnAccLogin');
+    if (btn) {
+      btn.addEventListener('click', () => {
+        SandstormAccount.requireAuth('登录账号即可同步云端生涯、皮肤与进入联机房间', () => {
+          this.renderAccountBar();
+          this.renderCareerStrip();
+        });
+      });
+    }
+  },
   renderCareerStrip() {
     const el = $('careerBar');
     if (!el) return;
+    const isAuth = typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated();
+    const prof = isAuth ? SandstormAccount.profile : null;
     let career = null;
-    try {
-      const raw = localStorage.getItem('sandstorm_career_v1');
-      if (raw) career = JSON.parse(raw);
-    } catch (e) { /* ignore */ }
+    if (prof && prof.careerTotal) {
+      career = prof.careerTotal;
+    } else {
+      try {
+        const raw = localStorage.getItem('sandstorm_career_v1');
+        if (raw) career = JSON.parse(raw);
+      } catch (e) { /* ignore */ }
+    }
     const rb = (Settings.data && Settings.data.rangeBest) || { kills: 0, hsRate: 0, avgMs: 0 };
     const matches = career ? (Number(career.matches) || 0) : 0;
     const wins = career ? (Number(career.wins) || 0) : 0;
     const kills = career ? (Number(career.kills) || 0) : 0;
     const deaths = career ? (Number(career.deaths) || 0) : 0;
     const headshots = career ? (Number(career.headshots) || 0) : 0;
-    let topWep = '—';
-    if (career && career.weapons && typeof career.weapons === 'object') {
-      let bestId = '', bestCnt = 0;
-      for (const k of Object.keys(career.weapons)) {
-        const c = Number(career.weapons[k]) || 0;
-        if (c > bestCnt) { bestCnt = c; bestId = k; }
+
+    const weaponCounts = Object.assign({}, (career && career.weapons && typeof career.weapons === 'object') ? career.weapons : {});
+    if (Settings.data && Settings.data.stattrak && typeof Settings.data.stattrak === 'object') {
+      for (const wid of Object.keys(Settings.data.stattrak)) {
+        const cnt = Number(Settings.data.stattrak[wid]) || 0;
+        if (cnt > (Number(weaponCounts[wid]) || 0)) weaponCounts[wid] = cnt;
       }
-      if (bestId) topWep = (typeof WEAPONS !== 'undefined' && WEAPONS[bestId] && WEAPONS[bestId].name) || bestId.toUpperCase();
     }
+    let topWep = '—';
+    let bestId = '', bestCnt = 0;
+    for (const k of Object.keys(weaponCounts)) {
+      const c = Number(weaponCounts[k]) || 0;
+      if (c > bestCnt) { bestCnt = c; bestId = k; }
+    }
+    if (bestId) topWep = (typeof WEAPONS !== 'undefined' && WEAPONS[bestId] && WEAPONS[bestId].name) || bestId.toUpperCase();
+
     const kd = deaths > 0 ? (kills / deaths).toFixed(2) : (kills > 0 ? kills.toFixed(2) : '--');
     const winRate = matches > 0 ? Math.round((wins / matches) * 100) + '%' : '--';
     const hsRate = kills > 0 ? Math.round((headshots / kills) * 100) + '%' : '--';
     const rangeTxt = rb.kills > 0 ? `${rb.kills} 杀${rb.avgMs > 0 ? ` (${rb.avgMs}ms)` : ''}` : '未挑战';
+
+    let leadTag = '<span class="cb-tag">本地生涯</span>';
+    let extraItems = '';
+    if (isAuth && prof) {
+      const rank = prof.rank && prof.rank.rank ? prof.rank.rank : SandstormAccount.getMyRankProgress().rank;
+      const medalCount = Array.isArray(prof.medals) ? prof.medals.length : 0;
+      leadTag = `<span class="cb-tag" style="color:${escHtml(rank.color)};border-color:${escHtml(rank.color)}">${escHtml(rank.name)}</span>`;
+      extraItems =
+        `<span class="cb-item">XP <b>${prof.totalXp || 0}</b></span>` +
+        `<span class="cb-item">天梯 <b>${prof.onlineRating || 1000}</b></span>` +
+        `<span class="cb-item">勋章 <b>${medalCount}/12</b></span>`;
+    }
     el.innerHTML =
-      `<span class="cb-tag">生涯档案</span>` +
+      leadTag +
+      extraItems +
       `<span class="cb-item"><b>${matches}</b> 场</span>` +
       `<span class="cb-item">胜率 <b>${winRate}</b></span>` +
       `<span class="cb-item">K/D <b>${kd}</b></span>` +

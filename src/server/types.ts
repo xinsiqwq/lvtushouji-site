@@ -1,4 +1,4 @@
-import type { SecurityPolicy } from '../shared/types';
+import type { AccountSessionUser, SecurityPolicy } from '../shared/types';
 
 export type AppBindings = Env & {
   ARENA_ROOM: DurableObjectNamespace;
@@ -15,6 +15,11 @@ export type AppBindings = Env & {
   CF_R2_BUCKET_NAME?: string;
   CF_TURN_KEY_ID?: string;
   CF_TURN_API_TOKEN?: string;
+  WEBAUTHN_RP_ID?: string;
+  WEBAUTHN_ORIGIN?: string;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET?: string;
+  TURNSTILE_HOSTNAMES?: string;
 };
 
 export type CloudContext = {
@@ -26,6 +31,9 @@ export type CloudContext = {
   address: string;
   policy: SecurityPolicy;
   cookies: string[];
+  user: AccountSessionUser | null;
+  userSessionId: string | null;
+  isAdmin: boolean;
 };
 
 export type AppVariables = {

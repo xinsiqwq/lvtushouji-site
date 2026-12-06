@@ -1,3 +1,23 @@
+import type {
+  AvatarPresetId,
+  SandstormCareerMapEntry,
+  SandstormCareerStats,
+  SandstormMedalDef,
+  SandstormRangeBest,
+  SandstormRankDef,
+  SandstormRankProgress,
+} from './sandstorm-ranks';
+
+export type {
+  AvatarPresetId,
+  SandstormCareerMapEntry,
+  SandstormCareerStats,
+  SandstormMedalDef,
+  SandstormRangeBest,
+  SandstormRankDef,
+  SandstormRankProgress,
+};
+
 export type ExifSummary = {
   make?: string;
   model?: string;
@@ -207,6 +227,9 @@ export type AuthStatus = {
   authenticated: boolean;
   csrfToken: string | null;
   sessionId: string | null;
+  user?: AccountSessionUser | null;
+  isAdmin?: boolean;
+  hasLegacyPassword?: boolean;
 };
 
 export type SecurityHealthSummary = {
@@ -415,6 +438,8 @@ export type ArcadeScoreEntry = {
   meta: Record<string, string | number | boolean>;
   createdAt: string;
   visitorPrefix?: string;
+  userId?: string;
+  verified?: boolean;
 };
 
 export type ArcadeLeaderboardResponse = {
@@ -519,6 +544,9 @@ export type ArenaMatchPlayerStat = {
   headshots: number;
   damage: number;
   score: number;
+  userId?: string;
+  rankId?: string;
+  verified?: boolean;
 };
 
 export type ArenaMatchRecord = {
@@ -574,4 +602,351 @@ export type ArenaAdminSnapshotResponse = {
     activeHumans: number;
     archivedMatches: number;
   };
+};
+
+// User Accounts, Passkeys, Anti-Abuse, Cloud Sandstorm & Community Types
+export type AccountRole = 'user' | 'admin';
+export type AccountStatus = 'active' | 'banned';
+
+export type AccountSessionUser = {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarPreset: AvatarPresetId;
+  bio: string;
+  role: AccountRole;
+  status: AccountStatus;
+  lastLoginAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SandstormProfile = {
+  userId: string;
+  settings: Record<string, unknown>;
+  careerTotal: SandstormCareerStats;
+  careerOnline: SandstormCareerStats;
+  onlineMatches: number;
+  onlineWins: number;
+  onlineKills: number;
+  onlineDeaths: number;
+  onlineHeadshots: number;
+  onlineMvps: number;
+  onlineRating: number;
+  totalMatches: number;
+  totalWins: number;
+  totalKills: number;
+  totalDeaths: number;
+  totalHeadshots: number;
+  totalMvps: number;
+  totalXp: number;
+  rank: SandstormRankProgress;
+  medals: string[];
+  updatedAt: string;
+};
+
+export type AccountMeResponse = {
+  authenticated: boolean;
+  isAdmin: boolean;
+  hasLegacyPassword: boolean;
+  csrfToken: string | null;
+  user: AccountSessionUser | null;
+  sandstormProfile: SandstormProfile | null;
+};
+
+export type RegistrationMode = 'open' | 'invite_only' | 'closed';
+
+export type RegistrationPolicy = {
+  mode: RegistrationMode;
+  dailyCap: number;
+  powBits: number;
+  maxPerIp24h: number;
+  maxPerSubnet24h: number;
+  maxPerVisitor24h: number;
+  minFormMs: number;
+};
+
+export type AccountRegisterChallengeResponse = {
+  mode: RegistrationMode;
+  dailyRemaining: number;
+  challengeId: string;
+  nonce: string;
+  difficulty: number;
+  turnstileSiteKey: string | null;
+};
+
+export type AccountRegisterRequest = {
+  username: string;
+  displayName?: string;
+  avatarPreset?: AvatarPresetId;
+  password: string;
+  challengeId: string;
+  powSolution: string;
+  inviteCode?: string;
+  turnstileToken?: string;
+  website?: string;
+};
+
+export type AccountRegisterResponse = {
+  user: AccountSessionUser;
+  csrfToken: string;
+  recoveryCodes: string[];
+  sandstormProfile: SandstormProfile;
+};
+
+export type AccountLoginRequest = {
+  username: string;
+  password: string;
+};
+
+export type AccountLoginResponse = {
+  user: AccountSessionUser;
+  csrfToken: string;
+  sandstormProfile: SandstormProfile | null;
+};
+
+export type AccountRecoverRequest = {
+  username: string;
+  recoveryCode: string;
+  newPassword: string;
+};
+
+export type AccountRecoverResponse = {
+  user: AccountSessionUser;
+  csrfToken: string;
+  remainingRecoveryCodes: number;
+};
+
+export type AccountProfileUpdateRequest = {
+  displayName?: string;
+  avatarPreset?: AvatarPresetId;
+  bio?: string;
+};
+
+export type AccountPasswordChangeRequest = {
+  oldPassword: string;
+  newPassword: string;
+};
+
+export type AccountRecoveryCodesResponse = {
+  recoveryCodes: string[];
+};
+
+export type UserSessionSummary = {
+  id: string;
+  authMethod: string;
+  address: string;
+  device: DeviceInfo;
+  createdAt: string;
+  lastSeen: string;
+  expiresAt: string;
+  current: boolean;
+};
+
+export type UserSessionsResponse = {
+  sessions: UserSessionSummary[];
+};
+
+export type UserPasskeySummary = {
+  id: string;
+  name: string;
+  deviceType: string;
+  backedUp: boolean;
+  aaguid: string;
+  transports: string[];
+  registeredAt: string;
+  lastUsedAt: string | null;
+};
+
+export type UserPasskeysResponse = {
+  passkeys: UserPasskeySummary[];
+};
+
+export type SandstormLeaderboardEntry = {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarPreset: AvatarPresetId;
+  onlineRating: number;
+  onlineMatches: number;
+  onlineWins: number;
+  onlineKills: number;
+  onlineDeaths: number;
+  onlineHeadshots: number;
+  onlineMvps: number;
+  totalMatches: number;
+  totalWins: number;
+  totalKills: number;
+  totalDeaths: number;
+  totalHeadshots: number;
+  totalMvps: number;
+  totalXp: number;
+  rank: SandstormRankDef;
+  medalsCount: number;
+};
+
+export type SandstormLeaderboardResponse = {
+  board: 'online' | 'total';
+  entries: SandstormLeaderboardEntry[];
+};
+
+export type SandstormSyncRequest = {
+  settings?: Record<string, unknown>;
+  careerDelta?: Partial<SandstormCareerStats>;
+  rangeBest?: Partial<SandstormRangeBest>;
+};
+
+export type SandstormSyncResponse = {
+  profile: SandstormProfile;
+  newlyEarnedMedals: string[];
+};
+
+export type SandstormMatchParticipantRecord = {
+  matchId: string;
+  roomCode: string;
+  source: 'online' | 'solo';
+  mode: ArenaGameMode;
+  mapId: ArenaMapId;
+  winnerTeam: ArenaTeam | 'draw';
+  scoreRed: number;
+  scoreBlue: number;
+  won: boolean;
+  kills: number;
+  deaths: number;
+  headshots: number;
+  isMvp: boolean;
+  createdAt: string;
+};
+
+export type SandstormMatchHistoryResponse = {
+  matches: SandstormMatchParticipantRecord[];
+};
+
+export type ArcadeUserBestEntry = {
+  gameId: ArcadeGameId;
+  bestScore: number;
+  durationMs: number;
+  updatedAt: string;
+};
+
+export type ArcadeUserBestsResponse = {
+  bests: Partial<Record<ArcadeGameId, ArcadeUserBestEntry>>;
+};
+
+export type UserBookmarkKind = 'journey' | 'media';
+
+export type UserBookmarkItem = {
+  kind: UserBookmarkKind;
+  targetId: string;
+  createdAt: string;
+};
+
+export type UserBookmarksResponse = {
+  bookmarks: UserBookmarkItem[];
+};
+
+export type UserSkySpot = {
+  id: string;
+  name: string;
+  lat: number;
+  lng: number;
+  yaw: number;
+  pitch: number;
+  fov: number;
+  note: string;
+  createdAt: string;
+};
+
+export type UserSkySpotCreateRequest = {
+  name: string;
+  lat: number;
+  lng: number;
+  yaw?: number;
+  pitch?: number;
+  fov?: number;
+  note?: string;
+};
+
+export type UserSkySpotsResponse = {
+  spots: UserSkySpot[];
+};
+
+export type UserPreferencesPayload = {
+  theme?: 'system' | 'light' | 'dark';
+  ambience?: Record<string, unknown>;
+  [key: string]: unknown;
+};
+
+export type UserPreferencesResponse = {
+  prefs: UserPreferencesPayload;
+  updatedAt: string;
+};
+
+export type JourneyCommentItem = {
+  id: string;
+  journeyId: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarPreset: AvatarPresetId;
+  content: string;
+  status: 'visible' | 'hidden';
+  createdAt: string;
+};
+
+export type JourneyCommentCreateRequest = {
+  content: string;
+};
+
+export type JourneyCommentsResponse = {
+  comments: JourneyCommentItem[];
+};
+
+export type RegistrationInvite = {
+  code: string;
+  note: string;
+  createdBy: string;
+  maxUses: number;
+  uses: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+};
+
+export type AdminInviteCreateRequest = {
+  code?: string;
+  note?: string;
+  maxUses?: number;
+  expiresInDays?: number | null;
+};
+
+export type AdminUserSummary = AccountSessionUser & {
+  banReason: string;
+  registeredIp: string;
+  inviteCodeUsed: string;
+  passkeyCount: number;
+  sessionCount: number;
+  onlineRating: number;
+  totalXp: number;
+};
+
+export type AdminUsersListResponse = {
+  users: AdminUserSummary[];
+  total: number;
+  policy: RegistrationPolicy;
+  invites: RegistrationInvite[];
+};
+
+export type AdminUserDetailResponse = {
+  user: AdminUserSummary;
+  sessions: UserSessionSummary[];
+  passkeys: UserPasskeySummary[];
+  sandstormProfile: SandstormProfile | null;
+};
+
+export type AdminUserPatchRequest = {
+  status?: AccountStatus;
+  banReason?: string;
+  role?: AccountRole;
+  displayName?: string;
 };

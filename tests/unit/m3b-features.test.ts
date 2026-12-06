@@ -5,10 +5,112 @@ import {
   isJpegBytes,
   stripJpegMetadataLossless,
 } from '../../src/client/features/toolkit/shared/jpeg-exif-stripper';
+import { createSha256Hasher } from '../../src/client/features/toolkit/shared/streaming-hash';
 import { createDailyRng } from '../../src/client/features/arcade/daily-seed';
-import type { ArenaCreateRoomResponse } from '../../src/shared/types';
+import type { AccountSessionUser, ArenaCreateRoomResponse } from '../../src/shared/types';
 
 const ORIGIN = 'http://127.0.0.1:5173';
+
+function solvePowSync(nonce: string, difficulty: number): string {
+  const fullBytes = Math.floor(difficulty / 8);
+  const remBits = difficulty % 8;
+  const mask = remBits > 0 ? 0xff << (8 - remBits) : 0;
+  const encoder = new TextEncoder();
+
+  for (let i = 0; i < 200_000; i += 1) {
+    const candidate = i.toString(36);
+    const hasher = createSha256Hasher();
+    hasher.update(encoder.encode(`${nonce}:${candidate}`));
+    const hex = hasher.digestHex();
+    let ok = true;
+    for (let b = 0; b < fullBytes; b += 1) {
+      if (hex.slice(b * 2, b * 2 + 2) !== '00') {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && remBits > 0) {
+      const byteVal = Number.parseInt(hex.slice(fullBytes * 2, fullBytes * 2 + 2), 16);
+      if ((byteVal & mask) !== 0) ok = false;
+    }
+    if (ok) return candidate;
+  }
+  throw new Error('PoW solve failed within iteration bound');
+}
+
+function mergeCookieHeader(existing: string, setCookies: string[]): string {
+  const jar = new Map<string, string>();
+  for (const part of existing.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq > 0) jar.set(trimmed.slice(0, eq), trimmed.slice(eq + 1));
+  }
+  for (const raw of setCookies) {
+    const nv = raw.split(';')[0]?.trim() || '';
+    const eq = nv.indexOf('=');
+    if (eq <= 0) continue;
+    const name = nv.slice(0, eq);
+    const val = nv.slice(eq + 1);
+    if (raw.includes('Max-Age=0') || val === '') jar.delete(name);
+    else jar.set(name, val);
+  }
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+async function registerM3bUser(username: string, displayName: string) {
+  await env.DB.prepare(
+    `INSERT INTO security_settings (key, value) VALUES ('registration_policy', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  )
+    .bind(
+      JSON.stringify({
+        mode: 'open',
+        dailyCap: 500,
+        powBits: 10,
+        maxPerIp24h: 100,
+        maxPerSubnet24h: 200,
+        maxPerVisitor24h: 100,
+        minFormMs: 0,
+      }),
+    )
+    .run();
+
+  const chalRes = await SELF.fetch(`${ORIGIN}/api/account/register-challenge`);
+  expect(chalRes.status).toBe(200);
+  const chalCookies = mergeCookieHeader('', chalRes.headers.getSetCookie());
+  const chal = (await chalRes.json()) as { challengeId: string; nonce: string; difficulty: number };
+  const powSolution = solvePowSync(chal.nonce, chal.difficulty);
+
+  const regRes = await SELF.fetch(`${ORIGIN}/api/account/register`, {
+    method: 'POST',
+    headers: {
+      origin: ORIGIN,
+      cookie: chalCookies,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      username,
+      displayName,
+      password: 'm3b-user-password-2026',
+      challengeId: chal.challengeId,
+      powSolution,
+    }),
+  });
+  expect(regRes.status).toBe(201);
+  const cookies = mergeCookieHeader(chalCookies, regRes.headers.getSetCookie());
+  const json = (await regRes.json()) as { csrfToken: string; user: AccountSessionUser };
+  return { cookies, csrfToken: json.csrfToken, user: json.user };
+}
+
+function userHeaders(auth: { cookies: string; csrfToken: string }) {
+  return {
+    origin: ORIGIN,
+    cookie: auth.cookies,
+    'x-travel-csrf': auth.csrfToken,
+    'content-type': 'application/json',
+  };
+}
 
 function makeJpegSegment(markerByte: number, payload: Uint8Array): Uint8Array {
   const segLen = payload.byteLength + 2;
@@ -190,10 +292,15 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
   });
 
   it('allows spectators in full Sandstorm rooms, relays 0x01 binary snapshots, blocks spectator input, and restores guest pid on 8s reconnect', async () => {
+    const hostUser = await registerM3bUser('m3b_host', 'HostOne');
+    const guestUser = await registerM3bUser('m3b_guest', 'GuestTwo');
+    const thirdUser = await registerM3bUser('m3b_third', 'ThirdPlayer');
+    const specUser = await registerM3bUser('m3b_spec', 'Observer');
+
     // 1. Create a 2-human room (host + 1 guest = full!)
     const createRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(hostUser),
       body: JSON.stringify({
         name: 'Spectator & Binary Test',
         hostName: 'HostOne',
@@ -206,15 +313,15 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
     expect(createRes.status).toBe(201);
     const { code } = (await createRes.json()) as ArenaCreateRoomResponse;
 
-    const connectWs = async (query: string) => {
+    const connectWs = async (query: string, auth: { cookies: string }) => {
       const res = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${code}&${query}`, {
-        headers: { origin: ORIGIN, upgrade: 'websocket' },
+        headers: { origin: ORIGIN, upgrade: 'websocket', cookie: auth.cookies },
       });
       return res;
     };
 
     // Host joins
-    const hostRes = await connectWs('name=HostOne');
+    const hostRes = await connectWs('name=HostOne', hostUser);
     expect(hostRes.status).toBe(101);
     const host = new DualWsRecorder(hostRes.webSocket!);
     openSockets.push(host.ws);
@@ -223,7 +330,7 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
     expect(hostWelcome.role).toBe('host');
 
     // Guest joins (fills maxHumans = 2)
-    const guestRes = await connectWs('name=GuestTwo');
+    const guestRes = await connectWs('name=GuestTwo', guestUser);
     expect(guestRes.status).toBe(101);
     const guest = new DualWsRecorder(guestRes.webSocket!);
     openSockets.push(guest.ws);
@@ -234,11 +341,11 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
     const originalGuestPid = guestWelcome.id as number;
 
     // 3rd regular player is rejected (409) because maxHumans = 2 is full
-    const thirdRes = await connectWs('name=ThirdPlayer');
+    const thirdRes = await connectWs('name=ThirdPlayer', thirdUser);
     expect(thirdRes.status).toBe(409);
 
     // Spectator CAN still join the full room via role=spec!
-    const specRes = await connectWs('name=Observer&role=spec');
+    const specRes = await connectWs('name=Observer&role=spec', specUser);
     expect(specRes.status).toBe(101);
     const spec = new DualWsRecorder(specRes.webSocket!);
     openSockets.push(spec.ws);
@@ -256,11 +363,11 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
     expect((guestBin[1]! << 8) | guestBin[2]!).toBe(hostWelcome.id);
     expect((specBin[1]! << 8) | specBin[2]!).toBe(hostWelcome.id);
 
-    // Guest disconnects and reconnects immediately with reconnectToken -> restores exact same pid!
+    // Guest disconnects and reconnects immediately with reconnectToken (same user!) -> restores exact same pid!
     guest.ws.close(1000, 'brief_drop');
     await host.waitForText((s) => s.includes('"t":"leave"'));
 
-    const rejoinRes = await connectWs('name=GuestTwo');
+    const rejoinRes = await connectWs('name=GuestTwo', guestUser);
     expect(rejoinRes.status).toBe(101);
     const rejoinedGuest = new DualWsRecorder(rejoinRes.webSocket!);
     openSockets.push(rejoinedGuest.ws);
@@ -281,9 +388,14 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
   });
 
   it('enforces strict JSON spectator guard, mixed P2P+WS (~| and 0x02) broadcast routing, and spectator notifications during host migration', async () => {
+    const alphaHost = await registerM3bUser('m3b_alpha', 'AlphaHost');
+    const p2pUser = await registerM3bUser('m3b_p2p', 'GuestP2P');
+    const wsUser = await registerM3bUser('m3b_ws', 'GuestWS');
+    const observerUser = await registerM3bUser('m3b_obs2', 'Observer');
+
     const createRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      headers: userHeaders(alphaHost),
       body: JSON.stringify({
         name: 'Strict Spec & Mixed P2P Test',
         hostName: 'AlphaHost',
@@ -296,9 +408,9 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
     expect(createRes.status).toBe(201);
     const { code } = (await createRes.json()) as ArenaCreateRoomResponse;
 
-    const connectWs = async (query: string) => {
+    const connectWs = async (query: string, auth: { cookies: string }) => {
       const res = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${code}&${query}`, {
-        headers: { origin: ORIGIN, upgrade: 'websocket' },
+        headers: { origin: ORIGIN, upgrade: 'websocket', cookie: auth.cookies },
       });
       expect(res.status).toBe(101);
       const rec = new DualWsRecorder(res.webSocket!);
@@ -306,27 +418,27 @@ describe('M3B Features: Lossless JPEG EXIF Stripper, Daily Seed PRNG, Sandstorm 
       return rec;
     };
 
-    const host = await connectWs('name=AlphaHost');
+    const host = await connectWs('name=AlphaHost', alphaHost);
     host.ws.send(JSON.stringify({ t: 'hello', role: 'host', name: 'AlphaHost' }));
     const hostWelcome = JSON.parse(
       (await host.waitForText((s) => s.includes('"t":"welcome"'))).split('|')[1]!,
     ) as { id: number; role: string; turnToken?: string };
 
-    const guestP2p = await connectWs('name=GuestP2P');
+    const guestP2p = await connectWs('name=GuestP2P', p2pUser);
     guestP2p.ws.send(JSON.stringify({ t: 'hello', role: 'guest', name: 'GuestP2P' }));
     const p2pWelcome = JSON.parse(
       (await guestP2p.waitForText((s) => s.includes('"t":"welcome"'))).split('|')[1]!,
     ) as { id: number; role: string; reconnectToken?: string };
     await host.waitForText((s) => s.includes('"t":"join"') && s.includes(`"id":${p2pWelcome.id}`));
 
-    const guestWs = await connectWs('name=GuestWS');
+    const guestWs = await connectWs('name=GuestWS', wsUser);
     guestWs.ws.send(JSON.stringify({ t: 'hello', role: 'guest', name: 'GuestWS' }));
     const wsWelcome = JSON.parse(
       (await guestWs.waitForText((s) => s.includes('"t":"welcome"'))).split('|')[1]!,
     ) as { id: number; role: string };
     await host.waitForText((s) => s.includes('"t":"join"') && s.includes(`"id":${wsWelcome.id}`));
 
-    const spec = await connectWs('name=Observer&role=spec');
+    const spec = await connectWs('name=Observer&role=spec', observerUser);
     spec.ws.send(JSON.stringify({ t: 'hello', role: 'spec', name: 'Observer' }));
     const specWelcome = JSON.parse(
       (await spec.waitForText((s) => s.includes('"t":"welcome"'))).split('|')[1]!,

@@ -8,3 +8,10 @@ CF_ACCOUNT_ID=
 CF_ZONE_ID=
 CF_ZONE_NAME=
 CF_WORKER_NAME=lvtushouji-site
+# Optional: WebAuthn Passkey RP / Origin overrides (auto-derived from request URL when omitted)
+# WEBAUTHN_RP_ID=
+# WEBAUTHN_ORIGIN=
+# Optional: Cloudflare Turnstile anti-bot verification for user registration
+# TURNSTILE_SITE_KEY=
+# TURNSTILE_SECRET=
+# TURNSTILE_HOSTNAMES=

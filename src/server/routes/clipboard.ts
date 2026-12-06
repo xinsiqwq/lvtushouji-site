@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
 import type { ClipboardClaimResponse, ClipboardCreateResponse } from '../../shared/types';
 import { object } from '../../shared/validators';
-import { countRateLimit, timingSafeEqualText } from '../middleware/security';
+import { countRateLimit, requireCloudUser, timingSafeEqualText } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
 export const clipboardRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
@@ -11,6 +11,17 @@ type ClipboardDropRow = {
   code: string;
   content: string;
   destroy_hash: string;
+  burn_after_read: number;
+  views: number;
+  max_views: number;
+  expires_at: string;
+  created_at: string;
+  user_id?: string | null;
+};
+
+type ClipboardMineRow = {
+  code: string;
+  content: string;
   burn_after_read: number;
   views: number;
   max_views: number;
@@ -134,12 +145,13 @@ clipboardRoutes.post('/', async (c) => {
   const destroyHash = await sha256Hex(destroyToken);
 
   let code = '';
+  const userId = ctx.user ? ctx.user.id : '';
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const candidate = generateDropCode();
     const res = await costEnv.DB.prepare(
       `INSERT OR IGNORE INTO clipboard_drops
-         (code, content, destroy_hash, burn_after_read, views, max_views, expires_at, created_at)
-       VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+         (code, content, destroy_hash, burn_after_read, views, max_views, expires_at, created_at, user_id)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`,
     )
       .bind(
         candidate,
@@ -149,6 +161,7 @@ clipboardRoutes.post('/', async (c) => {
         maxViews,
         expiresAt,
         createdAt,
+        userId,
       )
       .run();
     if ((res.meta.changes ?? 0) > 0) {
@@ -170,6 +183,39 @@ clipboardRoutes.post('/', async (c) => {
     sizeBytes,
   };
   return c.json(response, 201);
+});
+
+clipboardRoutes.get('/mine', async (c) => {
+  const costEnv = c.get('costEnv');
+  const user = requireCloudUser(c.get('cloudCtx'));
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  await costEnv.DB.prepare('DELETE FROM clipboard_drops WHERE expires_at <= ?').bind(nowIso).run();
+
+  const rows = await costEnv.DB.prepare(
+    `SELECT code, content, burn_after_read, views, max_views, expires_at, created_at
+     FROM clipboard_drops
+     WHERE user_id = ? AND expires_at > ? AND views < max_views
+     ORDER BY created_at DESC, rowid DESC
+     LIMIT 50`,
+  )
+    .bind(user.id, nowIso)
+    .all<ClipboardMineRow>();
+
+  const drops = rows.results
+    .filter((row) => Date.parse(row.expires_at) > nowMs)
+    .map((row) => ({
+      code: row.code,
+      byteSize: encoder.encode(row.content).byteLength,
+      burnAfterRead: Number(row.burn_after_read) === 1,
+      views: Number(row.views),
+      maxViews: Number(row.max_views),
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
+    }));
+
+  return c.json({ drops });
 });
 
 clipboardRoutes.get('/:code', async (c) => {
@@ -239,7 +285,7 @@ clipboardRoutes.delete('/:code', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
 
-  if (!ctx.authenticated) {
+  if (!ctx.authenticated && !ctx.user) {
     const limits = await Promise.all([
       countRateLimit(costEnv, `clipboard:claim:visitor:${ctx.visitorId}`, 15 * 60_000, 40),
       countRateLimit(costEnv, `clipboard:claim:ip:${ctx.address}`, 15 * 60_000, 60),
@@ -252,10 +298,10 @@ clipboardRoutes.delete('/:code', async (c) => {
   const code = normalizeCodeParam(c.req.param('code'));
 
   const row = await costEnv.DB.prepare(
-    'SELECT code, destroy_hash, expires_at FROM clipboard_drops WHERE code=?',
+    'SELECT code, destroy_hash, expires_at, user_id FROM clipboard_drops WHERE code=?',
   )
     .bind(code)
-    .first<{ code: string; destroy_hash: string; expires_at: string }>();
+    .first<{ code: string; destroy_hash: string; expires_at: string; user_id?: string | null }>();
   if (!row) {
     return c.json({ error: '闪传口令不存在或已失效' }, 404);
   }
@@ -267,7 +313,10 @@ clipboardRoutes.delete('/:code', async (c) => {
     return c.json({ error: '闪传口令不存在或已失效' }, 404);
   }
 
-  if (!ctx.authenticated) {
+  const isOwner = Boolean(ctx.user && row.user_id && row.user_id === ctx.user.id);
+  const canBypassToken = Boolean(ctx.isAdmin || ctx.authenticated || isOwner);
+
+  if (!canBypassToken) {
     const supplied = (c.req.header('x-destroy-token') || '').trim();
     if (!supplied) {
       return c.json({ error: '闪传口令不存在或已失效' }, 404);

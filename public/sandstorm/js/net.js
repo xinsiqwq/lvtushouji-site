@@ -1236,6 +1236,9 @@ class NetHost {
       n: a.id, name: a.name, team: a.team, bot: a.isBot ? 1 : 0,
       pid: a.isPlayer ? this.conn.id : a.remote ? a.pid : 0,
       ping: a.ping == null ? null : a.ping,
+      userId: a.userId || '',
+      rankId: a.rankId || '',
+      verified: a.verified ? 1 : 0,
     }));
   }
   sendRoster() {
@@ -1579,6 +1582,9 @@ class NetClient {
         a.id = r.n; this.byId.set(r.n, a);
       }
       a.name = r.name; a.isBot = !!r.bot; a.ping = r.ping;
+      a.userId = typeof r.userId === 'string' ? r.userId : '';
+      a.rankId = typeof r.rankId === 'string' ? r.rankId : '';
+      a.verified = !!r.verified;
     }
     for (const [id, a] of this.byId) if (!seen.has(id) && a !== g.player) { g.removeActor(a); this.byId.delete(id); }
   }
@@ -2717,6 +2723,10 @@ const Lobby = {
       });
     }
     $('lbName').addEventListener('change', () => this.myName());
+    this.syncAccountUI();
+    if (typeof SandstormAccount !== 'undefined') {
+      SandstormAccount.onChange(() => this.syncAccountUI());
+    }
     $('lbCode').addEventListener('input', () => {
       const clean = normalizeRoomCode($('lbCode').value);
       if ($('lbCode').value !== clean) $('lbCode').value = clean;
@@ -2811,7 +2821,43 @@ const Lobby = {
       }
     });
   },
-  open() {
+  syncAccountUI() {
+    const nameEl = $('lbName');
+    const badgeEl = $('lbVerifiedBadge');
+    const loggedIn = typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated();
+    if (nameEl) {
+      if (loggedIn) {
+        nameEl.value = SandstormAccount.getDisplayName('火星特勤');
+        nameEl.readOnly = true;
+        nameEl.classList.add('locked');
+      } else {
+        nameEl.readOnly = false;
+        nameEl.classList.remove('locked');
+      }
+    }
+    if (badgeEl) {
+      if (loggedIn) {
+        const rm = SandstormAccount.getMyRankProgress().rank;
+        badgeEl.classList.remove('hidden');
+        badgeEl.innerHTML =
+          '<span class="lp-ver" title="已认证账号">✓</span>' +
+          '<span>已认证呼号</span>' +
+          '<span class="lp-rank" style="color:' + esc(rm.color) + '">' + esc(rm.name) + '</span>' +
+          '<button type="button" class="lb-edit-callsign" id="lbEditCallsign">前往个人中心改名</button>';
+        const editBtn = $('lbEditCallsign');
+        if (editBtn) {
+          editBtn.addEventListener('click', () => SandstormAccount.navigateToAccount('profile'));
+        }
+      } else {
+        badgeEl.classList.add('hidden');
+        badgeEl.innerHTML = '';
+      }
+    }
+    if (!this.conn && !$('lobby').classList.contains('hidden') && !loggedIn) {
+      this.close();
+    }
+  },
+  _openAfterAuth() {
     if (!this.conn && typeof Engine !== 'undefined' && Engine.opts) {
       if (VALID_LOBBY_MODES.includes(Engine.opts.mode)) this.opts.mode = Engine.opts.mode;
       if (Engine.opts.map) this.opts.map = Engine.opts.map;
@@ -2821,6 +2867,7 @@ const Lobby = {
       if (Engine.opts.mutators != null) this.opts.mutators = normLobbyMutators(Engine.opts.mutators);
       this.opts = normLobbyOpts(this.opts);
     }
+    this.syncAccountUI();
     $('menu').classList.add('hidden');
     $('lobby').classList.remove('hidden');
     this.render();
@@ -2829,10 +2876,25 @@ const Lobby = {
       this.startPublicPoll();
     }
   },
+  open() {
+    if (typeof SandstormAccount !== 'undefined' && !SandstormAccount.isAuthenticated()) {
+      SandstormAccount.requireAuth('联机对战需先登录账号（不重载当前 3D 战场）', () => this._openAfterAuth());
+      return;
+    }
+    this._openAfterAuth();
+  },
   openWithRoom(code, role) {
     const clean = normalizeRoomCode(code);
     const joinRole = role === 'spec' ? 'spec' : 'guest';
-    this.open();
+    if (typeof SandstormAccount !== 'undefined' && !SandstormAccount.isAuthenticated()) {
+      if (clean.length === 6) SandstormAccount.pendingJoinRoom = clean;
+      SandstormAccount.requireAuth('加入云端联机房间需先登录账号（登录后自动连接）', () => {
+        SandstormAccount.pendingJoinRoom = '';
+        this.openWithRoom(clean, joinRole);
+      });
+      return;
+    }
+    this._openAfterAuth();
     if (clean.length === 6) {
       $('lbCode').value = clean;
       this.joinRoom(clean, joinRole);
@@ -2853,6 +2915,9 @@ const Lobby = {
     return `${wsProto}//${location.host}/api/arena/ws?room=${encodeURIComponent(code)}&proto=sandstorm${roleQ}`;
   },
   myName() {
+    if (typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated()) {
+      return SandstormAccount.getDisplayName('火星特勤');
+    }
     const el = $('lbName');
     const raw = el ? el.value : '';
     const n = String(raw || '').replace(/[<>]/g, '').trim().slice(0, 16) || '火星特勤';
@@ -2921,6 +2986,10 @@ const Lobby = {
 
   async createRoom() {
     if (this.conn || this.busy) return;
+    if (typeof SandstormAccount !== 'undefined' && !SandstormAccount.isAuthenticated()) {
+      SandstormAccount.requireAuth('创建云端联机房间需先登录账号', () => this.createRoom());
+      return;
+    }
     this.busy = true;
     Sound.init(); Sound.play('ui_click');
     const name = this.myName();
@@ -2946,9 +3015,14 @@ const Lobby = {
     this.status(`正在分配 ${regionLabel} 云端 6 位房间码…`);
     let code = '';
     try {
+      const csrf = typeof SandstormAccount !== 'undefined' ? await SandstormAccount.ensureCsrfToken() : '';
       const res = await fetch('/api/arena/rooms', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+        },
         body: JSON.stringify({
           name: (name + ' 的沙暴战局').slice(0, 28),
           hostName: name,
@@ -2961,6 +3035,11 @@ const Lobby = {
           botDifficulty,
         }),
       });
+      if (res.status === 401 && typeof SandstormAccount !== 'undefined') {
+        this.busy = false;
+        SandstormAccount.requireAuth('登录状态已失效，请重新登录后创建房间', () => this.createRoom());
+        return;
+      }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.code) {
         throw new Error(data.error || '创建云端房间失败');
@@ -2975,8 +3054,9 @@ const Lobby = {
 
     this.status('房间 ' + code + ' 已就绪，正在建立低延迟联机通道…');
     const conn = new NetConn(this.wsUrlForCode(code, 'host'));
+    let hostWelcome = null;
     try {
-      await conn.open('host', name);
+      hostWelcome = await conn.open('host', name);
     } catch (e) {
       this.busy = false;
       this.status(e && e.message ? e.message : '连接房间失败', true);
@@ -2984,7 +3064,12 @@ const Lobby = {
     }
     this.busy = false;
     this.clearGracePeers();
-    this.conn = conn; this.role = 'host'; this.roomCode = code; this.name = name; this.hostIn = true; this.hostGame = false;
+    const verifiedName = (hostWelcome && hostWelcome.name) || name;
+    const myRankId = (hostWelcome && hostWelcome.rankId) ||
+      (typeof SandstormAccount !== 'undefined' ? SandstormAccount.getMyRankProgress().rank.id : 'private');
+    const myUserId = (hostWelcome && hostWelcome.userId) ||
+      (typeof SandstormAccount !== 'undefined' ? SandstormAccount.getUserId() : '');
+    this.conn = conn; this.role = 'host'; this.roomCode = code; this.name = verifiedName; this.hostIn = true; this.hostGame = false;
     this.spectators = [];
     this.stopPublicPoll();
     conn.isPeerActive = (pid) => this.players.some((p) => p.pid === pid && !p.disconnected);
@@ -2992,7 +3077,15 @@ const Lobby = {
     conn.onclose = () => this.lost('与云端房间的连接已断开');
     conn.ontransport = () => this.render();
     conn.onstatus = (s, err) => this.status(s, err);
-    this.players = [{ pid: conn.id, name, team: Engine.opts.team || 'CT', host: true }];
+    this.players = [{
+      pid: conn.id,
+      name: verifiedName,
+      team: Engine.opts.team || 'CT',
+      host: true,
+      userId: myUserId,
+      rankId: myRankId,
+      verified: Boolean(myUserId || (hostWelcome && hostWelcome.verified)),
+    }];
     this.rememberTeams();
     this.ctx = null;
     this.notifyParentRoom(code);
@@ -3004,6 +3097,10 @@ const Lobby = {
 
   async joinRoom(rawCode, role = 'guest') {
     if (this.conn || this.busy) return;
+    if (typeof SandstormAccount !== 'undefined' && !SandstormAccount.isAuthenticated()) {
+      SandstormAccount.requireAuth('加入云端联机房间需先登录账号', () => this.joinRoom(rawCode, role));
+      return;
+    }
     const code = normalizeRoomCode(rawCode);
     if (code.length !== 6) {
       this.status('请输入完整的 6 位房间码', true);
@@ -3026,7 +3123,8 @@ const Lobby = {
     }
     this.busy = false;
     this.clearGracePeers();
-    this.conn = conn; this.role = joinRole; this.roomCode = code; this.name = name; this.hostGame = false;
+    const verifiedName = (welcome && welcome.name) || name;
+    this.conn = conn; this.role = joinRole; this.roomCode = code; this.name = verifiedName; this.hostGame = false;
     this.players = [];
     this.spectators = [];
     this.stopPublicPoll();
@@ -3141,10 +3239,22 @@ const Lobby = {
         if (p) {
           p.disconnected = false;
           if (m.name) p.name = m.name;
+          if (m.userId) p.userId = m.userId;
+          if (m.rankId) p.rankId = m.rankId;
+          if (m.verified || m.userId) p.verified = true;
         } else {
           const cnt = (t) => this.players.filter((x) => x.team === t).length;
           const team = this.lastTeams[m.id] || (cnt('T') < cnt('CT') ? 'T' : 'CT');
-          p = { pid: m.id, name: m.name, team, knife: 'butterfly', disconnected: false };
+          p = {
+            pid: m.id,
+            name: m.name,
+            team,
+            knife: 'butterfly',
+            disconnected: false,
+            userId: m.userId || '',
+            rankId: m.rankId || 'private',
+            verified: Boolean(m.verified || m.userId),
+          };
           this.players.push(p);
         }
         Sound.play('ui_click');
@@ -3207,6 +3317,9 @@ const Lobby = {
         }
         player.disconnected = false;
         if (m.name) player.name = m.name;
+        if (m.userId) player.userId = m.userId;
+        if (m.rankId) player.rankId = m.rankId;
+        if (m.verified || m.userId) player.verified = true;
         if (this.conn) this.conn.connectPeer(m.id);
         if (this.inGame && Engine.game && this.ctx) {
           const ra = Engine.game.actors.find((x) => x.remote && x.pid === m.id);
@@ -3218,7 +3331,16 @@ const Lobby = {
             }
             ra._lastInSq = null;
           } else {
-            Engine.game.addRemote({ pid: player.pid, name: player.name, team: player.team, knife: player.knife, skins: player.skins });
+            Engine.game.addRemote({
+              pid: player.pid,
+              name: player.name,
+              team: player.team,
+              knife: player.knife,
+              skins: player.skins,
+              userId: player.userId || '',
+              rankId: player.rankId || '',
+              verified: !!player.verified,
+            });
           }
           const teams = {};
           for (const pl of this.players) teams[pl.pid] = pl.team;
@@ -3233,7 +3355,13 @@ const Lobby = {
         this.broadcast(); this.render();
       } else if (m.t === 'spec_join') {
         if (!this.spectators.some((s) => s.pid === m.id)) {
-          this.spectators.push({ pid: m.id, name: m.name || '观战者' });
+          this.spectators.push({
+            pid: m.id,
+            name: m.name || '观战者',
+            userId: m.userId || '',
+            rankId: m.rankId || '',
+            verified: Boolean(m.verified || m.userId),
+          });
         }
         if (this.inGame && Engine.game && this.ctx && this.conn) {
           const teams = {};
@@ -3294,7 +3422,16 @@ const Lobby = {
     if (!me) return;
     const runConn = this.conn;
     const ctx = this.ctx = new NetHost(runConn);
-    const humans = this.players.slice(1).map((p) => ({ pid: p.pid, name: p.name, team: p.team, knife: p.knife, skins: p.skins }));
+    const humans = this.players.slice(1).map((p) => ({
+      pid: p.pid,
+      name: p.name,
+      team: p.team,
+      knife: p.knife,
+      skins: p.skins,
+      userId: p.userId || '',
+      rankId: p.rankId || '',
+      verified: Boolean(p.verified || p.userId),
+    }));
     this.inGame = true;
     Engine.startGame({
       opts: Object.assign({}, this.opts, { team: me.team, name: me.name, humans }),
@@ -3338,7 +3475,16 @@ const Lobby = {
   },
   addToGame(p) {
     const g = Engine.game; if (!g || !this.ctx || !this.conn) return;
-    g.addRemote({ pid: p.pid, name: p.name, team: p.team, knife: p.knife, skins: p.skins });
+    g.addRemote({
+      pid: p.pid,
+      name: p.name,
+      team: p.team,
+      knife: p.knife,
+      skins: p.skins,
+      userId: p.userId || '',
+      rankId: p.rankId || '',
+      verified: Boolean(p.verified || p.userId),
+    });
     const teams = {};
     for (const pl of this.players) teams[pl.pid] = pl.team;
     const forceWs = !this.conn.isPeerP2P(p.pid);
@@ -3403,6 +3549,9 @@ const Lobby = {
           name: this.name || this.myName(),
           team: myTeam,
           host: true,
+          userId: typeof SandstormAccount !== 'undefined' ? SandstormAccount.getUserId() : '',
+          rankId: typeof SandstormAccount !== 'undefined' ? SandstormAccount.getMyRankProgress().rank.id : 'private',
+          verified: typeof SandstormAccount !== 'undefined' ? SandstormAccount.isAuthenticated() : false,
           knife: (Settings.data.knife === 'knife' || Settings.data.knife === 'karambit' || Settings.data.knife === 'butterfly') ? Settings.data.knife : 'butterfly',
           skins: Settings.data.skins || {},
         }];
@@ -3412,7 +3561,16 @@ const Lobby = {
           const cntT = nextPlayers.filter((x) => x.team === 'T').length;
           const cntCT = nextPlayers.filter((x) => x.team === 'CT').length;
           const team = this.lastTeams[peer.id] || (cntT < cntCT ? 'T' : 'CT');
-          nextPlayers.push({ pid: peer.id, name: peer.name || '玩家', team, knife: 'butterfly', disconnected: false });
+          nextPlayers.push({
+            pid: peer.id,
+            name: peer.name || '玩家',
+            team,
+            knife: 'butterfly',
+            disconnected: false,
+            userId: peer.userId || '',
+            rankId: peer.rankId || 'private',
+            verified: Boolean(peer.verified || peer.userId),
+          });
           if (this.conn) this.conn.connectPeer(peer.id);
         }
         this.players = nextPlayers;
@@ -3573,8 +3731,14 @@ const Lobby = {
       }
       return '';
     };
+    const rankOf = (p) => {
+      if (!p.rankId || typeof SandstormAccount === 'undefined') return '';
+      const rm = SandstormAccount.getRankMeta(p.rankId);
+      return `<span class="lp-rank" style="color:${esc(rm.color)}">${esc(rm.name)}</span>`;
+    };
+    const verOf = (p) => (p.verified || p.userId) ? '<span class="lp-ver" title="已认证账号">✓</span>' : '';
     const col = (team) => this.players.filter((p) => p.team === team).map((p) =>
-      `<div class="lp${!spec && p.pid === myPid ? ' me' : ''}">${p.host ? '<i>房主</i>' : ''}${esc(p.name)}${badgeOf(p)}${(!spec && (host || p.pid === myPid)) ? `<span class="sw" data-pid="${p.pid}" data-team="${team === 'CT' ? 'T' : 'CT'}">换到 ${team === 'CT' ? 'T' : 'CT'}</span>` : ''}</div>`).join('') || '<div class="lp empty">（空位由 AI 补齐）</div>';
+      `<div class="lp${!spec && p.pid === myPid ? ' me' : ''}">${p.host ? '<i>房主</i>' : ''}${verOf(p)}${esc(p.name)}${rankOf(p)}${badgeOf(p)}${(!spec && (host || p.pid === myPid)) ? `<span class="sw" data-pid="${p.pid}" data-team="${team === 'CT' ? 'T' : 'CT'}">换到 ${team === 'CT' ? 'T' : 'CT'}</span>` : ''}</div>`).join('') || '<div class="lp empty">（空位由 AI 补齐）</div>';
     const specBadgeHtml = this.spectators.length
       ? `<div style="grid-column:1/-1;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 10px;border-radius:6px;background:rgba(255,255,255,.04);font-size:12px;color:#b8c7d9"><span class="lp-net turn">观战席 ${this.spectators.length}</span><span>${this.spectators.map((s) => esc(s.name || '观战者')).join(' · ')}</span></div>`
       : '';

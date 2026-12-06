@@ -288,6 +288,54 @@ const Settings = {
     this.data.motionFx = !!(this.data.fxShake || this.data.fxGrain || this.data.fxVignette || this.data.fxWeather);
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.data)); } catch (e) { /* ignore */ }
     for (const f of this.listeners) f(this.data);
+    if (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.scheduleSettingsSave === 'function') {
+      SandstormAccount.scheduleSettingsSave();
+    }
+  },
+  applyCloud(cloud) {
+    if (!cloud || typeof cloud !== 'object') return;
+    const prevApplying = typeof SandstormAccount !== 'undefined' ? SandstormAccount._applyingCloud : false;
+    if (typeof SandstormAccount !== 'undefined') SandstormAccount._applyingCloud = true;
+    try {
+      const merged = Object.assign({}, DEFAULT_SETTINGS, this.data, cloud);
+      merged.binds = normBinds(Object.assign({}, this.data.binds || DEFAULT_BINDS, (cloud.binds && typeof cloud.binds === 'object') ? cloud.binds : {}));
+      merged.mutators = normMutators(cloud.mutators !== undefined ? cloud.mutators : this.data.mutators);
+      const localSkins = (this.data.skins && typeof this.data.skins === 'object') ? this.data.skins : {};
+      const cloudSkins = (cloud.skins && typeof cloud.skins === 'object') ? cloud.skins : {};
+      merged.skins = Object.assign({}, localSkins, cloudSkins);
+      const localSt = normStatTrak(this.data.stattrak);
+      const cloudSt = normStatTrak(cloud.stattrak);
+      const mergedSt = Object.assign({}, localSt);
+      for (const wid of Object.keys(cloudSt)) {
+        mergedSt[wid] = Math.max(mergedSt[wid] || 0, cloudSt[wid]);
+      }
+      merged.stattrak = mergedSt;
+      const localRb = normRangeBest(this.data.rangeBest);
+      const cloudRb = normRangeBest(cloud.rangeBest);
+      merged.rangeBest = {
+        kills: Math.max(localRb.kills, cloudRb.kills),
+        hsRate: Math.max(localRb.hsRate, cloudRb.hsRate),
+        avgMs: localRb.avgMs > 0 && cloudRb.avgMs > 0
+          ? Math.min(localRb.avgMs, cloudRb.avgMs)
+          : Math.max(localRb.avgMs, cloudRb.avgMs),
+      };
+      if (merged.moveMode !== 'walk' && merged.moveMode !== 'sprint') merged.moveMode = DEFAULT_SETTINGS.moveMode;
+      if (merged.scopeMode !== 'toggle' && merged.scopeMode !== 'hold') merged.scopeMode = DEFAULT_SETTINGS.scopeMode;
+      if (merged.wheelMode !== 'weapon' && merged.wheelMode !== 'jump') merged.wheelMode = DEFAULT_SETTINGS.wheelMode;
+      if (!VALID_COLORBLIND.includes(merged.colorblind)) merged.colorblind = 'default';
+      if (!VALID_MODES.includes(merged.lastMode)) merged.lastMode = 'comp';
+      if (merged.lastTeam !== 'CT' && merged.lastTeam !== 'T') merged.lastTeam = 'CT';
+      if (!VALID_DIFFS.includes(merged.lastDiff)) merged.lastDiff = 'normal';
+      const ls = Math.round(Number(merged.lastSize));
+      merged.lastSize = Number.isFinite(ls) ? clamp(ls, 1, 5) : 5;
+      if (this.data.qualityChosen) merged.qualityChosen = true;
+      merged.motionFx = !!(merged.fxShake || merged.fxGrain || merged.fxVignette || merged.fxWeather);
+      this.data = merged;
+      try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.data)); } catch (e) { /* ignore */ }
+      for (const f of this.listeners) f(this.data);
+    } finally {
+      if (typeof SandstormAccount !== 'undefined') SandstormAccount._applyingCloud = prevApplying;
+    }
   },
   // 重置玩法/画质/音频/键位/HUD，但永不清空玩家已装备皮肤、刀具、StatTrak、靶场纪录与自动画质检测标记
   reset() {

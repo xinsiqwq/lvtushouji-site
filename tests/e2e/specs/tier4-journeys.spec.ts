@@ -378,13 +378,20 @@ async function loginAdminUi(page: Page, baseURL?: string): Promise<ApiClient> {
   });
 
   if (await pwInput.isVisible().catch(() => false)) {
-    await pwInput.fill(password);
-    await page
-      .locator('#main-content')
-      .getByRole('button', { name: /登录|进入|解锁|确认/ })
-      .first()
-      .click();
-    await expect(pwInput).toBeHidden({ timeout: 10_000 });
+    const main = page.locator('#main-content');
+    const legacySummary = main.locator('summary').filter({ hasText: /使用旧版单口令登录/ }).first();
+    if (await legacySummary.isVisible().catch(() => false)) {
+      await legacySummary.click();
+      const legacyDetails = main.locator('details').filter({ hasText: /使用旧版单口令登录/ }).first();
+      const legacyInput = legacyDetails.locator('input[type="password"]').first();
+      await legacyInput.fill(password);
+      await legacyDetails.getByRole('button', { name: /登录|进入|解锁|确认/ }).first().click();
+      await expect(legacyInput).toBeHidden({ timeout: 10_000 });
+    } else {
+      await pwInput.fill(password);
+      await main.getByRole('button', { name: /登录|进入|解锁|确认/ }).first().click();
+      await expect(pwInput).toBeHidden({ timeout: 10_000 });
+    }
     await expect(authedMarker).toBeVisible({ timeout: 10_000 });
   }
   return api;
@@ -446,13 +453,20 @@ test.describe('Tier 4: Real-World End-to-End User Journeys (Scenarios 1–13)', 
             .first();
           await expect(pwInput.or(adminContentMarker).first()).toBeVisible({ timeout: 10_000 });
           if (await pwInput.isVisible().catch(() => false)) {
-            await pwInput.fill(adminPassword);
-            await page
-              .locator('#main-content')
-              .getByRole('button', { name: /登录|进入|解锁|确认/ })
-              .first()
-              .click();
-            await expect(pwInput).toBeHidden({ timeout: 10_000 });
+            const main = page.locator('#main-content');
+            const legacySummary = main.locator('summary').filter({ hasText: /使用旧版单口令登录/ }).first();
+            if (await legacySummary.isVisible().catch(() => false)) {
+              await legacySummary.click();
+              const legacyDetails = main.locator('details').filter({ hasText: /使用旧版单口令登录/ }).first();
+              const legacyInput = legacyDetails.locator('input[type="password"]').first();
+              await legacyInput.fill(adminPassword);
+              await legacyDetails.getByRole('button', { name: /登录|进入|解锁|确认/ }).first().click();
+              await expect(legacyInput).toBeHidden({ timeout: 10_000 });
+            } else {
+              await pwInput.fill(adminPassword);
+              await main.getByRole('button', { name: /登录|进入|解锁|确认/ }).first().click();
+              await expect(pwInput).toBeHidden({ timeout: 10_000 });
+            }
           }
           await expect(adminContentMarker).toBeVisible({ timeout: 10_000 });
 

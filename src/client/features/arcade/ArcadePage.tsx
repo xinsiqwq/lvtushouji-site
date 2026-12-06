@@ -51,20 +51,27 @@ import type {
 } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { ErrorBoundary } from '../../components/ErrorBoundary';
+import { useAuth } from '../../lib/auth-context';
 import { useRouter } from '../../lib/router';
 import {
+  ALL_ARCADE_LEADERBOARD_GAMES,
   ARCADE_GAMES,
   formatArcadeDuration,
   formatArcadeScore,
   getArcadeGameMeta,
   isArcadeGameId,
+  isBetterArcadeScore,
   type ArcadeGameId,
   type ArcadeGameProps,
   type ArcadeRunResult,
 } from './arcade-catalog';
 import { getArcadeMuted, setArcadeMuted } from './arcade-sfx';
 import {
+  fetchArcadeUserBests,
+  filterValidLocalBestsForMerge,
   formatArcadeTimestamp,
+  isValidArcadeMergeScore,
+  mergeArcadeUserBests,
   readLocalBests,
   recordLocalBest,
   type ArcadeLocalBests,
@@ -184,6 +191,7 @@ function GameLoadingSkeleton({ label }: { label: string }) {
 
 export default function ArcadePage() {
   const { search, navigate } = useRouter();
+  const { user } = useAuth();
   const activeGameId = useMemo(() => resolveActiveGame(search), [search]);
   const activeMeta = useMemo(() => getArcadeGameMeta(activeGameId), [activeGameId]);
   const activeAccent = GAME_ACCENTS[activeGameId];
@@ -288,6 +296,59 @@ export default function ArcadePage() {
     setIsNewLocalBest(false);
   }, [activeGameId]);
 
+  useEffect(() => {
+    if (!user?.id) {
+      setLocalBests(readLocalBests());
+      return;
+    }
+    let cancelled = false;
+    const local = readLocalBests();
+    const syncBests = async () => {
+      try {
+        const cloudBests = await fetchArcadeUserBests();
+        if (cancelled) return;
+        const combined: ArcadeLocalBests = { ...local };
+        const toMerge: ArcadeLocalBests = {};
+        for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
+          const gid = game.id;
+          const localScore = local[gid];
+          const cloudScore = cloudBests[gid]?.bestScore;
+          if (typeof cloudScore === 'number' && isBetterArcadeScore(gid, cloudScore, localScore ?? null)) {
+            combined[gid] = cloudScore;
+          }
+          if (
+            typeof localScore === 'number' &&
+            isValidArcadeMergeScore(gid, localScore) &&
+            (typeof cloudScore !== 'number' || isBetterArcadeScore(gid, localScore, cloudScore))
+          ) {
+            toMerge[gid] = localScore;
+          }
+        }
+        setLocalBests(combined);
+
+        const validToMerge = filterValidLocalBestsForMerge(toMerge);
+        if (Object.keys(validToMerge).length > 0) {
+          const merged = await mergeArcadeUserBests(validToMerge);
+          if (cancelled) return;
+          const afterMerge: ArcadeLocalBests = { ...combined };
+          for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
+            const score = merged[game.id]?.bestScore;
+            if (typeof score === 'number' && isBetterArcadeScore(game.id, score, afterMerge[game.id] ?? null)) {
+              afterMerge[game.id] = score;
+            }
+          }
+          setLocalBests(afterMerge);
+        }
+      } catch {
+        /* Keep local bests on offline/error */
+      }
+    };
+    void syncBests();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
   const handleToggleMuted = () => {
     setMuted((prev) => {
       const next = !prev;
@@ -310,13 +371,34 @@ export default function ArcadePage() {
       }
       const targetBoardId = result.gameId ?? leaderboardGameId;
       const recorded = recordLocalBest(targetBoardId, result.score);
+      const mineRecorded = targetBoardId.startsWith('minesweeper-')
+        ? recordLocalBest('minesweeper', result.score)
+        : null;
       setLocalBests((prev) => ({
         ...prev,
-        [targetBoardId]: recorded.best,
-        ...(targetBoardId.startsWith('minesweeper-')
-          ? { minesweeper: recordLocalBest('minesweeper', result.score).best }
+        [targetBoardId]: isBetterArcadeScore(targetBoardId, recorded.best, prev[targetBoardId] ?? null)
+          ? recorded.best
+          : prev[targetBoardId],
+        ...(mineRecorded
+          ? {
+              minesweeper: isBetterArcadeScore('minesweeper', mineRecorded.best, prev.minesweeper ?? null)
+                ? mineRecorded.best
+                : prev.minesweeper,
+            }
           : {}),
       }));
+      if (user?.id) {
+        const syncPayload: ArcadeLocalBests = {};
+        if (isValidArcadeMergeScore(targetBoardId, Math.round(result.score))) {
+          syncPayload[targetBoardId] = Math.round(result.score);
+        }
+        if (targetBoardId.startsWith('minesweeper-') && isValidArcadeMergeScore('minesweeper', Math.round(result.score))) {
+          syncPayload.minesweeper = Math.round(result.score);
+        }
+        if (Object.keys(syncPayload).length > 0) {
+          void mergeArcadeUserBests(syncPayload).catch(() => {});
+        }
+      }
       setPendingRun({
         ...result,
         gameId: targetBoardId,
@@ -327,7 +409,7 @@ export default function ArcadePage() {
       });
       setIsNewLocalBest(recorded.isNewBest);
     },
-    [dailyMode, leaderboardGameId, supportsDailySeed, todayDateKey],
+    [dailyMode, leaderboardGameId, supportsDailySeed, todayDateKey, user?.id],
   );
 
   const handleScoreSubmitted = useCallback(() => {
@@ -689,7 +771,7 @@ export default function ArcadePage() {
 
             {/* Primary Launch Actions & 6-Char Room Direct Connect */}
             <div className="mt-5 flex flex-col gap-3 border-t border-hairline pt-5 xl:flex-row xl:items-center xl:justify-between">
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
                 <a
                   href="/arcade/arena"
                   onClick={handleSpaLink('/arcade/arena')}
@@ -782,7 +864,7 @@ export default function ArcadePage() {
                 </a>
               </div>
 
-              <div className="min-w-0">
+              <div className="min-w-0 shrink-0">
                 <form
                   onSubmit={handleJoinArenaRoom}
                   className="flex items-center gap-2 rounded-full border border-hairline-strong bg-surface p-1 pl-3.5 transition-colors focus-within:border-accent"
