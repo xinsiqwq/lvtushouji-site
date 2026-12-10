@@ -1,8 +1,8 @@
 'use strict';
 // ======================================================================
-//  core.js —— 常量 / 数学工具 / 设置 / 键位映射 / 输入 (Sandstorm v4.0)
+//  core.js —— 常量 / 数学工具 / 设置 / 键位映射 / 零打断全屏输入 (Sandstorm v5.0)
 // ======================================================================
-const VERSION = '4.0.0';
+const VERSION = '5.0.0';
 
 const U = 0.0254;                 // 英寸 → 米（沿用经典 FPS 的英制单位制）
 const DEG = Math.PI / 180;
@@ -122,10 +122,15 @@ function formatKeyCode(code) {
 //  设置（localStorage 仅作便利，失败不影响运行）
 // ======================================================================
 const SETTINGS_KEY = 'sandstorm_fps_settings_v1';
-const VALID_MODES = ['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake', 'range'];
+const VALID_MODES = ['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake', 'range', 'zombie', 'parkour', 'knife_arena'];
+const VALID_MAPS = ['dust', 'frost', 'harbor', 'mars', 'ship', 'skyline', 'biolab', 'orbital', 'citadel', 'iwanna'];
+const VALID_KNIVES = ['knife', 'butterfly', 'karambit', 'm9', 'katana', 'tomahawk'];
+const VALID_CHARMS = ['none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm_dice', 'charm_virus', 'charm_crown'];
+const VALID_PARKOUR_TRACKS = ['hardcore'];
 const VALID_DIFFS = ['easy', 'normal', 'hard', 'cosmic'];
 const VALID_COLORBLIND = ['default', 'protanopia', 'deuteranopia', 'tritanopia'];
-const VALID_MUTATORS = ['pistol', 'sniper', 'scout', 'hsonly'];
+const VALID_MUTATORS = ['pistol', 'sniper', 'scout', 'hsonly', 'nadefest', 'vampire', 'bighead', 'randomgun'];
+const KB_LOCK_KEYS = ['Escape', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyR', 'KeyF', 'KeyG', 'ControlLeft', 'AltLeft', 'Tab'];
 
 const DEFAULT_BINDS = {
   fwd: 'KeyW',
@@ -157,7 +162,7 @@ const DEFAULT_BINDS = {
 
 const DEFAULT_SETTINGS = {
   sens: 1.6, zoomSens: 1.0, rawInput: true, invertY: false,
-  moveMode: 'walk', slide: true, toggleCrouch: false, kbLock: false, knife: 'butterfly',
+  moveMode: 'walk', slide: true, toggleCrouch: false, kbLock: true, autoFullscreen: true, knife: 'butterfly',
   map: 'dust', scopeMode: 'toggle', wheelMode: 'weapon', autoReload: true,
   lowGrav: false, specFirstPerson: true,
   crossStyle: 'static', crossSize: 5, crossGap: 3, crossThick: 2, crossColor: '#3dff7f', crossDot: false, crossOutline: true, crossFollow: false,
@@ -174,11 +179,73 @@ const DEFAULT_SETTINGS = {
   binds: Object.assign({}, DEFAULT_BINDS),
   // 主菜单选项持久化
   lastMode: 'comp', lastTeam: 'CT', lastDiff: 'normal', lastSize: 5, mutators: [],
+  // v5.0 皮肤工坊 / 挂件 / 磨损 / 跑酷 / 悬赏与解锁
+  wear: 0.08,
+  charm: 'none',
+  weaponCharms: {},
+  weaponWear: {},
+  loadout: { CT: { rifle: 'm4a4', pistol: 'usp' }, T: { rifle: 'ak47', pistol: 'glock' } },
+  unlockedItems: { skins: [], charms: [], honors: [] },
+  contracts: {},
+  parkourTrack: 'hardcore',
+  parkourBestMs: 0,
+  killcamEnabled: true,
   // 持久进度与藏品（Settings.reset 不清除）
   skins: {},
   stattrak: {},
   rangeBest: { kills: 0, hsRate: 0, avgMs: 0 },
 };
+
+function normUnlockedItems(u) {
+  const src = u && typeof u === 'object' ? u : {};
+  const cleanArr = (arr) => Array.isArray(arr) ? Array.from(new Set(arr.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()))) : [];
+  const out = {
+    skins: cleanArr(src.skins),
+    charms: cleanArr(src.charms),
+    honors: cleanArr(src.honors),
+  };
+  if (src.adminGranted && typeof src.adminGranted === 'object') {
+    out.adminGranted = {
+      skins: cleanArr(src.adminGranted.skins),
+      charms: cleanArr(src.adminGranted.charms),
+      honors: cleanArr(src.adminGranted.honors),
+    };
+  }
+  return out;
+}
+function normWeaponWear(ww) {
+  const out = {};
+  if (!ww || typeof ww !== 'object') return out;
+  for (const k of Object.keys(ww)) {
+    const n = Number(ww[k]);
+    if (Number.isFinite(n)) out[k] = Math.round(clamp(n, 0, 0.75) * 1000) / 1000;
+  }
+  return out;
+}
+function normWeaponCharms(wc) {
+  const out = {};
+  if (!wc || typeof wc !== 'object') return out;
+  for (const k of Object.keys(wc)) {
+    const v = typeof wc[k] === 'string' ? wc[k] : 'none';
+    if (VALID_CHARMS.includes(v) && v !== 'none') out[k] = v;
+  }
+  return out;
+}
+function normLoadout(lo) {
+  const src = lo && typeof lo === 'object' ? lo : {};
+  const ct = src.CT && typeof src.CT === 'object' ? src.CT : {};
+  const t = src.T && typeof src.T === 'object' ? src.T : {};
+  return {
+    CT: {
+      rifle: typeof ct.rifle === 'string' && ct.rifle ? ct.rifle : 'm4a4',
+      pistol: typeof ct.pistol === 'string' && ct.pistol ? ct.pistol : 'usp',
+    },
+    T: {
+      rifle: typeof t.rifle === 'string' && t.rifle ? t.rifle : 'ak47',
+      pistol: typeof t.pistol === 'string' && t.pistol ? t.pistol : 'glock',
+    },
+  };
+}
 
 function normRangeBest(rb) {
   const o = rb && typeof rb === 'object' ? rb : {};
@@ -229,6 +296,11 @@ const Settings = {
     mutators: [],
     skins: {},
     stattrak: {},
+    weaponCharms: {},
+    weaponWear: {},
+    loadout: normLoadout(DEFAULT_SETTINGS.loadout),
+    unlockedItems: { skins: [], charms: [], honors: [] },
+    contracts: {},
     rangeBest: { kills: 0, hsRate: 0, avgMs: 0 },
   }),
   listeners: [],
@@ -244,6 +316,11 @@ const Settings = {
         this.data.rangeBest = normRangeBest(parsed && parsed.rangeBest);
         this.data.binds = normBinds(parsed && parsed.binds);
         this.data.mutators = normMutators(parsed && parsed.mutators);
+        this.data.weaponCharms = normWeaponCharms(parsed && parsed.weaponCharms);
+        this.data.weaponWear = normWeaponWear(parsed && parsed.weaponWear);
+        this.data.loadout = normLoadout(parsed && parsed.loadout);
+        this.data.unlockedItems = normUnlockedItems(parsed && parsed.unlockedItems);
+        this.data.contracts = (parsed && parsed.contracts && typeof parsed.contracts === 'object') ? Object.assign({}, parsed.contracts) : {};
         // 兼容旧版单一 motionFx 开关：若用户旧档关闭了 motionFx 且尚未独立配置分项，则继承关闭
         if (parsed && parsed.motionFx === false) {
           if (parsed.fxShake === undefined) this.data.fxShake = false;
@@ -251,6 +328,8 @@ const Settings = {
           if (parsed.fxVignette === undefined) this.data.fxVignette = false;
           if (parsed.fxWeather === undefined) this.data.fxWeather = false;
         }
+        // v5.0 迁移：未显式配置 autoFullscreen 时默认开启全屏与键盘锁防误触
+        if (parsed && parsed.autoFullscreen === undefined) this.data.autoFullscreen = true;
       }
       // 早期版本的取值已废弃，未知值回落到默认
       if (this.data.moveMode !== 'walk' && this.data.moveMode !== 'sprint') this.data.moveMode = DEFAULT_SETTINGS.moveMode;
@@ -258,6 +337,10 @@ const Settings = {
       if (this.data.wheelMode !== 'weapon' && this.data.wheelMode !== 'jump') this.data.wheelMode = DEFAULT_SETTINGS.wheelMode;
       if (!VALID_COLORBLIND.includes(this.data.colorblind)) this.data.colorblind = 'default';
       if (!VALID_MODES.includes(this.data.lastMode)) this.data.lastMode = 'comp';
+      if (!VALID_MAPS.includes(this.data.map)) this.data.map = 'dust';
+      if (!VALID_KNIVES.includes(this.data.knife)) this.data.knife = 'butterfly';
+      if (!VALID_CHARMS.includes(this.data.charm)) this.data.charm = 'none';
+      this.data.parkourTrack = 'hardcore';
       if (this.data.lastTeam !== 'CT' && this.data.lastTeam !== 'T') this.data.lastTeam = 'CT';
       if (!VALID_DIFFS.includes(this.data.lastDiff)) this.data.lastDiff = 'normal';
       const ls = Math.round(Number(this.data.lastSize));
@@ -267,6 +350,14 @@ const Settings = {
       this.data.rangeBest = normRangeBest(this.data.rangeBest);
       this.data.binds = normBinds(this.data.binds);
       this.data.mutators = normMutators(this.data.mutators);
+      this.data.weaponCharms = normWeaponCharms(this.data.weaponCharms);
+      this.data.weaponWear = normWeaponWear(this.data.weaponWear);
+      this.data.loadout = normLoadout(this.data.loadout);
+      this.data.unlockedItems = normUnlockedItems(this.data.unlockedItems);
+      if (!this.data.contracts || typeof this.data.contracts !== 'object') this.data.contracts = {};
+      this.data.kbLock = this.data.kbLock !== false;
+      this.data.autoFullscreen = this.data.autoFullscreen !== false;
+      this.data.killcamEnabled = this.data.killcamEnabled !== false;
       this.data.lowGrav = !!this.data.lowGrav;
       this.data.specFirstPerson = this.data.specFirstPerson !== false;
       this.data.fxShake = this.data.fxShake !== false;
@@ -284,6 +375,8 @@ const Settings = {
         const n = Number(this.data[k]);
         this.data[k] = Number.isFinite(n) ? clamp(n, mn, mx) : def;
       };
+      numClamp('wear', 0, 0.75, DEFAULT_SETTINGS.wear);
+      numClamp('parkourBestMs', 0, 3600000, 0);
       numClamp('camBob', 0, 1.5, DEFAULT_SETTINGS.camBob);
       numClamp('volume', 0, 1, DEFAULT_SETTINGS.volume);
       numClamp('volSfx', 0, 1, DEFAULT_SETTINGS.volSfx);
@@ -295,6 +388,41 @@ const Settings = {
       numClamp('crossSize', 0, 20, DEFAULT_SETTINGS.crossSize);
       numClamp('crossThick', 1, 6, DEFAULT_SETTINGS.crossThick);
     } catch (e) { /* 隐私模式等 */ }
+  },
+  getWear(wid) {
+    if (wid && this.data.weaponWear && typeof this.data.weaponWear[wid] === 'number') {
+      return clamp(this.data.weaponWear[wid], 0, 0.75);
+    }
+    return clamp(Number(this.data.wear != null ? this.data.wear : 0.08), 0, 0.75);
+  },
+  setWear(wid, val) {
+    const v = Math.round(clamp(Number(val) || 0, 0, 0.75) * 1000) / 1000;
+    if (wid) {
+      if (!this.data.weaponWear || typeof this.data.weaponWear !== 'object') this.data.weaponWear = {};
+      this.data.weaponWear[wid] = v;
+    } else {
+      this.data.wear = v;
+    }
+    this.save();
+    return v;
+  },
+  getCharm(wid) {
+    if (wid && this.data.weaponCharms && VALID_CHARMS.includes(this.data.weaponCharms[wid])) {
+      return this.data.weaponCharms[wid];
+    }
+    return VALID_CHARMS.includes(this.data.charm) ? this.data.charm : 'none';
+  },
+  setCharm(wid, charmId) {
+    const cid = VALID_CHARMS.includes(charmId) ? charmId : 'none';
+    if (wid) {
+      if (!this.data.weaponCharms || typeof this.data.weaponCharms !== 'object') this.data.weaponCharms = {};
+      if (cid === 'none') delete this.data.weaponCharms[wid];
+      else this.data.weaponCharms[wid] = cid;
+    } else {
+      this.data.charm = cid;
+    }
+    this.save();
+    return cid;
   },
   save() {
     this.data.motionFx = !!(this.data.fxShake || this.data.fxGrain || this.data.fxVignette || this.data.fxWeather);
@@ -315,6 +443,18 @@ const Settings = {
       const localSkins = (this.data.skins && typeof this.data.skins === 'object') ? this.data.skins : {};
       const cloudSkins = (cloud.skins && typeof cloud.skins === 'object') ? cloud.skins : {};
       merged.skins = Object.assign({}, localSkins, cloudSkins);
+      merged.weaponCharms = normWeaponCharms(Object.assign({}, this.data.weaponCharms || {}, (cloud.weaponCharms && typeof cloud.weaponCharms === 'object') ? cloud.weaponCharms : {}));
+      merged.weaponWear = normWeaponWear(Object.assign({}, this.data.weaponWear || {}, (cloud.weaponWear && typeof cloud.weaponWear === 'object') ? cloud.weaponWear : {}));
+      merged.loadout = normLoadout(cloud.loadout || this.data.loadout);
+      const localU = normUnlockedItems(this.data.unlockedItems);
+      const cloudU = normUnlockedItems(cloud.unlockedItems);
+      merged.unlockedItems = normUnlockedItems({
+        skins: [...localU.skins, ...cloudU.skins],
+        charms: [...localU.charms, ...cloudU.charms],
+        honors: [...localU.honors, ...cloudU.honors],
+        adminGranted: cloudU.adminGranted || localU.adminGranted,
+      });
+      merged.contracts = Object.assign({}, (this.data.contracts && typeof this.data.contracts === 'object') ? this.data.contracts : {}, (cloud.contracts && typeof cloud.contracts === 'object') ? cloud.contracts : {});
       const localSt = normStatTrak(this.data.stattrak);
       const cloudSt = normStatTrak(cloud.stattrak);
       const mergedSt = Object.assign({}, localSt);
@@ -336,10 +476,18 @@ const Settings = {
       if (merged.wheelMode !== 'weapon' && merged.wheelMode !== 'jump') merged.wheelMode = DEFAULT_SETTINGS.wheelMode;
       if (!VALID_COLORBLIND.includes(merged.colorblind)) merged.colorblind = 'default';
       if (!VALID_MODES.includes(merged.lastMode)) merged.lastMode = 'comp';
+      if (!VALID_MAPS.includes(merged.map)) merged.map = 'dust';
+      if (!VALID_KNIVES.includes(merged.knife)) merged.knife = 'butterfly';
+      if (!VALID_CHARMS.includes(merged.charm)) merged.charm = 'none';
+      merged.parkourTrack = 'hardcore';
       if (merged.lastTeam !== 'CT' && merged.lastTeam !== 'T') merged.lastTeam = 'CT';
       if (!VALID_DIFFS.includes(merged.lastDiff)) merged.lastDiff = 'normal';
       const ls = Math.round(Number(merged.lastSize));
       merged.lastSize = Number.isFinite(ls) ? clamp(ls, 1, 5) : 5;
+      merged.wear = clamp(Number(merged.wear != null ? merged.wear : DEFAULT_SETTINGS.wear), 0, 0.75);
+      const lPb = Math.max(0, Math.round(Number(this.data.parkourBestMs) || 0));
+      const cPb = Math.max(0, Math.round(Number(cloud.parkourBestMs) || 0));
+      merged.parkourBestMs = lPb > 0 && cPb > 0 ? Math.min(lPb, cPb) : Math.max(lPb, cPb);
       if (this.data.qualityChosen) merged.qualityChosen = true;
       merged.motionFx = !!(merged.fxShake || merged.fxGrain || merged.fxVignette || merged.fxWeather);
       this.data = merged;
@@ -349,13 +497,21 @@ const Settings = {
       if (typeof SandstormAccount !== 'undefined') SandstormAccount._applyingCloud = prevApplying;
     }
   },
-  // 重置玩法/画质/音频/键位/HUD，但永不清空玩家已装备皮肤、刀具、StatTrak、靶场纪录与自动画质检测标记
+  // 重置玩法/画质/音频/键位/HUD，但永不清空玩家已装备皮肤、挂件、磨损、刀具、StatTrak、解锁项、合约、靶场/跑酷纪录与自动画质检测标记
   reset() {
     const keepSkins = Object.assign({}, (this.data && this.data.skins) || {});
-    const keepKnife = (this.data && this.data.knife) ? this.data.knife : DEFAULT_SETTINGS.knife;
+    const keepKnife = (this.data && VALID_KNIVES.includes(this.data.knife)) ? this.data.knife : DEFAULT_SETTINGS.knife;
     const keepSt = normStatTrak(this.data && this.data.stattrak);
     const keepRb = normRangeBest(this.data && this.data.rangeBest);
     const keepQC = !!(this.data && this.data.qualityChosen);
+    const keepWear = this.data && typeof this.data.wear === 'number' ? clamp(this.data.wear, 0, 0.75) : DEFAULT_SETTINGS.wear;
+    const keepCharm = (this.data && VALID_CHARMS.includes(this.data.charm)) ? this.data.charm : 'none';
+    const keepWC = normWeaponCharms(this.data && this.data.weaponCharms);
+    const keepWW = normWeaponWear(this.data && this.data.weaponWear);
+    const keepLoadout = normLoadout(this.data && this.data.loadout);
+    const keepUnlocked = normUnlockedItems(this.data && this.data.unlockedItems);
+    const keepContracts = Object.assign({}, (this.data && this.data.contracts) || {});
+    const keepParkourBest = Math.max(0, Math.round(Number(this.data && this.data.parkourBestMs) || 0));
     this.data = Object.assign({}, DEFAULT_SETTINGS, {
       binds: Object.assign({}, DEFAULT_BINDS),
       mutators: [],
@@ -364,6 +520,14 @@ const Settings = {
       stattrak: keepSt,
       rangeBest: keepRb,
       qualityChosen: keepQC,
+      wear: keepWear,
+      charm: keepCharm,
+      weaponCharms: keepWC,
+      weaponWear: keepWW,
+      loadout: keepLoadout,
+      unlockedItems: keepUnlocked,
+      contracts: keepContracts,
+      parkourBestMs: keepParkourBest,
     });
     this.save();
   },
@@ -373,6 +537,10 @@ const Settings = {
   },
   resetSkins() {
     this.data.skins = {};
+    this.data.weaponCharms = {};
+    this.data.weaponWear = {};
+    this.data.charm = 'none';
+    this.data.wear = DEFAULT_SETTINGS.wear;
     this.save();
   },
   onChange(f) { this.listeners.push(f); },
@@ -431,9 +599,37 @@ const Input = {
   onSoftPause: null,
   onLockCooldown: null,
   onLockFail: null,
+  onFullscreenChange: null,
+  onFsTransitionUnlock: null,
   cursorX: 0, cursorY: 0,  // 虚拟光标(购买菜单)
   lastBuyEscT: -1e9,
   _lastUnlockT: -1e9,
+  _fsTransitionUntil: 0,   // 全屏过渡 650ms 防抖护盾时间戳
+  _explicitEscT: -1e9,     // 显式按下 Esc 的时间戳
+  _hostFullscreen: false,
+  _hostKbLocked: false,
+  _parentManagesFullscreen: false,
+  _fsRelockScheduled: false,
+
+  isFullscreen() {
+    return Boolean(document.fullscreenElement || document.webkitFullscreenElement || this._hostFullscreen);
+  },
+  isFsTransitioning() {
+    return performance.now() < this._fsTransitionUntil;
+  },
+  markFsTransition(ms = 650) {
+    this._fsTransitionUntil = Math.max(this._fsTransitionUntil, performance.now() + ms);
+  },
+  _postParent(payload) {
+    try {
+      if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
+        const origin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '*';
+        window.parent.postMessage(payload, origin);
+        return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  },
 
   isTyping() {
     const el = document.activeElement;
@@ -478,8 +674,19 @@ const Input = {
       if (!composing && this.uiKeyHandler && this.uiKeyHandler(e, true)) { e.preventDefault(); return; }
       if (e.ctrlKey || e.code === 'ControlLeft' || e.code === 'ControlRight') this.lastCtrlT = performance.now();
       if (!this.isInteractive()) {
-        if (this.isGameActive() && !this.isTyping() && (e.code === 'AltLeft' || e.code === 'AltRight' || e.code === 'F1' || e.code === 'F2')) {
-          e.preventDefault();
+        if (this.isGameActive() && !this.isTyping()) {
+          // 保留开发者工具
+          if (e.code === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.code === 'KeyI' || e.code === 'KeyJ'))) {
+            return;
+          }
+          // 窗口化非全屏下抑制 Ctrl+W/D/S/R/F/G/Tab 与 Alt/F1/F2 防止误触系统热键打断对局
+          const ctrlDanger = (e.ctrlKey || e.metaKey) && (
+            e.code === 'KeyW' || e.code === 'KeyD' || e.code === 'KeyS' || e.code === 'KeyR' ||
+            e.code === 'KeyF' || e.code === 'KeyG' || e.code === 'KeyA' || e.code === 'Tab'
+          );
+          if (ctrlDanger || e.code === 'AltLeft' || e.code === 'AltRight' || e.code === 'F1' || e.code === 'F2') {
+            e.preventDefault();
+          }
         }
         return;
       }
@@ -487,6 +694,7 @@ const Input = {
       if (e.code === 'Escape') {
         e.preventDefault();
         if (e.repeat) return;
+        this._explicitEscT = performance.now();
         if (typeof HUD !== 'undefined' && HUD.radioOpen) {
           HUD.closeRadio(false);
           return;
@@ -689,16 +897,38 @@ const Input = {
         this.skipMoves = 1;
         this._clearSoftFire();
         this.dragging = false; this.dragBtn = -1; this.wheelAcc = 0;
+        this._fsRelockScheduled = false;
         if (this.onLock) this.onLock();
       } else {
-        this._lastUnlockT = performance.now();
+        const now = performance.now();
+        this._lastUnlockT = now;
         this._clearSoftFire();
         this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1; this.wheelAcc = 0;
-        if (was && this.onUnlock) this.onUnlock();
+        const explicitEsc = (now - this._explicitEscT) < 280;
+        const inFsShield = now < this._fsTransitionUntil;
+        if (was && inFsShield && !explicitEsc) {
+          // 650ms 全屏过渡重排防抖护盾：屏蔽假掉锁自暂停，尝试下一帧静默续锁并退化为轻量微提示条
+          if (!this._fsRelockScheduled && typeof requestAnimationFrame === 'function') {
+            this._fsRelockScheduled = true;
+            requestAnimationFrame(() => {
+              this._fsRelockScheduled = false;
+              if (!this.locked && this.isGameActive() && typeof Engine !== 'undefined' && !Engine.paused && !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen))) {
+                this.lock({ skipFullscreen: true, silentRelock: true });
+              }
+            });
+          }
+          if (this.onFsTransitionUnlock) this.onFsTransitionUnlock();
+          return;
+        }
+        if (was && this.onUnlock) this.onUnlock({ explicitEsc, inFsShield });
       }
     });
 
     document.addEventListener('pointerlockerror', () => {
+      if (this.isFsTransitioning()) {
+        if (this.onFsTransitionUnlock) this.onFsTransitionUnlock();
+        return;
+      }
       if (performance.now() - this._lastUnlockT < 1450) {
         if (this.onLockCooldown) this.onLockCooldown();
       } else if (this.onLockFail) {
@@ -706,11 +936,43 @@ const Input = {
       }
     });
 
-    document.addEventListener('fullscreenchange', () => {
-      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-      const on = !!fsEl && !!Settings.data.kbLock;
-      this.syncKeyboardLock(on);
+    const handleFsNotify = () => {
+      this.markFsTransition(650);
+      const fsActive = this.isFullscreen();
+      const wantKb = fsActive && Settings.data.kbLock !== false;
+      this.syncKeyboardLock(wantKb);
+      if (typeof this.onFullscreenChange === 'function') {
+        this.onFullscreenChange(fsActive, wantKb || this._hostKbLocked);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFsNotify);
+    document.addEventListener('webkitfullscreenchange', handleFsNotify);
+
+    window.addEventListener('message', (e) => {
+      if (!e || !e.data || typeof e.data !== 'object') return;
+      if (e.origin && typeof location !== 'undefined' && location.origin && location.origin !== 'null' && e.origin !== location.origin) return;
+      if (e.data.type === 'sandstorm:fullscreenState') {
+        this._parentManagesFullscreen = true;
+        const prevFs = this._hostFullscreen;
+        this._hostFullscreen = !!e.data.active;
+        this._hostKbLocked = !!e.data.kbLocked;
+        if (prevFs !== this._hostFullscreen) this.markFsTransition(650);
+        // 双端协同：宿主进入全屏时 iframe 侧同步调用本地 navigator.keyboard.lock
+        try {
+          if (navigator.keyboard) {
+            if (this._hostFullscreen && Settings.data.kbLock !== false && navigator.keyboard.lock) {
+              navigator.keyboard.lock(KB_LOCK_KEYS).catch(() => {});
+            } else if (!this._hostFullscreen && navigator.keyboard.unlock) {
+              navigator.keyboard.unlock();
+            }
+          }
+        } catch (err) { /* ignore */ }
+        if (typeof this.onFullscreenChange === 'function') {
+          this.onFullscreenChange(this.isFullscreen(), this._hostKbLocked);
+        }
+      }
     });
+
     window.addEventListener('blur', () => {
       this._clearSoftFire();
       this.down.clear(); this.mouse.fill(false); this.dragging = false; this.dragBtn = -1; this.wheelAcc = 0;
@@ -718,50 +980,78 @@ const Input = {
   },
 
   lastCtrlT: -1e9,
-  syncKeyboardLock(enable) {
-    try {
-      if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ type: 'sandstorm:kblock', enabled: !!enable }, location.origin);
-        return;
-      }
-    } catch (e) { /* ignore */ }
+  syncKeyboardLock(enable, keys) {
+    const lockKeys = Array.isArray(keys) && keys.length ? keys : KB_LOCK_KEYS;
+    this._postParent({ type: 'sandstorm:kblock', lock: !!enable, enabled: !!enable, keys: lockKeys });
     try {
       if (!navigator.keyboard) return;
-      const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-      if (enable && fsEl) {
-        if (navigator.keyboard.lock) navigator.keyboard.lock().catch(() => {});
+      const fsActive = Boolean(document.fullscreenElement || document.webkitFullscreenElement || this._hostFullscreen);
+      if (enable && fsActive) {
+        if (navigator.keyboard.lock) navigator.keyboard.lock(lockKeys).catch(() => {});
       } else if (!enable && navigator.keyboard.unlock) {
         navigator.keyboard.unlock();
       }
     } catch (e) { /* 不支持 */ }
   },
-  // 全屏 + Keyboard Lock：浏览器在全屏下才允许网页接管 Esc / Ctrl+W / Ctrl+D 等系统快捷键，
-  // 先同步通知顶层记录 kblock 意图以消除 fullscreenchange 竞态，再发起全屏请求
-  fullscreen() {
-    if (!Settings.data.kbLock) { this.syncKeyboardLock(false); return; }
+  // 零打断双端全屏 + Keyboard Lock：先激活 650ms 过渡护盾、通知宿主并同步双端键锁
+  requestFullscreen(opts) {
+    const force = !!(opts && opts.force);
+    const wantKb = (opts && opts.kbLock !== undefined) ? !!opts.kbLock : (Settings.data.kbLock !== false);
+    if (!force && Settings.data.autoFullscreen === false && !Settings.data.kbLock) {
+      this.syncKeyboardLock(false);
+      return;
+    }
+    this.markFsTransition(650);
+    this.syncKeyboardLock(wantKb);
+    const sentToParent = this._postParent({ type: 'sandstorm:fullscreen', active: true, kbLock: wantKb });
+    if (sentToParent && this._parentManagesFullscreen) {
+      return;
+    }
     const el = document.documentElement;
-    const kb = () => { this.syncKeyboardLock(true); };
-    kb();
     if (document.fullscreenElement || document.webkitFullscreenElement) return;
     try {
       if (el.requestFullscreen) {
         const p = el.requestFullscreen({ navigationUI: 'hide' });
-        if (p && p.then) p.then(kb).catch(() => {});
+        if (p && p.then) {
+          p.then(() => {
+            this.markFsTransition(650);
+            this.syncKeyboardLock(wantKb);
+          }).catch(() => {});
+        }
       } else if (el.webkitRequestFullscreen) {
         el.webkitRequestFullscreen();
       }
     } catch (e) { /* 不支持全屏 */ }
   },
+  fullscreen(opts) {
+    this.requestFullscreen(opts);
+  },
   exitFullscreen() {
+    this.markFsTransition(650);
     this.syncKeyboardLock(false);
+    this._postParent({ type: 'sandstorm:fullscreen', active: false, kbLock: false });
     try {
       if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
       else if (document.webkitFullscreenElement && document.webkitExitFullscreen) document.webkitExitFullscreen();
     } catch (e) { /* ignore */ }
   },
-  lock() {
+  toggleFullscreen() {
+    if (this.isFullscreen()) {
+      this.exitFullscreen();
+      return false;
+    }
+    this.requestFullscreen({ force: true, kbLock: Settings.data.kbLock !== false });
+    return true;
+  },
+  lock(opts) {
     const c = this.canvas;
+    const silentRelock = !!(opts && opts.silentRelock);
+    const skipFullscreen = !!(opts && opts.skipFullscreen);
     const handleLockErr = (err) => {
+      if (silentRelock || (this.isFsTransitioning() && err && err.name === 'SecurityError')) {
+        if (this.onFsTransitionUnlock) this.onFsTransitionUnlock(err);
+        return;
+      }
       // Chromium 退出指针锁定后有 ~1.25s 冷却期会抛 SecurityError；桌面端若仅因用户手势过期抛 NotAllowedError，
       // 同样交由 onLockCooldown 提示点击画面重新锁定，避免静默落入拖拽兜底模式
       const isFinePointer = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -797,7 +1087,13 @@ const Input = {
         if (p2 && p2.catch) p2.catch(handleLockErr);
       } catch (e2) { handleLockErr(e2); }
     }
-    this.fullscreen();
+    if (!skipFullscreen && (Settings.data.autoFullscreen !== false || Settings.data.kbLock)) {
+      if (!this.isFullscreen()) {
+        this.requestFullscreen({ kbLock: Settings.data.kbLock !== false });
+      } else if (Settings.data.kbLock !== false) {
+        this.syncKeyboardLock(true);
+      }
+    }
   },
   unlock() { if (document.pointerLockElement) document.exitPointerLock(); },
 

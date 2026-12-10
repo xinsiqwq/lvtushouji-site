@@ -1019,6 +1019,16 @@ class NetHost {
       if (Number.isFinite(fallDmg) && fallDmg > 0) {
         g.applyDamage(a, null, clamp(fallDmg, 0, 100), 'fall', null, null);
       }
+    } else if (m.t === 'zact') {
+      if (g.mode && g.mode.id === 'zombie') {
+        if (m.act === 'rage' && typeof g.mode.triggerRage === 'function') g.mode.triggerRage(a);
+        else if (m.act === 'hero' && typeof g.mode.transformHero === 'function') g.mode.transformHero(a);
+      }
+    } else if (m.t === 'kslot') {
+      if (g.mode && g.mode.id === 'knife_arena' && typeof m.id === 'string' && typeof g.mode.equipMelee === 'function') {
+        g.mode.equipMelee(a, m.id);
+        this.forceStateSync();
+      }
     } else if (
       m.t === 'ping' &&
       Array.isArray(m.o) && m.o.length === 3 &&
@@ -1211,13 +1221,25 @@ class NetHost {
     ];
   }
 
-  // 变更触发的低频状态编码（武器/弹匣/护甲/金钱/统计/皮肤 + Zeus/Decoy 同步）
+  // 变更触发的低频状态编码（武器/弹匣/护甲/金钱/统计/皮肤/挂件/磨损/生化/大头同步）
   encodeState(a) {
     const I = a.inv, p = I.primary, s = I.secondary, w = a.weapon;
+    const wid = w ? w.id : '';
+    const zFlags = (a.isZombie ? 1 : 0) |
+      (a.isMotherZombie ? 2 : 0) |
+      (a.isHero ? 4 : 0) |
+      (a.canBecomeHero ? 8 : 0) |
+      ((a.zombieRageT || 0) > 0 ? 16 : 0);
+    const charmId = a.remoteCharms && wid && a.remoteCharms[wid]
+      ? a.remoteCharms[wid]
+      : (a.isPlayer && typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(wid) : 'none');
+    const wearVal = a.remoteWear && wid && typeof a.remoteWear[wid] === 'number'
+      ? a.remoteWear[wid]
+      : (a.isPlayer && typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(wid) : 0.08);
     return [
       a.id,
       Math.ceil(a.armor), a.money, a.kills, a.deaths, a.assists, a.mvp,
-      w ? w.id : '', NET_SLOTS.indexOf(a.slot),
+      wid, NET_SLOTS.indexOf(a.slot),
       [
         p ? p.id : '', p ? p.mag : 0, p ? p.reserve : 0,
         s ? s.id : '', s ? s.mag : 0, s ? s.reserve : 0,
@@ -1225,9 +1247,16 @@ class NetHost {
         I.c4 ? 1 : 0, I.defuser ? 1 : 0, I.nades.molotov || 0,
         I.nades.decoy || 0, I.zeus ? 1 : 0,
       ],
-      typeof Skins !== 'undefined' ? Skins.indexOf(a.skinOf(w ? w.id : '')) : 0,
+      typeof Skins !== 'undefined' ? Skins.indexOf(a.skinOf(wid)) : 0,
       a.headshots || 0, Math.round(a.damageDealt || 0),
       w && w.burst ? 1 : 0, a.arLevel || 0, a.arProgress || 0,
+      Math.max(0, Math.ceil(a.hp)),
+      Math.max(100, Math.ceil(a.maxHp || 100)),
+      zFlags,
+      r2(a.zombieRageCD || 0),
+      r2(a.zombieDmgBuff || 1.0),
+      r2(a.bigheadScale || 1.0),
+      [charmId || 'none', r2(wearVal)],
     ];
   }
 
@@ -1535,7 +1564,8 @@ class NetClient {
       if (
         ev.a === myId || ev.v === myId || ev.k === myId || ev.s === myId ||
         (ev.t === 'zeus' && ev.id === myId) ||
-        ev.t === 'clr' || ev.t === 'ping' || ev.t === 'fire' || ev.t === 'ext' || ev.t === 'radio'
+        ev.t === 'clr' || ev.t === 'ping' || ev.t === 'fire' || ev.t === 'ext' || ev.t === 'radio' ||
+        ev.t === 'brk' || ev.t === 'zombie_infect' || ev.t === 'zombie_supply' || ev.t === 'zombie_hero' || ev.t === 'zombie_rage'
       ) {
         this.event(ev);
       } else {
@@ -1608,6 +1638,46 @@ class NetClient {
       a.damageDealt = st[12] || 0;
       a.arLevel = st[14] || 0;
       a.arProgress = st[15] || 0;
+      // v5 扩展状态同步：完整血量（生化 5500 HP / 剑圣 1500 HP 不受 uint8 255 限制）、生化/大头/挂件/磨损
+      if (st.length > 17) {
+        const fullHp = Number(st[16]);
+        const maxHp = Math.max(100, Number(st[17]) || 100);
+        a.maxHp = maxHp;
+        if (Number.isFinite(fullHp) && (maxHp > 255 || fullHp > 255)) a.hp = fullHp;
+      }
+      if (st.length > 18) {
+        const zf = Number(st[18]) || 0;
+        const wasZombie = !!a.isZombie;
+        const wasHero = !!a.isHero;
+        a.isZombie = !!(zf & 1);
+        a.isMotherZombie = !!(zf & 2);
+        a.isHero = !!(zf & 4);
+        a.canBecomeHero = !!(zf & 8);
+        if (zf & 16) a.zombieRageT = Math.max(a.zombieRageT || 0, 0.25);
+        else a.zombieRageT = 0;
+        if (st.length > 19) a.zombieRageCD = Number(st[19]) || 0;
+        if (st.length > 20) a.zombieDmgBuff = Number(st[20]) || 1.0;
+        if (typeof FunModes !== 'undefined') {
+          if (a.isZombie && !wasZombie && FunModes.applyZombieModelStyle) FunModes.applyZombieModelStyle(a, a.isMotherZombie);
+          else if (a.isHero && !wasHero && FunModes.applyHeroModelStyle) FunModes.applyHeroModelStyle(a);
+        }
+      }
+      if (st.length > 21) {
+        const bhs = Number(st[21]) || 1.0;
+        if (Math.abs((a.bigheadScale || 1.0) - bhs) > 0.05) {
+          a.bigheadScale = bhs;
+          if (a.model && a.model.head) a.model.head.scale.setScalar(bhs);
+        }
+      }
+      if (st.length > 22 && Array.isArray(st[22])) {
+        const wid = st[7] || '';
+        if (wid) {
+          if (!a.remoteCharms) a.remoteCharms = {};
+          if (!a.remoteWear) a.remoteWear = {};
+          a.remoteCharms[wid] = st[22][0] || 'none';
+          a.remoteWear[wid] = typeof st[22][1] === 'number' ? st[22][1] : 0.08;
+        }
+      }
       if (md && md.id === 'armsrace') {
         const lastTier = ((md.ladder && md.ladder.length) || 12) - 1;
         a.overrideSkin = (a.arLevel || 0) >= lastTier ? 'gold' : null;
@@ -1688,9 +1758,10 @@ class NetClient {
     md.bt = !this.isSpectator && me ? me.bt : 0;
     md.syncBomb(M.b);
 
-    // 终局翻转为 over 时，非观战加入端立即持久化个人生涯统计到 sandstorm_career_v1
-    if (!wasOver && g.over && !this.isSpectator && typeof g.recordCareerLocal === 'function') {
-      g.recordCareerLocal();
+    // 终局翻转为 over 时，非观战加入端立即持久化个人生涯统计到 sandstorm_career_v1 并启动赛后 3D MVP 特写
+    if (!wasOver && g.over) {
+      if (!this.isSpectator && typeof g.recordCareerLocal === 'function') g.recordCareerLocal();
+      if (typeof KillcamMVP !== 'undefined' && KillcamMVP.startMvpPodium) KillcamMVP.startMvpPodium(g);
     }
 
     if (M.ph === 'freeze' && this.lastPh !== 'freeze') {
@@ -1716,7 +1787,7 @@ class NetClient {
     const wasAlive = P.alive;
     if (team !== P.team) { P.team = team; g.resetModel(P, true); g.vm.setTeam(P.team); }
 
-    P.hp = row[12];
+    if (!((P.maxHp || 100) > 255 && row[12] >= 255)) P.hp = row[12];
     P.helmet = !!(fl & 512);
     P.spottedT = (fl & 1024) ? g.time : -9;
 
@@ -1900,6 +1971,10 @@ class NetClient {
       }
     }
 
+    // 光学瞄具平滑 ADS 过渡（供 3D 红点/全息/ACOG 本地零延迟抬镜反馈）
+    const adsTarget = (def.scope && P.scoped > 0 && !P.reloading) ? 1 : 0;
+    P.adsAmount = damp(P.adsAmount || 0, adsTarget, 16, dt);
+
     // 4. 本地换弹预测（含空匣自动换弹与霰弹枪中断装填）
     const trigger = w.burst ? c.attackPressed : (def.auto ? c.attack : c.attackPressed);
     if (trigger && P.reloading && def.shellReload && w.mag > 0 && now >= this._pNextFire && !g.frozen && !g.noFire) {
@@ -1999,14 +2074,15 @@ class NetClient {
     P.punchY += kickYaw;
     P.punchR = (P.punchR || 0) + (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * scMul * 0.45);
     this._predRecoilUntil = wallNow + Math.max(0.28, this._graceSec());
-    // 仅栓动狙击枪开火后自动退出开镜；AUG/SG 553 光学红点镜保持开镜连射
-    if (def.scope && def.type === 'sniper' && P.scoped) {
+    // 仅栓动狙击枪开火后自动退出开镜；连狙(SCAR-20)与 AUG/SG553/P90/Vector 光学镜保持开镜连射
+    if (def.scope && def.type === 'sniper' && !def.autoSniper && P.scoped) {
       P.scoped = 0;
       this._predScopeUntil = wallNow + this._graceSec();
     }
+    if (def.dualWield) P.dualHand = P.dualHand ? 0 : 1;
 
     g.weaponFired(P, def);
-    P.events.push({ t: 'fire', id: def.id, empty: w.mag === 0 });
+    P.events.push({ t: 'fire', id: def.id, empty: w.mag === 0, hand: P.dualHand || 0 });
     this._predShotTimes.push(wallNow);
     this._predFireEvTimes.push(wallNow);
     void isBurst;
@@ -2051,7 +2127,7 @@ class NetClient {
       const a = this.byId.get(r[0]);
       if (a && (this.isSpectator || a !== P)) {
         const fl = r[1];
-        a.hp = r[12];
+        if (!((a.maxHp || 100) > 255 && r[12] >= 255)) a.hp = r[12];
         a.helmet = !!(fl & 512);
         a.spottedT = (fl & 1024) ? g.time : -9;
       }
@@ -2403,6 +2479,78 @@ class NetClient {
         for (const a of g.actors) { a.roundKills = 0; if (a.dmgTo) a.dmgTo.clear(); if (a.dmgFrom) a.dmgFrom.clear(); }
         break;
       case 'c4x': g.c4Fx(vn(ev.p)); break;
+      case 'brk': {
+        if (ev.id && g.world && typeof g.world.syncBrokenBreakables === 'function') {
+          g.world.syncBrokenBreakables([ev.id], false);
+        }
+        const pt = Array.isArray(ev.p) ? vn(ev.p, new THREE.Vector3()) : null;
+        const nn = Array.isArray(ev.n) ? vn(ev.n, new THREE.Vector3()) : new THREE.Vector3(0, 1, 0);
+        if (pt && typeof Effects !== 'undefined' && Effects.shatter) Effects.shatter(pt, ev.k || 'glass', nn);
+        if (pt) {
+          const sName = ev.k === 'vent' ? 'imp_metal' : (Sound && Sound.has && Sound.has('glass_break') ? 'glass_break' : 'imp_ice');
+          g.playAt(sName, pt, { vol: 1.0, ref: 5, maxDist: 40, net: false });
+        }
+        break;
+      }
+      case 'zombie_infect': {
+        const v = A(ev.v);
+        if (v) {
+          v.team = 'T';
+          v.isZombie = true;
+          v.isMotherZombie = !!ev.mother;
+          v.isHero = false;
+          v.canBecomeHero = false;
+          v.maxHp = Number(ev.hp) || (ev.mother ? 4200 : 2200);
+          v.hp = v.maxHp;
+          if (typeof FunModes !== 'undefined' && FunModes.applyZombieModelStyle) {
+            FunModes.applyZombieModelStyle(v, v.isMotherZombie);
+          }
+          if (typeof Effects !== 'undefined') {
+            if (Effects.blood) Effects.blood(v.eyePos(new THREE.Vector3()), new THREE.Vector3(0, 1, 0), true);
+            if (Effects.energyPulse) Effects.energyPulse(v.pos, 9.5, 0.9, 1.2, 2.8);
+          }
+          g.playAt('explode', v.pos, { vol: 0.7, ref: 6, rate: 0.55, net: false });
+          if (v === P && g.vm) g.vm.setTeam('T');
+        }
+        break;
+      }
+      case 'zombie_supply': {
+        if (g._clientSupply && g._clientSupply.mesh) {
+          g.scene.remove(g._clientSupply.mesh);
+          if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(g._clientSupply.mesh);
+          g._clientSupply = null;
+        }
+        if (ev.active && Array.isArray(ev.p)) {
+          const pos = vn(ev.p, new THREE.Vector3());
+          const mesh = (typeof FunModes !== 'undefined' && FunModes.createSupplyMesh) ? FunModes.createSupplyMesh(pos) : null;
+          if (mesh) g.scene.add(mesh);
+          g._clientSupply = { active: true, pos, mesh, pulseT: 0 };
+          if (typeof Effects !== 'undefined' && Effects.energyPulse) Effects.energyPulse(pos, 1.8, 7.5, 11.5, 3.6);
+        }
+        break;
+      }
+      case 'zombie_hero': {
+        const a = A(ev.a);
+        if (a) {
+          a.isHero = true;
+          a.canBecomeHero = false;
+          a.maxHp = 1500;
+          a.hp = 1500;
+          if (typeof FunModes !== 'undefined' && FunModes.applyHeroModelStyle) FunModes.applyHeroModelStyle(a);
+          if (typeof Effects !== 'undefined' && Effects.energyPulse) Effects.energyPulse(a.pos, 12.0, 8.8, 2.4, 4.2);
+          Sound.play('challenge_done', { vol: 0.65 });
+        }
+        break;
+      }
+      case 'zombie_rage': {
+        const a = A(ev.a);
+        if (a) {
+          a.zombieRageT = 4.0;
+          if (typeof Effects !== 'undefined' && Effects.energyPulse) Effects.energyPulse(a.pos, 11.0, 1.1, 1.5, 3.4);
+          g.playAt('explode', a.pos, { vol: 0.55, ref: 6, rate: 0.5, net: false });
+        }
+        break;
+      }
       default: break;
     }
   }
@@ -2481,12 +2629,20 @@ class ModeMirror {
       ffa: '自由混战',
       armsrace: '军备竞赛',
       retake: '残局回防',
+      zombie: '异变生化',
+      parkour: '身法跑酷',
+      knife_arena: '刀锋竞技场',
     }[id] || '爆破竞技';
-    this.infiniteMoney = id === 'tdm' || id === 'ffa' || id === 'armsrace';
-    this.showMoney = id !== 'retake' && id !== 'armsrace';
+    this.infiniteMoney = id === 'tdm' || id === 'ffa' || id === 'armsrace' || id === 'zombie' || id === 'parkour' || id === 'knife_arena';
+    this.showMoney = id !== 'retake' && id !== 'armsrace' && id !== 'zombie' && id !== 'parkour' && id !== 'knife_arena';
     const isSpec = !!(g && (g.spectatorOnly || (g.net && g.net.isSpectator)));
-    this.spectateAllowed = isSpec || id === 'comp' || id === 'wingman' || id === 'retake';
-    this.limit = id === 'ffa' ? 30 : 50;
+    this.spectateAllowed = isSpec || id === 'comp' || id === 'wingman' || id === 'retake' || id === 'zombie';
+    const teamSize = clamp((g && g.opts && g.opts.size) || 5, 1, 5);
+    this.limit = id === 'ffa'
+      ? 40
+      : id === 'knife_arena'
+        ? (teamSize >= 5 ? 60 : teamSize >= 4 ? 50 : 40)
+        : clamp(30 + teamSize * 10, 50, 80);
     this.round = 0;
     this.ladder = (typeof ARMS_RACE_LADDER !== 'undefined' && Array.isArray(ARMS_RACE_LADDER))
       ? ARMS_RACE_LADDER
@@ -2566,7 +2722,8 @@ const NAME_KEY = 'sandstorm_fps_netname';
 const REGION_KEY = 'sandstorm_fps_region_v1';
 const PUBLIC_POLL_MS = 10_000;
 const NET_RECONNECT_GRACE_MS = 8500;
-const VALID_LOBBY_MODES = ['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake'];
+const VALID_LOBBY_MODES = ['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake', 'zombie', 'parkour', 'knife_arena'];
+const VALID_LOBBY_MUTATORS = ['pistol', 'sniper', 'scout', 'hsonly', 'nadefest', 'vampire', 'bighead', 'randomgun'];
 const VALID_LOBBY_REGIONS = ['apac', 'apac-ne', 'apac-se', 'wnam', 'enam', 'weur'];
 const REGION_LABELS = {
   apac: '亚太 APAC',
@@ -2586,7 +2743,7 @@ function normLobbyMutators(raw) {
   if (Array.isArray(raw)) {
     list = raw;
   } else if (raw && typeof raw === 'object') {
-    for (const k of ['pistol', 'sniper', 'scout', 'hsonly']) {
+    for (const k of VALID_LOBBY_MUTATORS) {
       if (raw[k]) list.push(k);
     }
   }
@@ -2594,7 +2751,7 @@ function normLobbyMutators(raw) {
   const out = [];
   let hasWeaponMut = false;
   for (const x of list) {
-    if (typeof x !== 'string' || !['pistol', 'sniper', 'scout', 'hsonly'].includes(x) || out.includes(x)) continue;
+    if (typeof x !== 'string' || !VALID_LOBBY_MUTATORS.includes(x) || out.includes(x)) continue;
     if (x === 'pistol' || x === 'sniper' || x === 'scout') {
       if (hasWeaponMut) continue;
       hasWeaponMut = true;
@@ -2779,8 +2936,8 @@ const Lobby = {
       const k = b.dataset.k, v = b.dataset.v;
       if (k === 'mut') {
         const cur = new Set(normLobbyMutators(this.opts.mutators));
-        if (v === 'hsonly') {
-          if (cur.has('hsonly')) cur.delete('hsonly'); else cur.add('hsonly');
+        if (v === 'hsonly' || v === 'nadefest' || v === 'vampire' || v === 'bighead' || v === 'randomgun') {
+          if (cur.has(v)) cur.delete(v); else cur.add(v);
         } else {
           cur.delete('pistol'); cur.delete('sniper'); cur.delete('scout');
           if (v) cur.add(v);
@@ -2985,8 +3142,22 @@ const Lobby = {
       ffa: '自由混战',
       armsrace: '军备竞赛',
       retake: '残局回防',
+      zombie: '异变生化',
+      parkour: '身法跑酷',
+      knife_arena: '刀锋竞技场',
     };
-    const mapNames = { dust: '炽沙小镇', frost: '极地科研站', harbor: '黄昏货运港', mars: '赤岩前哨', ship: '运输船' };
+    const mapNames = {
+      dust: '炽沙小镇',
+      frost: '极地科研站',
+      harbor: '黄昏货运港',
+      mars: '赤岩前哨',
+      ship: '运输船',
+      skyline: '霓虹天际线',
+      biolab: '生化禁区',
+      orbital: '星际空间站',
+      citadel: '双塔古堡',
+      iwanna: '异星坑爹塔',
+    };
     box.innerHTML = this.publicRooms.map((r) => {
       const modeLabel = modeLabels[r.mode] || '5v5 爆破竞技';
       const mapLabel = mapNames[r.mapId] || '炽沙小镇';
@@ -3024,6 +3195,9 @@ const Lobby = {
       ffa: 'ffa',
       armsrace: 'armsrace',
       retake: 'retake',
+      zombie: 'zombie',
+      parkour: 'parkour',
+      knife_arena: 'knife_arena',
     };
     const mode = modeMap[this.opts.mode] || 'elimination';
     const mapId = this.opts.map || 'dust';
@@ -3050,6 +3224,7 @@ const Lobby = {
           hostName: name,
           mode,
           mapId,
+          mutators: this.opts.mutators || [],
           region: this.region,
           isPublic,
           maxHumans,
@@ -3156,7 +3331,13 @@ const Lobby = {
     conn.onstatus = (s, err) => this.status(s, err);
     this.notifyParentRoom(code);
     if (joinRole === 'guest') {
-      conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+      conn.send({
+        t: 'info',
+        knife: Settings.data.knife,
+        skins: Settings.data.skins,
+        charms: Settings.data.weaponCharms || {},
+        wear: Settings.data.weaponWear || {},
+      });
       this.status(
         welcome && welcome.rejoined
           ? `已重连回房间 ${code}，正在恢复对局状态…`
@@ -3227,18 +3408,18 @@ const Lobby = {
           if (rejoined) {
             // 8 秒宽限期内无感重连成功：保持对局并立即请求权威快照 + 同步外观
             this.conn.send({ t: 'sync' });
-            this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+            this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
           } else {
             // 无法恢复旧会话：先安全销毁 Game 循环，再重置大厅状态，彻底杜绝僵尸对局
             Engine.quitToMenu(true);
             this.inGame = false;
             this.ctx = null;
             this.open();
-            this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+            this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
             this.status('重连窗口已过期，已回到房间候场', true);
           }
         } else {
-          this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+          this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
         }
       } else if (this.role === 'spec' && this.conn) {
         if (this.inGame) this.conn.send({ t: 'sync' });
@@ -3359,6 +3540,8 @@ const Lobby = {
               team: player.team,
               knife: player.knife,
               skins: player.skins,
+              charms: player.charms,
+              wear: player.wear,
               userId: player.userId || '',
               rankId: player.rankId || '',
               verified: !!player.verified,
@@ -3400,8 +3583,10 @@ const Lobby = {
     }
     const p = this.players.find((x) => x.pid === from);
     if (m.t === 'info' && p) {
-      p.knife = (m.knife === 'knife' || m.knife === 'karambit' || m.knife === 'butterfly') ? m.knife : 'butterfly';
+      p.knife = typeof normKnife === 'function' ? normKnife(m.knife) : 'butterfly';
       p.skins = (m.skins && typeof m.skins === 'object') ? m.skins : {};
+      p.charms = (m.charms && typeof m.charms === 'object') ? m.charms : {};
+      p.wear = (m.wear && typeof m.wear === 'object') ? m.wear : {};
       if (this.inGame && Engine.game) {
         if (typeof Engine.game.updateRemoteKnife === 'function') {
           Engine.game.updateRemoteKnife(from, p.knife);
@@ -3414,6 +3599,8 @@ const Lobby = {
             if (wasKnife && typeof ra.equip === 'function') ra.equip('knife', true);
           }
           ra.skins = Object.assign({}, p.skins);
+          ra.remoteCharms = Object.assign({}, p.charms);
+          ra.remoteWear = Object.assign({}, p.wear);
           if (ra.weapon && ra.model) ra.model.setWeapon(ra.weapon.id, ra.skinOf(ra.weapon.id));
           if (this.ctx && this.ctx.forceStateSync) this.ctx.forceStateSync();
         }
@@ -3450,6 +3637,8 @@ const Lobby = {
       team: p.team,
       knife: p.knife,
       skins: p.skins,
+      charms: p.charms,
+      wear: p.wear,
       userId: p.userId || '',
       rankId: p.rankId || '',
       verified: Boolean(p.verified || p.userId),
@@ -3503,6 +3692,8 @@ const Lobby = {
       team: p.team,
       knife: p.knife,
       skins: p.skins,
+      charms: p.charms,
+      wear: p.wear,
       userId: p.userId || '',
       rankId: p.rankId || '',
       verified: Boolean(p.verified || p.userId),
@@ -3574,8 +3765,10 @@ const Lobby = {
           userId: typeof SandstormAccount !== 'undefined' ? SandstormAccount.getUserId() : '',
           rankId: typeof SandstormAccount !== 'undefined' ? SandstormAccount.getMyRankProgress().rank.id : 'private',
           verified: typeof SandstormAccount !== 'undefined' ? SandstormAccount.isAuthenticated() : false,
-          knife: (Settings.data.knife === 'knife' || Settings.data.knife === 'karambit' || Settings.data.knife === 'butterfly') ? Settings.data.knife : 'butterfly',
+          knife: typeof normKnife === 'function' ? normKnife(Settings.data.knife) : 'butterfly',
           skins: Settings.data.skins || {},
+          charms: Settings.data.weaponCharms || {},
+          wear: Settings.data.weaponWear || {},
         }];
         const peers = Array.isArray(m.peers) ? m.peers : [];
         for (const peer of peers) {
@@ -3614,7 +3807,7 @@ const Lobby = {
         this.hostIn = true;
         // 房主迁移后，加入者自动重发刀型与涂装信息，让新房主恢复所有客端外观
         if (this.role === 'guest' && this.conn) {
-          this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+          this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
         }
         this.status(m.name ? `房主已自动移交给 ${m.name}，正在同步大厅并重建 P2P…` : '房主已上线，等待同步大厅状态…');
         this.render();
@@ -3709,11 +3902,11 @@ const Lobby = {
     const O = this.opts = normLobbyOpts(this.opts);
     const muts = normLobbyMutators(O.mutators);
     const activeWepMut = muts.find((x) => x === 'pistol' || x === 'sniper' || x === 'scout') || '';
-    const hsOnly = muts.includes('hsonly');
+    const toggleMuts = new Set(['hsonly', 'nadefest', 'vampire', 'bighead', 'randomgun']);
     const seg = (k, list) => `<div class="opt"><label>${{ mode: '模式', map: '战术地图', mut: '玩法词条', diff: '机器人难度', size: '每队人数（空位补 AI）', ff: '友军伤害', lowGrav: '重力模式' }[k]}</label><div class="seg${host ? '' : ' ro'}">${list.map(([v, l, extraCls]) => {
       let isOn = false;
       if (k === 'mut') {
-        isOn = v === 'hsonly' ? hsOnly : activeWepMut === v;
+        isOn = toggleMuts.has(v) ? muts.includes(v) : activeWepMut === v;
       } else {
         isOn = String(O[k] === true ? '1' : O[k] === false ? '0' : O[k]) === String(v);
       }
@@ -3723,9 +3916,9 @@ const Lobby = {
     const sizeHtml = O.mode === 'wingman'
       ? `<div class="opt"><label>每队人数（空位补 AI）</label><div class="seg ro"><b class="on">2v2 搭档固定</b></div></div>`
       : seg('size', [[1, '1'], [2, '2'], [3, '3'], [4, '4'], [5, '5']]);
-    $('lbOpts').innerHTML = seg('mode', [['comp', '5v5 爆破'], ['wingman', '2v2 搭档'], ['tdm', '团队死斗'], ['ffa', '自由混战'], ['armsrace', '军备竞赛'], ['retake', '残局回防']]) +
+    $('lbOpts').innerHTML = seg('mode', [['comp', '5v5 爆破'], ['wingman', '2v2 搭档'], ['tdm', '团队死斗'], ['ffa', '自由混战'], ['armsrace', '军备竞赛'], ['retake', '残局回防'], ['zombie', '异变生化'], ['parkour', '身法跑酷'], ['knife_arena', '刀锋竞技']]) +
       seg('map', MapGen.MAPS.map((mp) => [mp.id, mp.name])) +
-      seg('mut', [['', '标准'], ['pistol', '纯手枪'], ['sniper', '纯狙击'], ['scout', '飞天鸟狙'], ['hsonly', '仅限爆头', 'mut-hs']]) +
+      seg('mut', [['', '标准'], ['pistol', '纯手枪'], ['sniper', '纯狙击'], ['scout', '飞天鸟狙'], ['hsonly', '仅限爆头', 'mut-hs'], ['nadefest', '无限高爆'], ['vampire', '嗜血狂暴'], ['bighead', '大头激战'], ['randomgun', '军火盲盒']]) +
       seg('diff', [['easy', '新兵'], ['normal', '老兵'], ['hard', '精英'], ['cosmic', '宇宙级']]) +
       sizeHtml +
       seg('ff', [[0, '关'], [1, '开']]) +

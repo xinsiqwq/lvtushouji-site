@@ -9,7 +9,11 @@ const BOT_NAMES = {
   T: ['沙蝎', '毒蛇', '野狼', '黑曼巴', '赤狐', '鬣狗', '响尾蛇', '秃鹫', '狂沙'],
 };
 
-function normKnife(k) { return (k === 'knife' || k === 'karambit' || k === 'butterfly') ? k : 'butterfly'; }
+function normKnife(k) {
+  if (k === 'zombie_claws') return 'zombie_claws';
+  if (typeof KNIVES !== 'undefined' && Array.isArray(KNIVES) && KNIVES.includes(k)) return k;
+  return (k === 'knife' || k === 'karambit' || k === 'butterfly' || k === 'm9' || k === 'katana' || k === 'tomahawk') ? k : 'butterfly';
+}
 
 function emptyNades() { return { he: 0, flash: 0, smoke: 0, molotov: 0, decoy: 0 }; }
 const _anv = (v) => [Math.round((v.x || 0) * 1000) / 1000, Math.round((v.y || 0) * 1000) / 1000, Math.round((v.z || 0) * 1000) / 1000];
@@ -17,7 +21,7 @@ const _anv = (v) => [Math.round((v.x || 0) * 1000) / 1000, Math.round((v.y || 0)
 function newCmd() {
   return { fwd: 0, side: 0, jump: false, jumpPressed: false, duck: false, duckPressed: false, walk: false, sprint: false,
     attack: false, attackPressed: false, attack2: false, attack2Pressed: false, scopeZoomPressed: false,
-    reload: false, use: false, usePressed: false, inspect: false, slotReq: null, drop: false };
+    reload: false, use: false, usePressed: false, skillPressed: false, inspect: false, slotReq: null, drop: false };
 }
 
 class Actor {
@@ -37,25 +41,42 @@ class Actor {
     this.sliding = false; this.slideT = 0; this.slideCD = 0; this.slideAmt = 0; this.slideRollDir = 1;
     this.sprinting = false; this.sprintRecover = 0;
     this.stamina = 0; this.velMod = 1; this.landInacc = 0; this.stepOffset = 0; this.stepDist = 0;
-    this.hp = 100; this.armor = 0; this.helmet = false; this.alive = false;
+    this.hp = 100; this.maxHp = 100; this.armor = 0; this.helmet = false; this.alive = false;
     this.money = 800; this.kills = 0; this.deaths = 0; this.assists = 0; this.headshots = 0; this.damageDealt = 0; this.mvp = 0; this.roundKills = 0;
+    this.heDamageDealt = 0; this.maxRoundKills = 0;
     this.weaponKills = {};
     this.roundPurchases = []; this.lastPurchases = [];
     this.damageBy = new Map();
     this.dmgTo = new Map(); this.dmgFrom = new Map();
-    this.arLevel = 0; this.arProgress = 0; this.overrideSkin = null;
+    this.arLevel = 0; this.arProgress = 0;
+    this.overrideSkin = null; this.overrideWear = null; this.overrideCharm = null; this._overrideSkinWeapon = null;
     this.burstQueue = 0; this.burstTimer = 0;
-    const initKnife = this.isPlayer ? normKnife(Settings.data.knife) : this.remote ? normKnife(o.knife) : pick(['knife', 'butterfly', 'karambit']);
+    this.adsAmount = 0;
+    this.dualHand = 0;
+    this.revolverCharge = 0; this.revolverCharging = false;
+    this.negevShots = 0;
+    this.onSurf = false; this.surfNormal = new THREE.Vector3(0, 1, 0); this._slideHitSurf = false;
+    this.onLadder = false; this.ladderRef = null; this.ladderDetachT = 0; this._ladderStepDist = 0;
+    this.enableDoubleJump = false; this.doubleJumpUsed = false;
+    this._movingPlat = null; this._lastCrumbleId = null;
+    this._acidTickT = 0;
+    this.isZombie = false; this.isMotherZombie = false; this.isHero = false; this.canBecomeHero = false; this.permaDead = false;
+    this.zombieRageT = 0; this.zombieRageCD = 0; this.zombieDmgBuff = 1.0;
+    this.bigheadScale = 1.0; this.bigheadStreak = 0;
+    const initKnife = this.isPlayer ? normKnife(Settings.data.knife) : this.remote ? normKnife(o.knife) : pick(['knife', 'butterfly', 'karambit', 'm9', 'katana', 'tomahawk']);
     this.inv = { primary: null, secondary: null, knife: new WeaponInst(initKnife), zeus: null, nades: emptyNades(), c4: false, defuser: false };
     this.slot = 'knife'; this.lastSlot = 'knife'; this.weapon = this.inv.knife; this.nadeId = 'he';
     this.drawEnd = 0; this.nextFire = 0; this.reloadEnd = 0; this.reloading = false;
     this.recoilIdx = 0; this.lastShot = -9; this.fireInacc = 0; this.recoilP = 0; this.recoilY = 0;
     this.punchP = 0; this.punchY = 0; this.punchR = 0; this.aimPunchP = 0; this.aimPunchY = 0;
     this.flinch = 0; this.flinchHead = 0; this.flinchSide = 0;
+    this._knifeBuf = 0; this._knifeBufUntil = 0; this.meleeAnimT = 0; this.meleeAnimDur = 0;
     this.scoped = 0; this.zoomT = 9; this.rezoom = 0;
     this.nadeHold = 0; this.pinTime = 0; this.throwAt = 0; this.throwStrength = 1;
     this.planting = false; this.plantT = 0; this.defusing = false; this.defuseT = 0;
-    this.knifeCombo = 0; this.blind = 0; this.blindMax = 0;
+    this.knifeCombo = 0; this._knifeBuf = 0; this._knifeBufUntil = 0;
+    this.meleeAnimT = 0; this.meleeAnimDur = 0; this.meleeAnimType = 'slash'; this.meleeAnimSide = 1;
+    this.blind = 0; this.blindMax = 0;
     this.lastFlashedBy = null; this.lastFlashTime = -99;
     this._throwTok = 0; this._knifeTok = 0; this._useHoldT = 0; this._hbSyncTick = -1;
     this.cmd = newCmd();
@@ -69,6 +90,7 @@ class Actor {
   }
 
   get def() { return (this.weapon && this.weapon.def) ? this.weapon.def : WEAPONS.knife; }
+  get doubleJumpReady() { return !this.doubleJumpUsed || !!this.onGround || !!this.onLadder || !!this.onSurf; }
   hullH() { return this.ducked ? PHYS.crouchH : PHYS.standH; }
   eyeHeight() {
     const e = lerp(PHYS.standEye, PHYS.crouchEye, this.duckAmt);
@@ -80,13 +102,29 @@ class Actor {
 
   // ================= 出生 / 装备 =================
   skinOf(wid) {
-    if (this.overrideSkin && WEAPONS[wid] && WEAPONS[wid].type === 'knife') {
+    if (this.overrideSkin && (!this._overrideSkinWeapon || this._overrideSkinWeapon === wid)) {
       return typeof Skins !== 'undefined' ? Skins.normalize(this.overrideSkin) : this.overrideSkin;
     }
     if (this.isPlayer && typeof Skins !== 'undefined') return Skins.forWeapon(wid);
     if (this.skins && this.skins[wid] && typeof Skins !== 'undefined') return Skins.normalize(this.skins[wid]);
     if (this.model && this.model.weapon && this.model.weapon.id === wid && this.model.weapon.skinId) return this.model.weapon.skinId;
     return 'default';
+  }
+  wearOf(wid) {
+    if (typeof this.overrideWear === 'number' && (!this._overrideSkinWeapon || this._overrideSkinWeapon === wid)) {
+      return clamp(this.overrideWear, 0, 0.75);
+    }
+    if (this.isPlayer && typeof Skins !== 'undefined' && Skins.wearForWeapon) return Skins.wearForWeapon(wid);
+    if (this.remoteWear && typeof this.remoteWear[wid] === 'number') return clamp(this.remoteWear[wid], 0, 0.75);
+    return 0.08;
+  }
+  charmOf(wid) {
+    if (typeof this.overrideCharm === 'string' && (!this._overrideSkinWeapon || this._overrideSkinWeapon === wid)) {
+      return this.overrideCharm;
+    }
+    if (this.isPlayer && typeof Skins !== 'undefined' && Skins.charmForWeapon) return Skins.charmForWeapon(wid);
+    if (this.remoteCharms && typeof this.remoteCharms[wid] === 'string') return this.remoteCharms[wid];
+    return 'none';
   }
   spawnAt(p, yaw) {
     this.pos.copy(p); this.prevPos.copy(p); this.renderPos.copy(p); this.vel.set(0, 0, 0);
@@ -96,22 +134,32 @@ class Actor {
     this._netInit = true; this._lastNetT = this.game ? this.game.time : 0; this._netCorrected = false;
     this._hbSyncTick = -1;
     this._throwTok++; this._knifeTok++; this._useHoldT = 0;
-    this.hp = 100; this.alive = true; this.ducked = false; this.duckAmt = 0; this.sliding = false; this.slideAmt = 0; this.jumpBufT = 0;
+    this.hp = this.maxHp || 100; this.alive = true; this.ducked = false; this.duckAmt = 0; this.sliding = false; this.slideAmt = 0; this.jumpBufT = 0;
     this.velMod = 1; this.stamina = 0; this.stepOffset = 0; this.landInacc = 0; this.fireInacc = 0; this.recoilIdx = 0;
     this.recoilP = this.recoilY = this.punchP = this.punchY = this.punchR = this.aimPunchP = this.aimPunchY = 0;
     this.flinch = 0; this.flinchHead = 0; this.flinchSide = 0;
-    this.scoped = 0; this.rezoom = 0; this.reloading = false; this.planting = false; this.plantT = 0; this.defusing = false; this.defuseT = 0;
+    this._knifeBuf = 0; this._knifeBufUntil = 0; this.meleeAnimT = 0; this.meleeAnimDur = 0;
+    this.scoped = 0; this.rezoom = 0; this.adsAmount = 0; this.reloading = false; this.planting = false; this.plantT = 0; this.defusing = false; this.defuseT = 0;
+    this.revolverCharge = 0; this.revolverCharging = false; this.negevShots = 0; this.dualHand = 0;
+    this.onSurf = false; this._slideHitSurf = false;
+    this.onLadder = false; this.ladderRef = null; this.ladderDetachT = 0; this._acidTickT = 0;
+    this.doubleJumpUsed = false;
+    this._movingPlat = null; this._lastCrumbleId = null;
     this.nadeHold = 0; this.throwAt = 0; this.blind = 0; this.blindMax = 0; this.onGround = true;
     this.lastFlashedBy = null; this.lastFlashTime = -99;
     this.damageBy.clear(); this.dmgTo.clear(); this.dmgFrom.clear(); this.lastAttacker = null; this.roundKills = 0;
     this.burstQueue = 0; this.burstTimer = 0;
     this.cmd = newCmd();
     const mid = this.game && this.game.mode && this.game.mode.id;
-    this.spawnProtect = (mid === 'tdm' || mid === 'ffa') ? 2.0 : 0;
+    this.spawnProtect = (mid === 'tdm' || mid === 'ffa' || mid === 'knife_arena') ? 1.8 : 0;
     if (this.model) { this.game.resetModel(this); }
-    if (this.isPlayer) { const kid = normKnife(Settings.data.knife); if (this.inv.knife.id !== kid) this.inv.knife = new WeaponInst(kid); }
+    if (this.isPlayer && !this.isZombie && !this.isHero && mid !== 'knife_arena') {
+      const kid = normKnife(Settings.data.knife);
+      if (this.inv.knife.id !== kid) this.inv.knife = new WeaponInst(kid);
+    }
     const best = this.inv.primary ? 'primary' : this.inv.secondary ? 'secondary' : 'knife';
     this.weapon = null; this.switchTo(best, true);
+    if (typeof FunModes !== 'undefined' && FunModes.applyBigheadVisual) FunModes.applyBigheadVisual(this.game, this);
   }
   giveWeapon(id) {
     const def = WEAPONS[id];
@@ -175,20 +223,23 @@ class Actor {
     if (this.slot !== normSlot) this.lastSlot = this.slot;
     this.slot = normSlot; this.weapon = w;
     if (directNadeId) this.nadeId = directNadeId;
-    this.reloading = false; this.scoped = 0; this.rezoom = 0; this.nadeHold = 0; this.throwAt = 0;
+    this.reloading = false; this.scoped = 0; this.rezoom = 0; this.adsAmount = 0; this.nadeHold = 0; this.throwAt = 0;
+    this.revolverCharge = 0; this.revolverCharging = false; this.negevShots = 0;
     this.planting = false; this.plantT = 0;
     this.burstQueue = 0; this.burstTimer = 0;
     this.cmd.inspect = false;
     // 取消任何未结算的延迟刀击 / 投掷后自动切枪计时
     this._throwTok++;
     this._knifeTok++;
+    this._knifeBuf = 0; this._knifeBufUntil = 0;
+    this.meleeAnimT = 0; this.meleeAnimDur = 0;
     const now = this.game.time;
     this.drawEnd = now + (instant ? 0.05 : (w.def.draw || 1) * 0.85);
     this.nextFire = Math.max(this.nextFire, this.drawEnd);
     this.recoilIdx = 0;
     this.events.push({ t: 'draw', id: w.id });
     if (this.model) this.model.setWeapon(w.id, this.skinOf(w.id));
-    if (!instant) this.sfx('deploy', 0.35);
+    if (!instant && w.def.type !== 'knife') this.sfx('deploy', 0.35);
     return true;
   }
   quickSwitch() { if (!this.switchTo(this.lastSlot)) { this.switchTo(this.inv.primary ? 'primary' : this.inv.secondary ? 'secondary' : 'knife'); } }
@@ -201,6 +252,22 @@ class Actor {
     this.prevPos.copy(this.pos);
     // 松开 E 立即解除拆弹锁定（假拆心理博弈零延迟响应）
     if (this.defusing && !c.use) { this.defusing = false; this.defuseT = 0; }
+    // v5.1 移动平台随行（MovingPlatform）：在 unstick 前先跟随平台位移并贴合 topY，防上升平台把玩家挤向侧面
+    this._movingPlat = null;
+    if (this.onGround && !(g.frozen || this.planting || this.defusing) && W.getSupportingMovingPlatform) {
+      const mp = W.getSupportingMovingPlatform(this.pos, PHYS.hullHalf);
+      if (mp) {
+        this._movingPlat = mp;
+        const mdx = mp.dx || 0, mdy = mp.dy || 0, mdz = mp.dz || 0;
+        const targetY = Math.max(this.pos.y + mdy, (mp.topY != null ? mp.topY : (this.pos.y + mdy)) + 0.001);
+        const nx = this.pos.x + mdx, nz = this.pos.z + mdz;
+        if (!W.overlapHull(nx, targetY, nz, PHYS.hullHalf, this.hullH())) {
+          this.pos.set(nx, targetY, nz);
+        } else if (!W.overlapHull(this.pos.x, targetY, this.pos.z, PHYS.hullHalf, this.hullH())) {
+          this.pos.y = targetY;
+        }
+      }
+    }
     W.unstick(this.pos, PHYS.hullHalf, this.hullH());
     this.slideCD = Math.max(0, this.slideCD - dt);
     this.stamina = Math.max(0, this.stamina - 60 * dt);
@@ -210,12 +277,150 @@ class Actor {
     if (this.blind > 0) this.blind = Math.max(0, this.blind - dt);
 
     const def = this.def;
+    const mid = g.mode && g.mode.id;
     let maxSpeed = def.speed;
     if (this.scoped && def.scopedSpeed) maxSpeed = def.scopedSpeed;
+    if (this.isZombie) {
+      maxSpeed = (this.isMotherZombie ? 285 : 275) * U;
+      if (this.zombieRageT > 0) maxSpeed *= 1.28;
+    } else if (this.isHero) {
+      maxSpeed *= 1.12;
+    } else if (mid === 'knife_arena') {
+      maxSpeed *= 1.08;
+    }
     maxSpeed *= this.velMod;
     const frozen = g.frozen || this.planting || this.defusing;
 
     this.updateDuck(dt, c.duck || this.sliding);
+    this.ladderDetachT = Math.max(0, (this.ladderDetachT || 0) - dt);
+
+    // v5.0 JumpPad 定向高能弹跳板检测
+    if (!frozen && W.checkJumpPad) {
+      const pad = W.checkJumpPad(this.pos, PHYS.hullHalf, this.hullH(), this.id, g.time);
+      if (pad && Array.isArray(pad.impulse)) {
+        this.vel.set(pad.impulse[0], pad.impulse[1], pad.impulse[2]);
+        this.onGround = false;
+        this.onLadder = false;
+        this.onSurf = false;
+        this.doubleJumpUsed = false;
+        if (this.sliding) this.endSlide();
+        this.events.push({ t: 'jumppad' });
+        const jpSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('jumppad')) ? 'jumppad' : 'jump';
+        this.sound(jpSnd, 0.55, 0.75);
+        if (typeof Effects !== 'undefined' && Effects.jumpPadBoost) Effects.jumpPadBoost(this.pos, pad.impulse);
+      }
+    }
+
+    // v5.2+ SpringTrap 突发弹飞板检测
+    if (!frozen && W.checkSpringTrap) {
+      const sp = W.checkSpringTrap(this.pos, PHYS.hullHalf, this.hullH(), this.id, g.time);
+      if (sp && Array.isArray(sp.impulse)) {
+        this.vel.set(sp.impulse[0], sp.impulse[1], sp.impulse[2]);
+        this.onGround = false;
+        this.onLadder = false;
+        this.onSurf = false;
+        this.doubleJumpUsed = false;
+        if (this.sliding) this.endSlide();
+        this.events.push({ t: 'jumppad' });
+        const jpSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('jumppad')) ? 'jumppad' : 'jump';
+        this.sound(jpSnd, 0.58, 0.85);
+        if (typeof Effects !== 'undefined' && Effects.energyPulse) Effects.energyPulse(this.pos, 1.5, 11.5, 6.0, 1.6);
+      }
+    }
+
+    // v5.1 Ladder 垂直攀爬梯物理（顶部自动翻越上台、底部无磁吸脱离、Space 蹬离支持梯子转跳）
+    let justJumpedOffLadder = false;
+    const lad = (!frozen && this.ladderDetachT <= 0 && W.checkLadder)
+      ? W.checkLadder(this.pos, PHYS.hullHalf, this.hullH()) : null;
+    if (lad) {
+      this.doubleJumpUsed = false;
+      const lnx = lad.nx || 0, lnz = lad.nz || 1;
+      const tx = -lnz, tz = lnx;
+      const climbSpd = 4.8;
+      const lookDown = this.pitch < -0.35 ? -1 : 1;
+      const vy = c.fwd * climbSpd * lookDown;
+      const syL = Math.sin(this.yaw), cyL = Math.cos(this.yaw);
+      const wishLX = -syL * c.fwd + cyL * c.side;
+      const wishLZ = -cyL * c.fwd - syL * c.side;
+      const awayDot = wishLX * lnx + wishLZ * lnz;
+
+      const doTopMantle = () => {
+        const deckY = lad.topY + 0.06;
+        let placed = false;
+        for (const pushD of [0.58, 0.44, 0.30, 0.16]) {
+          const mx = this.pos.x - lnx * pushD;
+          const mz = this.pos.z - lnz * pushD;
+          if (!W.overlapHull(mx, deckY, mz, PHYS.hullHalf, this.hullH())) {
+            this.pos.set(mx, deckY, mz);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed && !W.overlapHull(this.pos.x, deckY, this.pos.z, PHYS.hullHalf, this.hullH())) {
+          this.pos.y = deckY;
+        }
+        this.vel.set(-lnx * 3.8, 1.6, -lnz * 3.8);
+        this.ladderDetachT = 0.28;
+        this.onLadder = false;
+        this.ladderRef = null;
+        this.onGround = false;
+        this.sound('step_metal', 0.32, 0.55);
+      };
+
+      // 1) Space 蹬离：沿梯面法线弹射 + 切向微控，完美支持 KZ 梯子转跳
+      if (c.jumpPressed) {
+        justJumpedOffLadder = true;
+        this.vel.set(lnx * 5.4 + tx * c.side * 2.2, PHYS.jumpImpulse * 0.92, lnz * 5.4 + tz * c.side * 2.2);
+        this.ladderDetachT = 0.28;
+        this.onLadder = false;
+        this.ladderRef = null;
+        this.onGround = false;
+        this.events.push({ t: 'jump' });
+        this.sound('jump', 0.35, 0.55);
+      } else if (this.pos.y >= lad.topY - 0.38 && vy > 0.2) {
+        // 2) 攀爬至梯顶（topY - 0.38m）：自动翻越迈上顶层平台
+        doTopMantle();
+      } else if (this.pos.y <= lad.bottomY + 0.25 && (vy < -0.2 || (awayDot > 0.35 && vy <= 0.1))) {
+        // 3) 梯底脱离：退后或背离梯面时干净脱离，彻底消除底部磁吸粘连
+        const ox = this.pos.x + lnx * 0.14;
+        const oz = this.pos.z + lnz * 0.14;
+        if (!W.overlapHull(ox, this.pos.y, oz, PHYS.hullHalf, this.hullH())) {
+          this.pos.x = ox; this.pos.z = oz;
+        }
+        this.vel.set(lnx * 2.2, 0, lnz * 2.2);
+        this.ladderDetachT = 0.22;
+        this.onLadder = false;
+        this.ladderRef = null;
+      } else {
+        this.onLadder = true;
+        this.ladderRef = lad;
+        this.onGround = false;
+        this.onSurf = false;
+        if (this.sliding) this.endSlide();
+        const sideSpd = c.side * 2.6;
+        // 上攀时轻微贴靠梯面防止脱离，松手悬停静止
+        const hug = vy > 0.2 ? -0.55 : 0;
+        const prevY = this.pos.y;
+        this.vel.set(tx * sideSpd + lnx * hug, vy, tz * sideSpd + lnz * hug);
+        this.slideMove(dt);
+        // 若抵达梯顶附近因屋檐微凸受阻，立即自动翻越上台
+        if (vy > 0.2 && (this.pos.y >= lad.topY - 0.38 || (this.pos.y >= lad.topY - 0.65 && (this.pos.y - prevY) < vy * dt * 0.25))) {
+          doTopMantle();
+        } else {
+          this._ladderStepDist = (this._ladderStepDist || 0) + Math.abs(vy) * dt;
+          if (this._ladderStepDist > 0.55) {
+            this._ladderStepDist = 0;
+            this.sound('step_metal', 0.24, 0.45);
+          }
+          this.slideAmt = damp(this.slideAmt, 0, 12, dt);
+          this.stepOffset = damp(this.stepOffset, 0, 16, dt);
+          return;
+        }
+      }
+    } else {
+      this.onLadder = false;
+      this.ladderRef = null;
+    }
 
     const hs = this.hspeed();
     this.sprinting = !!c.sprint && c.fwd > 0 && this.onGround && !this.ducked && !this.sliding && !this.scoped && !frozen && this.def.type !== 'c4';
@@ -240,33 +445,173 @@ class Actor {
     else if (c.walk) wish *= PHYS.walkMul;
     else if (this.sprinting) wish *= PHYS.sprintMul;
 
-    // 85ms 跳跃输入缓冲（提升连跳与跳看手感）
+    // 85ms 跳跃输入缓冲（纯手动精准连跳，无自动连跳辅助）
     if (c.jumpPressed) this.jumpBufT = 0.085;
     else this.jumpBufT = Math.max(0, this.jumpBufT - dt);
     if (this.jumpBufT > 0 && this.onGround && !frozen) {
       this.jumpBufT = 0;
       this.vel.y = PHYS.jumpImpulse;
+      if (this._movingPlat) {
+        const mp = this._movingPlat;
+        const invDt = dt > 1e-4 ? (1 / dt) : 0;
+        const pvx = mp.vx != null ? mp.vx : (mp.dx || 0) * invDt;
+        const pvy = mp.vy != null ? mp.vy : (mp.dy || 0) * invDt;
+        const pvz = mp.vz != null ? mp.vz : (mp.dz || 0) * invDt;
+        this.vel.x += clamp(pvx, -6, 6) * 0.85;
+        this.vel.z += clamp(pvz, -6, 6) * 0.85;
+        if (pvy > 0) this.vel.y += clamp(pvy, 0, 3.5);
+        this._movingPlat = null;
+      }
       if (this.sliding) { this.vel.x *= 1.04; this.vel.z *= 1.04; this.endSlide(); this.events.push({ t: 'slidejump' }); }
       this.onGround = false;
+      this.doubleJumpUsed = false;
       this.events.push({ t: 'jump' });
       this.sound('jump', 0.3, 0.5);
+    } else if (
+      c.jumpPressed && !justJumpedOffLadder && !this.onGround && !this.onLadder && !this.onSurf && !frozen &&
+      !this.doubleJumpUsed && ((g.map && g.map.isIwanna) || this.enableDoubleJump)
+    ) {
+      // v5.2 I Wanna 空中二段跳：脆爽抬升 + 空中即时转向响应 + 能量光环与复古上扬提示音
+      this.doubleJumpUsed = true;
+      this.jumpBufT = 0;
+      this.vel.y = Math.max(this.vel.y * 0.25, 0) + 6.4;
+      if (wl > 1e-4) {
+        const snapSpd = Math.max(this.hspeed(), maxSpeed * 0.92);
+        this.vel.x = wx * snapSpd;
+        this.vel.z = wz * snapSpd;
+      }
+      this.events.push({ t: 'jump' });
+      if (typeof Effects !== 'undefined' && Effects.energyPulse) {
+        Effects.energyPulse(this.pos, 2.8, 9.5, 12.5, 1.35);
+      }
+      if (this.isPlayer && typeof Sound !== 'undefined' && Sound.ctx && Sound.ctx.state === 'running') {
+        try {
+          const ctxA = Sound.ctx, t0 = ctxA.currentTime;
+          const osc = ctxA.createOscillator(), gn = ctxA.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(360, t0);
+          osc.frequency.exponentialRampToValueAtTime(760, t0 + 0.095);
+          gn.gain.setValueAtTime(0.14, t0);
+          gn.gain.exponentialRampToValueAtTime(0.001, t0 + 0.11);
+          osc.connect(gn); gn.connect(ctxA.destination);
+          osc.start(t0); osc.stop(t0 + 0.115);
+        } catch (e) { /* ignore */ }
+      } else {
+        this.sound('jump', 0.32, 0.52);
+      }
     }
 
-    const gMul = (g.opts && g.opts.lowGrav) ? 0.48 : 1;
-    if (this.onGround) {
+    const gravZone = W.getGravityZone ? W.getGravityZone(this.pos, this.hullH()) : null;
+    const gMul = ((g.opts && g.opts.lowGrav) ? 0.48 : 1) * (gravZone ? gravZone.gravityScale : 1);
+    const wasOnSurf = !!this.onSurf;
+    this._slideHitSurf = false;
+    if (this.onGround && !wasOnSurf) {
       if (this.sliding) this.slideFriction(dt, wx, wz);
       else { this.friction(dt); this.accelerate(wx, wz, wish, PHYS.accelerate, dt); }
+      // v5.2+ ConveyorBelt 传送带持续水平推移
+      if (W.getConveyorVelocity && !frozen) {
+        const cv = W.getConveyorVelocity(this.pos, PHYS.hullHalf);
+        if (cv) {
+          this.vel.x += cv.vx * Math.min(1, dt * 8.5);
+          this.vel.z += cv.vz * Math.min(1, dt * 8.5);
+        }
+      }
       this.vel.y = 0;
       this.walkMove(dt);
       this.stayOnGround();
     } else {
       if (this.sliding) this.endSlide();
-      this.airAccelerate(wx, wz, wish, dt);
+      // 每 tick 仅调用一次 airAccelerate（消除双倍加速与抖动）
+      this.airAccelerate(wx, wz, wasOnSurf ? Math.max(wish, maxSpeed * 1.35) : wish, dt, wasOnSurf ? 90 : undefined);
       this.vel.y -= PHYS.gravity * gMul * dt * 0.5;
       this.slideMove(dt);
       this.vel.y -= PHYS.gravity * gMul * dt * 0.5;
     }
+
+    // v5.1 SurfPrism 真实 Source/CS2 零摩擦斜坡滑翔锁定（合并 slideMove 命中 + resolveSurfs + 贴坡探针）
+    this.onSurf = false;
+    if (W.resolveSurfs) {
+      const sr = W.resolveSurfs(this.pos, PHYS.hullHalf, this.hullH(), this.vel);
+      if (sr && sr.hit) {
+        if (sr.isSurf) {
+          this.onSurf = true;
+          this.onGround = false;
+          this.surfNormal.set(sr.nx, sr.ny, sr.nz);
+        } else if (sr.walkable && this.vel.y <= 0.1) {
+          this.onGround = true;
+          this.vel.y = 0;
+        }
+      }
+    }
+    if (!this.onSurf && this._slideHitSurf) {
+      this.onSurf = true;
+      this.onGround = false;
+    }
+    // 贴坡微距保持：防止 slideMove 回退 0.8mm 导致下一帧丢失 surf 状态
+    if (!this.onSurf && wasOnSurf && this.vel.y <= 4.0 && W.surfs && W.surfs.length) {
+      const sn = this.surfNormal;
+      const probe = W.traceHull(
+        this.pos.x, this.pos.y, this.pos.z,
+        this.pos.x - sn.x * 0.08, this.pos.y - sn.y * 0.08 - 0.03, this.pos.z - sn.z * 0.08,
+        PHYS.hullHalf, this.hullH(),
+      );
+      if (probe.frac < 1 && probe.isSurf) {
+        this.onSurf = true;
+        this.onGround = false;
+        this.surfNormal.set(probe.nx, probe.ny, probe.nz);
+      }
+    }
+    if (this.onSurf) {
+      this.doubleJumpUsed = false;
+      const snx = this.surfNormal.x, sny = this.surfNormal.y, snz = this.surfNormal.z;
+      const vn = this.vel.x * snx + this.vel.y * sny + this.vel.z * snz;
+      if (vn < 0) {
+        this.vel.x -= snx * vn;
+        this.vel.y -= sny * vn;
+        this.vel.z -= snz * vn;
+      }
+      // 柔和上限 950 u/s（约 24.1 m/s），保持丝滑可控的 CS Surf 动量
+      const surfH = Math.hypot(this.vel.x, this.vel.z);
+      const maxSurfSpd = 950 * U;
+      if (surfH > maxSurfSpd) {
+        const k = maxSurfSpd / surfH;
+        this.vel.x *= k;
+        this.vel.z *= k;
+      }
+    }
     this.categorize();
+
+    // v5.1 碎裂玻璃块（CrumbleTile）：踩踏即刻触发倒计时碎裂与脆裂提示音
+    if (this.onGround && !frozen && W.triggerCrumbleTile) {
+      let cid = (this.groundBox && (this.groundBox.crumbleId || this.groundBox.crumbleTileId)) || null;
+      if (!cid && W.checkCrumbleTile) {
+        const ct = W.checkCrumbleTile(this.pos, PHYS.hullHalf, false, 0.14);
+        if (ct) cid = ct.id;
+      }
+      if (cid) {
+        const res = W.triggerCrumbleTile(cid);
+        if (res && res.triggered && this._lastCrumbleId !== cid) {
+          this._lastCrumbleId = cid;
+          const crackSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('glass_break')) ? 'glass_break' : 'imp_ice';
+          this.sound(crackSnd, 0.30, 0.48);
+        }
+      } else {
+        this._lastCrumbleId = null;
+      }
+    } else if (!this.onGround) {
+      this._lastCrumbleId = null;
+    }
+
+    // 酸液警示区伤害（biolab 底部酸液池）
+    if (this.onGround && this.groundBox && MATS[this.groundBox.mat] && MATS[this.groundBox.mat].hazard && mid !== 'parkour') {
+      this._acidTickT = (this._acidTickT || 0) + dt;
+      if (this._acidTickT >= 0.5) {
+        this._acidTickT = 0;
+        if (!g.client) g.applyDamage(this, null, 8, 'fall', null, null);
+      }
+    } else {
+      this._acidTickT = 0;
+    }
 
     // 滑铲视觉
     this.slideAmt = clamp(this.slideAmt + (this.sliding ? dt / 0.1 : -dt / 0.22), 0, 1);
@@ -303,11 +648,14 @@ class Actor {
     let as = accel * dt * Math.max(250 * U, wish); if (as > add) as = add;
     this.vel.x += as * wx; this.vel.z += as * wz;
   }
-  airAccelerate(wx, wz, wish, dt) {
-    const ws = Math.min(wish, PHYS.airWishCap);
+  airAccelerate(wx, wz, wish, dt, accelOverride) {
+    const isParkour = this.game && this.game.mode && this.game.mode.id === 'parkour';
+    const cap = this.onSurf ? 45 * U : (isParkour ? 38 * U : PHYS.airWishCap);
+    const ws = Math.min(wish, cap);
     const cur = this.vel.x * wx + this.vel.z * wz;
     const add = ws - cur; if (add <= 0) return;
-    let as = PHYS.airAccelerate * wish * dt; if (as > add) as = add;
+    const aa = accelOverride != null ? accelOverride : (this.onSurf ? 90 : isParkour ? 42 : PHYS.airAccelerate);
+    let as = aa * wish * dt; if (as > add) as = add;
     this.vel.x += as * wx; this.vel.z += as * wz;
   }
 
@@ -323,6 +671,10 @@ class Actor {
       const f = tr.frac >= 1 ? 1 : Math.max(0, tr.frac - 0.0008 / len);
       p.x += dx * f; p.y += dy * f; p.z += dz * f;
       if (tr.frac >= 1) break;
+      if (tr.isSurf) {
+        this._slideHitSurf = true;
+        this.surfNormal.set(tr.nx, tr.ny, tr.nz);
+      }
       time -= time * tr.frac;
       if (np === 0) { n0x = tr.nx; n0y = tr.ny; n0z = tr.nz; } else { n1x = tr.nx; n1y = tr.ny; n1z = tr.nz; }
       np = Math.min(2, np + 1);
@@ -366,10 +718,11 @@ class Actor {
   }
   categorize() {
     const W = this.game.world, p = this.pos;
+    if (this.onSurf) { this.onGround = false; return; }
     const was = this.onGround;
     if (this.vel.y > 140 * U) { this.onGround = false; return; }
     const tr = W.traceHull(p.x, p.y, p.z, p.x, p.y - 0.05, p.z, PHYS.hullHalf, this.hullH());
-    if (tr.frac < 1 && tr.ny > 0.7) {
+    if (tr.frac < 1 && tr.ny > 0.7 && !tr.isSurf) {
       p.y = p.y - 0.05 * tr.frac + 0.0008;
       this.groundBox = tr.box;
       if (!was) this.onLand();
@@ -377,12 +730,16 @@ class Actor {
     } else this.onGround = false;
   }
   onLand() {
+    this.doubleJumpUsed = false;
     const fs = Math.max(0, -this.vel.y);
     this.vel.y = 0;
     const fsu = fs / U;
-    this.stamina = Math.min(80, this.stamina + 0.05 * fsu);
-    const k = (100 - this.stamina) / 100;
-    this.vel.x *= k; this.vel.z *= k;
+    const isParkour = this.game && this.game.mode && this.game.mode.id === 'parkour';
+    if (!isParkour) {
+      this.stamina = Math.min(80, this.stamina + 0.05 * fsu);
+      const k = (100 - this.stamina) / 100;
+      this.vel.x *= k; this.vel.z *= k;
+    }
     this.landInacc = (this.def.inaccLand || 0) * clamp(fs / 7, 0.25, 1);
     this.events.push({ t: 'land', v: fs });
     if (this.isPlayer && this.game.onPlayerLand) this.game.onPlayerLand(fs);
@@ -390,6 +747,7 @@ class Actor {
       this.sound('land', clamp(fs / 8, 0.2, 0.8), 0.6);
       if (fs > 4.5) Effects.landDust(this.pos, clamp(fs / 9, 0.3, 1));
     }
+    if (isParkour) return;
     const gMul = (this.game.opts && this.game.opts.lowGrav) ? 0.48 : 1;
     const fallThresh = gMul < 1 ? 760 : 580;
     if (fsu > fallThresh) this.game.applyDamage(this, null, Math.round((fsu - fallThresh) * (100 / (1024 - fallThresh))), 'fall', null, null);
@@ -447,9 +805,10 @@ class Actor {
     else this.game.playAt('step_' + mat, this.pos, o);
     this.game.noise(this, this.pos, this.sprinting ? 26 : 20);
   }
-  sound(name, vol, refVol) {
+  sound(name, vol, refVol, rate) {
     const o = { vol: refVol, ref: 2.5, roll: 1.4, maxDist: 30, src: this.id, pv: vol };
-    if (this.isPlayer) { Sound.play(name, { vol }); this.game.emitSnd(name, this.pos, o); }
+    if (rate) o.rate = rate;
+    if (this.isPlayer) { Sound.play(name, rate ? { vol, rate } : { vol }); this.game.emitSnd(name, this.pos, o); }
     else this.game.playAt(name, this.pos, o);
   }
   // 只给操作者自己听的 2D 提示音；远端玩家转发给对方
@@ -485,7 +844,12 @@ class Actor {
     this._lastNetT = nowT;
 
     const baseSpd = Math.max((this.def && this.def.speed) || 250 * U, 250 * U);
-    const maxHorizSpd = Math.max(baseSpd * PHYS.sprintMul, 9.6);
+    const hasHighMobility = !!(
+      (g && g.mode && (g.mode.id === 'parkour' || g.mode.id === 'zombie' || g.mode.id === 'knife_arena')) ||
+      (g && g.world && ((g.world.jumpPads && g.world.jumpPads.length) || (g.world.surfs && g.world.surfs.length))) ||
+      this.isZombie
+    );
+    const maxHorizSpd = hasHighMobility ? 24.0 : Math.max(baseSpd * PHYS.sprintMul, 9.6);
     let obsSpd = 0;
     let dx = 0, dz = 0;
 
@@ -532,7 +896,7 @@ class Actor {
       }
     }
 
-    this.vel.set(clamp(vx, -16, 16), clamp(vyIn, -24, 24), clamp(vz, -16, 16));
+    this.vel.set(clamp(vx, -28, 28), clamp(vyIn, -32, 32), clamp(vz, -28, 28));
     this.yaw = wrapAngle(yw); this.pitch = clamp(pt, -89 * DEG, 89 * DEG);
     this.ducked = !!(f & 1); this.sliding = !locked && !!(f & 2); this.onGround = !!(f & 4);
     this.sprinting = !locked && !!(f & 8); this.sprintRecover = (f & 16) ? 0.05 : 0;
@@ -596,7 +960,23 @@ class Actor {
     if (this.sliding) move = Math.max(move, def.inaccMove * 0.85);
     let air = 0;
     if (!this.onGround) air = def.inaccJump * (0.3 + 0.7 * clamp(Math.abs(this.vel.y) / 4, 0, 1));
-    return base + move + air + this.landInacc + this.fireInacc;
+    let total = base + move + air + this.landInacc + this.fireInacc;
+    // Negev 暴风重机枪：前 10 发散布较大，第 10 发后收束成 850 RPM 激光束
+    if (def.negevRamp) {
+      const rampN = def.negevRampShots || 10;
+      const shots = this.negevShots || 0;
+      if (shots < rampN) {
+        total += 20 * (1 - shots / rampN);
+      } else {
+        total = Math.max(1.2, total * 0.16);
+      }
+    }
+    // 光学 ADS 平滑过渡：按 adsAmount 收束散布
+    if (def.scope && this.adsAmount > 0.01 && !this.scoped) {
+      const scBase = def.inaccScoped != null ? def.inaccScoped : (def.scopedInacc != null ? def.scopedInacc : base);
+      total = lerp(total, scBase + move * 0.75 + air, this.adsAmount);
+    }
+    return total;
   }
 
   updateWeapon(dt) {
@@ -625,6 +1005,10 @@ class Actor {
     const rec = (this.ducked ? 0.85 : 1) * (def.recovery || 0.35);
     this.fireInacc *= Math.exp(-dt * 3 / rec);
     if (now - this.lastShot > (def.cycle || 0.1) * 1.25 + 0.02) this.recoilIdx = Math.max(0, this.recoilIdx - dt * (def.recoilRecover || 50));
+    if (def.negevRamp && now - this.lastShot > 0.34) this.negevShots = Math.max(0, (this.negevShots || 0) - dt * 18);
+    // 平滑 ADS 过渡值 (0..1) 供 True 3D ADS ViewModel / Optics / Killcam 使用
+    const wantAds = (this.scoped > 0 && def.scope && !this.reloading && !this.sprinting) ? 1 : 0;
+    this.adsAmount = damp(this.adsAmount || 0, wantAds, 16, dt);
     const pat = patternAt(def, this.recoilIdx);
     const recMul = (this.scoped && def.scopedRecoilMult) ? def.scopedRecoilMult : 1;
     this.recoilP = damp(this.recoilP, pat[0] * recMul, 30, dt);
@@ -634,6 +1018,10 @@ class Actor {
     this.aimPunchP = damp(this.aimPunchP, 0, 9, dt); this.aimPunchY = damp(this.aimPunchY, 0, 9, dt);
     if (this.flinch > 0) this.flinch = Math.max(0, this.flinch - dt * 6.5);
     if (this.flinchHead > 0) this.flinchHead = Math.max(0, this.flinchHead - dt * 5.5);
+    if (this.meleeAnimDur > 0 && this.meleeAnimT > 0) {
+      this.meleeAnimT += dt;
+      if (this.meleeAnimT >= this.meleeAnimDur) { this.meleeAnimT = 0; this.meleeAnimDur = 0; }
+    }
     this.zoomT += dt;
     if (now < this.drawEnd) return;
     if (this.reloading && now >= this.reloadEnd) {
@@ -743,6 +1131,41 @@ class Actor {
       }
     }
     const canFire = !this.reloading && !this.defusing && !this.planting && this.burstQueue === 0 && now >= this.nextFire && this.sprintRecover <= 0 && !this.sprinting && !g.noFire;
+    // R8 战术左轮专属机制：左键 0.18s 击锤蓄力精准重击；右键近距快速扇击
+    if (def.chargeFire) {
+      if (canFire && w.mag > 0) {
+        if (def.fanFire && (c.attack2Pressed || c.attack2)) {
+          this.revolverCharge = 0;
+          this.revolverCharging = false;
+          this.fire(now, false, { fan: true });
+        } else if (c.attack) {
+          if (!this.revolverCharging) {
+            this.revolverCharging = true;
+            this.revolverCharge = 0;
+            this.sfx('dry', 0.32, 1.35);
+            this.events.push({ t: 'charge', id: def.id, start: true });
+          }
+          this.revolverCharge += dt;
+          if (this.revolverCharge >= def.chargeFire) {
+            this.revolverCharge = 0;
+            this.revolverCharging = false;
+            this.fire(now, false, { charged: true });
+          }
+        } else if (this.revolverCharging) {
+          this.revolverCharging = false;
+          this.revolverCharge = 0;
+          this.events.push({ t: 'chargecancel', id: def.id });
+        }
+      } else {
+        if (w.mag === 0 && (c.attackPressed || c.attack2Pressed) && canFire) {
+          this.sfx('dry', 0.5); this.nextFire = now + 0.2;
+        }
+        this.revolverCharging = false;
+        this.revolverCharge = 0;
+      }
+      return;
+    }
+
     if (trigger && canFire) {
       if (w.mag > 0) {
         if (w.burst) {
@@ -757,17 +1180,23 @@ class Actor {
     }
   }
 
-  fire(now, isBurst) {
+  fire(now, isBurst, fireOpts) {
     const w = this.weapon, def = w.def, g = this.game;
+    const isFan = !!(fireOpts && fireOpts.fan);
+    const isCharged = !!(fireOpts && fireOpts.charged);
     this.spawnProtect = 0;
     w.mag--;
-    this.nextFire = now + def.cycle;
+    this.nextFire = now + (isFan && def.fanCycle ? def.fanCycle : def.cycle);
     this.lastShot = now;
-    const bMul = isBurst ? 0.72 : 1;
-    const recMul = (this.scoped && def.scopedRecoilMult) ? def.scopedRecoilMult : 1;
-    const inacc = (this.inaccuracy() / 1000) * bMul;
+    if (def.negevRamp) this.negevShots = Math.min(150, (this.negevShots || 0) + 1);
+    if (def.dualWield) this.dualHand = 1 - (this.dualHand || 0);
+    const bMul = isBurst ? 0.72 : (isCharged ? 0.55 : 1);
+    const negevBeam = !!(def.negevRamp && (this.negevShots || 0) >= (def.negevRampShots || 10));
+    const recMul = ((this.scoped && def.scopedRecoilMult) ? def.scopedRecoilMult : 1) * (negevBeam ? 0.38 : 1);
+    const inacc = (this.inaccuracy() / 1000) * bMul + (isFan ? ((def.fanSpread || 28) / 1000) : 0);
+    const spreadBase = ((def.spread / 1000) * bMul * (negevBeam ? 0.22 : 1)) + (isFan ? ((def.fanSpread || 28) / 1000) * 0.5 : 0);
     const pat = patternAt(def, this.recoilIdx);
-    const jit = this.recoilIdx > 1 ? 0.1 : 0;
+    const jit = this.recoilIdx > 1 ? (negevBeam ? 0.02 : 0.1) : 0;
     const bp = this.pitch + (pat[0] * recMul + rand(-jit, jit) * 0.5 + this.aimPunchP) * DEG;
     const by = this.yaw - (pat[1] * recMul + rand(-jit, jit) - this.aimPunchY) * DEG;
     const baseDir = dirFromAngles(by, bp, new THREE.Vector3());
@@ -779,7 +1208,7 @@ class Actor {
       let sx, sy;
       if (i === 0) {
         const a1 = Math.random() * Math.PI * 2, r1 = Math.random() * inacc;
-        const a2 = Math.random() * Math.PI * 2, r2 = Math.random() * ((def.spread / 1000) * bMul);
+        const a2 = Math.random() * Math.PI * 2, r2 = Math.random() * spreadBase;
         sx = Math.cos(a1) * r1 + Math.cos(a2) * r2; sy = Math.sin(a1) * r1 + Math.sin(a2) * r2;
       } else {
         const ang = (i - 1) / (pellets - 1) * Math.PI * 2 + rand(-0.25, 0.25);
@@ -792,25 +1221,26 @@ class Actor {
       dirs.push(d.clone());
     }
     this.recoilIdx += 1;
-    this.fireInacc = Math.min(this.fireInacc + def.inaccFire * (this.scoped && def.scopedRecoilMult ? def.scopedRecoilMult : 1), def.inaccFire * 12);
-    this.punchP += def.viewKick[0] * rand(0.9, 1.15) * recMul;
-    const kickYaw = rand(-1, 1) * def.viewKick[1] * recMul;
+    this.fireInacc = Math.min(this.fireInacc + def.inaccFire * recMul, def.inaccFire * 12);
+    const vkMul = recMul * (isFan ? 1.25 : 1);
+    this.punchP += def.viewKick[0] * rand(0.9, 1.15) * vkMul;
+    const kickYaw = rand(-1, 1) * def.viewKick[1] * vkMul;
     this.punchY += kickYaw;
-    this.punchR += (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * 0.45 * recMul);
+    this.punchR += (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * 0.45 * vkMul);
     const wasScoped = this.scoped;
-    // 仅拉栓狙击枪开火后退镜回栓；AUG / SG 553 光学镜步枪保持开镜连射
-    if (def.scope && def.type === 'sniper' && this.scoped) { this.rezoom = this.scoped; this.scoped = 0; }
+    // 仅拉栓狙击枪开火后退镜回栓；SCAR-20 连狙及 AUG/SG553/P90/Vector 保持开镜连射
+    if (def.scope && def.type === 'sniper' && !def.autoSniper && this.scoped) { this.rezoom = this.scoped; this.scoped = 0; }
     if (g.net && g.net.host) {
       g.net.emit(dirs.length > 1
         ? { t: 'shot', a: this.id, o: _anv(eye), ds: dirs.map(_anv), w: def.id }
         : { t: 'shot', a: this.id, o: _anv(eye), d: _anv(dirs[0]), w: def.id });
     }
-    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, pelletIdx: i }); };
+    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, pelletIdx: i, fan: isFan }); };
     if (this.remote && g.net) g.net.rewind(this, shootAll);
     else shootAll();
     if (this.isPlayer && typeof HUD !== 'undefined' && HUD.flushHitmarker) HUD.flushHitmarker();
     g.weaponFired(this, def);
-    this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0 });
+    this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0, hand: def.dualWield ? this.dualHand : 0, fan: isFan });
   }
 
   startReload() {
@@ -891,25 +1321,75 @@ class Actor {
   }
 
   updateKnife(wantInspect) {
-    const c = this.cmd, now = this.game.time;
-    if (this.defusing || this.planting) return;
-    if (wantInspect && now >= this.nextFire) { this.events.push({ t: 'inspect' }); }
+    const c = this.cmd, now = this.game.time, def = this.def;
+    if (this.defusing || this.planting) { this._knifeBuf = 0; return; }
+    if (c.attackPressed) { this._knifeBuf = 1; this._knifeBufUntil = now + 0.095; }
+    else if (c.attack2Pressed) { this._knifeBuf = 2; this._knifeBufUntil = now + 0.095; }
+    if (this._knifeBuf && now > this._knifeBufUntil) this._knifeBuf = 0;
+    if (wantInspect && now >= this.nextFire) { this.events.push({ t: 'inspect', id: def.id }); }
     if (now < this.nextFire || this.game.noFire) return;
-    if (c.attack) {
-      const combo = now - this.lastShot < 0.8;
+    const slashCyc = def.slashCycle || 0.40;
+    const stabCyc = def.stabCycle || 0.95;
+    if (c.attack || this._knifeBuf === 1) {
+      this._knifeBuf = 0;
+      const combo = now - this.lastShot < 0.95;
       this.knifeAttack(false, combo);
-      this.nextFire = now + (combo ? 0.5 : 0.4);
-    } else if (c.attack2) { this.knifeAttack(true, false); this.nextFire = now + 1.0; }
+      this.nextFire = now + (combo ? slashCyc * 1.08 : slashCyc);
+    } else if (c.attack2 || this._knifeBuf === 2) {
+      this._knifeBuf = 0;
+      this.knifeAttack(true, false);
+      this.nextFire = now + stabCyc;
+    }
   }
   knifeAttack(heavy, combo) {
-    const g = this.game;
+    const g = this.game, def = this.def, id = def.id;
     this.spawnProtect = 0;
     this.lastShot = g.time;
     this.knifeCombo = combo ? this.knifeCombo + 1 : 0;
-    this.events.push({ t: heavy ? 'stab' : 'slash', n: this.knifeCombo });
-    this.sound('knife_swing', 0.5, 0.6);
+    const sd = (this.knifeCombo % 2) ? -1 : 1;
+    this.events.push({ t: heavy ? 'stab' : 'slash', n: this.knifeCombo, id });
+
+    // 第三人称同步全身挥砍/突刺计时
+    this.meleeAnimT = 0.001;
+    this.meleeAnimType = heavy ? 'stab' : 'slash';
+    this.meleeAnimSide = sd;
+    this.meleeAnimDur = id === 'katana' ? (heavy ? 0.82 : 0.45)
+      : id === 'tomahawk' ? (heavy ? 0.88 : 0.48)
+        : id === 'zombie_claws' ? (heavy ? 0.58 : 0.38)
+          : id === 'm9' ? (heavy ? 0.82 : 0.43)
+            : id === 'butterfly' ? (heavy ? 0.80 : 0.42)
+              : (heavy ? 0.78 : 0.40);
+
+    // 挥刀瞬间赋予自然随动微晃（轻击利落甩腕、重击沉肩下压）
+    if (heavy) {
+      this.punchP += id === 'tomahawk' ? -0.95 : -0.45;
+      this.punchY += id === 'karambit' ? -0.65 : 0.25;
+      this.punchR += id === 'tomahawk' ? -0.55 : 0.65;
+    } else {
+      const wScale = id === 'katana' || id === 'tomahawk' ? 1.25 : 1.0;
+      this.punchP -= 0.22 * wScale;
+      this.punchY += sd * 0.48 * wScale;
+      this.punchR -= sd * 0.62 * wScale;
+    }
+
+    const hasSnd = typeof Sound !== 'undefined' && Sound && Sound.has;
+    const swingSnd = (id === 'katana' && hasSnd && Sound.has('katana_slash')) ? 'katana_slash'
+      : (id === 'tomahawk' && hasSnd && Sound.has('tomahawk_chop')) ? 'tomahawk_chop'
+        : (id === 'zombie_claws' && hasSnd && Sound.has('zombie_claw')) ? 'zombie_claw'
+          : (heavy && hasSnd && Sound.has('knife_heavy_swing')) ? 'knife_heavy_swing'
+            : 'knife_swing';
+    const swingVol = heavy ? 0.66 : 0.54;
+    const swingRate = id === 'katana' ? (heavy ? 0.88 : rand(0.96, 1.10))
+      : id === 'tomahawk' ? (heavy ? 0.84 : rand(0.98, 1.08))
+        : id === 'zombie_claws' ? (heavy ? 0.90 : rand(0.96, 1.08))
+          : (heavy ? rand(0.94, 1.02) : rand(0.96, 1.12));
+    this.sound(swingSnd, swingVol, heavy ? 0.72 : 0.62, swingRate);
+
     const tok = ++this._knifeTok;
-    const delay = heavy ? 0.18 : 0.08;
+    // 命中帧与第一人称折斩过准星时刻精确对齐
+    const delay = heavy
+      ? (id === 'tomahawk' ? 0.26 : id === 'katana' ? 0.20 : id === 'zombie_claws' ? 0.15 : 0.21)
+      : (id === 'tomahawk' ? 0.125 : id === 'katana' ? 0.115 : id === 'm9' ? 0.105 : id === 'zombie_claws' ? 0.09 : 0.095);
     g.later(delay, () => {
       if (!this.alive || this._knifeTok !== tok || this.slot !== 'knife' || this.defusing || this.planting) return;
       const doHit = () => g.knifeHit(this, heavy, combo);
@@ -968,6 +1448,7 @@ class Actor {
       g.mode.lastNade = { id, pos: src.clone(), vel: vel.clone(), strength: this.throwStrength };
     } else {
       this.inv.nades[id] = Math.max(0, this.inv.nades[id] - 1);
+      if (typeof FunModes !== 'undefined' && FunModes.onNadeThrown) FunModes.onNadeThrown(g, this, id);
     }
     const tok = ++this._throwTok;
     const expectedSlot = this.slot;

@@ -1078,6 +1078,96 @@ const Tex = (() => {
         }
       }
     }, true);
+    // 真实近战墙面刀痕贴花（锐利狭长劈痕 + 边缘削口反光，支持按挥砍角度旋转贴合）
+    S.slashMark = canvasTex(128, (g, s) => {
+      g.clearRect(0, 0, s, s);
+      // 柔和表层擦痕晕影
+      g.save();
+      g.translate(64, 64);
+      const halo = g.createLinearGradient(-56, 0, 56, 0);
+      halo.addColorStop(0, 'rgba(32,28,24,0)');
+      halo.addColorStop(0.25, 'rgba(32,28,24,0.46)');
+      halo.addColorStop(0.5, 'rgba(18,16,14,0.72)');
+      halo.addColorStop(0.75, 'rgba(32,28,24,0.46)');
+      halo.addColorStop(1, 'rgba(32,28,24,0)');
+      g.fillStyle = halo;
+      g.beginPath();
+      g.moveTo(-58, 0);
+      g.quadraticCurveTo(0, -10.5, 58, 0);
+      g.quadraticCurveTo(0, 10.5, -58, 0);
+      g.closePath();
+      g.fill();
+
+      // 边缘微亮刮削反光棱
+      const rim = g.createLinearGradient(-50, 0, 50, 0);
+      rim.addColorStop(0, 'rgba(215,210,202,0)');
+      rim.addColorStop(0.3, 'rgba(220,214,206,0.42)');
+      rim.addColorStop(0.5, 'rgba(240,235,226,0.58)');
+      rim.addColorStop(0.7, 'rgba(220,214,206,0.40)');
+      rim.addColorStop(1, 'rgba(215,210,202,0)');
+      g.strokeStyle = rim;
+      g.lineWidth = 2.0;
+      g.beginPath();
+      g.moveTo(-48, -3.2);
+      g.quadraticCurveTo(0, -6.2, 48, -2.6);
+      g.stroke();
+
+      // 中心深邃裂口主刀锋痕
+      const core = g.createLinearGradient(-54, 0, 54, 0);
+      core.addColorStop(0, 'rgba(6,5,5,0)');
+      core.addColorStop(0.18, 'rgba(6,5,5,0.92)');
+      core.addColorStop(0.5, 'rgba(2,2,2,0.98)');
+      core.addColorStop(0.82, 'rgba(6,5,5,0.90)');
+      core.addColorStop(1, 'rgba(6,5,5,0)');
+      g.fillStyle = core;
+      g.beginPath();
+      g.moveTo(-54, 0);
+      g.quadraticCurveTo(0, -4.4, 54, 0);
+      g.quadraticCurveTo(0, 4.4, -54, 0);
+      g.closePath();
+      g.fill();
+
+      // 几道伴随细微崩口划丝
+      g.strokeStyle = 'rgba(18,16,14,0.65)';
+      g.lineWidth = 1.1;
+      for (let i = 0; i < 6; i++) {
+        const sx = -32 + i * 13 + (hash2(i, 1, 3411) - 0.5) * 6;
+        const sy = (hash2(i, 2, 3411) - 0.5) * 5;
+        const ex = sx + (hash2(i, 3, 3411) - 0.5) * 14;
+        const ey = sy + (sy >= 0 ? 1 : -1) * (4 + hash2(i, 4, 3411) * 7);
+        g.beginPath(); g.moveTo(sx, sy); g.lineTo(ex, ey); g.stroke();
+      }
+      g.restore();
+    }, true);
+
+    // 第一人称挥砍破风弧光贴图（新月形柔和渐变，四边全透明零裁剪感）
+    S.slashArc = canvasTex(128, (g, s) => {
+      g.clearRect(0, 0, s, s);
+      const id = g.createImageData(s, s);
+      for (let y = 0; y < s; y++) {
+        const v = y / (s - 1); // 0=前刃缘, 1=后拖尾
+        for (let x = 0; x < s; x++) {
+          const u = x / (s - 1); // 0..1 沿挥砍弧长度
+          // 沿弧长两头自然尖收，中后段略饱满模拟挥刀加速感
+          const along = Math.sin(Math.PI * Math.pow(u, 0.85));
+          const lenMask = smoothstep(0.02, 0.22, u) * smoothstep(0.02, 0.26, 1 - u);
+          // 垂向：靠近刃锋(v≈0.18)最锐利，向后(v->1)平滑拉出柔雾风拖
+          const lead = Math.exp(-Math.pow((v - 0.16) / 0.11, 2));
+          const wake = v > 0.16 ? Math.exp(-Math.pow((v - 0.16) / 0.44, 1.6)) * 0.58 : 0;
+          const edgeFade = smoothstep(0.0, 0.10, v) * smoothstep(0.0, 0.22, 1 - v);
+          const streak = 0.84 + 0.16 * Math.sin(v * 34 + u * 6);
+          const alpha = clamp((lead + wake) * along * lenMask * edgeFade * streak, 0, 1);
+          const k = (y * s + x) * 4;
+          const core = clamp(lead * 1.15, 0, 1);
+          id.data[k] = Math.round(lerp(185, 255, core));
+          id.data[k + 1] = Math.round(lerp(215, 255, core));
+          id.data[k + 2] = Math.round(lerp(245, 255, core));
+          id.data[k + 3] = Math.round(alpha * 255);
+        }
+      }
+      g.putImageData(id, 0, 0);
+    }, true);
+
     // A / B 包点喷漆
     S.siteA = paintLetter('A'); S.siteB = paintLetter('B');
     return S;
@@ -1275,6 +1365,7 @@ const Tex = (() => {
       if (api.sprites) for (const k in api.sprites) if (api.sprites[k]) api.sprites[k].anisotropy = anisotropy;
     },
     get aniso() { return anisotropy; },
+    makeSprites: sprites,
     hash2, vnoise, fbm,
   };
   return api;

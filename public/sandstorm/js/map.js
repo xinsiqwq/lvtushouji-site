@@ -20,6 +20,9 @@ const MapGen = (() => {
     sand: 4, snow: 4, ice: 4, asphalt: 4, mars_sand: 4, mars_rock: 4, mars_panel: 4, ship_deck: 4, ship_floor: 4,
     sandstone: 4, plaster: 4, concrete: 4, tile: 4, metal: 3, beam: 2.5, trim: 2,
     sack: 1.2, paint: 2, glass: 2, darkmetal: 2, rubber: 2, cloth: 2, lamp: 1,
+    wet_asphalt: 4, obsidian: 3.5, cyber_panel: 3, lab_floor: 2.2, lab_wall: 3.5, acid: 3,
+    orbital_deck: 3.0, orbital_wall: 4.0,
+    neon_cyan: 2, neon_magenta: 2, neon_amber: 2, neon_lime: 2, neon_crimson: 2, neon_gold: 2,
   };
   const FACEUV = { crate: true, door: true };
   const PHYS_MAT = {
@@ -27,7 +30,10 @@ const MapGen = (() => {
     mars_sand: 'mars_sand', mars_rock: 'mars_rock', mars_panel: 'mars_panel', ship_deck: 'ship_deck', ship_floor: 'ship_deck',
     sandstone: 'stone', plaster: 'plaster', concrete: 'concrete', tile: 'tile',
     crate: 'wood', metal: 'metal', door: 'wood', beam: 'wood', trim: 'stone',
-    sack: 'sand', paint: 'metal', darkmetal: 'metal', glass: 'metal', rubber: 'wood', cloth: 'wood',
+    sack: 'sand', paint: 'metal', darkmetal: 'metal', glass: 'glass', rubber: 'wood', cloth: 'wood',
+    wet_asphalt: 'asphalt', obsidian: 'obsidian', cyber_panel: 'metal', lab_floor: 'tile', lab_wall: 'concrete', acid: 'acid',
+    orbital_deck: 'metal', orbital_wall: 'obsidian',
+    neon_cyan: 'neon', neon_magenta: 'neon', neon_amber: 'neon', neon_lime: 'neon', neon_crimson: 'neon', neon_gold: 'neon',
   };
 
   const DUST_STYLES = [
@@ -157,9 +163,22 @@ const MapGen = (() => {
   ];
   const MAP_BY_ID = Object.fromEntries(MAPS.map((m) => [m.id, m]));
   // 支持 MapGen.MAPS[id] 按 ID 索引同时保持 Array 迭代纯净
-  for (const m of MAPS) Object.defineProperty(MAPS, m.id, { value: m, enumerable: false });
+  for (const m of MAPS) Object.defineProperty(MAPS, m.id, { value: m, enumerable: false, configurable: true });
+  const CUSTOM_BUILDERS = Object.create(null);
+
+  function registerMap(meta, builderFn) {
+    if (!meta || !meta.id || typeof builderFn !== 'function') return;
+    const idx = MAPS.findIndex((m) => m.id === meta.id);
+    if (idx >= 0) MAPS[idx] = meta;
+    else MAPS.push(meta);
+    MAP_BY_ID[meta.id] = meta;
+    Object.defineProperty(MAPS, meta.id, { value: meta, enumerable: false, configurable: true });
+    CUSTOM_BUILDERS[meta.id] = builderFn;
+  }
 
   const activeWaterMats = new Set();
+  const activeAnimators = new Set();
+  let _animClock = 0;
   function createWaterMaterial(meta, waterTex) {
     const L = meta.lighting;
     const isHarbor = meta.id === 'harbor';
@@ -256,9 +275,17 @@ const MapGen = (() => {
     return mat;
   }
   function updateWater(dt) {
-    if (!Number.isFinite(dt) || dt <= 0 || !activeWaterMats.size) return;
-    for (const m of activeWaterMats) {
-      if (m && m.uniforms && m.uniforms.uTime) m.uniforms.uTime.value += dt;
+    if (!Number.isFinite(dt) || dt <= 0) return;
+    _animClock += dt;
+    if (activeWaterMats.size) {
+      for (const m of activeWaterMats) {
+        if (m && m.uniforms && m.uniforms.uTime) m.uniforms.uTime.value += dt;
+      }
+    }
+    if (activeAnimators.size) {
+      for (const fn of activeAnimators) {
+        try { fn(dt, _animClock); } catch (e) { /* keep frame loop safe */ }
+      }
     }
   }
 
@@ -287,19 +314,30 @@ reflectedLight.directDiffuse *= dirAO;`);
   }
 
   function build(mapId, world, scene, progress) {
-    // 兼容旧的 3 参签名 build(world, scene, progress)
+    // 兼容旧的 3/4 参签名 build(world, scene, progress, mapId)
     if (typeof mapId !== 'string') {
+      const maybeId = typeof progress === 'string' ? progress : 'dust';
       progress = scene;
       scene = world;
       world = mapId;
-      mapId = 'dust';
+      mapId = maybeId;
     }
     const meta = MAP_BY_ID[mapId] || MAPS[0];
     mapId = meta.id;
 
     const T = Tex.sets, SP = Tex.sprites;
     const ownedMats = [];
+    const ownedAnimators = [];
+    const ownedTextures = [];
     const trackMat = (m) => { ownedMats.push(m); return m; };
+    const trackTex = (tx) => { if (tx) ownedTextures.push(tx); return tx; };
+    const addAnimator = (fn) => {
+      if (typeof fn !== 'function') return;
+      ownedAnimators.push(fn);
+      activeAnimators.add(fn);
+    };
+    const extraGroup = new THREE.Group();
+    extraGroup.name = 'v5_interactive';
 
     // ---------------- 材质（按地图实际使用惰性构建，避免生成无关地形贴图） ----------------
     const M_STORE = {};
@@ -334,6 +372,14 @@ reflectedLight.directDiffuse *= dirAO;`);
       beam: () => std(T.beam),
       trim: () => std(T.trim),
       sack: () => std(T.sackcloth),
+      wet_asphalt: () => std(T.asphalt || T.concrete, { color: 0x3b4556, roughness: 0.16, metalness: 0.28, envMapIntensity: 1.9 }),
+      obsidian: () => std(T.concrete, { color: 0x2a2d3a, roughness: 0.34, metalness: 0.42, envMapIntensity: 1.35 }),
+      cyber_panel: () => std(T.metal, { color: 0x3c4b5f, roughness: 0.42, metalness: 0.52, envMapIntensity: 1.05 }),
+      orbital_deck: () => std(T.concrete, { color: 0x273244, roughness: 0.66, metalness: 0.26, envMapIntensity: 0.52, shadowSide: THREE.BackSide }),
+      orbital_wall: () => std(T.concrete, { color: 0x1b2230, roughness: 0.72, metalness: 0.30, envMapIntensity: 0.45, shadowSide: THREE.BackSide }),
+      lab_floor: () => std(T.tile || T.concrete, { color: 0x455866, roughness: 0.48, metalness: 0.24, envMapIntensity: 0.85 }),
+      lab_wall: () => std(T.concrete, { color: 0x2e3d49, roughness: 0.66, metalness: 0.22, envMapIntensity: 0.65 }),
+      acid: () => trackMat(new THREE.MeshStandardMaterial({ color: 0x0c3c2e, emissive: 0x16e088, emissiveIntensity: 1.85, roughness: 0.16, metalness: 0.1, vertexColors: true })),
     };
     const getMat = (k) => {
       if (M_STORE[k]) return M_STORE[k];
@@ -362,9 +408,17 @@ reflectedLight.directDiffuse *= dirAO;`);
     M.cloth = plain({ color: 0xffffff, roughness: 0.95, side: THREE.DoubleSide });
     M.lamp = plain({
       color: 0x111111,
-      emissive: mapId === 'mars' ? 0x8ce8ff : mapId === 'frost' ? 0x9edbff : mapId === 'ship' ? 0xe8f6ff : mapId === 'harbor' ? 0xff9b48 : 0xffd49a,
+      emissive: mapId === 'mars' ? 0x8ce8ff : mapId === 'frost' ? 0x9edbff : mapId === 'ship' ? 0xe8f6ff : mapId === 'harbor' ? 0xff9b48 : mapId === 'skyline' ? 0x36e6ff : mapId === 'biolab' ? 0x26f5d0 : mapId === 'orbital' ? 0x9b7bff : mapId === 'citadel' ? 0xffb84d : 0xffd49a,
       emissiveIntensity: 5,
     });
+    const neonMat = (r, g, b) => trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(r, g, b) }));
+    // 霓虹边条严格控制在 HDR Bloom 阈值(1.38)之下，呈现鲜明赛博色泽同时彻底杜绝移动时细边泛光频闪
+    M.neon_cyan = neonMat(0.24, 1.12, 1.32);
+    M.neon_magenta = neonMat(1.28, 0.24, 1.06);
+    M.neon_amber = neonMat(1.32, 0.86, 0.22);
+    M.neon_lime = neonMat(0.28, 1.28, 0.62);
+    M.neon_crimson = neonMat(1.32, 0.22, 0.34);
+    M.neon_gold = neonMat(1.34, 1.06, 0.30);
 
     // ---------------- 公共建造原语 ----------------
     const solidG = new Uint8Array(N * N).fill(1);
@@ -451,33 +505,35 @@ reflectedLight.directDiffuse *= dirAO;`);
       addContainerRim(x0, z0, x1, z1, h, tint, [0.82, 0.82, 0.84]);
       lamp((x0 + x1) * 0.5, h - 0.53, (z0 + z1) * 0.5);
     };
-    const ramp = (x0, z0, x1, z1, y0, y1, axis, rising, mat = 'concrete') => {
-      const steps = Math.ceil((y1 - y0) / 0.1);
+    const ramp = (x0, z0, x1, z1, y0, y1, axis, rising, mat = 'concrete', yBase) => {
+      const steps = Math.max(2, Math.ceil(Math.abs(y1 - y0) / 0.1));
+      const base = yBase != null ? yBase : Math.min(0, y0, y1);
       for (let i = 0; i < steps; i++) {
         const top = y0 + (i + 0.5) / steps * (y1 - y0);
         if (axis === 'x') {
           const a = rising > 0 ? x0 + (x1 - x0) * i / steps : x1 - (x1 - x0) * i / steps;
           const b2 = rising > 0 ? x0 + (x1 - x0) * (i + 1) / steps : x1 - (x1 - x0) * (i + 1) / steps;
-          solid(a, 0, z0, b2, top, z1, mat, { ramp: true, noVis: true });
+          solid(a, base, z0, b2, top, z1, mat, { ramp: true, noVis: true });
         } else {
           const a = rising > 0 ? z0 + (z1 - z0) * i / steps : z1 - (z1 - z0) * i / steps;
           const b2 = rising > 0 ? z0 + (z1 - z0) * (i + 1) / steps : z1 - (z1 - z0) * (i + 1) / steps;
-          solid(x0, 0, a, x1, top, b2, mat, { ramp: true, noVis: true });
+          solid(x0, base, a, x1, top, b2, mat, { ramp: true, noVis: true });
         }
       }
-      props.ramps.push({ x0, z0, x1, z1, y0, y1, axis, rising, mat });
+      props.ramps.push({ x0, z0, x1, z1, y0, y1, axis, rising, mat, yBase: base });
     };
-    const stairs = (x0, z0, x1, z1, y0, y1, axis, rising, n, mat = 'trim') => {
+    const stairs = (x0, z0, x1, z1, y0, y1, axis, rising, n, mat = 'trim', yBase) => {
+      const base = yBase != null ? yBase : Math.min(0, y0, y1);
       for (let i = 0; i < n; i++) {
         const top = y0 + (i + 1) / n * (y1 - y0);
         if (axis === 'x') {
           const a = rising > 0 ? x0 + (x1 - x0) * i / n : x1 - (x1 - x0) * (i + 1) / n;
           const b2 = rising > 0 ? x0 + (x1 - x0) * (i + 1) / n : x1 - (x1 - x0) * i / n;
-          solid(a, 0, z0, b2, top, z1, mat, { tint: [0.95, 0.9, 0.84] });
+          solid(a, base, z0, b2, top, z1, mat, { tint: [0.95, 0.9, 0.84] });
         } else {
           const a = rising > 0 ? z0 + (z1 - z0) * i / n : z1 - (z1 - z0) * (i + 1) / n;
           const b2 = rising > 0 ? z0 + (z1 - z0) * (i + 1) / n : z1 - (z1 - z0) * i / n;
-          solid(x0, 0, a, x1, top, b2, mat, { tint: [0.95, 0.9, 0.84] });
+          solid(x0, base, a, x1, top, b2, mat, { tint: [0.95, 0.9, 0.84] });
         }
       }
     };
@@ -491,6 +547,1235 @@ reflectedLight.directDiffuse *= dirAO;`);
     const V = (x, y, z) => new THREE.Vector3(x, y, z);
     const hold = (x, y, z, lx, ly, lz) => ({ pos: V(x, y, z), look: V(lx, ly + 1.5, lz) });
 
+    // ---------------- v5.0 立体机关与场景特效建造原语 ----------------
+    const surfPrism = (def) => {
+      const sf = world.addSurfPrism(def);
+      if (!sf) return null;
+      const bodyPos = [], bodyNrm = [], bodyUv = [];
+      const slopePos = [], slopeNrm = [], slopeUv = [];
+      for (const tri of sf.tris) {
+        const dstP = tri.isSlope ? slopePos : bodyPos;
+        const dstN = tri.isSlope ? slopeNrm : bodyNrm;
+        const dstU = tri.isSlope ? slopeUv : bodyUv;
+        const alongZ = Math.abs(tri.nx) >= Math.abs(tri.nz);
+        for (const p of [tri.v0, tri.v1, tri.v2]) {
+          dstP.push(p[0], p[1], p[2]);
+          dstN.push(tri.nx, tri.ny, tri.nz);
+          dstU.push(alongZ ? p[2] * 0.25 : p[0] * 0.25, p[1] * 0.35);
+        }
+      }
+      if (bodyPos.length) {
+        const bg = new THREE.BufferGeometry();
+        bg.setAttribute('position', new THREE.Float32BufferAttribute(bodyPos, 3));
+        bg.setAttribute('normal', new THREE.Float32BufferAttribute(bodyNrm, 3));
+        bg.setAttribute('uv', new THREE.Float32BufferAttribute(bodyUv, 2));
+        const bm = trackMat(new THREE.MeshStandardMaterial({
+          color: 0x1e2536, roughness: 0.32, metalness: 0.68, envMapIntensity: 1.3,
+          side: sf.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+        }));
+        const mesh = new THREE.Mesh(bg, bm);
+        mesh.receiveShadow = true; mesh.castShadow = true;
+        extraGroup.add(mesh);
+      }
+      if (slopePos.length) {
+        const sg = new THREE.BufferGeometry();
+        sg.setAttribute('position', new THREE.Float32BufferAttribute(slopePos, 3));
+        sg.setAttribute('normal', new THREE.Float32BufferAttribute(slopeNrm, 3));
+        sg.setAttribute('uv', new THREE.Float32BufferAttribute(slopeUv, 2));
+        const neonCol = new THREE.Color(def.emissive || 0x22e8ff);
+        const surfShader = trackMat(new THREE.ShaderMaterial({
+          uniforms: {
+            uTime: { value: 0 },
+            uAccent: { value: neonCol },
+            uBase: { value: new THREE.Color(def.color || 0x162235) },
+          },
+          vertexShader: `
+            varying vec2 vUv;
+            varying vec3 vNrm;
+            void main() {
+              vUv = uv;
+              vNrm = normalize(normalMatrix * normal);
+              gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }`,
+          fragmentShader: `
+            uniform float uTime;
+            uniform vec3 uAccent, uBase;
+            varying vec2 vUv;
+            varying vec3 vNrm;
+            void main() {
+              float chev = fract(vUv.x * 1.2 - uTime * 1.15 - abs(fract(vUv.y * 0.85) - 0.5) * 1.4);
+              float stripe = smoothstep(0.82, 0.94, chev) * (1.0 - smoothstep(0.95, 1.0, chev));
+              float edgeY = smoothstep(0.08, 0.0, fract(vUv.y)) + smoothstep(0.92, 1.0, fract(vUv.y));
+              float shade = 0.62 + 0.38 * clamp(vNrm.y * 0.6 + 0.5, 0.0, 1.0);
+              vec3 col = uBase * shade + uAccent * (stripe * 1.45 + edgeY * 0.55 + 0.14);
+              gl_FragColor = vec4(col, 1.0);
+            }`,
+          side: sf.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+        }));
+        addAnimator((dt) => { surfShader.uniforms.uTime.value += dt; });
+        const sm = new THREE.Mesh(sg, surfShader);
+        sm.receiveShadow = true;
+        extraGroup.add(sm);
+      }
+      // 霓虹脊线/边缘发光导轨（防泛光频闪）
+      const railCol = new THREE.Color(def.emissive || 0x28f0ff).multiplyScalar(1.24);
+      const railMat = trackMat(new THREE.MeshBasicMaterial({ color: railCol }));
+      const sx = sf.maxX - sf.minX, sz = sf.maxZ - sf.minZ;
+      if (def.min && def.max) {
+        const alongZ = (def.slopeAxis !== 'z');
+        const ridgeX = (sf.minX + sf.maxX) * 0.5;
+        const ridgeZ = (sf.minZ + sf.maxZ) * 0.5;
+        if (alongZ) {
+          const rg = new THREE.BoxGeometry(0.11, 0.11, Math.max(0.2, sz));
+          const m = new THREE.Mesh(rg, railMat);
+          m.position.set(def.wedge === 'single' ? (def.slopeDir < 0 ? sf.minX : sf.maxX) : ridgeX, sf.maxY + 0.02, ridgeZ);
+          extraGroup.add(m);
+          for (const ex of [sf.minX, sf.maxX]) {
+            if (def.wedge === 'single' && ((def.slopeDir < 0 && ex === sf.minX) || (def.slopeDir >= 0 && ex === sf.maxX))) continue;
+            const bm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, Math.max(0.2, sz)), railMat);
+            bm.position.set(ex, sf.minY + 0.04, ridgeZ);
+            extraGroup.add(bm);
+          }
+        } else {
+          const rg = new THREE.BoxGeometry(Math.max(0.2, sx), 0.11, 0.11);
+          const m = new THREE.Mesh(rg, railMat);
+          m.position.set(ridgeX, sf.maxY + 0.02, def.wedge === 'single' ? (def.slopeDir < 0 ? sf.minZ : sf.maxZ) : ridgeZ);
+          extraGroup.add(m);
+          for (const ez of [sf.minZ, sf.maxZ]) {
+            if (def.wedge === 'single' && ((def.slopeDir < 0 && ez === sf.minZ) || (def.slopeDir >= 0 && ez === sf.maxZ))) continue;
+            const bm = new THREE.Mesh(new THREE.BoxGeometry(Math.max(0.2, sx), 0.08, 0.08), railMat);
+            bm.position.set(ridgeX, sf.minY + 0.04, ez);
+            extraGroup.add(bm);
+          }
+        }
+      }
+      return sf;
+    };
+
+    const jumpPad = (def) => {
+      const pad = world.addJumpPad(def);
+      if (!pad) return null;
+      const g = new THREE.Group();
+      const w = Math.max(1.2, pad.maxX - pad.minX);
+      const d = Math.max(1.2, pad.maxZ - pad.minZ);
+      const rad = Math.min(w, d) * 0.48;
+      g.position.set(pad.center.x, pad.minY, pad.center.z);
+
+      const baseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1d2430, roughness: 0.35, metalness: 0.78 }));
+      const base = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad * 1.12, 0.16, 8), baseMat);
+      base.position.y = 0.095;
+      base.receiveShadow = true; base.castShadow = true;
+      g.add(base);
+
+      const glowHex = def.color || 0x22f2ff;
+      const coreCol = new THREE.Color(glowHex).multiplyScalar(1.24);
+      const coreMat = trackMat(new THREE.MeshBasicMaterial({ color: coreCol }));
+      const disc = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.72, rad * 0.72, 0.04, 16), coreMat);
+      disc.position.y = 0.185;
+      g.add(disc);
+
+      // 3 层动态上升发光气流光环
+      const rings = [];
+      const ringGeo = new THREE.TorusGeometry(rad * 0.78, 0.036, 8, 24);
+      ringGeo.rotateX(Math.PI / 2);
+      for (let i = 0; i < 3; i++) {
+        const rm = trackMat(new THREE.MeshBasicMaterial({
+          color: coreCol.clone(), transparent: true, opacity: 0.85,
+          blending: THREE.AdditiveBlending, depthWrite: false,
+        }));
+        const ring = new THREE.Mesh(ringGeo, rm);
+        ring.position.y = 0.22 + i * 0.55;
+        g.add(ring);
+        rings.push({ mesh: ring, mat: rm, phase: i / 3 });
+      }
+      addAnimator((_dt, t) => {
+        for (let i = 0; i < rings.length; i++) {
+          const r = rings[i];
+          const p = (t * 0.95 + r.phase) % 1;
+          r.mesh.position.y = 0.22 + p * 1.75;
+          const sc = 0.88 + p * 0.36;
+          r.mesh.scale.set(sc, 1, sc);
+          r.mat.opacity = Math.sin(p * Math.PI) * 0.88;
+        }
+      });
+      extraGroup.add(g);
+      return pad;
+    };
+
+    const ladder = (def) => {
+      const lad = world.addLadder(def);
+      if (!lad) return null;
+      const g = new THREE.Group();
+      const h = Math.max(0.8, lad.topY - lad.bottomY);
+      const span = Math.abs(lad.nx) > Math.abs(lad.nz) ? Math.max(0.65, lad.maxZ - lad.minZ) : Math.max(0.65, lad.maxX - lad.minX);
+      const halfSpan = Math.min(span * 0.42, 0.42);
+      const backOff = -0.18;
+      const rx = lad.cx + lad.nx * backOff, rz = lad.cz + lad.nz * backOff;
+      const tx = -lad.nz, tz = lad.nx;
+
+      const railMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x8ea0b2, roughness: 0.32, metalness: 0.85 }));
+      const rungMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xc8d6e5, roughness: 0.28, metalness: 0.82 }));
+      const markMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.32, 0.92, 0.22) }));
+
+      const railGeo = new THREE.CylinderGeometry(0.032, 0.032, h, 8);
+      for (const s of [-1, 1]) {
+        const rail = new THREE.Mesh(railGeo, railMat);
+        rail.position.set(rx + tx * halfSpan * s, lad.bottomY + h * 0.5, rz + tz * halfSpan * s);
+        rail.castShadow = true;
+        g.add(rail);
+      }
+      const rungGeo = new THREE.CylinderGeometry(0.022, 0.022, halfSpan * 2, 8);
+      const count = Math.max(3, Math.floor(h / 0.34));
+      for (let i = 0; i < count; i++) {
+        const ry = lad.bottomY + 0.22 + (i / Math.max(1, count - 1)) * (h - 0.36);
+        const rung = new THREE.Mesh(rungGeo, rungMat);
+        rung.position.set(rx, ry, rz);
+        if (Math.abs(lad.nx) > Math.abs(lad.nz)) {
+          rung.rotation.set(Math.PI / 2, 0, 0);
+        } else {
+          rung.rotation.set(0, 0, Math.PI / 2);
+        }
+        rung.castShadow = true;
+        g.add(rung);
+      }
+      for (const yy of [lad.bottomY + 0.08, lad.topY - 0.06]) {
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(Math.abs(lad.nx) > 0.5 ? 0.06 : halfSpan * 2.1, 0.06, Math.abs(lad.nx) > 0.5 ? halfSpan * 2.1 : 0.06), markMat);
+        bar.position.set(rx + lad.nx * 0.04, yy, rz + lad.nz * 0.04);
+        g.add(bar);
+      }
+      extraGroup.add(g);
+      return lad;
+    };
+
+    const breakable = (def) => {
+      const br = world.addBreakable(def);
+      if (!br) return null;
+      const sx = Math.max(0.06, br.maxX - br.minX);
+      const sy = Math.max(0.06, br.maxY - br.minY);
+      const sz = Math.max(0.06, br.maxZ - br.minZ);
+      const frameMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x26303c, roughness: 0.4, metalness: 0.78 }));
+
+      const intact = new THREE.Group();
+      intact.position.set(br.center.x, br.center.y, br.center.z);
+      const broken = new THREE.Group();
+      broken.position.set(br.center.x, br.center.y, br.center.z);
+      broken.visible = false;
+
+      if (br.kind === 'glass') {
+        const glassMat = trackMat(new THREE.MeshStandardMaterial({
+          color: 0x8be4ff, emissive: 0x124864, emissiveIntensity: 0.55,
+          transparent: true, opacity: 0.36, roughness: 0.06, metalness: 0.25,
+          depthWrite: false, side: THREE.DoubleSide,
+        }));
+        const pane = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), glassMat);
+        intact.add(pane);
+        const edgeGlow = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.32, 1.05, 1.32) }));
+        const isHoriz = sy <= Math.min(sx, sz) * 0.4;
+        if (isHoriz) {
+          for (const s of [-1, 1]) {
+            const b1 = new THREE.Mesh(new THREE.BoxGeometry(sx, sy + 0.02, 0.08), frameMat);
+            b1.position.z = s * (sz * 0.5 - 0.04); intact.add(b1); broken.add(b1.clone());
+            const b2 = new THREE.Mesh(new THREE.BoxGeometry(0.08, sy + 0.02, sz), frameMat);
+            b2.position.x = s * (sx * 0.5 - 0.04); intact.add(b2); broken.add(b2.clone());
+          }
+          const strip = new THREE.Mesh(new THREE.BoxGeometry(sx * 0.85, 0.02, 0.05), edgeGlow);
+          strip.position.y = sy * 0.5 + 0.005; intact.add(strip);
+        } else {
+          const thinX = sx < sz;
+          const bw = thinX ? sx + 0.03 : 0.07;
+          const bd = thinX ? 0.07 : sz + 0.03;
+          for (const s of [-1, 1]) {
+            const post = new THREE.Mesh(new THREE.BoxGeometry(bw, sy, bd), frameMat);
+            if (thinX) post.position.z = s * (sz * 0.5 - 0.035); else post.position.x = s * (sx * 0.5 - 0.035);
+            intact.add(post); broken.add(post.clone());
+            const bar = new THREE.Mesh(new THREE.BoxGeometry(thinX ? sx + 0.03 : sx, 0.07, thinX ? sz : sz + 0.03), frameMat);
+            bar.position.y = s * (sy * 0.5 - 0.035);
+            intact.add(bar); broken.add(bar.clone());
+          }
+          const midStripe = new THREE.Mesh(new THREE.BoxGeometry(thinX ? sx + 0.02 : sx * 0.88, 0.05, thinX ? sz * 0.88 : sz + 0.02), edgeGlow);
+          intact.add(midStripe);
+        }
+      } else {
+        const slatMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x62707e, roughness: 0.38, metalness: 0.78 }));
+        const thinX = sx < sz;
+        const nSlats = Math.max(4, Math.min(10, Math.round(sy / 0.24)));
+        for (let i = 0; i < nSlats; i++) {
+          const yy = -sy * 0.44 + (i / Math.max(1, nSlats - 1)) * (sy * 0.88);
+          const slat = new THREE.Mesh(
+            new THREE.BoxGeometry(thinX ? Math.max(sx, 0.08) : sx * 0.92, 0.06, thinX ? sz * 0.92 : Math.max(sz, 0.08)),
+            slatMat,
+          );
+          slat.position.y = yy;
+          if (thinX) slat.rotation.z = 0.35; else slat.rotation.x = 0.35;
+          slat.castShadow = true;
+          intact.add(slat);
+        }
+        for (const s of [-1, 1]) {
+          const post = new THREE.Mesh(new THREE.BoxGeometry(thinX ? sx + 0.05 : 0.08, sy, thinX ? 0.08 : sz + 0.05), frameMat);
+          if (thinX) post.position.z = s * (sz * 0.5 - 0.04); else post.position.x = s * (sx * 0.5 - 0.04);
+          intact.add(post); broken.add(post.clone());
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(thinX ? sx + 0.05 : sx, 0.08, thinX ? sz : sz + 0.05), frameMat);
+          bar.position.y = s * (sy * 0.5 - 0.04);
+          intact.add(bar); broken.add(bar.clone());
+        }
+      }
+
+      br.mesh = intact;
+      br.brokenMesh = broken;
+      extraGroup.add(intact);
+      extraGroup.add(broken);
+      return br;
+    };
+
+    const checkpointBeacon = (cp) => {
+      if (!cp || !cp.pos) return;
+      const g = new THREE.Group();
+      const px = cp.pos.x, py = cp.pos.y, pz = cp.pos.z;
+      g.position.set(px, py, pz);
+      g.rotation.y = cp.yaw || 0;
+      const isFin = !!cp.isFinish;
+      const col = isFin ? new THREE.Color(4.2, 3.1, 0.55) : new THREE.Color(0.35, 2.7, 3.8);
+      const bm = trackMat(new THREE.MeshBasicMaterial({ color: col }));
+      const ringM = trackMat(new THREE.MeshBasicMaterial({
+        color: col, transparent: true, opacity: 0.65,
+        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+      }));
+      for (const s of [-1, 1]) {
+        const p = new THREE.Mesh(new THREE.BoxGeometry(0.14, isFin ? 4.2 : 3.2, 0.14), bm);
+        p.position.set(s * (isFin ? 2.4 : 1.7), isFin ? 2.1 : 1.6, 0);
+        g.add(p);
+      }
+      const topBar = new THREE.Mesh(new THREE.BoxGeometry(isFin ? 4.94 : 3.54, 0.14, 0.14), bm);
+      topBar.position.set(0, isFin ? 4.2 : 3.2, 0);
+      g.add(topBar);
+      const padRing = new THREE.Mesh(new THREE.RingGeometry(isFin ? 1.5 : 1.0, isFin ? 1.9 : 1.25, 28), ringM);
+      padRing.rotation.x = -Math.PI / 2;
+      padRing.position.y = 0.04;
+      g.add(padRing);
+      const dia = new THREE.Mesh(new THREE.OctahedronGeometry(isFin ? 0.55 : 0.34, 0), bm);
+      dia.position.y = isFin ? 5.0 : 3.8;
+      g.add(dia);
+      addAnimator((dt, t) => {
+        dia.rotation.y += dt * 1.8;
+        dia.position.y = (isFin ? 5.0 : 3.8) + Math.sin(t * 2.6 + (cp.index || 0)) * 0.22;
+      });
+      extraGroup.add(g);
+    };
+
+    // ---------------- v5.1 动态跑酷机关与视觉引导原语 ----------------
+    const movingPlatform = (def) => {
+      const sz = Array.isArray(def.size) ? def.size : [3.4, 0.5, 3.4];
+      const w = Math.max(0.5, sz[0]), h = Math.max(0.2, sz[1]), d = Math.max(0.5, sz[2]);
+      const accentHex = def.color || 0x22e8ff;
+      const g = new THREE.Group();
+      const bodyMat = trackMat(new THREE.MeshStandardMaterial({
+        color: 0x243144, roughness: 0.52, metalness: 0.42, envMapIntensity: 0.65,
+      }));
+      const deck = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), bodyMat);
+      deck.castShadow = true; deck.receiveShadow = true;
+      g.add(deck);
+
+      const glowCol = new THREE.Color(accentHex).multiplyScalar(1.24);
+      const trimMat = trackMat(new THREE.MeshBasicMaterial({ color: glowCol }));
+      const bar1 = new THREE.Mesh(new THREE.BoxGeometry(w + 0.11, 0.06, 0.05), trimMat);
+      bar1.position.set(0, h * 0.44, d * 0.5 + 0.035);
+      const bar2 = bar1.clone(); bar2.position.z = -(d * 0.5 + 0.035);
+      const bar3 = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.06, d + 0.015), trimMat);
+      bar3.position.set(w * 0.5 + 0.035, h * 0.44, 0);
+      const bar4 = bar3.clone(); bar4.position.x = -(w * 0.5 + 0.035);
+      g.add(bar1, bar2, bar3, bar4);
+
+      // 底部悬浮磁力发光盘
+      const hoverMat = trackMat(new THREE.MeshBasicMaterial({
+        color: glowCol, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false,
+      }));
+      const thrust = new THREE.Mesh(new THREE.CylinderGeometry(Math.min(w, d) * 0.28, Math.min(w, d) * 0.16, 0.14, 12), hoverMat);
+      thrust.position.y = -h * 0.5 - 0.07;
+      g.add(thrust);
+      extraGroup.add(g);
+
+      // 运动轨迹导轨线（清晰指示往返路径）
+      if (def.startPos && def.endPos) {
+        const sp = def.startPos, ep = def.endPos;
+        const dx = ep[0] - sp[0], dy = ep[1] - sp[1], dz = ep[2] - sp[2];
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist > 0.2) {
+          const trackMatRail = trackMat(new THREE.MeshBasicMaterial({
+            color: new THREE.Color(accentHex).multiplyScalar(0.9), transparent: true, opacity: 0.32, depthWrite: false,
+          }));
+          const rail = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, dist, 6), trackMatRail);
+          rail.position.set((sp[0] + ep[0]) * 0.5, (sp[1] + ep[1]) * 0.5 - h * 0.55, (sp[2] + ep[2]) * 0.5);
+          rail.quaternion.setFromUnitVectors(UP, new THREE.Vector3(dx / dist, dy / dist, dz / dist));
+          extraGroup.add(rail);
+        }
+      }
+
+      return world.addMovingPlatform(Object.assign({}, def, { mesh: g }));
+    };
+
+    const crumbleTile = (def) => {
+      const mn = def.min, mx = def.max;
+      const sx = Math.max(0.4, Math.abs(mx[0] - mn[0]));
+      const sy = Math.max(0.14, Math.abs(mx[1] - mn[1]));
+      const sz = Math.max(0.4, Math.abs(mx[2] - mn[2]));
+      const cx = (mn[0] + mx[0]) * 0.5, cy = (mn[1] + mx[1]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
+
+      const intact = new THREE.Group();
+      intact.position.set(cx, cy, cz);
+      const broken = new THREE.Group();
+      broken.position.set(cx, cy, cz);
+      broken.visible = false;
+
+      const paneMat = trackMat(new THREE.MeshStandardMaterial({
+        color: 0x38d8ff, emissive: 0x0c4460, emissiveIntensity: 0.55,
+        transparent: true, opacity: 0.44, roughness: 0.14, metalness: 0.22,
+        depthWrite: false, side: THREE.DoubleSide,
+      }));
+      const pane = new THREE.Mesh(new THREE.BoxGeometry(sx - 0.14, sy * 0.72, sz - 0.14), paneMat);
+      intact.add(pane);
+
+      const frameMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x222c3b, roughness: 0.48, metalness: 0.72 }));
+      const edgeMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.24, 1.08, 1.32) }));
+      for (const s of [-1, 1]) {
+        const f1 = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, 0.08), frameMat);
+        f1.position.z = s * (sz * 0.5 - 0.04); intact.add(f1);
+        const f2 = new THREE.Mesh(new THREE.BoxGeometry(0.08, sy, Math.max(0.1, sz - 0.17)), frameMat);
+        f2.position.x = s * (sx * 0.5 - 0.04); intact.add(f2);
+        const e1 = new THREE.Mesh(new THREE.BoxGeometry(sx - 0.04, 0.035, 0.035), edgeMat);
+        e1.position.set(0, sy * 0.5 + 0.022, s * (sz * 0.5 - 0.04)); intact.add(e1);
+        const e2 = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.035, Math.max(0.1, sz - 0.16)), edgeMat);
+        e2.position.set(s * (sx * 0.5 - 0.04), sy * 0.5 + 0.022, 0); intact.add(e2);
+      }
+      // 碎裂态四角残框（提示重生位置）
+      const ghostFrameMat = trackMat(new THREE.MeshBasicMaterial({
+        color: 0xff9820, transparent: true, opacity: 0.22, depthWrite: false,
+      }));
+      for (const sx2 of [-1, 1]) for (const sz2 of [-1, 1]) {
+        const corner = new THREE.Mesh(new THREE.BoxGeometry(0.24, sy * 0.5, 0.24), ghostFrameMat);
+        corner.position.set(sx2 * (sx * 0.5 - 0.12), 0, sz2 * (sz * 0.5 - 0.12));
+        broken.add(corner);
+      }
+      extraGroup.add(intact);
+      extraGroup.add(broken);
+      return world.addCrumbleTile(Object.assign({}, def, { mesh: intact, brokenMesh: broken, paneMat, edgeMat }));
+    };
+
+    const hazardLaser = (def) => {
+      const p0 = def.p0, p1 = def.p1;
+      const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+      const len = Math.max(0.2, Math.hypot(dx, dy, dz));
+      const rad = def.radius != null ? def.radius : 0.16;
+      const g = new THREE.Group();
+      const dir = new THREE.Vector3(dx / len, dy / len, dz / len);
+      const q = new THREE.Quaternion().setFromUnitVectors(UP, dir);
+
+      const coreMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.65, 0.52, 0.44) }));
+      const haloMat = trackMat(new THREE.MeshBasicMaterial({
+        color: new THREE.Color(4.2, 0.2, 0.35), transparent: true, opacity: 0.52,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      }));
+      const capMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x262c36, roughness: 0.4, metalness: 0.8 }));
+
+      const core = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.34, rad * 0.34, len, 10), coreMat);
+      core.quaternion.copy(q);
+      const halo = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.88, rad * 0.88, len, 12), haloMat);
+      halo.quaternion.copy(q);
+      g.add(core, halo);
+      for (const s of [-0.5, 0.5]) {
+        const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, 0.22, 10), capMat);
+        cap.quaternion.copy(q);
+        cap.position.set(dir.x * len * s, dir.y * len * s, dir.z * len * s);
+        g.add(cap);
+      }
+      extraGroup.add(g);
+
+      // 发射滑轨支柱
+      if (def.moveAxis && def.moveRange > 0.05) {
+        const ax = def.moveAxis;
+        const axLen = Math.hypot(ax[0], ax[1], ax[2]) || 1;
+        const ux = ax[0] / axLen, uy = ax[1] / axLen, uz = ax[2] / axLen;
+        const railGeo = new THREE.CylinderGeometry(0.055, 0.055, def.moveRange * 2 + 0.3, 8);
+        const rq = new THREE.Quaternion().setFromUnitVectors(UP, new THREE.Vector3(ux, uy, uz));
+        for (const ep of [p0, p1]) {
+          const rMesh = new THREE.Mesh(railGeo, capMat);
+          rMesh.position.set(ep[0], ep[1], ep[2]);
+          rMesh.quaternion.copy(rq);
+          extraGroup.add(rMesh);
+        }
+      }
+      return world.addHazardLaser(Object.assign({}, def, { mesh: g }));
+    };
+
+    const stageGate = (opts = {}) => {
+      const pos = opts.pos || [0, 0, 0];
+      const w = opts.width || 4.8;
+      const h = opts.height || 3.8;
+      const colHex = opts.color || 0x22e8ff;
+      const g = new THREE.Group();
+      g.position.set(Array.isArray(pos) ? pos[0] : pos.x, Array.isArray(pos) ? pos[1] : pos.y, Array.isArray(pos) ? pos[2] : pos.z);
+      g.rotation.y = opts.yaw || 0;
+      const archMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1b2433, roughness: 0.55, metalness: 0.62 }));
+      const glowMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(colHex).multiplyScalar(1.24) }));
+      for (const s of [-1, 1]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(0.32, h - 0.02, 0.42), archMat);
+        post.position.set(s * (w * 0.5), h * 0.5 + 0.01, 0);
+        post.castShadow = true;
+        g.add(post);
+        const strip = new THREE.Mesh(new THREE.BoxGeometry(0.06, h * 0.84, 0.46), glowMat);
+        strip.position.set(s * (w * 0.5 - s * 0.195), h * 0.5 + 0.02, 0);
+        g.add(strip);
+      }
+      const beam = new THREE.Mesh(new THREE.BoxGeometry(w + 0.55, 0.34, 0.48), archMat);
+      beam.position.set(0, h + 0.19, 0);
+      g.add(beam);
+      const topGlow = new THREE.Mesh(new THREE.BoxGeometry(w - 0.42, 0.07, 0.50), glowMat);
+      topGlow.position.set(0, h - 0.04, 0);
+      g.add(topGlow);
+      extraGroup.add(g);
+      return g;
+    };
+
+    const speedRing = (opts = {}) => {
+      const pos = opts.pos || [0, 2, 0];
+      const rad = opts.radius || 2.1;
+      const colHex = opts.color || 0x22e8ff;
+      const g = new THREE.Group();
+      g.position.set(Array.isArray(pos) ? pos[0] : pos.x, Array.isArray(pos) ? pos[1] : pos.y, Array.isArray(pos) ? pos[2] : pos.z);
+      g.rotation.set(opts.pitch || 0, opts.yaw || 0, opts.roll || 0);
+      const col = new THREE.Color(colHex).multiplyScalar(1.24);
+      const outerMat = trackMat(new THREE.MeshBasicMaterial({
+        color: col, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false,
+      }));
+      const innerMat = trackMat(new THREE.MeshBasicMaterial({
+        color: col, transparent: true, opacity: 0.35, blending: THREE.AdditiveBlending, depthWrite: false,
+      }));
+      const outer = new THREE.Mesh(new THREE.TorusGeometry(rad, 0.065, 8, 36), outerMat);
+      const inner = new THREE.Mesh(new THREE.TorusGeometry(rad * 0.86, 0.035, 6, 28), innerMat);
+      g.add(outer, inner);
+      addAnimator((dt) => {
+        inner.rotation.z += dt * 1.4;
+        outer.rotation.z -= dt * 0.55;
+      });
+      extraGroup.add(g);
+      return g;
+    };
+
+    const floorChevron = (opts = {}) => {
+      const x = opts.x || 0, y = opts.y || 0, z = opts.z || 0;
+      const w = opts.width || 1.6, l = opts.length || 3.2;
+      const col = new THREE.Color(opts.color || 0x22e8ff);
+      const mat = trackMat(new THREE.ShaderMaterial({
+        uniforms: { uTime: { value: 0 }, uColor: { value: col } },
+        transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: `
+          uniform float uTime;
+          uniform vec3 uColor;
+          varying vec2 vUv;
+          void main() {
+            float cy = fract(vUv.y * 3.0 - uTime * 1.6 + abs(vUv.x - 0.5) * 1.35);
+            float bar = smoothstep(0.66, 0.80, cy) * (1.0 - smoothstep(0.86, 0.96, cy));
+            float edge = smoothstep(0.0, 0.14, vUv.x) * smoothstep(1.0, 0.86, vUv.x);
+            float a = bar * edge * 0.85;
+            if (a < 0.02) discard;
+            gl_FragColor = vec4(uColor * 1.22, a);
+          }`,
+      }));
+      const geo = new THREE.PlaneGeometry(w, l);
+      geo.rotateX(-Math.PI / 2);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(x, y + 0.036, z);
+      mesh.rotation.y = opts.yaw || 0;
+      extraGroup.add(mesh);
+      addAnimator((dt) => { mat.uniforms.uTime.value += dt; });
+      return mesh;
+    };
+
+    // ---------------- v5.2 3D I Wanna 整蛊视觉原语 ----------------
+    const spikeTrap = (def) => {
+      const mn = def.min, mx = def.max;
+      const dirArr = Array.isArray(def.dir) ? def.dir : [0, 1, 0];
+      const dir = new THREE.Vector3(dirArr[0], dirArr[1], dirArr[2]).normalize();
+      const sx = Math.max(Math.abs(dir.x) > 0.5 ? 0.04 : 0.35, Math.abs(mx[0] - mn[0]));
+      const sy = Math.max(Math.abs(dir.y) > 0.5 ? 0.04 : 0.35, Math.abs(mx[1] - mn[1]));
+      const sz = Math.max(Math.abs(dir.z) > 0.5 ? 0.04 : 0.35, Math.abs(mx[2] - mn[2]));
+      const cx = (mn[0] + mx[0]) * 0.5, cy = (mn[1] + mx[1]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
+      const rise = def.rise != null ? def.rise : 0.9;
+
+      // 隐藏式凹槽盖板（轻微沿法向偏移 + polygonOffset，彻底杜绝与地板/墙壁 Z-fighting 闪烁）
+      const padMat = trackMat(new THREE.MeshStandardMaterial({
+        color: 0x201c26, roughness: 0.65, metalness: 0.55,
+        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+      }));
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), padMat);
+      pad.position.set(cx + dir.x * 0.018, cy + dir.y * 0.018, cz + dir.z * 0.018);
+      extraGroup.add(pad);
+
+      // 绯红发光四棱锥尖刺群（自动适配朝上/朝下/水平侧墙 3 轴分布）
+      const spikeGrp = new THREE.Group();
+      spikeGrp.position.set(cx + dir.x * 0.018, cy + dir.y * 0.018, cz + dir.z * 0.018);
+      const spikeMat = trackMat(new THREE.MeshStandardMaterial({
+        color: 0xff2244, emissive: 0xd81032, emissiveIntensity: 1.5, roughness: 0.25, metalness: 0.45,
+      }));
+      const qDir = new THREE.Quaternion().setFromUnitVectors(UP, dir);
+      const isHoriz = Math.abs(dir.y) < 0.5;
+      if (isHoriz) {
+        const spanA = Math.abs(dir.x) > 0.5 ? sz : sx;
+        const spanB = sy;
+        const na = Math.max(1, Math.min(6, Math.round(spanA / 0.55)));
+        const nb = Math.max(1, Math.min(4, Math.round(spanB / 0.55)));
+        const coneR = Math.min(0.22, Math.min(spanA / na, spanB / nb) * 0.45);
+        const coneGeo = new THREE.ConeGeometry(coneR, rise, 4);
+        coneGeo.translate(0, rise * 0.5, 0);
+        coneGeo.applyQuaternion(qDir);
+        for (let ia = 0; ia < na; ia++) {
+          for (let ib = 0; ib < nb; ib++) {
+            const oa = -spanA * 0.5 + (ia + 0.5) * (spanA / na);
+            const ob = -spanB * 0.5 + (ib + 0.5) * (spanB / nb);
+            const m = new THREE.Mesh(coneGeo, spikeMat);
+            if (Math.abs(dir.x) > 0.5) m.position.set(0, ob, oa);
+            else m.position.set(oa, ob, 0);
+            spikeGrp.add(m);
+          }
+        }
+      } else {
+        const nx = Math.max(1, Math.min(6, Math.round(sx / 0.55)));
+        const nz = Math.max(1, Math.min(6, Math.round(sz / 0.55)));
+        const coneR = Math.min(0.24, Math.min(sx / nx, sz / nz) * 0.46);
+        const coneGeo = new THREE.ConeGeometry(coneR, rise, 4);
+        coneGeo.translate(0, rise * 0.5, 0);
+        coneGeo.applyQuaternion(qDir);
+        for (let ix = 0; ix < nx; ix++) {
+          for (let iz = 0; iz < nz; iz++) {
+            const ox = -sx * 0.5 + (ix + 0.5) * (sx / nx);
+            const oz = -sz * 0.5 + (iz + 0.5) * (sz / nz);
+            const m = new THREE.Mesh(coneGeo, spikeMat);
+            m.position.set(ox, 0, oz);
+            spikeGrp.add(m);
+          }
+        }
+      }
+      extraGroup.add(spikeGrp);
+      return world.addSpikeTrap(Object.assign({}, def, { mesh: spikeGrp }));
+    };
+
+    const trollProjectile = (def) => {
+      const kind = def.kind || 'apple';
+      const r = def.radius != null ? def.radius : 0.55;
+      const g = new THREE.Group();
+      if (kind === 'apple') {
+        // 标志性 3D 美味火星红苹果（高光圆润红果 + 棕色果蒂 + 鲜绿嫩叶）
+        const bodyMat = trackMat(new THREE.MeshStandardMaterial({
+          color: 0xe6182c, emissive: 0x52040c, emissiveIntensity: 0.65, roughness: 0.16, metalness: 0.12,
+        }));
+        const body = new THREE.Mesh(new THREE.SphereGeometry(r, 18, 14), bodyMat);
+        body.scale.set(1.04, 0.92, 1.04);
+        const stemMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c3618, roughness: 0.85 }));
+        const stem = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.08, r * 0.11, r * 0.48, 6), stemMat);
+        stem.position.set(0, r * 0.96, 0);
+        stem.rotation.z = -0.18;
+        const leafMat = trackMat(new THREE.MeshStandardMaterial({
+          color: 0x28e058, emissive: 0x0b521e, emissiveIntensity: 0.45, roughness: 0.4, side: THREE.DoubleSide,
+        }));
+        const leaf = new THREE.Mesh(new THREE.SphereGeometry(r * 0.34, 8, 6), leafMat);
+        leaf.scale.set(1.3, 0.25, 0.65);
+        leaf.position.set(r * 0.28, r * 1.04, 0);
+        leaf.rotation.z = 0.42;
+        g.add(body, stem, leaf);
+      } else if (kind === 'saw') {
+        const discMat = trackMat(new THREE.MeshStandardMaterial({
+          color: 0xcbd5e1, emissive: 0x3b0816, emissiveIntensity: 0.4, roughness: 0.25, metalness: 0.88,
+        }));
+        const rimMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.85, 0.22, 0.36) }));
+        const disc = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.84, r * 0.84, 0.09, 20), discMat);
+        const hub = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.28, r * 0.28, 0.14, 12), rimMat);
+        g.add(disc, hub);
+        const toothGeo = new THREE.ConeGeometry(r * 0.18, r * 0.36, 3);
+        toothGeo.rotateZ(-Math.PI / 2);
+        for (let i = 0; i < 12; i++) {
+          const a = (i / 12) * Math.PI * 2;
+          const tooth = new THREE.Mesh(toothGeo, rimMat);
+          tooth.position.set(Math.cos(a) * r * 0.92, 0, Math.sin(a) * r * 0.92);
+          tooth.rotation.y = -a;
+          g.add(tooth);
+        }
+      } else {
+        const bodyMat = trackMat(new THREE.MeshStandardMaterial({
+          color: 0xf4f6fa, emissive: 0x220810, emissiveIntensity: 0.3, roughness: 0.3, metalness: 0.65,
+        }));
+        const noseMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.32, 0.24, 0.28) }));
+        const flameMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.34, 0.85, 0.22) }));
+        const cyl = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.34, r * 0.34, r * 1.6, 12), bodyMat);
+        const nose = new THREE.Mesh(new THREE.ConeGeometry(r * 0.34, r * 0.65, 12), noseMat);
+        nose.position.y = r * 1.12;
+        const tail = new THREE.Mesh(new THREE.ConeGeometry(r * 0.26, r * 0.55, 10), flameMat);
+        tail.rotation.x = Math.PI;
+        tail.position.y = -r * 1.05;
+        g.add(cyl, nose, tail);
+        // 弹头严格朝向速度方向，杜绝竖立横飞穿帮
+        if (Array.isArray(def.vel)) {
+          const vDir = new THREE.Vector3(def.vel[0] || 0, def.vel[1] || 0, def.vel[2] || 0);
+          if (vDir.lengthSq() > 1e-6) {
+            vDir.normalize();
+            g.quaternion.setFromUnitVectors(UP, vDir);
+          }
+        }
+      }
+      extraGroup.add(g);
+      return world.addTrollProjectile(Object.assign({}, def, { mesh: g }));
+    };
+
+    const fakeBlock = (def) => {
+      const mn = def.min, mx = def.max;
+      const sx = Math.max(0.25, Math.abs(mx[0] - mn[0]));
+      const sy = Math.max(0.16, Math.abs(mx[1] - mn[1]));
+      const sz = Math.max(0.25, Math.abs(mx[2] - mn[2]));
+      const cx = (mn[0] + mx[0]) * 0.5, cy = (mn[1] + mx[1]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
+      const kind = def.kind === 'invisible' ? 'invisible' : 'phantom';
+
+      if (kind === 'phantom') {
+        // 幽灵假平台：外观与真平台完全一致，踩上去瞬间穿模变半透
+        const paneMat = trackMat(new THREE.MeshStandardMaterial({
+          color: 0x273244, roughness: 0.64, metalness: 0.28, envMapIntensity: 0.52,
+        }));
+        const g = new THREE.Group();
+        g.position.set(cx, cy, cz);
+        const box = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), paneMat);
+        g.add(box);
+        const trimMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.24, 1.12, 1.32) }));
+        const b1 = new THREE.Mesh(new THREE.BoxGeometry(sx + 0.10, 0.08, 0.05), trimMat);
+        b1.position.set(0, sy * 0.5 - 0.05, sz * 0.5 + 0.038);
+        const b2 = b1.clone(); b2.position.z = -(sz * 0.5 + 0.038);
+        const b3 = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.08, sz + 0.02), trimMat);
+        b3.position.set(sx * 0.5 + 0.038, sy * 0.5 - 0.05, 0);
+        const b4 = b3.clone(); b4.position.x = -(sx * 0.5 + 0.038);
+        g.add(b1, b2, b3, b4);
+        extraGroup.add(g);
+        return world.addFakeBlock(Object.assign({}, def, { kind: 'phantom', mesh: g, paneMat, trimMat }));
+      }
+
+      // 隐形实体砖：初始完全不可见，撞击/踩踏/射击后点亮琥珀色发光线框
+      const paneMat = trackMat(new THREE.MeshBasicMaterial({
+        color: 0xf59e0b, transparent: true, opacity: 0.22, depthWrite: false, side: THREE.DoubleSide,
+      }));
+      const pane = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), paneMat);
+      pane.position.set(cx, cy, cz);
+      pane.visible = false;
+      const wireMat = trackMat(new THREE.LineBasicMaterial({
+        color: 0xffc838, transparent: true, opacity: 0.92,
+      }));
+      const edgeGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(sx, sy, sz));
+      const wireMesh = new THREE.LineSegments(edgeGeo, wireMat);
+      wireMesh.position.set(cx, cy, cz);
+      wireMesh.visible = false;
+      extraGroup.add(pane, wireMesh);
+      return world.addFakeBlock(Object.assign({}, def, { kind: 'invisible', mesh: pane, wireMesh, paneMat, wireMat }));
+    };
+
+    const saveCrystal = (def) => {
+      const p = def.pos || [0, 1, 0];
+      const r = def.radius != null ? def.radius : 0.65;
+      const g = new THREE.Group();
+      g.position.set(p[0], p[1], p[2]);
+      const coreMat = trackMat(new THREE.MeshStandardMaterial({
+        color: 0x22ff88, emissive: 0x0b9944, emissiveIntensity: 1.45, roughness: 0.18, metalness: 0.35,
+      }));
+      const diamond = new THREE.Mesh(new THREE.OctahedronGeometry(r * 0.72, 0), coreMat);
+      diamond.scale.set(0.85, 1.25, 0.85);
+      const ringMat = trackMat(new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.28, 1.28, 0.62), transparent: true, opacity: 0.65, blending: THREE.AdditiveBlending, depthWrite: false,
+      }));
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(r * 0.92, 0.035, 8, 24), ringMat);
+      ring.rotation.x = Math.PI * 0.42;
+      g.add(diamond, ring);
+      extraGroup.add(g);
+      return world.addSaveCrystal(Object.assign({}, def, { mesh: g, coreMat }));
+    };
+
+    const trollSign = (pos, yaw, title, sub, color = '#38e8ff') => {
+      const c = document.createElement('canvas');
+      c.width = 512; c.height = 200;
+      const g2 = c.getContext && c.getContext('2d');
+      if (g2 && typeof g2.fillText === 'function') {
+        g2.fillStyle = 'rgba(10, 14, 24, 0.92)';
+        g2.fillRect(6, 6, 500, 188);
+        g2.strokeStyle = color;
+        g2.lineWidth = 6;
+        g2.strokeRect(8, 8, 496, 184);
+        g2.fillStyle = color;
+        g2.font = 'bold 46px "Microsoft YaHei", "PingFang SC", sans-serif';
+        g2.textAlign = 'center';
+        g2.textBaseline = 'middle';
+        g2.fillText(String(title || ''), 256, 78);
+        if (sub) {
+          g2.fillStyle = '#e2e8f0';
+          g2.font = '600 28px "Microsoft YaHei", "PingFang SC", sans-serif';
+          g2.fillText(String(sub), 256, 142);
+        }
+      }
+      const tex = trackTex(new THREE.CanvasTexture(c));
+      const mat = trackMat(new THREE.MeshBasicMaterial({
+        map: tex, transparent: true, side: THREE.DoubleSide, depthWrite: false,
+      }));
+      const board = new THREE.Mesh(new THREE.PlaneGeometry(3.8, 1.48), mat);
+      board.position.set(pos[0], pos[1], pos[2]);
+      board.rotation.y = yaw || 0;
+      extraGroup.add(board);
+      return board;
+    };
+
+    // v5.2+ 扩展 3D I Wanna 机关视觉：天降压块 / 巨型摆锤锯 / 传送带 / 弹簧板 / 节奏闪烁台 / 低重力力场
+    const crusher = (def) => {
+      const mn = def.min, mx = def.max;
+      const sx = Math.max(0.6, Math.abs(mx[0] - mn[0]));
+      const sy = Math.max(0.6, Math.abs(mx[1] - mn[1]));
+      const sz = Math.max(0.6, Math.abs(mx[2] - mn[2]));
+      const cx = (mn[0] + mx[0]) * 0.5, cy = (mn[1] + mx[1]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
+      const g = new THREE.Group();
+      g.position.set(cx, cy, cz);
+      const bodyMat = trackMat(new THREE.MeshStandardMaterial({
+        color: 0x1a1622, roughness: 0.42, metalness: 0.72,
+      }));
+      const warnMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.30, 0.26, 0.16) }));
+      const core = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), bodyMat);
+      g.add(core);
+      const botBand = new THREE.Mesh(new THREE.BoxGeometry(sx + 0.06, 0.14, sz + 0.06), warnMat);
+      botBand.position.y = -sy * 0.5 + 0.09;
+      g.add(botBand);
+      // 底部警示倒刺
+      const spGeo = new THREE.ConeGeometry(0.16, 0.32, 4);
+      spGeo.rotateX(Math.PI);
+      const spMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xff2a3c, emissive: 0xb00c20, emissiveIntensity: 1.2, roughness: 0.3 }));
+      for (const ox of [-sx * 0.28, sx * 0.28]) {
+        for (const oz of [-sz * 0.28, sz * 0.28]) {
+          const sp = new THREE.Mesh(spGeo, spMat);
+          sp.position.set(ox, -sy * 0.5 - 0.16, oz);
+          g.add(sp);
+        }
+      }
+      extraGroup.add(g);
+      return world.addCrusher(Object.assign({}, def, { mesh: g }));
+    };
+
+    const pendulumSaw = (def) => {
+      const pv = def.pivot || [0, 8, 0];
+      const armLen = def.armLen != null ? def.armLen : 4.2;
+      const r = def.radius != null ? def.radius : 0.85;
+      const g = new THREE.Group();
+      g.position.set(pv[0], pv[1], pv[2]);
+      const rodMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2a3345, roughness: 0.4, metalness: 0.82 }));
+      const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.45, 12), rodMat);
+      hub.rotation.x = def.plane === 'z' ? 0 : Math.PI / 2;
+      hub.rotation.z = def.plane === 'z' ? Math.PI / 2 : 0;
+      const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, armLen, 10), rodMat);
+      arm.position.y = -armLen * 0.5;
+      g.add(hub, arm);
+      const bladeGrp = new THREE.Group();
+      bladeGrp.position.y = -armLen;
+      if (def.plane === 'z') bladeGrp.rotation.y = Math.PI / 2;
+      const discMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xdbe4f0, emissive: 0x450818, emissiveIntensity: 0.55, roughness: 0.22, metalness: 0.9 }));
+      const edgeMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.32, 0.22, 0.34) }));
+      const disc = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.86, r * 0.86, 0.10, 24), discMat);
+      disc.rotation.x = Math.PI / 2;
+      bladeGrp.add(disc);
+      const toothGeo = new THREE.ConeGeometry(r * 0.16, r * 0.34, 3);
+      for (let i = 0; i < 14; i++) {
+        const a = (i / 14) * Math.PI * 2;
+        const tMesh = new THREE.Mesh(toothGeo, edgeMat);
+        tMesh.position.set(Math.cos(a) * r * 0.92, Math.sin(a) * r * 0.92, 0);
+        tMesh.rotation.z = a - Math.PI / 2;
+        bladeGrp.add(tMesh);
+      }
+      g.add(bladeGrp);
+      extraGroup.add(g);
+      return world.addPendulumSaw(Object.assign({}, def, { mesh: g, bladeMesh: bladeGrp }));
+    };
+
+    const conveyor = (def) => {
+      const mn = def.min, mx = def.max;
+      const sx = Math.max(0.6, Math.abs(mx[0] - mn[0]));
+      const sz = Math.max(0.6, Math.abs(mx[2] - mn[2]));
+      const cx = (mn[0] + mx[0]) * 0.5, topY = Math.max(mn[1], mx[1]), cz = (mn[2] + mx[2]) * 0.5;
+      const vel = def.vel || [0, 0, -4.5];
+      // PlaneGeometry 经 rotateX(-PI/2) 后局部 +vUv.y 指向 -Z；经 rotation.y=yaw 旋转后指向 (-sin(yaw), 0, -cos(yaw))
+      // 因此 yaw = atan2(-vel[0], -vel[2]) 才能让发光箭头严格顺着物理推力方向滚动！
+      const yaw = Math.atan2(-vel[0], -vel[2]);
+      const spd = Math.hypot(vel[0], vel[2]) || 4.0;
+      const mat = trackMat(new THREE.ShaderMaterial({
+        uniforms: { uTime: { value: 0 }, uSpeed: { value: spd * 0.45 } },
+        transparent: false,
+        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+        vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+        fragmentShader: `
+          uniform float uTime; uniform float uSpeed; varying vec2 vUv;
+          void main(){
+            float c = fract(vUv.y * 5.0 - uTime * uSpeed + abs(vUv.x - 0.5) * 1.6);
+            float stripe = smoothstep(0.62, 0.72, c) * (1.0 - smoothstep(0.84, 0.92, c));
+            vec3 base = vec3(0.08, 0.11, 0.16);
+            vec3 hi = vec3(1.15, 0.68, 0.12);
+            gl_FragColor = vec4(mix(base, hi, stripe), 1.0);
+          }`,
+      }));
+      const isAlongX = Math.abs(vel[0]) > Math.abs(vel[2]);
+      const geo = new THREE.PlaneGeometry(isAlongX ? sz : sx, isAlongX ? sx : sz);
+      geo.rotateX(-Math.PI / 2);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(cx, topY + 0.024, cz);
+      mesh.rotation.y = yaw;
+      extraGroup.add(mesh);
+      addAnimator((dt) => { mat.uniforms.uTime.value += dt; });
+      return world.addConveyor(Object.assign({}, def, { mesh }));
+    };
+
+    const springTrap = (def) => {
+      const mn = def.min, mx = def.max;
+      const sx = Math.max(0.8, Math.abs(mx[0] - mn[0]));
+      const sz = Math.max(0.8, Math.abs(mx[2] - mn[2]));
+      const cx = (mn[0] + mx[0]) * 0.5, topY = Math.max(mn[1], mx[1]), cz = (mn[2] + mx[2]) * 0.5;
+      const g = new THREE.Group();
+      g.position.set(cx, topY + 0.025, cz);
+      const baseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1e2636, roughness: 0.45, metalness: 0.7 }));
+      const coilMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.24, 1.28, 0.88) }));
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(sx * 0.9, 0.10, sz * 0.9), baseMat);
+      cap.position.y = 0.08;
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(Math.min(sx, sz) * 0.36, 0.05, 8, 20), coilMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = 0.145;
+      g.add(cap, ring);
+      extraGroup.add(g);
+      return world.addSpringTrap(Object.assign({}, def, { mesh: g }));
+    };
+
+    const vanishBlock = (def) => {
+      const mn = def.min, mx = def.max;
+      const sx = Math.max(0.5, Math.abs(mx[0] - mn[0]));
+      const sy = Math.max(0.22, Math.abs(mx[1] - mn[1]));
+      const sz = Math.max(0.5, Math.abs(mx[2] - mn[2]));
+      const cx = (mn[0] + mx[0]) * 0.5, cy = (mn[1] + mx[1]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
+      const colHex = def.color || 0x38e8ff;
+      const paneMat = trackMat(new THREE.MeshStandardMaterial({
+        color: colHex, emissive: colHex, emissiveIntensity: 0.48,
+        transparent: true, opacity: 0.52, roughness: 0.25, metalness: 0.2, depthWrite: false,
+      }));
+      const wireMat = trackMat(new THREE.LineBasicMaterial({ color: colHex, transparent: true, opacity: 0.85 }));
+      const g = new THREE.Group();
+      g.position.set(cx, cy, cz);
+      const pane = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), paneMat);
+      const wire = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(sx + 0.015, sy + 0.015, sz + 0.015)), wireMat);
+      g.add(pane, wire);
+      extraGroup.add(g);
+      return world.addVanishBlock(Object.assign({}, def, { mesh: g, paneMat, wireMat }));
+    };
+
+    const gravityZone = (def) => {
+      const mn = def.min, mx = def.max;
+      const sx = Math.max(2, Math.abs(mx[0] - mn[0]));
+      const sy = Math.max(2, Math.abs(mx[1] - mn[1]));
+      const sz = Math.max(2, Math.abs(mx[2] - mn[2]));
+      const cx = (mn[0] + mx[0]) * 0.5, cy = (mn[1] + mx[1]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
+      const g = new THREE.Group();
+      g.position.set(cx, cy, cz);
+      const volMat = trackMat(new THREE.MeshBasicMaterial({
+        color: 0x8b5cf6, transparent: true, opacity: 0.075, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      const wireMat = trackMat(new THREE.LineBasicMaterial({
+        color: 0xa855f7, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false,
+      }));
+      g.add(
+        new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), volMat),
+        new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(sx, sy, sz)), wireMat),
+      );
+      extraGroup.add(g);
+      return world.addGravityZone(Object.assign({}, def, { mesh: g }));
+    };
+
+    // 赛博夜雨粒子（skyline）
+    const addCyberRain = (opts = {}) => {
+      const count = opts.count || 460;
+      const spread = opts.spread || 44;
+      const topY = opts.topY || 26;
+      const botY = opts.botY || -2;
+      const pos = new Float32Array(count * 6);
+      const speed = new Float32Array(count);
+      for (let i = 0; i < count; i++) {
+        const x = (Math.random() - 0.5) * spread * 2;
+        const y = botY + Math.random() * (topY - botY);
+        const z = (Math.random() - 0.5) * spread * 2;
+        speed[i] = 17 + Math.random() * 9;
+        const k = i * 6;
+        pos[k] = x; pos[k + 1] = y; pos[k + 2] = z;
+        pos[k + 3] = x + 0.14; pos[k + 4] = y + 0.95; pos[k + 5] = z + 0.08;
+      }
+      const geo = new THREE.BufferGeometry();
+      const attr = new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('position', attr);
+      const mat = trackMat(new THREE.LineBasicMaterial({
+        color: 0x76d8ff, transparent: true, opacity: 0.42,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      }));
+      const lines = new THREE.LineSegments(geo, mat);
+      lines.frustumCulled = false;
+      lines.renderOrder = 8;
+      extraGroup.add(lines);
+      addAnimator((dt) => {
+        const arr = attr.array;
+        for (let i = 0; i < count; i++) {
+          const dy = speed[i] * dt;
+          const k = i * 6;
+          arr[k + 1] -= dy;
+          arr[k + 4] -= dy;
+          if (arr[k + 1] < botY) {
+            const ny = topY + Math.random() * 2;
+            arr[k + 1] = ny;
+            arr[k + 4] = ny + 0.95;
+          }
+        }
+        attr.needsUpdate = true;
+      });
+    };
+
+    // 火星轨道行星 + 星环 + 深空宇宙星云穹顶（完全遮蔽白天程序天空，彻底消除过曝发白！）
+    const addOrbitalSky = () => {
+      const spaceDomeMat = trackMat(new THREE.ShaderMaterial({
+        uniforms: { uTime: { value: 0 } },
+        side: THREE.BackSide,
+        fog: false,
+        depthWrite: false,
+        vertexShader: `
+          varying vec3 vDir;
+          void main() {
+            vDir = normalize(position);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }`,
+        fragmentShader: `
+          uniform float uTime;
+          varying vec3 vDir;
+          float hash3(vec3 p) {
+            p = fract(p * 0.3183099 + 0.1);
+            p *= 17.0;
+            return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+          }
+          void main() {
+            vec3 d = normalize(vDir);
+            // 深空靛黑基底 + 微弱天顶/地平梯度
+            vec3 zenith = vec3(0.014, 0.020, 0.048);
+            vec3 nadir  = vec3(0.010, 0.012, 0.028);
+            vec3 horiz  = vec3(0.036, 0.052, 0.098);
+            vec3 col = mix(nadir, zenith, smoothstep(-0.6, 0.65, d.y));
+            col = mix(col, horiz, exp(-abs(d.y) * 5.2) * 0.55);
+
+            // 斜向星河星云带（深紫 + 苍青 + 火星暖散射）
+            float bandCoord = d.y * 0.72 + d.x * 0.45 - d.z * 0.52;
+            float band = exp(-bandCoord * bandCoord * 7.5);
+            float swirl = sin(d.x * 7.0 + d.z * 5.0) * 0.5 + 0.5;
+            float swirl2 = cos(d.y * 9.0 - d.x * 6.0 + d.z * 4.0) * 0.5 + 0.5;
+            vec3 nebCol = mix(vec3(0.11, 0.04, 0.22), vec3(0.03, 0.14, 0.22), swirl);
+            col += nebCol * band * (0.45 + 0.55 * swirl2);
+
+            // 朝向火星方向的微弱橙红大气辉光（pow 底数严格 >= 0.0001 杜绝 GLSL NaN）
+            vec3 marsDir = normalize(vec3(-0.58, -0.10, -0.80));
+            float mGlow = pow(max(0.0001, dot(d, marsDir)), 5.0);
+            col += vec3(0.28, 0.08, 0.04) * mGlow * 0.55;
+
+            // 平滑抗锯齿深空星点（大半径柔光渐变 + 严格低于 Bloom 阈值，彻底消除移动/转视角时单像素星点闪烁）
+            vec3 cell = floor(d * 64.0);
+            float rnd = hash3(cell);
+            if (rnd > 0.968) {
+              vec3 center = (cell + 0.5) / 64.0;
+              float dist = length(d - normalize(center)) * 64.0;
+              float star = smoothstep(0.42, 0.04, dist);
+              star *= star;
+              vec3 sCol = mix(vec3(0.75, 0.88, 1.0), vec3(1.0, 0.85, 0.68), fract(rnd * 37.0));
+              col += sCol * star * 0.44;
+            }
+            gl_FragColor = vec4(col, 1.0);
+          }`,
+      }));
+      const spaceDome = new THREE.Mesh(new THREE.SphereGeometry(760, 48, 28), spaceDomeMat);
+      spaceDome.frustumCulled = false;
+      spaceDome.renderOrder = -10;
+      extraGroup.add(spaceDome);
+
+      const starCount = 750;
+      const sPos = new Float32Array(starCount * 3);
+      const sCol = new Float32Array(starCount * 3);
+      for (let i = 0; i < starCount; i++) {
+        const th = Math.random() * Math.PI * 2;
+        const ph = Math.acos(2 * Math.random() - 1);
+        const rr = 460 + Math.random() * 190;
+        sPos[i * 3] = Math.sin(ph) * Math.cos(th) * rr;
+        sPos[i * 3 + 1] = Math.cos(ph) * rr;
+        sPos[i * 3 + 2] = Math.sin(ph) * Math.sin(th) * rr;
+        const tint = Math.random();
+        sCol[i * 3] = tint > 0.7 ? 0.92 : 0.68;
+        sCol[i * 3 + 1] = tint > 0.4 ? 0.84 : 0.74;
+        sCol[i * 3 + 2] = tint < 0.55 ? 0.94 : 0.70;
+      }
+      const starGeo = new THREE.BufferGeometry();
+      starGeo.setAttribute('position', new THREE.Float32BufferAttribute(sPos, 3));
+      starGeo.setAttribute('color', new THREE.Float32BufferAttribute(sCol, 3));
+      // 柔和圆形高斯星点贴图，杜绝 1px 方形硬点移动时锯齿跳闪
+      let starTex = null;
+      try {
+        const sc = document.createElement('canvas');
+        sc.width = sc.height = 32;
+        const sctx = sc.getContext('2d');
+        if (sctx) {
+          const g = sctx.createRadialGradient(16, 16, 0, 16, 16, 15);
+          g.addColorStop(0.0, 'rgba(255,255,255,0.95)');
+          g.addColorStop(0.35, 'rgba(235,245,255,0.55)');
+          g.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+          sctx.fillStyle = g;
+          sctx.fillRect(0, 0, 32, 32);
+          starTex = trackTex(new THREE.CanvasTexture(sc));
+          starTex.needsUpdate = true;
+        }
+      } catch (_) {}
+      const starMat = trackMat(new THREE.PointsMaterial({
+        size: 4.8, map: starTex, vertexColors: true, transparent: true, opacity: 0.68,
+        fog: false, sizeAttenuation: true, depthWrite: false,
+      }));
+      const stars = new THREE.Points(starGeo, starMat);
+      stars.frustumCulled = false;
+      extraGroup.add(stars);
+
+      const marsMat = trackMat(new THREE.ShaderMaterial({
+        uniforms: { uTime: { value: 0 } },
+        fog: false,
+        vertexShader: `
+          varying vec3 vNorm;
+          varying vec3 vView;
+          varying vec3 vPos;
+          void main() {
+            vPos = position;
+            vec4 mv = modelViewMatrix * vec4(position, 1.0);
+            vNorm = normalize(normalMatrix * normal);
+            vView = normalize(-mv.xyz);
+            gl_Position = projectionMatrix * mv;
+          }`,
+        fragmentShader: `
+          uniform float uTime;
+          varying vec3 vNorm, vView, vPos;
+          void main() {
+            vec3 n = normalize(vNorm);
+            vec3 sun = normalize(vec3(0.68, 0.42, 0.60));
+            float diff = clamp(dot(n, sun), 0.0, 1.0);
+            float bands = sin(vPos.y * 0.055 + sin(vPos.x * 0.03 + uTime * 0.035) * 2.4) * 0.5 + 0.5;
+            float canyon = sin(vPos.x * 0.08 + vPos.z * 0.05) * cos(vPos.y * 0.07) * 0.5 + 0.5;
+            vec3 rust = mix(vec3(0.36, 0.10, 0.05), vec3(0.86, 0.34, 0.14), bands * 0.65 + canyon * 0.35);
+            vec3 pole = vec3(0.88, 0.82, 0.78);
+            rust = mix(rust, pole, smoothstep(125.0, 148.0, abs(vPos.y)) * 0.65);
+            float ndv = clamp(dot(n, normalize(vView)), 0.0, 1.0);
+            float rim = pow(max(1.0 - ndv, 0.0001), 3.2);
+            vec3 col = rust * (0.08 + 0.96 * diff) + vec3(1.18, 0.42, 0.18) * rim * (0.30 + 0.78 * diff);
+            gl_FragColor = vec4(col, 1.0);
+          }`,
+      }));
+      const mars = new THREE.Mesh(new THREE.SphereGeometry(152, 48, 32), marsMat);
+      mars.position.set(-210, -28, -265);
+      extraGroup.add(mars);
+
+      const ringGrp = new THREE.Group();
+      ringGrp.position.set(-210, -28, -265);
+      ringGrp.rotation.set(1.16, 0.24, -0.34);
+      const r1Mat = trackMat(new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.50, 0.98, 1.28), transparent: true, opacity: 0.34,
+        blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false, fog: false,
+      }));
+      const r2Mat = trackMat(new THREE.MeshBasicMaterial({
+        color: new THREE.Color(1.08, 0.52, 1.20), transparent: true, opacity: 0.26,
+        blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false, fog: false,
+      }));
+      ringGrp.add(new THREE.Mesh(new THREE.RingGeometry(186, 208, 72), r1Mat));
+      ringGrp.add(new THREE.Mesh(new THREE.RingGeometry(218, 232, 72), r2Mat));
+      extraGroup.add(ringGrp);
+
+      // 空间站巨型轨道环桁架剪影（环绕整座跑酷圣殿，强化宏大科幻建筑尺度）
+      const trussMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1a2232, roughness: 0.65, metalness: 0.72, fog: false }));
+      const haloMat = trackMat(new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.32, 0.92, 1.26), transparent: true, opacity: 0.40,
+        blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false, fog: false,
+      }));
+      const stationRing = new THREE.Mesh(new THREE.TorusGeometry(74, 0.55, 8, 72), haloMat);
+      stationRing.position.set(0, 14, -4);
+      stationRing.rotation.set(Math.PI * 0.47, 0.12, 0.08);
+      extraGroup.add(stationRing);
+      const outerTruss = new THREE.Mesh(new THREE.TorusGeometry(82, 1.15, 6, 48), trussMat);
+      outerTruss.position.set(0, 14, -4);
+      outerTruss.rotation.set(Math.PI * 0.47, 0.12, 0.08);
+      extraGroup.add(outerTruss);
+      const vertRing = new THREE.Mesh(new THREE.TorusGeometry(88, 0.75, 6, 48), trussMat);
+      vertRing.position.set(0, 10, -4);
+      vertRing.rotation.set(0.18, 0.65, 0);
+      extraGroup.add(vertRing);
+
+      addAnimator((dt) => {
+        spaceDomeMat.uniforms.uTime.value += dt;
+        marsMat.uniforms.uTime.value += dt;
+        mars.rotation.y += dt * 0.022;
+        ringGrp.rotation.z += dt * 0.036;
+        stars.rotation.y += dt * 0.0035;
+      });
+    };
+
+    // 幽蓝冷却反应釜核心（biolab）
+    const addReactorCore = (x, yBot, yTop, z, rad = 2.6) => {
+      const h = Math.max(2, yTop - yBot);
+      const g = new THREE.Group();
+      g.position.set(x, yBot, z);
+      const coreMat = trackMat(new THREE.ShaderMaterial({
+        uniforms: { uTime: { value: 0 } },
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+        fragmentShader: `
+          uniform float uTime;
+          varying vec2 vUv;
+          void main() {
+            float wave = sin(vUv.y * 28.0 - uTime * 4.5) * 0.5 + 0.5;
+            float pulse = 0.72 + 0.28 * sin(uTime * 2.8 + vUv.y * 6.0);
+            vec3 col = mix(vec3(0.08, 1.5, 2.2), vec3(0.55, 3.4, 4.0), wave * pulse);
+            gl_FragColor = vec4(col, 0.82);
+          }`,
+      }));
+      const core = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.62, rad * 0.62, h, 24, 1, true), coreMat);
+      core.position.y = h * 0.5;
+      g.add(core);
+
+      const glassMat = trackMat(new THREE.MeshStandardMaterial({
+        color: 0x6ceeff, emissive: 0x0b4c60, emissiveIntensity: 0.6,
+        transparent: true, opacity: 0.28, roughness: 0.08, metalness: 0.25, depthWrite: false,
+      }));
+      const shell = new THREE.Mesh(new THREE.CylinderGeometry(rad, rad, h, 24, 1, true), glassMat);
+      shell.position.y = h * 0.5;
+      g.add(shell);
+
+      const capMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x222c38, roughness: 0.35, metalness: 0.82 }));
+      const botCap = new THREE.Mesh(new THREE.CylinderGeometry(rad * 1.18, rad * 1.25, 0.7, 16), capMat);
+      botCap.position.y = 0.35;
+      const topCap = new THREE.Mesh(new THREE.CylinderGeometry(rad * 1.25, rad * 1.18, 0.7, 16), capMat);
+      topCap.position.y = h - 0.35;
+      g.add(botCap, topCap);
+
+      const ringMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(0.45, 2.8, 3.8) }));
+      const orbRings = [];
+      for (let i = 0; i < 4; i++) {
+        const rg = new THREE.TorusGeometry(rad * (1.14 + (i % 2) * 0.14), 0.08, 8, 32);
+        const rm = new THREE.Mesh(rg, ringMat);
+        rm.rotation.x = Math.PI / 2 + (i % 2 === 0 ? 0.14 : -0.14);
+        rm.position.y = h * (0.22 + i * 0.19);
+        g.add(rm);
+        orbRings.push({ mesh: rm, dir: i % 2 === 0 ? 1 : -1, sp: 0.55 + i * 0.2 });
+      }
+      addAnimator((dt) => {
+        coreMat.uniforms.uTime.value += dt;
+        for (const r of orbRings) r.mesh.rotation.z += dt * r.dir * r.sp;
+      });
+      extraGroup.add(g);
+    };
+
     // ---------------- 按地图 ID 雕刻布局与配置 ----------------
     let STYLES = DUST_STYLES;
     let borderStyle = { mat: 'sandstone', tint: [0.97, 0.92, 0.84] };
@@ -498,14 +1783,65 @@ reflectedLight.directDiffuse *= dirAO;`);
     let floorMat = () => 'sand';
     let windowStyle = 'mediterranean';
     let points = {}, sites = {}, buyZones = {}, holds = {}, routes = {}, callouts = [];
-    let spawns = { T: [], CT: [] };
+    let spawns = { T: [], CT: [], DM: [] };
     let wingmanSite = 'A';
     let wingmanSpawns = { T: [], CT: [] };
     let wingmanBuyZones = null;
     let rangeAnchor = { pos: [0, 0, 24], yaw: 0 };
     let rangeSpots = [[2.5, 0, 4], [-2.5, 0, -4], [1.5, 0, -12], [-1.5, 0, -17], [1.2, 0, -28], [2.2, 0, 10.5]];
+    let zombieHoldSpots = null;
+    let supplyDropSpots = null;
+    let parkourCheckpoints = [];
+    let isIwanna = !!meta.isIwanna;
+    let mvpStage = null;
+    let voidY = -12;
+    let skipAutoBuildings = false;
+    let skipAutoFloor = false;
+    let skipSkyline = false;
+    let skipMountains = false;
 
-    if (mapId === 'ship') {
+    if (CUSTOM_BUILDERS[mapId]) {
+      const res = CUSTOM_BUILDERS[mapId]({
+        world, scene, extraGroup, meta, M, T, SP,
+        solid, decor, crate, barrel, sandbags, car, container, hollowContainer,
+        ramp, stairs, palm, wire, lamp, V, hold, props,
+        surfPrism, jumpPad, ladder, breakable, checkpointBeacon,
+        movingPlatform, crumbleTile, hazardLaser, stageGate, speedRing, floorChevron,
+        spikeTrap, trollProjectile, fakeBlock, saveCrystal, trollSign,
+        crusher, pendulumSaw, conveyor, springTrap, vanishBlock, gravityZone,
+        addCyberRain, addOrbitalSky, addReactorCore,
+        trackMat, addAnimator, carve,
+        setFloorMat: (fn) => { floorMat = fn; },
+        setStyles: (st, bSt, bH, wSt) => {
+          if (st) STYLES = st;
+          if (bSt) borderStyle = bSt;
+          if (bH != null) borderH = bH;
+          if (wSt) windowStyle = wSt;
+        },
+      }) || {};
+      if (res.points) points = res.points;
+      if (res.sites) sites = res.sites;
+      if (res.buyZones) buyZones = res.buyZones;
+      if (res.holds) holds = res.holds;
+      if (res.routes) routes = res.routes;
+      if (res.callouts) callouts = res.callouts;
+      if (res.spawns) spawns = Object.assign({ T: [], CT: [], DM: [] }, res.spawns);
+      if (res.wingmanSite) wingmanSite = res.wingmanSite;
+      if (res.wingmanSpawns) wingmanSpawns = res.wingmanSpawns;
+      if (res.wingmanBuyZones) wingmanBuyZones = res.wingmanBuyZones;
+      if (res.rangeAnchor) rangeAnchor = res.rangeAnchor;
+      if (res.rangeSpots) rangeSpots = res.rangeSpots;
+      if (res.zombieHoldSpots) zombieHoldSpots = res.zombieHoldSpots;
+      if (res.supplyDropSpots) supplyDropSpots = res.supplyDropSpots;
+      if (res.parkourCheckpoints) parkourCheckpoints = res.parkourCheckpoints;
+      if (res.isIwanna != null) isIwanna = !!res.isIwanna;
+      if (res.mvpStage) mvpStage = res.mvpStage;
+      if (res.voidY != null) voidY = res.voidY;
+      skipAutoBuildings = res.skipAutoBuildings !== false;
+      skipAutoFloor = !!res.skipAutoFloor;
+      skipSkyline = res.skipSkyline !== false;
+      skipMountains = res.skipMountains !== false;
+    } else if (mapId === 'ship') {
       // ================================================================
       //  运输船（TRANSPORT SHIP · CF 经典远洋货轮对称激战）
       // ================================================================
@@ -1343,7 +2679,7 @@ reflectedLight.directDiffuse *= dirAO;`);
     const visited = new Uint8Array(N * N);
     const bldgGrid = new Array(N * N);
     const buildings = [];
-    if (mapId !== 'ship') {
+    if (mapId !== 'ship' && !skipAutoBuildings) {
       for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
         if (!isSolid(c, r) || visited[r * N + c]) continue;
         const k = keyOf(c, r);
@@ -1372,15 +2708,17 @@ reflectedLight.directDiffuse *= dirAO;`);
     }
 
     // ---------------- 地面（按材质合并；先完成所有碰撞体并构建 world 网格，供立面细节剔除埋入构件） ----------------
-    const fv = new Uint8Array(N * N);
-    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
-      if (isSolid(c, r) || fv[r * N + c]) continue;
-      const m = floorMat(c, r);
-      let w = 1; while (c + w < N && !isSolid(c + w, r) && !fv[r * N + c + w] && floorMat(c + w, r) === m) w++;
-      let h = 1;
-      outer2: while (r + h < N) { for (let i = 0; i < w; i++) if (isSolid(c + i, r + h) || fv[(r + h) * N + c + i] || floorMat(c + i, r + h) !== m) break outer2; h++; }
-      for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) fv[(r + j) * N + c + i] = 1;
-      solid(cx0(c), -1, cx0(r), cx0(c + w), 0, cx0(r + h), m, { faces: ['py'], cull: false, noShadow: true });
+    if (!skipAutoFloor) {
+      const fv = new Uint8Array(N * N);
+      for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+        if (isSolid(c, r) || fv[r * N + c]) continue;
+        const m = floorMat(c, r);
+        let w = 1; while (c + w < N && !isSolid(c + w, r) && !fv[r * N + c + w] && floorMat(c + w, r) === m) w++;
+        let h = 1;
+        outer2: while (r + h < N) { for (let i = 0; i < w; i++) if (isSolid(c + i, r + h) || fv[(r + h) * N + c + i] || floorMat(c + i, r + h) !== m) break outer2; h++; }
+        for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) fv[(r + j) * N + c + i] = 1;
+        solid(cx0(c), -1, cx0(r), cx0(c + w), 0, cx0(r + h), m, { faces: ['py'], cull: false, noShadow: true });
+      }
     }
 
     world.build();
@@ -1552,7 +2890,7 @@ reflectedLight.directDiffuse *= dirAO;`);
 
     // ---------------- 远景建筑轮廓（CS2 风格下沉屋顶 + 中空女儿墙压顶，彻底消除屋顶共面闪烁） ----------------
     const skyline = [];
-    if (mapId !== 'ship') {
+    if (mapId !== 'ship' && !skipSkyline) {
       const skyBoxes = [];
       const skyCapMat = mapId === 'frost' ? 'metal' : (mapId === 'mars' || mapId === 'harbor') ? 'darkmetal' : 'trim';
       const skyRoofMat = mapId === 'mars' ? 'mars_panel' : mapId === 'harbor' ? 'asphalt' : 'concrete';
@@ -1672,7 +3010,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       for (const fk of FACE_KEYS) {
         if (v.faces && !v.faces.includes(fk)) continue;
         if (fk === 'py' && v.skipTop) continue;
-        if (fk === 'ny' && (v.y0 < 0.05 || v.skipBottom)) continue;
+        if (fk === 'ny' && ((v.y0 < 0.05 && !v.keepBottom) || v.skipBottom)) continue;
         const f = FACES[fk];
         const key = (fk === 'py' && v.top) ? v.top : v.mat;
         const mn = [v.x0, v.y0, v.z0], mx = [v.x1, v.y1, v.z1], o = [0, 0, 0];
@@ -1703,8 +3041,9 @@ reflectedLight.directDiffuse *= dirAO;`);
         o = [u[0] > 0 ? r.x0 : r.x1, r.y0, zl]; du = r.x1 - r.x0; dv = L;
         const n = [u[1] * vdir[2] - u[2] * vdir[1], u[2] * vdir[0] - u[0] * vdir[2], u[0] * vdir[1] - u[1] * vdir[0]];
         addFace(r.mat, o, { n, u, v: vdir }, du, dv, { tint, cull: true });
+        const yb = r.yBase != null ? r.yBase : 0;
         for (const x of [r.x0, r.x1]) {
-          const a = new THREE.Vector3(x, r.y0, zl), b2 = new THREE.Vector3(x, r.y1, zh), c = new THREE.Vector3(x, 0, zh);
+          const a = new THREE.Vector3(x, r.y0, zl), b2 = new THREE.Vector3(x, r.y1, zh), c = new THREE.Vector3(x, yb, zh);
           if ((x === r.x0) === (dz > 0)) addTri(rampSideMat, a, c, b2, tint); else addTri(rampSideMat, a, b2, c, tint);
         }
       } else {
@@ -1716,8 +3055,9 @@ reflectedLight.directDiffuse *= dirAO;`);
         if (n[1] < 0) { u = [0, 0, -1]; n = [-n[0], -n[1], -n[2]]; }
         o = [xl, r.y0, u[2] > 0 ? r.z0 : r.z1]; du = r.z1 - r.z0; dv = L;
         addFace(r.mat, o, { n, u, v: vdir }, du, dv, { tint, cull: true });
+        const yb = r.yBase != null ? r.yBase : 0;
         for (const z of [r.z0, r.z1]) {
-          const a = new THREE.Vector3(xl, r.y0, z), b2 = new THREE.Vector3(xh, r.y1, z), c = new THREE.Vector3(xh, 0, z);
+          const a = new THREE.Vector3(xl, r.y0, z), b2 = new THREE.Vector3(xh, r.y1, z), c = new THREE.Vector3(xh, yb, z);
           if ((z === r.z0) === (dx > 0)) addTri(rampSideMat, a, b2, c, tint); else addTri(rampSideMat, a, c, b2, tint);
         }
       }
@@ -1769,6 +3109,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       group.add(mesh);
       totalV += B.n;
     }
+    group.add(extraGroup);
     scene.add(group);
     progress && progress(0.7, '布置道具');
 
@@ -1783,7 +3124,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       glow: trackMat(new THREE.MeshBasicMaterial({ color: mapId === 'mars' ? new THREE.Color(2.2, 4.6, 5.4) : mapId === 'frost' ? new THREE.Color(2.6, 4.2, 5.2) : mapId === 'ship' ? new THREE.Color(4.5, 4.9, 5.4) : mapId === 'harbor' ? new THREE.Color(5, 3.2, 1.8) : new THREE.Color(5, 3.9, 2.4) })),
       rock: null,
     };
-    if (mapId !== 'ship') {
+    if (mapId !== 'ship' && !skipMountains) {
       const rockTex = mapId === 'mars' ? T.mars_rock : mapId === 'frost' ? T.snow : T.rock;
       P.rock = trackMat(new THREE.MeshStandardMaterial({
         map: rockTex.map,
@@ -1891,7 +3232,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       sea.name = 'ocean';
       sea.position.y = -2.2;
       group.add(sea);
-    } else {
+    } else if (!skipMountains) {
       const segs = 96, rings = 6;
       const pos = [], uv = [], idx = [];
       for (let j = 0; j <= rings; j++) for (let i = 0; i <= segs; i++) {
@@ -1937,17 +3278,20 @@ reflectedLight.directDiffuse *= dirAO;`);
       group.add(ground);
     }
 
-    // ---------------- 雷达图（仅绘制清爽半透明包点区域框，正向 A/B 字母交由 HUD.drawRadar 绘制） ----------------
+    // ---------------- 雷达图（支持多层楼板、机关与包点区域框） ----------------
     const RS = 4, RC = document.createElement('canvas'); RC.width = RC.height = 96 * RS;
     {
       const g = RC.getContext('2d');
-      g.fillStyle = mapId === 'ship' ? '#0d2236' : mapId === 'mars' ? '#1e1310' : mapId === 'frost' ? '#141e28' : mapId === 'harbor' ? '#16191e' : '#1b1a18';
+      g.fillStyle = mapId === 'ship' ? '#0d2236' : mapId === 'mars' ? '#1e1310' : mapId === 'frost' ? '#141e28' : mapId === 'harbor' ? '#16191e' : mapId === 'skyline' ? '#0b1020' : mapId === 'biolab' ? '#09181c' : mapId === 'orbital' ? '#080916' : mapId === 'citadel' ? '#141218' : '#1b1a18';
       g.fillRect(0, 0, RC.width, RC.height);
       const sorted = world.boxes.slice().sort((a, b2) => a.maxY - b2.maxY);
       for (const b of sorted) {
-        if (b.minY > 2.5) continue;
+        if (b.breakableId) continue;
+        const isHighWalk = b.minY >= 2.5 && (b.maxY - b.minY) <= 1.2;
+        if (b.minY > 2.5 && !isHighWalk) continue;
         let col;
-        if (b.ramp) col = mapId === 'ship' ? '#7a9ab8' : mapId === 'mars' ? '#c87d56' : mapId === 'frost' ? '#8ea6bc' : '#9a8c74';
+        if (isHighWalk) col = 'rgba(130,190,230,0.48)';
+        else if (b.ramp) col = mapId === 'ship' ? '#7a9ab8' : mapId === 'mars' ? '#c87d56' : mapId === 'frost' ? '#8ea6bc' : mapId === 'skyline' ? '#497396' : '#9a8c74';
         else if (b.maxY <= 0.01) {
           col = b.mat === 'ship_deck' ? '#586c80'
             : b.mat === 'snow' ? '#9eb2c4'
@@ -1957,13 +3301,66 @@ reflectedLight.directDiffuse *= dirAO;`);
                     : b.mat === 'mars_panel' ? '#a6aeb8'
                       : b.mat === 'mars_rock' ? '#6e3220'
                         : b.mat === 'tile' ? '#8f8270'
-                          : b.mat === 'concrete' ? '#7e7a72' : '#8a7a62';
+                          : b.mat === 'acid' ? '#157d5a'
+                            : b.mat === 'obsidian' ? '#3d394a'
+                              : b.mat === 'concrete' ? '#7e7a72' : '#8a7a62';
         }
         else if (b.maxY <= 1.35 && (b.maxX - b.minX) * (b.maxZ - b.minZ) > 20) col = mapId === 'ship' ? '#8ba5be' : mapId === 'mars' ? '#b8c0ca' : mapId === 'frost' ? '#aec2d6' : '#a39478';
-        else if (b.maxY <= 3.5) col = mapId === 'ship' ? '#2e4e6e' : mapId === 'mars' ? '#5e3426' : mapId === 'frost' ? '#3f5060' : '#4e4840';
-        else col = mapId === 'ship' ? '#1a3048' : mapId === 'mars' ? '#2e1812' : mapId === 'frost' ? '#1e2c3a' : '#262420';
+        else if (b.maxY <= 3.5) col = mapId === 'ship' ? '#2e4e6e' : mapId === 'mars' ? '#5e3426' : mapId === 'frost' ? '#3f5060' : mapId === 'skyline' ? '#263650' : '#4e4840';
+        else col = mapId === 'ship' ? '#1a3048' : mapId === 'mars' ? '#2e1812' : mapId === 'frost' ? '#1e2c3a' : mapId === 'skyline' ? '#162034' : '#262420';
         g.fillStyle = col;
         g.fillRect((b.minX - O) * RS, (b.minZ - O) * RS, (b.maxX - b.minX) * RS, (b.maxZ - b.minZ) * RS);
+      }
+      if (world.surfs && world.surfs.length) {
+        g.fillStyle = 'rgba(40,220,255,0.45)';
+        g.strokeStyle = 'rgba(110,245,255,0.85)';
+        g.lineWidth = 1.5;
+        for (const sf of world.surfs) {
+          g.fillRect((sf.minX - O) * RS, (sf.minZ - O) * RS, (sf.maxX - sf.minX) * RS, (sf.maxZ - sf.minZ) * RS);
+          g.strokeRect((sf.minX - O) * RS, (sf.minZ - O) * RS, (sf.maxX - sf.minX) * RS, (sf.maxZ - sf.minZ) * RS);
+        }
+      }
+      if (world.breakables && world.breakables.length) {
+        for (const br of world.breakables) {
+          g.fillStyle = br.kind === 'glass' ? 'rgba(120,225,255,0.65)' : 'rgba(255,170,70,0.65)';
+          g.fillRect((br.minX - O) * RS, (br.minZ - O) * RS, Math.max(3, (br.maxX - br.minX) * RS), Math.max(3, (br.maxZ - br.minZ) * RS));
+        }
+      }
+      if (world.jumpPads && world.jumpPads.length) {
+        g.fillStyle = '#36f5ff';
+        for (const jp of world.jumpPads) {
+          g.beginPath();
+          g.arc((jp.center.x - O) * RS, (jp.center.z - O) * RS, 5, 0, Math.PI * 2);
+          g.fill();
+        }
+      }
+      if (world.ladders && world.ladders.length) {
+        g.fillStyle = '#ffd046';
+        for (const l of world.ladders) {
+          g.fillRect((l.cx - O) * RS - 2.5, (l.cz - O) * RS - 2.5, 5, 5);
+        }
+      }
+      if (world.movingPlatforms && world.movingPlatforms.length) {
+        g.fillStyle = 'rgba(180,120,255,0.68)';
+        for (const mp of world.movingPlatforms) {
+          g.fillRect((mp.box.minX - O) * RS, (mp.box.minZ - O) * RS, Math.max(4, (mp.box.maxX - mp.box.minX) * RS), Math.max(4, (mp.box.maxZ - mp.box.minZ) * RS));
+        }
+      }
+      if (world.crumbleTiles && world.crumbleTiles.length) {
+        g.fillStyle = 'rgba(255,176,56,0.58)';
+        for (const ct of world.crumbleTiles) {
+          g.fillRect((ct.minX - O) * RS, (ct.minZ - O) * RS, Math.max(3, (ct.maxX - ct.minX) * RS), Math.max(3, (ct.maxZ - ct.minZ) * RS));
+        }
+      }
+      if (world.hazardLasers && world.hazardLasers.length) {
+        g.strokeStyle = 'rgba(255,60,90,0.85)';
+        g.lineWidth = 2;
+        for (const hl of world.hazardLasers) {
+          g.beginPath();
+          g.moveTo((hl.p0[0] - O) * RS, (hl.p0[2] - O) * RS);
+          g.lineTo((hl.p1[0] - O) * RS, (hl.p1[2] - O) * RS);
+          g.stroke();
+        }
       }
       for (const [k, fill, stroke] of [['A', 'rgba(255,95,70,0.22)', 'rgba(255,115,85,0.58)'], ['B', 'rgba(255,185,65,0.20)', 'rgba(255,200,85,0.55)']]) {
         const s = sites[k];
@@ -1978,13 +3375,55 @@ reflectedLight.directDiffuse *= dirAO;`);
       }
     }
 
-    const freeSpawn = (arr) => arr.filter((p) => !world.overlapHull(p.x, p.y + 0.02, p.z, PHYS.hullHalf + 0.1, PHYS.standH));
+    const freeSpawn = (arr) => (arr || []).filter((p) => !world.overlapHull(p.x, p.y + 0.02, p.z, PHYS.hullHalf + 0.1, PHYS.standH));
     spawns.T = freeSpawn(spawns.T);
     spawns.CT = freeSpawn(spawns.CT);
+    spawns.DM = freeSpawn(spawns.DM);
+    if (!spawns.DM.length) {
+      const dmPool = [...spawns.CT.slice(0, 6), ...spawns.T.slice(0, 6)];
+      for (const p of Object.values(points)) if (p && p.isVector3) dmPool.push(p.clone());
+      spawns.DM = freeSpawn(dmPool);
+    }
     wingmanSpawns.T = freeSpawn(wingmanSpawns.T);
     wingmanSpawns.CT = freeSpawn(wingmanSpawns.CT);
     if (!wingmanSpawns.T.length) wingmanSpawns.T = spawns.T.slice(0, 4);
     if (!wingmanSpawns.CT.length) wingmanSpawns.CT = spawns.CT.slice(0, 4);
+
+    // 兜底生成通用生化守点、空投补给点与 MVP 舞台（确保全部 9 张图都适配 v5 新玩法）
+    if (!zombieHoldSpots || !zombieHoldSpots.length) {
+      zombieHoldSpots = [];
+      let zIdx = 0;
+      for (const grpKey of ['A', 'B', 'mid']) {
+        const arr = holds[grpKey];
+        if (!Array.isArray(arr)) continue;
+        for (const h of arr) {
+          if (!h || !h.pos) continue;
+          zombieHoldSpots.push({
+            id: `${meta.id}_zhold_${++zIdx}`,
+            name: `${grpKey.toUpperCase()} 守点 ${zIdx}`,
+            pos: h.pos.clone(),
+            look: h.look ? h.look.clone() : h.pos.clone().add(V(0, 1.5, -8)),
+            radius: 3.5,
+            elevation: h.pos.y || 0,
+          });
+        }
+      }
+    }
+    if (!supplyDropSpots || !supplyDropSpots.length) {
+      supplyDropSpots = [];
+      for (const k of ['mid', 'a_site', 'b_site', 'long', 'short', 'top_mid']) {
+        if (points[k]) supplyDropSpots.push(points[k].clone());
+      }
+      if (!supplyDropSpots.length && spawns.DM.length) supplyDropSpots.push(spawns.DM[0].clone());
+    }
+    if (!mvpStage) {
+      const anchor = (points.mid || (sites.A && sites.A.center) || V(0, 0, 0)).clone();
+      mvpStage = {
+        pos: anchor,
+        camPos: anchor.clone().add(V(2.4, 1.85, 3.6)),
+        yaw: 0.55,
+      };
+    }
 
     return {
       id: meta.id,
@@ -1994,15 +3433,20 @@ reflectedLight.directDiffuse *= dirAO;`);
       weather: meta.weather,
       lighting: meta.lighting,
       shadowBounds: meta.shadowBounds,
+      modes: meta.modes || ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'],
+      accent: meta.accent || '#e09f3e',
       group,
       materials: M,
       _mats: ownedMats,
       _waterMats: waterMats,
-      _textures: [],
+      _animators: ownedAnimators,
+      _textures: ownedTextures,
+      isIwanna,
       radar: RC,
       radarScale: RS,
       origin: O,
       size: 96,
+      minimap: { origin: O, size: 96, minX: O, maxX: O + 96, minZ: O, maxZ: O + 96 },
       spawns,
       wingmanSite,
       wingmanSpawns,
@@ -2015,11 +3459,17 @@ reflectedLight.directDiffuse *= dirAO;`);
       routes,
       rangeAnchor,
       rangeSpots,
+      zombieHoldSpots,
+      supplyDropSpots,
+      parkourCheckpoints,
+      mvpStage,
+      voidY,
       skyline,
       verts: totalV,
       inSite(p) {
         for (const k of ['A', 'B']) {
           const s = this.sites[k];
+          if (!s) continue;
           if (p.x >= s.min[0] && p.x <= s.max[0] && p.z >= s.min[1] && p.z <= s.max[1]
             && Math.abs(p.y - s.center.y) < 1.5) return k;
         }
@@ -2027,6 +3477,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       },
       inBuyZone(team, p) {
         const z = this.buyZones[team];
+        if (!z) return false;
         return p.x >= z.min[0] && p.x <= z.max[0] && p.z >= z.min[1] && p.z <= z.max[1];
       },
     };
@@ -2037,6 +3488,10 @@ reflectedLight.directDiffuse *= dirAO;`);
     if (Array.isArray(map._waterMats)) {
       for (const wm of map._waterMats) activeWaterMats.delete(wm);
       map._waterMats.length = 0;
+    }
+    if (Array.isArray(map._animators)) {
+      for (const fn of map._animators) activeAnimators.delete(fn);
+      map._animators.length = 0;
     }
     if (map.group && scene) scene.remove(map.group);
     const seenGeo = new Set();
@@ -2070,5 +3525,5 @@ reflectedLight.directDiffuse *= dirAO;`);
     }
   }
 
-  return { MAPS, MAP_BY_ID, build, dispose, injectAO, updateWater };
+  return { MAPS, MAP_BY_ID, registerMap, build, dispose, injectAO, updateWater, update: updateWater };
 })();

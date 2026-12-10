@@ -43,9 +43,12 @@ class Game {
   constructor(eng, opts) {
     this.eng = eng;
     this.opts = Object.assign({}, opts || {});
-    // 统一词条格式（兼容数组 ['scout','hsonly'] 与对象 { scout:true, hsonly:true }）
+    // 统一词条格式（兼容数组 ['scout','hsonly','nadefest',...] 与对象 { scout:true, ... }）
     const rawMuts = this.opts.mutators;
-    this.mut = { pistol: false, sniper: false, scout: false, hsonly: false };
+    this.mut = {
+      pistol: false, sniper: false, scout: false, hsonly: false,
+      nadefest: false, vampire: false, bighead: false, randomgun: false,
+    };
     if (Array.isArray(rawMuts)) {
       for (const k of rawMuts) if (Object.prototype.hasOwnProperty.call(this.mut, k)) this.mut[k] = true;
     } else if (rawMuts && typeof rawMuts === 'object') {
@@ -58,6 +61,8 @@ class Game {
     this.actors = []; this.timers = []; this.grenades = []; this.fires = []; this.decoys = []; this.decoyBlips = [];
     this.pings = []; this.drops = []; this.ragdolls = [];
     this.frozen = false; this.noFire = false; this.infiniteAmmo = false;
+    this.isTestFire = !!this.opts.testFire;
+    this._testFireMeta = this.opts.testFire ? Object.assign({}, this.opts.testFire) : null;
     this.shake = 0; this.flashAmt = 0; this.flashHold = 0; this.dmgFlash = 0; this.heartT = 0;
     this.headBob = 0; this.camLand = 0; this.camLandV = 0; this.strafeRoll = 0; this.shotFov = 0; this.killPulse = 0;
     this.fps = 60; this.spectating = false; this.specFirstPerson = Settings.data.specFirstPerson !== false;
@@ -68,16 +73,54 @@ class Game {
     this.crouchToggle = false; this.killer = null;
     this._rh = {};
     this.blackboard = { CT: this._newBlackboard(), T: this._newBlackboard() };
+    // 绑定可破坏钢化玻璃/通风口碎裂特效与联机同步
+    if (this.world) {
+      if (typeof this.world.resetBreakables === 'function') this.world.resetBreakables();
+      this.world.onBreakableShatter = (br, hitPt, hitN) => {
+        const pt = hitPt ? new THREE.Vector3(hitPt.x || 0, hitPt.y || 0, hitPt.z || 0) : new THREE.Vector3(br.center.x, br.center.y, br.center.z);
+        const nn = hitN ? new THREE.Vector3(hitN.x || 0, hitN.y || 0.2, hitN.z || 0) : new THREE.Vector3(0, 1, 0);
+        if (typeof Effects !== 'undefined' && Effects.shatter) Effects.shatter(pt, br.kind, nn);
+        const sName = br.kind === 'vent' ? 'imp_metal' : (Sound && Sound.has && Sound.has('glass_break') ? 'glass_break' : 'imp_ice');
+        this.playAt(sName, pt, { vol: 1.0, ref: 5, maxDist: 40, net: false });
+        if (this.net && this.net.host) {
+          this.emit({ t: 'brk', id: br.id, k: br.kind, p: _nv(pt), n: _nv(nn) });
+        }
+        if (typeof Contracts !== 'undefined' && Contracts.onBreakableShatter) Contracts.onBreakableShatter({ kind: br.kind, mapId: this.map && this.map.id });
+      };
+      this.world.onCrumbleBreak = (tile) => {
+        if (!tile || !tile.center) return;
+        const pt = new THREE.Vector3(tile.center.x, tile.center.y, tile.center.z);
+        if (typeof Effects !== 'undefined' && Effects.shatter) Effects.shatter(pt, 'glass', new THREE.Vector3(0, 1, 0));
+        const sName = (typeof Sound !== 'undefined' && Sound.has && Sound.has('glass_shatter')) ? 'glass_shatter' : 'imp_ice';
+        this.playAt(sName, pt, { vol: 0.72, ref: 4, maxDist: 32, net: false });
+      };
+    }
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.reset) KillcamMVP.reset(this);
     // 联机：net = NetHost（房主，权威对局）或 NetClient（加入者，照快照显示）
     this.net = this.opts.net || null; this.client = !!(this.net && this.net.client);
-    const modes = { tdm: ModeTDM, ffa: ModeFFA, comp: ModeComp, wingman: ModeWingman, range: ModeRange, armsrace: ModeArmsRace, retake: ModeRetake };
-    const M = this.client ? ModeMirror : (modes[this.opts.mode] || ModeComp);
-    this.mode = new M(this, this.opts.mode);
+    const modeId = this.opts.mode || 'comp';
+    if (this.client) {
+      this.mode = new ModeMirror(this, modeId);
+    } else if (modeId === 'parkour' && typeof Parkour !== 'undefined' && Parkour.createMode) {
+      this.mode = Parkour.createMode(this);
+    } else if (modeId === 'zombie' && typeof FunModes !== 'undefined' && FunModes.createZombieMode) {
+      this.mode = FunModes.createZombieMode(this);
+    } else if (modeId === 'knife_arena' && typeof FunModes !== 'undefined' && FunModes.createKnifeArenaMode) {
+      this.mode = FunModes.createKnifeArenaMode(this);
+    } else {
+      const modes = { tdm: ModeTDM, ffa: ModeFFA, comp: ModeComp, wingman: ModeWingman, range: ModeRange, armsrace: ModeArmsRace, retake: ModeRetake };
+      const M = modes[modeId] || ModeComp;
+      this.mode = new M(this, modeId);
+    }
     this.player = this.createActor(this.opts.team || 'CT', false, this.opts.name || '你');
     this.vm.setTeam(this.player.team);
     if (this.net) this.net.attach(this);
     if (!this.client) for (const h of this.opts.humans || []) this.createActor(h.team, false, h.name, h);
     if (!this.client) this.mode.setup();
+    if (this._testFireMeta && !this.client) {
+      const tf = this._testFireMeta;
+      this.enterTestFire(tf.weaponId, tf.skinId, tf.wear, tf.charmId);
+    }
     this.camera.layers.set(0);
   }
 
@@ -183,6 +226,8 @@ class Game {
       a.userId = typeof remote.userId === 'string' ? remote.userId : '';
       a.rankId = typeof remote.rankId === 'string' ? remote.rankId : '';
       a.verified = Boolean(remote.verified || remote.userId);
+      if (remote.charms && typeof remote.charms === 'object') a.remoteCharms = Object.assign({}, remote.charms);
+      if (remote.wear && typeof remote.wear === 'object') a.remoteWear = Object.assign({}, remote.wear);
     } else if (!isBot && !remote && typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated()) {
       a.userId = SandstormAccount.getUserId();
       a.rankId = SandstormAccount.getMyRankProgress().rank.id;
@@ -204,9 +249,27 @@ class Game {
   // 房主：对局中途有人加入 / 离开
   addRemote(h) {
     const a = this.createActor(h.team, false, h.name, h), md = this.mode;
-    if (md.id === 'tdm' || md.id === 'ffa' || md.id === 'armsrace') {
+    if (md.id === 'tdm' || md.id === 'ffa' || md.id === 'armsrace' || md.id === 'knife_arena') {
       if (md.id === 'armsrace') { a.arLevel = 0; a.arProgress = 0; a.overrideSkin = null; }
       md.loadout(a); md.spawn(a);
+    } else if (md.id === 'parkour') {
+      a.stripForNewGame();
+      const sp = (md.checkpoints && md.checkpoints[0] && md.checkpoints[0].pos) ? md.checkpoints[0].pos : new THREE.Vector3(0, 0, 0);
+      a.spawnAt(sp.clone(), 0);
+    } else if (md.id === 'zombie') {
+      a.stripForNewGame();
+      if (md.phase === 'setup') {
+        a.team = 'CT';
+        if (md.giveHumanLoadout) md.giveHumanLoadout(a);
+        const sp = (this.map && this.map.spawns && this.map.spawns.CT && this.map.spawns.CT[0]) || new THREE.Vector3();
+        a.spawnAt(sp.clone(), Math.PI);
+      } else if (md.phase === 'live' && md.infectActor) {
+        const sp = (this.map && this.map.spawns && this.map.spawns.T && this.map.spawns.T[0]) || new THREE.Vector3();
+        a.spawnAt(sp.clone(), 0);
+        md.infectActor(a, null, false);
+      } else {
+        a.alive = false;
+      }
     } else { a.money = 800; a.stripForNewGame(); a.alive = false; }   // 爆破 / 搭档 / 回防：下一回合出生
     return a;
   }
@@ -336,6 +399,7 @@ class Game {
       smokes,
       fires,
       pings,
+      broken: (this.world && typeof this.world.getBrokenBreakableIds === 'function') ? this.world.getBrokenBreakableIds() : [],
       round: (md && md.round) || 0,
       site: (md && md.bomb && md.bomb.site) || '',
     };
@@ -406,6 +470,9 @@ class Game {
     if (this.mode) {
       if (snap.round != null && Number.isFinite(Number(snap.round))) this.mode.round = Number(snap.round);
       if (snap.site && this.mode.bomb) this.mode.bomb.site = snap.site;
+    }
+    if (Array.isArray(snap.broken) && this.world && typeof this.world.syncBrokenBreakables === 'function') {
+      this.world.syncBrokenBreakables(snap.broken, false);
     }
   }
 
@@ -545,6 +612,15 @@ class Game {
     const shBlind = !!(sh && (sh.isPlayer ? this.flashAmt > 0.45 : (sh.blind || 0) > 0.6));
     const shNoscope = !!(def.type === 'sniper' && !wasScoped);
 
+    // v5.2 I Wanna Save Blaster：射击激活 SAVE 水晶 / 触发假存档陷阱 / 探测隐形砖
+    if (!visualOnly && sh && sh.isPlayer && this.map && this.map.isIwanna &&
+      this.mode && this.mode.id === 'parkour' && this.world && typeof this.world.hitSaveOrInvisible === 'function') {
+      const iwHit = this.world.hitSaveOrInvisible(o.x, o.y, o.z, d.x, d.y, d.z, 36);
+      if (iwHit && typeof this.mode.onSaveBlasterHit === 'function') {
+        this.mode.onSaveBlasterHit(iwHit);
+      }
+    }
+
     for (let iter = 0; iter < 6; iter++) {
       const remaining = maxRange - traveled;
       if (remaining <= 0) break;
@@ -554,12 +630,16 @@ class Game {
       const ah = this.rayActors(ox, oy, oz, d, segEnd, exclude);
       if (ah) {
         const dist = traveled + ah.t;
-        // 支持武器独立爆头倍率 def.hsMult（如 M4A1-S hsMult=3.45 -> 有头盔 ~91 伤害）
-        const grpMult = (ah.group === 'head' && def.hsMult) ? def.hsMult : (GROUP_MULT[ah.group] || 1);
-        const damage = dmg * Math.pow(def.rangeMod || 1, (dist / U) / 500) * grpMult;
+        // 支持武器独立爆头倍率 def.hsMult 与巴雷特腿部倍率 def.legMult
+        const grpMult = (ah.group === 'head' && def.hsMult)
+          ? def.hsMult
+          : (ah.group === 'leg' && def.legMult ? def.legMult : (GROUP_MULT[ah.group] || 1));
+        const v = ah.actor;
+        let damage = dmg * Math.pow(def.rangeMod || 1, (dist / U) / 500) * grpMult;
+        if (sh && sh.zombieDmgBuff && sh.zombieDmgBuff > 1) damage *= sh.zombieDmgBuff;
+        if (v.isZombie && def.zombieDmgMult) damage *= def.zombieDmgMult;
         const pt = _g1.set(ox + d.x * ah.t, oy + d.y * ah.t, oz + d.z * ah.t);
         if (!tracerEnd) tracerEnd = pt.clone();
-        const v = ah.actor;
         const enemy = this.isEnemy(sh, v);
         const hsBlocked = !!(this.mut && this.mut.hsonly && ah.group !== 'head');
         if (!visualOnly) {
@@ -577,6 +657,7 @@ class Game {
             const thruSmoke = !!(typeof Effects !== 'undefined' && Effects.smokeBlocks && Effects.smokeBlocks(o, pt));
             this.applyDamage(v, sh, damage, ah.group, def, d, pt, wall, false, {
               wall, smoke: thruSmoke, noscope: shNoscope, air: shAir, blind: shBlind,
+              wasScoped: !!wasScoped,
             });
           }
         }
@@ -593,6 +674,17 @@ class Game {
       if (!wh) { if (!tracerEnd) tracerEnd = _g2.set(ox + d.x * remaining, oy + d.y * remaining, oz + d.z * remaining).clone(); break; }
       const hp = _g2.set(ox + d.x * whT, oy + d.y * whT, oz + d.z * whT);
       const n = _g3.set(nx, ny, nz);
+      // v5.0 可击碎钢化玻璃 / 通风口百叶栅栏伤害与击穿
+      if (wh.breakableId && !visualOnly && !this.client && typeof this.world.damageBreakable === 'function') {
+        const bRes = this.world.damageBreakable(wh.breakableId, Math.max(18, dmg), hp, n);
+        if (bRes && bRes.broken) {
+          if (!tracerEnd) tracerEnd = hp.clone();
+          dmg *= 0.88;
+          traveled += whT + 0.08;
+          ox = hp.x + d.x * 0.08; oy = hp.y + d.y * 0.08; oz = hp.z + d.z * 0.08;
+          continue;
+        }
+      }
       Effects.impact(hp, n, whBox.mat, d, whBox.noDecal);
       if (!tracerEnd) tracerEnd = hp.clone();
       const mat = MATS[whBox.mat] || MATS.stone;
@@ -606,7 +698,7 @@ class Game {
       if (pens >= 3 || max1 < 0.01) break;
       const t1 = Math.max(0, this.world.exitT(whBox, ox, oy, oz, d.x, d.y, d.z) - whT);
       let usedFrac = t1 / max1;
-      let dmgMul = mat.dmg;
+      let dmgMul = def.wallbangKeep ? Math.max(mat.dmg, def.wallbangKeep) : mat.dmg;
       let lastMatKey = whBox.mat;
       let exitBox = whBox;
       let totalThick = t1;
@@ -760,35 +852,137 @@ class Game {
   }
 
   knifeHit(a, heavy, combo) {
+    const def = (a.def && a.def.type === 'knife') ? a.def : WEAPONS.knife;
     const eye = a.eyePos(new THREE.Vector3());
-    const range = heavy ? 1.3 : 1.55;
-    const offs = [[0, 0], [0.12, 0], [-0.12, 0], [0, 0.1], [0, -0.12]];
+    const sd = (a.knifeCombo % 2) ? -1 : 1;
+    const combo3 = a.knifeCombo % 3;
+    const hasSnd = typeof Sound !== 'undefined' && Sound && Sound.has;
+    const slashAngle = heavy
+      ? (def.id === 'tomahawk' ? Math.PI * 0.5 : def.id === 'karambit' ? -0.28 : -0.78)
+      : ((def.id === 'knife' || def.id === 'katana')
+        ? (combo3 === 0 ? -0.56 : combo3 === 1 ? 0.56 : 0.05)
+        : (sd > 0 ? -0.56 : 0.56));
+    const applyMeleeCam = (kind) => {
+      if (!a.isPlayer) return;
+      if (kind === 'backstab' || kind === 'flesh') {
+        const iw = kind === 'backstab' ? 1.55 : heavy ? 1.18 : 0.72;
+        a.punchP -= 0.85 * iw;
+        a.punchY += sd * 0.92 * iw;
+        a.punchR -= sd * 1.55 * iw;
+        this.shotFov = clamp((this.shotFov || 0) - (kind === 'backstab' ? 3.2 : heavy ? 2.1 : 1.1), -4.5, 4.5);
+        this.shake = Math.max(this.shake, kind === 'backstab' ? 0.34 : heavy ? 0.22 : 0.11);
+      } else {
+        const bw = kind === 'metal' ? (heavy ? 1.15 : 0.78) : (heavy ? 0.88 : 0.55);
+        a.punchP += 0.72 * bw;
+        a.punchR += sd * 1.05 * bw;
+        this.shake = Math.max(this.shake, heavy ? 0.14 : 0.07);
+      }
+    };
+
+    // v5.2 I Wanna 近战刀击同样支持砍碎/激活 SAVE 水晶与探查隐形砖
+    if (a && a.isPlayer && this.map && this.map.isIwanna &&
+      this.mode && this.mode.id === 'parkour' && this.world && typeof this.world.hitSaveOrInvisible === 'function') {
+      const kd = a.forward(_g1);
+      const iwHit = this.world.hitSaveOrInvisible(eye.x, eye.y, eye.z, kd.x, kd.y, kd.z, 2.8);
+      if (iwHit && typeof this.mode.onSaveBlasterHit === 'function') {
+        this.mode.onSaveBlasterHit(iwHit);
+      }
+    }
+    // 终极特勤剑圣（赤霄唐横刀）：大范围顺劈清剿尸潮
+    if (a.isHero && this.mode && this.mode.id === 'zombie' && !this.client) {
+      const cleaveRange = heavy ? 2.95 : 2.75;
+      const fwd = a.forward(_g1);
+      let cleaved = false;
+      for (const v of this.actors) {
+        if (!v.alive || v === a || !this.isEnemy(a, v)) continue;
+        const toV = _g2.set(v.pos.x - eye.x, (v.pos.y + 1.0) - eye.y, v.pos.z - eye.z);
+        const dist = toV.length();
+        if (dist > cleaveRange) continue;
+        toV.multiplyScalar(1 / Math.max(1e-4, dist));
+        if (fwd.dot(toV) < 0.35) continue;
+        if (!this.world.clear(eye.x, eye.y, eye.z, v.pos.x, v.pos.y + 1.0, v.pos.z)) continue;
+        const dmg = heavy ? 950 : 420;
+        const pt = v.eyePos(new THREE.Vector3());
+        this.applyDamage(v, a, dmg, 'chest', def, toV, pt, false, true);
+        this.fx('knifeBlood', pt, toV, true, heavy);
+        cleaved = true;
+      }
+      if (cleaved) {
+        this.playAt(hasSnd && Sound.has('knife_stab_flesh') ? 'knife_stab_flesh' : 'knife_flesh', eye, { vol: 1.0, ref: 3 });
+        a.events.push({ t: 'knife_hit', kind: heavy ? 'backstab' : 'flesh', heavy: true, dir: sd });
+        applyMeleeCam(heavy ? 'backstab' : 'flesh');
+        if (typeof Effects !== 'undefined' && Effects.energyPulse) Effects.energyPulse(a.pos, 12, 8.2, 2.2, 3.0);
+        return;
+      }
+    }
+
+    const baseReach = def.meleeRange ? (def.meleeRange * 0.85) : 1.65;
+    const range = heavy ? Math.max(1.35, baseReach * 0.92) : Math.max(1.55, baseReach);
+    // 7 射线中心优先扇面判定：兼顾准星精确性与近身挥砍弧面覆盖
+    const offs = [[0, 0], [0.09, 0], [-0.09, 0], [0.19, 0.03], [-0.19, -0.03], [0, 0.11], [0, -0.12]];
     let best = null;
-    for (const [oy, op] of offs) {
+    for (let i = 0; i < offs.length; i++) {
+      const [oy, op] = offs[i];
       const d = dirFromAngles(a.yaw + oy, a.pitch + op, new THREE.Vector3());
       const wh = this.world.raycast(eye.x, eye.y, eye.z, d.x, d.y, d.z, range, {});
       const lim = wh ? wh.t : range;
       const ah = this.rayActors(eye.x, eye.y, eye.z, d, lim, new Set([a]));
-      if (ah && (!best || !best.actor || ah.t < best.t)) best = { actor: ah.actor, t: ah.t, group: ah.group, d };
-      else if (!ah && wh && !best) best = { wall: wh, t: wh.t, d, box: wh.box, n: new THREE.Vector3(wh.nx, wh.ny, wh.nz) };
+      if (ah) {
+        if (!best || !best.actor || (!best.center && (i === 0 || ah.t < best.t))) {
+          best = { actor: ah.actor, t: ah.t, group: ah.group, d, center: i === 0 };
+        }
+      } else if (wh && (!best || (!best.actor && (i === 0 || wh.t < best.t)))) {
+        best = { wall: wh, t: wh.t, d, box: wh.box, n: new THREE.Vector3(wh.nx, wh.ny, wh.nz), breakableId: wh.breakableId };
+      }
     }
     if (!best) return;
     if (best.actor) {
       const v = best.actor;
+      const pt = eye.clone().addScaledVector(best.d, best.t);
+      // 异变感染：变异体利爪击中普通人类直接触发感染！击中终极剑圣则造成高额伤害
+      if (a.isZombie && def.zombieInfect && this.mode && this.mode.id === 'zombie' && !v.isZombie) {
+        a.events.push({ t: 'knife_hit', kind: 'flesh', heavy, dir: sd });
+        applyMeleeCam('flesh');
+        if (!v.isHero && typeof this.mode.infectActor === 'function') {
+          if (!this.client) this.mode.infectActor(v, a, false);
+          return;
+        }
+        const zDmg = heavy ? (def.heavyDamage || 240) : (def.damage || 165);
+        this.applyDamage(v, a, zDmg, 'chest', def, best.d, pt, false, true);
+        this.fx('knifeBlood', pt, best.d, heavy, false);
+        this.playAt(heavy && hasSnd && Sound.has('knife_stab_flesh') ? 'knife_stab_flesh' : 'knife_flesh', pt, { vol: 0.88, ref: 2 });
+        return;
+      }
       const af = _g1.set(-Math.sin(a.yaw), 0, -Math.cos(a.yaw)), vf = _g2.set(-Math.sin(v.yaw), 0, -Math.cos(v.yaw));
       const back = af.dot(vf) > 0.5;
-      const dmg = heavy ? (back ? 180 : 65) : (back ? 90 : combo ? 25 : 40);
-      const pt = eye.clone().addScaledVector(best.d, best.t);
-      // 刀击全部位统一按护甲减伤计算（不再出现砍腿绕过防弹衣导致伤害更高的异常）
-      this.applyDamage(v, a, dmg, 'chest', a.def.type === 'knife' ? a.def : WEAPONS.knife, best.d, pt, false, true);
+      const lightBase = def.damage || 40;
+      const heavyBase = def.heavyDamage || 65;
+      let dmg = heavy ? (back ? Math.max(180, heavyBase * 2) : heavyBase) : (back ? Math.max(90, lightBase * 1.6) : combo ? Math.round(lightBase * 0.65) : lightBase);
+      if (v.isZombie && def.id === 'katana' && a.isHero) dmg *= (def.heroDmgMult || 4.5);
+      // 刀击全部位统一按护甲减伤计算
+      this.applyDamage(v, a, dmg, 'chest', def, best.d, pt, false, true);
       if ((this.isEnemy(a, v) || this.opts.ff) && !(v.spawnProtect > 0)) {
-        this.fx('blood', pt, best.d, heavy);
-        this.playAt('knife_flesh', pt, { vol: 0.8, ref: 2 });
+        const hitKind = back ? 'backstab' : 'flesh';
+        this.fx('knifeBlood', pt, best.d, heavy, back);
+        const fleshSnd = ((heavy || back) && hasSnd && Sound.has('knife_stab_flesh')) ? 'knife_stab_flesh' : 'knife_flesh';
+        this.playAt(fleshSnd, pt, { vol: back ? 1.0 : heavy ? 0.92 : 0.80, ref: 2.4 });
+        a.events.push({ t: 'knife_hit', kind: hitKind, heavy, dir: sd });
+        applyMeleeCam(hitKind);
       }
     } else if (best.wall) {
       const pt = eye.clone().addScaledVector(best.d, best.t);
-      this.fx('impact', pt, best.n, best.box.mat, best.d, best.box.noDecal);
-      this.playAt('knife_wall', pt, { vol: 0.7, ref: 2 });
+      if (best.breakableId && !this.client && typeof this.world.damageBreakable === 'function') {
+        this.world.damageBreakable(best.breakableId, heavy ? 95 : 55, pt, best.n);
+      }
+      const matFx = (MATS[best.box.mat] || MATS.stone).fx;
+      const wallKind = matFx === 'metal' ? 'metal' : matFx === 'wood' ? 'wood' : 'wall';
+      this.fx('knifeImpact', pt, best.n, best.box.mat, best.d, heavy, slashAngle, best.box.noDecal);
+      const wallSnd = (matFx === 'metal' && hasSnd && Sound.has('knife_wall_metal')) ? 'knife_wall_metal'
+        : (matFx === 'wood' && hasSnd && Sound.has('knife_wall_wood')) ? 'knife_wall_wood'
+          : 'knife_wall';
+      this.playAt(wallSnd, pt, { vol: heavy ? 0.82 : 0.68, ref: 2.2 });
+      a.events.push({ t: 'knife_hit', kind: wallKind, heavy, dir: sd });
+      applyMeleeCam(wallKind);
     }
   }
 
@@ -808,6 +1002,11 @@ class Game {
     }
 
     let d = dmg;
+    // 生化暴走减伤（35%）与大头连杀微额减伤
+    if (v.isZombie && v.zombieRageT > 0) d *= 0.65;
+    if (this.mut && this.mut.bighead && typeof FunModes !== 'undefined' && FunModes.getBigheadDR) {
+      d *= FunModes.getBigheadDR(this, v);
+    }
     const prevArmor = v.armor;
     const armored = !!(def && v.armor > 0 && group !== 'fall' && (melee || (group !== 'leg' && (group !== 'head' || v.helmet))));
     if (armored) {
@@ -816,12 +1015,17 @@ class Game {
       v.armor = Math.max(0, v.armor - toA); d = toH;
     }
     d = Math.max(1, Math.floor(d));
+    v._lastDmgDef = def || null;
     // 靶场跟枪训练假人保持不死以持续统计锁定率与命中
     const isTrackingDummy = !!(this.mode && this.mode.id === 'range' && this.mode.tracking && this.mode.tracking.active && this.mode.tracking.target === v);
     if (isTrackingDummy) {
       v.hp = 99999;
     } else {
       v.hp -= d;
+    }
+    // 异变生化模式：武器击退冲量
+    if (v.isZombie && dir && typeof FunModes !== 'undefined' && FunModes.applyZombieKnockback) {
+      FunModes.applyZombieKnockback(v, att, def, dir, d, group);
     }
     const armorBroken = prevArmor > 0 && v.armor <= 0;
     if (armorBroken) {
@@ -834,6 +1038,7 @@ class Game {
       v.lastAttacker = att;
       if (enemyHit) {
         att.damageDealt = (att.damageDealt || 0) + d;
+        if (def && def.id === 'he') att.heDamageDealt = (att.heDamageDealt || 0) + d;
         if (!att.dmgTo) att.dmgTo = new Map();
         if (!v.dmgFrom) v.dmgFrom = new Map();
         const gt = att.dmgTo.get(v) || { dmg: 0, hits: 0 };
@@ -842,6 +1047,21 @@ class Game {
         const tf = v.dmgFrom.get(att) || { dmg: 0, hits: 0 };
         tf.dmg += d; tf.hits += 1;
         v.dmgFrom.set(att, tf);
+        // 嗜血狂暴词条吸血
+        if (typeof FunModes !== 'undefined' && FunModes.onDamageDealt) {
+          FunModes.onDamageDealt(this, att, v, d, group, v.hp <= 0);
+        }
+        // 战术悬赏伤害进度
+        if (att.isPlayer && typeof Contracts !== 'undefined' && Contracts.onDamage) {
+          Contracts.onDamage({
+            weaponId: def && def.id,
+            dmg: d,
+            group,
+            modeId: this.mode && this.mode.id,
+            isHE: !!(def && def.id === 'he'),
+            isTestFire: !!this.isTestFire,
+          });
+        }
       }
     }
     v.lastHitTime = this.time;
@@ -976,10 +1196,49 @@ class Game {
       const streakRate = 1 + Math.min(4, Math.max(0, (att.roundKills || 1) - 1)) * 0.075;
       Sound.play(hs ? 'kill_hs' : 'kill_confirm', { vol: hs ? 0.64 : 0.56, rate: streakRate });
       this.killPulse = Math.max(this.killPulse, hs ? 1.0 : 0.68);
-      if (def && def.id && md.id !== 'range' && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(def.id);
+      if (def && def.id && md.id !== 'range' && !this.isTestFire && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(def.id);
+      if (typeof Contracts !== 'undefined' && Contracts.onKill) {
+        Contracts.onKill({
+          weaponId: def && def.id,
+          hs: !!hs,
+          scoped: !!(f.wasScoped || att.scoped),
+          ads: !!(att.adsAmount > 0.35),
+          modeId: md && md.id,
+          isZombieMode: !!(md && md.id === 'zombie'),
+          killerIsZombie: !!att.isZombie,
+          victimIsZombie: !!v.isZombie,
+          isMelee,
+          isTestFire: !!this.isTestFire,
+          multiKill: att.roundKills || 1,
+          thruSmoke: kfSmoke,
+          wall: wb,
+          noscope: kfNoscope,
+          air: kfAir,
+        });
+      }
       const streaks = { 2: ['双杀 · DOUBLE KILL', hs ? '爆头终结' : '连续击杀'], 3: ['三杀 · TRIPLE KILL', '手感火热！'], 4: ['四杀 · QUADRA KILL', '势不可挡！'], 5: ['五杀 · ACE！', '全场最佳表现'] };
       const st = streaks[att.roundKills];
       if (st && md.phase === 'live' && !this.over) HUD.center(st[0], 'win-' + att.team.toLowerCase(), 1.8, st[1]);
+    }
+    if (enemyKill && typeof KillcamMVP !== 'undefined' && KillcamMVP.onKill) {
+      KillcamMVP.onKill(this, {
+        killer: att,
+        victim: v,
+        weaponId: def && def.id,
+        weaponName: def && def.name,
+        hs: !!hs,
+        wall: wb,
+        smoke: kfSmoke,
+        noscope: kfNoscope,
+        air: kfAir,
+        blind: kfBlind,
+        isMelee,
+        isHE: !!(def && def.id === 'he'),
+        isZombieMode: !!(md && md.id === 'zombie'),
+      });
+    }
+    if (enemyKill && typeof FunModes !== 'undefined' && FunModes.onKillMutators) {
+      FunModes.onKillMutators(this, v, att, hs);
     }
     // 先广播：加入者要在武器掉落之前用同一个姿态生成布娃娃
     if (this.net) {
@@ -997,7 +1256,7 @@ class Game {
     if (v.inv.c4) { v.inv.c4 = false; md.dropBomb && md.dropBomb(v); }
     this.makeRagdoll(v, dir, group, hs);
     if (v.brain) v.brain.reset();
-    if (v.isPlayer) this.playerDied(att && att !== v ? att : null, def ? def.name : '', hs, wb);
+    if (v.isPlayer) this.playerDied(att && att !== v ? att : null, def ? def.name : '', hs, wb, def ? def.id : '');
     md.onKill(v, att, hs, isMelee);
   }
   // 布娃娃（房主和加入者共用，统一低重力参数）
@@ -1029,8 +1288,8 @@ class Game {
     if (h.respawnNote) parts.push(h.respawnNote);
     HUD.showDeath(this.formatDeathHeader(h), parts.join(' · '));
   }
-  // 本机玩家阵亡：死亡视角 + 提示
-  playerDied(killer, wname, hs, wall) {
+  // 本机玩家阵亡：死亡视角 + Killcam 提示
+  playerDied(killer, wname, hs, wall, wid) {
     const v = this.player;
     this.deathT = 0; this.killer = killer;
     this.deathYaw = v.yaw; this.deathPitch = -0.42; this.deathEye = v.eyePos(new THREE.Vector3()); this.deathQuat = this.camera.quaternion.clone();
@@ -1044,6 +1303,9 @@ class Game {
       respawnNote: '',
     };
     this.showDeathHeader();
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.onPlayerDeath) {
+      KillcamMVP.onPlayerDeath(this, killer, wname, wid || '', hs, wall);
+    }
     Sound.stopAll();
   }
 
@@ -1122,10 +1384,12 @@ class Game {
         const def = d.inst.def;
         // 词条禁拾武器约束
         if (this.mut.pistol && def.slot === 1) continue;
-        if (this.mut.sniper && def.slot === 1 && def.id !== 'awp' && def.id !== 'ssg08') continue;
+        if (this.mut.sniper && def.slot === 1 && def.type !== 'sniper') continue;
         if (this.mut.scout && def.slot === 1 && def.id !== 'ssg08') continue;
         const has = def.slot === 1 ? a.inv.primary : a.inv.secondary;
         if (!has) { this.take(a, d, i); continue; }
+        // 异变生化英雄觉醒 E 键优先于地上武器交换，避免靠近掉落枪械时吞掉觉醒按键
+        if (a.canBecomeHero && !a.isHero && !a.isZombie) continue;
         if ((a.isPlayer || a.remote) && a.cmd.usePressed) {
           const cur = def.slot === 1 ? a.inv.primary : a.inv.secondary;
           this.dropWeapon(a, cur);
@@ -1232,31 +1496,72 @@ class Game {
       }
     }
   }
+  // v5.0 高爆手雷（HE）胶囊体最近点伤害公式（供游戏与单元测试统一调用）
+  static computeHeDamage(d) {
+    if (!(d >= 0) || d > 8.0) return { baseDamage: 0, armorPen: 0.75, lethalCore: false };
+    if (d <= 1.6) {
+      return { baseDamage: 122, armorPen: 0.88, lethalCore: true };
+    }
+    const baseDamage = 110 * (1 - (d - 1.6) / 6.4);
+    return { baseDamage: Math.max(0, baseDamage), armorPen: 0.75, lethalCore: false };
+  }
+
   detonate(g) {
     const p = g.pos;
     if (g.id === 'he') {
       if (g.mesh) g.mesh.visible = false;
       Effects.explosion(p);
-      this.playAt('explode', p, { vol: 1.6, ref: 10, roll: 0.8, rev: 0.6, net: false });
+      this.playAt('explode', p, { vol: 1.7, ref: 11, roll: 0.78, rev: 0.65, net: false });
+      // 冲击波同步震碎范围内可破坏玻璃与通风口
+      if (!this.client && this.world && typeof this.world.damageBreakablesInRadius === 'function') {
+        this.world.damageBreakablesInRadius(p, 7.5, 160);
+      }
       for (const a of this.actors) {
         if (!a.alive || a.disconnected) continue;
-        // 双射线腰部 + 胸部检测，避免小台阶/路沿吞掉 100% 近距离 HE 伤害
-        const cWaist = _g2.set(a.pos.x, a.pos.y + 0.65, a.pos.z);
-        const cChest = _g3.set(a.pos.x, a.pos.y + 1.25, a.pos.z);
-        const d = Math.min(cWaist.distanceTo(p), cChest.distanceTo(p));
-        if (d > 9.5) continue;
-        const clearW = this.world.clear(p.x, p.y + 0.15, p.z, cWaist.x, cWaist.y, cWaist.z);
-        const clearC = clearW || this.world.clear(p.x, p.y + 0.15, p.z, cChest.x, cChest.y, cChest.z);
-        if (!clearC) continue;
-        const dmg = 98 * Math.pow(1 - d / 9.5, 1.4);
+        // 3D 最近点测距：从爆炸中心 p 到角色垂直胶囊段 [pos.y + 0.1, pos.y + hullH() - 0.1]
+        const segY0 = a.pos.y + 0.1;
+        const segY1 = a.pos.y + Math.max(0.25, a.hullH() - 0.1);
+        const closestY = clamp(p.y, segY0, segY1);
+        const d = Math.hypot(p.x - a.pos.x, p.y - closestY, p.z - a.pos.z);
+        if (d > 8.0) continue;
+        // 3 射线遮挡复核（脚踝 0.25m / 腰部 0.85m / 头部 1.45m 任一通视即全额生效，彻底杜绝小路沿吞雷）
+        const oy = p.y + 0.12;
+        const clearLow = this.world.clear(p.x, oy, p.z, a.pos.x, a.pos.y + 0.25, a.pos.z);
+        const clearMid = clearLow || this.world.clear(p.x, oy, p.z, a.pos.x, a.pos.y + 0.85, a.pos.z);
+        const clearHi = clearMid || this.world.clear(p.x, oy, p.z, a.pos.x, a.pos.y + 1.45, a.pos.z);
+        if (!clearHi) continue;
         if (g.owner && a !== g.owner && !this.isEnemy(g.owner, a) && !this.opts.ff) continue;
-        const hitPos = clearW ? cWaist : cChest;
-        this.applyDamage(a, g.owner, a === g.owner ? dmg * 0.6 : dmg, 'chest', { id: 'he', armorPen: 0.5, type: 'grenade', name: '高爆手雷', killReward: 300 }, _g4.subVectors(hitPos, p).normalize(), hitPos, false);
+        const { baseDamage, armorPen } = Game.computeHeDamage(d);
+        if (baseDamage <= 0) continue;
+        const hitY = clearMid ? a.pos.y + 0.85 : (clearLow ? a.pos.y + 0.25 : a.pos.y + 1.45);
+        const hitPos = _g2.set(a.pos.x, hitY, a.pos.z);
+        const blastDir = _g4.subVectors(hitPos, p);
+        if (blastDir.lengthSq() < 1e-6) blastDir.set(0, 1, 0);
+        else blastDir.normalize();
+        // 短促冲击波减速与位移冲击
+        a.velMod = Math.min(a.velMod, clamp(0.42 + (d / 8.0) * 0.36, 0.42, 0.82));
+        if (!this.client) {
+          const push = clamp((1 - d / 8.0) * 4.2, 0.4, 4.2);
+          a.vel.x += blastDir.x * push;
+          a.vel.z += blastDir.z * push;
+          a.vel.y = Math.max(a.vel.y, push * 0.35);
+        }
+        const finalDmg = a === g.owner ? baseDamage * 0.65 : baseDamage;
+        this.applyDamage(
+          a,
+          g.owner,
+          finalDmg,
+          'chest',
+          { id: 'he', armorPen, type: 'grenade', name: '高爆手雷', killReward: 300, zombieKnockback: 4.2 },
+          blastDir,
+          hitPos,
+          false,
+        );
       }
       const dc = this.camera.position.distanceTo(p);
-      this.shake = Math.max(this.shake, clamp(1.5 - dc / 14, 0, 1.2));
-      if (dc < 8) Sound.deafen(clamp(1 - dc / 8, 0.2, 0.7), 1.2);
-      this.noise(g.owner, p, 40);
+      this.shake = Math.max(this.shake, clamp(1.85 - dc / 12, 0, 1.45));
+      if (dc < 9) Sound.deafen(clamp(1 - dc / 9, 0.22, 0.78), 1.35);
+      this.noise(g.owner, p, 48);
     } else if (g.id === 'flash') {
       if (g.mesh) g.mesh.visible = false;
       Effects.flashPop(p);
@@ -1439,7 +1744,10 @@ class Game {
     return ext + fxExt;
   }
   updateFires(dt) {
-    const fireDef = { id: 'molotov', armorPen: 0.72, type: 'grenade', name: '燃烧弹', killReward: 300 };
+    const mDef = (typeof WEAPONS !== 'undefined' && WEAPONS.molotov) || {};
+    const dpsMin = mDef.dpsMin || 45;
+    const dpsMax = mDef.dpsMax || 76;
+    const fireDef = { id: 'molotov', armorPen: mDef.armorPen || 0.82, type: 'grenade', name: '燃烧弹', killReward: 300 };
     for (let i = this.fires.length - 1; i >= 0; i--) {
       const f = this.fires[i];
       f.t += dt;
@@ -1452,7 +1760,7 @@ class Game {
       f.tickT += dt;
       if (f.tickT >= 0.25) {
         f.tickT -= 0.25;
-        const dmg = lerp(32, 56, clamp(f.t / 3, 0, 1)) * 0.25;
+        const dmg = lerp(dpsMin, dpsMax, clamp(f.t / 3, 0, 1)) * 0.25;
         for (const a of this.actors) {
           if (!a.alive || a.disconnected) continue;
           const dx = a.pos.x - f.pos.x, dz = a.pos.z - f.pos.z;
@@ -1617,7 +1925,8 @@ class Game {
       return;
     }
     if (this.mut.sniper && opts.freeGear) {
-      a.inv.primary = new WeaponInst(a.isBot ? (Math.random() < 0.65 ? 'awp' : 'ssg08') : 'awp');
+      const snPool = ['awp', 'ssg08', WEAPONS.scar20 ? 'scar20' : 'awp', WEAPONS.barrett ? 'barrett' : 'awp'];
+      a.inv.primary = new WeaponInst(a.isBot ? pick(snPool) : 'awp');
       if (!a.inv.secondary) a.inv.secondary = new WeaponInst(a.team === 'T' ? 'glock' : 'usp');
     }
   }
@@ -1637,7 +1946,7 @@ class Game {
       // 词条购买限制（靶场模式不受限制）
       if (md.id !== 'range') {
         if (this.mut.pistol && (def.slot === 1 || def.type === 'zeus')) ok = false;
-        if (this.mut.sniper && def.slot === 1 && id !== 'awp' && id !== 'ssg08') ok = false;
+        if (this.mut.sniper && def.slot === 1 && def.type !== 'sniper') ok = false;
         if (this.mut.scout && def.slot === 1) ok = false;
       }
       if (def.type === 'grenade') {
@@ -1721,15 +2030,17 @@ class Game {
       if (this.buy(a, 'kevlar', false)) bought = true;
     }
     if (this.mut.pistol) {
-      if (!a.inv.secondary || (a.inv.secondary.id !== 'deagle' && a.inv.secondary.id !== 'p250')) {
-        if (this.buy(a, 'deagle', false) || this.buy(a, 'p250', false)) bought = true;
+      if (!a.inv.secondary || (a.inv.secondary.id !== 'deagle' && a.inv.secondary.id !== 'revolver' && a.inv.secondary.id !== 'p250')) {
+        if (this.buy(a, 'deagle', false) || this.buy(a, 'revolver', false) || this.buy(a, 'p250', false)) bought = true;
       }
     } else if (this.mut.sniper) {
-      if (!a.inv.primary || (a.inv.primary.id !== 'awp' && a.inv.primary.id !== 'ssg08')) {
-        if (this.buy(a, 'awp', false) || this.buy(a, 'ssg08', false)) bought = true;
+      if (!a.inv.primary || (a.inv.primary.def && a.inv.primary.def.type !== 'sniper')) {
+        if (this.buy(a, 'awp', false) || this.buy(a, 'barrett', false) || this.buy(a, 'scar20', false) || this.buy(a, 'ssg08', false)) bought = true;
       }
     } else if (!this.mut.scout) {
-      const prims = a.team === 'T' ? ['ak47', 'galil', 'p90', 'nova', 'mp9'] : ['m4a4', 'm4a1s', 'famas', 'p90', 'nova', 'mp9'];
+      const prims = a.team === 'T'
+        ? ['ak47', 'sg553', 'galil', 'p90', 'vector', 'aa12', 'nova', 'mp9']
+        : ['m4a4', 'm4a1s', 'aug', 'famas', 'p90', 'vector', 'aa12', 'nova', 'mp9'];
       if (!a.inv.primary || !prims.includes(a.inv.primary.id)) {
         for (const pid of prims) if (WEAPONS[pid] && this.buy(a, pid, false)) { bought = true; break; }
       }
@@ -1854,7 +2165,10 @@ class Game {
     }
     if (this.mut.sniper) {
       if (!a.inv.primary) {
-        if (m() >= 4750 + 650) this.buy(a, 'awp');
+        const snRoll = Math.random();
+        if (WEAPONS.barrett && m() >= WEAPONS.barrett.price + 650 && snRoll < 0.22) this.buy(a, 'barrett');
+        else if (WEAPONS.scar20 && m() >= WEAPONS.scar20.price + 650 && snRoll < 0.42) this.buy(a, 'scar20');
+        else if (m() >= 4750 + 650) this.buy(a, 'awp');
         else if (m() >= 1700) this.buy(a, 'ssg08');
       }
       if (m() >= 1000 && !a.helmet) this.buy(a, 'helmet');
@@ -1865,25 +2179,29 @@ class Game {
     }
 
     if (plan.mode === 'eco') {
-      // 团队存钱局：最多买一把 P250 / 1 颗烟闪，保底 2000 下局全起
-      if (m() >= 300 && Math.random() < 0.45 && !(a.inv.secondary && a.inv.secondary.id === 'p250')) this.buy(a, 'p250');
+      // 团队存钱局：最多买一把 P250 / 双枪 / 1 颗烟闪，保底 2000 下局全起
+      if (WEAPONS.elite && m() >= WEAPONS.elite.price && Math.random() < 0.22 && !(a.inv.secondary && a.inv.secondary.id === 'elite')) this.buy(a, 'elite');
+      else if (m() >= 300 && Math.random() < 0.45 && !(a.inv.secondary && a.inv.secondary.id === 'p250')) this.buy(a, 'p250');
       if (m() >= 300 && Math.random() < 0.4) this.buy(a, 'smoke');
       else if (m() >= 200 && Math.random() < 0.4) this.buy(a, 'flash');
       return;
     }
 
     const rifle = a.team === 'T'
-      ? (Math.random() < 0.64 ? 'ak47' : (Math.random() < 0.5 && WEAPONS.sg553 ? 'sg553' : 'galil'))
-      : (Math.random() < 0.36 ? 'm4a4' : Math.random() < 0.66 ? 'm4a1s' : (Math.random() < 0.55 && WEAPONS.aug ? 'aug' : 'famas'));
-    const eco = Math.random() < 0.25 ? 'nova' : Math.random() < 0.5 && WEAPONS.xm1014 ? 'xm1014' : Math.random() < 0.78 ? 'mp9' : 'p90';
+      ? (Math.random() < 0.58 ? 'ak47' : (Math.random() < 0.55 && WEAPONS.sg553 ? 'sg553' : 'galil'))
+      : (Math.random() < 0.34 ? 'm4a4' : Math.random() < 0.64 ? 'm4a1s' : (Math.random() < 0.58 && WEAPONS.aug ? 'aug' : 'famas'));
+    const ecoPool = ['nova', WEAPONS.xm1014 ? 'xm1014' : 'nova', WEAPONS.aa12 ? 'aa12' : 'nova', 'mp9', WEAPONS.vector ? 'vector' : 'mp9', 'p90'];
+    const eco = pick(ecoPool);
     if (!a.inv.primary) {
-      if (m() >= 4750 + 1000 && Math.random() < 0.2) this.buy(a, 'awp');
-      else if (m() >= 2700 + 650 && Math.random() < 0.14) this.buy(a, 'ssg08');
+      if (m() >= 4750 + 1000 && Math.random() < 0.18) this.buy(a, Math.random() < 0.25 && WEAPONS.barrett && m() >= WEAPONS.barrett.price + 650 ? 'barrett' : 'awp');
+      else if (WEAPONS.negev && m() >= WEAPONS.negev.price + 1000 && Math.random() < 0.08) this.buy(a, 'negev');
+      else if (m() >= 2700 + 650 && Math.random() < 0.12) this.buy(a, 'ssg08');
       else if (WEAPONS[rifle] && m() >= WEAPONS[rifle].price + 650) this.buy(a, rifle);
       else if (a.team === 'T' && m() >= 1800 + 650) this.buy(a, 'galil');
       else if (a.team === 'CT' && WEAPONS.famas && m() >= WEAPONS.famas.price + 650) this.buy(a, 'famas');
       else if (WEAPONS[eco] && m() >= WEAPONS[eco].price + 650 && Math.random() < 0.65) this.buy(a, eco);
       else if (m() >= 1050 && Math.random() < 0.35) this.buy(a, 'nova');
+      else if (WEAPONS.revolver && m() >= WEAPONS.revolver.price && Math.random() < 0.25 && !(a.inv.secondary && a.inv.secondary.id === 'revolver')) this.buy(a, 'revolver');
       else if (m() >= 700 && Math.random() < 0.4 && !(a.inv.secondary && a.inv.secondary.id === 'deagle')) this.buy(a, 'deagle');
       else if (m() >= 300 && Math.random() < 0.45 && !(a.inv.secondary && a.inv.secondary.id === 'p250')) this.buy(a, 'p250');
     }
@@ -1908,6 +2226,12 @@ class Game {
     c.jumpPressed = false; c.duckPressed = false; c.attackPressed = false; c.attack2Pressed = false;
     c.scopeZoomPressed = false; c.usePressed = false; c.reload = false;
 
+    // 军械实弹试射模式：按 Esc 瞬间无缝返回军械工坊
+    if (this.isTestFire && !ui && !radio && I.wasPressed('Escape')) {
+      this.exitTestFire();
+      return;
+    }
+
     const bDown = (act, fb) => (I.bindDown ? I.bindDown(act) : (fb ? I.isDown(fb) : false));
     const bPress = (act, fb) => (I.bindPressed ? I.bindPressed(act) : (fb ? I.wasPressed(fb) : false));
 
@@ -1931,7 +2255,8 @@ class Game {
     }
 
     if (!P.alive || this.spectatorOnly) {
-      if (this.spectating || this.spectatorOnly) {
+      const kcActive = typeof KillcamMVP !== 'undefined' && KillcamMVP.isKillcamActive && KillcamMVP.isKillcamActive();
+      if (!kcActive && (this.spectating || this.spectatorOnly)) {
         if (I.mPressed[0]) this.nextSpectate(1);
         if (I.mPressed[2]) this.nextSpectate(-1);
         if (I.wasPressed('KeyV') || I.wasPressed('Space')) {
@@ -1986,32 +2311,56 @@ class Game {
       c.attack2 = I.mouse[2]; c.attack2Pressed = I.mPressed[2];
       c.scopeZoomPressed = bPress('scopeZoom', 'ShiftLeft');
       if (bPress('ping', 'KeyZ') || I.mPressed[1]) this.requestPing();
-      if (I.wasPressed('Digit1')) c.slotReq = 'primary';
-      else if (I.wasPressed('Digit2')) c.slotReq = 'secondary';
-      else if (I.wasPressed('Digit3')) c.slotReq = (P.inv.zeus && P.slot === 'knife') ? 'zeus' : 'knife';
-      else if (I.wasPressed('Digit4')) c.slotReq = 'nade';
-      else if (I.wasPressed('Digit5')) c.slotReq = 'c4';
-      else if (bPress('lastWeapon', 'KeyQ')) c.slotReq = 'last';
-      else if (bPress('nadeHe')) c.slotReq = 'nade:he';
-      else if (bPress('nadeFlash')) c.slotReq = 'nade:flash';
-      else if (bPress('nadeSmoke')) c.slotReq = 'nade:smoke';
-      else if (bPress('nadeMoly')) c.slotReq = 'nade:molotov';
-      else if (bPress('nadeDecoy')) c.slotReq = 'nade:decoy';
+      const isKnifeArena = this.mode && this.mode.id === 'knife_arena';
+      if (isKnifeArena) {
+        if (this.client && this.net && typeof FunModes !== 'undefined' && FunModes.MELEE_CYCLE) {
+          const mlist = FunModes.MELEE_CYCLE.filter((id) => WEAPONS[id]);
+          for (let k = 0; k < Math.min(6, mlist.length); k++) {
+            if (I.wasPressed('Digit' + (k + 1))) {
+              this.net.send({ t: 'kslot', id: mlist[k] });
+              break;
+            }
+          }
+        }
+      } else {
+        if (I.wasPressed('Digit1')) c.slotReq = 'primary';
+        else if (I.wasPressed('Digit2')) c.slotReq = 'secondary';
+        else if (I.wasPressed('Digit3')) c.slotReq = (P.inv.zeus && P.slot === 'knife') ? 'zeus' : 'knife';
+        else if (I.wasPressed('Digit4')) c.slotReq = 'nade';
+        else if (I.wasPressed('Digit5')) c.slotReq = 'c4';
+        else if (bPress('lastWeapon', 'KeyQ')) c.slotReq = 'last';
+        else if (bPress('nadeHe')) c.slotReq = 'nade:he';
+        else if (bPress('nadeFlash')) c.slotReq = 'nade:flash';
+        else if (bPress('nadeSmoke')) c.slotReq = 'nade:smoke';
+        else if (bPress('nadeMoly')) c.slotReq = 'nade:molotov';
+        else if (bPress('nadeDecoy')) c.slotReq = 'nade:decoy';
+      }
 
       if (I.wheel) {
         if (S.wheelMode === 'jump') {
           c.jump = true; c.jumpPressed = true;
-        } else {
+        } else if (!isKnifeArena) {
           const order = ['primary', 'secondary', 'knife', 'zeus', 'nade', 'c4'].filter((s) => s === 'nade' ? GRENADE_ORDER.some((n) => P.inv.nades[n] > 0) : !!P.slotWeapon(s));
           let i = order.indexOf(P.slot); if (i < 0) i = 0;
           if (order.length) c.slotReq = order[(i + (I.wheel > 0 ? 1 : -1) + order.length) % order.length];
         }
       }
     }
-    c.reload = bPress('reload', 'KeyR');
+    const isParkour = this.mode && this.mode.id === 'parkour';
+    const isZombieMode = this.mode && this.mode.id === 'zombie';
+    c.reload = isParkour ? false : bPress('reload', 'KeyR');
     c.use = bDown('use', 'KeyE'); c.usePressed = bPress('use', 'KeyE');
     if (bPress('inspect', 'KeyF')) c.inspect = true;
-    if (bPress('drop', 'KeyG')) c.drop = true;
+    if (bPress('drop', 'KeyG')) {
+      if (isZombieMode && P.isZombie) {
+        if (this.client && this.net) this.net.send({ t: 'zact', act: 'rage' });
+      } else if (!isParkour) {
+        c.drop = true;
+      }
+    }
+    if (this.client && this.net && isZombieMode && P.canBecomeHero && !P.isHero && !P.isZombie && c.usePressed) {
+      this.net.send({ t: 'zact', act: 'hero' });
+    }
   }
   applyLook(mx, my) {
     const P = this.player;
@@ -2051,6 +2400,7 @@ class Game {
       }
     }
     if (this.client) return this.tickClient(dt);
+    if (this.world && typeof this.world.updateDynamic === 'function') this.world.updateDynamic(dt, this.time);
     if (this.net) this.net.preTick();
     this.updateBlackboard(dt);
     for (const a of this.actors) if (a.brain && a.alive && !a.disconnected) a.brain.tick(dt);
@@ -2087,8 +2437,11 @@ class Game {
     this.updateGrenades(dt);
     this.updateDecoys(dt);
     this.updateFires(dt);
+    // 在地上捡枪消耗 usePressed 前，先处理异变生化英雄 E 键觉醒
+    if (this.mode && typeof this.mode.tryHeroTransform === 'function') this.mode.tryHeroTransform();
     this.updateDrops(dt);
     this.mode.tick(dt);
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.recordTick) KillcamMVP.recordTick(this, dt);
     if (this.net) this.net.postTick();
     if (this.over) {
       const hold = typeof HUD !== 'undefined' && HUD.postMatchHold;
@@ -2100,6 +2453,7 @@ class Game {
   }
   // 加入者：只模拟自己的移动；手雷 / 掉落物照房主给的初速度本地演算
   tickClient(dt) {
+    if (this.world && typeof this.world.updateDynamic === 'function') this.world.updateDynamic(dt, this.time);
     const P = this.player;
     if (!this.spectatorOnly) P.simulate(dt);
     if (P.alive && !this.spectatorOnly) {
@@ -2121,6 +2475,16 @@ class Game {
     this.updateGrenades(dt);
     this.updateDecoys(dt);
     this.updateDrops(dt);
+    if (this._clientSupply && this._clientSupply.mesh) {
+      this._clientSupply.pulseT = (this._clientSupply.pulseT || 0) + dt;
+      const ud = this._clientSupply.mesh.userData;
+      if (ud && ud.crate) ud.crate.rotation.y += dt * 1.1;
+      if (ud && ud.ring) {
+        const sc = 1 + Math.sin(this._clientSupply.pulseT * 5) * 0.14;
+        ud.ring.scale.set(sc, sc, 1);
+      }
+    }
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.recordTick) KillcamMVP.recordTick(this, dt);
     if (!this.spectatorOnly && this.net && this.net.predictWeapon) this.net.predictWeapon(dt);
     if (!this.spectatorOnly && this.net && this.net.sendInput) this.net.sendInput();
     if (this.over) {
@@ -2142,6 +2506,13 @@ class Game {
   // ---------------- 回合清场 / C4（房主与加入者共用） ----------------
   clearRoundFx() {
     Effects.clearRound();
+    if (this.world && typeof this.world.resetBreakables === 'function') this.world.resetBreakables();
+    if (this.world && typeof this.world.resetDynamic === 'function') this.world.resetDynamic();
+    if (this._clientSupply) {
+      if (this._clientSupply.mesh) { this.scene.remove(this._clientSupply.mesh); disposeObj(this._clientSupply.mesh); }
+      this._clientSupply = null;
+    }
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.onRoundStart) KillcamMVP.onRoundStart();
     for (const d of this.drops) { this.scene.remove(d.mesh); disposeObj(d.mesh); } this.drops.length = 0;
     for (const gr of this.grenades) { if (gr.mesh) { this.scene.remove(gr.mesh); disposeObj(gr.mesh); } } this.grenades.length = 0;
     for (const dc of this.decoys) { if (dc.mesh) { this.scene.remove(dc.mesh); disposeObj(dc.mesh); } } this.decoys.length = 0;
@@ -2207,6 +2578,17 @@ class Game {
       return;
     }
     const useKey = (typeof formatKeyCode === 'function' && Input.codeFor) ? formatKeyCode(Input.codeFor('use') || 'KeyE') : 'E';
+    // 0) 异变生化英雄觉醒 & 变异体暴走技能提示
+    if (md && md.id === 'zombie') {
+      if (P.canBecomeHero && !P.isHero && !P.isZombie) {
+        HUD.setPrompt(`[${useKey}] 觉醒为「终极赤霄剑圣」 (1500 HP · 顺劈刀光)`);
+        return;
+      }
+      if (P.isZombie && (P.zombieRageCD || 0) <= 0 && (P.zombieRageT || 0) <= 0) {
+        HUD.setPrompt('[G] 释放「嗜血暴走」 (移速+28% · 减伤35%)');
+        return;
+      }
+    }
     const B = md && md.bomb;
     // 1) 拆弹提示（需通过 LOS 校验）
     if (P.team === 'CT' && B && B.planted && !B.defused && !B.exploded && !P.defusing) {
@@ -2251,7 +2633,19 @@ class Game {
         h.root.visible = true;
         h.root.position.copy(a.renderPos);
         h.root.rotation.y = a.yaw;
-        h.update(dt, { speed: a.hspeed(), crouch: a.ducked || a.sliding, pitch: a.pitch, reloading: a.reloading, flinch: a.flinch || 0, flinchHead: a.flinchHead || 0, flinchSide: a.flinchSide || 1 });
+        h.update(dt, {
+          speed: a.hspeed(),
+          crouch: a.ducked || a.sliding,
+          pitch: a.pitch,
+          reloading: a.reloading,
+          flinch: a.flinch || 0,
+          flinchHead: a.flinchHead || 0,
+          flinchSide: a.flinchSide || 1,
+          meleeT: (a.meleeAnimDur > 0 && a.meleeAnimT > 0) ? clamp(a.meleeAnimT / a.meleeAnimDur, 0, 1) : 0,
+          meleeType: a.meleeAnimType || 'slash',
+          meleeSide: a.meleeAnimSide || 1,
+          meleeId: a.def ? a.def.id : 'knife',
+        });
         h.root.updateMatrixWorld(true);
         if (a.isPlayer || a === this._hiddenSpec) h.skeleton.update();   // 第一人称或第一人称观战时主相机看不到该模型，需手动刷新骨骼供阴影使用
       } else if (a.disconnected && !h.ragdoll) {
@@ -2286,12 +2680,17 @@ class Game {
       this.pings[i].t += dt;
       if (this.pings[i].t >= this.pings[i].ttl) this.pings.splice(i, 1);
     }
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.update) KillcamMVP.update(this, dt);
     this.updateCamera(dt);
     // 靶场 3.0 抛物线实时预览
     if (this.mode && this.mode.renderTraj) this.mode.renderTraj();
     Effects.update(dt, cam);
+    const kcOrMvp = typeof KillcamMVP !== 'undefined' && (
+      (KillcamMVP.isKillcamActive && KillcamMVP.isKillcamActive()) ||
+      (KillcamMVP.isMvpActive && KillcamMVP.isMvpActive())
+    );
     const spec1P = (!P.alive || this.spectatorOnly) && this.spectating && this.specFirstPerson && this.viewTarget && this.viewTarget.alive;
-    const view = (P.alive && !this.spectatorOnly) ? P : (spec1P ? this.viewTarget : null);
+    const view = kcOrMvp ? null : ((P.alive && !this.spectatorOnly) ? P : (spec1P ? this.viewTarget : null));
     const sunVis = this.sunVisibility(cam.position);
     if (view) {
       this.vm.update(dt, view, cam.quaternion, view === P ? mx : 0, view === P ? my : 0, sunVis);
@@ -2326,7 +2725,8 @@ class Game {
       }
     }
     const scoreDown = Input.bindDown ? Input.bindDown('score') : Input.isDown('Tab');
-    HUD.scoreboard(scoreDown || this.over, this);
+    const mvpShow = typeof KillcamMVP !== 'undefined' && KillcamMVP.isMvpActive && KillcamMVP.isMvpActive();
+    HUD.scoreboard(scoreDown || (this.over && !mvpShow), this);
     if (!P.alive || this.spectatorOnly) {
       const t = this.viewTarget && this.viewTarget.alive ? this.viewTarget : null;
       const pov = this.specFirstPerson ? '第一人称' : '第三人称';
@@ -2354,6 +2754,15 @@ class Game {
   updateCamera(dt) {
     const P = this.player, cam = this.camera;
     const dtC = Math.min(dt, 0.05);
+    // 击杀回放 / 赛后 3D MVP 特写接管相机（回放期间隐藏击杀者 3D 头部网格，杜绝穿模遮挡视线）
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.updateCamera && KillcamMVP.updateCamera(this, cam, dtC)) {
+      cam.layers.enable(1);
+      const kcKiller = (KillcamMVP.isKillcamActive && KillcamMVP.isKillcamActive() && KillcamMVP.getKillcamKiller)
+        ? KillcamMVP.getKillcamKiller(this)
+        : null;
+      this.setSpecHidden(kcKiller);
+      return;
+    }
     const bobScale = Settings.data.camBob != null ? clamp(Settings.data.camBob, 0, 1.5) : 1.0;
     // 落地镜头弹性沉降弹簧
     this.camLandV += (-150 * this.camLand - 17 * this.camLandV) * dtC;
@@ -2392,7 +2801,13 @@ class Game {
       cam.rotation.set(clamp(pitch, -1.55, 1.55), yaw, roll, 'YXZ');
       if (P.scoped && P.def.zoom && P.def.zoom.length) {
         const zFov = P.def.zoom[Math.min(P.scoped - 1, P.def.zoom.length - 1)] || 45;
-        fov = hToV(zFov) + this.shotFov * 0.35;
+        if (P.def.scopeOverlay === 'dot' && P.adsAmount != null) {
+          fov = lerp(fov, hToV(P.def.adsFov || zFov), clamp(P.adsAmount, 0, 1)) + this.shotFov * 0.35;
+        } else {
+          fov = hToV(zFov) + this.shotFov * 0.35;
+        }
+      } else if (P.adsAmount > 0.01 && P.def && P.def.adsFov) {
+        fov = lerp(fov, hToV(P.def.adsFov), clamp(P.adsAmount, 0, 1)) + this.shotFov * 0.45;
       } else {
         fov += P.slideAmt * 5 + (P.sprinting ? 3.2 : 0) + this.shotFov + this.killPulse * 1.15;
       }
@@ -2470,9 +2885,9 @@ class Game {
 
   // 本机生涯统计持久化（幂等：已登录用户同步更新带属主的本地缓存；未登录访客额外记录 guestDelta 待登录后迁移）
   recordCareerLocal(forcedWinner) {
-    if (this._careerSaved || this.spectatorOnly) return;
+    if (this._careerSaved || this.spectatorOnly || this.isTestFire) return;
     const md = this.mode;
-    if (!md || md.id === 'range') return;
+    if (!md || md.id === 'range' || md.id === 'parkour') return;
     const me = this.actors.find((a) => a.isPlayer);
     if (!me) return;
     this._careerSaved = true;
@@ -2556,11 +2971,20 @@ class Game {
   }
 
   archiveMatch(forcedWinner) {
-    if (this._archived || this.client) return;
+    if (this._archived || this.client || this.isTestFire) return;
     const md = this.mode;
-    const modeMap = { comp: 'elimination', wingman: 'wingman', tdm: 'deathmatch', ffa: 'ffa', armsrace: 'armsrace', retake: 'retake' };
+    const modeMap = { comp: 'elimination', wingman: 'wingman', tdm: 'deathmatch', ffa: 'ffa', armsrace: 'armsrace', retake: 'retake', zombie: 'zombie', knife_arena: 'knife_arena' };
     if (!md || !modeMap[md.id]) return;
     this._archived = true;
+    // 启动赛后 3D MVP 荣耀特写舞台
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.startMvpPodium) {
+      KillcamMVP.startMvpPodium(this);
+    }
+    // 标准竞技模式同步触发悬赏完赛进度（zombie/knife_arena 已在各自 finish 触发）
+    if (md.id !== 'zombie' && md.id !== 'knife_arena' && typeof Contracts !== 'undefined' && Contracts.onModeFinish && this.player) {
+      const pWon = forcedWinner ? (this.player.team === forcedWinner) : ((md.score && md.score[this.player.team] > md.score[this.player.team === 'CT' ? 'T' : 'CT']) || false);
+      Contracts.onModeFinish({ modeId: md.id, won: !!pWon, mapId: (this.map && this.map.id) || 'dust' });
+    }
 
     const scoreRed = Math.min(100, Math.max(0, Math.round((md.score && md.score.T) || 0)));
     const scoreBlue = Math.min(100, Math.max(0, Math.round((md.score && md.score.CT) || 0)));
@@ -2676,8 +3100,149 @@ class Game {
     return false;
   }
 
+  // ---------------- 军械工坊 1-Click 实弹试射模式 ----------------
+  enterTestFire(weaponId, skinId, wear, charmId) {
+    const P = this.player;
+    if (!P) return false;
+    const wid = (weaponId && WEAPONS[weaponId]) ? weaponId : 'ak47';
+    const def = WEAPONS[wid];
+    this.isTestFire = true;
+    this.infiniteAmmo = true;
+    const resolvedSkin = skinId || (typeof Skins !== 'undefined' && Skins.forWeapon ? Skins.forWeapon(wid) : 'default');
+    const resolvedWear = typeof wear === 'number' ? clamp(wear, 0, 0.75) : (typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(wid) : 0.08);
+    const resolvedCharm = charmId || (typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(wid) : 'none');
+    this._testFireMeta = { weaponId: wid, skinId: resolvedSkin, wear: resolvedWear, charmId: resolvedCharm };
+
+    // 严禁写入 Settings.data（防未解锁挂件/磨损被永久保存）：仅在 Actor 上挂载本次试射临时覆写
+    P.stripForNewGame();
+    P.overrideSkin = resolvedSkin;
+    P.overrideWear = resolvedWear;
+    P.overrideCharm = resolvedCharm;
+    P._overrideSkinWeapon = wid;
+    if (def.type === 'knife') {
+      P.inv.knife = new WeaponInst(wid);
+      P.weapon = null;
+      P.switchTo('knife', true);
+    } else if (def.type === 'zeus') {
+      P.inv.zeus = new WeaponInst('zeus');
+      P.weapon = null;
+      P.switchTo('zeus', true);
+    } else if (def.type === 'grenade') {
+      P.inv.nades[wid] = 4;
+      P.weapon = null;
+      P.switchTo('nade:' + wid, true);
+    } else if (def.slot === 2) {
+      P.inv.secondary = new WeaponInst(wid);
+      P.weapon = null;
+      P.switchTo('secondary', true);
+    } else {
+      P.inv.primary = new WeaponInst(wid);
+      P.inv.secondary = new WeaponInst('deagle');
+      P.weapon = null;
+      P.switchTo('primary', true);
+    }
+    P.armor = 100; P.helmet = true;
+    const anchor = (this.map && this.map.rangeAnchor) || { pos: [0, 0, 24], yaw: 0 };
+    P.spawnAt(new THREE.Vector3(...anchor.pos), anchor.yaw || 0);
+
+    // 若当前非靶场，补齐 3 个靶标假人方便实时检验伤害/穿透/开镜弹道
+    if (this.mode && this.mode.id !== 'range') {
+      const enemyTeam = P.team === 'CT' ? 'T' : 'CT';
+      const rawSpots = (this.map && this.map.rangeSpots) || [[2.2, 0, 12], [0, 0, 6], [-2.2, 0, 16]];
+      for (let i = 0; i < Math.min(3, rawSpots.length); i++) {
+        const b = this.createActor(enemyTeam, true, '试射靶标 ' + (i + 1));
+        if (b.brain) { b.brain.passive = true; b.brain.staticDummy = i !== 2; }
+        b.home = new THREE.Vector3(...rawSpots[i]);
+        b.armor = i === 1 ? 100 : 0; b.helmet = i === 1;
+        b.spawnAt(b.home, Math.PI);
+      }
+    }
+    if (this.vm && P.weapon) {
+      this.vm.setWeapon(P.weapon.id, resolvedSkin, resolvedWear);
+      if (this.vm.cur && typeof this.vm.cur.attachCharm === 'function') {
+        this.vm.cur.attachCharm(resolvedCharm);
+      }
+    }
+    if (P.model && P.weapon) {
+      P.model.setWeapon(P.weapon.id, resolvedSkin);
+    }
+    if (typeof Input !== 'undefined' && Input.lock && this.eng && !this.eng.forceRun) {
+      Input.focusCanvas();
+      Input.lock();
+    }
+    return true;
+  }
+
+  exitTestFire() {
+    const meta = this._testFireMeta || {};
+    this.isTestFire = false;
+    if (this.player) {
+      this.player.overrideSkin = null;
+      this.player.overrideWear = null;
+      this.player.overrideCharm = null;
+      this.player._overrideSkinWeapon = null;
+    }
+    if (this.eng && typeof this.eng.exitArmoryTestFire === 'function') {
+      this.eng.exitArmoryTestFire();
+      return true;
+    }
+    if (typeof Input !== 'undefined' && Input.unlock) Input.unlock();
+    if (this.eng && typeof this.eng.quitToMenu === 'function') {
+      this.eng.quitToMenu(true);
+      if (typeof LobbyUI !== 'undefined' && typeof LobbyUI.openTab === 'function') {
+        LobbyUI.openTab('armory', meta.weaponId);
+      } else if (typeof this.eng.openArmory === 'function') {
+        this.eng.openArmory(false);
+      }
+    }
+    return true;
+  }
+
+  testFireState() {
+    const m = this._testFireMeta || {};
+    return {
+      active: !!this.isTestFire,
+      weaponId: m.weaponId || '',
+      skinId: m.skinId || 'default',
+      wear: typeof m.wear === 'number' ? m.wear : 0.08,
+      charmId: m.charmId || 'none',
+    };
+  }
+
+  static startTestFire(eng, weaponId, skinId, wear, charmId) {
+    if (!eng) return false;
+    if (typeof eng.startGame === 'function') {
+      return eng.startGame({
+        opts: {
+          mode: 'range',
+          map: (eng.map && eng.map.id) || (eng.opts && eng.opts.map) || 'dust',
+          team: (eng.opts && eng.opts.team) || 'CT',
+          name: (typeof Lobby !== 'undefined' && Lobby.myName) ? Lobby.myName() : '试射员',
+          testFire: { weaponId, skinId, wear, charmId },
+        },
+        ctx: null,
+      });
+    }
+    return false;
+  }
+
   dispose() {
     this.setSpecHidden(null);
+    if (this.player) {
+      this.player.overrideSkin = null;
+      this.player.overrideWear = null;
+      this.player.overrideCharm = null;
+      this.player._overrideSkinWeapon = null;
+    }
+    if (typeof KillcamMVP !== 'undefined' && KillcamMVP.reset) KillcamMVP.reset(this);
+    if (this.world) {
+      this.world.onBreakableShatter = null;
+      this.world.onCrumbleBreak = null;
+    }
+    if (this._clientSupply) {
+      if (this._clientSupply.mesh) { this.scene.remove(this._clientSupply.mesh); disposeObj(this._clientSupply.mesh); }
+      this._clientSupply = null;
+    }
     for (const r of this.ragdolls) r.dispose();
     this.ragdolls.length = 0;
     for (const a of this.actors) {
@@ -2717,7 +3282,8 @@ class ModeTDM {
   constructor(g) {
     this.g = g; this.id = 'tdm'; this.title = '团队死斗';
     this.infiniteMoney = true; this.showMoney = true;
-    this.score = { CT: 0, T: 0 }; this.limit = 50; this.total = 480; this.t = 0; this.phase = 'live'; this.spectateAllowed = false;
+    const teamSize = clamp((g && g.opts && g.opts.size) || 5, 1, 5);
+    this.score = { CT: 0, T: 0 }; this.limit = clamp(30 + teamSize * 10, 50, 80); this.total = 600; this.t = 0; this.phase = 'live'; this.spectateAllowed = false;
   }
   setup() {
     const g = this.g, n = g.opts.size;
@@ -2736,8 +3302,8 @@ class ModeTDM {
     if (a.isBot) {
       const r = Math.random();
       const primPool = a.team === 'T'
-        ? ['ak47', 'galil', WEAPONS.sg553 ? 'sg553' : 'ak47', 'p90', 'nova', WEAPONS.xm1014 ? 'xm1014' : 'nova', 'ssg08', 'awp', 'mp9']
-        : ['m4a4', 'm4a1s', WEAPONS.aug ? 'aug' : 'm4a4', WEAPONS.famas ? 'famas' : 'm4a4', 'p90', 'nova', WEAPONS.xm1014 ? 'xm1014' : 'nova', 'ssg08', 'awp', 'mp9'];
+        ? ['ak47', 'galil', WEAPONS.sg553 ? 'sg553' : 'ak47', 'p90', WEAPONS.vector ? 'vector' : 'mp9', 'nova', WEAPONS.xm1014 ? 'xm1014' : 'nova', WEAPONS.aa12 ? 'aa12' : 'nova', WEAPONS.negev ? 'negev' : 'ak47', 'ssg08', 'awp', WEAPONS.barrett ? 'barrett' : 'awp', 'mp9']
+        : ['m4a4', 'm4a1s', WEAPONS.aug ? 'aug' : 'm4a4', WEAPONS.famas ? 'famas' : 'm4a4', 'p90', WEAPONS.vector ? 'vector' : 'mp9', 'nova', WEAPONS.xm1014 ? 'xm1014' : 'nova', WEAPONS.aa12 ? 'aa12' : 'nova', WEAPONS.m249 ? 'm249' : 'm4a4', 'ssg08', 'awp', WEAPONS.scar20 ? 'scar20' : 'awp', 'mp9'];
       a.inv.primary = new WeaponInst(r < 0.12 ? 'awp' : r < 0.24 ? 'ssg08' : pick(primPool));
       a.inv.nades.he = Math.random() < 0.4 ? 1 : 0;
       if (WEAPONS.molotov) a.inv.nades.molotov = Math.random() < 0.22 ? 1 : 0;
@@ -2765,6 +3331,7 @@ class ModeTDM {
     a.armor = 100; a.helmet = true;
     a.spawnAt(best, a.team === 'T' ? 0 : Math.PI);
     a.spawnTime = g.time;
+    if (typeof FunModes !== 'undefined' && FunModes.onActorSpawn) FunModes.onActorSpawn(g, a);
     if (a.brain) { a.brain.reset(); a.brain.task = { type: 'roam', pos: g.randomGoal(a) }; }
     if (a.isPlayer) { HUD.hideDeath(); g.flashAmt = 0; }
   }
@@ -2787,7 +3354,7 @@ class ModeTDM {
   }
   onKill(v, k) {
     if (k && k !== v && k.team !== v.team) this.score[k.team]++;
-    v.respawnAt = this.g.time + 3;
+    v.respawnAt = this.g.time + (v.isBot ? 4.0 : 3.0);
     if (v.isPlayer) this.g.showDeathHeader('3 秒后复活');
   }
   finish() {
@@ -2809,8 +3376,8 @@ class ModeFFA extends ModeTDM {
     super(g);
     this.id = 'ffa';
     this.title = '自由混战';
-    this.limit = 30;
-    this.total = 480;
+    this.limit = 40;
+    this.total = 600;
     this.infiniteMoney = true;
     this.showMoney = true;
     this.spectateAllowed = false;
@@ -2882,6 +3449,7 @@ class ModeFFA extends ModeTDM {
     const yaw = yawOf(-best.x, -best.z);
     a.spawnAt(best, yaw);
     a.spawnTime = g.time;
+    if (typeof FunModes !== 'undefined' && FunModes.onActorSpawn) FunModes.onActorSpawn(g, a);
     if (a.brain) { a.brain.reset(); a.brain.task = { type: 'roam', pos: g.randomGoal(a) }; }
     if (a.isPlayer) { HUD.hideDeath(); g.flashAmt = 0; }
   }
@@ -2903,7 +3471,7 @@ class ModeFFA extends ModeTDM {
   }
   onKill(v, k, hs) {
     const g = this.g;
-    v.respawnAt = g.time + 2.0;
+    v.respawnAt = g.time + (v.isBot ? 3.2 : 2.0);
     if (v.isPlayer) g.showDeathHeader('2 秒后复活');
     if (k && k !== v && k.alive) {
       // 击杀即时满弹匣 + 回血（普通 +25 / 爆头 +50，上限 100）
@@ -3380,6 +3948,7 @@ class ModeArmsRace {
     a.spawnProtect = 1.8;
     a.spawnTime = g.time;
     this.equipTier(a, true);
+    if (typeof FunModes !== 'undefined' && FunModes.onActorSpawn) FunModes.onActorSpawn(g, a);
     if (a.brain) { a.brain.reset(); a.brain.task = { type: 'roam', pos: g.randomGoal(a) }; }
     if (a.isPlayer) { HUD.hideDeath(); g.flashAmt = 0; }
   }
@@ -3411,7 +3980,7 @@ class ModeArmsRace {
   }
   onKill(v, k, hs, melee) {
     const g = this.g;
-    v.respawnAt = g.time + 2.0;
+    v.respawnAt = g.time + (v.isBot ? 3.0 : 2.0);
     if (v.isPlayer) g.showDeathHeader('2 秒后复活');
     if (!k || k === v || k.team === v.team || this.phase !== 'live') return;
     if (melee) {
@@ -3422,7 +3991,9 @@ class ModeArmsRace {
       g.center((P) => P === v ? ['遭到刀杀 · 降阶！', 'win-t', 2.2, `回退至第 ${v.arLevel + 1} 阶：${demW ? demW.name : ''}`] : null);
     }
     const isFinal = (k.arLevel || 0) >= this.ladder.length - 1;
-    const inc = (hs || melee || isFinal) ? this.killsPerLevel : 1;
+    // 真人玩家爆头/刀杀保留跳阶爽感；机器人互殴爆头按常规 1 杀计进，杜绝 AI 几十秒内光速通关
+    const fastTier = !k.isBot || !v.isBot;
+    const inc = (isFinal || (fastTier && (hs || melee))) ? this.killsPerLevel : 1;
     k.arProgress = (k.arProgress || 0) + inc;
     if (k.arProgress >= this.killsPerLevel) {
       k.arLevel = (k.arLevel || 0) + 1;
@@ -3514,6 +4085,7 @@ class ModeComp {
       const sp = pts[a.team].pop() || this.getSpawns(a.team)[0];
       a.spawnAt(sp, a.team === 'T' ? 0 : Math.PI);
       a.roundKills = 0;
+      if (typeof FunModes !== 'undefined' && FunModes.onActorSpawn) FunModes.onActorSpawn(g, a);
     }
     // 炸弹
     const ts = g.actors.filter((a) => a.team === 'T');
@@ -3546,19 +4118,30 @@ class ModeComp {
   assignTasks() {
     const g = this.g, map = g.map;
     const bots = (t) => g.actors.filter((a) => a.isBot && a.alive && a.team === t);
-    // T：选包点与路线（搭档模式锁定单包点）
+    // T：选主攻包点与多波次/分路推进（避免全队 0.6s 扎堆冲点导致开局 10 秒瞬间团灭）
     const site = this.lockedSite || (Math.random() < 0.55 ? 'A' : 'B');
+    const altSite = site === 'A' ? 'B' : 'A';
     this.tSite = site;
-    const ts = bots('T');
+    // 将携包手排在靠后波次，避免第一个探点直接掉包
+    const ts = bots('T').sort((x, y) => (x.inv.c4 ? 1 : 0) - (y.inv.c4 ? 1 : 0));
+    const lurkCount = (!this.lockedSite && ts.length >= 3) ? (ts.length >= 5 ? 2 : 1) : 0;
     ts.forEach((a, i) => {
-      const route = pick(map.routes[site]).map((k) => map.points[k].clone().add(_g1.set(rand(-1.2, 1.2), 0, rand(-1.2, 1.2))));
+      const isLurk = !a.inv.c4 && lurkCount > 0 && i < lurkCount && map.routes && map.routes[altSite] && map.routes[altSite].length;
+      const routeSite = isLurk ? altSite : site;
+      const routePool = (map.routes && map.routes[routeSite] && map.routes[routeSite].length) ? map.routes[routeSite] : map.routes[site];
+      const chosenKeys = routePool[i % routePool.length] || pick(routePool);
+      const route = chosenKeys.map((k) => map.points[k].clone().add(_g1.set(rand(-1.2, 1.2), 0, rand(-1.2, 1.2))));
       const s = map.sites[site];
       const plantPos = new THREE.Vector3(lerp(s.min[0], s.max[0], rand(0.35, 0.65)), s.center.y, lerp(s.min[1], s.max[1], rand(0.35, 0.65)));
       const holds = map.holds[site];
       const h = holds[i % holds.length];
       const lookPt = map.points[site === 'A' ? 'ct_to_a' : 'b_doors'] || map.points.mid || s.center;
-      const then = a.inv.c4 ? { type: 'plant', pos: this.snap(plantPos, s.center), urgent: true } : { type: 'hold', pos: h.pos.clone(), look: lookPt.clone().add(_g1.set(0, 1.5, 0)) };
-      a.brain.task = { type: 'route', pts: route, i: 0, then, delay: i * 0.6, grp: site };
+      const then = a.inv.c4
+        ? { type: 'plant', pos: this.snap(plantPos, s.center), urgent: true }
+        : { type: 'hold', pos: h.pos.clone(), look: lookPt.clone().add(_g1.set(0, 1.5, 0)) };
+      const baseDelay = isLurk ? (1.0 + i * 1.1) : (0.8 + i * 1.15);
+      const delay = a.inv.c4 ? Math.max(2.4, baseDelay) : baseDelay;
+      a.brain.task = { type: 'route', pts: route, i: 0, then, delay, grp: routeSite };
     });
     // CT：分防
     const cs = shuffle(bots('CT'));
@@ -4018,6 +4601,7 @@ class ModeRetake extends ModeComp {
       const yaw = yawOf(lookForT.x - sp.x, lookForT.z - sp.z);
       a.spawnAt(sp, yaw);
       a.roundKills = 0;
+      if (typeof FunModes !== 'undefined' && FunModes.onActorSpawn) FunModes.onActorSpawn(g, a);
       if (a.brain) { a.brain.reset(); a.brain._retakeNadeDone = false; }
       ti++;
     }
@@ -4031,6 +4615,7 @@ class ModeRetake extends ModeComp {
       const yaw = yawOf(plantPos.x - sp.x, plantPos.z - sp.z);
       a.spawnAt(sp, yaw);
       a.roundKills = 0;
+      if (typeof FunModes !== 'undefined' && FunModes.onActorSpawn) FunModes.onActorSpawn(g, a);
       if (a.brain) { a.brain.reset(); a.brain._retakeNadeDone = false; }
       ci++;
     }

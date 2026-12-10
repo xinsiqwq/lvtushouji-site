@@ -149,18 +149,28 @@ type NavigationIntent = {
   transitionSettled: Promise<void>;
 };
 
+function isArenaPathname(pathname: string): boolean {
+  return pathname === '/arcade/arena' || pathname.startsWith('/arcade/arena/');
+}
+
 function RouteFocusBoundary({
   intent,
   initialHash,
+  disabled = false,
   children,
 }: {
   intent: NavigationIntent | null;
   initialHash: string;
+  disabled?: boolean;
   children: ReactNode;
 }) {
   const handledInitialHashRef = useRef(false);
 
   useEffect(() => {
+    if (disabled) {
+      handledInitialHashRef.current = true;
+      return;
+    }
     if (!intent) {
       if (!initialHash || handledInitialHashRef.current) return;
       let cancelled = false;
@@ -209,7 +219,7 @@ function RouteFocusBoundary({
       cancelled = true;
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [intent, initialHash]);
+  }, [disabled, intent, initialHash]);
 
   return <>{children}</>;
 }
@@ -217,6 +227,7 @@ function RouteFocusBoundary({
 function routeOrder(pathname: string, hash: string): number {
   if (pathname === '/' && hash === '#labs') return 8;
   if (pathname.startsWith('/explore/')) return 8;
+  if (isArenaPathname(pathname)) return 6;
   switch (pathname) {
     case '/':
       return 0;
@@ -249,6 +260,9 @@ function routeOrder(pathname: string, hash: string): number {
 }
 
 function resolveDocumentTitle(pathname: string): string {
+  if (isArenaPathname(pathname)) {
+    return '沙暴行动 SANDSTORM v5.0 · 旅途手记';
+  }
   switch (pathname) {
     case '/':
     case '/labs':
@@ -298,9 +312,23 @@ export default function App() {
     setPaletteOpen(true);
   }, []);
 
+  const isArenaRoute = isArenaPathname(route.pathname);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !isArenaRoute) return;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    const prevBodyOverflow = document.body.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overflow = prevBodyOverflow;
+    };
+  }, [isArenaRoute]);
+
   useEffect(() => {
     const onGlobalKey = (event: KeyboardEvent) => {
-      if (route.pathname === '/arcade/arena') return;
+      if (isArenaPathname(route.pathname)) return;
       const isCmdK = (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k';
       if (isCmdK) {
         event.preventDefault();
@@ -409,7 +437,7 @@ export default function App() {
         nextState.pathname === route.pathname &&
         (nextState.pathname === '/toolkit' ||
           nextState.pathname === '/arcade' ||
-          nextState.pathname === '/arcade/arena' ||
+          isArenaPathname(nextState.pathname) ||
           nextState.pathname === '/atlas' ||
           nextState.pathname === '/observatory' ||
           nextState.pathname === '/gallery' ||
@@ -493,6 +521,9 @@ export default function App() {
   );
 
   const renderPage = () => {
+    if (isArenaPathname(route.pathname)) {
+      return <ArenaPage />;
+    }
     switch (route.pathname) {
       case '/':
       case '/labs':
@@ -530,38 +561,59 @@ export default function App() {
   const routeKey =
     route.pathname === '/toolkit' ||
     route.pathname === '/arcade' ||
-    route.pathname === '/arcade/arena' ||
+    isArenaRoute ||
     route.pathname === '/atlas' ||
     route.pathname === '/observatory' ||
     route.pathname === '/gallery' ||
     route.pathname === '/account' ||
     route.pathname === '/admin'
-      ? route.pathname
+      ? isArenaRoute
+        ? '/arcade/arena'
+        : route.pathname
       : `${route.pathname}${route.search}`;
 
   return (
     <AuthProvider>
       <RouterContext.Provider value={routerValue}>
-        <a href="#main-content" className="skip-link">
-          跳到正文
-        </a>
-        <div className="min-h-dvh flex flex-col">
-          <TopNav onOpenSearch={openCommandPalette} />
-          <main id="main-content" tabIndex={-1} className="page-transition-shell flex-1">
+        {!isArenaRoute && (
+          <a href="#main-content" className="skip-link">
+            跳到正文
+          </a>
+        )}
+        <div
+          className={
+            isArenaRoute
+              ? 'fixed inset-0 h-dvh w-screen overflow-hidden bg-[#0b0c0e]'
+              : 'min-h-dvh flex flex-col'
+          }
+        >
+          {!isArenaRoute && <TopNav onOpenSearch={openCommandPalette} />}
+          <main
+            id="main-content"
+            tabIndex={isArenaRoute ? undefined : -1}
+            className={
+              isArenaRoute ? 'h-full w-full overflow-hidden' : 'page-transition-shell flex-1'
+            }
+          >
             <ErrorBoundary resetKey={routeKey}>
               <Suspense fallback={<RouteSkeleton />}>
-                <RouteFocusBoundary key={routeKey} intent={navIntent} initialHash={initialHash}>
+                <RouteFocusBoundary
+                  key={routeKey}
+                  intent={navIntent}
+                  initialHash={initialHash}
+                  disabled={isArenaRoute}
+                >
                   {renderPage()}
                 </RouteFocusBoundary>
               </Suspense>
             </ErrorBoundary>
           </main>
-          {paletteEverOpened && (
+          {!isArenaRoute && paletteEverOpened && (
             <Suspense fallback={null}>
               <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
             </Suspense>
           )}
-          {ambienceMounted && route.pathname !== '/arcade/arena' && (
+          {ambienceMounted && !isArenaRoute && (
             <Suspense fallback={null}>
               <AmbienceDock />
             </Suspense>

@@ -28,6 +28,7 @@ const TABLES = [
   'auth_challenges',
   'registration_invites',
   'sandstorm_profiles',
+  'sandstorm_parkour_scores',
   'arena_match_participants',
   'arcade_user_bests',
   'user_bookmarks',

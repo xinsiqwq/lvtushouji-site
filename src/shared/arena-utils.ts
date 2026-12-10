@@ -1,25 +1,19 @@
-import type { ArenaGameMode } from './types';
+import {
+  isValidOnlineMode,
+  isValidSandstormMap,
+  normalizeSandstormMapId,
+  SANDSTORM_MAP_IDS,
+  SANDSTORM_ONLINE_MODE_IDS,
+} from './sandstorm-catalog';
+import type { ArenaGameMode, ArenaMapId } from './types';
 
 export const ARENA_ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
-export const ARENA_GAME_MODES: readonly ArenaGameMode[] = [
-  'elimination',
-  'deathmatch',
-  'armsrace',
-  'retake',
-  'wingman',
-  'ffa',
-] as const;
+export const ARENA_GAME_MODES: readonly ArenaGameMode[] = SANDSTORM_ONLINE_MODE_IDS;
+export const ARENA_MAP_IDS: readonly ArenaMapId[] = SANDSTORM_MAP_IDS;
 
 export function isValidArenaGameMode(raw: unknown): raw is ArenaGameMode {
-  return (
-    raw === 'elimination' ||
-    raw === 'deathmatch' ||
-    raw === 'armsrace' ||
-    raw === 'retake' ||
-    raw === 'wingman' ||
-    raw === 'ffa'
-  );
+  return isValidOnlineMode(raw);
 }
 
 export function normalizeArenaGameMode(
@@ -27,6 +21,14 @@ export function normalizeArenaGameMode(
   fallback: ArenaGameMode = 'elimination',
 ): ArenaGameMode {
   return isValidArenaGameMode(raw) ? raw : fallback;
+}
+
+export function isValidArenaMapId(raw: unknown): raw is ArenaMapId {
+  return isValidSandstormMap(raw);
+}
+
+export function normalizeArenaMapId(raw: unknown, fallback: ArenaMapId = 'dust'): ArenaMapId {
+  return normalizeSandstormMapId(raw, fallback);
 }
 
 export function sanitizeArenaPlayerName(raw: unknown, fallback = '火星特勤'): string {

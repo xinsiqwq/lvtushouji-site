@@ -8,6 +8,22 @@ const SANDSTORM_SYNC_META_KEY = 'sandstorm_sync_meta_v1';
 const SANDSTORM_GUEST_DELTA_KEY = 'sandstorm_guest_delta_v1';
 const SANDSTORM_CAREER_KEY = 'sandstorm_career_v1';
 
+const SANDSTORM_FREE_SKINS = new Set([
+  'default', 'asiimov', 'fade', 'dragon', 'doppler', 'printstream', 'cyber', 'arctic', 'gold',
+  'case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic',
+]);
+const SANDSTORM_FREE_CHARMS = new Set([
+  'none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm_dice',
+]);
+const SANDSTORM_ALL_SKINS = new Set([
+  'default', 'asiimov', 'fade', 'dragon', 'doppler', 'printstream', 'cyber', 'arctic', 'gold',
+  'case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic',
+  'magma', 'singularity', 'biovenom', 'royal_aurora',
+]);
+const SANDSTORM_ALL_CHARMS = new Set([
+  'none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm_dice', 'charm_virus', 'charm_crown',
+]);
+
 const SANDSTORM_RANK_LIST = Object.freeze([
   { id: 'private', tier: 1, name: '列兵', minXp: 0, color: '#94a3b8' },
   { id: 'pfc', tier: 2, name: '上等兵', minXp: 200, color: '#64748b' },
@@ -77,6 +93,112 @@ const SandstormAccount = {
 
   isAuthenticated() {
     return Boolean(this.user && typeof this.user.id === 'string' && this.user.id.length > 0);
+  },
+
+  isAdmin() {
+    return Boolean(
+      (this.user && this.user.role === 'admin') ||
+      (this.profile && this.profile.isAdmin === true),
+    );
+  },
+
+  getWeaponKillsMap() {
+    const out = {};
+    if (typeof Settings !== 'undefined' && Settings.data && Settings.data.stattrak && typeof Settings.data.stattrak === 'object') {
+      for (const k of Object.keys(Settings.data.stattrak)) {
+        const n = Math.floor(Number(Settings.data.stattrak[k]) || 0);
+        if (n > 0) out[k] = n;
+      }
+    }
+    const career = (this.profile && this.profile.careerTotal) || this.readCareerCache();
+    if (career && career.weapons && typeof career.weapons === 'object') {
+      for (const k of Object.keys(career.weapons)) {
+        const n = Math.floor(Number(career.weapons[k]) || 0);
+        if (n > (out[k] || 0)) out[k] = n;
+      }
+    }
+    return out;
+  },
+
+  isItemUnlocked(type, rawId) {
+    const id = typeof rawId === 'string' ? rawId.trim().toLowerCase() : '';
+    if (!id) return false;
+    const normKind = type === 'skins' || type === 'skin'
+      ? 'skin'
+      : (type === 'charms' || type === 'charm')
+        ? 'charm'
+        : 'honor';
+    const bucketKey = normKind === 'skin' ? 'skins' : normKind === 'charm' ? 'charms' : 'honors';
+
+    if (normKind === 'skin') {
+      if (!SANDSTORM_ALL_SKINS.has(id)) return false;
+      if (SANDSTORM_FREE_SKINS.has(id)) return true;
+      if (this.isAdmin()) return true;
+    } else if (normKind === 'charm') {
+      if (!SANDSTORM_ALL_CHARMS.has(id)) return false;
+      if (SANDSTORM_FREE_CHARMS.has(id)) return true;
+      if (this.isAdmin()) return true;
+    } else if (this.isAdmin()) {
+      return true;
+    }
+
+    // 1. 服务端有效解锁列表 & 原始解锁/管理员授予记录
+    const prof = this.profile;
+    if (prof) {
+      if (prof.effectiveUnlocked && Array.isArray(prof.effectiveUnlocked[bucketKey]) && prof.effectiveUnlocked[bucketKey].includes(id)) {
+        return true;
+      }
+      const pu = prof.unlockedItems;
+      if (pu && typeof pu === 'object') {
+        if (Array.isArray(pu[bucketKey]) && pu[bucketKey].includes(id)) return true;
+        if (pu.adminGranted && Array.isArray(pu.adminGranted[bucketKey]) && pu.adminGranted[bucketKey].includes(id)) return true;
+      }
+    }
+
+    // 2. 本地 Settings / Contracts 解锁记录
+    if (typeof Settings !== 'undefined' && Settings.data && Settings.data.unlockedItems) {
+      const lu = Settings.data.unlockedItems;
+      if (Array.isArray(lu[bucketKey]) && lu[bucketKey].includes(id)) return true;
+      if (lu.adminGranted && Array.isArray(lu.adminGranted[bucketKey]) && lu.adminGranted[bucketKey].includes(id)) return true;
+    }
+    if (typeof Contracts !== 'undefined' && typeof Contracts.isHonorUnlocked === 'function' && Contracts.isHonorUnlocked(bucketKey, id)) {
+      return true;
+    }
+
+    // 3. 军衔/生涯/熟练度/跑酷自动解锁判定（与 sandstorm-catalog.ts 保持 100% 一致）
+    const totalXp = prof && typeof prof.totalXp === 'number' ? prof.totalXp : 0;
+    const career = (prof && prof.careerTotal) || this.readCareerCache() || {};
+    const totalKills = Math.max(
+      prof && typeof prof.totalKills === 'number' ? prof.totalKills : 0,
+      Number(career.kills) || 0,
+    );
+    const localPb = (typeof Settings !== 'undefined' && Settings.data && Number(Settings.data.parkourBestMs)) || 0;
+    const parkourBestMs = Math.max(
+      prof && typeof prof.parkourBestMs === 'number' ? prof.parkourBestMs : 0,
+      localPb,
+    );
+    const wKills = this.getWeaponKillsMap();
+    let hasMaster = false;
+    for (const k of Object.keys(wKills)) {
+      if (wKills[k] >= 300) { hasMaster = true; break; }
+    }
+
+    if (normKind === 'skin') {
+      if (id === 'magma') return totalKills >= 500 || hasMaster;
+      if (id === 'singularity') return parkourBestMs > 0 || totalXp >= 8500;
+      if (id === 'biovenom') return totalKills >= 150;
+      if (id === 'royal_aurora') return totalXp >= 35000;
+      return false;
+    }
+    if (normKind === 'charm') {
+      if (id === 'charm_virus') return totalKills >= 100;
+      if (id === 'charm_crown') return totalXp >= 35000;
+      return false;
+    }
+    if (id === 'parkour_phantom') return parkourBestMs > 0;
+    if (id === 'arsenal_master') return hasMaster;
+    if (id === 'mars_marshal_seal') return totalXp >= 35000;
+    return false;
   },
 
   getUserId() {
@@ -350,6 +472,14 @@ const SandstormAccount = {
     return this.csrfToken || '';
   },
 
+  _mergeProfileEnvelope(json) {
+    if (!json || typeof json !== 'object' || !json.profile) return null;
+    const p = Object.assign({}, json.profile);
+    if (json.isAdmin !== undefined && p.isAdmin === undefined) p.isAdmin = !!json.isAdmin;
+    if (json.effectiveUnlocked && !p.effectiveUnlocked) p.effectiveUnlocked = json.effectiveUnlocked;
+    return p;
+  },
+
   _applyProfileToLocal(profile, userId, applySettings) {
     if (!profile || typeof profile !== 'object') return;
     this.profile = profile;
@@ -358,12 +488,22 @@ const SandstormAccount = {
     }
     if (
       applySettings !== false &&
-      profile.settings &&
-      typeof profile.settings === 'object' &&
       typeof Settings !== 'undefined' &&
       typeof Settings.applyCloud === 'function'
     ) {
-      Settings.applyCloud(profile.settings);
+      const cloudSettings = Object.assign(
+        {},
+        (profile.settings && typeof profile.settings === 'object') ? profile.settings : {},
+      );
+      if (profile.unlockedItems && typeof profile.unlockedItems === 'object') {
+        cloudSettings.unlockedItems = profile.unlockedItems;
+      }
+      if (typeof profile.parkourBestMs === 'number' && profile.parkourBestMs > 0) {
+        cloudSettings.parkourBestMs = profile.parkourBestMs;
+      }
+      if (Object.keys(cloudSettings).length > 0) {
+        Settings.applyCloud(cloudSettings);
+      }
     }
   },
 
@@ -377,7 +517,13 @@ const SandstormAccount = {
 
   async applyAuthState(data, opts) {
     const nextUser = data && data.user && typeof data.user === 'object' && data.user.id ? data.user : null;
-    const nextProfile = data && data.profile && typeof data.profile === 'object' ? data.profile : null;
+    const nextProfile = data && data.profile && typeof data.profile === 'object' ? Object.assign({}, data.profile) : null;
+    if (nextProfile && data && data.isAdmin !== undefined && nextProfile.isAdmin === undefined) {
+      nextProfile.isAdmin = !!data.isAdmin;
+    }
+    if (nextUser && data && data.isAdmin === true && !nextUser.role) {
+      nextUser.role = 'admin';
+    }
     const nextCsrf = data && typeof data.csrfToken === 'string' ? data.csrfToken : '';
     const wasAuth = this.isAuthenticated();
     const prevUserId = this.user ? this.user.id : '';
@@ -464,6 +610,8 @@ const SandstormAccount = {
 
         const payload = { settings: settingsData };
         if (rangeBest) payload.rangeBest = rangeBest;
+        if (settingsData && settingsData.unlockedItems) payload.unlockedItems = settingsData.unlockedItems;
+        if (settingsData && settingsData.parkourBestMs > 0) payload.parkourBestMs = settingsData.parkourBestMs;
         if (rawDelta) payload.careerDelta = rawDelta;
 
         const res = await fetch('/api/sandstorm/sync', {
@@ -491,10 +639,11 @@ const SandstormAccount = {
         this.clearGuestDelta();
         this.setSyncMeta({ ownerUserId: this.user.id, legacyMigrated: true });
 
-        if (json && json.profile) {
-          this._applyProfileToLocal(json.profile, this.user.id, true);
+        const mergedProf = this._mergeProfileEnvelope(json);
+        if (mergedProf) {
+          this._applyProfileToLocal(mergedProf, this.user.id, true);
           this.syncStatus = 'synced';
-          this._notifyParentProfileUpdated(json.profile);
+          this._notifyParentProfileUpdated(mergedProf);
         } else {
           this.syncStatus = 'synced';
         }
@@ -528,6 +677,8 @@ const SandstormAccount = {
       const settingsData = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
       const payload = { settings: settingsData };
       if (settingsData.rangeBest) payload.rangeBest = settingsData.rangeBest;
+      if (settingsData.unlockedItems) payload.unlockedItems = settingsData.unlockedItems;
+      if (settingsData.parkourBestMs > 0) payload.parkourBestMs = settingsData.parkourBestMs;
 
       const res = await fetch('/api/sandstorm/profile', {
         method: 'PUT',
@@ -546,10 +697,11 @@ const SandstormAccount = {
       if (!res.ok) return null;
 
       const json = await res.json();
-      if (json && json.profile) {
-        this.profile = json.profile;
+      const mergedProf = this._mergeProfileEnvelope(json);
+      if (mergedProf) {
+        this.profile = mergedProf;
         this.syncStatus = 'synced';
-        this._notifyParentProfileUpdated(json.profile);
+        this._notifyParentProfileUpdated(mergedProf);
         this._emit();
       }
       return json;
@@ -572,13 +724,14 @@ const SandstormAccount = {
       }
       if (!res.ok) return null;
       const json = await res.json();
-      if (json && json.profile) {
+      const mergedProf = this._mergeProfileEnvelope(json);
+      if (mergedProf) {
         const applySettings = !this._saveTimer;
-        this._applyProfileToLocal(json.profile, this.user.id, applySettings);
+        this._applyProfileToLocal(mergedProf, this.user.id, applySettings);
         this.syncStatus = 'synced';
-        this._notifyParentProfileUpdated(json.profile);
+        this._notifyParentProfileUpdated(mergedProf);
         this._emit();
-        return json.profile;
+        return mergedProf;
       }
       return null;
     } catch (e) {
@@ -621,6 +774,120 @@ const SandstormAccount = {
     return false;
   },
 
+  async fetchParkourLeaderboard(mapId, track, limit) {
+    const safeMap = typeof mapId === 'string' && mapId.trim() ? mapId.trim().toLowerCase() : 'orbital';
+    const safeTrack = 'hardcore';
+    const safeLimit = Math.max(1, Math.min(50, Math.round(Number(limit) || 20)));
+    try {
+      const qs = `map=${encodeURIComponent(safeMap)}&track=${encodeURIComponent(safeTrack)}&limit=${safeLimit}`;
+      const res = await fetch('/api/sandstorm/parkour?' + qs, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return { mapId: safeMap, track: safeTrack, entries: [] };
+      const data = await res.json().catch(() => null);
+      const entries = data && Array.isArray(data.entries)
+        ? data.entries
+        : (data && Array.isArray(data.scores) ? data.scores : []);
+      return { mapId: safeMap, track: safeTrack, entries };
+    } catch (e) {
+      return { mapId: safeMap, track: safeTrack, entries: [] };
+    }
+  },
+
+  async submitParkourScore(payload) {
+    if (!payload || typeof payload !== 'object') return null;
+    const timeMs = Math.max(100, Math.round(Number(payload.timeMs || payload.time_ms) || 0));
+    const mapId = typeof payload.mapId === 'string' && payload.mapId.trim() ? payload.mapId.trim().toLowerCase() : 'orbital';
+    const track = 'hardcore';
+    const checkpointsUsed = Math.max(0, Math.round(Number(payload.checkpointsUsed ?? payload.checkpoints_used) || 0));
+    const peakSpeed = Math.max(0, Math.round(Number(payload.peakSpeed ?? payload.peak_speed) || 0));
+
+    if (typeof Settings !== 'undefined' && Settings.data) {
+      const curPb = Math.max(0, Math.round(Number(Settings.data.parkourBestMs) || 0));
+      if (curPb === 0 || timeMs < curPb) {
+        Settings.data.parkourBestMs = timeMs;
+        if (typeof Settings.save === 'function') Settings.save();
+      }
+    }
+
+    if (!this.isAuthenticated()) return { localOnly: true, timeMs, mapId, track };
+    try {
+      const csrf = await this.ensureCsrfToken();
+      const res = await fetch('/api/sandstorm/parkour', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+        },
+        body: JSON.stringify({
+          mapId,
+          track,
+          timeMs,
+          checkpointsUsed,
+          peakSpeed,
+        }),
+      });
+      if (res.status === 401) {
+        await this.applyAuthState({ user: null });
+        return null;
+      }
+      if (!res.ok) return null;
+      const json = await res.json().catch(() => null);
+      if (json && json.profile) {
+        this._applyProfileToLocal(json.profile, this.user.id, false);
+        this._notifyParentProfileUpdated(json.profile);
+        this._emit();
+      }
+      return json;
+    } catch (e) {
+      return null;
+    }
+  },
+
+  async fetchLeaderboard(board, sort, limit) {
+    const b = board === 'online' ? 'online' : 'total';
+    const s = sort || (b === 'online' ? 'rating' : 'xp');
+    const lim = Math.max(1, Math.min(50, Math.round(Number(limit) || 20)));
+    try {
+      const res = await fetch(`/api/sandstorm/leaderboard?board=${encodeURIComponent(b)}&sort=${encodeURIComponent(s)}&limit=${lim}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return { board: b, sort: s, entries: [] };
+      const data = await res.json().catch(() => null);
+      return {
+        board: b,
+        sort: s,
+        entries: data && Array.isArray(data.entries) ? data.entries : [],
+      };
+    } catch (e) {
+      return { board: b, sort: s, entries: [] };
+    }
+  },
+
+  async fetchMatchHistory(source, limit) {
+    if (!this.isAuthenticated()) return { matches: [] };
+    const qs = [];
+    if (source === 'online' || source === 'solo') qs.push('source=' + encodeURIComponent(source));
+    if (limit) qs.push('limit=' + Math.max(1, Math.min(30, Math.round(Number(limit)))));
+    try {
+      const res = await fetch('/api/sandstorm/matches/mine' + (qs.length ? '?' + qs.join('&') : ''), {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return { matches: [] };
+      const data = await res.json().catch(() => null);
+      return { matches: data && Array.isArray(data.matches) ? data.matches : [] };
+    } catch (e) {
+      return { matches: [] };
+    }
+  },
+
   navigateToAccount(tab) {
     const dest = tab ? '/account?tab=' + encodeURIComponent(tab) : '/account';
     if (this.isEmbedded()) {
@@ -632,3 +899,5 @@ const SandstormAccount = {
     window.location.href = dest;
   },
 };
+
+const Account = SandstormAccount;

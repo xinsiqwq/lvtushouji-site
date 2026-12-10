@@ -1,7 +1,7 @@
 'use strict';
 // ======================================================================
-//  hud.js —— HUD 2.0（零重叠布局、动态受击弧、换弹/投掷条、雷达 2.0、
-//             购买菜单 2.0、无线电轮盘、靶场 3.0、交互式赛后结算条）
+//  hud.js —— HUD 3.0（零重叠布局、真 3D ADS 光学暗角、跑酷/生化/刀锋专显、
+//             击杀回放、3D MVP 特写覆盖层、连杀勋章流光横幅、实弹试射横幅）
 // ======================================================================
 const _hv = new THREE.Vector3(), _hd = new THREE.Vector3(), _he = new THREE.Vector3();
 const _hp1 = new THREE.Vector3(), _hp2 = new THREE.Vector3();
@@ -40,6 +40,11 @@ const HUD = (() => {
   let batchHit = false, batchHs = false, batchKill = false, batchSnd = null, batchQueued = false;
   let postMatchShown = false, postMatchHold = false, postMatchSig = '';
   let lastPrompt = '';
+  let parkourSig = '', zombieSig = '', killcamSig = '', mvpSig = '', medalSig = '', testFireSig = '', knifeBarSig = '';
+  let iwannaDeathSig = '', iwannaToastSig = '';
+  let scopeSwayX = 0, scopeSwayY = 0, scopeRangeM = null, scopeRangeT = 0;
+  let scopeLastW = 0, scopeLastH = 0, scopeLastDpr = 0;
+  const scopeRayHit = {};
 
   function esc(s) {
     if (typeof escHtml === 'function') return escHtml(s);
@@ -191,7 +196,7 @@ const HUD = (() => {
   const api = {
     init() {
       for (const id of [
-        'hud', 'crosshair', 'scope', 'scopeZoom', 'opticScope', 'hitmarker', 'dmgdir',
+        'hud', 'crosshair', 'scope', 'scopeCanvas', 'scopeZoom', 'adsVignette', 'hitmarker', 'dmgdir',
         'reloadBar', 'nadeThrowPill', 'contextPrompt', 'spawnProtBadge',
         'radar', 'radarLabel', 'money', 'buyhint', 'topbar', 'aliveCT', 'aliveT', 'scoreCT', 'scoreT',
         'timer', 'bombIcon', 'arBar', 'killfeed', 'radioFeed', 'rangePanel', 'sprayCanvas', 'rpAcc', 'rpChallenge', 'rpBadges',
@@ -200,10 +205,12 @@ const HUD = (() => {
         'progress', 'progressLabel', 'progressBar', 'netgraph',
         'bottomCenterStack', 'dmgSummary', 'deathinfo', 'spectate',
         'scoreboard', 'buymenu', 'vcursor', 'tags', 'radioWheel', 'postMatchBar',
+        'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud', 'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar',
       ]) E[id] = $(id);
       E.tctx = E.tags.getContext('2d');
       E.rctx = E.radar.getContext('2d');
       E.cctx = E.crosshair.getContext('2d');
+      E.scctx = E.scopeCanvas ? E.scopeCanvas.getContext('2d') : null;
       E.sctx = E.sprayCanvas ? E.sprayCanvas.getContext('2d') : null;
 
       buildRadioWheelDom();
@@ -267,28 +274,38 @@ const HUD = (() => {
         });
       }
 
-      // 赛后交互式结算条事件委托
-      if (E.postMatchBar) {
-        E.postMatchBar.addEventListener('click', (e) => {
-          const act = e.target && e.target.closest && e.target.closest('[data-pm-act]');
-          if (!act) return;
-          const kind = act.dataset.pmAct;
-          Sound.play('ui_click', { vol: 0.45 });
-          if (kind === 'rematch') {
-            if (game && typeof game.rematch === 'function') {
-              game.rematch();
-            } else if (game && game.net && typeof Lobby !== 'undefined' && Lobby.role === 'host') {
-              Lobby.hostStart();
-            } else if (typeof Engine !== 'undefined') {
-              Engine.startGame();
-            }
-          } else if (kind === 'menu') {
-            if (typeof Engine !== 'undefined') Engine.quitToMenu(false);
-          } else if (kind === 'hold') {
-            postMatchHold = !postMatchHold;
-            postMatchSig = '';
-            if (game) api.updatePostMatch(game);
+      // 赛后交互式结算条与 3D MVP 覆盖层事件委托
+      const handlePostAction = (e) => {
+        const act = e.target && e.target.closest && e.target.closest('[data-pm-act]');
+        if (!act) return;
+        const kind = act.dataset.pmAct;
+        Sound.play('ui_click', { vol: 0.45 });
+        if (kind === 'rematch') {
+          if (game && typeof game.rematch === 'function') {
+            game.rematch();
+          } else if (game && game.net && typeof Lobby !== 'undefined' && Lobby.role === 'host') {
+            Lobby.hostStart();
+          } else if (typeof Engine !== 'undefined') {
+            Engine.startGameFromUserGesture ? Engine.startGameFromUserGesture() : Engine.startGame();
           }
+        } else if (kind === 'menu') {
+          if (typeof Engine !== 'undefined') Engine.quitToMenu(false);
+        } else if (kind === 'hold') {
+          postMatchHold = !postMatchHold;
+          postMatchSig = '';
+          if (game) api.updatePostMatch(game);
+        }
+      };
+      if (E.postMatchBar) E.postMatchBar.addEventListener('click', handlePostAction);
+      if (E.mvpOverlay) E.mvpOverlay.addEventListener('click', handlePostAction);
+
+      // Killcam 回放条点击观看/跳过
+      if (E.killcamHud) {
+        E.killcamHud.addEventListener('click', (e) => {
+          const btn = e.target && e.target.closest && e.target.closest('[data-kc-act]');
+          if (!btn || typeof KillcamMVP === 'undefined') return;
+          if (btn.dataset.kcAct === 'play') KillcamMVP.startKillcam();
+          else if (btn.dataset.kcAct === 'skip') KillcamMVP.stopKillcam();
         });
       }
     },
@@ -312,12 +329,19 @@ const HUD = (() => {
       if (E.hitmarker) E.hitmarker.style.opacity = 0;
       for (const k in cache) delete cache[k];
       crossKey = ''; buySig = ''; spraySig = '';
+      parkourSig = ''; iwannaDeathSig = ''; iwannaToastSig = ''; zombieSig = ''; killcamSig = ''; mvpSig = ''; medalSig = ''; testFireSig = ''; knifeBarSig = '';
       if (E.hud) {
-        E.hud.classList.remove('mode-range', 'mode-ffa');
+        E.hud.classList.remove('mode-range', 'mode-ffa', 'mode-parkour', 'mode-zombie', 'mode-testfire');
       }
       if (E.topbar) E.topbar.classList.remove('range-live');
+      if (E.adsVignette) E.adsVignette.style.opacity = '0';
       document.body.classList.remove('match-over');
-      for (const id of ['arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'scope', 'opticScope', 'deathinfo', 'spectate', 'progress', 'reloadBar', 'nadeThrowPill', 'contextPrompt', 'spawnProtBadge', 'postMatchBar']) {
+      for (const id of [
+        'arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'scope', 'adsVignette',
+        'deathinfo', 'spectate', 'progress', 'reloadBar', 'nadeThrowPill', 'contextPrompt',
+        'spawnProtBadge', 'postMatchBar', 'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
+        'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar',
+      ]) {
         show(id, false);
       }
       api.closeBuy();
@@ -528,6 +552,367 @@ const HUD = (() => {
 
     moneyFlash() { E.money.classList.remove('flash'); void E.money.offsetWidth; E.money.classList.add('flash'); },
 
+    // ---------------- CS2 / CF 高分屏 Canvas 精密狙击镜渲染 ----------------
+    drawSniperScope(g, a, def, dt) {
+      const c = E.scopeCanvas, ctx = E.scctx;
+      if (!c || !ctx || !def) return;
+      const W = Math.max(1, innerWidth), H = Math.max(1, innerHeight);
+      const dpr = Math.min(2, devicePixelRatio || 1);
+      if (W !== scopeLastW || H !== scopeLastH || dpr !== scopeLastDpr) {
+        scopeLastW = W; scopeLastH = H; scopeLastDpr = dpr;
+        c.width = Math.round(W * dpr);
+        c.height = Math.round(H * dpr);
+        c.style.width = W + 'px';
+        c.style.height = H + 'px';
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      const spec = (typeof Optics !== 'undefined' && typeof Optics.getScopeSpec === 'function')
+        ? Optics.getScopeSpec(def.id)
+        : null;
+      const rawStyle = (spec && (spec.reticleStyle || spec.style)) || (def.id === 'barrett' ? 'barrett_cf' : def.id === 'scar20' ? 'scar_bdc' : 'cs2_duplex');
+      const styleKey = rawStyle === 'christmas' ? 'barrett_cf' : (rawStyle === 'mildot' ? 'cs2_duplex' : rawStyle);
+      if (cache.scopeStyle !== styleKey && E.scope) {
+        cache.scopeStyle = styleKey;
+        E.scope.dataset.reticle = styleKey;
+      }
+
+      const zoomIdx = Math.max(0, (a.scoped || 1) - 1);
+      const zLbl = (spec && Array.isArray(spec.zoomLabels) && spec.zoomLabels[zoomIdx])
+        || (spec && Array.isArray(spec.magLabels) && spec.magLabels[zoomIdx])
+        || (def.id === 'barrett' ? (zoomIdx ? '8.0×' : '4.0×') : def.id === 'scar20' ? (zoomIdx ? '6.0×' : '2.5×') : (zoomIdx ? '8.0×' : '2.5×'));
+      if (E.scopeZoom) setText('scopeZoom', zLbl);
+
+      // 获取 ViewModel 惯性晃动与呼吸微抖 + 速度驱动动态模糊（CS2 同款移动虚化）
+      const optSway = (typeof ViewModel !== 'undefined' && typeof ViewModel.getOpticSway === 'function')
+        ? ViewModel.getOpticSway()
+        : (typeof Engine !== 'undefined' && Engine.vm && typeof Engine.vm.getOpticSway === 'function' ? Engine.vm.getOpticSway() : null);
+      const t = g.time || performance.now() * 0.001;
+      const speedU = a.hspeed ? (a.hspeed() / U) : 0;
+      const moveFrac = optSway && optSway.moveFrac != null ? optSway.moveFrac : clamp(speedU / 215, 0, 1.3);
+      const airPenalty = a.onGround === false ? 0.95 : 0;
+      const recoilKick = optSway ? (optSway.recoilKick || 0) : clamp((a.recoilIdx || 0) * 0.12, 0, 0.6);
+      const rawBlur = optSway && optSway.blur != null
+        ? Math.max(optSway.blur, airPenalty)
+        : clamp((speedU < 28 && !airPenalty ? 0 : (speedU - 20) / 145) + airPenalty + recoilKick * 0.45, 0, 1.25);
+      const blurAmt = clamp(rawBlur * (spec && spec.blurScale != null ? spec.blurScale : 1.0), 0, 1.35);
+
+      const rawSwX = optSway ? (optSway.swayX || 0) * 280 + (optSway.breathX || 0) * 320 : Math.sin(t * 1.45) * 1.6;
+      const rawSwY = optSway ? (optSway.swayY || 0) * 280 + (optSway.breathY || 0) * 320 - recoilKick * 12 : Math.cos(t * 0.92) * 1.3;
+      const targetSx = clamp(rawSwX, -18, 18);
+      const targetSy = clamp(rawSwY, -16, 16);
+      scopeSwayX = damp(scopeSwayX, targetSx, 14, dt || 0.016);
+      scopeSwayY = damp(scopeSwayY, targetSy, 14, dt || 0.016);
+
+      // 实时测距仪（15Hz 节流，用于 Barrett / 开启 rangefinder 的瞄具）
+      const wantRange = !!(spec && spec.rangefinder) || def.id === 'barrett';
+      if (wantRange) {
+        scopeRangeT -= (dt || 0.016);
+        if (scopeRangeT <= 0) {
+          scopeRangeT = 1 / 15;
+          let dist = null;
+          if (g.camera && g.world && typeof g.world.raycast === 'function') {
+            const orig = g.camera.position;
+            const fwd = _hd.set(0, 0, -1).applyQuaternion(g.camera.quaternion).normalize();
+            const wh = g.world.raycast(orig.x, orig.y, orig.z, fwd.x, fwd.y, fwd.z, 260, scopeRayHit);
+            let best = wh && wh.box && Number.isFinite(wh.t) ? wh.t : 260;
+            if (Array.isArray(g.actors)) {
+              for (const o of g.actors) {
+                if (!o || !o.alive || o === a) continue;
+                _he.set(o.pos.x - orig.x, o.pos.y + 1.15 - orig.y, o.pos.z - orig.z);
+                const proj = _he.dot(fwd);
+                if (proj > 0.5 && proj < best) {
+                  const perp2 = _he.lengthSq() - proj * proj;
+                  if (perp2 < 0.42 * 0.42) best = proj;
+                }
+              }
+            }
+            if (best < 259.5) dist = best;
+          }
+          scopeRangeM = dist;
+        }
+      }
+
+      const R = Math.min(W, H) * 0.455;
+      const cx = W * 0.5 + scopeSwayX;
+      const cy = H * 0.5 + scopeSwayY;
+      const accent = (spec && spec.accentColor) || (styleKey === 'scar_bdc' ? '#ff9e2c' : styleKey === 'barrett_cf' ? '#ff2e24' : '#ff4838');
+      const lensTint = (spec && spec.lensTint) || 'rgba(42, 168, 212, 0.13)';
+
+      // 1. 镜片内部：AR 增透镀膜边缘轻染色 + 光学渐晕 + 精密分划（严格裁剪在镜圈内）
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, 0, Math.PI * 2);
+      ctx.clip();
+
+      // 镜片外缘 AR 光学镀膜与柔和球差暗角
+      const lensGrad = ctx.createRadialGradient(cx, cy, R * 0.62, cx, cy, R);
+      lensGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      lensGrad.addColorStop(0.76, 'rgba(6, 12, 18, 0.08)');
+      lensGrad.addColorStop(0.90, lensTint);
+      lensGrad.addColorStop(0.96, 'rgba(4, 6, 10, 0.62)');
+      lensGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.96)');
+      ctx.fillStyle = lensGrad;
+      ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+
+      // 左上镜片曲率微弱反光弧
+      const glareGrad = ctx.createRadialGradient(cx - R * 0.42, cy - R * 0.46, R * 0.02, cx - R * 0.35, cy - R * 0.38, R * 0.55);
+      glareGrad.addColorStop(0, 'rgba(210, 236, 255, 0.065)');
+      glareGrad.addColorStop(1, 'rgba(210, 236, 255, 0)');
+      ctx.fillStyle = glareGrad;
+      ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
+
+      // 辅助：支持 CS2 速度动态模糊的多层分划描边函数
+      const strokeReticlePath = (drawFn, baseWidth, color, glowCol) => {
+        if (blurAmt > 0.04) {
+          ctx.save();
+          ctx.strokeStyle = glowCol || color;
+          ctx.globalAlpha = clamp(0.18 + blurAmt * 0.14, 0, 0.34);
+          ctx.lineWidth = baseWidth + 2.2 + blurAmt * 5.8;
+          ctx.shadowColor = glowCol || color;
+          ctx.shadowBlur = 4 + blurAmt * 11;
+          ctx.beginPath();
+          drawFn();
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = clamp(0.96 - blurAmt * 0.34, 0.45, 0.98);
+        ctx.lineWidth = baseWidth + blurAmt * 0.75;
+        if (glowCol && blurAmt <= 0.04) {
+          ctx.shadowColor = glowCol;
+          ctx.shadowBlur = 4;
+        }
+        ctx.beginPath();
+        drawFn();
+        ctx.stroke();
+        ctx.restore();
+      };
+
+      const px = (v) => Math.round(v) + 0.5;
+      const hx = px(cx), hy = px(cy);
+
+      if (styleKey === 'scar_bdc') {
+        // -------- SCAR-20 战术半自动 BDC 尖顶分划 --------
+        const postStart = R * 0.42;
+        const postW = Math.max(3.6, R * 0.012);
+        // 外侧锥形双线柱（左 / 右 / 下）
+        ctx.fillStyle = 'rgba(8, 10, 14, 0.94)';
+        ctx.beginPath();
+        ctx.moveTo(cx - R, cy - postW); ctx.lineTo(cx - postStart, cy - 1.4); ctx.lineTo(cx - postStart, cy + 1.4); ctx.lineTo(cx - R, cy + postW); ctx.closePath();
+        ctx.moveTo(cx + R, cy - postW); ctx.lineTo(cx + postStart, cy - 1.4); ctx.lineTo(cx + postStart, cy + 1.4); ctx.lineTo(cx + R, cy + postW); ctx.closePath();
+        ctx.moveTo(cx - postW * 0.85, cy + R); ctx.lineTo(cx - 1.4, cy + R * 0.56); ctx.lineTo(cx + 1.4, cy + R * 0.56); ctx.lineTo(cx + postW * 0.85, cy + R); ctx.closePath();
+        ctx.fill();
+
+        // 精细暗色标尺骨架线（水平 + 下方 BDC 纵轴）
+        strokeReticlePath(() => {
+          ctx.moveTo(cx - postStart, hy); ctx.lineTo(cx - 14, hy);
+          ctx.moveTo(cx + 14, hy); ctx.lineTo(cx + postStart, hy);
+          ctx.moveTo(hx, cy + 14); ctx.lineTo(hx, cy + R * 0.56);
+          // 水平密位刻度
+          for (let i = 1; i <= 4; i++) {
+            const dx = R * 0.08 * i;
+            const th = i % 2 === 0 ? 6 : 3.5;
+            ctx.moveTo(px(cx - dx), cy - th); ctx.lineTo(px(cx - dx), cy + th);
+            ctx.moveTo(px(cx + dx), cy - th); ctx.lineTo(px(cx + dx), cy + th);
+          }
+          // BDC 下坠横杠（200 / 400 / 600）
+          const drops = [[0.10, 15], [0.20, 11], [0.31, 8.5], [0.43, 6.5]];
+          for (const [f, hw] of drops) {
+            const yy = px(cy + R * f);
+            ctx.moveTo(cx - hw, yy); ctx.lineTo(cx + hw, yy);
+          }
+        }, 1.15, 'rgba(10, 12, 16, 0.94)');
+
+        // 中心自发光琥珀/赤红 Chevron 尖顶（先黑边后亮心，明暗环境均清晰锐利）
+        const chW = 10, chH = 9.5;
+        strokeReticlePath(() => {
+          ctx.moveTo(cx - chW, cy + chH); ctx.lineTo(cx, cy); ctx.lineTo(cx + chW, cy + chH);
+        }, 3.0, 'rgba(6, 8, 12, 0.86)');
+        strokeReticlePath(() => {
+          ctx.moveTo(cx - chW, cy + chH); ctx.lineTo(cx, cy); ctx.lineTo(cx + chW, cy + chH);
+        }, 1.55, accent, accent);
+
+        // BDC 距离微数字刻度（右侧错开）
+        ctx.save();
+        ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+        ctx.fillStyle = 'rgba(16, 20, 28, 0.82)';
+        ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        ctx.fillText('2', cx + 19, cy + R * 0.10);
+        ctx.fillText('4', cx + 15, cy + R * 0.20);
+        ctx.fillText('6', cx + 13, cy + R * 0.31);
+        ctx.restore();
+
+      } else if (styleKey === 'barrett_cf') {
+        // -------- Barrett M82A1 反器材 CF 战术圣诞树弹道分划 --------
+        const postStart = R * 0.44;
+        const postW = Math.max(4.4, R * 0.015);
+        // 重型四向锥形双线柱（带斜切收口）
+        ctx.fillStyle = 'rgba(6, 8, 12, 0.95)';
+        ctx.beginPath();
+        ctx.moveTo(cx - R, cy - postW); ctx.lineTo(cx - postStart, cy - 1.6); ctx.lineTo(cx - postStart, cy + 1.6); ctx.lineTo(cx - R, cy + postW); ctx.closePath();
+        ctx.moveTo(cx + R, cy - postW); ctx.lineTo(cx + postStart, cy - 1.6); ctx.lineTo(cx + postStart, cy + 1.6); ctx.lineTo(cx + R, cy + postW); ctx.closePath();
+        ctx.moveTo(cx - postW, cy - R); ctx.lineTo(cx - 1.5, cy - postStart * 0.92); ctx.lineTo(cx + 1.5, cy - postStart * 0.92); ctx.lineTo(cx + postW, cy - R); ctx.closePath();
+        ctx.moveTo(cx - postW, cy + R); ctx.lineTo(cx - 1.5, cy + R * 0.62); ctx.lineTo(cx + 1.5, cy + R * 0.62); ctx.lineTo(cx + postW, cy + R); ctx.closePath();
+        ctx.fill();
+
+        // 精细中心十字线（中心留 7px 净空以突出激光红点）+ 四向密位主刻度
+        strokeReticlePath(() => {
+          ctx.moveTo(cx - postStart, hy); ctx.lineTo(cx - 7, hy);
+          ctx.moveTo(cx + 7, hy); ctx.lineTo(cx + postStart, hy);
+          ctx.moveTo(hx, cy - postStart * 0.92); ctx.lineTo(hx, cy - 7);
+          ctx.moveTo(hx, cy + 7); ctx.lineTo(hx, cy + R * 0.62);
+          for (let i = 1; i <= 5; i++) {
+            const step = R * 0.072 * i;
+            const tk = i % 2 === 0 ? 6.5 : 3.5;
+            ctx.moveTo(px(cx - step), cy - tk); ctx.lineTo(px(cx - step), cy + tk);
+            ctx.moveTo(px(cx + step), cy - tk); ctx.lineTo(px(cx + step), cy + tk);
+            if (i <= 4) {
+              ctx.moveTo(cx - tk * 0.85, px(cy - step)); ctx.lineTo(cx + tk * 0.85, px(cy - step));
+            }
+          }
+        }, 1.05, 'rgba(8, 10, 14, 0.95)');
+
+        // 下方圣诞树风偏 + 弹道下坠点阵（3 层渐宽标校点阵 + 主下坠刻度线）
+        const treeRows = [
+          { y: R * 0.11, cols: 2, sp: R * 0.052 },
+          { y: R * 0.21, cols: 3, sp: R * 0.056 },
+          { y: R * 0.32, cols: 4, sp: R * 0.058 },
+          { y: R * 0.43, cols: 5, sp: R * 0.060 },
+        ];
+        strokeReticlePath(() => {
+          for (const row of treeRows) {
+            const yy = px(cy + row.y);
+            ctx.moveTo(cx - row.sp * 0.45, yy);
+            ctx.lineTo(cx + row.sp * 0.45, yy);
+          }
+        }, 1.05, 'rgba(8, 10, 14, 0.92)');
+        ctx.save();
+        ctx.fillStyle = 'rgba(10, 12, 16, 0.88)';
+        for (const row of treeRows) {
+          const yy = cy + row.y;
+          for (let k = 1; k <= row.cols; k++) {
+            const dx = row.sp * k;
+            const rDot = k === 1 ? 1.7 : 1.35;
+            ctx.beginPath(); ctx.arc(cx - dx, yy, rDot, 0, Math.PI * 2); ctx.fill();
+            ctx.beginPath(); ctx.arc(cx + dx, yy, rDot, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+        ctx.restore();
+
+        // 45° 内框精密测角刻度弧（CF / 现代重狙战术质感）
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 86, 68, 0.30)';
+        ctx.lineWidth = 1.4;
+        for (const baseAng of [-Math.PI * 0.75, -Math.PI * 0.25, Math.PI * 0.25, Math.PI * 0.75]) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, R * 0.91, baseAng - 0.11, baseAng + 0.11);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // 中心自发光红点（内热核 + 暗边 + 移动微光扩散）
+        ctx.save();
+        ctx.shadowColor = accent;
+        ctx.shadowBlur = 7 + blurAmt * 9;
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 2.3 + blurAmt * 0.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = '#ffd6cc';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+      } else {
+        // -------- AWP / SSG 08 经典 CS2 锥形双线密位镜 --------
+        const postStart = R * 0.36;
+        const postW = Math.max(4.0, R * 0.013);
+        // 外侧锥形双线柱（平滑收束成发丝十字）
+        ctx.fillStyle = 'rgba(6, 8, 12, 0.96)';
+        ctx.beginPath();
+        ctx.moveTo(cx - R, cy - postW); ctx.lineTo(cx - postStart, cy - 1.2); ctx.lineTo(cx - postStart, cy + 1.2); ctx.lineTo(cx - R, cy + postW); ctx.closePath();
+        ctx.moveTo(cx + R, cy - postW); ctx.lineTo(cx + postStart, cy - 1.2); ctx.lineTo(cx + postStart, cy + 1.2); ctx.lineTo(cx + R, cy + postW); ctx.closePath();
+        ctx.moveTo(cx - postW, cy - R); ctx.lineTo(cx - 1.2, cy - postStart); ctx.lineTo(cx + 1.2, cy - postStart); ctx.lineTo(cx + postW, cy - R); ctx.closePath();
+        ctx.moveTo(cx - postW, cy + R); ctx.lineTo(cx - 1.2, cy + postStart); ctx.lineTo(cx + 1.2, cy + postStart); ctx.lineTo(cx + postW, cy + R); ctx.closePath();
+        ctx.fill();
+
+        // 中心发丝级精密十字 + 4 轴校准密位刻度（静止锐利如刀，移动按 CS2 规则虚化）
+        strokeReticlePath(() => {
+          ctx.moveTo(cx - postStart, hy); ctx.lineTo(cx + postStart, hy);
+          ctx.moveTo(hx, cy - postStart); ctx.lineTo(hx, cy + postStart);
+          for (let i = 1; i <= 4; i++) {
+            const step = R * 0.075 * i;
+            const tk = i % 2 === 0 ? 5.2 : 3.0;
+            ctx.moveTo(px(cx - step), cy - tk); ctx.lineTo(px(cx - step), cy + tk);
+            ctx.moveTo(px(cx + step), cy - tk); ctx.lineTo(px(cx + step), cy + tk);
+            ctx.moveTo(cx - tk, px(cy - step)); ctx.lineTo(cx + tk, px(cy - step));
+            ctx.moveTo(cx - tk, px(cy + step)); ctx.lineTo(cx + tk, px(cy + step));
+          }
+        }, 0.95, 'rgba(6, 8, 12, 0.96)');
+
+        // 二阶高倍或轻狙中心微亮校准芯点
+        if (zoomIdx >= 1 || def.id === 'ssg08') {
+          ctx.save();
+          ctx.fillStyle = accent;
+          ctx.shadowColor = accent;
+          ctx.shadowBlur = 4 + blurAmt * 5;
+          ctx.globalAlpha = clamp(0.88 - blurAmt * 0.35, 0.35, 0.9);
+          ctx.beginPath();
+          ctx.arc(cx, cy, 1.45, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // 镜圈右下弧边缘精密数字读数（远离水平十字轴，绝不遮挡视界）
+      ctx.save();
+      const tx = cx + R * 0.56;
+      const ty = cy + R * 0.62;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.font = '600 12px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = 'rgba(8, 12, 18, 0.62)';
+      const readoutText = wantRange
+        ? `${zLbl}  RNG ${scopeRangeM != null ? scopeRangeM.toFixed(1) + 'm' : '---m'}`
+        : `${zLbl}`;
+      const tw = ctx.measureText(readoutText).width;
+      const padX = 7;
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(tx - tw - padX, ty - 10, tw + padX * 2, 20, 4) : ctx.rect(tx - tw - padX, ty - 10, tw + padX * 2, 20);
+      ctx.fill();
+      ctx.strokeStyle = wantRange ? 'rgba(255, 86, 68, 0.42)' : 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = wantRange ? '#ff9688' : 'rgba(236, 242, 248, 0.88)';
+      ctx.fillText(readoutText, tx, ty + 0.5);
+      ctx.restore();
+
+      ctx.restore(); // 结束镜片圆裁剪
+
+      // 2. 镜圈外全黑遮罩 + 机加工深黑曜石光学金属镜框倒角
+      ctx.save();
+      ctx.fillStyle = '#020305';
+      ctx.beginPath();
+      ctx.rect(0, 0, W, H);
+      ctx.arc(cx, cy, R, 0, Math.PI * 2, true);
+      ctx.fill('evenodd');
+
+      // 光学金属镜框双层倒角环
+      ctx.strokeStyle = 'rgba(18, 23, 30, 0.96)';
+      ctx.lineWidth = 7;
+      ctx.beginPath(); ctx.arc(cx, cy, R + 3.5, 0, Math.PI * 2); ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(190, 212, 235, 0.14)';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath(); ctx.arc(cx, cy, R + 0.6, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    },
+
     // 敌我标识 + 3D 战术标点投影（准星敌检节流至 ~15Hz）
     drawTags(g, dt) {
       const c = E.tags, ctx = E.tctx, dpr = Math.min(2, devicePixelRatio || 1);
@@ -665,9 +1050,15 @@ const HUD = (() => {
       const P = g.player, view = g.viewTarget || P, md = g.mode;
       const isRange = md.id === 'range';
       const isFFA = md.id === 'ffa';
+      const isParkour = md.id === 'parkour';
+      const isZombie = md.id === 'zombie';
+      const isTestFire = !!g.isTestFire;
       if (E.hud) {
         E.hud.classList.toggle('mode-range', isRange);
         E.hud.classList.toggle('mode-ffa', isFFA);
+        E.hud.classList.toggle('mode-parkour', isParkour);
+        E.hud.classList.toggle('mode-zombie', isZombie);
+        E.hud.classList.toggle('mode-testfire', isTestFire);
       }
       api.flushHitmarker();
       api.drawTags(g, dt);
@@ -823,7 +1214,7 @@ const HUD = (() => {
       // 军备竞赛阶位进度条
       api.updateArmsRace(g, a);
 
-      // 准星 & 开镜（区分全黑狙击镜与 AUG/SG553 半透明红点光学镜）
+      // 准星 & 真 3D ADS 光学暗角 / 双阶狙击镜（完全由 3D 光学模型与景深暗角驱动）
       const S = Settings.data;
       let extra = 0, offX = 0, offY = 0;
       if (S.crossStyle === 'dynamic' && a.alive) {
@@ -838,16 +1229,31 @@ const HUD = (() => {
         offY = clamp(-a.recoilP * vf * pyPerDeg, -140, 140);
       }
       const inFirstPerson = !g.spectating || g.specFirstPerson;
-      const isOpticDot = !!(def && (def.scopeOverlay === 'dot' || (!def.scope && def.zoom)));
-      const isSniperScope = !!(def && def.scope && !isOpticDot);
+      const opticType = def ? (def.opticType || (def.scopeOverlay === 'dot' ? 'aug' : '')) : '';
+      const is3DOpticAds = !!(def && (opticType === 'aug' || opticType === 'sg553' || opticType === 'holo' || def.scopeOverlay === 'dot' || (!def.scope && def.adsFov)));
+      const isSniperScope = !!(def && (opticType === 'sniper' || (def.scope && !is3DOpticAds)));
+      const adsAmt = a.alive && inFirstPerson
+        ? clamp(a.adsAmount != null ? a.adsAmount : (a.scoped ? 1 : 0), 0, 1)
+        : 0;
       const showSniper = !!(a.alive && a.scoped && isSniperScope && inFirstPerson);
-      const showOptic = !!(a.alive && a.scoped && isOpticDot && inFirstPerson);
-      const hideX = !a.alive || !inFirstPerson || isSniperScope || showOptic;
+      const show3DOpticVig = !!(a.alive && is3DOpticAds && inFirstPerson && (adsAmt > 0.06 || a.scoped));
+      const hideX = !a.alive || !inFirstPerson || isSniperScope || (is3DOpticAds && (adsAmt > 0.32 || a.scoped));
       api.drawCrosshair(extra, hideX, offX, offY);
       show('scope', showSniper);
-      show('opticScope', showOptic);
-      if (showSniper && E.scopeZoom) {
-        setText('scopeZoom', a.scoped >= 2 ? '2×' : '1×');
+      if (showSniper && E.scope) {
+        api.drawSniperScope(g, a, def, dt);
+      } else {
+        scopeSwayX = damp(scopeSwayX, 0, 14, dt);
+        scopeSwayY = damp(scopeSwayY, 0, 14, dt);
+      }
+      show('adsVignette', show3DOpticVig);
+      if (show3DOpticVig && E.adsVignette) {
+        const isHighMagOptic = opticType === 'aug' || opticType === 'sg553';
+        const vigAmt = clamp(adsAmt * (opticType === 'holo' ? 0.50 : 0.78), 0, 0.85);
+        E.adsVignette.style.setProperty('--ads-vig', vigAmt.toFixed(3));
+        E.adsVignette.style.opacity = '';
+        E.adsVignette.dataset.optic = opticType || 'aug';
+        E.adsVignette.classList.toggle('optic-acog', isHighMagOptic);
       }
 
       // 准星下方换弹进度条（霰弹枪显示逐发装填刻度）
@@ -910,15 +1316,324 @@ const HUD = (() => {
         setText('netgraph', s);
       } else setText('netgraph', '');
 
-      // 交火复盘卡片、靶场 3.0 面板、赛后交互条
+      // 交火复盘卡片、靶场 3.0 面板、v5 专属模式 HUD 与赛后 3D MVP
       api.updateCombatSummary(g);
       api.updateRangePanel(g);
+      api.updateV5Modules(g);
       api.updatePostMatch(g);
 
       // 雷达
       radarT -= dt;
       if (radarT <= 0) { radarT = 1 / 30; api.drawRadar(g, a); }
       api.updateBuy(g);
+    },
+
+    updateV5Modules(g) {
+      // 1. Live-Fire Test Range Banner (军械实弹试射)
+      const isTF = !!g.isTestFire;
+      show('testFireBanner', isTF);
+      if (isTF) {
+        const w = g.player && g.player.weapon && g.player.weapon.def;
+        const wName = w ? w.name : '';
+        const sig = wName;
+        if (sig !== testFireSig) {
+          testFireSig = sig;
+          setHTML(
+            'testFireBanner',
+            `<span class="tf-dot"></span><strong>军械实弹试射</strong>${wName ? `<span>${esc(wName)}</span>` : ''}<span class="tf-sep">·</span><span>右键真 3D 开镜 · F 检视 · 按 <kbd>Esc</kbd> 瞬间返回军械工坊</span>`,
+          );
+        }
+      }
+
+      // 2. Parkour HUD (持久化骨架 DOM 原地更新，杜绝 60Hz innerHTML 重建触发 backdrop-filter 闪烁)
+      const pk = (typeof Parkour !== 'undefined' && Parkour.getHudState) ? Parkour.getHudState() : { active: false };
+      show('parkourHud', !!pk.active);
+      if (pk.active && E.parkourHud) {
+        const isIw = !!pk.isIwanna;
+        E.parkourHud.classList.toggle('is-iwanna', isIw);
+        const k = pk.keys || {};
+        const dMs = pk.splitDeltaMs;
+        const stageNum = pk.stage || 0;
+        const stageTotal = pk.stageTotal || (isIw ? 7 : 6);
+        const stageName = isIw ? '' : (pk.stageName || '');
+        const totalCp = pk.totalCheckpoints || 15;
+        const rawCpName = isIw ? '' : String(pk.cpName || '').replace(/^\d+\s*[·\-:]\s*/, '').trim();
+        const lj = !isIw && pk.lastLj && pk.lastLj.distUnits > 0 ? pk.lastLj : null;
+        const iwDeaths = pk.deaths || 0;
+        const djReady = pk.doubleJumpReady !== false;
+
+        let refs = E.parkourHud._pkRefs;
+        if (!refs) {
+          E.parkourHud.innerHTML =
+            `<div class="pk-top">` +
+            `<div class="pk-timer-box"><span class="pk-time" data-r="time">00:00.000</span><span class="pk-delta hidden" data-r="delta"></span><span class="pk-pb" data-r="pb">PB --:--.---</span></div>` +
+            `<div class="pk-cp"><span class="pk-stage hidden" data-r="stage"></span><div class="pk-cp-line"><span class="pk-cp-num">CP <b data-r="cp">0/15</b></span><span class="pk-cp-sep hidden" data-r="cpSep">·</span><span class="pk-cp-name hidden" data-r="cpName"></span></div></div>` +
+            `</div>` +
+            `<div class="pk-lj-toast hidden" data-r="lj"><span class="pk-lj-badge">LJ</span><strong data-r="ljDist"></strong><span data-r="ljSub"></span></div>` +
+            `<div class="pk-bottom">` +
+            `<div class="pk-speed"><strong data-r="spd">0</strong><span data-r="peak">u/s · 峰值 0</span><span class="pk-chip hidden" data-r="surf"></span><span class="pk-chip iw-deaths hidden" data-r="deaths">💀 0</span><span class="pk-chip iw-dj ready hidden" data-r="dj">●</span></div>` +
+            `<div class="pk-keys-vis">` +
+            `<div class="pk-krow"><i></i><kbd data-r="kw">W</kbd><i></i></div>` +
+            `<div class="pk-krow"><kbd data-r="ka">A</kbd><kbd data-r="ks">S</kbd><kbd data-r="kd">D</kbd></div>` +
+            `<div class="pk-krow wide"><kbd data-r="kc">C</kbd><kbd class="sp" data-r="ksp">SPACE</kbd></div>` +
+            `</div>` +
+            `<div class="pk-hints hidden" data-r="hints"></div>` +
+            `</div>`;
+          refs = {};
+          E.parkourHud.querySelectorAll('[data-r]').forEach((el) => { refs[el.dataset.r] = el; });
+          E.parkourHud._pkRefs = refs;
+          parkourSig = '';
+        }
+        const setT = (el, txt) => { if (el && el.textContent !== txt) el.textContent = txt; };
+        // 毫秒计时文本按 30Hz 节流刷新，避免 240Hz 反复重排/重绘 WebGL 顶层合成层
+        const nowPerf = typeof performance !== 'undefined' ? performance.now() : 0;
+        const pkTimerForce = pk.state !== 'running' || (E.parkourHud._pkLastCp !== pk.cpIndex);
+        if (pkTimerForce || (nowPerf - (E.parkourHud._pkTimeTs || 0)) >= 33) {
+          E.parkourHud._pkTimeTs = nowPerf;
+          E.parkourHud._pkLastCp = pk.cpIndex;
+          setT(refs.time, pk.formattedTime || '00:00.000');
+        }
+        setT(refs.pb, `PB ${pk.pbFormatted || '--:--.---'}`);
+        if (refs.delta) {
+          const hasD = dMs != null;
+          refs.delta.classList.toggle('hidden', !hasD);
+          if (hasD) {
+            refs.delta.classList.toggle('ahead', dMs <= 0);
+            refs.delta.classList.toggle('behind', dMs > 0);
+            setT(refs.delta, `${dMs <= 0 ? '' : '+'}${(dMs / 1000).toFixed(2)}s`);
+          }
+        }
+        if (refs.stage) {
+          refs.stage.classList.toggle('hidden', !(stageNum > 0));
+          if (stageNum > 0) setT(refs.stage, `Stage ${stageNum}/${stageTotal}${stageName ? ' · ' + stageName : ''}`);
+        }
+        setT(refs.cp, `${pk.cpIndex || 0}/${totalCp}`);
+        if (refs.cpSep) refs.cpSep.classList.toggle('hidden', !rawCpName);
+        if (refs.cpName) {
+          refs.cpName.classList.toggle('hidden', !rawCpName);
+          if (rawCpName) setT(refs.cpName, rawCpName);
+        }
+        if (refs.lj) {
+          refs.lj.classList.toggle('hidden', !lj);
+          if (lj) {
+            const tierCls = `pk-lj-toast tier-${String(lj.tier || 'normal').toLowerCase()}`;
+            if (refs.lj.className !== tierCls) refs.lj.className = tierCls;
+            setT(refs.ljDist, `${lj.distUnits.toFixed(1)} u`);
+            setT(refs.ljSub, `预加速 ${Math.round(lj.preSpeed || 0)} · 峰值 ${Math.round(lj.maxSpeed || 0)} u/s`);
+          }
+        }
+        setT(refs.spd, String(pk.speedU || 0));
+        setT(refs.peak, `u/s · 峰值 ${pk.peakSpeedU || 0}`);
+        if (refs.surf) {
+          const stTxt = pk.onSurf ? 'SURF 滑翔' : (pk.onLadder ? '攀爬梯' : '');
+          refs.surf.classList.toggle('hidden', !stTxt);
+          if (stTxt) {
+            refs.surf.classList.toggle('surf', !!pk.onSurf);
+            refs.surf.classList.toggle('lad', !pk.onSurf && !!pk.onLadder);
+            setT(refs.surf, stTxt);
+          }
+        }
+        if (refs.deaths) {
+          refs.deaths.classList.toggle('hidden', !isIw);
+          if (isIw) setT(refs.deaths, `💀 ${iwDeaths}`);
+        }
+        if (refs.dj) {
+          refs.dj.classList.toggle('hidden', !isIw);
+          if (isIw) {
+            refs.dj.classList.toggle('ready', djReady);
+            refs.dj.classList.toggle('cd', !djReady);
+            setT(refs.dj, djReady ? '●' : '○');
+          }
+        }
+        if (refs.kw) refs.kw.classList.toggle('on', !!k.w);
+        if (refs.ka) refs.ka.classList.toggle('on', !!k.a);
+        if (refs.ks) refs.ks.classList.toggle('on', !!k.s);
+        if (refs.kd) refs.kd.classList.toggle('on', !!k.d);
+        if (refs.kc) refs.kc.classList.toggle('on', !!k.c);
+        if (refs.ksp) refs.ksp.classList.toggle('on', !!k.space);
+        if (refs.hints) {
+          refs.hints.classList.toggle('hidden', isIw);
+          if (!isIw) setT(refs.hints, 'E 存点 · R 回点 · T 重开');
+        }
+      }
+
+      // 2b. 3D I Wanna 纯净 GAME OVER 覆盖层（零文字提示与剧透）
+      const iwDeath = pk.active && pk.isIwanna && pk.trollDeath && pk.trollDeath.active ? pk.trollDeath : null;
+      show('iwannaDeath', !!iwDeath);
+      if (iwDeath) {
+        const dCount = iwDeath.deaths != null ? iwDeath.deaths : (pk.deaths || 0);
+        const dTitle = iwDeath.title || 'GAME OVER';
+        const dSig = `${dTitle}|${dCount}`;
+        if (dSig !== iwannaDeathSig) {
+          iwannaDeathSig = dSig;
+          setHTML(
+            'iwannaDeath',
+            `<div class="iw-flash" aria-hidden="true"></div>` +
+            `<div class="iw-card">` +
+            `<div class="iw-title">${esc(dTitle)}</div>` +
+            `<div class="iw-hint"><kbd>R</kbd> <span class="iw-cnt">💀 ${dCount}</span></div>` +
+            `</div>`,
+          );
+          if (E.iwannaDeath) {
+            E.iwannaDeath.classList.remove('pop');
+            void E.iwannaDeath.offsetWidth;
+            E.iwannaDeath.classList.add('pop');
+          }
+        }
+      } else {
+        iwannaDeathSig = '';
+      }
+
+      // I Wanna 模式严禁任何文字提示胶囊
+      show('iwannaToast', false);
+      iwannaToastSig = '';
+
+      // 3. Zombie HUD + Knife Arena Bar (FunModes)
+      const fm = (typeof FunModes !== 'undefined' && FunModes.getHudState) ? FunModes.getHudState(g) : null;
+      const zb = fm && fm.zombie && fm.zombie.active ? fm.zombie : null;
+      show('zombieHud', !!zb);
+      if (zb) {
+        const sig = `${zb.phase}|${zb.setupTimeLeft}|${zb.humansAlive}|${zb.zombiesAlive}|${zb.playerRole}|${zb.rageActive ? zb.rageTimeLeft : zb.rageCooldown}|${zb.canBecomeHero ? 1 : 0}|${zb.supplyActive ? 1 : 0}|${zb.dmgBuff}`;
+        if (sig !== zombieSig) {
+          zombieSig = sig;
+          const parts = [];
+          if (zb.phase === 'setup') {
+            parts.push(`<div class="zb-countdown">异变倒计时 <b>${zb.setupTimeLeft}s</b> · 抢占高台部署重火力！</div>`);
+          }
+          parts.push(
+            `<div class="zb-counters">` +
+            `<span class="zb-side hum">人类幸存 <b>${zb.humansAlive}</b></span>` +
+            `<span class="zb-sep">VS</span>` +
+            `<span class="zb-side inf">异变体 <b>${zb.zombiesAlive}</b></span>` +
+            `</div>`,
+          );
+          if (zb.supplyActive) {
+            parts.push('<div class="zb-alert supply">空投重火箱已投放 · 拾取补满弹药与 1.35× 增伤！</div>');
+          }
+          if (zb.dmgBuff > 1.05 && zb.playerRole !== 'zombie' && zb.playerRole !== 'mother') {
+            parts.push(`<div class="zb-buff">火力士气增伤 ${Math.round((zb.dmgBuff - 1) * 100)}%</div>`);
+          }
+          if (zb.canBecomeHero) {
+            parts.push('<div class="zb-hero-prompt">最终幸存者 · 按 <kbd>E</kbd> 觉醒「终极赤霄剑圣」</div>');
+          }
+          if (zb.playerRole === 'mother' || zb.playerRole === 'zombie') {
+            const pct = zb.rageActive
+              ? Math.min(100, (zb.rageTimeLeft / 4) * 100)
+              : (zb.rageReady ? 100 : Math.max(0, 100 - (zb.rageCooldown / 14) * 100));
+            const label = zb.rageActive
+              ? `嗜血暴走激活 · ${zb.rageTimeLeft.toFixed(1)}s`
+              : (zb.rageReady ? '按 G 释放「嗜血暴走」加速减伤' : `嗜血暴走冷却 ${zb.rageCooldown}s`);
+            parts.push(
+              `<div class="zb-skill${zb.rageActive ? ' active' : zb.rageReady ? ' ready' : ''}">` +
+              `<div class="zb-sk-lbl">${esc(label)}</div>` +
+              `<div class="zb-sk-bar"><i style="width:${pct.toFixed(1)}%"></i></div>` +
+              `</div>`,
+            );
+          }
+          setHTML('zombieHud', parts.join(''));
+        }
+      }
+
+      const ka = fm && fm.knifeArena && fm.knifeArena.active ? fm.knifeArena : null;
+      show('knifeBar', !!ka);
+      if (ka) {
+        const sig = ka.currentMelee + '|' + (ka.meleeList ? ka.meleeList.length : 0);
+        if (sig !== knifeBarSig) {
+          knifeBarSig = sig;
+          setHTML(
+            'knifeBar',
+            (ka.meleeList || []).map((m) => `<span class="kb-item${m.active ? ' on' : ''}"><kbd>${m.key}</kbd>${esc(m.name)}</span>`).join(''),
+          );
+        }
+      }
+
+      // 4. Killcam + Medal Banner + Post-Match 3D MVP (KillcamMVP)
+      const km = (typeof KillcamMVP !== 'undefined' && KillcamMVP.getState) ? KillcamMVP.getState() : null;
+
+      // 4a. Killcam HUD
+      const kc = km && km.killcam && (km.killcam.available || km.killcam.active) ? km.killcam : null;
+      show('killcamHud', !!kc);
+      if (kc) {
+        const sig = `${kc.active ? 1 : 0}|${kc.killerName}|${kc.weaponName}|${kc.hs ? 1 : 0}|${kc.active ? Math.round(kc.progress * 50) : Math.ceil(kc.promptTimeLeft)}`;
+        if (sig !== killcamSig) {
+          killcamSig = sig;
+          const teamCls = kc.killerTeam === 'CT' ? 'cCT' : 'cT';
+          if (kc.active) {
+            setHTML(
+              'killcamHud',
+              `<div class="kc-bar playing">` +
+              `<span class="kc-rec">● REC 击杀回放</span>` +
+              `<span class="kc-info"><b class="${teamCls}">${esc(kc.killerName)}</b> · ${esc(kc.weaponName)}${kc.hs ? ' <i class="kc-hs">爆头</i>' : ''}</span>` +
+              `<div class="kc-prog"><i style="width:${(kc.progress * 100).toFixed(1)}%"></i></div>` +
+              `<button type="button" class="mini" data-kc-act="skip">按 R / 空格跳过</button>` +
+              `</div>`,
+            );
+          } else {
+            setHTML(
+              'killcamHud',
+              `<div class="kc-bar prompt">` +
+              `<span class="kc-info">击杀者：<b class="${teamCls}">${esc(kc.killerName)}</b> · ${esc(kc.weaponName)}</span>` +
+              `<button type="button" class="mini primary" data-kc-act="play">击杀回放 · 按 R 观看 (${Math.ceil(kc.promptTimeLeft)}s)</button>` +
+              `</div>`,
+            );
+          }
+        }
+      }
+
+      // 4b. Killstreak & Medal Glowing Banner
+      const mb = km && km.banner ? km.banner : null;
+      show('medalBanner', !!mb);
+      if (mb && E.medalBanner) {
+        const sig = `${mb.id}|${mb.title}|${mb.subtitle}`;
+        if (sig !== medalSig) {
+          medalSig = sig;
+          E.medalBanner.style.setProperty('--mb-col', mb.color || '#f59e0b');
+          setHTML(
+            'medalBanner',
+            `<div class="mb-inner"><div class="mb-glow"></div><div class="mb-title">${esc(mb.title)}</div>${mb.subtitle ? `<div class="mb-sub">${esc(mb.subtitle)}</div>` : ''}</div>`,
+          );
+          E.medalBanner.classList.remove('pop');
+          void E.medalBanner.offsetWidth;
+          E.medalBanner.classList.add('pop');
+        }
+      } else {
+        medalSig = '';
+      }
+
+      // 4c. Post-Match 3D MVP Transparent Cinematic Overlay
+      const mvp = km && km.mvp && km.mvp.active ? km.mvp : null;
+      show('mvpOverlay', !!mvp);
+      if (mvp) {
+        const isNet = !!g.net;
+        const canRematch = !isNet || (typeof Lobby !== 'undefined' && Lobby.role === 'host');
+        const sig = `${mvp.name}|${mvp.title}|${mvp.weaponName}|${mvp.skinName}|${mvp.kills}/${mvp.deaths}|${canRematch ? 1 : 0}`;
+        if (sig !== mvpSig) {
+          mvpSig = sig;
+          const tCls = mvp.team === 'CT' ? 'cCT' : 'cT';
+          const skinTxt = mvp.skinName && mvp.skinId !== 'default' ? ` · ${esc(mvp.skinName)}` : '';
+          setHTML(
+            'mvpOverlay',
+            `<div class="mvp-cinematic">` +
+            `<div class="mvp-top-tag">MATCH MVP · 赛后荣耀特写</div>` +
+            `<div class="mvp-card">` +
+            `<div class="mvp-title-badge">${esc(mvp.title || '全场 MVP')}</div>` +
+            `<div class="mvp-name ${tCls}">${esc(mvp.name)}</div>` +
+            `<div class="mvp-wep">${esc(mvp.weaponName || '')}${skinTxt}</div>` +
+            `<div class="mvp-stats">` +
+            `<span><b>${mvp.kills || 0}</b> 击杀</span>` +
+            `<span><b>${mvp.deaths || 0}</b> 阵亡</span>` +
+            `<span><b>${mvp.headshots || 0}</b> 爆头</span>` +
+            `<span><b>${mvp.damage || 0}</b> 输出</span>` +
+            `</div>` +
+            `<div class="mvp-actions">` +
+            (canRematch ? '<button type="button" class="primary" data-pm-act="rematch">再来一局</button>' : '') +
+            `<button type="button" data-pm-act="menu">${isNet ? '返回联机大厅' : '返回战术大厅'}</button>` +
+            `</div>` +
+            `</div>` +
+            `</div>`,
+          );
+        }
+      }
     },
 
     updateArmsRace(g, a) {

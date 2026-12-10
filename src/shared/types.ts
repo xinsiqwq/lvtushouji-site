@@ -1,4 +1,19 @@
 import type {
+  SandstormCharmId,
+  SandstormClientModeId,
+  SandstormEffectiveUnlocked,
+  SandstormEquippedCharmId,
+  SandstormHonorId,
+  SandstormKnifeId,
+  SandstormMapId,
+  SandstormMutatorId,
+  SandstormOnlineModeId,
+  SandstormParkourTrack,
+  SandstormSkinId,
+  SandstormUnlockedItems,
+  SandstormWeaponId,
+} from './sandstorm-catalog';
+import type {
   AvatarPresetId,
   SandstormCareerMapEntry,
   SandstormCareerStats,
@@ -12,10 +27,23 @@ export type {
   AvatarPresetId,
   SandstormCareerMapEntry,
   SandstormCareerStats,
+  SandstormCharmId,
+  SandstormClientModeId,
+  SandstormEffectiveUnlocked,
+  SandstormEquippedCharmId,
+  SandstormHonorId,
+  SandstormKnifeId,
+  SandstormMapId,
   SandstormMedalDef,
+  SandstormMutatorId,
+  SandstormOnlineModeId,
+  SandstormParkourTrack,
   SandstormRangeBest,
   SandstormRankDef,
   SandstormRankProgress,
+  SandstormSkinId,
+  SandstormUnlockedItems,
+  SandstormWeaponId,
 };
 
 export type ExifSummary = {
@@ -460,15 +488,9 @@ export type ArcadeAdminScoresResponse = {
   counts: Record<ArcadeGameId, number>;
 };
 
-// Mars 3D Tactical Shooter · SANDSTORM (Phase 4 & v4.0)
-export type ArenaMapId = 'dust' | 'frost' | 'harbor' | 'mars' | 'ship';
-export type ArenaGameMode =
-  | 'elimination'
-  | 'deathmatch'
-  | 'armsrace'
-  | 'retake'
-  | 'wingman'
-  | 'ffa';
+// Mars 3D Tactical Shooter · SANDSTORM (Phase 4 & v5.0)
+export type ArenaMapId = SandstormMapId;
+export type ArenaGameMode = SandstormOnlineModeId;
 export type ArenaBotDifficulty = 'rookie' | 'veteran' | 'commander';
 export type ArenaTeam = 'red' | 'blue';
 export type ArenaWeaponId = 'rifle' | 'sniper' | 'pistol' | 'knife';
@@ -504,6 +526,7 @@ export type ArenaLobbySummary = {
   targetKills: number;
   scoreRed: number;
   scoreBlue: number;
+  mutators?: SandstormMutatorId[];
   createdAt: string;
   updatedAt: string;
 };
@@ -513,6 +536,7 @@ export type ArenaCreateRoomRequest = {
   hostName?: string;
   mode?: ArenaGameMode;
   mapId?: ArenaMapId;
+  mutators?: SandstormMutatorId[];
   isPublic?: boolean;
   maxHumans?: number;
   botCount?: number;
@@ -642,7 +666,17 @@ export type SandstormProfile = {
   totalXp: number;
   rank: SandstormRankProgress;
   medals: string[];
+  unlockedItems?: SandstormUnlockedItems;
+  effectiveUnlocked?: SandstormEffectiveUnlocked;
+  parkourBestMs?: number;
+  isAdmin?: boolean;
   updatedAt: string;
+};
+
+export type SandstormProfileResponse = {
+  profile: SandstormProfile;
+  isAdmin: boolean;
+  effectiveUnlocked: SandstormEffectiveUnlocked;
 };
 
 export type AccountMeResponse = {
@@ -783,6 +817,7 @@ export type SandstormLeaderboardEntry = {
   totalXp: number;
   rank: SandstormRankDef;
   medalsCount: number;
+  parkourBestMs?: number;
 };
 
 export type SandstormLeaderboardResponse = {
@@ -799,6 +834,90 @@ export type SandstormSyncRequest = {
 export type SandstormSyncResponse = {
   profile: SandstormProfile;
   newlyEarnedMedals: string[];
+  isAdmin?: boolean;
+  effectiveUnlocked?: SandstormEffectiveUnlocked;
+};
+
+export type SandstormParkourScoreEntry = {
+  id: string;
+  userId: string;
+  username: string;
+  displayName?: string;
+  mapId: ArenaMapId;
+  track: SandstormParkourTrack;
+  timeMs: number;
+  checkpointsUsed: number;
+  peakSpeed: number;
+  createdAt: string;
+};
+
+export type SandstormParkourLeaderboardResponse = {
+  mapId: ArenaMapId;
+  track: SandstormParkourTrack;
+  entries: SandstormParkourScoreEntry[];
+};
+
+export type SandstormParkourSubmitRequest = {
+  mapId?: ArenaMapId;
+  track?: SandstormParkourTrack;
+  timeMs: number;
+  checkpointsUsed?: number;
+  peakSpeed?: number;
+};
+
+export type SandstormParkourSubmitResponse = {
+  entry: SandstormParkourScoreEntry;
+  improved: boolean;
+  personalBestMs: number;
+  rank: number;
+};
+
+export type AdminSandstormUserItem = {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarPreset: AvatarPresetId;
+  role: AccountRole;
+  status: AccountStatus;
+  totalXp: number;
+  rank: SandstormRankDef;
+  totalKills: number;
+  totalMatches: number;
+  onlineRating: number;
+  parkourBestMs: number;
+  unlockedItems: SandstormUnlockedItems;
+  effectiveUnlocked: SandstormEffectiveUnlocked;
+  updatedAt: string | null;
+};
+
+export type AdminSandstormUsersResponse = {
+  users: AdminSandstormUserItem[];
+  total: number;
+};
+
+export type AdminSandstormGrantRequest = {
+  userId: string;
+  action: 'grant' | 'revoke' | 'grant_all' | 'revoke_all';
+  skins?: string[];
+  charms?: string[];
+  honors?: string[];
+};
+
+export type AdminSandstormGrantResponse = {
+  ok: true;
+  userId: string;
+  unlockedItems: SandstormUnlockedItems;
+  effectiveUnlocked: SandstormEffectiveUnlocked;
+};
+
+export type AdminSandstormParkourListResponse = {
+  entries: SandstormParkourScoreEntry[];
+  total: number;
+};
+
+export type AdminSandstormRoomCloseResponse = {
+  ok: true;
+  code: string;
 };
 
 export type SandstormMatchParticipantRecord = {

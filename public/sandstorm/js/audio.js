@@ -9,7 +9,7 @@ const Sound = (() => {
   let voices = 0;
   let windNode = null, windGain = null;
   let ambKind = 'dust', activeAmbKind = null, ambStarted = false;
-  const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16 };
+  const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16, rain: 0.16, lab: 0.15, space: 0.14, arena: 0.15 };
   let tinnitusOsc = null, tinnitusGain = null, tinnitusTimer = null;
   let muffle = null;       // 闪光/爆炸后的低通
   let muffleEndT = 0;      // 当前闷响预期恢复时间，防止弱次级闪光提前打断强闪光闷响
@@ -40,10 +40,15 @@ const Sound = (() => {
     'round_start', 'round_win', 'round_lose', 'ping', 'ping_danger',
     'level_up', 'level_down', 'challenge_tick', 'challenge_done',
     'c4_10s', 'radio',
+    'checkpoint', 'parkour_finish', 'supply_drop', 'hero_awaken',
+    'medal_unlock', 'medal_chime', 'killstreak', 'ace_banner', 'first_blood', 'announcer_tone',
   ]);
 
   function defaultBus(name) {
-    if (name === 'radio' || name.startsWith('ui_') || name.startsWith('round_')
+    if (name === 'radio' || name === 'checkpoint' || name === 'parkour_finish' || name === 'supply_drop'
+      || name === 'hero_awaken' || name === 'medal_unlock' || name === 'medal_chime' || name === 'killstreak'
+      || name === 'ace_banner' || name === 'first_blood' || name === 'announcer_tone'
+      || name.startsWith('ui_') || name.startsWith('round_')
       || name.startsWith('level_') || name.startsWith('challenge_') || name.startsWith('ping')) {
       return 'ui';
     }
@@ -190,6 +195,15 @@ const Sound = (() => {
     xm1014: { dur: 1.45, crack: 0.98, crackHP: 1850, body: 1.18, bodyLP: 2100, bodyDecay: 0.072, mid: 0.62, midF: 430, midDecay: 0.13, thump: 1.25, f0: 118, f1: 36, thumpDecay: 0.115, tail: 0.28, tailLP: 640, tailDecay: 0.46, echo: 0.22, echoDelay: 0.12 },
     aug: { dur: 1.18, crack: 1.05, crackHP: 3400, body: 0.92, bodyLP: 3500, bodyDecay: 0.040, mid: 0.52, midF: 1080, midDecay: 0.085, thump: 0.80, f0: 172, f1: 56, thumpDecay: 0.072, tail: 0.21, tailLP: 980, tailDecay: 0.33, echo: 0.17, echoDelay: 0.10 },
     sg553: { dur: 1.28, crack: 0.96, crackHP: 2450, body: 1.02, bodyLP: 2650, bodyDecay: 0.052, mid: 0.58, midF: 710, midDecay: 0.105, thump: 0.96, f0: 148, f1: 48, thumpDecay: 0.088, tail: 0.24, tailLP: 840, tailDecay: 0.38, echo: 0.19, echoDelay: 0.11 },
+    // v5.0 新增 8 款火器枪声
+    m249: { dur: 1.38, crack: 0.96, crackHP: 2100, body: 1.12, bodyLP: 2350, bodyDecay: 0.062, mid: 0.62, midF: 540, midDecay: 0.115, thump: 1.14, f0: 132, f1: 42, thumpDecay: 0.105, tail: 0.27, tailLP: 760, tailDecay: 0.44, echo: 0.21, echoDelay: 0.115 },
+    negev: { dur: 1.26, crack: 1.02, crackHP: 2550, body: 1.08, bodyLP: 2650, bodyDecay: 0.054, mid: 0.58, midF: 680, midDecay: 0.10, thump: 1.06, f0: 142, f1: 46, thumpDecay: 0.09, tail: 0.24, tailLP: 820, tailDecay: 0.38, echo: 0.19, echoDelay: 0.105 },
+    vector: { dur: 0.72, crack: 0.92, crackHP: 3750, body: 0.78, bodyLP: 4100, bodyDecay: 0.022, mid: 0.46, midF: 1380, midDecay: 0.045, thump: 0.48, f0: 235, f1: 82, thumpDecay: 0.036, tail: 0.13, tailLP: 1180, tailDecay: 0.18, echo: 0.10, echoDelay: 0.08 },
+    aa12: { dur: 1.48, crack: 0.90, crackHP: 1450, body: 1.28, bodyLP: 1650, bodyDecay: 0.088, mid: 0.72, midF: 330, midDecay: 0.145, thump: 1.42, f0: 98, f1: 30, thumpDecay: 0.135, tail: 0.30, tailLP: 540, tailDecay: 0.48, echo: 0.24, echoDelay: 0.125 },
+    scar20: { dur: 1.65, crack: 1.06, crackHP: 2250, body: 1.04, bodyLP: 2450, bodyDecay: 0.068, mid: 0.60, midF: 580, midDecay: 0.13, thump: 1.10, f0: 134, f1: 42, thumpDecay: 0.11, tail: 0.30, tailLP: 740, tailDecay: 0.52, echo: 0.24, echoDelay: 0.13 },
+    barrett: { dur: 2.65, crack: 1.22, crackHP: 1350, body: 1.38, bodyLP: 1550, bodyDecay: 0.135, mid: 0.78, midF: 290, midDecay: 0.24, thump: 1.65, f0: 92, f1: 24, thumpDecay: 0.22, tail: 0.45, tailLP: 480, tailDecay: 0.98, echo: 0.38, echoDelay: 0.18 },
+    elite: { dur: 0.88, crack: 0.94, crackHP: 3450, body: 0.82, bodyLP: 3700, bodyDecay: 0.028, mid: 0.40, midF: 1120, midDecay: 0.058, thump: 0.54, f0: 205, f1: 66, thumpDecay: 0.048, tail: 0.15, tailLP: 980, tailDecay: 0.24, echo: 0.12, echoDelay: 0.088 },
+    revolver: { dur: 1.62, crack: 1.08, crackHP: 1850, body: 1.12, bodyLP: 2150, bodyDecay: 0.072, mid: 0.62, midF: 470, midDecay: 0.135, thump: 1.24, f0: 122, f1: 38, thumpDecay: 0.125, tail: 0.30, tailLP: 660, tailDecay: 0.56, echo: 0.25, echoDelay: 0.135 },
   };
   function genShot(p) {
     const out = new Float32Array(len(p.dur));
@@ -242,11 +256,19 @@ const Sound = (() => {
       for (let k = 0; k < 7; k++) mix(o, click(rand(3600, 6800), 3.2, 0.0022, 0.02), rand(0.01, 0.24), rand(0.45, 0.95));
       return norm(o, 0.94);
     });
-    // 兼容直接按武器名调用（如 Sound.play('zeus') / Sound.has('xm1014')）
+    // 兼容直接按武器名调用（如 Sound.play('zeus') / Sound.has('barrett')）
     B.xm1014 = B.shot_xm1014;
     B.aug = B.shot_aug;
     B.sg553 = B.shot_sg553;
     B.zeus = B.shot_zeus;
+    B.m249 = B.shot_m249;
+    B.negev = B.shot_negev;
+    B.vector = B.shot_vector;
+    B.aa12 = B.shot_aa12;
+    B.scar20 = B.shot_scar20;
+    B.barrett = B.shot_barrett;
+    B.elite = B.shot_elite;
+    B.revolver = B.shot_revolver;
     // 诱饵弹金属罐弹跳 / 爆鸣触发
     reg('decoy', 3, () => {
       const o = new Float32Array(len(0.24));
@@ -276,8 +298,62 @@ const Sound = (() => {
       mix(o, click(4600 + rand(-500, 500), 3.5, 0.002, 0.018), 0, 0.55);
       return norm(o, 0.38);
     });
-    reg('knife_swing', 3, () => { const n = len(0.24); const s = sweepBP(n, rand(800, 1000), rand(2400, 3000), 1.2); for (let i = 0; i < n; i++) s[i] *= Math.pow(Math.sin(Math.PI * i / n), 2); return norm(s, 0.6); });
-    reg('knife_wall', 2, () => { const o = new Float32Array(len(0.25)); mix(o, click(2200, 2, 0.01), 0, 1); mix(o, ring(0.25, [[1500, 0.5, 0.06], [2300, 0.4, 0.05], [3700, 0.3, 0.03]]), 0, 1); return norm(o, 0.8); });
+    reg('knife_deploy', 2, () => {
+      const o = new Float32Array(len(0.26));
+      const sw = sweepBP(len(0.14), rand(1800, 2200), rand(4600, 5600), 2.3);
+      mix(o, sw, 0, 0.72, env(0.008, 0.055));
+      mix(o, click(rand(3600, 4400), 3.6, 0.0035), 0.045, 0.95);
+      mix(o, ring(0.20, [[rand(3100, 3550), 0.45, 0.045], [rand(5200, 5800), 0.28, 0.032]]), 0.042, 0.75);
+      return norm(o, 0.58);
+    });
+    reg('knife_swing', 3, () => {
+      const n = len(0.22);
+      const o = new Float32Array(n);
+      const s = sweepBP(n, rand(950, 1250), rand(2800, 3600), 1.35);
+      for (let i = 0; i < n; i++) {
+        const u = i / n;
+        const shaped = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.78)), 1.75);
+        o[i] = s[i] * shaped;
+      }
+      mix(o, filt(white(len(0.09)), 'bp', rand(2400, 3200), 1.8), 0.035, 0.42, env(0.006, 0.032));
+      return norm(o, 0.68);
+    });
+    reg('knife_heavy_swing', 3, () => {
+      const n = len(0.30);
+      const o = new Float32Array(n);
+      const s = sweepBP(n, rand(520, 680), rand(1950, 2550), 1.25);
+      for (let i = 0; i < n; i++) {
+        const u = i / n;
+        const shaped = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.72)), 1.55);
+        o[i] = s[i] * shaped;
+      }
+      mix(o, tone(0.14, 155, 62, 0.035), 0.04, 0.48, env(0.008, 0.05));
+      mix(o, filt(white(len(0.12)), 'bp', rand(1500, 2100), 1.5), 0.045, 0.55, env(0.006, 0.04));
+      return norm(o, 0.78);
+    });
+    reg('knife_wall', 2, () => {
+      const o = new Float32Array(len(0.28));
+      mix(o, click(2400 + rand(-250, 250), 2.2, 0.008), 0, 1.15);
+      mix(o, filt(white(len(0.12)), 'bp', 1800, 1.2), 0.004, 0.85, env(0.001, 0.035));
+      mix(o, ring(0.24, [[1650 + rand(-120, 120), 0.52, 0.055], [2680, 0.42, 0.045], [4150, 0.28, 0.028]]), 0, 0.92);
+      return norm(o, 0.82);
+    });
+    reg('knife_wall_metal', 3, () => {
+      const o = new Float32Array(len(0.36));
+      mix(o, click(3600 + rand(-400, 400), 2.6, 0.005), 0, 1.25);
+      const f0 = 2150 + rand(-220, 220);
+      mix(o, ring(0.34, [[f0, 0.72, 0.095], [f0 * 1.48, 0.54, 0.075], [f0 * 2.19, 0.36, 0.052], [f0 * 3.05, 0.22, 0.032]]), 0, 1.1);
+      mix(o, sweepBP(len(0.10), 4600, 2200, 2.2), 0.005, 0.48, env(0.002, 0.038));
+      return norm(o, 0.86);
+    });
+    reg('knife_wall_wood', 2, () => {
+      const o = new Float32Array(len(0.26));
+      mix(o, tone(0.13, 215, 78, 0.025), 0, 1.05, env(0.001, 0.042));
+      mix(o, filt(white(len(0.11)), 'bp', 760 + rand(-90, 90), 1.9), 0, 1.45, env(0.001, 0.036));
+      mix(o, click(2100 + rand(-250, 250), 2.8, 0.006), 0.003, 0.72);
+      mix(o, ring(0.20, [[310 + rand(-25, 25), 0.55, 0.055], [640, 0.32, 0.038]]), 0, 0.75);
+      return norm(o, 0.84);
+    });
     reg('bfly_click', 4, () => { const o = new Float32Array(len(0.14)); mix(o, click(rand(3800, 4600), 3, 0.003), 0, 1); mix(o, ring(0.12, [[rand(2900, 3300), 0.5, 0.03], [rand(5200, 5800), 0.35, 0.02], [rand(7600, 8200), 0.2, 0.012]]), 0, 0.7); mix(o, click(rand(2400, 2800), 4, 0.002), rand(0.012, 0.02), 0.5); return norm(o, 0.5); });
     reg('bfly_swish', 3, () => { const n = len(0.16); const s = sweepBP(n, rand(1500, 1900), rand(3600, 4400), 1.6); for (let i = 0; i < n; i++) s[i] *= Math.pow(Math.sin(Math.PI * i / n), 2); return norm(s, 0.3); });
     reg('nova_pump', 2, () => {
@@ -295,7 +371,23 @@ const Sound = (() => {
       mix(s, click(rand(4200, 5000), 4, 0.003), 0.015, 0.35);
       return norm(s, 0.38);
     });
-    reg('knife_flesh', 2, () => { const o = new Float32Array(len(0.25)); mix(o, tone(0.15, 130, 70, 0.03), 0, 0.9, env(0.001, 0.05)); mix(o, filt(white(len(0.15)), 'lp', 900), 0, 1.4, env(0.002, 0.05)); mix(o, filt(white(len(0.1)), 'bp', 1500, 2), 0.01, 0.8, env(0.002, 0.02)); return norm(o, 0.85); });
+    reg('knife_flesh', 3, () => {
+      const o = new Float32Array(len(0.28));
+      mix(o, tone(0.14, 145, 58, 0.026), 0, 1.05, env(0.001, 0.048));
+      mix(o, filt(white(len(0.14)), 'lp', 1050), 0, 1.55, env(0.0015, 0.045));
+      mix(o, sweepBP(len(0.12), rand(2200, 2800), rand(750, 1050), 1.7), 0.006, 0.92, env(0.002, 0.036));
+      mix(o, click(1850 + rand(-220, 220), 2.4, 0.005), 0.004, 0.65);
+      return norm(o, 0.88);
+    });
+    reg('knife_stab_flesh', 3, () => {
+      const o = new Float32Array(len(0.36));
+      mix(o, tone(0.22, 118, 38, 0.036), 0, 1.45, env(0.001, 0.072));
+      mix(o, filt(white(len(0.20)), 'lp', 820), 0, 1.75, env(0.0015, 0.068));
+      mix(o, sweepBP(len(0.18), rand(2800, 3500), rand(580, 820), 1.6), 0.008, 1.1, env(0.002, 0.052));
+      mix(o, click(2550 + rand(-300, 300), 2.6, 0.006), 0.002, 0.95);
+      mix(o, filt(white(len(0.09)), 'bp', 1250, 1.8), 0.035, 0.72, env(0.004, 0.03));
+      return norm(o, 0.94);
+    });
 
     // 脚步（四种地面）
     reg('step_sand', 4, () => {
@@ -576,6 +668,175 @@ const Sound = (() => {
       mix(o, click(3100, 4.0, 0.0025), 0.145, 0.65);
       return norm(o, 0.48);
     });
+
+    // ==================== v5.0 新武器机械 / 冷兵器 / 生化 / 机关 / 跑酷 / 播报音效 ====================
+    // R8 左轮蓄力扳锤与弹巢棘轮卡嗒
+    reg('revolver_cock', 2, () => {
+      const o = new Float32Array(len(0.18));
+      mix(o, click(3200, 4.5, 0.003), 0, 0.9);
+      mix(o, click(2400, 4.0, 0.0035), 0.042, 1.0);
+      mix(o, click(4100, 5.0, 0.003), 0.095, 1.2);
+      mix(o, ring(0.11, [[2850, 0.45, 0.024], [4620, 0.28, 0.016]]), 0.095, 0.85);
+      return norm(o, 0.72);
+    });
+    // M9 刺刀掏刀抛接翻转清脆金属响
+    reg('m9_flip', 2, () => {
+      const o = new Float32Array(len(0.32));
+      const sw = sweepBP(len(0.18), 1100, 2900, 1.8);
+      for (let i = 0; i < sw.length; i++) sw[i] *= Math.sin(Math.PI * i / sw.length);
+      mix(o, sw, 0.02, 0.75);
+      mix(o, click(3500, 3.8, 0.004), 0.18, 1.1);
+      mix(o, ring(0.12, [[2200, 0.42, 0.032], [3800, 0.25, 0.020]]), 0.18, 0.7);
+      return norm(o, 0.68);
+    });
+    // 赤霄唐横刀拔刀清脆出鞘龙吟
+    reg('katana_draw', 2, () => {
+      const o = new Float32Array(len(0.54));
+      const sw = sweepBP(len(0.34), 1800, 5600, 2.6);
+      mix(o, sw, 0.01, 0.95, (t) => (1 - Math.exp(-t / 0.03)) * Math.exp(-t / 0.14));
+      mix(o, ring(0.48, [[2420, 0.72, 0.14], [3890, 0.56, 0.11], [5920, 0.38, 0.08], [7840, 0.22, 0.05]]), 0.02, 1.0);
+      mix(o, click(4800, 4.2, 0.003), 0.012, 0.8);
+      return norm(o, 0.78);
+    });
+    // 赤霄唐横刀纳刀归鞘锁扣清鸣
+    reg('katana_sheath', 2, () => {
+      const o = new Float32Array(len(0.36));
+      const sw = sweepBP(len(0.16), 4400, 1800, 2.4);
+      mix(o, sw, 0, 0.65, env(0.008, 0.07));
+      mix(o, click(3200, 4.5, 0.004), 0.15, 1.25);
+      mix(o, tone(0.08, 340, 140, 0.018), 0.15, 0.5, env(0.001, 0.025));
+      mix(o, ring(0.22, [[2950, 0.65, 0.055], [4720, 0.42, 0.04]]), 0.152, 0.95);
+      return norm(o, 0.74);
+    });
+    // 唐横刀极速斩风弧光挥砍
+    reg('katana_slash', 3, () => {
+      const n = len(0.32);
+      const o = new Float32Array(n);
+      const sw = sweepBP(n, rand(1100, 1450), rand(3600, 4600), 1.6);
+      for (let i = 0; i < n; i++) o[i] = sw[i] * Math.pow(Math.sin(Math.PI * i / n), 1.5);
+      mix(o, ring(0.22, [[3200 + rand(-200, 200), 0.35, 0.05], [5100, 0.20, 0.03]]), 0.04, 0.65);
+      return norm(o, 0.74);
+    });
+    // 战术双刃斧沉重破风劈砍
+    reg('tomahawk_chop', 3, () => {
+      const n = len(0.30);
+      const o = new Float32Array(n);
+      const sw = sweepBP(n, rand(420, 560), rand(1350, 1750), 1.3);
+      for (let i = 0; i < n; i++) o[i] = sw[i] * Math.pow(Math.sin(Math.PI * i / n), 1.4);
+      mix(o, tone(0.12, 140, 52, 0.03), 0.06, 0.65, env(0.006, 0.045));
+      return norm(o, 0.78);
+    });
+    // 生化母体低沉嘶吼
+    reg('zombie_roar', 2, () => {
+      const dur = 1.25, n = len(dur), o = new Float32Array(n);
+      let ph1 = 0, ph2 = 0;
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const e = (1 - Math.exp(-t / 0.09)) * Math.exp(-Math.max(0, t - 0.32) / 0.38);
+        const f1 = 92 + 52 * Math.exp(-t * 1.4) + 18 * Math.sin(t * 28);
+        const f2 = f1 * 2.18 + 24 * Math.sin(t * 47);
+        ph1 += 2 * Math.PI * f1 / SR;
+        ph2 += 2 * Math.PI * f2 / SR;
+        const grit = Math.tanh((Math.sin(ph1) * 1.4 + Math.sin(ph2) * 0.75 + Math.sin(ph1 * 3.1) * 0.5) * 1.6);
+        o[i] = grit * e;
+      }
+      const rasp = filt(white(n), 'bp', 680, 1.5);
+      mix(o, rasp, 0.04, 1.35, (t) => (1 - Math.exp(-t / 0.12)) * Math.exp(-t / 0.45));
+      return norm(o, 0.90);
+    });
+    // 生化感染异变突刺警报
+    reg('zombie_infect', 2, () => {
+      const dur = 0.85, n = len(dur), o = new Float32Array(n);
+      mix(o, tone(0.45, 160, 34, 0.09), 0, 1.3, env(0.004, 0.22));
+      mix(o, filt(white(len(0.28)), 'bp', 920, 1.6), 0.01, 1.6, env(0.005, 0.09));
+      mix(o, ring(0.55, [[466.2, 0.8, 0.18], [493.9, 0.72, 0.18], [932.3, 0.4, 0.14]]), 0.02, 0.95);
+      return norm(o, 0.88);
+    });
+    // 生化利爪疾速撕裂
+    reg('zombie_claw', 3, () => {
+      const n = len(0.26), o = new Float32Array(n);
+      const sw = sweepBP(n, rand(1200, 1600), rand(3800, 4800), 1.4);
+      for (let i = 0; i < n; i++) o[i] = sw[i] * Math.pow(Math.sin(Math.PI * i / n), 1.3);
+      mix(o, filt(white(len(0.12)), 'bp', 760, 1.8), 0.03, 1.2, env(0.003, 0.04));
+      return norm(o, 0.80);
+    });
+    // 生化母体嗜血暴走激活
+    reg('zombie_rage', 1, () => {
+      const dur = 0.95, n = len(dur), o = new Float32Array(n);
+      mix(o, tone(0.55, 62, 145, 0.22), 0, 1.25, env(0.03, 0.35));
+      mix(o, sweepBP(len(0.75), 320, 1950, 2.0), 0.04, 1.4, env(0.05, 0.32));
+      mix(o, ring(0.6, [[220, 0.7, 0.22], [311.1, 0.55, 0.20]]), 0.05, 0.85);
+      return norm(o, 0.86);
+    });
+    // 钢化战术玻璃迸裂飞溅
+    reg('glass_shatter', 3, () => {
+      const dur = 0.85, o = new Float32Array(len(dur));
+      mix(o, filt(white(len(0.05)), 'hp', 3200), 0, 1.9, env(0.0003, 0.015));
+      mix(o, tone(0.09, 260, 88, 0.02), 0, 0.7, env(0.0005, 0.03));
+      for (let k = 0; k < 14; k++) {
+        const at = k < 4 ? rand(0, 0.04) : rand(0.03, 0.42);
+        const f = rand(3400, 8400);
+        mix(o, ring(0.18, [[f, 0.55, 0.035], [f * 1.31, 0.38, 0.025], [f * 1.79, 0.22, 0.018]]), at, rand(0.32, 0.78));
+      }
+      return norm(o, 0.92);
+    });
+    // 金属通风口百叶栅栏破拆撞击
+    reg('vent_break', 2, () => {
+      const o = new Float32Array(len(0.68));
+      mix(o, tone(0.16, 185, 58, 0.03), 0, 1.2, env(0.001, 0.055));
+      mix(o, ring(0.52, [[420, 0.9, 0.14], [790, 0.75, 0.12], [1480, 0.55, 0.09], [2620, 0.38, 0.06]]), 0, 1.05);
+      mix(o, filt(white(len(0.18)), 'bp', 1250, 1.4), 0.01, 1.3, env(0.002, 0.06));
+      for (let k = 0; k < 3; k++) mix(o, click(rand(1600, 3200), 2.8, 0.008, 0.04), 0.08 + k * 0.09, 0.55);
+      return norm(o, 0.88);
+    });
+    // 高能气流弹跳板定向抛射呼啸
+    reg('jumppad', 2, () => {
+      const dur = 0.52, n = len(dur), o = new Float32Array(n);
+      mix(o, tone(0.36, 130, 560, 0.12), 0, 1.05, (t) => (1 - Math.exp(-t / 0.012)) * Math.exp(-t / 0.16));
+      const sw = sweepBP(len(0.45), 360, 3200, 1.8);
+      mix(o, sw, 0.01, 1.8, (t) => (1 - Math.exp(-t / 0.018)) * Math.exp(-t / 0.18));
+      mix(o, ring(0.32, [[660, 0.55, 0.09], [990, 0.42, 0.08]]), 0.02, 0.7);
+      return norm(o, 0.82);
+    });
+    // 跑酷分段存档点 / 通关庆祝
+    reg('checkpoint', 1, () => chord([880, 1318.5], 0.06, 0.18));
+    reg('parkour_finish', 1, () => chord([523.25, 659.25, 783.99, 1046.5, 1318.5], 0.075, 0.38));
+    // 生化空投军火箱 & 剑圣觉醒
+    reg('supply_drop', 1, () => {
+      const o = chord([440, 554.37, 659.25, 880], 0.09, 0.32);
+      mix(o, tone(0.24, 110, 48, 0.05), 0, 0.75, env(0.005, 0.1));
+      return norm(o, 0.64);
+    });
+    reg('hero_awaken', 1, () => {
+      const o = chord([392.0, 587.33, 783.99, 1174.66], 0.08, 0.45);
+      mix(o, ring(0.55, [[2420, 0.4, 0.14], [3890, 0.3, 0.11]]), 0.08, 0.65);
+      return norm(o, 0.72);
+    });
+    // 勋章横幅 / 连杀 / 首杀 / ACE 战地合成提示音
+    reg('medal_unlock', 1, () => chord([783.99, 987.77, 1174.66, 1567.98], 0.065, 0.30));
+    reg('killstreak', 1, () => {
+      const o = new Float32Array(len(0.46));
+      mix(o, tone(0.14, 150, 62, 0.03), 0, 0.8, env(0.001, 0.06));
+      mix(o, ring(0.34, [[740, 0.85, 0.12], [1108.7, 0.72, 0.14], [1480, 0.55, 0.14]]), 0.01, 1.0);
+      return norm(o, 0.62);
+    });
+    reg('first_blood', 1, () => {
+      const o = new Float32Array(len(0.55));
+      mix(o, tone(0.20, 180, 52, 0.04), 0, 0.95, env(0.002, 0.09));
+      mix(o, ring(0.42, [[587.33, 0.85, 0.14], [880, 0.8, 0.16], [1174.66, 0.65, 0.18]]), 0.02, 0.95);
+      mix(o, click(4200, 3.8, 0.003), 0.01, 0.7);
+      return norm(o, 0.68);
+    });
+    reg('ace_banner', 1, () => chord([523.25, 659.25, 783.99, 1046.5, 1567.98], 0.08, 0.48));
+    reg('announcer_tone', 1, () => {
+      const o = new Float32Array(len(0.28));
+      mix(o, ring(0.14, [[987.77, 0.85, 0.06], [1975.5, 0.28, 0.04]]), 0, 0.95);
+      mix(o, ring(0.18, [[1318.5, 0.95, 0.08], [2637, 0.25, 0.05]]), 0.075, 0.95);
+      return norm(o, 0.55);
+    });
+    // 跨模块兼容别名（供 game.js / net.js / killcam-mvp.js 直接调用）
+    if (B.glass_shatter) B.glass_break = B.glass_shatter;
+    if (B.medal_unlock) B.medal_chime = B.medal_unlock;
   }
 
   // 多地图程序化环境循环音（按需惰性合成，避免启动时生成全部 5 张地图 ~2.9M 采样）
@@ -651,6 +912,55 @@ const Sound = (() => {
         f[i] = surf[i] * 1.45 * wave + breeze[i] * 0.38 * wind + hull[i] * 0.75 + engine;
       }
       return makeLoop(f, 1.0, 0.48);
+    },
+    rain() {
+      const n = len(11);
+      const shower = filt(filt(white(n), 'lp', 3400), 'hp', 480);
+      const city = filt(filt(white(n), 'lp', 190), 'hp', 38);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const gust = 0.72 + 0.20 * Math.sin(t * 0.65) + 0.08 * Math.sin(t * 1.42 + 0.7);
+        const hum = Math.sin(2 * Math.PI * 72 * t) * 0.06 + Math.sin(2 * Math.PI * 144 * t) * 0.025;
+        f[i] = shower[i] * 0.85 * gust + city[i] * 0.75 + hum;
+      }
+      return makeLoop(f, 1.0, 0.46);
+    },
+    lab() {
+      const n = len(12);
+      const vent = filt(filt(white(n), 'lp', 420), 'hp', 45);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const pulse = 0.78 + 0.22 * Math.sin(t * 1.15);
+        const core = Math.sin(2 * Math.PI * 58 * t) * 0.18 + Math.sin(2 * Math.PI * 116 * t) * 0.08 + Math.sin(2 * Math.PI * 174 * t) * 0.04;
+        f[i] = vent[i] * 0.95 + core * pulse;
+      }
+      return makeLoop(f, 1.0, 0.46);
+    },
+    space() {
+      const n = len(12);
+      const air = filt(filt(white(n), 'lp', 300), 'hp', 36);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const swell = 0.65 + 0.35 * Math.sin(t * 0.42);
+        const pad = Math.sin(2 * Math.PI * 64 * t) * 0.14 + Math.sin(2 * Math.PI * 96 * t) * 0.07 + Math.sin(2 * Math.PI * 192 * t) * 0.025 * swell;
+        f[i] = air[i] * 0.72 + pad;
+      }
+      return makeLoop(f, 1.0, 0.44);
+    },
+    arena() {
+      const n = len(12);
+      const wind = filt(filt(white(n), 'lp', 520), 'hp', 42);
+      const res = filt(white(n), 'bp', 340, 5.0);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const sw = 0.55 + 0.32 * Math.sin(t * 0.54) + 0.13 * Math.sin(t * 1.18 + 1.2);
+        f[i] = wind[i] * 1.15 * sw + res[i] * 0.95 * (0.5 + 0.5 * Math.sin(t * 0.38 + 2.1));
+      }
+      return makeLoop(f, 1.0, 0.46);
     },
   };
   function ensureAmb(kind) {
@@ -846,7 +1156,7 @@ const Sound = (() => {
     },
 
     setAmbience(weatherKind) {
-      const next = (weatherKind === 'snow' || weatherKind === 'embers' || weatherKind === 'mars' || weatherKind === 'sea') ? weatherKind : 'dust';
+      const next = AMB_GEN[weatherKind] ? weatherKind : 'dust';
       ambKind = next;
       if (!ctx || !ambStarted || ctx.state !== 'running') return;
       if (windNode && activeAmbKind === next) return;

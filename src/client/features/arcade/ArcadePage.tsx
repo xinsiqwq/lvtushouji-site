@@ -26,7 +26,6 @@ import {
   Gamepad2,
   Grid2x2,
   Keyboard,
-  Layers,
   Orbit,
   Radio,
   RefreshCw,
@@ -34,17 +33,20 @@ import {
   Swords,
   Target,
   Trophy,
-  Users,
   Volume2,
   VolumeX,
   Waypoints,
   Zap,
   type LucideIcon,
 } from 'lucide-react';
+import {
+  SANDSTORM_MAPS_BY_ID,
+  formatSandstormMapName,
+  formatSandstormModeName,
+  isValidSandstormMap,
+} from '../../../shared/sandstorm-catalog';
 import type {
-  ArenaGameMode,
   ArenaLobbySummary,
-  ArenaMapId,
   ArenaMatchRecord,
   ArenaMatchesResponse,
   ArenaRoomsListResponse,
@@ -127,38 +129,6 @@ const GAME_ACCENTS: Record<ArcadeGameId, GameAccentSpec> = {
   'minesweeper-expert': { color: '#a6634b', motif: '精密雷区 · 高级' },
   breakout: { color: '#5c7ce0', motif: '光学棱镜' },
 };
-
-function formatArenaModeLabel(mode: ArenaGameMode): string {
-  switch (mode) {
-    case 'deathmatch':
-      return '团队死斗';
-    case 'armsrace':
-      return '军备竞赛';
-    case 'retake':
-      return '残局回防';
-    case 'wingman':
-      return '2v2 搭档';
-    case 'ffa':
-      return '自由混战';
-    default:
-      return '5v5 爆破竞技';
-  }
-}
-
-function formatArenaMapLabel(mapId: ArenaMapId | undefined): string {
-  switch (mapId) {
-    case 'frost':
-      return '极地科研站';
-    case 'harbor':
-      return '黄昏货运港';
-    case 'mars':
-      return '赤岩前哨';
-    case 'ship':
-      return '运输船';
-    default:
-      return '炽沙小镇';
-  }
-}
 
 function formatArenaWinnerLabel(winner: ArenaMatchRecord['winnerTeam']): string {
   if (winner === 'red') return 'T 方胜';
@@ -437,7 +407,7 @@ export default function ArcadePage() {
 
   return (
     <div className="relative min-h-[calc(100dvh_-_var(--nav-height))] overflow-x-clip">
-      <CelestialFieldBackdrop variant="subtle-header" />
+      <CelestialFieldBackdrop variant="workspace" fixed />
 
       <div className="relative z-10 mx-auto max-w-[1320px] px-4 py-7 sm:px-6 sm:py-10">
         {/* Mars Masthead */}
@@ -704,9 +674,9 @@ export default function ArcadePage() {
           </div>
         </div>
 
-        {/* Phase 4 Flagship Launch Card: 3D Tactical Shooter SANDSTORM */}
+        {/* SANDSTORM v5.0 Flagship Tactical Pod Launch Card */}
         <section
-          aria-label="3D 战术射击 · 沙暴行动 SANDSTORM"
+          aria-label="SANDSTORM v5.0 旗舰战备舱入口卡"
           className="mt-8 overflow-hidden rounded-[26px] border border-hairline-strong bg-paper shadow-sm"
         >
           <div
@@ -714,42 +684,45 @@ export default function ArcadePage() {
             className="h-[3px] w-full"
             style={{
               background:
-                'linear-gradient(90deg, #c96a48 0%, #d4a056 56%, color-mix(in srgb, #d4a056 18%, transparent) 100%)',
+                'linear-gradient(90deg, #c96a48 0%, #f59e0b 48%, #06b6d4 100%)',
             }}
           />
           <div className="p-5 sm:p-7">
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <span
                     aria-hidden="true"
-                    className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] border"
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] border"
                     style={{
                       backgroundColor: 'color-mix(in srgb, #c96a48 15%, transparent)',
                       borderColor: 'color-mix(in srgb, #c96a48 34%, transparent)',
                       color: '#c96a48',
                     }}
                   >
-                    <Crosshair className="h-[18px] w-[18px]" aria-hidden="true" />
+                    <Crosshair className="h-5 w-5" aria-hidden="true" />
                   </span>
-                  <h2 className="m-0 text-[18px] font-medium text-ink sm:text-[21px]">
-                    3D 战术射击 · 沙暴行动 SANDSTORM
-                  </h2>
-                  <span
-                    className="tabular-nums-mono rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
-                    style={{
-                      backgroundColor: 'color-mix(in srgb, #c96a48 12%, transparent)',
-                      borderColor: 'color-mix(in srgb, #c96a48 34%, transparent)',
-                      color: '#c96a48',
-                    }}
-                  >
-                    v4.0 · 全面进化
-                  </span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="m-0 text-[19px] font-medium text-ink sm:text-[22px]">
+                        SANDSTORM v5.0 · 旗舰战备舱
+                      </h2>
+                      <span
+                        className="tabular-nums-mono rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+                        style={{
+                          backgroundColor: 'color-mix(in srgb, #c96a48 12%, transparent)',
+                          borderColor: 'color-mix(in srgb, #c96a48 34%, transparent)',
+                          color: '#c96a48',
+                        }}
+                      >
+                        全视口 3D 终端大厅
+                      </span>
+                    </div>
+                    <p className="mt-1 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
+                      9 张立体战场 · 32 款精工军械 × 18 款动态涂装 · 真 3D 光学瞄具、异变生化、KZ/Surf 身法跑酷与 64Hz 云端联机。
+                    </p>
+                  </div>
                 </div>
-
-                <p className="font-editorial-serif mt-3 mb-0 max-w-[820px] text-[14.5px] leading-relaxed text-ink-muted">
-                  五大程序化 PBR 战术战场（炽沙小镇 / 重构极地科研站 / 重构黄昏货运港 / 火星「赤岩前哨」/ 经典 CF「运输船」），升级真 HDR Bloom、动态海洋水体与战术黑板 Bot AI 2.0；收录 AK-47、M4A1-S、AWP 与全新 XM1014、AUG、SG 553、Zeus x27、诱饵弹等 22 款武器装备 × 9 款 3D 武器皮肤、X 键无线电轮盘、自定义键位与零重叠 HUD 2.0；畅玩 5v5 爆破竞技、2v2 搭档、FFA 自由混战、团队死斗、军备竞赛、残局回防、玩法词条与靶场 3.0，并支持 6 位房号 64Hz WebRTC/DO 云端联机、8 秒无损重连与满房观战。
-                </p>
               </div>
 
               <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-col lg:items-end">
@@ -759,107 +732,77 @@ export default function ArcadePage() {
                     {arenaPublicCount === null
                       ? '云端联机大厅就绪'
                       : arenaPublicCount > 0
-                        ? `活跃公开房间 ${arenaPublicCount} 间`
-                        : '当前公开房间 0 间 · 可立即开房'}
+                        ? `在线活跃房间 ${arenaPublicCount} 间`
+                        : '当前活跃房间 0 间 · 随时开房'}
                   </span>
                 </span>
-                <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
-                  64Hz DO 云端中继 · 零 D1 Tick
+                <span className="tabular-nums-mono text-[11px] text-ink-muted">
+                  100dvh 零打断沉浸视口 · 零 D1 Tick
                 </span>
               </div>
             </div>
 
-            {/* Primary Launch Actions & 6-Char Room Direct Connect */}
-            <div className="mt-5 flex flex-col gap-3 border-t border-hairline pt-5 xl:flex-row xl:items-center xl:justify-between">
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+            {/* Primary Launch CTA + 5 Quick Mode Pills + 6-Char Room Code Instant Join */}
+            <div className="mt-5 flex flex-col gap-3.5 border-t border-hairline pt-5 xl:flex-row xl:items-center xl:justify-between">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                 <a
                   href="/arcade/arena"
                   onClick={handleSpaLink('/arcade/arena')}
-                  className="pill-cta-primary min-h-[40px] px-5 text-[13.5px]"
+                  className="pill-cta-primary min-h-[42px] px-5 text-[14px]"
                 >
                   <Crosshair className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>进入沙暴行动</span>
-                </a>
-                <a
-                  href="/arcade/arena?map=ship&mode=tdm&autostart=1"
-                  onClick={handleSpaLink('/arcade/arena?map=ship&mode=tdm&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
-                  style={{
-                    borderColor: 'color-mix(in srgb, #3a8ee6 42%, var(--color-hairline))',
-                    backgroundColor: 'color-mix(in srgb, #3a8ee6 10%, var(--color-surface))',
-                    color: '#3a8ee6',
-                  }}
-                >
-                  <Swords className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>经典运输船 · 死斗</span>
-                </a>
-                <a
-                  href="/arcade/arena?map=mars&autostart=1"
-                  onClick={handleSpaLink('/arcade/arena?map=mars&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
-                  style={{
-                    borderColor: 'color-mix(in srgb, #c96a48 42%, var(--color-hairline))',
-                    backgroundColor: 'color-mix(in srgb, #c96a48 10%, var(--color-surface))',
-                    color: '#c96a48',
-                  }}
-                >
-                  <Orbit className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>火星主场 · 赤岩前哨</span>
+                  <span>启动终端大厅</span>
                 </a>
                 <a
                   href="/arcade/arena?mode=comp&autostart=1"
                   onClick={handleSpaLink('/arcade/arena?mode=comp&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
+                  className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
                 >
-                  <Shield className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>5v5 爆破竞技</span>
+                  <Shield className="h-3.5 w-3.5 shrink-0 text-[#f97316]" aria-hidden="true" />
+                  <span>5v5 爆破</span>
                 </a>
                 <a
-                  href="/arcade/arena?mode=wingman&autostart=1"
-                  onClick={handleSpaLink('/arcade/arena?mode=wingman&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
+                  href="/arcade/arena?mode=zombie&map=biolab&autostart=1"
+                  onClick={handleSpaLink('/arcade/arena?mode=zombie&map=biolab&autostart=1')}
+                  className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
+                  style={{
+                    borderColor: 'color-mix(in srgb, #22c55e 38%, var(--color-hairline))',
+                    backgroundColor: 'color-mix(in srgb, #22c55e 9%, var(--color-surface))',
+                  }}
                 >
-                  <Users className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>2v2 搭档</span>
+                  <Flame className="h-3.5 w-3.5 shrink-0 text-[#22c55e]" aria-hidden="true" />
+                  <span>异变生化</span>
                 </a>
                 <a
-                  href="/arcade/arena?mode=ffa&autostart=1"
-                  onClick={handleSpaLink('/arcade/arena?mode=ffa&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
+                  href="/arcade/arena?mode=parkour&map=orbital&autostart=1"
+                  onClick={handleSpaLink('/arcade/arena?mode=parkour&map=orbital&autostart=1')}
+                  className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
+                  style={{
+                    borderColor: 'color-mix(in srgb, #a855f7 38%, var(--color-hairline))',
+                    backgroundColor: 'color-mix(in srgb, #a855f7 9%, var(--color-surface))',
+                  }}
                 >
-                  <Zap className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>FFA 热身</span>
+                  <Orbit className="h-3.5 w-3.5 shrink-0 text-[#a855f7]" aria-hidden="true" />
+                  <span>身法跑酷</span>
                 </a>
                 <a
-                  href="/arcade/arena?mode=tdm&autostart=1"
-                  onClick={handleSpaLink('/arcade/arena?mode=tdm&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
+                  href="/arcade/arena?mode=knife_arena&map=citadel&autostart=1"
+                  onClick={handleSpaLink('/arcade/arena?mode=knife_arena&map=citadel&autostart=1')}
+                  className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
+                  style={{
+                    borderColor: 'color-mix(in srgb, #f43f5e 38%, var(--color-hairline))',
+                    backgroundColor: 'color-mix(in srgb, #f43f5e 9%, var(--color-surface))',
+                  }}
                 >
-                  <Swords className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>团队死斗</span>
-                </a>
-                <a
-                  href="/arcade/arena?mode=armsrace&autostart=1"
-                  onClick={handleSpaLink('/arcade/arena?mode=armsrace&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
-                >
-                  <Layers className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>军备竞赛</span>
-                </a>
-                <a
-                  href="/arcade/arena?mode=retake&autostart=1"
-                  onClick={handleSpaLink('/arcade/arena?mode=retake&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
-                >
-                  <Flame className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>残局回防</span>
+                  <Swords className="h-3.5 w-3.5 shrink-0 text-[#f43f5e]" aria-hidden="true" />
+                  <span>刀锋竞技</span>
                 </a>
                 <a
                   href="/arcade/arena?mode=range&autostart=1"
                   onClick={handleSpaLink('/arcade/arena?mode=range&autostart=1')}
-                  className="pill-cta-secondary min-h-[40px] px-4 text-[13px]"
+                  className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
                 >
-                  <Target className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <Target className="h-3.5 w-3.5 shrink-0 text-[#14b8a6]" aria-hidden="true" />
                   <span>靶场 3.0</span>
                 </a>
               </div>
@@ -881,8 +824,8 @@ export default function ArcadePage() {
                     spellCheck={false}
                     autoComplete="off"
                     aria-label="输入 6 位沙暴房间码直连"
-                    placeholder="输入 6 位房号直连"
-                    className="tabular-nums-mono min-w-0 flex-1 bg-transparent py-1.5 text-[13.5px] tracking-[0.12em] text-ink outline-none placeholder:tracking-normal placeholder:text-ink-muted sm:w-40 sm:flex-none"
+                    placeholder="6 位房号直连"
+                    className="tabular-nums-mono min-w-0 flex-1 bg-transparent py-1.5 text-[13.5px] tracking-[0.12em] text-ink outline-none placeholder:tracking-normal placeholder:text-ink-muted sm:w-36 sm:flex-none"
                   />
                   <button
                     type="submit"
@@ -902,7 +845,7 @@ export default function ArcadePage() {
             {/* Active Public Rooms Quick Join Pills (when available) */}
             {arenaPublicRooms.length > 0 && (
               <div className="mt-4 flex flex-wrap items-center gap-2">
-                <span className="text-[12px] text-ink-muted">公开大厅直达：</span>
+                <span className="text-[12px] text-ink-muted">在线公开房：</span>
                 {arenaPublicRooms.map((room) => {
                   const isFull = room.humanCount >= room.maxHumans;
                   const roomHref = `/arcade/arena?room=${encodeURIComponent(room.code)}`;
@@ -921,9 +864,12 @@ export default function ArcadePage() {
                       >
                         <span className="tabular-nums-mono font-medium text-accent">{room.code}</span>
                         <span className="rounded-full border border-hairline bg-paper px-1.5 py-0 text-[10.5px] text-ink-muted">
-                          {formatArenaMapLabel(room.mapId)}
+                          {formatSandstormMapName(room.mapId)}
                         </span>
                         <span className="max-w-[130px] truncate">{room.name}</span>
+                        <span className="text-[10.5px] text-ink-muted">
+                          {formatSandstormModeName(room.mode, true)}
+                        </span>
                         {isArenaLobbyLive(room.phase) && (
                           <span className="tabular-nums-mono rounded-full bg-paper px-1.5 py-0 text-[10.5px] font-medium text-postmark">
                             T {room.scoreRed}:{room.scoreBlue} CT
@@ -949,23 +895,6 @@ export default function ArcadePage() {
                 })}
               </div>
             )}
-
-            <div className="mt-4 flex flex-wrap gap-2">
-              {[
-                '5 张重构 PBR 战术地图 · 动态海洋水体 · 真 HDR Bloom',
-                '22 款武器装备 × 9 款 3D 皮肤 · 含 XM1014 / AUG / SG 553 / Zeus x27',
-                '爆破 · 2v2 搭档 · FFA 热身 · 死斗 · 军备 · 回防 · 靶场 3.0',
-                '战术黑板 Bot AI 2.0 · X 键无线电轮盘 · 自定义键位与 HUD 2.0',
-                '64Hz WebRTC/DO 混合联机 · 8 秒无损重连 · 满房观战',
-              ].map((tag) => (
-                <span
-                  key={tag}
-                  className="tabular-nums-mono inline-flex items-center rounded-full border border-hairline bg-surface px-3 py-1 text-[11.5px] text-ink-muted"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
 
             {/* Personal Career Dashboard + Recent Sandstorm Cloud Matches Honor Wall */}
             <SandstormHonorWall matches={arenaMatches} />
@@ -1003,7 +932,7 @@ export default function ArcadePage() {
                 <p className="mt-3 mb-0 text-[13px] text-ink-muted">正在读取近期沙暴行动战报……</p>
               ) : arenaMatches.length === 0 ? (
                 <div className="mt-3 rounded-[16px] border border-hairline bg-surface px-4 py-4 text-[13px] leading-relaxed text-ink-muted">
-                  完成一局「沙暴行动」爆破竞技、2v2 搭档、自由混战、团队死斗、军备竞赛或残局回防后，地图、比分、全员战绩表与本场 MVP 将自动归档于此。
+                  完成一局「沙暴行动」爆破、搭档、异变生化、刀锋竞技、团队死斗、军备竞赛或残局回防后，地图、比分、全员战绩表与本场 MVP 将自动归档于此。
                 </div>
               ) : (
                 <>
@@ -1031,26 +960,21 @@ export default function ArcadePage() {
                                 <span
                                   className="rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11px] font-medium"
                                   style={
-                                    match.mapId === 'mars'
+                                    isValidSandstormMap(match.mapId)
                                       ? {
-                                          borderColor: 'color-mix(in srgb, #c96a48 38%, transparent)',
-                                          color: '#c96a48',
+                                          borderColor: `color-mix(in srgb, ${SANDSTORM_MAPS_BY_ID[match.mapId].accent} 38%, transparent)`,
+                                          color: SANDSTORM_MAPS_BY_ID[match.mapId].accent,
                                         }
-                                      : match.mapId === 'ship'
-                                        ? {
-                                            borderColor: 'color-mix(in srgb, #3a8ee6 38%, transparent)',
-                                            color: '#3a8ee6',
-                                          }
-                                        : undefined
+                                      : undefined
                                   }
                                 >
-                                  {formatArenaMapLabel(match.mapId)}
+                                  {formatSandstormMapName(match.mapId)}
                                 </span>
                                 <span className="tabular-nums-mono text-[12px] font-medium text-accent">
                                   {match.roomCode}
                                 </span>
                                 <span className="text-[12px] text-ink-muted">
-                                  {formatArenaModeLabel(match.mode)}
+                                  {formatSandstormModeName(match.mode, true)}
                                 </span>
                               </div>
                               <span className="text-[12px] font-medium text-postmark">

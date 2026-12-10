@@ -1,6 +1,6 @@
 import type { Journey } from '../../shared/types';
 
-export const CURRENT_SCHEMA_VERSION = '8';
+export const CURRENT_SCHEMA_VERSION = '9';
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL)',
@@ -46,9 +46,12 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS auth_challenges (id TEXT PRIMARY KEY, kind TEXT NOT NULL, challenge TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', visitor_id TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', expires_at INTEGER NOT NULL, consumed_at INTEGER)",
   'CREATE INDEX IF NOT EXISTS auth_challenges_expires ON auth_challenges(expires_at)',
   "CREATE TABLE IF NOT EXISTS registration_invites (code TEXT PRIMARY KEY, note TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', max_uses INTEGER NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0, expires_at INTEGER, revoked_at INTEGER, created_at INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS sandstorm_profiles (user_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL DEFAULT '{}', career_total_json TEXT NOT NULL DEFAULT '{}', career_online_json TEXT NOT NULL DEFAULT '{}', online_matches INTEGER NOT NULL DEFAULT 0, online_wins INTEGER NOT NULL DEFAULT 0, online_kills INTEGER NOT NULL DEFAULT 0, online_deaths INTEGER NOT NULL DEFAULT 0, online_headshots INTEGER NOT NULL DEFAULT 0, online_mvps INTEGER NOT NULL DEFAULT 0, online_rating INTEGER NOT NULL DEFAULT 1000, total_matches INTEGER NOT NULL DEFAULT 0, total_wins INTEGER NOT NULL DEFAULT 0, total_kills INTEGER NOT NULL DEFAULT 0, total_deaths INTEGER NOT NULL DEFAULT 0, total_headshots INTEGER NOT NULL DEFAULT 0, total_mvps INTEGER NOT NULL DEFAULT 0, total_xp INTEGER NOT NULL DEFAULT 0, medals_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS sandstorm_profiles (user_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL DEFAULT '{}', career_total_json TEXT NOT NULL DEFAULT '{}', career_online_json TEXT NOT NULL DEFAULT '{}', online_matches INTEGER NOT NULL DEFAULT 0, online_wins INTEGER NOT NULL DEFAULT 0, online_kills INTEGER NOT NULL DEFAULT 0, online_deaths INTEGER NOT NULL DEFAULT 0, online_headshots INTEGER NOT NULL DEFAULT 0, online_mvps INTEGER NOT NULL DEFAULT 0, online_rating INTEGER NOT NULL DEFAULT 1000, total_matches INTEGER NOT NULL DEFAULT 0, total_wins INTEGER NOT NULL DEFAULT 0, total_kills INTEGER NOT NULL DEFAULT 0, total_deaths INTEGER NOT NULL DEFAULT 0, total_headshots INTEGER NOT NULL DEFAULT 0, total_mvps INTEGER NOT NULL DEFAULT 0, total_xp INTEGER NOT NULL DEFAULT 0, medals_json TEXT NOT NULL DEFAULT '[]', unlocked_items_json TEXT NOT NULL DEFAULT '{}', parkour_best_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS sandstorm_profiles_online ON sandstorm_profiles(online_rating DESC, online_kills DESC)',
   'CREATE INDEX IF NOT EXISTS sandstorm_profiles_total ON sandstorm_profiles(total_xp DESC, total_kills DESC)',
+  "CREATE TABLE IF NOT EXISTS sandstorm_parkour_scores (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'orbital', track TEXT NOT NULL DEFAULT 'hardcore' CHECK(track IN ('hardcore', 'autobhop')), time_ms INTEGER NOT NULL CHECK(time_ms > 0), checkpoints_used INTEGER NOT NULL DEFAULT 0, peak_speed REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS sandstorm_parkour_scores_board ON sandstorm_parkour_scores(map_id, track, time_ms ASC, created_at ASC)',
+  'CREATE INDEX IF NOT EXISTS sandstorm_parkour_scores_user ON sandstorm_parkour_scores(user_id, map_id, track)',
   'CREATE TABLE IF NOT EXISTS arena_match_participants (match_id TEXT NOT NULL, user_id TEXT NOT NULL, source TEXT NOT NULL, won INTEGER NOT NULL DEFAULT 0, kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, headshots INTEGER NOT NULL DEFAULT 0, is_mvp INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, PRIMARY KEY (match_id, user_id))',
   'CREATE INDEX IF NOT EXISTS arena_match_participants_user ON arena_match_participants(user_id, created_at DESC)',
   'CREATE TABLE IF NOT EXISTS arcade_user_bests (user_id TEXT NOT NULL, game_id TEXT NOT NULL, best_score INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (user_id, game_id))',
@@ -73,7 +76,8 @@ const COLUMN_MIGRATIONS: ReadonlyArray<{
     | 'vault_files'
     | 'vault_tickets'
     | 'arcade_scores'
-    | 'clipboard_drops';
+    | 'clipboard_drops'
+    | 'sandstorm_profiles';
   column: string;
   alterSql: string;
 }> = [
@@ -111,6 +115,16 @@ const COLUMN_MIGRATIONS: ReadonlyArray<{
     table: 'clipboard_drops',
     column: 'user_id',
     alterSql: "ALTER TABLE clipboard_drops ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'sandstorm_profiles',
+    column: 'unlocked_items_json',
+    alterSql: "ALTER TABLE sandstorm_profiles ADD COLUMN unlocked_items_json TEXT NOT NULL DEFAULT '{}'",
+  },
+  {
+    table: 'sandstorm_profiles',
+    column: 'parkour_best_ms',
+    alterSql: 'ALTER TABLE sandstorm_profiles ADD COLUMN parkour_best_ms INTEGER NOT NULL DEFAULT 0',
   },
 ];
 

@@ -1,6 +1,20 @@
 import { Hono } from 'hono';
 import { normalizeArenaGameMode } from '../../shared/arena-utils';
 import {
+  computeEffectiveUnlockedItems,
+  isValidParkourTrack,
+  isValidSandstormCharm,
+  isValidSandstormClientMode,
+  isValidSandstormKnife,
+  isValidSandstormMap,
+  isValidSandstormSkin,
+  isValidSandstormWeapon,
+  normalizeSandstormMapId,
+  normalizeUnlockedItems,
+  sanitizeSandstormMutators,
+  type SandstormParkourTrack,
+} from '../../shared/sandstorm-catalog';
+import {
   clampGuestDelta,
   computeMatchXp,
   computeOnlineRatingDelta,
@@ -15,16 +29,22 @@ import {
   type SandstormRangeBest,
 } from '../../shared/sandstorm-ranks';
 import type {
+  ArenaMapId,
   ArenaMatchRecord,
   SandstormLeaderboardEntry,
   SandstormLeaderboardResponse,
   SandstormMatchHistoryResponse,
   SandstormMatchParticipantRecord,
+  SandstormParkourLeaderboardResponse,
+  SandstormParkourScoreEntry,
+  SandstormParkourSubmitResponse,
   SandstormProfile,
+  SandstormProfileResponse,
   SandstormSyncResponse,
 } from '../../shared/types';
 import {
   CloudSecurityError,
+  countRateLimit,
   readBoundedJson,
   requireCloudUser,
 } from '../middleware/security';
@@ -52,7 +72,22 @@ export type SandstormProfileRow = {
   total_mvps: number;
   total_xp: number;
   medals_json: string;
+  unlocked_items_json?: string;
+  parkour_best_ms?: number;
   updated_at: string;
+};
+
+type ParkourScoreRow = {
+  id: string;
+  user_id: string;
+  username: string;
+  display_name?: string | null;
+  map_id: string;
+  track: string;
+  time_ms: number;
+  checkpoints_used: number;
+  peak_speed: number;
+  created_at: string;
 };
 
 type LeaderboardRow = {
@@ -75,6 +110,7 @@ type LeaderboardRow = {
   total_mvps: number;
   total_xp: number;
   medals_json: string;
+  parkour_best_ms?: number;
 };
 
 type MatchParticipantJoinedRow = {
@@ -94,23 +130,8 @@ type MatchParticipantJoinedRow = {
   created_at: string;
 };
 
-const VALID_KNIVES = new Set(['knife', 'butterfly', 'karambit']);
-const VALID_MAPS = new Set(['dust', 'frost', 'harbor', 'mars', 'ship']);
-const VALID_MODES = new Set(['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake', 'range']);
 const VALID_DIFFS = new Set(['easy', 'normal', 'hard', 'cosmic']);
 const VALID_COLORBLIND = new Set(['default', 'protanopia', 'deuteranopia', 'tritanopia']);
-const VALID_MUTATORS = new Set(['pistol', 'sniper', 'scout', 'hsonly']);
-const VALID_SKINS = new Set([
-  'default',
-  'asiimov',
-  'fade',
-  'dragon',
-  'doppler',
-  'printstream',
-  'cyber',
-  'arctic',
-  'gold',
-]);
 const VALID_BIND_KEYS = new Set([
   'fwd',
   'back',
@@ -137,10 +158,16 @@ const VALID_BIND_KEYS = new Set([
   'nadeMoly',
   'nadeDecoy',
   'scopeZoom',
+  'skill',
+  'parkourSave',
+  'parkourLoad',
+  'fullscreen',
+  'testFire',
 ]);
 
 const VALID_KEY_RE = /^[a-z0-9_-]{1,24}$/i;
 const VALID_BIND_VAL_RE = /^[A-Za-z0-9_]{0,24}$/;
+const VALID_CONTRACT_KEY_RE = /^[a-z0-9_.:-]{1,48}$/i;
 
 const NUMERIC_SETTING_BOUNDS: Record<string, [number, number, boolean?]> = {
   sens: [0.1, 8],
@@ -163,6 +190,7 @@ const NUMERIC_SETTING_BOUNDS: Record<string, [number, number, boolean?]> = {
   hudScale: [0.75, 1.35],
   radarZoom: [0.65, 1.6],
   lastSize: [1, 5, true],
+  wear: [0, 0.75],
 };
 
 const BOOLEAN_SETTING_KEYS = new Set([
@@ -171,6 +199,8 @@ const BOOLEAN_SETTING_KEYS = new Set([
   'slide',
   'toggleCrouch',
   'kbLock',
+  'autoFullscreen',
+  'killcamEnabled',
   'autoReload',
   'lowGrav',
   'specFirstPerson',
@@ -230,13 +260,46 @@ function sanitizeSkinsMap(raw: unknown): Record<string, string> {
   if (!isPlainObject(raw)) return out;
   let count = 0;
   for (const [wid, skinId] of Object.entries(raw)) {
-    if (count >= 48) break;
+    if (count >= 64) break;
     const cleanWid = wid.trim().toLowerCase();
     if (!VALID_KEY_RE.test(cleanWid) || typeof skinId !== 'string') continue;
     const cleanSkin = skinId.trim().toLowerCase();
-    if (!VALID_SKINS.has(cleanSkin) || cleanSkin === 'default') continue;
+    if (!isValidSandstormSkin(cleanSkin) || cleanSkin === 'default') continue;
     out[cleanWid] = cleanSkin;
     count += 1;
+  }
+  return out;
+}
+
+function sanitizeWeaponCharmsMap(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!isPlainObject(raw)) return out;
+  let count = 0;
+  for (const [wid, charmId] of Object.entries(raw)) {
+    if (count >= 64) break;
+    const cleanWid = wid.trim().toLowerCase();
+    if (!VALID_KEY_RE.test(cleanWid) || typeof charmId !== 'string') continue;
+    const cleanCharm = charmId.trim().toLowerCase();
+    if (!isValidSandstormCharm(cleanCharm, false)) continue;
+    out[cleanWid] = cleanCharm;
+    count += 1;
+  }
+  return out;
+}
+
+function sanitizeWeaponWearMap(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!isPlainObject(raw)) return out;
+  let count = 0;
+  for (const [wid, val] of Object.entries(raw)) {
+    if (count >= 64) break;
+    const cleanWid = wid.trim().toLowerCase();
+    if (!VALID_KEY_RE.test(cleanWid)) continue;
+    const n = clampNumber(val, 0, 0.75, false);
+    if (n !== null) {
+      out[cleanWid] = n;
+      count += 1;
+    }
   }
   return out;
 }
@@ -246,7 +309,7 @@ function sanitizeStatTrakMap(raw: unknown): Record<string, number> {
   if (!isPlainObject(raw)) return out;
   let count = 0;
   for (const [wid, val] of Object.entries(raw)) {
-    if (count >= 48) break;
+    if (count >= 64) break;
     const cleanWid = wid.trim().toLowerCase();
     if (!VALID_KEY_RE.test(cleanWid)) continue;
     const n = clampNumber(val, 0, 2_000_000, true);
@@ -254,6 +317,72 @@ function sanitizeStatTrakMap(raw: unknown): Record<string, number> {
       out[cleanWid] = n;
       count += 1;
     }
+  }
+  return out;
+}
+
+function sanitizeLoadoutMap(raw: unknown): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {};
+  if (!isPlainObject(raw)) return out;
+  for (const team of ['CT', 'T'] as const) {
+    const teamRaw = raw[team];
+    if (!isPlainObject(teamRaw)) continue;
+    const cleanTeam: Record<string, string> = {};
+    let count = 0;
+    for (const [slotKey, wid] of Object.entries(teamRaw)) {
+      if (count >= 16) break;
+      const cleanSlot = slotKey.trim().toLowerCase();
+      if (!VALID_KEY_RE.test(cleanSlot) || typeof wid !== 'string') continue;
+      const cleanWid = wid.trim().toLowerCase();
+      if (!isValidSandstormWeapon(cleanWid)) continue;
+      cleanTeam[cleanSlot] = cleanWid;
+      count += 1;
+    }
+    if (Object.keys(cleanTeam).length > 0) {
+      out[team] = cleanTeam;
+    }
+  }
+  return out;
+}
+
+function sanitizeContractsState(raw: unknown): Record<string, unknown> {
+  if (!isPlainObject(raw)) return {};
+  const out: Record<string, unknown> = {};
+  if (typeof raw.daySeed === 'string' && VALID_CONTRACT_KEY_RE.test(raw.daySeed.trim())) {
+    out.daySeed = raw.daySeed.trim();
+  }
+  if (typeof raw.weekSeed === 'string' && VALID_CONTRACT_KEY_RE.test(raw.weekSeed.trim())) {
+    out.weekSeed = raw.weekSeed.trim();
+  }
+  if (isPlainObject(raw.progress)) {
+    const progress: Record<string, number> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.progress)) {
+      if (count >= 48) break;
+      const cleanK = k.trim();
+      if (!VALID_CONTRACT_KEY_RE.test(cleanK)) continue;
+      const n = clampNumber(v, 0, 1_000_000, false);
+      if (n !== null && n >= 0) {
+        progress[cleanK] = n;
+        count += 1;
+      }
+    }
+    if (Object.keys(progress).length > 0) out.progress = progress;
+  }
+  if (Array.isArray(raw.claimed)) {
+    const claimed: string[] = [];
+    for (const item of raw.claimed) {
+      if (claimed.length >= 48) break;
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (VALID_CONTRACT_KEY_RE.test(clean) && !claimed.includes(clean)) {
+        claimed.push(clean);
+      }
+    }
+    if (claimed.length > 0) out.claimed = claimed;
+  }
+  if (typeof raw.updatedAt === 'string' && Number.isFinite(Date.parse(raw.updatedAt))) {
+    out.updatedAt = raw.updatedAt;
   }
   return out;
 }
@@ -271,20 +400,7 @@ function sanitizeBindsMap(raw: unknown): Record<string, string> {
 }
 
 function sanitizeMutators(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  let hasWeaponMut = false;
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const clean = item.trim().toLowerCase();
-    if (!VALID_MUTATORS.has(clean) || out.includes(clean)) continue;
-    if (clean === 'pistol' || clean === 'sniper' || clean === 'scout') {
-      if (hasWeaponMut) continue;
-      hasWeaponMut = true;
-    }
-    out.push(clean);
-  }
-  return out;
+  return sanitizeSandstormMutators(raw);
 }
 
 function mergeRangeBest(a: SandstormRangeBest, b: SandstormRangeBest): SandstormRangeBest {
@@ -316,8 +432,17 @@ function sanitizeSandstormSettings(raw: unknown): Record<string, unknown> {
   }
 
   if (raw.moveMode === 'walk' || raw.moveMode === 'sprint') out.moveMode = raw.moveMode;
-  if (typeof raw.knife === 'string' && VALID_KNIVES.has(raw.knife)) out.knife = raw.knife;
-  if (typeof raw.map === 'string' && VALID_MAPS.has(raw.map)) out.map = raw.map;
+  if (typeof raw.knife === 'string' && isValidSandstormKnife(raw.knife)) out.knife = raw.knife;
+  if (typeof raw.map === 'string' && isValidSandstormMap(raw.map)) out.map = raw.map;
+  if (typeof raw.charm === 'string' && isValidSandstormCharm(raw.charm, true)) {
+    out.charm = raw.charm;
+  }
+  if (typeof raw.parkourTrack === 'string' && isValidParkourTrack(raw.parkourTrack)) {
+    out.parkourTrack = raw.parkourTrack;
+  }
+  if (typeof raw.lastDiff === 'string' && VALID_DIFFS.has(raw.lastDiff)) {
+    out.lastDiff = raw.lastDiff;
+  }
   if (raw.scopeMode === 'toggle' || raw.scopeMode === 'hold') out.scopeMode = raw.scopeMode;
   if (raw.wheelMode === 'weapon' || raw.wheelMode === 'jump') out.wheelMode = raw.wheelMode;
   if (raw.crossStyle === 'static' || raw.crossStyle === 'dynamic') out.crossStyle = raw.crossStyle;
@@ -335,7 +460,7 @@ function sanitizeSandstormSettings(raw: unknown): Record<string, unknown> {
   if (typeof raw.colorblind === 'string' && VALID_COLORBLIND.has(raw.colorblind)) {
     out.colorblind = raw.colorblind;
   }
-  if (typeof raw.lastMode === 'string' && VALID_MODES.has(raw.lastMode)) {
+  if (typeof raw.lastMode === 'string' && isValidSandstormClientMode(raw.lastMode)) {
     out.lastMode = raw.lastMode;
   }
   if (raw.lastTeam === 'CT' || raw.lastTeam === 'T') {
@@ -351,8 +476,25 @@ function sanitizeSandstormSettings(raw: unknown): Record<string, unknown> {
   if (isPlainObject(raw.skins)) {
     out.skins = sanitizeSkinsMap(raw.skins);
   }
+  if (isPlainObject(raw.weaponCharms)) {
+    out.weaponCharms = sanitizeWeaponCharmsMap(raw.weaponCharms);
+  }
+  if (isPlainObject(raw.weaponWear)) {
+    out.weaponWear = sanitizeWeaponWearMap(raw.weaponWear);
+  }
   if (isPlainObject(raw.stattrak)) {
     out.stattrak = sanitizeStatTrakMap(raw.stattrak);
+  }
+  if (isPlainObject(raw.weaponKills)) {
+    out.weaponKills = sanitizeStatTrakMap(raw.weaponKills);
+  }
+  if (isPlainObject(raw.loadout)) {
+    const cleanLoadout = sanitizeLoadoutMap(raw.loadout);
+    if (Object.keys(cleanLoadout).length > 0) out.loadout = cleanLoadout;
+  }
+  if (isPlainObject(raw.contracts)) {
+    const cleanContracts = sanitizeContractsState(raw.contracts);
+    if (Object.keys(cleanContracts).length > 0) out.contracts = cleanContracts;
   }
   if (isPlainObject(raw.rangeBest)) {
     out.rangeBest = normalizeRangeBest(raw.rangeBest);
@@ -367,10 +509,43 @@ function mergeStatTrakMaps(
 ): Record<string, number> {
   const merged: Record<string, number> = { ...existing };
   for (const [wid, count] of Object.entries(incoming)) {
-    if (Object.keys(merged).length >= 48 && merged[wid] === undefined) continue;
+    if (Object.keys(merged).length >= 64 && merged[wid] === undefined) continue;
     merged[wid] = Math.max(merged[wid] ?? 0, count);
   }
   return merged;
+}
+
+function mergeContractsState(
+  existingRaw: unknown,
+  incomingRaw: unknown,
+  preferIncomingSeeds: boolean,
+): Record<string, unknown> | undefined {
+  const existing = sanitizeContractsState(existingRaw);
+  const incoming = sanitizeContractsState(incomingRaw);
+  if (Object.keys(existing).length === 0 && Object.keys(incoming).length === 0) return undefined;
+
+  const base = preferIncomingSeeds ? { ...existing, ...incoming } : { ...incoming, ...existing };
+  const existingProg = isPlainObject(existing.progress)
+    ? (existing.progress as Record<string, number>)
+    : {};
+  const incomingProg = isPlainObject(incoming.progress)
+    ? (incoming.progress as Record<string, number>)
+    : {};
+  const mergedProg: Record<string, number> = { ...existingProg };
+  for (const [k, v] of Object.entries(incomingProg)) {
+    if (Object.keys(mergedProg).length >= 48 && mergedProg[k] === undefined) continue;
+    mergedProg[k] = Math.max(mergedProg[k] ?? 0, v);
+  }
+  if (Object.keys(mergedProg).length > 0) base.progress = mergedProg;
+
+  const claimedSet = new Set<string>([
+    ...(Array.isArray(existing.claimed) ? (existing.claimed as string[]) : []),
+    ...(Array.isArray(incoming.claimed) ? (incoming.claimed as string[]) : []),
+  ]);
+  if (claimedSet.size > 0) {
+    base.claimed = [...claimedSet].slice(0, 48);
+  }
+  return base;
 }
 
 function mergeSettingsForPut(
@@ -396,6 +571,22 @@ function mergeSettingsForPut(
     out.stattrak = mergedSt;
   } else {
     delete out.stattrak;
+  }
+
+  const existingWk = sanitizeStatTrakMap(existing.weaponKills);
+  const incomingWk = sanitizeStatTrakMap(incoming.weaponKills);
+  const mergedWk = mergeStatTrakMaps(existingWk, incomingWk);
+  if (Object.keys(mergedWk).length > 0) {
+    out.weaponKills = mergedWk;
+  } else {
+    delete out.weaponKills;
+  }
+
+  const mergedContracts = mergeContractsState(existing.contracts, incoming.contracts, true);
+  if (mergedContracts) {
+    out.contracts = mergedContracts;
+  } else {
+    delete out.contracts;
   }
 
   const existingRb = normalizeRangeBest(existing.rangeBest);
@@ -433,9 +624,23 @@ function mergeSettingsForSync(
     out.skins = mergedSkins;
   }
 
-  if (typeof existing.knife === 'string' && VALID_KNIVES.has(existing.knife)) {
+  const existingCharms = sanitizeWeaponCharmsMap(existing.weaponCharms);
+  const incomingCharms = sanitizeWeaponCharmsMap(incoming.weaponCharms);
+  const mergedCharms = { ...incomingCharms, ...existingCharms };
+  if (Object.keys(mergedCharms).length > 0) {
+    out.weaponCharms = mergedCharms;
+  }
+
+  const existingWear = sanitizeWeaponWearMap(existing.weaponWear);
+  const incomingWear = sanitizeWeaponWearMap(incoming.weaponWear);
+  const mergedWear = { ...incomingWear, ...existingWear };
+  if (Object.keys(mergedWear).length > 0) {
+    out.weaponWear = mergedWear;
+  }
+
+  if (typeof existing.knife === 'string' && isValidSandstormKnife(existing.knife)) {
     out.knife = existing.knife;
-  } else if (typeof incoming.knife === 'string' && VALID_KNIVES.has(incoming.knife)) {
+  } else if (typeof incoming.knife === 'string' && isValidSandstormKnife(incoming.knife)) {
     out.knife = incoming.knife;
   }
 
@@ -444,6 +649,18 @@ function mergeSettingsForSync(
   const mergedSt = mergeStatTrakMaps(existingSt, incomingSt);
   if (Object.keys(mergedSt).length > 0) {
     out.stattrak = mergedSt;
+  }
+
+  const existingWk = sanitizeStatTrakMap(existing.weaponKills);
+  const incomingWk = sanitizeStatTrakMap(incoming.weaponKills);
+  const mergedWk = mergeStatTrakMaps(existingWk, incomingWk);
+  if (Object.keys(mergedWk).length > 0) {
+    out.weaponKills = mergedWk;
+  }
+
+  const mergedContracts = mergeContractsState(existing.contracts, incoming.contracts, false);
+  if (mergedContracts) {
+    out.contracts = mergedContracts;
   }
 
   const existingRb = normalizeRangeBest(existing.rangeBest);
@@ -485,7 +702,19 @@ function computeDeltaXp(delta: SandstormCareerStats): number {
   return xp;
 }
 
-export function mapSandstormProfileRow(row: SandstormProfileRow): SandstormProfile {
+function mergeWeaponKillsForUnlock(
+  careerWeapons: Record<string, number>,
+  settings: Record<string, unknown>,
+): Record<string, number> {
+  const st = sanitizeStatTrakMap(settings.stattrak);
+  const wk = sanitizeStatTrakMap(settings.weaponKills);
+  return mergeStatTrakMaps(mergeStatTrakMaps(careerWeapons, st), wk);
+}
+
+export function mapSandstormProfileRow(
+  row: SandstormProfileRow,
+  opts?: { isAdmin?: boolean },
+): SandstormProfile {
   const settings = sanitizeSandstormSettings(parseJsonObject(row.settings_json));
   let careerTotal: SandstormCareerStats = { ...EMPTY_CAREER, weapons: {}, maps: {} };
   try {
@@ -523,6 +752,18 @@ export function mapSandstormProfileRow(row: SandstormProfileRow): SandstormProfi
   );
 
   const totalXp = Math.max(0, Number(row.total_xp));
+  const parkourBestMs = Math.max(0, Math.round(Number(row.parkour_best_ms) || 0));
+  const unlockedItems = normalizeUnlockedItems(row.unlocked_items_json ?? '{}');
+  const isAdmin = Boolean(opts?.isAdmin);
+  const effectiveUnlocked = computeEffectiveUnlockedItems({
+    isAdmin,
+    unlockedItems,
+    totalXp,
+    totalKills: Number(row.total_kills),
+    parkourBestMs,
+    weaponKills: mergeWeaponKillsForUnlock(careerTotal.weapons, settings),
+  });
+
   return {
     userId: row.user_id,
     settings,
@@ -544,6 +785,10 @@ export function mapSandstormProfileRow(row: SandstormProfileRow): SandstormProfi
     totalXp,
     rank: computeSandstormRank(totalXp),
     medals,
+    unlockedItems,
+    effectiveUnlocked,
+    parkourBestMs,
+    isAdmin,
     updatedAt: row.updated_at,
   };
 }
@@ -590,6 +835,8 @@ export async function ensureSandstormProfileRow(
     total_mvps: 0,
     total_xp: 0,
     medals_json: '[]',
+    unlocked_items_json: '{}',
+    parkour_best_ms: 0,
     updated_at: nowIso,
   };
 }
@@ -612,14 +859,16 @@ async function persistSandstormProfile(
     lastSyncedDeltaAt && lastSyncedDeltaAt.length > 0
       ? JSON.stringify({ ...profile.careerTotal, _lastSyncedDeltaAt: lastSyncedDeltaAt })
       : JSON.stringify(profile.careerTotal);
+  const unlockedItemsJson = JSON.stringify(normalizeUnlockedItems(profile.unlockedItems));
+  const parkourBestMs = Math.max(0, Math.round(Number(profile.parkourBestMs) || 0));
   await db
     .prepare(
       `INSERT INTO sandstorm_profiles (
          user_id, settings_json, career_total_json, career_online_json,
          online_matches, online_wins, online_kills, online_deaths, online_headshots, online_mvps, online_rating,
          total_matches, total_wins, total_kills, total_deaths, total_headshots, total_mvps, total_xp,
-         medals_json, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         medals_json, unlocked_items_json, parkour_best_ms, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
          settings_json = excluded.settings_json,
          career_total_json = excluded.career_total_json,
@@ -639,6 +888,8 @@ async function persistSandstormProfile(
          total_mvps = excluded.total_mvps,
          total_xp = excluded.total_xp,
          medals_json = excluded.medals_json,
+         unlocked_items_json = excluded.unlocked_items_json,
+         parkour_best_ms = excluded.parkour_best_ms,
          updated_at = excluded.updated_at`,
     )
     .bind(
@@ -661,6 +912,8 @@ async function persistSandstormProfile(
       profile.totalMvps,
       profile.totalXp,
       JSON.stringify(profile.medals),
+      unlockedItemsJson,
+      parkourBestMs,
       profile.updatedAt,
     )
     .run();
@@ -812,6 +1065,16 @@ export async function recordSandstormMatchResults(
       totalXp: nextTotalXp,
       rank: computeSandstormRank(nextTotalXp),
       medals: nextMedals,
+      unlockedItems: current.unlockedItems,
+      effectiveUnlocked: computeEffectiveUnlockedItems({
+        isAdmin: false,
+        unlockedItems: current.unlockedItems,
+        totalXp: nextTotalXp,
+        totalKills: nextCareerTotal.kills,
+        parkourBestMs: current.parkourBestMs ?? 0,
+        weaponKills: mergeWeaponKillsForUnlock(nextCareerTotal.weapons, current.settings),
+      }),
+      parkourBestMs: current.parkourBestMs ?? 0,
       updatedAt: nowIso,
     };
 
@@ -828,14 +1091,24 @@ export async function recordSandstormMatchResults(
 
 sandstormRoutes.get('/api/sandstorm/profile', async (c) => {
   const costEnv = c.get('costEnv');
-  const user = requireCloudUser(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+  const isAdmin = user.role === 'admin' || ctx.isAdmin;
   const row = await ensureSandstormProfileRow(costEnv.DB, user.id);
-  return c.json({ profile: mapSandstormProfileRow(row) });
+  const profile = mapSandstormProfileRow(row, { isAdmin });
+  const response: SandstormProfileResponse = {
+    profile,
+    isAdmin,
+    effectiveUnlocked: profile.effectiveUnlocked!,
+  };
+  return c.json(response);
 });
 
 sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
   const costEnv = c.get('costEnv');
-  const user = requireCloudUser(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+  const isAdmin = user.role === 'admin' || ctx.isAdmin;
   const body = await readBoundedJson(c.req.raw, 32768);
 
   if (body.settings !== undefined && !isPlainObject(body.settings)) {
@@ -851,7 +1124,7 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
   const row = await ensureSandstormProfileRow(costEnv.DB, user.id);
   const existingSyncTag = parseJsonObject(row.career_total_json)._lastSyncedDeltaAt;
   const prevLastSyncedDeltaAt = typeof existingSyncTag === 'string' ? existingSyncTag : '';
-  const current = mapSandstormProfileRow(row);
+  const current = mapSandstormProfileRow(row, { isAdmin });
   const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
   const nextSettings = mergeSettingsForPut(
     current.settings,
@@ -870,20 +1143,37 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
     current.medals,
   );
   const nowIso = new Date().toISOString();
+  const effectiveUnlocked = computeEffectiveUnlockedItems({
+    isAdmin,
+    unlockedItems: current.unlockedItems,
+    totalXp: current.totalXp,
+    totalKills: current.totalKills,
+    parkourBestMs: current.parkourBestMs ?? 0,
+    weaponKills: mergeWeaponKillsForUnlock(current.careerTotal.weapons, nextSettings),
+  });
 
   const updatedProfile: SandstormProfile = {
     ...current,
     settings: nextSettings,
     medals: nextMedals,
+    effectiveUnlocked,
+    isAdmin,
     updatedAt: nowIso,
   };
   await persistSandstormProfile(costEnv.DB, updatedProfile, prevLastSyncedDeltaAt);
-  return c.json({ profile: updatedProfile });
+  const response: SandstormProfileResponse = {
+    profile: updatedProfile,
+    isAdmin,
+    effectiveUnlocked,
+  };
+  return c.json(response);
 });
 
 sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
   const costEnv = c.get('costEnv');
-  const user = requireCloudUser(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+  const isAdmin = user.role === 'admin' || ctx.isAdmin;
   const body = await readBoundedJson(c.req.raw, 32768);
 
   if (body.settings !== undefined && !isPlainObject(body.settings)) {
@@ -899,7 +1189,7 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
   const row = await ensureSandstormProfileRow(costEnv.DB, user.id);
   const existingSyncTag = parseJsonObject(row.career_total_json)._lastSyncedDeltaAt;
   const prevLastSyncedDeltaAt = typeof existingSyncTag === 'string' ? existingSyncTag : '';
-  const current = mapSandstormProfileRow(row);
+  const current = mapSandstormProfileRow(row, { isAdmin });
   const nowIso = new Date().toISOString();
 
   const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
@@ -952,6 +1242,14 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
     current.medals,
   );
   const newlyEarnedMedals = nextMedals.filter((m) => !prevMedals.has(m));
+  const effectiveUnlocked = computeEffectiveUnlockedItems({
+    isAdmin,
+    unlockedItems: current.unlockedItems,
+    totalXp: nextTotalXp,
+    totalKills: nextCareerTotal.kills,
+    parkourBestMs: current.parkourBestMs ?? 0,
+    weaponKills: mergeWeaponKillsForUnlock(nextCareerTotal.weapons, nextSettings),
+  });
 
   const updatedProfile: SandstormProfile = {
     userId: user.id,
@@ -974,6 +1272,10 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
     totalXp: nextTotalXp,
     rank: computeSandstormRank(nextTotalXp),
     medals: nextMedals,
+    unlockedItems: current.unlockedItems,
+    effectiveUnlocked,
+    parkourBestMs: current.parkourBestMs ?? 0,
+    isAdmin,
     updatedAt: nowIso,
   };
 
@@ -982,8 +1284,219 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
   const response: SandstormSyncResponse = {
     profile: updatedProfile,
     newlyEarnedMedals,
+    isAdmin,
+    effectiveUnlocked,
   };
   return c.json(response);
+});
+
+function mapParkourScoreRow(row: ParkourScoreRow): SandstormParkourScoreEntry {
+  const track: SandstormParkourTrack = row.track === 'autobhop' ? 'autobhop' : 'hardcore';
+  return {
+    id: row.id,
+    userId: row.user_id,
+    username: row.username,
+    ...(row.display_name ? { displayName: row.display_name } : {}),
+    mapId: normalizeSandstormMapId(row.map_id, 'orbital'),
+    track,
+    timeMs: Math.max(1, Math.round(Number(row.time_ms) || 1)),
+    checkpointsUsed: Math.max(0, Math.round(Number(row.checkpoints_used) || 0)),
+    peakSpeed: Math.max(0, Math.round((Number(row.peak_speed) || 0) * 10) / 10),
+    createdAt: row.created_at,
+  };
+}
+
+sandstormRoutes.get('/api/sandstorm/parkour', async (c) => {
+  const db = c.get('costEnv').DB;
+  const rawMap = (c.req.query('map') ?? 'orbital').trim().toLowerCase();
+  if (!isValidSandstormMap(rawMap)) {
+    throw new CloudSecurityError('无效的跑酷地图标识', 400);
+  }
+  const rawTrack = (c.req.query('track') ?? 'hardcore').trim().toLowerCase();
+  if (!isValidParkourTrack(rawTrack)) {
+    throw new CloudSecurityError('跑酷赛道必须为 hardcore 或 autobhop', 400);
+  }
+  const rawLimit = Number(c.req.query('limit') ?? 20);
+  const limit = Number.isInteger(rawLimit) && rawLimit >= 1 ? Math.min(50, rawLimit) : 20;
+
+  const rows = await db
+    .prepare(
+      `SELECT s.id, s.user_id, s.username, u.display_name, s.map_id, s.track,
+              s.time_ms, s.checkpoints_used, s.peak_speed, s.created_at
+       FROM sandstorm_parkour_scores s
+       LEFT JOIN users u ON u.id = s.user_id
+       WHERE s.map_id = ? AND s.track = ? AND (u.id IS NULL OR u.status = 'active')
+       ORDER BY s.time_ms ASC, s.created_at ASC
+       LIMIT ?`,
+    )
+    .bind(rawMap, rawTrack, limit)
+    .all<ParkourScoreRow>();
+
+  const response: SandstormParkourLeaderboardResponse = {
+    mapId: rawMap,
+    track: rawTrack,
+    entries: rows.results.map(mapParkourScoreRow),
+  };
+  return c.json(response);
+});
+
+sandstormRoutes.post('/api/sandstorm/parkour', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `sandstorm:parkour:user:${user.id}`, 15 * 60_000, 40),
+    countRateLimit(costEnv, `sandstorm:parkour:ip:${ctx.address}`, 15 * 60_000, 60),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new CloudSecurityError('跑酷成绩提交过于频繁，请稍后再试', 429);
+  }
+
+  const body = await readBoundedJson(c.req.raw, 4096);
+  const rawMap =
+    body.mapId !== undefined && body.mapId !== null && body.mapId !== ''
+      ? String(body.mapId).trim().toLowerCase()
+      : 'orbital';
+  if (!isValidSandstormMap(rawMap)) {
+    throw new CloudSecurityError('无效的跑酷地图标识', 400);
+  }
+  const mapId: ArenaMapId = rawMap;
+
+  const rawTrack =
+    body.track !== undefined && body.track !== null && body.track !== ''
+      ? String(body.track).trim().toLowerCase()
+      : 'hardcore';
+  if (!isValidParkourTrack(rawTrack)) {
+    throw new CloudSecurityError('跑酷赛道必须为 hardcore 或 autobhop', 400);
+  }
+  const track: SandstormParkourTrack = rawTrack;
+
+  const timeMs = Number(body.timeMs);
+  if (!Number.isFinite(timeMs) || !Number.isInteger(Math.round(timeMs))) {
+    throw new CloudSecurityError('通关耗时 timeMs 必须为有效毫秒数', 400);
+  }
+  const safeTimeMs = Math.round(timeMs);
+  if (safeTimeMs < 1_000 || safeTimeMs > 3_600_000) {
+    throw new CloudSecurityError('通关耗时需在 1,000～3,600,000 毫秒之间', 400);
+  }
+
+  const rawCp = body.checkpointsUsed ?? 0;
+  const cpNum = Number(rawCp);
+  if (!Number.isFinite(cpNum) || cpNum < 0 || cpNum > 500) {
+    throw new CloudSecurityError('检查点使用次数无效', 400);
+  }
+  const checkpointsUsed = Math.round(cpNum);
+
+  const rawSpeed = body.peakSpeed ?? 0;
+  const speedNum = Number(rawSpeed);
+  if (!Number.isFinite(speedNum) || speedNum < 0 || speedNum > 5000) {
+    throw new CloudSecurityError('峰值速度数值无效', 400);
+  }
+  const peakSpeed = Math.round(speedNum * 10) / 10;
+
+  const db = costEnv.DB;
+  const nowIso = new Date().toISOString();
+  const profileRow = await ensureSandstormProfileRow(db, user.id);
+
+  const existing = await db
+    .prepare(
+      `SELECT id, user_id, username, map_id, track, time_ms, checkpoints_used, peak_speed, created_at
+       FROM sandstorm_parkour_scores
+       WHERE user_id = ? AND map_id = ? AND track = ?
+       ORDER BY time_ms ASC
+       LIMIT 1`,
+    )
+    .bind(user.id, mapId, track)
+    .first<ParkourScoreRow>();
+
+  let savedRow: ParkourScoreRow;
+  let improved = false;
+  if (!existing) {
+    const scoreId = `pk_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    await db
+      .prepare(
+        `INSERT INTO sandstorm_parkour_scores
+           (id, user_id, username, map_id, track, time_ms, checkpoints_used, peak_speed, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        scoreId,
+        user.id,
+        user.username,
+        mapId,
+        track,
+        safeTimeMs,
+        checkpointsUsed,
+        peakSpeed,
+        nowIso,
+      )
+      .run();
+    savedRow = {
+      id: scoreId,
+      user_id: user.id,
+      username: user.username,
+      display_name: user.displayName,
+      map_id: mapId,
+      track,
+      time_ms: safeTimeMs,
+      checkpoints_used: checkpointsUsed,
+      peak_speed: peakSpeed,
+      created_at: nowIso,
+    };
+    improved = true;
+  } else if (safeTimeMs < Number(existing.time_ms)) {
+    await db
+      .prepare(
+        `UPDATE sandstorm_parkour_scores
+         SET username = ?, time_ms = ?, checkpoints_used = ?, peak_speed = ?, created_at = ?
+         WHERE id = ?`,
+      )
+      .bind(user.username, safeTimeMs, checkpointsUsed, peakSpeed, nowIso, existing.id)
+      .run();
+    savedRow = {
+      ...existing,
+      username: user.username,
+      display_name: user.displayName,
+      time_ms: safeTimeMs,
+      checkpoints_used: checkpointsUsed,
+      peak_speed: peakSpeed,
+      created_at: nowIso,
+    };
+    improved = true;
+  } else {
+    savedRow = { ...existing, display_name: user.displayName };
+  }
+
+  const prevProfileBest = Math.max(0, Math.round(Number(profileRow.parkour_best_ms) || 0));
+  const nextProfileBest =
+    prevProfileBest === 0
+      ? Number(savedRow.time_ms)
+      : Math.min(prevProfileBest, Number(savedRow.time_ms));
+  if (nextProfileBest !== prevProfileBest) {
+    await db
+      .prepare('UPDATE sandstorm_profiles SET parkour_best_ms = ?, updated_at = ? WHERE user_id = ?')
+      .bind(nextProfileBest, nowIso, user.id)
+      .run();
+  }
+
+  const rankRow = await db
+    .prepare(
+      `SELECT COUNT(*) + 1 AS rank
+       FROM sandstorm_parkour_scores s
+       LEFT JOIN users u ON u.id = s.user_id
+       WHERE s.map_id = ? AND s.track = ? AND s.time_ms < ? AND (u.id IS NULL OR u.status = 'active')`,
+    )
+    .bind(mapId, track, Number(savedRow.time_ms))
+    .first<{ rank: number }>();
+
+  const response: SandstormParkourSubmitResponse = {
+    entry: mapParkourScoreRow(savedRow),
+    improved,
+    personalBestMs: nextProfileBest,
+    rank: Math.max(1, Number(rankRow?.rank ?? 1)),
+  };
+  return c.json(response, 201);
 });
 
 sandstormRoutes.get('/api/sandstorm/leaderboard', async (c) => {
@@ -1033,7 +1546,8 @@ sandstormRoutes.get('/api/sandstorm/leaderboard', async (c) => {
               p.online_rating, p.online_matches, p.online_wins, p.online_kills,
               p.online_deaths, p.online_headshots, p.online_mvps,
               p.total_matches, p.total_wins, p.total_kills, p.total_deaths,
-              p.total_headshots, p.total_mvps, p.total_xp, p.medals_json
+              p.total_headshots, p.total_mvps, p.total_xp, p.medals_json,
+              p.parkour_best_ms
        FROM sandstorm_profiles p
        JOIN users u ON u.id = p.user_id
        WHERE u.status = 'active' ${filterClause}
@@ -1066,6 +1580,7 @@ sandstormRoutes.get('/api/sandstorm/leaderboard', async (c) => {
       totalXp,
       rank: computeSandstormRank(totalXp).rank,
       medalsCount: medals.length,
+      parkourBestMs: Math.max(0, Math.round(Number(r.parkour_best_ms) || 0)),
     };
   });
 
@@ -1116,13 +1631,7 @@ sandstormRoutes.get('/api/sandstorm/matches/mine', async (c) => {
     roomCode: r.room_code,
     source: r.source === 'online' ? 'online' : 'solo',
     mode: normalizeArenaGameMode(r.mode, 'elimination'),
-    mapId:
-      r.map_id === 'frost' ||
-      r.map_id === 'harbor' ||
-      r.map_id === 'mars' ||
-      r.map_id === 'ship'
-        ? r.map_id
-        : 'dust',
+    mapId: normalizeSandstormMapId(r.map_id, 'dust'),
     winnerTeam:
       r.winner_team === 'red' || r.winner_team === 'blue' ? r.winner_team : 'draw',
     scoreRed: Number(r.score_red),

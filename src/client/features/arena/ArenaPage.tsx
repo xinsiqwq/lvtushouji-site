@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  SANDSTORM_CLIENT_MODE_SET,
+  SANDSTORM_MAP_SET,
+  SANDSTORM_MUTATOR_SET,
+  isValidOnlineMode,
+  isValidParkourTrack,
+  onlineModeToClientMode,
+} from '../../../shared/sandstorm-catalog';
 import type { SandstormProfile } from '../../../shared/types';
 import { useAuth } from '../../lib/auth-context';
 import { useRouter } from '../../lib/router';
 
 type SandstormMessage =
   | { type: 'sandstorm:navigate'; to?: unknown }
+  | { type: 'sandstorm:exitToArcade' }
   | { type: 'sandstorm:room'; code?: unknown }
-  | { type: 'sandstorm:kblock'; enabled?: unknown }
+  | { type: 'sandstorm:fullscreen'; active?: unknown; kbLock?: unknown; keys?: unknown }
+  | { type: 'sandstorm:kblock'; lock?: unknown; enabled?: unknown; keys?: unknown }
   | { type: 'sandstorm:match-state'; active?: unknown }
   | { type: 'sandstorm:require-auth'; reason?: unknown }
   | { type: 'sandstorm:request-auth-state' }
@@ -19,9 +29,51 @@ type KeyboardLockNavigator = Navigator & {
   };
 };
 
-const ALLOWED_MODES = new Set(['comp', 'tdm', 'range', 'armsrace', 'retake', 'wingman', 'ffa']);
-const ALLOWED_MAPS = new Set(['dust', 'frost', 'harbor', 'mars', 'ship']);
-const ALLOWED_MUTATORS = new Set(['pistol', 'sniper', 'scout', 'hsonly']);
+type FullscreenDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+
+type FullscreenElementTarget = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+const DEFAULT_KBLOCK_KEYS: readonly string[] = [
+  'Escape',
+  'KeyW',
+  'KeyA',
+  'KeyS',
+  'KeyD',
+  'KeyR',
+  'KeyF',
+  'KeyG',
+  'ControlLeft',
+  'AltLeft',
+  'Tab',
+];
+
+const KEY_CODE_RE = /^[A-Za-z0-9]{1,24}$/;
+
+function sanitizeKeyList(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!KEY_CODE_RE.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 24) break;
+  }
+  return out.length > 0 ? out : null;
+}
+
+function isHostFullscreenActive(): boolean {
+  if (typeof document === 'undefined') return false;
+  const doc = document as FullscreenDocument;
+  return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+}
 
 function normalizeRoomCode(raw: string | null | undefined): string {
   if (!raw) return '';
@@ -40,12 +92,15 @@ function buildSandstormSrc(search: string): string {
   const room = normalizeRoomCode(incoming.get('room'));
   const rawRole = (incoming.get('role') || '').trim().toLowerCase();
   const rawMutator = (incoming.get('mutator') || '').trim().toLowerCase();
+  const rawTrack = (incoming.get('track') || '').trim().toLowerCase();
   const rawAutostart = (incoming.get('autostart') || '').trim().toLowerCase();
   const rawLowGrav = (incoming.get('lowgrav') || '').trim().toLowerCase();
   const rawTest = (incoming.get('test') || '').trim().toLowerCase();
 
-  if (ALLOWED_MODES.has(rawMode)) {
+  if (SANDSTORM_CLIENT_MODE_SET.has(rawMode)) {
     forwarded.set('mode', rawMode);
+  } else if (isValidOnlineMode(rawMode)) {
+    forwarded.set('mode', onlineModeToClientMode(rawMode));
   } else if (rawMode === 'solo') {
     forwarded.set('mode', 'comp');
     if (room.length !== 6) {
@@ -53,8 +108,12 @@ function buildSandstormSrc(search: string): string {
     }
   }
 
-  if (ALLOWED_MAPS.has(rawMap)) {
+  if (SANDSTORM_MAP_SET.has(rawMap)) {
     forwarded.set('map', rawMap);
+  }
+
+  if (isValidParkourTrack(rawTrack)) {
+    forwarded.set('track', rawTrack);
   }
 
   if (rawAutostart === '1' || rawAutostart === 'true') {
@@ -77,7 +136,7 @@ function buildSandstormSrc(search: string): string {
     const validMutators = rawMutator
       .split(',')
       .map((part) => part.trim())
-      .filter((part) => ALLOWED_MUTATORS.has(part));
+      .filter((part) => SANDSTORM_MUTATOR_SET.has(part));
     if (validMutators.length > 0) {
       forwarded.set('mutator', [...new Set(validMutators)].join(','));
     }
@@ -98,15 +157,31 @@ function extractRoomCodeFromSearch(search: string): string {
 
 export default function ArenaPage() {
   const { search, navigate } = useRouter();
-  const { user, loading, csrfToken, sandstormProfile, openAuthDialog, setSandstormProfile } =
+  const { user, isAdmin, loading, csrfToken, sandstormProfile, openAuthDialog, setSandstormProfile } =
     useAuth();
 
   // Freeze initial iframe URL so sandstorm:room history.replaceState updates never reload WebGL
   const [iframeSrc] = useState<string>(() => buildSandstormSrc(search));
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const lastSyncedRoomRef = useRef<string>(extractRoomCodeFromSearch(search));
   const kbLockWantedRef = useRef<boolean>(false);
+  const kbLockedRef = useRef<boolean>(false);
+  const kbLockKeysRef = useRef<string[]>([...DEFAULT_KBLOCK_KEYS]);
   const matchActiveRef = useRef<boolean>(false);
+
+  const broadcastFullscreenState = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage(
+      {
+        type: 'sandstorm:fullscreenState',
+        active: isHostFullscreenActive(),
+        kbLocked: kbLockedRef.current,
+      },
+      window.location.origin,
+    );
+  }, []);
 
   const pushAuthStateToIframe = useCallback(() => {
     if (loading && !user) return;
@@ -116,12 +191,18 @@ export default function ArenaPage() {
       {
         type: 'sandstorm:auth-state',
         user: user ?? null,
+        isAdmin: Boolean(isAdmin || user?.role === 'admin' || sandstormProfile?.isAdmin),
         profile: sandstormProfile ?? null,
         csrfToken: csrfToken ?? '',
       },
       window.location.origin,
     );
-  }, [loading, user, sandstormProfile, csrfToken]);
+  }, [loading, user, isAdmin, sandstormProfile, csrfToken]);
+
+  const handleIframeLoad = useCallback(() => {
+    pushAuthStateToIframe();
+    broadcastFullscreenState();
+  }, [broadcastFullscreenState, pushAuthStateToIframe]);
 
   useEffect(() => {
     pushAuthStateToIframe();
@@ -130,20 +211,90 @@ export default function ArenaPage() {
   useEffect(() => {
     const syncTopKeyboardLock = (shouldLock: boolean) => {
       const kb = (navigator as KeyboardLockNavigator).keyboard;
-      if (!kb) return;
-      if (shouldLock && document.fullscreenElement) {
-        kb.lock?.().catch(() => {});
-      } else if (!shouldLock) {
+      const fsActive = isHostFullscreenActive();
+
+      if (shouldLock && fsActive && kb?.lock) {
         try {
-          kb.unlock?.();
+          const lockPromise = kb.lock(kbLockKeysRef.current);
+          if (lockPromise && typeof lockPromise.then === 'function') {
+            lockPromise
+              .then(() => {
+                kbLockedRef.current = true;
+                broadcastFullscreenState();
+              })
+              .catch(() => {
+                kbLockedRef.current = false;
+                broadcastFullscreenState();
+              });
+          } else {
+            kbLockedRef.current = true;
+            broadcastFullscreenState();
+          }
         } catch {
-          // ignore
+          kbLockedRef.current = false;
+          broadcastFullscreenState();
         }
+        return;
+      }
+
+      if (kb?.unlock) {
+        try {
+          kb.unlock();
+        } catch {
+          // Ignore browsers that throw on redundant unlock
+        }
+      }
+      kbLockedRef.current = false;
+      broadcastFullscreenState();
+    };
+
+    const requestHostFullscreen = async (): Promise<boolean> => {
+      if (typeof document === 'undefined') return false;
+      const doc = document as FullscreenDocument;
+      if (doc.fullscreenElement || doc.webkitFullscreenElement) return true;
+      const target = (containerRef.current ?? document.documentElement) as FullscreenElementTarget;
+      try {
+        if (typeof target.requestFullscreen === 'function') {
+          try {
+            await target.requestFullscreen({ navigationUI: 'hide' });
+          } catch {
+            await target.requestFullscreen();
+          }
+          return true;
+        }
+        if (typeof target.webkitRequestFullscreen === 'function') {
+          await Promise.resolve(target.webkitRequestFullscreen());
+          return true;
+        }
+      } catch {
+        // Gracefully ignore gesture/unsupported fullscreen errors
+      }
+      return isHostFullscreenActive();
+    };
+
+    const exitHostFullscreen = async (): Promise<void> => {
+      if (typeof document === 'undefined') return;
+      const doc = document as FullscreenDocument;
+      try {
+        if (doc.fullscreenElement && typeof doc.exitFullscreen === 'function') {
+          await doc.exitFullscreen();
+        } else if (doc.webkitFullscreenElement && typeof doc.webkitExitFullscreen === 'function') {
+          await Promise.resolve(doc.webkitExitFullscreen());
+        }
+      } catch {
+        // Ignore exit fullscreen errors
       }
     };
 
+    const releaseAllLocksAndFullscreen = async (): Promise<void> => {
+      kbLockWantedRef.current = false;
+      syncTopKeyboardLock(false);
+      await exitHostFullscreen();
+    };
+
     const handleFullscreenChange = () => {
-      syncTopKeyboardLock(kbLockWantedRef.current && Boolean(document.fullscreenElement));
+      const fsActive = isHostFullscreenActive();
+      syncTopKeyboardLock(kbLockWantedRef.current && fsActive);
     };
 
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -160,6 +311,7 @@ export default function ArenaPage() {
 
       if (payload.type === 'sandstorm:request-auth-state') {
         pushAuthStateToIframe();
+        broadcastFullscreenState();
         return;
       }
 
@@ -168,28 +320,79 @@ export default function ArenaPage() {
           typeof payload.reason === 'string' && payload.reason.trim()
             ? payload.reason.trim()
             : '登录账号即可同步云端档案、皮肤库存并开启 6 位房间码联机';
-        openAuthDialog({ tab: 'login', reason });
+        // Release container fullscreen so host-level <AuthDialog> top-layer is always visible
+        void releaseAllLocksAndFullscreen().finally(() => {
+          openAuthDialog({ tab: 'login', reason });
+        });
         return;
       }
 
       if (payload.type === 'sandstorm:profile-updated') {
-        if (payload.profile && typeof payload.profile === 'object' && !Array.isArray(payload.profile)) {
+        if (
+          payload.profile &&
+          typeof payload.profile === 'object' &&
+          !Array.isArray(payload.profile)
+        ) {
           setSandstormProfile(payload.profile as SandstormProfile);
         }
+        return;
+      }
+
+      if (payload.type === 'sandstorm:exitToArcade') {
+        matchActiveRef.current = false;
+        void releaseAllLocksAndFullscreen().finally(() => {
+          navigate('/arcade');
+        });
         return;
       }
 
       if (payload.type === 'sandstorm:navigate') {
         const target = typeof payload.to === 'string' ? payload.to.trim() : '';
         if (target.startsWith('/') && !target.startsWith('//')) {
-          navigate(target);
+          if (!target.startsWith('/arcade/arena')) {
+            matchActiveRef.current = false;
+            void releaseAllLocksAndFullscreen().finally(() => {
+              navigate(target);
+            });
+          } else {
+            navigate(target);
+          }
+        }
+        return;
+      }
+
+      if (payload.type === 'sandstorm:fullscreen') {
+        const wantActive = Boolean(payload.active);
+        const wantKbLock =
+          typeof payload.kbLock === 'boolean' ? payload.kbLock : wantActive;
+        const customKeys = sanitizeKeyList(payload.keys);
+        if (customKeys) {
+          kbLockKeysRef.current = customKeys;
+        }
+        kbLockWantedRef.current = wantActive && wantKbLock;
+
+        if (wantActive) {
+          void requestHostFullscreen().then(() => {
+            syncTopKeyboardLock(kbLockWantedRef.current);
+          });
+        } else {
+          syncTopKeyboardLock(false);
+          void exitHostFullscreen().finally(() => {
+            broadcastFullscreenState();
+          });
         }
         return;
       }
 
       if (payload.type === 'sandstorm:kblock') {
-        kbLockWantedRef.current = Boolean(payload.enabled);
-        syncTopKeyboardLock(kbLockWantedRef.current);
+        const wantLock =
+          typeof payload.lock === 'boolean' ? payload.lock : Boolean(payload.enabled);
+        const customKeys = sanitizeKeyList(payload.keys);
+        if (customKeys) {
+          kbLockKeysRef.current = customKeys;
+        }
+        kbLockWantedRef.current = wantLock;
+        syncTopKeyboardLock(wantLock);
         return;
       }
 
@@ -203,7 +406,9 @@ export default function ArenaPage() {
         const normalized = code.length === 6 ? code : '';
         lastSyncedRoomRef.current = normalized;
         const nextUrl =
-          normalized.length === 6 ? `/arcade/arena?room=${encodeURIComponent(normalized)}` : '/arcade/arena';
+          normalized.length === 6
+            ? `/arcade/arena?room=${encodeURIComponent(normalized)}`
+            : '/arcade/arena';
         const currentUrl = `${window.location.pathname}${window.location.search}`;
         if (nextUrl !== currentUrl) {
           window.history.replaceState(null, '', nextUrl);
@@ -213,21 +418,35 @@ export default function ArenaPage() {
 
     window.addEventListener('message', handleMessage);
     document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('message', handleMessage);
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
       window.removeEventListener('beforeunload', handleBeforeUnload);
-      syncTopKeyboardLock(false);
-      if (document.fullscreenElement && document.fullscreenElement === iframeRef.current) {
+      kbLockWantedRef.current = false;
+      kbLockedRef.current = false;
+      const kb = (navigator as KeyboardLockNavigator).keyboard;
+      try {
+        kb?.unlock?.();
+      } catch {
+        // ignore
+      }
+      const doc = document as FullscreenDocument;
+      if (
+        doc.fullscreenElement &&
+        (doc.fullscreenElement === containerRef.current ||
+          doc.fullscreenElement === iframeRef.current)
+      ) {
         try {
-          void document.exitFullscreen?.().catch(() => {});
+          void doc.exitFullscreen?.().catch(() => {});
         } catch {
           // ignore
         }
       }
     };
-  }, [navigate, openAuthDialog, pushAuthStateToIframe, setSandstormProfile]);
+  }, [broadcastFullscreenState, navigate, openAuthDialog, pushAuthStateToIframe, setSandstormProfile]);
 
   useEffect(() => {
     const nextCode = extractRoomCodeFromSearch(search);
@@ -249,17 +468,16 @@ export default function ArenaPage() {
 
   return (
     <div
+      ref={containerRef}
       data-only-dark="true"
-      className="relative h-[calc(100dvh_-_var(--nav-height))] w-full overflow-hidden bg-[#0b0c0e]"
+      className="relative h-dvh w-screen overflow-hidden bg-[#0b0c0e]"
     >
-      <h1 tabIndex={-1} className="sr-only">
-        沙暴行动 · SANDSTORM 3D 战术射击
-      </h1>
+      <h1 className="sr-only">沙暴行动 · SANDSTORM v5.0 3D 战术射击</h1>
       <iframe
         ref={iframeRef}
         src={iframeSrc}
-        onLoad={pushAuthStateToIframe}
-        title="沙暴行动 · SANDSTORM 3D 战术射击"
+        onLoad={handleIframeLoad}
+        title="沙暴行动 · SANDSTORM v5.0 3D 战术射击"
         allow="fullscreen; autoplay; clipboard-write"
         className="block h-full w-full border-0"
       />
