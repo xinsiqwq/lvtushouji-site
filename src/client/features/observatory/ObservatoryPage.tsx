@@ -707,8 +707,8 @@ export default function ObservatoryPage() {
   };
 
   return (
-    <div className="relative overflow-x-clip">
-      <CelestialFieldBackdrop variant="subtle-header" />
+    <div className="relative min-h-[calc(100dvh_-_var(--nav-height))] overflow-x-clip">
+      <CelestialFieldBackdrop variant="workspace" fixed />
       <div className="relative z-10 mx-auto max-w-[1440px] px-3 py-4 sm:px-6 sm:py-6">
       {/* Observatory Header */}
       <div className="mb-4 flex flex-wrap items-end justify-between gap-3">

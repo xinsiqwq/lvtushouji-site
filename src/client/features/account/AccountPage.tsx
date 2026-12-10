@@ -559,7 +559,7 @@ export default function AccountPage() {
   if (loading && !user) {
     return (
       <div className="relative min-h-[calc(100dvh_-_var(--nav-height))] overflow-x-clip">
-        <CelestialFieldBackdrop variant="subtle-header" />
+        <CelestialFieldBackdrop variant="workspace" fixed />
         <div className="relative z-10 mx-auto max-w-[1160px] px-4 py-12 text-[14px] text-ink-muted sm:px-6">
           正在读取账号档案……
         </div>

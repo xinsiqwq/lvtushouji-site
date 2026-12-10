@@ -186,7 +186,7 @@ export default function ProjectsPage() {
 
   return (
     <div className="relative min-h-[calc(100dvh_-_var(--nav-height))] overflow-x-clip">
-      <CelestialFieldBackdrop variant="subtle-header" />
+      <CelestialFieldBackdrop variant="workspace" fixed />
 
       <div className="relative z-10 mx-auto max-w-[1160px] px-4 py-8 sm:px-6 sm:py-12">
         {/* Editorial Header */}
