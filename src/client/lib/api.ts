@@ -1,4 +1,17 @@
-import type { AccountMeResponse, AuthStatus } from '../../shared/types';
+import type {
+  AccountMeResponse,
+  AdminSandstormGrantRequest,
+  AdminSandstormGrantResponse,
+  AdminSandstormParkourListResponse,
+  AdminSandstormRoomCloseResponse,
+  AdminSandstormUsersResponse,
+  ArenaMapId,
+  AuthStatus,
+  SandstormParkourLeaderboardResponse,
+  SandstormParkourSubmitRequest,
+  SandstormParkourSubmitResponse,
+  SandstormParkourTrack,
+} from '../../shared/types';
 
 export const AUTH_REQUIRED_EVENT = 'travel:auth-required';
 export const AUTH_CHANGE_EVENT = 'travel:auth-change';
@@ -209,4 +222,100 @@ export async function apiJson<T>(
   }
 
   return parsed as T;
+}
+
+// ============================================================================
+// SANDSTORM v5.0 — Parkour Leaderboard & Admin Governance API Helpers
+// ============================================================================
+
+export async function fetchSandstormParkourLeaderboard(params?: {
+  map?: ArenaMapId;
+  track?: SandstormParkourTrack;
+  limit?: number;
+}): Promise<SandstormParkourLeaderboardResponse> {
+  const qs = new URLSearchParams();
+  if (params?.map) qs.set('map', params.map);
+  if (params?.track) qs.set('track', params.track);
+  if (typeof params?.limit === 'number' && Number.isFinite(params.limit)) {
+    qs.set('limit', String(Math.max(1, Math.min(50, Math.floor(params.limit)))));
+  }
+  const query = qs.toString();
+  return apiJson<SandstormParkourLeaderboardResponse>(
+    query ? `/api/sandstorm/parkour?${query}` : '/api/sandstorm/parkour',
+    { cache: 'no-store' },
+  );
+}
+
+export async function submitSandstormParkourScore(
+  payload: SandstormParkourSubmitRequest,
+): Promise<SandstormParkourSubmitResponse> {
+  return apiJson<SandstormParkourSubmitResponse>('/api/sandstorm/parkour', {
+    method: 'POST',
+    json: payload,
+  });
+}
+
+export async function fetchAdminSandstormUsers(params?: {
+  q?: string;
+  limit?: number;
+}): Promise<AdminSandstormUsersResponse> {
+  const qs = new URLSearchParams();
+  if (params?.q && params.q.trim()) qs.set('q', params.q.trim());
+  if (typeof params?.limit === 'number' && Number.isFinite(params.limit)) {
+    qs.set('limit', String(Math.max(1, Math.min(100, Math.floor(params.limit)))));
+  }
+  const query = qs.toString();
+  return apiJson<AdminSandstormUsersResponse>(
+    query ? `/api/admin/sandstorm/users?${query}` : '/api/admin/sandstorm/users',
+    { cache: 'no-store' },
+  );
+}
+
+export async function grantAdminSandstormItems(
+  payload: AdminSandstormGrantRequest,
+): Promise<AdminSandstormGrantResponse> {
+  return apiJson<AdminSandstormGrantResponse>('/api/admin/sandstorm/grant', {
+    method: 'POST',
+    json: payload,
+  });
+}
+
+export async function fetchAdminSandstormParkour(params?: {
+  map?: ArenaMapId | 'all';
+  track?: SandstormParkourTrack | 'all';
+  limit?: number;
+}): Promise<AdminSandstormParkourListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.map && params.map !== 'all') qs.set('map', params.map);
+  if (params?.track && params.track !== 'all') qs.set('track', params.track);
+  if (typeof params?.limit === 'number' && Number.isFinite(params.limit)) {
+    qs.set('limit', String(Math.max(1, Math.min(100, Math.floor(params.limit)))));
+  }
+  const query = qs.toString();
+  return apiJson<AdminSandstormParkourListResponse>(
+    query ? `/api/admin/sandstorm/parkour?${query}` : '/api/admin/sandstorm/parkour',
+    { cache: 'no-store' },
+  );
+}
+
+export async function deleteAdminSandstormParkourScore(
+  scoreId: string,
+): Promise<{ ok: true; id: string }> {
+  return apiJson<{ ok: true; id: string }>(
+    `/api/admin/sandstorm/parkour/${encodeURIComponent(scoreId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function closeAdminSandstormRoom(
+  code: string,
+  reason?: string,
+): Promise<AdminSandstormRoomCloseResponse> {
+  return apiJson<AdminSandstormRoomCloseResponse>(
+    `/api/admin/sandstorm/rooms/${encodeURIComponent(code.trim().toUpperCase())}/close`,
+    {
+      method: 'POST',
+      json: reason ? { reason } : {},
+    },
+  );
 }

@@ -1471,6 +1471,8 @@
       const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
       lastT = now;
       state.t += dt;
+      if (typeof Skins !== 'undefined' && Skins.update) Skins.update(dt, state.t);
+      if (typeof Optics !== 'undefined' && Optics.updateOptics) Optics.updateOptics(dt, state.t);
 
       if (state.view === 'fp' && state.domain === 'weapon') {
         if (camera.fov !== 54) { camera.fov = 54; camera.updateProjectionMatrix(); }

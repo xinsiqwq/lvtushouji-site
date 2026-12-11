@@ -49,6 +49,14 @@
 
 			vec4 texel = texture2D( tDiffuse, vUv );
 
+			// GPU NaN/Inf firewall: prevent any single NaN/Inf pixel from poisoning the 5-mip Bloom pyramid into a flashing black box
+			vec3 safeRgb = vec3(
+				( texel.r == texel.r && texel.r >= 0.0 ) ? min( texel.r, 32.0 ) : 0.0,
+				( texel.g == texel.g && texel.g >= 0.0 ) ? min( texel.g, 32.0 ) : 0.0,
+				( texel.b == texel.b && texel.b >= 0.0 ) ? min( texel.b, 32.0 ) : 0.0
+			);
+			texel.rgb = safeRgb;
+
 			vec3 luma = vec3( 0.299, 0.587, 0.114 );
 
 			float v = dot( texel.xyz, luma );

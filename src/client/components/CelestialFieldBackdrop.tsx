@@ -3,12 +3,14 @@ import { useEffect, useId, useRef, type CSSProperties } from 'react';
 export type CelestialBackdropVariant =
   | 'admin-login'
   | 'admin-workspace'
+  | 'workspace'
   | 'vault'
   | 'home-lower'
   | 'subtle-header';
 
 type CelestialFieldBackdropProps = {
   variant: CelestialBackdropVariant;
+  fixed?: boolean;
 };
 
 type GridConfig = {
@@ -27,6 +29,11 @@ const VARIANT_CONFIG: Record<CelestialBackdropVariant, GridConfig> = {
   'admin-workspace': {
     baseOpacity: 0.56,
     motifOpacity: 0.56,
+    maskCenter: true,
+  },
+  workspace: {
+    baseOpacity: 0.68,
+    motifOpacity: 0.68,
     maskCenter: true,
   },
   vault: {
@@ -51,7 +58,7 @@ const VARIANT_CONFIG: Record<CelestialBackdropVariant, GridConfig> = {
  * Original theme-authentic cartographic, darkroom, and celestial backdrop.
  * Uses radial cursor lantern reveals on fine-pointer devices with zero continuous JS RAF loop.
  */
-export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps) {
+export function CelestialFieldBackdrop({ variant, fixed = false }: CelestialFieldBackdropProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const rawId = useId().replace(/[:]/g, '');
   const gridPatternId = `celestial-grid-${rawId}`;
@@ -143,30 +150,58 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
     };
   }, []);
 
-  const maskStyle: CSSProperties = config.maskCenter
+  const isWorkspace = variant === 'workspace';
+
+  const maskStyle: CSSProperties = isWorkspace
     ? {
         WebkitMaskImage:
-          'radial-gradient(ellipse 56% 52% at 50% 48%, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.78) 54%, rgba(0,0,0,1) 100%)',
+          'radial-gradient(ellipse 68% 62% at 50% 48%, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.78) 56%, rgba(0,0,0,1) 100%)',
         maskImage:
-          'radial-gradient(ellipse 56% 52% at 50% 48%, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.78) 54%, rgba(0,0,0,1) 100%)',
+          'radial-gradient(ellipse 68% 62% at 50% 48%, rgba(0,0,0,0.34) 0%, rgba(0,0,0,0.78) 56%, rgba(0,0,0,1) 100%)',
       }
-    : variant === 'subtle-header'
+    : config.maskCenter
       ? {
-          WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0) 100%)',
-          maskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0) 100%)',
+          WebkitMaskImage:
+            'radial-gradient(ellipse 56% 52% at 50% 48%, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.78) 54%, rgba(0,0,0,1) 100%)',
+          maskImage:
+            'radial-gradient(ellipse 56% 52% at 50% 48%, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.78) 54%, rgba(0,0,0,1) 100%)',
         }
-      : {
-          WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.28) 0%, rgba(0,0,0,0.96) 14%, rgba(0,0,0,0.96) 88%, rgba(0,0,0,0.24) 100%)',
-          maskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.28) 0%, rgba(0,0,0,0.96) 14%, rgba(0,0,0,0.96) 88%, rgba(0,0,0,0.24) 100%)',
-        };
+      : variant === 'subtle-header'
+        ? {
+            WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0) 100%)',
+            maskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0) 100%)',
+          }
+        : {
+            WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.28) 0%, rgba(0,0,0,0.96) 14%, rgba(0,0,0,0.96) 88%, rgba(0,0,0,0.24) 100%)',
+            maskImage: 'linear-gradient(to bottom, rgba(0,0,0,0.28) 0%, rgba(0,0,0,0.96) 14%, rgba(0,0,0,0.96) 88%, rgba(0,0,0,0.24) 100%)',
+          };
+
+  const motifWrapperMaskStyle: CSSProperties = isWorkspace
+    ? {
+        opacity: config.motifOpacity,
+        WebkitMaskImage:
+          'linear-gradient(to bottom, rgba(0,0,0,0.22) 0%, rgba(0,0,0,0.86) 24%, rgba(0,0,0,0.95) 86%, rgba(0,0,0,0.78) 100%)',
+        maskImage:
+          'linear-gradient(to bottom, rgba(0,0,0,0.22) 0%, rgba(0,0,0,0.86) 24%, rgba(0,0,0,0.95) 86%, rgba(0,0,0,0.78) 100%)',
+      }
+    : { opacity: config.motifOpacity, ...maskStyle };
+
+  const motifInnerMaskStyle: CSSProperties | undefined = isWorkspace
+    ? {
+        WebkitMaskImage:
+          'radial-gradient(ellipse 70% 62% at 50% 48%, rgba(0,0,0,0.10) 0%, rgba(0,0,0,0.56) 58%, rgba(0,0,0,1) 100%)',
+        maskImage:
+          'radial-gradient(ellipse 70% 62% at 50% 48%, rgba(0,0,0,0.10) 0%, rgba(0,0,0,0.56) 58%, rgba(0,0,0,1) 100%)',
+      }
+    : undefined;
 
   return (
     <div
       ref={rootRef}
       aria-hidden="true"
       className={[
-        'celestial-backdrop pointer-events-none absolute inset-x-0 top-0 z-0 overflow-hidden select-none',
-        config.heightClass ?? 'bottom-0',
+        'celestial-backdrop pointer-events-none inset-x-0 z-0 overflow-hidden select-none',
+        fixed ? 'fixed top-[var(--nav-height)] bottom-0' : `absolute top-0 ${config.heightClass ?? 'bottom-0'}`,
       ].join(' ')}
     >
       {/* Layer 1: Cartographic meridian grid + 56px survey crosslines & intersection dots */}
@@ -229,7 +264,8 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
           </svg>
         </div>
       ) : (
-        <div className="absolute inset-0" style={{ opacity: config.motifOpacity, ...maskStyle }}>
+        <div className="absolute inset-0" style={motifWrapperMaskStyle}>
+          <div className="absolute inset-0" style={motifInnerMaskStyle}>
           {/* Ambient soft color pools echoing warm postmark & celestial accent */}
           <div
             className="celestial-float-slow absolute -top-24 -left-20 h-[420px] w-[420px] rounded-full opacity-55"
@@ -273,27 +309,31 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
               <circle cx="1098" cy="238" r="3" fill="var(--color-postmark)" fillOpacity="0.5" />
               <circle cx="1098" cy="238" r="8" stroke="var(--color-postmark)" strokeOpacity="0.24" />
 
-              {/* Top & bottom longitude vernier scales */}
-              <line x1="180" y1="18" x2="1260" y2="18" stroke="var(--color-ink)" strokeOpacity="0.16" strokeWidth="0.8" />
-              {[
-                { x: 320, label: '90°E' },
-                { x: 720, label: '100°E' },
-                { x: 1120, label: '110°E' },
-              ].map((tick) => (
-                <g key={tick.label}>
-                  <line x1={tick.x} y1="12" x2={tick.x} y2="26" stroke="var(--color-ink)" strokeOpacity="0.32" strokeWidth="1" />
-                  <text
-                    x={tick.x + 6}
-                    y="23"
-                    fill="var(--color-ink-muted)"
-                    fillOpacity="0.52"
-                    fontSize="9.5"
-                    className="tabular-nums-mono"
-                  >
-                    {tick.label}
-                  </text>
-                </g>
-              ))}
+              {/* Top & bottom longitude vernier scales (suppressed on wide workspace headers to prevent text clash) */}
+              {!isWorkspace && (
+                <>
+                  <line x1="180" y1="18" x2="1260" y2="18" stroke="var(--color-ink)" strokeOpacity="0.16" strokeWidth="0.8" />
+                  {[
+                    { x: 320, label: '90°E' },
+                    { x: 720, label: '100°E' },
+                    { x: 1120, label: '110°E' },
+                  ].map((tick) => (
+                    <g key={tick.label}>
+                      <line x1={tick.x} y1="12" x2={tick.x} y2="26" stroke="var(--color-ink)" strokeOpacity="0.32" strokeWidth="1" />
+                      <text
+                        x={tick.x + 6}
+                        y="23"
+                        fill="var(--color-ink-muted)"
+                        fillOpacity="0.52"
+                        fontSize="9.5"
+                        className="tabular-nums-mono"
+                      >
+                        {tick.label}
+                      </text>
+                    </g>
+                  ))}
+                </>
+              )}
 
               {/* Left & right latitude survey vernier tick rulers */}
               <line x1="22" y1="180" x2="22" y2="720" stroke="var(--color-ink)" strokeOpacity="0.16" strokeWidth="0.8" />
@@ -322,6 +362,7 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
           </svg>
 
           {/* Top-center-left: 5-phase Lunar Ephemeris sequence bar */}
+          {!isWorkspace && (
           <svg
             viewBox="0 0 280 56"
             className="celestial-float-slow absolute top-6 left-[22%] hidden h-[44px] w-[220px] md:block"
@@ -357,8 +398,10 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
               </text>
             </g>
           </svg>
+          )}
 
           {/* Top-center-right: Cassiopeia / Orion triangulation star trace with Bayer labels */}
+          {!isWorkspace && (
           <svg
             viewBox="0 0 250 100"
             className="celestial-float-reverse absolute top-8 right-[24%] hidden h-[86px] w-[215px] md:block"
@@ -406,6 +449,7 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
               ))}
             </g>
           </svg>
+          )}
 
           {/* Mid-left flank: Topographic mountain ridge elevation profile */}
           <svg
@@ -493,7 +537,11 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
           {/* Top-left: Topographic mountain contour rings & coordinate hairline */}
           <svg
             viewBox="0 0 360 360"
-            className="celestial-float-slow absolute -top-6 -left-8 h-[280px] w-[280px] sm:h-[340px] sm:w-[340px]"
+            className={`celestial-float-slow absolute ${
+              isWorkspace
+                ? '-top-12 -left-14 hidden h-[280px] w-[280px] sm:block sm:h-[320px] sm:w-[320px]'
+                : '-top-6 -left-8 h-[280px] w-[280px] sm:h-[340px] sm:w-[340px]'
+            }`}
             style={{
               transform: 'translate3d(calc(var(--px, 0) * 6px), calc(var(--py, 0) * 4px), 0)',
               transition: 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1)',
@@ -508,24 +556,30 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
                 strokeOpacity="0.52"
               />
               <circle cx="166" cy="172" r="2.8" fill="var(--color-postmark)" fillOpacity="0.74" stroke="none" />
-              <text
-                x="180"
-                y="175"
-                fill="var(--color-ink-muted)"
-                fillOpacity="0.74"
-                stroke="none"
-                fontSize="10"
-                className="tabular-nums-mono"
-              >
-                30.06°N · 101.96°E
-              </text>
+              {!isWorkspace && (
+                <text
+                  x="180"
+                  y="175"
+                  fill="var(--color-ink-muted)"
+                  fillOpacity="0.74"
+                  stroke="none"
+                  fontSize="10"
+                  className="tabular-nums-mono"
+                >
+                  30.06°N · 101.96°E
+                </text>
+              )}
             </g>
           </svg>
 
           {/* Top-right: Minimal Big Dipper / Cassiopeia constellation or Vault cipher stars */}
           <svg
             viewBox="0 0 420 260"
-            className="celestial-float-reverse absolute top-4 right-2 h-[190px] w-[300px] sm:top-6 sm:right-8 sm:h-[230px] sm:w-[370px]"
+            className={`celestial-float-reverse absolute ${
+              isWorkspace
+                ? 'top-8 right-0 hidden h-[180px] w-[280px] sm:block sm:top-10 sm:right-2 sm:h-[210px] sm:w-[340px]'
+                : 'top-4 right-2 h-[190px] w-[300px] sm:top-6 sm:right-8 sm:h-[230px] sm:w-[370px]'
+            }`}
             style={{
               transform: 'translate3d(calc(var(--px, 0) * -6px), calc(var(--py, 0) * 4px), 0)',
               transition: 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1)',
@@ -768,6 +822,7 @@ export function CelestialFieldBackdrop({ variant }: CelestialFieldBackdropProps)
               </g>
             )}
           </svg>
+          </div>
         </div>
       )}
 

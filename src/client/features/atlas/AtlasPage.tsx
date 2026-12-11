@@ -41,6 +41,7 @@ import type {
   UserBookmarkItem,
   UserBookmarksResponse,
 } from '../../../shared/types';
+import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
 import { apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
@@ -847,7 +848,15 @@ export function AtlasPage() {
   const mobileExpanded = isMobile && drawerOpen;
 
   return (
-    <div className={mobileExpanded ? 'mx-auto max-w-[1380px] px-3 pt-2 pb-10' : 'mx-auto max-w-[1380px] px-4 pt-3.5 pb-16 sm:px-6 sm:pt-6 lg:px-8'}>
+    <div className="relative min-h-[calc(100dvh_-_var(--nav-height))] overflow-x-clip">
+      <CelestialFieldBackdrop variant="workspace" fixed />
+      <div
+        className={
+          mobileExpanded
+            ? 'relative z-10 mx-auto max-w-[1380px] px-3 pt-2 pb-10'
+            : 'relative z-10 mx-auto max-w-[1380px] px-4 pt-3.5 pb-16 sm:px-6 sm:pt-6 lg:px-8'
+        }
+      >
       {/* Masthead · Earth Orbit */}
       <header
         className={
@@ -1144,7 +1153,7 @@ export function AtlasPage() {
 
           {/* Active Journey Summary Strip & Filter Bar */}
           {activeJourney && !mobileExpanded && (
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-[20px] border border-hairline bg-surface/75 px-3.5 py-2.5 sm:mb-4 sm:px-4 sm:py-3">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-[20px] border border-hairline bg-surface/90 px-3.5 py-2.5 sm:mb-4 sm:px-4 sm:py-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   {activeJourney.subtitle && (
@@ -1634,6 +1643,7 @@ export function AtlasPage() {
           );
         }}
       />
+      </div>
     </div>
   );
 }

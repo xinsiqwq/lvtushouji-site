@@ -245,32 +245,40 @@ function createSandstormVm(relScripts: string[]): vm.Context {
   return ctx;
 }
 
-describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavGrid, Ragdoll, Net Codec, Modes)', () => {
+describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavGrid 3.0, Ragdoll, Net Codec, Modes)', () => {
   let ctx: vm.Context;
 
   beforeAll(() => {
     ctx = createSandstormVm([
       'lib/three.min.js',
       'js/core.js',
-      'js/world.js',
-      'js/textures.js',
+      'js/account.js',
       'js/audio.js',
-      'js/weapons.js',
+      'js/textures.js',
       'js/skins.js',
+      'js/gunsmith.js',
+      'js/optics.js',
+      'js/world.js',
+      'js/map.js',
+      'js/maps-v5.js',
+      'js/nav.js',
+      'js/weapons.js',
       'js/gltf-models.js',
       'js/models.js',
-      'js/viewmodel.js',
-      'js/map.js',
       'js/effects.js',
       'js/ragdoll.js',
-      'js/nav.js',
-      'js/bot.js',
       'js/actor.js',
-      'js/game.js',
+      'js/bot.js',
+      'js/viewmodel.js',
+      'js/contracts.js',
+      'js/parkour.js',
+      'js/modes-fun.js',
+      'js/killcam-mvp.js',
       'js/net.js',
+      'js/game.js',
     ]);
 
-    // Pre-seed lightweight CanvasTextures into Tex.sets so all 5 maps & models build in <150ms headlessly
+    // Pre-seed lightweight CanvasTextures into Tex.sets so all 9 maps & 32 models build fast headlessly
     vm.runInContext(
       `(() => {
         const c = document.createElement('canvas');
@@ -283,9 +291,9 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
           'mars_sand', 'mars_rock', 'mars_panel', 'ship_deck', 'water',
         ];
         for (const k of keys) Tex.sets[k] = set;
-        Tex.camo = { ct: t, t: t, dark: t };
-        Tex.gun = { metal: t, poly: t };
-        Tex.sprites = { glow: t, smoke: t, fire: t, flash: t, spark: t, ring: t, blood: t, star: t, dot: t, shell: t };
+        Tex.camo = { ct: set, t: set, dark: set };
+        Tex.gun = { metal: set, poly: set, wood: set };
+        Tex.sprites = { glow: t, smoke: t, fire: t, flash: t, spark: t, ring: t, blood: t, star: t, dot: t, shell: t, slashMark: t, slashArc: t };
         // Minimal HUD stub for headless Game/Mode unit tests
         globalThis.HUD = {
           bind() {}, update() {}, reset() {}, center() {}, killfeed() {}, hitmarker() {},
@@ -301,7 +309,7 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     );
   }, 20_000);
 
-  it('balances M4A1-S helmet headshot under 100 while preserving 4-shot chest lethality, and exposes v4.0 weapons & wallbang material pens', () => {
+  it('balances M4A1-S helmet headshot under 100 while preserving 4-shot chest lethality, and exposes v5.0 weapons & wallbang material pens', () => {
     const res = vm.runInContext(
       `(() => {
         const m4s = WEAPONS.m4a1s;
@@ -309,6 +317,7 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
         const chest4 = m4s.damage * m4s.armorPen * 4;
         return {
           version: VERSION,
+          m4sDamage: m4s.damage,
           m4sHsMult: m4s.hsMult,
           helmetHs,
           chest4,
@@ -316,8 +325,8 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
           metalPen: MATS.metal.pen,
           iceFriction: MATS.ice.friction,
           hasXm1014: !!WEAPONS.xm1014,
-          hasAug: !!WEAPONS.aug && WEAPONS.aug.scopeOverlay === 'dot',
-          hasSg553: !!WEAPONS.sg553 && WEAPONS.sg553.scopeOverlay === 'dot',
+          hasAug: !!WEAPONS.aug && WEAPONS.aug.opticType === 'aug',
+          hasSg553: !!WEAPONS.sg553 && WEAPONS.sg553.opticType === 'sg553',
           hasZeus: !!WEAPONS.zeus && WEAPONS.zeus.type === 'zeus' && WEAPONS.zeus.maxRange <= 6,
           hasDecoy: !!WEAPONS.decoy && GRENADE_ORDER.includes('decoy'),
           augStats: weaponStats('aug'),
@@ -327,6 +336,7 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
       ctx,
     ) as {
       version: string;
+      m4sDamage: number;
       m4sHsMult: number;
       helmetHs: number;
       chest4: number;
@@ -342,9 +352,10 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
       xmStats: { id: string; damage: number } | null;
     };
 
-    expect(res.version).toBe('4.0.0');
-    expect(res.m4sHsMult).toBe(3.45);
-    expect(res.helmetHs).toBeCloseTo(91.77, 1);
+    expect(res.version).toBe('5.0.0');
+    expect(res.m4sDamage).toBe(36);
+    expect(res.m4sHsMult).toBe(3.48);
+    expect(res.helmetHs).toBeCloseTo(87.7, 1);
     expect(res.helmetHs).toBeLessThan(100);
     expect(res.chest4).toBeGreaterThanOrEqual(100);
     expect(res.woodPen).toBe(4.2);
@@ -623,7 +634,7 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.oversized).toBeNull();
   });
 
-  it('validates all 5 maps for inSite Y-height guard, Wingman 2v2 spawns, ModeRetake >=10m actual CT/T spawn separation, and shadowBounds', () => {
+  it('validates all 9 maps (5 classic + 4 v5 flagship) for inSite Y-height guard, Wingman 2v2 spawns, ModeRetake >=10m separation, parkour checkpoints, and shadowBounds', () => {
     const results = vm.runInContext(
       `(() => {
         const out = [];
@@ -633,41 +644,47 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
           const map = MapGen.build(world, scene, null, meta.id);
           Effects.init(scene, world);
 
-          const siteAOk = map.inSite(map.sites.A.center) === 'A';
-          const highA = map.sites.A.center.clone();
-          highA.y += 2.75;
-          const roofRejected = map.inSite(highA) === null;
-
-          // Instantiate real ModeRetake and run 4 rounds (covering both A & B) to verify actual CT/T spawn distances >= 10m
-          const g = Object.create(Game.prototype);
-          g.scene = scene; g.world = world; g.map = map; g.time = 0; g.tickCount = 0;
-          g.nav = new NavGrid(world);
-          g.nav.build([...map.spawns.T, ...map.spawns.CT, map.sites.A.center, map.sites.B.center]);
-          g.actors = []; g.timers = []; g.grenades = []; g.fires = []; g.decoys = [];
-          g.decoyBlips = []; g.pings = []; g.drops = []; g.ragdolls = []; g.smokes = [];
-          g.net = null; g.client = false; g.over = false; g.spectatorOnly = false;
-          g.opts = { mode: 'retake', map: meta.id, size: 5, diff: 'normal', mutators: [] };
-          g.blackboard = { CT: g._newBlackboard(), T: g._newBlackboard() };
-          g.emit = () => {}; g.emitSnd = () => {}; g.broadcastCenter = () => {};
-          for (let i = 0; i < 4; i++) {
-            const ct = new Actor(g, { name: 'CT' + i, team: 'CT', isPlayer: i === 0, isBot: i > 0 });
-            const t = new Actor(g, { name: 'T' + i, team: 'T', isBot: true });
-            if (ct.isBot) ct.brain = new BotBrain(ct, g);
-            t.brain = new BotBrain(t, g);
-            g.actors.push(ct, t);
+          const isParkourOnly = meta.id === 'orbital' || meta.id === 'iwanna';
+          const siteAOk = map.sites?.A?.center ? map.inSite(map.sites.A.center) === 'A' : isParkourOnly;
+          let roofRejected = true;
+          if (map.sites?.A?.center) {
+            const highA = map.sites.A.center.clone();
+            highA.y += 2.75;
+            roofRejected = map.inSite(highA) === null;
           }
-          g.player = g.actors[0];
-          const retake = new ModeRetake(g);
-          g.mode = retake;
+
           let minActualRetakeSep = Infinity;
-          for (let r = 0; r < 4; r++) {
-            retake.startRound();
-            const cts = g.actors.filter((a) => a.team === 'CT');
-            const ts = g.actors.filter((a) => a.team === 'T');
-            for (const c of cts) {
-              for (const t of ts) {
-                const d = c.pos.distanceTo(t.pos);
-                if (d < minActualRetakeSep) minActualRetakeSep = d;
+          if (!isParkourOnly && map.sites?.A?.center && map.sites?.B?.center) {
+            // Instantiate real ModeRetake and run 4 rounds (covering both A & B) to verify actual CT/T spawn distances >= 10m
+            const g = Object.create(Game.prototype);
+            g.scene = scene; g.world = world; g.map = map; g.time = 0; g.tickCount = 0;
+            g.nav = new NavGrid(world);
+            g.nav.build([...map.spawns.T, ...map.spawns.CT, map.sites.A.center, map.sites.B.center], map);
+            g.actors = []; g.timers = []; g.grenades = []; g.fires = []; g.decoys = [];
+            g.decoyBlips = []; g.pings = []; g.drops = []; g.ragdolls = []; g.smokes = [];
+            g.net = null; g.client = false; g.over = false; g.spectatorOnly = false;
+            g.opts = { mode: 'retake', map: meta.id, size: 5, diff: 'normal', mutators: [] };
+            g.blackboard = { CT: g._newBlackboard(), T: g._newBlackboard() };
+            g.emit = () => {}; g.emitSnd = () => {}; g.broadcastCenter = () => {};
+            for (let i = 0; i < 4; i++) {
+              const ct = new Actor(g, { name: 'CT' + i, team: 'CT', isPlayer: i === 0, isBot: i > 0 });
+              const t = new Actor(g, { name: 'T' + i, team: 'T', isBot: true });
+              if (ct.isBot) ct.brain = new BotBrain(ct, g);
+              t.brain = new BotBrain(t, g);
+              g.actors.push(ct, t);
+            }
+            g.player = g.actors[0];
+            const retake = new ModeRetake(g);
+            g.mode = retake;
+            for (let r = 0; r < 4; r++) {
+              retake.startRound();
+              const cts = g.actors.filter((a) => a.team === 'CT');
+              const ts = g.actors.filter((a) => a.team === 'T');
+              for (const c of cts) {
+                for (const t of ts) {
+                  const d = c.pos.distanceTo(t.pos);
+                  if (d < minActualRetakeSep) minActualRetakeSep = d;
+                }
               }
             }
           }
@@ -681,6 +698,17 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
             wingmanCT: map.wingmanSpawns?.CT?.length || 0,
             wingmanT: map.wingmanSpawns?.T?.length || 0,
             hasShadowBounds: !!(meta.shadowBounds && typeof meta.shadowBounds.l === 'number'),
+            parkourCheckpoints: map.parkourCheckpoints?.length || 0,
+            zombieHoldSpots: map.zombieHoldSpots?.length || 0,
+            supplyDropSpots: map.supplyDropSpots?.length || 0,
+            surfs: world.surfs?.length || 0,
+            jumpPads: world.jumpPads?.length || 0,
+            ladders: world.ladders?.length || 0,
+            breakables: world.breakables?.length || 0,
+            movingPlatforms: world.movingPlatforms?.length || 0,
+            crumbleTiles: world.crumbleTiles?.length || 0,
+            hazardLasers: world.hazardLasers?.length || 0,
+            hasFakeSites: !!(map.sites && (map.sites.A || map.sites.B)),
           };
           MapGen.dispose(map, scene);
           out.push(summary);
@@ -696,18 +724,64 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
       wingmanCT: number;
       wingmanT: number;
       hasShadowBounds: boolean;
+      parkourCheckpoints: number;
+      zombieHoldSpots: number;
+      supplyDropSpots: number;
+      surfs: number;
+      jumpPads: number;
+      ladders: number;
+      breakables: number;
+      movingPlatforms: number;
+      crumbleTiles: number;
+      hazardLasers: number;
+      hasFakeSites: boolean;
     }>;
 
-    expect(results.map((r) => r.id)).toEqual(['dust', 'frost', 'harbor', 'mars', 'ship']);
+    expect(results.map((r) => r.id)).toEqual([
+      'dust',
+      'frost',
+      'harbor',
+      'mars',
+      'ship',
+      'skyline',
+      'biolab',
+      'orbital',
+      'citadel',
+      'iwanna',
+    ]);
     for (const r of results) {
       expect(r.siteAOk, `${r.id} inSite(A.center)`).toBe(true);
       expect(r.roofRejected, `${r.id} inSite(+2.75m roof)`).toBe(true);
-      expect(r.minActualRetakeSep, `${r.id} ModeRetake actual CT/T min distance`).toBeGreaterThanOrEqual(10);
+      if (r.id !== 'orbital' && r.id !== 'iwanna') {
+        expect(r.minActualRetakeSep, `${r.id} ModeRetake actual CT/T min distance`).toBeGreaterThanOrEqual(10);
+      }
       expect(r.wingmanCT, `${r.id} wingman CT spawns`).toBeGreaterThanOrEqual(2);
       expect(r.wingmanT, `${r.id} wingman T spawns`).toBeGreaterThanOrEqual(2);
       expect(r.hasShadowBounds, `${r.id} shadowBounds`).toBe(true);
     }
-  }, 30_000);
+
+    const skyline = results.find((r) => r.id === 'skyline')!;
+    const biolab = results.find((r) => r.id === 'biolab')!;
+    const orbital = results.find((r) => r.id === 'orbital')!;
+    const citadel = results.find((r) => r.id === 'citadel')!;
+    expect(skyline.breakables).toBeGreaterThan(0);
+    expect(skyline.ladders).toBeGreaterThan(0);
+    expect(biolab.zombieHoldSpots).toBeGreaterThanOrEqual(3);
+    expect(biolab.breakables).toBeGreaterThan(0);
+    expect(biolab.jumpPads).toBeGreaterThan(0);
+    expect(orbital.parkourCheckpoints).toBe(16);
+    expect(orbital.surfs).toBeGreaterThanOrEqual(3);
+    expect(orbital.jumpPads).toBeGreaterThanOrEqual(4);
+    expect(orbital.ladders).toBeGreaterThanOrEqual(3);
+    expect(orbital.movingPlatforms).toBeGreaterThanOrEqual(3);
+    expect(orbital.crumbleTiles).toBeGreaterThanOrEqual(4);
+    expect(orbital.hazardLasers).toBeGreaterThanOrEqual(3);
+    expect(orbital.hasFakeSites).toBe(false);
+    expect(citadel.jumpPads).toBeGreaterThanOrEqual(4);
+    const iwanna = results.find((r) => r.id === 'iwanna')!;
+    expect(iwanna.parkourCheckpoints).toBeGreaterThanOrEqual(12);
+    expect(iwanna.hasFakeSites).toBe(false);
+  }, 45_000);
 
   it('keeps combat audio click-free, HRTF-consistent across distances, cooldown-deduped, and safe when AudioContext is suspended', () => {
     const res = vm.runInContext(
@@ -830,7 +904,7 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.forwardedBus).toBe('sfx');
   }, 20_000);
 
-  it('supports 12 skins (preserving 0..8 + 3 sci-fi skins), all 27 weapons, FlowTextureLib 5-zone slots, and 12-bone GLTFCharacters remapping without disturbing hitboxes', () => {
+  it('supports 21 skins (preserving 0..17 + 3 AI PBR sci-fi skins), all 27 GLB weapons, FlowTextureLib 5-zone slots, and 12-bone GLTFCharacters remapping without disturbing hitboxes', () => {
     const res = vm.runInContext(
       `(() => {
         const skinIds = Skins.LIST.map((s) => s.id);
@@ -904,6 +978,13 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
         const invHeadAfter = ct.skeleton.boneInverses[3].elements.slice();
         const invPreserved = origInvHead.every((v, i) => Math.abs(v - invHeadAfter[i]) < 1e-5);
 
+        // Zombie/Hero material toggle & restore on 12-bone GLB mesh
+        const origGlbMat = ct.meshes[0] ? ct.meshes[0].material : null;
+        ct.setZombie(true, false, true);
+        const zombieAppliedOnGlb = !!(ct.meshes[0] && ct.meshes[0].material !== origGlbMat);
+        ct.setZombie(false, false, false);
+        const zombieRestoredOnGlb = !!(ct.meshes[0] && ct.meshes[0].material === origGlbMat);
+
         // Shadow-only Humanoid keeps SHADOW_ONLY material even on GLB mesh
         const shadowCt = new Models.Humanoid('CT', { shadowOnly: true });
         const shadowUsesOnly = shadowCt.meshes.length > 0 && shadowCt.meshes.every((m) => m.material === Models.SHADOW_ONLY);
@@ -936,6 +1017,8 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
           ctIsGLB: ct.isGLB,
           remappedIdx,
           invPreserved,
+          zombieAppliedOnGlb,
+          zombieRestoredOnGlb,
           hitboxPreserved: ct.hitboxes.length === origHitboxCount && ct.hitboxes[0].group === 'head',
           shadowUsesOnly,
           linearizedOk,
@@ -956,6 +1039,8 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
       ctIsGLB: boolean;
       remappedIdx: number[];
       invPreserved: boolean;
+      zombieAppliedOnGlb: boolean;
+      zombieRestoredOnGlb: boolean;
       hitboxPreserved: boolean;
       shadowUsesOnly: boolean;
       linearizedOk: boolean;
@@ -963,6 +1048,8 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
 
     expect(res.skinIds).toEqual([
       'default', 'asiimov', 'fade', 'dragon', 'doppler', 'printstream', 'cyber', 'arctic', 'gold',
+      'case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic',
+      'magma', 'singularity', 'biovenom', 'royal_aurora',
       'mars_forge', 'nebula_carbon', 'orbital_white',
     ]);
     expect(res.roundTripOk).toBe(true);
@@ -983,10 +1070,1274 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.ctIsGLB).toBe(true);
     expect(res.remappedIdx).toEqual([3, 0]);
     expect(res.invPreserved).toBe(true);
+    expect(res.zombieAppliedOnGlb).toBe(true);
+    expect(res.zombieRestoredOnGlb).toBe(true);
     expect(res.hitboxPreserved).toBe(true);
     expect(res.shadowUsesOnly).toBe(true);
     expect(res.linearizedOk).toBe(true);
   });
+
+  it('verifies v5.0 weapons.js balance fixes, all 32 weapons / 21 skins / 6 charms, True 3D ADS optics, Gunsmith 2.0, and zero #opticScope sticker', () => {
+    // Static check: #opticScope 2D sticker completely removed & exact 28-script order in index.html
+    const html = fs.readFileSync(path.join(SANDSTORM_DIR, 'index.html'), 'utf8');
+    const css = fs.readFileSync(path.join(SANDSTORM_DIR, 'css', 'style.css'), 'utf8');
+    const hudJs = fs.readFileSync(path.join(SANDSTORM_DIR, 'js', 'hud.js'), 'utf8');
+    expect(html).not.toContain('opticScope');
+    expect(css).not.toContain('opticScope');
+    expect(hudJs).not.toContain('opticScope');
+
+    const loadedScripts = [...html.matchAll(/<script\s+src="(js\/[^"]+)"><\/script>/g)].map((m) => m[1]);
+    expect(loadedScripts).toEqual([
+      'js/core.js',
+      'js/account.js',
+      'js/audio.js',
+      'js/textures.js',
+      'js/skins.js',
+      'js/gunsmith.js',
+      'js/optics.js',
+      'js/world.js',
+      'js/map.js',
+      'js/maps-v5.js',
+      'js/nav.js',
+      'js/weapons.js',
+      'js/gltf-models.js',
+      'js/models.js',
+      'js/effects.js',
+      'js/ragdoll.js',
+      'js/actor.js',
+      'js/bot.js',
+      'js/viewmodel.js',
+      'js/contracts.js',
+      'js/parkour.js',
+      'js/modes-fun.js',
+      'js/killcam-mvp.js',
+      'js/hud.js',
+      'js/lobby-ui.js',
+      'js/net.js',
+      'js/game.js',
+      'js/main.js',
+    ]);
+
+    const res = vm.runInContext(
+      `(() => {
+        const newWeapons = ['m249', 'negev', 'vector', 'aa12', 'scar20', 'barrett', 'elite', 'revolver', 'm9', 'katana', 'tomahawk'];
+        const missingWeapons = newWeapons.filter((id) => !WEAPONS[id]);
+        const builtModels = {};
+        for (const wid of [...newWeapons, 'aug', 'sg553', 'p90', 'zombie_claws']) {
+          const m = Models.weapon(wid, 'magma', { viewmodel: true, wear: 0.15, charm: 'charm_karambit' });
+          builtModels[wid] = {
+            hasRoot: !!(m && m.group),
+            hasAdsAnchor: !!(m && m.adsAnchor),
+            hasCharmAnchor: !!(m && m.charmAnchor),
+          };
+        }
+
+        // Verify True 3D ADS alignment centers adsAnchor near x=0, y=0 for AUG / SG553 / P90 / Vector
+        const adsOffsets = {};
+        for (const wid of ['aug', 'sg553', 'p90', 'vector']) {
+          const vmInst = new ViewModel();
+          const fakeActor = {
+            alive: true,
+            team: 'CT',
+            isPlayer: true,
+            scoped: 1,
+            adsAmount: 1,
+            weapon: { id: wid, def: WEAPONS[wid], mag: 30, reserve: 90 },
+            def: WEAPONS[wid],
+            events: [],
+            vel: new THREE.Vector3(),
+            yaw: 0,
+            pitch: 0,
+            duckAmt: 0,
+            sprinting: false,
+            sliding: false,
+            hspeed: () => 0,
+            slideAmt: 0,
+            onGround: true,
+            crouchT: 0,
+            reloading: 0,
+            drawT: 0,
+            inspectT: 0,
+            recoilIdx: 0,
+            recoilPitch: 0,
+            recoilYaw: 0,
+            chargeT: 0,
+            dualHand: 0,
+            swingT: 0,
+            isZombie: false,
+            isHero: false,
+          };
+          vmInst.setWeapon(wid, 'default', 0);
+          const idQuat = new THREE.Quaternion();
+          for (let i = 0; i < 60; i++) vmInst.update(1 / 60, fakeActor, idQuat, 0, 0, 1);
+          vmInst.scene.updateMatrixWorld(true);
+          const anchor = vmInst.cur && vmInst.cur.adsAnchor;
+          const pos = anchor ? anchor.getWorldPosition(new THREE.Vector3()) : new THREE.Vector3(99, 99, 99);
+          adsOffsets[wid] = { x: pos.x, y: pos.y, z: pos.z };
+        }
+
+        Skins.update(0.016, 1.5);
+        Optics.updateOptics(0.016, 1.5);
+        const charmsBuilt = ['charm_karambit', 'charm_mars', 'charm_he', 'charm_dice', 'charm_virus', 'charm_crown']
+          .every((cid) => !!Gunsmith.buildCharm(cid));
+
+        return {
+          armoryCount: ARMORY_WEAPONS.length,
+          knivesCount: KNIVES.length,
+          skinsCount: Skins.LIST.length,
+          charmsCount: Skins.CHARMS.length,
+          missingWeapons,
+          augRecover: WEAPONS.aug.recoilRecover,
+          sg553Recover: WEAPONS.sg553.recoilRecover,
+          xmSpread: WEAPONS.xm1014.spread,
+          xmInaccStand: WEAPONS.xm1014.inaccStand,
+          m4a4Price: WEAPONS.m4a4.price,
+          p90Reward: WEAPONS.p90.killReward,
+          p90Ads: !!WEAPONS.p90.scope && WEAPONS.p90.opticType === 'holo',
+          molyDpsMin: WEAPONS.molotov.dpsMin,
+          molyPen: WEAPONS.molotov.armorPen,
+          allHaveKnockback: ARMORY_WEAPONS.every((id) => typeof WEAPONS[id].zombieKnockback === 'number' && WEAPONS[id].zombieKnockback > 0),
+          builtModels,
+          adsOffsets,
+          charmsBuilt,
+          hasZombieClaws: !!WEAPONS.zombie_claws,
+        };
+      })()`,
+      ctx,
+    ) as {
+      armoryCount: number;
+      knivesCount: number;
+      skinsCount: number;
+      charmsCount: number;
+      missingWeapons: string[];
+      augRecover: number;
+      sg553Recover: number;
+      xmSpread: number;
+      xmInaccStand: number;
+      m4a4Price: number;
+      p90Reward: number;
+      p90Ads: boolean;
+      molyDpsMin: number;
+      molyPen: number;
+      allHaveKnockback: boolean;
+      builtModels: Record<string, { hasRoot: boolean; hasAdsAnchor: boolean; hasCharmAnchor: boolean }>;
+      adsOffsets: Record<string, { x: number; y: number; z: number }>;
+      charmsBuilt: boolean;
+      hasZombieClaws: boolean;
+    };
+
+    expect(res.armoryCount).toBe(32);
+    expect(res.knivesCount).toBe(6);
+    expect(res.skinsCount).toBe(21);
+    expect(res.charmsCount).toBe(7); // 'none' + 6 charms
+    expect(res.missingWeapons).toEqual([]);
+    expect(res.hasZombieClaws).toBe(true);
+    expect(res.augRecover).toBeGreaterThanOrEqual(48);
+    expect(res.sg553Recover).toBeGreaterThanOrEqual(48);
+    expect(res.xmSpread).toBeLessThanOrEqual(12);
+    expect(res.xmInaccStand).toBeLessThanOrEqual(15);
+    expect(res.m4a4Price).toBe(3000);
+    expect(res.p90Reward).toBe(450);
+    expect(res.p90Ads).toBe(true);
+    expect(res.molyDpsMin).toBeGreaterThanOrEqual(45);
+    expect(res.molyPen).toBeGreaterThanOrEqual(0.8);
+    expect(res.allHaveKnockback).toBe(true);
+    expect(res.charmsBuilt).toBe(true);
+
+    for (const [wid, m] of Object.entries(res.builtModels)) {
+      expect(m.hasRoot, `model ${wid} root`).toBe(true);
+    }
+    for (const [wid, pos] of Object.entries(res.adsOffsets)) {
+      expect(Math.abs(pos.x), `${wid} ADS center X`).toBeLessThan(0.02);
+      expect(Math.abs(pos.y), `${wid} ADS center Y`).toBeLessThan(0.02);
+    }
+  });
+
+  it('executes real Game.detonate HE grenade capsule math (<=1.6m lethal vs full armor, 3m ~65, 5m ~38, >8m = 0, low-curb clearance & breakable shatter)', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const testHeAt = (distX, opts = {}) => {
+          const scene = new THREE.Scene();
+          const world = new World();
+          world.add(-20, -1, -20, 20, 0, 20, 'stone');
+          if (opts.lowCurb) {
+            // 0.45m high low curb between grenade and victim feet
+            world.add(distX * 0.5 - 0.15, 0, -2, distX * 0.5 + 0.15, 0.45, 2, 'concrete');
+          }
+          let brkMesh = null;
+          if (opts.breakable) {
+            brkMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 0.1), new THREE.MeshBasicMaterial());
+            world.addBreakable({ id: 'test_glass_1', min: [2, 0, -1], max: [2.2, 2, 1], hp: 40, kind: 'glass', mesh: brkMesh });
+          }
+          world.build();
+          Effects.init(scene, world);
+
+          const g = Object.create(Game.prototype);
+          g.scene = scene; g.world = world; g.camera = new THREE.PerspectiveCamera();
+          g.camera.position.set(0, 1.6, 15);
+          g.time = 5; g.tickCount = 1; g.shake = 0;
+          g.actors = []; g.timers = []; g.smokes = []; g.fires = []; g.ragdolls = []; g.drops = [];
+          g.grenades = []; g.decoys = []; g.decoyBlips = []; g.pings = [];
+          g.net = null; g.client = false;
+          g.opts = { mode: 'comp', ff: false, mutators: [] };
+          g.mode = { id: 'comp', phase: 'live', onKill() {} };
+          g.blackboard = { CT: g._newBlackboard(), T: g._newBlackboard() };
+          g.emit = () => {}; g.emitSnd = () => {}; g.playAt = () => {}; g.noise = () => {};
+
+          const thrower = new Actor(g, { name: 'Thrower', team: 'CT', isPlayer: true });
+          const victim = new Actor(g, { name: 'Victim', team: 'T', isBot: true });
+          g.player = thrower;
+          g.actors = [thrower, victim];
+          thrower.alive = true; thrower.pos.set(-12, 0, 0);
+          victim.alive = true; victim.pos.set(0, 0, 0);
+          victim.hp = 100; victim.armor = 100; victim.helmet = true;
+          victim.model = new Models.Humanoid('T');
+          scene.add(victim.model.root);
+
+          g.detonate({ id: 'he', owner: thrower, pos: new THREE.Vector3(distX, opts.y ?? 0.05, 0) });
+          return {
+            hpLeft: victim.hp,
+            dmgTaken: 100 - victim.hp,
+            alive: victim.alive,
+            brokenIds: world.getBrokenBreakableIds(),
+          };
+        };
+
+        return {
+          atFeet: testHeAt(0.0, { y: 0.05 }),
+          atCoreEdge: testHeAt(1.6, { y: 0.5 }),
+          at3m: testHeAt(3.0, { y: 0.5 }),
+          at5m: testHeAt(5.0, { y: 0.5 }),
+          at8_1m: testHeAt(8.1, { y: 0.5 }),
+          overCurb: testHeAt(1.2, { y: 0.05, lowCurb: true }),
+          glassShatter: testHeAt(0.5, { y: 0.5, breakable: true }),
+        };
+      })()`,
+      ctx,
+    ) as {
+      atFeet: { hpLeft: number; dmgTaken: number; alive: boolean };
+      atCoreEdge: { hpLeft: number; dmgTaken: number; alive: boolean };
+      at3m: { hpLeft: number; dmgTaken: number; alive: boolean };
+      at5m: { hpLeft: number; dmgTaken: number; alive: boolean };
+      at8_1m: { hpLeft: number; dmgTaken: number; alive: boolean };
+      overCurb: { hpLeft: number; dmgTaken: number; alive: boolean };
+      glassShatter: { brokenIds: string[] };
+    };
+
+    expect(res.atFeet.alive).toBe(false);
+    expect(res.atFeet.dmgTaken).toBeGreaterThanOrEqual(100);
+    expect(res.atCoreEdge.alive).toBe(false);
+    expect(res.atCoreEdge.dmgTaken).toBeGreaterThanOrEqual(100);
+    expect(res.at3m.alive).toBe(true);
+    expect(res.at3m.dmgTaken).toBeGreaterThanOrEqual(60);
+    expect(res.at3m.dmgTaken).toBeLessThanOrEqual(70);
+    expect(res.at5m.alive).toBe(true);
+    expect(res.at5m.dmgTaken).toBeGreaterThanOrEqual(34);
+    expect(res.at5m.dmgTaken).toBeLessThanOrEqual(43);
+    expect(res.at8_1m.dmgTaken).toBe(0);
+    expect(res.overCurb.alive).toBe(false);
+    expect(res.glassShatter.brokenIds).toContain('test_glass_1');
+  });
+
+  it('verifies v5.0 World primitives (SurfPrism/JumpPad/Ladder/Breakable), Contracts (3 daily/3 weekly), Parkour, FunModes (Zombie/KnifeArena), and KillcamMVP', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const w = new World();
+        w.add(-20, -1, -20, 20, 0, 20, 'stone');
+        w.addSurfPrism({ id: 'surf_1', min: [-4, 0, -10], max: [4, 4, -2], slopeAxis: 'x', slopeDir: 1, wedge: 'double' });
+        w.addJumpPad({ id: 'jp_1', min: [6, 0, -2], max: [8, 0.5, 2], impulse: [0, 12, -8], cooldown: 0.4 });
+        w.addLadder({ id: 'lad_1', min: [-8, 0, -1], max: [-7.5, 5, 1], normal: [1, 0] });
+        const glassMesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.1), new THREE.MeshBasicMaterial());
+        w.addBreakable({ id: 'brk_1', min: [0, 0, 5], max: [2, 2, 5.2], hp: 30, kind: 'glass', mesh: glassMesh });
+        w.build();
+
+        const jpHit = w.checkJumpPad(new THREE.Vector3(7, 0.1, 0), 0.35, 1.75);
+        const ladHit = w.checkLadder(new THREE.Vector3(-7.6, 1.5, 0), 0.35, 1.75);
+        const rayBefore = w.raycast(1, 1, 3, 0, 0, 1, 6, {});
+        const dmgRes = w.damageBreakable('brk_1', 50);
+        const brokenList = w.getBrokenBreakableIds();
+        w.resetBreakables();
+        const afterReset = w.getBrokenBreakableIds();
+        w.syncBrokenBreakables(['brk_1'], false);
+        const afterSync = w.getBrokenBreakableIds();
+
+        const summary = Contracts.getSummary();
+        const bronze = Contracts.getMastery('ak47');
+
+        return {
+          jpOk: !!(jpHit && jpHit.id === 'jp_1'),
+          ladOk: !!(ladHit && ladHit.id === 'lad_1'),
+          rayHitBreakable: rayBefore ? rayBefore.breakableId : null,
+          brkBroken: !!(dmgRes && dmgRes.broken),
+          brokenList,
+          afterReset,
+          afterSync,
+          dailyCount: summary.daily.length,
+          weeklyCount: summary.weekly.length,
+          masteryValid: !!(bronze && typeof bronze.tier === 'string'),
+          hasParkourApi: typeof Parkour.getHudState === 'function' && typeof Parkour.formatTime === 'function',
+          hasFunModesApi: typeof FunModes.getHudState === 'function' && typeof FunModes.createZombieMode === 'function' && typeof FunModes.createKnifeArenaMode === 'function',
+          hasKillcamApi: typeof KillcamMVP.getState === 'function' && typeof KillcamMVP.startMvpPodium === 'function',
+        };
+      })()`,
+      ctx,
+    ) as {
+      jpOk: boolean;
+      ladOk: boolean;
+      rayHitBreakable: string | null;
+      brkBroken: boolean;
+      brokenList: string[];
+      afterReset: string[];
+      afterSync: string[];
+      dailyCount: number;
+      weeklyCount: number;
+      masteryValid: boolean;
+      hasParkourApi: boolean;
+      hasFunModesApi: boolean;
+      hasKillcamApi: boolean;
+    };
+
+    expect(res.jpOk).toBe(true);
+    expect(res.ladOk).toBe(true);
+    expect(res.rayHitBreakable).toBe('brk_1');
+    expect(res.brkBroken).toBe(true);
+    expect(res.brokenList).toEqual(['brk_1']);
+    expect(res.afterReset).toEqual([]);
+    expect(res.afterSync).toEqual(['brk_1']);
+    expect(res.dailyCount).toBe(3);
+    expect(res.weeklyCount).toBe(3);
+    expect(res.masteryValid).toBe(true);
+    expect(res.hasParkourApi).toBe(true);
+    expect(res.hasFunModesApi).toBe(true);
+    expect(res.hasKillcamApi).toBe(true);
+  });
+
+  it('verifies v5.1 CS2/CF scope specs, dynamic Parkour primitives, Ladder top mantle, and ephemeral TestFire cosmetics without mutating Settings.data', () => {
+    const res = vm.runInContext(
+      `(() => {
+        // 1. v5.1 CS2/CF Scope Specs
+        const awpSpec = Optics.getScopeSpec('awp');
+        const ssgSpec = Optics.getScopeSpec('ssg08');
+        const scarSpec = Optics.getScopeSpec('scar20');
+        const barrettSpec = Optics.getScopeSpec('barrett');
+
+        // 2. Dynamic World Primitives: MovingPlatform, CrumbleTile, HazardLaser
+        const w = new World();
+        w.add(-20, -1, -20, 20, 0, 20, 'stone');
+        const mpMesh = new THREE.Mesh(new THREE.BoxGeometry(3, 0.4, 3), new THREE.MeshBasicMaterial());
+        w.addMovingPlatform({ id: 'mp_1', size: [3, 0.4, 3], startPos: [0, 1.0, 0], endPos: [4, 1.0, 0], speed: 1.5, phase: 0, mesh: mpMesh });
+        const ctMesh = new THREE.Mesh(new THREE.BoxGeometry(2, 0.2, 2), new THREE.MeshBasicMaterial());
+        w.addCrumbleTile({ id: 'ct_1', min: [6, 0.8, -1], max: [8, 1.0, 1], delay: 0.4, respawn: 1.0, mesh: ctMesh });
+        const hlMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 4), new THREE.MeshBasicMaterial());
+        w.addHazardLaser({ id: 'hl_1', p0: [-4, 1.35, -4], p1: [4, 1.35, -4], moveAxis: [0, 0, 0], moveRange: 0, speed: 0, phase: 0, radius: 0.16, mesh: hlMesh });
+        // Ladder leading onto an elevated roof at y=5.0
+        w.add(-12, 0, -2, -8, 5.0, 2, 'concrete');
+        w.addLadder({ id: 'lad_roof', min: [-8.0, 0, -1], max: [-7.55, 5.0, 1], normal: [1, 0] });
+        w.build();
+
+        w.updateDynamic(0.1, 0.1);
+        const mp0 = w.movingPlatforms[0];
+        const mpSupport = w.getSupportingMovingPlatform(new THREE.Vector3(mp0.pos[0], mp0.topY + 0.02, mp0.pos[2]), 0.35);
+
+        let crumbleBrokenCount = 0;
+        w.onCrumbleBreak = () => { crumbleBrokenCount++; };
+        const trigRes = w.triggerCrumbleTile('ct_1');
+        for (let i = 0; i < 32; i++) w.updateDynamic(1 / 64, 0.1 + (i + 1) / 64);
+        const tileBroken = w.crumbleTiles[0].broken;
+        for (let i = 0; i < 72; i++) w.updateDynamic(1 / 64, 0.6 + (i + 1) / 64);
+        const tileRespawned = !w.crumbleTiles[0].broken;
+
+        const laserHitStanding = !!w.checkHazardLaser(new THREE.Vector3(0, 0, -4), 0.35, 1.75);
+        const laserHitCrouching = !!w.checkHazardLaser(new THREE.Vector3(0, 0, -4), 0.35, 1.05);
+
+        // 3. Ladder top mantle test
+        const g = Object.create(Game.prototype);
+        g.world = w; g.time = 1; g.opts = { mode: 'parkour', mutators: [] };
+        g.mode = { id: 'parkour', phase: 'live' };
+        g.map = { inSite: () => null };
+        g.emitSnd = () => {};
+        const climber = new Actor(g, { name: 'Climber', team: 'CT', isPlayer: true });
+        climber.alive = true;
+        climber.pos.set(-7.62, 0.4, 0);
+        climber.yaw = Math.PI * 0.5; // face -X toward ladder
+        climber.pitch = 0.5;
+        climber.cmd.fwd = 1;
+        let sawOnLadder = false;
+        let landedOnRoof = false;
+        for (let i = 0; i < 180; i++) {
+          climber.simulate(1 / 64);
+          if (climber.onLadder) sawOnLadder = true;
+          if (climber.onGround && climber.pos.y >= 4.9 && climber.pos.x < -8.05) {
+            landedOnRoof = true;
+            break;
+          }
+        }
+
+        // 4. TestFire ephemeral overrides for rifles & knives WITHOUT mutating Settings.data
+        const savedAkSkin = Settings.data.skins.ak47 || 'default';
+        const savedCharm = Settings.data.weaponCharms?.ak47 || 'none';
+        const savedWear = Settings.data.weaponWear?.ak47;
+        climber._overrideSkinWeapon = 'ak47';
+        climber.overrideSkin = 'asiimov';
+        climber.overrideWear = 0.04;
+        climber.overrideCharm = 'charm_crown';
+        const akSkinInTestFire = climber.skinOf('ak47');
+        const akWearInTestFire = climber.wearOf('ak47');
+        const akCharmInTestFire = climber.charmOf('ak47');
+        const otherWeaponUnaffected = climber.skinOf('m4a4') !== 'asiimov';
+        const settingsMutated = (Settings.data.skins.ak47 || 'default') !== savedAkSkin
+          || (Settings.data.weaponCharms?.ak47 || 'none') !== savedCharm
+          || Settings.data.weaponWear?.ak47 !== savedWear;
+
+        return {
+          awpStyle: awpSpec?.reticleStyle,
+          ssgStyle: ssgSpec?.reticleStyle,
+          scarStyle: scarSpec?.reticleStyle,
+          barrettStyle: barrettSpec?.reticleStyle,
+          barrettRangefinder: !!barrettSpec?.rangefinder,
+          barrettZooms: barrettSpec?.zoomLevels,
+          mpSupportOk: !!(mpSupport && mpSupport.id === 'mp_1' && Math.abs(mpSupport.dx) > 0),
+          crumbleOk: !!(trigRes?.triggered && tileBroken && crumbleBrokenCount === 1 && tileRespawned),
+          laserHitStanding,
+          laserHitCrouching,
+          sawOnLadder,
+          landedOnRoof,
+          akSkinInTestFire,
+          akWearInTestFire,
+          akCharmInTestFire,
+          otherWeaponUnaffected,
+          settingsMutated,
+        };
+      })()`,
+      ctx,
+    ) as {
+      awpStyle: string;
+      ssgStyle: string;
+      scarStyle: string;
+      barrettStyle: string;
+      barrettRangefinder: boolean;
+      barrettZooms: number[];
+      mpSupportOk: boolean;
+      crumbleOk: boolean;
+      laserHitStanding: boolean;
+      laserHitCrouching: boolean;
+      sawOnLadder: boolean;
+      landedOnRoof: boolean;
+      akSkinInTestFire: string;
+      akWearInTestFire: number;
+      akCharmInTestFire: string;
+      otherWeaponUnaffected: boolean;
+      settingsMutated: boolean;
+    };
+
+    expect(res.awpStyle).toBe('cs2_duplex');
+    expect(res.ssgStyle).toBe('cs2_duplex');
+    expect(res.scarStyle).toBe('scar_bdc');
+    expect(res.barrettStyle).toBe('barrett_cf');
+    expect(res.barrettRangefinder).toBe(true);
+    expect(res.barrettZooms).toEqual([4.0, 8.0]);
+    expect(res.mpSupportOk).toBe(true);
+    expect(res.crumbleOk).toBe(true);
+    expect(res.laserHitStanding).toBe(true);
+    expect(res.laserHitCrouching).toBe(false);
+    expect(res.sawOnLadder).toBe(true);
+    expect(res.landedOnRoof).toBe(true);
+    expect(res.akSkinInTestFire).toBe('asiimov');
+    expect(res.akWearInTestFire).toBe(0.04);
+    expect(res.akCharmInTestFire).toBe('charm_crown');
+    expect(res.otherWeaponUnaffected).toBe(true);
+    expect(res.settingsMutated).toBe(false);
+  });
+
+  it('verifies 3D I Wanna map (iwanna) 7-stage primitives, anti-skip save guard, dodge crystal, double-jump & zero hints', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const scene = new THREE.Scene();
+        const world = new World();
+        const map = MapGen.build(world, scene, null, 'iwanna');
+        const spikes = (world.spikeTraps || []).length;
+        const projs = (world.trollProjectiles || []).length;
+        const fakes = (world.fakeBlocks || []).length;
+        const crystals = (world.saveCrystals || []).length;
+        const crushers = (world.crushers || []).length;
+        const pendulumSaws = (world.pendulumSaws || []).length;
+        const conveyors = (world.conveyors || []).length;
+        const springTraps = (world.springTraps || []).length;
+        const vanishBlocks = (world.vanishBlocks || []).length;
+        const gravityZones = (world.gravityZones || []).length;
+
+        const realCrystal = (world.saveCrystals || []).find((c) => !c.fake && !c.dodgeOffset);
+        const dodgeCrystal = (world.saveCrystals || []).find((c) => !c.fake && c.dodgeOffset);
+        const fakeCrystal = (world.saveCrystals || []).find((c) => c.fake);
+        const invBlock = (world.fakeBlocks || []).find((b) => b.kind === 'invisible');
+
+        let realHit = null;
+        if (realCrystal) {
+          const p = realCrystal.pos;
+          realHit = world.hitSaveOrInvisible(p.x - 3, p.y, p.z, 1, 0, 0, 10);
+        }
+        let dodgeHit1 = null, dodgeHit2 = null;
+        if (dodgeCrystal) {
+          const p = dodgeCrystal.pos;
+          dodgeHit1 = world.hitSaveOrInvisible(p.x - 3, p.y, p.z, 1, 0, 0, 10);
+          const p2 = dodgeCrystal.pos;
+          dodgeHit2 = world.hitSaveOrInvisible(p2.x - 3, p2.y, p2.z, 1, 0, 0, 10);
+        }
+        let fakeHit = null;
+        if (fakeCrystal) {
+          const p = fakeCrystal.pos;
+          fakeHit = world.hitSaveOrInvisible(p.x - 3, p.y, p.z, 1, 0, 0, 10);
+        }
+        let invHit = null;
+        if (invBlock) {
+          const cx = invBlock.center.x, cy = invBlock.center.y, cz = invBlock.center.z;
+          invHit = world.hitSaveOrInvisible(cx - 4, cy, cz, 1, 0, 0, 12);
+        }
+
+        // Verify double-jump + anti-skip save guard + zero death hint
+        const gStub = {
+          world, map, scene, time: 1, opts: { mode: 'parkour', map: 'iwanna', mutators: [] },
+          mode: null, actors: [],
+          emit() {}, emitSnd() {}, playAt() {}, noise() {},
+        };
+        const a = new Actor(gStub, { name: 'Kid', team: 'CT', isPlayer: true });
+        gStub.player = a;
+        gStub.actors = [a];
+        const pk = Parkour.createMode(gStub);
+        gStub.mode = pk;
+        a.alive = true;
+
+        // Anti-skip 1: shooting CP 3 while at CP 0 MUST NOT skip
+        a.pos.set(22.4, 2.6, -2.2);
+        pk.onSaveBlasterHit({ type: 'save', cpIndex: 3, pos: { x: 24, y: 3.6, z: -2.2 }, dist: 2.0 });
+        const cpAfterSkipAttempt = pk.cpIndex;
+
+        // Anti-skip 2: shooting CP 1 from 20m away MUST NOT advance
+        a.pos.set(0, 0, 39.0);
+        pk.onSaveBlasterHit({ type: 'save', cpIndex: 1, pos: { x: -3.6, y: 1.95, z: 18.2 }, dist: 21.0 });
+        const cpAfterFarShot = pk.cpIndex;
+
+        // Legitimate near sequential shot to CP 1 (<7.5m) MUST advance
+        a.pos.set(-1.5, 0.6, 18.2);
+        pk.onSaveBlasterHit({ type: 'save', cpIndex: 1, pos: { x: -3.6, y: 1.95, z: 18.2 }, dist: 2.5 });
+        const cpAfterNearShot = pk.cpIndex;
+
+        // Trigger death -> verify zero hint reason on iwanna
+        pk.triggerTrollDeath('apple', 'should be ignored');
+        const deathReason = pk.trollDeath ? pk.trollDeath.reason : 'missing';
+        pk.teleportBack(true);
+
+        // Verify double-jump
+        a.enableDoubleJump = true;
+        a.alive = true;
+        a.pos.set(0, 4.0, 0);
+        a.vel.set(0, -1.5, 0);
+        a.onGround = false;
+        a.doubleJumpUsed = false;
+        a.cmd = { fwd: 0, side: 0, jump: true, jumpPressed: true, duck: false, walk: false, fire: false, alt: false, yaw: 0, pitch: 0 };
+        a.simulate(1 / 64);
+        const vyAfterDoubleJump = a.vel.y;
+        const djUsed = !!a.doubleJumpUsed;
+
+        if (pk.dispose) pk.dispose();
+        world.resetTroll(true);
+        return {
+          isIwanna: !!map.isIwanna,
+          cpCount: (map.parkourCheckpoints || []).length,
+          spikes, projs, fakes, crystals,
+          crushers, pendulumSaws, conveyors, springTraps, vanishBlocks, gravityZones,
+          realHitType: realHit && realHit.type,
+          dodgeHit1Type: dodgeHit1 && dodgeHit1.type,
+          dodgeHit2Type: dodgeHit2 && dodgeHit2.type,
+          fakeHitType: fakeHit && fakeHit.type,
+          invHitType: invHit && invHit.type,
+          cpAfterSkipAttempt,
+          cpAfterFarShot,
+          cpAfterNearShot,
+          deathReason,
+          vyAfterDoubleJump,
+          djUsed,
+        };
+      })()`,
+      ctx,
+    ) as {
+      isIwanna: boolean;
+      cpCount: number;
+      spikes: number;
+      projs: number;
+      fakes: number;
+      crystals: number;
+      crushers: number;
+      pendulumSaws: number;
+      conveyors: number;
+      springTraps: number;
+      vanishBlocks: number;
+      gravityZones: number;
+      realHitType: string | null;
+      dodgeHit1Type: string | null;
+      dodgeHit2Type: string | null;
+      fakeHitType: string | null;
+      invHitType: string | null;
+      cpAfterSkipAttempt: number;
+      cpAfterFarShot: number;
+      cpAfterNearShot: number;
+      deathReason: string;
+      vyAfterDoubleJump: number;
+      djUsed: boolean;
+    };
+
+    expect(res.isIwanna).toBe(true);
+    expect(res.cpCount).toBe(16);
+    expect(res.spikes).toBeGreaterThanOrEqual(6);
+    expect(res.projs).toBeGreaterThanOrEqual(7);
+    expect(res.fakes).toBeGreaterThanOrEqual(8);
+    expect(res.crystals).toBeGreaterThanOrEqual(14);
+    expect(res.crushers).toBeGreaterThanOrEqual(3);
+    expect(res.pendulumSaws).toBeGreaterThanOrEqual(4);
+    expect(res.conveyors).toBeGreaterThanOrEqual(2);
+    expect(res.springTraps).toBeGreaterThanOrEqual(2);
+    expect(res.vanishBlocks).toBeGreaterThanOrEqual(4);
+    expect(res.gravityZones).toBeGreaterThanOrEqual(1);
+    expect(res.realHitType).toBe('save');
+    expect(res.dodgeHit1Type).toBe('dodge_save');
+    expect(res.dodgeHit2Type).toBe('save');
+    expect(res.fakeHitType).toBe('fake_save');
+    expect(res.invHitType).toBe('invisible');
+    expect(res.cpAfterSkipAttempt).toBe(0);
+    expect(res.cpAfterFarShot).toBe(0);
+    expect(res.cpAfterNearShot).toBe(1);
+    expect(res.deathReason).toBe('');
+    expect(res.vyAfterDoubleJump).toBeGreaterThan(4.5);
+    expect(res.djUsed).toBe(true);
+  });
+
+  it('enforces AGENTS.md anti-flicker invariants: zero unsafe GLSL pow() NaN bombs, Bloom NaN firewall, and zero coplanar parkour floors/walls', () => {
+    // 1. Static GLSL shader audit across public/sandstorm/js/*.js: forbid pow() patterns that produce NaN on D3D11/WebGL2
+    const jsDir = path.join(SANDSTORM_DIR, 'js');
+    const jsFiles = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
+    const unsafePowPatterns: Array<{ name: string; re: RegExp }> = [
+      { name: 'pow(1.0 - max(dot(...), 0.0), ...)', re: /\bpow\s*\(\s*1\.0\s*-\s*max\s*\(\s*dot\s*\(/g },
+      { name: 'pow(max(0.0, ...), ...)', re: /\bpow\s*\(\s*max\s*\(\s*0\.0\s*,/g },
+      { name: 'pow(c, vec3(1.0 / 2.4)) without positive floor', re: /\bpow\s*\(\s*c\s*,\s*vec3\s*\(\s*1\.0\s*\/\s*2\.4\s*\)\s*\)/g },
+    ];
+    const violations: string[] = [];
+    for (const file of jsFiles) {
+      const src = fs.readFileSync(path.join(jsDir, file), 'utf8');
+      for (const pat of unsafePowPatterns) {
+        if (pat.re.test(src)) {
+          violations.push(`${file}: ${pat.name}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+
+    // 2. Verify GPU NaN/Inf firewall exists in LuminosityHighPassShader.js and FinalShader (main.js)
+    const highPassSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'lib', 'LuminosityHighPassShader.js'), 'utf8');
+    expect(highPassSrc).toContain('texel.r == texel.r');
+    const mainSrc = fs.readFileSync(path.join(jsDir, 'main.js'), 'utf8');
+    expect(mainSrc).toContain('sanitizeHDR');
+
+    // 3. Verify orbital & iwanna have zero overlapping/coplanar solid WorldBoxes (floor/wall Z-fighting guard)
+    //    and orbital_deck uses BackSide shadow casting to eliminate self-shadow floor striping
+    const geoRes = vm.runInContext(
+      `(() => {
+        const report = {};
+        for (const mapId of ['orbital', 'iwanna']) {
+          const w = new World();
+          const sc = new THREE.Scene();
+          MapGen.build(mapId, w, sc);
+          const coplanar = [];
+          for (let i = 0; i < w.boxes.length; i++) {
+            const a = w.boxes[i];
+            for (let j = i + 1; j < w.boxes.length; j++) {
+              const b = w.boxes[j];
+              const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+              const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+              const oz = Math.min(a.maxZ, b.maxZ) - Math.max(a.minZ, b.minZ);
+              const overlap3D = ox > 0.01 && oy > 0.01 && oz > 0.01;
+              const coplanarFloor = ox > 0.01 && oz > 0.01 && oy >= -0.01 && (Math.abs(a.maxY - b.maxY) < 0.015 || Math.abs(a.minY - b.minY) < 0.015);
+              if (overlap3D || coplanarFloor) {
+                coplanar.push({ i, j, a: [a.minX, a.minY, a.minZ, a.maxX, a.maxY, a.maxZ], b: [b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ] });
+              }
+            }
+          }
+          let deckShadowSide = null;
+          sc.traverse((o) => {
+            if (o.isMesh && o.name === 'batch_orbital_deck' && o.material) {
+              deckShadowSide = o.material.shadowSide;
+            }
+          });
+          report[mapId] = { coplanar, deckShadowSide };
+        }
+        return report;
+      })()`,
+      ctx,
+    ) as Record<string, { coplanar: unknown[]; deckShadowSide: number | null }>;
+
+    expect(geoRes.orbital.coplanar).toEqual([]);
+    expect(geoRes.iwanna.coplanar).toEqual([]);
+    expect(geoRes.orbital.deckShadowSide).toBe(1);
+    expect(geoRes.iwanna.deckShadowSide).toBe(1);
+  });
+
+  it('prevents fake-save auto-checkpointing, disables ghost runner, and verifies iwanna trap & spring efficacy', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const world = new World();
+        const scene = new THREE.Scene();
+        const map = MapGen.build('iwanna', world, scene);
+        const gStub = {
+          world, map, scene, time: 1, opts: { mode: 'parkour', map: 'iwanna', mutators: [] },
+          mode: null, actors: [],
+          emit() {}, emitSnd() {}, playAt() {}, noise() {}, center() {}, sound2d() {},
+        };
+        const a = new Actor(gStub, { name: 'Kid', team: 'CT', isPlayer: true });
+        gStub.player = a;
+        gStub.actors = [a];
+        const pk = Parkour.createMode(gStub);
+        gStub.mode = pk;
+        pk.setup();
+
+        // 1. Ghost runner permanently removed (no auto-running figure)
+        const ghostMeshNull = pk.ghostMesh === null;
+        const ghostInitOff = pk.ghostEnabled === false;
+        const ghostToggleRes = pk.toggleGhost();
+        const hudGhost = pk.getHudState();
+
+        // 2. Manual E save is disabled on iwanna
+        a.onGround = true;
+        const manualSaveAllowed = pk.savePoint();
+
+        // 3. Walk sequentially CP 0 -> CP 1 -> CP 2 -> Stage 2 fake-save hall without auto-saving!
+        a.pos.set(0, 0.6, 18.2);
+        pk.tick(1 / 60); // transitions ready -> running & marks _maxReachedCp = 1, MUST NOT save cpIndex
+        const cpWalk1 = pk.cpIndex;
+        pk.onSaveBlasterHit({ type: 'save', cpIndex: 1, pos: { x: -3.6, y: 1.95, z: 18.2 }, dist: 3.6 });
+        const cpShot1 = pk.cpIndex;
+
+        a.pos.set(0, 1.4, -2.2);
+        pk.tick(1 / 60);
+        pk.onSaveBlasterHit({ type: 'save', cpIndex: 2, pos: { x: 0, y: 2.75, z: -4.4 }, dist: 2.2 });
+        const cpShot2 = pk.cpIndex;
+
+        // Walk into Stage 2 fake-save hall -> MUST NOT advance cpIndex to 3!
+        a.pos.set(22.4, 2.6, -2.2);
+        pk.tick(1 / 60);
+        const cpWalkFakeHall = pk.cpIndex;
+
+        // Shooting real crystal CP 3 from inside fake-save hall MUST NOT save (off platform)
+        pk.onSaveBlasterHit({ type: 'save', cpIndex: 3, pos: { x: 23.6, y: 5.15, z: 5.4 }, dist: 7.8 });
+        const cpSnipeReal3FromHall = pk.cpIndex;
+
+        // Touch/shoot fake save crystal -> kills player & respawns back at CP 2 (NOT CP 3!)
+        pk.onSaveBlasterHit({ type: 'fake_save', cpIndex: 3, pos: { x: 25.6, y: 3.9, z: -2.2 }, dist: 3.2 });
+        const killedByFake = !!(pk.trollDeath && pk.trollDeath.active);
+        pk.teleportBack(true);
+        const respawnXAfterFake = Math.round(a.pos.x * 10) / 10;
+        const cpAfterFakeRespawn = pk.cpIndex;
+
+        // 4. Skipping hidden CP 3 crystal and physically reaching CP 4 MUST allow saving CP 4 (no soft-lock!)
+        a.pos.set(41.4, 3.6, -2.0);
+        pk.tick(1 / 60);
+        pk.onSaveBlasterHit({ type: 'save', cpIndex: 4, pos: { x: 42.8, y: 4.95, z: -2.0 }, dist: 1.4 });
+        const cpAfterSkip3To4 = pk.cpIndex;
+
+        // 5. Cross-platform snipe from CP 9 to CP 10 crystal (5.6m) MUST be rejected!
+        pk.cpIndex = 9;
+        pk._maxReachedCp = 9;
+        a.pos.set(1.2, 13.8, 19.0);
+        pk.onSaveBlasterHit({ type: 'save', cpIndex: 10, pos: { x: -4.6, y: 15.35, z: 17.4 }, dist: 5.6 });
+        const cpAfterCrossPlatSnipe = pk.cpIndex;
+
+        // 6. Walking into golden finish throne after reaching Stage 7 triggers victory without requiring iw_save_14
+        pk.cpIndex = 13;
+        pk._maxReachedCp = 13;
+        a.pos.set(-37.0, 18.6, -48.5);
+        pk.tick(1 / 60);
+        const stateAfterFinish = pk.state;
+
+        // 7. Trap & physics efficacy checks
+        // 7a. iw_spring_boost1 lands inside CP 10 (x: -9.5..-3.2, y = 14.0)
+        const sp = world.springTraps.find((s) => s.id === 'iw_spring_boost1');
+        let x = (sp.minX + sp.maxX) / 2, y = sp.maxY, z = (sp.minZ + sp.maxZ) / 2;
+        let vy = sp.impulse[1];
+        const vx = sp.impulse[0], dt = 0.005;
+        let springLandX = null;
+        for (let i = 0; i < 600; i++) {
+          const ny = y + vy * dt - 0.5 * PHYS.gravity * dt * dt;
+          x += vx * dt;
+          vy -= PHYS.gravity * dt;
+          if (vy < 0 && y >= 13.95 && ny <= 14.02 && x >= -9.5 && x <= -3.2) {
+            springLandX = x;
+            break;
+          }
+          y = ny;
+        }
+        // 7b. iw_wallspike_1 extends past bridge center z = -2.2
+        const ws = world.spikeTraps.find((s) => s.id === 'iw_wallspike_1');
+        const wsMaxZ = ws ? (ws.maxZ + ws.dir[2] * ws.rise) : -99;
+        // 7c. iw_phantom_1 sets needsUpdate (increments THREE.Material.version) on step & reset
+        const ph = world.fakeBlocks.find((f) => f.id === 'iw_phantom_1');
+        const vBeforeStep = ph && ph.paneMat ? ph.paneMat.version : 0;
+        world.updateTroll(1 / 60, 2, { x: 0, y: -0.2, z: 28.5 }, PHYS.hullHalf, PHYS.standH);
+        const phantomNeedsUpdateOnStep = !!(ph && ph.paneMat && ph.paneMat.transparent === true && ph.paneMat.version > vBeforeStep);
+        const vBeforeReset = ph && ph.paneMat ? ph.paneMat.version : 0;
+        // 7d. resetTroll restores broken crumble tiles
+        const ct = world.crumbleTiles[0];
+        if (ct) { ct.state = 'broken'; ct.broken = true; ct.box.disabled = true; }
+        world.resetTroll(true, 2);
+        const crumbleRestored = !!(ct && ct.state === 'intact' && !ct.box.disabled);
+        const phantomNeedsUpdateOnReset = !!(ph && ph.paneMat && ph.paneMat.transparent === false && ph.paneMat.version > vBeforeReset);
+        // 7e. Zero projectiles clip straight through crushers
+        let projCrusherClip = false;
+        for (const tp of world.trollProjectiles) {
+          if (!tp.hasTrigger) continue;
+          const endY = tp.startPos[1] + (tp.vel[1] / (tp.speed || 1)) * tp.maxDist;
+          for (const cr of world.crushers) {
+            if (tp.startPos[0] >= cr.minX && tp.startPos[0] <= cr.maxX && tp.startPos[2] >= cr.minZ && tp.startPos[2] <= cr.maxZ) {
+              if (tp.startPos[1] > cr.baseMaxY && endY < cr.baseMinY) projCrusherClip = true;
+            }
+          }
+        }
+
+        if (pk.dispose) pk.dispose();
+        return {
+          ghostMeshNull, ghostInitOff, ghostToggleRes,
+          hudHasGhost: hudGhost.hasGhost, hudGhostEnabled: hudGhost.ghostEnabled,
+          manualSaveAllowed, cpWalk1, cpShot1, cpShot2, cpWalkFakeHall,
+          cpSnipeReal3FromHall, killedByFake, respawnXAfterFake, cpAfterFakeRespawn,
+          cpAfterSkip3To4, cpAfterCrossPlatSnipe, stateAfterFinish,
+          springLandX, wsMaxZ, phantomNeedsUpdateOnStep, phantomNeedsUpdateOnReset,
+          crumbleRestored, projCrusherClip,
+        };
+      })()`,
+      ctx,
+    ) as {
+      ghostMeshNull: boolean;
+      ghostInitOff: boolean;
+      ghostToggleRes: boolean;
+      hudHasGhost: boolean;
+      hudGhostEnabled: boolean;
+      manualSaveAllowed: boolean;
+      cpWalk1: number;
+      cpShot1: number;
+      cpShot2: number;
+      cpWalkFakeHall: number;
+      cpSnipeReal3FromHall: number;
+      killedByFake: boolean;
+      respawnXAfterFake: number;
+      cpAfterFakeRespawn: number;
+      cpAfterSkip3To4: number;
+      cpAfterCrossPlatSnipe: number;
+      stateAfterFinish: string;
+      springLandX: number | null;
+      wsMaxZ: number;
+      phantomNeedsUpdateOnStep: boolean;
+      phantomNeedsUpdateOnReset: boolean;
+      crumbleRestored: boolean;
+      projCrusherClip: boolean;
+    };
+
+    expect(res.ghostMeshNull).toBe(true);
+    expect(res.ghostInitOff).toBe(true);
+    expect(res.ghostToggleRes).toBe(false);
+    expect(res.hudHasGhost).toBe(false);
+    expect(res.hudGhostEnabled).toBe(false);
+    expect(res.manualSaveAllowed).toBe(false);
+    expect(res.cpWalk1).toBe(0);
+    expect(res.cpShot1).toBe(1);
+    expect(res.cpShot2).toBe(2);
+    expect(res.cpWalkFakeHall).toBe(2);
+    expect(res.cpSnipeReal3FromHall).toBe(2);
+    expect(res.killedByFake).toBe(true);
+    expect(res.cpAfterFakeRespawn).toBe(2);
+    expect(res.respawnXAfterFake).toBe(0);
+    expect(res.cpAfterSkip3To4).toBe(4);
+    expect(res.cpAfterCrossPlatSnipe).toBe(9);
+    expect(res.stateAfterFinish).toBe('finished');
+    expect(res.springLandX).not.toBeNull();
+    expect(res.springLandX as number).toBeGreaterThan(-9.0);
+    expect(res.springLandX as number).toBeLessThan(-3.5);
+    expect(res.wsMaxZ).toBeGreaterThan(-2.0);
+    expect(res.phantomNeedsUpdateOnStep).toBe(true);
+    expect(res.phantomNeedsUpdateOnReset).toBe(true);
+    expect(res.crumbleRestored).toBe(true);
+    expect(res.projCrusherClip).toBe(false);
+  });
+
+  it('delivers realistic melee audio, slash decals, 1P/3P knife choreography, hitstop/bounce, and input buffering', () => {
+    const res = vm.runInContext(
+      `(() => {
+        // 1) Synthesize melee SFX and verify click-free buffers
+        Sound.init();
+        const ac = Sound.ctx;
+        if (ac) { ac.state = 'running'; ac.currentTime = 10.0; }
+        const meleeSfx = ['knife_deploy', 'knife_swing', 'knife_heavy_swing', 'knife_wall', 'knife_wall_metal', 'knife_wall_wood', 'knife_flesh', 'knife_stab_flesh'];
+        const sfxOk = {};
+        for (const name of meleeSfx) {
+          const ok = Sound.has(name);
+          if (ac) ac.currentTime += 0.25;
+          const src = Sound.play(name, { vol: 0.5 });
+          const buf = src && src.buffer ? src.buffer : null;
+          const ch = buf && buf.getChannelData ? buf.getChannelData(0) : null;
+          const len = ch ? ch.length : 0;
+          const startAmp = len ? Math.abs(ch[0]) : 1;
+          const endAmp = len ? Math.abs(ch[len - 1]) : 1;
+          let finite = len > 0;
+          if (ch) {
+            for (let i = 0; i < len; i += 17) {
+              if (!Number.isFinite(ch[i])) { finite = false; break; }
+            }
+          }
+          sfxOk[name] = ok && finite && startAmp < 0.02 && endAmp < 0.01;
+        }
+
+        // 2) Verify procedural slashMark & slashArc textures + Effects.knifeImpact / knifeBlood
+        const prevSprites = Tex.sprites;
+        Tex.sprites = null;
+        const genSprites = Tex.makeSprites ? Tex.makeSprites() : (Tex.sprites || {});
+        const hasSlashMark = !!(genSprites && genSprites.slashMark);
+        const hasSlashArc = !!(genSprites && genSprites.slashArc);
+        Tex.sprites = Object.assign({}, prevSprites, genSprites);
+
+        const fxScene = new THREE.Scene();
+        const fxWorld = new World();
+        fxWorld.add(-4, -1, -4, 4, 0, 4, 'concrete');
+        fxWorld.add(-2, 0, -3, 2, 3, -2.6, 'metal');
+        fxWorld.build();
+        Effects.init(fxScene, fxWorld);
+        Effects.knifeImpact(new THREE.Vector3(0, 1.5, -2.5), new THREE.Vector3(0, 0, 1), 'metal', new THREE.Vector3(0, 0, -1), true, -0.56, false);
+        Effects.knifeImpact(new THREE.Vector3(0, 1.5, -2.5), new THREE.Vector3(0, 0, 1), 'crate', new THREE.Vector3(0, 0, -1), false, 0.56, false);
+        Effects.knifeBlood(new THREE.Vector3(0, 1.4, -1.8), new THREE.Vector3(0, 0, -1), true, true);
+        Effects.clearAll();
+
+        // 3) Exercise ViewModel across all 7 melee weapons (draw, slash, stab, hitstop, wall bounce, slashArc bloom ceiling)
+        const vmInst = new ViewModel();
+        const camQ = new THREE.Quaternion();
+        const meleeIds = ['knife', 'butterfly', 'karambit', 'm9', 'katana', 'tomahawk', 'zombie_claws'];
+        let allMoved = true;
+        let slashArcShown = false;
+        let arcMaxColor = 0;
+        let bflyMoved = false;
+        let kbMoved = false;
+        let hitstopTriggered = false;
+        let bounceTriggered = false;
+
+        for (const kid of meleeIds) {
+          const fakeActor = {
+            team: 'CT',
+            alive: true,
+            isPlayer: true,
+            onGround: true,
+            vel: new THREE.Vector3(),
+            yaw: 0,
+            duckAmt: 0,
+            slideAmt: 0,
+            sprinting: false,
+            sliding: false,
+            scoped: 0,
+            adsAmount: 0,
+            recoilIdx: 0,
+            hspeed: () => 0,
+            weapon: { id: kid, mag: 0 },
+            def: WEAPONS[kid],
+            events: [{ t: 'draw', id: kid }],
+          };
+          vmInst.update(0.016, fakeActor, camQ, 0, 0, 1);
+          const restPos = vmInst.cur.group.position.clone();
+          const restRot = vmInst.cur.group.rotation.clone();
+
+          // Light slash
+          fakeActor.events.push({ t: 'slash', n: 0, id: kid });
+          let maxDelta = 0;
+          for (let step = 0; step < 12; step++) {
+            vmInst.update(0.025, fakeActor, camQ, 0, 0, 1);
+            const dp = vmInst.cur.group.position.distanceTo(restPos);
+            const dr = Math.abs(vmInst.cur.group.rotation.x - restRot.x) + Math.abs(vmInst.cur.group.rotation.y - restRot.y);
+            const clawD = vmInst.cur.clawsR ? vmInst.cur.clawsR.position.distanceTo(vmInst.cur.clawsRBase) : 0;
+            maxDelta = Math.max(maxDelta, dp + dr + clawD);
+            if (vmInst.slashArc && vmInst.slashArc.visible) {
+              slashArcShown = true;
+              const col = vmInst.slashArcMat.color;
+              arcMaxColor = Math.max(arcMaxColor, col.r, col.g, col.b);
+            }
+            if (kid === 'butterfly' && vmInst.cur.bfly && Math.abs(vmInst.cur.bfly.bite.rotation.x) > 0.05) bflyMoved = true;
+            if (kid === 'karambit' && vmInst.cur.karambit && Math.abs(vmInst.cur.karambit.rotation.x) > 0.05) kbMoved = true;
+          }
+          if (!(maxDelta > 0.05)) allMoved = false;
+
+          // Heavy stab + hitstop/bounce feedback
+          fakeActor.events.push({ t: 'stab', n: 1, id: kid });
+          vmInst.update(0.18, fakeActor, camQ, 0, 0, 1);
+          fakeActor.events.push({ t: 'knife_hit', kind: kid === 'knife' ? 'metal' : 'backstab', heavy: true, dir: 1 });
+          vmInst.update(0.016, fakeActor, camQ, 0, 0, 1);
+          if (vmInst.knifeHitstop > 0) hitstopTriggered = true;
+          if (kid === 'knife' && vmInst.knifeBounce > 0.2) bounceTriggered = true;
+        }
+
+        // 4) Third-person Humanoid melee choreography & clean restore
+        const hum = new Models.Humanoid('CT');
+        hum.setWeapon('katana', 'default', 0);
+        const baseMount = hum.gunMount.position.clone();
+        hum.update(0.016, { speed: 0, crouch: 0, pitch: 0, reloading: false, meleeT: 0.30, meleeType: 'slash', meleeSide: 1, meleeId: 'katana' });
+        const swungDist = hum.gunMount.position.distanceTo(baseMount);
+        const swungSpine = Math.abs(hum.spine.rotation.y);
+        hum.update(0.016, { speed: 0, crouch: 0, pitch: 0, reloading: false, meleeT: 0, meleeType: 'slash', meleeSide: 1, meleeId: 'katana' });
+        const restoredDist = hum.gunMount.position.distanceTo(baseMount);
+
+        // 5) Actor melee input buffering + Game.knifeHit wall & flesh feedback events
+        const eng = {
+          scene: new THREE.Scene(),
+          camera: new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 200),
+          vm: { setTeam() {}, update() {}, root: { visible: true }, setFov() {}, setWeapon() {} },
+          world: new World(),
+          map: null,
+          nav: null,
+          sunDir: new THREE.Vector3(0.4, 0.8, 0.4).normalize(),
+          quitToMenu() {},
+        };
+        eng.map = MapGen.build('dust', eng.world, eng.scene);
+        eng.nav = new NavGrid(eng.world);
+        eng.nav.build([...eng.map.spawns.T, ...eng.map.spawns.CT]);
+        Effects.init(eng.scene, eng.world);
+        const g = new Game(eng, { mode: 'tdm', size: 2, diff: 'normal', team: 'CT', map: 'dust' });
+        const P = g.player;
+        P.switchTo('knife', true);
+        P.events.length = 0;
+        P.nextFire = g.time + 0.05;
+        P.cmd.attackPressed = true;
+        P.updateKnife(false);
+        const bufferedBeforeReady = P._knifeBuf === 1 && P.events.length === 0;
+        P.cmd.attackPressed = false;
+        g.time += 0.06;
+        P.updateKnife(false);
+        const firedFromBuffer = P.events.some((e) => e.t === 'slash') && P.meleeAnimT > 0;
+
+        // Place an enemy directly in front of player and run knifeHit
+        const enemy = g.actors.find((a) => a !== P && a.team !== P.team);
+        enemy.pos.set(P.pos.x, P.pos.y, P.pos.z - 1.1);
+        enemy.prevPos.copy(enemy.pos);
+        enemy.renderPos.copy(enemy.pos);
+        enemy.spawnProtect = 0;
+        P.yaw = 0; P.pitch = 0;
+        if (enemy.model) {
+          enemy.model.root.position.copy(enemy.pos);
+          enemy.model.root.rotation.y = enemy.yaw;
+          enemy.model.update(0.016, { speed: 0, crouch: 0, pitch: 0, reloading: false });
+          enemy.model.root.updateMatrixWorld(true);
+        }
+        P.events.length = 0;
+        g.shotFov = 0;
+        g.knifeHit(P, true, false);
+        const fleshEv = P.events.find((e) => e.t === 'knife_hit');
+        const fovKicked = g.shotFov < -0.5;
+        g.dispose();
+
+        return {
+          sfxAllOk: Object.values(sfxOk).every(Boolean),
+          hasSlashMark,
+          hasSlashArc,
+          allMoved,
+          slashArcShown,
+          arcMaxColor,
+          bflyMoved,
+          kbMoved,
+          hitstopTriggered,
+          bounceTriggered,
+          swungDist,
+          swungSpine,
+          restoredDist,
+          bufferedBeforeReady,
+          firedFromBuffer,
+          fleshHitKind: fleshEv ? fleshEv.kind : null,
+          fovKicked,
+        };
+      })()`,
+      ctx,
+    ) as {
+      sfxAllOk: boolean;
+      hasSlashMark: boolean;
+      hasSlashArc: boolean;
+      allMoved: boolean;
+      slashArcShown: boolean;
+      arcMaxColor: number;
+      bflyMoved: boolean;
+      kbMoved: boolean;
+      hitstopTriggered: boolean;
+      bounceTriggered: boolean;
+      swungDist: number;
+      swungSpine: number;
+      restoredDist: number;
+      bufferedBeforeReady: boolean;
+      firedFromBuffer: boolean;
+      fleshHitKind: string | null;
+      fovKicked: boolean;
+    };
+
+    expect(res.sfxAllOk).toBe(true);
+    expect(res.hasSlashMark).toBe(true);
+    expect(res.hasSlashArc).toBe(true);
+    expect(res.allMoved).toBe(true);
+    expect(res.slashArcShown).toBe(true);
+    expect(res.arcMaxColor).toBeLessThan(1.38);
+    expect(res.bflyMoved).toBe(true);
+    expect(res.kbMoved).toBe(true);
+    expect(res.hitstopTriggered).toBe(true);
+    expect(res.bounceTriggered).toBe(true);
+    expect(res.swungDist).toBeGreaterThan(0.1);
+    expect(res.swungSpine).toBeGreaterThan(0.05);
+    expect(res.restoredDist).toBeLessThan(0.001);
+    expect(res.bufferedBeforeReady).toBe(true);
+    expect(res.firedFromBuffer).toBe(true);
+    expect(res.fleshHitKind === 'flesh' || res.fleshHitKind === 'backstab').toBe(true);
+    expect(res.fovKicked).toBe(true);
+  }, 20_000);
+
+  it('prevents overly fast matches via bot-vs-bot pacing moderation and mode pacing guards', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const sharedScene = new THREE.Scene();
+        const sharedWorld = new World();
+        const sharedMap = MapGen.build('dust', sharedWorld, sharedScene);
+        const sharedNav = new NavGrid(sharedWorld);
+        sharedNav.build([...sharedMap.spawns.T, ...sharedMap.spawns.CT]);
+        Effects.init(sharedScene, sharedWorld);
+        const makeEng = () => ({
+          scene: sharedScene,
+          camera: new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 200),
+          vm: { setTeam() {}, update() {}, root: { visible: true }, setFov() {}, setWeapon() {} },
+          world: sharedWorld,
+          map: sharedMap,
+          nav: sharedNav,
+          sunDir: new THREE.Vector3(0.4, 0.8, 0.4).normalize(),
+          quitToMenu() {},
+        });
+
+        // 1) Dynamic TDM / FFA / KnifeArena limits & ModeMirror parity
+        const tdm5 = new ModeTDM({ opts: { size: 5 } });
+        const tdm3 = new ModeTDM({ opts: { size: 3 } });
+        const tdm2 = new ModeTDM({ opts: { size: 2 } });
+        const ffa = new ModeFFA({ opts: { size: 5 } });
+        const ka5 = FunModes.createKnifeArenaMode({ opts: { size: 5 } });
+        const ka4 = FunModes.createKnifeArenaMode({ opts: { size: 4 } });
+        const ka2 = FunModes.createKnifeArenaMode({ opts: { size: 2 } });
+        const mirrorTdm5 = new ModeMirror({ opts: { size: 5 } }, 'tdm');
+        const mirrorFfa = new ModeMirror({ opts: { size: 5 } }, 'ffa');
+        const mirrorKa5 = new ModeMirror({ opts: { size: 5 } }, 'knife_arena');
+
+        // 2) BotBrain bot-vs-bot moderation leaves human-target reaction intact
+        const eng = makeEng();
+        const gComp = new Game(eng, { mode: 'comp', size: 5, diff: 'normal', team: 'CT', map: 'dust' });
+        const tBots = gComp.actors.filter((a) => a.isBot && a.team === 'T');
+        const ctBot = gComp.actors.find((a) => a.isBot && a.team === 'CT');
+        const human = gComp.player;
+        const sampleBot = tBots[0];
+        let botReactSum = 0, humanReactSum = 0;
+        for (let i = 0; i < 40; i++) {
+          sampleBot.brain.acquire(ctBot);
+          botReactSum += sampleBot.brain.acquireT - gComp.time;
+          sampleBot.brain.acquire(human);
+          humanReactSum += sampleBot.brain.acquireT - gComp.time;
+        }
+        const botVsBotSlower = (botReactSum / 40) - (humanReactSum / 40);
+
+        // 3) ModeComp T bot task splitting + staggered delays + rear-wave C4 carrier
+        const c4Bot = tBots.find((a) => a.inv.c4);
+        const grps = new Set(tBots.map((a) => a.brain && a.brain.task && a.brain.task.grp));
+        const maxDelay = Math.max(...tBots.map((a) => (a.brain && a.brain.task && a.brain.task.delay) || 0));
+        const c4Delay = c4Bot && c4Bot.brain && c4Bot.brain.task ? c4Bot.brain.task.delay : 99;
+        gComp.dispose();
+
+        // 4) ModeArmsRace: bot-vs-bot HS advances 1 progress, human HS advances full tier
+        const engAR = makeEng();
+        const gAR = new Game(engAR, { mode: 'armsrace', size: 3, diff: 'normal', team: 'CT', map: 'dust' });
+        const arPlayer = gAR.player;
+        const arCtBot = gAR.actors.find((a) => a.isBot && a.team === 'CT');
+        const arTBot = gAR.actors.find((a) => a.isBot && a.team === 'T');
+        arCtBot.arLevel = 0; arCtBot.arProgress = 0;
+        gAR.mode.onKill(arTBot, arCtBot, true, false);
+        const botHsLvl = arCtBot.arLevel;
+        const botHsProg = arCtBot.arProgress;
+        const botRespawnDur = arTBot.respawnAt - gAR.time;
+
+        arPlayer.arLevel = 0; arPlayer.arProgress = 0;
+        gAR.mode.onKill(arTBot, arPlayer, true, false);
+        const playerHsLvl = arPlayer.arLevel;
+        gAR.dispose();
+
+        // 5) ModeZombie: toWin === 4, awakening grace, and early sole-mother stray-HS protection
+        const engZ = makeEng();
+        const gZ = new Game(engZ, { mode: 'zombie', size: 3, diff: 'normal', team: 'CT', map: 'dust' });
+        const zToWin = gZ.mode.toWin;
+        gZ.mode._beginInfection();
+        const mothers = gZ.actors.filter((a) => a.isZombie);
+        const hasAwakenGrace = mothers.length > 0 && mothers.every((z) => (z.nextFire - gZ.time) >= 1.4);
+        const soleMother = mothers[0];
+        const humanKiller = gZ.actors.find((a) => !a.isZombie);
+        // Simulate stray gun headshot within opening 25s
+        gZ.mode.onKill(soleMother, humanKiller, true, false);
+        const soleMotherSurvivedEarlyHs = !soleMother.permaDead && soleMother.respawnAt > gZ.time;
+        // Melee kill STILL permanently purifies even early
+        gZ.mode.onKill(soleMother, humanKiller, false, true);
+        const meleeStillPurifies = !!soleMother.permaDead;
+        gZ.dispose();
+
+        return {
+          tdmLimits: [tdm5.limit, tdm3.limit, tdm2.limit],
+          ffaLimit: ffa.limit,
+          kaLimits: [ka5.limit, ka4.limit, ka2.limit],
+          mirrorMatches: mirrorTdm5.limit === tdm5.limit && mirrorFfa.limit === ffa.limit && mirrorKa5.limit === ka5.limit,
+          botVsBotSlower,
+          compSplitRoutes: grps.size >= 2,
+          compMaxDelay: maxDelay,
+          compC4Delay: c4Delay,
+          botHsLvl,
+          botHsProg,
+          botRespawnDur,
+          playerHsLvl,
+          zToWin,
+          hasAwakenGrace,
+          soleMotherSurvivedEarlyHs,
+          meleeStillPurifies,
+        };
+      })()`,
+      ctx,
+    ) as {
+      tdmLimits: number[];
+      ffaLimit: number;
+      kaLimits: number[];
+      mirrorMatches: boolean;
+      botVsBotSlower: number;
+      compSplitRoutes: boolean;
+      compMaxDelay: number;
+      compC4Delay: number;
+      botHsLvl: number;
+      botHsProg: number;
+      botRespawnDur: number;
+      playerHsLvl: number;
+      zToWin: number;
+      hasAwakenGrace: boolean;
+      soleMotherSurvivedEarlyHs: boolean;
+      meleeStillPurifies: boolean;
+    };
+
+    expect(res.tdmLimits).toEqual([80, 60, 50]);
+    expect(res.ffaLimit).toBe(40);
+    expect(res.kaLimits).toEqual([60, 50, 40]);
+    expect(res.mirrorMatches).toBe(true);
+    expect(res.botVsBotSlower).toBeGreaterThan(0.12);
+    expect(res.compSplitRoutes).toBe(true);
+    expect(res.compMaxDelay).toBeGreaterThanOrEqual(2.4);
+    expect(res.compC4Delay).toBeGreaterThanOrEqual(2.4);
+    expect(res.botHsLvl).toBe(0);
+    expect(res.botHsProg).toBe(1);
+    expect(res.botRespawnDur).toBeCloseTo(3.0, 2);
+    expect(res.playerHsLvl).toBe(1);
+    expect(res.zToWin).toBe(4);
+    expect(res.hasAwakenGrace).toBe(true);
+    expect(res.soleMotherSurvivedEarlyHs).toBe(true);
+    expect(res.meleeStillPurifies).toBe(true);
+  }, 20_000);
 });
 
 describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
@@ -1411,16 +2762,65 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     expect(top.kbLockCalls.length).toBeGreaterThanOrEqual(1);
     expect(top.getKbUnlockCount()).toBe(1);
 
-    // Embedded iframe context: fullscreen() still notifies parent BEFORE requestFullscreen and skips iframe navigator.keyboard.lock
+    // Embedded iframe context: notifies parent with v5 sandstorm:kblock + sandstorm:fullscreen
     const frame = createCoreInputHarness({ inIframe: true });
     vm.runInContext('Settings.data.kbLock = true; Input.lock();', frame.ctx);
 
     const postIdx = frame.opLog.indexOf('parent.postMessage:sandstorm:kblock');
+    const fsPostIdx = frame.opLog.indexOf('parent.postMessage:sandstorm:fullscreen');
     const fsIdx = frame.opLog.indexOf('documentElement.requestFullscreen');
     expect(postIdx).toBeGreaterThan(-1);
+    expect(fsPostIdx).toBeGreaterThan(-1);
     expect(fsIdx).toBeGreaterThan(postIdx);
     expect(frame.kbLockCalls).toHaveLength(0);
-    expect(frame.parentMessages[0]?.msg).toEqual({ type: 'sandstorm:kblock', enabled: true });
+    expect(frame.parentMessages[0]?.msg).toMatchObject({
+      type: 'sandstorm:kblock',
+      lock: true,
+      enabled: true,
+    });
+    expect(frame.parentMessages[1]?.msg).toMatchObject({
+      type: 'sandstorm:fullscreen',
+      active: true,
+      kbLock: true,
+    });
+
+    // _fsTransitionUntil 650ms debounce shield suppresses false pointerlockchange pause while explicit Escape still triggers onUnlock
+    const shield = createCoreInputHarness({ inIframe: true });
+    vm.runInContext(
+      `(() => {
+        globalThis.__shieldStats = { normalUnlocks: 0, fsShieldUnlocks: 0, lastExplicitEsc: false };
+        Engine.game = { over: false };
+        Engine.paused = false;
+        Input.onUnlock = (info) => {
+          globalThis.__shieldStats.normalUnlocks++;
+          globalThis.__shieldStats.lastExplicitEsc = !!(info && info.explicitEsc);
+        };
+        Input.onFsTransitionUnlock = () => { globalThis.__shieldStats.fsShieldUnlocks++; };
+        Input.locked = true;
+        Input.markFsTransition(650);
+      })()`,
+      shield.ctx,
+    );
+    shield.doc.pointerLockElement = null;
+    shield.dispatch('document', 'pointerlockchange');
+    const afterShield = vm.runInContext(
+      '({ ...globalThis.__shieldStats, fsUntil: Input._fsTransitionUntil })',
+      shield.ctx,
+    ) as { normalUnlocks: number; fsShieldUnlocks: number; lastExplicitEsc: boolean; fsUntil: number };
+    expect(afterShield.normalUnlocks).toBe(0);
+    expect(afterShield.fsShieldUnlocks).toBe(1);
+    expect(afterShield.fsUntil).toBeGreaterThan(10_000);
+
+    // Explicit Escape during fs transition MUST still reach onUnlock({ explicitEsc: true })
+    vm.runInContext('Input.locked = true; Input._explicitEscT = performance.now();', shield.ctx);
+    shield.doc.pointerLockElement = null;
+    shield.dispatch('document', 'pointerlockchange');
+    const afterEsc = vm.runInContext('globalThis.__shieldStats', shield.ctx) as {
+      normalUnlocks: number;
+      lastExplicitEsc: boolean;
+    };
+    expect(afterEsc.normalUnlocks).toBe(1);
+    expect(afterEsc.lastExplicitEsc).toBe(true);
 
     // Fine-pointer desktop NotAllowedError goes to onLockCooldown (prompt click-to-lock), whereas coarse/unsupported goes to onLockFail
     const errHarness = createCoreInputHarness({ inIframe: true });
@@ -1451,5 +2851,23 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
 
     expect(errRes.desktopNotAllowedCooldown).toBe('NotAllowedError');
     expect(errRes.coarseUnsupportedFail).toBe('NotSupportedError');
+
+    // Bug #19 regression: Input.isFullscreen() must NOT falsely return true when viewport == screen size while fullscreenElement is null
+    const fsHarness = createCoreInputHarness({ inIframe: false });
+    const fsRes = vm.runInContext(
+      `(() => {
+        window.screen = { width: 1366, height: 768 };
+        window.innerWidth = 1366;
+        window.innerHeight = 768;
+        const whenNotFs = Input.isFullscreen();
+        Input._hostFullscreen = true;
+        const whenHostFs = Input.isFullscreen();
+        Input._hostFullscreen = false;
+        return { whenNotFs, whenHostFs };
+      })()`,
+      fsHarness.ctx,
+    ) as { whenNotFs: boolean; whenHostFs: boolean };
+    expect(fsRes.whenNotFs).toBe(false);
+    expect(fsRes.whenHostFs).toBe(true);
   });
 });

@@ -94,6 +94,20 @@ npm run dev
 
 默认监听 `http://127.0.0.1:5173`，Vite 通过 `@cloudflare/vite-plugin` 在本地自动模拟 D1、R2 与 Durable Objects。首次启动后可使用 `.dev.vars` 中的 `SETUP_TOKEN` 访问 `/__setup?token=...` 完成本地管理员初始化。
 
+### 2.5 一键启动本地生产预览与上线前审核
+
+如需在部署至 Cloudflare 前，于本地按**真实生产构建产物**（`dist/client` + `dist/lvtushouji_site_local` Worker + 沙暴行动打包文件 + 完整安全响应头 + 本地模拟 D1/R2/DO）进行一键审核，可直接运行：
+
+```bash
+# 一键检查环境、增量构建生产产物、启动 127.0.0.1:4173 预览、执行全路由与安全头巡检并打开浏览器
+npm run review:local
+
+# 在 Windows 桌面生成 / 刷新「旅途手记 · 本地审核启动.lnk」快捷方式
+npm run shortcut:desktop
+```
+
+控制台启动后支持单键操作：`[B]` 打开首页、`[A]` 打开整理台、 `[S]` 打开沙暴行动、`[R]` 强制重建并重启、`[D]` 切换预览/热更新模式、`[C]` 运行 `typecheck` + `test:unit` + `verify-suite.mjs` 全量门禁、`[Q]` 停止服务并退出。
+
 ### 3. 质量检查与测试
 
 ```bash

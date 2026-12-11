@@ -9,26 +9,35 @@ import {
   RefreshCw,
   RotateCcw,
   Shield,
+  Sparkles,
   Target,
+  Timer,
   Trophy,
   UserCheck,
 } from 'lucide-react';
+import {
+  SANDSTORM_CHARMS,
+  SANDSTORM_HONORS,
+  SANDSTORM_SKINS,
+  formatSandstormMapName,
+  formatSandstormModeName,
+  formatSandstormWeaponName,
+} from '../../../shared/sandstorm-catalog';
 import {
   AVATAR_PRESET_META,
   SANDSTORM_MEDALS,
   type AvatarPresetId,
 } from '../../../shared/sandstorm-ranks';
 import type {
-  ArenaGameMode,
-  ArenaMapId,
   ArenaMatchRecord,
   SandstormCareerStats,
   SandstormLeaderboardEntry,
   SandstormLeaderboardResponse,
   SandstormMatchHistoryResponse,
   SandstormMatchParticipantRecord,
+  SandstormParkourScoreEntry,
 } from '../../../shared/types';
-import { apiJson } from '../../lib/api';
+import { apiJson, fetchSandstormParkourLeaderboard } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
 import { useRouter } from '../../lib/router';
 
@@ -36,60 +45,19 @@ const CAREER_STORAGE_KEY = 'sandstorm_career_v1';
 const SETTINGS_STORAGE_KEY = 'sandstorm_fps_settings_v1';
 
 type WallTab = 'profile' | 'leaderboard' | 'history';
-type LeaderboardBoard = 'online' | 'total';
+type LeaderboardBoard = 'online' | 'total' | 'parkour';
 type LeaderboardSort = 'rating' | 'xp' | 'kills' | 'kd' | 'winrate' | 'mvps';
 type HistorySource = 'all' | 'online' | 'solo';
 
-const MAP_LABELS: Record<ArenaMapId, string> = {
-  dust: '炽沙小镇',
-  frost: '极地科研站',
-  harbor: '黄昏货运港',
-  mars: '赤岩前哨',
-  ship: '运输船',
-};
-
-const MODE_LABELS: Record<ArenaGameMode, string> = {
-  elimination: '5v5 爆破',
-  wingman: '2v2 搭档',
-  deathmatch: '团队死斗',
-  ffa: '自由混战',
-  armsrace: '军备竞赛',
-  retake: '残局回防',
-};
-
-const WEAPON_LABELS: Record<string, string> = {
-  ak47: 'AK-47',
-  m4a4: 'M4A4',
-  m4a1s: 'M4A1-S',
-  galil: 'Galil AR',
-  famas: 'FAMAS',
-  aug: 'AUG',
-  sg553: 'SG 553',
-  awp: 'AWP',
-  ssg08: 'SSG 08 鸟狙',
-  p90: 'P90',
-  mp9: 'MP9',
-  nova: 'Nova 霰弹枪',
-  xm1014: 'XM1014',
-  deagle: '沙漠之鹰',
-  usp: 'USP-S',
-  p250: 'P250',
-  glock: 'Glock-18',
-  zeus: 'Zeus x27',
-  knife: '匕首',
-  butterfly: '蝴蝶刀',
-  karambit: '爪子刀',
-  he: '高爆手雷',
-  flash: '闪光弹',
-  smoke: '烟雾弹',
-  molotov: '燃烧弹',
-  decoy: '诱饵弹',
-  c4: 'C4 炸弹',
-};
-
-function formatWeaponName(id: string): string {
-  const key = id.trim().toLowerCase();
-  return WEAPON_LABELS[key] ?? id.toUpperCase();
+function formatParkourTime(ms: number | undefined | null): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '—';
+  const totalSec = ms / 1000;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins > 0) {
+    return `${String(mins).padStart(2, '0')}:${secs.toFixed(3).padStart(6, '0')}`;
+  }
+  return `${secs.toFixed(3)}s`;
 }
 
 function readLocalCareer(): SandstormCareerStats | null {
@@ -227,6 +195,8 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
   const [boardTrack, setBoardTrack] = useState<LeaderboardBoard>('online');
   const [boardSort, setBoardSort] = useState<LeaderboardSort>('rating');
   const [boardEntries, setBoardEntries] = useState<SandstormLeaderboardEntry[]>([]);
+  const [parkourMap, setParkourMap] = useState<'orbital' | 'iwanna'>('orbital');
+  const [parkourEntries, setParkourEntries] = useState<SandstormParkourScoreEntry[]>([]);
   const [boardLoading, setBoardLoading] = useState(false);
   const [boardError, setBoardError] = useState<string | null>(null);
 
@@ -265,7 +235,7 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
     );
     if (entries.length === 0) return '—';
     entries.sort((a, b) => b[1] - a[1]);
-    return formatWeaponName(entries[0]![0]);
+    return formatSandstormWeaponName(entries[0]![0]);
   }, [effectiveCareer, user, sandstormProfile]);
 
   const mapSummary = useMemo(() => {
@@ -274,7 +244,7 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
       .filter(([, s]) => s && s.played > 0)
       .map(([id, s]) => ({
         id,
-        label: MAP_LABELS[id as ArenaMapId] ?? id,
+        label: formatSandstormMapName(id),
         played: s.played,
         wins: s.wins,
         winRate: Math.round((s.wins / Math.max(1, s.played)) * 100),
@@ -298,17 +268,26 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
     setBoardLoading(true);
     setBoardError(null);
     try {
-      const params = new URLSearchParams({ board: boardTrack, sort: boardSort });
-      const res = await apiJson<SandstormLeaderboardResponse>(
-        `/api/sandstorm/leaderboard?${params.toString()}`,
-      );
-      setBoardEntries(Array.isArray(res.entries) ? res.entries : []);
+      if (boardTrack === 'parkour') {
+        const res = await fetchSandstormParkourLeaderboard({
+          map: parkourMap,
+          track: 'hardcore',
+          limit: 20,
+        });
+        setParkourEntries(Array.isArray(res.entries) ? res.entries : []);
+      } else {
+        const params = new URLSearchParams({ board: boardTrack, sort: boardSort });
+        const res = await apiJson<SandstormLeaderboardResponse>(
+          `/api/sandstorm/leaderboard?${params.toString()}`,
+        );
+        setBoardEntries(Array.isArray(res.entries) ? res.entries : []);
+      }
     } catch (err) {
       setBoardError(err instanceof Error ? err.message : '加载全服排行榜失败');
     } finally {
       setBoardLoading(false);
     }
-  }, [boardTrack, boardSort]);
+  }, [boardTrack, boardSort, parkourMap]);
 
   useEffect(() => {
     if (activeTab === 'leaderboard') {
@@ -385,6 +364,15 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
     () => new Set(sandstormProfile?.medals ?? []),
     [sandstormProfile?.medals],
   );
+
+  const earnedHonors = useMemo(() => {
+    const ids = new Set(sandstormProfile?.effectiveUnlocked?.honors ?? []);
+    return SANDSTORM_HONORS.filter((h) => ids.has(h.id));
+  }, [sandstormProfile?.effectiveUnlocked?.honors]);
+
+  const parkourBestMs = sandstormProfile?.parkourBestMs ?? 0;
+  const unlockedSkinCount = sandstormProfile?.effectiveUnlocked?.skins?.length ?? 0;
+  const unlockedCharmCount = sandstormProfile?.effectiveUnlocked?.charms?.length ?? 0;
 
   const tabs: Array<{ id: WallTab; label: string }> = [
     { id: 'profile', label: '我的沙暴档案' },
@@ -513,7 +501,7 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
                   当前显示本机访客生涯 · 登录后自动上云同步
                 </div>
                 <p className="mt-0.5 mb-0 text-[12px] text-ink-muted">
-                  登录账号即可保留军衔等级、解锁 12 枚荣誉勋章、跨设备同步军械库皮肤并冲击全服射击榜。
+                  登录账号即可保留军衔等级、解锁 {SANDSTORM_MEDALS.length} 枚荣誉勋章、跨设备同步 18 款涂装/挂件并冲击全服射击榜与星环跑酷榜。
                 </p>
               </div>
               <button
@@ -563,6 +551,16 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
                       <span>
                         联机天梯 <strong className="text-ink">{sandstormProfile.onlineRating}</strong>
                       </span>
+                      <span>
+                        跑酷最佳{' '}
+                        <strong className="text-ink">{formatParkourTime(parkourBestMs)}</strong>
+                      </span>
+                      {unlockedSkinCount > 0 && (
+                        <span>
+                          涂装 {unlockedSkinCount}/{SANDSTORM_SKINS.length} · 挂件{' '}
+                          {unlockedCharmCount}/{SANDSTORM_CHARMS.length}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -592,7 +590,7 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
             </p>
           ) : (
             <>
-              <div className="tabular-nums-mono grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+              <div className="tabular-nums-mono grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
                 <div className="rounded-[12px] border border-hairline bg-paper px-3 py-2">
                   <div className="text-[11px] text-ink-muted">总场次 / 胜率</div>
                   <div className="mt-0.5 text-[15px] font-semibold text-ink">
@@ -617,6 +615,12 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
                   <div className="text-[11px] text-ink-muted">最常用主力枪</div>
                   <div className="mt-0.5 truncate text-[15px] font-semibold text-ink">
                     {favoriteWeapon}
+                  </div>
+                </div>
+                <div className="rounded-[12px] border border-hairline bg-paper px-3 py-2">
+                  <div className="text-[11px] text-ink-muted">星环跑酷最佳</div>
+                  <div className="mt-0.5 truncate text-[15px] font-semibold text-accent">
+                    {formatParkourTime(parkourBestMs)}
                   </div>
                 </div>
               </div>
@@ -654,12 +658,36 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
             </>
           )}
 
+          {/* v5 Honor Seals (when unlocked/granted) */}
+          {user && earnedHonors.length > 0 && (
+            <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-ink-muted">
+                <Sparkles className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+                <span>荣耀铭印：</span>
+              </span>
+              {earnedHonors.map((honor) => (
+                <span
+                  key={honor.id}
+                  title={honor.description}
+                  className="inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+                  style={{
+                    color: honor.color,
+                    borderColor: `${honor.color}55`,
+                    backgroundColor: `${honor.color}14`,
+                  }}
+                >
+                  {honor.name}
+                </span>
+              ))}
+            </div>
+          )}
+
           {/* Medals grid */}
           <div className="mt-4">
             <div className="mb-2 flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
                 <Shield className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
-                <span>战术荣誉勋章（12 枚）</span>
+                <span>战术荣誉勋章（{SANDSTORM_MEDALS.length} 枚）</span>
               </div>
               <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
                 {user ? `已解锁 ${earnedMedals.size} / ${SANDSTORM_MEDALS.length}` : '登录后累计解锁'}
@@ -734,39 +762,71 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
               >
                 全模式总榜
               </button>
+              <button
+                type="button"
+                onClick={() => setBoardTrack('parkour')}
+                className={`inline-flex min-h-[30px] items-center gap-1 rounded-full border px-3 text-[12px] font-medium ${
+                  boardTrack === 'parkour'
+                    ? 'border-postmark bg-postmark text-white'
+                    : 'border-hairline bg-paper text-ink-muted hover:text-ink'
+                }`}
+              >
+                <Timer className="h-3 w-3" aria-hidden="true" />
+                <span>星环跑酷榜</span>
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                boardTrack === 'online'
-                  ? [
-                      ['rating', '天梯分'],
-                      ['kills', '击杀'],
-                      ['kd', 'K/D'],
-                      ['winrate', '胜率'],
-                      ['mvps', 'MVP'],
-                    ]
-                  : [
-                      ['xp', '军衔 XP'],
-                      ['kills', '总击杀'],
-                      ['kd', 'K/D'],
-                      ['winrate', '胜率'],
-                      ['mvps', 'MVP'],
-                    ]
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setBoardSort(key as LeaderboardSort)}
-                  className={`min-h-[28px] rounded-full border px-2.5 text-[11.5px] ${
-                    boardSort === key
-                      ? 'border-ink bg-ink text-paper'
-                      : 'border-hairline bg-paper text-ink-muted hover:text-ink'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+              {boardTrack === 'parkour'
+                ? (
+                    [
+                      ['orbital', '星环身法圣殿'],
+                      ['iwanna', '异星坑爹塔'],
+                    ] as const
+                  ).map(([mpId, label]) => (
+                    <button
+                      key={mpId}
+                      type="button"
+                      onClick={() => setParkourMap(mpId)}
+                      className={`min-h-[28px] rounded-full border px-2.5 text-[11.5px] ${
+                        parkourMap === mpId
+                          ? 'border-ink bg-ink text-paper'
+                          : 'border-hairline bg-paper text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))
+                : (
+                    boardTrack === 'online'
+                      ? [
+                          ['rating', '天梯分'],
+                          ['kills', '击杀'],
+                          ['kd', 'K/D'],
+                          ['winrate', '胜率'],
+                          ['mvps', 'MVP'],
+                        ]
+                      : [
+                          ['xp', '军衔 XP'],
+                          ['kills', '总击杀'],
+                          ['kd', 'K/D'],
+                          ['winrate', '胜率'],
+                          ['mvps', 'MVP'],
+                        ]
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setBoardSort(key as LeaderboardSort)}
+                      className={`min-h-[28px] rounded-full border px-2.5 text-[11.5px] ${
+                        boardSort === key
+                          ? 'border-ink bg-ink text-paper'
+                          : 'border-hairline bg-paper text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
               <button
                 type="button"
                 onClick={() => void fetchLeaderboard()}
@@ -786,7 +846,74 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
             </div>
           )}
 
-          {boardLoading && boardEntries.length === 0 ? (
+          {boardTrack === 'parkour' ? (
+            boardLoading && parkourEntries.length === 0 ? (
+              <div className="py-6 text-center text-[12.5px] text-ink-muted">
+                正在拉取星环身法圣殿竞速榜…
+              </div>
+            ) : parkourEntries.length === 0 ? (
+              <div className="rounded-[12px] border border-hairline bg-paper px-4 py-6 text-center text-[12.5px] text-ink-muted">
+                暂无该赛道通关记录，前往「身法跑酷 · 星环身法圣殿」冲线即可上榜。
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {parkourEntries.map((entry, idx) => {
+                  const isMe = user?.id === entry.userId;
+                  return (
+                    <div
+                      key={entry.id}
+                      className={`flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] border px-3 py-2 ${
+                        isMe ? 'border-postmark/60 bg-postmark/5' : 'border-hairline bg-paper'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span
+                          className={`tabular-nums-mono inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11.5px] font-semibold ${
+                            idx === 0
+                              ? 'bg-postmark text-white'
+                              : idx <= 2
+                                ? 'bg-ink text-paper'
+                                : 'bg-surface text-ink-muted'
+                          }`}
+                        >
+                          {idx + 1}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-[13px] font-semibold text-ink">
+                              {entry.displayName || entry.username}
+                            </span>
+                            {isMe && (
+                              <span className="rounded bg-postmark/15 px-1.5 py-0.5 text-[10px] font-semibold text-postmark">
+                                我
+                              </span>
+                            )}
+                            <span className="rounded-full border border-hairline bg-surface px-1.5 py-0.5 text-[10.5px] text-ink-muted">
+                              {formatSandstormMapName(entry.mapId)}
+                            </span>
+                          </div>
+                          <div className="tabular-nums-mono text-[11px] text-ink-muted">
+                            @{entry.username} · 存点 {entry.checkpointsUsed} 次 · 峰值{' '}
+                            {Math.round(entry.peakSpeed)} u/s
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="tabular-nums-mono flex items-center gap-2 text-[12px]">
+                        <span className="text-[11px] text-ink-muted">
+                          {formatDateTime(entry.createdAt)}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 py-0.5 font-semibold text-accent">
+                          <Timer className="h-3 w-3" aria-hidden="true" />
+                          {formatParkourTime(entry.timeMs)}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : boardLoading && boardEntries.length === 0 ? (
             <div className="py-6 text-center text-[12.5px] text-ink-muted">正在拉取全服射击榜…</div>
           ) : boardEntries.length === 0 ? (
             <div className="rounded-[12px] border border-hairline bg-paper px-4 py-6 text-center text-[12.5px] text-ink-muted">
@@ -859,6 +986,11 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
                       <span className="text-ink-muted">
                         MVP <strong className="text-ink">{mvps}</strong>
                       </span>
+                      {typeof entry.parkourBestMs === 'number' && entry.parkourBestMs > 0 && (
+                        <span className="text-ink-muted">
+                          跑酷 <strong className="text-ink">{formatParkourTime(entry.parkourBestMs)}</strong>
+                        </span>
+                      )}
                       <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 py-0.5 font-semibold text-accent">
                         <Trophy className="h-3 w-3" aria-hidden="true" />
                         {boardTrack === 'online' ? `${entry.onlineRating} 分` : `${entry.totalXp} XP`}
@@ -977,7 +1109,7 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
                             {row.source === 'online' ? '联机' : '单人'}
                           </span>
                           <span className="text-[13px] font-medium text-ink">
-                            {MODE_LABELS[row.mode] ?? row.mode} · {MAP_LABELS[row.mapId] ?? row.mapId}
+                            {formatSandstormModeName(row.mode, true)} · {formatSandstormMapName(row.mapId)}
                           </span>
                           <span className="tabular-nums-mono text-[12px] text-ink-muted">
                             红 {row.scoreRed} : {row.scoreBlue} 蓝

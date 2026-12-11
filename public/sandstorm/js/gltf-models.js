@@ -449,35 +449,35 @@ const GLTFWeapons = (() => {
   // 全量 27 款武器注册表（与 weapons.js / models.js 坐标与握姿对齐）
   const REGISTRY = {
     // ---- 突击步枪 (7) ----
-    ak47:      { url: 'assets/models/weapons/ak47.glb',      label: 'AK-47',       cat: 'rifle',   conceptUrl: 'assets/concepts/ak47-turnaround.jpg', grip: [0, -0.045, 0],     guard: [0, 0.0, -0.37],      magWell: [0, -0.004, -0.17],  muzzle: [0, 0.035, -0.79],  eject: [0.03, 0.065, -0.12] },
-    m4a4:      { url: 'assets/models/weapons/m4a4.glb',      label: 'M4A4',        cat: 'rifle',   grip: [0, -0.045, 0],     guard: [0, 0.005, -0.33],    magWell: [0, -0.045, -0.155], muzzle: [0, 0.04, -0.68],   eject: [0.03, 0.05, -0.08] },
-    m4a1s:     { url: 'assets/models/weapons/m4a1s.glb',     label: 'M4A1-S',      cat: 'rifle',   grip: [0, -0.045, 0],     guard: [0, 0.005, -0.34],    magWell: [0, -0.045, -0.155], muzzle: [0, 0.04, -0.86],   eject: [0.03, 0.05, -0.08] },
-    aug:       { url: 'assets/models/weapons/aug.glb',       label: 'AUG',         cat: 'rifle',   scope: true, grip: [0, -0.048, 0], guard: [0, -0.055, -0.29], magWell: [0, -0.026, 0.125], muzzle: [0, 0.054, -0.61], eject: [0.028, 0.052, 0.11] },
-    sg553:     { url: 'assets/models/weapons/sg553.glb',     label: 'SG 553',      cat: 'rifle',   scope: true, grip: [0, -0.046, 0], guard: [0, 0.004, -0.35],  magWell: [0, -0.032, -0.165], muzzle: [0, 0.042, -0.71], eject: [0.03, 0.052, -0.10] },
-    galil:     { url: 'assets/models/weapons/galil.glb',     label: 'Galil AR',    cat: 'rifle',   grip: [0, -0.045, 0],     guard: [0, 0.002, -0.37],    magWell: [0, -0.006, -0.17],  muzzle: [0, 0.036, -0.77],  eject: [0.03, 0.06, -0.11] },
-    famas:     { url: 'assets/models/weapons/famas.glb',     label: 'FAMAS',       cat: 'rifle',   grip: [0, -0.048, 0],     guard: [0, 0.002, -0.25],    magWell: [0, -0.018, 0.118],  muzzle: [0, 0.042, -0.60],  eject: [0.028, 0.055, 0.10] },
+    ak47:      { url: 'assets/models/weapons/ak47.glb',      label: 'AK-47',       cat: 'rifle',   conceptUrl: 'assets/concepts/ak47-turnaround.jpg', grip: [0, -0.045, 0],     guard: [0, 0.0, -0.37],      magWell: [0, -0.004, -0.17],  muzzle: [0, 0.035, -0.79],  eject: [0.03, 0.065, -0.12],  charmAnchor: [-0.026, 0.030, -0.28], statTrakAnchor: [-0.026, 0.040, -0.10] },
+    m4a4:      { url: 'assets/models/weapons/m4a4.glb',      label: 'M4A4',        cat: 'rifle',   grip: [0, -0.045, 0],     guard: [0, 0.005, -0.33],    magWell: [0, -0.045, -0.155], muzzle: [0, 0.04, -0.68],   eject: [0.03, 0.05, -0.08],   charmAnchor: [-0.027, 0.032, -0.29], statTrakAnchor: [-0.027, 0.042, -0.10] },
+    m4a1s:     { url: 'assets/models/weapons/m4a1s.glb',     label: 'M4A1-S',      cat: 'rifle',   grip: [0, -0.045, 0],     guard: [0, 0.005, -0.34],    magWell: [0, -0.045, -0.155], muzzle: [0, 0.04, -0.86],   eject: [0.03, 0.05, -0.08],   charmAnchor: [-0.027, 0.032, -0.30], statTrakAnchor: [-0.027, 0.042, -0.10] },
+    aug:       { url: 'assets/models/weapons/aug.glb',       label: 'AUG',         cat: 'rifle',   scope: true, opticType: 'aug', opticEyeDist: 0.098, adsAnchor: [0, 0.123, -0.006], grip: [0, -0.048, 0], guard: [0, -0.055, -0.29], magWell: [0, -0.026, 0.125], muzzle: [0, 0.054, -0.61], eject: [0.028, 0.052, 0.11], charmAnchor: [-0.027, 0.030, -0.24], statTrakAnchor: [-0.028, 0.042, -0.05] },
+    sg553:     { url: 'assets/models/weapons/sg553.glb',     label: 'SG 553',      cat: 'rifle',   scope: true, opticType: 'sg553', opticEyeDist: 0.104, adsAnchor: [0, 0.118, -0.02], grip: [0, -0.046, 0], guard: [0, 0.004, -0.35],  magWell: [0, -0.032, -0.165], muzzle: [0, 0.042, -0.71], eject: [0.03, 0.052, -0.10], charmAnchor: [-0.028, 0.036, -0.31], statTrakAnchor: [-0.027, 0.042, -0.12] },
+    galil:     { url: 'assets/models/weapons/galil.glb',     label: 'Galil AR',    cat: 'rifle',   grip: [0, -0.045, 0],     guard: [0, 0.002, -0.37],    magWell: [0, -0.006, -0.17],  muzzle: [0, 0.036, -0.77],  eject: [0.03, 0.06, -0.11],   charmAnchor: [-0.026, 0.030, -0.28], statTrakAnchor: [-0.026, 0.040, -0.10] },
+    famas:     { url: 'assets/models/weapons/famas.glb',     label: 'FAMAS',       cat: 'rifle',   grip: [0, -0.048, 0],     guard: [0, 0.002, -0.25],    magWell: [0, -0.018, 0.118],  muzzle: [0, 0.042, -0.60],  eject: [0.028, 0.055, 0.10],  charmAnchor: [-0.027, 0.032, -0.24], statTrakAnchor: [-0.027, 0.044, -0.05] },
 
     // ---- 狙击步枪 (2) ----
-    awp:       { url: 'assets/models/weapons/awp.glb',       label: 'AWP',         cat: 'sniper',  scope: true, grip: [0, -0.05, 0.02],  guard: [0, -0.012, -0.3], magWell: [0, -0.02, -0.08],  muzzle: [0, 0.05, -1.0],   eject: [0.03, 0.06, -0.04] },
-    ssg08:     { url: 'assets/models/weapons/ssg08.glb',     label: 'SSG 08 鸟狙',  cat: 'sniper',  scope: true, grip: [0, -0.05, 0.015], guard: [0, -0.01, -0.3],  magWell: [0, -0.022, -0.1],  muzzle: [0, 0.05, -0.9],   eject: [0.03, 0.06, -0.04] },
+    awp:       { url: 'assets/models/weapons/awp.glb',       label: 'AWP',         cat: 'sniper',  scope: true, opticType: 'sniper', opticEyeDist: 0.095, adsAnchor: [0, 0.120, 0.06], grip: [0, -0.05, 0.02],  guard: [0, -0.012, -0.3], magWell: [0, -0.02, -0.08],  muzzle: [0, 0.05, -1.0],   eject: [0.03, 0.06, -0.04], charmAnchor: [-0.033, 0.022, -0.34], statTrakAnchor: [-0.028, 0.052, -0.08] },
+    ssg08:     { url: 'assets/models/weapons/ssg08.glb',     label: 'SSG 08 鸟狙',  cat: 'sniper',  scope: true, opticType: 'sniper', opticEyeDist: 0.095, adsAnchor: [0, 0.112, 0.04], grip: [0, -0.05, 0.015], guard: [0, -0.01, -0.3],  magWell: [0, -0.022, -0.1],  muzzle: [0, 0.05, -0.9],   eject: [0.03, 0.06, -0.04], charmAnchor: [-0.028, 0.024, -0.28], statTrakAnchor: [-0.026, 0.050, -0.08] },
 
     // ---- 微冲 / 霰弹枪 (4) ----
-    p90:       { url: 'assets/models/weapons/p90.glb',       label: 'P90',         cat: 'smg',     grip: [0, -0.045, 0],     guard: [0, -0.032, -0.2],    magWell: [0, 0.072, -0.08],   muzzle: [0, 0.032, -0.43],  eject: [0.01, -0.035, 0.04] },
-    mp9:       { url: 'assets/models/weapons/mp9.glb',       label: 'MP9',         cat: 'smg',     grip: [0, -0.045, 0],     guard: [0, -0.055, -0.168],  magWell: [0, -0.105, 0.01],   muzzle: [0, 0.035, -0.29],  eject: [0.025, 0.05, -0.06] },
-    nova:      { url: 'assets/models/weapons/nova.glb',      label: 'Nova 霰弹枪',  cat: 'shotgun', grip: [0, -0.045, 0],     guard: [0, 0.002, -0.36],    magWell: [0, -0.01, -0.14],   muzzle: [0, 0.048, -0.75],  eject: [0.03, 0.045, -0.11] },
-    xm1014:    { url: 'assets/models/weapons/xm1014.glb',    label: 'XM1014',      cat: 'shotgun', grip: [0, -0.045, 0],     guard: [0, 0.002, -0.36],    magWell: [0, -0.012, -0.13],  muzzle: [0, 0.05, -0.74],   eject: [0.032, 0.048, -0.10] },
+    p90:       { url: 'assets/models/weapons/p90.glb',       label: 'P90',         cat: 'smg',     scope: true, opticType: 'holo', opticEyeDist: 0.088, adsAnchor: [0, 0.103, -0.256], grip: [0, -0.045, 0],     guard: [0, -0.032, -0.2],    magWell: [0, 0.072, -0.08],   muzzle: [0, 0.032, -0.43],  eject: [0.01, -0.035, 0.04], charmAnchor: [-0.026, 0.030, -0.22], statTrakAnchor: [-0.026, 0.036, -0.08] },
+    mp9:       { url: 'assets/models/weapons/mp9.glb',       label: 'MP9',         cat: 'smg',     grip: [0, -0.045, 0],     guard: [0, -0.055, -0.168],  magWell: [0, -0.105, 0.01],   muzzle: [0, 0.035, -0.29],  eject: [0.025, 0.05, -0.06],  charmAnchor: [-0.025, 0.028, -0.18], statTrakAnchor: [-0.024, 0.040, -0.06] },
+    nova:      { url: 'assets/models/weapons/nova.glb',      label: 'Nova 霰弹枪',  cat: 'shotgun', grip: [0, -0.045, 0],     guard: [0, 0.002, -0.36],    magWell: [0, -0.01, -0.14],   muzzle: [0, 0.048, -0.75],  eject: [0.03, 0.045, -0.11],  charmAnchor: [-0.027, 0.030, -0.22], statTrakAnchor: [-0.027, 0.038, -0.10] },
+    xm1014:    { url: 'assets/models/weapons/xm1014.glb',    label: 'XM1014',      cat: 'shotgun', grip: [0, -0.045, 0],     guard: [0, 0.002, -0.36],    magWell: [0, -0.012, -0.13],  muzzle: [0, 0.05, -0.74],   eject: [0.032, 0.048, -0.10], charmAnchor: [-0.028, 0.024, -0.32], statTrakAnchor: [-0.029, 0.050, -0.04] },
 
     // ---- 手枪 (4) ----
-    deagle:    { url: 'assets/models/weapons/deagle.glb',    label: '沙漠之鹰',     cat: 'pistol',  pistol: true, grip: [0, -0.05, 0.03], guard: [-0.012, -0.065, 0.03], magWell: [0, -0.1, 0.035], muzzle: [0, 0.055, -0.235], eject: [0.02, 0.065, -0.05] },
-    usp:       { url: 'assets/models/weapons/usp.glb',       label: 'USP-S',       cat: 'pistol',  pistol: true, grip: [0, -0.05, 0.03], guard: [-0.012, -0.065, 0.03], magWell: [0, -0.1, 0.035], muzzle: [0, 0.05, -0.34],   eject: [0.02, 0.065, -0.05] },
-    p250:      { url: 'assets/models/weapons/p250.glb',      label: 'P250',        cat: 'pistol',  pistol: true, grip: [0, -0.05, 0.03], guard: [-0.012, -0.065, 0.03], magWell: [0, -0.1, 0.035], muzzle: [0, 0.052, -0.19],  eject: [0.02, 0.065, -0.05] },
-    glock:     { url: 'assets/models/weapons/glock.glb',     label: 'Glock-18',    cat: 'pistol',  pistol: true, grip: [0, -0.05, 0.03], guard: [-0.012, -0.065, 0.03], magWell: [0, -0.1, 0.035], muzzle: [0, 0.05, -0.17],   eject: [0.02, 0.065, -0.05] },
+    deagle:    { url: 'assets/models/weapons/deagle.glb',    label: '沙漠之鹰',     cat: 'pistol',  pistol: true, grip: [0, -0.05, 0.03], guard: [-0.012, -0.065, 0.03], magWell: [0, -0.1, 0.035], muzzle: [0, 0.055, -0.235], eject: [0.02, 0.065, -0.05], charmAnchor: [-0.018, 0.022, -0.12], statTrakAnchor: [-0.020, 0.040, -0.06] },
+    usp:       { url: 'assets/models/weapons/usp.glb',       label: 'USP-S',       cat: 'pistol',  pistol: true, grip: [0, -0.05, 0.03], guard: [-0.012, -0.065, 0.03], magWell: [0, -0.1, 0.035], muzzle: [0, 0.05, -0.34],   eject: [0.02, 0.065, -0.05], charmAnchor: [-0.018, 0.022, -0.12], statTrakAnchor: [-0.019, 0.038, -0.06] },
+    p250:      { url: 'assets/models/weapons/p250.glb',      label: 'P250',        cat: 'pistol',  pistol: true, grip: [0, -0.05, 0.03], guard: [-0.012, -0.065, 0.03], magWell: [0, -0.1, 0.035], muzzle: [0, 0.052, -0.19],  eject: [0.02, 0.065, -0.05], charmAnchor: [-0.017, 0.020, -0.10], statTrakAnchor: [-0.018, 0.036, -0.05] },
+    glock:     { url: 'assets/models/weapons/glock.glb',     label: 'Glock-18',    cat: 'pistol',  pistol: true, grip: [0, -0.05, 0.03], guard: [-0.012, -0.065, 0.03], magWell: [0, -0.1, 0.035], muzzle: [0, 0.05, -0.17],   eject: [0.02, 0.065, -0.05], charmAnchor: [-0.017, 0.020, -0.10], statTrakAnchor: [-0.018, 0.036, -0.05] },
 
     // ---- 近战 / 特战 (4) ----
-    butterfly: { url: 'assets/models/weapons/butterfly.glb', label: '蝴蝶刀',       cat: 'melee',   grip: [0, -0.002, 0.012], guard: [0, 0, -0.12],        muzzle: [0, 0, -0.19],      eject: [0, 0, 0] },
-    karambit:  { url: 'assets/models/weapons/karambit.glb',  label: '爪子刀',       cat: 'melee',   grip: [0, -0.002, -0.005],guard: [0, 0, -0.12],        muzzle: [0, -0.03, -0.25],  eject: [0, 0, 0] },
-    knife:     { url: 'assets/models/weapons/knife.glb',     label: '战术匕首',     cat: 'melee',   grip: [0, -0.002, 0],     guard: [0, 0, -0.12],        muzzle: [0, 0, -0.27],      eject: [0, 0, 0] },
-    zeus:      { url: 'assets/models/weapons/zeus.glb',      label: 'Zeus x27',    cat: 'melee',   pistol: true, grip: [0, -0.048, 0.02], guard: [-0.012, -0.062, 0.02], muzzle: [0, 0.048, -0.235], eject: [0, 0.048, -0.18] },
+    butterfly: { url: 'assets/models/weapons/butterfly.glb', label: '蝴蝶刀',       cat: 'melee',   grip: [0, -0.002, 0.012], guard: [0, 0, -0.12],        muzzle: [0, 0, -0.19],      eject: [0, 0, 0], charmAnchor: [-0.014, 0.0, 0.06] },
+    karambit:  { url: 'assets/models/weapons/karambit.glb',  label: '爪子刀',       cat: 'melee',   grip: [0, -0.002, -0.005],guard: [0, 0, -0.12],        muzzle: [0, -0.03, -0.25],  eject: [0, 0, 0], charmAnchor: [-0.014, -0.01, 0.04] },
+    knife:     { url: 'assets/models/weapons/knife.glb',     label: '战术匕首',     cat: 'melee',   grip: [0, -0.002, 0],     guard: [0, 0, -0.12],        muzzle: [0, 0, -0.27],      eject: [0, 0, 0], charmAnchor: [-0.014, 0.0, 0.05] },
+    zeus:      { url: 'assets/models/weapons/zeus.glb',      label: 'Zeus x27',    cat: 'melee',   pistol: true, grip: [0, -0.048, 0.02], guard: [-0.012, -0.062, 0.02], muzzle: [0, 0.048, -0.235], eject: [0, 0.048, -0.18], charmAnchor: [-0.020, 0.020, -0.10] },
 
     // ---- 投掷物 / C4 (6) ----
     he:        { url: 'assets/models/weapons/he.glb',        label: '高爆手雷 HE',  cat: 'utility', grip: [0, 0, 0],          guard: [0, 0, 0],            muzzle: [0, 0.08, 0],       eject: [0, 0, 0] },
@@ -620,10 +620,10 @@ const GLTFWeapons = (() => {
     FlowTextureLib.bindSceneMaterials(scene);
   }
 
-  // 五区材质槽精准换肤：Primary_* / Accent_* / Blade_* / Grip_* / Keep_*
-  function applySkinToGLB(root, skinId) {
+  // 五区材质槽精准换肤：Primary_* / Accent_* / Blade_* / Grip_* / Keep_*（兼容 v5.0 磨损度与流光 Shader 皮肤）
+  function applySkinToGLB(root, skinId, wear = 0) {
     if (!skinId || skinId === 'default' || typeof Skins === 'undefined' || typeof Skins.mats !== 'function') return;
-    const sm = Skins.mats(skinId);
+    const sm = Skins.mats(skinId, wear);
     if (!sm) return;
     const gripMat = sm.grip || FlowTextureLib.getSlotMaterial('Grip_grip_checkered') || sm.accent;
 
@@ -663,7 +663,7 @@ const GLTFWeapons = (() => {
     });
   }
 
-  function buildWeaponHandle(entry, id, skinId) {
+  function buildWeaponHandle(entry, id, skinId, wear = 0) {
     const cfg = entry.cfg || {};
     const root = new THREE.Group();
     const cloned = entry.scene.clone(true);
@@ -672,7 +672,7 @@ const GLTFWeapons = (() => {
     if (cfg.offset) cloned.position.set(cfg.offset[0] || 0, cfg.offset[1] || 0, cfg.offset[2] || 0);
     root.add(cloned);
 
-    applySkinToGLB(cloned, skinId);
+    applySkinToGLB(cloned, skinId, wear);
     root.updateMatrixWorld(true);
 
     const getLocalPos = (obj, fallback) => {
@@ -721,6 +721,30 @@ const GLTFWeapons = (() => {
     eject.position.copy(ejectPos);
     root.add(eject);
 
+    let adsAnchor = null;
+    if (cfg.adsAnchor) {
+      adsAnchor = new THREE.Object3D();
+      adsAnchor.name = 'adsAnchor';
+      adsAnchor.position.set(cfg.adsAnchor[0], cfg.adsAnchor[1], cfg.adsAnchor[2]);
+      root.add(adsAnchor);
+    }
+
+    let charmAnchor = null;
+    if (cfg.charmAnchor) {
+      charmAnchor = new THREE.Object3D();
+      charmAnchor.name = 'charmAnchor';
+      charmAnchor.position.set(cfg.charmAnchor[0], cfg.charmAnchor[1], cfg.charmAnchor[2]);
+      root.add(charmAnchor);
+    }
+
+    let statTrakAnchor = null;
+    if (cfg.statTrakAnchor) {
+      statTrakAnchor = new THREE.Object3D();
+      statTrakAnchor.name = 'statTrakAnchor';
+      statTrakAnchor.position.set(cfg.statTrakAnchor[0], cfg.statTrakAnchor[1], cfg.statTrakAnchor[2]);
+      root.add(statTrakAnchor);
+    }
+
     return {
       group: root,
       muzzle,
@@ -735,11 +759,22 @@ const GLTFWeapons = (() => {
       flame: flameNode || null,
       charge: chargeNode || null,
       spark: sparkNode || null,
+      opticRoot: null,
+      adsAnchor,
+      opticType: cfg.opticType || null,
+      opticEyeDist: cfg.opticEyeDist || 0.125,
+      reticleMat: null,
+      charmAnchor,
+      charmPivot: null,
+      statTrakAnchor,
+      statTrak: null,
       grip: gripPos,
       guard: guardPos,
       magWell: magWellPos,
       id,
       skinId: skinId || 'default',
+      wear: Number(wear) || 0,
+      wearApplied: true,
       pistol: !!cfg.pistol,
       scope: !!cfg.scope,
       isGLB: true,
@@ -886,11 +921,11 @@ const GLTFWeapons = (() => {
     preloadCore,
     preloadAll,
     parseBuffer,
-    instantiate(id, skinId = 'default', forceGLB = false) {
+    instantiate(id, skinId = 'default', forceGLB = false, wear = 0) {
       if (!forceGLB && !enabled) return null;
       const entry = cache[id];
       if (!entry) return null;
-      return buildWeaponHandle(entry, id, skinId);
+      return buildWeaponHandle(entry, id, skinId, wear);
     },
     onReady(fn) {
       if (typeof fn === 'function') listeners.add(fn);

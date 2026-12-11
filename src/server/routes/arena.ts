@@ -8,6 +8,13 @@ import {
   sanitizeRoomName,
 } from '../../shared/arena-utils';
 import { ApiError } from '../../shared/errors';
+import {
+  isValidSandstormMap,
+  normalizeSandstormMapId,
+  SANDSTORM_MAP_IDS,
+  SANDSTORM_ONLINE_MODE_IDS,
+  sanitizeSandstormMutators,
+} from '../../shared/sandstorm-catalog';
 import type {
   ArenaAdminSnapshotResponse,
   ArenaBotDifficulty,
@@ -113,8 +120,12 @@ const roomsListCache = new WeakMap<
 >();
 const wsUpgradeByIp = new Map<string, number[]>();
 
-function invalidateRoomsCache(db: D1Database): void {
+export function invalidateArenaRoomsCache(db: D1Database): void {
   roomsListCache.delete(db);
+}
+
+function invalidateRoomsCache(db: D1Database): void {
+  invalidateArenaRoomsCache(db);
 }
 
 function checkWsUpgradeRateLimit(ip: string, now = Date.now()): boolean {
@@ -168,17 +179,17 @@ function parseMode(raw: unknown, fallback: ArenaGameMode = 'elimination'): Arena
     return raw;
   }
   throw new ApiError(
-    '对局模式必须为 elimination、deathmatch、armsrace、retake、wingman 或 ffa',
+    `对局模式必须为 ${SANDSTORM_ONLINE_MODE_IDS.join('、')}`,
     400,
   );
 }
 
 function parseMapId(raw: unknown, fallback: ArenaMapId = 'dust'): ArenaMapId {
   if (raw === undefined || raw === null || raw === '') return fallback;
-  if (raw === 'dust' || raw === 'frost' || raw === 'harbor' || raw === 'mars' || raw === 'ship') {
+  if (isValidSandstormMap(raw)) {
     return raw;
   }
-  throw new ApiError('地图标识必须为 dust、frost、harbor、mars 或 ship', 400);
+  throw new ApiError(`地图标识必须为 ${SANDSTORM_MAP_IDS.join('、')}`, 400);
 }
 
 function normalizeModeFromRow(raw: string): ArenaGameMode {
@@ -186,7 +197,7 @@ function normalizeModeFromRow(raw: string): ArenaGameMode {
 }
 
 function normalizeMapIdFromRow(raw: string | undefined): ArenaMapId {
-  return raw === 'frost' || raw === 'harbor' || raw === 'mars' || raw === 'ship' ? raw : 'dust';
+  return normalizeSandstormMapId(raw, 'dust');
 }
 
 function parseDifficulty(
@@ -464,6 +475,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
   const hostRankId = await getUserSandstormRankId(costEnv.DB, user.id);
   const mode = parseMode(body.mode, 'elimination');
   const mapId = parseMapId(body.mapId, 'dust');
+  const mutators = sanitizeSandstormMutators(body.mutators);
   const region = parseRegionHint(body.region);
   let isPublic = true;
   if (body.isPublic !== undefined) {
@@ -501,6 +513,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         hostAvatar: user.avatarPreset,
         mode,
         mapId,
+        mutators,
         isPublic,
         maxHumans,
         botCount,

@@ -1,0 +1,633 @@
+'use strict';
+// ======================================================================
+//  killcam-mvp.js —— SANDSTORM v5.0 击杀回放 (Killcam)、赛后 3D MVP 特写舞台
+//                    与连杀/战术勋章流光横幅引擎
+// ======================================================================
+const KillcamMVP = (() => {
+  const SAMPLE_HZ = 20;
+  const SAMPLE_DT = 1 / SAMPLE_HZ;
+  const MAX_SAMPLES = 64; // 3.2 秒环形缓冲
+  const KILLCAM_DUR = 2.5;
+
+  // 每个角色的 20Hz 姿态快照环
+  const buffers = new Map();
+  let sampleAcc = 0;
+
+  // 击杀回放状态
+  let kc = {
+    available: false,
+    active: false,
+    promptT: 0,
+    playT: 0,
+    duration: KILLCAM_DUR,
+    frames: [],
+    killerId: 0,
+    killerRef: null,
+    killerName: '',
+    killerTeam: 'T',
+    weaponId: '',
+    weaponName: '',
+    hs: false,
+    wall: false,
+    adsAmount: 0,
+    scoped: 0,
+    recoilOffsetX: 0,
+    recoilOffsetY: 0,
+  };
+
+  // 赛后 3D MVP 领奖台状态
+  let mvpState = {
+    active: false,
+    t: 0,
+    data: null,
+    group: null,
+    scene: null,
+    human: null,
+    spot: null,
+    particles: null,
+    basePos: new THREE.Vector3(),
+    baseYaw: 0,
+  };
+
+  // 勋章横幅队列与对局统计辅助
+  const bannerQueue = [];
+  let activeBanner = null;
+  let firstBloodClaimed = false;
+  const heBurstTracker = new Map(); // attackerId -> { t, count }
+
+  function resetKillcam() {
+    kc.available = false;
+    kc.active = false;
+    kc.promptT = 0;
+    kc.playT = 0;
+    kc.frames = [];
+    kc.killerId = 0;
+    kc.killerRef = null;
+    kc.adsAmount = 0;
+    kc.scoped = 0;
+    kc.recoilOffsetX = 0;
+    kc.recoilOffsetY = 0;
+  }
+
+  function clearMvpStage() {
+    if (mvpState.group && mvpState.scene) {
+      mvpState.scene.remove(mvpState.group);
+      if (typeof Models !== 'undefined' && Models.disposeObject) {
+        Models.disposeObject(mvpState.group);
+      }
+    }
+    mvpState.active = false;
+    mvpState.t = 0;
+    mvpState.data = null;
+    mvpState.group = null;
+    mvpState.scene = null;
+    mvpState.human = null;
+    mvpState.spot = null;
+    mvpState.particles = null;
+  }
+
+  function isKillcamAllowed(game) {
+    if (!game || !game.mode) return false;
+    const mid = game.mode.id;
+    if (mid === 'parkour' || mid === 'range' || game.isTestFire) return false;
+    if (game.opts && game.opts.killcam === false) return false;
+    if (game.opts && game.opts.killcam === true) return true;
+    const isCompOnline = !!game.net && (mid === 'comp' || mid === 'wingman' || mid === 'retake');
+    if (isCompOnline) return false; // 联机爆破默认关闭防止报点
+    if (typeof Settings !== 'undefined' && Settings.data && Settings.data.killcamEnabled === false) return false;
+    return true;
+  }
+
+  function pushSample(actor, now) {
+    let ring = buffers.get(actor.id);
+    if (!ring) {
+      ring = [];
+      buffers.set(actor.id, ring);
+    }
+    ring.push({
+      t: now,
+      x: actor.pos.x,
+      y: actor.pos.y,
+      z: actor.pos.z,
+      eyeY: actor.eyeHeight ? actor.eyeHeight() : 1.6,
+      yaw: actor.yaw || 0,
+      pitch: actor.pitch || 0,
+      recoilP: (actor.recoilP || 0) * 0.58 + (actor.punchP || 0),
+      recoilY: (actor.recoilY || 0) * 0.58 + (actor.punchY || 0),
+      adsAmount: actor.adsAmount || (actor.scoped ? 1 : 0),
+      scoped: actor.scoped || 0,
+      weaponId: actor.weapon ? actor.weapon.id : '',
+      firing: (now - (actor.lastShot || -9)) < 0.08,
+    });
+    if (ring.length > MAX_SAMPLES) ring.shift();
+  }
+
+  function playMedalChime(tier) {
+    if (typeof Sound === 'undefined' || !Sound.play) return;
+    try {
+      if (Sound.has && Sound.has('medal_chime')) {
+        Sound.play('medal_chime', { vol: 0.62, rate: tier >= 2 ? 1.12 : 1.0 });
+      } else {
+        Sound.play(tier >= 2 ? 'level_up' : 'kill_hs', { vol: 0.52, rate: tier >= 2 ? 1.08 : 1.15 });
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function emitMedal(id, title, subtitle, color = '#f59e0b', tier = 1) {
+    const item = {
+      id: String(id || 'medal'),
+      title: String(title || ''),
+      subtitle: String(subtitle || ''),
+      color: color || '#f59e0b',
+      t: 0,
+      dur: 2.6,
+      tier,
+    };
+    if (!activeBanner) {
+      activeBanner = item;
+      playMedalChime(tier);
+    } else {
+      if (bannerQueue.length >= 4) bannerQueue.shift();
+      bannerQueue.push(item);
+    }
+  }
+
+  function computeMvpTitle(game, actor) {
+    const mid = game && game.mode ? game.mode.id : '';
+    const k = actor.kills || 0;
+    const hs = actor.headshots || 0;
+    const hsRate = k > 0 ? hs / k : 0;
+    const heKills = (actor.weaponKills && actor.weaponKills.he) || 0;
+    const meleeKills = ['knife', 'butterfly', 'karambit', 'm9', 'katana', 'tomahawk']
+      .reduce((acc, w) => acc + ((actor.weaponKills && actor.weaponKills[w]) || 0), 0);
+
+    if (mid === 'zombie') {
+      return actor.isZombie ? '异变霸主' : '生化救世主';
+    }
+    if (mid === 'knife_arena' || meleeKills >= 4) {
+      return '连斩死神';
+    }
+    if (heKills >= 2 || (actor.heDamageDealt || 0) >= 240) {
+      return '高爆毁灭者';
+    }
+    if ((mid === 'comp' || mid === 'wingman' || mid === 'retake') && (actor.mvp || 0) >= 2) {
+      return '爆破专家';
+    }
+    if (k >= 5 && hsRate >= 0.45) {
+      return '神枪手';
+    }
+    if ((actor.maxRoundKills || 0) >= 4) {
+      return '连斩死神';
+    }
+    return '爆破专家';
+  }
+
+  function pickPodiumSpot(game) {
+    const m = game && game.map;
+    if (m && m.mvpStage && m.mvpStage.pos) {
+      const p = m.mvpStage.pos;
+      const pos = Array.isArray(p) ? new THREE.Vector3(p[0], p[1], p[2]) : new THREE.Vector3(p.x || 0, p.y || 0, p.z || 0);
+      return { pos, yaw: typeof m.mvpStage.yaw === 'number' ? m.mvpStage.yaw : 0 };
+    }
+    if (m && m.mvpSpot) {
+      const p = m.mvpSpot.pos || m.mvpSpot;
+      const pos = Array.isArray(p) ? new THREE.Vector3(p[0], p[1], p[2]) : new THREE.Vector3(p.x || 0, p.y || 0, p.z || 0);
+      return { pos, yaw: typeof m.mvpSpot.yaw === 'number' ? m.mvpSpot.yaw : 0 };
+    }
+    const cand = (m && m.sites && m.sites.A && m.sites.A.center) ||
+      (m && m.points && (m.points.mid || Object.values(m.points)[0])) ||
+      (m && m.spawns && m.spawns.CT && m.spawns.CT[0]) ||
+      new THREE.Vector3(0, 0, 0);
+    const pos = cand.clone ? cand.clone() : new THREE.Vector3(cand.x || 0, cand.y || 0, cand.z || 0);
+    if (game && game.world && typeof game.world.surfaceTop === 'function') {
+      const top = game.world.surfaceTop(pos.x, pos.z, pos.y + 1.5);
+      if (Number.isFinite(top)) pos.y = top;
+    }
+    return { pos, yaw: 0 };
+  }
+
+  function startMvpPodium(game) {
+    clearMvpStage();
+    if (!game || !Array.isArray(game.actors) || !game.actors.length) return null;
+    if (game.mode && (game.mode.id === 'range' || game.mode.id === 'parkour')) return null;
+
+    const sorted = game.actors.slice().sort((a, b) =>
+      ((b.kills || 0) - (a.kills || 0)) ||
+      ((b.damageDealt || 0) - (a.damageDealt || 0)) ||
+      ((b.mvp || 0) - (a.mvp || 0)) ||
+      ((a.deaths || 0) - (b.deaths || 0)),
+    );
+    const winner = sorted[0];
+    if (!winner) return null;
+
+    // 选择 MVP 展示武器（优先击杀最多或主武器）
+    let favWid = (winner.inv && winner.inv.primary && winner.inv.primary.id) ||
+      winner.lastPrimary ||
+      (winner.weapon && winner.weapon.id) ||
+      'ak47';
+    if (winner.weaponKills) {
+      let bestK = 0;
+      for (const wid of Object.keys(winner.weaponKills)) {
+        if (winner.weaponKills[wid] > bestK && typeof WEAPONS !== 'undefined' && WEAPONS[wid] && WEAPONS[wid].type !== 'grenade') {
+          bestK = winner.weaponKills[wid];
+          favWid = wid;
+        }
+      }
+    }
+    const def = (typeof WEAPONS !== 'undefined' && WEAPONS[favWid]) ? WEAPONS[favWid] : null;
+    const skinId = winner.skinOf ? winner.skinOf(favWid) : (typeof Skins !== 'undefined' ? Skins.forWeapon(favWid) : 'default');
+    const skinMeta = (typeof Skins !== 'undefined' && Skins.BY_ID && Skins.BY_ID[skinId]) ? Skins.BY_ID[skinId] : null;
+    const charmId = (winner.isPlayer && typeof Settings !== 'undefined' && Settings.data)
+      ? ((Settings.data.weaponCharms && Settings.data.weaponCharms[favWid]) || Settings.data.charm || 'none')
+      : (winner.charm || 'none');
+
+    const spot = pickPodiumSpot(game);
+    const group = new THREE.Group();
+    group.position.copy(spot.pos);
+
+    // 暗金战术展台基座 + 聚光灯环
+    const baseRing = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.15, 1.32, 0.12, 32),
+      new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.72, roughness: 0.28 }),
+    );
+    baseRing.position.y = 0.06;
+    const glowRingGeo = new THREE.RingGeometry(1.08, 1.24, 36);
+    glowRingGeo.rotateX(-Math.PI / 2);
+    const glowRing = new THREE.Mesh(
+      glowRingGeo,
+      new THREE.MeshBasicMaterial({
+        color: winner.team === 'T' ? 0xf97316 : 0x38bdf8,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    glowRing.position.y = 0.13;
+    group.add(baseRing, glowRing);
+
+    // MVP 3D 干员模型
+    let human = null;
+    if (typeof Models !== 'undefined' && Models.Humanoid) {
+      human = new Models.Humanoid(winner.team || 'CT');
+      human.root.position.set(0, 0.12, 0);
+      human.root.rotation.y = 0;
+      if (human.setWeapon) human.setWeapon(favWid, skinId);
+      if (winner.isZombie && typeof FunModes !== 'undefined' && FunModes.applyZombieModelStyle) {
+        FunModes.applyZombieModelStyle({ model: human }, winner.isMotherZombie);
+      }
+      // 挂件附加（若 Gunsmith 可用）
+      if (charmId && charmId !== 'none' && typeof Gunsmith !== 'undefined' && typeof Gunsmith.buildCharm === 'function' && human.weapon && human.weapon.group) {
+        try {
+          const ch = Gunsmith.buildCharm(charmId);
+          if (ch) {
+            ch.position.set(0.03, -0.02, -0.08);
+            human.weapon.group.add(ch);
+          }
+        } catch (e) { /* ignore */ }
+      }
+      group.add(human.root);
+    }
+
+    // 舞台聚光点光源 + 上升金辉粒子
+    const spotLight = new THREE.PointLight(0xffe0a6, 6.5, 9, 1.8);
+    spotLight.position.set(0.9, 2.8, 1.6);
+    const rimLight = new THREE.PointLight(winner.team === 'T' ? 0xff5a36 : 0x38bdf8, 4.5, 8, 1.8);
+    rimLight.position.set(-1.4, 2.0, -1.3);
+    group.add(spotLight, rimLight);
+
+    // 24 个环绕上升光点
+    const partCount = 24;
+    const partPos = new Float32Array(partCount * 3);
+    for (let i = 0; i < partCount; i++) {
+      const a = (i / partCount) * Math.PI * 2;
+      const r = 0.75 + Math.random() * 0.65;
+      partPos[i * 3] = Math.cos(a) * r;
+      partPos[i * 3 + 1] = 0.2 + Math.random() * 2.2;
+      partPos[i * 3 + 2] = Math.sin(a) * r;
+    }
+    const partGeo = new THREE.BufferGeometry();
+    partGeo.setAttribute('position', new THREE.BufferAttribute(partPos, 3));
+    const partMat = new THREE.PointsMaterial({
+      color: 0xfbbf24,
+      size: 0.08,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const particles = new THREE.Points(partGeo, partMat);
+    group.add(particles);
+
+    game.scene.add(group);
+    resetKillcam();
+
+    const title = computeMvpTitle(game, winner);
+    const hsRate = winner.kills > 0 ? Math.round(((winner.headshots || 0) / winner.kills) * 100) : 0;
+    mvpState.active = true;
+    mvpState.t = 0;
+    mvpState.group = group;
+    mvpState.scene = game.scene;
+    mvpState.human = human;
+    mvpState.spot = spotLight;
+    mvpState.particles = particles;
+    mvpState.basePos.copy(spot.pos);
+    mvpState.baseYaw = spot.yaw;
+    mvpState.data = {
+      active: true,
+      name: winner.name || '特勤干员',
+      team: winner.team || 'CT',
+      title,
+      subtitle: `${winner.kills || 0} 击杀 · 爆头率 ${hsRate}% · 伤害 ${Math.round(winner.damageDealt || 0)}`,
+      weaponId: favWid,
+      weaponName: def ? def.name : favWid,
+      skinId,
+      skinName: skinMeta ? skinMeta.name : skinId,
+      charmId,
+      kills: winner.kills || 0,
+      deaths: winner.deaths || 0,
+      assists: winner.assists || 0,
+      headshots: winner.headshots || 0,
+      damage: Math.round(winner.damageDealt || 0),
+      mvpCount: winner.mvp || 0,
+    };
+    return mvpState.data;
+  }
+
+  return {
+    reset(game) {
+      buffers.clear();
+      sampleAcc = 0;
+      firstBloodClaimed = false;
+      heBurstTracker.clear();
+      bannerQueue.length = 0;
+      activeBanner = null;
+      resetKillcam();
+      clearMvpStage();
+      void game;
+    },
+
+    onRoundStart() {
+      firstBloodClaimed = false;
+      heBurstTracker.clear();
+      resetKillcam();
+    },
+
+    recordTick(game, dt) {
+      if (!game || game.over) return;
+      sampleAcc += dt;
+      if (sampleAcc < SAMPLE_DT) return;
+      sampleAcc -= SAMPLE_DT;
+      const now = game.time;
+      for (const a of game.actors) {
+        if (!a || !a.alive || a.disconnected) continue;
+        pushSample(a, now);
+      }
+    },
+
+    onPlayerDeath(game, killer, weaponName, weaponId, hs, wall) {
+      resetKillcam();
+      if (!killer || !isKillcamAllowed(game)) return;
+      const ring = buffers.get(killer.id);
+      if (!ring || ring.length < 4) return;
+      const endT = ring[ring.length - 1].t;
+      const startT = endT - KILLCAM_DUR;
+      const slice = ring.filter((s) => s.t >= startT - 0.1).map((s) => Object.assign({}, s));
+      if (slice.length < 3) return;
+      kc.available = true;
+      kc.active = false;
+      kc.promptT = 5.0;
+      kc.playT = 0;
+      kc.duration = clamp(slice[slice.length - 1].t - slice[0].t, 0.8, KILLCAM_DUR);
+      kc.frames = slice;
+      kc.killerId = killer.id || 0;
+      kc.killerRef = killer;
+      kc.killerName = killer.name || '对手';
+      kc.killerTeam = killer.team || 'T';
+      kc.weaponId = weaponId || (slice[slice.length - 1].weaponId || '');
+      kc.weaponName = weaponName || (typeof WEAPONS !== 'undefined' && WEAPONS[kc.weaponId] ? WEAPONS[kc.weaponId].name : '');
+      kc.hs = !!hs;
+      kc.wall = !!wall;
+    },
+
+    startKillcam() {
+      if (!kc.available || !kc.frames.length) return false;
+      kc.active = true;
+      kc.playT = 0;
+      if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click', { vol: 0.45 });
+      return true;
+    },
+
+    stopKillcam() {
+      kc.active = false;
+      kc.available = false;
+      kc.promptT = 0;
+    },
+
+    isKillcamActive() { return !!kc.active; },
+    getKillcamKiller(game) {
+      if (!kc.active) return null;
+      if (game && Array.isArray(game.actors) && kc.killerId) {
+        const found = game.actors.find((a) => a && a.id === kc.killerId);
+        if (found) return found;
+      }
+      return kc.killerRef || null;
+    },
+    isMvpActive() { return !!mvpState.active; },
+
+    onKill(game, info) {
+      if (!info || !game) return;
+      const { killer, victim, weaponId, hs, smoke, wall, noscope, isMelee, isHE, isZombieMode } = info;
+      if (!killer || killer === victim) return;
+      if (!game.isEnemy(killer, victim)) return;
+      if (game.mode && (game.mode.id === 'range' || game.mode.id === 'parkour')) return;
+
+      killer.maxRoundKills = Math.max(killer.maxRoundKills || 0, killer.roundKills || 1);
+      if (!killer.isPlayer) {
+        if (!firstBloodClaimed) firstBloodClaimed = true;
+        return;
+      }
+
+      // 仅对本机玩家触发顶部流光勋章横幅
+      if (!firstBloodClaimed) {
+        firstBloodClaimed = true;
+        emitMedal('first_blood', '第一滴血 · FIRST BLOOD', '先发制人打开战局', '#ef4444', 1);
+      }
+
+      const rk = killer.roundKills || 1;
+      if (rk === 2) emitMedal('double', '双杀 · DOUBLE KILL', hs ? '精准爆头连杀' : '行云流水', '#38bdf8', 1);
+      else if (rk === 3) emitMedal('triple', '三杀 · TRIPLE KILL', '火力全开！', '#a855f7', 2);
+      else if (rk === 4) emitMedal('quadra', '四杀 · QUADRA KILL', '势不可挡！', '#f59e0b', 2);
+      else if (rk >= 5) emitMedal('ace', '五杀灭队 · ACE！', '全场统治级演出', '#f43f5e', 3);
+
+      if (isHE || weaponId === 'he') {
+        const rec = heBurstTracker.get(killer.id) || { t: -9, count: 0 };
+        if (game.time - rec.t <= 0.35) rec.count++;
+        else { rec.t = game.time; rec.count = 1; }
+        heBurstTracker.set(killer.id, rec);
+        if (rec.count >= 2) {
+          emitMedal('multi_he', `一雷${rec.count}响 · BOOM!`, '高爆清场大师', '#fb923c', 2);
+        }
+      }
+
+      if (smoke && hs) {
+        emitMedal('smoke_hs', '穿烟爆头 · PHANTOM', '直觉锁定盲射爆头', '#22d3ee', 2);
+      } else if (noscope) {
+        emitMedal('noscope', '盲狙毙敌 · NOSCOPE', '极速甩枪狙杀', '#fbbf24', 2);
+      } else if (wall && hs) {
+        emitMedal('wallbang_hs', '穿墙爆头 · WALLBANG', '预判穿透精准击杀', '#f97316', 2);
+      }
+
+      if (isMelee && !isZombieMode) {
+        emitMedal('knife_humil', '冷兵器羞辱 · HUMILIATION', `刀锋终结 ${victim ? victim.name : '对手'}`, '#ec4899', 2);
+      }
+      if (isZombieMode && victim && victim.isZombie) {
+        emitMedal('zombie_slay', '生化终结 · SLAYER', '重创并消灭异变目标', '#10b981', 1);
+      }
+    },
+
+    emitMedal,
+    startMvpPodium,
+
+    update(game, dt) {
+      // 更新勋章横幅计时
+      if (activeBanner) {
+        activeBanner.t += dt;
+        if (activeBanner.t >= activeBanner.dur) {
+          activeBanner = bannerQueue.shift() || null;
+          if (activeBanner) playMedalChime(activeBanner.tier || 1);
+        }
+      }
+
+      // Killcam 触发/跳过按键监听
+      const P = game && game.player;
+      if (P && P.alive) {
+        if (kc.available || kc.active) resetKillcam();
+      } else if (kc.available && !game.over) {
+        if (!kc.active) {
+          kc.promptT = Math.max(0, kc.promptT - dt);
+          if (kc.promptT <= 0) {
+            kc.available = false;
+          } else if (typeof Input !== 'undefined' && Input.wasPressed && Input.wasPressed('KeyR')) {
+            this.startKillcam();
+          }
+        } else {
+          kc.playT += dt;
+          const skip = typeof Input !== 'undefined' && Input.wasPressed && (Input.wasPressed('Space') || Input.wasPressed('KeyR'));
+          if (skip || kc.playT >= kc.duration) {
+            this.stopKillcam();
+          }
+        }
+      }
+
+      // 更新 3D MVP 舞台动画
+      if (mvpState.active) {
+        mvpState.t += dt;
+        if (mvpState.human) {
+          mvpState.human.update(dt, { speed: 0, crouch: false, pitch: 0.04, reloading: false, flinch: 0 });
+          mvpState.human.root.rotation.y = Math.sin(mvpState.t * 0.55) * 0.22;
+        }
+        if (mvpState.particles) {
+          mvpState.particles.rotation.y += dt * 0.45;
+          const attr = mvpState.particles.geometry.attributes.position;
+          for (let i = 0; i < attr.count; i++) {
+            let y = attr.getY(i) + dt * 0.55;
+            if (y > 2.6) y = 0.15;
+            attr.setY(i, y);
+          }
+          attr.needsUpdate = true;
+        }
+      }
+    },
+
+    updateCamera(game, cam, dt) {
+      if (mvpState.active) {
+        const ang = mvpState.baseYaw + Math.sin(mvpState.t * 0.32) * 0.35;
+        const dist = 2.65;
+        const cx = mvpState.basePos.x + Math.sin(ang) * dist;
+        const cy = mvpState.basePos.y + 1.38 + Math.sin(mvpState.t * 0.8) * 0.06;
+        const cz = mvpState.basePos.z + Math.cos(ang) * dist;
+        cam.position.lerp(_v1.set(cx, cy, cz), 1 - Math.exp(-dt * 4.5));
+        cam.lookAt(mvpState.basePos.x, mvpState.basePos.y + 1.25, mvpState.basePos.z);
+        cam.fov = damp(cam.fov, 46, 8, dt);
+        cam.updateProjectionMatrix();
+        return true;
+      }
+
+      if (!kc.active || kc.frames.length < 2) return false;
+      const frames = kc.frames;
+      const tTarget = frames[0].t + kc.playT;
+      let f0 = frames[0], f1 = frames[frames.length - 1];
+      for (let i = 1; i < frames.length; i++) {
+        if (frames[i].t >= tTarget) {
+          f0 = frames[i - 1];
+          f1 = frames[i];
+          break;
+        }
+      }
+      const span = Math.max(1e-5, f1.t - f0.t);
+      const alpha = clamp((tTarget - f0.t) / span, 0, 1);
+
+      const x = lerp(f0.x, f1.x, alpha);
+      const y = lerp(f0.y + f0.eyeY, f1.y + f1.eyeY, alpha);
+      const z = lerp(f0.z, f1.z, alpha);
+      const yaw = f0.yaw + wrapAngle(f1.yaw - f0.yaw) * alpha;
+      const pitch = lerp(f0.pitch, f1.pitch, alpha);
+      const rp = lerp(f0.recoilP, f1.recoilP, alpha);
+      const ry = lerp(f0.recoilY, f1.recoilY, alpha);
+
+      kc.adsAmount = lerp(f0.adsAmount, f1.adsAmount, alpha);
+      kc.scoped = f1.scoped || 0;
+      kc.recoilOffsetX = -ry;
+      kc.recoilOffsetY = -rp;
+
+      cam.position.set(x, y, z);
+      cam.rotation.set(clamp(pitch + rp * DEG, -1.55, 1.55), yaw - ry * DEG, 0, 'YXZ');
+
+      const def = typeof WEAPONS !== 'undefined' ? WEAPONS[kc.weaponId] : null;
+      let targetFov = hToV((typeof Settings !== 'undefined' && Settings.data && Settings.data.fov) || 92);
+      if (kc.scoped && def) {
+        const zFov = (def.zoom && def.zoom[Math.min(kc.scoped - 1, def.zoom.length - 1)]) || def.adsFov || 48;
+        targetFov = hToV(zFov);
+      } else if (kc.adsAmount > 0.05 && def && def.adsFov) {
+        targetFov = lerp(targetFov, hToV(def.adsFov), kc.adsAmount);
+      }
+      cam.fov = damp(cam.fov, targetFov, 18, dt);
+      cam.updateProjectionMatrix();
+      return true;
+    },
+
+    getState() {
+      return {
+        killcam: {
+          available: kc.available,
+          active: kc.active,
+          promptTimeLeft: Math.max(0, Math.round(kc.promptT * 10) / 10),
+          progress: kc.duration > 0 ? clamp(kc.playT / kc.duration, 0, 1) : 0,
+          timeLeft: Math.max(0, Math.round((kc.duration - kc.playT) * 10) / 10),
+          killerName: kc.killerName,
+          killerTeam: kc.killerTeam,
+          weaponId: kc.weaponId,
+          weaponName: kc.weaponName,
+          hs: kc.hs,
+          wall: kc.wall,
+          adsAmount: kc.adsAmount,
+          scoped: kc.scoped,
+          recoilOffsetX: kc.recoilOffsetX,
+          recoilOffsetY: kc.recoilOffsetY,
+        },
+        mvp: mvpState.active && mvpState.data ? Object.assign({}, mvpState.data) : { active: false },
+        banner: activeBanner ? {
+          id: activeBanner.id,
+          title: activeBanner.title,
+          subtitle: activeBanner.subtitle,
+          color: activeBanner.color,
+          t: activeBanner.t,
+          dur: activeBanner.dur,
+          progress: clamp(activeBanner.t / Math.max(0.1, activeBanner.dur), 0, 1),
+        } : null,
+      };
+    },
+  };
+})();

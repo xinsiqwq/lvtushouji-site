@@ -1,16 +1,49 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
-import { Crosshair, Radio, RefreshCw, RotateCcw, Trash2, Trophy, XCircle } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  Award,
+  Check,
+  Crosshair,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Timer,
+  Trash2,
+  Trophy,
+  XCircle,
+} from 'lucide-react';
+import {
+  SANDSTORM_CHARMS,
+  SANDSTORM_HONORS,
+  SANDSTORM_MAPS,
+  SANDSTORM_SKINS,
+  formatSandstormMapName,
+  formatSandstormModeName,
+  type SandstormParkourTrack,
+  type SandstormUnlockType,
+} from '../../../shared/sandstorm-catalog';
 import type {
+  AdminSandstormGrantRequest,
+  AdminSandstormUserItem,
   ArcadeGameId,
   ArcadeScoreEntry,
   ArenaAdminSnapshotResponse,
-  ArenaGameMode,
   ArenaLobbySummary,
   ArenaMapId,
   ArenaMatchRecord,
   ArenaPhase,
+  SandstormParkourScoreEntry,
 } from '../../../shared/types';
-import { apiJson } from '../../lib/api';
+import {
+  apiJson,
+  closeAdminSandstormRoom,
+  deleteAdminSandstormParkourScore,
+  fetchAdminSandstormParkour,
+  fetchAdminSandstormUsers,
+  grantAdminSandstormItems,
+} from '../../lib/api';
 import {
   ARCADE_GAMES,
   formatArcadeDuration,
@@ -53,36 +86,41 @@ function formatScoreWithUnit(gameId: ArcadeGameId, score: number): string {
   return meta.sortDirection === 'asc' ? formatted : `${formatted} ${meta.scoreUnit}`;
 }
 
-function formatArenaMode(mode: ArenaGameMode): string {
-  switch (mode) {
-    case 'deathmatch':
-      return '团队死斗';
-    case 'armsrace':
-      return '军备竞赛';
-    case 'retake':
-      return '残局回防';
-    case 'wingman':
-      return '2v2 搭档';
-    case 'ffa':
-      return '自由混战';
-    default:
-      return '5v5 爆破竞技';
+function formatParkourTime(ms: number | undefined | null): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '—';
+  const totalSec = ms / 1000;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins > 0) {
+    return `${String(mins).padStart(2, '0')}:${secs.toFixed(3).padStart(6, '0')}`;
   }
+  return `${secs.toFixed(3)}s`;
 }
 
-function formatArenaMap(mapId: ArenaMapId | undefined): string {
-  switch (mapId) {
-    case 'frost':
-      return '极地科研站';
-    case 'harbor':
-      return '黄昏货运港';
-    case 'mars':
-      return '赤岩前哨';
-    case 'ship':
-      return '运输船';
-    default:
-      return '炽沙小镇';
+function getUnlockTierMeta(unlockType: SandstormUnlockType): {
+  label: string;
+  badgeClass: string;
+  selectedBorder: string;
+} {
+  if (unlockType === 'admin') {
+    return {
+      label: '管理限定',
+      badgeClass: 'border-rose-500/45 bg-rose-500/12 text-rose-600 dark:text-rose-300',
+      selectedBorder: 'border-rose-500 bg-rose-500/12',
+    };
   }
+  if (unlockType === 'honor') {
+    return {
+      label: '荣耀解锁',
+      badgeClass: 'border-amber-500/45 bg-amber-500/12 text-amber-700 dark:text-amber-300',
+      selectedBorder: 'border-amber-500 bg-amber-500/12',
+    };
+  }
+  return {
+    label: '免费开放',
+    badgeClass: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+    selectedBorder: 'border-emerald-500 bg-emerald-500/12',
+  };
 }
 
 function formatArenaPhase(phase: ArenaPhase): string {
@@ -137,6 +175,34 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
   const [arenaConfirmReset, setArenaConfirmReset] = useState(false);
   const [arenaResetting, setArenaResetting] = useState(false);
   const [arenaNotice, setArenaNotice] = useState('');
+
+  // SANDSTORM v5.0: Armory Skin / Charm / Honor Grant Governance State
+  const [userSearchInput, setUserSearchInput] = useState('');
+  const [userSearchActive, setUserSearchActive] = useState('');
+  const [sandstormUsers, setSandstormUsers] = useState<AdminSandstormUserItem[]>([]);
+  const [sandstormUsersTotal, setSandstormUsersTotal] = useState(0);
+  const [sandstormUsersLoading, setSandstormUsersLoading] = useState(true);
+  const [sandstormUsersRefreshing, setSandstormUsersRefreshing] = useState(false);
+  const [sandstormUsersNotice, setSandstormUsersNotice] = useState('');
+  const [selectedUserId, setSelectedUserId] = useState<string | null>(null);
+  const [selectedSkins, setSelectedSkins] = useState<string[]>([]);
+  const [selectedCharms, setSelectedCharms] = useState<string[]>([]);
+  const [selectedHonors, setSelectedHonors] = useState<string[]>([]);
+  const [grantBusyAction, setGrantBusyAction] = useState<AdminSandstormGrantRequest['action'] | null>(
+    null,
+  );
+  const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
+  const [grantFeedback, setGrantFeedback] = useState('');
+
+  // SANDSTORM v5.0: Cloud Parkour Leaderboard Moderation State
+  const [parkourMapFilter, setParkourMapFilter] = useState<ArenaMapId | 'all'>('all');
+  const [parkourTrackFilter, setParkourTrackFilter] = useState<SandstormParkourTrack | 'all'>('all');
+  const [parkourEntries, setParkourEntries] = useState<SandstormParkourScoreEntry[]>([]);
+  const [parkourTotal, setParkourTotal] = useState(0);
+  const [parkourLoading, setParkourLoading] = useState(true);
+  const [parkourRefreshing, setParkourRefreshing] = useState(false);
+  const [parkourDeletingId, setParkourDeletingId] = useState<string | null>(null);
+  const [parkourNotice, setParkourNotice] = useState('');
 
   const loadScores = useCallback(
     async (silent = false) => {
@@ -297,16 +363,183 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
     setArenaClosingCode(lobby.code);
     onError('');
     try {
-      await apiJson<{ ok: true; code: string }>(
-        `/api/admin/arena/rooms/${encodeURIComponent(lobby.code)}`,
-        { method: 'DELETE' },
-      );
+      await closeAdminSandstormRoom(lobby.code, '管理员后台强制关闭');
       await loadArenaSnapshot(true);
       onStatus(`已强制关闭沙暴行动房间 ${lobby.code}。`);
     } catch (err) {
       onError(err instanceof Error ? err.message : '强制关闭沙暴行动房间失败');
     } finally {
       setArenaClosingCode(null);
+    }
+  };
+
+  // Load Sandstorm users for Armory Skins/Charms/Honors governance
+  const loadSandstormUsers = useCallback(async (query: string, silent = false) => {
+    if (silent) {
+      setSandstormUsersRefreshing(true);
+    } else {
+      setSandstormUsersLoading(true);
+    }
+    setSandstormUsersNotice('');
+    try {
+      const res = await fetchAdminSandstormUsers({ q: query, limit: 30 });
+      const list = Array.isArray(res.users) ? res.users : [];
+      setSandstormUsers(list);
+      setSandstormUsersTotal(typeof res.total === 'number' ? res.total : list.length);
+      setSelectedUserId((prev) => {
+        if (prev && list.some((u) => u.userId === prev)) return prev;
+        return list[0]?.userId ?? null;
+      });
+    } catch (err) {
+      setSandstormUsersNotice(
+        err instanceof Error ? err.message : '加载沙暴行动玩家授权列表失败',
+      );
+    } finally {
+      setSandstormUsersLoading(false);
+      setSandstormUsersRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSandstormUsers(userSearchActive, false);
+  }, [loadSandstormUsers, userSearchActive]);
+
+  const handleSearchUsersSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setConfirmRevokeAll(false);
+    setGrantFeedback('');
+    setUserSearchActive(userSearchInput.trim());
+  };
+
+  const selectedSandstormUser = useMemo(
+    () => sandstormUsers.find((u) => u.userId === selectedUserId) ?? null,
+    [sandstormUsers, selectedUserId],
+  );
+
+  const toggleSelection = (
+    list: string[],
+    setter: (next: string[]) => void,
+    id: string,
+  ) => {
+    setter(list.includes(id) ? list.filter((item) => item !== id) : [...list, id]);
+  };
+
+  const handleSelectExclusiveItems = () => {
+    setSelectedSkins(SANDSTORM_SKINS.filter((s) => s.unlockType !== 'free').map((s) => s.id));
+    setSelectedCharms(SANDSTORM_CHARMS.filter((c) => c.unlockType !== 'free').map((c) => c.id));
+    setSelectedHonors(SANDSTORM_HONORS.map((h) => h.id));
+  };
+
+  const handleClearSelections = () => {
+    setSelectedSkins([]);
+    setSelectedCharms([]);
+    setSelectedHonors([]);
+  };
+
+  const selectedTotalCount =
+    selectedSkins.length + selectedCharms.length + selectedHonors.length;
+
+  const handleGrantAction = async (action: AdminSandstormGrantRequest['action']) => {
+    if (!selectedSandstormUser || grantBusyAction) return;
+    if ((action === 'grant' || action === 'revoke') && selectedTotalCount === 0) {
+      onError('请先勾选至少一项涂装、挂件或荣耀铭印。');
+      return;
+    }
+
+    setGrantBusyAction(action);
+    setGrantFeedback('');
+    onError('');
+    try {
+      const payload: AdminSandstormGrantRequest = {
+        userId: selectedSandstormUser.userId,
+        action,
+        ...(action === 'grant' || action === 'revoke'
+          ? {
+              skins: selectedSkins,
+              charms: selectedCharms,
+              honors: selectedHonors,
+            }
+          : {}),
+      };
+      const res = await grantAdminSandstormItems(payload);
+      setSandstormUsers((prev) =>
+        prev.map((u) =>
+          u.userId === res.userId
+            ? {
+                ...u,
+                unlockedItems: res.unlockedItems,
+                effectiveUnlocked: res.effectiveUnlocked,
+              }
+            : u,
+        ),
+      );
+      setConfirmRevokeAll(false);
+
+      const actionLabel =
+        action === 'grant'
+          ? `已为「${selectedSandstormUser.displayName}」授予 ${selectedTotalCount} 项选中涂装/挂件/荣耀。`
+          : action === 'grant_all'
+            ? `已为「${selectedSandstormUser.displayName}」一键全解锁全部 18 款涂装、6 款挂件与荣耀铭印。`
+            : action === 'revoke'
+              ? `已从「${selectedSandstormUser.displayName}」撤回 ${selectedTotalCount} 项选中授权。`
+              : `已清空「${selectedSandstormUser.displayName}」的全部管理员授予项。`;
+      setGrantFeedback(actionLabel);
+      onStatus(actionLabel);
+      void loadSandstormUsers(userSearchActive, true);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '更新玩家沙暴皮肤/荣耀授权失败');
+    } finally {
+      setGrantBusyAction(null);
+    }
+  };
+
+  // Load Parkour Cloud Leaderboard for Moderation
+  const loadParkourScores = useCallback(
+    async (silent = false) => {
+      if (silent) {
+        setParkourRefreshing(true);
+      } else {
+        setParkourLoading(true);
+      }
+      setParkourNotice('');
+      try {
+        const res = await fetchAdminSandstormParkour({
+          map: parkourMapFilter,
+          track: parkourTrackFilter,
+          limit: 60,
+        });
+        const list = Array.isArray(res.entries) ? res.entries : [];
+        setParkourEntries(list);
+        setParkourTotal(typeof res.total === 'number' ? res.total : list.length);
+      } catch (err) {
+        setParkourNotice(err instanceof Error ? err.message : '加载跑酷云端竞速榜失败');
+      } finally {
+        setParkourLoading(false);
+        setParkourRefreshing(false);
+      }
+    },
+    [parkourMapFilter, parkourTrackFilter],
+  );
+
+  useEffect(() => {
+    void loadParkourScores(false);
+  }, [loadParkourScores]);
+
+  const handleDeleteParkourEntry = async (entry: SandstormParkourScoreEntry) => {
+    if (parkourDeletingId) return;
+    setParkourDeletingId(entry.id);
+    onError('');
+    try {
+      await deleteAdminSandstormParkourScore(entry.id);
+      setParkourEntries((prev) => prev.filter((item) => item.id !== entry.id));
+      setParkourTotal((prev) => Math.max(0, prev - 1));
+      onStatus(
+        `已删除玩家「${entry.displayName || entry.username}」的跑酷竞速成绩（${formatParkourTime(entry.timeMs)}）。`,
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '删除跑酷竞速成绩失败');
+    } finally {
+      setParkourDeletingId(null);
     }
   };
 
@@ -688,17 +921,789 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
         )}
       </div>
 
-      {/* Phase 4: SANDSTORM 3D Tactical Shooter Moderation Section */}
+      {/* SANDSTORM v5.0: Armory Skins, Charms & Honors Governance */}
+      <div className="space-y-4 pt-2">
+        <div className="rounded-[20px] border border-hairline bg-surface p-5 sm:p-6">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h2 className="m-0 flex items-center gap-2 text-[18px] font-semibold text-ink">
+                <Sparkles className="h-5 w-5 shrink-0 text-postmark" aria-hidden="true" />
+                <span>沙暴行动 · 军械皮肤与荣耀授权管理</span>
+              </h2>
+              <p className="mt-1.5 mb-0 text-[13.5px] text-ink-muted">
+                按用户名检索已注册特勤玩家，可视化定向发放、一键全解锁或回收全库 18 款武器涂装、6 款 3D 挂件与 6 枚荣耀铭印；变更实时写入 D1 并同步至游戏终端。
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void loadSandstormUsers(userSearchActive, true)}
+              disabled={sandstormUsersLoading || sandstormUsersRefreshing}
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[13px] text-ink transition-colors hover:bg-surface-hover disabled:opacity-50"
+            >
+              <RefreshCw
+                className={[
+                  'h-3.5 w-3.5',
+                  sandstormUsersLoading || sandstormUsersRefreshing ? 'animate-spin' : '',
+                ].join(' ')}
+                aria-hidden="true"
+              />
+              <span>刷新玩家</span>
+            </button>
+          </div>
+
+          {/* Search Bar */}
+          <form
+            onSubmit={handleSearchUsersSubmit}
+            className="mt-4 flex flex-wrap items-center gap-2"
+          >
+            <div className="flex min-w-[220px] flex-1 items-center gap-2 rounded-full border border-hairline-strong bg-paper px-3.5 py-1.5 focus-within:border-accent">
+              <Search className="h-4 w-4 shrink-0 text-ink-muted" aria-hidden="true" />
+              <input
+                type="text"
+                value={userSearchInput}
+                onChange={(e) => setUserSearchInput(e.target.value)}
+                placeholder="输入用户名或昵称检索玩家（留空显示最近活跃玩家）"
+                aria-label="按用户名检索沙暴玩家"
+                className="min-w-0 flex-1 bg-transparent text-[13.5px] text-ink outline-none placeholder:text-ink-muted"
+              />
+            </div>
+            <button
+              type="submit"
+              className="inline-flex min-h-[38px] cursor-pointer items-center rounded-full bg-cta-bg px-4 text-[13px] font-medium text-cta-text transition-opacity hover:opacity-90"
+            >
+              检索玩家
+            </button>
+            {userSearchActive && (
+              <button
+                type="button"
+                onClick={() => {
+                  setUserSearchInput('');
+                  setUserSearchActive('');
+                }}
+                className="inline-flex min-h-[38px] cursor-pointer items-center rounded-full border border-hairline bg-paper px-3.5 text-[12.5px] text-ink-muted hover:text-ink"
+              >
+                清除筛选
+              </button>
+            )}
+            <span className="tabular-nums-mono text-[12px] text-ink-muted">
+              匹配 {sandstormUsersTotal} 名玩家
+            </span>
+          </form>
+
+          {sandstormUsersNotice && (
+            <p
+              role="alert"
+              className="mt-3 mb-0 rounded-[12px] border border-hairline bg-paper px-3.5 py-2.5 text-[12.5px] text-postmark"
+            >
+              {sandstormUsersNotice}
+            </p>
+          )}
+
+          {/* Two-Column Governance Grid: User Directory + Visual Grant Selector */}
+          <div className="mt-5 grid grid-cols-1 gap-4 xl:grid-cols-12">
+            {/* Left: User List */}
+            <div className="space-y-2 xl:col-span-5">
+              <div className="text-[12.5px] font-medium text-ink-muted">
+                玩家档案列表（点击选择授权对象）
+              </div>
+              {sandstormUsersLoading ? (
+                <div className="rounded-[14px] border border-hairline bg-paper px-4 py-8 text-center text-[13px] text-ink-muted">
+                  正在检索注册玩家……
+                </div>
+              ) : sandstormUsers.length === 0 ? (
+                <div className="rounded-[14px] border border-hairline bg-paper px-4 py-8 text-center text-[13px] text-ink-muted">
+                  未找到匹配的注册玩家。
+                </div>
+              ) : (
+                <div className="max-h-[560px] space-y-2 overflow-y-auto pr-1">
+                  {sandstormUsers.map((u) => {
+                    const isSelected = u.userId === selectedUserId;
+                    const adminSkinCnt = u.unlockedItems?.adminGranted?.skins?.length ?? 0;
+                    const adminCharmCnt = u.unlockedItems?.adminGranted?.charms?.length ?? 0;
+                    const adminHonorCnt = u.unlockedItems?.adminGranted?.honors?.length ?? 0;
+                    const effSkins = u.effectiveUnlocked?.skins?.length ?? 0;
+                    const effCharms = u.effectiveUnlocked?.charms?.length ?? 0;
+                    const effHonors = u.effectiveUnlocked?.honors?.length ?? 0;
+
+                    return (
+                      <button
+                        key={u.userId}
+                        type="button"
+                        onClick={() => {
+                          setSelectedUserId(u.userId);
+                          setConfirmRevokeAll(false);
+                          setGrantFeedback('');
+                        }}
+                        aria-pressed={isSelected}
+                        className={[
+                          'w-full cursor-pointer rounded-[14px] border p-3 text-left transition-colors',
+                          isSelected
+                            ? 'border-accent bg-paper shadow-xs'
+                            : 'border-hairline bg-paper/70 hover:border-hairline-strong hover:bg-paper',
+                        ].join(' ')}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className="truncate text-[13.5px] font-semibold text-ink">
+                              {u.displayName}
+                            </span>
+                            <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                              @{u.username}
+                            </span>
+                            {u.role === 'admin' && (
+                              <span className="inline-flex items-center gap-0.5 rounded-full border border-rose-500/40 bg-rose-500/12 px-1.5 py-0 text-[10px] font-medium text-rose-600 dark:text-rose-300">
+                                <ShieldCheck className="h-2.5 w-2.5" aria-hidden="true" />
+                                管理员
+                              </span>
+                            )}
+                            {u.status === 'banned' && (
+                              <span className="rounded-full bg-postmark/15 px-1.5 py-0 text-[10px] font-medium text-postmark">
+                                已封禁
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className="shrink-0 rounded-full border px-2 py-0 text-[10.5px] font-semibold"
+                            style={{
+                              color: u.rank.color,
+                              borderColor: `${u.rank.color}55`,
+                              backgroundColor: `${u.rank.color}16`,
+                            }}
+                          >
+                            {u.rank.name}
+                          </span>
+                        </div>
+
+                        <div className="tabular-nums-mono mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-ink-muted">
+                          <span>击杀 {u.totalKills}</span>
+                          <span>天梯 {u.onlineRating}</span>
+                          <span>跑酷 {formatParkourTime(u.parkourBestMs)}</span>
+                        </div>
+
+                        <div className="tabular-nums-mono mt-2 flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                          <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-ink">
+                            涂装 {effSkins}/{SANDSTORM_SKINS.length}
+                          </span>
+                          <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-ink">
+                            挂件 {effCharms}/{SANDSTORM_CHARMS.length}
+                          </span>
+                          <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-ink">
+                            荣耀 {effHonors}
+                          </span>
+                          {adminSkinCnt + adminCharmCnt + adminHonorCnt > 0 && (
+                            <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300">
+                              管理特授 {adminSkinCnt + adminCharmCnt + adminHonorCnt}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Right: Visual Grant & Revoke Workbench */}
+            <div className="rounded-[16px] border border-hairline bg-paper p-4 xl:col-span-7">
+              {!selectedSandstormUser ? (
+                <div className="py-16 text-center text-[13px] text-ink-muted">
+                  请先在左侧选择一名注册玩家以配置其涂装、挂件与荣耀授权。
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* Selected User Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[15px] font-semibold text-ink">
+                          {selectedSandstormUser.displayName}
+                        </span>
+                        <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                          @{selectedSandstormUser.username}
+                        </span>
+                        {selectedSandstormUser.role === 'admin' && (
+                          <span className="rounded-full border border-rose-500/40 bg-rose-500/12 px-2 py-0.5 text-[11px] font-medium text-rose-600 dark:text-rose-300">
+                            管理员账号（默认自动解锁全图鉴）
+                          </span>
+                        )}
+                      </div>
+                      <div className="tabular-nums-mono mt-1 text-[11.5px] text-ink-muted">
+                        军衔 {selectedSandstormUser.rank.name}（{selectedSandstormUser.totalXp} XP）·
+                        总击杀 {selectedSandstormUser.totalKills} · 跑酷最佳{' '}
+                        {formatParkourTime(selectedSandstormUser.parkourBestMs)}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleSelectExclusiveItems}
+                        className="min-h-[28px] cursor-pointer rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink hover:bg-surface-hover"
+                      >
+                        勾选全部荣耀/限定
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleClearSelections}
+                        disabled={selectedTotalCount === 0}
+                        className="min-h-[28px] cursor-pointer rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink-muted hover:text-ink disabled:opacity-45"
+                      >
+                        清空勾选
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Legend */}
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="text-ink-muted">分级图例：</span>
+                    {(['free', 'honor', 'admin'] as const).map((tier) => {
+                      const meta = getUnlockTierMeta(tier);
+                      return (
+                        <span
+                          key={tier}
+                          className={`rounded-full border px-2 py-0.5 font-medium ${meta.badgeClass}`}
+                        >
+                          {meta.label}
+                        </span>
+                      );
+                    })}
+                    <span className="ml-auto tabular-nums-mono text-ink-muted">
+                      已勾选 {selectedTotalCount} 项
+                    </span>
+                  </div>
+
+                  {/* All 18 Skins Selector */}
+                  <div>
+                    <div className="mb-2 flex items-center justify-between text-[12.5px] font-medium text-ink">
+                      <span>武器涂装（{SANDSTORM_SKINS.length} 款）</span>
+                      <span className="tabular-nums-mono text-[11px] text-ink-muted">
+                        已选中 {selectedSkins.length} 款
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                      {SANDSTORM_SKINS.map((skin) => {
+                        const checked = selectedSkins.includes(skin.id);
+                        const tierMeta = getUnlockTierMeta(skin.unlockType);
+                        const isOwned =
+                          selectedSandstormUser.effectiveUnlocked?.skins?.includes(skin.id) ??
+                          false;
+                        const isAdminGranted =
+                          selectedSandstormUser.unlockedItems?.adminGranted?.skins?.includes(
+                            skin.id,
+                          ) ?? false;
+
+                        return (
+                          <label
+                            key={skin.id}
+                            title={`${skin.name} (${skin.en}) — ${skin.unlockHint}`}
+                            className={[
+                              'flex cursor-pointer items-center gap-2 rounded-[11px] border px-2.5 py-1.5 text-[11.5px] transition-colors select-none',
+                              checked
+                                ? tierMeta.selectedBorder
+                                : 'border-hairline bg-surface/75 hover:border-hairline-strong hover:bg-surface',
+                            ].join(' ')}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                toggleSelection(selectedSkins, setSelectedSkins, skin.id)
+                              }
+                              className="sr-only"
+                            />
+                            <span
+                              aria-hidden="true"
+                              className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border border-white/25"
+                              style={{ background: skin.swatch }}
+                            >
+                              {checked && (
+                                <Check className="h-3 w-3 text-white drop-shadow" strokeWidth={3} />
+                              )}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1">
+                                <span className="truncate font-medium text-ink">{skin.name}</span>
+                                {skin.style === 'shader' && (
+                                  <span className="shrink-0 text-[9.5px] text-amber-500">动态</span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[9.5px]">
+                                <span
+                                  className={`rounded border px-1 py-0 ${tierMeta.badgeClass}`}
+                                >
+                                  {tierMeta.label}
+                                </span>
+                                {isAdminGranted ? (
+                                  <span className="rounded bg-amber-500/20 px-1 text-amber-700 dark:text-amber-300">
+                                    已特授
+                                  </span>
+                                ) : isOwned ? (
+                                  <span className="text-emerald-600 dark:text-emerald-400">
+                                    已解锁
+                                  </span>
+                                ) : (
+                                  <span className="text-ink-muted">未解锁</span>
+                                )}
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* All 6 Charms Selector */}
+                  <div>
+                    <div className="mb-2 flex items-center justify-between text-[12.5px] font-medium text-ink">
+                      <span>3D 战术挂件（{SANDSTORM_CHARMS.length} 款）</span>
+                      <span className="tabular-nums-mono text-[11px] text-ink-muted">
+                        已选中 {selectedCharms.length} 款
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                      {SANDSTORM_CHARMS.map((charm) => {
+                        const checked = selectedCharms.includes(charm.id);
+                        const tierMeta = getUnlockTierMeta(charm.unlockType);
+                        const isOwned =
+                          selectedSandstormUser.effectiveUnlocked?.charms?.includes(charm.id) ??
+                          false;
+                        const isAdminGranted =
+                          selectedSandstormUser.unlockedItems?.adminGranted?.charms?.includes(
+                            charm.id,
+                          ) ?? false;
+
+                        return (
+                          <label
+                            key={charm.id}
+                            title={`${charm.name} (${charm.en}) — ${charm.unlockHint}`}
+                            className={[
+                              'flex cursor-pointer items-center gap-2 rounded-[11px] border px-2.5 py-1.5 text-[11.5px] transition-colors select-none',
+                              checked
+                                ? tierMeta.selectedBorder
+                                : 'border-hairline bg-surface/75 hover:border-hairline-strong hover:bg-surface',
+                            ].join(' ')}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                toggleSelection(selectedCharms, setSelectedCharms, charm.id)
+                              }
+                              className="sr-only"
+                            />
+                            <span
+                              aria-hidden="true"
+                              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border"
+                              style={{
+                                borderColor: `${charm.color}88`,
+                                backgroundColor: checked ? charm.color : `${charm.color}22`,
+                              }}
+                            >
+                              {checked && <Check className="h-2.5 w-2.5 text-white" strokeWidth={3} />}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium text-ink">{charm.name}</div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[9.5px]">
+                                <span
+                                  className={`rounded border px-1 py-0 ${tierMeta.badgeClass}`}
+                                >
+                                  {tierMeta.label}
+                                </span>
+                                {isAdminGranted ? (
+                                  <span className="rounded bg-amber-500/20 px-1 text-amber-700 dark:text-amber-300">
+                                    已特授
+                                  </span>
+                                ) : isOwned ? (
+                                  <span className="text-emerald-600 dark:text-emerald-400">
+                                    已解锁
+                                  </span>
+                                ) : (
+                                  <span className="text-ink-muted">未解锁</span>
+                                )}
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* All 6 Honors Selector */}
+                  <div>
+                    <div className="mb-2 flex items-center justify-between text-[12.5px] font-medium text-ink">
+                      <span>荣耀铭印（{SANDSTORM_HONORS.length} 枚）</span>
+                      <span className="tabular-nums-mono text-[11px] text-ink-muted">
+                        已选中 {selectedHonors.length} 枚
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                      {SANDSTORM_HONORS.map((honor) => {
+                        const checked = selectedHonors.includes(honor.id);
+                        const tierMeta = getUnlockTierMeta(honor.unlockType);
+                        const isOwned =
+                          selectedSandstormUser.effectiveUnlocked?.honors?.includes(honor.id) ??
+                          false;
+                        const isAdminGranted =
+                          selectedSandstormUser.unlockedItems?.adminGranted?.honors?.includes(
+                            honor.id,
+                          ) ?? false;
+
+                        return (
+                          <label
+                            key={honor.id}
+                            title={`${honor.name} — ${honor.description}`}
+                            className={[
+                              'flex cursor-pointer items-center gap-2 rounded-[11px] border px-2.5 py-1.5 text-[11.5px] transition-colors select-none',
+                              checked
+                                ? tierMeta.selectedBorder
+                                : 'border-hairline bg-surface/75 hover:border-hairline-strong hover:bg-surface',
+                            ].join(' ')}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                toggleSelection(selectedHonors, setSelectedHonors, honor.id)
+                              }
+                              className="sr-only"
+                            />
+                            <Award
+                              className="h-4 w-4 shrink-0"
+                              style={{ color: checked ? honor.color : undefined }}
+                              aria-hidden="true"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium text-ink">{honor.name}</div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[9.5px]">
+                                <span
+                                  className={`rounded border px-1 py-0 ${tierMeta.badgeClass}`}
+                                >
+                                  {tierMeta.label}
+                                </span>
+                                {isAdminGranted ? (
+                                  <span className="rounded bg-amber-500/20 px-1 text-amber-700 dark:text-amber-300">
+                                    已特授
+                                  </span>
+                                ) : isOwned ? (
+                                  <span className="text-emerald-600 dark:text-emerald-400">
+                                    已拥有
+                                  </span>
+                                ) : (
+                                  <span className="text-ink-muted">未拥有</span>
+                                )}
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Governance Action Bar */}
+                  <div className="flex flex-wrap items-center gap-2 border-t border-hairline pt-3.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleGrantAction('grant')}
+                      disabled={Boolean(grantBusyAction) || selectedTotalCount === 0}
+                      className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12.5px] font-medium text-cta-text transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <span>
+                        {grantBusyAction === 'grant' ? '授予中…' : `授予选中项 (${selectedTotalCount})`}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleGrantAction('grant_all')}
+                      disabled={Boolean(grantBusyAction)}
+                      className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-amber-500/45 bg-amber-500/12 px-4 text-[12.5px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:opacity-45 dark:text-amber-300"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{grantBusyAction === 'grant_all' ? '全解锁中…' : '一键全解锁'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleGrantAction('revoke')}
+                      disabled={Boolean(grantBusyAction) || selectedTotalCount === 0}
+                      className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-hairline bg-surface px-4 text-[12.5px] text-postmark transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <span>{grantBusyAction === 'revoke' ? '撤回中…' : '撤回选中项'}</span>
+                    </button>
+
+                    {confirmRevokeAll ? (
+                      <div
+                        role="alert"
+                        className="inline-flex flex-wrap items-center gap-1.5 rounded-full border border-postmark/45 bg-surface px-3 py-1 text-[12px]"
+                      >
+                        <span className="text-postmark">确认清空该玩家全部管理员授予？</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleGrantAction('revoke_all')}
+                          disabled={Boolean(grantBusyAction)}
+                          className="cursor-pointer rounded-full bg-postmark px-2.5 py-0.5 text-[11.5px] font-medium text-cta-text disabled:opacity-50"
+                        >
+                          {grantBusyAction === 'revoke_all' ? '清空中…' : '确认'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRevokeAll(false)}
+                          className="cursor-pointer rounded-full border border-hairline bg-paper px-2.5 py-0.5 text-[11.5px] text-ink-muted"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRevokeAll(true)}
+                        disabled={Boolean(grantBusyAction)}
+                        className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-full border border-hairline bg-surface px-4 text-[12.5px] text-ink-muted transition-colors hover:border-postmark/40 hover:text-postmark disabled:opacity-45"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>清空管理员授予</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {grantFeedback && (
+                    <div
+                      role="status"
+                      className="rounded-[12px] border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-[12.5px] text-emerald-700 dark:text-emerald-300"
+                    >
+                      {grantFeedback}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* SANDSTORM v5.0: Parkour Cloud Leaderboard Moderation */}
+      <div className="space-y-4 pt-2">
+        <div className="rounded-[20px] border border-hairline bg-surface p-5 sm:p-6">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h2 className="m-0 flex items-center gap-2 text-[18px] font-semibold text-ink">
+                <Timer className="h-5 w-5 shrink-0 text-accent" aria-hidden="true" />
+                <span>身法跑酷云端竞速榜审核</span>
+              </h2>
+              <p className="mt-1.5 mb-0 text-[13.5px] text-ink-muted">
+                检视星环身法圣殿等赛道云端通关成绩（共{' '}
+                <span className="tabular-nums-mono font-medium text-ink">{parkourTotal}</span>{' '}
+                条），支持按地图/赛道筛选并一键清理异常速通记录。
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void loadParkourScores(true)}
+              disabled={parkourLoading || parkourRefreshing}
+              className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[13px] text-ink transition-colors hover:bg-surface-hover disabled:opacity-50"
+            >
+              <RefreshCw
+                className={[
+                  'h-3.5 w-3.5',
+                  parkourLoading || parkourRefreshing ? 'animate-spin' : '',
+                ].join(' ')}
+                aria-hidden="true"
+              />
+              <span>刷新跑酷榜</span>
+            </button>
+          </div>
+
+          {/* Parkour Filter Strip */}
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['all', '全部赛道'],
+                  ['hardcore', '硬核手跳'],
+                  ['autobhop', 'Auto-Bhop'],
+                ] as const
+              ).map(([trk, label]) => (
+                <button
+                  key={trk}
+                  type="button"
+                  onClick={() => setParkourTrackFilter(trk)}
+                  aria-pressed={parkourTrackFilter === trk}
+                  className={[
+                    'min-h-[32px] cursor-pointer rounded-full px-3 text-[12.5px] transition-colors',
+                    parkourTrackFilter === trk
+                      ? 'bg-cta-bg font-medium text-cta-text'
+                      : 'border border-hairline bg-paper text-ink-muted hover:text-ink',
+                  ].join(' ')}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <select
+              aria-label="按地图筛选跑酷成绩"
+              value={parkourMapFilter}
+              onChange={(e) => setParkourMapFilter(e.target.value as ArenaMapId | 'all')}
+              className="min-h-[32px] rounded-full border border-hairline bg-paper px-3 text-[12.5px] text-ink outline-none"
+            >
+              <option value="all">全部地图</option>
+              {SANDSTORM_MAPS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {parkourNotice && (
+            <p
+              role="alert"
+              className="mt-3 mb-0 rounded-[12px] border border-hairline bg-paper px-3.5 py-2.5 text-[12.5px] text-postmark"
+            >
+              {parkourNotice}
+            </p>
+          )}
+
+          <div className="mt-4">
+            {parkourLoading ? (
+              <div className="py-8 text-center text-[13px] text-ink-muted">
+                正在读取跑酷云端竞速成绩……
+              </div>
+            ) : parkourEntries.length === 0 ? (
+              <div className="rounded-[14px] border border-hairline bg-paper px-4 py-8 text-center text-[13px] text-ink-muted">
+                当前筛选条件下暂无云端跑酷通关记录。
+              </div>
+            ) : (
+              <>
+                <div className="hidden overflow-x-auto md:block">
+                  <table className="w-full border-collapse text-left text-[13px]">
+                    <thead>
+                      <tr className="border-b border-hairline text-[12px] font-medium text-ink-muted">
+                        <th className="py-2 pr-3 pl-2">名次</th>
+                        <th className="px-3 py-2">玩家</th>
+                        <th className="px-3 py-2">地图 / 赛道</th>
+                        <th className="px-3 py-2 text-right">通关用时</th>
+                        <th className="px-3 py-2 text-right">存点 / 峰值速度</th>
+                        <th className="px-3 py-2">提交时间</th>
+                        <th className="py-2 pr-2 pl-3 text-right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-hairline">
+                      {parkourEntries.map((entry, idx) => {
+                        const isDeleting = parkourDeletingId === entry.id;
+                        return (
+                          <tr key={entry.id} className="transition-colors hover:bg-paper/70">
+                            <td className="tabular-nums-mono py-2.5 pr-3 pl-2 text-[12px] text-ink-muted">
+                              #{idx + 1}
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <div className="font-medium text-ink">
+                                {entry.displayName || entry.username}
+                              </div>
+                              <div className="tabular-nums-mono text-[11px] text-ink-muted">
+                                @{entry.username}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 whitespace-nowrap">
+                              <div className="flex items-center gap-1.5">
+                                <span className="rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11px] text-ink">
+                                  {formatSandstormMapName(entry.mapId)}
+                                </span>
+                                <span className="rounded-full bg-paper px-2 py-0.5 text-[11px] text-ink-muted">
+                                  {entry.track === 'autobhop' ? 'Auto-Bhop' : '硬核手跳'}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="tabular-nums-mono px-3 py-2.5 text-right font-semibold whitespace-nowrap text-accent">
+                              {formatParkourTime(entry.timeMs)}
+                            </td>
+                            <td className="tabular-nums-mono px-3 py-2.5 text-right text-[12px] whitespace-nowrap text-ink-muted">
+                              {entry.checkpointsUsed} 次 · {Math.round(entry.peakSpeed)} u/s
+                            </td>
+                            <td className="tabular-nums-mono px-3 py-2.5 text-[12px] whitespace-nowrap text-ink-muted">
+                              {formatArcadeTimestamp(entry.createdAt)}
+                            </td>
+                            <td className="py-2.5 pr-2 pl-3 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteParkourEntry(entry)}
+                                disabled={isDeleting}
+                                aria-label={`删除 ${entry.username} 的跑酷成绩`}
+                                className="inline-flex min-h-[28px] cursor-pointer items-center gap-1 rounded-full border border-hairline bg-paper px-3 text-[12px] text-postmark transition-colors hover:bg-surface-hover disabled:opacity-50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{isDeleting ? '删除中…' : '删除成绩'}</span>
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="space-y-2.5 md:hidden">
+                  {parkourEntries.map((entry, idx) => {
+                    const isDeleting = parkourDeletingId === entry.id;
+                    return (
+                      <article
+                        key={entry.id}
+                        className="rounded-[14px] border border-hairline bg-paper p-3.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                                #{idx + 1}
+                              </span>
+                              <span className="truncate text-[13.5px] font-semibold text-ink">
+                                {entry.displayName || entry.username}
+                              </span>
+                              <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[10.5px] text-ink-muted">
+                                {entry.track === 'autobhop' ? 'Auto-Bhop' : '硬核手跳'}
+                              </span>
+                            </div>
+                            <div className="tabular-nums-mono mt-1 text-[15px] font-semibold text-accent">
+                              {formatParkourTime(entry.timeMs)}
+                            </div>
+                            <div className="tabular-nums-mono mt-1 text-[11.5px] text-ink-muted">
+                              {formatSandstormMapName(entry.mapId)} · 存点 {entry.checkpointsUsed} 次
+                              · 峰值 {Math.round(entry.peakSpeed)} u/s
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteParkourEntry(entry)}
+                            disabled={isDeleting}
+                            className="inline-flex min-h-[30px] shrink-0 items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[12px] text-postmark disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{isDeleting ? '删除中…' : '删除'}</span>
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* SANDSTORM v5.0: Active Rooms & Match Archive Moderation Section */}
       <div className="space-y-4 pt-2">
         <div className="rounded-[20px] border border-hairline bg-surface p-5 sm:p-6">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0">
               <h2 className="m-0 flex items-center gap-2 text-[18px] font-semibold text-ink">
                 <Crosshair className="h-5 w-5 shrink-0 text-postmark" aria-hidden="true" />
-                <span>沙暴行动 · SANDSTORM v4.0（5 图 7 模式 3D 战术射击）</span>
+                <span>沙暴行动 · SANDSTORM v5.0（活跃房间与战报治理）</span>
               </h2>
               <p className="mt-1.5 mb-0 text-[13.5px] text-ink-muted">
-                实时检视 Cloudflare Durable Objects 64Hz 云端联机房间索引，并管理 D1 对局战报归档（自动保留最新 100 局）。
+                实时检视 Cloudflare Durable Objects 64Hz 云端联机房间（支持强制关闭异常房间），并管理 9 张地图全模式 D1 战报归档。
               </p>
             </div>
 
@@ -795,9 +1800,9 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] text-ink-muted">
                       <span className="rounded-full border border-hairline bg-surface px-2 py-0 text-[11px] text-ink">
-                        {formatArenaMap(lobby.mapId)}
+                        {formatSandstormMapName(lobby.mapId)}
                       </span>
-                      <span>{formatArenaMode(lobby.mode)}</span>
+                      <span>{formatSandstormModeName(lobby.mode, true)}</span>
                       <span className="tabular-nums-mono">
                         真人 {lobby.humanCount}/{lobby.maxHumans}
                       </span>
@@ -837,7 +1842,7 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
                           className="inline-flex min-h-[26px] shrink-0 items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-postmark transition-colors hover:bg-surface-hover disabled:opacity-50"
                         >
                           <XCircle className="h-3 w-3" aria-hidden="true" />
-                          <span>{arenaClosingCode === lobby.code ? '关闭中…' : '关闭房间'}</span>
+                          <span>{arenaClosingCode === lobby.code ? '关闭中…' : '强制关闭房间'}</span>
                         </button>
                       )}
                     </div>
@@ -944,9 +1949,9 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
                             <td className="px-3 py-3 whitespace-nowrap text-[12.5px] text-ink-muted">
                               <div className="flex items-center gap-1.5">
                                 <span className="rounded-full border border-hairline bg-paper px-2 py-0.5 text-[11px] text-ink">
-                                  {formatArenaMap(match.mapId)}
+                                  {formatSandstormMapName(match.mapId)}
                                 </span>
-                                <span>{formatArenaMode(match.mode)}</span>
+                                <span>{formatSandstormModeName(match.mode, true)}</span>
                               </div>
                             </td>
                             <td className="px-3 py-3 whitespace-nowrap">
@@ -1052,13 +2057,13 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
                               {match.source === 'online' ? '联机' : '单人 AI'}
                             </span>
                             <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink">
-                              {formatArenaMap(match.mapId)}
+                              {formatSandstormMapName(match.mapId)}
                             </span>
                             <span className="tabular-nums-mono text-[12.5px] font-medium text-accent">
                               {match.roomCode}
                             </span>
                             <span className="text-[12px] text-ink-muted">
-                              {formatArenaMode(match.mode)}
+                              {formatSandstormModeName(match.mode, true)}
                             </span>
                           </div>
                           <div className="tabular-nums-mono mt-1.5 text-[15px] font-semibold text-ink">

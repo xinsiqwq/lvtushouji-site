@@ -1,7 +1,9 @@
 'use strict';
 // ======================================================================
-//  viewmodel.js —— 第一人称持枪：独立场景/相机渲染（永不穿墙），
-//                   摆动/甩枪/后坐/换弹/检视/滑铲倾斜/刀/投掷/安包动画
+//  viewmodel.js —— SANDSTORM v5.0 第一人称持枪：独立场景/相机渲染（永不穿墙），
+//                   真 3D ADS 毫米级光轴对齐 / 摆动/甩枪/后坐/换弹/检视/滑铲/
+//                   双持交替/R8转轮蓄力扇击/唐刀纳鞘/战斧旋斧/生化利爪/
+//                   2自由度挂件物理 / 实时3D StatTrak / 动态Shader皮肤驱动
 // ======================================================================
 class Spring {
   constructor(k = 180, c = 22) { this.x = 0; this.v = 0; this.k = k; this.c = c; }
@@ -19,7 +21,6 @@ class ViewModel {
     this.scene.add(this.hemi);
     this.sun = new THREE.DirectionalLight(0xffe0b4, 2.4);
     this.scene.add(this.sun); this.scene.add(this.sun.target);
-    // 相机空间轮廓缘光与地面反弹补光：确保任意朝向与室内阴影区下枪械金属倒角均有 CS2 级立体质感
     this.rimLight = new THREE.DirectionalLight(0xdcebff, 0.82);
     this.rimLight.position.set(-1.6, 1.85, -1.75);
     this.rimLight.target.position.set(0, -0.12, -0.35);
@@ -32,9 +33,11 @@ class ViewModel {
     this._hemiBase = 0.55;
     this._rimBase = 0.82;
     this._fillBase = 0.42;
+    this._baseVmFov = 68;
+    this._aspect = 16 / 9;
     this.mflight = new THREE.PointLight(0xffb060, 0, 2.5, 2); this.root.add(this.mflight);
     this.models = {};
-    this.cur = null; this.curId = null; this.curSkin = 'default';
+    this.cur = null; this.curId = null; this.curSkin = 'default'; this.curWear = 0;
     this.team = 'CT';
     this.t = 0; this.bob = 0; this.swayX = 0; this.swayY = 0; this.swayR = 0; this.strafeRoll = 0;
     this.moveLagX = 0; this.moveLagZ = 0; this.airDip = 0; this.sprayClimb = 0;
@@ -45,14 +48,53 @@ class ViewModel {
     this.bolt = -1; this.boltSnd = false; this.boltKick = 0;
     this.pump = -1; this.pumpSnd = false; this.shellTilt = 0; this.shellReloadBlend = 0;
     this.opticBlend = 0;
+    this.adsAmount = 0;
     this.kbAnim = null;
+    this.bfAnim = null;
+    // v5.0 新武器专属动画状态
+    this.dualSide = 0; // 0=右枪, 1=左枪
+    this.dualKickR = new Spring(260, 22);
+    this.dualKickL = new Spring(260, 22);
+    this.slideBackR = 0; this.slideBackL = 0;
+    this.revCylAng = 0; this.revCylTarget = 0; this.revHammer = 0; this.revFanT = 0;
+    this.beltShake = 0;
+    this.barrettKick = 0;
+    this.m9DrawT = 1;
+    this.knifeDrawT = 1;
+    this.tomahawkDrawT = 1;
+    this.katanaInspect = -1; this.katanaDrawT = 1;
+    this.tomahawkInspect = -1;
+    this.knifeHitstop = 0; this.knifeHitstopMax = 0.05;
+    this.knifeBounce = 0; this.knifeBounceDir = 1;
+    this.knifeFlash = 0;
+    this._bfKnifeBlade = 0; this._bfKnifeBite = 0; this._kbKnifeAng = 0;
+    this._knifeElbow = new THREE.Vector3();
+    this._knifeWristRoll = 0;
     this.sprint = 0; this.slide = 0; this.slideDir = 1; this.hidden = false;
     this.flashT = 1; this.flashRoll = 0; this.zeusFlash = 0;
     this.slideBack = 0;
     this._lastActor = null;
     this._seenEv = new WeakSet();
+    this._opticSway = {
+      swayX: 0, swayY: 0, breathX: 0, breathY: 0,
+      moveFrac: 0, blur: 0, adsAmount: 0, recoilKick: 0,
+    };
+    this._opticBlur = 0;
+    this._dualQ = new THREE.Quaternion();
+    this._dualQ2 = new THREE.Quaternion();
+    ViewModel._activeInstance = this;
     this.buildArms();
     this.buildFlash();
+    this.buildSlashArc();
+  }
+
+  getOpticSway() {
+    return this._opticSway;
+  }
+
+  static getOpticSway() {
+    const inst = ViewModel._activeInstance;
+    return inst ? inst._opticSway : _vmZeroSway;
   }
 
   setTeam(team) {
@@ -84,7 +126,6 @@ class ViewModel {
       if (lightCfg.hemiGround != null) this.hemi.groundColor.setHex(lightCfg.hemiGround);
       if (typeof lightCfg.sun === 'number') this._sunBase = clamp(lightCfg.sun * 0.72, 1.6, 3.0);
       if (typeof lightCfg.hemi === 'number') this._hemiBase = clamp(0.34 + lightCfg.hemi * 1.25, 0.35, 0.75);
-      // 同步地图天光/地面反弹色到 1P 缘光与补光
       if (this.rimLight) {
         if (lightCfg.hemiSky != null) this.rimLight.color.setHex(lightCfg.hemiSky).lerp(_vmWhite, 0.38);
         else if (lightCfg.sunColor != null) this.rimLight.color.setHex(lightCfg.sunColor).lerp(_vmWhite, 0.5);
@@ -99,8 +140,12 @@ class ViewModel {
     }
   }
   setFov(hfov4x3, aspect) {
-    this.camera.fov = 2 * Math.atan(Math.tan(hfov4x3 * 0.5 * DEG) * 0.75) / DEG;
-    this.camera.aspect = aspect; this.camera.updateProjectionMatrix();
+    this._baseVmFov = hfov4x3 || 68;
+    if (aspect) this._aspect = aspect;
+    const effHfov = lerp(this._baseVmFov, Math.min(this._baseVmFov, 44), clamp(this.adsAmount || 0, 0, 1) * 0.65);
+    this.camera.fov = 2 * Math.atan(Math.tan(effHfov * 0.5 * DEG) * 0.75) / DEG;
+    this.camera.aspect = this._aspect;
+    this.camera.updateProjectionMatrix();
   }
 
   buildArms() {
@@ -126,12 +171,14 @@ class ViewModel {
         this.fistL = glbArms.fistL;
         this.supportR = glbArms.supportR;
         this.supportL = glbArms.supportL;
+        this.dualFistL = glbArms.fistL.clone(true);
+        this.dualFistL.visible = false;
         this.fistR.visible = !lh;
         this.fistL.visible = lh;
         this.supportR.visible = !lh;
         this.supportL.visible = lh;
         this.handR.add(this.fistR, this.fistL);
-        this.handL.add(this.supportR, this.supportL);
+        this.handL.add(this.supportR, this.supportL, this.dualFistL);
         for (const o of [this.armR, this.armL, this.handR, this.handL]) {
           o.traverse((ch) => { if (ch.isMesh) { ch.frustumCulled = false; ch.castShadow = false; } });
           this.root.add(o);
@@ -169,7 +216,6 @@ class ViewModel {
     this.armR = new THREE.Mesh(cap, sl); this.armL = new THREE.Mesh(cap, sl);
     this.armR.frustumCulled = false; this.armL.frustumCulled = false;
     this.handR = new THREE.Group(); this.handL = new THREE.Group();
-    // 独立构建对称左/右手握拳与辅手网格并按材质合批（零负缩放、法线绕序正确、大幅降 Draw Call）
     this.fistR = this.buildFistMesh(M.glove, 1);
     this.fistL = this.buildFistMesh(M.glove, -1);
     this.fistR.visible = !lh;
@@ -179,12 +225,14 @@ class ViewModel {
     this.supportL = this.buildSupportHandMesh(M.glove, -1);
     this.supportR.visible = !lh;
     this.supportL.visible = lh;
-    this.handL.add(this.supportR, this.supportL);
+    // 双持左手专用握柄拳头网格（用于双持贝瑞塔左手握枪）
+    this.dualFistL = this.buildFistMesh(M.glove, -1);
+    this.dualFistL.visible = false;
+    this.handL.add(this.supportR, this.supportL, this.dualFistL);
     for (const o of [this.armR, this.armL, this.handR, this.handL]) this.root.add(o);
     this._armsAreGLB = false;
     this._armsTeam = this.team;
   }
-  // 握拳几何合并构造：side = +1 右手 / -1 左手（全正缩放，无反面法线）
   buildFistMesh(mat, side = 1) {
     const items = [];
     const tmp = new THREE.Object3D();
@@ -200,11 +248,9 @@ class ViewModel {
       const dx = sbx - sax, dz = bz - az, L = Math.hypot(dx, dz);
       addBox(th, h, L + th * 0.6, th * 0.45, (sax + sbx) / 2, y, (az + bz) / 2, 0, Math.atan2(dx, dz));
     };
-    // 手背 + 掌根 + 战术指关节护甲条
     addBox(0.025, 0.086, 0.072, 0.01, 0.026 * side, -0.004, 0.012, 0, -0.12 * side);
     addBox(0.012, 0.078, 0.024, 0.005, 0.036 * side, -0.002, -0.008, 0, -0.1 * side);
     addBox(0.03, 0.072, 0.032, 0.012, 0.004 * side, -0.012, 0.03, 0, 0);
-    // 四指：近节(前方横过) → 中节(内侧) → 远节(收回掌心)
     const ys = [0.028, 0.008, -0.012, -0.031], sc = [1, 1.04, 0.98, 0.84];
     for (let i = 0; i < 4; i++) {
       const y = ys[i], k = sc[i], h = i === 3 ? 0.016 : 0.0185;
@@ -212,16 +258,13 @@ class ViewModel {
       segm(0.004, -0.031 * k, -0.022 * k, -0.017 * k, y, 0.018, h * 0.97);
       segm(-0.022 * k, -0.017 * k, -0.022 * k, 0.004, y, 0.016, h * 0.94);
     }
-    // 拇指：从掌根内上方绕过来压在食指中节上
     segm(0.006, 0.032, -0.02, 0.012, 0.042, 0.021, 0.02);
     segm(-0.02, 0.012, -0.028, -0.012, 0.045, 0.018, 0.018);
-    // 手腕战术护口（衔接袖管消除缝隙）
     addBox(0.054, 0.038, 0.062, 0.014, 0.02 * side, -0.038, 0.048, 0.38, 0);
     const mesh = new THREE.Mesh(Models.mergeGeos(items), mat);
     mesh.frustumCulled = false;
     return mesh;
   }
-  // 辅手托枪网格合并构造：side = +1 右手持枪时的左手托枪 / -1 左手持枪时的右手托枪
   buildSupportHandMesh(mat, side = 1) {
     const items = [];
     const tmp = new THREE.Object3D();
@@ -229,16 +272,13 @@ class ViewModel {
       tmp.position.set(x, y, z); tmp.rotation.set(rx, ry, rz); tmp.scale.set(1, 1, 1); tmp.updateMatrix();
       items.push({ geo: Models.rbox(w, h, d, r, 2), matrix: tmp.matrix.clone() });
     };
-    // 掌心托底 + 腕口
     addBox(0.072, 0.028, 0.102, 0.012, 0, -0.023, 0.004);
     addBox(0.058, 0.034, 0.048, 0.013, -0.006 * side, -0.026, 0.056, 0.22, 0, 0);
-    // 外侧四指逐节包握护木（增强 1P 辅手轮廓层次）
     for (let i = 0; i < 4; i++) {
       const z = -0.034 + i * 0.021;
       const h = i === 3 ? 0.044 : 0.052;
       addBox(0.021, h, 0.0185, 0.0075, 0.035 * side, 0.001, z, 0, 0, 0.12 * side);
     }
-    // 内侧拇指扣握护木上沿
     addBox(0.022, 0.046, 0.064, 0.009, -0.034 * side, 0.004, 0.008, -0.12, 0, -0.14 * side);
     const mesh = new THREE.Mesh(Models.mergeGeos(items), mat);
     mesh.frustumCulled = false;
@@ -253,20 +293,70 @@ class ViewModel {
     this.flash = new THREE.Group();
     this.flashFront = mk(S.flash, 0.16, 0.16); this.flash.add(this.flashFront);
     const s1 = mk(S.flashSide, 0.22, 0.09); s1.position.z = -0.1; s1.rotation.y = Math.PI / 2; this.flash.add(s1);
-    // 使用 ZYX 欧拉顺序（先绕 Y 转 90° 使火焰沿 -Z 向前延伸，再绕 Z 滚转 90° 形成正交水平十字面）
     const s2 = mk(S.flashSide, 0.22, 0.09); s2.position.z = -0.1; s2.rotation.order = 'ZYX'; s2.rotation.set(0, Math.PI / 2, Math.PI / 2); this.flash.add(s2);
     this.flashSide1 = s1;
     this.flashSide2 = s2;
     this.flash.visible = false;
     this.root.add(this.flash);
   }
+  buildSlashArc() {
+    // 第一人称弯曲刀光拖尾条带（亮度严格低于 1.38 Bloom 阈值，防止暗景频闪）
+    const segs = 16;
+    const pos = new Float32Array((segs + 1) * 2 * 3);
+    const uv = new Float32Array((segs + 1) * 2 * 2);
+    const idx = [];
+    const span = 2.05; // ~117° 弯曲弧带
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      const a = (u - 0.5) * span;
+      const taper = Math.sin(u * Math.PI);
+      const rIn = 0.105 + (1 - taper) * 0.03;
+      const rOut = 0.145 + taper * 0.125;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const zCurve = -0.025 * taper;
+      const vi = i * 2;
+      pos[vi * 3] = sa * rIn;
+      pos[vi * 3 + 1] = ca * rIn - 0.15;
+      pos[vi * 3 + 2] = zCurve;
+      pos[(vi + 1) * 3] = sa * rOut;
+      pos[(vi + 1) * 3 + 1] = ca * rOut - 0.15;
+      pos[(vi + 1) * 3 + 2] = zCurve - 0.015;
+      uv[vi * 2] = u; uv[vi * 2 + 1] = 0;
+      uv[(vi + 1) * 2] = u; uv[(vi + 1) * 2 + 1] = 1;
+      if (i < segs) {
+        idx.push(vi, vi + 1, vi + 2, vi + 1, vi + 3, vi + 2);
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setIndex(idx);
+    const map = (typeof Tex !== 'undefined' && Tex.sprites && Tex.sprites.slashArc) ? Tex.sprites.slashArc : null;
+    this.slashArcMat = new THREE.MeshBasicMaterial({
+      map,
+      color: new THREE.Color(1.06, 1.14, 1.24),
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: false,
+      side: THREE.DoubleSide,
+    });
+    this.slashArc = new THREE.Mesh(geo, this.slashArcMat);
+    this.slashArc.visible = false;
+    this.slashArc.frustumCulled = false;
+    this.slashArc.renderOrder = 6;
+    this.root.add(this.slashArc);
+  }
 
-  model(id, skinId = 'default') {
-    const key = id + ':' + (skinId || 'default');
-    if (typeof GLTFWeapons !== 'undefined' && typeof GLTFWeapons.ensureLoaded === 'function') {
+  model(id, skinId = 'default', wear = 0) {
+    const wq = Math.round(clamp(Number(wear) || 0, 0, 0.75) * 20) / 20;
+    const key = id + ':' + (skinId || 'default') + ':' + wq.toFixed(2);
+    const keepProceduralOpticVM = id === 'aug' || id === 'sg553';
+    if (!keepProceduralOpticVM && typeof GLTFWeapons !== 'undefined' && typeof GLTFWeapons.ensureLoaded === 'function') {
       GLTFWeapons.ensureLoaded(id);
     }
-    const wantGLB = typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
+    const wantGLB = !keepProceduralOpticVM && typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
     if (this.models[key] && !!this.models[key].isGLB !== wantGLB) {
       if (this.cur === this.models[key]) {
         this.resetParts(this.cur);
@@ -277,15 +367,26 @@ class ViewModel {
       delete this.models[key];
     }
     if (!this.models[key]) {
-      const m = Models.weapon(id, skinId);
+      const charmId = typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(id) : 'none';
+      const kills = typeof StatTrak !== 'undefined' && StatTrak.get ? StatTrak.get(id) : 0;
+      const m = Models.weapon(id, skinId, { viewmodel: true, wear: wq, charm: charmId, kills });
       m.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.frustumCulled = false; } });
       if (m.mag) m.magBase = m.mag.position.clone();
       if (m.slide) m.slideBase = m.slide.position.clone();
+      if (m.slideR) m.slideRBase = m.slideR.position.clone();
+      if (m.slideL) m.slideLBase = m.slideL.position.clone();
+      if (m.rightGun) { m.rightGunBase = m.rightGun.position.clone(); m.rightGunRot = m.rightGun.rotation.clone(); }
+      if (m.leftGun) { m.leftGunBase = m.leftGun.position.clone(); m.leftGunRot = m.leftGun.rotation.clone(); }
       if (m.bolt) { m.boltBase = m.bolt.position.clone(); m.boltRot = m.bolt.rotation.clone(); }
       if (m.pump) m.pumpBase = m.pump.position.clone();
       if (m.pin) m.pinBase = m.pin.position.clone();
       if (m.karambit) m.kbRot = m.karambit.rotation.clone();
       if (m.flame) { m.flameBase = m.flame.position.clone(); m.flameRot = m.flame.rotation.clone(); }
+      if (m.belt) m.beltBase = m.belt.position.clone();
+      if (m.barrel) m.barrelBase = m.barrel.position.clone();
+      if (m.sheath) m.sheathBase = m.sheath.position.clone();
+      if (m.clawsR) { m.clawsRBase = m.clawsR.position.clone(); m.clawsRRot = m.clawsR.rotation.clone(); }
+      if (m.clawsL) { m.clawsLBase = m.clawsL.position.clone(); m.clawsLRot = m.clawsL.rotation.clone(); }
       if (m.charge) {
         let cMat = null;
         m.charge.traverse((o) => {
@@ -307,6 +408,10 @@ class ViewModel {
     if (!m) return;
     if (m.mag && m.magBase) { m.mag.position.copy(m.magBase); m.mag.visible = true; }
     if (m.slide && m.slideBase) m.slide.position.copy(m.slideBase);
+    if (m.slideR && m.slideRBase) m.slideR.position.copy(m.slideRBase);
+    if (m.slideL && m.slideLBase) m.slideL.position.copy(m.slideLBase);
+    if (m.rightGun && m.rightGunBase) { m.rightGun.position.copy(m.rightGunBase); m.rightGun.rotation.copy(m.rightGunRot); }
+    if (m.leftGun && m.leftGunBase) { m.leftGun.position.copy(m.leftGunBase); m.leftGun.rotation.copy(m.leftGunRot); }
     if (m.bolt && m.boltBase) {
       m.bolt.position.copy(m.boltBase);
       if (m.boltRot) m.bolt.rotation.copy(m.boltRot);
@@ -325,21 +430,30 @@ class ViewModel {
       if (m.kbRot) m.karambit.rotation.copy(m.kbRot);
       else m.karambit.rotation.x = 0;
     }
+    if (m.belt && m.beltBase) m.belt.position.copy(m.beltBase);
+    if (m.barrel && m.barrelBase) m.barrel.position.copy(m.barrelBase);
+    if (m.sheath && m.sheathBase) { m.sheath.position.copy(m.sheathBase); m.sheath.visible = false; }
+    if (m.hammer) m.hammer.rotation.set(0, 0, 0);
+    if (m.clawsR && m.clawsRBase) { m.clawsR.position.copy(m.clawsRBase); m.clawsR.rotation.copy(m.clawsRRot); }
+    if (m.clawsL && m.clawsLBase) { m.clawsL.position.copy(m.clawsLBase); m.clawsL.rotation.copy(m.clawsLRot); }
     if (m.flame && m.flameBase) {
       m.flame.position.copy(m.flameBase);
       if (m.flameRot) m.flame.rotation.copy(m.flameRot);
       m.flame.scale.set(1, 1, 1);
     }
   }
-  setWeapon(id, skinId = 'default') {
+  setWeapon(id, skinId = 'default', wear) {
     const sk = skinId || (typeof Skins !== 'undefined' ? Skins.forWeapon(id) : 'default');
-    const wantGLB = typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
-    if (this.curId === id && this.curSkin === sk && this.cur && !!this.cur.isGLB === wantGLB) return;
+    const wVal = wear != null ? wear : (typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(id) : 0);
+    const wq = Math.round(clamp(Number(wVal) || 0, 0, 0.75) * 20) / 20;
+    const keepProceduralOpticVM = id === 'aug' || id === 'sg553';
+    const wantGLB = !keepProceduralOpticVM && typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
+    if (this.curId === id && this.curSkin === sk && this.curWear === wq && this.cur && !!this.cur.isGLB === wantGLB) return;
     if (this.cur) {
       this.resetParts(this.cur);
       this.root.remove(this.cur.group);
     }
-    this.cur = this.model(id, sk); this.curId = id; this.curSkin = sk;
+    this.cur = this.model(id, sk, wq); this.curId = id; this.curSkin = sk; this.curWear = wq;
     this.root.add(this.cur.group);
     this.resetParts(this.cur);
     this.cur.group.visible = true;
@@ -349,6 +463,7 @@ class ViewModel {
     const wasCur = this.cur && (!id || this.curId === id);
     const prevId = this.curId;
     const prevSkin = this.curSkin;
+    const prevWear = this.curWear;
     if (wasCur) {
       this.resetParts(this.cur);
       this.root.remove(this.cur.group);
@@ -362,71 +477,121 @@ class ViewModel {
     }
     if (wasCur && prevId) {
       this.curId = null;
-      this.setWeapon(prevId, prevSkin);
+      this.setWeapon(prevId, prevSkin, prevWear);
     }
   }
 
-  // 事件（来自 actor.events）
   handle(ev, actor) {
     const wid = ev.id || (actor && actor.weapon && actor.weapon.id);
     const sk = (wid && actor && actor.skinOf)
       ? actor.skinOf(wid)
       : (wid && typeof Skins !== 'undefined' ? Skins.forWeapon(wid) : 'default');
+    const wVal = (wid && actor && actor.wearOf)
+      ? actor.wearOf(wid)
+      : (wid && typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(wid) : 0);
     switch (ev.t) {
       case 'draw':
         this.resetParts(this.cur);
-        this.setWeapon(ev.id, sk);
+        this.setWeapon(ev.id, sk, wVal);
         this.resetParts(this.cur);
         this.drawT = 0;
         this.bfAnim = ev.id === 'butterfly' ? { k: 'draw', t: 0, s: {} } : null;
         this.kbAnim = ev.id === 'karambit' ? { k: 'draw', t: 0, s: {} } : null;
+        this.knifeDrawT = ev.id === 'knife' ? 0 : 1;
+        this.m9DrawT = ev.id === 'm9' ? 0 : 1;
+        this.katanaDrawT = ev.id === 'katana' ? 0 : 1;
+        this.tomahawkDrawT = ev.id === 'tomahawk' ? 0 : 1;
+        this.knifeHitstop = 0; this.knifeBounce = 0; this.knifeFlash = 0;
+        if (typeof Sound !== 'undefined' && Sound.has) {
+          if (ev.id === 'knife' && Sound.has('knife_deploy')) Sound.play('knife_deploy', { vol: 0.56 });
+          else if (ev.id === 'm9' && Sound.has('m9_flip')) Sound.play('m9_flip', { vol: 0.55 });
+          else if (ev.id === 'katana' && Sound.has('katana_draw')) Sound.play('katana_draw', { vol: 0.62 });
+          else if (ev.id === 'tomahawk' && Sound.has('knife_deploy')) Sound.play('knife_deploy', { vol: 0.52, rate: 0.78 });
+        }
         this.drawDur = Math.max(0.35, ((WEAPONS[ev.id] && WEAPONS[ev.id].draw) || 1) * 0.6);
         this.reload = null; this.inspect = -1; this.knife = null; this.nade = null; this.plant = -1;
+        this.katanaInspect = -1; this.tomahawkInspect = -1;
         this.bolt = -1; this.pump = -1; this.shellTilt = 0; this.shellReloadBlend = 0;
-        this.slideBack = 0; this.boltKick = 0; this.zeusFlash = 0; this.opticBlend = 0;
+        this.slideBack = 0; this.slideBackR = 0; this.slideBackL = 0; this.boltKick = 0;
+        this.zeusFlash = 0; this.opticBlend = 0; this.adsAmount = 0;
+        this.beltShake = 0; this.barrettKick = 0; this.revHammer = 0; this.revFanT = 0;
         break;
       case 'fire': {
         const def = WEAPONS[ev.id];
         if (!def) break;
-        const heavy = def.type === 'sniper' ? 3.0
-          : def.id === 'xm1014' ? 2.35
-            : def.type === 'shotgun' ? 2.75
-              : def.id === 'deagle' ? 2.55
-                : def.type === 'zeus' ? 1.65
-                  : def.id === 'ak47' ? 1.55
-                    : def.id === 'galil' ? 1.38
-                      : def.id === 'sg553' ? 1.34
-                        : def.id === 'aug' ? 1.22
-                          : def.type === 'rifle' ? 1.28
-                            : def.type === 'smg' ? 1.05 : 1.32;
+        const heavy = def.id === 'barrett' ? 4.4
+          : def.id === 'scar20' ? 2.15
+            : def.type === 'sniper' ? 3.0
+              : def.id === 'aa12' ? 1.85
+                : def.id === 'xm1014' ? 2.35
+                  : def.type === 'shotgun' ? 2.75
+                    : def.id === 'revolver' ? 2.95
+                      : def.id === 'deagle' ? 2.55
+                        : def.id === 'elite' ? 1.15
+                          : def.type === 'lmg' ? 1.48
+                            : def.type === 'zeus' ? 1.65
+                              : def.id === 'ak47' ? 1.55
+                                : def.id === 'galil' ? 1.38
+                                  : def.id === 'sg553' ? 1.18
+                                    : def.id === 'aug' ? 1.10
+                                      : def.id === 'vector' ? 0.85
+                                        : def.type === 'rifle' ? 1.28
+                                          : def.type === 'smg' ? 1.05 : 1.32;
         const supMul = def.suppressed ? 0.82 : 1;
         const scMul = (actor && actor.scoped && def.scopedRecoilMult) ? def.scopedRecoilMult : 1;
-        const kMul = supMul * scMul;
-        this.kickZ.v += (1.75 * heavy + rand(0, 0.35)) * kMul;
+        // 3D ADS 状态下视角后坐力紧致向后冲，避免镜筒剧烈跳出视线中心
+        const adsMul = 1 - 0.52 * clamp(this.opticBlend || 0, 0, 1);
+        const negevTight = (def.negevRamp && actor && actor.recoilIdx >= (def.negevRampShots || 10)) ? 0.42 : 1;
+        const kMul = supMul * scMul * adsMul * negevTight;
+        this.kickZ.v += (1.75 * heavy + rand(0, 0.35)) * supMul * scMul;
         this.kickY.v += (0.48 * heavy + rand(0, 0.16)) * kMul;
         this.kickRX.v += (5.8 * heavy + rand(0, 1.8)) * kMul;
-        this.kickRY.v += rand(-1.9, 1.9) * Math.sqrt(heavy) * scMul;
-        this.kickRZ.v += (rand(-1.8, 2.4) + 0.55) * Math.sqrt(heavy) * scMul;
+        this.kickRY.v += rand(-1.9, 1.9) * Math.sqrt(heavy) * scMul * adsMul * negevTight;
+        this.kickRZ.v += (rand(-1.8, 2.4) + 0.55) * Math.sqrt(heavy) * scMul * adsMul * negevTight;
+
+        // 双持贝瑞塔左右交替后坐与套筒动作
+        if (def.dualWield && this.cur && this.cur.dualWield) {
+          this.dualSide = ev.hand != null ? (ev.hand & 1) : ((this.dualSide + 1) & 1);
+          if (this.dualSide === 1) {
+            this.dualKickL.v += 2.8;
+            this.slideBackL = 1;
+          } else {
+            this.dualKickR.v += 2.8;
+            this.slideBackR = 1;
+          }
+        }
+        // R8 左轮 8 发弹巢旋转 45° + 击锤击落 / 扇击拨锤动画
+        if (def.id === 'revolver') {
+          this.revCylTarget += (Math.PI * 2) / 8;
+          this.revHammer = 0;
+          if (ev.fan) this.revFanT = 1.0;
+        }
+        // 机枪黄铜弹链高频抖动
+        if (def.type === 'lmg') this.beltShake = 1.0;
+        // 巴雷特短后坐枪管复进
+        if (def.id === 'barrett') this.barrettKick = 1.0;
+
         if (def.type === 'zeus') {
-          // 电击枪：高能青色电弧闪光，无火药枪口焰
           this.zeusFlash = 1.0;
           this.flashT = 1.0;
         } else if (!def.suppressed) {
           this.flashT = 0;
           this.flashRoll = Math.random() * Math.PI * 2;
-          const s = rand(0.92, 1.35) * (def.type === 'sniper' ? 1.7 : def.type === 'shotgun' ? 1.45 : def.type === 'pistol' ? 0.88 : 1.08);
+          const s = rand(0.92, 1.35) * (def.id === 'barrett' ? 2.25 : def.type === 'sniper' ? 1.7 : def.type === 'shotgun' ? 1.45 : def.type === 'lmg' ? 1.32 : def.type === 'pistol' ? 0.88 : 1.08);
           this.flash.scale.set(s, s, s);
         } else {
           this.flashT = 0.6;
         }
-        if (this.cur && this.cur.slide) this.slideBack = ev.empty ? 2 : 1;
-        if (this.cur && this.cur.bolt && def.type !== 'sniper') this.boltKick = 1;
-        if (def.type === 'sniper') { this.bolt = -0.32; this.boltSnd = false; }
-        // 仅泵动霰弹枪（含 m.pump，如 Nova）在射击后触发拉泵；XM1014 为自动复进不拉泵
+        if (this.cur && this.cur.slide && !def.dualWield) this.slideBack = ev.empty ? 2 : 1;
+        if (this.cur && this.cur.bolt && (def.type !== 'sniper' || def.autoSniper || def.heavySniper)) this.boltKick = 1;
+        if (def.type === 'sniper' && !def.autoSniper && !def.heavySniper) { this.bolt = -0.32; this.boltSnd = false; }
         if (def.type === 'shotgun' && this.cur && this.cur.pump) { this.pump = -0.18; this.pumpSnd = false; }
         this.reload = null; this.inspect = -1;
         break;
       }
+      case 'charge':
+        this.revHammer = clamp(ev.v != null ? ev.v : 1, 0, 1);
+        break;
       case 'reload': this.reload = { t: 0, dur: ev.dur, empty: ev.empty, id: ev.id, shell: !!(WEAPONS[ev.id] && WEAPONS[ev.id].shellReload), s: {} }; this.inspect = -1; break;
       case 'shellLoad': {
         this.shellTilt = 1.0;
@@ -439,7 +604,6 @@ class ViewModel {
         break;
       }
       case 'pump':
-        // 换弹结束的泵动音效由 actor.js 统一播报，此处设 pumpSnd = true 避免双响；XM1014 无泵改用拉机柄回膛
         this.reload = null;
         if (this.cur && this.cur.pump) { this.pump = 0; this.pumpSnd = true; }
         else if (this.cur && this.cur.bolt) { this.boltKick = 1; }
@@ -447,9 +611,63 @@ class ViewModel {
       case 'inspect':
         if (this.curId === 'butterfly') { if (!this.bfAnim) this.bfAnim = { k: 'inspect', t: 0, s: {} }; }
         else if (this.curId === 'karambit') { if (!this.kbAnim) this.kbAnim = { k: 'inspect', t: 0, s: {} }; }
-        else if (!this.reload) this.inspect = 0;
+        else if (this.curId === 'katana') {
+          if (this.katanaInspect < 0) {
+            this.katanaInspect = 0;
+            this._katSnd = {};
+          }
+        } else if (this.curId === 'tomahawk') {
+          if (this.tomahawkInspect < 0) {
+            this.tomahawkInspect = 0;
+            if (typeof Sound !== 'undefined' && Sound.has && Sound.has('tomahawk_chop')) Sound.play('tomahawk_chop', { vol: 0.42, rate: 1.25 });
+          }
+        } else if (!this.reload) this.inspect = 0;
         break;
-      case 'slash': case 'stab': this.knife = { t: 0, type: ev.t, n: ev.n || 0 }; this.inspect = -1; if (this.bfAnim && this.bfAnim.k === 'inspect') this.bfAnim = null; break;
+      case 'slash': case 'stab':
+        this.knife = { t: 0, type: ev.t, n: ev.n || 0, id: ev.id || this.curId, s: {} };
+        this.inspect = -1;
+        this.katanaInspect = -1;
+        this.tomahawkInspect = -1;
+        this.knifeDrawT = 1;
+        this.m9DrawT = 1;
+        this.katanaDrawT = 1;
+        this.tomahawkDrawT = 1;
+        this.knifeBounce = 0;
+        if (this.bfAnim) this.bfAnim = null;
+        if (this.kbAnim) this.kbAnim = null;
+        break;
+      case 'knife_hit': {
+        const kind = ev.kind || 'wall';
+        const heavy = !!ev.heavy;
+        const dir = ev.dir || 1;
+        if (kind === 'flesh' || kind === 'backstab') {
+          const hs = kind === 'backstab' ? 0.072 : heavy ? 0.056 : 0.036;
+          this.knifeHitstop = hs;
+          this.knifeHitstopMax = hs;
+          const w = kind === 'backstab' ? 1.55 : heavy ? 1.25 : 0.78;
+          this.kickZ.v += 1.45 * w;
+          this.kickY.v -= 0.55 * w;
+          this.kickRX.v -= 3.6 * w;
+          this.kickRY.v += dir * 2.4 * w;
+          this.kickRZ.v -= dir * 3.8 * w;
+          this.knifeFlash = kind === 'backstab' ? 1.0 : heavy ? 0.75 : 0.45;
+        } else {
+          const isMetal = kind === 'metal';
+          const hs = isMetal ? (heavy ? 0.058 : 0.042) : (heavy ? 0.046 : 0.030);
+          this.knifeHitstop = hs;
+          this.knifeHitstopMax = hs;
+          const w = isMetal ? (heavy ? 1.32 : 0.92) : (heavy ? 1.04 : 0.72);
+          this.knifeBounce = clamp(w, 0.55, 1.32);
+          this.knifeBounceDir = dir;
+          this.kickZ.v += 2.35 * w;
+          this.kickY.v += 0.95 * w;
+          this.kickRX.v += 5.2 * w;
+          this.kickRY.v -= dir * 3.2 * w;
+          this.kickRZ.v += dir * 4.0 * w;
+          this.knifeFlash = isMetal ? 0.58 : 0.28;
+        }
+        break;
+      }
       case 'pin': this.nade = { s: 'pin', t: 0 }; break;
       case 'throw': this.nade = { s: 'throw', t: 0 }; break;
       case 'plant': this.plant = 0; break;
@@ -462,7 +680,9 @@ class ViewModel {
   }
 
   update(dt, actor, camQuat, mdx, mdy, sunVis) {
+    ViewModel._activeInstance = this;
     this.t += dt;
+
     const lhLight = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
     if (this.rimLight) this.rimLight.position.x = lhLight ? 1.6 : -1.6;
     if (this.fillLight) this.fillLight.position.x = lhLight ? -1.45 : 1.45;
@@ -479,13 +699,17 @@ class ViewModel {
       this._lastActor = actor;
       this.resetParts(this.cur);
       this.drawT = 1; this.reload = null; this.inspect = -1; this.knife = null; this.nade = null; this.plant = -1;
-      this.bolt = -1; this.pump = -1; this.shellTilt = 0; this.shellReloadBlend = 0; this.opticBlend = 0;
-      this.slideBack = 0; this.boltKick = 0; this.zeusFlash = 0; this.bfAnim = null; this.kbAnim = null;
+      this.bolt = -1; this.pump = -1; this.shellTilt = 0; this.shellReloadBlend = 0;
+      this.opticBlend = 0; this.adsAmount = 0;
+      this.slideBack = 0; this.slideBackR = 0; this.slideBackL = 0; this.boltKick = 0;
+      this.zeusFlash = 0; this.bfAnim = null; this.kbAnim = null;
+      this.katanaInspect = -1; this.tomahawkInspect = -1;
+      this.knifeDrawT = 1; this.m9DrawT = 1; this.katanaDrawT = 1; this.tomahawkDrawT = 1;
+      this.knifeHitstop = 0; this.knifeBounce = 0; this.knifeFlash = 0;
       this.flashT = 1;
     }
     if (actor.events && actor.events.length) {
       if (actor.remote) {
-        // 房主观战远端玩家时不清空 actor.events，避免截走要发给远端客户端的事件
         for (const ev of actor.events) {
           if (!this._seenEv.has(ev)) { this._seenEv.add(ev); this.handle(ev, actor); }
         }
@@ -495,40 +719,110 @@ class ViewModel {
       }
     }
     if (actor.weapon) {
+      const wid = actor.weapon.id;
       const wantSk = actor.skinOf
-        ? actor.skinOf(actor.weapon.id)
-        : (typeof Skins !== 'undefined' ? Skins.forWeapon(actor.weapon.id) : 'default');
-      if (this.curId !== actor.weapon.id || this.curSkin !== wantSk) this.setWeapon(actor.weapon.id, wantSk);
+        ? actor.skinOf(wid)
+        : (typeof Skins !== 'undefined' ? Skins.forWeapon(wid) : 'default');
+      const wantWear = actor.wearOf
+        ? actor.wearOf(wid)
+        : (typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(wid) : 0);
+      const wq = Math.round(clamp(Number(wantWear) || 0, 0, 0.75) * 20) / 20;
+      if (this.curId !== wid || this.curSkin !== wantSk || this.curWear !== wq) {
+        this.setWeapon(wid, wantSk, wq);
+      }
     }
     if (!this.cur) return;
     const def = actor.def, id = this.curId, m = this.cur;
-    // 光学红点镜步枪（AUG/SG 553）开镜时保留 1P 枪模并微幅抵肩拉近；狙击镜全黑遮罩时隐藏枪模
-    const isOpticScope = !!(actor.scoped && def.scopeOverlay === 'dot');
-    this.hidden = (!!actor.scoped && !isOpticScope) || !actor.alive;
+
+    // 实时同步当前装备挂件与 3D OLED StatTrak 击杀数（支持 TestFire 临时挂件覆写，不写入 Settings.data）
+    if (actor.isPlayer && m.attachCharm) {
+      const wantCharm = actor.charmOf
+        ? actor.charmOf(id)
+        : (typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(id) : 'none');
+      if ((m.charmId || 'none') !== wantCharm) m.attachCharm(wantCharm);
+    }
+    if (m.statTrak && typeof Gunsmith !== 'undefined' && Gunsmith.updateStatTrak) {
+      const kCount = actor.isPlayer && typeof StatTrak !== 'undefined' && StatTrak.get ? StatTrak.get(id) : 0;
+      Gunsmith.updateStatTrak(m.statTrak, kCount, false);
+    }
+
+    // 区分真 3D 光学 ADS（AUG / SG553 / P90 / Vector）与双阶全屏高倍狙击镜（SSG08 / AWP / SCAR20 / Barrett）
+    const is3dOptic = !!(
+      (def.opticType && def.opticType !== 'sniper')
+      || (typeof Optics !== 'undefined' && Optics.is3dOptic && Optics.is3dOptic(id))
+      || def.scopeOverlay === 'dot'
+    );
+    const isOpticScope = !!(actor.scoped && is3dOptic);
+    const type = def.type;
+    const wWeight = type === 'sniper' || type === 'lmg' ? 1.28 : type === 'rifle' || type === 'shotgun' ? 1.05 : type === 'smg' ? 0.92 : 0.78;
+    const hs = actor.hspeed ? actor.hspeed() : 0;
+    const frac = clamp(hs / Math.max(def.speed || 220 * U, 1), 0, 1.45);
+    const sxIn = actor.isPlayer ? (mdx || 0) : 0;
+    const syIn = actor.isPlayer ? (mdy || 0) : 0;
+    this.swayX = damp(this.swayX, clamp(-sxIn * 0.00075 * wWeight, -0.088, 0.088), 10, dt);
+    this.swayY = damp(this.swayY, clamp(-syIn * 0.00072 * wWeight, -0.072, 0.072), 10, dt);
+
+    // CS2 速度/腾空驱动动态开镜虚化与微呼吸惯性（在 sniper 隐藏 3D 枪模前先更新，确保 Canvas 狙击镜实时获取！）
+    const rawBlur = (!actor.onGround ? 0.92 : 0)
+      + clamp(Math.max(0, frac - 0.14) * 1.05, 0, 1.0)
+      + clamp((Math.abs(this.swayX) + Math.abs(this.swayY)) * 1.8, 0, 0.25);
+    this._opticBlur = damp(this._opticBlur || 0, clamp(rawBlur, 0, 1), 14, dt);
+    const breathAmp = actor.duckAmt > 0.5 ? 0.55 : 1.0;
+    const os = this._opticSway;
+    os.swayX = this.swayX;
+    os.swayY = this.swayY;
+    os.breathX = Math.sin(this.t * 1.18) * 0.0045 * breathAmp;
+    os.breathY = Math.cos(this.t * 1.72) * 0.0060 * breathAmp;
+    os.moveFrac = frac;
+    os.blur = this._opticBlur;
+    os.recoilKick = clamp(Math.abs(this.kickRX.x) * 0.22 + Math.abs(this.kickZ.x) * 0.35, 0, 1);
+
+    this.hidden = (!!actor.scoped && !is3dOptic) || !actor.alive;
     this.root.visible = !this.hidden;
-    if (this.hidden) { this.flash.visible = false; this.mflight.intensity = 0; return; }
+    if (this.hidden) {
+      this.flash.visible = false;
+      if (this.slashArc) this.slashArc.visible = false;
+      this.mflight.intensity = 0;
+      this.adsAmount = actor.alive && actor.scoped ? 1 : 0;
+      os.adsAmount = this.adsAmount;
+      // 狙击镜开镜态持续推进后坐弹簧，确保开火震动反馈至 Canvas 狙击镜
+      this.kickZ.update(dt); this.kickY.update(dt);
+      this.kickRX.update(dt); this.kickRY.update(dt); this.kickRZ.update(dt);
+      return;
+    }
 
     const S = Settings.data;
     const lh = !!S.leftHand;
-    const type = def.type;
-    this.opticBlend = damp(this.opticBlend, isOpticScope ? 1 : 0, 14, dt);
-    const ob = this.opticBlend;
-    const adsDamp = 1 - 0.55 * ob;
-    const pose = ViewModel.POSE[id] || ViewModel.POSE[type] || ViewModel.POSE.rifle;
-    const pos = _vmP.fromArray(pose.p), rot = _vmR.fromArray(pose.r);
-    pos.x += (S.vmX - 1) * 0.008 * (1 - 0.7 * ob);
-    pos.z -= (S.vmY - 1) * 0.01 * (1 - 0.5 * ob);
-    pos.y += (S.vmZ + 1) * 0.008 * (1 - 0.7 * ob);
-    if (ob > 0.001) {
-      pos.x = lerp(pos.x, 0.048, ob * 0.72);
-      pos.y += ob * 0.024;
-      pos.z += ob * 0.042;
-      rot.y *= (1 - 0.8 * ob);
+
+    // 真 3D ADS 高阻尼弹簧平滑插值（优先支持 actor.adsAmount 连续状态，回退 actor.scoped）
+    const wantAds = isOpticScope
+      ? 1
+      : (is3dOptic && typeof actor.adsAmount === 'number' ? clamp(actor.adsAmount, 0, 1) : 0);
+    if (wantAds > 0.05 && this.inspect >= 0) this.inspect = -1;
+    this.opticBlend = damp(this.opticBlend, wantAds, 16, dt);
+    const ob = easeInOut(clamp(this.opticBlend, 0, 1));
+    this.adsAmount = ob;
+    os.adsAmount = ob;
+
+    // 匹配 Optics.SCOPE_SPECS 精密通光视野的动态 ViewModel FOV（AUG 36° / SG553 34° / Holo 54°）
+    const optSpec = (typeof Optics !== 'undefined' && Optics.getScopeSpec) ? Optics.getScopeSpec(id) : null;
+    const adsVmFov = (optSpec && optSpec.adsVmFov)
+      || (def.opticType === 'sg553' ? 34 : def.opticType === 'aug' ? 36 : 54);
+    const wantVmFov = lerp(S.vmFov || this._baseVmFov || 68, Math.min(S.vmFov || 68, adsVmFov), ob);
+    const tgtCamFov = 2 * Math.atan(Math.tan(wantVmFov * 0.5 * DEG) * 0.75) / DEG;
+    if (Math.abs(this.camera.fov - tgtCamFov) > 0.05) {
+      this.camera.fov = tgtCamFov;
+      this.camera.updateProjectionMatrix();
     }
 
-    // 走动摆动、武器重量惯性与横移微倾（增强真实持枪手感）
-    const wWeight = type === 'sniper' ? 1.28 : type === 'rifle' || type === 'shotgun' ? 1.05 : type === 'smg' ? 0.92 : 0.78;
-    const hs = actor.hspeed(), frac = clamp(hs / Math.max(def.speed, 1), 0, 1.45);
+    const adsDamp = 1 - 0.84 * ob;
+    const pose = ViewModel.POSE[id] || ViewModel.POSE[type] || ViewModel.POSE.rifle;
+    const pos = _vmP.fromArray(pose.p), rot = _vmR.fromArray(pose.r);
+    pos.x += (S.vmX - 1) * 0.008 * (1 - ob);
+    pos.z -= (S.vmY - 1) * 0.01 * (1 - ob);
+    pos.y += (S.vmZ + 1) * 0.008 * (1 - ob);
+
+    // 走动摆动、武器重量惯性与横移微倾
     const bobAmt = (S.vmBob ? frac * (actor.onGround ? 1 : 0.2) * (1 - actor.slideAmt) : 0) * adsDamp;
     this.bob += hs * dt * 1.62 * (actor.onGround ? 1 : 0.2);
     const sb = Math.sin(this.bob), cb = Math.cos(this.bob * 2);
@@ -537,7 +831,7 @@ class ViewModel {
     pos.z += Math.sin(this.bob * 2 + 0.6) * 0.004 * bobAmt;
     rot.z += sb * 0.022 * bobAmt;
     rot.x += cb * 0.008 * bobAmt;
-    // 移动惯性（启停/急停时的枪身位移回正，强化急停手感）
+
     const sy = Math.sin(actor.yaw), cy = Math.cos(actor.yaw);
     const latV = (actor.vel.x * cy - actor.vel.z * sy) / Math.max(def.speed, 1);
     const fwdV = (-actor.vel.x * sy - actor.vel.z * cy) / Math.max(def.speed, 1);
@@ -547,52 +841,119 @@ class ViewModel {
     pos.x += this.moveLagX * adsDamp;
     pos.z += this.moveLagZ * adsDamp;
     rot.z += this.strafeRoll * adsDamp;
-    // 空中竖直浮沉惯性
+
     const targetAir = actor.onGround ? 0 : clamp(-actor.vel.y * 0.0042, -0.028, 0.032);
     this.airDip = damp(this.airDip, targetAir, 10, dt);
     pos.y += this.airDip * adsDamp;
     rot.x -= this.airDip * 1.4 * adsDamp;
+
     // 待机呼吸微动
-    pos.y += Math.sin(this.t * 1.75) * 0.0014 * adsDamp; rot.x += Math.sin(this.t * 1.35) * 0.0024 * adsDamp;
-    // 甩枪惯性（按武器重量分级，观战他人时传入 0 鼠标增量）
-    const sxIn = actor.isPlayer ? (mdx || 0) : 0;
-    const syIn = actor.isPlayer ? (mdy || 0) : 0;
-    this.swayX = damp(this.swayX, clamp(-sxIn * 0.00075 * wWeight, -0.088, 0.088), 10, dt);
-    this.swayY = damp(this.swayY, clamp(-syIn * 0.00072 * wWeight, -0.072, 0.072), 10, dt);
+    pos.y += Math.sin(this.t * 1.75) * 0.0014 * adsDamp;
+    rot.x += Math.sin(this.t * 1.35) * 0.0024 * adsDamp;
+
+    // 甩枪惯性（Optics.updateOptics 现已统一由 main.js 每帧单次驱动，消除重复更新）
     rot.y += this.swayX * adsDamp; rot.x += this.swayY * adsDamp; rot.z += this.swayX * 0.95 * adsDamp;
     pos.x += this.swayX * 0.075 * adsDamp; pos.y += this.swayY * 0.05 * adsDamp;
-    // 下蹲 / 冲刺 / 滑铲
-    pos.y -= actor.duckAmt * 0.011; pos.x -= actor.duckAmt * 0.006; rot.z += actor.duckAmt * 0.055 * adsDamp;
+
+    // 下蹲 / 冲刺 / 滑铲（开镜态抑制偏移保持瞄准基线稳定）
+    pos.y -= actor.duckAmt * 0.011 * (1 - ob); pos.x -= actor.duckAmt * 0.006 * (1 - ob); rot.z += actor.duckAmt * 0.055 * adsDamp;
     this.sprint = damp(this.sprint, actor.sprinting ? 1 : 0, 9, dt);
-    pos.x += this.sprint * 0.02; pos.y -= this.sprint * 0.045; pos.z += this.sprint * 0.03;
-    rot.x -= this.sprint * 0.28; rot.y += this.sprint * 0.7; rot.z += this.sprint * 0.2;
+    pos.x += this.sprint * 0.02 * (1 - ob); pos.y -= this.sprint * 0.045 * (1 - ob); pos.z += this.sprint * 0.03 * (1 - ob);
+    rot.x -= this.sprint * 0.28 * (1 - ob); rot.y += this.sprint * 0.7 * (1 - ob); rot.z += this.sprint * 0.2 * (1 - ob);
     this.slide = damp(this.slide, actor.sliding ? 1 : 0, 10, dt);
-    rot.z += this.slide * 0.44 * this.slideDir; pos.y -= this.slide * 0.032; pos.x -= this.slide * 0.016 * this.slideDir; rot.x += this.slide * 0.065;
+    rot.z += this.slide * 0.44 * this.slideDir * (1 - ob * 0.85);
+    pos.y -= this.slide * 0.032 * (1 - ob); pos.x -= this.slide * 0.016 * this.slideDir * (1 - ob); rot.x += this.slide * 0.065 * (1 - ob);
+
+    // 毫米级真 3D ADS 光学中心对齐：将 adsAnchor 精确拉至相机中心 (0, 0, -eyeDist)
+    if (ob > 0.001 && m.adsAnchor) {
+      const ax = m.adsAnchor.position.x;
+      const ay = m.adsAnchor.position.y;
+      const az = m.adsAnchor.position.z;
+      const eyeD = m.opticEyeDist || 0.125;
+      const tgtX = -ax;
+      const tgtY = -ay;
+      const tgtZ = -eyeD - az;
+      pos.x = lerp(pos.x, tgtX, ob);
+      pos.y = lerp(pos.y, tgtY, ob);
+      pos.z = lerp(pos.z, tgtZ, ob);
+      rot.x = lerp(rot.x, 0, ob);
+      rot.y = lerp(rot.y, 0, ob);
+      rot.z = lerp(rot.z, 0, ob);
+    }
+
     // 连射渐进上扬 + 着地 / 后坐弹簧
-    const climbTarget = def.pattern ? clamp((actor.recoilIdx || 0) * 0.0045, 0, 0.045) : 0;
+    const climbTarget = def.pattern ? clamp((actor.recoilIdx || 0) * 0.0045, 0, 0.045) * (1 - 0.72 * ob) : 0;
     this.sprayClimb = damp(this.sprayClimb, climbTarget, 14, dt);
     const ld = this.land.update(dt);
-    pos.y += ld * 0.036; rot.x += ld * 0.08;
+    pos.y += ld * 0.036 * (1 - 0.65 * ob); rot.x += ld * 0.08 * (1 - 0.65 * ob);
     const kz = this.kickZ.update(dt), ky = this.kickY.update(dt);
     const krx = this.kickRX.update(dt), kry = this.kickRY.update(dt), krz = this.kickRZ.update(dt);
-    pos.z += kz * 0.025 + this.sprayClimb * 0.35;
-    pos.y += ky * 0.016 + this.sprayClimb * 0.22;
-    rot.x += krx * 0.0165 + this.sprayClimb * 1.1;
-    rot.y += kry * 0.0125;
-    rot.z += krz * 0.0125;
-    // 掏枪（含末尾轻度锁肩回弹）
-    if (m.bfly) this.drawT = 1;
+    pos.z += kz * 0.025 * (1 - 0.35 * ob) + this.sprayClimb * 0.35;
+    pos.y += ky * 0.016 * (1 - 0.78 * ob) + this.sprayClimb * 0.22;
+    rot.x += krx * 0.0165 * (1 - 0.75 * ob) + this.sprayClimb * 1.1;
+    rot.y += kry * 0.0125 * (1 - 0.75 * ob);
+    rot.z += krz * 0.0125 * (1 - 0.78 * ob);
+
+    // 左手默认目标（枪局部）
+    const L = _vmL.copy(m.guard);
+    let leftVis = !(type === 'knife' || type === 'grenade' || type === 'zeus' || m.isClaws);
+    if (m.dualWield) leftVis = true;
+    let magOff = 0, magVis = true, magZ = 0;
+
+    // 掏枪（含战术匕首斜抽、M9 翻转掏刀、赤霄唐刀左手扶鞘拔刃、战术战斧旋腕接斧）
+    if (m.bfly || id === 'knife' || id === 'tomahawk') this.drawT = 1;
     if (this.drawT < 1) {
       this.drawT = Math.min(1, this.drawT + dt / this.drawDur);
       const k = 1 - easeOut(this.drawT);
       const settle = Math.sin(clamp((this.drawT - 0.65) / 0.35, 0, 1) * Math.PI) * 0.015;
       pos.y -= k * 0.23 - settle; rot.x -= k * 0.92 - settle * 1.6; rot.z += k * 0.32;
     }
-    // 左手默认目标（枪局部）
-    const L = _vmL.copy(m.guard);
-    let leftVis = !(type === 'knife' || type === 'grenade' || type === 'zeus');
-    let magOff = 0, magVis = true, magZ = 0;
-    // 换弹（含 Nova / XM1014 逐发填装平滑倾斜与 shellTilt 入弹顶推）
+    if (id === 'knife' && this.knifeDrawT < 1) {
+      this.knifeDrawT = Math.min(1, this.knifeDrawT + dt / 0.48);
+      const T = this.knifeDrawT;
+      const u = easeOut(T);
+      const snap = Math.sin(clamp((T - 0.54) / 0.46, 0, 1) * Math.PI);
+      pos.x -= (1 - u) * 0.135;
+      pos.y -= (1 - u) * 0.185 - snap * 0.016;
+      pos.z += (1 - u) * 0.105;
+      rot.x -= (1 - u) * 0.88 - snap * 0.14;
+      rot.y += (1 - u) * 0.96 - snap * 0.08;
+      rot.z += (1 - u) * 0.76 - snap * 0.12;
+    }
+    if (id === 'm9' && this.m9DrawT < 1) {
+      this.m9DrawT = Math.min(1, this.m9DrawT + dt / 0.56);
+      const flip = 1 - easeOut(this.m9DrawT);
+      rot.x += flip * Math.PI * 2;
+      pos.y += Math.sin(this.m9DrawT * Math.PI) * 0.065;
+    }
+    if (id === 'katana' && this.katanaDrawT < 1) {
+      this.katanaDrawT = Math.min(1, this.katanaDrawT + dt / 0.68);
+      const T = this.katanaDrawT;
+      if (m.sheath && m.sheathBase) {
+        m.sheath.visible = T < 0.85;
+        m.sheath.position.set(m.sheathBase.x - easeOut(T) * 0.14, m.sheathBase.y - easeOut(T) * 0.16, m.sheathBase.z + easeOut(T) * 0.42);
+        if (T < 0.72) {
+          leftVis = true;
+          L.copy(m.sheath.position).add(_vmT.set(0, -0.02, 0.06));
+        }
+      }
+      const arc = Math.sin(T * Math.PI);
+      rot.z -= arc * 0.48;
+      rot.y += (1 - easeOut(T)) * 0.75;
+    }
+    if (id === 'tomahawk' && this.tomahawkDrawT < 1) {
+      this.tomahawkDrawT = Math.min(1, this.tomahawkDrawT + dt / 0.58);
+      const T = this.tomahawkDrawT;
+      const u = easeOut(T);
+      const settle = Math.sin(clamp((T - 0.62) / 0.38, 0, 1) * Math.PI);
+      rot.x += (1 - u) * Math.PI * 1.18 - settle * 0.16;
+      rot.y += (1 - u) * 0.32;
+      rot.z -= (1 - u) * 0.46 - settle * 0.08;
+      pos.y += Math.sin(T * Math.PI) * 0.072 - (1 - u) * 0.14;
+      pos.z += (1 - u) * 0.085;
+    }
+
+    // 换弹
     this.shellTilt = Math.max(0, this.shellTilt - dt * 3.8);
     const inShellReload = !!(this.reload && this.reload.shell);
     this.shellReloadBlend = damp(this.shellReloadBlend, inShellReload ? 1 : 0, 14, dt);
@@ -602,12 +963,25 @@ class ViewModel {
       if (r.shell) {
         if (T >= 1 && !actor.reloading) this.reload = null;
         else if (T > 1) r.t = 1;
+      } else if (m.dualWield) {
+        // 双持贝瑞塔低头换弹翻腕演出
+        const dip = smoothstep(0, 0.18, T) * (1 - smoothstep(0.78, 0.96, T));
+        pos.y -= dip * 0.26;
+        rot.x -= dip * 0.85;
+        snd('o', 0.18, 'magout'); snd('i', 0.58, 'magin'); snd('b', 0.82, 'slideback');
+        if (T >= 1) this.reload = null;
       } else {
         const tilt = smoothstep(0, 0.14, T) * (1 - smoothstep(0.82, 0.97, T));
         const pistol = type === 'pistol';
         rot.z += tilt * (pistol ? 0.3 : 0.5); rot.x += tilt * 0.14; pos.x -= tilt * 0.025; pos.y -= tilt * 0.012; rot.y -= tilt * 0.12;
         if (T < 0.45) { magOff = T < 0.2 ? 0 : -Math.pow((T - 0.2) / 0.25, 2) * 0.4; magVis = T < 0.42; }
         else if (T < 0.64) { const k = easeOut(seg(T, 0.45, 0.64)); magOff = -(1 - k) * 0.22; magZ = (1 - k) * 0.04; }
+        // 左轮换弹时弹巢向左摆出并快速旋转上弹
+        if (id === 'revolver' && m.cylinder) {
+          const swing = smoothstep(0.10, 0.22, T) * (1 - smoothstep(0.76, 0.88, T));
+          m.cylinder.position.x = -swing * 0.036;
+          this.revCylTarget += swing * dt * 10;
+        }
         const mw = m.magWell || m.guard;
         if (T < 0.16) L.lerpVectors(m.guard, _vmT.copy(mw).add(_vmT2.set(0, -0.07, 0)), seg(T, 0.06, 0.16));
         else if (T < 0.45) L.copy(mw).add(_vmT.set(0, -0.07 + magOff, 0));
@@ -620,11 +994,17 @@ class ViewModel {
           if (T > 0.86) L.lerpVectors(_vmT.copy(m.bolt.position).add(_vmT2.set(0.03, 0, 0.02)), m.guard, seg(T, 0.86, 0.97));
         } else L.lerpVectors(_vmT.copy(mw).add(_vmT2.set(0, -0.06, 0)), m.guard, seg(T, 0.74, 0.92));
         snd('o', 0.18, 'magout'); snd('i', 0.6, 'magin');
-        if (r.empty) snd('b', pistol ? 0.8 : 0.8, pistol ? 'slideback' : (type === 'sniper' ? 'awpbolt' : 'bolt'));
+        if (r.empty) snd('b', 0.8, pistol ? 'slideback' : (type === 'sniper' ? 'awpbolt' : 'bolt'));
         if (r.empty && T > 0.8) this.slideBack = 0;
-        if (T >= 1) this.reload = null;
+        if (T >= 1) {
+          this.reload = null;
+          if (id === 'revolver' && m.cylinder) m.cylinder.position.x = 0;
+        }
       }
+    } else if (id === 'revolver' && m.cylinder) {
+      m.cylinder.position.x = damp(m.cylinder.position.x, 0, 18, dt);
     }
+
     if (this.shellReloadBlend > 0.002 || this.shellTilt > 0.002) {
       const srb = this.shellReloadBlend;
       const pulse = Math.sin(this.shellTilt * Math.PI);
@@ -636,7 +1016,66 @@ class ViewModel {
       const mw = m.magWell || m.guard;
       L.lerpVectors(m.guard, _vmT.copy(mw).add(_vmT2.set(0.02, -0.045 + pulse * 0.042, 0.02 - pulse * 0.018)), clamp(srb + pulse * 0.25, 0, 1));
     }
-    if (m.mag && m.magBase) { m.mag.position.copy(m.magBase); m.mag.position.y += magOff; m.mag.position.z += magZ; m.mag.visible = magVis; }
+    if (m.mag && m.magBase && !m.dualWield) { m.mag.position.copy(m.magBase); m.mag.position.y += magOff; m.mag.position.z += magZ; m.mag.visible = magVis; }
+
+    // 双持贝瑞塔独立左右枪体弹簧后坐与套筒动画
+    if (m.dualWield && m.rightGun && m.leftGun) {
+      const kr = this.dualKickR.update(dt), kl = this.dualKickL.update(dt);
+      m.rightGun.position.set(m.rightGunBase.x, m.rightGunBase.y + kr * 0.015, m.rightGunBase.z + kr * 0.032);
+      m.rightGun.rotation.set(m.rightGunRot.x + kr * 0.24, m.rightGunRot.y, m.rightGunRot.z - kr * 0.08);
+      m.leftGun.position.set(m.leftGunBase.x, m.leftGunBase.y + kl * 0.015, m.leftGunBase.z + kl * 0.032);
+      m.leftGun.rotation.set(m.leftGunRot.x + kl * 0.24, m.leftGunRot.y, m.leftGunRot.z + kl * 0.08);
+      if (this.slideBackR > 0) this.slideBackR = Math.max(0, this.slideBackR - dt * 18);
+      if (this.slideBackL > 0) this.slideBackL = Math.max(0, this.slideBackL - dt * 18);
+      if (m.slideR && m.slideRBase) m.slideR.position.z = m.slideRBase.z + this.slideBackR * 0.032;
+      if (m.slideL && m.slideLBase) m.slideL.position.z = m.slideLBase.z + this.slideBackL * 0.032;
+    }
+
+    // R8 左轮弹巢旋转、左键 0.18s 归一化满幅蓄力扳锤与右键扇击拨锤动画
+    if (id === 'revolver') {
+      this.revCylAng = damp(this.revCylAng, this.revCylTarget, 22, dt);
+      if (m.cylinder) m.cylinder.rotation.z = this.revCylAng;
+      const chargeDur = Math.max(0.05, def.chargeFire || 0.18);
+      const chargeAmt = typeof actor.revolverCharge === 'number'
+        ? clamp(actor.revolverCharge / chargeDur, 0, 1)
+        : this.revHammer;
+      if (chargeAmt > 0.02) {
+        pos.z += chargeAmt * 0.016;
+        rot.x += chargeAmt * 0.068 + Math.sin(this.t * 52) * 0.0045 * chargeAmt;
+      }
+      if (m.hammer) m.hammer.rotation.x = -chargeAmt * 0.85 - this.revFanT * 0.55;
+      if (this.revFanT > 0) {
+        this.revFanT = Math.max(0, this.revFanT - dt * 7.5);
+        const fan = Math.sin(this.revFanT * Math.PI);
+        L.set(-0.02 + fan * 0.06, 0.075, -0.02 + fan * 0.04);
+        leftVis = true;
+      }
+    }
+
+    // M249 / Negev 机枪外露黄铜弹链高频抖动
+    if (m.belt && m.beltBase) {
+      if (this.beltShake > 0) {
+        this.beltShake = Math.max(0, this.beltShake - dt * 10);
+        m.belt.position.set(
+          m.beltBase.x + Math.sin(this.t * 85) * 0.004 * this.beltShake,
+          m.beltBase.y + Math.abs(Math.cos(this.t * 95)) * 0.006 * this.beltShake,
+          m.beltBase.z,
+        );
+      } else {
+        m.belt.position.copy(m.beltBase);
+      }
+    }
+
+    // M82A1 巴雷特标志性短后坐重枪管向后缓冲复进
+    if (m.barrel && m.barrelBase) {
+      if (this.barrettKick > 0) {
+        this.barrettKick = Math.max(0, this.barrettKick - dt * 6.5);
+        m.barrel.position.z = m.barrelBase.z + Math.sin(this.barrettKick * Math.PI * 0.5) * 0.068;
+      } else {
+        m.barrel.position.copy(m.barrelBase);
+      }
+    }
+
     // Nova 泵动护木拉动
     if (this.pump > -1 && m.pump && m.pumpBase) {
       this.pump += dt / 0.42;
@@ -650,7 +1089,7 @@ class ViewModel {
         if (T >= 1) { this.pump = -1; m.pump.position.copy(m.pumpBase); }
       }
     }
-    // AWP / SSG08 拉栓
+    // AWP / SSG08 手动拉栓
     if (this.bolt > -1 && m.bolt) {
       this.bolt += dt / 0.88;
       const T = this.bolt;
@@ -666,17 +1105,16 @@ class ViewModel {
         if (T >= 1) { this.bolt = -1; m.bolt.position.copy(m.boltBase); m.bolt.rotation.copy(m.boltRot); }
       }
     }
-    // 自动武器枪机往复回膛
     if (this.boltKick > 0 && m.bolt && m.boltBase && this.bolt < 0) {
       this.boltKick = Math.max(0, this.boltKick - dt * 16);
       m.bolt.position.z = m.boltBase.z + this.boltKick * 0.048;
     }
-    // 手枪套筒
-    if (m.slide) {
+    if (m.slide && !m.dualWield) {
       this.slideBack = this.slideBack === 1 ? (this._sbT = (this._sbT || 0) + dt, this._sbT > 0.05 ? (this._sbT = 0, 0) : 1) : this.slideBack;
       m.slide.position.z = m.slideBase.z + (this.slideBack ? 0.035 : 0);
     }
-    // 检视
+
+    // 通用检视 + 赤霄唐刀纳鞘检视 + 战术战斧单手旋斧检视
     if (this.inspect >= 0) {
       this.inspect += dt / 2.8;
       const T = this.inspect;
@@ -686,23 +1124,452 @@ class ViewModel {
       pos.x -= a * 0.06 + b * 0.03; pos.z += a * 0.05;
       if (T >= 1) this.inspect = -1;
     }
-    // 刀
-    if (this.knife) {
-      const k = this.knife; k.t += dt / (k.type === 'stab' ? 0.75 : 0.42);
-      const T = k.t, sd = k.n % 2 ? -1 : 1;
-      if (k.type === 'slash') {
-        const s = Math.sin(clamp(T, 0, 1) * Math.PI);
-        const sw = easeInOut(clamp(T * 1.3, 0, 1));
-        rot.y += (0.9 - sw * 2.0) * sd * s * 1.2; rot.z += -0.6 * s * sd; rot.x += 0.3 * s;
-        pos.x += (-0.08 * sw) * sd * s; pos.z -= 0.08 * s;
-      } else {
-        const wind = smoothstep(0, 0.25, T) * (1 - smoothstep(0.3, 0.4, T));
-        const thrust = smoothstep(0.28, 0.4, T) * (1 - smoothstep(0.55, 0.95, T));
-        pos.z += wind * 0.06 - thrust * 0.2; rot.x += wind * 0.5 - thrust * 0.2; pos.x -= thrust * 0.06; rot.y += thrust * 0.4;
+    if (this.katanaInspect >= 0 && id === 'katana') {
+      this.katanaInspect += dt / 3.1;
+      const T = this.katanaInspect;
+      if (!this._katSnd) this._katSnd = {};
+      if (!this._katSnd.in && T >= 0.34) {
+        this._katSnd.in = 1;
+        if (typeof Sound !== 'undefined' && Sound.has && Sound.has('katana_sheath')) Sound.play('katana_sheath', { vol: 0.62 });
       }
-      if (T >= 1) this.knife = null;
+      if (!this._katSnd.out && T >= 0.68) {
+        this._katSnd.out = 1;
+        if (typeof Sound !== 'undefined' && Sound.has && Sound.has('katana_draw')) Sound.play('katana_draw', { vol: 0.64 });
+      }
+      const admire = smoothstep(0, 0.16, T) * (1 - smoothstep(0.32, 0.44, T));
+      const sheathe = smoothstep(0.32, 0.48, T) * (1 - smoothstep(0.66, 0.80, T));
+      rot.y += admire * 0.72 - sheathe * 0.42;
+      rot.z += admire * 0.55 + sheathe * 0.32;
+      rot.x += admire * 0.12 - sheathe * 0.28;
+      pos.x -= admire * 0.06 + sheathe * 0.05;
+      if (m.sheath && m.sheathBase) {
+        m.sheath.visible = T > 0.22 && T < 0.88;
+        const slideIn = smoothstep(0.28, 0.46, T) * (1 - smoothstep(0.66, 0.84, T));
+        m.sheath.position.set(
+          lerp(m.sheathBase.x - 0.10, 0, slideIn),
+          lerp(m.sheathBase.y - 0.12, 0.002, slideIn),
+          lerp(m.sheathBase.z + 0.32, -0.38, slideIn),
+        );
+      }
+      if (T >= 1) { this.katanaInspect = -1; if (m.sheath) m.sheath.visible = false; }
     }
-    // 投掷物（含诱饵弹 decoy 与燃烧弹 molotov）
+    if (this.tomahawkInspect >= 0 && id === 'tomahawk') {
+      this.tomahawkInspect += dt / 1.9;
+      const T = this.tomahawkInspect;
+      const spin = easeInOut(clamp(seg(T, 0.12, 0.82), 0, 1));
+      rot.x += spin * Math.PI * 4;
+      pos.y += Math.sin(clamp(seg(T, 0.10, 0.85), 0, 1) * Math.PI) * 0.095;
+      pos.x -= Math.sin(T * Math.PI) * 0.04;
+      if (T >= 1) this.tomahawkInspect = -1;
+    }
+
+    // 近战四段式真实出刀动作（蓄力前摇 → 爆发折斩对齐命中帧 → 命中卡肉/弹刀顿挫 → 弹性回位 + 1P 刀光弧带）
+    this._bfKnifeBlade = 0;
+    this._bfKnifeBite = 0;
+    this._kbKnifeAng = 0;
+    this._knifeElbow.set(0, 0, 0);
+    this._knifeWristRoll = 0;
+    this.knifeBounce = damp(this.knifeBounce, 0, 14, dt);
+    this.knifeFlash = Math.max(0, this.knifeFlash - dt * 6.5);
+    let arcVis = false, arcAlpha = 0, arcAngle = 0, arcScaleX = 1, arcScaleY = 1, arcOffX = 0, arcOffY = 0, arcProg = 0;
+    if (this.knife) {
+      const k = this.knife;
+      const kid = k.id || id;
+      const heavy = k.type === 'stab';
+      const dur = kid === 'katana' ? (heavy ? 0.82 : 0.45)
+        : kid === 'tomahawk' ? (heavy ? 0.88 : 0.48)
+          : kid === 'zombie_claws' ? (heavy ? 0.58 : 0.38)
+            : kid === 'm9' ? (heavy ? 0.82 : 0.43)
+              : kid === 'butterfly' ? (heavy ? 0.80 : 0.42)
+                : (heavy ? 0.78 : 0.40);
+      if (this.knifeHitstop > 0) {
+        this.knifeHitstop = Math.max(0, this.knifeHitstop - dt);
+        k.t += (dt * 0.12) / dur;
+      } else {
+        k.t += dt / dur;
+      }
+      const T = clamp(k.t, 0, 1);
+      const sd = (k.n % 2) ? -1 : 1;
+      const combo3 = k.n % 3;
+      const playK = (key, at, name, vol, rate = 1) => {
+        if (!k.s[key] && T >= at && typeof Sound !== 'undefined' && Sound.has && Sound.has(name)) {
+          k.s[key] = 1;
+          Sound.play(name, { vol, rate });
+        }
+      };
+
+      if (m.isClaws && m.clawsR && m.clawsL) {
+        if (heavy) {
+          // 异变利爪重击：双臂大张蓄力 → 交叉剪扑撕裂 → 回拉
+          const wind = smoothstep(0.0, 0.19, T) * (1 - smoothstep(0.20, 0.30, T));
+          const strike = smoothstep(0.19, 0.36, T) * (1 - smoothstep(0.48, 0.94, T));
+          const xR = wind * 0.08 - strike * 0.14;
+          const yC = wind * 0.05 + strike * 0.06 - smoothstep(0.32, 0.56, T) * (1 - smoothstep(0.56, 0.96, T)) * 0.07;
+          const zC = wind * 0.06 - strike * 0.22;
+          m.clawsR.position.set(m.clawsRBase.x + xR, m.clawsRBase.y + yC, m.clawsRBase.z + zC);
+          m.clawsR.rotation.set(m.clawsRRot.x + wind * 0.38 - strike * 0.72, m.clawsRRot.y - wind * 0.35 + strike * 0.58, m.clawsRRot.z - wind * 0.4 + strike * 0.85);
+          m.clawsL.position.set(m.clawsLBase.x - xR, m.clawsLBase.y + yC, m.clawsLBase.z + zC);
+          m.clawsL.rotation.set(m.clawsLRot.x + wind * 0.38 - strike * 0.72, m.clawsLRot.y + wind * 0.35 - strike * 0.58, m.clawsLRot.z + wind * 0.4 - strike * 0.85);
+          if (T >= 0.20 && T <= 0.44) {
+            arcVis = true; arcProg = seg(T, 0.20, 0.44); arcAlpha = Math.sin(arcProg * Math.PI) * 0.78;
+            arcAngle = 0.0; arcScaleX = 1.24; arcScaleY = 0.92; arcOffY = -0.02;
+          }
+        } else {
+          // 异变利爪轻击：左右单爪急蓄斜挠
+          const wind = smoothstep(0.0, 0.15, T) * (1 - smoothstep(0.16, 0.26, T));
+          const sw = easeOut(clamp(seg(T, 0.15, 0.40), 0, 1));
+          const env = smoothstep(0.13, 0.24, T) * (1 - smoothstep(0.42, 0.95, T));
+          const target = sd > 0 ? m.clawsR : m.clawsL;
+          const baseP = sd > 0 ? m.clawsRBase : m.clawsLBase;
+          const baseR = sd > 0 ? m.clawsRRot : m.clawsLRot;
+          target.position.set(
+            baseP.x + (wind * 0.06 + (0.04 - sw * 0.24) * env) * sd,
+            baseP.y + wind * 0.05 + (0.06 - sw * 0.12) * env,
+            baseP.z + wind * 0.05 - Math.sin(sw * Math.PI) * 0.19 * env,
+          );
+          target.rotation.set(
+            baseR.x + wind * 0.32 - 0.56 * env,
+            baseR.y + (-wind * 0.3 + (0.72 - sw * 1.85) * env) * sd,
+            baseR.z + (0.95 * env - wind * 0.25) * sd,
+          );
+          if (T >= 0.16 && T <= 0.42) {
+            arcVis = true; arcProg = seg(T, 0.16, 0.42); arcAlpha = Math.sin(arcProg * Math.PI) * 0.72;
+            arcAngle = sd > 0 ? -0.58 : 0.58; arcScaleX = 1.12; arcScaleY = 0.85;
+          }
+        }
+      } else if (kid === 'katana') {
+        if (!heavy) {
+          // 赤霄唐横刀三段剑术连斩：0 右袈裟斩 / 1 逆袈裟上挑 / 2 一文字平斩
+          const wind = smoothstep(0.0, 0.17, T) * (1 - smoothstep(0.18, 0.30, T));
+          const sw = easeOut(clamp(seg(T, 0.17, 0.43), 0, 1));
+          const env = smoothstep(0.15, 0.25, T) * (1 - smoothstep(0.46, 0.96, T));
+          const thrustArc = Math.sin(sw * Math.PI);
+          if (combo3 === 0) {
+            pos.x += wind * 0.075 + (0.065 - sw * 0.27) * env;
+            pos.y += wind * 0.095 + (0.09 - sw * 0.19) * env;
+            pos.z += wind * 0.055 - thrustArc * 0.145 * env;
+            rot.x += wind * 0.48 + (0.42 - sw * 0.78) * env;
+            rot.y += -wind * 0.42 + (1.28 - sw * 2.68) * env;
+            rot.z += -wind * 0.32 + (-0.98 + sw * 0.52) * env;
+            this._knifeElbow.set(0.05 - sw * 0.12, 0.04 - sw * 0.06, -thrustArc * 0.08);
+            this._knifeWristRoll = -0.35 * env;
+            arcAngle = -0.62;
+          } else if (combo3 === 1) {
+            pos.x += -wind * 0.11 + (-0.12 + sw * 0.27) * env;
+            pos.y += -wind * 0.08 + (-0.09 + sw * 0.19) * env;
+            pos.z += wind * 0.05 - thrustArc * 0.14 * env;
+            rot.x += -wind * 0.28 + (-0.24 + sw * 0.68) * env;
+            rot.y += wind * 0.52 + (-1.22 + sw * 2.58) * env;
+            rot.z += wind * 0.48 + (0.95 - sw * 0.55) * env;
+            this._knifeElbow.set(-0.08 + sw * 0.11, -0.05 + sw * 0.06, -thrustArc * 0.08);
+            this._knifeWristRoll = 0.42 * env;
+            arcAngle = 2.48;
+          } else {
+            pos.x += wind * 0.095 + (0.09 - sw * 0.30) * env;
+            pos.y += wind * 0.015 - 0.01 * env;
+            pos.z += wind * 0.06 - thrustArc * 0.16 * env;
+            rot.x += 0.14 * env;
+            rot.y += -wind * 0.55 + (1.42 - sw * 2.85) * env;
+            rot.z += -wind * 0.85 - 1.15 * env;
+            this._knifeElbow.set(0.06 - sw * 0.13, 0.01, -thrustArc * 0.09);
+            this._knifeWristRoll = -0.65 * env;
+            arcAngle = -0.05;
+          }
+          if (T >= 0.18 && T <= 0.44) {
+            arcVis = true; arcProg = seg(T, 0.18, 0.44); arcAlpha = Math.sin(arcProg * Math.PI) * 0.86;
+            arcScaleX = 1.38; arcScaleY = 1.05;
+          }
+        } else {
+          // 唐刀蓄力双手居合重突刺：收柄至右腰 → 爆发直刺穿心 → 沉稳拔刀
+          const wind = smoothstep(0.0, 0.19, T) * (1 - smoothstep(0.20, 0.30, T));
+          const lunge = easeOut(clamp(seg(T, 0.19, 0.37), 0, 1)) * (1 - smoothstep(0.54, 0.95, T));
+          const twist = smoothstep(0.38, 0.56, T) * (1 - smoothstep(0.64, 0.94, T));
+          pos.x += wind * 0.065 - lunge * 0.135;
+          pos.y += -wind * 0.055 + lunge * 0.045;
+          pos.z += wind * 0.125 - lunge * 0.31;
+          rot.x += wind * 0.36 - lunge * 0.14;
+          rot.y += -wind * 0.24 + lunge * 0.28;
+          rot.z += -wind * 0.25 + lunge * 0.52 + twist * 0.28;
+          this._knifeElbow.set(-lunge * 0.06, -wind * 0.04, wind * 0.08 - lunge * 0.16);
+          leftVis = true;
+          L.copy(m.guard);
+          if (T >= 0.20 && T <= 0.40) {
+            arcVis = true; arcProg = seg(T, 0.20, 0.40); arcAlpha = Math.sin(arcProg * Math.PI) * 0.72;
+            arcAngle = -0.22; arcScaleX = 0.78; arcScaleY = 1.35; arcOffY = -0.01;
+          }
+        }
+      } else if (kid === 'tomahawk') {
+        if (!heavy) {
+          // 战术双刃斧轻击：斧头沉重后摆蓄势 → 爆发侧劈 → 惯性下沉回拉
+          const wind = smoothstep(0.0, 0.19, T) * (1 - smoothstep(0.20, 0.31, T));
+          const sw = easeOut(clamp(seg(T, 0.19, 0.44), 0, 1));
+          const env = smoothstep(0.17, 0.27, T) * (1 - smoothstep(0.48, 0.96, T));
+          const dip = Math.sin(sw * Math.PI);
+          pos.x += (wind * 0.08 + (0.05 - sw * 0.22) * env) * sd;
+          pos.y += wind * 0.07 + (0.05 - sw * 0.14) * env;
+          pos.z += wind * 0.075 - dip * 0.13 * env;
+          rot.x += wind * 0.56 + (0.48 - sw * 0.92) * env;
+          rot.y += (-wind * 0.35 + (1.08 - sw * 2.28) * env) * sd;
+          rot.z += (-wind * 0.35 - 0.86 * env) * sd;
+          this._knifeElbow.set((0.05 - sw * 0.10) * sd, wind * 0.05 - sw * 0.05, wind * 0.05 - dip * 0.08);
+          if (T >= 0.20 && T <= 0.45) {
+            arcVis = true; arcProg = seg(T, 0.20, 0.45); arcAlpha = Math.sin(arcProg * Math.PI) * 0.76;
+            arcAngle = sd > 0 ? -0.52 : 2.52; arcScaleX = 1.08; arcScaleY = 0.96;
+          }
+        } else {
+          // 战术双刃斧重击：高举过顶二拍蓄力 → 破甲纵劈猛砸 → 沉重提斧回位
+          const raise = smoothstep(0.0, 0.25, T) * (1 - smoothstep(0.26, 0.37, T));
+          const slam = easeOut(clamp(seg(T, 0.26, 0.43), 0, 1)) * (1 - smoothstep(0.58, 0.96, T));
+          const followDip = smoothstep(0.40, 0.54, T) * (1 - smoothstep(0.56, 0.92, T));
+          pos.x += raise * 0.02 - slam * 0.075;
+          pos.y += raise * 0.175 - slam * 0.135 - followDip * 0.025;
+          pos.z += raise * 0.08 - slam * 0.215;
+          rot.x += raise * 1.08 - slam * 1.62 - followDip * 0.14;
+          rot.y += slam * 0.18;
+          rot.z += raise * 0.16 - slam * 0.26;
+          this._knifeElbow.set(-slam * 0.05, raise * 0.12 - slam * 0.10, raise * 0.06 - slam * 0.13);
+          if (T >= 0.26 && T <= 0.45) {
+            arcVis = true; arcProg = seg(T, 0.26, 0.45); arcAlpha = Math.sin(arcProg * Math.PI) * 0.85;
+            arcAngle = -1.55; arcScaleX = 1.15; arcScaleY = 1.22; arcOffX = 0.01;
+          }
+        }
+      } else if (kid === 'butterfly') {
+        if (!heavy) {
+          // 蝴蝶刀轻击：快甩副柄甩腕斜切 + 回位脆响合柄
+          const wind = smoothstep(0.0, 0.15, T) * (1 - smoothstep(0.16, 0.26, T));
+          const sw = easeOut(clamp(seg(T, 0.15, 0.39), 0, 1));
+          const env = smoothstep(0.13, 0.23, T) * (1 - smoothstep(0.44, 0.95, T));
+          const dip = Math.sin(sw * Math.PI);
+          pos.x += (wind * 0.055 + (0.045 - sw * 0.21) * env) * sd;
+          pos.y += wind * 0.045 + (0.04 - sw * 0.11) * env;
+          pos.z += wind * 0.05 - dip * 0.125 * env;
+          rot.x += wind * 0.38 + (0.34 - sw * 0.62) * env;
+          rot.y += (-wind * 0.32 + (1.12 - sw * 2.38) * env) * sd;
+          rot.z += (-wind * 0.25 - 0.72 * env) * sd;
+          this._bfKnifeBite = Math.sin(clamp(seg(T, 0.05, 0.68), 0, 1) * Math.PI) * 0.46;
+          this._bfKnifeBlade = Math.sin(clamp(seg(T, 0.10, 0.52), 0, 1) * Math.PI) * 0.18;
+          playK('bf_c', 0.62, 'bfly_click', 0.26, rand(1.02, 1.14));
+          this._knifeElbow.set((0.04 - sw * 0.09) * sd, 0.02 - sw * 0.04, -dip * 0.07);
+          if (T >= 0.16 && T <= 0.40) {
+            arcVis = true; arcProg = seg(T, 0.16, 0.40); arcAlpha = Math.sin(arcProg * Math.PI) * 0.68;
+            arcAngle = sd > 0 ? -0.58 : 2.56; arcScaleX = 0.88; arcScaleY = 0.76;
+          }
+        } else {
+          // 蝴蝶刀重击：旋腕甩锁 → 爆发反手直刺 → 旋回稳握
+          const wind = smoothstep(0.0, 0.21, T) * (1 - smoothstep(0.22, 0.32, T));
+          const stab = easeOut(clamp(seg(T, 0.21, 0.38), 0, 1)) * (1 - smoothstep(0.56, 0.96, T));
+          const flip = clamp(seg(T, 0.02, 0.24), 0, 1);
+          this._bfKnifeBite = Math.sin(flip * Math.PI) * 2.35;
+          this._bfKnifeBlade = Math.sin(flip * Math.PI) * 1.15;
+          playK('bf_s', 0.04, 'bfly_swish', 0.34, 1.12);
+          playK('bf_l', 0.21, 'bfly_click', 0.40, 1.05);
+          pos.x += wind * 0.05 - stab * 0.095;
+          pos.y += wind * 0.05 - stab * 0.025;
+          pos.z += wind * 0.085 - stab * 0.245;
+          rot.x += wind * 0.68 - stab * 0.42;
+          rot.y += -wind * 0.22 + stab * 0.46;
+          rot.z += wind * 0.48 - stab * 0.62;
+          this._knifeElbow.set(-stab * 0.05, wind * 0.04, wind * 0.06 - stab * 0.14);
+          if (T >= 0.22 && T <= 0.41) {
+            arcVis = true; arcProg = seg(T, 0.22, 0.41); arcAlpha = Math.sin(arcProg * Math.PI) * 0.62;
+            arcAngle = -0.35; arcScaleX = 0.64; arcScaleY = 1.08;
+          }
+        }
+      } else if (kid === 'karambit') {
+        if (!heavy) {
+          // 爪子刀轻击：反握指环离心急甩割裂
+          const wind = smoothstep(0.0, 0.14, T) * (1 - smoothstep(0.15, 0.25, T));
+          const sw = easeOut(clamp(seg(T, 0.14, 0.37), 0, 1));
+          const env = smoothstep(0.12, 0.22, T) * (1 - smoothstep(0.42, 0.94, T));
+          const dip = Math.sin(sw * Math.PI);
+          pos.x += (wind * 0.06 + (0.05 - sw * 0.22) * env) * sd;
+          pos.y += wind * 0.03 + (0.04 - sw * 0.10) * env;
+          pos.z += wind * 0.045 - dip * 0.12 * env;
+          rot.x += wind * 0.28 + (0.22 - sw * 0.56) * env;
+          rot.y += (-wind * 0.35 + (1.05 - sw * 2.35) * env) * sd;
+          rot.z += (-wind * 0.38 - 0.85 * env) * sd;
+          this._kbKnifeAng = -Math.sin(clamp(seg(T, 0.10, 0.72), 0, 1) * Math.PI) * 1.15 * sd;
+          this._knifeElbow.set((0.04 - sw * 0.09) * sd, 0.01, -dip * 0.07);
+          if (T >= 0.15 && T <= 0.39) {
+            arcVis = true; arcProg = seg(T, 0.15, 0.39); arcAlpha = Math.sin(arcProg * Math.PI) * 0.72;
+            arcAngle = sd > 0 ? -0.45 : 2.65; arcScaleX = 0.92; arcScaleY = 0.82;
+          }
+        } else {
+          // 爪子刀重击：经典外拉大弧反手钩撕 + 回位 360° 旋指收招
+          const wind = smoothstep(0.0, 0.21, T) * (1 - smoothstep(0.22, 0.32, T));
+          const rip = easeOut(clamp(seg(T, 0.21, 0.39), 0, 1));
+          const env = smoothstep(0.19, 0.29, T) * (1 - smoothstep(0.54, 0.94, T));
+          const dip = Math.sin(rip * Math.PI);
+          pos.x += wind * 0.105 + (0.08 - rip * 0.29) * env;
+          pos.y += wind * 0.065 + (0.05 - rip * 0.15) * env;
+          pos.z += wind * 0.075 - dip * 0.22 * env;
+          rot.x += wind * 0.44 + (0.32 - rip * 0.78) * env;
+          rot.y += -wind * 0.62 + (1.35 - rip * 2.85) * env;
+          rot.z += -wind * 0.48 - 1.12 * env;
+          const spinBack = easeInOut(clamp(seg(T, 0.52, 0.94), 0, 1));
+          this._kbKnifeAng = -dip * 0.75 - spinBack * Math.PI * 2;
+          playK('kb_sp', 0.52, 'karambit_spin', 0.30, 1.14);
+          this._knifeElbow.set(0.07 - rip * 0.13, 0.04 - rip * 0.06, wind * 0.05 - dip * 0.12);
+          if (T >= 0.21 && T <= 0.42) {
+            arcVis = true; arcProg = seg(T, 0.21, 0.42); arcAlpha = Math.sin(arcProg * Math.PI) * 0.82;
+            arcAngle = -0.32; arcScaleX = 1.06; arcScaleY = 0.94;
+          }
+        }
+      } else if (kid === 'm9') {
+        if (!heavy) {
+          // M9 刺刀轻击：厚重军用博伊刀斜劈
+          const wind = smoothstep(0.0, 0.17, T) * (1 - smoothstep(0.18, 0.28, T));
+          const sw = easeOut(clamp(seg(T, 0.17, 0.41), 0, 1));
+          const env = smoothstep(0.15, 0.25, T) * (1 - smoothstep(0.46, 0.96, T));
+          const dip = Math.sin(sw * Math.PI);
+          pos.x += (wind * 0.065 + (0.05 - sw * 0.21) * env) * sd;
+          pos.y += wind * 0.065 + (0.055 - sw * 0.145) * env;
+          pos.z += wind * 0.06 - dip * 0.135 * env;
+          rot.x += wind * 0.46 + (0.38 - sw * 0.76) * env;
+          rot.y += (-wind * 0.34 + (1.06 - sw * 2.26) * env) * sd;
+          rot.z += (-wind * 0.28 - 0.76 * env) * sd;
+          this._knifeElbow.set((0.05 - sw * 0.10) * sd, 0.03 - sw * 0.05, -dip * 0.08);
+          if (T >= 0.18 && T <= 0.42) {
+            arcVis = true; arcProg = seg(T, 0.18, 0.42); arcAlpha = Math.sin(arcProg * Math.PI) * 0.72;
+            arcAngle = sd > 0 ? -0.62 : 2.52; arcScaleX = 0.98; arcScaleY = 0.86;
+          }
+        } else {
+          // M9 刺刀重击：低位压腕蓄势 → 军用直线刺刀突刺 + 锯齿旋拔
+          const wind = smoothstep(0.0, 0.20, T) * (1 - smoothstep(0.21, 0.31, T));
+          const thrust = easeOut(clamp(seg(T, 0.20, 0.38), 0, 1)) * (1 - smoothstep(0.56, 0.96, T));
+          const extract = smoothstep(0.42, 0.62, T) * (1 - smoothstep(0.64, 0.94, T));
+          pos.x += wind * 0.045 - thrust * 0.095;
+          pos.y += -wind * 0.048 + thrust * 0.025;
+          pos.z += wind * 0.095 - thrust * 0.275;
+          rot.x += wind * 0.32 - thrust * 0.16;
+          rot.y += -wind * 0.18 + thrust * 0.36;
+          rot.z += wind * 0.22 + thrust * 0.34 + extract * 0.32;
+          this._knifeElbow.set(-thrust * 0.05, -wind * 0.03, wind * 0.07 - thrust * 0.15);
+          if (T >= 0.21 && T <= 0.40) {
+            arcVis = true; arcProg = seg(T, 0.21, 0.40); arcAlpha = Math.sin(arcProg * Math.PI) * 0.66;
+            arcAngle = -0.18; arcScaleX = 0.72; arcScaleY = 1.18;
+          }
+        }
+      } else {
+        // 标准战术匕首：三段连击（右高→左低斜划 / 左低→右高反划 / 快速水平横切）+ 重击反手冰锥下扎
+        if (!heavy) {
+          const wind = smoothstep(0.0, 0.15, T) * (1 - smoothstep(0.16, 0.26, T));
+          const sw = easeOut(clamp(seg(T, 0.15, 0.39), 0, 1));
+          const env = smoothstep(0.13, 0.23, T) * (1 - smoothstep(0.44, 0.95, T));
+          const dip = Math.sin(sw * Math.PI);
+          if (combo3 === 0) {
+            pos.x += wind * 0.065 + (0.05 - sw * 0.22) * env;
+            pos.y += wind * 0.06 + (0.055 - sw * 0.135) * env;
+            pos.z += wind * 0.05 - dip * 0.125 * env;
+            rot.x += wind * 0.40 + (0.34 - sw * 0.66) * env;
+            rot.y += -wind * 0.34 + (1.08 - sw * 2.32) * env;
+            rot.z += -wind * 0.28 + (-0.78 + sw * 0.35) * env;
+            this._knifeElbow.set(0.045 - sw * 0.10, 0.03 - sw * 0.05, -dip * 0.075);
+            this._knifeWristRoll = -0.32 * env;
+            arcAngle = -0.60;
+          } else if (combo3 === 1) {
+            pos.x += -wind * 0.085 + (-0.09 + sw * 0.22) * env;
+            pos.y += -wind * 0.055 + (-0.06 + sw * 0.14) * env;
+            pos.z += wind * 0.045 - dip * 0.12 * env;
+            rot.x += -wind * 0.24 + (-0.20 + sw * 0.58) * env;
+            rot.y += wind * 0.42 + (-1.05 + sw * 2.28) * env;
+            rot.z += wind * 0.42 + (0.76 - sw * 0.38) * env;
+            this._knifeElbow.set(-0.065 + sw * 0.095, -0.04 + sw * 0.05, -dip * 0.075);
+            this._knifeWristRoll = 0.38 * env;
+            arcAngle = 2.52;
+          } else {
+            pos.x += wind * 0.08 + (0.075 - sw * 0.25) * env;
+            pos.y += 0.01 * env;
+            pos.z += wind * 0.055 - dip * 0.135 * env;
+            rot.x += 0.12 * env;
+            rot.y += -wind * 0.46 + (1.22 - sw * 2.52) * env;
+            rot.z += -wind * 0.72 - 1.02 * env;
+            this._knifeElbow.set(0.05 - sw * 0.11, 0.0, -dip * 0.08);
+            this._knifeWristRoll = -0.58 * env;
+            arcAngle = -0.04;
+          }
+          if (T >= 0.16 && T <= 0.40) {
+            arcVis = true; arcProg = seg(T, 0.16, 0.40); arcAlpha = Math.sin(arcProg * Math.PI) * 0.68;
+            arcScaleX = 0.90; arcScaleY = 0.78;
+          }
+        } else {
+          // 反手冰锥高蓄力 → 猛烈突刺扎入 → 停顿拔刀
+          const wind = smoothstep(0.0, 0.21, T) * (1 - smoothstep(0.22, 0.32, T));
+          const plunge = easeOut(clamp(seg(T, 0.21, 0.38), 0, 1)) * (1 - smoothstep(0.55, 0.96, T));
+          pos.x += wind * 0.055 - plunge * 0.09;
+          pos.y += wind * 0.075 - plunge * 0.045;
+          pos.z += wind * 0.085 - plunge * 0.245;
+          rot.x += wind * 0.74 - plunge * 0.48;
+          rot.y += -wind * 0.24 + plunge * 0.44;
+          rot.z += wind * 0.56 - plunge * 0.64;
+          this._knifeElbow.set(-plunge * 0.05, wind * 0.05 - plunge * 0.03, wind * 0.06 - plunge * 0.14);
+          this._knifeWristRoll = wind * 0.45 - plunge * 0.55;
+          if (T >= 0.22 && T <= 0.40) {
+            arcVis = true; arcProg = seg(T, 0.22, 0.40); arcAlpha = Math.sin(arcProg * Math.PI) * 0.64;
+            arcAngle = -0.42; arcScaleX = 0.68; arcScaleY = 1.12;
+          }
+        }
+      }
+
+      // 命中卡肉瞬间高频微震（赋予刀锋切入血肉或撞击金属的真实阻力感）
+      if (this.knifeHitstop > 0) {
+        const vib = (this.knifeHitstop / Math.max(0.01, this.knifeHitstopMax)) * 0.0052;
+        pos.x += Math.sin(this.t * 175) * vib;
+        pos.y += Math.cos(this.t * 205) * vib * 0.8;
+        rot.z += Math.sin(this.t * 155) * vib * 4.2;
+      }
+
+      if (k.t >= 1) {
+        this.knife = null;
+        if (m.isClaws && m.clawsR && m.clawsL) {
+          m.clawsR.position.copy(m.clawsRBase); m.clawsR.rotation.copy(m.clawsRRot);
+          m.clawsL.position.copy(m.clawsLBase); m.clawsL.rotation.copy(m.clawsLRot);
+        }
+      }
+    } else if (m.isClaws && m.clawsR && m.clawsL) {
+      // 异变利爪待机呼吸张爪脉动
+      const br = Math.sin(this.t * 3.2);
+      m.clawsR.position.set(m.clawsRBase.x, m.clawsRBase.y + br * 0.008, m.clawsRBase.z);
+      m.clawsR.rotation.set(m.clawsRRot.x + br * 0.04, m.clawsRRot.y, m.clawsRRot.z - br * 0.04);
+      m.clawsL.position.set(m.clawsLBase.x, m.clawsLBase.y - br * 0.008, m.clawsLBase.z);
+      m.clawsL.rotation.set(m.clawsLRot.x - br * 0.04, m.clawsLRot.y, m.clawsLRot.z + br * 0.04);
+    }
+
+    // 弹刀回弹（砍中墙壁 / 钢板 / 木箱时刀锋受阻弹开）
+    if (this.knifeBounce > 0.004 && type === 'knife') {
+      const b = this.knifeBounce;
+      pos.z += b * 0.062;
+      pos.y += b * 0.024;
+      rot.x += b * 0.34;
+      rot.y -= b * 0.24 * this.knifeBounceDir;
+      rot.z += b * 0.28 * this.knifeBounceDir;
+    }
+
+    // 更新 1P 弯曲刀光拖尾条带（严格限制亮度 <= 1.32 避开 Bloom 闪烁阈值）
+    if (this.slashArc && this.slashArcMat) {
+      if (arcVis && arcAlpha > 0.01 && !this.hidden) {
+        this.slashArc.visible = true;
+        const mSign = (lh && !m.isClaws) ? -1 : 1;
+        const flashBoost = 1 + this.knifeFlash * 0.14;
+        const cR = id === 'katana' ? 1.18 : id === 'zombie_claws' ? 1.22 : id === 'tomahawk' ? 1.10 : 1.02;
+        const cG = id === 'katana' ? 0.42 : id === 'zombie_claws' ? 0.22 : id === 'tomahawk' ? 1.02 : 1.10;
+        const cB = id === 'katana' ? 0.22 : id === 'zombie_claws' ? 0.20 : id === 'tomahawk' ? 0.90 : 1.20;
+        this.slashArcMat.color.setRGB(
+          Math.min(1.32, cR * flashBoost),
+          Math.min(1.32, cG * flashBoost),
+          Math.min(1.32, cB * flashBoost),
+        );
+        this.slashArcMat.opacity = clamp(arcAlpha * (0.68 + this.knifeFlash * 0.32), 0, 0.88);
+        this.slashArc.position.set(arcOffX * mSign, -0.02 + arcOffY, -0.34);
+        const sweepRot = (arcProg - 0.5) * 0.65;
+        this.slashArc.rotation.set(0.18, 0, (arcAngle + sweepRot) * mSign);
+        this.slashArc.scale.set(arcScaleX * mSign, arcScaleY, 1);
+      } else {
+        this.slashArc.visible = false;
+      }
+    }
+
+    // 投掷物
     if (this.nade) {
       const n = this.nade; n.t += dt;
       if (n.s === 'pin') {
@@ -726,7 +1593,7 @@ class ViewModel {
     }
     if (type === 'c4') { leftVis = true; if (this.plant < 0) L.set(lh ? 0.08 : -0.08, 0.0, 0.03); }
 
-    // 燃烧弹布条火焰动态跳动与视角/移动滞后拖曳
+    // 燃烧弹火焰
     if (m.flame && m.flameRot) {
       const f = this.t;
       const fSy = 0.86 + 0.24 * Math.sin(f * 23.0) + 0.14 * Math.sin(f * 37.7 + 1.3);
@@ -736,7 +1603,8 @@ class ViewModel {
       m.flame.rotation.z = m.flameRot.z + clamp(-this.swayX * 4.5 - this.moveLagX * 16, -0.55, 0.55) + Math.sin(f * 19.0) * 0.12;
       m.flame.rotation.x = m.flameRot.x + clamp(-this.swayY * 3.5 + this.moveLagZ * 16, -0.55, 0.55) + Math.cos(f * 15.7) * 0.10;
     }
-    // Zeus x27 电极青色高压充能脉动与放电回落
+
+    // Zeus x27 充能
     if (this.zeusFlash > 0) this.zeusFlash = Math.max(0, this.zeusFlash - dt * 8.0);
     if (m.charge && m.chargeMat) {
       const charged = !actor.weapon || actor.weapon.mag > 0;
@@ -750,9 +1618,9 @@ class ViewModel {
       }
     }
 
-    // 蝴蝶刀：关键帧驱动刀刃/咬柄转角 + 手腕动作
+    // 蝴蝶刀（检视/掏刀优先，出刀攻击时融合动态副柄摆动）
     if (m.bfly) {
-      let A = 0, Bk = 0;
+      let A = this._bfKnifeBlade || 0, Bk = this._bfKnifeBite || 0;
       const an = this.bfAnim;
       if (an) {
         an.t += dt;
@@ -766,9 +1634,10 @@ class ViewModel {
       m.bfly.blade.rotation.x = A; m.bfly.bite.rotation.x = Bk;
       if (!an) this._bfRoll = 0;
     }
-    // 爪子刀：绕食指环高速旋转（掏出 / 检视）
+
+    // 爪子刀（检视/掏刀优先，出刀攻击时融合指环离心旋甩）
     if (m.karambit) {
-      let ang = 0;
+      let ang = this._kbKnifeAng || 0;
       const ka = this.kbAnim;
       if (ka) {
         ka.t += dt;
@@ -789,57 +1658,103 @@ class ViewModel {
       m.karambit.rotation.x = ang;
     }
 
-    // 安全的左手持枪对称（不修改负缩放，使用独立对称左手握拳网格，避免反转面绕序）
-    if (lh) {
+    // 2 自由度弹簧挂件物理更新（响应平移/前后加速/跳跃/甩枪角速度/开火后坐）
+    if (m.charmPivot && typeof Gunsmith !== 'undefined' && Gunsmith.updateCharmPhysics) {
+      Gunsmith.updateCharmPhysics(
+        m.charmPivot,
+        dt,
+        latV * 2.4 + this.swayX * 6.0,
+        actor.vel.y * 0.4 + ky * 2.2,
+        fwdV * 2.0 + kz * 5.0,
+        -sxIn * 0.055 + kry * 1.4,
+        -syIn * 0.055 + krx * 1.6,
+      );
+    }
+
+    // 左手持枪镜像（双持贝瑞塔与生化利爪本身双侧对称无需水平翻转）
+    if (lh && !m.dualWield && !m.isClaws) {
       pos.x = -pos.x;
       rot.y = -rot.y;
       rot.z = -rot.z;
       if (type === 'pistol' && !this.reload) L.x = -L.x;
     }
-    this.fistR.visible = !lh;
-    this.fistL.visible = lh;
-    this.supportR.visible = !lh;
-    this.supportL.visible = lh;
+    this.fistR.visible = !lh || m.dualWield;
+    this.fistL.visible = lh && !m.dualWield;
+    this.supportR.visible = !lh && !m.dualWield;
+    this.supportL.visible = lh && !m.dualWield;
+    if (this.dualFistL) this.dualFistL.visible = !!m.dualWield;
 
     m.group.position.copy(pos);
     m.group.rotation.set(rot.x, rot.y, rot.z, 'YXZ');
     m.group.updateMatrix();
     m.group.matrixWorldNeedsUpdate = true;
 
-    // 手臂
-    const sx = lh ? -1 : 1;
-    const grip = _vmA.copy(m.grip).applyMatrix4(m.group.matrix);
-    this.handR.position.copy(grip);
-    this.handR.quaternion.setFromEuler(m.group.rotation);
-    if (type === 'knife') { this.handR.rotateX(-Math.PI / 2); this.handR.rotateY(0.1 * sx); }
-    else if (type === 'grenade') this.handR.rotateX(-0.2);
-    const er = pose.er || ViewModel.POSE.rifle.er;
-    const elbowR = _vmB.set(pos.x + er[0] * sx, pos.y + er[1], pos.z + er[2]);
-    this.placeArm(this.armR, elbowR, _vmT2.copy(grip).add(_vmT3.set(0.01 * sx, -0.02, 0.05).applyQuaternion(this.handR.quaternion)));
-    this.handL.visible = this.armL.visible = leftVis;
-    if (leftVis) {
-      const lw = _vmC.copy(L).applyMatrix4(m.group.matrix);
-      this.handL.position.copy(lw);
-      this.handL.quaternion.setFromEuler(m.group.rotation);
-      const el = pose.el || ViewModel.POSE.rifle.el;
-      const elbowL = _vmB.set(lw.x + el[0] * sx, lw.y + el[1], lw.z + el[2]);
-      this.placeArm(this.armL, elbowL, _vmT2.copy(lw).add(_vmT3.set(-0.01 * sx, -0.025, 0.045).applyQuaternion(this.handL.quaternion)));
+    // 手臂装配（生化利爪直接使用异变手爪，隐藏人类战术手套袖管）
+    if (m.isClaws) {
+      this.armR.visible = this.armL.visible = this.handR.visible = this.handL.visible = false;
+    } else {
+      this.armR.visible = this.handR.visible = true;
+      const sx = (lh && !m.dualWield) ? -1 : 1;
+      const gripLocal = m.dualWield && m.rightGun
+        ? _vmT.set(0, -0.032, 0.014).applyEuler(m.rightGun.rotation).add(m.rightGun.position)
+        : m.grip;
+      const grip = _vmA.copy(gripLocal).applyMatrix4(m.group.matrix);
+      this.handR.position.copy(grip);
+      this.handR.quaternion.setFromEuler(m.group.rotation);
+      if (m.dualWield && m.rightGun) {
+        this._dualQ.setFromEuler(m.rightGun.rotation);
+        this.handR.quaternion.multiply(this._dualQ);
+      }
+      if (type === 'knife') {
+        this.handR.rotateX(-Math.PI / 2);
+        this.handR.rotateY((0.1 + this._knifeWristRoll * 0.45) * sx);
+      } else if (type === 'grenade') this.handR.rotateX(-0.2);
+      const er = pose.er || ViewModel.POSE.rifle.er;
+      const elbowR = _vmB.set(
+        pos.x + (er[0] + this._knifeElbow.x) * sx,
+        pos.y + er[1] + this._knifeElbow.y,
+        pos.z + er[2] + this._knifeElbow.z,
+      );
+      this.placeArm(this.armR, elbowR, _vmT2.copy(grip).add(_vmT3.set(0.01 * sx, -0.02, 0.05).applyQuaternion(this.handR.quaternion)));
+
+      this.handL.visible = this.armL.visible = leftVis;
+      if (leftVis) {
+        const leftLocal = m.dualWield && m.leftGun
+          ? _vmT.set(0, -0.032, 0.014).applyEuler(m.leftGun.rotation).add(m.leftGun.position)
+          : L;
+        const lw = _vmC.copy(leftLocal).applyMatrix4(m.group.matrix);
+        this.handL.position.copy(lw);
+        this.handL.quaternion.setFromEuler(m.group.rotation);
+        if (m.dualWield && m.leftGun) {
+          this._dualQ2.setFromEuler(m.leftGun.rotation);
+          this.handL.quaternion.multiply(this._dualQ2);
+        }
+        const el = pose.el || ViewModel.POSE.rifle.el;
+        const elbowL = _vmB.set(lw.x + el[0] * sx, lw.y + el[1], lw.z + el[2]);
+        this.placeArm(this.armL, elbowL, _vmT2.copy(lw).add(_vmT3.set(-0.01 * sx, -0.025, 0.045).applyQuaternion(this.handL.quaternion)));
+      }
     }
-    // 蝴蝶刀在指间沿刀柄轴滚转（手不动）
-    if (m.bfly && this._bfRoll) { m.group.rotateZ(this._bfRoll * sx); m.group.updateMatrix(); }
-    // 枪口焰 & 动态微光（含电击青光与燃烧弹火光；先 copy quaternion 再叠随机 Z 旋角防覆盖）
+
+    if (m.bfly && this._bfRoll) { m.group.rotateZ(this._bfRoll * (lh ? -1 : 1)); m.group.updateMatrix(); }
+
+    // 枪口焰 & 动态微光（双持交替左/右枪口）
     this.flashT += dt;
     const fv = this.flashT < 0.035;
     this.flash.visible = fv && !def.suppressed && type !== 'zeus';
+    const activeMuzzleLocal = (m.dualWield && m.muzzleL && m.muzzleR)
+      ? (this.dualSide === 1
+        ? _vmT.copy(m.muzzleL.position).add(m.leftGun.position)
+        : _vmT.copy(m.muzzleR.position).add(m.rightGun.position))
+      : m.muzzle.position;
     if (this.zeusFlash > 0) {
       this.mflight.color.setHex(0x38f2ff);
       this.mflight.intensity = 4.2 * this.zeusFlash;
-      const mp = _vmA.copy(m.muzzle.position).applyMatrix4(m.group.matrix);
+      const mp = _vmA.copy(activeMuzzleLocal).applyMatrix4(m.group.matrix);
       this.mflight.position.copy(mp);
     } else if (this.flashT < 0.05) {
       this.mflight.color.setHex(0xffb060);
       this.mflight.intensity = (def.suppressed ? 0.6 : 3.5) * (1 - this.flashT / 0.05);
-      const mp = _vmA.copy(m.muzzle.position).applyMatrix4(m.group.matrix);
+      const mp = _vmA.copy(activeMuzzleLocal).applyMatrix4(m.group.matrix);
       this.flash.position.copy(mp);
       this.flash.quaternion.copy(this.handR.quaternion);
       this.flash.rotateZ(this.flashRoll);
@@ -848,7 +1763,7 @@ class ViewModel {
     } else if (m.flame && m.group.visible) {
       this.mflight.color.setHex(0xff8428);
       this.mflight.intensity = 0.36 + 0.12 * Math.sin(this.t * 27.0);
-      const mp = _vmA.copy(m.muzzle.position).applyMatrix4(m.group.matrix);
+      const mp = _vmA.copy(activeMuzzleLocal).applyMatrix4(m.group.matrix);
       this.mflight.position.copy(mp);
     } else {
       this.mflight.intensity = 0;
@@ -856,53 +1771,82 @@ class ViewModel {
   }
   placeArm(mesh, a, b) {
     const d = _vmD.subVectors(b, a); const L = d.length();
+    if (L < 1e-4) return;
     mesh.position.copy(a).addScaledVector(d, 0.5);
     mesh.quaternion.setFromUnitVectors(UP, d.multiplyScalar(1 / L));
     mesh.scale.set(1, L / 0.332, 1);
   }
-  // 抛壳方向符号：右手模式 +1（向右外侧抛壳），左手模式 -1（向左外侧抛壳，不横穿屏幕中央）
   ejectSign() {
+    if (this.cur && this.cur.dualWield) return this.dualSide === 1 ? -1 : 1;
     return (typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand) ? -1 : 1;
   }
   ejectWorld(out) {
     if (!this.cur || !this.cur.eject) return out.set(0, 0, 0);
+    const m = this.cur;
+    if (m.dualWield && m.ejectL && m.ejectR) {
+      const ep = this.dualSide === 1
+        ? _vmA.copy(m.ejectL.position).add(m.leftGun.position)
+        : _vmA.copy(m.ejectR.position).add(m.rightGun.position);
+      ep.applyMatrix4(m.group.matrix);
+      return out.copy(ep).applyMatrix4(this.camera.matrixWorld);
+    }
     const sx = this.ejectSign();
-    const ep = _vmA.copy(this.cur.eject.position);
+    const ep = _vmA.copy(m.eject.position);
     ep.x *= sx;
-    ep.applyMatrix4(this.cur.group.matrix);
+    ep.applyMatrix4(m.group.matrix);
     return out.copy(ep).applyMatrix4(this.camera.matrixWorld);
   }
   muzzleWorld(out) {
     if (!this.cur) return out.set(0, 0, 0);
-    const mp = _vmA.copy(this.cur.muzzle.position).applyMatrix4(this.cur.group.matrix);
-    return out.copy(mp).applyMatrix4(this.camera.matrixWorld);
+    const m = this.cur;
+    const src = (m.dualWield && m.muzzleL && m.muzzleR)
+      ? (this.dualSide === 1
+        ? _vmA.copy(m.muzzleL.position).add(m.leftGun.position)
+        : _vmA.copy(m.muzzleR.position).add(m.rightGun.position))
+      : _vmA.copy(m.muzzle.position);
+    src.applyMatrix4(m.group.matrix);
+    return out.copy(src).applyMatrix4(this.camera.matrixWorld);
   }
 }
-// 各类武器的基础持握位姿（相机空间）：p 位置 r 旋转 er 右肘偏移(相对枪) el 左肘偏移(相对左手)
+
 ViewModel.POSE = {
-  rifle:    { p: [0.13, -0.132, -0.36], r: [0.0, 0.05, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
-  famas:    { p: [0.128, -0.14, -0.34], r: [0.0, 0.048, 0], er: [0.12, -0.2, 0.24], el: [-0.125, -0.22, 0.21] },
-  aug:      { p: [0.126, -0.146, -0.32], r: [0.0, 0.045, 0], er: [0.12, -0.2, 0.24], el: [-0.125, -0.22, 0.20] },
-  sg553:    { p: [0.128, -0.148, -0.34], r: [0.0, 0.046, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.21] },
-  shotgun:  { p: [0.135, -0.14, -0.35], r: [0.0, 0.05, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
-  xm1014:   { p: [0.132, -0.142, -0.35], r: [0.0, 0.048, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
-  smg:      { p: [0.12, -0.125, -0.33], r: [0.0, 0.05, 0], er: [0.12, -0.2, 0.24], el: [-0.12, -0.22, 0.2] },
-  p90:      { p: [0.115, -0.135, -0.29], r: [0.0, 0.04, 0], er: [0.12, -0.2, 0.24], el: [-0.12, -0.22, 0.2] },
-  sniper:   { p: [0.135, -0.168, -0.33], r: [0.0, 0.045, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
-  pistol:   { p: [0.095, -0.118, -0.34], r: [0.0, 0.07, 0], er: [0.12, -0.2, 0.26], el: [-0.13, -0.2, 0.24] },
-  zeus:     { p: [0.105, -0.125, -0.33], r: [0.0, 0.065, 0], er: [0.12, -0.2, 0.25], el: [-0.13, -0.2, 0.24] },
-  knife:    { p: [0.15, -0.15, -0.3], r: [0.25, -0.35, -0.25], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
-  butterfly:{ p: [0.115, -0.125, -0.25], r: [0.12, 0.28, -0.55], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
-  karambit: { p: [0.135, -0.145, -0.27], r: [0.22, -0.28, -0.45], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
-  grenade:  { p: [0.14, -0.15, -0.3], r: [0.2, 0.2, -0.2], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
-  molotov:  { p: [0.145, -0.115, -0.31], r: [0.1, 0.16, -0.14], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
-  c4:       { p: [0.0, -0.18, -0.36], r: [0.55, 0, 0], er: [0.14, -0.2, 0.22], el: [-0.14, -0.2, 0.22] },
+  rifle:        { p: [0.13, -0.132, -0.36], r: [0.0, 0.05, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  famas:        { p: [0.128, -0.14, -0.34], r: [0.0, 0.048, 0], er: [0.12, -0.2, 0.24], el: [-0.125, -0.22, 0.21] },
+  aug:          { p: [0.126, -0.146, -0.32], r: [0.0, 0.045, 0], er: [0.12, -0.2, 0.24], el: [-0.125, -0.22, 0.20] },
+  sg553:        { p: [0.128, -0.148, -0.34], r: [0.0, 0.046, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.21] },
+  lmg:          { p: [0.148, -0.165, -0.34], r: [0.0, 0.042, 0], er: [0.13, -0.21, 0.24], el: [-0.14, -0.22, 0.22] },
+  m249:         { p: [0.148, -0.165, -0.35], r: [0.0, 0.042, 0], er: [0.13, -0.21, 0.24], el: [-0.14, -0.22, 0.22] },
+  negev:        { p: [0.145, -0.162, -0.34], r: [0.0, 0.044, 0], er: [0.13, -0.21, 0.24], el: [-0.14, -0.22, 0.22] },
+  shotgun:      { p: [0.135, -0.14, -0.35], r: [0.0, 0.05, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  xm1014:       { p: [0.132, -0.142, -0.35], r: [0.0, 0.048, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  aa12:         { p: [0.142, -0.155, -0.34], r: [0.0, 0.045, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  smg:          { p: [0.12, -0.125, -0.33], r: [0.0, 0.05, 0], er: [0.12, -0.2, 0.24], el: [-0.12, -0.22, 0.2] },
+  p90:          { p: [0.115, -0.135, -0.29], r: [0.0, 0.04, 0], er: [0.12, -0.2, 0.24], el: [-0.12, -0.22, 0.2] },
+  vector:       { p: [0.122, -0.132, -0.31], r: [0.0, 0.046, 0], er: [0.12, -0.2, 0.24], el: [-0.12, -0.22, 0.2] },
+  sniper:       { p: [0.135, -0.168, -0.33], r: [0.0, 0.045, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  scar20:       { p: [0.138, -0.162, -0.34], r: [0.0, 0.045, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  barrett:      { p: [0.152, -0.178, -0.31], r: [0.0, 0.040, 0], er: [0.13, -0.21, 0.24], el: [-0.14, -0.22, 0.22] },
+  pistol:       { p: [0.095, -0.118, -0.34], r: [0.0, 0.07, 0], er: [0.12, -0.2, 0.26], el: [-0.13, -0.2, 0.24] },
+  elite:        { p: [0.0, -0.118, -0.32], r: [0.0, 0.0, 0], er: [0.18, -0.2, 0.24], el: [-0.08, -0.2, 0.24] },
+  revolver:     { p: [0.098, -0.115, -0.32], r: [0.0, 0.065, 0], er: [0.12, -0.2, 0.26], el: [-0.13, -0.2, 0.24] },
+  zeus:         { p: [0.105, -0.125, -0.33], r: [0.0, 0.065, 0], er: [0.12, -0.2, 0.25], el: [-0.13, -0.2, 0.24] },
+  knife:        { p: [0.15, -0.15, -0.3], r: [0.25, -0.35, -0.25], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
+  butterfly:    { p: [0.115, -0.125, -0.25], r: [0.12, 0.28, -0.55], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
+  karambit:     { p: [0.135, -0.145, -0.27], r: [0.22, -0.28, -0.45], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
+  m9:           { p: [0.155, -0.155, -0.30], r: [0.26, -0.32, -0.28], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
+  katana:       { p: [0.17, -0.15, -0.30], r: [0.32, 0.44, -0.62], er: [0.12, -0.2, 0.24], el: [-0.12, -0.22, 0.22] },
+  tomahawk:     { p: [0.165, -0.155, -0.31], r: [0.18, -0.24, -0.22], er: [0.11, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
+  zombie_claws: { p: [0.0, -0.145, -0.26], r: [0.12, 0.0, 0.0], er: [0.14, -0.2, 0.24], el: [-0.14, -0.2, 0.24] },
+  grenade:      { p: [0.14, -0.15, -0.3], r: [0.2, 0.2, -0.2], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
+  molotov:      { p: [0.145, -0.115, -0.31], r: [0.1, 0.16, -0.14], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
+  c4:           { p: [0.0, -0.18, -0.36], r: [0.55, 0, 0], er: [0.14, -0.2, 0.22], el: [-0.14, -0.2, 0.22] },
 };
 const _vmP = new THREE.Vector3(), _vmR = new THREE.Vector3(), _vmL = new THREE.Vector3(), _vmT = new THREE.Vector3(), _vmT2 = new THREE.Vector3(), _vmT3 = new THREE.Vector3();
 const _vmA = new THREE.Vector3(), _vmB = new THREE.Vector3(), _vmC = new THREE.Vector3(), _vmD = new THREE.Vector3();
 const _vmWhite = new THREE.Color(0xffffff), _vmTmpCol = new THREE.Color();
+const _vmZeroSway = { swayX: 0, swayY: 0, breathX: 0, breathY: 0, moveFrac: 0, blur: 0, adsAmount: 0, recoilKick: 0 };
+ViewModel._activeInstance = null;
 
-// 关键帧采样：keys = [[t, ch1, ch2, ...]]，段内 smoothstep 缓动
 function sampleKeys(keys, t, out) {
   const n = keys.length;
   if (t <= keys[0][0]) { for (let i = 0; i < keys[0].length; i++) out[i] = keys[0][i]; return out; }
@@ -914,11 +1858,9 @@ function sampleKeys(keys, t, out) {
   return out;
 }
 const _bfv = [];
-// 蝴蝶刀关键帧：[时间, α刀刃, β咬柄, 手腕rx, ry, rz, 位移x, y, z]；合拢 = (π, π)，打开 = (0, 0) ≡ (2π, 2π)
 {
   const PI = Math.PI, P2 = PI * 2;
   ViewModel.BFLY = {
-    // 掏出：合拢状态抬起 → 刀刃连同咬柄向下甩出 → 咬柄从上方甩回掌心锁定
     draw: [
       [0.0, PI, PI, 0.55, 0.0, 0.35, 0.02, -0.1, 0.03],
       [0.16, PI, PI, 0.18, 0.0, 0.12, 0.0, -0.025, 0.0],
@@ -926,8 +1868,6 @@ const _bfv = [];
       [0.62, P2, P2, 0.14, 0.0, 0.02, 0.0, 0.006, 0.0],
       [0.82, P2, P2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     ],
-    // 检视：翻腕展示刀面 → 收刀（咬柄下甩合刃 → 整体上翻合拢）→ 合拢状态手指滚转一圈(zen rollover)
-    //       → 甩开（刀刃下甩 → 咬柄回掌）→ 翻到另一面展示 → 复位
     inspect: [
       [0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
       [0.5, 0, 0, -0.12, 0.38, 0.35, -0.03, 0.026, -0.03, 0],

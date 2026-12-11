@@ -1,14 +1,25 @@
 import { Zip, ZipPassThrough } from 'fflate';
 import { Hono } from 'hono';
+import { normalizeRoomCode } from '../../shared/arena-utils';
 import { ApiError } from '../../shared/errors';
 import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
 import {
+  computeEffectiveUnlockedItems,
+  isValidParkourTrack,
+  isValidSandstormCharm,
+  isValidSandstormMap,
+  isValidSandstormSkin,
+  normalizeSandstormMapId,
+  normalizeUnlockedItems,
+  SANDSTORM_CHARM_IDS,
+  SANDSTORM_HONOR_IDS,
+  SANDSTORM_SKIN_IDS,
+  type SandstormParkourTrack,
+  type SandstormUnlockedItems,
+} from '../../shared/sandstorm-catalog';
+import {
   computeSandstormRank,
-  EMPTY_CAREER,
-  evaluateSandstormMedals,
   isAvatarPreset,
-  normalizeCareerStats,
-  normalizeRangeBest,
 } from '../../shared/sandstorm-ranks';
 import {
   DEFAULT_SITE_SETTINGS,
@@ -16,6 +27,11 @@ import {
   type AccountStatus,
   type AdminClipboardSummary,
   type AdminMaintenanceCleanupResult,
+  type AdminSandstormGrantResponse,
+  type AdminSandstormParkourListResponse,
+  type AdminSandstormRoomCloseResponse,
+  type AdminSandstormUserItem,
+  type AdminSandstormUsersResponse,
   type AdminSnapshot,
   type AdminUserDetailResponse,
   type AdminUserSummary,
@@ -27,7 +43,7 @@ import {
   type Library,
   type Media,
   type RegistrationInvite,
-  type SandstormProfile,
+  type SandstormParkourScoreEntry,
   type SiteSettings,
   type TrashItem,
   type TrashKind,
@@ -36,6 +52,7 @@ import {
   type VaultVisibility,
 } from '../../shared/types';
 import { id, object, text } from '../../shared/validators';
+import { deleteArenaLobbyRow } from '../arena/ArenaRoomDO';
 import { buildSyncJourneyMediaStatements, extractJourneyMediaIds } from '../db/schema';
 import { getRegistrationPolicy, saveRegistrationPolicy } from '../lib/anti-abuse';
 import { mapPasskeyRow, type PasskeyRow } from '../lib/webauthn';
@@ -47,7 +64,13 @@ import {
   USER_SESSION_IDLE_MS,
 } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
+import { invalidateArenaRoomsCache } from './arena';
 import { listAllProjects } from './projects';
+import {
+  ensureSandstormProfileRow,
+  mapSandstormProfileRow,
+  type SandstormProfileRow,
+} from './sandstorm';
 
 export const adminRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
@@ -413,10 +436,28 @@ const BACKUP_TABLES = [
       'total_mvps',
       'total_xp',
       'medals_json',
+      'unlocked_items_json',
+      'parkour_best_ms',
       'updated_at',
     ],
     schema:
-      "CREATE TABLE IF NOT EXISTS sandstorm_profiles (user_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL DEFAULT '{}', career_total_json TEXT NOT NULL DEFAULT '{}', career_online_json TEXT NOT NULL DEFAULT '{}', online_matches INTEGER NOT NULL DEFAULT 0, online_wins INTEGER NOT NULL DEFAULT 0, online_kills INTEGER NOT NULL DEFAULT 0, online_deaths INTEGER NOT NULL DEFAULT 0, online_headshots INTEGER NOT NULL DEFAULT 0, online_mvps INTEGER NOT NULL DEFAULT 0, online_rating INTEGER NOT NULL DEFAULT 1000, total_matches INTEGER NOT NULL DEFAULT 0, total_wins INTEGER NOT NULL DEFAULT 0, total_kills INTEGER NOT NULL DEFAULT 0, total_deaths INTEGER NOT NULL DEFAULT 0, total_headshots INTEGER NOT NULL DEFAULT 0, total_mvps INTEGER NOT NULL DEFAULT 0, total_xp INTEGER NOT NULL DEFAULT 0, medals_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL);",
+      "CREATE TABLE IF NOT EXISTS sandstorm_profiles (user_id TEXT PRIMARY KEY, settings_json TEXT NOT NULL DEFAULT '{}', career_total_json TEXT NOT NULL DEFAULT '{}', career_online_json TEXT NOT NULL DEFAULT '{}', online_matches INTEGER NOT NULL DEFAULT 0, online_wins INTEGER NOT NULL DEFAULT 0, online_kills INTEGER NOT NULL DEFAULT 0, online_deaths INTEGER NOT NULL DEFAULT 0, online_headshots INTEGER NOT NULL DEFAULT 0, online_mvps INTEGER NOT NULL DEFAULT 0, online_rating INTEGER NOT NULL DEFAULT 1000, total_matches INTEGER NOT NULL DEFAULT 0, total_wins INTEGER NOT NULL DEFAULT 0, total_kills INTEGER NOT NULL DEFAULT 0, total_deaths INTEGER NOT NULL DEFAULT 0, total_headshots INTEGER NOT NULL DEFAULT 0, total_mvps INTEGER NOT NULL DEFAULT 0, total_xp INTEGER NOT NULL DEFAULT 0, medals_json TEXT NOT NULL DEFAULT '[]', unlocked_items_json TEXT NOT NULL DEFAULT '{}', parkour_best_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'sandstorm_parkour_scores',
+    columns: [
+      'id',
+      'user_id',
+      'username',
+      'map_id',
+      'track',
+      'time_ms',
+      'checkpoints_used',
+      'peak_speed',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS sandstorm_parkour_scores (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'orbital', track TEXT NOT NULL DEFAULT 'hardcore' CHECK(track IN ('hardcore', 'autobhop')), time_ms INTEGER NOT NULL CHECK(time_ms > 0), checkpoints_used INTEGER NOT NULL DEFAULT 0, peak_speed REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL);",
   },
   {
     name: 'arena_match_participants',
@@ -494,6 +535,8 @@ async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'):
     'CREATE INDEX IF NOT EXISTS user_passkeys_user ON user_passkeys(user_id);',
     'CREATE INDEX IF NOT EXISTS sandstorm_profiles_online ON sandstorm_profiles(online_rating DESC, online_kills DESC);',
     'CREATE INDEX IF NOT EXISTS sandstorm_profiles_total ON sandstorm_profiles(total_xp DESC, total_kills DESC);',
+    'CREATE INDEX IF NOT EXISTS sandstorm_parkour_scores_board ON sandstorm_parkour_scores(map_id, track, time_ms ASC, created_at ASC);',
+    'CREATE INDEX IF NOT EXISTS sandstorm_parkour_scores_user ON sandstorm_parkour_scores(user_id, map_id, track);',
     'CREATE INDEX IF NOT EXISTS arena_match_participants_user ON arena_match_participants(user_id, created_at DESC);',
     'CREATE INDEX IF NOT EXISTS user_bookmarks_user ON user_bookmarks(user_id, created_at DESC);',
     'CREATE INDEX IF NOT EXISTS user_sky_spots_user ON user_sky_spots(user_id, created_at DESC);',
@@ -1390,27 +1433,35 @@ type UserSessionDbRow = {
   expires_at: number;
 };
 
-type SandstormProfileDbRow = {
+type AdminSandstormUserRow = {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_preset: string;
+  role: 'user' | 'admin';
+  status: 'active' | 'banned';
+  total_xp: number | null;
+  total_kills: number | null;
+  total_matches: number | null;
+  online_rating: number | null;
+  parkour_best_ms: number | null;
+  unlocked_items_json: string | null;
+  career_total_json: string | null;
+  settings_json: string | null;
+  sp_updated_at: string | null;
+};
+
+type AdminParkourScoreRow = {
+  id: string;
   user_id: string;
-  settings_json: string;
-  career_total_json: string;
-  career_online_json: string;
-  online_matches: number;
-  online_wins: number;
-  online_kills: number;
-  online_deaths: number;
-  online_headshots: number;
-  online_mvps: number;
-  online_rating: number;
-  total_matches: number;
-  total_wins: number;
-  total_kills: number;
-  total_deaths: number;
-  total_headshots: number;
-  total_mvps: number;
-  total_xp: number;
-  medals_json: string;
-  updated_at: string;
+  username: string;
+  display_name: string | null;
+  map_id: string;
+  track: string;
+  time_ms: number;
+  checkpoints_used: number;
+  peak_speed: number;
+  created_at: string;
 };
 
 type AdminCommentDbRow = {
@@ -1522,85 +1573,38 @@ function mapUserSessionRow(row: UserSessionDbRow, currentSessionId: string | nul
   };
 }
 
-function mapAdminSandstormProfile(row: SandstormProfileDbRow): SandstormProfile {
-  let settings: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(row.settings_json) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      settings = parsed as Record<string, unknown>;
+function extractWeaponKillsForAdmin(
+  careerTotalJson: string | null | undefined,
+  settingsJson: string | null | undefined,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  const ingest = (obj: unknown) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) {
+        out[k] = Math.max(out[k] ?? 0, Math.floor(n));
+      }
     }
-  } catch {
-    settings = {};
-  }
-
-  let careerTotal = { ...EMPTY_CAREER, weapons: {}, maps: {} };
-  try {
-    careerTotal = normalizeCareerStats(JSON.parse(row.career_total_json));
-  } catch {
-    /* fallback */
-  }
-
-  let careerOnline = { ...EMPTY_CAREER, weapons: {}, maps: {} };
-  try {
-    careerOnline = normalizeCareerStats(JSON.parse(row.career_online_json));
-  } catch {
-    /* fallback */
-  }
-
-  let existingMedals: string[] = [];
-  try {
-    const parsedMedals = JSON.parse(row.medals_json) as unknown;
-    if (Array.isArray(parsedMedals)) {
-      existingMedals = parsedMedals.filter((m): m is string => typeof m === 'string');
-    }
-  } catch {
-    existingMedals = [];
-  }
-
-  const rangeBest = normalizeRangeBest(settings.rangeBest);
-  const medals = evaluateSandstormMedals(
-    {
-      matches: Number(row.total_matches),
-      wins: Number(row.total_wins),
-      kills: Number(row.total_kills),
-      headshots: Number(row.total_headshots),
-      mvps: Number(row.total_mvps),
-    },
-    {
-      matches: Number(row.online_matches),
-      wins: Number(row.online_wins),
-      kills: Number(row.online_kills),
-      headshots: Number(row.online_headshots),
-      mvps: Number(row.online_mvps),
-    },
-    rangeBest,
-    existingMedals,
-  );
-
-  const totalXp = Math.max(0, Number(row.total_xp));
-  return {
-    userId: row.user_id,
-    settings,
-    careerTotal,
-    careerOnline,
-    onlineMatches: Number(row.online_matches),
-    onlineWins: Number(row.online_wins),
-    onlineKills: Number(row.online_kills),
-    onlineDeaths: Number(row.online_deaths),
-    onlineHeadshots: Number(row.online_headshots),
-    onlineMvps: Number(row.online_mvps),
-    onlineRating: Number(row.online_rating),
-    totalMatches: Number(row.total_matches),
-    totalWins: Number(row.total_wins),
-    totalKills: Number(row.total_kills),
-    totalDeaths: Number(row.total_deaths),
-    totalHeadshots: Number(row.total_headshots),
-    totalMvps: Number(row.total_mvps),
-    totalXp,
-    rank: computeSandstormRank(totalXp),
-    medals,
-    updatedAt: row.updated_at,
   };
+  if (careerTotalJson) {
+    try {
+      const parsed = JSON.parse(careerTotalJson) as { weapons?: unknown };
+      ingest(parsed?.weapons);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (settingsJson) {
+    try {
+      const parsed = JSON.parse(settingsJson) as { stattrak?: unknown; weaponKills?: unknown };
+      ingest(parsed?.stattrak);
+      ingest(parsed?.weaponKills);
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
 }
 
 async function fetchAdminUserSummary(
@@ -1848,14 +1852,16 @@ adminRoutes.get('/users/:id', async (c) => {
     db
       .prepare('SELECT * FROM sandstorm_profiles WHERE user_id = ?')
       .bind(userId)
-      .first<SandstormProfileDbRow>(),
+      .first<SandstormProfileRow>(),
   ]);
 
   const response: AdminUserDetailResponse = {
     user,
     sessions: sessionsRes.results.map((r) => mapUserSessionRow(r, ctx.userSessionId)),
     passkeys: passkeysRes.results.map(mapPasskeyRow),
-    sandstormProfile: profileRow ? mapAdminSandstormProfile(profileRow) : null,
+    sandstormProfile: profileRow
+      ? mapSandstormProfileRow(profileRow, { isAdmin: user.role === 'admin' })
+      : null,
   };
   return c.json(response);
 });
@@ -2112,4 +2118,376 @@ adminRoutes.delete('/comments/:id', async (c) => {
   }
   noteSecurityEvent(ctx, 'policy', '删除旅程留言');
   return c.json({ ok: true, id: commentId });
+});
+
+// ============================================================================
+// SANDSTORM v5.0 — Admin Cosmetic Granting, Parkour Moderation & Room Control
+// ============================================================================
+
+const SAFE_HONOR_ID_RE = /^[a-z0-9_-]{1,32}$/i;
+
+function parseValidatedIdList(
+  raw: unknown,
+  label: string,
+  validator: (value: string) => boolean,
+): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new ApiError(`${label}必须为字符串数组`, 400);
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      throw new ApiError(`${label}包含无效项`, 400);
+    }
+    const clean = item.trim().toLowerCase();
+    if (!validator(clean)) {
+      throw new ApiError(`${label}包含未知标识：${clean}`, 400);
+    }
+    if (!out.includes(clean)) out.push(clean);
+  }
+  return out;
+}
+
+function addUnique(base: readonly string[], additions: readonly string[]): string[] {
+  const set = new Set(base);
+  for (const item of additions) set.add(item);
+  return [...set];
+}
+
+function removeItems(base: readonly string[], removals: readonly string[]): string[] {
+  const drop = new Set(removals);
+  return base.filter((item) => !drop.has(item));
+}
+
+adminRoutes.get('/sandstorm/users', async (c) => {
+  const db = c.get('costEnv').DB;
+  const rawQuery = cleanUserText(c.req.query('q') || '', 64);
+  const limitRaw = Number(c.req.query('limit'));
+  const limit =
+    Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.floor(limitRaw)) : 30;
+
+  const whereClauses: string[] = [];
+  const bindValues: (string | number)[] = [];
+  if (rawQuery) {
+    const escaped = rawQuery.replace(/[\\%_]/g, (m) => `\\${m}`);
+    const pattern = `%${escaped.toLowerCase()}%`;
+    whereClauses.push(
+      "(u.username_lower LIKE ? ESCAPE '\\' OR LOWER(u.display_name) LIKE ? ESCAPE '\\')",
+    );
+    bindValues.push(pattern, pattern);
+  }
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+  const [rowsRes, countRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT u.id, u.username, u.display_name, u.avatar_preset, u.role, u.status,
+                sp.total_xp, sp.total_kills, sp.total_matches, sp.online_rating,
+                sp.parkour_best_ms, sp.unlocked_items_json, sp.career_total_json,
+                sp.settings_json, sp.updated_at AS sp_updated_at
+         FROM users u
+         LEFT JOIN sandstorm_profiles sp ON sp.user_id = u.id
+         ${whereSql}
+         ORDER BY COALESCE(sp.total_xp, 0) DESC, u.created_at DESC
+         LIMIT ?`,
+      )
+      .bind(...bindValues, limit)
+      .all<AdminSandstormUserRow>(),
+    db
+      .prepare(`SELECT COUNT(*) AS total FROM users u ${whereSql}`)
+      .bind(...bindValues)
+      .first<{ total: number }>(),
+  ]);
+
+  const users: AdminSandstormUserItem[] = rowsRes.results.map((r) => {
+    const totalXp = Math.max(0, Number(r.total_xp ?? 0));
+    const totalKills = Math.max(0, Number(r.total_kills ?? 0));
+    const totalMatches = Math.max(0, Number(r.total_matches ?? 0));
+    const onlineRating = Number(r.online_rating ?? 1000);
+    const parkourBestMs = Math.max(0, Math.round(Number(r.parkour_best_ms ?? 0)));
+    const unlockedItems = normalizeUnlockedItems(r.unlocked_items_json ?? '{}');
+    const isAdmin = r.role === 'admin';
+    const effectiveUnlocked = computeEffectiveUnlockedItems({
+      isAdmin,
+      unlockedItems,
+      totalXp,
+      totalKills,
+      parkourBestMs,
+      weaponKills: extractWeaponKillsForAdmin(r.career_total_json, r.settings_json),
+    });
+
+    return {
+      userId: r.id,
+      username: r.username,
+      displayName: r.display_name,
+      avatarPreset: isAvatarPreset(r.avatar_preset) ? r.avatar_preset : 'orbit',
+      role: isAdmin ? 'admin' : 'user',
+      status: r.status === 'banned' ? 'banned' : 'active',
+      totalXp,
+      rank: computeSandstormRank(totalXp).rank,
+      totalKills,
+      totalMatches,
+      onlineRating,
+      parkourBestMs,
+      unlockedItems,
+      effectiveUnlocked,
+      updatedAt: r.sp_updated_at ?? null,
+    };
+  });
+
+  const response: AdminSandstormUsersResponse = {
+    users,
+    total: Number(countRow?.total ?? users.length),
+  };
+  return c.json(response);
+});
+
+adminRoutes.post('/sandstorm/grant', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const body = object(await c.req.json().catch(() => null));
+
+  const userId = id(body.userId);
+  const action = body.action;
+  if (
+    action !== 'grant' &&
+    action !== 'revoke' &&
+    action !== 'grant_all' &&
+    action !== 'revoke_all'
+  ) {
+    throw new ApiError('action 必须为 grant、revoke、grant_all 或 revoke_all', 400);
+  }
+
+  const targetUser = await db
+    .prepare('SELECT id, role FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ id: string; role: AccountRole }>();
+  if (!targetUser) {
+    throw new ApiError('未找到该用户账号', 404);
+  }
+
+  const reqSkins = parseValidatedIdList(body.skins, '皮肤列表', isValidSandstormSkin);
+  const reqCharms = parseValidatedIdList(body.charms, '挂件列表', (v) =>
+    isValidSandstormCharm(v, false),
+  );
+  const reqHonors = parseValidatedIdList(body.honors, '荣耀列表', (v) => SAFE_HONOR_ID_RE.test(v));
+
+  if (
+    (action === 'grant' || action === 'revoke') &&
+    reqSkins.length === 0 &&
+    reqCharms.length === 0 &&
+    reqHonors.length === 0
+  ) {
+    throw new ApiError('请至少选择一项要授予或撤回的皮肤、挂件或荣耀', 400);
+  }
+
+  const profileRow = await ensureSandstormProfileRow(db, userId);
+  const current = normalizeUnlockedItems(profileRow.unlocked_items_json ?? '{}');
+  const prevAdminSkins = current.adminGranted?.skins ?? [];
+  const prevAdminCharms = current.adminGranted?.charms ?? [];
+  const prevAdminHonors = current.adminGranted?.honors ?? [];
+
+  let nextUnlocked: SandstormUnlockedItems;
+  if (action === 'grant') {
+    nextUnlocked = {
+      skins: addUnique(current.skins, reqSkins),
+      charms: addUnique(current.charms, reqCharms),
+      honors: addUnique(current.honors, reqHonors),
+      adminGranted: {
+        skins: addUnique(prevAdminSkins, reqSkins),
+        charms: addUnique(prevAdminCharms, reqCharms),
+        honors: addUnique(prevAdminHonors, reqHonors),
+      },
+    };
+  } else if (action === 'revoke') {
+    nextUnlocked = {
+      skins: removeItems(current.skins, reqSkins),
+      charms: removeItems(current.charms, reqCharms),
+      honors: removeItems(current.honors, reqHonors),
+      adminGranted: {
+        skins: removeItems(prevAdminSkins, reqSkins),
+        charms: removeItems(prevAdminCharms, reqCharms),
+        honors: removeItems(prevAdminHonors, reqHonors),
+      },
+    };
+  } else if (action === 'grant_all') {
+    nextUnlocked = {
+      skins: addUnique(current.skins, SANDSTORM_SKIN_IDS),
+      charms: addUnique(current.charms, SANDSTORM_CHARM_IDS),
+      honors: addUnique(current.honors, SANDSTORM_HONOR_IDS),
+      adminGranted: {
+        skins: [...SANDSTORM_SKIN_IDS],
+        charms: [...SANDSTORM_CHARM_IDS],
+        honors: addUnique(prevAdminHonors, SANDSTORM_HONOR_IDS),
+      },
+    };
+  } else {
+    nextUnlocked = {
+      skins: removeItems(current.skins, prevAdminSkins),
+      charms: removeItems(current.charms, prevAdminCharms),
+      honors: removeItems(current.honors, prevAdminHonors),
+      adminGranted: {
+        skins: [],
+        charms: [],
+        honors: [],
+      },
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare('UPDATE sandstorm_profiles SET unlocked_items_json = ?, updated_at = ? WHERE user_id = ?')
+    .bind(JSON.stringify(nextUnlocked), nowIso, userId)
+    .run();
+
+  const effectiveUnlocked = computeEffectiveUnlockedItems({
+    isAdmin: targetUser.role === 'admin',
+    unlockedItems: nextUnlocked,
+    totalXp: Math.max(0, Number(profileRow.total_xp) || 0),
+    totalKills: Math.max(0, Number(profileRow.total_kills) || 0),
+    parkourBestMs: Math.max(0, Math.round(Number(profileRow.parkour_best_ms) || 0)),
+    weaponKills: extractWeaponKillsForAdmin(profileRow.career_total_json, profileRow.settings_json),
+  });
+
+  noteSecurityEvent(ctx, 'policy', `沙暴军械授权变更 (${action})`);
+
+  const response: AdminSandstormGrantResponse = {
+    ok: true,
+    userId,
+    unlockedItems: nextUnlocked,
+    effectiveUnlocked,
+  };
+  return c.json(response);
+});
+
+adminRoutes.get('/sandstorm/parkour', async (c) => {
+  const db = c.get('costEnv').DB;
+  const rawMap = (c.req.query('map') || 'all').trim().toLowerCase();
+  const rawTrack = (c.req.query('track') || 'all').trim().toLowerCase();
+  const limitRaw = Number(c.req.query('limit'));
+  const limit =
+    Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.floor(limitRaw)) : 50;
+
+  const whereClauses: string[] = [];
+  const bindValues: (string | number)[] = [];
+
+  if (rawMap && rawMap !== 'all') {
+    if (!isValidSandstormMap(rawMap)) {
+      throw new ApiError('无效的跑酷地图筛选参数', 400);
+    }
+    whereClauses.push('s.map_id = ?');
+    bindValues.push(rawMap);
+  }
+  if (rawTrack && rawTrack !== 'all') {
+    if (!isValidParkourTrack(rawTrack)) {
+      throw new ApiError('赛道筛选参数必须为 hardcore 或 autobhop', 400);
+    }
+    whereClauses.push('s.track = ?');
+    bindValues.push(rawTrack);
+  }
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+  const [rowsRes, countRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT s.id, s.user_id, s.username, u.display_name, s.map_id, s.track,
+                s.time_ms, s.checkpoints_used, s.peak_speed, s.created_at
+         FROM sandstorm_parkour_scores s
+         LEFT JOIN users u ON u.id = s.user_id
+         ${whereSql}
+         ORDER BY s.time_ms ASC, s.created_at DESC
+         LIMIT ?`,
+      )
+      .bind(...bindValues, limit)
+      .all<AdminParkourScoreRow>(),
+    db
+      .prepare(`SELECT COUNT(*) AS total FROM sandstorm_parkour_scores s ${whereSql}`)
+      .bind(...bindValues)
+      .first<{ total: number }>(),
+  ]);
+
+  const entries: SandstormParkourScoreEntry[] = rowsRes.results.map((row) => {
+    const track: SandstormParkourTrack = row.track === 'autobhop' ? 'autobhop' : 'hardcore';
+    return {
+      id: row.id,
+      userId: row.user_id,
+      username: row.username,
+      ...(row.display_name ? { displayName: row.display_name } : {}),
+      mapId: normalizeSandstormMapId(row.map_id, 'orbital'),
+      track,
+      timeMs: Math.max(1, Math.round(Number(row.time_ms) || 1)),
+      checkpointsUsed: Math.max(0, Math.round(Number(row.checkpoints_used) || 0)),
+      peakSpeed: Math.max(0, Math.round((Number(row.peak_speed) || 0) * 10) / 10),
+      createdAt: row.created_at,
+    };
+  });
+
+  const response: AdminSandstormParkourListResponse = {
+    entries,
+    total: Number(countRow?.total ?? entries.length),
+  };
+  return c.json(response);
+});
+
+adminRoutes.delete('/sandstorm/parkour/:id', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const scoreId = id(c.req.param('id'));
+
+  const existing = await db
+    .prepare('SELECT id, user_id FROM sandstorm_parkour_scores WHERE id = ? LIMIT 1')
+    .bind(scoreId)
+    .first<{ id: string; user_id: string }>();
+  if (!existing) {
+    throw new ApiError('跑酷成绩记录不存在', 404);
+  }
+
+  await db.prepare('DELETE FROM sandstorm_parkour_scores WHERE id = ?').bind(scoreId).run();
+
+  const bestRow = await db
+    .prepare('SELECT MIN(time_ms) AS best_ms FROM sandstorm_parkour_scores WHERE user_id = ?')
+    .bind(existing.user_id)
+    .first<{ best_ms: number | null }>();
+  const nextBest = bestRow?.best_ms ? Math.max(0, Math.round(Number(bestRow.best_ms))) : 0;
+  await db
+    .prepare('UPDATE sandstorm_profiles SET parkour_best_ms = ?, updated_at = ? WHERE user_id = ?')
+    .bind(nextBest, new Date().toISOString(), existing.user_id)
+    .run();
+
+  noteSecurityEvent(ctx, 'policy', '删除跑酷竞速榜成绩');
+  return c.json({ ok: true, id: scoreId });
+});
+
+adminRoutes.post('/sandstorm/rooms/:code/close', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const code = normalizeRoomCode(c.req.param('code'));
+  if (!code) {
+    throw new ApiError('无效的 6 位房间码', 400);
+  }
+
+  let reason = '管理员已强制关闭房间';
+  try {
+    const raw = (await c.req.json().catch(() => null)) as { reason?: unknown } | null;
+    if (raw && typeof raw.reason === 'string' && raw.reason.trim()) {
+      const cleaned = cleanUserText(raw.reason, 80);
+      if (cleaned) reason = cleaned;
+    }
+  } catch {
+    /* Optional body */
+  }
+
+  const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
+  await stub.fetch('https://arena.internal/close', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  });
+  await deleteArenaLobbyRow(costEnv.DB, code);
+  invalidateArenaRoomsCache(costEnv.DB);
+
+  noteSecurityEvent(ctx, 'policy', `强制关闭沙暴联机房间 (${code})`);
+  const response: AdminSandstormRoomCloseResponse = { ok: true, code };
+  return c.json(response);
 });

@@ -41,6 +41,8 @@ class BotBrain {
     this.radioCmd = null; this._lastRadioT = -1; this.dropRequest = null;
     this._blindSide = 0; this._wasBlind = false;
     this._unscopeCD = 0; this._scopeCD = 0;
+    this._breakTarget = null; this._activeLadder = null; this._ladderClimbT = 0; this._jumpPadAirT = 0;
+    this._zombieSpot = null; this._rageTryT = -99; this._knifeBaitT = 0; this._knifeBaitIn = true;
     this._hazardsBuf = [];
     this._e = new THREE.Vector3(); this._p = new THREE.Vector3(); this._d = new THREE.Vector3();
     this._vA = new THREE.Vector3(); this._vB = new THREE.Vector3();
@@ -54,17 +56,35 @@ class BotBrain {
     this.radioCmd = null; this.dropRequest = null;
     this._blindSide = 0; this._wasBlind = false;
     this._unscopeCD = 0; this._scopeCD = 0;
+    this._breakTarget = null; this._activeLadder = null; this._ladderClimbT = 0; this._jumpPadAirT = 0;
+    this._zombieSpot = null; this._rageTryT = -99; this._knifeBaitT = 0; this._knifeBaitIn = true;
     this.stuckT = 0; this.stuckCount = 0; this._unstuckT = 0; this._escapeWp = null;
   }
 
   // ---------------- 模式 / 敌我 / 武器工具 ----------------
   isFFA() { return !!(this.g && this.g.mode && this.g.mode.id === 'ffa'); }
+  isZombieMode() { return !!(this.g && this.g.mode && this.g.mode.id === 'zombie'); }
+  isKnifeArena() { return !!(this.g && this.g.mode && this.g.mode.id === 'knife_arena'); }
+  isZombie(actor = this.a) {
+    if (!actor) return false;
+    if (actor.isZombie || actor.zombie) return true;
+    if (actor.weapon && actor.weapon.id === 'zombie_claws') return true;
+    if (this.g && this.g.mode && typeof this.g.mode.isZombie === 'function') return !!this.g.mode.isZombie(actor);
+    return false;
+  }
+  isZombieHero(actor = this.a) {
+    if (!actor) return false;
+    if (actor.isHero || actor.zombieHero) return true;
+    if (this.g && this.g.mode && typeof this.g.mode.isHero === 'function') return !!this.g.mode.isHero(actor);
+    return false;
+  }
   isObjMode() {
     const id = this.g && this.g.mode && this.g.mode.id;
     return id === 'comp' || id === 'retake' || id === 'wingman';
   }
   isEnemy(other) {
     if (!other || other === this.a) return false;
+    if (this.isZombieMode()) return this.isZombie(other) !== this.isZombie(this.a);
     return this.isFFA() ? true : other.team !== this.a.team;
   }
   hasAmmo(w) {
@@ -74,6 +94,7 @@ class BotBrain {
   }
   bestLoadedSlot(dist = 99) {
     const a = this.a;
+    if (this.isKnifeArena() || this.isZombie(a) || this.isZombieHero(a)) return 'knife';
     if (a.inv.zeus && a.inv.zeus.mag > 0 && dist <= 5.4) return 'zeus';
     if (this.hasAmmo(a.inv.primary)) return 'primary';
     if (this.hasAmmo(a.inv.secondary)) return 'secondary';
@@ -81,7 +102,16 @@ class BotBrain {
     return 'knife';
   }
   isOpticRifle(def) {
-    return !!(def && def.type === 'rifle' && (def.scopeOverlay === 'dot' || (def.zoom && def.zoom.length === 1)));
+    if (!def) return false;
+    if (def.opticType === 'aug' || def.opticType === 'sg553' || def.opticType === 'holo') return true;
+    return !!(def.type === 'rifle' && (def.scopeOverlay === 'dot' || (def.zoom && def.zoom.length === 1)));
+  }
+  meleeReach(def = this.a.def) {
+    if (def && Number.isFinite(def.meleeRange)) return def.meleeRange;
+    if (def && def.id === 'katana') return 2.55;
+    if (def && def.id === 'zombie_claws') return 2.35;
+    if (def && def.id === 'tomahawk') return 2.25;
+    return 1.65;
   }
   unscope(c) {
     if (this.a.scoped > 0 && this._unscopeCD <= 0) {
@@ -531,7 +561,7 @@ class BotBrain {
         let vis = g.visible(eye, head);
         if (!vis) vis = g.visible(eye, g.aimPoint(e, 'chest', _v1));
         if (!vis) continue;
-        const score = dist * (dot > 0.95 ? 0.7 : 1) * (e === this.target ? 0.6 : 1);
+        const score = dist * (dot > 0.95 ? 0.7 : 1) * (e === this.target ? 0.6 : 1) * (this.isZombieMode() && !this.isZombie(a) && dist < 14 ? 0.55 : 1);
         if (score < bestScore) { bestScore = score; best = e; }
       }
     }
@@ -549,9 +579,11 @@ class BotBrain {
   }
   acquire(t) {
     const g = this.g;
-    this.acquireT = g.time + (this.a.blind > 0 ? 0.5 : 0) + this.d.react * rand(-0.15, 0.35) + this.d.first;
+    // AI 互殴适度放缓首枪反应与初误差，避免开局几秒内机器人互杀全灭导致对局过快；对真人玩家保持原难度不变
+    const botDuel = !!(t && t.isBot);
+    this.acquireT = g.time + (this.a.blind > 0 ? 0.5 : 0) + this.d.react * rand(-0.15, 0.35) + this.d.first + (botDuel ? 0.18 : 0);
     const dist = t.pos.distanceTo(this.a.pos);
-    const e = this.d.err * rand(0.55, 1.25) * (t.hspeed() > 3 ? 1.3 : 1) * (dist > 40 ? 0.8 : 1);
+    const e = this.d.err * rand(0.55, 1.25) * (t.hspeed() > 3 ? 1.3 : 1) * (dist > 40 ? 0.8 : 1) * (botDuel ? 1.35 : 1);
     const th = Math.random() * Math.PI * 2;
     this.errP = Math.sin(th) * e * 0.7; this.errY = Math.cos(th) * e;
     this.aimPart = Math.random() < this.d.head ? 'head' : 'body';
@@ -562,6 +594,10 @@ class BotBrain {
     const def = this.a.def;
     if (!def.auto) return 1;
     const sp = this.d.spray;
+    if (def.type === 'lmg') {
+      if (def.negevRamp) return randi(18, 28 + Math.round(14 * sp));
+      return dist > 26 ? randi(6, 10 + Math.round(6 * sp)) : randi(12, 20 + Math.round(12 * sp));
+    }
     if (def.type === 'shotgun') return dist <= 12 ? 7 : randi(2, 4);
     if (def.type === 'smg') {
       if (dist > 28) return randi(2, 3 + Math.round(2 * sp));
@@ -592,9 +628,133 @@ class BotBrain {
     return false;
   }
 
+  // ---------------- 生化危机专用决策（人类守高台/抢空投/炸尸群；母体多楼层围攻/破窗） ----------------
+  decideZombie() {
+    const a = this.a, g = this.g, md = g.mode;
+    const amZombie = this.isZombie(a);
+
+    if (amZombie) {
+      let bestH = null, bestD = Infinity;
+      for (const o of g.actors) {
+        if (!o.alive || o === a || o.disconnected || this.isZombie(o)) continue;
+        const d = a.pos.distanceTo(o.pos);
+        if (d < bestD) { bestD = d; bestH = o; }
+      }
+      if (bestH) {
+        this.state = 'hunt';
+        this.setGoal(bestH.pos, 1.15);
+      } else {
+        this.state = 'task';
+        const rp = g.nav ? g.nav.randomPoint() : null;
+        if (rp) this.setGoal(rp, 2.5);
+      }
+      return;
+    }
+
+    if (this.isZombieHero(a)) {
+      let nearZ = null, nearD = Infinity;
+      for (const o of g.actors) {
+        if (!o.alive || !this.isZombie(o)) continue;
+        const d = a.pos.distanceTo(o.pos);
+        if (d < nearD) { nearD = d; nearZ = o; }
+      }
+      if (nearZ) {
+        this.state = 'hunt';
+        this.setGoal(nearZ.pos, 1.0);
+        return;
+      }
+    }
+
+    const drops = (md && Array.isArray(md.supplyDrops) && md.supplyDrops)
+      || (Array.isArray(g.supplyDrops) && g.supplyDrops)
+      || null;
+    let nearestZombieDist = Infinity;
+    let clusterCenter = null;
+    const zombies = [];
+    for (const o of g.actors) {
+      if (!o.alive || !this.isZombie(o)) continue;
+      zombies.push(o);
+      const dz = a.pos.distanceTo(o.pos);
+      if (dz < nearestZombieDist) nearestZombieDist = dz;
+    }
+    if (drops && drops.length && nearestZombieDist > 7.5) {
+      let bestDrop = null, bestDD = 22;
+      for (const dr of drops) {
+        if (!dr || dr.collected || dr.active === false || !dr.pos) continue;
+        const dd = a.pos.distanceTo(dr.pos);
+        if (dd < bestDD) { bestDD = dd; bestDrop = dr; }
+      }
+      if (bestDrop) {
+        this.state = 'task';
+        this.setGoal(bestDrop.pos, 1.2);
+        return;
+      }
+    }
+
+    if (!this.nade && zombies.length && (a.inv.nades.he > 0 || a.inv.nades.molotov > 0) && g.time - this._defNadeT > 5.5) {
+      for (let i = 0; i < zombies.length; i++) {
+        const z = zombies[i];
+        const distZ = a.pos.distanceTo(z.pos);
+        if (distZ < 6.5 || distZ > 26) continue;
+        let nearCnt = 1;
+        for (let j = 0; j < zombies.length; j++) {
+          if (i !== j && z.pos.distanceTo(zombies[j].pos) < 5.5) nearCnt++;
+        }
+        if (nearCnt >= 2 || distZ < 15) { clusterCenter = z.pos; break; }
+      }
+      if (clusterCenter) {
+        if (a.inv.nades.he > 0 && this.planNade('he', clusterCenter)) this._defNadeT = g.time;
+        else if (a.inv.nades.molotov > 0 && this.planNade('molotov', clusterCenter)) this._defNadeT = g.time;
+      }
+    }
+
+    const spots = g.map && Array.isArray(g.map.zombieHoldSpots) && g.map.zombieHoldSpots.length
+      ? g.map.zombieHoldSpots
+      : null;
+    if (spots) {
+      if (!this._zombieSpot) {
+        const highSpots = spots.filter((s) => (s.elevation || (s.pos && s.pos.y) || 0) > 0.5);
+        const pool = highSpots.length ? highSpots : spots;
+        this._zombieSpot = pool[a.id % pool.length];
+      }
+      const sp = this._zombieSpot;
+      if (sp && sp.pos) {
+        this.task = {
+          type: 'hold',
+          pos: sp.pos.clone(),
+          look: sp.look ? sp.look.clone() : sp.pos.clone().add(this._vA.set(0, 1.5, -10)),
+        };
+        this.state = 'task';
+        this.setGoal(sp.pos, 3.0);
+        return;
+      }
+    }
+    const g0 = this.taskGoal();
+    if (g0) { this.state = 'task'; this.setGoal(g0); }
+  }
+
   // ---------------- 决策 ----------------
   decide() {
     const a = this.a, g = this.g;
+    if (this.isZombieMode()) {
+      if (this.targetVisible) { this.state = 'combat'; return; }
+      this.decideZombie();
+      return;
+    }
+    if (this.isKnifeArena()) {
+      if (this.targetVisible) { this.state = 'combat'; return; }
+      let bestE = null, bestD = Infinity;
+      for (const o of g.actors) {
+        if (!o.alive || !this.isEnemy(o) || o.disconnected) continue;
+        const d = a.pos.distanceTo(o.pos);
+        if (d < bestD) { bestD = d; bestE = o; }
+      }
+      if (bestE) {
+        this.state = 'hunt';
+        this.setGoal(bestE.pos, 1.3);
+        return;
+      }
+    }
     let goal = null;
     if (this.targetVisible) { this.state = 'combat'; return; }
     if (this.task && this.task.urgent) {
@@ -693,7 +853,7 @@ class BotBrain {
     return t.pos;
   }
 
-  setGoal(goal) {
+  setGoal(goal, repathInterval) {
     const g = this.g, a = this.a;
     this.repathT -= 0.1;
     if (!this.goal || this.goal.distanceTo(goal) > 2.0 || this.repathT <= 0 || !this.path) {
@@ -701,7 +861,7 @@ class BotBrain {
       this.goal.copy(goal);
       this.path = g.nav.findPath(a.pos, goal, this.getFireHazards());
       this.pathIdx = this.path && this.path.length > 1 ? 1 : 0;
-      this.repathT = 4 + Math.random() * 2;
+      this.repathT = repathInterval != null ? repathInterval : (4 + Math.random() * 2);
     }
   }
 
@@ -740,7 +900,7 @@ class BotBrain {
           const tr = W.traceHull(a.pos.x, a.pos.y + 0.3, a.pos.z, a.pos.x + cx * 2.0, a.pos.y + 0.3, a.pos.z + cz * 2.0, PHYS.hullHalf, PHYS.standH - 0.35);
           let sc = tr.frac * 3.0;
           const nx = a.pos.x + cx * 1.3, nz = a.pos.z + cz * 1.3;
-          if (this.g.nav && !isNaN(this.g.nav.heightAt(nx, nz))) sc += 1.2;
+          if (this.g.nav && !isNaN(this.g.nav.heightAt(nx, nz, a.pos.y))) sc += 1.2;
           if (nearestF) {
             const dNow = Math.hypot(a.pos.x - nearestF.pos.x, a.pos.z - nearestF.pos.z);
             const dNext = Math.hypot(nx - nearestF.pos.x, nz - nearestF.pos.z);
@@ -824,6 +984,26 @@ class BotBrain {
     this._wasBlind = false;
 
     const combat = !!(this.target && this.targetVisible);
+
+    // 生化模式：最后幸存人类自动按 E 觉醒英雄 / 变异体适时触发嗜血暴走 (G)
+    if (this.isZombieMode()) {
+      const md = this.g.mode;
+      if (!this.isZombie(a) && !this.isZombieHero(a)) {
+        const canAwaken = !!(a.canBecomeHero || (md && typeof md.canAwakenHero === 'function' && md.canAwakenHero(a)));
+        if (canAwaken) c.usePressed = true;
+      } else if (this.isZombie(a)) {
+        const underFire = (this.g.time - this.alertT < 1.5);
+        const closeHuman = combat && this.target && this.target.pos.distanceTo(a.pos) < 14;
+        if ((underFire || closeHuman) && this.g.time - this._rageTryT > 2.5) {
+          this._rageTryT = this.g.time;
+          c.skillPressed = true;
+          c.rage = true;
+          c.drop = true;
+          if (md && typeof md.triggerZombieRage === 'function') md.triggerZombieRage(a);
+        }
+      }
+    }
+
     if (this.nade && !combat) {
       const n = this.nade;
       a.yaw = wrapAngle(a.yaw + clamp(wrapAngle(n.yaw - a.yaw), -6 * dt, 6 * dt));
@@ -837,6 +1017,29 @@ class BotBrain {
     if (combat) { this.combatMove(dt); this.shoot(dt); }
     else {
       c.attack = false; c.attack2 = false; c.duck = false; c.use = false;
+      // 若路径上有未击碎玻璃/通风口，先快速瞄准并击碎通障
+      if (this._breakTarget && !this._breakTarget.broken) {
+        const br = this._breakTarget;
+        const dBr = Math.hypot(br.center.x - a.pos.x, br.center.y - (a.pos.y + 1.0), br.center.z - a.pos.z);
+        if (dBr > 7.5) {
+          this._breakTarget = null;
+        } else {
+          this.navigate(dt);
+          if (dBr <= 2.35 || a.def.type === 'knife') {
+            c.attack = true;
+            c.attackPressed = true;
+          } else if (a.weapon && a.def && a.def.damage && (a.weapon.mag > 0 || this.g.infiniteAmmo) && !a.reloading) {
+            if (a.def.auto) c.attack = true;
+            else if (this.g.time >= a.nextFire + 0.05) c.attackPressed = true;
+          } else {
+            c.slotReq = this.bestLoadedSlot(dBr);
+          }
+          this.avoidFire(c);
+          return;
+        }
+      } else if (this._breakTarget && this._breakTarget.broken) {
+        this._breakTarget = null;
+      }
       if (this.task && this.task.type === 'defuse' && this.task.pos.distanceTo(a.pos) < 1.4) {
         if (!this.avoidFire(c)) { c.fwd = 0; c.side = 0; c.use = true; }
         return;
@@ -886,9 +1089,12 @@ class BotBrain {
       } else if (w && w.def.mag && w.mag < w.def.mag * 0.5 && (w.reserve > 0 || this.g.infiniteAmmo) && !a.reloading && this.g.time - this.lastSeenT > 1.5) {
         c.reload = true;
       }
-      if (a.slot === 'knife' && !(this.task && (this.task.knife || this.task.type === 'flee'))) {
+      if (a.slot === 'knife' && !(this.isKnifeArena() || this.isZombie(a) || this.isZombieHero(a) || (this.task && (this.task.knife || this.task.type === 'flee')))) {
         const loaded = this.bestLoadedSlot();
         if (loaded !== 'knife') c.slotReq = loaded;
+      }
+      if ((this.isKnifeArena() || this.isZombie(a) || this.isZombieHero(a)) && a.slot !== 'knife') {
+        c.slotReq = 'knife';
       }
       if (a.scoped > 0 && this.g.time - this.lastSeenT > 2.5) this.unscope(c);
     }
@@ -905,7 +1111,8 @@ class BotBrain {
       // 目标横移 → 误差增大（跟枪能力不足）
       const tv = this.target.vel, dist = Math.hypot(dx, dz) + 0.1;
       const lateral = Math.abs((tv.x * dz - tv.z * dx) / dist) / dist;
-      const k = Math.exp(-this.d.errDecay * dt);
+      const decay = this.d.errDecay * (this.target && this.target.isBot ? 0.72 : 1);
+      const k = Math.exp(-decay * dt);
       this.errY = this.errY * k + (Math.random() - 0.5) * lateral * (1 - this.d.track) * 60 * dt;
       this.errP *= k;
       ty += this.errY * DEG; tp += this.errP * DEG;
@@ -914,7 +1121,16 @@ class BotBrain {
       tp -= (pat[0] * recMul + (a.aimPunchP || 0)) * DEG * this.d.spray;
       ty += (pat[1] * recMul - (a.aimPunchY || 0)) * DEG * this.d.spray;
     } else {
-      if (this.state === 'task' && this.task && this.task.type === 'hold' && this.task.pos.distanceTo(a.pos) < 2.5 && this.task.look) {
+      if (this._breakTarget && !this._breakTarget.broken) {
+        const bc = this._breakTarget.center;
+        const dx = bc.x - eye.x, dy = bc.y - eye.y, dz = bc.z - eye.z;
+        ty = yawOf(dx, dz);
+        tp = Math.atan2(dy, Math.hypot(dx, dz));
+      } else if (this._activeLadder) {
+        const lad = this._activeLadder.ladder;
+        ty = yawOf(-lad.nx, -lad.nz);
+        tp = this._activeLadder.up ? 1.15 : -1.15;
+      } else if (this.state === 'task' && this.task && this.task.type === 'hold' && this.task.pos.distanceTo(a.pos) < 2.5 && this.task.look) {
         this.sweep += dt * 0.6;
         const L = this.task.look;
         ty = yawOf(L.x - eye.x, L.z - eye.z) + Math.sin(this.sweep) * 0.25;
@@ -945,6 +1161,50 @@ class BotBrain {
     const a = this.a, c = a.cmd, def = a.def, w = a.weapon;
     c.fwd = 0;
     const dist = this.target.pos.distanceTo(a.pos);
+
+    // 生化变异体近战扑杀走位（高机动斜插 + 借跃扑台）
+    if (this.isZombieMode() && this.isZombie(a)) {
+      if (a.slot !== 'knife') c.slotReq = 'knife';
+      c.fwd = 1;
+      c.sprint = true;
+      c.side = dist > 3.2 && dist < 16 ? Math.sin(this.g.time * 4.5 + a.id * 1.7) * 0.45 : 0;
+      if (a.onGround && (this.target.pos.y > a.pos.y + 0.55 || (dist < 10 && dist > 2.8 && Math.random() < dt * 1.6))) {
+        c.jumpPressed = true;
+      }
+      this.avoidFire(c);
+      return;
+    }
+
+    // 刀锋竞技场 / 生化剑圣英雄：灵动走位拉扯 + 晃步骗刀身法
+    if (this.isKnifeArena() || (this.isZombieMode() && this.isZombieHero(a))) {
+      if (a.slot !== 'knife') c.slotReq = 'knife';
+      const reach = this.meleeReach(def);
+      this._knifeBaitT -= dt;
+      if (this._knifeBaitT <= 0) {
+        this._knifeBaitT = rand(0.24, 0.58);
+        this.strafeDir = Math.random() < 0.5 ? -1 : 1;
+        this._knifeBaitIn = dist > reach * 1.45 ? true : Math.random() < (0.58 + this.d.strafe * 0.2);
+      }
+      const R = _v1.set(Math.cos(a.yaw), 0, -Math.sin(a.yaw));
+      const nx = a.pos.x + R.x * this.strafeDir * 1.2, nz = a.pos.z + R.z * this.strafeDir * 1.2;
+      const nh = this.g.nav ? this.g.nav.heightAt(nx, nz, a.pos.y) : a.pos.y;
+      if (isNaN(nh) || Math.abs(nh - a.pos.y) > 0.7) this.strafeDir = -this.strafeDir;
+
+      if (dist > reach * 2.1) {
+        c.fwd = 1;
+        c.side = this.strafeDir * 0.42;
+        c.sprint = true;
+      } else if (dist > reach * 0.85) {
+        c.fwd = this._knifeBaitIn ? 1.0 : -0.55;
+        c.side = this.strafeDir * (0.72 + this.d.strafe * 0.28);
+        if (this.isSmart && a.onGround && Math.random() < dt * 1.2) c.jumpPressed = true;
+      } else {
+        c.fwd = dist < 0.9 ? -0.4 : 0.35;
+        c.side = this.strafeDir * 0.85;
+      }
+      this.avoidFire(c);
+      return;
+    }
 
     // 弹药彻底耗尽：立刻切手枪或刀/电击枪，杜绝永久发呆
     if (w && def.mag && w.mag === 0 && w.reserve === 0 && !this.g.infiniteAmmo) {
@@ -1018,9 +1278,11 @@ class BotBrain {
       return;
     }
 
-    // 霰弹枪（Nova / XM1014）与冲锋枪（MP9 / P90）近战激进推进
+    // 霰弹枪（Nova / XM1014 / AA-12）、重机枪（M249 / Negev）与冲锋枪（MP9 / P90 / Vector）走位
     const isShotgun = def.type === 'shotgun';
     const isSmg = def.type === 'smg';
+    const isLmg = def.type === 'lmg';
+    const zombieHuman = this.isZombieMode() && !this.isZombie(a);
     this.strafeT -= dt;
     if (this.strafeT <= 0) {
       const strafeProb = isSmg || isShotgun ? Math.min(1, this.d.strafe + 0.3) : this.d.strafe;
@@ -1029,19 +1291,31 @@ class BotBrain {
         this.strafeDir = Math.random() < 0.5 ? -1 : 1;
         const R = _v1.set(Math.cos(a.yaw), 0, -Math.sin(a.yaw));
         const nx = a.pos.x + R.x * this.strafeDir * 1.4, nz = a.pos.z + R.z * this.strafeDir * 1.4;
-        const h = this.g.nav.heightAt(nx, nz);
+        const h = this.g.nav.heightAt(nx, nz, a.pos.y);
         if (isNaN(h) || Math.abs(h - a.pos.y) > 0.6) this.strafeDir = -this.strafeDir;
         this.strafeT = rand(0.22, 0.5);
       } else this.strafeT = rand(0.3, 0.75) * (1.25 - this.d.strafe * 0.5);
     }
 
-    if (isShotgun) {
+    if (zombieHuman) {
+      if (dist < 11) {
+        const bx = a.pos.x + Math.sin(a.yaw) * 1.5, bz = a.pos.z + Math.cos(a.yaw) * 1.5;
+        const bh = this.g.nav ? this.g.nav.heightAt(bx, bz, a.pos.y) : NaN;
+        c.fwd = (!isNaN(bh) && Math.abs(bh - a.pos.y) < 0.65) ? -0.95 : 0;
+      } else {
+        c.fwd = 0;
+      }
+      c.side = this.strafeMove ? this.strafeDir * 0.65 : 0;
+    } else if (isShotgun) {
       c.fwd = dist > 5.5 ? 1 : (dist < 2.2 ? -0.4 : 0.25);
       c.side = this.strafeMove ? this.strafeDir : 0;
     } else if (isSmg) {
       c.fwd = (dist > 10 && dist < 28) ? 0.85 : 0;
       c.side = this.strafeMove ? this.strafeDir : 0;
       if (!this.strafeMove && dist >= 22) this.counterStrafe(c);
+    } else if (isLmg) {
+      this.counterStrafe(c);
+      c.duck = a.recoilIdx > 4 && dist > 12;
     } else {
       if (this.strafeMove && a.recoilIdx < 2) c.side = this.strafeDir;
       else this.counterStrafe(c);
@@ -1079,11 +1353,13 @@ class BotBrain {
   shoot(dt) {
     const a = this.a, g = this.g, c = a.cmd, def = a.def, w = a.weapon;
     c.attack = false; c.attack2 = false;
-    // 近战刀 / 军备竞赛黄金爪子刀：对齐实际命中距离（重刺 1.2m / 轻划 1.45m）
+    // 近战武器 / 异变利爪 / 唐横刀 / 双刃战斧：按武器 meleeRange 精确出刀
     if (def.type === 'knife') {
+      if (this.target && this.target.isBot && g.time < this.acquireT + 0.22) return;
       const dist = this.target.pos.distanceTo(a.pos);
-      if (dist <= 1.2) c.attack2 = true;
-      else if (dist <= 1.45) c.attack = true;
+      const reach = this.meleeReach(def);
+      if (dist <= reach * 0.78) { c.attack2 = true; c.attack2Pressed = true; }
+      else if (dist <= reach * 1.05) { c.attack = true; c.attackPressed = true; }
       return;
     }
     if (g.time < this.acquireT + this.d.react) return;
@@ -1131,13 +1407,25 @@ class BotBrain {
     if (err > tol || !accurate) return;
     if (!this.isFFA() && g.teammateInLine(a, eye, p)) return;
 
+    // R8 战术左轮：近距右键扇击速射，中远距左键蓄力精准重击
+    if (def.chargeFire) {
+      if (def.fanFire && dist < 7.5) {
+        if (g.time >= a.nextFire) { c.attack2 = true; c.attack2Pressed = true; }
+      } else {
+        c.attack = true;
+      }
+      return;
+    }
+
     if (autoFire) {
       c.attack = true;
-      // ≤12m 近距离保持全自动扫射（避免 0.05s 无效顿挫）；仅中远距或极低难度才打点射停顿（>=0.16s）
-      if (dist > 12 || this.d.spray < 0.2) {
+      // 生化人类对逼近尸潮保持全自动击退火力，或 ≤12m 近距离保持全自动扫射
+      const suppressZombie = this.isZombieMode() && !this.isZombie(a) && dist < 24;
+      if (!suppressZombie && (dist > 12 || this.d.spray < 0.2)) {
         if (a.recoilIdx >= this.burstLen) {
           c.attack = false;
-          this.burstPause = dist > 25 ? rand(0.28, 0.48) : dist > 12 ? rand(0.18, 0.34) : rand(0.16, 0.24);
+          const bpMul = (this.target && this.target.isBot) ? 1.35 : 1;
+          this.burstPause = (dist > 25 ? rand(0.28, 0.48) : dist > 12 ? rand(0.18, 0.34) : rand(0.16, 0.24)) * bpMul;
           this.burstLen = this.pickBurst(dist);
         }
       }
@@ -1148,18 +1436,21 @@ class BotBrain {
 
   _jitterWalkable(base, radius) {
     const nav = this.g.nav;
+    const refY = base && Number.isFinite(base.y) ? base.y : this.a.pos.y;
     for (let k = 0; k < 6; k++) {
       const cx = base.x + rand(-radius, radius);
       const cz = base.z + rand(-radius, radius);
-      const h = nav.heightAt(cx, cz);
+      const h = nav.heightAt(cx, cz, refY);
       if (!isNaN(h)) return new THREE.Vector3(cx, h, cz);
     }
     return null;
   }
 
   navigate(dt) {
-    const a = this.a, c = a.cmd;
+    const a = this.a, c = a.cmd, W = this.g && this.g.world;
     c.fwd = 0; c.side = 0;
+    this._activeLadder = null;
+
     // 临时卡角脱困侧移
     if (this._unstuckT > 0) {
       this._unstuckT -= dt;
@@ -1186,31 +1477,120 @@ class BotBrain {
       return;
     }
     const wp = this.path[this.pathIdx];
-    const dx = wp.x - a.pos.x, dz = wp.z - a.pos.z, d = Math.hypot(dx, dz);
     const last = this.pathIdx === this.path.length - 1;
-    // NaN 防护：当水平重合（d < 1e-4）但高度有差时不执行 dx / d
+
+    // 1) 可破坏玻璃/通风口路段：提前锁定前方未碎面板并开火/刀劈通障
+    if (wp.breakableId && W && typeof W.getBreakable === 'function') {
+      const br = W.getBreakable(wp.breakableId);
+      if (br && !br.broken && a.pos.distanceTo(wp) < 6.0) {
+        this._breakTarget = br;
+      }
+    } else if (!last && this.path[this.pathIdx + 1] && this.path[this.pathIdx + 1].breakableId && W && typeof W.getBreakable === 'function') {
+      const br = W.getBreakable(this.path[this.pathIdx + 1].breakableId);
+      if (br && !br.broken && a.pos.distanceTo(this.path[this.pathIdx + 1]) < 5.5) {
+        this._breakTarget = br;
+      }
+    }
+
+    // 2) NavGrid 3.0 垂直攀爬梯路段 (type: 'ladder')
+    if (wp.linkType === 'ladder' && wp.ladder) {
+      const lad = wp.ladder;
+      const goingUp = wp.ladderDir !== 'down' && wp.y > a.pos.y + 0.4;
+      const arrivedY = goingUp ? (a.pos.y >= lad.topY - 0.35) : (a.pos.y <= lad.bottomY + 0.5);
+      const dTop = Math.hypot(wp.x - a.pos.x, wp.z - a.pos.z);
+      if (arrivedY && dTop < 1.35) {
+        this.pathIdx++;
+        this._ladderClimbT = 0;
+        return;
+      }
+      const inLad = !!(a.onLadder || (W && W.checkLadder && W.checkLadder(a.pos, PHYS.hullHalf + 0.15, a.hullH()) === lad));
+      if (inLad || Math.hypot(lad.cx - a.pos.x, lad.cz - a.pos.z) < 0.95) {
+        this._activeLadder = { ladder: lad, up: goingUp };
+        this._ladderClimbT += dt;
+        if (arrivedY) {
+          const sx = wp.x - a.pos.x, sz = wp.z - a.pos.z, sl = Math.hypot(sx, sz) || 1;
+          const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
+          c.fwd = (sx / sl) * -sy + (sz / sl) * -cy;
+          c.side = (sx / sl) * cy + (sz / sl) * -sy;
+        } else {
+          c.fwd = 1; c.side = 0;
+        }
+        if (this._ladderClimbT > 6.5) { this._ladderClimbT = 0; this.repathT = 0; this.path = null; }
+        return;
+      }
+      const tx = lad.cx + lad.nx * 0.25, tz = lad.cz + lad.nz * 0.25;
+      const ldx = tx - a.pos.x, ldz = tz - a.pos.z, ld = Math.hypot(ldx, ldz) || 1;
+      const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
+      c.fwd = (ldx / ld) * -sy + (ldz / ld) * -cy;
+      c.side = (ldx / ld) * cy + (ldz / ld) * -sy;
+      return;
+    }
+
+    // 3) NavGrid 3.0 气流弹跳板路段 (type: 'jumppad')
+    if (wp.linkType === 'jumppad' && wp.jumpPad) {
+      const pad = wp.jumpPad;
+      const dLand = Math.hypot(wp.x - a.pos.x, wp.z - a.pos.z);
+      if (dLand < 1.8 && Math.abs(wp.y - a.pos.y) < 1.4 && a.onGround) {
+        this.pathIdx++;
+        this._jumpPadAirT = 0;
+        return;
+      }
+      if (!a.onGround) {
+        this._jumpPadAirT += dt;
+        const d = Math.max(0.01, dLand);
+        const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
+        c.fwd = ((wp.x - a.pos.x) / d) * -sy + ((wp.z - a.pos.z) / d) * -cy;
+        c.side = ((wp.x - a.pos.x) / d) * cy + ((wp.z - a.pos.z) / d) * -sy;
+        return;
+      }
+      const pdx = pad.center.x - a.pos.x, pdz = pad.center.z - a.pos.z, pd = Math.hypot(pdx, pdz) || 1;
+      const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
+      c.fwd = (pdx / pd) * -sy + (pdz / pd) * -cy;
+      c.side = (pdx / pd) * cy + (pdz / pd) * -sy;
+      c.sprint = true;
+      return;
+    }
+
+    // 4) 常规平面/斜坡/高台跳落移动
+    const dx = wp.x - a.pos.x, dz = wp.z - a.pos.z, d = Math.hypot(dx, dz);
     if (d < 1e-4) {
       if (Math.abs(wp.y - a.pos.y) < 1.8 || !last) { this.pathIdx++; return; }
       c.fwd = 0.5; c.side = (a.id & 1) ? 0.5 : -0.5;
       this.repathT = 0;
       return;
     }
-    if (d < (last ? 0.5 : 0.9) && Math.abs(wp.y - a.pos.y) < 1.2) { this.pathIdx++; return; }
+    const yTol = wp.linkType === 'drop' ? 1.5 : 1.2;
+    if (d < (last ? 0.55 : 0.95) && Math.abs(wp.y - a.pos.y) < yTol) { this.pathIdx++; return; }
     const wx = dx / d, wz = dz / d;
     const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
     c.fwd = wx * -sy + wz * -cy;
     c.side = wx * cy + wz * -sy;
-    if (last && d < 2) { c.fwd *= 0.6; c.side *= 0.6; }
+    if (this.isZombie(a) || this.isKnifeArena()) c.sprint = true;
+    if (last && d < 2 && !this.isZombie(a)) { c.fwd *= 0.6; c.side *= 0.6; }
     if (a.sliding) { c.fwd = Math.max(c.fwd, 0.7); }
-    else if (!last && d > 5 && Math.abs(wp.y - a.pos.y) < 0.3 && !c.walk) {
-      // 赶路/转点/回防时更爱滑铲
+    else if (!last && d > 5 && Math.abs(wp.y - a.pos.y) < 0.3 && !c.walk && !this.isZombie(a)) {
       const hurry = this.state === 'hunt' || (this.task && (this.task.urgent || this.task.type === 'route' || this.task.type === 'flee'));
       if (Math.random() < dt * (hurry ? 0.5 : 0.18)) this.slideCheck(1, wx, wz, d);
     }
-    // 卡住检测与脱困（覆盖 roam 与 comp/retake/wingman 所有任务类型）
+
+    // 卡住检测与脱困（若正前方被可碎玻璃/通风口阻挡，立即锁定破障而非盲目绕行）
+    if (!a.onGround && a.vel.y < -1.0 && wp.linkType === 'drop') return;
     this.stuckT += dt;
     if (this.stuckT > 0.8) {
       if (this.stuckRef.distanceTo(a.pos) < 0.35) {
+        if (W && W.raycast) {
+          const eye = a.eyePos(this._e);
+          const fwd = a.forward(this._d);
+          const rh = W.raycast(eye.x, eye.y, eye.z, fwd.x, fwd.y, fwd.z, 2.5, this._brkRay || (this._brkRay = {}));
+          if (rh && rh.breakableId && W.getBreakable) {
+            const br = W.getBreakable(rh.breakableId);
+            if (br && !br.broken) {
+              this._breakTarget = br;
+              this.stuckRef.copy(a.pos); this.stuckT = 0;
+              return;
+            }
+          }
+        }
         c.jumpPressed = true;
         this.stuckCount++;
         const hz = this.getFireHazards();
@@ -1235,7 +1615,6 @@ class BotBrain {
               if (j) t.pos = j;
             }
           } else {
-            // plant / defuse / fetch：先切入临时逃逸路点脱卡，不放弃关键目标
             const esc = this._jitterWalkable(a.pos, 2.8);
             if (esc) this._escapeWp = esc;
           }

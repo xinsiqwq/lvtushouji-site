@@ -232,7 +232,7 @@ class DecalSet {
 }
 
 const Effects = (() => {
-  let scene, curWorld, P, PA, smokeSys, holes, blood, scorch;
+  let scene, curWorld, P, PA, smokeSys, holes, blood, scorch, slashMarks;
   let weatherKind = 'dust';
   let wAcc1 = 0, wAcc2 = 0;
   const tracers = [], flashes = [], lights = [];
@@ -249,6 +249,8 @@ const Effects = (() => {
   // Phase 5E: Zeus x27 高压电击弧池
   const ZEUS_POOL = 4, ZEUS_VERTS = 15;
   const zeusArcs = [];
+  const SHOCK_POOL = 6;
+  const shockRings = [];
   const smokes = [], fires = [];
   const tmpHit = {};
   const WHITE_RGB = [1, 1, 1];
@@ -320,6 +322,7 @@ const Effects = (() => {
       holes = new DecalSet(scene, S.hole, 320, { roughness: 0.95, envMapIntensity: 0.14 });
       blood = new DecalSet(scene, S.blood, 80, { roughness: 0.28, envMapIntensity: 0.65 });
       scorch = new DecalSet(scene, S.scorch, 24, { roughness: 0.96, envMapIntensity: 0.12 });
+      slashMarks = new DecalSet(scene, S.slashMark || S.hole, 96, { roughness: 0.80, envMapIntensity: 0.28 });
       // 曳光（高能 HDR 金白光芯，锐利触发 Bloom 且双面防掠射消失）
       for (let i = 0; i < 40; i++) {
         const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: S.tracer, color: new THREE.Color(9.5, 6.8, 3.2), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
@@ -423,6 +426,21 @@ const Effects = (() => {
           t: 0, dur: 0.22, jitterT: 0, active: false,
         });
       }
+      // v5.0：HE 爆轰冲击波环池（零运行时分配）
+      shockRings.length = 0;
+      const shRingGeo = new THREE.RingGeometry(0.76, 1.0, 32);
+      shRingGeo.rotateX(-Math.PI / 2);
+      for (let i = 0; i < SHOCK_POOL; i++) {
+        const sMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(6.5, 4.0, 1.6),
+          transparent: true, opacity: 0.9,
+          blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false,
+        });
+        const mesh = new THREE.Mesh(shRingGeo, sMat);
+        mesh.visible = false; mesh.frustumCulled = false; mesh.renderOrder = 14;
+        scene.add(mesh);
+        shockRings.push({ mesh, mat: sMat, t: 0, dur: 0.34, maxR: 7.5, active: false });
+      }
     },
 
     setWorld(w) { curWorld = w; },
@@ -493,6 +511,106 @@ const Effects = (() => {
         }
       }
       if (!noDecal) holes.add(point, normal, fx === 'metal' ? rand(0.05, 0.065) : rand(0.06, 0.09), HOLE_TINT[fx] || HOLE_TINT.stone);
+    },
+
+    knifeImpact(point, normal, matKey, dir, heavy, slashAngle, noDecal) {
+      const fx = (MATS[matKey] || MATS.stone).fx;
+      const nx = normal.x, ny = normal.y, nz = normal.z;
+      const dust = DUST[fx] || DUST.stone;
+      const d0 = dust[0], d1 = dust[1], d2 = dust[2];
+      const px = point.x, py = point.y, pz = point.z;
+      const isMetal = fx === 'metal';
+      const isWood = fx === 'wood';
+      const isStone = fx === 'stone' || fx === 'ice';
+      // 沿刀刃挥砍切线方向飞溅碎屑与火花，增强劈砍物理实感
+      const tx = Math.abs(ny) < 0.9 ? -nz : 1;
+      const tz = Math.abs(ny) < 0.9 ? nx : 0;
+      const tl = Math.hypot(tx, tz) || 1;
+      const ux = tx / tl, uz = tz / tl;
+      const sa = Number.isFinite(slashAngle) ? slashAngle : 0.45;
+      const cA = Math.cos(sa), sA = Math.sin(sa);
+
+      const nChips = isMetal ? (heavy ? 5 : 3) : (heavy ? 9 : 6);
+      for (let i = 0; i < nChips; i++) {
+        const s = rand(1.6, heavy ? 5.2 : 3.8);
+        const sz = rand(0.012, heavy ? 0.032 : 0.024);
+        const along = rand(-0.85, 0.85);
+        P.spawnRaw(px + nx * 0.02, py + ny * 0.02, pz + nz * 0.02,
+          (nx * 0.85 + ux * along * cA + rand(-0.35, 0.35)) * s,
+          (ny * 0.75 + along * sA * 0.65 + rand(0.0, 0.85)) * s,
+          (nz * 0.85 + uz * along * cA + rand(-0.35, 0.35)) * s,
+          rand(0.32, 0.72), sz, sz, -1, rand(-16, 16), 1,
+          isWood ? 0.58 : d0 * 0.85, isWood ? 0.42 : d1 * 0.85, isWood ? 0.24 : d2 * 0.85, 0.55, 9.8, 3, 0);
+      }
+      const puffs = isMetal ? 1 : (heavy ? 3 : 2);
+      for (let i = 0; i < puffs; i++) {
+        const s = rand(0.35, 1.15);
+        P.spawnRaw(px + nx * 0.04, py + ny * 0.04, pz + nz * 0.04,
+          nx * s + rand(-0.22, 0.22), ny * s + rand(0, 0.32), nz * s + rand(-0.22, 0.22),
+          rand(0.45, 0.95), 0.06, rand(0.32, heavy ? 0.62 : 0.46), -1, rand(-0.6, 0.6), 0.38, d0, d1, d2, 2.4, -0.12, 1, 0);
+      }
+      if (isMetal || isStone) {
+        const nSparks = isMetal ? (heavy ? 18 : 12) : (heavy ? 9 : 5);
+        for (let i = 0; i < nSparks; i++) {
+          const hot = i < (nSparks >> 1);
+          const s = isMetal ? rand(3.8, heavy ? 11.5 : 8.8) : rand(2.5, heavy ? 7.8 : 5.8);
+          const sw = rand(-0.95, 0.95);
+          PA.spawnRaw(px + nx * 0.018, py + ny * 0.018, pz + nz * 0.018,
+            (nx * 0.62 + ux * sw * cA + rand(-0.4, 0.4)) * s,
+            (ny * 0.55 + sw * sA * 0.7 + rand(0.05, 0.85)) * s,
+            (nz * 0.62 + uz * sw * cA + rand(-0.4, 0.4)) * s,
+            hot ? rand(0.10, 0.24) : rand(0.15, 0.36),
+            hot ? rand(0.018, 0.036) : rand(0.014, 0.028), 0.004, -1, 0, 1,
+            hot ? 12.5 : 9.8, hot ? 9.0 : 5.0, hot ? 4.2 : 1.5, 1.05, 9.8, 2, 0);
+        }
+        PA.spawnRaw(px + nx * 0.028, py + ny * 0.028, pz + nz * 0.028, 0, 0, 0,
+          0.055, isMetal ? 0.10 : 0.075, isMetal ? 0.22 : 0.16, -1, 0, 0.95,
+          isMetal ? 8.8 : 6.4, isMetal ? 6.4 : 4.5, isMetal ? 3.0 : 2.0, 0, 0, 2, 0);
+        if (isMetal && heavy) api.light(point, 2.2, 0.06, 0xffd28a, 4.5);
+      }
+      if (!noDecal && slashMarks) {
+        const size = heavy ? rand(0.28, 0.36) : rand(0.20, 0.27);
+        const tint = isMetal ? [0.85, 0.90, 0.96] : isWood ? [0.68, 0.52, 0.36] : (HOLE_TINT[fx] || HOLE_TINT.stone);
+        slashMarks.add(point, normal, size, tint, sa);
+      }
+      void dir;
+    },
+
+    knifeBlood(point, dir, heavy, backstab) {
+      const px = point.x, py = point.y, pz = point.z;
+      const dx = dir ? dir.x : 0, dy = dir ? dir.y : 0.1, dz = dir ? dir.z : 1;
+      const n = backstab ? 22 : heavy ? 16 : 10;
+      for (let i = 0; i < n; i++) {
+        const s = rand(1.4, backstab ? 6.4 : heavy ? 5.2 : 3.8);
+        const sz = rand(0.016, backstab ? 0.044 : heavy ? 0.038 : 0.030);
+        P.spawnRaw(px, py, pz,
+          (dx * 0.85 + rand(-0.65, 0.65)) * s,
+          (dy * 0.65 + rand(-0.15, 0.72)) * s,
+          (dz * 0.85 + rand(-0.65, 0.65)) * s,
+          rand(0.28, 0.68), sz, sz, -1, 0, 0.96,
+          backstab ? 0.52 : 0.40, 0.018, 0.014, 0.55, 9.8, 0, 0);
+      }
+      const mistN = backstab ? 6 : heavy ? 4 : 3;
+      for (let i = 0; i < mistN; i++) {
+        P.spawnRaw(px, py, pz,
+          dx * 0.65 + rand(-0.35, 0.35), dy * 0.5 + rand(-0.1, 0.35), dz * 0.65 + rand(-0.35, 0.35),
+          rand(0.30, 0.58), 0.07, backstab ? 0.62 : heavy ? 0.50 : 0.36, -1, 0, 0.78,
+          0.36, 0.025, 0.018, 2.8, 0, 1, 0);
+      }
+      if (backstab || heavy) {
+        PA.spawnRaw(px, py, pz, 0, 0, 0, 0.065, 0.11, backstab ? 0.32 : 0.24, -1, 0, 0.9,
+          backstab ? 6.8 : 4.5, backstab ? 1.4 : 1.0, backstab ? 0.9 : 0.7, 0, 0, 0, 0);
+      }
+      if (curWorld) {
+        const bdy = dy - 0.12;
+        const blen = Math.hypot(dx, bdy, dz) || 1;
+        const rdx = dx / blen, rdy = bdy / blen, rdz = dz / blen;
+        const h = curWorld.raycast(px, py, pz, rdx, rdy, rdz, 2.8, tmpHit, true);
+        if (h && !h.box.noDecal) {
+          const p = _v2.set(px + rdx * h.t, py + rdy * h.t, pz + rdz * h.t);
+          blood.add(p, _v3.set(h.nx, h.ny, h.nz), rand(0.42, backstab ? 1.05 : heavy ? 0.88 : 0.64), WHITE_RGB);
+        }
+      }
     },
 
     blood(point, dir, big) {
@@ -607,32 +725,146 @@ const Effects = (() => {
 
     explosion(pos) {
       const px = pos.x, py = pos.y, pz = pos.z;
-      PA.spawnRaw(px, py + 0.35, pz, 0, 0, 0, 0.11, 0.85, 2.7, -1, 0, 1, 16, 10.5, 4.2, 0, 0, 0, 0);
-      for (let i = 0; i < 26; i++) {
-        const d = _v1.set(rand(-1, 1), rand(0.1, 1.2), rand(-1, 1)).normalize(); const s = rand(2, 9);
+      // 核心致死闪光与高能破片爆轰
+      PA.spawnRaw(px, py + 0.35, pz, 0, 0, 0, 0.14, 1.05, 3.6, -1, 0, 1, 20, 13.0, 5.2, 0, 0, 0, 0);
+      PA.spawnRaw(px, py + 0.28, pz, 0, 0, 0, 0.22, 0.7, 2.8, -1, 0, 0.9, 14, 6.2, 1.6, 0, 0, 1, 0);
+      for (let i = 0; i < 34; i++) {
+        const d = _v1.set(rand(-1, 1), rand(0.08, 1.25), rand(-1, 1)).normalize(); const s = rand(2.5, 11.5);
         PA.spawnRaw(px, py + 0.2, pz, d.x * s, d.y * s, d.z * s,
-          rand(0.25, 0.6), rand(0.5, 0.9), rand(1.4, 2.4), -1, rand(-2, 2), 1, 9.5, 4.5, 1.3, 4, 0, 1, 0);
+          rand(0.26, 0.65), rand(0.55, 1.05), rand(1.6, 2.8), -1, rand(-2.5, 2.5), 1, 11.5, 5.2, 1.45, 3.8, 0, 1, 0);
       }
-      for (let i = 0; i < 22; i++) {
-        const d = _v1.set(rand(-1, 1), rand(0.2, 1.4), rand(-1, 1)).normalize(); const s = rand(1, 5);
+      for (let i = 0; i < 28; i++) {
+        const d = _v1.set(rand(-1, 1), rand(0.2, 1.45), rand(-1, 1)).normalize(); const s = rand(1.2, 6.0);
         P.spawnRaw(px, py + 0.3, pz, d.x * s, d.y * s, d.z * s,
-          rand(1.8, 3.2), rand(0.8, 1.2), rand(2.6, 4.2), -1, rand(-0.5, 0.5), 0.62, 0.18, 0.17, 0.16, 2.2, -0.35, 1, 0);
+          rand(1.9, 3.4), rand(0.85, 1.3), rand(2.8, 4.6), -1, rand(-0.6, 0.6), 0.68, 0.16, 0.15, 0.14, 2.1, -0.4, 1, 0);
       }
-      for (let i = 0; i < 26; i++) {
-        const d = _v1.set(rand(-1, 1), rand(0.3, 1.5), rand(-1, 1)).normalize(); const s = rand(5, 14);
-        const sz = rand(0.03, 0.08);
+      for (let i = 0; i < 34; i++) {
+        const d = _v1.set(rand(-1, 1), rand(0.25, 1.5), rand(-1, 1)).normalize(); const s = rand(6, 18);
+        const sz = rand(0.032, 0.085);
         P.spawnRaw(px, py + 0.2, pz, d.x * s, d.y * s, d.z * s,
-          rand(0.8, 1.6), sz, sz, -1, rand(-15, 15), 1, 0.3, 0.26, 0.2, 0.6, 9.8, 3, 0);
+          rand(0.85, 1.7), sz, sz, -1, rand(-18, 18), 1, 0.28, 0.24, 0.18, 0.55, 9.8, 3, 0);
       }
-      for (let i = 0; i < 20; i++) {
-        const d = _v1.set(rand(-1, 1), rand(0, 1.5), rand(-1, 1)).normalize(); const s = rand(8, 20);
-        PA.spawnRaw(px, py + 0.2, pz, d.x * s, d.y * s, d.z * s,
-          rand(0.3, 0.8), 0.042, 0.01, -1, 0, 1, 13.0, 7.6, 2.6, 1.2, 9.8, 2, 0);
+      for (let i = 0; i < 32; i++) {
+        const d = _v1.set(rand(-1, 1), rand(0, 1.4), rand(-1, 1)).normalize(); const s = rand(10, 26);
+        PA.spawnRaw(px, py + 0.22, pz, d.x * s, d.y * s, d.z * s,
+          rand(0.28, 0.78), 0.048, 0.012, -1, 0, 1, 16.0, 9.2, 3.0, 1.1, 9.8, 2, 0);
       }
-      api.light(_v2.set(px, py + 0.8, pz), 30, 0.35, 0xffa040, 22);
+      // 冲击波扩展环
+      let sr = shockRings.find((x) => !x.active) || shockRings[0];
+      if (sr) {
+        sr.active = true; sr.t = 0; sr.dur = 0.34; sr.maxR = 7.8;
+        sr.mesh.position.set(px, py + 0.18, pz);
+        sr.mesh.scale.setScalar(0.35);
+        sr.mat.color.setRGB(7.5, 4.4, 1.8);
+        sr.mat.opacity = 0.92;
+        sr.mesh.visible = true;
+      }
+      api.light(_v2.set(px, py + 0.85, pz), 38, 0.38, 0xffa040, 24);
       if (curWorld) {
         const h = curWorld.raycast(px, py + 0.3, pz, 0, -1, 0, 2, tmpHit, true);
-        if (h) scorch.add(_v2.set(px, py + 0.3 - h.t, pz), _v3.set(0, 1, 0), rand(2.4, 3.2), WHITE_RGB);
+        if (h) scorch.add(_v2.set(px, py + 0.3 - h.t, pz), _v3.set(0, 1, 0), rand(2.8, 3.8), WHITE_RGB);
+      }
+    },
+    // v5.0：可破坏钢化玻璃 / 通风口碎裂特效
+    shatter(pos, kind = 'glass', normal) {
+      if (!pos) return;
+      const px = pos.x, py = pos.y, pz = pos.z;
+      const nx = normal ? (normal.x || 0) : 0;
+      const ny = normal ? (normal.y || 0.2) : 0.2;
+      const nz = normal ? (normal.z || 0) : 0;
+      const isGlass = kind !== 'vent';
+      const count = isGlass ? 28 : 18;
+      for (let i = 0; i < count; i++) {
+        const s = rand(2.2, 8.2);
+        const sz = isGlass ? rand(0.035, 0.11) : rand(0.04, 0.12);
+        const vx = (nx * 0.6 + rand(-0.9, 0.9)) * s;
+        const vy = (ny * 0.5 + rand(0.15, 1.15)) * s;
+        const vz = (nz * 0.6 + rand(-0.9, 0.9)) * s;
+        if (isGlass) {
+          P.spawnRaw(px + rand(-0.35, 0.35), py + rand(-0.35, 0.35), pz + rand(-0.35, 0.35),
+            vx, vy, vz, rand(0.7, 1.45), sz, sz * 0.85, -1, rand(-16, 16), 0.9, 0.72, 0.92, 1.0, 0.45, 9.8, 3, 0);
+        } else {
+          P.spawnRaw(px + rand(-0.3, 0.3), py + rand(-0.3, 0.3), pz + rand(-0.3, 0.3),
+            vx, vy, vz, rand(0.65, 1.3), sz, sz * 0.9, -1, rand(-14, 14), 1.0, 0.42, 0.46, 0.50, 0.5, 9.8, 3, 0);
+        }
+      }
+      const spN = isGlass ? 10 : 16;
+      for (let i = 0; i < spN; i++) {
+        const s = rand(3.0, 9.0);
+        PA.spawnRaw(px, py, pz, (nx + rand(-0.85, 0.85)) * s, rand(0.2, 1.0) * s, (nz + rand(-0.85, 0.85)) * s,
+          rand(0.14, 0.36), 0.03, 0.008, -1, 0, 0.95,
+          isGlass ? 4.5 : 11.0, isGlass ? 9.5 : 6.2, isGlass ? 13.0 : 2.0, 1.2, 9.8, 2, 0);
+      }
+    },
+    // v5.0：弹跳板高能气流喷射特效
+    jumpPadBoost(pos, impulse) {
+      if (!pos) return;
+      const px = pos.x, py = pos.y, pz = pos.z;
+      const ix = impulse ? (impulse[0] || impulse.x || 0) : 0;
+      const iy = impulse ? (impulse[1] || impulse.y || 10) : 10;
+      const iz = impulse ? (impulse[2] || impulse.z || 0) : 0;
+      for (let i = 0; i < 18; i++) {
+        const a = (i / 18) * 6.2831853;
+        const r = rand(0.15, 0.75);
+        PA.spawnRaw(px + Math.cos(a) * r, py + 0.15, pz + Math.sin(a) * r,
+          ix * 0.35 + Math.cos(a) * 1.4, Math.max(3.5, iy * 0.55) + rand(0, 2.0), iz * 0.35 + Math.sin(a) * 1.4,
+          rand(0.25, 0.52), 0.09, 0.02, -1, 0, 0.95, 2.2, 9.5, 13.0, 2.2, 0, 2, 0);
+      }
+      let sr = shockRings.find((x) => !x.active) || shockRings[0];
+      if (sr) {
+        sr.active = true; sr.t = 0; sr.dur = 0.28; sr.maxR = 2.6;
+        sr.mesh.position.set(px, py + 0.12, pz);
+        sr.mesh.scale.setScalar(0.35);
+        sr.mat.color.setRGB(1.8, 7.8, 12.0);
+        sr.mat.opacity = 0.85;
+        sr.mesh.visible = true;
+      }
+    },
+    // v5.0：生化暴走/剑圣顺劈光波特效
+    energyPulse(pos, r = 12, g = 2.2, b = 2.0, maxR = 3.2) {
+      if (!pos) return;
+      let sr = shockRings.find((x) => !x.active) || shockRings[0];
+      if (sr) {
+        sr.active = true; sr.t = 0; sr.dur = 0.32; sr.maxR = maxR;
+        sr.mesh.position.set(pos.x, pos.y + 0.25, pos.z);
+        sr.mesh.scale.setScalar(0.3);
+        sr.mat.color.setRGB(r, g, b);
+        sr.mat.opacity = 0.9;
+        sr.mesh.visible = true;
+      }
+      for (let i = 0; i < 16; i++) {
+        const a = Math.random() * 6.2831853, sp = rand(2.5, 6.5);
+        PA.spawnRaw(pos.x, pos.y + 0.9, pos.z, Math.cos(a) * sp, rand(0.5, 3.2), Math.sin(a) * sp,
+          rand(0.25, 0.55), 0.06, 0.015, -1, 0, 0.95, r, g, b, 2.4, 0, 2, 0);
+      }
+    },
+    // v5.2：3D I Wanna 经典血花/猩红像素爆裂特效
+    iwannaDeath(pos) {
+      if (!pos) return;
+      const px = pos.x, py = pos.y + 0.9, pz = pos.z;
+      for (let i = 0; i < 36; i++) {
+        const a = Math.random() * 6.2831853;
+        const elev = rand(-0.15, 1.25);
+        const sp = rand(3.2, 10.5);
+        const sz = rand(0.045, 0.095);
+        P.spawnRaw(px + rand(-0.15, 0.15), py + rand(-0.25, 0.25), pz + rand(-0.15, 0.15),
+          Math.cos(a) * sp, elev * sp, Math.sin(a) * sp,
+          rand(0.45, 0.95), sz, sz * 0.7, -1, 0, 0.98, 0.85, 0.04, 0.06, 0.55, 13.5, 0, 0);
+      }
+      for (let i = 0; i < 18; i++) {
+        const a = Math.random() * 6.2831853;
+        const sp = rand(2.8, 8.5);
+        PA.spawnRaw(px, py, pz, Math.cos(a) * sp, rand(1.0, 6.5), Math.sin(a) * sp,
+          rand(0.22, 0.48), 0.075, 0.02, -1, 0, 0.96, 13.0, 1.1, 1.8, 1.4, 9.8, 2, 0);
+      }
+      let sr = shockRings.find((x) => !x.active) || shockRings[0];
+      if (sr) {
+        sr.active = true; sr.t = 0; sr.dur = 0.34; sr.maxR = 3.1;
+        sr.mesh.position.set(px, pos.y + 0.35, pz);
+        sr.mesh.scale.setScalar(0.25);
+        sr.mat.color.setRGB(12.0, 1.2, 1.8);
+        sr.mat.opacity = 0.95;
+        sr.mesh.visible = true;
       }
     },
     flashPop(pos) {
@@ -841,6 +1073,33 @@ const Effects = (() => {
               rand(2.2, 4.2), rand(-0.04, 0.08), rand(-0.4, 0.4),
               rand(2.4, 4.0), rand(0.5, 0.9), rand(1.6, 2.5), -1, rand(-0.2, 0.2), 0.16, 0.82, 0.40, 0.24, 0.28, 0, 1, 0.25);
           }
+        } else if (weatherKind === 'rain') {
+          wAcc1 += dtC * 72;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 14) n1 = 14;
+          for (let i = 0; i < n1; i++) {
+            PA.spawnRaw(c.x + rand(-13, 13), c.y + rand(4.0, 9.0), c.z + rand(-13, 13),
+              rand(-0.5, 0.5), rand(-14.5, -10.5), rand(-0.5, 0.5),
+              rand(0.55, 0.95), 0.022, 0.014, 0, 0, 0.45, 1.1, 1.8, 2.5, 0, 0, 2, 0.05);
+          }
+        } else if (weatherKind === 'bio') {
+          wAcc1 += dtC * 16;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
+          for (let i = 0; i < n1; i++) {
+            PA.spawnRaw(c.x + rand(-10, 10), c.y + rand(-1.0, 3.0), c.z + rand(-10, 10),
+              rand(-0.3, 0.3), rand(0.15, 0.55), rand(-0.3, 0.3),
+              rand(3.0, 5.2), rand(0.014, 0.028), 0.006, -1, 0, 0.65, 1.2, 4.8, 3.4, 0.25, 0, 0, 0.2);
+          }
+        } else if (weatherKind === 'space') {
+          wAcc1 += dtC * 7;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 3) n1 = 3;
+          for (let i = 0; i < n1; i++) {
+            const ox = rand(-14, 14), oz = rand(-14, 14);
+            // 避开摄像机 4m 内近景，避免跑步冲过超亮微尘导致整屏爆闪
+            if (ox * ox + oz * oz < 16) continue;
+            PA.spawnRaw(c.x + ox, c.y + rand(-2.0, 4.5), c.z + oz,
+              rand(-0.15, 0.15), rand(-0.08, 0.14), rand(-0.15, 0.15),
+              rand(4.5, 7.0), rand(0.012, 0.020), 0.006, -1, 0, 0.28, 0.42, 0.80, 1.22, 0.08, 0, 0, 0.28);
+          }
         } else if (weatherKind === 'sea') {
           wAcc1 += dtC * 16; wAcc2 += dtC * 4;
           let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
@@ -961,6 +1220,20 @@ const Effects = (() => {
         arc.coreMat.opacity = fade;
         arc.sub1Mat.opacity = fade * 0.78;
         arc.sub2Mat.opacity = fade * 0.65;
+      }
+      // v5.0 冲击波环更新
+      for (let i = 0; i < shockRings.length; i++) {
+        const sr = shockRings[i];
+        if (!sr.active) continue;
+        sr.t += dt;
+        if (sr.t >= sr.dur) {
+          sr.active = false;
+          sr.mesh.visible = false;
+          continue;
+        }
+        const f = sr.t / sr.dur;
+        sr.mesh.scale.setScalar(lerp(0.35, sr.maxR, easeOut(f)));
+        sr.mat.opacity = (1 - f) * (1 - f) * 0.92;
       }
       // 抛物线落点光环呼吸
       if (trajRing && trajRing.visible) {
@@ -1087,6 +1360,10 @@ const Effects = (() => {
         arc.active = false;
         arc.coreLine.visible = false; arc.sub1Line.visible = false; arc.sub2Line.visible = false;
       }
+      for (let i = 0; i < shockRings.length; i++) {
+        shockRings[i].active = false;
+        shockRings[i].mesh.visible = false;
+      }
       wAcc1 = 0; wAcc2 = 0;
       api.clearImpactMarkers();
       api.clearTraj();
@@ -1096,6 +1373,7 @@ const Effects = (() => {
       if (holes) holes.clear();
       if (blood) blood.clear();
       if (scorch) scorch.clear();
+      if (slashMarks) slashMarks.clear();
     },
   };
   const _shellM4 = new THREE.Matrix4(), _shellQ = new THREE.Quaternion(), _shellS = new THREE.Vector3();
