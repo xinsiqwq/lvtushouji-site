@@ -1082,8 +1082,12 @@ const Engine = {
       this.acc = 0;
       Input.softActive = this.forceRun;
       Input.focusCanvas();
+      // 地图加载耗时可能消耗掉初始过渡护盾，进入战局前续期护盾避免 Edge 全屏动画末尾假掉锁
+      if (Input.isFullscreen() || Input.isFsTransitioning()) {
+        Input.markFsTransition(900);
+      }
       if (!this.forceRun && !Input.locked) {
-        Input.lock({ skipFullscreen: Input.isFullscreen() || Input.isFsTransitioning() });
+        Input.lock({ skipFullscreen: true });
       }
     } finally {
       if (token === this._startToken) this._starting = false;
@@ -1170,7 +1174,8 @@ const Engine = {
     this.acc = 0;
     Input.softActive = this.forceRun;
     Input.focusCanvas();
-    if (!this.forceRun) Input.lock();
+    // 恢复对局仅重锁鼠标、不再重复申请全屏，彻底杜绝「继续游戏 → 全屏重排 → 再次掉锁自暂停」循环
+    if (!this.forceRun) Input.lock({ skipFullscreen: true });
   },
   showClickToPlayPill(msg) {
     const el = $('clickToPlay');
@@ -1676,11 +1681,13 @@ const Engine = {
       const P = this.game.player;
       if (P && P.weapon) {
         const sk = P.skinOf ? P.skinOf(P.weapon.id) : Skins.forWeapon(P.weapon.id);
-        if (this.vm) this.vm.setWeapon(P.weapon.id, sk);
-        if (P.model) P.model.setWeapon(P.weapon.id, sk);
+        const wv = P.wearOf ? P.wearOf(P.weapon.id) : (Skins.wearForWeapon ? Skins.wearForWeapon(P.weapon.id) : 0);
+        const ch = P.charmOf ? P.charmOf(P.weapon.id) : (Skins.charmForWeapon ? Skins.charmForWeapon(P.weapon.id) : 'none');
+        if (this.vm) this.vm.setWeapon(P.weapon.id, sk, wv, ch);
+        if (P.model) P.model.setWeapon(P.weapon.id, sk, wv);
       }
       if (typeof Lobby !== 'undefined' && Lobby.conn && Lobby.role === 'guest') {
-        Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+        Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
       }
     } else if (!this.game) {
       $('menu').classList.remove('hidden');
@@ -2009,6 +2016,7 @@ const Engine = {
     }
 
     const CARVED_IDS = new Set(['case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic']);
+    const AI_PBR_IDS = new Set(['mars_forge', 'nebula_carbon', 'orbital_white']);
     const sEl = $('armSkins');
     if (sEl) {
       sEl.innerHTML = Skins.LIST.map((s) => {
@@ -2017,7 +2025,9 @@ const Engine = {
         const unlocked = (typeof Account === 'undefined' || !Account.isItemUnlocked) ? true : Account.isItemUnlocked('skin', s.id);
         const typeTag = s.animated
           ? '<span class="sk-anim">动态</span>'
-          : (CARVED_IDS.has(s.id) ? '<span class="sk-carv">精雕</span>' : '');
+          : (CARVED_IDS.has(s.id)
+            ? '<span class="sk-carv">精雕</span>'
+            : (AI_PBR_IDS.has(s.id) ? '<span class="sk-pbr">PBR</span>' : ''));
         const lockTag = unlocked ? '' : '<span class="sk-lock" title="' + escHtml(s.unlockDesc || '待解锁') + '">🔒</span>';
         const stateTag = isEq ? '<span class="sk-eq">已装备</span>' : (isPrev ? '<span class="sk-pv">预览</span>' : '');
         return `<button type="button" class="arm-skin${isPrev ? ' on' : ''}${isEq ? ' equipped' : ''}${unlocked ? '' : ' locked'}" data-askin="${escHtml(s.id)}" title="${escHtml(s.unlockDesc || s.name)}" aria-pressed="${isPrev ? 'true' : 'false'}"><div class="sw" style="background:${s.swatch}">${typeTag}${lockTag}</div><div class="sn">${escHtml(s.name)}</div><div class="sr">${escHtml(s.rarityLabel)}${stateTag}</div></button>`;
@@ -2441,6 +2451,9 @@ const Engine = {
             ? `已卸下 ${WEAPONS[self.armory.wid].name} 的战术挂件`
             : `已为 ${WEAPONS[self.armory.wid].name} 佩戴「${ch ? ch.name : cid}」`;
           Sound.play('ui_buy', { vol: 0.4 });
+          if (typeof Lobby !== 'undefined' && Lobby.conn && Lobby.role === 'guest') {
+            Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
+          }
         } else {
           const ch = Skins.CHARM_BY_ID && Skins.CHARM_BY_ID[cid];
           if ($('armStatus')) $('armStatus').textContent = `预览「${ch ? ch.name : cid}」（${(ch && ch.unlockDesc) || '待解锁'}）`;
@@ -2466,7 +2479,7 @@ const Engine = {
         const sk = Skins.BY_ID[self.armory.skinId], w = WEAPONS[self.armory.wid];
         $('armStatus').textContent = `已为 ${w.name} 装备「${sk.name}」`;
         if (typeof Lobby !== 'undefined' && Lobby.conn && Lobby.role === 'guest') {
-          Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+          Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
         }
       });
     }
@@ -2481,7 +2494,7 @@ const Engine = {
         const sk = Skins.BY_ID[self.armory.skinId];
         $('armStatus').textContent = `已将「${sk.name}」套用至全部 ${ARMORY_WEAPONS.length} 款武器`;
         if (typeof Lobby !== 'undefined' && Lobby.conn && Lobby.role === 'guest') {
-          Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+          Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
         }
       });
     }
@@ -2534,7 +2547,7 @@ const Engine = {
           Sound.play('ui_buy', { vol: 0.45 });
           $('armStatus').textContent = '已重置全部武器皮肤、磨损与挂件';
           if (typeof Lobby !== 'undefined' && Lobby.conn && Lobby.role === 'guest') {
-            Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins });
+            Lobby.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
           }
         }
       });
@@ -2664,22 +2677,23 @@ const Engine = {
         self.showClickToPlayPill('购买商店已关闭 · 点击画面即刻回战');
         return;
       }
-      // 650ms 全屏过渡护盾期内绝对不自动暂停
-      if (Input.isFsTransitioning()) {
-        self.showClickToPlayPill('点击画面即刻回战');
-        return;
-      }
-      // 实弹试射状态下按 Esc / 解锁立即返回军械工坊
+      // 实弹试射状态下仅在玩家显式按 Esc 时返回军械工坊，非主动掉锁（如全屏过渡/焦点抖动）不踢出靶场
       if (self.game.isTestFire) {
-        self.exitArmoryTestFire();
+        if (info && info.explicitEsc) {
+          self.exitArmoryTestFire();
+        } else {
+          self.showClickToPlayPill('点击画面继续试射 · 按 Esc 返回军械工坊');
+        }
         return;
       }
-      // 窗口模式下误触 Ctrl 组合键：不再打断弹出暂停遮罩，仅轻提示回战微胶囊
-      if (performance.now() - Input.lastCtrlT < 450 && !Input.isFullscreen() && !(info && info.explicitEsc)) {
-        self.showClickToPlayPill('点击画面即刻回战（开启全屏沉浸可锁定 Ctrl 组合键）');
+      // 核心防自暂停守卫：仅当玩家显式按下 Esc（explicitEsc === true）才呼出暂停遮罩；
+      // 任何浏览器/Edge/全屏过渡/iframe 尺寸重排/输入法/系统热键/焦点抖动引发的非主动掉锁
+      // 一律绝不自动弹出暂停菜单，仅显示无阻塞微胶囊，点击画布任意位置一击回战（按 Esc 可主动暂停）
+      if (info && info.explicitEsc) {
+        self.pause();
         return;
       }
-      self.pause();
+      self.showClickToPlayPill('点击画面即刻回战 · 按 Esc 暂停');
     };
     Input.onSoftPause = () => {
       if (!self.game || self.game.over) return;
@@ -2789,6 +2803,11 @@ const Engine = {
       }
       if (e.code === 'Escape' && !$('pause').classList.contains('hidden') && self.game && !self.game.over) {
         if (!e.repeat) self.resume();
+        return true;
+      }
+      // 非指针锁定态（例如窗口模式下已按一次 Esc 解锁鼠标）再按 Esc 立即主动呼出暂停菜单
+      if (e.code === 'Escape' && !Input.locked && !self.paused && self.game && !self.game.over && !Input.isTyping()) {
+        if (!e.repeat) self.pause();
         return true;
       }
       return false;

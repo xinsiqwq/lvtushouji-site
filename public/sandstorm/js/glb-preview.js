@@ -1,8 +1,8 @@
 'use strict';
 // ======================================================================
-//  glb-preview.js —— Sandstorm v4.0 全量 3D 资产总览对比工作台
+//  glb-preview.js —— Sandstorm v5.0 全量 3D 资产总览对比工作台
 //  · 完全外部同源脚本，严格遵守 script-src 'self' CSP（零内联脚本）
-//  · 支持全部 27 款武器 / CT & T 12 骨 3P 人物动画 / 1P 战术手臂手套 / 12 款 Flow 皮肤
+//  · 支持全部 27 款武器 / CT & T 12 骨 3P 人物动画 / 1P 战术手臂手套 / 21 款皮肤（含 Flow PBR 与动态 Shader）
 //  · 保留外部 Tripo / Meshy / Hunyuan3D / Blender .glb 本地拖拽试装与校准
 // ======================================================================
 (() => {
@@ -133,10 +133,10 @@
       m.rotation.set(rx, ry, 0);
       envScene.add(m);
     };
-    addPanel(14, 14, new THREE.Color(4.0, 3.85, 3.6), 0, 6.2, 1.0, Math.PI / 2, 0);
-    addPanel(10, 6, new THREE.Color(1.4, 2.35, 3.4), -6.5, 2.2, -2.5, 0, Math.PI / 2.2);
-    addPanel(9, 5, new THREE.Color(3.2, 2.45, 1.65), 6.2, 2.0, 2.5, 0, -Math.PI / 2.2);
-    addPanel(14, 14, new THREE.Color(0.35, 0.38, 0.48), 0, -5.0, 0, -Math.PI / 2, 0);
+    addPanel(14, 14, new THREE.Color(2.5, 2.4, 2.25), 0, 6.2, 1.0, Math.PI / 2, 0);
+    addPanel(10, 6, new THREE.Color(1.1, 1.85, 2.65), -6.5, 2.2, -2.5, 0, Math.PI / 2.2);
+    addPanel(9, 5, new THREE.Color(2.3, 1.8, 1.25), 6.2, 2.0, 2.5, 0, -Math.PI / 2.2);
+    addPanel(14, 14, new THREE.Color(0.28, 0.31, 0.40), 0, -5.0, 0, -Math.PI / 2, 0);
     pmremGen = new THREE.PMREMGenerator(renderer);
     pmremGen.compileEquirectangularShader();
     envRT = pmremGen.fromScene(envScene, 0.035);
@@ -666,9 +666,9 @@
       if (isSplit) {
         if (glbHandle && glbOriginPos) glbHandle.group.position.copy(glbOriginPos);
         if (procHandle && procOriginPos) procHandle.group.position.copy(procOriginPos);
-        const sep = ['he', 'flash', 'smoke', 'molotov', 'decoy', 'c4', 'knife', 'butterfly', 'karambit'].includes(state.weaponId) ? 0.14 : 0.21;
-        procPivot.position.set(0, sep, 0);
-        glbPivot.position.set(0, -sep * 0.85, 0);
+        const sep = ['he', 'flash', 'smoke', 'molotov', 'decoy', 'c4', 'knife', 'butterfly', 'karambit'].includes(state.weaponId) ? 0.14 : 0.20;
+        procPivot.position.set(0, sep + 0.08, 0);
+        glbPivot.position.set(0, -sep * 0.72 + 0.08, 0);
         procPivot.rotation.set(0, 0, 0);
         glbPivot.rotation.set(0, 0, 0);
       } else if (isFP) {
@@ -1069,7 +1069,7 @@
     $('weaponAnimBar').classList.toggle('hidden', domain !== 'weapon');
     $('charAnimBar').classList.toggle('hidden', domain !== 'character');
     $('armsAnimBar').classList.toggle('hidden', domain !== 'arms');
-    $('skinStrip').classList.toggle('hidden', domain === 'arms');
+    $('skinStrip').classList.toggle('hidden', domain !== 'weapon');
     $('weaponBrowser').classList.toggle('hidden', domain !== 'weapon');
     $('characterBrowser').classList.toggle('hidden', domain !== 'character');
     $('armsBrowser').classList.toggle('hidden', domain !== 'arms');
@@ -1386,7 +1386,7 @@
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.outputEncoding = THREE.sRGBEncoding;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
+    renderer.toneMappingExposure = 0.88;
     renderer.physicallyCorrectLights = true;
 
     scene = new THREE.Scene();

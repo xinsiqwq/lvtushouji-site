@@ -1732,12 +1732,16 @@ const Skins = (() => {
       const w = clamp(Number(wear) || 0, 0, 0.75);
       const wearRoughShift = w * 0.38;
       if (set.albedo) {
+        const prevMap = primary.map;
         let alb = set.albedo;
         if (w > 0.01) {
           try { alb = applyWearToMap(set.albedo, w); } catch (e) { alb = set.albedo; }
         }
         primary.map = alb;
         blade.map = alb;
+        if (prevMap && prevMap !== spec.map && prevMap !== alb && typeof prevMap.dispose === 'function') {
+          try { prevMap.dispose(); } catch (e) { /* noop */ }
+        }
         if (!isEmissiveSkin) {
           primary.emissiveMap = null;
           primary.emissiveIntensity = 0;

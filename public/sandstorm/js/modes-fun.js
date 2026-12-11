@@ -56,8 +56,23 @@ const FunModes = (() => {
 
   function applyHeroModelStyle(actor) {
     if (!actor || !actor.model || !actor.model.root) return;
+    if (typeof Models !== 'undefined' && typeof Models.applyHeroMaterial === 'function') {
+      try {
+        Models.applyHeroMaterial(actor.model);
+        return;
+      } catch (e) { /* fallback below */ }
+    }
+    const weaponRoot = actor.model.gunMount || null;
+    const isInsideWeapon = (node) => {
+      if (!weaponRoot) return false;
+      for (let cur = node; cur; cur = cur.parent) {
+        if (cur === weaponRoot) return true;
+      }
+      return false;
+    };
     actor.model.root.traverse((o) => {
       if (!o.isMesh || !o.material) return;
+      if ((o.userData && o.userData._isWeapon) || isInsideWeapon(o)) return;
       if (!o.userData._heroMatCloned) {
         o.material = Array.isArray(o.material)
           ? o.material.map((m) => m.clone())

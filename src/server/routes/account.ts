@@ -3,14 +3,7 @@ import type {
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { Hono } from 'hono';
-import {
-  computeSandstormRank,
-  EMPTY_CAREER,
-  evaluateSandstormMedals,
-  isAvatarPreset,
-  normalizeCareerStats,
-  normalizeRangeBest,
-} from '../../shared/sandstorm-ranks';
+import { isAvatarPreset } from '../../shared/sandstorm-ranks';
 import type {
   AccountLoginResponse,
   AccountMeResponse,
@@ -58,6 +51,7 @@ import {
   verifyPasswordRecord,
 } from '../middleware/security';
 import type { AppBindings, AppVariables, CloudContext } from '../types';
+import { mapSandstormProfileRow, type SandstormProfileRow } from './sandstorm';
 
 export const accountRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
@@ -91,29 +85,6 @@ type UserSessionRow = {
   created_at: number;
   last_seen: number;
   expires_at: number;
-};
-
-type SandstormProfileRow = {
-  user_id: string;
-  settings_json: string;
-  career_total_json: string;
-  career_online_json: string;
-  online_matches: number;
-  online_wins: number;
-  online_kills: number;
-  online_deaths: number;
-  online_headshots: number;
-  online_mvps: number;
-  online_rating: number;
-  total_matches: number;
-  total_wins: number;
-  total_kills: number;
-  total_deaths: number;
-  total_headshots: number;
-  total_mvps: number;
-  total_xp: number;
-  medals_json: string;
-  updated_at: string;
 };
 
 function iso(ms: number): string {
@@ -215,122 +186,50 @@ function mapUserRow(row: UserRow): AccountSessionUser {
   };
 }
 
-function defaultSandstormProfile(userId: string, updatedAt = new Date().toISOString()): SandstormProfile {
-  return {
-    userId,
-    settings: {},
-    careerTotal: { ...EMPTY_CAREER, weapons: {}, maps: {} },
-    careerOnline: { ...EMPTY_CAREER, weapons: {}, maps: {} },
-    onlineMatches: 0,
-    onlineWins: 0,
-    onlineKills: 0,
-    onlineDeaths: 0,
-    onlineHeadshots: 0,
-    onlineMvps: 0,
-    onlineRating: 1000,
-    totalMatches: 0,
-    totalWins: 0,
-    totalKills: 0,
-    totalDeaths: 0,
-    totalHeadshots: 0,
-    totalMvps: 0,
-    totalXp: 0,
-    rank: computeSandstormRank(0),
-    medals: [],
-    updatedAt,
-  };
-}
-
-function mapSandstormProfileRow(row: SandstormProfileRow): SandstormProfile {
-  let settings: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(row.settings_json) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      settings = parsed as Record<string, unknown>;
-    }
-  } catch {
-    settings = {};
-  }
-
-  let careerTotal = { ...EMPTY_CAREER, weapons: {}, maps: {} };
-  try {
-    careerTotal = normalizeCareerStats(JSON.parse(row.career_total_json));
-  } catch {
-    /* fallback to empty */
-  }
-
-  let careerOnline = { ...EMPTY_CAREER, weapons: {}, maps: {} };
-  try {
-    careerOnline = normalizeCareerStats(JSON.parse(row.career_online_json));
-  } catch {
-    /* fallback to empty */
-  }
-
-  let existingMedals: string[] = [];
-  try {
-    const parsedMedals = JSON.parse(row.medals_json) as unknown;
-    if (Array.isArray(parsedMedals)) {
-      existingMedals = parsedMedals.filter((m): m is string => typeof m === 'string');
-    }
-  } catch {
-    existingMedals = [];
-  }
-
-  const rangeBest = normalizeRangeBest(settings.rangeBest);
-  const medals = evaluateSandstormMedals(
+function defaultSandstormProfile(
+  userId: string,
+  updatedAt = new Date().toISOString(),
+  isAdmin = false,
+): SandstormProfile {
+  return mapSandstormProfileRow(
     {
-      matches: Number(row.total_matches),
-      wins: Number(row.total_wins),
-      kills: Number(row.total_kills),
-      headshots: Number(row.total_headshots),
-      mvps: Number(row.total_mvps),
+      user_id: userId,
+      settings_json: '{}',
+      career_total_json: '{}',
+      career_online_json: '{}',
+      online_matches: 0,
+      online_wins: 0,
+      online_kills: 0,
+      online_deaths: 0,
+      online_headshots: 0,
+      online_mvps: 0,
+      online_rating: 1000,
+      total_matches: 0,
+      total_wins: 0,
+      total_kills: 0,
+      total_deaths: 0,
+      total_headshots: 0,
+      total_mvps: 0,
+      total_xp: 0,
+      medals_json: '[]',
+      unlocked_items_json: '{}',
+      parkour_best_ms: 0,
+      updated_at: updatedAt,
     },
-    {
-      matches: Number(row.online_matches),
-      wins: Number(row.online_wins),
-      kills: Number(row.online_kills),
-      headshots: Number(row.online_headshots),
-      mvps: Number(row.online_mvps),
-    },
-    rangeBest,
-    existingMedals,
+    { isAdmin },
   );
-
-  const totalXp = Math.max(0, Number(row.total_xp));
-  return {
-    userId: row.user_id,
-    settings,
-    careerTotal,
-    careerOnline,
-    onlineMatches: Number(row.online_matches),
-    onlineWins: Number(row.online_wins),
-    onlineKills: Number(row.online_kills),
-    onlineDeaths: Number(row.online_deaths),
-    onlineHeadshots: Number(row.online_headshots),
-    onlineMvps: Number(row.online_mvps),
-    onlineRating: Number(row.online_rating),
-    totalMatches: Number(row.total_matches),
-    totalWins: Number(row.total_wins),
-    totalKills: Number(row.total_kills),
-    totalDeaths: Number(row.total_deaths),
-    totalHeadshots: Number(row.total_headshots),
-    totalMvps: Number(row.total_mvps),
-    totalXp,
-    rank: computeSandstormRank(totalXp),
-    medals,
-    updatedAt: row.updated_at,
-  };
 }
 
 async function fetchSandstormProfile(
   db: D1Database,
   userId: string,
+  isAdmin = false,
 ): Promise<SandstormProfile> {
   const row = await db
     .prepare('SELECT * FROM sandstorm_profiles WHERE user_id = ?')
     .bind(userId)
     .first<SandstormProfileRow>();
-  return row ? mapSandstormProfileRow(row) : defaultSandstormProfile(userId);
+  return row ? mapSandstormProfileRow(row, { isAdmin }) : defaultSandstormProfile(userId, undefined, isAdmin);
 }
 
 async function issueUserSession(
@@ -399,7 +298,7 @@ accountRoutes.get('/api/account/me', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
   const sandstormProfile = ctx.user
-    ? await fetchSandstormProfile(costEnv.DB, ctx.user.id)
+    ? await fetchSandstormProfile(costEnv.DB, ctx.user.id, ctx.isAdmin || ctx.user.role === 'admin')
     : null;
 
   const response: AccountMeResponse = {
@@ -587,7 +486,7 @@ accountRoutes.post('/api/account/login', async (c) => {
 
   const user = mapUserRow(row);
   const csrfToken = await issueUserSession(c.req.raw, costEnv, ctx, user, 'password');
-  const sandstormProfile = await fetchSandstormProfile(costEnv.DB, user.id);
+  const sandstormProfile = await fetchSandstormProfile(costEnv.DB, user.id, user.role === 'admin');
   noteSecurityEvent(ctx, 'auth', '账号密码登录');
 
   const response: AccountLoginResponse = {
@@ -1079,7 +978,7 @@ accountRoutes.post('/api/account/passkeys/login/verify', async (c) => {
   };
 
   const csrfToken = await issueUserSession(c.req.raw, costEnv, ctx, user, 'passkey');
-  const sandstormProfile = await fetchSandstormProfile(costEnv.DB, user.id);
+  const sandstormProfile = await fetchSandstormProfile(costEnv.DB, user.id, user.role === 'admin');
   noteSecurityEvent(ctx, 'auth', '通行密钥登录');
 
   const res: AccountLoginResponse = {

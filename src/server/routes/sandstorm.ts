@@ -703,13 +703,53 @@ function computeDeltaXp(delta: SandstormCareerStats): number {
   return xp;
 }
 
-function mergeWeaponKillsForUnlock(
-  careerWeapons: Record<string, number>,
+function enforceCosmeticEntitlements(
   settings: Record<string, unknown>,
+  effectiveUnlocked: { skins: readonly string[]; charms: readonly string[] },
+): Record<string, unknown> {
+  const allowedSkins = new Set(effectiveUnlocked.skins);
+  const allowedCharms = new Set(effectiveUnlocked.charms);
+  const out: Record<string, unknown> = { ...settings };
+
+  if (typeof out.charm === 'string' && out.charm !== 'none' && !allowedCharms.has(out.charm)) {
+    out.charm = 'none';
+  }
+
+  if (isPlainObject(out.skins)) {
+    const filtered: Record<string, string> = {};
+    for (const [wid, skinId] of Object.entries(out.skins)) {
+      if (typeof skinId === 'string' && skinId !== 'default' && allowedSkins.has(skinId)) {
+        filtered[wid] = skinId;
+      }
+    }
+    if (Object.keys(filtered).length > 0) {
+      out.skins = filtered;
+    } else {
+      delete out.skins;
+    }
+  }
+
+  if (isPlainObject(out.weaponCharms)) {
+    const filtered: Record<string, string> = {};
+    for (const [wid, charmId] of Object.entries(out.weaponCharms)) {
+      if (typeof charmId === 'string' && charmId !== 'none' && allowedCharms.has(charmId)) {
+        filtered[wid] = charmId;
+      }
+    }
+    if (Object.keys(filtered).length > 0) {
+      out.weaponCharms = filtered;
+    } else {
+      delete out.weaponCharms;
+    }
+  }
+
+  return out;
+}
+
+function authoritativeWeaponKillsForUnlock(
+  careerWeapons: Record<string, number>,
 ): Record<string, number> {
-  const st = sanitizeStatTrakMap(settings.stattrak);
-  const wk = sanitizeStatTrakMap(settings.weaponKills);
-  return mergeStatTrakMaps(mergeStatTrakMaps(careerWeapons, st), wk);
+  return sanitizeStatTrakMap(careerWeapons);
 }
 
 export function mapSandstormProfileRow(
@@ -762,12 +802,13 @@ export function mapSandstormProfileRow(
     totalXp,
     totalKills: Number(row.total_kills),
     parkourBestMs,
-    weaponKills: mergeWeaponKillsForUnlock(careerTotal.weapons, settings),
+    weaponKills: authoritativeWeaponKillsForUnlock(careerTotal.weapons),
   });
+  const entitledSettings = enforceCosmeticEntitlements(settings, effectiveUnlocked);
 
   return {
     userId: row.user_id,
-    settings,
+    settings: entitledSettings,
     careerTotal,
     careerOnline,
     onlineMatches: Number(row.online_matches),
@@ -1073,7 +1114,7 @@ export async function recordSandstormMatchResults(
         totalXp: nextTotalXp,
         totalKills: nextCareerTotal.kills,
         parkourBestMs: current.parkourBestMs ?? 0,
-        weaponKills: mergeWeaponKillsForUnlock(nextCareerTotal.weapons, current.settings),
+        weaponKills: authoritativeWeaponKillsForUnlock(nextCareerTotal.weapons),
       }),
       parkourBestMs: current.parkourBestMs ?? 0,
       updatedAt: nowIso,
@@ -1150,12 +1191,13 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
     totalXp: current.totalXp,
     totalKills: current.totalKills,
     parkourBestMs: current.parkourBestMs ?? 0,
-    weaponKills: mergeWeaponKillsForUnlock(current.careerTotal.weapons, nextSettings),
+    weaponKills: authoritativeWeaponKillsForUnlock(current.careerTotal.weapons),
   });
+  const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked);
 
   const updatedProfile: SandstormProfile = {
     ...current,
-    settings: nextSettings,
+    settings: entitledSettings,
     medals: nextMedals,
     effectiveUnlocked,
     isAdmin,
@@ -1249,12 +1291,13 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
     totalXp: nextTotalXp,
     totalKills: nextCareerTotal.kills,
     parkourBestMs: current.parkourBestMs ?? 0,
-    weaponKills: mergeWeaponKillsForUnlock(nextCareerTotal.weapons, nextSettings),
+    weaponKills: authoritativeWeaponKillsForUnlock(nextCareerTotal.weapons),
   });
+  const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked);
 
   const updatedProfile: SandstormProfile = {
     userId: user.id,
-    settings: nextSettings,
+    settings: entitledSettings,
     careerTotal: nextCareerTotal,
     careerOnline: current.careerOnline,
     onlineMatches: current.careerOnline.matches,

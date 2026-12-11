@@ -273,9 +273,14 @@ const KillcamMVP = (() => {
       human = new Models.Humanoid(winner.team || 'CT');
       human.root.position.set(0, 0.12, 0);
       human.root.rotation.y = 0;
-      if (human.setWeapon) human.setWeapon(favWid, skinId);
+      const wearVal = winner.wearOf
+        ? winner.wearOf(favWid)
+        : (typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(favWid) : 0);
+      if (human.setWeapon) human.setWeapon(favWid, skinId, wearVal);
       if (winner.isZombie && typeof FunModes !== 'undefined' && FunModes.applyZombieModelStyle) {
         FunModes.applyZombieModelStyle({ model: human }, winner.isMotherZombie);
+      } else if (winner.isHero && typeof FunModes !== 'undefined' && FunModes.applyHeroModelStyle) {
+        FunModes.applyHeroModelStyle({ model: human });
       }
       // 挂件附加（若 Gunsmith 可用）
       if (charmId && charmId !== 'none' && typeof Gunsmith !== 'undefined' && typeof Gunsmith.buildCharm === 'function' && human.weapon && human.weapon.group) {

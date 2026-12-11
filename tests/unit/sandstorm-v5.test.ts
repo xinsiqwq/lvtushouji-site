@@ -1030,4 +1030,119 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
     ).json()) as { brokenDestructibles: string[] };
     expect(statusAfterReset.brokenDestructibles).toEqual([]);
   });
+
+  it('enforces server cosmetic entitlements and blocks client-forged stattrak unlocks on PUT /profile, POST /sync, and admin revoke', async () => {
+    const admin = await setupAdmin();
+    const attacker = await registerUser('ss_v5_entitle', '权限测试员');
+
+    // 1. Ordinary user tries to equip admin-exclusive cosmetics & forge stattrak kills via PUT /api/sandstorm/profile
+    const forgePutRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/profile`, {
+      method: 'PUT',
+      headers: authHeaders(attacker),
+      body: JSON.stringify({
+        settings: {
+          charm: 'charm_crown',
+          skins: { ak47: 'royal_aurora', awp: 'magma', m4a4: 'mars_forge' },
+          weaponCharms: { ak47: 'charm_crown', m4a4: 'charm_karambit' },
+          stattrak: { ak47: 9999, awp: 9999, m4a4: 9999, deagle: 9999, usp: 9999 },
+          weaponKills: { ak47: 9999 },
+        },
+      }),
+    });
+    expect(forgePutRes.status).toBe(200);
+    const forgePut = (await forgePutRes.json()) as SandstormProfileResponse;
+    expect(forgePut.effectiveUnlocked.skins).not.toContain('royal_aurora');
+    expect(forgePut.effectiveUnlocked.skins).not.toContain('magma');
+    expect(forgePut.effectiveUnlocked.charms).not.toContain('charm_crown');
+    expect(forgePut.effectiveUnlocked.honors).not.toContain('arsenal_master');
+    expect(forgePut.profile.settings.charm).toBe('none');
+    expect(forgePut.profile.settings.skins).toEqual({ m4a4: 'mars_forge' });
+    expect(forgePut.profile.settings.weaponCharms).toEqual({ m4a4: 'charm_karambit' });
+
+    // 2. Ordinary user tries the same bypass via POST /api/sandstorm/sync
+    const forgeSyncRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/sync`, {
+      method: 'POST',
+      headers: authHeaders(attacker),
+      body: JSON.stringify({
+        settings: {
+          charm: 'charm_crown',
+          skins: { ak47: 'royal_aurora', deagle: 'orbital_white' },
+          weaponCharms: { ak47: 'charm_crown', deagle: 'charm_mars' },
+          stattrak: { deagle: 5000 },
+        },
+      }),
+    });
+    expect(forgeSyncRes.status).toBe(200);
+    const forgeSync = (await forgeSyncRes.json()) as {
+      profile: SandstormProfileResponse['profile'];
+      effectiveUnlocked: SandstormProfileResponse['effectiveUnlocked'];
+    };
+    expect(forgeSync.effectiveUnlocked.skins).not.toContain('royal_aurora');
+    expect(forgeSync.effectiveUnlocked.skins).not.toContain('magma');
+    expect(forgeSync.profile.settings.charm).toBe('none');
+    expect(forgeSync.profile.settings.skins).toEqual({ m4a4: 'mars_forge', deagle: 'orbital_white' });
+    expect(forgeSync.profile.settings.weaponCharms).toEqual({
+      m4a4: 'charm_karambit',
+      deagle: 'charm_mars',
+    });
+
+    // 3. Admin grants royal_aurora + charm_crown -> user equips them -> admin revokes -> GET strips revoked items
+    const grantRes = await SELF.fetch(`${ORIGIN}/api/admin/sandstorm/grant`, {
+      method: 'POST',
+      headers: authHeaders(admin),
+      body: JSON.stringify({
+        userId: attacker.user.id,
+        action: 'grant',
+        skins: ['royal_aurora'],
+        charms: ['charm_crown'],
+      }),
+    });
+    expect(grantRes.status).toBe(200);
+
+    const equipGrantedRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/profile`, {
+      method: 'PUT',
+      headers: authHeaders(attacker),
+      body: JSON.stringify({
+        settings: {
+          charm: 'charm_crown',
+          skins: { ak47: 'royal_aurora', m4a4: 'mars_forge' },
+          weaponCharms: { ak47: 'charm_crown', m4a4: 'charm_karambit' },
+        },
+      }),
+    });
+    expect(equipGrantedRes.status).toBe(200);
+    const equipGranted = (await equipGrantedRes.json()) as SandstormProfileResponse;
+    expect(equipGranted.profile.settings.charm).toBe('charm_crown');
+    expect((equipGranted.profile.settings.skins as Record<string, string>)?.ak47).toBe('royal_aurora');
+
+    const revokeRes = await SELF.fetch(`${ORIGIN}/api/admin/sandstorm/grant`, {
+      method: 'POST',
+      headers: authHeaders(admin),
+      body: JSON.stringify({
+        userId: attacker.user.id,
+        action: 'revoke_all',
+      }),
+    });
+    expect(revokeRes.status).toBe(200);
+
+    const afterRevokeRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/profile`, {
+      headers: { cookie: attacker.cookies },
+    });
+    expect(afterRevokeRes.status).toBe(200);
+    const afterRevoke = (await afterRevokeRes.json()) as SandstormProfileResponse;
+    expect(afterRevoke.profile.settings.charm).toBe('none');
+    expect(afterRevoke.profile.settings.skins).toEqual({ m4a4: 'mars_forge' });
+    expect(afterRevoke.profile.settings.weaponCharms).toEqual({ m4a4: 'charm_karambit' });
+
+    const meAfterRevokeRes = await SELF.fetch(`${ORIGIN}/api/account/me`, {
+      headers: { cookie: attacker.cookies },
+    });
+    expect(meAfterRevokeRes.status).toBe(200);
+    const meAfterRevoke = (await meAfterRevokeRes.json()) as {
+      sandstormProfile: SandstormProfileResponse['profile'] | null;
+    };
+    expect(meAfterRevoke.sandstormProfile?.settings.charm).toBe('none');
+    expect(meAfterRevoke.sandstormProfile?.settings.skins).toEqual({ m4a4: 'mars_forge' });
+    expect(meAfterRevoke.sandstormProfile?.settings.weaponCharms).toEqual({ m4a4: 'charm_karambit' });
+  });
 });

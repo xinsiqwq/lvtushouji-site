@@ -1575,7 +1575,6 @@ function mapUserSessionRow(row: UserSessionDbRow, currentSessionId: string | nul
 
 function extractWeaponKillsForAdmin(
   careerTotalJson: string | null | undefined,
-  settingsJson: string | null | undefined,
 ): Record<string, number> {
   const out: Record<string, number> = {};
   const ingest = (obj: unknown) => {
@@ -1591,15 +1590,6 @@ function extractWeaponKillsForAdmin(
     try {
       const parsed = JSON.parse(careerTotalJson) as { weapons?: unknown };
       ingest(parsed?.weapons);
-    } catch {
-      /* ignore */
-    }
-  }
-  if (settingsJson) {
-    try {
-      const parsed = JSON.parse(settingsJson) as { stattrak?: unknown; weaponKills?: unknown };
-      ingest(parsed?.stattrak);
-      ingest(parsed?.weaponKills);
     } catch {
       /* ignore */
     }
@@ -2214,7 +2204,7 @@ adminRoutes.get('/sandstorm/users', async (c) => {
       totalXp,
       totalKills,
       parkourBestMs,
-      weaponKills: extractWeaponKillsForAdmin(r.career_total_json, r.settings_json),
+      weaponKills: extractWeaponKillsForAdmin(r.career_total_json),
     });
 
     return {
@@ -2347,7 +2337,7 @@ adminRoutes.post('/sandstorm/grant', async (c) => {
     totalXp: Math.max(0, Number(profileRow.total_xp) || 0),
     totalKills: Math.max(0, Number(profileRow.total_kills) || 0),
     parkourBestMs: Math.max(0, Math.round(Number(profileRow.parkour_best_ms) || 0)),
-    weaponKills: extractWeaponKillsForAdmin(profileRow.career_total_json, profileRow.settings_json),
+    weaponKills: extractWeaponKillsForAdmin(profileRow.career_total_json),
   });
 
   noteSecurityEvent(ctx, 'policy', `沙暴军械授权变更 (${action})`);

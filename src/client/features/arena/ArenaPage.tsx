@@ -45,10 +45,17 @@ const DEFAULT_KBLOCK_KEYS: readonly string[] = [
   'KeyS',
   'KeyD',
   'KeyR',
+  'KeyT',
   'KeyF',
   'KeyG',
+  'KeyC',
+  'KeyE',
+  'KeyB',
+  'Space',
   'ControlLeft',
+  'ControlRight',
   'AltLeft',
+  'AltRight',
   'Tab',
 ];
 
@@ -294,6 +301,8 @@ export default function ArenaPage() {
 
     const handleFullscreenChange = () => {
       const fsActive = isHostFullscreenActive();
+      // 立即向 iframe 广播全屏变化，确保 iframe 侧在浏览器派发 pointerlockchange 前激活过渡护盾
+      broadcastFullscreenState();
       syncTopKeyboardLock(kbLockWantedRef.current && fsActive);
     };
 

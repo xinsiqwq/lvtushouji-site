@@ -22,11 +22,18 @@ const Parkour = (() => {
 
   function playIwannaSfx(kind) {
     if (typeof Sound === 'undefined' || !Sound.ctx || Sound.ctx.state !== 'running') return;
+    const S = (typeof Settings !== 'undefined' && Settings.data) ? Settings.data : null;
+    if (S && S.muted) return;
+    const rawVol = S ? (S.volume != null ? Number(S.volume) : (S.volMaster != null ? Number(S.volMaster) : 0.7)) : 0.7;
+    const masterVol = Number.isFinite(rawVol) ? clamp(rawVol, 0, 1.5) : 0.7;
+    if (masterVol <= 0.001) return;
     try {
       const ctx = Sound.ctx;
       const t0 = ctx.currentTime;
-      const master = (typeof Settings !== 'undefined' && Settings.data && typeof Settings.data.vol === 'number')
-        ? clamp(Settings.data.vol, 0.05, 1) : 0.7;
+      const bus = Sound.uiBus || Sound.masterBus || null;
+      const outNode = bus || ctx.destination;
+      // 接入 Sound.uiBus 时由总线统一管理主音量与 UI 音量；无总线回退时手动乘以 masterVol
+      const gainScale = bus ? 1.0 : masterVol;
       const seq = kind === 'gameover'
         ? [[392, 0.0, 0.09, 'sawtooth', 0.16], [293.66, 0.09, 0.09, 'sawtooth', 0.15], [196, 0.18, 0.11, 'square', 0.14], [130.81, 0.28, 0.16, 'sawtooth', 0.14]]
         : kind === 'save'
@@ -39,10 +46,14 @@ const Parkour = (() => {
         osc.type = type;
         osc.frequency.setValueAtTime(freq, t0 + off);
         gn.gain.setValueAtTime(0.0001, t0 + off);
-        gn.gain.linearRampToValueAtTime(amp * master, t0 + off + 0.008);
+        gn.gain.linearRampToValueAtTime(Math.max(0.0002, amp * gainScale), t0 + off + 0.008);
         gn.gain.exponentialRampToValueAtTime(0.0001, t0 + off + dur);
         osc.connect(gn);
-        gn.connect(ctx.destination);
+        gn.connect(outNode);
+        osc.onended = () => {
+          try { osc.disconnect(); } catch (_) {}
+          try { gn.disconnect(); } catch (_) {}
+        };
         osc.start(t0 + off);
         osc.stop(t0 + off + dur + 0.015);
       }

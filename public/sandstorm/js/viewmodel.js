@@ -442,18 +442,31 @@ class ViewModel {
       m.flame.scale.set(1, 1, 1);
     }
   }
-  setWeapon(id, skinId = 'default', wear) {
+  setWeapon(id, skinId = 'default', wear, charmId) {
     const sk = skinId || (typeof Skins !== 'undefined' ? Skins.forWeapon(id) : 'default');
     const wVal = wear != null ? wear : (typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(id) : 0);
     const wq = Math.round(clamp(Number(wVal) || 0, 0, 0.75) * 20) / 20;
+    const rawCharm = charmId !== undefined
+      ? charmId
+      : (typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(id) : 'none');
+    const ch = (typeof Skins !== 'undefined' && Skins.normalizeCharm) ? Skins.normalizeCharm(rawCharm) : (rawCharm || 'none');
     const keepProceduralOpticVM = id === 'aug' || id === 'sg553';
     const wantGLB = !keepProceduralOpticVM && typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
-    if (this.curId === id && this.curSkin === sk && this.curWear === wq && this.cur && !!this.cur.isGLB === wantGLB) return;
+    if (this.curId === id && this.curSkin === sk && this.curWear === wq && this.cur && !!this.cur.isGLB === wantGLB) {
+      if (typeof this.cur.attachCharm === 'function' && (this.cur.charmId || 'none') !== ch) {
+        this.cur.attachCharm(ch);
+      }
+      this.curCharm = ch;
+      return;
+    }
     if (this.cur) {
       this.resetParts(this.cur);
       this.root.remove(this.cur.group);
     }
-    this.cur = this.model(id, sk, wq); this.curId = id; this.curSkin = sk; this.curWear = wq;
+    this.cur = this.model(id, sk, wq); this.curId = id; this.curSkin = sk; this.curWear = wq; this.curCharm = ch;
+    if (this.cur && typeof this.cur.attachCharm === 'function' && (this.cur.charmId || 'none') !== ch) {
+      this.cur.attachCharm(ch);
+    }
     this.root.add(this.cur.group);
     this.resetParts(this.cur);
     this.cur.group.visible = true;
@@ -464,6 +477,7 @@ class ViewModel {
     const prevId = this.curId;
     const prevSkin = this.curSkin;
     const prevWear = this.curWear;
+    const prevCharm = this.curCharm;
     if (wasCur) {
       this.resetParts(this.cur);
       this.root.remove(this.cur.group);
@@ -477,7 +491,7 @@ class ViewModel {
     }
     if (wasCur && prevId) {
       this.curId = null;
-      this.setWeapon(prevId, prevSkin, prevWear);
+      this.setWeapon(prevId, prevSkin, prevWear, prevCharm);
     }
   }
 
@@ -489,10 +503,13 @@ class ViewModel {
     const wVal = (wid && actor && actor.wearOf)
       ? actor.wearOf(wid)
       : (wid && typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(wid) : 0);
+    const chVal = (wid && actor && actor.charmOf)
+      ? actor.charmOf(wid)
+      : (wid && typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(wid) : 'none');
     switch (ev.t) {
       case 'draw':
         this.resetParts(this.cur);
-        this.setWeapon(ev.id, sk, wVal);
+        this.setWeapon(ev.id, sk, wVal, chVal);
         this.resetParts(this.cur);
         this.drawT = 0;
         this.bfAnim = ev.id === 'butterfly' ? { k: 'draw', t: 0, s: {} } : null;
@@ -726,19 +743,22 @@ class ViewModel {
       const wantWear = actor.wearOf
         ? actor.wearOf(wid)
         : (typeof Skins !== 'undefined' && Skins.wearForWeapon ? Skins.wearForWeapon(wid) : 0);
+      const wantCharm = actor.charmOf
+        ? actor.charmOf(wid)
+        : (typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(wid) : 'none');
       const wq = Math.round(clamp(Number(wantWear) || 0, 0, 0.75) * 20) / 20;
-      if (this.curId !== wid || this.curSkin !== wantSk || this.curWear !== wq) {
-        this.setWeapon(wid, wantSk, wq);
+      if (this.curId !== wid || this.curSkin !== wantSk || this.curWear !== wq || this.curCharm !== wantCharm) {
+        this.setWeapon(wid, wantSk, wq, wantCharm);
       }
     }
     if (!this.cur) return;
     const def = actor.def, id = this.curId, m = this.cur;
 
-    // 实时同步当前装备挂件与 3D OLED StatTrak 击杀数（支持 TestFire 临时挂件覆写，不写入 Settings.data）
-    if (actor.isPlayer && m.attachCharm) {
+    // 实时同步当前装备挂件与 3D OLED StatTrak 击杀数（支持本机、TestFire 临时预览与 1P 观战远端挂件，绝不串味）
+    if (m.attachCharm) {
       const wantCharm = actor.charmOf
         ? actor.charmOf(id)
-        : (typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(id) : 'none');
+        : (actor.isPlayer && typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(id) : 'none');
       if ((m.charmId || 'none') !== wantCharm) m.attachCharm(wantCharm);
     }
     if (m.statTrak && typeof Gunsmith !== 'undefined' && Gunsmith.updateStatTrak) {

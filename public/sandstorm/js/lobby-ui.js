@@ -135,11 +135,14 @@ const LobbyUI = (() => {
   }
 
   function wearGrade(w) {
+    if (typeof Skins !== 'undefined' && typeof Skins.wearLabel === 'function') {
+      return Skins.wearLabel(w);
+    }
     const v = clamp(Number(w) || 0, 0, 0.75);
     if (v <= 0.07) return '崭新出厂';
-    if (v <= 0.15) return '略有磨损';
+    if (v <= 0.18) return '略有磨损';
     if (v <= 0.38) return '久经沙场';
-    if (v <= 0.45) return '破损不堪';
+    if (v <= 0.55) return '破损不堪';
     return '战痕累累';
   }
 
@@ -284,7 +287,6 @@ const LobbyUI = (() => {
     if ($('optSizeRow')) $('optSizeRow').classList.toggle('hidden', isRange || isParkour || isWingman);
     if ($('optTeamRow')) $('optTeamRow').classList.toggle('hidden', isParkour || isZombie);
     if ($('optMutRow')) $('optMutRow').classList.toggle('hidden', isRange || isParkour);
-    if ($('optParkourRow')) $('optParkourRow').classList.add('hidden');
 
     const syncSeg = (id, val) => {
       const el = $(id);

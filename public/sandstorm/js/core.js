@@ -130,7 +130,10 @@ const VALID_PARKOUR_TRACKS = ['hardcore'];
 const VALID_DIFFS = ['easy', 'normal', 'hard', 'cosmic'];
 const VALID_COLORBLIND = ['default', 'protanopia', 'deuteranopia', 'tritanopia'];
 const VALID_MUTATORS = ['pistol', 'sniper', 'scout', 'hsonly', 'nadefest', 'vampire', 'bighead', 'randomgun'];
-const KB_LOCK_KEYS = ['Escape', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyR', 'KeyF', 'KeyG', 'ControlLeft', 'AltLeft', 'Tab'];
+const KB_LOCK_KEYS = [
+  'Escape', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyR', 'KeyT', 'KeyF', 'KeyG', 'KeyC', 'KeyE', 'KeyB',
+  'Space', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'Tab',
+];
 
 const DEFAULT_BINDS = {
   fwd: 'KeyW',
@@ -687,10 +690,11 @@ const Input = {
           if (e.code === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.code === 'KeyI' || e.code === 'KeyJ'))) {
             return;
           }
-          // 窗口化非全屏下抑制 Ctrl+W/D/S/R/F/G/Tab 与 Alt/F1/F2 防止误触系统热键打断对局
+          // 窗口化非全屏下抑制 Ctrl+W/D/S/R/T/F/G/A/C/Tab 与 Alt/F1/F2 防止误触系统热键打断对局
           const ctrlDanger = (e.ctrlKey || e.metaKey) && (
             e.code === 'KeyW' || e.code === 'KeyD' || e.code === 'KeyS' || e.code === 'KeyR' ||
-            e.code === 'KeyF' || e.code === 'KeyG' || e.code === 'KeyA' || e.code === 'Tab'
+            e.code === 'KeyT' || e.code === 'KeyF' || e.code === 'KeyG' || e.code === 'KeyA' ||
+            e.code === 'KeyC' || e.code === 'Tab'
           );
           if (ctrlDanger || e.code === 'AltLeft' || e.code === 'AltRight' || e.code === 'F1' || e.code === 'F2') {
             e.preventDefault();
@@ -801,7 +805,7 @@ const Input = {
         e.preventDefault();
       }
       if (this.locked) {
-        this.focusCanvas();
+        if (document.activeElement !== this.canvas) this.focusCanvas();
         e.preventDefault();
         if (e.button >= 0 && e.button < 5) { this.mouse[e.button] = true; this.mPressed[e.button] = true; }
         return;
@@ -945,7 +949,7 @@ const Input = {
     });
 
     const handleFsNotify = () => {
-      this.markFsTransition(650);
+      this.markFsTransition(1200);
       const fsActive = this.isFullscreen();
       const wantKb = fsActive && Settings.data.kbLock !== false;
       this.syncKeyboardLock(wantKb);
@@ -955,6 +959,10 @@ const Input = {
     };
     document.addEventListener('fullscreenchange', handleFsNotify);
     document.addEventListener('webkitfullscreenchange', handleFsNotify);
+    // 对局中窗口/iframe 尺寸突变（宿主全屏动画、任务栏/侧边栏弹出）同步激活防抖护盾，屏蔽假掉锁自暂停
+    window.addEventListener('resize', () => {
+      if (this.isGameActive()) this.markFsTransition(900);
+    });
 
     window.addEventListener('message', (e) => {
       if (!e || !e.data || typeof e.data !== 'object') return;
@@ -964,7 +972,7 @@ const Input = {
         const prevFs = this._hostFullscreen;
         this._hostFullscreen = !!e.data.active;
         this._hostKbLocked = !!e.data.kbLocked;
-        if (prevFs !== this._hostFullscreen) this.markFsTransition(650);
+        if (prevFs !== this._hostFullscreen) this.markFsTransition(1200);
         // 双端协同：宿主进入全屏时 iframe 侧同步调用本地 navigator.keyboard.lock
         try {
           if (navigator.keyboard) {
@@ -1009,7 +1017,7 @@ const Input = {
       this.syncKeyboardLock(false);
       return;
     }
-    this.markFsTransition(650);
+    this.markFsTransition(1500);
     this.syncKeyboardLock(wantKb);
     const sentToParent = this._postParent({ type: 'sandstorm:fullscreen', active: true, kbLock: wantKb });
     if (sentToParent && this._parentManagesFullscreen) {
@@ -1022,7 +1030,7 @@ const Input = {
         const p = el.requestFullscreen({ navigationUI: 'hide' });
         if (p && p.then) {
           p.then(() => {
-            this.markFsTransition(650);
+            this.markFsTransition(1200);
             this.syncKeyboardLock(wantKb);
           }).catch(() => {});
         }
@@ -1035,7 +1043,7 @@ const Input = {
     this.requestFullscreen(opts);
   },
   exitFullscreen() {
-    this.markFsTransition(650);
+    this.markFsTransition(1200);
     this.syncKeyboardLock(false);
     this._postParent({ type: 'sandstorm:fullscreen', active: false, kbLock: false });
     try {

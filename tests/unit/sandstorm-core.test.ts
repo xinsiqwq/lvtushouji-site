@@ -2338,6 +2338,78 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.soleMotherSurvivedEarlyHs).toBe(true);
     expect(res.meleeStillPurifies).toBe(true);
   }, 20_000);
+
+  it('guards P1/P2/P3 audit fixes: testFire explicitEsc, no inline arm-skins override, ViewModel charm sync, hero material delegation, and I Wanna mute/volume', () => {
+    const htmlSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'index.html'), 'utf8');
+    const mainSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/main.js'), 'utf8');
+    const previewJs = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/glb-preview.js'), 'utf8');
+    const lobbyUiSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/lobby-ui.js'), 'utf8');
+    const pkSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/parkour.js'), 'utf8');
+
+    // 1. index.html must not contain inline <style> overriding .arm-skins to 6 columns
+    expect(htmlSrc).not.toContain('.arm-skins');
+    // 2. main.js Input.onUnlock must require explicitEsc before exiting Test Fire
+    const tfBlock = mainSrc.match(/if\s*\(self\.game\.isTestFire\)\s*\{[\s\S]*?return;\s*\}/);
+    expect(tfBlock).not.toBeNull();
+    expect(tfBlock![0]).toContain('info && info.explicitEsc');
+    expect(tfBlock![0]).toContain('exitArmoryTestFire');
+    // 3. glb-preview hides weapon skin strip outside weapon domain, lobby-ui has no dead optParkourRow
+    expect(previewJs).toContain("domain !== 'weapon'");
+    expect(lobbyUiSrc).not.toContain('optParkourRow');
+    // 4. parkour.js playIwannaSfx respects muted, Settings.data.volume, and Sound.uiBus
+    const iwSfx = pkSrc.match(/function playIwannaSfx[\s\S]*?\n  \}/);
+    expect(iwSfx).not.toBeNull();
+    expect(iwSfx![0]).toContain('S.muted');
+    expect(iwSfx![0]).toContain('S.volume');
+    expect(iwSfx![0]).toContain('Sound.uiBus');
+    expect(iwSfx![0]).not.toContain('Settings.data.vol ');
+
+    // 5. Runtime checks: ViewModel charm update on cache hit & no TestFire charm leak; FunModes.applyHeroModelStyle keeps weapon untouched; Sound exposes uiBus
+    const auditRes = vm.runInContext(
+      `(() => {
+        const vmInst = new ViewModel();
+        Skins.setCharm('ak47', 'charm_karambit');
+        vmInst.setWeapon('ak47', 'mars_forge', 0.08, 'charm_karambit');
+        const firstCharm = vmInst.cur && vmInst.cur.charmId;
+        vmInst.setWeapon('ak47', 'mars_forge', 0.08, 'charm_crown');
+        const previewCharm = vmInst.cur && vmInst.cur.charmId;
+        vmInst.setWeapon('ak47', 'mars_forge', 0.08, 'charm_karambit');
+        const restoredCharm = vmInst.cur && vmInst.cur.charmId;
+
+        const h = new Models.Humanoid('CT', { procedural: true });
+        h.setWeapon('ak47', 'mars_forge', 0.08);
+        const gunMatsBefore = [];
+        h.gunMount.traverse((o) => { if (o.isMesh) gunMatsBefore.push(o.material); });
+        FunModes.applyHeroModelStyle({ model: h });
+        const gunMatsAfter = [];
+        h.gunMount.traverse((o) => { if (o.isMesh) gunMatsAfter.push(o.material); });
+        const weaponUntouched = gunMatsBefore.length > 0 && gunMatsBefore.every((m, idx) => m === gunMatsAfter[idx]);
+        const heroModeFlag = !!h._heroMode;
+        h.setZombie(false, false, false);
+        const restoredNormal = !h._heroMode && !h._zombieMode;
+
+        const hasUiBusGetter = 'uiBus' in Sound && 'masterBus' in Sound;
+        return { firstCharm, previewCharm, restoredCharm, weaponUntouched, heroModeFlag, restoredNormal, hasUiBusGetter };
+      })()`,
+      ctx,
+    ) as {
+      firstCharm: string;
+      previewCharm: string;
+      restoredCharm: string;
+      weaponUntouched: boolean;
+      heroModeFlag: boolean;
+      restoredNormal: boolean;
+      hasUiBusGetter: boolean;
+    };
+
+    expect(auditRes.firstCharm).toBe('charm_karambit');
+    expect(auditRes.previewCharm).toBe('charm_crown');
+    expect(auditRes.restoredCharm).toBe('charm_karambit');
+    expect(auditRes.weaponUntouched).toBe(true);
+    expect(auditRes.heroModeFlag).toBe(true);
+    expect(auditRes.restoredNormal).toBe(true);
+    expect(auditRes.hasUiBusGetter).toBe(true);
+  });
 });
 
 describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
@@ -2869,5 +2941,45 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     ) as { whenNotFs: boolean; whenHostFs: boolean };
     expect(fsRes.whenNotFs).toBe(false);
     expect(fsRes.whenHostFs).toBe(true);
+  });
+
+  it('guards against involuntary mid-game auto-pause: shields resize jitter, locks Ctrl+T, and only pauses on explicit Escape', () => {
+    // 1. Static guard on main.js: Input.onUnlock MUST NOT call self.pause() without explicitEsc, and resume() must skipFullscreen
+    const mainSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/main.js'), 'utf8');
+    const onUnlockMatch = mainSrc.match(/Input\.onUnlock\s*=\s*\(info\)\s*=>\s*\{[\s\S]*?\n    \};/);
+    expect(onUnlockMatch).not.toBeNull();
+    expect(onUnlockMatch![0]).toContain('if (info && info.explicitEsc)');
+    expect(mainSrc).toContain('Input.lock({ skipFullscreen: true })');
+
+    // 2. Runtime Input harness: resize activates fs transition shield & Ctrl+T is prevented in active match + included in KB_LOCK_KEYS
+    const h = createCoreInputHarness({ inIframe: true });
+    vm.runInContext(
+      `(() => {
+        globalThis.__pauseStats = { normalUnlocks: 0, fsShieldUnlocks: 0 };
+        Engine.game = { over: false };
+        Engine.paused = false;
+        Input.onUnlock = () => { globalThis.__pauseStats.normalUnlocks++; };
+        Input.onFsTransitionUnlock = () => { globalThis.__pauseStats.fsShieldUnlocks++; };
+        Input.locked = true;
+      })()`,
+      h.ctx,
+    );
+    h.dispatch('window', 'resize');
+    h.doc.pointerLockElement = null;
+    h.dispatch('document', 'pointerlockchange');
+    const afterResizeUnlock = vm.runInContext('globalThis.__pauseStats', h.ctx) as {
+      normalUnlocks: number;
+      fsShieldUnlocks: number;
+    };
+    expect(afterResizeUnlock.normalUnlocks).toBe(0);
+    expect(afterResizeUnlock.fsShieldUnlocks).toBe(1);
+
+    // Ctrl+T during unlocked active match must be preventDefault'd (prevents new tab stealing focus)
+    const ctrlT = h.dispatch('window', 'keydown', { code: 'KeyT', ctrlKey: true });
+    expect(ctrlT.defaultPrevented).toBe(true);
+
+    // KB_LOCK_KEYS must include KeyT and Space
+    const kbHasKeys = vm.runInContext("KB_LOCK_KEYS.includes('KeyT') && KB_LOCK_KEYS.includes('Space')", h.ctx) as boolean;
+    expect(kbHasKeys).toBe(true);
   });
 });

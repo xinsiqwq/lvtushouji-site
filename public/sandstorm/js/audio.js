@@ -984,6 +984,8 @@ const Sound = (() => {
 
   const api = {
     get ctx() { return ctx; },
+    get uiBus() { return uiBus; },
+    get masterBus() { return master; },
     ready: false,
     init() {
       if (ctx) return;

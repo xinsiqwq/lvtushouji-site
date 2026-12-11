@@ -238,7 +238,7 @@ class Actor {
     this.nextFire = Math.max(this.nextFire, this.drawEnd);
     this.recoilIdx = 0;
     this.events.push({ t: 'draw', id: w.id });
-    if (this.model) this.model.setWeapon(w.id, this.skinOf(w.id));
+    if (this.model) this.model.setWeapon(w.id, this.skinOf(w.id), this.wearOf(w.id));
     if (!instant && w.def.type !== 'knife') this.sfx('deploy', 0.35);
     return true;
   }

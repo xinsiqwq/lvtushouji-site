@@ -1740,7 +1740,7 @@ class NetClient {
         a.events.push({ t: 'draw', id: wid });
       }
     }
-    if (a.model && w) a.model.setWeapon(w.id, skinId);
+    if (a.model && w) a.model.setWeapon(w.id, skinId, a.wearOf ? a.wearOf(w.id) : 0);
     if (slot === 'nade') a.nadeId = wid;
     a.slot = slot;
   }
@@ -3601,7 +3601,7 @@ const Lobby = {
           ra.skins = Object.assign({}, p.skins);
           ra.remoteCharms = Object.assign({}, p.charms);
           ra.remoteWear = Object.assign({}, p.wear);
-          if (ra.weapon && ra.model) ra.model.setWeapon(ra.weapon.id, ra.skinOf(ra.weapon.id));
+          if (ra.weapon && ra.model) ra.model.setWeapon(ra.weapon.id, ra.skinOf(ra.weapon.id), ra.wearOf ? ra.wearOf(ra.weapon.id) : 0);
           if (this.ctx && this.ctx.forceStateSync) this.ctx.forceStateSync();
         }
       }

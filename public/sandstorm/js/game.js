@@ -304,7 +304,7 @@ class Game {
     a.inv.knife = new WeaponInst(kid);
     if (a.slot === 'knife') {
       a.weapon = a.inv.knife;
-      if (a.model) a.model.setWeapon(kid, a.skinOf ? a.skinOf(kid) : 'default');
+      if (a.model) a.model.setWeapon(kid, a.skinOf ? a.skinOf(kid) : 'default', a.wearOf ? a.wearOf(kid) : 0);
     }
     if (this.net && this.net.host && this.net.forceStateSync) this.net.forceStateSync();
     return true;
@@ -485,7 +485,7 @@ class Game {
       const nh = new Models.Humanoid(a.team);
       if (h.layer) { nh.layer = h.layer; nh.root.traverse((o) => o.layers.set(h.layer)); }
       a.model = nh; this.scene.add(nh.root);
-      if (a.weapon) nh.setWeapon(a.weapon.id, a.skinOf ? a.skinOf(a.weapon.id) : 'default');
+      if (a.weapon) nh.setWeapon(a.weapon.id, a.skinOf ? a.skinOf(a.weapon.id) : 'default', a.wearOf ? a.wearOf(a.weapon.id) : 0);
     }
     a.model.root.visible = !a.disconnected;
     a.model.gunMount.visible = true;
@@ -2636,6 +2636,7 @@ class Game {
         h.update(dt, {
           speed: a.hspeed(),
           crouch: a.ducked || a.sliding,
+          airborne: !a.onGround,
           pitch: a.pitch,
           reloading: a.reloading,
           flinch: a.flinch || 0,
@@ -3158,13 +3159,19 @@ class Game {
       }
     }
     if (this.vm && P.weapon) {
-      this.vm.setWeapon(P.weapon.id, resolvedSkin, resolvedWear);
-      if (this.vm.cur && typeof this.vm.cur.attachCharm === 'function') {
-        this.vm.cur.attachCharm(resolvedCharm);
+      this.vm.setWeapon(P.weapon.id, resolvedSkin, resolvedWear, resolvedCharm);
+      // 实弹试射首帧直接进入持枪待射姿，避免未获取指针锁前 drawT=0 导致枪身卡在画面底边
+      this.vm.drawT = 1;
+      this.vm.knifeDrawT = 1;
+      this.vm.m9DrawT = 1;
+      this.vm.katanaDrawT = 1;
+      this.vm.tomahawkDrawT = 1;
+      if (P.events && P.events.length) {
+        P.events = P.events.filter((ev) => !ev || ev.t !== 'draw');
       }
     }
     if (P.model && P.weapon) {
-      P.model.setWeapon(P.weapon.id, resolvedSkin);
+      P.model.setWeapon(P.weapon.id, resolvedSkin, resolvedWear);
     }
     if (typeof Input !== 'undefined' && Input.lock && this.eng && !this.eng.forceRun) {
       Input.focusCanvas();
@@ -3181,6 +3188,13 @@ class Game {
       this.player.overrideWear = null;
       this.player.overrideCharm = null;
       this.player._overrideSkinWeapon = null;
+    }
+    if (this.vm && this.vm.cur && this.vm.curId && typeof this.vm.cur.attachCharm === 'function') {
+      const ownedCharm = typeof Skins !== 'undefined' && Skins.charmForWeapon
+        ? Skins.charmForWeapon(this.vm.curId)
+        : 'none';
+      this.vm.cur.attachCharm(ownedCharm);
+      this.vm.curCharm = ownedCharm;
     }
     if (this.eng && typeof this.eng.exitArmoryTestFire === 'function') {
       this.eng.exitArmoryTestFire();
@@ -3233,6 +3247,13 @@ class Game {
       this.player.overrideWear = null;
       this.player.overrideCharm = null;
       this.player._overrideSkinWeapon = null;
+    }
+    if (this.vm && this.vm.cur && this.vm.curId && typeof this.vm.cur.attachCharm === 'function') {
+      const ownedCharm = typeof Skins !== 'undefined' && Skins.charmForWeapon
+        ? Skins.charmForWeapon(this.vm.curId)
+        : 'none';
+      this.vm.cur.attachCharm(ownedCharm);
+      this.vm.curCharm = ownedCharm;
     }
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.reset) KillcamMVP.reset(this);
     if (this.world) {
