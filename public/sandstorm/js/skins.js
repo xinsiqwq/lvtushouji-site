@@ -1,8 +1,8 @@
 'use strict';
 // ======================================================================
-//  skins.js —— 程序化 PBR 武器皮肤系统（9 款 CS2 级高辨识度涂装）
-//             零外部图片资产，严格兼容 CSP，支持 1P/3P 与云端联机同步
-//             每款涂装提供独立 sRGB 反照率/自发光 + Linear 粗糙度/雕刻法线贴图
+//  skins.js —— PBR 武器皮肤系统（12 款高辨识度涂装：9 款经典 + 3 款火星/星际科幻）
+//             即时程序化高保真回退 + 异步渐进升级 Google Flow 512px WebP PBR 贴图
+//             严格兼容同源 CSP，索引 0..8 保持完全不变以兼容 64Hz 联机与云端档案
 // ======================================================================
 const Skins = (() => {
   const LIST = [
@@ -42,9 +42,23 @@ const Skins = (() => {
       id: 'gold', name: '鎏金纪念', en: 'Souvenir Gold', rarity: 'mythic', rarityLabel: '纪念',
       color: '#f2c34d', swatch: 'linear-gradient(135deg, #8b6010 0%, #f5c954 48%, #fff1a8 100%)',
     },
+    {
+      id: 'mars_forge', name: '火星陨铁', en: 'Mars Forge', rarity: 'mythic', rarityLabel: '违禁',
+      color: '#ff4c24', swatch: 'linear-gradient(135deg, #161318 0%, #3a1814 45%, #ff4c24 78%, #ffb238 100%)',
+    },
+    {
+      id: 'nebula_carbon', name: '星云锻造碳', en: 'Nebula Carbon', rarity: 'legendary', rarityLabel: '隐秘',
+      color: '#7c6bff', swatch: 'linear-gradient(135deg, #0e1017 0%, #30245e 42%, #7c6bff 72%, #2ae6ff 100%)',
+    },
+    {
+      id: 'orbital_white', name: '轨道钛合金', en: 'Orbital Titanium', rarity: 'epic', rarityLabel: '保密',
+      color: '#6ce4ff', swatch: 'linear-gradient(135deg, #f2f6fb 0%, #cfd8e4 46%, #4a5568 74%, #6ce4ff 100%)',
+    },
   ];
   const BY_ID = Object.fromEntries(LIST.map((s) => [s.id, s]));
   const MAT_CACHE = {};
+  const UPGRADE_LISTENERS = new Set();
+  const EMISSIVE_FLOW_SKINS = new Set(['cyber', 'mars_forge', 'orbital_white']);
 
   function getAniso() {
     if (typeof Tex !== 'undefined') {
@@ -736,7 +750,320 @@ const Skins = (() => {
       const normalMap = mkNormalFromHeight(NS, (g, s) => drawGold(g, s, 'hgt'), 2.5, 0.02);
       return { map, roughnessMap, normalMap, normalScale: 0.30, accentColor: 0x7a5110, metal: 0.97, rough: 1.0, bladeRough: 0.78, env: 1.60 };
     }
+
+    // -------------------- 9. 火星陨铁 (Mars Forge) --------------------
+    if (id === 'mars_forge') {
+      const drawMars = (g, s, mode) => {
+        const k = s / 256;
+        // 黑曜玄武岩锻打冷暗金属基底
+        if (mode === 'alb') {
+          g.fillStyle = '#181419'; g.fillRect(0, 0, s, s);
+          // 锻打铁锤纹与微粒氧化铁红斑
+          for (let i = 0; i < 64; i++) {
+            const x = hash2(i, 1, 9101) * s, y = hash2(i, 2, 9101) * s;
+            const r = (10 + hash2(i, 3, 9101) * 24) * k;
+            const warm = hash2(i, 4, 9101) > 0.65;
+            const col = warm ? 'rgba(84,32,20,0.22)' : 'rgba(42,38,48,0.26)';
+            g.fillStyle = col;
+            for (let ox = -s; ox <= s; ox += s) {
+              for (let oy = -s; oy <= s; oy += s) {
+                g.beginPath(); g.arc(x + ox, y + oy, r, 0, Math.PI * 2); g.fill();
+              }
+            }
+          }
+          drawMicroFlakes(g, s, 720, 9109, 0.16, '255,148,96');
+        } else if (mode === 'rgh') {
+          g.fillStyle = rCol(0.56); g.fillRect(0, 0, s, s);
+          for (let i = 0; i < 48; i++) {
+            const x = hash2(i, 1, 9101) * s, y = hash2(i, 2, 9101) * s;
+            const r = (10 + hash2(i, 3, 9101) * 22) * k;
+            g.fillStyle = rCol(0.36 + hash2(i, 5, 9101) * 0.28);
+            g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+          }
+        } else if (mode === 'hgt') {
+          g.fillStyle = '#929292'; g.fillRect(0, 0, s, s);
+        } else {
+          g.fillStyle = '#000000'; g.fillRect(0, 0, s, s);
+        }
+
+        // 无缝周期火星熔岩能量裂隙网络（三周期绘制消除边界断层）
+        const cracks = [
+          [[0, 56], [42, 72], [86, 48], [134, 86], [192, 66], [256, 56]],
+          [[0, 174], [52, 152], [108, 194], [164, 166], [214, 188], [256, 174]],
+          [[86, 48], [98, 114], [108, 194]],
+          [[192, 66], [176, 122], [164, 166]],
+          [[42, 72], [28, 118], [52, 152]],
+          [[134, 86], [156, 112], [192, 66]],
+        ];
+        const drawCrack = (pts, ox) => {
+          const strokePath = () => {
+            g.beginPath();
+            for (let i = 0; i < pts.length; i++) {
+              const px = ox + pts[i][0] * k, py = pts[i][1] * k;
+              if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+            }
+            g.stroke();
+          };
+          g.lineCap = 'round';
+          g.lineJoin = 'round';
+          if (mode === 'emi') {
+            g.strokeStyle = '#9e1c06'; g.lineWidth = 9.0 * k; strokePath();
+            g.strokeStyle = '#ff4818'; g.lineWidth = 4.6 * k; strokePath();
+            g.strokeStyle = '#ffcf5c'; g.lineWidth = 1.9 * k; strokePath();
+          } else if (mode === 'alb') {
+            g.strokeStyle = '#4a140c'; g.lineWidth = 8.0 * k; strokePath();
+            g.strokeStyle = '#e83d14'; g.lineWidth = 3.8 * k; strokePath();
+            g.strokeStyle = '#ffbc48'; g.lineWidth = 1.6 * k; strokePath();
+          } else if (mode === 'rgh') {
+            g.strokeStyle = rCol(0.14); g.lineWidth = 5.5 * k; strokePath();
+          } else {
+            g.strokeStyle = '#181818'; g.lineWidth = 7.2 * k; strokePath();
+            g.strokeStyle = '#dcdcdc'; g.lineWidth = 2.0 * k; strokePath();
+          }
+        };
+        for (let ox = -s; ox <= s; ox += s) {
+          for (let i = 0; i < cracks.length; i++) drawCrack(cracks[i], ox);
+        }
+      };
+      const map = mkTex(S, (g, s) => drawMars(g, s, 'alb'), true);
+      const roughnessMap = mkTex(S, (g, s) => drawMars(g, s, 'rgh'), false);
+      const normalMap = mkNormalFromHeight(NS, (g, s) => drawMars(g, s, 'hgt'), 2.8, 0.04);
+      const emissiveMap = mkTex(S, (g, s) => drawMars(g, s, 'emi'), true);
+      return {
+        map, roughnessMap, normalMap, emissiveMap,
+        normalScale: 0.44, accentColor: 0x2a1412, metal: 0.78, rough: 1.0, bladeRough: 0.60,
+        emissive: 0xffffff, emissiveIntensity: 2.25, flowEmissiveIntensity: 2.35, flowMetal: 0.86, env: 1.32,
+      };
+    }
+
+    // -------------------- 10. 星云锻造碳 (Nebula Carbon) --------------------
+    if (id === 'nebula_carbon') {
+      const drawNebula = (g, s, mode) => {
+        const k = s / 256;
+        if (mode === 'alb') {
+          g.fillStyle = '#0d0f18'; g.fillRect(0, 0, s, s);
+        } else if (mode === 'rgh') {
+          g.fillStyle = rCol(0.32); g.fillRect(0, 0, s, s);
+        } else {
+          g.fillStyle = '#7c7c7c'; g.fillRect(0, 0, s, s);
+        }
+
+        // 锻造碳纤维不规则多边形碎片（3×3 周期无缝铺满 + 各向法线/粗糙度变化）
+        for (let i = 0; i < 110; i++) {
+          const cx = hash2(i, 1, 9201) * s;
+          const cy = hash2(i, 2, 9201) * s;
+          const w = (10 + hash2(i, 3, 9201) * 26) * k;
+          const h = (5 + hash2(i, 4, 9201) * 14) * k;
+          const ang = hash2(i, 5, 9201) * Math.PI;
+          const shade = hash2(i, 6, 9201);
+          if (mode === 'alb') {
+            const c = Math.round(18 + shade * 42);
+            const r = Math.round(c + shade * 14);
+            const b = Math.round(c + 12 + shade * 24);
+            g.fillStyle = `rgb(${r},${c},${b})`;
+          } else if (mode === 'rgh') {
+            g.fillStyle = rCol(0.14 + shade * 0.34);
+          } else {
+            const v = Math.round(70 + shade * 130);
+            g.fillStyle = `rgb(${v},${v},${v})`;
+          }
+          for (let ox = -s; ox <= s; ox += s) {
+            for (let oy = -s; oy <= s; oy += s) {
+              g.save();
+              g.translate(cx + ox, cy + oy);
+              g.rotate(ang);
+              g.fillRect(-w * 0.5, -h * 0.5, w, h);
+              g.restore();
+            }
+          }
+        }
+
+        if (mode === 'alb') {
+          // 深空紫青星云虹彩镀膜渐变叠加（周期对角对称）
+          const neb = g.createLinearGradient(0, 0, s, s);
+          neb.addColorStop(0.00, 'rgba(92, 54, 245, 0.34)');
+          neb.addColorStop(0.32, 'rgba(32, 198, 255, 0.28)');
+          neb.addColorStop(0.62, 'rgba(182, 68, 255, 0.32)');
+          neb.addColorStop(1.00, 'rgba(92, 54, 245, 0.34)');
+          g.fillStyle = neb; g.fillRect(0, 0, s, s);
+          // 宇航冷金微标线与几何十字
+          g.strokeStyle = 'rgba(246, 206, 114, 0.72)';
+          g.lineWidth = 1.6 * k;
+          g.beginPath();
+          g.moveTo(0, 68 * k); g.lineTo(s, 68 * k);
+          g.moveTo(0, 196 * k); g.lineTo(s, 196 * k);
+          g.stroke();
+          g.fillStyle = 'rgba(255, 224, 138, 0.85)';
+          for (let i = 0; i < 6; i++) g.fillRect((24 + i * 14) * k, 188 * k, 6 * k, 3 * k);
+          drawMicroFlakes(g, s, 960, 9221, 0.24, '165,220,255');
+        }
+      };
+      const map = mkTex(S, (g, s) => drawNebula(g, s, 'alb'), true);
+      const roughnessMap = mkTex(S, (g, s) => drawNebula(g, s, 'rgh'), false);
+      const normalMap = mkNormalFromHeight(NS, (g, s) => drawNebula(g, s, 'hgt'), 2.3, 0.03);
+      return {
+        map, roughnessMap, normalMap,
+        normalScale: 0.36, accentColor: 0x1b1930, metal: 0.82, rough: 1.0, bladeRough: 0.62,
+        flowMetal: 0.88, env: 1.50,
+      };
+    }
+
+    // -------------------- 11. 轨道钛合金 (Orbital Titanium) --------------------
+    if (id === 'orbital_white') {
+      const drawOrbital = (g, s, mode) => {
+        const k = s / 256;
+        // 航天级陶瓷哑白装甲基底
+        if (mode === 'alb') {
+          const wg = g.createLinearGradient(0, 0, 0, s);
+          wg.addColorStop(0.0, '#eff3f8');
+          wg.addColorStop(0.5, '#dde4ee');
+          wg.addColorStop(1.0, '#eff3f8');
+          g.fillStyle = wg; g.fillRect(0, 0, s, s);
+        } else if (mode === 'rgh') {
+          g.fillStyle = rCol(0.32); g.fillRect(0, 0, s, s);
+        } else if (mode === 'hgt') {
+          g.fillStyle = '#9c9c9c'; g.fillRect(0, 0, s, s);
+        } else {
+          g.fillStyle = '#000000'; g.fillRect(0, 0, s, s);
+        }
+
+        // 钛灰下装甲与精密斜切模块
+        if (mode !== 'emi') {
+          g.fillStyle = mode === 'alb' ? '#495364' : mode === 'rgh' ? rCol(0.42) : '#7a7a7a';
+          g.fillRect(0, 178 * k, s, 78 * k);
+          g.beginPath();
+          g.moveTo(0, 26 * k); g.lineTo(96 * k, 26 * k); g.lineTo(74 * k, 58 * k); g.lineTo(0, 58 * k);
+          g.closePath(); g.fill();
+          g.beginPath();
+          g.moveTo(176 * k, 118 * k); g.lineTo(s, 118 * k); g.lineTo(s, 152 * k); g.lineTo(154 * k, 152 * k);
+          g.closePath(); g.fill();
+
+          // 倒角面板刻线
+          g.strokeStyle = mode === 'alb' ? 'rgba(32,42,58,0.45)' : mode === 'rgh' ? rCol(0.84) : '#262626';
+          g.lineWidth = 2.2 * k;
+          g.beginPath();
+          g.moveTo(0, 96 * k); g.lineTo(s, 96 * k);
+          g.moveTo(0, 178 * k); g.lineTo(s, 178 * k);
+          g.moveTo(128 * k, 0); g.lineTo(128 * k, 96 * k);
+          g.stroke();
+
+          // 精密钛合金沉头螺栓
+          for (const [rx, ry] of [[24, 134], [110, 74], [218, 42], [220, 214], [44, 216]]) {
+            g.fillStyle = mode === 'alb' ? '#6d788b' : mode === 'rgh' ? rCol(0.24) : '#3a3a3a';
+            g.beginPath(); g.arc(rx * k, ry * k, 3.2 * k, 0, Math.PI * 2); g.fill();
+          }
+        }
+
+        // 冰蓝光学微光指示条（独立 emissiveMap）
+        if (mode === 'emi' || mode === 'alb') {
+          g.fillStyle = mode === 'emi' ? '#58e4ff' : '#32d4ff';
+          g.fillRect(0, 91 * k, s, 4.2 * k);
+          g.fillRect(162 * k, 198 * k, 46 * k, 5.5 * k);
+          g.fillStyle = mode === 'emi' ? '#d4fbff' : '#bdf6ff';
+          g.fillRect(0, 92.4 * k, s, 1.6 * k);
+          g.fillRect(166 * k, 200 * k, 38 * k, 2.0 * k);
+        } else if (mode === 'rgh') {
+          g.fillStyle = rCol(0.12);
+          g.fillRect(0, 91 * k, s, 4.2 * k);
+        }
+        if (mode === 'alb') drawMicroFlakes(g, s, 320, 9301, 0.14, '215,238,255');
+      };
+      const map = mkTex(S, (g, s) => drawOrbital(g, s, 'alb'), true);
+      const roughnessMap = mkTex(S, (g, s) => drawOrbital(g, s, 'rgh'), false);
+      const normalMap = mkNormalFromHeight(NS, (g, s) => drawOrbital(g, s, 'hgt'), 2.2, 0.025);
+      const emissiveMap = mkTex(S, (g, s) => drawOrbital(g, s, 'emi'), true);
+      return {
+        map, roughnessMap, normalMap, emissiveMap,
+        normalScale: 0.34, accentColor: 0x3a4352, metal: 0.42, rough: 1.0, bladeRough: 0.56,
+        emissive: 0xffffff, emissiveIntensity: 1.75, flowEmissiveIntensity: 1.75, flowMetal: 0.58, env: 1.28,
+      };
+    }
     return null;
+  }
+
+  function loadSkinFlowTexturesDirect(id) {
+    if (
+      typeof window === 'undefined' ||
+      typeof document === 'undefined' ||
+      typeof document.createElementNS !== 'function' ||
+      typeof Image === 'undefined' ||
+      typeof THREE === 'undefined' ||
+      typeof THREE.TextureLoader !== 'function'
+    ) {
+      return Promise.resolve(null);
+    }
+    const loader = new THREE.TextureLoader();
+    const loadOne = (url, srgb) => new Promise((resolve) => {
+      loader.load(
+        url,
+        (t) => resolve(configTex(t, srgb)),
+        undefined,
+        () => resolve(null),
+      );
+    });
+    const base = `assets/textures/skins/${id}`;
+    const hasEmi = EMISSIVE_FLOW_SKINS.has(id);
+    return Promise.all([
+      loadOne(`${base}_albedo.webp`, true),
+      loadOne(`${base}_normal.webp`, false),
+      loadOne(`${base}_mr.webp`, false),
+      hasEmi ? loadOne(`${base}_emissive.webp`, true) : Promise.resolve(null),
+    ]).then(([albedo, normal, mr, emissive]) => ({ albedo, normal, mr, emissive }));
+  }
+
+  function upgradeWithFlowWebP(id, matSet, spec) {
+    const promise = (typeof FlowTextureLib !== 'undefined' && typeof FlowTextureLib.loadSkinSet === 'function')
+      ? FlowTextureLib.loadSkinSet(id)
+      : loadSkinFlowTexturesDirect(id);
+    if (!promise || typeof promise.then !== 'function') return;
+
+    promise.then((set) => {
+      if (!set || (!set.albedo && !set.normal && !set.mr && !set.emissive)) return;
+      const { primary, blade } = matSet;
+      const isEmissiveSkin = EMISSIVE_FLOW_SKINS.has(id);
+      if (set.albedo) {
+        primary.map = set.albedo;
+        blade.map = set.albedo;
+        // 若此前存在与程序化布局绑定的自发光贴图且当前皮肤非 Flow 自发光皮肤，清除旧贴图避免错位发光
+        if (!isEmissiveSkin) {
+          primary.emissiveMap = null;
+          primary.emissiveIntensity = 0;
+          blade.emissiveMap = null;
+          blade.emissiveIntensity = 0;
+        }
+      }
+      if (set.normal) {
+        primary.normalMap = set.normal;
+        blade.normalMap = set.normal;
+      }
+      if (set.mr) {
+        primary.roughnessMap = set.mr;
+        primary.roughness = spec.flowRough != null ? spec.flowRough : 1.0;
+        blade.roughnessMap = set.mr;
+        blade.roughness = spec.flowBladeRough != null ? spec.flowBladeRough : (spec.bladeRough || 0.72);
+        if (spec.metal >= 0.4 || spec.flowMetal != null) {
+          primary.metalnessMap = set.mr;
+          primary.metalness = spec.flowMetal != null ? spec.flowMetal : Math.min(1.0, Math.max(0.75, spec.metal));
+          blade.metalnessMap = set.mr;
+          blade.metalness = 1.0;
+        }
+      }
+      if (isEmissiveSkin && set.emissive) {
+        const ei = spec.flowEmissiveIntensity != null ? spec.flowEmissiveIntensity : (spec.emissiveIntensity || 2.1);
+        primary.emissive.setHex(0xffffff);
+        primary.emissiveMap = set.emissive;
+        primary.emissiveIntensity = ei;
+        blade.emissive.setHex(0xffffff);
+        blade.emissiveMap = set.emissive;
+        blade.emissiveIntensity = ei * 0.85;
+      }
+      primary.needsUpdate = true;
+      blade.needsUpdate = true;
+      matSet.flowReady = true;
+      UPGRADE_LISTENERS.forEach((fn) => {
+        try { fn(id, matSet); } catch (e) { /* noop */ }
+      });
+    }).catch(() => { /* 保持程序化回退 */ });
   }
 
   function mats(skinId) {
@@ -747,8 +1074,11 @@ const Skins = (() => {
     if (!spec) return null;
     // 默认回退到枪械金属微观法线与粗糙度贴图；若涂装自带精雕法线/粗糙度则优先使用
     const gm = (typeof Tex !== 'undefined' && Tex.gun && Tex.gun.metal) || null;
+    const gp = (typeof Tex !== 'undefined' && Tex.gun && Tex.gun.poly) || null;
     const metalNormal = gm ? (gm.normalMap || gm.normal || null) : null;
     const metalRough = gm ? (gm.roughnessMap || gm.roughness || null) : null;
+    const polyNormal = gp ? (gp.normalMap || gp.normal || null) : metalNormal;
+    const polyRough = gp ? (gp.roughnessMap || gp.roughness || null) : metalRough;
     const primNormal = spec.normalMap || metalNormal;
     const primRoughMap = spec.roughnessMap || metalRough;
     const ns = spec.normalScale != null ? spec.normalScale : 0.32;
@@ -790,7 +1120,28 @@ const Skins = (() => {
       emissiveMap: spec.emissiveMap || null,
       emissiveIntensity: spec.emissiveIntensity ? spec.emissiveIntensity * 0.85 : 0,
     });
-    return (MAT_CACHE[id] = { primary, accent, blade });
+    // 五区换肤第 4 区：深色战术防滑握把（微融合辅色，防止整枪糊成一块）
+    const gripCol = new THREE.Color(0x1b1d22).lerp(new THREE.Color(spec.accentColor), 0.22);
+    const grip = new THREE.MeshStandardMaterial({
+      color: gripCol,
+      normalMap: polyNormal,
+      normalScale: new THREE.Vector2(0.62, 0.62),
+      roughnessMap: polyRough,
+      metalness: 0.08,
+      roughness: 0.82,
+      envMapIntensity: 0.72,
+    });
+
+    const matSet = { primary, accent, blade, grip, flowReady: false };
+    MAT_CACHE[id] = matSet;
+    // 异步渐进升级 Google Flow 512px WebP PBR 贴图（零阻塞、零闪烁）
+    upgradeWithFlowWebP(id, matSet, spec);
+    return matSet;
+  }
+
+  function onUpgrade(fn) {
+    if (typeof fn === 'function') UPGRADE_LISTENERS.add(fn);
+    return () => UPGRADE_LISTENERS.delete(fn);
   }
 
   function normalize(id) { return BY_ID[id] ? id : 'default'; }
@@ -820,5 +1171,5 @@ const Skins = (() => {
     return id;
   }
 
-  return { LIST, BY_ID, mats, normalize, indexOf, byIndex, forWeapon, setWeapon, applyAll };
+  return { LIST, BY_ID, mats, onUpgrade, normalize, indexOf, byIndex, forWeapon, setWeapon, applyAll };
 })();

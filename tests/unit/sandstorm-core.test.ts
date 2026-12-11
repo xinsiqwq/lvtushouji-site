@@ -257,6 +257,7 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
       'js/audio.js',
       'js/weapons.js',
       'js/skins.js',
+      'js/gltf-models.js',
       'js/models.js',
       'js/viewmodel.js',
       'js/map.js',
@@ -828,6 +829,164 @@ describe('Sandstorm v4.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.forwardedNoPitch).toBe(true);
     expect(res.forwardedBus).toBe('sfx');
   }, 20_000);
+
+  it('supports 12 skins (preserving 0..8 + 3 sci-fi skins), all 27 weapons, FlowTextureLib 5-zone slots, and 12-bone GLTFCharacters remapping without disturbing hitboxes', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const skinIds = Skins.LIST.map((s) => s.id);
+        const roundTripOk = skinIds.every((id, idx) => Skins.indexOf(id) === idx && Skins.byIndex(idx) === id);
+        const matsOk = skinIds.slice(1).every((id) => {
+          const m = Skins.mats(id);
+          return !!(m && m.primary && m.accent && m.blade && m.grip);
+        });
+
+        const regIds = Object.keys(GLTFWeapons.REGISTRY);
+        const expected27 = [
+          'ak47', 'm4a4', 'm4a1s', 'aug', 'sg553', 'galil', 'famas',
+          'awp', 'ssg08', 'p90', 'mp9', 'nova', 'xm1014',
+          'deagle', 'usp', 'p250', 'glock',
+          'butterfly', 'karambit', 'knife', 'zeus',
+          'he', 'flash', 'smoke', 'molotov', 'decoy', 'c4',
+        ];
+        const all27Registered = expected27.every((id) => GLTFWeapons.hasRegistered(id));
+
+        // Verify all 27 procedural weapons instantiate cleanly with new sci-fi skin & expected rig nodes
+        const builtRig = {};
+        for (const id of expected27) {
+          const w = Models.weapon(id, 'mars_forge', { procedural: true });
+          builtRig[id] = {
+            hasGroup: !!w.group,
+            hasMuzzle: !!w.muzzle,
+            hasBfly: !!(w.bfly && w.bfly.piv && w.bfly.blade && w.bfly.bite),
+            hasKarambit: !!w.karambit,
+            hasPin: !!w.pin,
+            hasFlame: !!w.flame,
+            hasCharge: !!(w.charge && w.spark),
+            hasPump: !!w.pump,
+            hasSlide: !!w.slide,
+          };
+        }
+
+        // Verify 12-bone Humanoid naming + GLTFCharacters bone-order remapping & identity bindMatrix preservation
+        const ct = new Models.Humanoid('CT');
+        const boneNames = ct.skeleton.bones.map((b) => b.name);
+        const origInvHead = ct.skeleton.boneInverses[3].elements.slice();
+        const origHitboxCount = ct.hitboxes.length;
+
+        // Animate Humanoid into a crouched rotated pose BEFORE hot-swapping GLB mesh
+        ct.root.position.set(12, 0, -8);
+        ct.root.rotation.y = 1.25;
+        ct.update(0.05, { speed: 4.0, crouch: true, pitch: -0.3 });
+
+        // Inject synthetic glTF character scene whose bones are in REVERSE order to prove name-based remapping
+        const fakeScene = new THREE.Group();
+        const revNames = GLTFCharacters.BONE_NAMES.slice().reverse();
+        const revBones = revNames.map((nm) => { const b = new THREE.Bone(); b.name = nm; fakeScene.add(b); return b; });
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute([0, 1, 0, 0.1, 1, 0, 0, 1.1, 0], 3));
+        geo.setAttribute('normal', new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1], 3));
+        // Vertex 0 weighted to revBones[8] ('head' -> canonical 3) and revBones[11] ('hips' -> canonical 0)
+        geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute([8, 11, 0, 0, 8, 11, 0, 0, 8, 11, 0, 0], 4));
+        geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute([0.75, 0.25, 0, 0, 1, 0, 0, 0, 0.5, 0.5, 0, 0], 4));
+        const mat = new THREE.MeshStandardMaterial({ color: 0x334455 });
+        mat.name = 'Char_Cloth_CT';
+        const sm = new THREE.SkinnedMesh(geo, mat);
+        sm.bind(new THREE.Skeleton(revBones), new THREE.Matrix4());
+        fakeScene.add(sm);
+
+        GLTFCharacters.setEnabled(true);
+        GLTFCharacters.registerCharacterFromScene('CT', fakeScene, 4096);
+        const swapped = ct.refreshBodyMesh();
+        const remappedIdx = ct.meshes[0] ? [
+          ct.meshes[0].geometry.attributes.skinIndex.getX(0),
+          ct.meshes[0].geometry.attributes.skinIndex.getY(0),
+        ] : [];
+        const invHeadAfter = ct.skeleton.boneInverses[3].elements.slice();
+        const invPreserved = origInvHead.every((v, i) => Math.abs(v - invHeadAfter[i]) < 1e-5);
+
+        // Shadow-only Humanoid keeps SHADOW_ONLY material even on GLB mesh
+        const shadowCt = new Models.Humanoid('CT', { shadowOnly: true });
+        const shadowUsesOnly = shadowCt.meshes.length > 0 && shadowCt.meshes.every((m) => m.material === Models.SHADOW_ONLY);
+
+        // Regression guard #2: non-albedo sRGB slot hexes are linearized (never double-gamma chalky white)
+        const skinMat = FlowTextureLib.getSlotMaterial('Char_Skin');
+        const wrapMat = FlowTextureLib.getSlotMaterial('Char_Wrap_T');
+        const molyLiqMat = FlowTextureLib.getSlotMaterial('Keep_moly_liquid');
+        const clayMat = FlowTextureLib.getSlotMaterial('Primary_clay');
+        const linearizedOk = !!(
+          skinMat && skinMat.color.r < 0.55 && skinMat.color.g < 0.30 &&
+          wrapMat && wrapMat.color.r < 0.40 && wrapMat.color.g < 0.08 &&
+          molyLiqMat && molyLiqMat.color.r < 0.55 && molyLiqMat.color.g < 0.14 &&
+          clayMat && clayMat.color.r < 0.50
+        );
+
+        GLTFCharacters.clearCache();
+
+        return {
+          skinIds,
+          roundTripOk,
+          matsOk,
+          baseTexCount: FlowTextureLib.BASE_IDS.length,
+          regCount: regIds.length,
+          all27Registered,
+          glbDefaultSetting: DEFAULT_SETTINGS.glbModels,
+          builtRig,
+          boneNames,
+          swapped,
+          ctIsGLB: ct.isGLB,
+          remappedIdx,
+          invPreserved,
+          hitboxPreserved: ct.hitboxes.length === origHitboxCount && ct.hitboxes[0].group === 'head',
+          shadowUsesOnly,
+          linearizedOk,
+        };
+      })()`,
+      ctx,
+    ) as {
+      skinIds: string[];
+      roundTripOk: boolean;
+      matsOk: boolean;
+      baseTexCount: number;
+      regCount: number;
+      all27Registered: boolean;
+      glbDefaultSetting: boolean;
+      builtRig: Record<string, Record<string, boolean>>;
+      boneNames: string[];
+      swapped: boolean;
+      ctIsGLB: boolean;
+      remappedIdx: number[];
+      invPreserved: boolean;
+      hitboxPreserved: boolean;
+      shadowUsesOnly: boolean;
+      linearizedOk: boolean;
+    };
+
+    expect(res.skinIds).toEqual([
+      'default', 'asiimov', 'fade', 'dragon', 'doppler', 'printstream', 'cyber', 'arctic', 'gold',
+      'mars_forge', 'nebula_carbon', 'orbital_white',
+    ]);
+    expect(res.roundTripOk).toBe(true);
+    expect(res.matsOk).toBe(true);
+    expect(res.baseTexCount).toBe(8);
+    expect(res.regCount).toBe(27);
+    expect(res.all27Registered).toBe(true);
+    expect(res.glbDefaultSetting).toBe(true);
+    expect(res.builtRig.butterfly?.hasBfly).toBe(true);
+    expect(res.builtRig.karambit?.hasKarambit).toBe(true);
+    expect(res.builtRig.he?.hasPin).toBe(true);
+    expect(res.builtRig.molotov?.hasFlame).toBe(true);
+    expect(res.builtRig.zeus?.hasCharge).toBe(true);
+    expect(res.builtRig.nova?.hasPump).toBe(true);
+    expect(res.builtRig.deagle?.hasSlide).toBe(true);
+    expect(res.boneNames).toEqual(['hips', 'spine', 'neck', 'head', 'shL', 'elL', 'shR', 'elR', 'hipL', 'knL', 'hipR', 'knR']);
+    expect(res.swapped).toBe(true);
+    expect(res.ctIsGLB).toBe(true);
+    expect(res.remappedIdx).toEqual([3, 0]);
+    expect(res.invPreserved).toBe(true);
+    expect(res.hitboxPreserved).toBe(true);
+    expect(res.shadowUsesOnly).toBe(true);
+    expect(res.linearizedOk).toBe(true);
+  });
 });
 
 describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {

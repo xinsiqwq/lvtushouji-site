@@ -110,6 +110,9 @@ const VALID_SKINS = new Set([
   'cyber',
   'arctic',
   'gold',
+  'mars_forge',
+  'nebula_carbon',
+  'orbital_white',
 ]);
 const VALID_BIND_KEYS = new Set([
   'fwd',
@@ -192,6 +195,7 @@ const BOOLEAN_SETTING_KEYS = new Set([
   'radarNorthLock',
   'autoOpenBuy',
   'qualityChosen',
+  'glbModels',
 ]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

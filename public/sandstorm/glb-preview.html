@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>全量 3D 资产总览对比台 | 沙暴行动 · SANDSTORM v4.0</title>
+  <link rel="stylesheet" href="/fonts/fonts.css">
+  <link rel="stylesheet" href="css/glb-preview.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a href="#mainStage" class="skip-link visually-hidden">跳至 3D 交互预览区</a>
+      <div class="brand-wrap">
+        <span class="brand-pill">SANDSTORM v4.0 · 3D ASSET STUDIO</span>
+        <div>
+          <h1 class="page-title">全量 3D 资产对比工作台（27 款武器 · CT/T 12 骨人物 · 1P 手臂 · 12 款 Flow 皮肤）</h1>
+          <p class="page-sub">实时对比原版程序化几何与 Google Flow + GLTFLoader 高精 .glb · 支持骨骼蒙皮动作检视与拖入外部 Tripo / Meshy / Blender .glb 试装</p>
+        </div>
+      </div>
+      <nav class="top-nav" aria-label="快捷入口">
+        <a class="nav-link primary" href="index.html?mode=range&amp;autostart=1">进入靶场实测 1P 持枪</a>
+        <a class="nav-link" href="index.html">打开沙暴行动主菜单</a>
+        <a class="nav-link" href="/arcade/arena">返回火星战区</a>
+      </nav>
+    </header>
+
+    <main id="mainStage" class="workspace" tabindex="-1">
+      <!-- 左侧：实时 Three.js HDR 3D 对比视口 -->
+      <section class="viewport-panel" aria-label="3D 资产交互视口">
+        <div class="stage-top-bar">
+          <div class="seg-group" role="group" aria-label="资产域切换">
+            <button type="button" class="btn" data-domain="weapon" aria-pressed="true">武器库 (27)</button>
+            <button type="button" class="btn" data-domain="character" aria-pressed="false">3P 人物 (CT/T)</button>
+            <button type="button" class="btn" data-domain="arms" aria-pressed="false">1P 手臂手套</button>
+          </div>
+          <div class="seg-group" role="group" aria-label="视图模式">
+            <button type="button" class="btn" data-view="split" aria-pressed="true">并排对比</button>
+            <button type="button" class="btn" data-view="glb" aria-pressed="false">仅看 GLB</button>
+            <button type="button" class="btn" data-view="proc" aria-pressed="false">仅看原模</button>
+            <button type="button" class="btn" id="btnViewFP" data-view="fp" aria-pressed="false">1P 持枪视角</button>
+          </div>
+          <div class="seg-group" role="group" aria-label="辅助显示">
+            <button type="button" id="btnWireframe" class="btn" aria-pressed="false">线框拓扑</button>
+            <button type="button" id="btnRigGizmos" class="btn" aria-pressed="true">骨骼 / 挂载点</button>
+            <button type="button" id="btnResetCam" class="btn">重置视角</button>
+          </div>
+        </div>
+
+        <canvas id="stageCanvas" aria-label="沙暴行动全量 3D 资产原版程序化与 GLB 高精模型对比画布"></canvas>
+        <div id="stageLabels" class="stage-labels" aria-hidden="true"></div>
+
+        <div class="stage-bottom-bar">
+          <div class="stage-controls-row">
+            <!-- 武器动作栏 -->
+            <div id="weaponAnimBar" class="seg-group" role="group" aria-label="武器动画联动测试">
+              <button type="button" id="btnPrimaryAnim" class="btn accent">开火测试（拉栓 + 枪口焰）</button>
+              <button type="button" id="btnSecondaryAnim" class="btn">换弹测试（拔插弹匣）</button>
+              <button type="button" id="btnInspectTest" class="btn">360° 检视</button>
+              <button type="button" id="btnAutoSpin" class="btn" aria-pressed="true">自动缓转</button>
+            </div>
+            <!-- 3P 人物动作栏 -->
+            <div id="charAnimBar" class="seg-group hidden" role="group" aria-label="3P 人物动作状态预览">
+              <button type="button" class="btn" data-char-anim="idle" aria-pressed="true">待机持枪 (Idle)</button>
+              <button type="button" class="btn" data-char-anim="run" aria-pressed="false">冲刺奔跑 (Run)</button>
+              <button type="button" class="btn" data-char-anim="crouch" aria-pressed="false">战术下蹲 (Crouch)</button>
+              <button type="button" class="btn" data-char-anim="aim" aria-pressed="false">瞄准 IK (Aim-IK)</button>
+              <button type="button" id="btnCharSpin" class="btn" aria-pressed="true">自动缓转</button>
+            </div>
+            <!-- 1P 手臂控制栏 -->
+            <div id="armsAnimBar" class="seg-group hidden" role="group" aria-label="1P 手臂展示模式">
+              <button type="button" class="btn" data-arms-layout="exploded" aria-pressed="true">五部件展台 (Sleeve/Fist/Support)</button>
+              <button type="button" class="btn" data-arms-layout="rigged" aria-pressed="false">持枪组装预览</button>
+              <button type="button" id="btnArmsHand" class="btn" aria-pressed="false">左手镜像切换</button>
+              <button type="button" id="btnArmsSpin" class="btn" aria-pressed="true">自动缓转</button>
+            </div>
+            <div id="liveStatus" class="stage-status" aria-live="polite">正在初始化 HDR 环境与资产运行时…</div>
+          </div>
+
+          <div id="skinStrip" class="skin-strip" role="group" aria-label="沙暴行动 12 款 Flow 皮肤实时映射到 GLB">
+            <span class="skin-strip-label">12 款皮肤：</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧：全资产选择与管线工作台 -->
+      <aside class="sidebar" aria-label="资产浏览器与管线检查器">
+        <!-- 资产浏览器卡片 -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title"><span class="step-badge">资产</span> <span id="browserCardTitle">全量武器选择（27 款）</span></h2>
+          </div>
+
+          <!-- 武器分组选择器 -->
+          <div id="weaponBrowser">
+            <div class="select-row">
+              <label for="weaponSelect" class="visually-hidden">选择武器</label>
+              <select id="weaponSelect" class="asset-select" aria-label="按分组选择全部 27 款武器"></select>
+            </div>
+            <div id="weaponCatTabs" class="cat-pills" role="group" aria-label="武器分类筛选">
+              <button type="button" class="cat-pill" data-wcat="all" aria-pressed="true">全部 27</button>
+              <button type="button" class="cat-pill" data-wcat="rifle" aria-pressed="false">步枪 7</button>
+              <button type="button" class="cat-pill" data-wcat="sniper" aria-pressed="false">狙击 2</button>
+              <button type="button" class="cat-pill" data-wcat="smg" aria-pressed="false">微冲/霰弹 4</button>
+              <button type="button" class="cat-pill" data-wcat="pistol" aria-pressed="false">手枪 4</button>
+              <button type="button" class="cat-pill" data-wcat="melee" aria-pressed="false">近战/特战 4</button>
+              <button type="button" class="cat-pill" data-wcat="utility" aria-pressed="false">投掷/C4 6</button>
+            </div>
+            <div id="weaponGrid" class="asset-grid" role="group" aria-label="武器快捷按钮"></div>
+          </div>
+
+          <!-- 3P 人物选择器 -->
+          <div id="characterBrowser" class="hidden">
+            <div class="team-switch" role="group" aria-label="选择阵营人物">
+              <button type="button" class="btn team-btn ct" data-char-team="CT" aria-pressed="true">反恐精英 CT (ct.glb)</button>
+              <button type="button" class="btn team-btn t" data-char-team="T" aria-pressed="false">恐怖分子 T (t.glb)</button>
+            </div>
+            <div class="select-row">
+              <label for="charWeaponSelect" class="select-lbl">持握武器（测试双骨 IK）</label>
+              <select id="charWeaponSelect" class="asset-select">
+                <option value="m4a4">M4A4 步枪</option>
+                <option value="ak47">AK-47 步枪</option>
+                <option value="awp">AWP 狙击枪</option>
+                <option value="deagle">沙漠之鹰 手枪</option>
+                <option value="butterfly">蝴蝶刀 近战</option>
+                <option value="">空手待机</option>
+              </select>
+            </div>
+            <p class="card-note">
+              严格绑定 <code>Humanoid</code> 实时 12 骨骨架（<code>hips/spine/neck/head/shL/elL/shR/elR/hipL/knL/hipR/knR</code>），保留全部 128-Tick 命中盒与 Verlet 布娃娃物理。
+            </p>
+          </div>
+
+          <!-- 1P 手臂手套选择器 -->
+          <div id="armsBrowser" class="hidden">
+            <div class="team-switch" role="group" aria-label="选择阵营 1P 手臂">
+              <button type="button" class="btn team-btn ct" data-arms-team="CT" aria-pressed="true">CT 战术袖管与手套 (arms_ct.glb)</button>
+              <button type="button" class="btn team-btn t" data-arms-team="T" aria-pressed="false">T 荒漠袖管与手套 (arms_t.glb)</button>
+            </div>
+            <p class="card-note">
+              包含 <code>Sleeve</code>（严格 <code>0.332m</code> 长度匹配 <code>ViewModel.placeArm</code>）、<code>FistR/FistL</code>、<code>SupportR/SupportL</code> 独立零负缩放对称网格，实时绑定 Flow <code>camo_ct/camo_t</code> + <code>glove_tactical</code> PBR 贴图。
+            </p>
+          </div>
+        </section>
+
+        <!-- 实时对比指标 -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title"><span class="step-badge">实时</span> 网格拓扑与渲染指标对比</h2>
+          </div>
+          <table class="metrics-table">
+            <caption>左键拖拽 360° 旋转、滚轮缩放；下方数值由当前场景实时统计。</caption>
+            <thead>
+              <tr>
+                <th scope="col">指标</th>
+                <th scope="col">原版程序化</th>
+                <th scope="col">当前 GLB</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">三角面数</th>
+                <td id="mProcTris">--</td>
+                <td id="mGlbTris" class="hi">--</td>
+              </tr>
+              <tr>
+                <th scope="row">顶点数</th>
+                <td id="mProcVerts">--</td>
+                <td id="mGlbVerts" class="hi">--</td>
+              </tr>
+              <tr>
+                <th scope="row">Draw Calls</th>
+                <td id="mProcDc">--</td>
+                <td id="mGlbDc">--</td>
+              </tr>
+              <tr>
+                <th scope="row">材质 / 贴图</th>
+                <td id="mProcMat">--</td>
+                <td id="mGlbMat" class="hi">--</td>
+              </tr>
+              <tr>
+                <th scope="row">资产体积</th>
+                <td>0 KB（代码）</td>
+                <td id="mGlbSize" class="hi">--</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="rig-pills" id="rigPills" aria-label="动画与骨骼节点绑定检测"></div>
+        </section>
+
+        <!-- 拖拽外部 .glb 实时验模校准 -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title"><span class="step-badge">02</span> 拖入外部 Tripo / Meshy / Blender .glb 试装校准</h2>
+          </div>
+          <p class="card-note">
+            拖入任意外部 glTF 2.0 <code>.glb</code> 即可在沙暴行动光照下实时试装校准；若模型自带内嵌贴图，原厂模式将完整保留其贴图（纯本地浏览器解析，不上传网络）。
+          </p>
+          <div id="glbDropzone" class="dropzone">
+            <strong id="dropTitle">拖拽 .glb 文件到这里预览</strong>
+            <span id="dropSub">支持 glTF 2.0 二进制 (.glb) · 自动检测米制尺度与动画节点</span>
+            <label for="glbFileInput" class="file-label">选择本地 .glb 文件</label>
+            <input id="glbFileInput" type="file" accept=".glb" class="visually-hidden">
+          </div>
+
+          <div class="tune-grid" aria-label="外部 GLB 对齐微调">
+            <div class="tune-row">
+              <label for="rngScale">缩放倍率</label>
+              <input id="rngScale" type="range" min="0.1" max="3" step="0.01" value="1">
+              <output id="outScale" for="rngScale">1.00×</output>
+            </div>
+            <div class="tune-row">
+              <label for="rngRotY">水平旋转</label>
+              <input id="rngRotY" type="range" min="-180" max="180" step="15" value="0">
+              <output id="outRotY" for="rngRotY">0°</output>
+            </div>
+            <div class="tune-row">
+              <label for="rngOffZ">前后偏移 Z</label>
+              <input id="rngOffZ" type="range" min="-0.6" max="0.6" step="0.01" value="0">
+              <output id="outOffZ" for="rngOffZ">0.00m</output>
+            </div>
+          </div>
+
+          <div class="concept-actions">
+            <button type="button" id="btnRestoreSample" class="btn">恢复内置当前资产</button>
+            <button type="button" id="btnCopyCfg" class="btn">复制 REGISTRY 配置</button>
+          </div>
+        </section>
+
+        <!-- 阶段 01：AI 正交三视图概念原画 -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title"><span class="step-badge">01</span> AI 正交三视图（Google Flow 参考）</h2>
+          </div>
+          <figure class="concept-figure">
+            <button type="button" id="btnOpenConcept" class="concept-btn" aria-label="放大查看 AKM / AK-47 正交三视图生产参考图">
+              <img src="assets/concepts/ak47-turnaround.jpg" alt="AKM / AK-47 正交三视图生产参考图：含左视图、右视图、俯视图及拆分弹匣与机框部件" loading="lazy">
+            </button>
+            <figcaption>平光无重投影的正交三视图 + 512px Flow 共享 PBR 贴图库，支持直接复用到全部 27 款武器与 CT/T 角色。</figcaption>
+          </figure>
+          <div class="concept-actions">
+            <button type="button" id="btnCopyPrompt" class="btn">复制同类三视图 Prompt</button>
+            <a class="btn" href="assets/concepts/ak47-turnaround.jpg" download="ak47-turnaround.jpg">下载三视图原图</a>
+          </div>
+        </section>
+
+        <!-- 五区材质槽与规范速查 -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title"><span class="step-badge">03</span> Sandstorm v4.0 .glb 五区槽位与骨架规范</h2>
+          </div>
+          <ul class="spec-list">
+            <li><strong>坐标系与尺度</strong>：<code>1 unit = 1m</code>，原点在握把上方，枪口指向 <code>-Z</code>，<code>+Y</code> 向上。</li>
+            <li><strong>五区换肤槽位</strong>：<code>Primary_*</code>（主涂装）、<code>Accent_*</code>（辅色金属）、<code>Blade_*</code>（刀刃镀层）、<code>Grip_*</code>（深色握把）、<code>Keep_*</code>（光学/夜光保留）。</li>
+            <li><strong>动态节点</strong>：<code>Mag / Bolt / Slide / Pump / Muzzle / Eject / BflyPiv+BflyBlade+BflyBite / Karambit / Pin / Flame / Charge / Spark</code>。</li>
+            <li><strong>12 骨人物契约</strong>：<code>hips / spine / neck / head / shL / elL / shR / elR / hipL / knL / hipR / knR</code>（双骨平滑权重和 <code>=== 1.0</code>）。</li>
+          </ul>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="footer-bar">
+      <span>Three.js r147 + MIT GLTFLoader + FlowTextureLib 512px WebP · 严格遵守 default-src 'self' CSP（零内联脚本）</span>
+      <span>提示：在游戏内「设置 → 画质与特效」或「军械库」可随时一键切换高精度 GLB / 程序化模型</span>
+    </footer>
+  </div>
+
+  <!-- 原生 <dialog> 全屏高清查看正交三视图 -->
+  <dialog id="conceptDialog" class="concept-dialog" aria-labelledby="conceptDialogTitle">
+    <div class="dialog-head">
+      <h1 id="conceptDialogTitle">AKM / AK-47 正交三视图生产参考图（阶段 01 资产）</h1>
+      <button type="button" id="btnCloseConcept" class="btn">关闭 (Esc)</button>
+    </div>
+    <img class="dialog-img" src="assets/concepts/ak47-turnaround.jpg" alt="AKM / AK-47 正交三视图完整高清图">
+  </dialog>
+
+  <script src="lib/three.min.js"></script>
+  <script src="lib/GLTFLoader.js"></script>
+  <script src="js/core.js"></script>
+  <script src="js/textures.js"></script>
+  <script src="js/skins.js"></script>
+  <script src="js/weapons.js"></script>
+  <script src="js/gltf-models.js"></script>
+  <script src="js/models.js"></script>
+  <script src="js/glb-preview.js"></script>
+</body>
+</html>

@@ -1,0 +1,1287 @@
+{
+  "version": "4.0",
+  "generatedAt": "2026-12-10T17:03:30.515Z",
+  "rigContract": "sandstorm-weapon-v4",
+  "count": 27,
+  "totalBytes": 3241008,
+  "totalKB": 3165,
+  "totalMB": 3.091,
+  "totalTriangles": 87834,
+  "totalVertices": 77844,
+  "weapons": {
+    "ak47": {
+      "id": "ak47",
+      "name": "AK-47",
+      "category": "rifle",
+      "group": "main",
+      "file": "ak47.glb",
+      "bytes": 183112,
+      "kb": 178.82,
+      "vertices": 4458,
+      "triangles": 5552,
+      "primitives": 7,
+      "materials": [
+        "Primary_steel_stamped",
+        "Accent_steel_machined",
+        "Primary_wood_birch",
+        "Grip_grip_checkered",
+        "Keep_tritium_green",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "AK47_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0305,
+          -0.2325,
+          -0.7968
+        ],
+        "max": [
+          0.03,
+          0.1201,
+          0.3093
+        ],
+        "size": [
+          0.0605,
+          0.3526,
+          1.1061
+        ]
+      }
+    },
+    "m4a4": {
+      "id": "m4a4",
+      "name": "M4A4",
+      "category": "rifle",
+      "group": "main",
+      "file": "m4a4.glb",
+      "bytes": 188744,
+      "kb": 184.32,
+      "vertices": 4652,
+      "triangles": 5164,
+      "primitives": 9,
+      "materials": [
+        "Primary_steel_machined",
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_tritium_green",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "M4A4_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.034,
+          -0.1896,
+          -0.681
+        ],
+        "max": [
+          0.0447,
+          0.12,
+          0.2825
+        ],
+        "size": [
+          0.0787,
+          0.3096,
+          0.9635
+        ]
+      }
+    },
+    "m4a1s": {
+      "id": "m4a1s",
+      "name": "M4A1-S",
+      "category": "rifle",
+      "group": "main",
+      "file": "m4a1s.glb",
+      "bytes": 167100,
+      "kb": 163.18,
+      "vertices": 4055,
+      "triangles": 4736,
+      "primitives": 9,
+      "materials": [
+        "Primary_steel_machined",
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_tritium_green",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "M4A1S_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.031,
+          -0.139,
+          -0.857
+        ],
+        "max": [
+          0.0396,
+          0.1075,
+          0.282
+        ],
+        "size": [
+          0.0706,
+          0.2465,
+          1.139
+        ]
+      }
+    },
+    "aug": {
+      "id": "aug",
+      "name": "AUG",
+      "category": "rifle",
+      "group": "main",
+      "file": "aug.glb",
+      "bytes": 120564,
+      "kb": 117.74,
+      "vertices": 2859,
+      "triangles": 3536,
+      "primitives": 8,
+      "materials": [
+        "Primary_olive",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_polymer_mil",
+        "Keep_optic_lens",
+        "Keep_tritium_green",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "AUG_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.027,
+          -0.1844,
+          -0.612
+        ],
+        "max": [
+          0.028,
+          0.1504,
+          0.288
+        ],
+        "size": [
+          0.055,
+          0.3348,
+          0.9
+        ]
+      }
+    },
+    "sg553": {
+      "id": "sg553",
+      "name": "SG 553",
+      "category": "rifle",
+      "group": "main",
+      "file": "sg553.glb",
+      "bytes": 162808,
+      "kb": 158.99,
+      "vertices": 3934,
+      "triangles": 4540,
+      "primitives": 10,
+      "materials": [
+        "Primary_steel_machined",
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_optic_lens",
+        "Keep_tritium_red",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "SG553_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0275,
+          -0.2104,
+          -0.711
+        ],
+        "max": [
+          0.0275,
+          0.1426,
+          0.288
+        ],
+        "size": [
+          0.055,
+          0.353,
+          0.999
+        ]
+      }
+    },
+    "galil": {
+      "id": "galil",
+      "name": "Galil AR",
+      "category": "rifle",
+      "group": "main",
+      "file": "galil.glb",
+      "bytes": 140748,
+      "kb": 137.45,
+      "vertices": 3365,
+      "triangles": 4028,
+      "primitives": 9,
+      "materials": [
+        "Primary_steel_stamped",
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_tritium_green",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "GALIL_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.027,
+          -0.2494,
+          -0.773
+        ],
+        "max": [
+          0.027,
+          0.0985,
+          0.299
+        ],
+        "size": [
+          0.054,
+          0.3479,
+          1.072
+        ]
+      }
+    },
+    "famas": {
+      "id": "famas",
+      "name": "FAMAS",
+      "category": "rifle",
+      "group": "main",
+      "file": "famas.glb",
+      "bytes": 140248,
+      "kb": 136.96,
+      "vertices": 3395,
+      "triangles": 3932,
+      "primitives": 8,
+      "materials": [
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_tritium_green",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "FAMAS_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.034,
+          -0.157,
+          -0.601
+        ],
+        "max": [
+          0.034,
+          0.155,
+          0.279
+        ],
+        "size": [
+          0.068,
+          0.312,
+          0.88
+        ]
+      }
+    },
+    "awp": {
+      "id": "awp",
+      "name": "AWP",
+      "category": "sniper",
+      "group": "main",
+      "file": "awp.glb",
+      "bytes": 144720,
+      "kb": 141.33,
+      "vertices": 3511,
+      "triangles": 3932,
+      "primitives": 9,
+      "materials": [
+        "Primary_olive",
+        "Primary_steel_machined",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_polymer_mil",
+        "Keep_optic_lens",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "AWP_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.036,
+          -0.098,
+          -1.002
+        ],
+        "max": [
+          0.0575,
+          0.1611,
+          0.388
+        ],
+        "size": [
+          0.0935,
+          0.2591,
+          1.39
+        ]
+      }
+    },
+    "ssg08": {
+      "id": "ssg08",
+      "name": "SSG 08",
+      "category": "sniper",
+      "group": "main",
+      "file": "ssg08.glb",
+      "bytes": 153868,
+      "kb": 150.26,
+      "vertices": 3691,
+      "triangles": 4348,
+      "primitives": 10,
+      "materials": [
+        "Primary_polymer_mil",
+        "Primary_steel_machined",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_optic_lens",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "SSG08_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0283,
+          -0.1058,
+          -0.9
+        ],
+        "max": [
+          0.0528,
+          0.1463,
+          0.332
+        ],
+        "size": [
+          0.0811,
+          0.252,
+          1.232
+        ]
+      }
+    },
+    "p90": {
+      "id": "p90",
+      "name": "P90",
+      "category": "smg",
+      "group": "main",
+      "file": "p90.glb",
+      "bytes": 138248,
+      "kb": 135.01,
+      "vertices": 3390,
+      "triangles": 3486,
+      "primitives": 9,
+      "materials": [
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_polymer_mil",
+        "Keep_reflex_lens",
+        "Keep_tritium_red",
+        "Accent_brass",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "P90_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.028,
+          -0.088,
+          -0.4305
+        ],
+        "max": [
+          0.028,
+          0.123,
+          0.184
+        ],
+        "size": [
+          0.056,
+          0.211,
+          0.6145
+        ]
+      }
+    },
+    "mp9": {
+      "id": "mp9",
+      "name": "MP9",
+      "category": "smg",
+      "group": "main",
+      "file": "mp9.glb",
+      "bytes": 120980,
+      "kb": 118.14,
+      "vertices": 2921,
+      "triangles": 3272,
+      "primitives": 8,
+      "materials": [
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_tritium_green",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "MP9_Root",
+        "Body",
+        "Mag",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0245,
+          -0.115,
+          -0.29
+        ],
+        "max": [
+          0.038,
+          0.0866,
+          0.183
+        ],
+        "size": [
+          0.0625,
+          0.2016,
+          0.473
+        ]
+      }
+    },
+    "nova": {
+      "id": "nova",
+      "name": "Nova",
+      "category": "shotgun",
+      "group": "main",
+      "file": "nova.glb",
+      "bytes": 134052,
+      "kb": 130.91,
+      "vertices": 3169,
+      "triangles": 3584,
+      "primitives": 12,
+      "materials": [
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_steel_stamped",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_tritium_red",
+        "Accent_polymer_mil",
+        "Accent_brass",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "NOVA_Root",
+        "Body",
+        "Bolt",
+        "Pump",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0274,
+          -0.093,
+          -0.75
+        ],
+        "max": [
+          0.0274,
+          0.079,
+          0.3053
+        ],
+        "size": [
+          0.0548,
+          0.172,
+          1.0553
+        ]
+      }
+    },
+    "xm1014": {
+      "id": "xm1014",
+      "name": "XM1014",
+      "category": "shotgun",
+      "group": "main",
+      "file": "xm1014.glb",
+      "bytes": 146680,
+      "kb": 143.24,
+      "vertices": 3505,
+      "triangles": 3832,
+      "primitives": 12,
+      "materials": [
+        "Primary_steel_machined",
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_steel_stamped",
+        "Accent_polymer_mil",
+        "Accent_red_shell",
+        "Accent_brass",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_tritium_green",
+        "Keep_tritium_red",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "XM1014_Root",
+        "Body",
+        "Bolt",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0447,
+          -0.1048,
+          -0.744
+        ],
+        "max": [
+          0.028,
+          0.102,
+          0.3041
+        ],
+        "size": [
+          0.0727,
+          0.2068,
+          1.0481
+        ]
+      }
+    },
+    "deagle": {
+      "id": "deagle",
+      "name": "Desert Eagle",
+      "category": "pistol",
+      "group": "aux",
+      "file": "deagle.glb",
+      "bytes": 107384,
+      "kb": 104.87,
+      "vertices": 2512,
+      "triangles": 2540,
+      "primitives": 13,
+      "materials": [
+        "Primary_steel_machined",
+        "Accent_steel_machined",
+        "Keep_bolt_chrome",
+        "Grip_polymer_mil",
+        "Accent_polymer_mil",
+        "Keep_tritium_green",
+        "Grip_grip_checkered",
+        "Accent_steel_stamped"
+      ],
+      "nodes": [
+        "DEAGLE_Root",
+        "Body",
+        "Slide",
+        "Mag",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0205,
+          -0.102,
+          -0.2355
+        ],
+        "max": [
+          0.0205,
+          0.098,
+          0.067
+        ],
+        "size": [
+          0.0411,
+          0.2,
+          0.3025
+        ]
+      }
+    },
+    "usp": {
+      "id": "usp",
+      "name": "USP-S",
+      "category": "pistol",
+      "group": "aux",
+      "file": "usp.glb",
+      "bytes": 126588,
+      "kb": 123.62,
+      "vertices": 2988,
+      "triangles": 3300,
+      "primitives": 12,
+      "materials": [
+        "Primary_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_steel_stamped",
+        "Accent_polymer_mil",
+        "Grip_polymer_mil",
+        "Grip_grip_checkered",
+        "Primary_steel_machined",
+        "Keep_bolt_chrome",
+        "Keep_tritium_green"
+      ],
+      "nodes": [
+        "USP_Root",
+        "Body",
+        "Slide",
+        "Mag",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0178,
+          -0.096,
+          -0.3405
+        ],
+        "max": [
+          0.0178,
+          0.092,
+          0.0551
+        ],
+        "size": [
+          0.0356,
+          0.188,
+          0.3956
+        ]
+      }
+    },
+    "p250": {
+      "id": "p250",
+      "name": "P250",
+      "category": "pistol",
+      "group": "aux",
+      "file": "p250.glb",
+      "bytes": 95800,
+      "kb": 93.55,
+      "vertices": 2232,
+      "triangles": 2352,
+      "primitives": 11,
+      "materials": [
+        "Grip_polymer_mil",
+        "Accent_steel_machined",
+        "Keep_bolt_chrome",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Primary_steel_machined",
+        "Keep_tritium_green",
+        "Accent_steel_stamped"
+      ],
+      "nodes": [
+        "P250_Root",
+        "Body",
+        "Slide",
+        "Mag",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0178,
+          -0.098,
+          -0.1895
+        ],
+        "max": [
+          0.0178,
+          0.094,
+          0.0597
+        ],
+        "size": [
+          0.0357,
+          0.192,
+          0.2492
+        ]
+      }
+    },
+    "glock": {
+      "id": "glock",
+      "name": "Glock-18",
+      "category": "pistol",
+      "group": "aux",
+      "file": "glock.glb",
+      "bytes": 88280,
+      "kb": 86.21,
+      "vertices": 2094,
+      "triangles": 2132,
+      "primitives": 9,
+      "materials": [
+        "Grip_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Grip_grip_checkered",
+        "Primary_steel_stamped",
+        "Keep_tritium_green"
+      ],
+      "nodes": [
+        "GLOCK_Root",
+        "Body",
+        "Slide",
+        "Mag",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0185,
+          -0.097,
+          -0.1698
+        ],
+        "max": [
+          0.0172,
+          0.095,
+          0.058
+        ],
+        "size": [
+          0.0357,
+          0.192,
+          0.2278
+        ]
+      }
+    },
+    "butterfly": {
+      "id": "butterfly",
+      "name": "Butterfly Knife",
+      "category": "knife",
+      "group": "aux",
+      "file": "butterfly.glb",
+      "bytes": 117844,
+      "kb": 115.08,
+      "vertices": 3006,
+      "triangles": 2236,
+      "primitives": 9,
+      "materials": [
+        "Accent_steel_machined",
+        "Grip_polymer_mil",
+        "Keep_bolt_chrome",
+        "Blade_steel_chrome"
+      ],
+      "nodes": [
+        "BUTTERFLY_Root",
+        "Body",
+        "BflyPiv",
+        "BflyBlade",
+        "BflyBite",
+        "Grip",
+        "Muzzle"
+      ],
+      "bounds": {
+        "min": [
+          -0.0102,
+          -0.013,
+          -0.123
+        ],
+        "max": [
+          0.0102,
+          0.0175,
+          0.1362
+        ],
+        "size": [
+          0.0204,
+          0.0305,
+          0.2592
+        ]
+      }
+    },
+    "karambit": {
+      "id": "karambit",
+      "name": "Karambit",
+      "category": "knife",
+      "group": "aux",
+      "file": "karambit.glb",
+      "bytes": 91780,
+      "kb": 89.63,
+      "vertices": 2202,
+      "triangles": 2700,
+      "primitives": 5,
+      "materials": [
+        "Accent_steel_machined",
+        "Primary_polymer_mil",
+        "Grip_grip_checkered",
+        "Blade_steel_chrome",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "KARAMBIT_Root",
+        "Karambit",
+        "Grip",
+        "Muzzle"
+      ],
+      "bounds": {
+        "min": [
+          -0.0125,
+          -0.048,
+          -0.253
+        ],
+        "max": [
+          0.0125,
+          0.0388,
+          0.0258
+        ],
+        "size": [
+          0.025,
+          0.0868,
+          0.2788
+        ]
+      }
+    },
+    "knife": {
+      "id": "knife",
+      "name": "Combat Knife",
+      "category": "knife",
+      "group": "aux",
+      "file": "knife.glb",
+      "bytes": 65048,
+      "kb": 63.52,
+      "vertices": 1551,
+      "triangles": 1580,
+      "primitives": 6,
+      "materials": [
+        "Blade_steel_chrome",
+        "Primary_steel_machined",
+        "Accent_steel_machined",
+        "Grip_grip_checkered",
+        "Grip_polymer_mil",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "KNIFE_Root",
+        "Body",
+        "Grip",
+        "Muzzle"
+      ],
+      "bounds": {
+        "min": [
+          -0.0145,
+          -0.028,
+          -0.275
+        ],
+        "max": [
+          0.0145,
+          0.03,
+          0.072
+        ],
+        "size": [
+          0.029,
+          0.058,
+          0.347
+        ]
+      }
+    },
+    "zeus": {
+      "id": "zeus",
+      "name": "Zeus x27",
+      "category": "zeus",
+      "group": "aux",
+      "file": "zeus.glb",
+      "bytes": 103704,
+      "kb": 101.27,
+      "vertices": 2428,
+      "triangles": 2872,
+      "primitives": 9,
+      "materials": [
+        "Primary_zeus_yellow",
+        "Grip_polymer_mil",
+        "Accent_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_brass",
+        "Keep_bolt_chrome",
+        "Grip_grip_checkered",
+        "Keep_zeus_glow"
+      ],
+      "nodes": [
+        "ZEUS_Root",
+        "Body",
+        "Charge",
+        "Spark",
+        "Muzzle",
+        "Eject",
+        "Grip",
+        "Guard"
+      ],
+      "bounds": {
+        "min": [
+          -0.0237,
+          -0.098,
+          -0.236
+        ],
+        "max": [
+          0.0237,
+          0.083,
+          0.0559
+        ],
+        "size": [
+          0.0474,
+          0.181,
+          0.2919
+        ]
+      }
+    },
+    "he": {
+      "id": "he",
+      "name": "HE Grenade",
+      "category": "grenade",
+      "group": "aux",
+      "file": "he.glb",
+      "bytes": 68416,
+      "kb": 66.81,
+      "vertices": 1585,
+      "triangles": 2104,
+      "primitives": 5,
+      "materials": [
+        "Primary_he_green",
+        "Accent_brass",
+        "Accent_steel_stamped",
+        "Accent_steel_machined",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "HE_Root",
+        "Body",
+        "Pin",
+        "Grip"
+      ],
+      "bounds": {
+        "min": [
+          -0.0323,
+          -0.041,
+          -0.0332
+        ],
+        "max": [
+          0.0398,
+          0.0668,
+          0.0332
+        ],
+        "size": [
+          0.0721,
+          0.1078,
+          0.0664
+        ]
+      }
+    },
+    "flash": {
+      "id": "flash",
+      "name": "Flashbang",
+      "category": "grenade",
+      "group": "aux",
+      "file": "flash.glb",
+      "bytes": 110252,
+      "kb": 107.67,
+      "vertices": 2797,
+      "triangles": 2608,
+      "primitives": 5,
+      "materials": [
+        "Primary_flash_grey",
+        "Accent_steel_machined",
+        "Accent_polymer_mil",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "FLASH_Root",
+        "Body",
+        "Pin",
+        "Grip"
+      ],
+      "bounds": {
+        "min": [
+          -0.0278,
+          -0.052,
+          -0.0278
+        ],
+        "max": [
+          0.0358,
+          0.071,
+          0.0278
+        ],
+        "size": [
+          0.0636,
+          0.123,
+          0.0556
+        ]
+      }
+    },
+    "smoke": {
+      "id": "smoke",
+      "name": "Smoke Grenade",
+      "category": "grenade",
+      "group": "aux",
+      "file": "smoke.glb",
+      "bytes": 66344,
+      "kb": 64.79,
+      "vertices": 1569,
+      "triangles": 1840,
+      "primitives": 5,
+      "materials": [
+        "Primary_smoke_grey",
+        "Accent_polymer_mil",
+        "Accent_steel_machined",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "SMOKE_Root",
+        "Body",
+        "Pin",
+        "Grip"
+      ],
+      "bounds": {
+        "min": [
+          -0.0272,
+          -0.051,
+          -0.027
+        ],
+        "max": [
+          0.0368,
+          0.071,
+          0.027
+        ],
+        "size": [
+          0.064,
+          0.122,
+          0.054
+        ]
+      }
+    },
+    "molotov": {
+      "id": "molotov",
+      "name": "Molotov",
+      "category": "grenade",
+      "group": "aux",
+      "file": "molotov.glb",
+      "bytes": 61964,
+      "kb": 60.51,
+      "vertices": 1396,
+      "triangles": 2152,
+      "primitives": 4,
+      "materials": [
+        "Keep_moly_glass",
+        "Keep_moly_liquid",
+        "Keep_moly_cloth",
+        "Keep_moly_flame"
+      ],
+      "nodes": [
+        "MOLOTOV_Root",
+        "Body",
+        "Flame",
+        "Grip",
+        "Muzzle"
+      ],
+      "bounds": {
+        "min": [
+          -0.0328,
+          -0.06,
+          -0.0328
+        ],
+        "max": [
+          0.0328,
+          0.1672,
+          0.0328
+        ],
+        "size": [
+          0.0656,
+          0.2272,
+          0.0656
+        ]
+      }
+    },
+    "decoy": {
+      "id": "decoy",
+      "name": "Decoy Grenade",
+      "category": "grenade",
+      "group": "aux",
+      "file": "decoy.glb",
+      "bytes": 67336,
+      "kb": 65.76,
+      "vertices": 1615,
+      "triangles": 1760,
+      "primitives": 5,
+      "materials": [
+        "Primary_polymer_mil",
+        "Accent_red_shell",
+        "Accent_steel_machined",
+        "Accent_steel_stamped",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "DECOY_Root",
+        "Body",
+        "Pin",
+        "Grip"
+      ],
+      "bounds": {
+        "min": [
+          -0.026,
+          -0.053,
+          -0.0252
+        ],
+        "max": [
+          0.0348,
+          0.071,
+          0.0252
+        ],
+        "size": [
+          0.0608,
+          0.124,
+          0.0504
+        ]
+      }
+    },
+    "c4": {
+      "id": "c4",
+      "name": "C4 Explosive",
+      "category": "c4",
+      "group": "aux",
+      "file": "c4.glb",
+      "bytes": 128396,
+      "kb": 125.39,
+      "vertices": 2964,
+      "triangles": 3716,
+      "primitives": 12,
+      "materials": [
+        "Primary_olive",
+        "Primary_clay",
+        "Grip_polymer_mil",
+        "Accent_polymer_mil",
+        "Primary_flash_grey",
+        "Accent_steel_machined",
+        "Accent_brass",
+        "Keep_c4_screen",
+        "Keep_tritium_red",
+        "Keep_wire_red",
+        "Keep_wire_blue",
+        "Keep_bolt_chrome"
+      ],
+      "nodes": [
+        "C4_Root",
+        "Body",
+        "Grip"
+      ],
+      "bounds": {
+        "min": [
+          -0.094,
+          -0.0288,
+          -0.0648
+        ],
+        "max": [
+          0.094,
+          0.0862,
+          0.0648
+        ],
+        "size": [
+          0.188,
+          0.115,
+          0.1295
+        ]
+      }
+    }
+  }
+}

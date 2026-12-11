@@ -5,7 +5,7 @@
 
 ## three.js
 
-- 文件：`lib/three.min.js`（r147）、`lib/CopyShader.js`、`lib/LuminosityHighPassShader.js`、
+- 文件：`lib/three.min.js`（r147）、`lib/GLTFLoader.js`、`lib/CopyShader.js`、`lib/LuminosityHighPassShader.js`、
   `lib/FXAAShader.js`、`lib/EffectComposer.js`、`lib/RenderPass.js`、`lib/ShaderPass.js`、
   `lib/UnrealBloomPass.js`、`lib/Sky.js`
 - 来源：<https://github.com/mrdoob/three.js>

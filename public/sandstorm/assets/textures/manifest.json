@@ -1,0 +1,483 @@
+{
+  "version": "4.0.0",
+  "generatedAt": "2026-12-11T06:49:05Z",
+  "size": 512,
+  "format": "webp",
+  "budgetBytes": 4194304,
+  "totalBytes": 2548872,
+  "fileCount": 60,
+  "flowCount": 19,
+  "fallbackCount": 0,
+  "base": {
+    "steel_stamped": {
+      "id": "steel_stamped",
+      "group": "base",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "base/steel_stamped_albedo.webp",
+          "bytes": 2808
+        },
+        "normal": {
+          "path": "base/steel_stamped_normal.webp",
+          "bytes": 15476
+        },
+        "mr": {
+          "path": "base/steel_stamped_mr.webp",
+          "bytes": 1136
+        }
+      },
+      "totalBytes": 19420,
+      "rawFile": "steel_stamped.jpg"
+    },
+    "steel_machined": {
+      "id": "steel_machined",
+      "group": "base",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "base/steel_machined_albedo.webp",
+          "bytes": 3326
+        },
+        "normal": {
+          "path": "base/steel_machined_normal.webp",
+          "bytes": 10670
+        },
+        "mr": {
+          "path": "base/steel_machined_mr.webp",
+          "bytes": 1214
+        }
+      },
+      "totalBytes": 15210,
+      "rawFile": "steel_machined.jpg"
+    },
+    "wood_birch": {
+      "id": "wood_birch",
+      "group": "base",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "base/wood_birch_albedo.webp",
+          "bytes": 21976
+        },
+        "normal": {
+          "path": "base/wood_birch_normal.webp",
+          "bytes": 55984
+        },
+        "mr": {
+          "path": "base/wood_birch_mr.webp",
+          "bytes": 4184
+        }
+      },
+      "totalBytes": 82144,
+      "rawFile": "wood_birch.jpg"
+    },
+    "polymer_mil": {
+      "id": "polymer_mil",
+      "group": "base",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "base/polymer_mil_albedo.webp",
+          "bytes": 42286
+        },
+        "normal": {
+          "path": "base/polymer_mil_normal.webp",
+          "bytes": 63960
+        },
+        "mr": {
+          "path": "base/polymer_mil_mr.webp",
+          "bytes": 1628
+        }
+      },
+      "totalBytes": 107874,
+      "rawFile": "polymer_mil.jpg"
+    },
+    "grip_checkered": {
+      "id": "grip_checkered",
+      "group": "base",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "base/grip_checkered_albedo.webp",
+          "bytes": 84430
+        },
+        "normal": {
+          "path": "base/grip_checkered_normal.webp",
+          "bytes": 138902
+        },
+        "mr": {
+          "path": "base/grip_checkered_mr.webp",
+          "bytes": 17348
+        }
+      },
+      "totalBytes": 240680,
+      "rawFile": "grip_checkered.jpg"
+    },
+    "camo_ct": {
+      "id": "camo_ct",
+      "group": "base",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "base/camo_ct_albedo.webp",
+          "bytes": 26266
+        },
+        "normal": {
+          "path": "base/camo_ct_normal.webp",
+          "bytes": 62290
+        },
+        "mr": {
+          "path": "base/camo_ct_mr.webp",
+          "bytes": 5676
+        }
+      },
+      "totalBytes": 94232,
+      "rawFile": "camo_ct.jpg"
+    },
+    "camo_t": {
+      "id": "camo_t",
+      "group": "base",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "base/camo_t_albedo.webp",
+          "bytes": 43538
+        },
+        "normal": {
+          "path": "base/camo_t_normal.webp",
+          "bytes": 84648
+        },
+        "mr": {
+          "path": "base/camo_t_mr.webp",
+          "bytes": 15374
+        }
+      },
+      "totalBytes": 143560,
+      "rawFile": "camo_t.jpg"
+    },
+    "glove_tactical": {
+      "id": "glove_tactical",
+      "group": "base",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "base/glove_tactical_albedo.webp",
+          "bytes": 45784
+        },
+        "normal": {
+          "path": "base/glove_tactical_normal.webp",
+          "bytes": 84660
+        },
+        "mr": {
+          "path": "base/glove_tactical_mr.webp",
+          "bytes": 10042
+        }
+      },
+      "totalBytes": 140486,
+      "rawFile": "glove_tactical.jpg"
+    }
+  },
+  "skins": {
+    "asiimov": {
+      "id": "asiimov",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "skins/asiimov_albedo.webp",
+          "bytes": 35166
+        },
+        "normal": {
+          "path": "skins/asiimov_normal.webp",
+          "bytes": 37008
+        },
+        "mr": {
+          "path": "skins/asiimov_mr.webp",
+          "bytes": 18176
+        }
+      },
+      "totalBytes": 90350,
+      "rawFile": "asiimov.jpg"
+    },
+    "fade": {
+      "id": "fade",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "skins/fade_albedo.webp",
+          "bytes": 15180
+        },
+        "normal": {
+          "path": "skins/fade_normal.webp",
+          "bytes": 8880
+        },
+        "mr": {
+          "path": "skins/fade_mr.webp",
+          "bytes": 4254
+        }
+      },
+      "totalBytes": 28314,
+      "rawFile": "fade.jpg"
+    },
+    "dragon": {
+      "id": "dragon",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "skins/dragon_albedo.webp",
+          "bytes": 123256
+        },
+        "normal": {
+          "path": "skins/dragon_normal.webp",
+          "bytes": 136134
+        },
+        "mr": {
+          "path": "skins/dragon_mr.webp",
+          "bytes": 41740
+        }
+      },
+      "totalBytes": 301130,
+      "rawFile": "dragon.jpg"
+    },
+    "doppler": {
+      "id": "doppler",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "skins/doppler_albedo.webp",
+          "bytes": 46276
+        },
+        "normal": {
+          "path": "skins/doppler_normal.webp",
+          "bytes": 45698
+        },
+        "mr": {
+          "path": "skins/doppler_mr.webp",
+          "bytes": 15596
+        }
+      },
+      "totalBytes": 107570,
+      "rawFile": "doppler.jpg"
+    },
+    "printstream": {
+      "id": "printstream",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "skins/printstream_albedo.webp",
+          "bytes": 19416
+        },
+        "normal": {
+          "path": "skins/printstream_normal.webp",
+          "bytes": 27086
+        },
+        "mr": {
+          "path": "skins/printstream_mr.webp",
+          "bytes": 15290
+        }
+      },
+      "totalBytes": 61792,
+      "rawFile": "printstream.jpg"
+    },
+    "cyber": {
+      "id": "cyber",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": true,
+      "files": {
+        "albedo": {
+          "path": "skins/cyber_albedo.webp",
+          "bytes": 40362
+        },
+        "normal": {
+          "path": "skins/cyber_normal.webp",
+          "bytes": 58022
+        },
+        "mr": {
+          "path": "skins/cyber_mr.webp",
+          "bytes": 28378
+        },
+        "emissive": {
+          "path": "skins/cyber_emissive.webp",
+          "bytes": 37800
+        }
+      },
+      "totalBytes": 164562,
+      "rawFile": "cyber.jpg"
+    },
+    "arctic": {
+      "id": "arctic",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "skins/arctic_albedo.webp",
+          "bytes": 20902
+        },
+        "normal": {
+          "path": "skins/arctic_normal.webp",
+          "bytes": 32822
+        },
+        "mr": {
+          "path": "skins/arctic_mr.webp",
+          "bytes": 14492
+        }
+      },
+      "totalBytes": 68216,
+      "rawFile": "arctic.jpg"
+    },
+    "gold": {
+      "id": "gold",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "skins/gold_albedo.webp",
+          "bytes": 121306
+        },
+        "normal": {
+          "path": "skins/gold_normal.webp",
+          "bytes": 141710
+        },
+        "mr": {
+          "path": "skins/gold_mr.webp",
+          "bytes": 50442
+        }
+      },
+      "totalBytes": 313458,
+      "rawFile": "gold.jpg"
+    },
+    "mars_forge": {
+      "id": "mars_forge",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": true,
+      "files": {
+        "albedo": {
+          "path": "skins/mars_forge_albedo.webp",
+          "bytes": 72848
+        },
+        "normal": {
+          "path": "skins/mars_forge_normal.webp",
+          "bytes": 114120
+        },
+        "mr": {
+          "path": "skins/mars_forge_mr.webp",
+          "bytes": 37354
+        },
+        "emissive": {
+          "path": "skins/mars_forge_emissive.webp",
+          "bytes": 30530
+        }
+      },
+      "totalBytes": 254852,
+      "rawFile": "mars_forge.jpg"
+    },
+    "nebula_carbon": {
+      "id": "nebula_carbon",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": false,
+      "files": {
+        "albedo": {
+          "path": "skins/nebula_carbon_albedo.webp",
+          "bytes": 75582
+        },
+        "normal": {
+          "path": "skins/nebula_carbon_normal.webp",
+          "bytes": 110016
+        },
+        "mr": {
+          "path": "skins/nebula_carbon_mr.webp",
+          "bytes": 22310
+        }
+      },
+      "totalBytes": 207908,
+      "rawFile": "nebula_carbon.jpg"
+    },
+    "orbital_white": {
+      "id": "orbital_white",
+      "group": "skins",
+      "source": "flow",
+      "width": 512,
+      "height": 512,
+      "hasEmissive": true,
+      "files": {
+        "albedo": {
+          "path": "skins/orbital_white_albedo.webp",
+          "bytes": 31072
+        },
+        "normal": {
+          "path": "skins/orbital_white_normal.webp",
+          "bytes": 41438
+        },
+        "mr": {
+          "path": "skins/orbital_white_mr.webp",
+          "bytes": 21788
+        },
+        "emissive": {
+          "path": "skins/orbital_white_emissive.webp",
+          "bytes": 12816
+        }
+      },
+      "totalBytes": 107114,
+      "rawFile": "orbital_white.jpg"
+    }
+  }
+}

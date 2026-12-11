@@ -57,9 +57,23 @@ class ViewModel {
 
   setTeam(team) {
     this.team = team;
+    if (typeof GLTFCharacters !== 'undefined' && GLTFCharacters.isEnabled()) {
+      GLTFCharacters.ensureArmsLoaded(team);
+      if (GLTFCharacters.isReadyArms(team) || this._armsAreGLB) {
+        this.rebuildArms();
+        return;
+      }
+    }
     const M = Models.mats();
     const sl = team === 'T' ? M.sleeveT : M.sleeveCT;
-    this.armR.material = sl; this.armL.material = sl;
+    if (this.armR && this.armR.isMesh) this.armR.material = sl;
+    if (this.armL && this.armL.isMesh) this.armL.material = sl;
+  }
+  refreshArms() {
+    const wantGLB = typeof GLTFCharacters !== 'undefined' && GLTFCharacters.isEnabled() && GLTFCharacters.isReadyArms(this.team);
+    if (wantGLB !== !!this._armsAreGLB || (wantGLB && this._armsTeam !== this.team)) {
+      this.rebuildArms();
+    }
   }
   setEnv(env, sunDir, lightCfg) {
     this.scene.environment = env;
@@ -90,7 +104,46 @@ class ViewModel {
   }
 
   buildArms() {
+    this.rebuildArms();
+  }
+  rebuildArms() {
+    const lh = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
+    for (const old of [this.armR, this.armL, this.handR, this.handL]) {
+      if (!old) continue;
+      if (old.parent) old.parent.remove(old);
+      if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(old);
+    }
+
+    if (typeof GLTFCharacters !== 'undefined' && GLTFCharacters.isEnabled()) {
+      GLTFCharacters.ensureArmsLoaded(this.team);
+      const glbArms = GLTFCharacters.getArms(this.team);
+      if (glbArms) {
+        this.armR = glbArms.sleeve;
+        this.armL = glbArms.sleeve.clone(true);
+        this.handR = new THREE.Group();
+        this.handL = new THREE.Group();
+        this.fistR = glbArms.fistR;
+        this.fistL = glbArms.fistL;
+        this.supportR = glbArms.supportR;
+        this.supportL = glbArms.supportL;
+        this.fistR.visible = !lh;
+        this.fistL.visible = lh;
+        this.supportR.visible = !lh;
+        this.supportL.visible = lh;
+        this.handR.add(this.fistR, this.fistL);
+        this.handL.add(this.supportR, this.supportL);
+        for (const o of [this.armR, this.armL, this.handR, this.handL]) {
+          o.traverse((ch) => { if (ch.isMesh) { ch.frustumCulled = false; ch.castShadow = false; } });
+          this.root.add(o);
+        }
+        this._armsAreGLB = true;
+        this._armsTeam = this.team;
+        return;
+      }
+    }
+
     const M = Models.mats();
+    const sl = this.team === 'T' ? M.sleeveT : M.sleeveCT;
     // 渐缩前臂战术袖管（肘粗腕细 + 袖口压褶，总长严格等于 0.332m 以匹配 placeArm 缩放）
     const sleevePts = [
       new THREE.Vector2(0.0, -0.166),
@@ -113,19 +166,23 @@ class ViewModel {
       for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 1.15, uv.getY(i) * 1.35);
       uv.needsUpdate = true;
     }
-    this.armR = new THREE.Mesh(cap, M.sleeveCT); this.armL = new THREE.Mesh(cap, M.sleeveCT);
+    this.armR = new THREE.Mesh(cap, sl); this.armL = new THREE.Mesh(cap, sl);
     this.armR.frustumCulled = false; this.armL.frustumCulled = false;
     this.handR = new THREE.Group(); this.handL = new THREE.Group();
     // 独立构建对称左/右手握拳与辅手网格并按材质合批（零负缩放、法线绕序正确、大幅降 Draw Call）
     this.fistR = this.buildFistMesh(M.glove, 1);
     this.fistL = this.buildFistMesh(M.glove, -1);
-    this.fistL.visible = false;
+    this.fistR.visible = !lh;
+    this.fistL.visible = lh;
     this.handR.add(this.fistR, this.fistL);
     this.supportR = this.buildSupportHandMesh(M.glove, 1);
     this.supportL = this.buildSupportHandMesh(M.glove, -1);
-    this.supportL.visible = false;
+    this.supportR.visible = !lh;
+    this.supportL.visible = lh;
     this.handL.add(this.supportR, this.supportL);
     for (const o of [this.armR, this.armL, this.handR, this.handL]) this.root.add(o);
+    this._armsAreGLB = false;
+    this._armsTeam = this.team;
   }
   // 握拳几何合并构造：side = +1 右手 / -1 左手（全正缩放，无反面法线）
   buildFistMesh(mat, side = 1) {
@@ -206,6 +263,19 @@ class ViewModel {
 
   model(id, skinId = 'default') {
     const key = id + ':' + (skinId || 'default');
+    if (typeof GLTFWeapons !== 'undefined' && typeof GLTFWeapons.ensureLoaded === 'function') {
+      GLTFWeapons.ensureLoaded(id);
+    }
+    const wantGLB = typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
+    if (this.models[key] && !!this.models[key].isGLB !== wantGLB) {
+      if (this.cur === this.models[key]) {
+        this.resetParts(this.cur);
+        this.root.remove(this.cur.group);
+        this.cur = null;
+      }
+      if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(this.models[key].group);
+      delete this.models[key];
+    }
     if (!this.models[key]) {
       const m = Models.weapon(id, skinId);
       m.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.frustumCulled = false; } });
@@ -213,6 +283,7 @@ class ViewModel {
       if (m.slide) m.slideBase = m.slide.position.clone();
       if (m.bolt) { m.boltBase = m.bolt.position.clone(); m.boltRot = m.bolt.rotation.clone(); }
       if (m.pump) m.pumpBase = m.pump.position.clone();
+      if (m.pin) m.pinBase = m.pin.position.clone();
       if (m.karambit) m.kbRot = m.karambit.rotation.clone();
       if (m.flame) { m.flameBase = m.flame.position.clone(); m.flameRot = m.flame.rotation.clone(); }
       if (m.charge) {
@@ -223,6 +294,9 @@ class ViewModel {
             o.material = cMat;
           }
         });
+        if (m.spark && cMat) {
+          m.spark.traverse((o) => { if (o.isMesh && o.material) o.material = cMat; });
+        }
         m.chargeMat = cMat;
       }
       this.models[key] = m;
@@ -238,7 +312,19 @@ class ViewModel {
       if (m.boltRot) m.bolt.rotation.copy(m.boltRot);
     }
     if (m.pump && m.pumpBase) m.pump.position.copy(m.pumpBase);
-    if (m.pin) { m.pin.visible = true; m.pin.position.x = -0.018; }
+    if (m.pin) {
+      m.pin.visible = true;
+      if (m.pinBase) m.pin.position.copy(m.pinBase);
+      else m.pin.position.x = -0.018;
+    }
+    if (m.bfly) {
+      if (m.bfly.blade) m.bfly.blade.rotation.x = 0;
+      if (m.bfly.bite) m.bfly.bite.rotation.x = 0;
+    }
+    if (m.karambit) {
+      if (m.kbRot) m.karambit.rotation.copy(m.kbRot);
+      else m.karambit.rotation.x = 0;
+    }
     if (m.flame && m.flameBase) {
       m.flame.position.copy(m.flameBase);
       if (m.flameRot) m.flame.rotation.copy(m.flameRot);
@@ -247,7 +333,8 @@ class ViewModel {
   }
   setWeapon(id, skinId = 'default') {
     const sk = skinId || (typeof Skins !== 'undefined' ? Skins.forWeapon(id) : 'default');
-    if (this.curId === id && this.curSkin === sk && this.cur) return;
+    const wantGLB = typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
+    if (this.curId === id && this.curSkin === sk && this.cur && !!this.cur.isGLB === wantGLB) return;
     if (this.cur) {
       this.resetParts(this.cur);
       this.root.remove(this.cur.group);
@@ -256,6 +343,27 @@ class ViewModel {
     this.root.add(this.cur.group);
     this.resetParts(this.cur);
     this.cur.group.visible = true;
+  }
+  invalidateWeapon(id) {
+    const prefix = id ? id + ':' : '';
+    const wasCur = this.cur && (!id || this.curId === id);
+    const prevId = this.curId;
+    const prevSkin = this.curSkin;
+    if (wasCur) {
+      this.resetParts(this.cur);
+      this.root.remove(this.cur.group);
+      this.cur = null;
+    }
+    for (const k of Object.keys(this.models)) {
+      if (!prefix || k.startsWith(prefix)) {
+        if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(this.models[k].group);
+        delete this.models[k];
+      }
+    }
+    if (wasCur && prevId) {
+      this.curId = null;
+      this.setWeapon(prevId, prevSkin);
+    }
   }
 
   // 事件（来自 actor.events）
@@ -600,14 +708,15 @@ class ViewModel {
       if (n.s === 'pin') {
         const k = smoothstep(0, 0.3, n.t);
         pos.z += k * 0.06; pos.y += k * 0.02; rot.x -= k * 0.5;
-        if (m.pin) { m.pin.position.x = -0.018 - smoothstep(0.05, 0.25, n.t) * 0.08; m.pin.visible = n.t < 0.28; }
+        const pinX = m.pinBase ? m.pinBase.x : -0.018;
+        if (m.pin) { m.pin.position.x = pinX - smoothstep(0.05, 0.25, n.t) * 0.08; m.pin.visible = n.t < 0.28; }
         leftVis = n.t < 0.35; L.set(lh ? 0.06 : -0.06, 0.06, 0);
       } else {
         const k = smoothstep(0, 0.12, n.t);
         pos.z -= k * 0.25; pos.y += k * 0.08; rot.x += k * 1.0;
         m.group.visible = n.t < 0.11;
       }
-    } else if (type === 'grenade') { m.group.visible = true; if (m.pin) { m.pin.visible = true; m.pin.position.x = -0.018; } }
+    } else if (type === 'grenade') { m.group.visible = true; if (m.pin) { m.pin.visible = true; m.pin.position.x = m.pinBase ? m.pinBase.x : -0.018; } }
     // C4 安放
     if (this.plant >= 0) {
       this.plant += dt;

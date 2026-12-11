@@ -223,8 +223,16 @@ describe('Sandstorm Account Progression, Sync, Ranks/Medals, Online vs Solo Arch
           crossStyle: 'static',
           crossColor: '#00FF88',
           knife: 'karambit',
+          glbModels: false,
           binds: { fwd: 'KeyW', jump: 'Space', badAction: 'KeyZ' },
-          skins: { ak47: 'asiimov', awp: 'hacked_skin', knife: 'default' },
+          skins: {
+            ak47: 'asiimov',
+            m4a4: 'mars_forge',
+            deagle: 'nebula_carbon',
+            usp: 'orbital_white',
+            awp: 'hacked_skin',
+            knife: 'default',
+          },
           stattrak: { ak47: 42, awp: 15 },
           unknownGarbage: 'dropped',
         },
@@ -239,8 +247,14 @@ describe('Sandstorm Account Progression, Sync, Ranks/Medals, Online vs Solo Arch
     expect(prof1.settings.crossStyle).toBe('static');
     expect(prof1.settings.crossColor).toBe('#00ff88');
     expect(prof1.settings.knife).toBe('karambit');
+    expect(prof1.settings.glbModels).toBe(false);
     expect(prof1.settings.binds).toEqual({ fwd: 'KeyW', jump: 'Space' });
-    expect(prof1.settings.skins).toEqual({ ak47: 'asiimov' });
+    expect(prof1.settings.skins).toEqual({
+      ak47: 'asiimov',
+      m4a4: 'mars_forge',
+      deagle: 'nebula_carbon',
+      usp: 'orbital_white',
+    });
     expect(prof1.settings.stattrak).toEqual({ ak47: 42, awp: 15 });
     expect(prof1.settings.unknownGarbage).toBeUndefined();
     expect(prof1.settings.rangeBest).toEqual({ kills: 28, hsRate: 100, avgMs: 410 });
@@ -288,7 +302,7 @@ describe('Sandstorm Account Progression, Sync, Ranks/Medals, Online vs Solo Arch
         settings: {
           knife: 'butterfly', // existing cloud 'karambit' wins
           sens: 1.85, // fills missing cloud setting
-          skins: { ak47: 'dragon', deagle: 'printstream' },
+          skins: { ak47: 'dragon', deagle: 'printstream', awp: 'mars_forge', butterfly: 'nebula_carbon', m4a1s: 'orbital_white' },
           stattrak: { deagle: 12 },
         },
         careerDelta: {
@@ -325,7 +339,13 @@ describe('Sandstorm Account Progression, Sync, Ranks/Medals, Online vs Solo Arch
     // Settings precedence & merge
     expect(sync1.profile.settings.knife).toBe('karambit');
     expect(sync1.profile.settings.sens).toBe(1.85);
-    expect(sync1.profile.settings.skins).toEqual({ ak47: 'asiimov', deagle: 'printstream' });
+    expect(sync1.profile.settings.skins).toEqual({
+      ak47: 'asiimov',
+      deagle: 'printstream',
+      awp: 'mars_forge',
+      butterfly: 'nebula_carbon',
+      m4a1s: 'orbital_white',
+    });
     // Medals earned from sync
     expect(sync1.newlyEarnedMedals).toEqual(
       expect.arrayContaining(['first-blood', 'sharpshooter', 'veteran-10', 'centurion', 'mvp-star', 'range-ace']),

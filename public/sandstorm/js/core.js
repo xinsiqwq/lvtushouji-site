@@ -166,7 +166,7 @@ const DEFAULT_SETTINGS = {
   // 音频分轨与无障碍
   volume: 0.7, volSfx: 1.0, volAmb: 0.75, volUi: 0.85, muted: false, tinnitusOff: false,
   // 画面与分拆特效
-  quality: 'high', renderScale: 1.0, fov: 92, sharpness: 0.35, showFps: true, motionFx: true,
+  quality: 'high', glbModels: true, renderScale: 1.0, fov: 92, sharpness: 0.35, showFps: true, motionFx: true,
   fxShake: true, fxGrain: true, fxVignette: true, fxWeather: true,
   // 无障碍与 HUD 偏好
   darkFlash: false, hudScale: 1.0, radarZoom: 1.0, radarNorthLock: false, autoOpenBuy: true, colorblind: 'default',
@@ -269,6 +269,13 @@ const Settings = {
       this.data.mutators = normMutators(this.data.mutators);
       this.data.lowGrav = !!this.data.lowGrav;
       this.data.specFirstPerson = this.data.specFirstPerson !== false;
+      if (!parsed || parsed.glbModels === undefined) {
+        try {
+          const legacyGlb = localStorage.getItem('sandstorm_glb_enabled_v1');
+          if (legacyGlb === '0' || legacyGlb === 'false') this.data.glbModels = false;
+        } catch (e2) { /* ignore */ }
+      }
+      this.data.glbModels = this.data.glbModels !== false;
       this.data.fxShake = this.data.fxShake !== false;
       this.data.fxGrain = this.data.fxGrain !== false;
       this.data.fxVignette = this.data.fxVignette !== false;
@@ -341,6 +348,7 @@ const Settings = {
       const ls = Math.round(Number(merged.lastSize));
       merged.lastSize = Number.isFinite(ls) ? clamp(ls, 1, 5) : 5;
       if (this.data.qualityChosen) merged.qualityChosen = true;
+      merged.glbModels = merged.glbModels !== false;
       merged.motionFx = !!(merged.fxShake || merged.fxGrain || merged.fxVignette || merged.fxWeather);
       this.data = merged;
       try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.data)); } catch (e) { /* ignore */ }

@@ -297,6 +297,64 @@ const Engine = {
     await this.step(0.88, '天空与光照');
     this.vm = new ViewModel();
     this.initArmory();
+    // 必须在 warmup() 之前注册 GLTFWeapons / GLTFCharacters 监听，避免预热异步加载完成事件被丢弃导致永久停留程序化缓存
+    const glbOn = Settings.data.glbModels !== false;
+    if (typeof GLTFWeapons !== 'undefined') {
+      GLTFWeapons.setEnabled(glbOn);
+      GLTFWeapons.onReady((wid) => {
+        if (typeof Models !== 'undefined' && Models.clearThirdPersonCache) Models.clearThirdPersonCache(wid);
+        if (this.vm && this.vm.invalidateWeapon) this.vm.invalidateWeapon(wid);
+        if (this.game) {
+          if (Array.isArray(this.game.actors)) {
+            for (const a of this.game.actors) {
+              if (!a || !a.model || a.model.ragdoll || !a.weapon) continue;
+              if (!wid || a.weapon.id === wid) {
+                const sk = a.skinOf ? a.skinOf(a.weapon.id) : Skins.forWeapon(a.weapon.id);
+                a.model.weaponKey = '';
+                a.model.setWeapon(a.weapon.id, sk);
+              }
+            }
+          }
+          if (Array.isArray(this.game.drops)) {
+            for (const d of this.game.drops) {
+              const dropWid = d && (d.c4 ? 'c4' : (d.inst && d.inst.id));
+              if (!dropWid || (wid && dropWid !== wid) || !d.mesh) continue;
+              const mdl = Models.thirdPerson(dropWid, d.c4 ? 'default' : (d.skinId || 'default'));
+              mdl.group.position.copy(d.mesh.position);
+              mdl.group.rotation.copy(d.mesh.rotation);
+              if (d.mesh.parent) d.mesh.parent.remove(d.mesh);
+              if (Models.disposeObject) Models.disposeObject(d.mesh);
+              d.mesh = mdl.group;
+              this.scene.add(d.mesh);
+            }
+          }
+        }
+        if (this.armory && this.armory.open && (!wid || this.armory.wid === wid)) {
+          this.rebuildArmoryModel();
+        }
+      });
+      if (glbOn) GLTFWeapons.preloadCore();
+    }
+    if (typeof GLTFCharacters !== 'undefined') {
+      GLTFCharacters.setEnabled(glbOn);
+      GLTFCharacters.onReady((key) => {
+        if (!key || key === 'arms_CT' || key === 'arms_T') {
+          if (this.vm && this.vm.refreshArms) this.vm.refreshArms();
+        }
+        if (!key || key === 'CT' || key === 'T') {
+          if (this.game && Array.isArray(this.game.actors)) {
+            for (const a of this.game.actors) {
+              if (!a || !a.model || a.model.ragdoll) continue;
+              if (!key || a.team === key) a.model.refreshBodyMesh();
+            }
+          }
+        }
+      });
+      if (glbOn) GLTFCharacters.preloadAll();
+    }
+    if (glbOn && typeof FlowTextureLib !== 'undefined' && FlowTextureLib.preloadCoreBase) {
+      FlowTextureLib.preloadCoreBase();
+    }
     // boot 阶段跳过 setupSky 内重复烘焙，由紧随其后的 applyMapLighting 执行唯一一次 bakeEnv()
     this.setupSky(true);
     Effects.init(scene, this.world);
@@ -325,9 +383,22 @@ const Engine = {
     window.addEventListener('pointerdown', wake); window.addEventListener('keydown', wake);
     await this.step(1, '完成');
     this.bindUI();
+    // 兜底刷新 warmup 期间已就绪但可能早于首帧切换的武器/手臂缓存
+    if (typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled()) {
+      for (const wid of Object.keys(GLTFWeapons.REGISTRY)) {
+        if (GLTFWeapons.isReady(wid)) {
+          if (Models.clearThirdPersonCache) Models.clearThirdPersonCache(wid);
+          if (this.vm && this.vm.invalidateWeapon) this.vm.invalidateWeapon(wid);
+        }
+      }
+    }
+    if (this.vm && this.vm.refreshArms) this.vm.refreshArms();
     Lobby.init();
     if (typeof SandstormAccount !== 'undefined') {
       SandstormAccount.onChange(() => {
+        const cloudGlb = Settings.data.glbModels !== false;
+        if (typeof GLTFWeapons !== 'undefined') GLTFWeapons.setEnabled(cloudGlb);
+        if (typeof GLTFCharacters !== 'undefined') GLTFCharacters.setEnabled(cloudGlb);
         this.applyAccessibilityUI();
         this.renderAccountBar();
         this.renderCareerStrip();
@@ -344,7 +415,8 @@ const Engine = {
     $('loading').classList.add('hidden');
     $('menu').classList.remove('hidden');
     const wepCount = typeof ARMORY_WEAPONS !== 'undefined' ? ARMORY_WEAPONS.length : 21;
-    $('verLabel').textContent = `SANDSTORM v${VERSION} · 5 张战术地图 · ${wepCount} 款武器 × 9 款皮肤 · 7 大模式 · Cloudflare DO 云端联机`;
+    const skinCount = typeof Skins !== 'undefined' && Skins.LIST ? Skins.LIST.length : 12;
+    $('verLabel').textContent = `SANDSTORM v${VERSION} · 5 张战术地图 · ${wepCount} 款武器 × ${skinCount} 款皮肤 · 7 大模式 · Cloudflare DO 云端联机`;
 
     // 恢复持久化主菜单配置，再叠加 URL 参数
     const qMode = (params.get('mode') || '').trim().toLowerCase();
@@ -1212,6 +1284,22 @@ const Engine = {
       if (st > 0) stEl.textContent = `★ ${st} 杀`;
     }
     $('btnArmSetKnife').classList.toggle('hidden', !(def && def.type === 'knife'));
+    const hasGLB = typeof GLTFWeapons !== 'undefined' && GLTFWeapons.hasRegistered(A.wid);
+    const glbBtn = $('btnArmToggleGLB');
+    const pipeBtn = $('btnArmPipeline');
+    if (glbBtn) {
+      glbBtn.classList.toggle('hidden', !hasGLB);
+      if (hasGLB) {
+        const ready = GLTFWeapons.isReady(A.wid);
+        const on = GLTFWeapons.isEnabled();
+        if (on && !ready && GLTFWeapons.ensureLoaded) GLTFWeapons.ensureLoaded(A.wid);
+        glbBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        glbBtn.textContent = on
+          ? (ready ? '模型：GLB 高精（切原模）' : 'GLB 加载中…（点切原模）')
+          : '模型：程序化原模（切 GLB）';
+      }
+    }
+    if (pipeBtn) pipeBtn.classList.toggle('hidden', !hasGLB);
     this.renderArmoryStats(A.wid);
   },
   updateArmory(dt) {
@@ -1698,6 +1786,34 @@ const Engine = {
     if ($('btnArmInspect')) {
       $('btnArmInspect').addEventListener('click', () => { self.armory.spinT = Math.PI * 2; Sound.play('deploy', { vol: 0.45 }); });
     }
+    if ($('btnArmToggleGLB')) {
+      $('btnArmToggleGLB').addEventListener('click', () => {
+        if (typeof GLTFWeapons === 'undefined') return;
+        const next = !GLTFWeapons.isEnabled();
+        Settings.data.glbModels = next;
+        Settings.save();
+        GLTFWeapons.setEnabled(next);
+        if (typeof GLTFCharacters !== 'undefined') GLTFCharacters.setEnabled(next);
+        if (next) GLTFWeapons.ensureLoaded(self.armory.wid);
+        self.rebuildArmoryModel();
+        Sound.play('ui_click', { vol: 0.5 });
+        if ($('armStatus')) {
+          $('armStatus').textContent = next
+            ? '已切换为高精度 .glb 模型 + Flow PBR 贴图（武器/人物/手臂全局同步生效）'
+            : '已切换回原版程序化几何模型';
+        }
+      });
+    }
+    const openGlbPreview = (assetId, skinId) => {
+      Sound.play('ui_click', { vol: 0.45 });
+      const u = new URL('glb-preview.html', window.location.href);
+      if (assetId) u.searchParams.set('asset', assetId);
+      if (skinId && skinId !== 'default') u.searchParams.set('skin', skinId);
+      const targetUrl = u.href;
+      window.open(targetUrl, '_blank', 'noopener') || (window.location.href = targetUrl);
+    };
+    if ($('btnArmPipeline')) $('btnArmPipeline').addEventListener('click', () => openGlbPreview(self.armory.wid, self.armory.skinId));
+    if ($('btnGlbPreview')) $('btnGlbPreview').addEventListener('click', () => openGlbPreview());
     if ($('armStage')) {
       const st = $('armStage');
       st.addEventListener('pointerdown', (e) => {
@@ -2040,6 +2156,7 @@ const Engine = {
     ],
     gfx: [
       { k: 'quality', l: '画质预设', t: 'select', o: [['low', '低（低端集显）'], ['medium', '中（2K 阴影 + Bloom + FXAA）'], ['high', '高（4× MSAA + 4K 阴影）'], ['ultra', '极致（高分屏原生分辨率）']], d: '纹理分辨率在下次刷新页面时生效' },
+      { k: 'glbModels', l: '高精度 3D 模型（GLB + Flow 贴图）', t: 'bool', d: '开启后使用全量 27 款武器、CT/T 12 骨平滑蒙皮人物与 1P 战术手臂高精度 .glb 及 Flow PBR 贴图；关闭即切回程序化极速模式' },
       { k: 'renderScale', l: '渲染比例', t: 'range', min: 0.5, max: 1, step: 0.05 },
       { k: 'fov', l: '水平视野 FOV', t: 'range', min: 80, max: 106, step: 1 },
       { k: 'sharpness', l: '画面锐化 (sRGB CAS)', t: 'range', min: 0, max: 1, step: 0.05, d: '在 ACES 色调映射与 sRGB 转换后执行自适应锐化，清晰无亮边光晕' },
@@ -2270,6 +2387,12 @@ const Engine = {
     this.opts.lowGrav = !!S.lowGrav;
     this.syncGravUI();
     this.applyAccessibilityUI();
+    const glbOn = S.glbModels !== false;
+    if (typeof GLTFWeapons !== 'undefined') GLTFWeapons.setEnabled(glbOn);
+    if (typeof GLTFCharacters !== 'undefined') GLTFCharacters.setEnabled(glbOn);
+    if (glbOn && typeof FlowTextureLib !== 'undefined' && FlowTextureLib.preloadCoreBase) {
+      FlowTextureLib.preloadCoreBase();
+    }
     if (this.game) {
       this.game.specFirstPerson = S.specFirstPerson !== false;
       if (!this.game.net && this.game.opts) this.game.opts.lowGrav = !!S.lowGrav;

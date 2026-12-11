@@ -121,7 +121,14 @@ const Models = (() => {
   }
 
   // ---------------- 武器 ----------------
-  function weapon(id, skinId = 'default') {
+  function weapon(id, skinId = 'default', opts = null) {
+    if (!(opts && opts.procedural) && typeof GLTFWeapons !== 'undefined') {
+      if (typeof GLTFWeapons.ensureLoaded === 'function') GLTFWeapons.ensureLoaded(id);
+      if (typeof GLTFWeapons.instantiate === 'function') {
+        const glbWep = GLTFWeapons.instantiate(id, skinId);
+        if (glbWep) return glbWep;
+      }
+    }
     const baseM = mats();
     const sm = (skinId && skinId !== 'default' && typeof Skins !== 'undefined') ? Skins.mats(skinId) : null;
     const M = sm ? Object.assign({}, baseM, {
@@ -783,9 +790,12 @@ const Models = (() => {
     const meshes = [];
     root.traverse((o) => { if (o.isMesh) meshes.push(o); });
     for (const m of meshes) {
+      if (!m.geometry || !m.geometry.attributes || !m.geometry.attributes.position) continue;
+      const matObj = Array.isArray(m.material) ? m.material[0] : m.material;
+      if (!matObj) continue;
       const mat = new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld);
-      if (!byMat.has(m.material)) byMat.set(m.material, []);
-      byMat.get(m.material).push({ geo: m.geometry, matrix: mat });
+      if (!byMat.has(matObj)) byMat.set(matObj, []);
+      byMat.get(matObj).push({ geo: m.geometry, matrix: mat });
     }
     const out = [];
     for (const [mat, items] of byMat) { const mesh = new THREE.Mesh(mergeGeos(items), mat); mesh.castShadow = true; out.push(mesh); }
@@ -809,21 +819,33 @@ const Models = (() => {
     });
   }
   const tpCache = {};
+  function clearThirdPersonCache(id) {
+    for (const k of Object.keys(tpCache)) {
+      if (!id || k.startsWith(id + ':')) delete tpCache[k];
+    }
+  }
   function thirdPerson(id, skinId = 'default') {
+    if (typeof GLTFWeapons !== 'undefined' && typeof GLTFWeapons.ensureLoaded === 'function') {
+      GLTFWeapons.ensureLoaded(id);
+    }
+    const wantGLB = typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
     const key = id + ':' + (skinId || 'default');
+    if (tpCache[key] && !!tpCache[key].isGLB !== wantGLB) {
+      delete tpCache[key];
+    }
     if (!tpCache[key]) {
       const w = weapon(id, skinId);
       const holder = new THREE.Group(); holder.add(w.group);
       const merged = mergeChildren(w.group, holder);
       for (const m of merged) if (m.geometry) m.geometry.userData.shared = true;
       disposeObject(w.group);
-      tpCache[key] = { meshes: merged, muzzle: w.muzzle.position.clone(), grip: w.grip.clone(), guard: w.guard.clone(), pistol: w.pistol };
+      tpCache[key] = { meshes: merged, muzzle: w.muzzle.position.clone(), grip: w.grip.clone(), guard: w.guard.clone(), pistol: w.pistol, isGLB: !!w.isGLB };
     }
     const c = tpCache[key];
     const g = new THREE.Group();
     for (const m of c.meshes) { const mm = new THREE.Mesh(m.geometry, m.material); mm.castShadow = true; g.add(mm); }
     const muzzle = node(g, c.muzzle.x, c.muzzle.y, c.muzzle.z);
-    return { group: g, muzzle, grip: c.grip, guard: c.guard, pistol: c.pistol, id, skinId: skinId || 'default' };
+    return { group: g, muzzle, grip: c.grip, guard: c.guard, pistol: c.pistol, id, skinId: skinId || 'default', isGLB: !!c.isGLB };
   }
 
   // ---------------- 角色（刚性蒙皮 SkinnedMesh：哑光布料 / 软装具 / 半光泽头盔护具 3 层材质对比） ----------------
@@ -1044,17 +1066,24 @@ const Models = (() => {
     constructor(team, opts = {}) {
       this.team = team;
       this._shadowOnly = !!opts.shadowOnly;
-      const M = charMats(team);
+      this._proceduralOnly = !!opts.procedural;
+      this._forceGLB = !!opts.forceGLB;
       const R = this.root = new THREE.Group();
-      const B = (parent, x, y, z) => { const b = new THREE.Bone(); b.position.set(x, y, z); parent.add(b); return b; };
-      this.hips = B(R, 0, 0.95, 0);
-      this.spine = B(this.hips, 0, 0.04, 0);
-      this.neck = B(this.spine, 0, 0.48, 0);
-      this.head = B(this.neck, 0, 0.08, 0);
-      this.shL = B(this.spine, -0.2, 0.42, 0); this.elL = B(this.shL, 0, -0.28, 0);
-      this.shR = B(this.spine, 0.2, 0.42, 0); this.elR = B(this.shR, 0, -0.28, 0);
-      this.hipL = B(this.hips, -0.095, -0.06, 0); this.knL = B(this.hipL, 0, -0.42, 0);
-      this.hipR = B(this.hips, 0.095, -0.06, 0); this.knR = B(this.hipR, 0, -0.42, 0);
+      const B = (parent, x, y, z, name) => {
+        const b = new THREE.Bone();
+        b.name = name;
+        b.position.set(x, y, z);
+        parent.add(b);
+        return b;
+      };
+      this.hips = B(R, 0, 0.95, 0, 'hips');
+      this.spine = B(this.hips, 0, 0.04, 0, 'spine');
+      this.neck = B(this.spine, 0, 0.48, 0, 'neck');
+      this.head = B(this.neck, 0, 0.08, 0, 'head');
+      this.shL = B(this.spine, -0.2, 0.42, 0, 'shL'); this.elL = B(this.shL, 0, -0.28, 0, 'elL');
+      this.shR = B(this.spine, 0.2, 0.42, 0, 'shR'); this.elR = B(this.shR, 0, -0.28, 0, 'elR');
+      this.hipL = B(this.hips, -0.095, -0.06, 0, 'hipL'); this.knL = B(this.hipL, 0, -0.42, 0, 'knL');
+      this.hipR = B(this.hips, 0.095, -0.06, 0, 'hipR'); this.knR = B(this.hipR, 0, -0.42, 0, 'knR');
       this.gunMount = node(this.spine, 0.12, 0.38, -0.08);
       const bones = [this.hips, this.spine, this.neck, this.head, this.shL, this.elL, this.shR, this.elR, this.hipL, this.knL, this.hipR, this.knR];
       R.updateMatrixWorld(true);
@@ -1085,16 +1114,11 @@ const Models = (() => {
       }
       this.skeleton = new THREE.Skeleton(bones);
       this.meshes = [];
-      for (const kind of ['cloth', 'plain', 'gear']) {
-        const geo = skinGeoCache[team][kind];
-        if (!geo || !geo.attributes.position || !geo.attributes.position.count) continue;
-        const mesh = new THREE.SkinnedMesh(geo, opts.shadowOnly ? SHADOW_ONLY : M[kind]);
-        mesh.castShadow = true; mesh.frustumCulled = false;
-        R.add(mesh);
-        this.meshes.push(mesh);
+      this.isGLB = false;
+      if (!this._proceduralOnly && typeof GLTFCharacters !== 'undefined' && typeof GLTFCharacters.ensureLoaded === 'function') {
+        GLTFCharacters.ensureLoaded(team);
       }
-      R.updateMatrixWorld(true);
-      for (const m of this.meshes) m.bind(this.skeleton);
+      this.refreshBodyMesh(this._proceduralOnly);
       this.hitboxes = [];
       const hb = (bone, x, y, z, sx, sy, sz, group) => this.hitboxes.push({ bone, min: new THREE.Vector3(x - sx / 2, y - sy / 2, z - sz / 2), max: new THREE.Vector3(x + sx / 2, y + sy / 2, z + sz / 2), group });
       // 命中盒（骨骼局部，贴合模型）。头部用椭球：头盔算头，头顶上方空气与脖子不算爆头
@@ -1117,6 +1141,47 @@ const Models = (() => {
       this._ik = { S: new THREE.Vector3(), T: new THREE.Vector3(), E: new THREE.Vector3(), P: new THREE.Vector3(), d: new THREE.Vector3(), tR: new THREE.Vector3(), q: new THREE.Quaternion(), m: new THREE.Matrix4() };
     }
 
+    _buildProceduralMeshes() {
+      const M = charMats(this.team);
+      const idMat = new THREE.Matrix4();
+      const built = [];
+      for (const kind of ['cloth', 'plain', 'gear']) {
+        const geo = skinGeoCache[this.team][kind];
+        if (!geo || !geo.attributes.position || !geo.attributes.position.count) continue;
+        const mesh = new THREE.SkinnedMesh(geo, this._shadowOnly ? SHADOW_ONLY : M[kind]);
+        mesh.castShadow = true; mesh.frustumCulled = false;
+        if (this.layer != null) mesh.layers.set(this.layer);
+        this.root.add(mesh);
+        mesh.bind(this.skeleton, idMat);
+        built.push(mesh);
+      }
+      this.meshes = built;
+      this.isGLB = false;
+    }
+
+    refreshBodyMesh(forceProcedural = false) {
+      if (this.ragdoll) return false;
+      const wantGLB = !forceProcedural && !this._proceduralOnly &&
+        typeof GLTFCharacters !== 'undefined' &&
+        (this._forceGLB || GLTFCharacters.isEnabled()) &&
+        GLTFCharacters.isReady(this.team);
+      if (wantGLB === this.isGLB && this.meshes && this.meshes.length > 0) return false;
+      for (const old of this.meshes) {
+        if (old && old.parent) old.parent.remove(old);
+      }
+      this.meshes = [];
+      if (wantGLB) {
+        const attached = GLTFCharacters.attachCharacter(this, this.team, this._forceGLB);
+        if (attached && attached.length > 0) {
+          this.meshes = attached;
+          this.isGLB = true;
+          return true;
+        }
+      }
+      this._buildProceduralMeshes();
+      return true;
+    }
+
     setWeapon(id, skinId = 'default') {
       const key = id ? id + ':' + (skinId || 'default') : '';
       if (this.weapon && this.weaponKey === key) return;
@@ -1134,7 +1199,15 @@ const Models = (() => {
       else if (WEAPONS[id] && (WEAPONS[id].type === 'grenade' || WEAPONS[id].type === 'c4')) this.gunMount.position.set(0.18, 0.28, -0.3);
       else this.gunMount.position.set(0.12, 0.38, -0.08);
     }
-    markShadowOnly() { this._shadowOnly = true; }
+    markShadowOnly() {
+      this._shadowOnly = true;
+      for (const m of this.meshes) {
+        if (m && m.isMesh) m.material = SHADOW_ONLY;
+      }
+      if (this.weapon && this.weapon.group) {
+        this.weapon.group.traverse((o) => { if (o.isMesh) o.material = SHADOW_ONLY; });
+      }
+    }
 
     // 两骨 IK：让手抓住武器
     solveArm(sh, el, target, poleX) {
@@ -1209,5 +1282,5 @@ const Models = (() => {
     }
   }
 
-  return { mats, weapon, thirdPerson, charMats, Humanoid, rbox, cylZ, cylY, mergeGeos, disposeObject, SHADOW_ONLY };
+  return { mats, weapon, thirdPerson, clearThirdPersonCache, charMats, Humanoid, rbox, cylZ, cylY, mergeGeos, disposeObject, SHADOW_ONLY };
 })();

@@ -6,6 +6,11 @@
 <title>沙暴行动 · SANDSTORM v4.0</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <link rel="stylesheet" href="css/style.css">
+<style>
+  .arm-skins { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  @media (max-width: 960px) { .arm-skins { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .arm-skins { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+</style>
 </head>
 <body>
 <canvas id="game" aria-label="沙暴行动 3D 战场画面"></canvas>
@@ -108,7 +113,7 @@
         <h1 class="logo">沙暴行动</h1>
         <div id="accountBar" class="account-bar" aria-label="账号档案与云同步"></div>
       </div>
-      <div class="sub">SANDSTORM v4.0 · 5 张战术地图 · 21 款武器 · 9 款皮肤 · 7 大模式</div>
+      <div class="sub">SANDSTORM v4.0 · 5 张战术地图 · 21 款武器 · 12 款皮肤 · 7 大模式</div>
     </header>
     <div id="touchNotice" class="touch-notice hidden" role="note">
       <div class="touch-notice-copy">
@@ -154,6 +159,7 @@
     <div class="actions">
       <button type="button" id="btnStart" class="primary">开始游戏</button>
       <button type="button" id="btnArmory">军械库 / 皮肤</button>
+      <button type="button" id="btnGlbPreview">3D 资产工坊 / GLB 预览</button>
       <button type="button" id="btnNet">云端联机</button>
       <button type="button" id="btnSettings">设置</button>
       <button type="button" id="btnHelp">操作说明</button>
@@ -280,6 +286,8 @@
         <div class="arm-stage-foot">
           <div class="arm-stage-btns">
             <button type="button" id="btnArmInspect" class="mini">检视旋转</button>
+            <button type="button" id="btnArmToggleGLB" class="mini hidden" aria-pressed="true">GLB 高精模型：开</button>
+            <button type="button" id="btnArmPipeline" class="mini hidden">3D 管线对比页</button>
             <button type="button" id="btnArmSetKnife" class="mini hidden">设为默认近战刀</button>
           </div>
           <div class="arm-stats" id="armStats" aria-label="武器属性"></div>
@@ -362,6 +370,7 @@
 <div id="fatal" class="hidden" role="alert"></div>
 
 <script src="lib/three.min.js"></script>
+<script src="lib/GLTFLoader.js"></script>
 <script src="lib/CopyShader.js"></script>
 <script src="lib/LuminosityHighPassShader.js"></script>
 <script src="lib/FXAAShader.js"></script>
@@ -380,6 +389,7 @@
 <script src="js/map.js"></script>
 <script src="js/nav.js"></script>
 <script src="js/weapons.js"></script>
+<script src="js/gltf-models.js"></script>
 <script src="js/models.js"></script>
 <script src="js/effects.js"></script>
 <script src="js/ragdoll.js"></script>
