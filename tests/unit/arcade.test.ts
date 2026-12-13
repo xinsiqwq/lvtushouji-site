@@ -306,27 +306,33 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     const spoofedRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
       headers: userHeaders(userAuth),
-      body: JSON.stringify({ gameId: 'dino', playerName: '   <>  ', score: 100 }),
+      body: JSON.stringify({ gameId: 'dino', playerName: '   <>  ', score: 100, durationMs: 5000 }),
     });
     expect(spoofedRes.status).toBe(201);
     expect(((await spoofedRes.json()) as ArcadeSubmitResponse).entry.playerName).toBe('校验特勤');
 
     const invalidCases = [
-      { gameId: 'invalid', playerName: 'A', score: 100 },
-      { gameId: 'dino', playerName: 'A', score: 0 },
-      { gameId: 'dino', playerName: 'A', score: 1_000_000 },
-      { gameId: 'dino', playerName: 'A', score: 12.5 },
-      { gameId: 'snake', playerName: 'A', score: 50_001 },
-      { gameId: '2048', playerName: 'A', score: 2 },
-      { gameId: 'minesweeper', playerName: 'A', score: 999 },
-      { gameId: 'minesweeper', playerName: 'A', score: 3_600_001 },
-      { gameId: 'breakout', playerName: 'A', score: 500_001 },
+      { gameId: 'invalid', playerName: 'A', score: 100, durationMs: 5000 },
+      { gameId: 'dino', playerName: 'A', score: 0, durationMs: 5000 },
+      { gameId: 'dino', playerName: 'A', score: 1_000_000, durationMs: 5000 },
+      { gameId: 'dino', playerName: 'A', score: 12.5, durationMs: 5000 },
+      { gameId: 'dino', playerName: 'A', score: 100 }, // missing durationMs rejected
+      { gameId: 'dino', playerName: 'A', score: 100, durationMs: 0 }, // 0 durationMs rejected
+      { gameId: 'dino', playerName: 'A', score: 9000, durationMs: 200 }, // high score with <1s duration rejected
+      { gameId: 'snake', playerName: 'A', score: 50_001, durationMs: 5000 },
+      { gameId: '2048', playerName: 'A', score: 2, durationMs: 5000 },
+      { gameId: 'minesweeper', playerName: 'A', score: 999, durationMs: 999 },
+      { gameId: 'minesweeper', playerName: 'A', score: 3_600_001, durationMs: 3_600_001 },
+      { gameId: 'minesweeper', playerName: 'A', score: 14_320 }, // missing durationMs rejected on asc too
+      { gameId: 'minesweeper', playerName: 'A', score: 14_320, durationMs: 50_000 }, // inconsistent durationMs vs score
+      { gameId: 'breakout', playerName: 'A', score: 500_001, durationMs: 5000 },
       { gameId: 'tetris', playerName: 'A', score: 100, durationMs: -1 },
-      { gameId: 'tetris', playerName: 'A', score: 100, meta: { nested: { bad: true } } },
+      { gameId: 'tetris', playerName: 'A', score: 100, durationMs: 5000, meta: { nested: { bad: true } } },
       {
         gameId: 'tetris',
         playerName: 'A',
         score: 100,
+        durationMs: 5000,
         meta: {
           k1: 'x'.repeat(120),
           k2: 'x'.repeat(120),
@@ -408,7 +414,12 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
       const res = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
         method: 'POST',
         headers: userHeaders(rateUser),
-        body: JSON.stringify({ gameId: 'breakout', playerName: `R${i}`, score: 100 + i }),
+        body: JSON.stringify({
+          gameId: 'breakout',
+          playerName: `R${i}`,
+          score: 100 + i,
+          durationMs: 5000 + i * 100,
+        }),
       });
       expect(res.status).toBe(201);
     }
@@ -416,9 +427,90 @@ describe('Phase 3 Mars Arcade Leaderboard API (/api/arcade & /api/admin/arcade)'
     const blocked = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
       method: 'POST',
       headers: userHeaders(rateUser),
-      body: JSON.stringify({ gameId: 'breakout', playerName: 'Over', score: 500 }),
+      body: JSON.stringify({ gameId: 'breakout', playerName: 'Over', score: 500, durationMs: 8000 }),
     });
     expect(blocked.status).toBe(429);
+  });
+
+  it('S11-server: enforces readBoundedJson, keeps only one best score per (game_id, user_id), and recalculates arcade_user_bests on admin delete/reset', async () => {
+    const flooder = await registerArcadeUser('arcade_flood', '单榜刷屏王');
+    const rival = await registerArcadeUser('arcade_rival', '对手特勤');
+
+    // Oversized JSON payload rejected with 413
+    const hugeRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+      method: 'POST',
+      headers: userHeaders(flooder),
+      body: JSON.stringify({
+        gameId: 'dino',
+        score: 500,
+        durationMs: 10_000,
+        extra: 'x'.repeat(6000),
+      }),
+    });
+    expect(hugeRes.status).toBe(413);
+
+    // Submit 3 scores for the same user (500 -> 1200 -> 800): must keep ONLY 1 row (1200)
+    for (const [score, durationMs] of [
+      [500, 12_000],
+      [1200, 35_000],
+      [800, 20_000],
+    ] as const) {
+      const r = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+        method: 'POST',
+        headers: userHeaders(flooder),
+        body: JSON.stringify({ gameId: 'dino', score, durationMs }),
+      });
+      expect(r.status).toBe(201);
+    }
+    const rivalRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores`, {
+      method: 'POST',
+      headers: userHeaders(rival),
+      body: JSON.stringify({ gameId: 'dino', score: 900, durationMs: 25_000 }),
+    });
+    expect(rivalRes.status).toBe(201);
+
+    const boardRes = await SELF.fetch(`${ORIGIN}/api/arcade/scores?gameId=dino`);
+    const board = (await boardRes.json()) as ArcadeLeaderboardResponse;
+    expect(board.entries).toHaveLength(2);
+    expect(board.entries.map((e) => [e.userId, e.score])).toEqual([
+      [flooder.user.id, 1200],
+      [rival.user.id, 900],
+    ]);
+
+    // Admin DELETE removes flooder's entry AND removes/recomputes flooder's arcade_user_bests
+    const auth = await setupAdmin();
+    const flooderEntryId = board.entries[0]!.id;
+    const delRes = await SELF.fetch(`${ORIGIN}/api/admin/arcade/scores/${flooderEntryId}`, {
+      method: 'DELETE',
+      headers: adminHeaders(auth, false),
+    });
+    expect(delRes.status).toBe(200);
+
+    const flooderBestsRes = await SELF.fetch(`${ORIGIN}/api/arcade/bests`, {
+      headers: { cookie: flooder.cookies },
+    });
+    const flooderBests = (await flooderBestsRes.json()) as {
+      bests: Partial<Record<ArcadeGameId, { bestScore: number }>>;
+    };
+    expect(flooderBests.bests.dino).toBeUndefined();
+
+    // Rival still has their best until admin resets 'dino'
+    const rivalBestsBefore = (await (
+      await SELF.fetch(`${ORIGIN}/api/arcade/bests`, { headers: { cookie: rival.cookies } })
+    ).json()) as { bests: Partial<Record<ArcadeGameId, { bestScore: number }>> };
+    expect(rivalBestsBefore.bests.dino?.bestScore).toBe(900);
+
+    const resetDinoRes = await SELF.fetch(`${ORIGIN}/api/admin/arcade/scores/reset`, {
+      method: 'POST',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ gameId: 'dino' }),
+    });
+    expect(resetDinoRes.status).toBe(200);
+
+    const rivalBestsAfter = (await (
+      await SELF.fetch(`${ORIGIN}/api/arcade/bests`, { headers: { cookie: rival.cookies } })
+    ).json()) as { bests: Partial<Record<ArcadeGameId, { bestScore: number }>> };
+    expect(rivalBestsAfter.bests.dino).toBeUndefined();
   });
 
   it('protects admin moderation endpoints, exposes only 8-char visitorPrefix, supports delete/reset, and backs up arcade_scores', async () => {

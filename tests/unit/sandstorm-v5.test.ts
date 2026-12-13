@@ -434,6 +434,9 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
 
   beforeEach(async () => {
     await resetTestDatabase(env.DB);
+    await env.DB.prepare(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_sandstorm_parkour_user_map_track ON sandstorm_parkour_scores(user_id, map_id, track)',
+    ).run();
   });
 
   afterEach(async () => {
@@ -473,6 +476,9 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
     ]);
     resetSchemaReadyForTests();
     await applySchema(env.DB);
+    await env.DB.prepare(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_sandstorm_parkour_user_map_track ON sandstorm_parkour_scores(user_id, map_id, track)',
+    ).run();
 
     const [profCols, parkourCols] = await env.DB.batch([
       env.DB.prepare('PRAGMA table_info(sandstorm_profiles)'),
@@ -1144,5 +1150,73 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
     expect(meAfterRevoke.sandstormProfile?.settings.charm).toBe('none');
     expect(meAfterRevoke.sandstormProfile?.settings.skins).toEqual({ m4a4: 'mars_forge' });
     expect(meAfterRevoke.sandstormProfile?.settings.weaponCharms).toEqual({ m4a4: 'charm_karambit' });
+  });
+
+  it('B08: restricts parkour endpoints to orbital/iwanna and atomically keeps fastest score under concurrent UPSERT', async () => {
+    await env.DB.prepare(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_sandstorm_parkour_user_map_track ON sandstorm_parkour_scores(user_id, map_id, track)',
+    ).run();
+
+    const runner = await registerUser('b08_runner', '并发身法王');
+
+    // Non-parkour maps rejected on both GET and POST with 400
+    for (const nonParkourMap of ['dust', 'mars', 'biolab', 'citadel', 'skyline']) {
+      expect(
+        (await SELF.fetch(`${ORIGIN}/api/sandstorm/parkour?map=${nonParkourMap}&track=hardcore`))
+          .status,
+      ).toBe(400);
+      expect(
+        (
+          await SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
+            method: 'POST',
+            headers: authHeaders(runner),
+            body: JSON.stringify({ mapId: nonParkourMap, track: 'hardcore', timeMs: 45_000 }),
+          })
+        ).status,
+      ).toBe(400);
+    }
+
+    // Both valid parkour maps (orbital & iwanna) work; concurrent 65s & 67s submissions keep strictly 1 row at 65s
+    const [res67, res65] = await Promise.all([
+      SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
+        method: 'POST',
+        headers: authHeaders(runner),
+        body: JSON.stringify({
+          mapId: 'iwanna',
+          track: 'hardcore',
+          timeMs: 67_000,
+          checkpointsUsed: 3,
+          peakSpeed: 720,
+        }),
+      }),
+      SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
+        method: 'POST',
+        headers: authHeaders(runner),
+        body: JSON.stringify({
+          mapId: 'iwanna',
+          track: 'hardcore',
+          timeMs: 65_000,
+          checkpointsUsed: 1,
+          peakSpeed: 840,
+        }),
+      }),
+    ]);
+    expect(res67.status).toBe(201);
+    expect(res65.status).toBe(201);
+
+    const rows = await env.DB.prepare(
+      "SELECT time_ms FROM sandstorm_parkour_scores WHERE user_id = ? AND map_id = 'iwanna' AND track = 'hardcore'",
+    )
+      .bind(runner.user.id)
+      .all<{ time_ms: number }>();
+    expect(rows.results).toHaveLength(1);
+    expect(Number(rows.results[0]?.time_ms)).toBe(65_000);
+
+    const profRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/profile`, {
+      headers: { cookie: runner.cookies },
+    });
+    expect(profRes.status).toBe(200);
+    const prof = (await profRes.json()) as SandstormProfileResponse;
+    expect(prof.profile.parkourBestMs).toBe(65_000);
   });
 });

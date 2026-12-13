@@ -411,13 +411,70 @@ describe('Sandstorm Account Progression, Sync, Ranks/Medals, Online vs Solo Arch
     });
     expect(clampedRes.status).toBe(200);
     const clamped = ((await clampedRes.json()) as SandstormSyncResponse).profile;
-    expect(clamped.totalMatches).toBe(200);
-    expect(clamped.totalWins).toBe(200);
-    expect(clamped.totalKills).toBe(5000);
-    expect(clamped.totalHeadshots).toBe(5000);
-    expect(clamped.totalMvps).toBe(200);
+    expect(clamped.totalMatches).toBe(20);
+    expect(clamped.totalWins).toBe(20);
+    expect(clamped.totalKills).toBe(300);
+    expect(clamped.totalHeadshots).toBe(300);
+    expect(clamped.totalMvps).toBe(20);
+    expect(clamped.totalXp).toBeLessThanOrEqual(2000);
     expect(clamped.onlineMatches).toBe(0);
     expect(clamped.onlineRating).toBe(1000);
+
+    // Repeated sync with changing timestamps is bounded by daily budget (30 matches / 400 kills / 3000 XP)
+    const secondClampRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/sync`, {
+      method: 'POST',
+      headers: userHeaders(cheater),
+      body: JSON.stringify({
+        careerDelta: {
+          matches: 999,
+          wins: 999,
+          kills: 9999,
+          headshots: 9999,
+          mvps: 999,
+          updatedAt: '2026-12-03T01:00:00.000Z',
+        },
+      }),
+    });
+    expect(secondClampRes.status).toBe(200);
+    const secondClamped = ((await secondClampRes.json()) as SandstormSyncResponse).profile;
+    expect(secondClamped.totalMatches).toBe(30);
+    expect(secondClamped.totalKills).toBe(400);
+    expect(secondClamped.totalXp).toBeLessThanOrEqual(3000);
+
+    // Third call same day gets 0 additional careerDelta XP/kills/matches
+    const thirdClampRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/sync`, {
+      method: 'POST',
+      headers: userHeaders(cheater),
+      body: JSON.stringify({
+        careerDelta: {
+          matches: 10,
+          kills: 100,
+          updatedAt: '2026-12-03T02:00:00.000Z',
+        },
+      }),
+    });
+    expect(thirdClampRes.status).toBe(200);
+    const thirdClamped = ((await thirdClampRes.json()) as SandstormSyncResponse).profile;
+    expect(thirdClamped.totalMatches).toBe(30);
+    expect(thirdClamped.totalKills).toBe(400);
+    expect(thirdClamped.totalXp).toBe(secondClamped.totalXp);
+
+    // Rate limiting: rapid sync calls exceed 10/15min per user -> 429
+    const spammer = await registerSandstormUser('ss_sync_spam', '同步刷分测试');
+    for (let i = 0; i < 10; i += 1) {
+      const r = await SELF.fetch(`${ORIGIN}/api/sandstorm/sync`, {
+        method: 'POST',
+        headers: userHeaders(spammer),
+        body: JSON.stringify({ settings: { sens: 1 + i * 0.1 } }),
+      });
+      expect(r.status).toBe(200);
+    }
+    const rateLimitedRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/sync`, {
+      method: 'POST',
+      headers: userHeaders(spammer),
+      body: JSON.stringify({ settings: { sens: 2.5 } }),
+    });
+    expect(rateLimitedRes.status).toBe(429);
   });
 
   it('computes all 10 ranks and 12 medals accurately across XP and combat thresholds', () => {
@@ -758,5 +815,82 @@ describe('Sandstorm Account Progression, Sync, Ranks/Medals, Online vs Solo Arch
     ).json()) as SandstormMatchHistoryResponse;
     expect(charlieSoloMine.matches).toHaveLength(1);
     expect(charlieSoloMine.matches[0]?.mapId).toBe('ship');
+  });
+
+  it('S10-server: preserves admin exclusive cosmetics after match settlement and merges player weaponKills into career stats', async () => {
+    const boss = await registerSandstormUser('s10_admin_boss', '元帅站长');
+    await env.DB.prepare("UPDATE users SET role = 'admin' WHERE id = ?")
+      .bind(boss.user.id)
+      .run();
+
+    // Admin equips exclusive royal_aurora skin + charm_crown charm
+    const equipRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/profile`, {
+      method: 'PUT',
+      headers: userHeaders(boss),
+      body: JSON.stringify({
+        settings: {
+          charm: 'charm_crown',
+          skins: { ak47: 'royal_aurora', awp: 'magma' },
+          weaponCharms: { ak47: 'charm_crown' },
+        },
+      }),
+    });
+    expect(equipRes.status).toBe(200);
+
+    // Admin completes a solo match with weaponKills stats (including over-inflated count to verify capping to match kills)
+    const matchRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
+      method: 'POST',
+      headers: userHeaders(boss),
+      body: JSON.stringify({
+        source: 'solo',
+        mode: 'deathmatch',
+        mapId: 'dust',
+        winnerTeam: 'blue',
+        scoreRed: 10,
+        scoreBlue: 25,
+        mvpName: '元帅站长',
+        mvpKills: 15,
+        mvpDeaths: 4,
+        mvpHeadshots: 7,
+        durationMs: 110_000,
+        playerCount: 1,
+        botCount: 5,
+        players: [
+          {
+            id: 'h1',
+            name: '元帅站长',
+            team: 'blue',
+            isBot: false,
+            kills: 15,
+            deaths: 4,
+            assists: 2,
+            headshots: 7,
+            damage: 1600,
+            score: 340,
+            weaponKills: { ak47: 11, deagle: 10, invalid_gun: 99 },
+          },
+        ],
+      }),
+    });
+    expect(matchRes.status).toBe(201);
+    const matchJson = (await matchRes.json()) as { profile: SandstormProfile };
+    expect(matchJson.profile.isAdmin).toBe(true);
+    expect(matchJson.profile.settings.charm).toBe('charm_crown');
+    expect(matchJson.profile.settings.skins).toEqual({ ak47: 'royal_aurora', awp: 'magma' });
+    expect(matchJson.profile.settings.weaponCharms).toEqual({ ak47: 'charm_crown' });
+    expect(matchJson.profile.effectiveUnlocked?.skins).toContain('royal_aurora');
+    expect(matchJson.profile.effectiveUnlocked?.charms).toContain('charm_crown');
+    // weaponKills merged and capped so total <= match kills (11 + 4 = 15), invalid_gun ignored
+    expect(matchJson.profile.careerTotal.weapons).toEqual({ ak47: 11, deagle: 4 });
+
+    // Confirm persisted profile on fresh GET still retains admin cosmetics
+    const afterRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/profile`, {
+      headers: { cookie: boss.cookies },
+    });
+    expect(afterRes.status).toBe(200);
+    const afterProf = ((await afterRes.json()) as { profile: SandstormProfile }).profile;
+    expect(afterProf.settings.charm).toBe('charm_crown');
+    expect(afterProf.settings.skins).toEqual({ ak47: 'royal_aurora', awp: 'magma' });
+    expect(afterProf.careerTotal.weapons).toEqual({ ak47: 11, deagle: 4 });
   });
 });

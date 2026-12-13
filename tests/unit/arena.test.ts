@@ -1,9 +1,10 @@
-import { env, SELF } from 'cloudflare:test';
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { unzipSync } from 'fflate';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetTestDatabase } from './test-db';
 import { createSha256Hasher } from '../../src/client/features/toolkit/shared/streaming-hash';
 import { applySchema, resetSchemaReadyForTests } from '../../src/server/db/schema';
+import { recordSandstormMatchResults } from '../../src/server/routes/sandstorm';
 import type { AppBindings } from '../../src/server/types';
 import {
   ARENA_ROOM_CODE_ALPHABET,
@@ -163,6 +164,8 @@ class RawWsRecorder {
   readonly ws: WebSocket;
   readonly frames: string[] = [];
   closed = false;
+  closeCode: number | null = null;
+  closeReason = '';
   private waiters: Array<(frame: string) => void> = [];
   private closeWaiters: Array<() => void> = [];
 
@@ -176,8 +179,10 @@ class RawWsRecorder {
       this.waiters = [];
       for (const fn of pending) fn(evt.data);
     });
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (evt) => {
       this.closed = true;
+      this.closeCode = evt.code;
+      this.closeReason = evt.reason;
       const pending = this.closeWaiters;
       this.closeWaiters = [];
       for (const fn of pending) fn();
@@ -186,6 +191,10 @@ class RawWsRecorder {
 
   sendRaw(text: string): void {
     this.ws.send(text);
+  }
+
+  sendBinary(bytes: ArrayBuffer | Uint8Array): void {
+    this.ws.send(bytes);
   }
 
   async waitForFrame(predicate: (frame: string) => boolean, timeoutMs = 5000): Promise<string> {
@@ -832,7 +841,7 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       expect(sqlText).toContain('CREATE TABLE IF NOT EXISTS arena_matches');
       expect(sqlText).toContain('INSERT INTO arena_matches');
       expect(sqlText).toContain('e6b299e69ab4e7a59ee5b084'); // UTF-8 hex for '沙暴神射'
-      expect(sqlText).not.toContain('CREATE TABLE IF NOT EXISTS arena_lobbies');
+      expect(sqlText).not.toContain('INSERT INTO arena_lobbies');
 
       // 6. Single delete & bulk reset
       const delRes = await SELF.fetch(`${ORIGIN}/api/admin/arena/matches/${saved.match.id}`, {
@@ -1579,6 +1588,379 @@ describe('Phase 4 SANDSTORM Durable Object 64Hz Relay, Anti-Spoof & Admin Contro
       host.close();
       guest.close();
       spec.close();
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  });
+
+  it('S05: blocks non-creator host hijacking (1008 not_room_host), drops 200KB pending binary frames, deduplicates spectators, preserves empty-room idle alarm, cleans reconnect rate-limit key, bounds room JSON, and blocks banned users', async () => {
+    const creator = await registerArenaUser('s05_creator', '房主正主');
+    const hijacker = await registerArenaUser('s05_hijack', '抢房黑客');
+    const specUser = await registerArenaUser('s05_spec', '专职观战');
+    const guestUser = await registerArenaUser('s05_guest', '重连队友');
+
+    // 1. POST /api/arena/rooms enforces readBoundedJson (rejects oversized body with 413)
+    const hugeRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: userHeaders(creator),
+      body: JSON.stringify({ name: 'x'.repeat(10_000) }),
+    });
+    expect(hugeRes.status).toBe(413);
+
+    // 2. Create room as creator
+    const createRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: userHeaders(creator),
+      body: JSON.stringify({
+        name: 'S05防劫持房',
+        mode: 'elimination',
+        mapId: 'dust',
+        isPublic: true,
+        maxHumans: 4,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as ArenaCreateRoomResponse;
+    const roomStub = (env as unknown as AppBindings).ARENA_ROOM.getByName(`room:${created.code}`);
+
+    const initialAlarm = await runInDurableObject(roomStub, async (_instance, state) => {
+      return state.storage.getAlarm();
+    });
+    expect(initialAlarm).not.toBeNull();
+
+    // 3. Spectator joins EMPTY room (0 active humans) -> must NOT extend idle alarm to 30m expiresAt
+    const wsSpec1Res = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}&role=spec`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN, cookie: specUser.cookies },
+    });
+    expect(wsSpec1Res.status).toBe(101);
+    const spec1 = new RawWsRecorder(wsSpec1Res.webSocket!);
+
+    let spec2: RawWsRecorder | null = null;
+    let hijackWs: RawWsRecorder | null = null;
+    let creatorWs: RawWsRecorder | null = null;
+    let guestWs1: RawWsRecorder | null = null;
+    let guestWs2: RawWsRecorder | null = null;
+    try {
+      spec1.sendRaw(JSON.stringify({ t: 'hello', role: 'spec', name: '专职观战' }));
+      await spec1.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'));
+
+      const alarmAfterEmptySpec = await runInDurableObject(roomStub, async (_instance, state) => {
+        return state.storage.getAlarm();
+      });
+      expect(alarmAfterEmptySpec).toBe(initialAlarm);
+
+      // 4. Same user attempting a second spectator connection is rejected with duplicate_user (1008)
+      const wsSpec2Res = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}&role=spec`, {
+        headers: { upgrade: 'websocket', origin: ORIGIN, cookie: specUser.cookies },
+      });
+      expect(wsSpec2Res.status).toBe(101);
+      spec2 = new RawWsRecorder(wsSpec2Res.webSocket!);
+      spec2.sendRaw(JSON.stringify({ t: 'hello', role: 'spec', name: '专职观战2' }));
+      const specDupErr = await spec2.waitForFrame(
+        (f) => f.startsWith('0|') && f.includes('"code":"duplicate_user"'),
+      );
+      expect(specDupErr).toContain('duplicate_user');
+      await spec2.waitForClose();
+      expect(spec2.closeCode).toBe(1008);
+
+      // 5. Non-creator sends 200KB binary frame while pending (dropped safely), then attempts role:'host' BEFORE creator connects -> rejected 1008 not_room_host
+      const wsHijackRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
+        headers: { upgrade: 'websocket', origin: ORIGIN, cookie: hijacker.cookies },
+      });
+      expect(wsHijackRes.status).toBe(101);
+      hijackWs = new RawWsRecorder(wsHijackRes.webSocket!);
+      hijackWs.sendBinary(new Uint8Array(200 * 1024));
+      hijackWs.sendRaw(JSON.stringify({ t: 'hello', role: 'host', name: '抢房黑客' }));
+      const hijackErr = await hijackWs.waitForFrame(
+        (f) => f.startsWith('0|') && f.includes('"code":"not_room_host"'),
+      );
+      expect(hijackErr).toContain('not_room_host');
+      await hijackWs.waitForClose();
+      expect(hijackWs.closeCode).toBe(1008);
+
+      // 6. Legitimate creator connects as host and succeeds!
+      const wsCreatorRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
+        headers: { upgrade: 'websocket', origin: ORIGIN, cookie: creator.cookies },
+      });
+      expect(wsCreatorRes.status).toBe(101);
+      creatorWs = new RawWsRecorder(wsCreatorRes.webSocket!);
+      creatorWs.sendRaw(JSON.stringify({ t: 'hello', role: 'host', name: '房主正主' }));
+      const creatorWelcomeRaw = await creatorWs.waitForFrame(
+        (f) => f.startsWith('0|') && f.includes('"t":"welcome"'),
+      );
+      expect(JSON.parse(creatorWelcomeRaw.slice(2)).role).toBe('host');
+
+      // 7. Guest joins, disconnects, and reconnects with reconnectToken -> restores pid and cleans orphaned temporary rate-limit key
+      const wsGuest1Res = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
+        headers: { upgrade: 'websocket', origin: ORIGIN, cookie: guestUser.cookies },
+      });
+      expect(wsGuest1Res.status).toBe(101);
+      guestWs1 = new RawWsRecorder(wsGuest1Res.webSocket!);
+      guestWs1.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '重连队友' }));
+      const g1Welcome = JSON.parse(
+        (await guestWs1.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number; reconnectToken: string };
+      expect(typeof g1Welcome.reconnectToken).toBe('string');
+
+      guestWs1.close();
+      await creatorWs.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"leave"'));
+
+      const wsGuest2Res = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
+        headers: { upgrade: 'websocket', origin: ORIGIN, cookie: guestUser.cookies },
+      });
+      expect(wsGuest2Res.status).toBe(101);
+      guestWs2 = new RawWsRecorder(wsGuest2Res.webSocket!);
+      guestWs2.sendRaw(
+        JSON.stringify({
+          t: 'hello',
+          role: 'guest',
+          name: '重连队友',
+          reconnectToken: g1Welcome.reconnectToken,
+        }),
+      );
+      const g2Welcome = JSON.parse(
+        (await guestWs2.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number; rejoined: boolean };
+      expect(g2Welcome.id).toBe(g1Welcome.id);
+      expect(g2Welcome.rejoined).toBe(true);
+
+      const rateKeys = await runInDurableObject(roomStub, async (instance) => {
+        const map = (instance as unknown as { rateLimits: Map<string, unknown> }).rateLimits;
+        return [...map.keys()];
+      });
+      // Only active host/spec/restored pid keys may exist; no orphaned temp pid from reconnect!
+      expect(rateKeys.filter((k) => k.startsWith('ss:')).length).toBeLessThanOrEqual(3);
+
+      // 8. Ban enforcement: ban guestUser in D1 -> WS upgrade rejected (401/403), and banning active host disconnects on control frame
+      await env.DB.prepare("UPDATE users SET status = 'banned' WHERE id = ?")
+        .bind(guestUser.user.id)
+        .run();
+      const bannedUpgradeRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${created.code}`, {
+        headers: { upgrade: 'websocket', origin: ORIGIN, cookie: guestUser.cookies },
+      });
+      expect([401, 403]).toContain(bannedUpgradeRes.status);
+
+      await env.DB.prepare("UPDATE users SET status = 'banned' WHERE id = ?")
+        .bind(creator.user.id)
+        .run();
+      creatorWs.sendRaw('*|' + JSON.stringify({ t: 'start', opts: { mode: 'comp' } }));
+      const banFrame = await creatorWs.waitForFrame(
+        (f) => f.startsWith('0|') && f.includes('"code":"user_banned"'),
+      );
+      expect(banFrame).toContain('user_banned');
+      await creatorWs.waitForClose();
+      expect(creatorWs.closeCode).toBe(1008);
+    } finally {
+      spec1.close();
+      spec2?.close();
+      hijackWs?.close();
+      creatorWs?.close();
+      guestWs1?.close();
+      guestWs2?.close();
+      await new Promise((r) => setTimeout(r, 80));
+    }
+  });
+
+  it('R04: deduplicates match archival by stable matchId and guarantees atomic, idempotent settlement on partial-failure retries and concurrent calls', async () => {
+    const alice = await registerArenaUser('r04_alice', '幂等房主');
+    const bob = await registerArenaUser('r04_bob', '幂等队员');
+
+    const createRes = await SELF.fetch(`${ORIGIN}/api/arena/rooms`, {
+      method: 'POST',
+      headers: userHeaders(alice),
+      body: JSON.stringify({ name: 'R04幂等测试房', mode: 'elimination', mapId: 'mars' }),
+    });
+    expect(createRes.status).toBe(201);
+    const room = (await createRes.json()) as ArenaCreateRoomResponse;
+
+    const wsAliceRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${room.code}`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN, cookie: alice.cookies },
+    });
+    const wsBobRes = await SELF.fetch(`${ORIGIN}/api/arena/ws?room=${room.code}`, {
+      headers: { upgrade: 'websocket', origin: ORIGIN, cookie: bob.cookies },
+    });
+    const wsAlice = new RawWsRecorder(wsAliceRes.webSocket!);
+    const wsBob = new RawWsRecorder(wsBobRes.webSocket!);
+
+    try {
+      wsAlice.sendRaw(JSON.stringify({ t: 'hello', role: 'host', name: '幂等房主' }));
+      const aliceWelcome = JSON.parse(
+        (await wsAlice.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number; archiveToken: string };
+      wsBob.sendRaw(JSON.stringify({ t: 'hello', role: 'guest', name: '幂等队员' }));
+      const bobWelcome = JSON.parse(
+        (await wsBob.waitForFrame((f) => f.startsWith('0|') && f.includes('"t":"welcome"'))).slice(2),
+      ) as { id: number };
+      await wsAlice.waitForFrame((f) => f.includes('"t":"join"'));
+
+      const matchPayload = {
+        matchId: 'online_round_r04_001',
+        roomCode: room.code,
+        source: 'online' as const,
+        archiveToken: aliceWelcome.archiveToken,
+        mode: 'elimination' as const,
+        mapId: 'mars' as const,
+        winnerTeam: 'blue' as const,
+        scoreRed: 2,
+        scoreBlue: 6,
+        mvpName: '幂等房主',
+        mvpKills: 14,
+        mvpDeaths: 3,
+        mvpHeadshots: 6,
+        durationMs: 180_000,
+        playerCount: 2,
+        botCount: 0,
+        players: [
+          {
+            id: `pid_${aliceWelcome.id}`,
+            name: '幂等房主',
+            team: 'blue' as const,
+            isBot: false,
+            kills: 14,
+            deaths: 3,
+            assists: 2,
+            headshots: 6,
+            damage: 1500,
+            score: 320,
+            weaponKills: { ak47: 10, deagle: 4 },
+          },
+          {
+            id: `pid_${bobWelcome.id}`,
+            name: '幂等队员',
+            team: 'red' as const,
+            isBot: false,
+            kills: 5,
+            deaths: 10,
+            assists: 1,
+            headshots: 2,
+            damage: 600,
+            score: 110,
+            weaponKills: { awp: 5 },
+          },
+        ],
+      };
+
+      // 1. First archival succeeds (201)
+      const firstRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
+        method: 'POST',
+        headers: userHeaders(alice),
+        body: JSON.stringify(matchPayload),
+      });
+      expect(firstRes.status).toBe(201);
+      const firstJson = (await firstRes.json()) as {
+        match: { id: string };
+        profile: { totalXp: number; onlineRating: number; onlineMatches: number };
+      };
+      const firstXp = firstJson.profile.totalXp;
+      const firstRating = firstJson.profile.onlineRating;
+
+      // 2. Immediate retry with the SAME matchId is idempotent (200, deduplicated, zero double XP/rating)
+      const retryRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
+        method: 'POST',
+        headers: userHeaders(alice),
+        body: JSON.stringify(matchPayload),
+      });
+      expect(retryRes.status).toBe(200);
+      const retryJson = (await retryRes.json()) as {
+        match: { id: string };
+        profile: { totalXp: number; onlineRating: number; onlineMatches: number };
+        deduplicated?: boolean;
+      };
+      expect(retryJson.match.id).toBe(firstJson.match.id);
+      expect(retryJson.deduplicated).toBe(true);
+      expect(retryJson.profile.totalXp).toBe(firstXp);
+      expect(retryJson.profile.onlineRating).toBe(firstRating);
+      expect(retryJson.profile.onlineMatches).toBe(1);
+
+      const matchCountRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM arena_matches').first<{
+        cnt: number;
+      }>();
+      expect(Number(matchCountRow?.cnt)).toBe(1);
+
+      // 3. Simulate partial failure: roll back Bob's settlement while keeping Alice settled, then retry!
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM arena_match_participants WHERE match_id = ? AND user_id = ?').bind(
+          firstJson.match.id,
+          bob.user.id,
+        ),
+        env.DB.prepare('DELETE FROM sandstorm_profiles WHERE user_id = ?').bind(bob.user.id),
+      ]);
+
+      const healRes = await SELF.fetch(`${ORIGIN}/api/arena/matches`, {
+        method: 'POST',
+        headers: userHeaders(alice),
+        body: JSON.stringify(matchPayload),
+      });
+      expect(healRes.status).toBe(200);
+
+      // Alice was NOT double-credited, Bob WAS settled once, and still only 1 match row!
+      const [aliceProfRow, bobProfRow, totalMatchesAfterHeal] = await env.DB.batch([
+        env.DB.prepare('SELECT total_xp, online_matches, online_rating FROM sandstorm_profiles WHERE user_id = ?').bind(
+          alice.user.id,
+        ),
+        env.DB.prepare('SELECT total_xp, online_matches, online_kills FROM sandstorm_profiles WHERE user_id = ?').bind(
+          bob.user.id,
+        ),
+        env.DB.prepare('SELECT COUNT(*) AS cnt FROM arena_matches'),
+      ]);
+      const aliceProf = (aliceProfRow.results[0] as { total_xp: number; online_matches: number; online_rating: number });
+      const bobProf = (bobProfRow.results[0] as { total_xp: number; online_matches: number; online_kills: number });
+      expect(Number(aliceProf.total_xp)).toBe(firstXp);
+      expect(Number(aliceProf.online_matches)).toBe(1);
+      expect(Number(aliceProf.online_rating)).toBe(firstRating);
+      expect(Number(bobProf.online_matches)).toBe(1);
+      expect(Number(bobProf.online_kills)).toBe(5);
+      expect(Number((totalMatchesAfterHeal.results[0] as { cnt: number }).cnt)).toBe(1);
+
+      // 4. Direct concurrent settlement race with identical match id -> settled strictly once
+      const soloRecord = {
+        id: 'am_concurrent_race_01',
+        roomCode: 'SOLO01',
+        source: 'solo' as const,
+        mode: 'deathmatch' as const,
+        mapId: 'dust' as const,
+        winnerTeam: 'blue' as const,
+        scoreRed: 10,
+        scoreBlue: 20,
+        mvpName: '幂等队员',
+        mvpKills: 10,
+        mvpDeaths: 2,
+        mvpHeadshots: 4,
+        durationMs: 60_000,
+        playerCount: 1,
+        botCount: 2,
+        players: [
+          {
+            id: 'h1',
+            name: '幂等队员',
+            team: 'blue' as const,
+            isBot: false,
+            kills: 10,
+            deaths: 2,
+            assists: 1,
+            headshots: 4,
+            damage: 1000,
+            score: 200,
+            userId: bob.user.id,
+            verified: true,
+          },
+        ],
+        createdAt: new Date().toISOString(),
+      };
+      const [c1, c2] = await Promise.all([
+        recordSandstormMatchResults(env.DB, soloRecord, bob.user.id),
+        recordSandstormMatchResults(env.DB, soloRecord, bob.user.id),
+      ]);
+      expect(c1.settledParticipants + c2.settledParticipants).toBe(1);
+      const bobAfterRace = await env.DB.prepare(
+        'SELECT total_matches, total_kills FROM sandstorm_profiles WHERE user_id = ?',
+      )
+        .bind(bob.user.id)
+        .first<{ total_matches: number; total_kills: number }>();
+      expect(Number(bobAfterRace?.total_matches)).toBe(2);
+      expect(Number(bobAfterRace?.total_kills)).toBe(15);
+    } finally {
+      wsAlice.close();
+      wsBob.close();
       await new Promise((r) => setTimeout(r, 80));
     }
   });
