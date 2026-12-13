@@ -7,6 +7,7 @@ import { COST_LIMITS, MAX_PUT_BYTES } from '../middleware/cost-limits';
 import {
   countRateLimit,
   hmacHex,
+  readBoundedJson,
   requireCloudAdmin,
   timingSafeEqualText,
 } from '../middleware/security';
@@ -23,9 +24,17 @@ type VaultUploadRow = {
   sha256: string;
   total_chunks: number;
   received_chunks: string;
-  state: 'uploading' | 'completed' | 'aborted';
+  state: 'uploading' | 'completing' | 'completed' | 'aborted';
   created_at: string;
   updated_at: string;
+};
+
+type VaultUploadChunkRow = {
+  upload_id: string;
+  chunk_index: number;
+  byte_size: number;
+  sha256: string;
+  created_at: number;
 };
 
 type VaultFileRow = {
@@ -220,6 +229,95 @@ class VaultHttpError extends ApiError {
   }
 }
 
+const SAFE_MIME_RE =
+  /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+(?:\s*;\s*[a-zA-Z0-9!#$&^_.+-]+=(?:[a-zA-Z0-9!#$&^_.+-]+|"[^"\r\n\\]*"))*$/;
+
+function validateSafeMime(raw: unknown): string {
+  if (raw === undefined || raw === null || raw === '') {
+    return 'application/octet-stream';
+  }
+  const mimeStr = text(raw, '文件类型', 120, true);
+  if (!/^[\x20-\x7e]+$/.test(mimeStr) || !SAFE_MIME_RE.test(mimeStr)) {
+    throw new ApiError('文件 MIME 类型格式无效', 400);
+  }
+  return mimeStr;
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  const msg = String(err ?? '').toLowerCase();
+  return msg.includes('unique') || msg.includes('constraint failed');
+}
+
+async function listReceivedChunkIndices(
+  db: D1Database,
+  uploadId: string,
+  legacyReceivedJson?: string,
+): Promise<number[]> {
+  const rows = await db
+    .prepare('SELECT chunk_index FROM vault_upload_chunks WHERE upload_id=? ORDER BY chunk_index ASC')
+    .bind(uploadId)
+    .all<{ chunk_index: number }>();
+  const set = new Set<number>(rows.results.map((r) => Number(r.chunk_index)));
+  if (legacyReceivedJson) {
+    try {
+      const parsed = JSON.parse(legacyReceivedJson) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const n of parsed) {
+          if (typeof n === 'number' && Number.isInteger(n) && n >= 0) set.add(n);
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return [...set].sort((a, b) => a - b);
+}
+
+const VAULT_REDEEM_WINDOW_MS = 15 * 60_000;
+const VAULT_REDEEM_VISITOR_FAIL_LIMIT = 10;
+const VAULT_REDEEM_IP_FAIL_LIMIT = 12;
+
+async function isVaultRedeemBlocked(
+  db: D1Database,
+  visitorId: string,
+  address: string,
+): Promise<boolean> {
+  const cutoffMs = Date.now() - VAULT_REDEEM_WINDOW_MS;
+  const [vRes, iRes] = await db.batch([
+    db
+      .prepare('SELECT start, count FROM security_limits WHERE key=?')
+      .bind(`vault:redeem:visitor:${visitorId}`),
+    db.prepare('SELECT start, count FROM security_limits WHERE key=?').bind(`vault:redeem:ip:${address}`),
+  ]);
+  const vRow = (vRes?.results?.[0] as { start: number; count: number } | undefined) ?? null;
+  const iRow = (iRes?.results?.[0] as { start: number; count: number } | undefined) ?? null;
+  const vCount = vRow && Number(vRow.start) > cutoffMs ? Number(vRow.count) : 0;
+  const iCount = iRow && Number(iRow.start) > cutoffMs ? Number(iRow.count) : 0;
+  return vCount >= VAULT_REDEEM_VISITOR_FAIL_LIMIT || iCount >= VAULT_REDEEM_IP_FAIL_LIMIT;
+}
+
+async function recordVaultRedeemFailure(
+  env: Pick<AppBindings, 'DB'>,
+  visitorId: string,
+  address: string,
+): Promise<boolean> {
+  const exceeded = await Promise.all([
+    countRateLimit(
+      env,
+      `vault:redeem:visitor:${visitorId}`,
+      VAULT_REDEEM_WINDOW_MS,
+      VAULT_REDEEM_VISITOR_FAIL_LIMIT,
+    ),
+    countRateLimit(
+      env,
+      `vault:redeem:ip:${address}`,
+      VAULT_REDEEM_WINDOW_MS,
+      VAULT_REDEEM_IP_FAIL_LIMIT,
+    ),
+  ]);
+  return exceeded.some(Boolean);
+}
+
 vaultRoutes.post('/redeem', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
@@ -229,8 +327,13 @@ vaultRoutes.post('/redeem', async (c) => {
     throw new ApiError('提取请求必须使用 JSON', 400);
   }
 
-  const rawBody = await c.req.json().catch(() => null);
-  const body = object(rawBody);
+  const body = object(await readBoundedJson(c.req.raw, 8192));
+
+  // S07: Block if prior failed attempts already reached the window cap (never wiped by valid redeems)
+  if (await isVaultRedeemBlocked(costEnv.DB, ctx.visitorId, ctx.address)) {
+    throw new ApiError('提取尝试过于频繁，请稍后再试', 429);
+  }
+
   const rawCode = passcode(body.code);
   const normalized = rawCode.toLowerCase();
 
@@ -240,14 +343,6 @@ vaultRoutes.post('/redeem', async (c) => {
       throw new ApiError('请求标识无效', 400);
     }
     requestId = body.requestId.trim();
-  }
-
-  const limits = await Promise.all([
-    countRateLimit(costEnv, `vault:redeem:visitor:${ctx.visitorId}`, 15 * 60_000, 10),
-    countRateLimit(costEnv, `vault:redeem:ip:${ctx.address}`, 15 * 60_000, 12),
-  ]);
-  if (limits.some(Boolean)) {
-    throw new ApiError('提取尝试过于频繁，请稍后再试', 429);
   }
 
   const lookup = await hmacHex(costEnv.SESSION_SECRET, `vault-code:${normalized}`);
@@ -267,6 +362,10 @@ vaultRoutes.post('/redeem', async (c) => {
   }
 
   if (!matchedShare) {
+    const blocked = await recordVaultRedeemFailure(costEnv, ctx.visitorId, ctx.address);
+    if (blocked) {
+      throw new ApiError('提取尝试过于频繁，请稍后再试', 429);
+    }
     return c.json({ error: '提取口令无效或分享已失效' }, 401);
   }
 
@@ -274,8 +373,9 @@ vaultRoutes.post('/redeem', async (c) => {
     return c.json({ error: '该分享已被撤销', code: 'share_revoked' }, 403);
   }
 
-  const nowIso = new Date().toISOString();
-  if (Date.parse(matchedShare.expires_at) <= Date.now()) {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (Date.parse(matchedShare.expires_at) <= nowMs) {
     return c.json({ error: '该分享已过期', code: 'share_expired' }, 410);
   }
 
@@ -288,57 +388,25 @@ vaultRoutes.post('/redeem', async (c) => {
 
   const origin = new URL(c.req.url).origin;
 
-  if (requestId) {
-    const deterministicTicketId = (
-      await hmacHex(
-        costEnv.SESSION_SECRET,
-        `vault-ticket:${matchedShare.id}:${ctx.visitorId}:${requestId}`,
-      )
-    ).slice(0, 32);
-
-    const existingTicket = await costEnv.DB.prepare(
-      'SELECT * FROM vault_tickets WHERE id=? AND share_id=?',
-    )
-      .bind(deterministicTicketId, matchedShare.id)
-      .first<VaultTicketRow>();
-
-    if (
-      existingTicket &&
-      Date.parse(existingTicket.expires_at) > Date.now() &&
-      (!existingTicket.visitor_id || existingTicket.visitor_id === ctx.visitorId)
-    ) {
-      const remainingDownloads = Math.max(
-        0,
-        Number(matchedShare.max_downloads) - Number(matchedShare.downloads),
-      );
-      return c.json({
-        ticketId: existingTicket.id,
-        downloadUrl: `/api/vault/download/${existingTicket.id}`,
-        fileName: fileRow.name,
-        fileSize: Number(fileRow.size),
-        size: Number(fileRow.size),
-        fileMime: fileRow.mime,
-        mime: fileRow.mime,
-        note: matchedShare.note,
-        remainingDownloads,
-        expiresAt: matchedShare.expires_at,
-        shareUrl: `${origin}/vault`,
-      });
-    }
-  }
-
-  const updated = await costEnv.DB.prepare(
-    `UPDATE vault_shares
-     SET downloads = downloads + 1
-     WHERE id = ? AND revoked_at IS NULL AND expires_at > ? AND downloads < max_downloads
-     RETURNING downloads, max_downloads`,
-  )
-    .bind(matchedShare.id, nowIso)
-    .first<{ downloads: number; max_downloads: number }>();
-
-  if (!updated) {
-    return c.json({ error: '提取次数已用尽或分享已过期', code: 'ticket_exhausted' }, 403);
-  }
+  const buildRedeemPayload = (
+    ticketId: string,
+    ticketExpiresAt: string,
+    remainingDownloads: number,
+  ) => ({
+    ticketId,
+    downloadUrl: `/api/vault/download/${ticketId}`,
+    fileName: fileRow.name,
+    fileSize: Number(fileRow.size),
+    size: Number(fileRow.size),
+    fileMime: fileRow.mime,
+    mime: fileRow.mime,
+    note: matchedShare.note,
+    remainingDownloads,
+    expiresAt: ticketExpiresAt,
+    ticketExpiresAt,
+    shareExpiresAt: matchedShare.expires_at,
+    shareUrl: `${origin}/vault`,
+  });
 
   const ticketId = requestId
     ? (
@@ -349,40 +417,100 @@ vaultRoutes.post('/redeem', async (c) => {
       ).slice(0, 32)
     : `vt_${randomHex(16)}`;
 
+  const tryReturnExistingValidTicket = async (): Promise<Response | null> => {
+    if (!requestId) return null;
+    const [existingTicket, latestShare] = await Promise.all([
+      costEnv.DB.prepare('SELECT * FROM vault_tickets WHERE id=? AND share_id=?')
+        .bind(ticketId, matchedShare.id)
+        .first<VaultTicketRow>(),
+      costEnv.DB.prepare('SELECT downloads, max_downloads FROM vault_shares WHERE id=?')
+        .bind(matchedShare.id)
+        .first<{ downloads: number; max_downloads: number }>(),
+    ]);
+    if (
+      existingTicket &&
+      Date.parse(existingTicket.expires_at) > Date.now() &&
+      (!existingTicket.visitor_id || existingTicket.visitor_id === ctx.visitorId)
+    ) {
+      const downloads = Number(latestShare?.downloads ?? matchedShare.downloads);
+      const maxDownloads = Number(latestShare?.max_downloads ?? matchedShare.max_downloads);
+      const remainingDownloads = Math.max(0, maxDownloads - downloads);
+      return c.json(buildRedeemPayload(existingTicket.id, existingTicket.expires_at, remainingDownloads));
+    }
+    return null;
+  };
+
+  const fastExisting = await tryReturnExistingValidTicket();
+  if (fastExisting) return fastExisting;
+
   const ticketExpiresMs = Math.min(
     Date.parse(matchedShare.expires_at),
-    Date.now() + 24 * 3600_000,
+    nowMs + 24 * 3600_000,
   );
   const ticketExpiresAt = new Date(ticketExpiresMs).toISOString();
 
-  await costEnv.DB.batch([
-    costEnv.DB.prepare(
-      'INSERT OR REPLACE INTO vault_tickets (id, share_id, file_id, expires_at, visitor_id) VALUES (?, ?, ?, ?, ?)',
-    ).bind(ticketId, matchedShare.id, fileRow.id, ticketExpiresAt, ctx.visitorId),
-    costEnv.DB.prepare('DELETE FROM security_limits WHERE key=? OR key=?').bind(
-      `vault:redeem:visitor:${ctx.visitorId}`,
-      `vault:redeem:ip:${ctx.address}`,
-    ),
-  ]);
+  // B02 + S07: Atomically insert ticket + decrement share quota in ONE DB.batch transaction.
+  // - Concurrent duplicate requestId hits PRIMARY KEY conflict on vault_tickets BEFORE vault_shares updates.
+  // - Any write failure to vault_tickets rolls back the entire transaction so downloads never leaks.
+  // - Never deletes security_limits on success (S07).
+  let updated: { downloads: number; max_downloads: number } | undefined;
+  try {
+    const batchResults = await costEnv.DB.batch([
+      costEnv.DB.prepare('DELETE FROM vault_tickets WHERE id=? AND expires_at<=?').bind(
+        ticketId,
+        nowIso,
+      ),
+      costEnv.DB.prepare(
+        `INSERT INTO vault_tickets (id, share_id, file_id, expires_at, visitor_id)
+         SELECT ?, ?, ?, ?, ?
+         WHERE EXISTS (
+           SELECT 1 FROM vault_shares
+           WHERE id=? AND revoked_at IS NULL AND expires_at>? AND downloads<max_downloads
+         )`,
+      ).bind(
+        ticketId,
+        matchedShare.id,
+        fileRow.id,
+        ticketExpiresAt,
+        ctx.visitorId,
+        matchedShare.id,
+        nowIso,
+      ),
+      costEnv.DB.prepare(
+        `UPDATE vault_shares
+         SET downloads = downloads + 1
+         WHERE id = ?
+           AND revoked_at IS NULL
+           AND expires_at > ?
+           AND downloads < max_downloads
+           AND EXISTS (SELECT 1 FROM vault_tickets WHERE id=? AND share_id=? AND expires_at=?)
+         RETURNING downloads, max_downloads`,
+      ).bind(matchedShare.id, nowIso, ticketId, matchedShare.id, ticketExpiresAt),
+    ]);
+    updated = (batchResults[2]?.results?.[0] as
+      | { downloads: number; max_downloads: number }
+      | undefined);
+  } catch (err) {
+    if (requestId && isUniqueConstraintError(err)) {
+      const concurrentExisting = await tryReturnExistingValidTicket();
+      if (concurrentExisting) return concurrentExisting;
+    }
+    throw err;
+  }
+
+  if (!updated) {
+    // Handle concurrent requestId race on the very last available download quota
+    const concurrentExisting = await tryReturnExistingValidTicket();
+    if (concurrentExisting) return concurrentExisting;
+    return c.json({ error: '提取次数已用尽或分享已过期', code: 'ticket_exhausted' }, 403);
+  }
 
   const remainingDownloads = Math.max(
     0,
     Number(updated.max_downloads) - Number(updated.downloads),
   );
 
-  return c.json({
-    ticketId,
-    downloadUrl: `/api/vault/download/${ticketId}`,
-    fileName: fileRow.name,
-    fileSize: Number(fileRow.size),
-    size: Number(fileRow.size),
-    fileMime: fileRow.mime,
-    mime: fileRow.mime,
-    note: matchedShare.note,
-    remainingDownloads,
-    expiresAt: matchedShare.expires_at,
-    shareUrl: `${origin}/vault`,
-  });
+  return c.json(buildRedeemPayload(ticketId, ticketExpiresAt, remainingDownloads));
 });
 
 vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
@@ -655,11 +783,10 @@ vaultRoutes.get('/files/:id/download', async (c) => {
 vaultRoutes.post('/uploads/init', async (c) => {
   requireCloudAdmin(c.get('cloudCtx'));
   const costEnv = c.get('costEnv');
-  const body = object(await c.req.json().catch(() => null));
+  const body = object(await readBoundedJson(c.req.raw, 16384));
 
   const name = text(body.name, '文件名', 200, true);
-  const mime =
-    body.mime !== undefined ? text(body.mime, '文件类型', 120, true) : 'application/octet-stream';
+  const mime = validateSafeMime(body.mime);
   if (typeof body.size !== 'number' || !Number.isSafeInteger(body.size) || body.size < 1) {
     throw new ApiError('文件大小必须为正整数', 400);
   }
@@ -679,6 +806,12 @@ vaultRoutes.post('/uploads/init', async (c) => {
     throw new ApiError('分片总数必须为 1～4096 的整数', 400);
   }
   const totalChunks = body.totalChunks;
+  if (size < totalChunks) {
+    throw new ApiError('分片总数不能大于文件字节数', 400);
+  }
+  if (size > totalChunks * MAX_PUT_BYTES) {
+    throw new ApiError('文件大小超出分片总容量上限', 400);
+  }
 
   // Resumable upload: reuse recent incomplete session matching exact file fingerprint
   const resumeCutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
@@ -691,7 +824,11 @@ vaultRoutes.post('/uploads/init', async (c) => {
     .first<VaultUploadRow>();
 
   if (existingUpload) {
-    const receivedChunks = JSON.parse(existingUpload.received_chunks || '[]') as number[];
+    const receivedChunks = await listReceivedChunkIndices(
+      costEnv.DB,
+      existingUpload.id,
+      existingUpload.received_chunks,
+    );
     return c.json(
       {
         uploadId: existingUpload.id,
@@ -761,26 +898,60 @@ vaultRoutes.put('/uploads/:uploadId/chunk', async (c) => {
   }
 
   const bytes = await readBoundedBytes(c.req.raw, MAX_PUT_BYTES);
+  if (bytes.byteLength <= 0) {
+    throw new ApiError('分片内容不能为空（0 字节）', 400);
+  }
+
+  const chunkSha256 = hex(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes)));
+  const declaredChunkSha = (c.req.header('x-chunk-sha256') || '').trim().toLowerCase();
+  if (declaredChunkSha) {
+    if (!/^[a-f0-9]{64}$/.test(declaredChunkSha) || declaredChunkSha !== chunkSha256) {
+      throw new ApiError('分片 SHA-256 校验值不匹配', 400);
+    }
+  }
+
   const partKey = `vault/${upload.file_id}/part-${chunkIndex}`;
 
   await costEnv.MEDIA.put(partKey, bytes, {
     httpMetadata: { contentType: 'application/octet-stream' },
   });
 
-  const existing = JSON.parse(upload.received_chunks || '[]') as number[];
-  const nextSet = new Set<number>(existing);
-  nextSet.add(chunkIndex);
-  const receivedChunks = [...nextSet].sort((a, b) => a - b);
+  // B06 / B07 / R01: Record server-measured chunk size & sha256 in vault_upload_chunks
+  // (composite PK eliminates concurrent JSON lost updates) gated on state='uploading'.
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const [touchRes] = await costEnv.DB.batch([
+    costEnv.DB.prepare(
+      "UPDATE vault_uploads SET updated_at=? WHERE id=? AND state='uploading'",
+    ).bind(nowIso, uploadId),
+    costEnv.DB.prepare(
+      `INSERT INTO vault_upload_chunks (upload_id, chunk_index, byte_size, sha256, created_at)
+       SELECT ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM vault_uploads WHERE id=? AND state='uploading')
+       ON CONFLICT(upload_id, chunk_index) DO UPDATE SET
+         byte_size = excluded.byte_size,
+         sha256 = excluded.sha256,
+         created_at = excluded.created_at`,
+    ).bind(uploadId, chunkIndex, bytes.byteLength, chunkSha256, nowMs, uploadId),
+  ]);
 
-  await costEnv.DB.prepare(
-    "UPDATE vault_uploads SET received_chunks=?, updated_at=? WHERE id=? AND state='uploading'",
-  )
-    .bind(JSON.stringify(receivedChunks), new Date().toISOString(), uploadId)
-    .run();
+  if ((touchRes?.meta?.changes ?? 0) === 0) {
+    const latest = await costEnv.DB.prepare('SELECT state FROM vault_uploads WHERE id=?')
+      .bind(uploadId)
+      .first<{ state: string }>();
+    if (latest?.state === 'aborted') {
+      await costEnv.MEDIA.delete(partKey).catch(() => {});
+    }
+    throw new ApiError('上传会话已结束或已取消', 409);
+  }
+
+  const receivedChunks = await listReceivedChunkIndices(costEnv.DB, uploadId);
 
   return c.json({
     uploadId,
     chunkIndex,
+    byteSize: bytes.byteLength,
+    sha256: chunkSha256,
     receivedChunks,
   });
 });
@@ -800,45 +971,65 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
     throw new ApiError('上传会话已结束或已取消', 409);
   }
 
-  const received = new Set<number>(JSON.parse(upload.received_chunks || '[]') as number[]);
   const totalChunks = Number(upload.total_chunks);
+  const chunkRowsRes = await costEnv.DB.prepare(
+    'SELECT upload_id, chunk_index, byte_size, sha256, created_at FROM vault_upload_chunks WHERE upload_id=? ORDER BY chunk_index ASC',
+  )
+    .bind(uploadId)
+    .all<VaultUploadChunkRow>();
+
+  const chunkMap = new Map<number, VaultUploadChunkRow>();
+  for (const row of chunkRowsRes.results) {
+    chunkMap.set(Number(row.chunk_index), row);
+  }
+
+  const partSizes: number[] = [];
+  let measuredTotalBytes = 0;
   for (let i = 0; i < totalChunks; i += 1) {
-    if (!received.has(i)) {
+    const receipt = chunkMap.get(i);
+    if (!receipt) {
       throw new ApiError(`缺少第 ${i + 1} 个分片，请重试上传缺失分片`, 400);
     }
-  }
-
-  // Persist exact chunk sizes into D1 so multi-chunk Range downloads need zero R2 HEAD calls
-  const rawCompleteBody = (await c.req.json().catch(() => null)) as { partSizes?: unknown } | null;
-  let partSizes: number[] = [];
-  if (totalChunks === 1) {
-    partSizes = [Number(upload.size)];
-  } else if (
-    rawCompleteBody &&
-    Array.isArray(rawCompleteBody.partSizes) &&
-    rawCompleteBody.partSizes.length === totalChunks &&
-    rawCompleteBody.partSizes.every((n) => typeof n === 'number' && Number.isInteger(n) && n > 0) &&
-    rawCompleteBody.partSizes.reduce((s, n) => s + n, 0) === Number(upload.size)
-  ) {
-    partSizes = rawCompleteBody.partSizes as number[];
-  } else if (totalChunks <= 40) {
-    const heads = await Promise.all(
-      Array.from({ length: totalChunks }, (_, i) =>
-        costEnv.MEDIA.head(`vault/${upload.file_id}/part-${i}`),
-      ),
-    );
-    if (heads.every((h) => h && h.size > 0)) {
-      partSizes = heads.map((h) => h!.size);
+    const byteSize = Number(receipt.byte_size);
+    if (!Number.isInteger(byteSize) || byteSize <= 0) {
+      throw new ApiError(`第 ${i + 1} 个分片大小无效`, 400);
     }
+    partSizes.push(byteSize);
+    measuredTotalBytes += byteSize;
   }
 
+  // B06: Server-measured total bytes MUST match declared upload.size
+  const declaredSize = Number(upload.size);
+  if (measuredTotalBytes !== declaredSize) {
+    throw new ApiError(
+      `实际上传总字节数 (${measuredTotalBytes}) 与声明文件大小 (${declaredSize}) 不一致`,
+      400,
+    );
+  }
+
+  // B06: For single-chunk uploads, server-measured chunk SHA-256 IS the full-file SHA-256
+  const singleChunkSha = totalChunks === 1 ? chunkMap.get(0)?.sha256 || '' : '';
+  if (totalChunks === 1 && singleChunkSha && singleChunkSha !== upload.sha256) {
+    throw new ApiError('文件 SHA-256 校验值与上传内容不匹配', 400);
+  }
+
+  // R01: Atomically claim exclusive transition uploading -> completing (defeats concurrent abort/complete)
   const now = new Date().toISOString();
+  const claimRes = await costEnv.DB.prepare(
+    "UPDATE vault_uploads SET state='completing', updated_at=? WHERE id=? AND state='uploading'",
+  )
+    .bind(now, uploadId)
+    .run();
+  if ((claimRes.meta.changes ?? 0) === 0) {
+    throw new ApiError('上传会话已完成或已取消', 409);
+  }
+
   const r2Key = `vault/${upload.file_id}/part-0`;
   const fileRecord: VaultFileRecord = {
     id: upload.file_id,
     name: upload.name,
     mime: upload.mime,
-    size: Number(upload.size),
+    size: measuredTotalBytes,
     sha256: upload.sha256,
     r2Key,
     chunkCount: totalChunks,
@@ -846,28 +1037,50 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
     createdAt: now,
   };
 
-  await costEnv.DB.batch([
-    costEnv.DB.prepare(
-      `INSERT INTO vault_files (id, name, mime, size, sha256, r2_key, chunk_count, visibility, created_at, part_sizes_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'private', ?, ?)`,
-    ).bind(
-      fileRecord.id,
-      fileRecord.name,
-      fileRecord.mime,
-      fileRecord.size,
-      fileRecord.sha256,
-      fileRecord.r2Key,
-      fileRecord.chunkCount,
-      fileRecord.createdAt,
-      JSON.stringify(partSizes),
-    ),
-    costEnv.DB.prepare("UPDATE vault_uploads SET state='completed', updated_at=? WHERE id=?").bind(
-      now,
-      uploadId,
-    ),
-  ]);
+  try {
+    await costEnv.DB.batch([
+      costEnv.DB.prepare(
+        `INSERT INTO vault_files (id, name, mime, size, sha256, r2_key, chunk_count, visibility, created_at, part_sizes_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'private', ?, ?)`,
+      ).bind(
+        fileRecord.id,
+        fileRecord.name,
+        fileRecord.mime,
+        fileRecord.size,
+        fileRecord.sha256,
+        fileRecord.r2Key,
+        fileRecord.chunkCount,
+        fileRecord.createdAt,
+        JSON.stringify(partSizes),
+      ),
+      costEnv.DB.prepare(
+        "UPDATE vault_uploads SET state='completed', received_chunks=?, updated_at=? WHERE id=? AND state='completing'",
+      ).bind(
+        JSON.stringify(Array.from({ length: totalChunks }, (_, idx) => idx)),
+        now,
+        uploadId,
+      ),
+      costEnv.DB.prepare('DELETE FROM vault_upload_chunks WHERE upload_id=?').bind(uploadId),
+    ]);
+  } catch (err) {
+    await costEnv.DB.prepare(
+      "UPDATE vault_uploads SET state='uploading', updated_at=? WHERE id=? AND state='completing'",
+    )
+      .bind(new Date().toISOString(), uploadId)
+      .run()
+      .catch(() => {});
+    throw err;
+  }
 
-  return c.json({ file: fileRecord, fileId: fileRecord.id }, 200);
+  return c.json(
+    {
+      file: fileRecord,
+      fileId: fileRecord.id,
+      checksumVerified: totalChunks === 1,
+      checksumSource: totalChunks === 1 ? 'server' : 'client',
+    },
+    200,
+  );
 });
 
 vaultRoutes.delete('/uploads/:uploadId', async (c) => {
@@ -882,21 +1095,38 @@ vaultRoutes.delete('/uploads/:uploadId', async (c) => {
     throw new ApiError('上传会话不存在', 404);
   }
 
-  if (upload.state === 'uploading') {
-    await costEnv.DB.prepare(
-      "UPDATE vault_uploads SET state='aborted', updated_at=? WHERE id=?",
-    )
-      .bind(new Date().toISOString(), uploadId)
-      .run();
+  // R01: Atomically claim abort ONLY while state='uploading' so abort NEVER deletes parts of a completed file
+  const abortRes = await costEnv.DB.prepare(
+    "UPDATE vault_uploads SET state='aborted', updated_at=? WHERE id=? AND state='uploading'",
+  )
+    .bind(new Date().toISOString(), uploadId)
+    .run();
 
-    const received = JSON.parse(upload.received_chunks || '[]') as number[];
+  if ((abortRes.meta.changes ?? 0) > 0) {
+    const received = await listReceivedChunkIndices(
+      costEnv.DB,
+      uploadId,
+      upload.received_chunks,
+    );
     if (received.length > 0) {
       const keys = received.map((idx) => `vault/${upload.file_id}/part-${idx}`);
       await costEnv.MEDIA.delete(keys).catch(() => {});
     }
+    await costEnv.DB.prepare('DELETE FROM vault_upload_chunks WHERE upload_id=?')
+      .bind(uploadId)
+      .run()
+      .catch(() => {});
+    return c.json({ ok: true, uploadId, aborted: true });
   }
 
-  return c.json({ ok: true, uploadId });
+  const latest = await costEnv.DB.prepare('SELECT state FROM vault_uploads WHERE id=?')
+    .bind(uploadId)
+    .first<{ state: string }>();
+  if (latest?.state === 'completed' || latest?.state === 'completing') {
+    throw new ApiError('上传会话已完成，无法取消', 409);
+  }
+
+  return c.json({ ok: true, uploadId, aborted: false });
 });
 
 vaultRoutes.get('/shares', async (c) => {
@@ -973,38 +1203,76 @@ vaultRoutes.post('/shares', async (c) => {
     expiresAt = new Date(Date.now() + Math.round(expiresIn * 1000)).toISOString();
   }
 
-  const rawCode =
-    body.passcode !== undefined && body.passcode !== null && String(body.passcode).trim() !== ''
-      ? passcode(body.passcode)
-      : generatePasscode();
-  const normalizedCode = rawCode.toLowerCase();
-
+  const hasCustomPasscode =
+    body.passcode !== undefined && body.passcode !== null && String(body.passcode).trim() !== '';
   const note = body.note !== undefined ? text(body.note, '附言', 200, false) : '';
-
-  const salt = randomHex(16);
-  const passcodeLookup = await hmacHex(costEnv.SESSION_SECRET, `vault-code:${normalizedCode}`);
-  const passcodeHash = await derivePasscodeDigest(normalizedCode, salt, costEnv.SESSION_SECRET);
 
   const shareId = `vs_${randomHex(12)}`;
   const createdAt = new Date().toISOString();
+  const maxAttempts = hasCustomPasscode ? 1 : 12;
+  let issuedPasscode = '';
 
-  await costEnv.DB.batch([
-    costEnv.DB.prepare(
-      `INSERT INTO vault_shares (id, file_id, passcode_hash, passcode_salt, passcode_lookup, note, max_downloads, downloads, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-    ).bind(
-      shareId,
-      fileId,
-      passcodeHash,
-      salt,
-      passcodeLookup,
-      note,
-      maxDownloads,
-      expiresAt,
-      createdAt,
-    ),
-    costEnv.DB.prepare("UPDATE vault_files SET visibility='shared' WHERE id=?").bind(fileId),
-  ]);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const rawCode = hasCustomPasscode ? passcode(body.passcode) : generatePasscode();
+    const normalizedCode = rawCode.toLowerCase();
+    const passcodeLookup = await hmacHex(costEnv.SESSION_SECRET, `vault-code:${normalizedCode}`);
+
+    // Fast pre-check before PBKDF2 to save CPU on obvious collisions
+    const existingLookup = await costEnv.DB.prepare(
+      'SELECT id FROM vault_shares WHERE passcode_lookup=? LIMIT 1',
+    )
+      .bind(passcodeLookup)
+      .first<{ id: string }>();
+    if (existingLookup) {
+      if (hasCustomPasscode) {
+        throw new ApiError(
+          '该提取口令已被占用（不区分大小写，含已撤销或已过期口令），请更换其他 6 位口令',
+          409,
+        );
+      }
+      continue;
+    }
+
+    const salt = randomHex(16);
+    const passcodeHash = await derivePasscodeDigest(normalizedCode, salt, costEnv.SESSION_SECRET);
+
+    try {
+      await costEnv.DB.batch([
+        costEnv.DB.prepare(
+          `INSERT INTO vault_shares (id, file_id, passcode_hash, passcode_salt, passcode_lookup, note, max_downloads, downloads, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        ).bind(
+          shareId,
+          fileId,
+          passcodeHash,
+          salt,
+          passcodeLookup,
+          note,
+          maxDownloads,
+          expiresAt,
+          createdAt,
+        ),
+        costEnv.DB.prepare("UPDATE vault_files SET visibility='shared' WHERE id=?").bind(fileId),
+      ]);
+      issuedPasscode = rawCode;
+      break;
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        if (hasCustomPasscode) {
+          throw new ApiError(
+            '该提取口令已被占用（不区分大小写，含已撤销或已过期口令），请更换其他 6 位口令',
+            409,
+          );
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!issuedPasscode) {
+    throw new ApiError('自动生成提取口令冲突，请稍后重试', 503);
+  }
 
   const summary: VaultShareSummary = {
     id: shareId,
@@ -1020,7 +1288,7 @@ vaultRoutes.post('/shares', async (c) => {
     revokedAt: null,
   };
 
-  return c.json({ share: summary, passcode: rawCode }, 201);
+  return c.json({ share: summary, passcode: issuedPasscode }, 201);
 });
 
 vaultRoutes.post('/shares/:id/revoke', async (c) => {

@@ -1,6 +1,7 @@
 import type { Journey } from '../../shared/types';
 
-export const CURRENT_SCHEMA_VERSION = '9';
+export const CURRENT_SCHEMA_VERSION = '10';
+export const LATEST_MIGRATION_NAME = '0010_v51_hardening.sql';
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL)',
@@ -12,6 +13,9 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS admin_trash (key TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('journey', 'media', 'vault_file')), record_id TEXT NOT NULL, removed_at TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(kind, record_id))",
   "CREATE TABLE IF NOT EXISTS vault_files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, r2_key TEXT NOT NULL, chunk_count INTEGER NOT NULL DEFAULT 1, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared')), created_at TEXT NOT NULL, part_sizes_json TEXT NOT NULL DEFAULT '[]')",
   "CREATE TABLE IF NOT EXISTS vault_uploads (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, total_chunks INTEGER NOT NULL, received_chunks TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'uploading', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_vault_uploads_state_updated ON vault_uploads(state, updated_at)',
+  "CREATE TABLE IF NOT EXISTS vault_upload_chunks (upload_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, byte_size INTEGER NOT NULL, sha256 TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (upload_id, chunk_index))",
+  'CREATE INDEX IF NOT EXISTS idx_vault_upload_chunks_upload ON vault_upload_chunks(upload_id)',
   "CREATE TABLE IF NOT EXISTS vault_shares (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, passcode_hash TEXT NOT NULL, passcode_salt TEXT NOT NULL, passcode_lookup TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', max_downloads INTEGER NOT NULL, downloads INTEGER NOT NULL DEFAULT 0, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT, prior_expires_at TEXT)",
   'CREATE INDEX IF NOT EXISTS vault_shares_lookup ON vault_shares(passcode_lookup)',
   'CREATE INDEX IF NOT EXISTS vault_shares_file ON vault_shares(file_id)',
@@ -20,12 +24,15 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS vault_tickets_expires ON vault_tickets(expires_at)',
   'CREATE TABLE IF NOT EXISTS security_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS security_sessions (id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, visitor_id TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires_at INTEGER NOT NULL, address TEXT NOT NULL, device TEXT NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS idx_security_sessions_expires ON security_sessions(expires_at, last_seen)',
   'CREATE TABLE IF NOT EXISTS security_visitors (id TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, address TEXT NOT NULL, address_source TEXT NOT NULL, device TEXT NOT NULL, authenticated INTEGER NOT NULL, client_info TEXT)',
+  'CREATE INDEX IF NOT EXISTS idx_security_visitors_last_seen ON security_visitors(last_seen)',
   'CREATE TABLE IF NOT EXISTS security_events (id TEXT PRIMARY KEY, at INTEGER NOT NULL, visitor_id TEXT NOT NULL, status INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)',
   'CREATE INDEX IF NOT EXISTS security_events_time ON security_events(at)',
   'CREATE INDEX IF NOT EXISTS security_events_visitor ON security_events(visitor_id, at)',
   'CREATE TABLE IF NOT EXISTS security_blocks (id TEXT PRIMARY KEY, type TEXT NOT NULL, value TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(type, value))',
   'CREATE TABLE IF NOT EXISTS security_limits (key TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS idx_security_limits_start ON security_limits(start)',
   'CREATE TABLE IF NOT EXISTS usage_limits (key TEXT PRIMARY KEY, value INTEGER NOT NULL CHECK(value >= 0))',
   'CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, data TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS clipboard_drops (code TEXT PRIMARY KEY, content TEXT NOT NULL, destroy_hash TEXT NOT NULL, burn_after_read INTEGER NOT NULL DEFAULT 0, views INTEGER NOT NULL DEFAULT 0, max_views INTEGER NOT NULL DEFAULT 10, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT \'\')',
@@ -41,6 +48,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS users_created_at ON users(created_at DESC)',
   "CREATE TABLE IF NOT EXISTS user_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, visitor_id TEXT NOT NULL, auth_method TEXT NOT NULL DEFAULT 'password', address TEXT NOT NULL, device TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
   'CREATE INDEX IF NOT EXISTS user_sessions_user ON user_sessions(user_id)',
+  'CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at, last_seen)',
   "CREATE TABLE IF NOT EXISTS user_passkeys (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, public_key TEXT NOT NULL, credential_type TEXT NOT NULL DEFAULT 'public-key', device_type TEXT NOT NULL DEFAULT 'singleDevice', backed_up INTEGER NOT NULL DEFAULT 0, aaguid TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '通行密钥', transports_json TEXT NOT NULL DEFAULT '[]', counter INTEGER NOT NULL DEFAULT 0, registered_at INTEGER NOT NULL, last_used_at INTEGER)",
   'CREATE INDEX IF NOT EXISTS user_passkeys_user ON user_passkeys(user_id)',
   "CREATE TABLE IF NOT EXISTS auth_challenges (id TEXT PRIMARY KEY, kind TEXT NOT NULL, challenge TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '', visitor_id TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', expires_at INTEGER NOT NULL, consumed_at INTEGER)",
@@ -64,9 +72,20 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS journey_comments_journey ON journey_comments(journey_id, status, created_at DESC)',
 ];
 
-const POST_MIGRATION_STATEMENTS: readonly string[] = [
+export const POST_MIGRATION_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS arena_matches_user ON arena_matches(user_id)',
   'CREATE INDEX IF NOT EXISTS clipboard_drops_user ON clipboard_drops(user_id)',
+];
+
+export const UNIQUE_HARDENING_INDEX_STATEMENTS: readonly string[] = [
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_shares_passcode_lookup_unique ON vault_shares(passcode_lookup)',
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_sandstorm_parkour_user_map_track ON sandstorm_parkour_scores(user_id, map_id, track)',
+];
+
+export const FULL_DDL_STATEMENTS: readonly string[] = [
+  ...SCHEMA_STATEMENTS,
+  ...POST_MIGRATION_STATEMENTS,
+  ...UNIQUE_HARDENING_INDEX_STATEMENTS,
 ];
 
 const COLUMN_MIGRATIONS: ReadonlyArray<{
@@ -181,9 +200,50 @@ export async function applySchema(db: D1Database): Promise<void> {
     }
   }
 
-  // Create indexes on migrated columns and backfill journey_media idempotently
+  // Deduplicate historical conflicts before creating V5.1 unique indexes,
+  // create post-migration indexes, backfill journey_media & legacy Minesweeper split idempotently
   await db.batch([
+    db.prepare(
+      `UPDATE vault_shares
+       SET passcode_lookup = passcode_lookup || ':dup:' || id
+       WHERE EXISTS (
+         SELECT 1
+         FROM vault_shares AS winner
+         WHERE winner.passcode_lookup = vault_shares.passcode_lookup
+           AND (
+             (winner.revoked_at IS NULL AND vault_shares.revoked_at IS NOT NULL)
+             OR (
+               (winner.revoked_at IS NULL) = (vault_shares.revoked_at IS NULL)
+               AND (
+                 winner.created_at > vault_shares.created_at
+                 OR (winner.created_at = vault_shares.created_at AND winner.rowid > vault_shares.rowid)
+               )
+             )
+           )
+       )`,
+    ),
+    db.prepare(
+      `DELETE FROM sandstorm_parkour_scores
+       WHERE EXISTS (
+         SELECT 1
+         FROM sandstorm_parkour_scores AS better
+         WHERE better.user_id = sandstorm_parkour_scores.user_id
+           AND better.map_id = sandstorm_parkour_scores.map_id
+           AND better.track = sandstorm_parkour_scores.track
+           AND (
+             better.time_ms < sandstorm_parkour_scores.time_ms
+             OR (
+               better.time_ms = sandstorm_parkour_scores.time_ms
+               AND (
+                 better.created_at < sandstorm_parkour_scores.created_at
+                 OR (better.created_at = sandstorm_parkour_scores.created_at AND better.rowid < sandstorm_parkour_scores.rowid)
+               )
+             )
+           )
+       )`,
+    ),
     ...POST_MIGRATION_STATEMENTS.map((sql) => db.prepare(sql)),
+    ...UNIQUE_HARDENING_INDEX_STATEMENTS.map((sql) => db.prepare(sql)),
     db.prepare(
       `INSERT OR IGNORE INTO journey_media (media_id, journey_id)
        SELECT json_extract(j.data, '$.coverId'), j.id
@@ -198,6 +258,15 @@ export async function applySchema(db: D1Database): Promise<void> {
             json_each(j.data, '$.stops') s,
             json_each(s.value, '$.mediaIds') m
        WHERE m.value IS NOT NULL AND m.value != ''`,
+    ),
+    db.prepare(
+      `UPDATE arcade_scores
+       SET game_id = CASE
+         WHEN json_extract(meta_json, '$.difficulty') = 'expert' THEN 'minesweeper-expert'
+         WHEN json_extract(meta_json, '$.difficulty') = 'intermediate' THEN 'minesweeper-intermediate'
+         ELSE 'minesweeper-beginner'
+       END
+       WHERE game_id = 'minesweeper'`,
     ),
     db
       .prepare(
@@ -221,6 +290,18 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     }
   } catch {
     /* Table may not exist yet on fresh D1 */
+  }
+  try {
+    const migrated = await db
+      .prepare('SELECT 1 AS applied FROM d1_migrations WHERE name = ? LIMIT 1')
+      .bind(LATEST_MIGRATION_NAME)
+      .first<{ applied: number }>();
+    if (migrated?.applied === 1) {
+      schemaReady = true;
+      return;
+    }
+  } catch {
+    /* d1_migrations does not exist in unit tests or unmigrated local D1 */
   }
   await applySchema(db);
 }

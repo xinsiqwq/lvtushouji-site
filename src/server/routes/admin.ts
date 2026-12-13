@@ -53,7 +53,11 @@ import {
 } from '../../shared/types';
 import { id, object, text } from '../../shared/validators';
 import { deleteArenaLobbyRow } from '../arena/ArenaRoomDO';
-import { buildSyncJourneyMediaStatements, extractJourneyMediaIds } from '../db/schema';
+import {
+  buildSyncJourneyMediaStatements,
+  extractJourneyMediaIds,
+  FULL_DDL_STATEMENTS,
+} from '../db/schema';
 import { getRegistrationPolicy, saveRegistrationPolicy } from '../lib/anti-abuse';
 import { mapPasskeyRow, type PasskeyRow } from '../lib/webauthn';
 import { COST_LIMITS, currentUsageMonth } from '../middleware/cost-limits';
@@ -511,9 +515,15 @@ const MAX_INLINE_ZIP_OBJECTS = 12;
 
 async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'): Promise<Response> {
   const results = await env.DB.batch(
-    BACKUP_TABLES.map((table) =>
-      env.DB.prepare(`SELECT ${table.columns.join(',')} FROM ${table.name} ORDER BY rowid`),
-    ),
+    BACKUP_TABLES.map((table) => {
+      const whereClause =
+        table.name === 'admin_settings'
+          ? " WHERE key NOT IN ('__schema_version__', '__library_version__')"
+          : '';
+      return env.DB.prepare(
+        `SELECT ${table.columns.join(',')} FROM ${table.name}${whereClause} ORDER BY rowid`,
+      );
+    }),
   );
   const rowsByName = new Map<string, DumpRow[]>();
   BACKUP_TABLES.forEach((table, index) => {
@@ -522,25 +532,7 @@ async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'):
 
   const sqlText = [
     '-- Cloudflare D1 export cloudflare-1. Import only into a fresh cloud database.',
-    ...BACKUP_TABLES.map((table) => table.schema),
-    'CREATE INDEX IF NOT EXISTS journey_media_journey ON journey_media(journey_id);',
-    'CREATE INDEX IF NOT EXISTS media_hash ON media(hash);',
-    'CREATE INDEX IF NOT EXISTS vault_shares_lookup ON vault_shares(passcode_lookup);',
-    'CREATE INDEX IF NOT EXISTS vault_shares_file ON vault_shares(file_id);',
-    'CREATE INDEX IF NOT EXISTS arcade_scores_desc ON arcade_scores(game_id, score DESC, created_at ASC);',
-    'CREATE INDEX IF NOT EXISTS arcade_scores_asc ON arcade_scores(game_id, score ASC, created_at ASC);',
-    'CREATE INDEX IF NOT EXISTS arena_matches_created ON arena_matches(created_at DESC);',
-    'CREATE INDEX IF NOT EXISTS arena_matches_user ON arena_matches(user_id);',
-    'CREATE INDEX IF NOT EXISTS users_created_at ON users(created_at DESC);',
-    'CREATE INDEX IF NOT EXISTS user_passkeys_user ON user_passkeys(user_id);',
-    'CREATE INDEX IF NOT EXISTS sandstorm_profiles_online ON sandstorm_profiles(online_rating DESC, online_kills DESC);',
-    'CREATE INDEX IF NOT EXISTS sandstorm_profiles_total ON sandstorm_profiles(total_xp DESC, total_kills DESC);',
-    'CREATE INDEX IF NOT EXISTS sandstorm_parkour_scores_board ON sandstorm_parkour_scores(map_id, track, time_ms ASC, created_at ASC);',
-    'CREATE INDEX IF NOT EXISTS sandstorm_parkour_scores_user ON sandstorm_parkour_scores(user_id, map_id, track);',
-    'CREATE INDEX IF NOT EXISTS arena_match_participants_user ON arena_match_participants(user_id, created_at DESC);',
-    'CREATE INDEX IF NOT EXISTS user_bookmarks_user ON user_bookmarks(user_id, created_at DESC);',
-    'CREATE INDEX IF NOT EXISTS user_sky_spots_user ON user_sky_spots(user_id, created_at DESC);',
-    'CREATE INDEX IF NOT EXISTS journey_comments_journey ON journey_comments(journey_id, status, created_at DESC);',
+    ...FULL_DDL_STATEMENTS.map((stmt) => (stmt.endsWith(';') ? stmt : `${stmt};`)),
     ...BACKUP_TABLES.flatMap((table) =>
       (rowsByName.get(table.name) ?? []).map(
         (row) =>
@@ -898,12 +890,19 @@ adminRoutes.patch('/settings', async (c) => {
   } else if (value.homeShowcase !== null) {
     settings.homeShowcase = validateHomeShowcase(value.homeShowcase);
   }
-  await db
-    .prepare(
-      "INSERT INTO admin_settings (key,data) VALUES ('site',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
-    )
-    .bind(JSON.stringify(settings))
-    .run();
+  const nextLibVersion = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  await db.batch([
+    db
+      .prepare(
+        "INSERT INTO admin_settings (key,data) VALUES ('site',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+      )
+      .bind(JSON.stringify(settings)),
+    db
+      .prepare(
+        "INSERT INTO admin_settings (key,data) VALUES ('__library_version__',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+      )
+      .bind(nextLibVersion),
+  ]);
   return c.json(settings);
 });
 
@@ -993,10 +992,13 @@ adminRoutes.post('/trash', async (c) => {
 
   if (!original) throw new ApiError('要回收的资料不存在', 404);
 
+  const mediaFilePrefix = `/api/files/${recordId}`;
   if (kind === 'media') {
-    const journeysResult = await db
-      .prepare('SELECT data FROM journeys ORDER BY rowid DESC')
-      .all<{ data: string }>();
+    const [journeysResult, siteSettings, projectRows] = await Promise.all([
+      db.prepare('SELECT data FROM journeys ORDER BY rowid DESC').all<{ data: string }>(),
+      readSiteSettings(db),
+      db.prepare('SELECT data FROM projects ORDER BY sort_order ASC, rowid ASC').all<{ data: string }>(),
+    ]);
     const linked = journeysResult.results
       .map((r) => JSON.parse(r.data) as Journey)
       .find((j) => j.coverId === recordId || j.stops.some((s) => s.mediaIds.includes(recordId)));
@@ -1005,6 +1007,40 @@ adminRoutes.post('/trash', async (c) => {
         `影像仍关联旅程「${linked.title}」，请先编辑旅程解除关联及封面后再移入回收站`,
         409,
       );
+    }
+
+    const inShowcase =
+      Array.isArray(siteSettings.homeShowcase) &&
+      siteSettings.homeShowcase.some(
+        (frame) =>
+          frame &&
+          typeof frame === 'object' &&
+          (frame.mediaId === recordId ||
+            frame.src === mediaFilePrefix ||
+            (typeof frame.src === 'string' && frame.src.startsWith(`${mediaFilePrefix}?`))),
+      );
+    if (inShowcase) {
+      throw new ApiError(
+        '影像正用于首页精选展台，请先在「展柜与首页」解除引用后再移入回收站',
+        409,
+      );
+    }
+
+    for (const projRow of projectRows.results) {
+      try {
+        const proj = JSON.parse(projRow.data) as { title?: string; coverUrl?: string | null };
+        if (
+          typeof proj.coverUrl === 'string' &&
+          (proj.coverUrl === mediaFilePrefix || proj.coverUrl.startsWith(`${mediaFilePrefix}?`))
+        ) {
+          throw new ApiError(
+            `影像正用于项目「${proj.title || '未命名项目'}」封面，请先更换封面后再移入回收站`,
+            409,
+          );
+        }
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
+      }
     }
   }
 
@@ -1029,6 +1065,19 @@ adminRoutes.post('/trash', async (c) => {
         recordId,
         recordId,
       ),
+      guard(
+        db,
+        `NOT EXISTS(SELECT 1 FROM admin_settings s WHERE s.key='site' AND json_valid(s.data)=1 AND json_type(s.data,'$.homeShowcase')='array' AND EXISTS(SELECT 1 FROM json_each(s.data,'$.homeShowcase') f WHERE json_extract(f.value,'$.mediaId')=? OR json_extract(f.value,'$.src')=? OR json_extract(f.value,'$.src') LIKE ?))`,
+        recordId,
+        mediaFilePrefix,
+        `${mediaFilePrefix}?%`,
+      ),
+      guard(
+        db,
+        `NOT EXISTS(SELECT 1 FROM projects p WHERE json_valid(p.data)=1 AND (json_extract(p.data,'$.coverUrl')=? OR json_extract(p.data,'$.coverUrl') LIKE ?))`,
+        mediaFilePrefix,
+        `${mediaFilePrefix}?%`,
+      ),
     );
   }
   statements.push(
@@ -1040,6 +1089,13 @@ adminRoutes.post('/trash', async (c) => {
   if (kind === 'journey') {
     statements.push(db.prepare('DELETE FROM journey_media WHERE journey_id=?').bind(recordId));
   }
+  statements.push(
+    db
+      .prepare(
+        "INSERT INTO admin_settings (key,data) VALUES ('__library_version__',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+      )
+      .bind(`${Date.now()}-${crypto.randomUUID().slice(0, 8)}`),
+  );
 
   await commitBatch(db, statements);
   return c.json(parseTrashItem(trashRow));
@@ -1145,7 +1201,14 @@ adminRoutes.post('/restore', async (c) => {
     );
   }
 
-  statements.push(db.prepare('DELETE FROM admin_trash WHERE key=?').bind(key));
+  statements.push(
+    db.prepare('DELETE FROM admin_trash WHERE key=?').bind(key),
+    db
+      .prepare(
+        "INSERT INTO admin_settings (key,data) VALUES ('__library_version__',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+      )
+      .bind(`${Date.now()}-${crypto.randomUUID().slice(0, 8)}`),
+  );
   await commitBatch(db, statements);
   return c.json(record);
 });
@@ -1176,13 +1239,15 @@ adminRoutes.post('/trash/purge', async (c) => {
     return c.json({ ok: true, purged: 0, deletedR2Keys: [] });
   }
 
-  const r2KeysSet = new Set<string>();
+  // Validate all trash records and collect R2 keys BEFORE mutating DB or R2
+  const preparedRows: Array<{ row: TrashRow; r2Keys: string[] }> = [];
   for (const row of rows) {
+    const rowKeys: string[] = [];
     if (row.kind === 'media') {
       const stored = JSON.parse(row.data) as MediaRow;
       for (const candidate of [stored.original, stored.thumbnail, stored.preview]) {
         if (typeof candidate === 'string' && candidate) {
-          r2KeysSet.add(validateSafeR2Key(candidate));
+          rowKeys.push(validateSafeR2Key(candidate));
         }
       }
     } else if (row.kind === 'vault_file') {
@@ -1192,27 +1257,70 @@ adminRoutes.post('/trash/purge', async (c) => {
         throw new ApiError('回收记录中的密匣分片数量无效', 409);
       }
       if (chunkCount === 1) {
-        r2KeysSet.add(validateSafeR2Key(stored.r2_key, `vault/${stored.id}/`));
+        rowKeys.push(validateSafeR2Key(stored.r2_key, `vault/${stored.id}/`));
       } else {
         for (let i = 0; i < chunkCount; i += 1) {
-          r2KeysSet.add(validateSafeR2Key(`vault/${stored.id}/part-${i}`, `vault/${stored.id}/`));
+          rowKeys.push(validateSafeR2Key(`vault/${stored.id}/part-${i}`, `vault/${stored.id}/`));
         }
       }
     }
+    preparedRows.push({ row, r2Keys: rowKeys });
   }
 
-  const deletedR2Keys = [...r2KeysSet];
-  for (let i = 0; i < deletedR2Keys.length; i += 500) {
-    const batch = deletedR2Keys.slice(i, i + 500);
-    await costEnv.MEDIA.delete(batch);
-  }
+  // R02: Atomically claim/delete admin_trash rows (guarded against concurrent restore)
+  // AND cascade-delete orphaned child rows BEFORE deleting any R2 objects.
+  const deletedR2KeysSet = new Set<string>();
+  let purgedCount = 0;
+  const PURGE_SLICE_SIZE = 20;
 
-  await db.batch(rows.map((row) => db.prepare('DELETE FROM admin_trash WHERE key=?').bind(row.key)));
+  for (let offset = 0; offset < preparedRows.length; offset += PURGE_SLICE_SIZE) {
+    const slice = preparedRows.slice(offset, offset + PURGE_SLICE_SIZE);
+    const dbStatements: D1PreparedStatement[] = [];
+    const sliceR2Keys = new Set<string>();
+
+    for (const { row, r2Keys } of slice) {
+      dbStatements.push(
+        guard(db, 'EXISTS(SELECT 1 FROM admin_trash WHERE key=? AND data=?)', row.key, row.data),
+        db.prepare('DELETE FROM admin_trash WHERE key=?').bind(row.key),
+      );
+      if (row.kind === 'vault_file') {
+        dbStatements.push(
+          db.prepare('DELETE FROM vault_tickets WHERE file_id=?').bind(row.record_id),
+          db.prepare('DELETE FROM vault_shares WHERE file_id=?').bind(row.record_id),
+        );
+      } else if (row.kind === 'journey') {
+        dbStatements.push(
+          db.prepare('DELETE FROM journey_comments WHERE journey_id=?').bind(row.record_id),
+          db
+            .prepare("DELETE FROM user_bookmarks WHERE kind='journey' AND target_id=?")
+            .bind(row.record_id),
+          db.prepare('DELETE FROM journey_media WHERE journey_id=?').bind(row.record_id),
+        );
+      } else if (row.kind === 'media') {
+        dbStatements.push(
+          db
+            .prepare("DELETE FROM user_bookmarks WHERE kind='media' AND target_id=?")
+            .bind(row.record_id),
+          db.prepare('DELETE FROM journey_media WHERE media_id=?').bind(row.record_id),
+        );
+      }
+      for (const key of r2Keys) sliceR2Keys.add(key);
+    }
+
+    await commitBatch(db, dbStatements);
+    purgedCount += slice.length;
+
+    const batchKeys = [...sliceR2Keys];
+    for (let i = 0; i < batchKeys.length; i += 500) {
+      await costEnv.MEDIA.delete(batchKeys.slice(i, i + 500));
+    }
+    for (const key of batchKeys) deletedR2KeysSet.add(key);
+  }
 
   return c.json({
     ok: true,
-    purged: rows.length,
-    deletedR2Keys,
+    purged: purgedCount,
+    deletedR2Keys: [...deletedR2KeysSet],
   });
 });
 
@@ -1260,17 +1368,35 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
   const hasMoreOrphans = staleRows.length > MAX_ABANDONED_UPLOADS_PER_CLEANUP;
   const toClean = staleRows.slice(0, MAX_ABANDONED_UPLOADS_PER_CLEANUP);
 
+  const chunkRowsByUpload = new Map<string, number[]>();
+  if (toClean.length > 0) {
+    const chunkQueryResults = await db.batch(
+      toClean.map((row) =>
+        db.prepare('SELECT chunk_index FROM vault_upload_chunks WHERE upload_id = ?').bind(row.id),
+      ),
+    );
+    toClean.forEach((row, idx) => {
+      const indices = ((chunkQueryResults[idx]?.results ?? []) as Array<{ chunk_index: number }>)
+        .map((r) => Number(r.chunk_index))
+        .filter((n) => Number.isInteger(n) && n >= 0 && n < 4096);
+      chunkRowsByUpload.set(row.id, indices);
+    });
+  }
+
   const orphanKeys = new Set<string>();
   for (const row of toClean) {
-    let chunks: number[] = [];
+    const chunkSet = new Set<number>(chunkRowsByUpload.get(row.id) ?? []);
     try {
       const parsed = JSON.parse(row.received_chunks);
       if (Array.isArray(parsed)) {
-        chunks = parsed.filter((n): n is number => Number.isInteger(n) && n >= 0 && n < 4096);
+        for (const n of parsed) {
+          if (Number.isInteger(n) && n >= 0 && n < 4096) chunkSet.add(n);
+        }
       }
     } catch {
       /* Fallback below */
     }
+    const chunks = [...chunkSet];
     const total = Math.max(1, Math.min(4096, Number(row.total_chunks) || 1));
     if (chunks.length === 0 && total <= 64) {
       for (let i = 0; i < total; i += 1) chunks.push(i);
@@ -1295,7 +1421,10 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
 
   if (toClean.length > 0) {
     await db.batch(
-      toClean.map((row) => db.prepare('DELETE FROM vault_uploads WHERE id = ?').bind(row.id)),
+      toClean.flatMap((row) => [
+        db.prepare('DELETE FROM vault_upload_chunks WHERE upload_id = ?').bind(row.id),
+        db.prepare('DELETE FROM vault_uploads WHERE id = ?').bind(row.id),
+      ]),
     );
   }
 

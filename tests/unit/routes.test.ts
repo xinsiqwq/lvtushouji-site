@@ -274,7 +274,16 @@ describe('Hono routes & isolation smoke tests', () => {
       body: JSON.stringify({ code: 'ab12xy', requestId: 'unit-req-1' }),
     });
     expect(redeemRes.status).toBe(200);
-    const { downloadUrl } = (await redeemRes.json()) as { downloadUrl: string };
+    const redeemBody = (await redeemRes.json()) as {
+      downloadUrl: string;
+      expiresAt: string;
+      ticketExpiresAt: string;
+      shareExpiresAt: string;
+    };
+    expect(redeemBody.ticketExpiresAt).toBeTruthy();
+    expect(redeemBody.shareExpiresAt).toBeTruthy();
+    expect(redeemBody.expiresAt).toBe(redeemBody.ticketExpiresAt);
+    const { downloadUrl } = redeemBody;
 
     const dlRes = await SELF.fetch(`http://127.0.0.1:5173${downloadUrl}`);
     expect(dlRes.status).toBe(200);

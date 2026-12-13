@@ -43,17 +43,40 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+type VaultRedeemSlip = VaultRedeemResult & {
+  ticketExpiresAt?: string;
+  shareExpiresAt?: string;
+};
+
 function formatCountdown(expiresAt: string, nowMs: number): string {
   const diff = Date.parse(expiresAt) - nowMs;
-  if (!Number.isFinite(diff) || diff <= 0) return '已到期';
+  if (!Number.isFinite(diff) || diff <= 0) return '本次票据已到期';
   const totalSeconds = Math.floor(diff / 1000);
   const days = Math.floor(totalSeconds / 86_400);
   const hours = Math.floor((totalSeconds % 86_400) / 3600);
   const mins = Math.floor((totalSeconds % 3600) / 60);
   const secs = totalSeconds % 60;
-  if (days > 0) return `剩余有效 ${days} 天 ${hours} 小时`;
-  if (hours > 0) return `剩余有效 ${hours} 小时 ${mins} 分`;
-  return `剩余有效 ${mins} 分 ${secs} 秒`;
+  if (days > 0) return `票据剩余有效 ${days} 天 ${hours} 小时`;
+  if (hours > 0) return `票据剩余有效 ${hours} 小时 ${mins} 分`;
+  return `票据剩余有效 ${mins} 分 ${secs} 秒`;
+}
+
+function formatLocalDateTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZoneName: 'short',
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toLocaleString('zh-CN');
+  }
 }
 
 export default function VaultPage() {
@@ -62,7 +85,7 @@ export default function VaultPage() {
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-  const [slip, setSlip] = useState<VaultRedeemResult | null>(null);
+  const [slip, setSlip] = useState<VaultRedeemSlip | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Safe on-demand inline preview states (never fetched until user explicitly clicks)
@@ -164,7 +187,7 @@ export default function VaultPage() {
           body: JSON.stringify({ code: trimmed, requestId }),
         });
         const data = (await response.json().catch(() => null)) as
-          | (VaultRedeemResult & { error?: string })
+          | (VaultRedeemSlip & { error?: string })
           | null;
         if (!response.ok || !data || !data.ticketId) {
           throw new Error(data?.error || '提取口令无效或已失效');
@@ -197,6 +220,17 @@ export default function VaultPage() {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     return qrToSvgPath(`${origin}${slip.downloadUrl}`);
   }, [slip]);
+
+  const ticketExpiry = slip?.ticketExpiresAt || slip?.expiresAt || '';
+  const shareExpiry = slip?.shareExpiresAt || '';
+  const ticketExpired =
+    Boolean(slip) &&
+    Number.isFinite(Date.parse(ticketExpiry)) &&
+    Date.parse(ticketExpiry) <= nowMs;
+  const shareStillValid =
+    Boolean(shareExpiry) &&
+    Number.isFinite(Date.parse(shareExpiry)) &&
+    Date.parse(shareExpiry) > nowMs;
 
   const mime = normalizeMime(slip?.fileMime);
   const inlineUrl = slip ? buildInlineUrl(slip.downloadUrl) : '';
@@ -350,8 +384,27 @@ export default function VaultPage() {
                 <div className="tabular-nums-mono mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-ink-muted">
                   <span>体积 {formatBytes(slip.fileSize)}</span>
                   <span>剩余可提取 {slip.remainingDownloads} 次</span>
-                  <span>{formatCountdown(slip.expiresAt, nowMs)}</span>
+                  <span className={ticketExpired ? 'font-medium text-postmark' : undefined}>
+                    {formatCountdown(ticketExpiry, nowMs)}
+                  </span>
                 </div>
+
+                {shareExpiry && shareExpiry !== ticketExpiry && (
+                  <p className="tabular-nums-mono mt-1.5 mb-0 text-[12px] text-ink-muted">
+                    分享总有效期至 {formatLocalDateTime(shareExpiry)}（单次提取票据最长有效 24 小时）
+                  </p>
+                )}
+
+                {ticketExpired && (
+                  <div
+                    role="status"
+                    className="mt-3 rounded-[12px] border border-postmark/30 bg-surface/80 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-postmark"
+                  >
+                    {shareStillValid && slip.remainingDownloads > 0
+                      ? '本次下载票据已过期，原下载链接已失效。如需继续下载，请重新点击上方「提取文件」兑换新票据（将额外消耗 1 次分享剩余提取次数）。'
+                      : '本次下载票据已过期，且分享已到期或提取次数已用尽，如需文件请联系分享人重新生成口令。'}
+                  </div>
+                )}
 
                 {slip.note && (
                   <p className="font-editorial-serif mt-4 mb-0 rounded-[12px] border border-postmark/25 bg-surface/60 px-3.5 py-2.5 text-[14px] text-postmark">

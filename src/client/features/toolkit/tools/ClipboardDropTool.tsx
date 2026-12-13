@@ -219,9 +219,10 @@ export default function ClipboardDropTool() {
       setClaimError('');
       try {
         const data = await apiJson<ClipboardClaimResponse>(
-          `/api/clipboard/${encodeURIComponent(normalized)}`,
+          `/api/clipboard/${encodeURIComponent(normalized)}/claim`,
           {
-            method: 'GET',
+            method: 'POST',
+            json: {},
             cache: 'no-store',
           },
         );

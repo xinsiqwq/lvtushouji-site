@@ -329,4 +329,69 @@ describe('Phase 2 Cross-Device Clipboard API (/api/clipboard)', () => {
     });
     expect(blockedClaim.status).toBe(429);
   });
+
+  it('B05: handles HEAD with zero side-effects, consumes via POST /:code/claim, and bounds POST JSON body', async () => {
+    const createRes = await SELF.fetch(`${ORIGIN}/api/clipboard`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        content: 'burn-after-confirmed-post',
+        burnAfterRead: true,
+        expiresInSeconds: 3600,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as ClipboardCreateResponse;
+
+    // Repeated HEAD requests must return 200 without incrementing views or burning the drop
+    for (let i = 0; i < 3; i += 1) {
+      const headRes = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}`, {
+        method: 'HEAD',
+      });
+      expect(headRes.status).toBe(200);
+      expect(await headRes.text()).toBe('');
+      expect(headRes.headers.get('x-clipboard-burn-after-read')).toBe('1');
+      expect(headRes.headers.get('x-clipboard-remaining-views')).toBe('1');
+    }
+
+    const dbRowAfterHead = await env.DB.prepare(
+      'SELECT views, max_views FROM clipboard_drops WHERE code=?',
+    )
+      .bind(created.code)
+      .first<{ views: number; max_views: number }>();
+    expect(dbRowAfterHead).toEqual({ views: 0, max_views: 1 });
+
+    // Confirmed POST /:code/claim consumes the burn-after-read drop once
+    const claimRes = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}/claim`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(claimRes.status).toBe(200);
+    const claimed = (await claimRes.json()) as ClipboardClaimResponse;
+    expect(claimed.content).toBe('burn-after-confirmed-post');
+    expect(claimed.burned).toBe(true);
+    expect(claimed.remainingViews).toBe(0);
+
+    // Subsequent HEAD and POST /claim must both return 404
+    const headAfterBurn = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}`, {
+      method: 'HEAD',
+    });
+    expect(headAfterBurn.status).toBe(404);
+
+    const secondClaim = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}/claim`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(secondClaim.status).toBe(404);
+
+    // Oversized JSON payload (> 48 KiB) rejected with 413 by readBoundedJson
+    const hugeRes = await SELF.fetch(`${ORIGIN}/api/clipboard`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ content: 'ok', padding: 'x'.repeat(50_000) }),
+    });
+    expect(hugeRes.status).toBe(413);
+  });
 });
