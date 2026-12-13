@@ -14,6 +14,7 @@ import {
   USER_SESSION_COOKIE_NAME,
 } from '../../src/server/middleware/security';
 import { accountRoutes } from '../../src/server/routes/account';
+import { adminRoutes } from '../../src/server/routes/admin';
 import { capsulesRoutes } from '../../src/server/routes/capsules';
 import { exhibitionsRoutes } from '../../src/server/routes/exhibitions';
 import { inboxRoutes } from '../../src/server/routes/inbox';
@@ -63,6 +64,7 @@ function createTestApp() {
   app.route('/', capsulesRoutes);
   app.route('/', yearbookRoutes);
   app.route('/', exhibitionsRoutes);
+  app.route('/api/admin', adminRoutes);
 
   app.onError((error, c) => {
     const known = error instanceof ApiError || error instanceof CloudSecurityError;
@@ -626,6 +628,175 @@ describe('V5.3–V7.0 Stage 2A A3: Social, Inbox, P2P, Universe, Capsules, Yearb
         })
       ).status,
     ).toBe(410);
+  });
+
+  it('promotes accepted inbox media into owner R2 namespaces, guards missing staging objects, and succeeds on GET /api/admin/backup?mode=sql', async () => {
+    const adminUser = await createAuthUser('admin_inb_bak', '站主', { role: 'admin' });
+    const member = await createAuthUser('member_inb_bak', '成员小星');
+
+    // 1. Member invite -> upload -> accept promotes object into users/<memberId>/media/<mediaId>/original.jpg
+    const memInviteRes = await appFetch('/api/inbox/invites', {
+      method: 'POST',
+      headers: authHeaders(member),
+      body: JSON.stringify({ title: '成员备份回归收件箱', maxFiles: 5, maxBytes: 100_000 }),
+    });
+    expect(memInviteRes.status).toBe(201);
+    const memInvite = (await memInviteRes.json()) as { invite: InboxInviteRecord; token: string };
+
+    const memberPayload = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5, 6]);
+    const memForm = new FormData();
+    memForm.append('file', new File([memberPayload], 'mountain.JPG', { type: 'image/jpeg' }));
+    const memUp = await appFetch(`/api/inbox/public/${memInvite.token}/upload`, {
+      method: 'POST',
+      headers: { origin: ORIGIN },
+      body: memForm,
+    });
+    expect(memUp.status).toBe(201);
+    const memSub = ((await memUp.json()) as { submission: InboxSubmissionRecord }).submission;
+    const memStagingKey = `inbox/${memInvite.invite.id}/${memSub.id}`;
+    expect(await bindings.MEDIA.get(memStagingKey)).not.toBeNull();
+
+    const memAcceptRes = await appFetch(`/api/inbox/submissions/${memSub.id}/review`, {
+      method: 'POST',
+      headers: authHeaders(member),
+      body: JSON.stringify({ decision: 'accept' }),
+    });
+    expect(memAcceptRes.status).toBe(200);
+    const memAcceptJson = (await memAcceptRes.json()) as { mediaId: string };
+    const memMediaRow = await bindings.DB.prepare(
+      'SELECT id, owner_id, original, thumbnail, preview FROM media WHERE id = ?',
+    )
+      .bind(memAcceptJson.mediaId)
+      .first<{ id: string; owner_id: string; original: string; thumbnail: string; preview: string }>();
+
+    const expectedMemberKey = `users/${member.id}/media/${memAcceptJson.mediaId}/original.jpg`;
+    expect(memMediaRow).toEqual({
+      id: memAcceptJson.mediaId,
+      owner_id: member.id,
+      original: expectedMemberKey,
+      thumbnail: expectedMemberKey,
+      preview: expectedMemberKey,
+    });
+    const promotedMemberObj = await bindings.MEDIA.get(expectedMemberKey);
+    expect(promotedMemberObj).not.toBeNull();
+    expect(new Uint8Array(await promotedMemberObj!.arrayBuffer())).toEqual(memberPayload);
+    expect(await bindings.MEDIA.get(memStagingKey)).toBeNull();
+
+    // 2. Admin invite -> upload -> accept promotes object into atlas/<mediaId>/original.png
+    const admInviteRes = await appFetch('/api/inbox/invites', {
+      method: 'POST',
+      headers: authHeaders(adminUser),
+      body: JSON.stringify({ title: '站主备份回归收件箱', maxFiles: 5, maxBytes: 100_000 }),
+    });
+    expect(admInviteRes.status).toBe(201);
+    const admInvite = (await admInviteRes.json()) as { invite: InboxInviteRecord; token: string };
+
+    const adminPayload = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const admForm = new FormData();
+    admForm.append('file', new File([adminPayload], 'nebula.png', { type: 'image/png' }));
+    const admUp = await appFetch(`/api/inbox/public/${admInvite.token}/upload`, {
+      method: 'POST',
+      headers: { origin: ORIGIN },
+      body: admForm,
+    });
+    expect(admUp.status).toBe(201);
+    const admSub = ((await admUp.json()) as { submission: InboxSubmissionRecord }).submission;
+    const admStagingKey = `inbox/${admInvite.invite.id}/${admSub.id}`;
+
+    const admAcceptRes = await appFetch(`/api/inbox/submissions/${admSub.id}/review`, {
+      method: 'POST',
+      headers: authHeaders(adminUser),
+      body: JSON.stringify({ decision: 'accept' }),
+    });
+    expect(admAcceptRes.status).toBe(200);
+    const admAcceptJson = (await admAcceptRes.json()) as { mediaId: string };
+    const expectedAdminKey = `atlas/${admAcceptJson.mediaId}/original.png`;
+    const admMediaRow = await bindings.DB.prepare(
+      'SELECT original, thumbnail, preview FROM media WHERE id = ?',
+    )
+      .bind(admAcceptJson.mediaId)
+      .first<{ original: string; thumbnail: string; preview: string }>();
+    expect(admMediaRow).toEqual({
+      original: expectedAdminKey,
+      thumbnail: expectedAdminKey,
+      preview: expectedAdminKey,
+    });
+    expect(await bindings.MEDIA.get(expectedAdminKey)).not.toBeNull();
+    expect(await bindings.MEDIA.get(admStagingKey)).toBeNull();
+
+    // 3. Missing staging R2 object blocks acceptance with 404 and leaves state = 'pending'
+    const missingForm = new FormData();
+    missingForm.append('file', new File([new Uint8Array([1, 2, 3, 4])], 'vanished.jpg', { type: 'image/jpeg' }));
+    const missingUp = await appFetch(`/api/inbox/public/${memInvite.token}/upload`, {
+      method: 'POST',
+      headers: { origin: ORIGIN },
+      body: missingForm,
+    });
+    expect(missingUp.status).toBe(201);
+    const missingSub = ((await missingUp.json()) as { submission: InboxSubmissionRecord }).submission;
+    const missingKey = `inbox/${memInvite.invite.id}/${missingSub.id}`;
+    await bindings.MEDIA.delete(missingKey);
+
+    const missingAcceptRes = await appFetch(`/api/inbox/submissions/${missingSub.id}/review`, {
+      method: 'POST',
+      headers: authHeaders(member),
+      body: JSON.stringify({ decision: 'accept' }),
+    });
+    expect(missingAcceptRes.status).toBe(404);
+    const stillPending = await bindings.DB.prepare('SELECT state FROM inbox_submissions WHERE id = ?')
+      .bind(missingSub.id)
+      .first<{ state: string }>();
+    expect(stillPending?.state).toBe('pending');
+
+    // Clean up pending vanished submission via reject so backup object list stays accurate
+    await appFetch(`/api/inbox/submissions/${missingSub.id}/review`, {
+      method: 'POST',
+      headers: authHeaders(member),
+      body: JSON.stringify({ decision: 'reject' }),
+    });
+
+    // 4. GET /api/admin/backup?mode=sql returns 200 with both promoted keys and NO deleted staging keys
+    const backupRes = await appFetch('/api/admin/backup?mode=sql', {
+      headers: { cookie: adminUser.cookie },
+    });
+    expect(backupRes.status).toBe(200);
+    const backupPayload = (await backupRes.json()) as { objectKeys: string[]; sql: string };
+    expect(backupPayload.objectKeys).toContain(expectedMemberKey);
+    expect(backupPayload.objectKeys).toContain(expectedAdminKey);
+    expect(backupPayload.objectKeys).not.toContain(memStagingKey);
+    expect(backupPayload.objectKeys).not.toContain(admStagingKey);
+
+    // 5. Defense-in-depth: historical/migrated accepted inbox media row still referencing inbox/... does not break backup
+    const legacyKey = `inbox/${memInvite.invite.id}/sub_legacy_hist`;
+    const nowIso = new Date().toISOString();
+    await bindings.DB.batch([
+      bindings.DB.prepare(
+        `INSERT INTO inbox_submissions
+           (id, invite_id, submitter_user_id, submitter_label, file_name, mime, byte_size,
+            sha256, r2_key, state, reviewed_at, reviewed_by, created_at)
+         VALUES ('sub_legacy_hist', ?, '', '历史投稿', 'legacy.jpg', 'image/jpeg', 16,
+                 'abc', ?, 'accepted', ?, ?, ?)`,
+      ).bind(memInvite.invite.id, legacyKey, nowIso, member.id, nowIso),
+      bindings.DB.prepare(
+        `INSERT INTO media (id, data, original, thumbnail, preview, hash, owner_id)
+         VALUES ('med_legacy_hist', ?, ?, ?, ?, 'abc', ?)`,
+      ).bind(
+        JSON.stringify({ id: 'med_legacy_hist', name: 'legacy.jpg' }),
+        legacyKey,
+        legacyKey,
+        legacyKey,
+        member.id,
+      ),
+    ]);
+
+    const legacyBackupRes = await appFetch('/api/admin/backup?mode=sql', {
+      headers: { cookie: adminUser.cookie },
+    });
+    expect(legacyBackupRes.status).toBe(200);
+    const legacyPayload = (await legacyBackupRes.json()) as { objectKeys: string[] };
+    expect(legacyPayload.objectKeys).toContain(legacyKey);
+    expect(legacyPayload.objectKeys).toContain(expectedMemberKey);
+    expect(legacyPayload.objectKeys).toContain(expectedAdminKey);
   });
 
   it('relays 15-min WebRTC P2P SDP/ICE signaling JSON strictly bounded <= 32 KiB and purges expired rooms', async () => {

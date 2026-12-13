@@ -960,6 +960,16 @@ async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'):
   ].join('\n');
   const sqlBytes = encoder.encode(sqlText);
 
+  const acceptedInboxKeys = new Set<string>();
+  for (const row of rowsByName.get('inbox_submissions') ?? []) {
+    if (row.state === 'accepted' && typeof row.r2_key === 'string' && row.r2_key) {
+      const inviteId = row.invite_id;
+      if (typeof inviteId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(inviteId)) {
+        acceptedInboxKeys.add(validateSafeR2Key(row.r2_key, `inbox/${inviteId}/`));
+      }
+    }
+  }
+
   const keys = new Set<string>();
   const addMediaKeys = (row: DumpRow) => {
     const mediaId = row.id;
@@ -971,7 +981,8 @@ async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'):
       const key = validateSafeR2Key(row[col]);
       const isOwnerAtlas = key.startsWith(`atlas/${mediaId}/`) || key.startsWith(`${mediaId}/`);
       const isMemberMedia = ownerId.length > 0 && key.startsWith(`users/${ownerId}/`);
-      if (!isOwnerAtlas && !isMemberMedia) {
+      const isAcceptedInbox = acceptedInboxKeys.has(key);
+      if (!isOwnerAtlas && !isMemberMedia && !isAcceptedInbox) {
         throw new ApiError('媒体备份路径无效', 409);
       }
       keys.add(key);

@@ -227,6 +227,32 @@ async function resolveInboxQuotaPayer(
   return { userId: '', isAdmin: true };
 }
 
+const MIME_EXT_MAP: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/avif': 'avif',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+  'video/webm': 'webm',
+  'application/pdf': 'pdf',
+};
+
+function inferSafeExt(fileName: string, mime: string): string {
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < fileName.length - 1) {
+    const rawExt = fileName.slice(dotIdx + 1).toLowerCase();
+    if (/^[a-z0-9]{1,8}$/.test(rawExt)) {
+      return rawExt;
+    }
+  }
+  const baseMime = mime.split(';')[0]?.trim().toLowerCase() ?? '';
+  return MIME_EXT_MAP[baseMime] ?? 'bin';
+}
+
 function inferMediaKind(mime: string): Media['kind'] {
   if (mime.startsWith('image/')) return 'image';
   if (mime.startsWith('video/')) return 'video';
@@ -451,6 +477,60 @@ inboxRoutes.post('/api/inbox/submissions/:id/review', async (c) => {
   const reviewedBy = actor.ownerUserId || 'admin';
   const nextState: 'accepted' | 'rejected' = decision === 'accept' ? 'accepted' : 'rejected';
 
+  if (decision === 'reject') {
+    const transition = await costEnv.DB.prepare(
+      `UPDATE inbox_submissions
+       SET state = ?, reviewed_at = ?, reviewed_by = ?
+       WHERE id = ? AND state = 'pending'`,
+    )
+      .bind(nextState, reviewedAt, reviewedBy, submissionId)
+      .run();
+
+    if (Number(transition.meta.changes ?? 0) === 0) {
+      throw new ApiError('该投稿状态已变更，请刷新后重试', 409);
+    }
+
+    const updatedSubmission: InboxSubmissionRecord = {
+      ...mapSubmissionRow(submission),
+      state: nextState,
+      reviewedAt,
+    };
+
+    await costEnv.MEDIA.delete(submission.r2_key);
+    const payer = await resolveInboxQuotaPayer(
+      costEnv.DB,
+      invite.owner_user_id,
+      submission.submitter_user_id,
+      false,
+    );
+    if (!payer.isAdmin && payer.userId) {
+      await releaseMemberNetStorage(costEnv, payer.userId, Number(submission.byte_size));
+    }
+    return c.json({ ok: true, decision, submission: updatedSubmission });
+  }
+
+  // Accepted: verify the staging object still exists in R2 BEFORE transitioning state
+  const stagedObject = await costEnv.MEDIA.get(submission.r2_key);
+  if (!stagedObject) {
+    throw new ApiError('投稿原文件不存在或已失效，无法入库', 404);
+  }
+  const stagedBytes = new Uint8Array(await stagedObject.arrayBuffer());
+
+  const ownerIsAdmin =
+    invite.owner_user_id === ''
+      ? true
+      : (await getEffectiveMemberQuota(costEnv.DB, invite.owner_user_id)).isAdmin;
+
+  const mediaId = `med_${randomTokenHex(10)}`;
+  const ext = inferSafeExt(submission.file_name, submission.mime);
+  const promotedKey = ownerIsAdmin
+    ? `atlas/${mediaId}/original.${ext}`
+    : assertMemberR2Prefix(
+        invite.owner_user_id,
+        `users/${invite.owner_user_id}/media/${mediaId}/original.${ext}`,
+        'user_media',
+      );
+
   const transition = await costEnv.DB.prepare(
     `UPDATE inbox_submissions
      SET state = ?, reviewed_at = ?, reviewed_by = ?
@@ -469,22 +549,7 @@ inboxRoutes.post('/api/inbox/submissions/:id/review', async (c) => {
     reviewedAt,
   };
 
-  if (decision === 'reject') {
-    await costEnv.MEDIA.delete(submission.r2_key);
-    const payer = await resolveInboxQuotaPayer(
-      costEnv.DB,
-      invite.owner_user_id,
-      submission.submitter_user_id,
-      false,
-    );
-    if (!payer.isAdmin && payer.userId) {
-      await releaseMemberNetStorage(costEnv, payer.userId, Number(submission.byte_size));
-    }
-    return c.json({ ok: true, decision, submission: updatedSubmission });
-  }
-
-  // Accepted: register into `media` owned by the invite owner (never visible in library while pending)
-  const mediaId = `med_${randomTokenHex(10)}`;
+  // Accepted: promote object into owner's library R2 namespace and register into `media`
   const mediaRecord: Media = {
     id: mediaId,
     hash: submission.sha256 || undefined,
@@ -506,20 +571,51 @@ inboxRoutes.post('/api/inbox/submissions/:id/review', async (c) => {
       : '收件箱投稿',
   };
 
-  await costEnv.DB.prepare(
-    `INSERT INTO media (id, data, original, thumbnail, preview, hash, owner_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      mediaId,
-      JSON.stringify(mediaRecord),
-      submission.r2_key,
-      submission.r2_key,
-      submission.r2_key,
-      submission.sha256 || null,
-      invite.owner_user_id,
+  let promotedWritten = false;
+  try {
+    await costEnv.MEDIA.put(promotedKey, stagedBytes, {
+      httpMetadata: {
+        contentType: stagedObject.httpMetadata?.contentType || submission.mime,
+      },
+      customMetadata: {
+        inviteId: invite.id,
+        submissionId: submission.id,
+        sha256: submission.sha256,
+      },
+    });
+    promotedWritten = true;
+
+    await costEnv.DB.prepare(
+      `INSERT INTO media (id, data, original, thumbnail, preview, hash, owner_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run();
+      .bind(
+        mediaId,
+        JSON.stringify(mediaRecord),
+        promotedKey,
+        promotedKey,
+        promotedKey,
+        submission.sha256 || null,
+        invite.owner_user_id,
+      )
+      .run();
+  } catch (err) {
+    if (promotedWritten) {
+      await costEnv.MEDIA.delete(promotedKey).catch(() => {});
+    }
+    await costEnv.DB.prepare(
+      `UPDATE inbox_submissions
+       SET state = 'pending', reviewed_at = NULL, reviewed_by = ''
+       WHERE id = ? AND state = 'accepted'`,
+    )
+      .bind(submissionId)
+      .run()
+      .catch(() => {});
+    throw err;
+  }
+
+  // Delete staging `inbox/` object once promoted object + media row are durably stored
+  await costEnv.MEDIA.delete(submission.r2_key).catch(() => {});
   await bumpLibraryVersion(costEnv.DB);
 
   return c.json({
