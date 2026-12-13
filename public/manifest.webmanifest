@@ -1,0 +1,11 @@
+{
+  "name": "旅途手记",
+  "short_name": "旅途手记",
+  "description": "把走过的山海与夜空收进一册",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0c0e",
+  "theme_color": "#0b0c0e",
+  "lang": "zh-CN",
+  "icons": []
+}
