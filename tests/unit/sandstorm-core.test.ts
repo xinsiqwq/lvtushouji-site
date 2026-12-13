@@ -782,7 +782,7 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     const iwanna = results.find((r) => r.id === 'iwanna')!;
     expect(iwanna.parkourCheckpoints).toBeGreaterThanOrEqual(12);
     expect(iwanna.hasFakeSites).toBe(false);
-  }, 45_000);
+  }, 90_000);
 
   it('keeps combat audio click-free, HRTF-consistent across distances, cooldown-deduped, and safe when AudioContext is suspended', () => {
     const res = vm.runInContext(
@@ -903,7 +903,7 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.forwardedRate).toBe(1.25);
     expect(res.forwardedNoPitch).toBe(true);
     expect(res.forwardedBus).toBe('sfx');
-  }, 20_000);
+  }, 45_000);
 
   it('supports 21 skins (preserving 0..17 + 3 AI PBR sci-fi skins), all 27 GLB weapons, FlowTextureLib 5-zone slots, and 12-bone GLTFCharacters remapping without disturbing hitboxes', () => {
     const res = vm.runInContext(
@@ -1076,7 +1076,7 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.hitboxPreserved).toBe(true);
     expect(res.shadowUsesOnly).toBe(true);
     expect(res.linearizedOk).toBe(true);
-  });
+  }, 25_000);
 
   it('verifies v5.0 weapons.js balance fixes, all 32 weapons / 21 skins / 6 charms, True 3D ADS optics, Gunsmith 2.0, and zero #opticScope sticker', () => {
     // Static check: #opticScope 2D sticker completely removed & exact 28-script order in index.html

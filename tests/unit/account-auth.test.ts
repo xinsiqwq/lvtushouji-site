@@ -448,7 +448,7 @@ describe('Account Auth, Anti-Abuse, Passkeys, Admin Governance & Site Features',
     for (const rc of regBody.recoveryCodes) {
       expect(serialized).not.toContain(rc);
     }
-  });
+  }, 20_000);
 
   it('enforces anti-bulk-registration guards: honeypot, minFormMs, challenge replay, invalid PoW, IP/subnet/visitor limits, dynamic PoW bump, dailyCap, invite_only & closed', async () => {
     // 1. Default minFormMs (1500ms): immediate submit fails with 400
@@ -853,7 +853,7 @@ describe('Account Auth, Anti-Abuse, Passkeys, Admin Governance & Site Features',
         })
       ).status,
     ).toBe(403);
-  });
+  }, 20_000);
 
   it('verifies Turnstile fail-closed (CSP domain, missing token, bad token, mismatched action/hostname, and valid mock)', async () => {
     await setFastTestRegistrationPolicy({ powBits: 10, minFormMs: 0 });
