@@ -778,7 +778,8 @@ const SandstormAccount = {
 
   async fetchParkourLeaderboard(mapId, track, limit) {
     const safeMap = typeof mapId === 'string' && mapId.trim() ? mapId.trim().toLowerCase() : 'orbital';
-    const safeTrack = 'hardcore';
+    const rawTrack = typeof track === 'string' ? track.trim().toLowerCase() : '';
+    const safeTrack = rawTrack === 'autobhop' ? 'autobhop' : 'hardcore';
     const safeLimit = Math.max(1, Math.min(50, Math.round(Number(limit) || 20)));
     try {
       const qs = `map=${encodeURIComponent(safeMap)}&track=${encodeURIComponent(safeTrack)}&limit=${safeLimit}`;
@@ -802,7 +803,8 @@ const SandstormAccount = {
     if (!payload || typeof payload !== 'object') return null;
     const timeMs = Math.max(100, Math.round(Number(payload.timeMs || payload.time_ms) || 0));
     const mapId = typeof payload.mapId === 'string' && payload.mapId.trim() ? payload.mapId.trim().toLowerCase() : 'orbital';
-    const track = 'hardcore';
+    const rawTrack = typeof payload.track === 'string' ? payload.track.trim().toLowerCase() : '';
+    const track = rawTrack === 'autobhop' ? 'autobhop' : 'hardcore';
     const checkpointsUsed = Math.max(0, Math.round(Number(payload.checkpointsUsed ?? payload.checkpoints_used) || 0));
     const peakSpeed = Math.max(0, Math.round(Number(payload.peakSpeed ?? payload.peak_speed) || 0));
 

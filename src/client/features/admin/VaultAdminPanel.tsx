@@ -22,6 +22,24 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
+function formatLocalDateTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZoneName: 'short',
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toLocaleString('zh-CN');
+  }
+}
+
 function isShareActive(share: VaultShareSummary, nowMs: number): boolean {
   if (share.revokedAt) return false;
   if (share.downloads >= share.maxDownloads) return false;
@@ -74,6 +92,7 @@ export function VaultAdminPanel({
   const [maxDownloads, setMaxDownloads] = useState('5');
   const [expiresHours, setExpiresHours] = useState('24');
   const [customPasscode, setCustomPasscode] = useState('');
+  const [shareFormError, setShareFormError] = useState('');
   const [note, setNote] = useState('');
   const [copiedSlip, setCopiedSlip] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -129,9 +148,12 @@ export function VaultAdminPanel({
     event.preventDefault();
     const targetId = selectedFileId || files[0]?.id;
     if (!targetId) {
-      onError('请先上传一个密匣文件。');
+      const msg = '请先上传一个密匣文件。';
+      setShareFormError(msg);
+      onError(msg);
       return;
     }
+    setShareFormError('');
     onError('');
     try {
       const res = await apiJson<{ share: VaultShareSummary; passcode: string }>(
@@ -151,10 +173,13 @@ export function VaultAdminPanel({
       setCopiedSlip(false);
       setCustomPasscode('');
       setNote('');
+      setShareFormError('');
       await Promise.all([loadShares(), onRefresh()]);
       onStatus(`已生成分享口令：${res.passcode}`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : '生成分享失败');
+      const msg = err instanceof Error ? err.message : '生成分享失败';
+      setShareFormError(msg);
+      onError(msg);
     }
   };
 
@@ -185,7 +210,7 @@ export function VaultAdminPanel({
       `文件：${latestIssued.share.fileName}`,
       `6 位取件口令：${latestIssued.passcode}`,
       `直达链接：${directClaimUrl}`,
-      `有效次数：${latestIssued.share.maxDownloads} 次 · 到期：${latestIssued.share.expiresAt.slice(0, 16).replace('T', ' ')}`,
+      `有效次数：${latestIssued.share.maxDownloads} 次 · 到期：${formatLocalDateTime(latestIssued.share.expiresAt)}`,
     ];
     if (latestIssued.share.note) {
       lines.push(`附言：${latestIssued.share.note}`);
@@ -274,7 +299,7 @@ export function VaultAdminPanel({
                     </div>
                     <div className="tabular-nums-mono mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-ink-muted">
                       <span>{formatBytes(f.size)}</span>
-                      <span>{f.createdAt.slice(0, 16).replace('T', ' ')}</span>
+                      <span>{formatLocalDateTime(f.createdAt)}</span>
                       <span title={`SHA-256: ${f.sha256}`}>SHA-256 {f.sha256.slice(0, 12)}</span>
                     </div>
                   </button>
@@ -383,7 +408,10 @@ export function VaultAdminPanel({
               type="text"
               maxLength={6}
               value={customPasscode}
-              onChange={(e) => setCustomPasscode(e.target.value)}
+              onChange={(e) => {
+                setCustomPasscode(e.target.value);
+                if (shareFormError) setShareFormError('');
+              }}
               placeholder="留空自动生成"
               className="tabular-nums-mono mt-1 block w-full rounded-[10px] border border-hairline bg-page px-3 py-1.5 text-[13px] text-ink"
             />
@@ -404,6 +432,15 @@ export function VaultAdminPanel({
             </button>
           </div>
         </form>
+
+        {shareFormError && (
+          <p
+            role="alert"
+            className="mt-3 mb-0 rounded-[12px] border border-postmark/30 bg-paper px-3.5 py-2 text-[12.5px] text-postmark"
+          >
+            {shareFormError}
+          </p>
+        )}
 
         {latestIssued && issuedQr && (
           <div className="mt-5 flex flex-wrap items-center justify-between gap-4 rounded-[18px] border border-hairline bg-paper p-5">
@@ -533,7 +570,7 @@ export function VaultAdminPanel({
                     )}
                     <div className="tabular-nums-mono mt-0.5 text-[12px] text-ink-muted">
                       已提取 {s.downloads} / {s.maxDownloads} · 到期{' '}
-                      {s.expiresAt.slice(0, 16).replace('T', ' ')}
+                      {formatLocalDateTime(s.expiresAt)}
                       {s.revokedAt ? ' · 已撤销（墓碑留存）' : ''}
                     </div>
                   </div>

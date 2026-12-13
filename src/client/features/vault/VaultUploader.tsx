@@ -40,6 +40,11 @@ export function VaultUploader({ onUploaded }: VaultUploaderProps) {
   };
 
   const uploadSingleFile = async (file: File) => {
+    if (file.size <= 0) {
+      setErrorMessage('不能上传 0 字节空文件。');
+      setStatusMessage('');
+      return;
+    }
     cancelledRef.current = false;
     setUploading(true);
     setFileName(file.name);
@@ -101,6 +106,17 @@ export function VaultUploader({ onUploaded }: VaultUploaderProps) {
         const start = i * CHUNK_SIZE;
         const end = Math.min(file.size, start + CHUNK_SIZE);
         const sliceBuf = await file.slice(start, end).arrayBuffer();
+        let chunkSha256 = '';
+        if (typeof crypto !== 'undefined' && crypto.subtle) {
+          try {
+            const digest = await crypto.subtle.digest('SHA-256', sliceBuf);
+            chunkSha256 = Array.from(new Uint8Array(digest), (b) =>
+              b.toString(16).padStart(2, '0'),
+            ).join('');
+          } catch {
+            chunkSha256 = '';
+          }
+        }
 
         let chunkOk = false;
         let lastErr: unknown = null;
@@ -115,6 +131,7 @@ export function VaultUploader({ onUploaded }: VaultUploaderProps) {
                 headers: {
                   'Content-Type': 'application/octet-stream',
                   'X-Chunk-Index': String(i),
+                  ...(chunkSha256 ? { 'X-Chunk-SHA256': chunkSha256 } : {}),
                 },
                 body: sliceBuf,
               },

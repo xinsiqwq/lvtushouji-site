@@ -163,14 +163,13 @@ function mapScoreRow(row: ArcadeScoreRow, includeVisitorPrefix: boolean): Arcade
   return entry;
 }
 
-async function fetchGameScores(
+function prepareGameScoresStmt(
   db: D1Database,
   gameId: ArcadeGameId,
   limit: number,
-  includeVisitorPrefix: boolean,
-): Promise<ArcadeScoreEntry[]> {
+): D1PreparedStatement {
   const dir = GAME_RULES[gameId].sortDirection === 'asc' ? 'ASC' : 'DESC';
-  const rows = await db
+  return db
     .prepare(
       `SELECT id, game_id, player_name, score, duration_ms, meta_json, visitor_id, created_at, user_id
        FROM arcade_scores
@@ -178,8 +177,16 @@ async function fetchGameScores(
        ORDER BY score ${dir}, created_at ASC, rowid ASC
        LIMIT ?`,
     )
-    .bind(gameId, limit)
-    .all<ArcadeScoreRow>();
+    .bind(gameId, limit);
+}
+
+async function fetchGameScores(
+  db: D1Database,
+  gameId: ArcadeGameId,
+  limit: number,
+  includeVisitorPrefix: boolean,
+): Promise<ArcadeScoreEntry[]> {
+  const rows = await prepareGameScoresStmt(db, gameId, limit).all<ArcadeScoreRow>();
   return rows.results.map((row) => mapScoreRow(row, includeVisitorPrefix));
 }
 
@@ -224,10 +231,17 @@ arcadeRoutes.get('/api/arcade/scores', async (c) => {
     return c.json(response);
   }
 
-  const lists = await Promise.all(
-    ALL_GAME_IDS.map(async (gid) => [gid, await fetchGameScores(db, gid, TOP_PUBLIC_LIMIT, false)] as const),
+  const batchResults = await db.batch(
+    ALL_GAME_IDS.map((gid) => prepareGameScoresStmt(db, gid, TOP_PUBLIC_LIMIT)),
   );
-  const leaderboards = Object.fromEntries(lists) as Record<ArcadeGameId, ArcadeScoreEntry[]>;
+  const leaderboards = Object.fromEntries(
+    ALL_GAME_IDS.map((gid, idx) => [
+      gid,
+      ((batchResults[idx]?.results ?? []) as ArcadeScoreRow[]).map((row) =>
+        mapScoreRow(row, false),
+      ),
+    ]),
+  ) as Record<ArcadeGameId, ArcadeScoreEntry[]>;
   return c.json({ leaderboards });
 });
 
@@ -235,11 +249,6 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
   const user = requireCloudUser(ctx);
-
-  const contentType = c.req.header('content-type') || '';
-  if (!contentType.toLowerCase().includes('application/json')) {
-    throw new ApiError('成绩提交请求必须使用 JSON', 400);
-  }
 
   const limits = await Promise.all([
     countRateLimit(costEnv, `arcade:submit:visitor:${ctx.visitorId}`, 15 * 60_000, 20),
@@ -249,8 +258,7 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
     throw new ApiError('成绩提交过于频繁，请稍后再试', 429);
   }
 
-  const rawBody = await c.req.json().catch(() => null);
-  const body = object(rawBody);
+  const body = await readBoundedJson(c.req.raw, 4096);
 
   const gameId = parseGameId(body.gameId);
   const rule = GAME_RULES[gameId];
@@ -267,22 +275,21 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
   }
   const score = body.score;
 
-  let durationMs = 0;
-  if (body.durationMs !== undefined && body.durationMs !== null) {
-    if (
-      typeof body.durationMs !== 'number' ||
-      !Number.isInteger(body.durationMs) ||
-      body.durationMs < 0 ||
-      body.durationMs > MAX_DURATION_MS
-    ) {
-      throw new ApiError('对局时长无效', 400);
+  if (
+    typeof body.durationMs !== 'number' ||
+    !Number.isInteger(body.durationMs) ||
+    body.durationMs <= 0 ||
+    body.durationMs > MAX_DURATION_MS
+  ) {
+    throw new ApiError('对局时长必须为有效的正整数毫秒值', 400);
+  }
+  const durationMs = body.durationMs;
+  if (rule.sortDirection === 'asc') {
+    if (durationMs < Math.max(500, rule.minScore - 500) || Math.abs(durationMs - score) > 2_000) {
+      throw new ApiError('竞速成绩与对局时长不一致', 400);
     }
-    if (body.durationMs === 0 && (rule.sortDirection === 'asc' || score > 500)) {
-      throw new ApiError('高分或竞速成绩必须附带有效对局时长', 400);
-    }
-    durationMs = body.durationMs;
-  } else if (rule.sortDirection === 'asc') {
-    durationMs = score;
+  } else if (score > 500 && durationMs < 1_000) {
+    throw new ApiError('高分成绩必须附带合理的有效对局时长', 400);
   }
 
   const meta = sanitizeMeta(body.meta);
@@ -290,12 +297,24 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
   const entryId = `as_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const createdAt = new Date().toISOString();
   const cmp = rule.sortDirection === 'asc' ? '<' : '>';
+  const dir = rule.sortDirection === 'asc' ? 'ASC' : 'DESC';
 
-  await costEnv.DB.batch([
+  const [, , , savedRes, orderedRes] = await costEnv.DB.batch([
     costEnv.DB.prepare(
       `INSERT INTO arcade_scores (id, game_id, player_name, score, duration_ms, meta_json, visitor_id, created_at, user_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(entryId, gameId, playerName, score, durationMs, metaJson, ctx.visitorId, createdAt, user.id),
+    // Keep at most one best entry per (game_id, user_id) so one account cannot flood Top 10
+    costEnv.DB.prepare(
+      `DELETE FROM arcade_scores
+       WHERE game_id = ? AND user_id = ?
+         AND id != (
+           SELECT id FROM arcade_scores
+           WHERE game_id = ? AND user_id = ?
+           ORDER BY score ${dir}, created_at ASC, rowid ASC
+           LIMIT 1
+         )`,
+    ).bind(gameId, user.id, gameId, user.id),
     costEnv.DB.prepare(
       `INSERT INTO arcade_user_bests (user_id, game_id, best_score, duration_ms, updated_at)
        VALUES (?, ?, ?, ?, ?)
@@ -304,20 +323,27 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
          duration_ms = CASE WHEN excluded.best_score ${cmp} arcade_user_bests.best_score THEN excluded.duration_ms ELSE arcade_user_bests.duration_ms END,
          updated_at = CASE WHEN excluded.best_score ${cmp} arcade_user_bests.best_score THEN excluded.updated_at ELSE arcade_user_bests.updated_at END`,
     ).bind(user.id, gameId, score, durationMs, createdAt),
+    costEnv.DB.prepare(
+      `SELECT id, game_id, player_name, score, duration_ms, meta_json, visitor_id, created_at, user_id
+       FROM arcade_scores
+       WHERE game_id = ? AND user_id = ?
+       ORDER BY score ${dir}, created_at ASC, rowid ASC
+       LIMIT 1`,
+    ).bind(gameId, user.id),
+    costEnv.DB.prepare(
+      `SELECT id FROM arcade_scores WHERE game_id = ? ORDER BY score ${dir}, created_at ASC, rowid ASC`,
+    ).bind(gameId),
   ]);
 
-  const dir = rule.sortDirection === 'asc' ? 'ASC' : 'DESC';
-  const orderedIds = await costEnv.DB.prepare(
-    `SELECT id FROM arcade_scores WHERE game_id = ? ORDER BY score ${dir}, created_at ASC, rowid ASC`,
-  )
-    .bind(gameId)
-    .all<{ id: string }>();
+  const savedRow = ((savedRes?.results ?? [])[0] as ArcadeScoreRow | undefined) ?? null;
+  const orderedIds = (orderedRes?.results ?? []) as Array<{ id: string }>;
+  const targetEntryId = savedRow?.id ?? entryId;
 
-  const rankIndex = orderedIds.results.findIndex((row) => row.id === entryId);
-  const rank = rankIndex >= 0 ? rankIndex + 1 : orderedIds.results.length + 1;
+  const rankIndex = orderedIds.findIndex((row) => row.id === targetEntryId);
+  const rank = rankIndex >= 0 ? rankIndex + 1 : orderedIds.length + 1;
   const madeTop10 = rank <= TOP_PUBLIC_LIMIT;
 
-  if (orderedIds.results.length > MAX_STORED_PER_GAME) {
+  if (orderedIds.length > MAX_STORED_PER_GAME) {
     await costEnv.DB.prepare(
       `DELETE FROM arcade_scores
        WHERE game_id = ?
@@ -333,17 +359,19 @@ arcadeRoutes.post('/api/arcade/scores', async (c) => {
   }
 
   const leaderboard = await fetchGameScores(costEnv.DB, gameId, TOP_PUBLIC_LIMIT, false);
-  const entry: ArcadeScoreEntry = {
-    id: entryId,
-    gameId,
-    playerName,
-    score,
-    durationMs,
-    meta,
-    createdAt,
-    userId: user.id,
-    verified: true,
-  };
+  const entry: ArcadeScoreEntry = savedRow
+    ? mapScoreRow(savedRow, false)
+    : {
+        id: entryId,
+        gameId,
+        playerName,
+        score,
+        durationMs,
+        meta,
+        createdAt,
+        userId: user.id,
+        verified: true,
+      };
 
   const response: ArcadeSubmitResponse = {
     entry,
@@ -417,16 +445,12 @@ arcadeRoutes.get('/api/admin/arcade/scores', async (c) => {
   const filterGameId =
     rawGameId !== undefined && rawGameId !== '' ? parseGameId(rawGameId) : null;
 
-  const [countRows, perGameLists] = await Promise.all([
-    db
-      .prepare('SELECT game_id, COUNT(*) AS cnt FROM arcade_scores GROUP BY game_id')
-      .all<{ game_id: string; cnt: number }>(),
-    Promise.all(
-      (filterGameId ? [filterGameId] : ALL_GAME_IDS).map((gid) =>
-        fetchGameScores(db, gid, MAX_STORED_PER_GAME, true),
-      ),
-    ),
+  const targetGameIds = filterGameId ? [filterGameId] : ALL_GAME_IDS;
+  const batchResults = await db.batch([
+    db.prepare('SELECT game_id, COUNT(*) AS cnt FROM arcade_scores GROUP BY game_id'),
+    ...targetGameIds.map((gid) => prepareGameScoresStmt(db, gid, MAX_STORED_PER_GAME)),
   ]);
+  const countRows = (batchResults[0]?.results ?? []) as Array<{ game_id: string; cnt: number }>;
 
   const counts: Record<ArcadeGameId, number> = {
     dino: 0,
@@ -439,13 +463,17 @@ arcadeRoutes.get('/api/admin/arcade/scores', async (c) => {
     'minesweeper-expert': 0,
     breakout: 0,
   };
-  for (const row of countRows.results) {
+  for (const row of countRows) {
     if (Object.prototype.hasOwnProperty.call(counts, row.game_id)) {
       counts[row.game_id as ArcadeGameId] = Number(row.cnt);
     }
   }
 
-  const entries = perGameLists.flat();
+  const entries = targetGameIds.flatMap((_, idx) =>
+    ((batchResults[idx + 1]?.results ?? []) as ArcadeScoreRow[]).map((row) =>
+      mapScoreRow(row, true),
+    ),
+  );
   const response: ArcadeAdminScoresResponse = { entries, counts };
   return c.json(response);
 });
@@ -456,30 +484,78 @@ arcadeRoutes.delete('/api/admin/arcade/scores/:id', async (c) => {
   const scoreId = id(c.req.param('id'));
 
   const existing = await db
-    .prepare('SELECT id FROM arcade_scores WHERE id=?')
+    .prepare('SELECT id, game_id, user_id FROM arcade_scores WHERE id=?')
     .bind(scoreId)
-    .first<{ id: string }>();
+    .first<{ id: string; game_id: string; user_id?: string | null }>();
   if (!existing) {
     throw new ApiError('榜单记录不存在', 404);
   }
 
   await db.prepare('DELETE FROM arcade_scores WHERE id=?').bind(scoreId).run();
+
+  const targetUserId = typeof existing.user_id === 'string' ? existing.user_id.trim() : '';
+  if (targetUserId && Object.prototype.hasOwnProperty.call(GAME_RULES, existing.game_id)) {
+    const gid = existing.game_id as ArcadeGameId;
+    const dir = GAME_RULES[gid].sortDirection === 'asc' ? 'ASC' : 'DESC';
+    const remainingBest = await db
+      .prepare(
+        `SELECT score, duration_ms, created_at
+         FROM arcade_scores
+         WHERE game_id = ? AND user_id = ?
+         ORDER BY score ${dir}, created_at ASC, rowid ASC
+         LIMIT 1`,
+      )
+      .bind(gid, targetUserId)
+      .first<{ score: number; duration_ms: number; created_at: string }>();
+
+    if (remainingBest) {
+      await db
+        .prepare(
+          `INSERT INTO arcade_user_bests (user_id, game_id, best_score, duration_ms, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_id, game_id) DO UPDATE SET
+             best_score = excluded.best_score,
+             duration_ms = excluded.duration_ms,
+             updated_at = excluded.updated_at`,
+        )
+        .bind(
+          targetUserId,
+          gid,
+          Number(remainingBest.score),
+          Number(remainingBest.duration_ms),
+          remainingBest.created_at,
+        )
+        .run();
+    } else {
+      await db
+        .prepare('DELETE FROM arcade_user_bests WHERE user_id = ? AND game_id = ?')
+        .bind(targetUserId, gid)
+        .run();
+    }
+  }
+
   return c.json({ ok: true, id: scoreId }, 200);
 });
 
 arcadeRoutes.post('/api/admin/arcade/scores/reset', async (c) => {
   requireCloudAdmin(c.get('cloudCtx'));
   const db = c.get('costEnv').DB;
-  const body = object(await c.req.json().catch(() => null));
+  const body = await readBoundedJson(c.req.raw, 2048);
 
   if (body.all === true) {
-    const res = await db.prepare('DELETE FROM arcade_scores').run();
-    return c.json({ ok: true, deleted: Number(res.meta.changes ?? 0) }, 200);
+    const [res] = await db.batch([
+      db.prepare('DELETE FROM arcade_scores'),
+      db.prepare('DELETE FROM arcade_user_bests'),
+    ]);
+    return c.json({ ok: true, deleted: Number(res?.meta.changes ?? 0) }, 200);
   }
   if (body.gameId !== undefined && body.gameId !== null && body.gameId !== '') {
     const gameId = parseGameId(body.gameId);
-    const res = await db.prepare('DELETE FROM arcade_scores WHERE game_id=?').bind(gameId).run();
-    return c.json({ ok: true, deleted: Number(res.meta.changes ?? 0) }, 200);
+    const [res] = await db.batch([
+      db.prepare('DELETE FROM arcade_scores WHERE game_id=?').bind(gameId),
+      db.prepare('DELETE FROM arcade_user_bests WHERE game_id=?').bind(gameId),
+    ]);
+    return c.json({ ok: true, deleted: Number(res?.meta.changes ?? 0) }, 200);
   }
   throw new ApiError('请指定要清空的游戏标识或设置 all: true', 400);
 });

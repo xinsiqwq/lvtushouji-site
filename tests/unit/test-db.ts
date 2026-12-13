@@ -6,6 +6,7 @@ const TABLES = [
   'media',
   'admin_settings',
   'admin_trash',
+  'vault_upload_chunks',
   'vault_files',
   'vault_uploads',
   'vault_shares',

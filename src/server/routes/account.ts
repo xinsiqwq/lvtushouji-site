@@ -664,10 +664,20 @@ accountRoutes.post('/api/account/password', async (c) => {
   }
   const newPassword = validatePassword(body.newPassword, '新密码');
 
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `acct:pw:visitor:${ctx.visitorId}`, 15 * 60_000, 5),
+    countRateLimit(costEnv, `acct:pw:ip:${ctx.address}`, 15 * 60_000, 8),
+  ]);
+  if (limits.some(Boolean)) {
+    noteSecurityEvent(ctx, 'blocked', '修改密码尝试过于频繁');
+    throw new CloudSecurityError('修改密码尝试过于频繁，请 15 分钟后重试', 429);
+  }
+
   const row = await costEnv.DB.prepare('SELECT password_hash FROM users WHERE id = ?')
     .bind(user.id)
     .first<{ password_hash: string }>();
   if (!row || !(await verifyPasswordRecord(oldPassword, row.password_hash, costEnv.SESSION_SECRET))) {
+    noteSecurityEvent(ctx, 'auth', '修改密码当前口令校验失败');
     throw new CloudSecurityError('当前密码错误', 401);
   }
 
@@ -692,18 +702,33 @@ accountRoutes.post('/api/account/recovery-codes/regenerate', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
   const user = requireCloudUser(ctx);
-  const body = await readBoundedJson(c.req.raw).catch(() => ({}) as Record<string, unknown>);
-
-  if (typeof body.password === 'string' && body.password.length > 0) {
-    const row = await costEnv.DB.prepare('SELECT password_hash FROM users WHERE id = ?')
-      .bind(user.id)
-      .first<{ password_hash: string }>();
-    if (
-      !row ||
-      !(await verifyPasswordRecord(body.password, row.password_hash, costEnv.SESSION_SECRET))
-    ) {
-      throw new CloudSecurityError('密码校验失败', 401);
+  const body = await readBoundedJson(c.req.raw).catch((error) => {
+    if (error instanceof CloudSecurityError && error.status === 413) {
+      throw error;
     }
+    return {} as Record<string, unknown>;
+  });
+
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!password || password.length > 256) {
+    throw new CloudSecurityError('请输入当前密码以确认重新生成恢复码', 400);
+  }
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `acct:regen:visitor:${ctx.visitorId}`, 15 * 60_000, 5),
+    countRateLimit(costEnv, `acct:regen:ip:${ctx.address}`, 15 * 60_000, 8),
+  ]);
+  if (limits.some(Boolean)) {
+    noteSecurityEvent(ctx, 'blocked', '恢复码重置尝试过于频繁');
+    throw new CloudSecurityError('恢复码重置尝试过于频繁，请 15 分钟后重试', 429);
+  }
+
+  const row = await costEnv.DB.prepare('SELECT password_hash FROM users WHERE id = ?')
+    .bind(user.id)
+    .first<{ password_hash: string }>();
+  if (!row || !(await verifyPasswordRecord(password, row.password_hash, costEnv.SESSION_SECRET))) {
+    noteSecurityEvent(ctx, 'auth', '恢复码重置密码校验失败');
+    throw new CloudSecurityError('密码校验失败', 401);
   }
 
   const recovery = await generateRecoveryCodes(costEnv.SESSION_SECRET);
@@ -994,6 +1019,17 @@ accountRoutes.post('/api/account/bootstrap-admin', async (c) => {
   const ctx = c.get('cloudCtx');
   const https = isHttpsRequest(c.req.raw);
 
+  if (!ctx.isAdmin) {
+    const limits = await Promise.all([
+      countRateLimit(costEnv, `acct:bootstrap:visitor:${ctx.visitorId}`, 15 * 60_000, 5),
+      countRateLimit(costEnv, `acct:bootstrap:ip:${ctx.address}`, 15 * 60_000, 8),
+    ]);
+    if (limits.some(Boolean)) {
+      noteSecurityEvent(ctx, 'blocked', '管理员初始化尝试过于频繁');
+      throw new CloudSecurityError('初始化尝试过于频繁，请 15 分钟后重试', 429);
+    }
+  }
+
   const suppliedSetupToken =
     cookieValue(c.req.raw, 'travel_setup') ||
     c.req.raw.headers.get('x-travel-setup-token') ||
@@ -1004,6 +1040,16 @@ accountRoutes.post('/api/account/bootstrap-admin', async (c) => {
 
   if (!ctx.isAdmin && !hasValidSetupToken) {
     throw new CloudSecurityError('缺少管理员权限或有效初始化凭证', 403);
+  }
+
+  if (!ctx.isAdmin) {
+    const existingAdmin = await costEnv.DB.prepare(
+      "SELECT 1 AS found FROM users WHERE role = 'admin' LIMIT 1",
+    ).first<{ found: number }>();
+    if (ctx.configured || existingAdmin) {
+      noteSecurityEvent(ctx, 'blocked', '重复尝试管理员初始化');
+      throw new CloudSecurityError('系统已完成管理员初始化', 409);
+    }
   }
 
   const body = await readBoundedJson(c.req.raw).catch(() => ({}) as Record<string, unknown>);

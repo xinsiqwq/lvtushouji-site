@@ -414,4 +414,13 @@ describe('security middleware & auth routes', () => {
     expect(keys).toContain('setup:ip:203.0.113.10');
     expect(JSON.stringify(keys)).not.toContain(setupToken);
   });
+
+  it('sets aligned Worker CSP (media-src/connect-src blob:) and includeSubDomains HSTS on HTTPS', async () => {
+    const res = await SELF.fetch(`${HTTPS_ORIGIN}/api/security/auth`);
+    expect(res.status).toBe(200);
+    const csp = res.headers.get('content-security-policy') || '';
+    expect(csp).toContain("media-src 'self' blob:");
+    expect(csp).toContain("connect-src 'self' blob: https://*.tianditu.gov.cn");
+    expect(res.headers.get('strict-transport-security')).toBe('max-age=15552000; includeSubDomains');
+  });
 });

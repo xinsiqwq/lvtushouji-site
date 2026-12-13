@@ -496,8 +496,13 @@ export default function AccountPage() {
     }
   };
 
-  const handleRegenerateCodes = async () => {
+  const handleRegenerateCodes = async (event?: FormEvent) => {
+    event?.preventDefault();
     if (regeneratingCodes) return;
+    if (!regenPassword.trim()) {
+      setFeedback({ kind: 'err', text: '请输入当前密码以确认重新生成恢复码' });
+      return;
+    }
     setRegeneratingCodes(true);
     setFeedback(null);
     try {
@@ -505,7 +510,7 @@ export default function AccountPage() {
         '/api/account/recovery-codes/regenerate',
         {
           method: 'POST',
-          json: regenPassword ? { password: regenPassword } : {},
+          json: { password: regenPassword },
         },
       );
       setFreshCodes(res.recoveryCodes);
@@ -1652,21 +1657,25 @@ export default function AccountPage() {
                   若遗忘密码且当前设备无通行密钥，可通过一次性恢复码重设密码。重新生成会立即作废此前未使用的旧恢复码。
                 </p>
 
-                <div className="mt-4 flex flex-col gap-2 sm:flex-row">
+                <form
+                  onSubmit={(event) => void handleRegenerateCodes(event)}
+                  className="mt-4 flex flex-col gap-2 sm:flex-row"
+                >
                   <input
                     type="password"
                     autoComplete="current-password"
+                    required
+                    maxLength={256}
                     value={regenPassword}
                     onChange={(e) => setRegenPassword(e.target.value)}
-                    aria-label="当前密码确认（可选）"
-                    placeholder="输入当前密码核验（可选）"
+                    aria-label="当前密码确认（必填）"
+                    placeholder="输入当前密码核验（必填）"
                     className="min-w-0 flex-1 rounded-[12px] border border-hairline bg-page px-3.5 py-2 text-[13.5px] text-ink placeholder:text-ink-muted/70 focus:border-accent focus:outline-none"
                   />
                   <button
-                    type="button"
-                    disabled={regeneratingCodes}
-                    onClick={() => void handleRegenerateCodes()}
-                    className="pill-cta-secondary min-h-[40px] shrink-0 px-4 text-[13.5px]"
+                    type="submit"
+                    disabled={regeneratingCodes || !regenPassword.trim()}
+                    className="pill-cta-secondary min-h-[40px] shrink-0 px-4 text-[13.5px] disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <RefreshCw
                       className={`h-4 w-4 ${regeneratingCodes ? 'animate-spin' : ''}`}
@@ -1674,7 +1683,7 @@ export default function AccountPage() {
                     />
                     <span>重新生成 8 组恢复码</span>
                   </button>
-                </div>
+                </form>
 
                 {freshCodes && (
                   <div className="mt-4 space-y-3 rounded-[16px] border border-hairline bg-paper p-4">

@@ -36,6 +36,7 @@ const BASE_CSP_DIRECTIVES = [
   "style-src 'self' 'unsafe-inline'",
   "worker-src 'self' blob:",
   "img-src 'self' data: blob: https://*.tianditu.gov.cn",
+  "media-src 'self' blob:",
   "font-src 'self'",
 ];
 
@@ -47,8 +48,8 @@ function buildCspPolicy(env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>): string {
       ? "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4=' https://challenges.cloudflare.com"
       : "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='",
     hasTurnstile
-      ? "connect-src 'self' https://*.tianditu.gov.cn https://challenges.cloudflare.com"
-      : "connect-src 'self' https://*.tianditu.gov.cn",
+      ? "connect-src 'self' blob: https://*.tianditu.gov.cn https://challenges.cloudflare.com"
+      : "connect-src 'self' blob: https://*.tianditu.gov.cn",
   ];
   if (hasTurnstile) {
     directives.push("frame-src 'self' https://challenges.cloudflare.com");
@@ -87,7 +88,7 @@ function applySecurityHeaders(
     headers.set('Content-Security-Policy', buildCspPolicy(env));
   }
   if (isHttpsRequest(request)) {
-    headers.set('Strict-Transport-Security', 'max-age=15552000');
+    headers.set('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
   }
   return new Response(response.body, {
     status: response.status,
@@ -137,19 +138,25 @@ app.use('*', async (c, next) => {
   const costEnv = withCostLimits(c.env);
   c.set('costEnv', costEnv);
 
-  const isAdminEscapePath =
+  const isAuthBootstrapEscapePath =
     path === '/api/security/auth' ||
-    path.startsWith('/api/security') ||
-    path.startsWith('/api/admin/') ||
-    path.startsWith('/api/vault/shares') ||
     path === '/api/account/me' ||
     path === '/api/account/login';
+  const isAdminOnlyPath =
+    !isAuthBootstrapEscapePath &&
+    (path === '/api/security' ||
+      (path.startsWith('/api/security/') && path !== '/api/security/visit') ||
+      path === '/api/admin' ||
+      path.startsWith('/api/admin/') ||
+      path === '/api/vault/shares' ||
+      /^\/api\/vault\/shares\/[^/]+\/revoke$/.test(path));
   const isCfStatusPoll =
     c.req.method === 'GET' &&
     path === '/api/admin/cloudflare/status' &&
     url.searchParams.get('poll') === '1';
-  if (!isCfStatusPoll) {
-    await enforceCloudRequestLimit(costEnv, { allowAdminOverflow: isAdminEscapePath });
+
+  if (!isAdminOnlyPath) {
+    await enforceCloudRequestLimit(costEnv, { allowAdminOverflow: isAuthBootstrapEscapePath });
   }
   if (!costEnv.SESSION_SECRET || costEnv.SESSION_SECRET.length < 32) {
     throw new ApiError('云端安全配置尚未完成', 503);
@@ -172,6 +179,9 @@ app.use('*', async (c, next) => {
 
   const ctx = await beginCloudRequest(c.req.raw, costEnv);
   c.set('cloudCtx', ctx);
+  if (isAdminOnlyPath && !(isCfStatusPoll && ctx.isAdmin)) {
+    await enforceCloudRequestLimit(costEnv, { allowAdminOverflow: ctx.isAdmin });
+  }
   await authorizeCloudMutation(c.req.raw, ctx);
 
   await next();
@@ -204,6 +214,20 @@ app.onError(async (error, c) => {
   let response: Response = Response.json({ error: message }, { status });
 
   const path = new URL(c.req.url).pathname;
+  if (!known) {
+    const errObj = error instanceof Error ? error : null;
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        event: 'unhandled_worker_error',
+        method: c.req.method,
+        path,
+        name: errObj?.name ?? 'UnknownError',
+        message: errObj?.message ?? String(error),
+        stack: errObj?.stack ?? null,
+      }),
+    );
+  }
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
   if (path.startsWith('/api/') && costEnv && ctx) {

@@ -262,9 +262,12 @@ const KillcamMVP = (() => {
         blending: THREE.AdditiveBlending,
         side: THREE.DoubleSide,
         depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
       }),
     );
-    glowRing.position.y = 0.13;
+    glowRing.position.y = 0.14;
     group.add(baseRing, glowRing);
 
     // MVP 3D 干员模型

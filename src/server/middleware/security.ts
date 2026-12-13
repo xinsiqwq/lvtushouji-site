@@ -34,6 +34,9 @@ const DEFAULT_POLICY: SecurityPolicy = {
 
 const SESSION_MS = 12 * 3600_000;
 const IDLE_MS = 30 * 60_000;
+const MEDIA_MISS_WINDOW_MS = 5 * 60_000;
+const MEDIA_MISS_VISITOR_MAX = 20;
+const MEDIA_MISS_IP_MAX = 30;
 export const USER_SESSION_MS = 30 * 86400_000;
 export const USER_SESSION_IDLE_MS = 30 * 86400_000;
 const USER_LAST_SEEN_DEBOUNCE_MS = 60_000;
@@ -41,7 +44,7 @@ export const USER_SESSION_COOKIE_NAME = 'travel_user_session';
 const encoder = new TextEncoder();
 const metadata = new WeakMap<
   CloudContext,
-  { kind?: SecurityEvent['kind']; reasons: string[]; skipVisit?: boolean }
+  { kind?: SecurityEvent['kind']; reasons: string[]; skipVisit?: boolean; finished?: boolean }
 >();
 const lastSweep = new WeakMap<D1Database, number>();
 
@@ -337,6 +340,15 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   const hasUserSessionToken = /^[a-f0-9]{64}$/.test(userToken);
   const now = Date.now();
   const limitWindowCutoff = now - 60_000;
+  const reqUrlForMode = new URL(request.url);
+  const reqMethodUpper = request.method.toUpperCase();
+  const isStaticMediaOrTileRead =
+    (reqMethodUpper === 'GET' || reqMethodUpper === 'HEAD') &&
+    (reqUrlForMode.pathname.startsWith('/api/files/') ||
+      reqUrlForMode.pathname.startsWith('/api/atlas/tiles/'));
+  const rateKeyPrefix = isStaticMediaOrTileRead ? 'media' : 'request';
+  const mediaMissVisitorKey = `media:miss:visitor:${visitorId}`;
+  const mediaMissIpKey = `media:miss:ip:${address}`;
 
   const settingsStmt = env.DB.prepare(
     "SELECT key, value FROM security_settings WHERE key IN ('password', 'policy')",
@@ -350,14 +362,17 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
        start = CASE WHEN start<=? THEN excluded.start ELSE start END,
        count = CASE WHEN start<=? THEN 1 ELSE count+1 END
      RETURNING count`,
-  ).bind(`request:visitor:${visitorId}`, now, limitWindowCutoff, limitWindowCutoff);
+  ).bind(`${rateKeyPrefix}:visitor:${visitorId}`, now, limitWindowCutoff, limitWindowCutoff);
   const ipLimitStmt = env.DB.prepare(
     `INSERT INTO security_limits(key,start,count) VALUES (?,?,1)
      ON CONFLICT(key) DO UPDATE SET
        start = CASE WHEN start<=? THEN excluded.start ELSE start END,
        count = CASE WHEN start<=? THEN 1 ELSE count+1 END
      RETURNING count`,
-  ).bind(`request:ip:${address}`, now, limitWindowCutoff, limitWindowCutoff);
+  ).bind(`${rateKeyPrefix}:ip:${address}`, now, limitWindowCutoff, limitWindowCutoff);
+  const mediaMissCheckStmt = env.DB.prepare(
+    'SELECT key, count FROM security_limits WHERE key IN (?, ?) AND start > ?',
+  ).bind(mediaMissVisitorKey, mediaMissIpKey, now - MEDIA_MISS_WINDOW_MS);
 
   let password: string | null = null;
   let storedPolicy: string | null = null;
@@ -366,13 +381,8 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   let preloadedBlock: { id: string } | null = null;
   let preloadedVisitorCount: number | null = null;
   let preloadedIpCount: number | null = null;
-
-  const reqUrlForMode = new URL(request.url);
-  const reqMethodUpper = request.method.toUpperCase();
-  const isStaticMediaOrTileRead =
-    (reqMethodUpper === 'GET' || reqMethodUpper === 'HEAD') &&
-    (reqUrlForMode.pathname.startsWith('/api/files/') ||
-      reqUrlForMode.pathname.startsWith('/api/atlas/tiles/'));
+  let preloadedMediaMissVisitorCount = 0;
+  let preloadedMediaMissIpCount = 0;
 
   const [tokenHash, userTokenHash] = await Promise.all([
     hasSessionToken ? digestHex(token) : Promise.resolve(null),
@@ -384,6 +394,7 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   let blocksIdx = -1;
   let visitorLimitIdx = -1;
   let ipLimitIdx = -1;
+  let mediaMissIdx = -1;
   let userSessionIdx = -1;
 
   if (tokenHash) {
@@ -393,9 +404,6 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
         'SELECT id FROM security_sessions WHERE token_hash=? AND expires_at>? AND last_seen>?',
       ).bind(tokenHash, now, now - IDLE_MS),
     );
-  } else if (isStaticMediaOrTileRead) {
-    blocksIdx = batchStmts.length;
-    batchStmts.push(blocksStmt);
   } else {
     blocksIdx = batchStmts.length;
     batchStmts.push(blocksStmt);
@@ -403,6 +411,10 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     batchStmts.push(visitorLimitStmt);
     ipLimitIdx = batchStmts.length;
     batchStmts.push(ipLimitStmt);
+    if (isStaticMediaOrTileRead) {
+      mediaMissIdx = batchStmts.length;
+      batchStmts.push(mediaMissCheckStmt);
+    }
   }
 
   if (userTokenHash) {
@@ -429,11 +441,6 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
 
   if (sessionIdx >= 0) {
     sessionRow = ((batchResults[sessionIdx]?.results ?? [])[0] as { id: string } | undefined) ?? null;
-  } else if (isStaticMediaOrTileRead) {
-    preloadedBlock =
-      ((batchResults[blocksIdx]?.results ?? [])[0] as { id: string } | undefined) ?? null;
-    preloadedVisitorCount = 0;
-    preloadedIpCount = 0;
   } else {
     preloadedBlock =
       ((batchResults[blocksIdx]?.results ?? [])[0] as { id: string } | undefined) ?? null;
@@ -443,6 +450,15 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     preloadedIpCount = Number(
       ((batchResults[ipLimitIdx]?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
     );
+    if (mediaMissIdx >= 0) {
+      for (const row of (batchResults[mediaMissIdx]?.results ?? []) as Array<{
+        key: string;
+        count?: number;
+      }>) {
+        if (row.key === mediaMissVisitorKey) preloadedMediaMissVisitorCount = Number(row.count ?? 0);
+        else if (row.key === mediaMissIpKey) preloadedMediaMissIpCount = Number(row.count ?? 0);
+      }
+    }
   }
 
   if (userSessionIdx >= 0) {
@@ -551,13 +567,15 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
       let blocked: { id: string } | null = preloadedBlock;
       let visitorCount = preloadedVisitorCount;
       let ipCount = preloadedIpCount;
+      let mediaMissVisitorCount = preloadedMediaMissVisitorCount;
+      let mediaMissIpCount = preloadedMediaMissIpCount;
 
       if (hasSessionToken) {
-        const [blocksRes, visitorLimitRes, ipLimitRes] = await env.DB.batch([
-          blocksStmt,
-          visitorLimitStmt,
-          ipLimitStmt,
-        ]);
+        const fallbackStmts = isStaticMediaOrTileRead
+          ? [blocksStmt, visitorLimitStmt, ipLimitStmt, mediaMissCheckStmt]
+          : [blocksStmt, visitorLimitStmt, ipLimitStmt];
+        const fallbackRes = await env.DB.batch(fallbackStmts);
+        const [blocksRes, visitorLimitRes, ipLimitRes, mediaMissRes] = fallbackRes;
         blocked = ((blocksRes?.results ?? [])[0] as { id: string } | undefined) ?? null;
         visitorCount = Number(
           ((visitorLimitRes?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
@@ -565,14 +583,30 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
         ipCount = Number(
           ((ipLimitRes?.results ?? [])[0] as { count?: number } | undefined)?.count ?? 0,
         );
+        if (mediaMissRes) {
+          for (const row of (mediaMissRes.results ?? []) as Array<{ key: string; count?: number }>) {
+            if (row.key === mediaMissVisitorKey) mediaMissVisitorCount = Number(row.count ?? 0);
+            else if (row.key === mediaMissIpKey) mediaMissIpCount = Number(row.count ?? 0);
+          }
+        }
       }
 
       if (blocked) deny(ctx, '此访问已被限制');
 
       if (
-        Number(visitorCount) > ctx.policy.requestsPerMinute ||
-        Number(ipCount) > ctx.policy.requestsPerMinute * 3
+        isStaticMediaOrTileRead &&
+        (mediaMissVisitorCount >= MEDIA_MISS_VISITOR_MAX || mediaMissIpCount >= MEDIA_MISS_IP_MAX)
       ) {
+        deny(ctx, '媒体访问异常频繁，请稍后再试', 429);
+      }
+
+      const visitorLimitMax = isStaticMediaOrTileRead
+        ? Math.max(600, ctx.policy.requestsPerMinute * 4)
+        : ctx.policy.requestsPerMinute;
+      const ipLimitMax = isStaticMediaOrTileRead
+        ? Math.max(1200, ctx.policy.requestsPerMinute * 8)
+        : ctx.policy.requestsPerMinute * 3;
+      if (Number(visitorCount) > visitorLimitMax || Number(ipCount) > ipLimitMax) {
         deny(ctx, '请求过于频繁，请稍后再试', 429);
       }
     }
@@ -1178,12 +1212,16 @@ export async function handleCloudSecurity(
           ? { scope: 'others' }
           : await readBoundedJson(request).catch(() => ({}) as Record<string, unknown>);
       if (queryScope === 'others' || value.scope === 'others') {
-        if (!ctx.sessionId) {
+        const hasUnifiedAdmin =
+          ctx.isAdmin && Boolean(ctx.user && ctx.user.role === 'admin' && ctx.userSessionId);
+        if (!ctx.sessionId && !hasUnifiedAdmin) {
           throw new CloudSecurityError('当前会话状态无效', 401);
         }
-        const res = await env.DB.prepare('DELETE FROM security_sessions WHERE id!=?')
-          .bind(ctx.sessionId)
-          .run();
+        const res = ctx.sessionId
+          ? await env.DB.prepare('DELETE FROM security_sessions WHERE id!=?')
+              .bind(ctx.sessionId)
+              .run()
+          : await env.DB.prepare('DELETE FROM security_sessions').run();
         noteSecurityEvent(ctx, 'policy', '下线全部其他管理会话');
         return Response.json({ ok: true, revoked: Number(res.meta.changes ?? 0) });
       }
@@ -1246,6 +1284,13 @@ export async function finishCloudResponse(
   response: Response,
   waitUntil?: (promise: Promise<unknown>) => void,
 ): Promise<Response> {
+  const existingInfo = metadata.get(ctx);
+  if (existingInfo?.finished) {
+    return response;
+  }
+  const info = { ...(existingInfo ?? { reasons: [] }), finished: true };
+  metadata.set(ctx, info);
+
   const isWebSocketUpgrade = response.status === 101;
   const result = isWebSocketUpgrade
     ? response
@@ -1267,7 +1312,6 @@ export async function finishCloudResponse(
     }
   }
 
-  const info = metadata.get(ctx);
   const now = Date.now();
   const path = new URL(request.url).pathname;
   const kind = info?.kind || (result.status >= 400 ? 'blocked' : 'access');
@@ -1284,6 +1328,31 @@ export async function finishCloudResponse(
     !info?.kind;
 
   const auditStatements: D1PreparedStatement[] = [];
+  const isStaticMediaOrTileRead =
+    (methodUpper === 'GET' || methodUpper === 'HEAD') &&
+    (path.startsWith('/api/files/') || path.startsWith('/api/atlas/tiles/'));
+  if (
+    isStaticMediaOrTileRead &&
+    !ctx.authenticated &&
+    (result.status === 404 ||
+      (result.status === 403 && !info?.reasons?.includes('此访问已被限制')))
+  ) {
+    const missCutoff = now - MEDIA_MISS_WINDOW_MS;
+    auditStatements.push(
+      env.DB.prepare(
+        `INSERT INTO security_limits(key,start,count) VALUES (?,?,1)
+         ON CONFLICT(key) DO UPDATE SET
+           start = CASE WHEN start<=? THEN excluded.start ELSE start END,
+           count = CASE WHEN start<=? THEN 1 ELSE count+1 END`,
+      ).bind(`media:miss:visitor:${ctx.visitorId}`, now, missCutoff, missCutoff),
+      env.DB.prepare(
+        `INSERT INTO security_limits(key,start,count) VALUES (?,?,1)
+         ON CONFLICT(key) DO UPDATE SET
+           start = CASE WHEN start<=? THEN excluded.start ELSE start END,
+           count = CASE WHEN start<=? THEN 1 ELSE count+1 END`,
+      ).bind(`media:miss:ip:${ctx.address}`, now, missCutoff, missCutoff),
+    );
+  }
   if (
     !polling &&
     !info?.skipVisit &&
@@ -1366,7 +1435,7 @@ export async function finishCloudResponse(
       ),
       env.DB.prepare('DELETE FROM security_limits WHERE start<?').bind(now - 86400_000),
       env.DB.prepare(
-        "DELETE FROM security_limits WHERE key LIKE 'request:%' AND rowid NOT IN (SELECT rowid FROM security_limits WHERE key LIKE 'request:%' ORDER BY start DESC,rowid DESC LIMIT 20000)",
+        "DELETE FROM security_limits WHERE (key LIKE 'request:%' OR key LIKE 'media:%') AND rowid NOT IN (SELECT rowid FROM security_limits WHERE key LIKE 'request:%' OR key LIKE 'media:%' ORDER BY start DESC,rowid DESC LIMIT 20000)",
       ),
     );
   }

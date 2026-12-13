@@ -7,6 +7,73 @@ import tailwindcss from '@tailwindcss/vite';
 import { cloudflare } from '@cloudflare/vite-plugin';
 
 const cloudflareConfigPath = process.env.CLOUDFLARE_CONFIG_PATH?.trim();
+const TURNSTILE_CSP_ORIGIN = 'https://challenges.cloudflare.com';
+
+export function applyTurnstileCspToHeaders(
+  headersContent: string,
+  turnstileSiteKey: string | undefined = process.env.TURNSTILE_SITE_KEY,
+): string {
+  if (!turnstileSiteKey?.trim()) {
+    return headersContent;
+  }
+
+  return headersContent.replace(
+    /^([ \t]*Content-Security-Policy:[ \t]*)(.+?)([ \t]*\r?)$/gm,
+    (_full, prefix: string, rawPolicy: string, suffix: string) => {
+      const directives = rawPolicy
+        .split(';')
+        .map((part) => part.trim())
+        .filter(Boolean);
+
+      let hasFrameSrc = false;
+      const updated = directives.map((directive) => {
+        const tokens = directive.split(/\s+/);
+        const name = tokens[0]?.toLowerCase();
+        if (name === 'script-src' || name === 'connect-src') {
+          return tokens.includes(TURNSTILE_CSP_ORIGIN)
+            ? directive
+            : `${directive} ${TURNSTILE_CSP_ORIGIN}`;
+        }
+        if (name === 'frame-src') {
+          hasFrameSrc = true;
+          return tokens.includes(TURNSTILE_CSP_ORIGIN)
+            ? directive
+            : `${directive} ${TURNSTILE_CSP_ORIGIN}`;
+        }
+        return directive;
+      });
+
+      if (!hasFrameSrc) {
+        updated.push(`frame-src 'self' ${TURNSTILE_CSP_ORIGIN}`);
+      }
+
+      return `${prefix}${updated.join('; ')}${suffix}`;
+    },
+  );
+}
+
+function turnstileCspHeadersPlugin(): Plugin {
+  return {
+    name: 'turnstile-csp-headers',
+    apply: 'build',
+    closeBundle() {
+      const envName = (this as { environment?: { name?: string; config?: { build?: { outDir?: string } } } })
+        .environment?.name;
+      if (envName && envName !== 'client') return;
+      const outDir =
+        (this as { environment?: { config?: { build?: { outDir?: string } } } }).environment?.config
+          ?.build?.outDir || path.resolve('dist/client');
+      const headersPath = path.join(outDir, '_headers');
+      if (!fs.existsSync(headersPath)) return;
+
+      const raw = fs.readFileSync(headersPath, 'utf8');
+      const next = applyTurnstileCspToHeaders(raw, process.env.TURNSTILE_SITE_KEY);
+      if (next !== raw) {
+        fs.writeFileSync(headersPath, next, 'utf8');
+      }
+    },
+  };
+}
 
 function sandstormBundlePlugin(): Plugin {
   return {
@@ -100,6 +167,7 @@ export default defineConfig({
     cloudflare(cloudflareConfigPath ? { configPath: cloudflareConfigPath } : undefined),
     fontCacheHeadersPlugin(),
     sandstormBundlePlugin(),
+    turnstileCspHeadersPlugin(),
   ],
   server: {
     fs: {

@@ -7,10 +7,12 @@ type CacheEntry<T> = {
 
 const store = new Map<string, CacheEntry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+const inflightControllers = new Map<string, AbortController>();
 
 const DEFAULT_TTL_MS = 45_000;
 
 let authListenerBound = false;
+let cacheEpoch = 0;
 
 function ensureAuthListener(): void {
   if (authListenerBound || typeof window === 'undefined') return;
@@ -33,8 +35,13 @@ export function setCachedSnapshot<T>(key: string, data: T): void {
 
 export function invalidateCache(prefix?: string): void {
   if (!prefix) {
+    cacheEpoch += 1;
     store.clear();
     inflight.clear();
+    for (const controller of inflightControllers.values()) {
+      controller.abort();
+    }
+    inflightControllers.clear();
     return;
   }
   for (const key of store.keys()) {
@@ -45,6 +52,12 @@ export function invalidateCache(prefix?: string): void {
   for (const key of inflight.keys()) {
     if (key === prefix || key.startsWith(prefix)) {
       inflight.delete(key);
+    }
+  }
+  for (const [key, controller] of inflightControllers.entries()) {
+    if (key === prefix || key.startsWith(prefix)) {
+      controller.abort();
+      inflightControllers.delete(key);
     }
   }
 }
@@ -75,29 +88,53 @@ export async function fetchCachedJson<T>(
     return existing.data as T;
   }
 
-  const runFetch = (): Promise<T> => {
+  const runFetch = (): { promise: Promise<T>; fetchEpoch: number; controller: AbortController } => {
     const active = inflight.get(url);
-    if (active) return active as Promise<T>;
-    const promise = fetch(url, { credentials: 'same-origin' })
+    const activeController = inflightControllers.get(url);
+    if (active && activeController && !activeController.signal.aborted) {
+      return {
+        promise: active as Promise<T>,
+        fetchEpoch: cacheEpoch,
+        controller: activeController,
+      };
+    }
+
+    const fetchEpoch = cacheEpoch;
+    const controller = new AbortController();
+    const promise = fetch(url, {
+      credentials: 'same-origin',
+      signal: controller.signal,
+    })
       .then(async (res) => {
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
         const data = (await res.json()) as T;
-        store.set(url, { data, fetchedAt: Date.now() });
+        if (fetchEpoch === cacheEpoch && !controller.signal.aborted) {
+          store.set(url, { data, fetchedAt: Date.now() });
+        }
         return data;
       })
       .finally(() => {
-        inflight.delete(url);
+        if (inflight.get(url) === promise) {
+          inflight.delete(url);
+        }
+        if (inflightControllers.get(url) === controller) {
+          inflightControllers.delete(url);
+        }
       });
     inflight.set(url, promise);
-    return promise;
+    inflightControllers.set(url, controller);
+    return { promise, fetchEpoch, controller };
   };
 
   if (!options.forceRefresh && existing && options.onRevalidated) {
-    void runFetch()
+    const { promise, fetchEpoch, controller } = runFetch();
+    void promise
       .then((fresh) => {
-        options.onRevalidated?.(fresh);
+        if (fetchEpoch === cacheEpoch && !controller.signal.aborted) {
+          options.onRevalidated?.(fresh);
+        }
       })
       .catch(() => {
         // Keep serving stale cache silently on background revalidation error
@@ -105,5 +142,5 @@ export async function fetchCachedJson<T>(
     return existing.data as T;
   }
 
-  return runFetch();
+  return runFetch().promise;
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, Copy, KeyRound, ShieldCheck, Sparkles, X } from 'lucide-react';
 import type { CloudflareStatusSnapshot } from '../../../shared/cloudflare-types';
 import type {
@@ -20,13 +20,27 @@ import { useAuth } from '../../lib/auth-context';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
 import { getPasskeyCapabilities, loginWithPasskeyButton } from '../../lib/webauthn-client';
-import { ArcadeAdminPanel } from './ArcadeAdminPanel';
-import { AtlasAdminPanel } from './AtlasAdminPanel';
-import { CloudflareStatusPanel } from './CloudflareStatusPanel';
-import { OpsAdminPanel } from './OpsAdminPanel';
-import { ProjectsAdminPanel } from './ProjectsAdminPanel';
-import { UsersAdminPanel } from './UsersAdminPanel';
-import { VaultAdminPanel } from './VaultAdminPanel';
+const ArcadeAdminPanel = lazy(() =>
+  import('./ArcadeAdminPanel').then((m) => ({ default: m.ArcadeAdminPanel })),
+);
+const AtlasAdminPanel = lazy(() =>
+  import('./AtlasAdminPanel').then((m) => ({ default: m.AtlasAdminPanel })),
+);
+const CloudflareStatusPanel = lazy(() =>
+  import('./CloudflareStatusPanel').then((m) => ({ default: m.CloudflareStatusPanel })),
+);
+const OpsAdminPanel = lazy(() =>
+  import('./OpsAdminPanel').then((m) => ({ default: m.OpsAdminPanel })),
+);
+const ProjectsAdminPanel = lazy(() =>
+  import('./ProjectsAdminPanel').then((m) => ({ default: m.ProjectsAdminPanel })),
+);
+const UsersAdminPanel = lazy(() =>
+  import('./UsersAdminPanel').then((m) => ({ default: m.UsersAdminPanel })),
+);
+const VaultAdminPanel = lazy(() =>
+  import('./VaultAdminPanel').then((m) => ({ default: m.VaultAdminPanel })),
+);
 
 type AdminTab =
   | 'atlas'
@@ -936,57 +950,68 @@ export default function AdminPage() {
 
         {snapshot && (
           <div key={activeTab} className="panel-fade-in">
-            {activeTab === 'atlas' && (
-              <AtlasAdminPanel
-                snapshot={snapshot}
-                onRefresh={refreshAdminSnapshot}
-                onStatus={setStatusMsg}
-                onError={setErrorMsg}
-                onDirtyChange={setEditorDirty}
-              />
-            )}
-            {activeTab === 'vault' && (
-              <VaultAdminPanel
-                files={snapshot.vaultFiles}
-                onRefresh={refreshAdminSnapshot}
-                onStatus={setStatusMsg}
-                onError={setErrorMsg}
-              />
-            )}
-            {activeTab === 'projects' && (
-              <ProjectsAdminPanel
-                snapshot={snapshot}
-                onRefresh={refreshAdminSnapshot}
-                onStatus={setStatusMsg}
-                onError={setErrorMsg}
-                onDirtyChange={setEditorDirty}
-              />
-            )}
-            {activeTab === 'cloudflare' && (
-              <CloudflareStatusPanel
-                onStatus={setStatusMsg}
-                onError={setErrorMsg}
-                onSnapshotChange={setCfLite}
-              />
-            )}
-            {(activeTab === 'usage' || activeTab === 'security') && (
-              <OpsAdminPanel
-                mode={activeTab}
-                trash={snapshot.trash}
-                onRefresh={refreshAdminSnapshot}
-                onStatus={setStatusMsg}
-                onError={setErrorMsg}
-              />
-            )}
-            {activeTab === 'users' && (
-              <UsersAdminPanel onStatus={setStatusMsg} onError={setErrorMsg} />
-            )}
-            {activeTab === 'arcade' && (
-              <ArcadeAdminPanel
-                onStatus={setStatusMsg}
-                onError={setErrorMsg}
-              />
-            )}
+            <Suspense
+              fallback={
+                <div
+                  role="status"
+                  className="rounded-[20px] border border-hairline bg-surface/85 px-6 py-10 text-center text-[13.5px] text-ink-muted"
+                >
+                  正在加载管理模块……
+                </div>
+              }
+            >
+              {activeTab === 'atlas' && (
+                <AtlasAdminPanel
+                  snapshot={snapshot}
+                  onRefresh={refreshAdminSnapshot}
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
+                  onDirtyChange={setEditorDirty}
+                />
+              )}
+              {activeTab === 'vault' && (
+                <VaultAdminPanel
+                  files={snapshot.vaultFiles}
+                  onRefresh={refreshAdminSnapshot}
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
+                />
+              )}
+              {activeTab === 'projects' && (
+                <ProjectsAdminPanel
+                  snapshot={snapshot}
+                  onRefresh={refreshAdminSnapshot}
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
+                  onDirtyChange={setEditorDirty}
+                />
+              )}
+              {activeTab === 'cloudflare' && (
+                <CloudflareStatusPanel
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
+                  onSnapshotChange={setCfLite}
+                />
+              )}
+              {(activeTab === 'usage' || activeTab === 'security') && (
+                <OpsAdminPanel
+                  mode={activeTab}
+                  trash={snapshot.trash}
+                  onRefresh={refreshAdminSnapshot}
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
+                />
+              )}
+              {activeTab === 'users' && (
+                <UsersAdminPanel onStatus={setStatusMsg} onError={setErrorMsg} />
+              )}
+              {activeTab === 'arcade' && (
+                <ArcadeAdminPanel
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
+                />
+              )}
+            </Suspense>
           </div>
         )}
       </div>
