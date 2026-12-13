@@ -51,6 +51,7 @@ import {
   type VaultFileRecord,
   type VaultVisibility,
 } from '../../shared/types';
+import type { QuotaPoolStatus, UserQuotaOverride } from '../../shared/v70-contracts';
 import { id, object, text } from '../../shared/validators';
 import { deleteArenaLobbyRow } from '../arena/ArenaRoomDO';
 import {
@@ -60,7 +61,17 @@ import {
 } from '../db/schema';
 import { getRegistrationPolicy, saveRegistrationPolicy } from '../lib/anti-abuse';
 import { mapPasskeyRow, type PasskeyRow } from '../lib/webauthn';
-import { COST_LIMITS, currentUsageMonth } from '../middleware/cost-limits';
+import {
+  COST_LIMITS,
+  currentUsageMonth,
+  DEFAULT_MEMBER_QUOTA,
+  getQuotaPoolStatus,
+  MEMBER_SHARED_POOL_LIMITS,
+  OWNER_RESERVED_MIN,
+  usageKeyUserMonthlyApi,
+  usageKeyUserMonthlyUploadBytes,
+  usageKeyUserNetBytes,
+} from '../middleware/cost-limits';
 import {
   hashPasswordRecord,
   noteSecurityEvent,
@@ -85,6 +96,14 @@ type MediaRow = {
   thumbnail: string;
   preview: string;
   hash: string | null;
+  owner_id?: string;
+};
+
+type JourneyRow = {
+  id: string;
+  data: string;
+  owner_id?: string;
+  version?: number;
 };
 
 type VaultFileRow = {
@@ -239,14 +258,15 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
 const BACKUP_TABLES = [
   {
     name: 'journeys',
-    columns: ['id', 'data'],
-    schema: 'CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL);',
+    columns: ['id', 'data', 'owner_id', 'version'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1);",
   },
   {
     name: 'media',
-    columns: ['id', 'data', 'original', 'thumbnail', 'preview', 'hash'],
+    columns: ['id', 'data', 'original', 'thumbnail', 'preview', 'hash', 'owner_id'],
     schema:
-      'CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, data TEXT NOT NULL, original TEXT NOT NULL, thumbnail TEXT NOT NULL, preview TEXT NOT NULL, hash TEXT);',
+      "CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, data TEXT NOT NULL, original TEXT NOT NULL, thumbnail TEXT NOT NULL, preview TEXT NOT NULL, hash TEXT, owner_id TEXT NOT NULL DEFAULT '');",
   },
   {
     name: 'admin_settings',
@@ -509,6 +529,403 @@ const BACKUP_TABLES = [
     schema:
       "CREATE TABLE IF NOT EXISTS journey_comments (id TEXT PRIMARY KEY, journey_id TEXT NOT NULL, user_id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'visible' CHECK(status IN ('visible','hidden')), created_at TEXT NOT NULL);",
   },
+  {
+    name: 'shoot_plans',
+    columns: [
+      'id',
+      'user_id',
+      'journey_id',
+      'stop_id',
+      'title',
+      'place_name',
+      'lat',
+      'lng',
+      'tz_offset_min',
+      'plan_date',
+      'config_json',
+      'terrain_mask_json',
+      'actual_taken_at',
+      'deviation_note',
+      'linked_media_ids_json',
+      'visibility',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS shoot_plans (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, journey_id TEXT NOT NULL DEFAULT '', stop_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, place_name TEXT NOT NULL DEFAULT '', lat REAL NOT NULL, lng REAL NOT NULL, tz_offset_min INTEGER NOT NULL DEFAULT 480, plan_date TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', terrain_mask_json TEXT NOT NULL DEFAULT '[]', actual_taken_at TEXT, deviation_note TEXT NOT NULL DEFAULT '', linked_media_ids_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared_card')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'sky_observation_logs',
+    columns: [
+      'id',
+      'user_id',
+      'plan_id',
+      'sky_spot_id',
+      'observed_at',
+      'lat',
+      'lng',
+      'yaw',
+      'pitch',
+      'fov',
+      'target_name',
+      'seeing_rating',
+      'note',
+      'linked_media_ids_json',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS sky_observation_logs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, plan_id TEXT NOT NULL DEFAULT '', sky_spot_id TEXT NOT NULL DEFAULT '', observed_at TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL, yaw REAL NOT NULL DEFAULT 0, pitch REAL NOT NULL DEFAULT 0.35, fov REAL NOT NULL DEFAULT 60, target_name TEXT NOT NULL DEFAULT '', seeing_rating INTEGER NOT NULL DEFAULT 3 CHECK(seeing_rating >= 1 AND seeing_rating <= 5), note TEXT NOT NULL DEFAULT '', linked_media_ids_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'gallery_selection_albums',
+    columns: [
+      'id',
+      'owner_user_id',
+      'title',
+      'note',
+      'token_hash',
+      'token_salt',
+      'token_lookup',
+      'media_ids_json',
+      'max_picks',
+      'expires_at',
+      'revoked_at',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS gallery_selection_albums (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL, token_salt TEXT NOT NULL DEFAULT '', token_lookup TEXT UNIQUE NOT NULL, media_ids_json TEXT NOT NULL DEFAULT '[]', max_picks INTEGER NOT NULL DEFAULT 30 CHECK(max_picks >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'gallery_selection_picks',
+    columns: [
+      'album_id',
+      'guest_session_id',
+      'media_id',
+      'guest_name',
+      'status',
+      'note',
+      'submitted_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS gallery_selection_picks (album_id TEXT NOT NULL, guest_session_id TEXT NOT NULL, media_id TEXT NOT NULL, guest_name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pick' CHECK(status IN ('pick', 'maybe')), note TEXT NOT NULL DEFAULT '', submitted_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (album_id, guest_session_id, media_id));",
+  },
+  {
+    name: 'resource_members',
+    columns: [
+      'id',
+      'resource_kind',
+      'resource_id',
+      'user_id',
+      'role',
+      'invited_by',
+      'expires_at',
+      'revoked_at',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS resource_members (id TEXT PRIMARY KEY, resource_kind TEXT NOT NULL CHECK(resource_kind IN ('journey', 'selection_album')), resource_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'viewer' CHECK(role IN ('collaborator', 'viewer')), invited_by TEXT NOT NULL DEFAULT '', expires_at TEXT, revoked_at TEXT, created_at TEXT NOT NULL, UNIQUE(resource_kind, resource_id, user_id));",
+  },
+  {
+    name: 'user_relationships',
+    columns: [
+      'user_a',
+      'user_b',
+      'requester_id',
+      'status',
+      'blocked_by',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS user_relationships (user_a TEXT NOT NULL, user_b TEXT NOT NULL, requester_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'declined', 'blocked')), blocked_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, CHECK(user_a < user_b), PRIMARY KEY (user_a, user_b));",
+  },
+  {
+    name: 'user_notifications',
+    columns: [
+      'id',
+      'user_id',
+      'kind',
+      'dedupe_key',
+      'actor_user_id',
+      'actor_name',
+      'target_kind',
+      'target_id',
+      'title',
+      'body',
+      'read_at',
+      'muted',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS user_notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('selection_submitted', 'journey_invite', 'friend_request', 'inbox_submission', 'planet_note', 'game_invite', 'achievement')), dedupe_key TEXT NOT NULL, actor_user_id TEXT NOT NULL DEFAULT '', actor_name TEXT NOT NULL DEFAULT '', target_kind TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', read_at TEXT, muted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(user_id, dedupe_key));",
+  },
+  {
+    name: 'user_achievements',
+    columns: ['user_id', 'achievement_id', 'source_event_id', 'unlocked_at'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS user_achievements (user_id TEXT NOT NULL, achievement_id TEXT NOT NULL, source_event_id TEXT NOT NULL DEFAULT '', unlocked_at TEXT NOT NULL, PRIMARY KEY (user_id, achievement_id));",
+  },
+  {
+    name: 'user_quota_overrides',
+    columns: [
+      'user_id',
+      'max_net_bytes',
+      'max_monthly_upload_bytes',
+      'max_monthly_api',
+      'updated_at',
+    ],
+    schema:
+      'CREATE TABLE IF NOT EXISTS user_quota_overrides (user_id TEXT PRIMARY KEY, max_net_bytes INTEGER NOT NULL CHECK(max_net_bytes >= 0), max_monthly_upload_bytes INTEGER NOT NULL CHECK(max_monthly_upload_bytes >= 0), max_monthly_api INTEGER NOT NULL CHECK(max_monthly_api >= 0), updated_at TEXT NOT NULL);',
+  },
+  {
+    name: 'inbox_invites',
+    columns: [
+      'id',
+      'owner_user_id',
+      'target_user_id',
+      'title',
+      'token_hash',
+      'token_salt',
+      'token_lookup',
+      'max_files',
+      'max_bytes',
+      'used_files',
+      'used_bytes',
+      'expires_at',
+      'revoked_at',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS inbox_invites (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', target_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, token_hash TEXT NOT NULL, token_salt TEXT NOT NULL DEFAULT '', token_lookup TEXT UNIQUE NOT NULL, max_files INTEGER NOT NULL DEFAULT 20 CHECK(max_files >= 1), max_bytes INTEGER NOT NULL DEFAULT 104857600 CHECK(max_bytes >= 1), used_files INTEGER NOT NULL DEFAULT 0 CHECK(used_files >= 0), used_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_bytes >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'inbox_submissions',
+    columns: [
+      'id',
+      'invite_id',
+      'submitter_user_id',
+      'submitter_label',
+      'file_name',
+      'mime',
+      'byte_size',
+      'sha256',
+      'r2_key',
+      'state',
+      'reviewed_at',
+      'reviewed_by',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS inbox_submissions (id TEXT PRIMARY KEY, invite_id TEXT NOT NULL, submitter_user_id TEXT NOT NULL DEFAULT '', submitter_label TEXT NOT NULL DEFAULT '', file_name TEXT NOT NULL, mime TEXT NOT NULL, byte_size INTEGER NOT NULL CHECK(byte_size >= 0), sha256 TEXT NOT NULL DEFAULT '', r2_key TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending', 'accepted', 'rejected')), reviewed_at TEXT, reviewed_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'user_planets',
+    columns: [
+      'user_id',
+      'slug',
+      'seed',
+      'theme_json',
+      'layout_version',
+      'bio',
+      'bgm_preset',
+      'visibility',
+      'anniversary_unlocked_year',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS user_planets (user_id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, seed INTEGER NOT NULL DEFAULT 1, theme_json TEXT NOT NULL DEFAULT '{}', layout_version INTEGER NOT NULL DEFAULT 1, bio TEXT NOT NULL DEFAULT '', bgm_preset TEXT NOT NULL DEFAULT 'silent', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), anniversary_unlocked_year INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'planet_exhibits',
+    columns: [
+      'id',
+      'user_id',
+      'source_kind',
+      'target_id',
+      'label',
+      'note',
+      'planet_lat',
+      'planet_lon',
+      'sort_order',
+      'visibility',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS planet_exhibits (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, source_kind TEXT NOT NULL CHECK(source_kind IN ('journey', 'media', 'sky_log', 'arcade_honor', 'achievement')), target_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', planet_lat REAL NOT NULL DEFAULT 0, planet_lon REAL NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'planet_guestbook',
+    columns: [
+      'id',
+      'planet_user_id',
+      'author_user_id',
+      'kind',
+      'content',
+      'planet_lat',
+      'planet_lon',
+      'status',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS planet_guestbook (id TEXT PRIMARY KEY, planet_user_id TEXT NOT NULL, author_user_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note' CHECK(kind IN ('footprint', 'note', 'stardust')), content TEXT NOT NULL DEFAULT '', planet_lat REAL NOT NULL DEFAULT 0, planet_lon REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'visible' CHECK(status IN ('visible', 'hidden', 'deleted')), created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'time_capsules',
+    columns: [
+      'id',
+      'sender_user_id',
+      'recipient_user_id',
+      'planet_user_id',
+      'title',
+      'body_text',
+      'linked_refs_json',
+      'unlock_at',
+      'opened_at',
+      'status',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS time_capsules (id TEXT PRIMARY KEY, sender_user_id TEXT NOT NULL, recipient_user_id TEXT NOT NULL, planet_user_id TEXT NOT NULL, title TEXT NOT NULL, body_text TEXT NOT NULL DEFAULT '', linked_refs_json TEXT NOT NULL DEFAULT '[]', unlock_at INTEGER NOT NULL, opened_at INTEGER, status TEXT NOT NULL DEFAULT 'sealed' CHECK(status IN ('sealed', 'opened', 'revoked')), created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'sandstorm_weekly_events',
+    columns: [
+      'week_id',
+      'map_id',
+      'map_version',
+      'track',
+      'rule_hash',
+      'title',
+      'rules_json',
+      'starts_at',
+      'ends_at',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS sandstorm_weekly_events (week_id TEXT PRIMARY KEY, map_id TEXT NOT NULL DEFAULT 'orbital' CHECK(map_id IN ('orbital', 'iwanna')), map_version TEXT NOT NULL DEFAULT 'v1', track TEXT NOT NULL DEFAULT 'hardcore' CHECK(track IN ('hardcore', 'autobhop')), rule_hash TEXT NOT NULL, title TEXT NOT NULL, rules_json TEXT NOT NULL DEFAULT '{}', starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'sandstorm_weekly_scores',
+    columns: [
+      'id',
+      'week_id',
+      'map_id',
+      'map_version',
+      'rule_hash',
+      'track',
+      'user_id',
+      'username',
+      'time_ms',
+      'splits_json',
+      'checkpoints_used',
+      'peak_speed',
+      'run_id',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS sandstorm_weekly_scores (id TEXT PRIMARY KEY, week_id TEXT NOT NULL, map_id TEXT NOT NULL CHECK(map_id IN ('orbital', 'iwanna')), map_version TEXT NOT NULL DEFAULT 'v1', rule_hash TEXT NOT NULL, track TEXT NOT NULL CHECK(track IN ('hardcore', 'autobhop')), user_id TEXT NOT NULL, username TEXT NOT NULL, time_ms INTEGER NOT NULL CHECK(time_ms > 0), splits_json TEXT NOT NULL DEFAULT '[]', checkpoints_used INTEGER NOT NULL DEFAULT 0, peak_speed REAL NOT NULL DEFAULT 0, run_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(week_id, map_version, rule_hash, track, user_id));",
+  },
+  {
+    name: 'sandstorm_weekly_rewards',
+    columns: ['user_id', 'week_id', 'reward_id', 'run_id', 'granted_at'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS sandstorm_weekly_rewards (user_id TEXT NOT NULL, week_id TEXT NOT NULL, reward_id TEXT NOT NULL, run_id TEXT NOT NULL DEFAULT '', granted_at TEXT NOT NULL, PRIMARY KEY (user_id, week_id, reward_id));",
+  },
+  {
+    name: 'arena_room_presets',
+    columns: ['id', 'user_id', 'name', 'config_json', 'created_at', 'updated_at'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS arena_room_presets (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'journey_expenses',
+    columns: [
+      'id',
+      'journey_id',
+      'created_by',
+      'payer_user_id',
+      'category',
+      'title',
+      'amount_cents',
+      'currency',
+      'split_mode',
+      'splits_json',
+      'is_private',
+      'spent_at',
+      'note',
+      'version',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS journey_expenses (id TEXT PRIMARY KEY, journey_id TEXT NOT NULL, created_by TEXT NOT NULL, payer_user_id TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'other' CHECK(category IN ('transport', 'lodging', 'food', 'ticket', 'gear', 'other')), title TEXT NOT NULL, amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0), currency TEXT NOT NULL DEFAULT 'CNY', split_mode TEXT NOT NULL DEFAULT 'equal' CHECK(split_mode IN ('equal', 'custom', 'personal')), splits_json TEXT NOT NULL DEFAULT '{}', is_private INTEGER NOT NULL DEFAULT 0 CHECK(is_private IN (0, 1)), spent_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'journey_edit_conflicts',
+    columns: [
+      'id',
+      'journey_id',
+      'entity_kind',
+      'entity_id',
+      'base_version',
+      'local_user_id',
+      'local_payload_json',
+      'remote_payload_json',
+      'resolved_at',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS journey_edit_conflicts (id TEXT PRIMARY KEY, journey_id TEXT NOT NULL, entity_kind TEXT NOT NULL CHECK(entity_kind IN ('stop', 'expense')), entity_id TEXT NOT NULL, base_version INTEGER NOT NULL, local_user_id TEXT NOT NULL, local_payload_json TEXT NOT NULL DEFAULT '{}', remote_payload_json TEXT NOT NULL DEFAULT '{}', resolved_at TEXT, created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'media_revisit_links',
+    columns: ['id', 'stop_id', 'journey_id', 'media_a_id', 'media_b_id', 'owner_user_id', 'note', 'created_at'],
+    schema:
+      "CREATE TABLE IF NOT EXISTS media_revisit_links (id TEXT PRIMARY KEY, stop_id TEXT NOT NULL, journey_id TEXT NOT NULL, media_a_id TEXT NOT NULL, media_b_id TEXT NOT NULL, owner_user_id TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);",
+  },
+  {
+    name: 'yearbooks',
+    columns: [
+      'id',
+      'user_id',
+      'title',
+      'year_start',
+      'year_end',
+      'config_json',
+      'soundtrack_preset',
+      'visibility',
+      'share_token_hash',
+      'share_token_lookup',
+      'revoked_at',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS yearbooks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, year_start TEXT NOT NULL, year_end TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', soundtrack_preset TEXT NOT NULL DEFAULT 'silent', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), share_token_hash TEXT, share_token_lookup TEXT UNIQUE, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+  },
+  {
+    name: 'exhibitions',
+    columns: [
+      'id',
+      'owner_user_id',
+      'title',
+      'subtitle',
+      'theme_preset',
+      'items_json',
+      'visibility',
+      'share_token_hash',
+      'share_token_lookup',
+      'revoked_at',
+      'created_at',
+      'updated_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS exhibitions (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, subtitle TEXT NOT NULL DEFAULT '', theme_preset TEXT NOT NULL DEFAULT 'darkroom' CHECK(theme_preset IN ('darkroom', 'gallery-warm', 'cosmos')), items_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), share_token_hash TEXT, share_token_lookup TEXT UNIQUE, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+  },
 ] as const;
 
 const MAX_INLINE_ZIP_OBJECTS = 12;
@@ -518,7 +935,7 @@ async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'):
     BACKUP_TABLES.map((table) => {
       const whereClause =
         table.name === 'admin_settings'
-          ? " WHERE key NOT IN ('__schema_version__', '__library_version__')"
+          ? " WHERE key NOT IN ('__schema_version__', '__library_version__') AND key NOT LIKE '__authz_%'"
           : '';
       return env.DB.prepare(
         `SELECT ${table.columns.join(',')} FROM ${table.name}${whereClause} ORDER BY rowid`,
@@ -549,9 +966,12 @@ async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'):
     if (typeof mediaId !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(mediaId)) {
       throw new ApiError('媒体标识无效', 409);
     }
+    const ownerId = typeof row.owner_id === 'string' ? row.owner_id : '';
     for (const col of ['original', 'thumbnail', 'preview'] as const) {
       const key = validateSafeR2Key(row[col]);
-      if (!key.startsWith(`atlas/${mediaId}/`) && !key.startsWith(`${mediaId}/`)) {
+      const isOwnerAtlas = key.startsWith(`atlas/${mediaId}/`) || key.startsWith(`${mediaId}/`);
+      const isMemberMedia = ownerId.length > 0 && key.startsWith(`users/${ownerId}/`);
+      if (!isOwnerAtlas && !isMemberMedia) {
         throw new ApiError('媒体备份路径无效', 409);
       }
       keys.add(key);
@@ -578,6 +998,14 @@ async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 'zip'):
 
   for (const row of rowsByName.get('media') ?? []) addMediaKeys(row);
   for (const row of rowsByName.get('vault_files') ?? []) addVaultKeys(row);
+  for (const row of rowsByName.get('inbox_submissions') ?? []) {
+    if (row.state === 'pending' && typeof row.r2_key === 'string' && row.r2_key) {
+      const inviteId = row.invite_id;
+      if (typeof inviteId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(inviteId)) {
+        keys.add(validateSafeR2Key(row.r2_key, `inbox/${inviteId}/`));
+      }
+    }
+  }
   for (const row of rowsByName.get('admin_trash') ?? []) {
     if (row.kind === 'media') {
       let stored: DumpRow;
@@ -918,6 +1346,189 @@ adminRoutes.get('/usage', async (c) => {
   });
 });
 
+adminRoutes.get('/quota-status', async (c) => {
+  const rawUserId = c.req.query('userId')?.trim() || '';
+  const targetUserId = rawUserId ? id(rawUserId) : undefined;
+  const status: QuotaPoolStatus = await getQuotaPoolStatus(c.get('costEnv'), targetUserId);
+  return c.json(status);
+});
+
+adminRoutes.get('/user-quotas', async (c) => {
+  const db = c.get('costEnv').DB;
+  const month = currentUsageMonth();
+
+  const [overrideRows, userRows, usageRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT user_id, max_net_bytes, max_monthly_upload_bytes, max_monthly_api, updated_at
+         FROM user_quota_overrides
+         ORDER BY updated_at DESC`,
+      )
+      .all<{
+        user_id: string;
+        max_net_bytes: number;
+        max_monthly_upload_bytes: number;
+        max_monthly_api: number;
+        updated_at: string;
+      }>(),
+    db
+      .prepare(
+        `SELECT id, username, display_name, role, status
+         FROM users
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 200`,
+      )
+      .all<{
+        id: string;
+        username: string;
+        display_name: string;
+        role: AccountRole;
+        status: AccountStatus;
+      }>(),
+    db
+      .prepare("SELECT key, value FROM usage_limits WHERE key LIKE 'user:%'")
+      .all<{ key: string; value: number }>(),
+  ]);
+
+  const usageMap = new Map<string, number>();
+  for (const row of usageRows.results) {
+    usageMap.set(row.key, Number(row.value ?? 0));
+  }
+
+  const overrides: UserQuotaOverride[] = overrideRows.results.map((row) => ({
+    userId: row.user_id,
+    maxNetBytes: Number(row.max_net_bytes),
+    maxMonthlyUploadBytes: Number(row.max_monthly_upload_bytes),
+    maxMonthlyApi: Number(row.max_monthly_api),
+    updatedAt: row.updated_at,
+  }));
+  const overrideByUser = new Map<string, UserQuotaOverride>(
+    overrides.map((item) => [item.userId, item]),
+  );
+
+  const users = userRows.results.map((u) => {
+    const ov = overrideByUser.get(u.id);
+    return {
+      userId: u.id,
+      username: u.username,
+      displayName: u.display_name,
+      role: u.role === 'admin' ? ('admin' as const) : ('user' as const),
+      status: u.status === 'banned' ? ('banned' as const) : ('active' as const),
+      hasOverride: Boolean(ov),
+      maxNetBytes: ov ? ov.maxNetBytes : DEFAULT_MEMBER_QUOTA.maxNetBytes,
+      maxMonthlyUploadBytes: ov
+        ? ov.maxMonthlyUploadBytes
+        : DEFAULT_MEMBER_QUOTA.maxMonthlyUploadBytes,
+      maxMonthlyApi: ov ? ov.maxMonthlyApi : DEFAULT_MEMBER_QUOTA.maxMonthlyApi,
+      netStorageUsed: usageMap.get(usageKeyUserNetBytes(u.id)) ?? 0,
+      monthlyUploadUsed: usageMap.get(usageKeyUserMonthlyUploadBytes(u.id, month)) ?? 0,
+      monthlyApiUsed: usageMap.get(usageKeyUserMonthlyApi(u.id, month)) ?? 0,
+      overrideUpdatedAt: ov ? ov.updatedAt : null,
+    };
+  });
+
+  return c.json({
+    defaults: DEFAULT_MEMBER_QUOTA,
+    memberSharedPoolLimits: MEMBER_SHARED_POOL_LIMITS,
+    ownerReservedMin: OWNER_RESERVED_MIN,
+    overrides,
+    users,
+  });
+});
+
+adminRoutes.put('/user-quotas/:userId', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const userId = id(c.req.param('userId'));
+  const body = object(await c.req.json().catch(() => null));
+
+  const targetUser = await db
+    .prepare('SELECT id FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ id: string }>();
+  if (!targetUser) {
+    throw new ApiError('未找到该用户账号', 404);
+  }
+
+  if (body.reset === true) {
+    await db.prepare('DELETE FROM user_quota_overrides WHERE user_id = ?').bind(userId).run();
+    noteSecurityEvent(ctx, 'policy', '重置成员云端配额为默认值');
+    return c.json({ ok: true, reset: true, override: null });
+  }
+
+  const existing = await db
+    .prepare(
+      'SELECT max_net_bytes, max_monthly_upload_bytes, max_monthly_api FROM user_quota_overrides WHERE user_id = ?',
+    )
+    .bind(userId)
+    .first<{
+      max_net_bytes: number;
+      max_monthly_upload_bytes: number;
+      max_monthly_api: number;
+    }>();
+
+  const parseLimit = (
+    raw: unknown,
+    fallback: number,
+    maxCap: number,
+    label: string,
+  ): number => {
+    if (raw === undefined) return fallback;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < 0 || n > maxCap) {
+      throw new ApiError(`${label}必须为 0～${maxCap} 之间的整数`, 400);
+    }
+    return n;
+  };
+
+  const maxNetBytes = parseLimit(
+    body.maxNetBytes,
+    existing ? Number(existing.max_net_bytes) : DEFAULT_MEMBER_QUOTA.maxNetBytes,
+    MEMBER_SHARED_POOL_LIMITS.uploadBytes,
+    '个人净存储上限',
+  );
+  const maxMonthlyUploadBytes = parseLimit(
+    body.maxMonthlyUploadBytes,
+    existing
+      ? Number(existing.max_monthly_upload_bytes)
+      : DEFAULT_MEMBER_QUOTA.maxMonthlyUploadBytes,
+    MEMBER_SHARED_POOL_LIMITS.uploadBytes,
+    '个人月上传流量上限',
+  );
+  const maxMonthlyApi = parseLimit(
+    body.maxMonthlyApi,
+    existing ? Number(existing.max_monthly_api) : DEFAULT_MEMBER_QUOTA.maxMonthlyApi,
+    MEMBER_SHARED_POOL_LIMITS.api,
+    '个人月 API 调用上限',
+  );
+
+  const updatedAt = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO user_quota_overrides
+         (user_id, max_net_bytes, max_monthly_upload_bytes, max_monthly_api, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         max_net_bytes = excluded.max_net_bytes,
+         max_monthly_upload_bytes = excluded.max_monthly_upload_bytes,
+         max_monthly_api = excluded.max_monthly_api,
+         updated_at = excluded.updated_at`,
+    )
+    .bind(userId, maxNetBytes, maxMonthlyUploadBytes, maxMonthlyApi, updatedAt)
+    .run();
+
+  noteSecurityEvent(ctx, 'policy', '更新成员云端配额上限');
+
+  const override: UserQuotaOverride = {
+    userId,
+    maxNetBytes,
+    maxMonthlyUploadBytes,
+    maxMonthlyApi,
+    updatedAt,
+  };
+  return c.json({ ok: true, override });
+});
+
 adminRoutes.post('/trash', async (c) => {
   const db = c.get('costEnv').DB;
   const value = object(await c.req.json().catch(() => null));
@@ -1181,7 +1792,9 @@ adminRoutes.post('/restore', async (c) => {
     }
     statements.push(
       db
-        .prepare('INSERT INTO media (id,data,original,thumbnail,preview,hash) VALUES (?,?,?,?,?,?)')
+        .prepare(
+          'INSERT INTO media (id,data,original,thumbnail,preview,hash,owner_id) VALUES (?,?,?,?,?,?,?)',
+        )
         .bind(
           trash.record_id,
           stored.data,
@@ -1189,14 +1802,25 @@ adminRoutes.post('/restore', async (c) => {
           stored.thumbnail,
           stored.preview,
           stored.hash ?? (record as Media).hash ?? null,
+          typeof stored.owner_id === 'string' ? stored.owner_id : '',
         ),
     );
   } else {
     const journey = record as Journey;
+    const storedJourney = stored as unknown as JourneyRow;
+    const storedVersion =
+      Number.isInteger(Number(storedJourney.version)) && Number(storedJourney.version) >= 1
+        ? Number(storedJourney.version)
+        : 1;
     statements.push(
       db
-        .prepare('INSERT INTO journeys (id,data) VALUES (?,?)')
-        .bind(trash.record_id, stored.data),
+        .prepare('INSERT INTO journeys (id,data,owner_id,version) VALUES (?,?,?,?)')
+        .bind(
+          trash.record_id,
+          stored.data,
+          typeof storedJourney.owner_id === 'string' ? storedJourney.owner_id : '',
+          storedVersion,
+        ),
       ...buildSyncJourneyMediaStatements(db, trash.record_id, extractJourneyMediaIds(journey)),
     );
   }
@@ -1295,6 +1919,12 @@ adminRoutes.post('/trash/purge', async (c) => {
             .prepare("DELETE FROM user_bookmarks WHERE kind='journey' AND target_id=?")
             .bind(row.record_id),
           db.prepare('DELETE FROM journey_media WHERE journey_id=?').bind(row.record_id),
+          db
+            .prepare("DELETE FROM resource_members WHERE resource_kind='journey' AND resource_id=?")
+            .bind(row.record_id),
+          db.prepare('DELETE FROM journey_expenses WHERE journey_id=?').bind(row.record_id),
+          db.prepare('DELETE FROM journey_edit_conflicts WHERE journey_id=?').bind(row.record_id),
+          db.prepare('DELETE FROM media_revisit_links WHERE journey_id=?').bind(row.record_id),
         );
       } else if (row.kind === 'media') {
         dbStatements.push(
@@ -1302,6 +1932,9 @@ adminRoutes.post('/trash/purge', async (c) => {
             .prepare("DELETE FROM user_bookmarks WHERE kind='media' AND target_id=?")
             .bind(row.record_id),
           db.prepare('DELETE FROM journey_media WHERE media_id=?').bind(row.record_id),
+          db
+            .prepare('DELETE FROM media_revisit_links WHERE media_a_id=? OR media_b_id=?')
+            .bind(row.record_id, row.record_id),
         );
       }
       for (const key of r2Keys) sliceR2Keys.add(key);
@@ -1361,6 +1994,13 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
     db
       .prepare('DELETE FROM user_sessions WHERE expires_at <= ? OR last_seen <= ?')
       .bind(nowMs, nowMs - USER_SESSION_IDLE_MS)
+      .run(),
+    db.prepare('DELETE FROM p2p_signal_rooms WHERE expires_at <= ?').bind(nowMs).run(),
+    db
+      .prepare(
+        "UPDATE sandstorm_weekly_runs SET status = 'expired' WHERE status = 'active' AND expires_at_ms <= ?",
+      )
+      .bind(nowMs)
       .run(),
   ]);
 
