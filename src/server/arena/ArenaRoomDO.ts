@@ -284,12 +284,12 @@ export async function insertArenaMatchAndPrune(
   record: ArenaMatchRecord,
   visitorId: string,
   userId = '',
-): Promise<void> {
+): Promise<{ inserted: boolean }> {
   await ensureSchema(db);
-  await db.batch([
+  const [insertRes] = await db.batch([
     db
       .prepare(
-        `INSERT OR REPLACE INTO arena_matches (
+        `INSERT OR IGNORE INTO arena_matches (
            id, room_code, source, mode, map_id, winner_team, score_red, score_blue,
            mvp_name, mvp_kills, mvp_deaths, mvp_headshots, duration_ms,
            player_count, bot_count, players_json, visitor_id, created_at, user_id
@@ -333,6 +333,7 @@ export async function insertArenaMatchAndPrune(
         record.source === 'online' ? MAX_ARCHIVED_ONLINE_MATCHES : MAX_ARCHIVED_SOLO_MATCHES,
       ),
   ]);
+  return { inserted: Number(insertRes?.meta.changes ?? 0) > 0 };
 }
 
 function isOpenSocket(ws: WebSocket): boolean {
@@ -346,6 +347,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private archiveToken = '';
   private turnToken = '';
   private lastArchiveAt = 0;
+  private lastArchiveMatchId = '';
   private scoreRed = 0;
   private scoreBlue = 0;
   private brokenDestructibles = new Set<string>();
@@ -361,6 +363,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private pendingLobbyD1Sync = false;
   private socketCacheHydrated = false;
   private sqliteInitialized = false;
+  private disconnectedSockets = new WeakSet<WebSocket>();
 
   constructor(ctx: DurableObjectState, env: AppBindings) {
     super(ctx, env);
@@ -404,6 +407,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         archive_token TEXT NOT NULL DEFAULT '',
         turn_token TEXT NOT NULL DEFAULT '',
         last_archive_at INTEGER NOT NULL DEFAULT 0,
+        last_archive_match_id TEXT NOT NULL DEFAULT '',
         score_red INTEGER NOT NULL DEFAULT 0,
         score_blue INTEGER NOT NULL DEFAULT 0,
         broken_destructibles_json TEXT NOT NULL DEFAULT '[]'
@@ -509,6 +513,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         'ALTER TABLE sandstorm_state ADD COLUMN last_archive_at INTEGER NOT NULL DEFAULT 0',
       );
     }
+    if (!cols.has('last_archive_match_id')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sandstorm_state ADD COLUMN last_archive_match_id TEXT NOT NULL DEFAULT ''",
+      );
+    }
     if (!cols.has('score_red')) {
       this.ctx.storage.sql.exec(
         'ALTER TABLE sandstorm_state ADD COLUMN score_red INTEGER NOT NULL DEFAULT 0',
@@ -535,14 +544,15 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     const current = rows[0] ? Math.max(1, Number(rows[0].next_pid)) : 1;
     this.ctx.storage.sql.exec(
       `INSERT INTO sandstorm_state (
-         id, next_pid, phase, archive_token, turn_token, last_archive_at, score_red, score_blue, broken_destructibles_json
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET next_pid = excluded.next_pid`,
       current + 1,
       this.sandstormPhase,
       this.archiveToken,
       this.turnToken,
       this.lastArchiveAt,
+      this.lastArchiveMatchId,
       this.scoreRed,
       this.scoreBlue,
       JSON.stringify([...this.brokenDestructibles]),
@@ -687,6 +697,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.archiveToken = '';
       this.turnToken = '';
       this.lastArchiveAt = 0;
+      this.lastArchiveMatchId = '';
       this.scoreRed = 0;
       this.scoreBlue = 0;
       this.brokenDestructibles.clear();
@@ -723,11 +734,12 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         archive_token: string;
         turn_token?: string;
         last_archive_at: number;
+        last_archive_match_id?: string;
         score_red?: number;
         score_blue?: number;
         broken_destructibles_json?: string;
       }>(
-        'SELECT phase, archive_token, turn_token, last_archive_at, score_red, score_blue, broken_destructibles_json FROM sandstorm_state WHERE id = 1',
+        'SELECT phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json FROM sandstorm_state WHERE id = 1',
       )
       .toArray();
     const state = stateRows[0];
@@ -736,6 +748,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.archiveToken = typeof state.archive_token === 'string' ? state.archive_token : '';
       this.turnToken = typeof state.turn_token === 'string' ? state.turn_token : '';
       this.lastArchiveAt = Math.max(0, Number(state.last_archive_at) || 0);
+      this.lastArchiveMatchId =
+        typeof state.last_archive_match_id === 'string' ? state.last_archive_match_id : '';
       this.scoreRed = Math.max(0, Math.trunc(Number(state.score_red) || 0));
       this.scoreBlue = Math.max(0, Math.trunc(Number(state.score_blue) || 0));
       this.brokenDestructibles = new Set(
@@ -746,6 +760,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.archiveToken = '';
       this.turnToken = '';
       this.lastArchiveAt = 0;
+      this.lastArchiveMatchId = '';
       this.scoreRed = 0;
       this.scoreBlue = 0;
       this.brokenDestructibles.clear();
@@ -782,13 +797,14 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private saveSandstormStateToSqlite(): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO sandstorm_state (
-         id, next_pid, phase, archive_token, turn_token, last_archive_at, score_red, score_blue, broken_destructibles_json
-       ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?)
+         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json
+       ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          phase = excluded.phase,
          archive_token = excluded.archive_token,
          turn_token = excluded.turn_token,
          last_archive_at = excluded.last_archive_at,
+         last_archive_match_id = excluded.last_archive_match_id,
          score_red = excluded.score_red,
          score_blue = excluded.score_blue,
          broken_destructibles_json = excluded.broken_destructibles_json`,
@@ -796,6 +812,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.archiveToken,
       this.turnToken,
       this.lastArchiveAt,
+      this.lastArchiveMatchId,
       this.scoreRed,
       this.scoreBlue,
       JSON.stringify([...this.brokenDestructibles]),
@@ -1015,6 +1032,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.archiveToken = '';
     this.turnToken = '';
     this.lastArchiveAt = 0;
+    this.lastArchiveMatchId = '';
     this.lastLobbyOptsSyncAt = 0;
     this.lastScoreSyncAt = 0;
     this.phaseSyncTimestamps = [];
@@ -1135,6 +1153,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.archiveToken = '';
       this.turnToken = crypto.randomUUID().replace(/-/g, '');
       this.lastArchiveAt = 0;
+      this.lastArchiveMatchId = '';
       this.lastLobbyOptsSyncAt = 0;
       this.lastScoreSyncAt = 0;
       this.phaseSyncTimestamps = [];
@@ -1145,7 +1164,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
       this.saveMetaToSqlite();
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO sandstorm_state (id, next_pid, phase, archive_token, turn_token, last_archive_at, score_red, score_blue, broken_destructibles_json) VALUES (1, 1, 'lobby', '', ?, 0, 0, 0, '[]')",
+        "INSERT OR REPLACE INTO sandstorm_state (id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json) VALUES (1, 1, 'lobby', '', ?, 0, '', 0, 0, '[]')",
         this.turnToken,
       );
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect');
@@ -1195,8 +1214,13 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         return Response.json({ error: '线上战报校验失败，房间不存在或已过期' }, { status: 403 });
       }
 
-      const body = (await request.json().catch(() => null)) as { token?: unknown } | null;
+      const body = (await request.json().catch(() => null)) as {
+        token?: unknown;
+        matchId?: unknown;
+      } | null;
       const providedToken = typeof body?.token === 'string' ? body.token : '';
+      const providedMatchId =
+        typeof body?.matchId === 'string' ? body.matchId.trim().slice(0, 64) : '';
       if (!providedToken || !timingSafeEqualText(providedToken, this.archiveToken)) {
         return Response.json(
           { error: '线上战报校验失败，仅联机房主可提交线上战报' },
@@ -1205,7 +1229,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       }
 
       const now = Date.now();
-      if (this.lastArchiveAt > 0 && now - this.lastArchiveAt < ARCHIVE_COOLDOWN_MS) {
+      const isIdempotentRetry =
+        Boolean(providedMatchId) && providedMatchId === this.lastArchiveMatchId;
+      if (!isIdempotentRetry && this.lastArchiveAt > 0 && now - this.lastArchiveAt < ARCHIVE_COOLDOWN_MS) {
         return Response.json(
           { error: '同一房间战报提交过于频繁，请稍后再试' },
           { status: 429 },
@@ -1213,6 +1239,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       }
 
       this.lastArchiveAt = now;
+      if (providedMatchId) {
+        this.lastArchiveMatchId = providedMatchId;
+      }
       this.saveSandstormStateToSqlite();
       const participants = this.listSandstormParticipants();
       return Response.json({
@@ -1261,6 +1290,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         if (existingAtt.role === 'pending') {
           if (now - existingAtt.connectedAt >= PENDING_HANDSHAKE_TTL_MS) {
             this.evictSocket(existingWs);
+            this.rateLimits.delete(`ss:${existingAtt.pid}`);
             try {
               existingWs.close(1008, 'handshake_timeout');
             } catch {
@@ -1320,6 +1350,38 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     return Response.json({ error: 'Not Found' }, { status: 404 });
   }
 
+  private async isUserBannedInD1(userId: string): Promise<boolean> {
+    if (!userId) return false;
+    try {
+      const row = await this.env.DB.prepare('SELECT status FROM users WHERE id = ?')
+        .bind(userId)
+        .first<{ status?: string }>();
+      return row?.status === 'banned';
+    } catch {
+      return false;
+    }
+  }
+
+  private rejectBannedSocket(ws: WebSocket, userId: string): void {
+    if (userId) {
+      try {
+        this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect WHERE user_id = ?', userId);
+      } catch {
+        /* ignore */
+      }
+    }
+    this.sendSandstormSys(ws, {
+      t: 'error',
+      code: 'user_banned',
+      msg: '该账号已被停用，无法继续联机',
+    });
+    try {
+      ws.close(1008, 'user_banned');
+    } catch {
+      /* ignore */
+    }
+  }
+
   private async handleSandstormMessage(
     ws: WebSocket,
     att: SandstormSocketAttachment,
@@ -1351,6 +1413,14 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.sendSandstormSys(ws, { t: 'error', msg: '消息频率过高' });
       }
       return;
+    }
+
+    if (typeof message !== 'string') {
+      const rawByteLength =
+        message instanceof ArrayBuffer
+          ? message.byteLength
+          : (message as ArrayBufferView).byteLength ?? 0;
+      if (rawByteLength > MAX_SANDSTORM_TEXT_BYTES) return;
     }
 
     // Binary fast-path for authenticated Sandstorm peers (magic byte 0x01 or host 0x02 + 2-byte target/source pid)
@@ -1443,18 +1513,41 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       const nowMs = Date.now();
       this.pruneExpiredReconnectSlots(nowMs);
 
+      if (att.userId && (await this.isUserBannedInD1(att.userId))) {
+        this.rejectBannedSocket(ws, att.userId);
+        return;
+      }
+
       if (parsed.role === 'spec') {
         let currentSpecs = 0;
+        let activeHumans = 0;
         let hostWs: WebSocket | null = null;
         let hostAtt: SandstormSocketAttachment | null = null;
         for (const peerWs of peers) {
           if (peerWs === ws) continue;
           const peerAtt = this.readAttachment(peerWs);
           if (!peerAtt) continue;
-          if (peerAtt.role === 'spec') currentSpecs += 1;
-          if (peerAtt.role === 'host') {
-            hostWs = peerWs;
-            hostAtt = peerAtt;
+          if (peerAtt.role === 'spec') {
+            if (att.userId && peerAtt.userId === att.userId) {
+              this.sendSandstormSys(ws, {
+                t: 'error',
+                code: 'duplicate_user',
+                msg: '该账号已在当前房间观战，请勿重复连接',
+              });
+              try {
+                ws.close(1008, 'duplicate_user');
+              } catch {
+                /* ignore */
+              }
+              return;
+            }
+            currentSpecs += 1;
+          } else if (peerAtt.role === 'host' || peerAtt.role === 'guest') {
+            activeHumans += 1;
+            if (peerAtt.role === 'host') {
+              hostWs = peerWs;
+              hostAtt = peerAtt;
+            }
           }
         }
         if (currentSpecs >= MAX_ROOM_SPECTATORS) {
@@ -1498,7 +1591,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             verified,
           });
         }
-        await this.ctx.storage.setAlarm(this.meta.expiresAt);
+        // Only extend room alarm to full TTL if at least one active player is present;
+        // spectators joining an empty room MUST NOT override the short idle-cleanup alarm.
+        if (activeHumans > 0) {
+          await this.ctx.storage.setAlarm(this.meta.expiresAt);
+        }
         return;
       }
 
@@ -1549,6 +1646,20 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           this.sendSandstormSys(ws, { t: 'error', msg: '房间已有房主，请选择加入房间' });
           try {
             ws.close(1008, 'host_exists');
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+
+        if (this.meta.hostUserId && att.userId !== this.meta.hostUserId) {
+          this.sendSandstormSys(ws, {
+            t: 'error',
+            code: 'not_room_host',
+            msg: '仅房主可主持该房间，请以成员身份加入',
+          });
+          try {
+            ws.close(1008, 'not_room_host');
           } catch {
             /* ignore */
           }
@@ -1683,6 +1794,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       }
 
       // Guest handshake (archiveToken is NEVER exposed to guests; turnToken IS provided for WebRTC ICE)
+      if (effectivePid !== att.pid) {
+        this.rateLimits.delete(`ss:${att.pid}`);
+      }
       const reconnectToken = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
       const turnToken = this.ensureTurnToken();
       const nextAtt: SandstormSocketAttachment = {
@@ -1864,6 +1978,15 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             ctrl.t === 'end' ||
             ctrl.t === 'score'
           ) {
+            if (
+              (ctrl.t === 'start' || ctrl.t === 'lobby' || ctrl.t === 'end') &&
+              att.userId &&
+              (await this.isUserBannedInD1(att.userId))
+            ) {
+              this.rejectBannedSocket(ws, att.userId);
+              await this.handleSocketDisconnect(ws, true);
+              return;
+            }
             let nextPhase: ArenaPhase | null = null;
             if (ctrl.t === 'start') nextPhase = 'live';
             else if (ctrl.t === 'end') nextPhase = 'lobby';
@@ -2031,9 +2154,28 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (message === '__ping__') {
-      this.sendRawText(ws, '__pong__');
-      return;
+    if (typeof message !== 'string') {
+      const byteLen =
+        message instanceof ArrayBuffer
+          ? message.byteLength
+          : (message as ArrayBufferView).byteLength ?? 0;
+      if (byteLen > MAX_SANDSTORM_TEXT_BYTES) {
+        return;
+      }
+    } else {
+      if (message === '__ping__') {
+        this.sendRawText(ws, '__pong__');
+        return;
+      }
+      if (message.length > MAX_SANDSTORM_TEXT_BYTES) {
+        return;
+      }
+      if (
+        message.length > 21_845 &&
+        textEncoder.encode(message).byteLength > MAX_SANDSTORM_TEXT_BYTES
+      ) {
+        return;
+      }
     }
     const att = this.readAttachment(ws);
     if (!att) {
@@ -2056,19 +2198,23 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     await this.handleSocketDisconnect(ws);
   }
 
-  private async handleSocketDisconnect(ws: WebSocket): Promise<void> {
+  private async handleSocketDisconnect(ws: WebSocket, skipClose = false): Promise<void> {
+    if (this.disconnectedSockets.has(ws)) return;
+    this.disconnectedSockets.add(ws);
     this.ensureSqliteInitialized();
     const att = this.readAttachment(ws);
     this.evictSocket(ws);
     if (att) {
       this.rateLimits.delete(`ss:${att.pid}`);
     }
-    try {
-      if (ws.readyState !== 3) {
-        ws.close(1000, '连接已关闭');
+    if (!skipClose) {
+      try {
+        if (ws.readyState !== 3) {
+          ws.close(1000, '连接已关闭');
+        }
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
     }
 
     const remaining = this.getOpenSandstormSockets().filter((s) => s !== ws);
@@ -2124,6 +2270,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           this.turnToken = crypto.randomUUID().replace(/-/g, '');
         }
         this.lastArchiveAt = 0;
+        this.lastArchiveMatchId = '';
         stateDirty = true;
 
         this.sendSandstormSys(nextHost.ws, {
@@ -2235,6 +2382,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.archiveToken = '';
         this.turnToken = '';
         this.lastArchiveAt = 0;
+        this.lastArchiveMatchId = '';
         this.brokenDestructibles.clear();
         this.zombieState = createEmptyZombieState();
         stateDirty = true;
