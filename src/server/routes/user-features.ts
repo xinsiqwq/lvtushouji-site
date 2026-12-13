@@ -1,19 +1,21 @@
 import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
 import { isAvatarPreset } from '../../shared/sandstorm-ranks';
-import type {
-  Journey,
-  JourneyCommentItem,
-  JourneyCommentsResponse,
-  UserBookmarkItem,
-  UserBookmarkKind,
-  UserBookmarksResponse,
-  UserPreferencesPayload,
-  UserPreferencesResponse,
-  UserSkySpot,
-  UserSkySpotsResponse,
+import {
+  type Journey,
+  type JourneyCommentItem,
+  type JourneyCommentsResponse,
+  type UserBookmarkItem,
+  type UserBookmarkKind,
+  type UserBookmarksResponse,
+  type UserPreferencesPayload,
+  type UserPreferencesResponse,
+  type UserSkySpot,
+  type UserSkySpotsResponse,
 } from '../../shared/types';
-import { id } from '../../shared/validators';
+import type { SkyObservationLogRecord } from '../../shared/v70-contracts';
+import { date, id } from '../../shared/validators';
+import { unlockUserAchievement } from '../lib/authz';
 import { countRateLimit, readBoundedJson, requireCloudUser } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
@@ -21,6 +23,8 @@ export const userFeaturesRoutes = new Hono<{ Bindings: AppBindings; Variables: A
 
 const MAX_BOOKMARKS_PER_USER = 200;
 const MAX_SKY_SPOTS_PER_USER = 30;
+const MAX_SKY_LOGS_PER_USER = 500;
+const MAX_SKY_LOG_MEDIA = 30;
 const MAX_PREFS_BYTES = 4096;
 const encoder = new TextEncoder();
 
@@ -39,6 +43,24 @@ type SkySpotRow = {
   pitch: number;
   fov: number;
   note: string;
+  created_at: string;
+};
+
+type SkyLogRow = {
+  id: string;
+  user_id: string;
+  plan_id: string;
+  sky_spot_id: string;
+  observed_at: string;
+  lat: number;
+  lng: number;
+  yaw: number;
+  pitch: number;
+  fov: number;
+  target_name: string;
+  seeing_rating: number;
+  note: string;
+  linked_media_ids_json: string;
   created_at: string;
 };
 
@@ -191,6 +213,35 @@ function mapSkySpotRow(row: SkySpotRow): UserSkySpot {
     pitch: Number(row.pitch),
     fov: Number(row.fov),
     note: row.note || '',
+    createdAt: row.created_at,
+  };
+}
+
+function mapSkyLogRow(row: SkyLogRow): SkyObservationLogRecord {
+  let linkedMediaIds: string[] = [];
+  try {
+    const parsed = JSON.parse(row.linked_media_ids_json) as unknown;
+    if (Array.isArray(parsed)) {
+      linkedMediaIds = parsed.filter((item): item is string => typeof item === 'string' && item.length > 0);
+    }
+  } catch {
+    linkedMediaIds = [];
+  }
+  return {
+    id: row.id,
+    userId: row.user_id,
+    planId: row.plan_id || '',
+    skySpotId: row.sky_spot_id || '',
+    observedAt: row.observed_at,
+    lat: Number(row.lat),
+    lng: Number(row.lng),
+    yaw: Number(row.yaw),
+    pitch: Number(row.pitch),
+    fov: Number(row.fov),
+    targetName: row.target_name || '',
+    seeingRating: Number(row.seeing_rating),
+    note: row.note || '',
+    linkedMediaIds,
     createdAt: row.created_at,
   };
 }
@@ -543,4 +594,177 @@ userFeaturesRoutes.delete('/api/journeys/:id/comments/:commentId', async (c) => 
 
   await costEnv.DB.prepare('DELETE FROM journey_comments WHERE id = ?').bind(commentId).run();
   return c.json({ ok: true });
+});
+
+// ---------- V5.2 Sky Observation Logs ----------
+
+userFeaturesRoutes.get('/api/user/sky-logs', async (c) => {
+  const costEnv = c.get('costEnv');
+  const user = requireCloudUser(c.get('cloudCtx'));
+  const rawPlanId = c.req.query('planId')?.trim() || '';
+
+  const rows = rawPlanId
+    ? await costEnv.DB.prepare(
+        `SELECT * FROM sky_observation_logs
+         WHERE user_id = ? AND plan_id = ?
+         ORDER BY observed_at DESC, created_at DESC, rowid DESC`,
+      )
+        .bind(user.id, id(rawPlanId))
+        .all<SkyLogRow>()
+    : await costEnv.DB.prepare(
+        `SELECT * FROM sky_observation_logs
+         WHERE user_id = ?
+         ORDER BY observed_at DESC, created_at DESC, rowid DESC`,
+      )
+        .bind(user.id)
+        .all<SkyLogRow>();
+
+  return c.json({ logs: rows.results.map(mapSkyLogRow) });
+});
+
+userFeaturesRoutes.post('/api/user/sky-logs', async (c) => {
+  const costEnv = c.get('costEnv');
+  const user = requireCloudUser(c.get('cloudCtx'));
+
+  if (await countRateLimit(costEnv, `skylog:user:${user.id}`, 10 * 60_000, 30)) {
+    throw new ApiError('观测日志提交过于频繁，请稍后再试', 429);
+  }
+
+  const countRow = await costEnv.DB.prepare(
+    'SELECT COUNT(*) AS cnt FROM sky_observation_logs WHERE user_id = ?',
+  )
+    .bind(user.id)
+    .first<{ cnt: number }>();
+  if (Number(countRow?.cnt ?? 0) >= MAX_SKY_LOGS_PER_USER) {
+    throw new ApiError(`观测日志已达 ${MAX_SKY_LOGS_PER_USER} 条上限，请先清理部分旧日志`, 400);
+  }
+
+  const body = await readBoundedJson(c.req.raw, 16384);
+
+  const planId =
+    body.planId !== undefined && body.planId !== null && String(body.planId).trim() !== ''
+      ? id(body.planId)
+      : '';
+  const skySpotId =
+    body.skySpotId !== undefined && body.skySpotId !== null && String(body.skySpotId).trim() !== ''
+      ? id(body.skySpotId)
+      : '';
+  const observedAt =
+    body.observedAt !== undefined && body.observedAt !== null && String(body.observedAt).trim() !== ''
+      ? date(body.observedAt, '观测时间', false)!
+      : new Date().toISOString();
+
+  const lat = parseFiniteInRange(body.lat, '纬度', -90, 90);
+  const lng = parseFiniteInRange(body.lng, '经度', -180, 180);
+  const yaw = parseFiniteInRange(body.yaw, '方位角', -360, 360, 0);
+  const pitch = parseFiniteInRange(body.pitch, '仰角', -90, 90, 0.35);
+  const fov = parseFiniteInRange(body.fov, '视野角', 1, 180, 60);
+
+  let seeingRating = 3;
+  if (body.seeingRating !== undefined && body.seeingRating !== null) {
+    if (
+      typeof body.seeingRating !== 'number' ||
+      !Number.isInteger(body.seeingRating) ||
+      body.seeingRating < 1 ||
+      body.seeingRating > 5
+    ) {
+      throw new ApiError('视宁度评分需为 1～5 之间的整数', 400);
+    }
+    seeingRating = body.seeingRating;
+  }
+
+  const targetName =
+    body.targetName === undefined || body.targetName === null
+      ? ''
+      : sanitizeBoundedText(body.targetName, '观测目标', 0, 80);
+  const note =
+    body.note === undefined || body.note === null
+      ? ''
+      : sanitizeBoundedText(body.note, '观测笔记', 0, 1000, false);
+
+  const linkedMediaIds: string[] = [];
+  if (body.linkedMediaIds !== undefined && body.linkedMediaIds !== null) {
+    if (!Array.isArray(body.linkedMediaIds)) {
+      throw new ApiError('关联影像列表必须为数组', 400);
+    }
+    if (body.linkedMediaIds.length > MAX_SKY_LOG_MEDIA) {
+      throw new ApiError(`单条观测日志最多关联 ${MAX_SKY_LOG_MEDIA} 张成片`, 400);
+    }
+    const seen = new Set<string>();
+    for (const item of body.linkedMediaIds) {
+      const mid = id(item);
+      if (!seen.has(mid)) {
+        seen.add(mid);
+        linkedMediaIds.push(mid);
+      }
+    }
+  }
+
+  const logId = `skylog_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const createdAt = new Date().toISOString();
+
+  await costEnv.DB.prepare(
+    `INSERT INTO sky_observation_logs
+       (id, user_id, plan_id, sky_spot_id, observed_at, lat, lng, yaw, pitch, fov,
+        target_name, seeing_rating, note, linked_media_ids_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      logId,
+      user.id,
+      planId,
+      skySpotId,
+      observedAt,
+      lat,
+      lng,
+      yaw,
+      pitch,
+      fov,
+      targetName,
+      seeingRating,
+      note,
+      JSON.stringify(linkedMediaIds),
+      createdAt,
+    )
+    .run();
+
+  const ach = await unlockUserAchievement(costEnv.DB, user.id, 'first_sky_log', logId, {
+    notify: true,
+  });
+
+  const log: SkyObservationLogRecord = {
+    id: logId,
+    userId: user.id,
+    planId,
+    skySpotId,
+    observedAt,
+    lat,
+    lng,
+    yaw,
+    pitch,
+    fov,
+    targetName,
+    seeingRating,
+    note,
+    linkedMediaIds,
+    createdAt,
+  };
+
+  return c.json({ log, achievementUnlocked: ach.unlocked }, 201);
+});
+
+userFeaturesRoutes.delete('/api/user/sky-logs/:id', async (c) => {
+  const costEnv = c.get('costEnv');
+  const user = requireCloudUser(c.get('cloudCtx'));
+  const logId = id(c.req.param('id'));
+
+  const res = await costEnv.DB.prepare(
+    'DELETE FROM sky_observation_logs WHERE id = ? AND user_id = ?',
+  )
+    .bind(logId, user.id)
+    .run();
+  if ((res.meta.changes ?? 0) === 0) {
+    throw new ApiError('观测日志不存在或无权删除', 404);
+  }
+  return c.json({ ok: true, id: logId });
 });
