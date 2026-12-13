@@ -11,6 +11,7 @@ import {
   isValidSandstormWeapon,
   normalizeSandstormMapId,
   normalizeUnlockedItems,
+  SANDSTORM_WEEKLY_REWARDS,
   sanitizeSandstormMutators,
   type SandstormParkourTrack,
 } from '../../shared/sandstorm-catalog';
@@ -43,11 +44,22 @@ import type {
   SandstormProfileResponse,
   SandstormSyncResponse,
 } from '../../shared/types';
+import type {
+  WeeklyEventRecord,
+  WeeklyEventRules,
+  WeeklyRunStartResponse,
+  WeeklyRunSubmitResponse,
+  WeeklyScoreRow,
+} from '../../shared/v70-contracts';
+import { unlockUserAchievement } from '../lib/authz';
 import {
   CloudSecurityError,
   countRateLimit,
+  digestHex,
+  hmacHex,
   readBoundedJson,
   requireCloudUser,
+  timingSafeEqualText,
 } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
@@ -1093,11 +1105,13 @@ export async function recordSandstormMatchResults(
   db: D1Database,
   record: ArenaMatchRecord,
   callerUserId?: string,
+  opts?: { isRankedStandard?: boolean; coopMode?: boolean },
 ): Promise<{
   profile: SandstormProfile | null;
   newlyEarnedMedals: string[];
   settledParticipants: number;
 }> {
+  const isRankedStandard = opts?.isRankedStandard !== false && opts?.coopMode !== true;
   const seenUsers = new Set<string>();
   const rankedPlayers = [...record.players].sort(
     (a, b) => b.kills - a.kills || b.damage - a.damage || b.score - a.score || a.deaths - b.deaths,
@@ -1193,7 +1207,7 @@ export async function recordSandstormMatchResults(
 
     let nextCareerOnline = current.careerOnline;
     let nextOnlineRating = current.onlineRating;
-    if (record.source === 'online') {
+    if (record.source === 'online' && isRankedStandard) {
       nextCareerOnline = mergeCareerStats(current.careerOnline, matchDelta);
       nextCareerOnline.updatedAt = nowIso;
       const ratingDelta = computeOnlineRatingDelta(won, isDraw, {
@@ -1754,6 +1768,688 @@ sandstormRoutes.post('/api/sandstorm/parkour', async (c) => {
     improved,
     personalBestMs: nextProfileBest,
     rank: Math.max(1, Number(rankRow?.rank ?? 1)),
+  };
+  await unlockUserAchievement(db, user.id, 'first_parkour_clear', savedRow.id).catch(() => {});
+  return c.json(response, 201);
+});
+
+// ============================================================================
+// V6.5 — Weekly Parkour Challenge & Anti-Cheat RunToken Pipeline
+// ============================================================================
+
+type WeeklyEventDbRow = {
+  week_id: string;
+  map_id: string;
+  map_version: string;
+  track: string;
+  rule_hash: string;
+  title: string;
+  rules_json: string;
+  starts_at: string;
+  ends_at: string;
+  created_at: string;
+};
+
+type WeeklyRunDbRow = {
+  id: string;
+  week_id: string;
+  user_id: string;
+  map_id: string;
+  map_version: string;
+  track: string;
+  rule_hash: string;
+  token_hash: string;
+  started_at_ms: number;
+  expires_at_ms: number;
+  consumed_at_ms: number | null;
+  reported_time_ms: number | null;
+  status: string;
+  created_at: string;
+};
+
+type WeeklyScoreDbRow = {
+  id: string;
+  week_id: string;
+  map_id: string;
+  map_version: string;
+  rule_hash: string;
+  track: string;
+  user_id: string;
+  username: string;
+  time_ms: number;
+  splits_json: string;
+  checkpoints_used: number;
+  peak_speed: number;
+  run_id: string;
+  created_at: string;
+  updated_at: string;
+};
+
+const WEEKLY_RUN_TTL_MS = 30 * 60 * 1000;
+const WEEKLY_CLOCK_TOLERANCE_MS = 1500;
+const WEEKLY_RUN_TOKEN_RE = /^([A-Za-z0-9_-]{8,48})\.([a-f0-9]{64})$/;
+
+export function getIsoWeekWindow(dateInput: Date | number = Date.now()): {
+  weekId: string;
+  isoYear: number;
+  isoWeek: number;
+  startsAt: string;
+  endsAt: string;
+} {
+  const d = new Date(typeof dateInput === 'number' ? dateInput : dateInput.getTime());
+  const utcMidnight = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const dayNum = utcMidnight.getUTCDay() || 7;
+  const mondayMs = utcMidnight.getTime() - (dayNum - 1) * 86_400_000;
+  const endMs = mondayMs + 7 * 86_400_000 - 1;
+  const thursday = new Date(mondayMs + 3 * 86_400_000);
+  const isoYear = thursday.getUTCFullYear();
+  const yearStart = Date.UTC(isoYear, 0, 1);
+  const isoWeek = Math.ceil(((thursday.getTime() - yearStart) / 86_400_000 + 1) / 7);
+  const weekId = `${isoYear}-W${String(isoWeek).padStart(2, '0')}`;
+  return {
+    weekId,
+    isoYear,
+    isoWeek,
+    startsAt: new Date(mondayMs).toISOString(),
+    endsAt: new Date(endMs).toISOString(),
+  };
+}
+
+function parseWeeklyRules(rawJson: string, mapId: 'orbital' | 'iwanna'): WeeklyEventRules {
+  const obj = parseJsonObject(rawJson);
+  const fallbackReward = SANDSTORM_WEEKLY_REWARDS[0]!;
+  const expectedCheckpoints = Math.max(
+    1,
+    Math.min(64, Math.round(Number(obj.expectedCheckpoints) || 15)),
+  );
+  const maxPeakSpeed = Math.max(
+    300,
+    Math.min(5000, Number(obj.maxPeakSpeed) || (mapId === 'orbital' ? 1800 : 1600)),
+  );
+  const gravityScale =
+    typeof obj.gravityScale === 'number' && Number.isFinite(obj.gravityScale)
+      ? Math.max(0.25, Math.min(2, obj.gravityScale))
+      : 1;
+  const allowBhop = obj.allowBhop !== false;
+  const rewardId =
+    typeof obj.rewardId === 'string' && obj.rewardId.trim()
+      ? obj.rewardId.trim().slice(0, 48)
+      : fallbackReward.id;
+  const rewardLabel =
+    typeof obj.rewardLabel === 'string' && obj.rewardLabel.trim()
+      ? obj.rewardLabel.trim().slice(0, 64)
+      : fallbackReward.name;
+  return {
+    expectedCheckpoints,
+    maxPeakSpeed,
+    gravityScale,
+    allowBhop,
+    rewardId,
+    rewardLabel,
+  };
+}
+
+function mapWeeklyEventRow(row: WeeklyEventDbRow): WeeklyEventRecord {
+  const mapId: 'orbital' | 'iwanna' = row.map_id === 'iwanna' ? 'iwanna' : 'orbital';
+  const track: 'hardcore' | 'autobhop' = row.track === 'autobhop' ? 'autobhop' : 'hardcore';
+  return {
+    weekId: row.week_id,
+    mapId,
+    mapVersion: row.map_version || 'v1',
+    track,
+    ruleHash: row.rule_hash,
+    title: row.title,
+    rules: parseWeeklyRules(row.rules_json, mapId),
+    startsAt: row.starts_at,
+    endsAt: row.ends_at,
+  };
+}
+
+function parseSplitsJson(raw: string): number[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((n) => Math.round(Number(n)))
+      .filter((n) => Number.isFinite(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+function mapWeeklyScoreRow(row: WeeklyScoreDbRow, rank: number): WeeklyScoreRow {
+  return {
+    rank,
+    userId: row.user_id,
+    username: row.username,
+    timeMs: Math.max(1, Math.round(Number(row.time_ms) || 1)),
+    splitsMs: parseSplitsJson(row.splits_json),
+    checkpointsUsed: Math.max(0, Math.round(Number(row.checkpoints_used) || 0)),
+    peakSpeed: Math.max(0, Math.round((Number(row.peak_speed) || 0) * 10) / 10),
+    updatedAt: row.updated_at,
+  };
+}
+
+async function signWeeklyRunToken(
+  secret: string,
+  claims: {
+    runId: string;
+    userId: string;
+    weekId: string;
+    mapId: string;
+    mapVersion: string;
+    track: string;
+    ruleHash: string;
+  },
+): Promise<{ runToken: string; sig: string }> {
+  const payload = [
+    'weekly-run',
+    claims.runId,
+    claims.userId,
+    claims.weekId,
+    claims.mapId,
+    claims.mapVersion,
+    claims.track,
+    claims.ruleHash,
+  ].join(':');
+  const sig = await hmacHex(secret, payload);
+  return { runToken: `${claims.runId}.${sig}`, sig };
+}
+
+export async function ensureCurrentWeeklyEvent(
+  db: D1Database,
+  nowMs = Date.now(),
+): Promise<WeeklyEventRecord> {
+  const win = getIsoWeekWindow(nowMs);
+  const existing = await db
+    .prepare('SELECT * FROM sandstorm_weekly_events WHERE week_id = ? LIMIT 1')
+    .bind(win.weekId)
+    .first<WeeklyEventDbRow>();
+  if (existing) {
+    return mapWeeklyEventRow(existing);
+  }
+
+  const mapId: 'orbital' | 'iwanna' = win.isoWeek % 2 === 0 ? 'iwanna' : 'orbital';
+  const mapVersion = mapId === 'orbital' ? 'orbital-v5.2' : 'iwanna-v5.2';
+  const track: 'hardcore' | 'autobhop' = 'hardcore';
+  const reward =
+    SANDSTORM_WEEKLY_REWARDS[(win.isoYear * 53 + win.isoWeek) % SANDSTORM_WEEKLY_REWARDS.length]!;
+  const rules: WeeklyEventRules = {
+    expectedCheckpoints: 15,
+    maxPeakSpeed: mapId === 'orbital' ? 1800 : 1600,
+    gravityScale: 1,
+    allowBhop: true,
+    rewardId: reward.id,
+    rewardLabel: reward.name,
+  };
+  const ruleHash = (
+    await digestHex(
+      JSON.stringify({
+        mapId,
+        mapVersion,
+        track,
+        expectedCheckpoints: rules.expectedCheckpoints,
+        maxPeakSpeed: rules.maxPeakSpeed,
+        gravityScale: rules.gravityScale,
+        allowBhop: rules.allowBhop,
+      }),
+    )
+  ).slice(0, 16);
+  const title =
+    mapId === 'orbital'
+      ? `周赛 ${win.weekId} · 星环身法圣殿极速赛`
+      : `周赛 ${win.weekId} · 异星坑爹塔极限试炼`;
+  const createdAt = new Date(nowMs).toISOString();
+
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO sandstorm_weekly_events
+         (week_id, map_id, map_version, track, rule_hash, title, rules_json, starts_at, ends_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      win.weekId,
+      mapId,
+      mapVersion,
+      track,
+      ruleHash,
+      title,
+      JSON.stringify(rules),
+      win.startsAt,
+      win.endsAt,
+      createdAt,
+    )
+    .run();
+
+  const row = await db
+    .prepare('SELECT * FROM sandstorm_weekly_events WHERE week_id = ? LIMIT 1')
+    .bind(win.weekId)
+    .first<WeeklyEventDbRow>();
+  if (row) {
+    return mapWeeklyEventRow(row);
+  }
+  return {
+    weekId: win.weekId,
+    mapId,
+    mapVersion,
+    track,
+    ruleHash,
+    title,
+    rules,
+    startsAt: win.startsAt,
+    endsAt: win.endsAt,
+  };
+}
+
+async function grantWeeklyCosmeticHonorToProfile(
+  db: D1Database,
+  userId: string,
+  rewardId: string,
+): Promise<void> {
+  if (!rewardId || !/^[a-z0-9_-]{1,32}$/i.test(rewardId)) return;
+  const row = await ensureSandstormProfileRow(db, userId);
+  const unlocked = normalizeUnlockedItems(row.unlocked_items_json ?? '{}');
+  const cleanReward = rewardId.trim().toLowerCase();
+  if (unlocked.honors.includes(cleanReward)) return;
+  unlocked.honors.push(cleanReward);
+  await db
+    .prepare('UPDATE sandstorm_profiles SET unlocked_items_json = ?, updated_at = ? WHERE user_id = ?')
+    .bind(JSON.stringify(unlocked), new Date().toISOString(), userId)
+    .run();
+}
+
+sandstormRoutes.get('/api/sandstorm/weekly/current', async (c) => {
+  const db = c.get('costEnv').DB;
+  const ctx = c.get('cloudCtx');
+  const event = await ensureCurrentWeeklyEvent(db);
+  const rawLimit = Number(c.req.query('limit') ?? 30);
+  const limit = Number.isInteger(rawLimit) && rawLimit >= 1 ? Math.min(50, rawLimit) : 30;
+
+  const boardRows = await db
+    .prepare(
+      `SELECT s.*
+       FROM sandstorm_weekly_scores s
+       LEFT JOIN users u ON u.id = s.user_id
+       WHERE s.week_id = ? AND s.map_version = ? AND s.rule_hash = ? AND s.track = ?
+         AND (u.id IS NULL OR u.status = 'active')
+       ORDER BY s.time_ms ASC, s.updated_at ASC
+       LIMIT ?`,
+    )
+    .bind(event.weekId, event.mapVersion, event.ruleHash, event.track, limit)
+    .all<WeeklyScoreDbRow>();
+
+  const leaderboard: WeeklyScoreRow[] = boardRows.results.map((r, idx) =>
+    mapWeeklyScoreRow(r, idx + 1),
+  );
+
+  let myBest: WeeklyScoreRow | null = null;
+  let rewardUnlocked = false;
+  if (ctx.user && ctx.user.status === 'active') {
+    const [myRow, rewardRow] = await Promise.all([
+      db
+        .prepare(
+          `SELECT * FROM sandstorm_weekly_scores
+           WHERE week_id = ? AND map_version = ? AND rule_hash = ? AND track = ? AND user_id = ?
+           LIMIT 1`,
+        )
+        .bind(event.weekId, event.mapVersion, event.ruleHash, event.track, ctx.user.id)
+        .first<WeeklyScoreDbRow>(),
+      db
+        .prepare(
+          `SELECT 1 AS ok FROM sandstorm_weekly_rewards
+           WHERE user_id = ? AND week_id = ? AND reward_id = ?
+           LIMIT 1`,
+        )
+        .bind(ctx.user.id, event.weekId, event.rules.rewardId)
+        .first<{ ok: number }>(),
+    ]);
+    rewardUnlocked = Boolean(rewardRow?.ok === 1);
+    if (myRow) {
+      const rankRow = await db
+        .prepare(
+          `SELECT COUNT(*) + 1 AS rank
+           FROM sandstorm_weekly_scores s
+           LEFT JOIN users u ON u.id = s.user_id
+           WHERE s.week_id = ? AND s.map_version = ? AND s.rule_hash = ? AND s.track = ?
+             AND (s.time_ms < ? OR (s.time_ms = ? AND s.updated_at < ?))
+             AND (u.id IS NULL OR u.status = 'active')`,
+        )
+        .bind(
+          event.weekId,
+          event.mapVersion,
+          event.ruleHash,
+          event.track,
+          Number(myRow.time_ms),
+          Number(myRow.time_ms),
+          myRow.updated_at,
+        )
+        .first<{ rank: number }>();
+      myBest = mapWeeklyScoreRow(myRow, Math.max(1, Number(rankRow?.rank ?? 1)));
+    }
+  }
+
+  return c.json({
+    event,
+    leaderboard,
+    myBest,
+    rewardUnlocked,
+  });
+});
+
+sandstormRoutes.post('/api/sandstorm/weekly/start', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `sandstorm:weekly:start:user:${user.id}`, 10 * 60_000, 20),
+    countRateLimit(costEnv, `sandstorm:weekly:start:ip:${ctx.address}`, 10 * 60_000, 40),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new CloudSecurityError('周赛开局请求过于频繁，请稍后再试', 429);
+  }
+
+  const nowMs = Date.now();
+  const expiresAtMs = nowMs + WEEKLY_RUN_TTL_MS;
+  const event = await ensureCurrentWeeklyEvent(costEnv.DB, nowMs);
+  const runId = `wrun_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  const { runToken } = await signWeeklyRunToken(costEnv.SESSION_SECRET, {
+    runId,
+    userId: user.id,
+    weekId: event.weekId,
+    mapId: event.mapId,
+    mapVersion: event.mapVersion,
+    track: event.track,
+    ruleHash: event.ruleHash,
+  });
+  const tokenHash = await digestHex(runToken);
+  const createdAt = new Date(nowMs).toISOString();
+
+  await costEnv.DB.prepare(
+    `INSERT INTO sandstorm_weekly_runs
+       (id, week_id, user_id, map_id, map_version, track, rule_hash, token_hash, started_at_ms, expires_at_ms, consumed_at_ms, reported_time_ms, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'active', ?)`,
+  )
+    .bind(
+      runId,
+      event.weekId,
+      user.id,
+      event.mapId,
+      event.mapVersion,
+      event.track,
+      event.ruleHash,
+      tokenHash,
+      nowMs,
+      expiresAtMs,
+      createdAt,
+    )
+    .run();
+
+  const response: WeeklyRunStartResponse = {
+    runId,
+    runToken,
+    weekId: event.weekId,
+    mapId: event.mapId,
+    mapVersion: event.mapVersion,
+    track: event.track,
+    ruleHash: event.ruleHash,
+    startedAtMs: nowMs,
+    expiresAtMs,
+  };
+  return c.json(response, 201);
+});
+
+sandstormRoutes.post('/api/sandstorm/weekly/submit', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `sandstorm:weekly:submit:user:${user.id}`, 10 * 60_000, 30),
+    countRateLimit(costEnv, `sandstorm:weekly:submit:ip:${ctx.address}`, 10 * 60_000, 60),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new CloudSecurityError('周赛成绩提交过于频繁，请稍后再试', 429);
+  }
+
+  const body = await readBoundedJson(c.req.raw, 16384);
+  const rawToken = typeof body.runToken === 'string' ? body.runToken.trim() : '';
+  const tokenMatch = WEEKLY_RUN_TOKEN_RE.exec(rawToken);
+  if (!tokenMatch) {
+    throw new CloudSecurityError('周赛令牌格式无效或签名校验失败', 403);
+  }
+  const runId = tokenMatch[1]!;
+  const providedSig = tokenMatch[2]!;
+
+  const db = costEnv.DB;
+  const run = await db
+    .prepare('SELECT * FROM sandstorm_weekly_runs WHERE id = ? LIMIT 1')
+    .bind(runId)
+    .first<WeeklyRunDbRow>();
+  if (!run || run.user_id !== user.id) {
+    throw new CloudSecurityError('周赛令牌无效或不属于当前账号', 403);
+  }
+
+  const { sig: expectedSig } = await signWeeklyRunToken(costEnv.SESSION_SECRET, {
+    runId: run.id,
+    userId: run.user_id,
+    weekId: run.week_id,
+    mapId: run.map_id,
+    mapVersion: run.map_version,
+    track: run.track,
+    ruleHash: run.rule_hash,
+  });
+  const [sigValid, hashValid] = await Promise.all([
+    timingSafeEqualText(providedSig, expectedSig),
+    timingSafeEqualText(await digestHex(rawToken), run.token_hash),
+  ]);
+  if (!sigValid || !hashValid) {
+    throw new CloudSecurityError('周赛令牌签名校验失败', 403);
+  }
+
+  const nowMs = Date.now();
+  const consumeRes = await db
+    .prepare(
+      `UPDATE sandstorm_weekly_runs
+       SET consumed_at_ms = ?
+       WHERE id = ? AND user_id = ? AND consumed_at_ms IS NULL AND expires_at_ms >= ?`,
+    )
+    .bind(nowMs, run.id, user.id, nowMs)
+    .run();
+  if (Number(consumeRes.meta.changes ?? 0) === 0) {
+    throw new CloudSecurityError('周赛令牌已使用、已过期或不可重复提交', 403);
+  }
+
+  const rejectRun = async (message: string, rawReported?: number | null): Promise<never> => {
+    const safeRep =
+      typeof rawReported === 'number' && Number.isFinite(rawReported)
+        ? Math.max(0, Math.round(rawReported))
+        : null;
+    await db
+      .prepare("UPDATE sandstorm_weekly_runs SET status = 'rejected', reported_time_ms = ? WHERE id = ?")
+      .bind(safeRep, run.id)
+      .run();
+    throw new CloudSecurityError(message, 400);
+  };
+
+  const eventRow = await db
+    .prepare('SELECT * FROM sandstorm_weekly_events WHERE week_id = ? LIMIT 1')
+    .bind(run.week_id)
+    .first<WeeklyEventDbRow>();
+  if (!eventRow) {
+    await rejectRun('周赛活动记录不存在');
+  }
+  const event = mapWeeklyEventRow(eventRow!);
+  const rules = event.rules;
+
+  const reportedTimeMs = body.reportedTimeMs;
+  if (
+    typeof reportedTimeMs !== 'number' ||
+    !Number.isInteger(reportedTimeMs) ||
+    reportedTimeMs < 1000 ||
+    reportedTimeMs > 3_600_000
+  ) {
+    await rejectRun('周赛完赛耗时必须为 1,000～3,600,000 的整数毫秒', Number(reportedTimeMs));
+  }
+
+  const serverElapsedMs = nowMs - Number(run.started_at_ms);
+  if (serverElapsedMs < (reportedTimeMs as number) - WEEKLY_CLOCK_TOLERANCE_MS) {
+    await rejectRun('完赛耗时与服务端实测经过时间不符，已拦截异常提交', reportedTimeMs as number);
+  }
+
+  const rawSplits = body.splitsMs;
+  if (!Array.isArray(rawSplits) || rawSplits.length !== rules.expectedCheckpoints) {
+    await rejectRun(
+      `分段计时数组长度必须严格等于 ${rules.expectedCheckpoints}`,
+      reportedTimeMs as number,
+    );
+  }
+  const splitsMs: number[] = [];
+  let prevSplit = 0;
+  for (const item of rawSplits as unknown[]) {
+    if (typeof item !== 'number' || !Number.isInteger(item) || item <= prevSplit) {
+      await rejectRun('分段计时必须为严格递增的正整数毫秒', reportedTimeMs as number);
+    }
+    splitsMs.push(item as number);
+    prevSplit = item as number;
+  }
+  if (splitsMs[splitsMs.length - 1] !== reportedTimeMs) {
+    await rejectRun('最终分段计时必须严格等于完赛总耗时', reportedTimeMs as number);
+  }
+
+  const checkpointsUsed = body.checkpointsUsed;
+  if (
+    typeof checkpointsUsed !== 'number' ||
+    !Number.isInteger(checkpointsUsed) ||
+    checkpointsUsed !== rules.expectedCheckpoints
+  ) {
+    await rejectRun(
+      `检查点计数必须严格等于 ${rules.expectedCheckpoints}`,
+      reportedTimeMs as number,
+    );
+  }
+
+  const rawPeakSpeed = body.peakSpeed;
+  if (
+    typeof rawPeakSpeed !== 'number' ||
+    !Number.isFinite(rawPeakSpeed) ||
+    rawPeakSpeed < 0 ||
+    rawPeakSpeed > rules.maxPeakSpeed
+  ) {
+    await rejectRun(
+      `峰值速度超出周赛规则上限 (${rules.maxPeakSpeed} u/s)`,
+      reportedTimeMs as number,
+    );
+  }
+  const peakSpeed = Math.round((rawPeakSpeed as number) * 10) / 10;
+  const safeTimeMs = reportedTimeMs as number;
+  const nowIso = new Date(nowMs).toISOString();
+
+  const prevBestRow = await db
+    .prepare(
+      `SELECT time_ms FROM sandstorm_weekly_scores
+       WHERE week_id = ? AND map_version = ? AND rule_hash = ? AND track = ? AND user_id = ?
+       LIMIT 1`,
+    )
+    .bind(run.week_id, run.map_version, run.rule_hash, run.track, user.id)
+    .first<{ time_ms: number }>();
+  const deltaFromPreviousPbMs = prevBestRow ? safeTimeMs - Number(prevBestRow.time_ms) : null;
+
+  const scoreId = `wksc_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const [, upsertRes, savedRes, rewardRes] = await db.batch([
+    db
+      .prepare("UPDATE sandstorm_weekly_runs SET status = 'completed', reported_time_ms = ? WHERE id = ?")
+      .bind(safeTimeMs, run.id),
+    db
+      .prepare(
+        `INSERT INTO sandstorm_weekly_scores
+           (id, week_id, map_id, map_version, rule_hash, track, user_id, username, time_ms, splits_json, checkpoints_used, peak_speed, run_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(week_id, map_version, rule_hash, track, user_id) DO UPDATE SET
+           username = excluded.username,
+           time_ms = excluded.time_ms,
+           splits_json = excluded.splits_json,
+           checkpoints_used = excluded.checkpoints_used,
+           peak_speed = excluded.peak_speed,
+           run_id = excluded.run_id,
+           updated_at = excluded.updated_at
+         WHERE excluded.time_ms < sandstorm_weekly_scores.time_ms`,
+      )
+      .bind(
+        scoreId,
+        run.week_id,
+        run.map_id,
+        run.map_version,
+        run.rule_hash,
+        run.track,
+        user.id,
+        user.username,
+        safeTimeMs,
+        JSON.stringify(splitsMs),
+        checkpointsUsed as number,
+        peakSpeed,
+        run.id,
+        nowIso,
+        nowIso,
+      ),
+    db
+      .prepare(
+        `SELECT * FROM sandstorm_weekly_scores
+         WHERE week_id = ? AND map_version = ? AND rule_hash = ? AND track = ? AND user_id = ?
+         LIMIT 1`,
+      )
+      .bind(run.week_id, run.map_version, run.rule_hash, run.track, user.id),
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO sandstorm_weekly_rewards
+           (user_id, week_id, reward_id, run_id, granted_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .bind(user.id, run.week_id, rules.rewardId, run.id, nowIso),
+  ]);
+
+  const improved = Number(upsertRes?.meta.changes ?? 0) > 0;
+  const savedDbRow = (savedRes?.results ?? [])[0] as WeeklyScoreDbRow | undefined;
+  const bestTimeMs = savedDbRow ? Number(savedDbRow.time_ms) : safeTimeMs;
+  const bestUpdatedAt = savedDbRow?.updated_at ?? nowIso;
+  const rewardGranted = Number(rewardRes?.meta.changes ?? 0) > 0;
+
+  if (rewardGranted && rules.rewardId) {
+    await grantWeeklyCosmeticHonorToProfile(db, user.id, rules.rewardId).catch(() => {});
+  }
+
+  const [rankRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT COUNT(*) + 1 AS rank
+         FROM sandstorm_weekly_scores s
+         LEFT JOIN users u ON u.id = s.user_id
+         WHERE s.week_id = ? AND s.map_version = ? AND s.rule_hash = ? AND s.track = ?
+           AND (s.time_ms < ? OR (s.time_ms = ? AND s.updated_at < ?))
+           AND (u.id IS NULL OR u.status = 'active')`,
+      )
+      .bind(
+        run.week_id,
+        run.map_version,
+        run.rule_hash,
+        run.track,
+        bestTimeMs,
+        bestTimeMs,
+        bestUpdatedAt,
+      )
+      .first<{ rank: number }>(),
+    unlockUserAchievement(db, user.id, 'first_weekly_run', run.id, { notify: true }).catch(() => {}),
+    unlockUserAchievement(db, user.id, 'first_parkour_clear', run.id, { notify: true }).catch(() => {}),
+  ]);
+
+  const response: WeeklyRunSubmitResponse = {
+    accepted: true,
+    improved,
+    bestTimeMs,
+    deltaFromPreviousPbMs,
+    rank: Math.max(1, Number(rankRow?.rank ?? 1)),
+    rewardGranted,
+    rewardId: rewardGranted ? (rules.rewardId || null) : null,
   };
   return c.json(response, 201);
 });

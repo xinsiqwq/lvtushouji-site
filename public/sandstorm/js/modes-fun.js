@@ -1191,10 +1191,16 @@ const FunModes = (() => {
     transformZombieHero(actor) { return activeZombie ? activeZombie.transformHero(actor) : false; },
     getHudState(game) {
       const mut = (game && game.mut) || {};
+      const opts = (game && game.opts) || {};
       const zb = activeZombie ? activeZombie.getHudState() : synthesizeClientZombieHud(game);
       const ka = activeKnifeArena ? activeKnifeArena.getHudState() : synthesizeClientKnifeHud(game);
+      const hasMutators = Array.isArray(opts.mutators)
+        ? opts.mutators.length > 0
+        : Boolean(mut.nadefest || mut.vampire || mut.bighead || mut.randomgun || mut.pistol || mut.sniper || mut.scout || mut.hsonly);
       return {
         mode: (game && game.mode && game.mode.id) || '',
+        coopMode: !!opts.coopMode,
+        isRankedStandard: !(opts.coopMode || opts.presetId || hasMutators),
         zombie: zb,
         knifeArena: ka,
         mutators: {

@@ -45,7 +45,23 @@ const MAX_ARCHIVED_SOLO_MATCHES = 50;
 const MAX_PENDING_SOCKETS = 4;
 const PENDING_HANDSHAKE_TTL_MS = 10_000;
 const MAX_BROKEN_DESTRUCTIBLES = 128;
+const MAX_COOP_CHECKPOINTS = 16;
 const BREAKABLE_ID_RE = /^[A-Za-z0-9_.:-]{1,48}$/;
+
+export type ArenaLobbySummaryV65 = ArenaLobbySummary & {
+  isRankedStandard?: boolean;
+  presetId?: string;
+  coopMode?: boolean;
+};
+
+type CoopCheckpointEntry = {
+  pid: number;
+  name: string;
+  cpIndex: number;
+  total: number;
+  elapsedMs: number;
+  updatedAt: number;
+};
 
 type ZombieSupplyState = {
   id: string;
@@ -96,6 +112,51 @@ function parseBrokenDestructiblesJson(raw: unknown): string[] {
   }
 }
 
+function parseCoopCheckpointsJson(raw: unknown): Map<number, CoopCheckpointEntry> {
+  const out = new Map<number, CoopCheckpointEntry>();
+  if (typeof raw !== 'string' || !raw) return out;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
+    for (const value of Object.values(parsed as Record<string, unknown>)) {
+      if (out.size >= MAX_COOP_CHECKPOINTS) break;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const item = value as Record<string, unknown>;
+      const pid = Number(item.pid);
+      const cpIndex = Number(item.cpIndex);
+      const total = Number(item.total);
+      const elapsedMs = Number(item.elapsedMs);
+      const updatedAt = Number(item.updatedAt);
+      if (
+        !Number.isInteger(pid) ||
+        pid <= 0 ||
+        !Number.isInteger(cpIndex) ||
+        cpIndex < 0 ||
+        cpIndex > 64 ||
+        !Number.isInteger(total) ||
+        total < 1 ||
+        total > 64 ||
+        !Number.isFinite(elapsedMs) ||
+        elapsedMs < 0 ||
+        elapsedMs > 3_600_000
+      ) {
+        continue;
+      }
+      out.set(pid, {
+        pid,
+        name: sanitizeArenaPlayerName(item.name, `特勤${pid}`),
+        cpIndex,
+        total,
+        elapsedMs: Math.trunc(elapsedMs),
+        updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.trunc(updatedAt) : Date.now(),
+      });
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
@@ -140,6 +201,9 @@ type RoomMeta = {
   botDifficulty: ArenaBotDifficulty;
   roundsToWin: number;
   targetKills: number;
+  isRankedStandard: boolean;
+  presetId: string;
+  coopMode: boolean;
   createdAt: string;
   expiresAt: number;
 };
@@ -173,6 +237,9 @@ type InitRoomPayload = {
   botDifficulty: ArenaBotDifficulty;
   roundsToWin: number;
   targetKills: number;
+  isRankedStandard?: boolean;
+  presetId?: string;
+  coopMode?: boolean;
 };
 
 type RateBucket = {
@@ -225,16 +292,19 @@ function timingSafeEqualText(a: string, b: string): boolean {
 
 export async function syncArenaLobbyRow(
   db: D1Database,
-  summary: ArenaLobbySummary,
+  summary: ArenaLobbySummaryV65,
 ): Promise<void> {
   await ensureSchema(db);
+  const isRankedStandard = summary.isRankedStandard === false ? 0 : 1;
+  const presetId = typeof summary.presetId === 'string' ? summary.presetId.trim().slice(0, 64) : '';
+  const coopMode = summary.coopMode ? 1 : 0;
   await db
     .prepare(
       `INSERT INTO arena_lobbies (
          code, name, host_name, mode, map_id, is_public, phase, human_count, max_humans,
          bot_count, bot_difficulty, rounds_to_win, target_kills, score_red, score_blue,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         is_ranked_standard, preset_id, coop_mode, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(code) DO UPDATE SET
          name = excluded.name,
          host_name = excluded.host_name,
@@ -250,6 +320,9 @@ export async function syncArenaLobbyRow(
          target_kills = excluded.target_kills,
          score_red = excluded.score_red,
          score_blue = excluded.score_blue,
+         is_ranked_standard = excluded.is_ranked_standard,
+         preset_id = excluded.preset_id,
+         coop_mode = excluded.coop_mode,
          updated_at = excluded.updated_at`,
     )
     .bind(
@@ -268,6 +341,9 @@ export async function syncArenaLobbyRow(
       summary.targetKills,
       summary.scoreRed,
       summary.scoreBlue,
+      isRankedStandard,
+      presetId,
+      coopMode,
       summary.createdAt,
       summary.updatedAt,
     )
@@ -351,6 +427,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private scoreRed = 0;
   private scoreBlue = 0;
   private brokenDestructibles = new Set<string>();
+  private coopCheckpoints = new Map<number, CoopCheckpointEntry>();
   private zombieState: ZombieRoomState = createEmptyZombieState();
   private socketAttachments = new Map<WebSocket, SandstormSocketAttachment>();
   private hostWs: WebSocket | null = null;
@@ -395,6 +472,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         bot_difficulty TEXT NOT NULL,
         rounds_to_win INTEGER NOT NULL,
         target_kills INTEGER NOT NULL,
+        is_ranked_standard INTEGER NOT NULL DEFAULT 1,
+        preset_id TEXT NOT NULL DEFAULT '',
+        coop_mode INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         expires_at INTEGER NOT NULL
       )
@@ -410,7 +490,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         last_archive_match_id TEXT NOT NULL DEFAULT '',
         score_red INTEGER NOT NULL DEFAULT 0,
         score_blue INTEGER NOT NULL DEFAULT 0,
-        broken_destructibles_json TEXT NOT NULL DEFAULT '[]'
+        broken_destructibles_json TEXT NOT NULL DEFAULT '[]',
+        coop_cp_json TEXT NOT NULL DEFAULT '{}'
       )
     `);
     this.ctx.storage.sql.exec(`
@@ -462,6 +543,21 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     if (!metaCols.has('mutators_json')) {
       this.ctx.storage.sql.exec(
         "ALTER TABLE room_meta ADD COLUMN mutators_json TEXT NOT NULL DEFAULT '[]'",
+      );
+    }
+    if (!metaCols.has('is_ranked_standard')) {
+      this.ctx.storage.sql.exec(
+        'ALTER TABLE room_meta ADD COLUMN is_ranked_standard INTEGER NOT NULL DEFAULT 1',
+      );
+    }
+    if (!metaCols.has('preset_id')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE room_meta ADD COLUMN preset_id TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!metaCols.has('coop_mode')) {
+      this.ctx.storage.sql.exec(
+        'ALTER TABLE room_meta ADD COLUMN coop_mode INTEGER NOT NULL DEFAULT 0',
       );
     }
 
@@ -533,8 +629,67 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         "ALTER TABLE sandstorm_state ADD COLUMN broken_destructibles_json TEXT NOT NULL DEFAULT '[]'",
       );
     }
+    if (!cols.has('coop_cp_json')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE sandstorm_state ADD COLUMN coop_cp_json TEXT NOT NULL DEFAULT '{}'",
+      );
+    }
 
     this.loadStateFromSqlite();
+  }
+
+  private serializeCoopCheckpoints(): string {
+    const obj: Record<string, CoopCheckpointEntry> = {};
+    for (const [pid, entry] of this.coopCheckpoints) {
+      obj[String(pid)] = entry;
+    }
+    return JSON.stringify(obj);
+  }
+
+  private recordCoopCheckpoint(
+    pid: number,
+    name: string,
+    rawCpIndex: unknown,
+    rawTotal: unknown,
+    rawElapsedMs: unknown,
+  ): CoopCheckpointEntry | null {
+    const cpIndex = Number(rawCpIndex);
+    const total = Number(rawTotal);
+    const elapsedMs = Number(rawElapsedMs);
+    if (!Number.isInteger(cpIndex) || cpIndex < 0 || cpIndex > 64) {
+      return null;
+    }
+    const safeTotal =
+      Number.isInteger(total) && total >= 1 && total <= 64
+        ? total
+        : Math.max(1, Math.min(64, Math.max(cpIndex + 1, 15)));
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs > 3_600_000) {
+      return null;
+    }
+    if (!this.coopCheckpoints.has(pid) && this.coopCheckpoints.size >= MAX_COOP_CHECKPOINTS) {
+      let oldestPid: number | null = null;
+      let oldestTime = Infinity;
+      for (const [existingPid, entry] of this.coopCheckpoints) {
+        if (entry.updatedAt < oldestTime) {
+          oldestTime = entry.updatedAt;
+          oldestPid = existingPid;
+        }
+      }
+      if (oldestPid !== null) {
+        this.coopCheckpoints.delete(oldestPid);
+      }
+    }
+    const entry: CoopCheckpointEntry = {
+      pid,
+      name: sanitizeArenaPlayerName(name, `特勤${pid}`),
+      cpIndex,
+      total: safeTotal,
+      elapsedMs: Math.trunc(elapsedMs),
+      updatedAt: Date.now(),
+    };
+    this.coopCheckpoints.set(pid, entry);
+    this.saveSandstormStateToSqlite();
+    return entry;
   }
 
   private allocateSandstormPid(): number {
@@ -544,8 +699,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     const current = rows[0] ? Math.max(1, Number(rows[0].next_pid)) : 1;
     this.ctx.storage.sql.exec(
       `INSERT INTO sandstorm_state (
-         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET next_pid = excluded.next_pid`,
       current + 1,
       this.sandstormPhase,
@@ -556,6 +711,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.scoreRed,
       this.scoreBlue,
       JSON.stringify([...this.brokenDestructibles]),
+      this.serializeCoopCheckpoints(),
     );
     return current;
   }
@@ -685,6 +841,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         bot_difficulty: string;
         rounds_to_win: number;
         target_kills: number;
+        is_ranked_standard?: number;
+        preset_id?: string;
+        coop_mode?: number;
         created_at: string;
         expires_at: number;
       }>('SELECT * FROM room_meta WHERE id = 1')
@@ -701,9 +860,19 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.scoreRed = 0;
       this.scoreBlue = 0;
       this.brokenDestructibles.clear();
+      this.coopCheckpoints.clear();
       this.zombieState = createEmptyZombieState();
       return;
     }
+
+    const parsedMutators = parseMutatorsJson(row.mutators_json);
+    const parsedPresetId = typeof row.preset_id === 'string' ? row.preset_id.trim().slice(0, 64) : '';
+    const parsedCoopMode = Number(row.coop_mode) === 1;
+    const defaultStandard = !parsedPresetId && !parsedCoopMode && parsedMutators.length === 0;
+    const parsedRankedStandard =
+      row.is_ranked_standard === undefined || row.is_ranked_standard === null
+        ? defaultStandard
+        : Number(row.is_ranked_standard) === 1 && defaultStandard;
 
     this.meta = {
       code: row.code,
@@ -714,7 +883,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       hostAvatar: typeof row.host_avatar === 'string' && row.host_avatar ? row.host_avatar : 'orbit',
       mode: normalizeArenaMode(row.mode),
       mapId: normalizeArenaMapId(row.map_id),
-      mutators: parseMutatorsJson(row.mutators_json),
+      mutators: parsedMutators,
       isPublic: Number(row.is_public) === 1,
       maxHumans: Math.max(2, Math.min(MAX_ROOM_HUMANS, Number(row.max_humans) || MAX_ROOM_HUMANS)),
       botCount: Math.max(0, Math.min(10, Number(row.bot_count) || 0)),
@@ -724,6 +893,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           : 'veteran',
       roundsToWin: Math.max(1, Math.min(9, Number(row.rounds_to_win) || 5)),
       targetKills: Math.max(1, Math.min(50, Number(row.target_kills) || 25)),
+      isRankedStandard: parsedRankedStandard,
+      presetId: parsedPresetId,
+      coopMode: parsedCoopMode,
       createdAt: row.created_at,
       expiresAt: Number(row.expires_at),
     };
@@ -738,8 +910,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         score_red?: number;
         score_blue?: number;
         broken_destructibles_json?: string;
+        coop_cp_json?: string;
       }>(
-        'SELECT phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json FROM sandstorm_state WHERE id = 1',
+        'SELECT phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json FROM sandstorm_state WHERE id = 1',
       )
       .toArray();
     const state = stateRows[0];
@@ -755,6 +928,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.brokenDestructibles = new Set(
         parseBrokenDestructiblesJson(state.broken_destructibles_json),
       );
+      this.coopCheckpoints = parseCoopCheckpointsJson(state.coop_cp_json);
     } else {
       this.sandstormPhase = 'lobby';
       this.archiveToken = '';
@@ -764,6 +938,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.scoreRed = 0;
       this.scoreBlue = 0;
       this.brokenDestructibles.clear();
+      this.coopCheckpoints.clear();
     }
   }
 
@@ -772,8 +947,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.ctx.storage.sql.exec(
       `INSERT OR REPLACE INTO room_meta (
          id, code, name, host_name, host_user_id, host_rank_id, host_avatar, mode, map_id, mutators_json, is_public, max_humans, bot_count,
-         bot_difficulty, rounds_to_win, target_kills, created_at, expires_at
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         bot_difficulty, rounds_to_win, target_kills, is_ranked_standard, preset_id, coop_mode, created_at, expires_at
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       this.meta.code,
       this.meta.name,
       this.meta.hostName,
@@ -789,6 +964,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.meta.botDifficulty,
       this.meta.roundsToWin,
       this.meta.targetKills,
+      this.meta.isRankedStandard ? 1 : 0,
+      this.meta.presetId || '',
+      this.meta.coopMode ? 1 : 0,
       this.meta.createdAt,
       this.meta.expiresAt,
     );
@@ -797,8 +975,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private saveSandstormStateToSqlite(): void {
     this.ctx.storage.sql.exec(
       `INSERT INTO sandstorm_state (
-         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json
-       ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json
+       ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          phase = excluded.phase,
          archive_token = excluded.archive_token,
@@ -807,7 +985,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
          last_archive_match_id = excluded.last_archive_match_id,
          score_red = excluded.score_red,
          score_blue = excluded.score_blue,
-         broken_destructibles_json = excluded.broken_destructibles_json`,
+         broken_destructibles_json = excluded.broken_destructibles_json,
+         coop_cp_json = excluded.coop_cp_json`,
       this.sandstormPhase,
       this.archiveToken,
       this.turnToken,
@@ -816,6 +995,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.scoreRed,
       this.scoreBlue,
       JSON.stringify([...this.brokenDestructibles]),
+      this.serializeCoopCheckpoints(),
     );
   }
 
@@ -907,7 +1087,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     return open;
   }
 
-  private buildSandstormLobbySummary(excludeWs?: WebSocket): ArenaLobbySummary | null {
+  private buildSandstormLobbySummary(excludeWs?: WebSocket): ArenaLobbySummaryV65 | null {
     if (!this.meta) return null;
     let humanCount = 0;
     let hostName = this.meta.hostName;
@@ -938,6 +1118,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       scoreRed: humanCount === 0 ? 0 : this.scoreRed,
       scoreBlue: humanCount === 0 ? 0 : this.scoreBlue,
       ...(this.meta.mutators.length > 0 ? { mutators: [...this.meta.mutators] } : {}),
+      isRankedStandard: this.meta.isRankedStandard,
+      presetId: this.meta.presetId,
+      coopMode: this.meta.coopMode,
       createdAt: this.meta.createdAt,
       updatedAt: new Date().toISOString(),
     };
@@ -1039,6 +1222,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.scoreRed = 0;
     this.scoreBlue = 0;
     this.brokenDestructibles.clear();
+    this.coopCheckpoints.clear();
     this.zombieState = createEmptyZombieState();
     try {
       this.ctx.storage.sql.exec('DELETE FROM room_meta');
@@ -1121,6 +1305,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
 
       const createdAt = new Date(now).toISOString();
       const expiresAt = now + ROOM_MAX_TTL_MS;
+      const mutators = sanitizeSandstormMutators(payload.mutators);
+      const presetId = typeof payload.presetId === 'string' ? payload.presetId.trim().slice(0, 64) : '';
+      const coopMode = Boolean(payload.coopMode);
+      const computedStandard = !presetId && !coopMode && mutators.length === 0;
+      const isRankedStandard = payload.isRankedStandard === false ? false : computedStandard;
 
       this.meta = {
         code: payload.code.toUpperCase(),
@@ -1131,7 +1320,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         hostAvatar: typeof payload.hostAvatar === 'string' && payload.hostAvatar ? payload.hostAvatar.trim().slice(0, 24) : 'orbit',
         mode: normalizeArenaMode(payload.mode),
         mapId: normalizeArenaMapId(payload.mapId),
-        mutators: sanitizeSandstormMutators(payload.mutators),
+        mutators,
         isPublic: Boolean(payload.isPublic),
         maxHumans: Math.max(
           2,
@@ -1144,6 +1333,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             : 'veteran',
         roundsToWin: Math.max(1, Math.min(9, Math.round(payload.roundsToWin ?? 5))),
         targetKills: Math.max(1, Math.min(50, Math.round(payload.targetKills ?? 25))),
+        isRankedStandard,
+        presetId,
+        coopMode,
         createdAt,
         expiresAt,
       };
@@ -1160,11 +1352,12 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.scoreRed = 0;
       this.scoreBlue = 0;
       this.brokenDestructibles.clear();
+      this.coopCheckpoints.clear();
       this.zombieState = createEmptyZombieState();
 
       this.saveMetaToSqlite();
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO sandstorm_state (id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json) VALUES (1, 1, 'lobby', '', ?, 0, '', 0, 0, '[]')",
+        "INSERT OR REPLACE INTO sandstorm_state (id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json) VALUES (1, 1, 'lobby', '', ?, 0, '', 0, 0, '[]', '{}')",
         this.turnToken,
       );
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect');
@@ -1188,6 +1381,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         room: this.buildSandstormLobbySummary(),
         brokenDestructibles: [...this.brokenDestructibles],
         zombieState: this.zombieState,
+        coopCheckpoints: this.meta.coopMode ? [...this.coopCheckpoints.values()] : [],
       });
     }
 
@@ -1248,6 +1442,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         ok: true,
         hostUserId: this.meta.hostUserId || '',
         participants,
+        isRankedStandard: this.meta.isRankedStandard,
+        presetId: this.meta.presetId,
+        coopMode: this.meta.coopMode,
       });
     }
 
@@ -1577,6 +1774,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           avatarPreset: att.avatarPreset,
           verified,
           mutators: [...this.meta.mutators],
+          isRankedStandard: this.meta.isRankedStandard,
+          presetId: this.meta.presetId,
+          coopMode: this.meta.coopMode,
+          ...(this.meta.coopMode ? { coopCheckpoints: [...this.coopCheckpoints.values()] } : {}),
           brokenDestructibles: [...this.brokenDestructibles],
           zombieState: this.zombieState,
         });
@@ -1701,6 +1902,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           avatarPreset: att.avatarPreset,
           verified,
           mutators: [...this.meta.mutators],
+          isRankedStandard: this.meta.isRankedStandard,
+          presetId: this.meta.presetId,
+          coopMode: this.meta.coopMode,
+          ...(this.meta.coopMode ? { coopCheckpoints: [...this.coopCheckpoints.values()] } : {}),
           brokenDestructibles: [...this.brokenDestructibles],
           zombieState: this.zombieState,
         });
@@ -1824,6 +2029,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         avatarPreset: att.avatarPreset,
         verified,
         mutators: [...this.meta.mutators],
+        isRankedStandard: this.meta.isRankedStandard,
+        presetId: this.meta.presetId,
+        coopMode: this.meta.coopMode,
+        ...(this.meta.coopMode ? { coopCheckpoints: [...this.coopCheckpoints.values()] } : {}),
         brokenDestructibles: [...this.brokenDestructibles],
         zombieState: this.zombieState,
       });
@@ -1885,13 +2094,14 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           bodyJson.includes('"t":"score"') ||
           bodyJson.includes('"t":"round_start"') ||
           bodyJson.includes('"t":"breakable_') ||
-          bodyJson.includes('"t":"zombie_'))
+          bodyJson.includes('"t":"zombie_') ||
+          bodyJson.includes('"t":"coop_cp"'))
       ) {
         try {
           const ctrl = JSON.parse(bodyJson) as {
             t?: string;
             ing?: boolean;
-            opts?: { mode?: string; map?: string; mutators?: unknown };
+            opts?: { mode?: string; map?: string; mutators?: unknown; coopMode?: unknown };
             sc?: unknown;
             id?: unknown;
             broken?: unknown;
@@ -1903,9 +2113,20 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             x?: unknown;
             y?: unknown;
             z?: unknown;
+            cpIndex?: unknown;
+            total?: unknown;
+            elapsedMs?: unknown;
           };
 
-          if (ctrl.t === 'breakable_break' || (ctrl.t === 'breakable_hit' && ctrl.broken === true)) {
+          if (ctrl.t === 'coop_cp' && this.meta.coopMode) {
+            this.recordCoopCheckpoint(
+              att.pid,
+              att.name,
+              ctrl.cpIndex,
+              ctrl.total,
+              ctrl.elapsedMs,
+            );
+          } else if (ctrl.t === 'breakable_break' || (ctrl.t === 'breakable_hit' && ctrl.broken === true)) {
             if (
               isValidBreakableId(ctrl.id) &&
               !this.brokenDestructibles.has(ctrl.id) &&
@@ -2010,6 +2231,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
                   this.brokenDestructibles.clear();
                   stateDirty = true;
                 }
+                if (this.coopCheckpoints.size > 0) {
+                  this.coopCheckpoints.clear();
+                  stateDirty = true;
+                }
                 this.zombieState = createEmptyZombieState();
               }
             } else if (ctrl.t === 'score' && Array.isArray(ctrl.sc) && ctrl.sc.length >= 2) {
@@ -2060,6 +2285,18 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             if (nextMutators && !sameStringArray(nextMutators, this.meta.mutators)) {
               this.meta.mutators = nextMutators;
               metaDirty = true;
+            }
+            if (typeof ctrl.opts?.coopMode === 'boolean' && ctrl.opts.coopMode !== this.meta.coopMode) {
+              this.meta.coopMode = ctrl.opts.coopMode;
+              metaDirty = true;
+              dirty = true;
+            }
+            const nextStandard =
+              !this.meta.presetId && !this.meta.coopMode && this.meta.mutators.length === 0;
+            if (nextStandard !== this.meta.isRankedStandard) {
+              this.meta.isRankedStandard = nextStandard;
+              metaDirty = true;
+              dirty = true;
             }
             if (metaDirty) {
               this.saveMetaToSqlite();
@@ -2145,7 +2382,52 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       }
     }
 
-    // 4. Guest -> host relay (O(1) cached host lookup, zero D1 ticks!)
+    // 4. Co-op parkour/trial checkpoint relay (guest -> host + all peers in co-op rooms)
+    if (att.role === 'guest' && this.meta.coopMode && textPayload.includes('"t":"coop_cp"')) {
+      try {
+        const raw = JSON.parse(textPayload) as unknown;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          const msg = raw as {
+            t?: unknown;
+            cpIndex?: unknown;
+            total?: unknown;
+            elapsedMs?: unknown;
+          };
+          if (msg.t === 'coop_cp') {
+            const entry = this.recordCoopCheckpoint(
+              att.pid,
+              att.name,
+              msg.cpIndex,
+              msg.total,
+              msg.elapsedMs,
+            );
+            if (!entry) return;
+            const relayPayload = `${att.pid}|${JSON.stringify({
+              t: 'coop_cp',
+              pid: entry.pid,
+              name: entry.name,
+              cpIndex: entry.cpIndex,
+              total: entry.total,
+              elapsedMs: entry.elapsedMs,
+            })}`;
+            this.ensureSocketCache();
+            if (this.hostWs && this.hostWs !== ws) {
+              this.sendRawText(this.hostWs, relayPayload);
+            }
+            for (const peerWs of this.guestsByPid.values()) {
+              if (peerWs !== ws) {
+                this.sendRawText(peerWs, relayPayload);
+              }
+            }
+            return;
+          }
+        }
+      } catch {
+        /* Fall through to normal guest->host relay */
+      }
+    }
+
+    // 5. Guest -> host relay (O(1) cached host lookup, zero D1 ticks!)
     this.ensureSocketCache();
     const hostWs = this.hostWs;
     if (hostWs && hostWs !== ws) {
@@ -2284,6 +2566,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           rankId: nextHost.att.rankId,
           avatarPreset: nextHost.att.avatarPreset,
           verified: Boolean(nextHost.att.userId),
+          isRankedStandard: this.meta.isRankedStandard,
+          presetId: this.meta.presetId,
+          coopMode: this.meta.coopMode,
+          ...(this.meta.coopMode ? { coopCheckpoints: [...this.coopCheckpoints.values()] } : {}),
           peers: otherGuests.map((g) => ({
             id: g.att.pid,
             name: g.att.name,
@@ -2374,7 +2660,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.scoreBlue !== 0 ||
         this.archiveToken !== '' ||
         this.turnToken !== '' ||
-        this.brokenDestructibles.size > 0
+        this.brokenDestructibles.size > 0 ||
+        this.coopCheckpoints.size > 0
       ) {
         this.sandstormPhase = 'lobby';
         this.scoreRed = 0;
@@ -2384,6 +2671,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.lastArchiveAt = 0;
         this.lastArchiveMatchId = '';
         this.brokenDestructibles.clear();
+        this.coopCheckpoints.clear();
         this.zombieState = createEmptyZombieState();
         stateDirty = true;
       }

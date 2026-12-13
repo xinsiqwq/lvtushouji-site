@@ -892,6 +892,183 @@ const SandstormAccount = {
     }
   },
 
+  async fetchWeeklyCurrent() {
+    try {
+      const res = await fetch('/api/sandstorm/weekly/current', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      return await res.json().catch(() => null);
+    } catch (e) {
+      return null;
+    }
+  },
+
+  async startWeeklyRun() {
+    if (!this.isAuthenticated()) return null;
+    try {
+      const csrf = await this.ensureCsrfToken();
+      const res = await fetch('/api/sandstorm/weekly/start', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+        },
+        body: '{}',
+      });
+      if (res.status === 401) {
+        await this.applyAuthState({ user: null });
+        return null;
+      }
+      if (!res.ok) return null;
+      return await res.json().catch(() => null);
+    } catch (e) {
+      return null;
+    }
+  },
+
+  async submitWeeklyRun(payload) {
+    if (!this.isAuthenticated() || !payload || typeof payload !== 'object') return null;
+    try {
+      const csrf = await this.ensureCsrfToken();
+      const res = await fetch('/api/sandstorm/weekly/submit', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+        },
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        await this.applyAuthState({ user: null });
+        return null;
+      }
+      const json = await res.json().catch(() => null);
+      if (!res.ok) return { error: (json && json.error) || '周赛成绩校验未通过', status: res.status };
+      if (json && json.rewardGranted) {
+        void this.refreshProfile();
+      }
+      return json;
+    } catch (e) {
+      return null;
+    }
+  },
+
+  async fetchRoomPresets() {
+    if (!this.isAuthenticated()) return { presets: [], maxPresets: 12 };
+    try {
+      const res = await fetch('/api/arena/presets', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return { presets: [], maxPresets: 12 };
+      const data = await res.json().catch(() => null);
+      return {
+        presets: data && Array.isArray(data.presets) ? data.presets : [],
+        maxPresets: (data && Number(data.maxPresets)) || 12,
+      };
+    } catch (e) {
+      return { presets: [], maxPresets: 12 };
+    }
+  },
+
+  async saveRoomPreset(name, config) {
+    if (!this.isAuthenticated()) return { error: '请先登录账号' };
+    try {
+      const csrf = await this.ensureCsrfToken();
+      const res = await fetch('/api/arena/presets', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+        },
+        body: JSON.stringify({ name, config }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) return { error: (json && json.error) || '保存预设失败', status: res.status };
+      return json;
+    } catch (e) {
+      return { error: '网络错误，保存预设失败' };
+    }
+  },
+
+  async deleteRoomPreset(presetId) {
+    if (!this.isAuthenticated() || !presetId) return { ok: false };
+    try {
+      const csrf = await this.ensureCsrfToken();
+      const res = await fetch('/api/arena/presets/' + encodeURIComponent(presetId), {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: {
+          ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+        },
+      });
+      if (!res.ok) return { ok: false };
+      return await res.json().catch(() => ({ ok: true }));
+    } catch (e) {
+      return { ok: false };
+    }
+  },
+
+  async inviteFriendToRoom(code, targetUserId, note) {
+    if (!this.isAuthenticated() || !code || !targetUserId) return { error: '参数不完整' };
+    try {
+      const csrf = await this.ensureCsrfToken();
+      const res = await fetch('/api/arena/rooms/' + encodeURIComponent(code) + '/invite', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+        },
+        body: JSON.stringify({ targetUserId, ...(note ? { note } : {}) }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) return { error: (json && json.error) || '发送房间邀请失败', status: res.status };
+      return json;
+    } catch (e) {
+      return { error: '网络错误，发送邀请失败' };
+    }
+  },
+
+  async fetchRoomInviteStatus(code) {
+    if (!code) return { valid: false, reason: 'expired_or_closed', room: null };
+    try {
+      const res = await fetch('/api/arena/rooms/' + encodeURIComponent(code) + '/invite-status', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return { valid: false, reason: 'expired_or_closed', room: null };
+      return await res.json().catch(() => ({ valid: false, reason: 'expired_or_closed', room: null }));
+    } catch (e) {
+      return { valid: false, reason: 'expired_or_closed', room: null };
+    }
+  },
+
+  async fetchFriends() {
+    if (!this.isAuthenticated()) return { friends: [] };
+    try {
+      const res = await fetch('/api/social/friends', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (!res.ok) return { friends: [] };
+      const data = await res.json().catch(() => null);
+      const raw = data && Array.isArray(data.friends) ? data.friends : [];
+      return { friends: raw.filter((f) => f && f.status === 'accepted') };
+    } catch (e) {
+      return { friends: [] };
+    }
+  },
+
   navigateToAccount(tab) {
     const dest = tab ? '/account?tab=' + encodeURIComponent(tab) : '/account';
     if (this.isEmbedded()) {

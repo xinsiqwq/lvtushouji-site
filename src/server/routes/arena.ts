@@ -11,6 +11,7 @@ import { ApiError } from '../../shared/errors';
 import {
   isValidSandstormMap,
   isValidSandstormWeapon,
+  mapSandstormWireMode,
   normalizeSandstormMapId,
   SANDSTORM_MAP_IDS,
   SANDSTORM_ONLINE_MODE_IDS,
@@ -24,7 +25,6 @@ import type {
   ArenaGameMode,
   ArenaIceConfigResponse,
   ArenaIceServer,
-  ArenaLobbySummary,
   ArenaMapId,
   ArenaMatchPlayerStat,
   ArenaMatchRecord,
@@ -34,8 +34,17 @@ import type {
   ArenaRoomsListResponse,
   ArenaTeam,
 } from '../../shared/types';
+import type {
+  ArenaRoomPresetConfig,
+  ArenaRoomPresetRecord,
+} from '../../shared/v70-contracts';
 import { id, object } from '../../shared/validators';
-import { deleteArenaLobbyRow, insertArenaMatchAndPrune } from '../arena/ArenaRoomDO';
+import {
+  deleteArenaLobbyRow,
+  insertArenaMatchAndPrune,
+  type ArenaLobbySummaryV65,
+} from '../arena/ArenaRoomDO';
+import { areUsersFriends, emitUserNotification } from '../lib/authz';
 import {
   countRateLimit,
   digestHex,
@@ -64,9 +73,23 @@ type ArenaLobbyRow = {
   target_kills: number;
   score_red: number;
   score_blue: number;
+  is_ranked_standard?: number;
+  preset_id?: string;
+  coop_mode?: number;
   created_at: string;
   updated_at: string;
 };
+
+type ArenaRoomPresetRow = {
+  id: string;
+  user_id: string;
+  name: string;
+  config_json: string;
+  created_at: string;
+  updated_at: string;
+};
+
+const MAX_ROOM_PRESETS_PER_USER = 12;
 
 type ArenaMatchRow = {
   id: string;
@@ -232,7 +255,7 @@ function parseIntInRange(
   return raw;
 }
 
-function mapLobbyRow(row: ArenaLobbyRow): ArenaLobbySummary {
+function mapLobbyRow(row: ArenaLobbyRow): ArenaLobbySummaryV65 {
   const phase: ArenaPhase =
     row.phase === 'freeze' ||
     row.phase === 'live' ||
@@ -260,6 +283,99 @@ function mapLobbyRow(row: ArenaLobbyRow): ArenaLobbySummary {
     targetKills: Number(row.target_kills),
     scoreRed: Number(row.score_red),
     scoreBlue: Number(row.score_blue),
+    isRankedStandard:
+      row.is_ranked_standard === undefined || row.is_ranked_standard === null
+        ? true
+        : Number(row.is_ranked_standard) === 1,
+    presetId: typeof row.preset_id === 'string' ? row.preset_id : '',
+    coopMode: Number(row.coop_mode) === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function sanitizePresetName(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new ApiError('预设名称必须为字符串', 400);
+  }
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f<>]/g, '')
+    .trim()
+    .slice(0, 40);
+  if (!cleaned) {
+    throw new ApiError('预设名称需为 1～40 个字符', 400);
+  }
+  return cleaned;
+}
+
+function parsePresetMode(raw: unknown, fallback: ArenaGameMode = 'elimination'): ArenaGameMode {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (isValidArenaGameMode(raw)) return raw;
+  const mapped = mapSandstormWireMode(raw);
+  if (mapped) return mapped;
+  throw new ApiError(
+    `对局模式必须为 ${SANDSTORM_ONLINE_MODE_IDS.join('、')}`,
+    400,
+  );
+}
+
+function parsePresetConfig(raw: unknown): ArenaRoomPresetConfig {
+  const cfg = object(raw);
+  const mode = parsePresetMode(cfg.mode, 'elimination');
+  const mapId = parseMapId(cfg.mapId, 'dust');
+  const maxHumans = parseIntInRange(cfg.maxHumans, '人数上限', 2, MAX_ROOM_HUMANS, 6);
+  const botCount = parseIntInRange(cfg.botCount, 'AI 数量', 0, 10, 4);
+  const botDifficulty = parseDifficulty(cfg.botDifficulty, 'veteran');
+  const roundsToWin = parseIntInRange(cfg.roundsToWin, '获胜回合数', 1, 9, 5);
+  const targetKills = parseIntInRange(cfg.targetKills, '目标击杀数', 1, 50, 25);
+  let coopMode = false;
+  if (cfg.coopMode !== undefined) {
+    if (typeof cfg.coopMode !== 'boolean') {
+      throw new ApiError('协作模式标识必须为布尔值', 400);
+    }
+    coopMode = cfg.coopMode;
+  }
+  if (cfg.mutators !== undefined && !Array.isArray(cfg.mutators)) {
+    throw new ApiError('趣味变体列表必须为数组', 400);
+  }
+  const mutators = sanitizeSandstormMutators(cfg.mutators);
+  return {
+    mode,
+    mapId,
+    maxHumans,
+    botCount,
+    botDifficulty,
+    roundsToWin,
+    targetKills,
+    coopMode,
+    ...(mutators.length > 0 ? { mutators } : {}),
+  };
+}
+
+function parseStoredPresetConfig(rawJson: string): ArenaRoomPresetConfig {
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    return parsePresetConfig(parsed);
+  } catch {
+    return {
+      mode: 'elimination',
+      mapId: 'dust',
+      maxHumans: 6,
+      botCount: 4,
+      botDifficulty: 'veteran',
+      roundsToWin: 5,
+      targetKills: 25,
+      coopMode: false,
+    };
+  }
+}
+
+function mapPresetRow(row: ArenaRoomPresetRow): ArenaRoomPresetRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    name: row.name,
+    config: parseStoredPresetConfig(row.config_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -473,6 +589,221 @@ arenaRoutes.get('/api/arena/rooms', async (c) => {
   return c.json(response);
 });
 
+arenaRoutes.get('/api/arena/presets', async (c) => {
+  const costEnv = c.get('costEnv');
+  const user = requireCloudUser(c.get('cloudCtx'));
+
+  const rows = await costEnv.DB.prepare(
+    `SELECT id, user_id, name, config_json, created_at, updated_at
+     FROM arena_room_presets
+     WHERE user_id = ?
+     ORDER BY updated_at DESC, created_at DESC
+     LIMIT ?`,
+  )
+    .bind(user.id, MAX_ROOM_PRESETS_PER_USER)
+    .all<ArenaRoomPresetRow>();
+
+  return c.json({
+    presets: rows.results.map(mapPresetRow),
+    maxPresets: MAX_ROOM_PRESETS_PER_USER,
+  });
+});
+
+arenaRoutes.post('/api/arena/presets', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `arena:preset:user:${user.id}`, 15 * 60_000, 30),
+    countRateLimit(costEnv, `arena:preset:ip:${ctx.address}`, 15 * 60_000, 60),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new ApiError('保存房间预设过于频繁，请稍后再试', 429);
+  }
+
+  const body = await readBoundedJson(c.req.raw, 8192);
+  const name = sanitizePresetName(body.name);
+  const config = parsePresetConfig(body.config ?? body);
+
+  const countRow = await costEnv.DB.prepare(
+    'SELECT COUNT(*) AS cnt FROM arena_room_presets WHERE user_id = ?',
+  )
+    .bind(user.id)
+    .first<{ cnt: number }>();
+  if (Number(countRow?.cnt ?? 0) >= MAX_ROOM_PRESETS_PER_USER) {
+    throw new ApiError(`每个账号最多保存 ${MAX_ROOM_PRESETS_PER_USER} 个自定义房间预设`, 409);
+  }
+
+  const presetId = `preset_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const nowIso = new Date().toISOString();
+  await costEnv.DB.prepare(
+    `INSERT INTO arena_room_presets (id, user_id, name, config_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(presetId, user.id, name, JSON.stringify(config), nowIso, nowIso)
+    .run();
+
+  const preset: ArenaRoomPresetRecord = {
+    id: presetId,
+    userId: user.id,
+    name,
+    config,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  return c.json({ preset }, 201);
+});
+
+arenaRoutes.delete('/api/arena/presets/:id', async (c) => {
+  const costEnv = c.get('costEnv');
+  const user = requireCloudUser(c.get('cloudCtx'));
+  const presetId = id(c.req.param('id'));
+
+  const res = await costEnv.DB.prepare(
+    'DELETE FROM arena_room_presets WHERE id = ? AND user_id = ?',
+  )
+    .bind(presetId, user.id)
+    .run();
+  if (Number(res.meta.changes ?? 0) === 0) {
+    throw new ApiError('房间预设不存在或无权删除', 404);
+  }
+  return c.json({ ok: true, id: presetId });
+});
+
+arenaRoutes.get('/api/arena/rooms/:code/invite-status', async (c) => {
+  const code = normalizeRoomCode(c.req.param('code'));
+  if (!code) {
+    throw new ApiError('无效的 6 位房间码', 400);
+  }
+  const costEnv = c.get('costEnv');
+  try {
+    const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
+    const statusRes = await stub.fetch('https://arena.internal/status', { method: 'GET' });
+    if (!statusRes.ok) {
+      return c.json({
+        valid: false,
+        code,
+        reason: 'expired_or_closed',
+        room: null,
+      });
+    }
+    const payload = (await statusRes.json().catch(() => null)) as {
+      room?: ArenaLobbySummaryV65 | null;
+    } | null;
+    const room = payload?.room ?? null;
+    if (!room) {
+      return c.json({
+        valid: false,
+        code,
+        reason: 'expired_or_closed',
+        room: null,
+      });
+    }
+    const isFull = room.humanCount >= room.maxHumans;
+    return c.json({
+      valid: true,
+      code,
+      reason: isFull ? 'room_full_spectate_only' : 'active',
+      room,
+    });
+  } catch {
+    return c.json({
+      valid: false,
+      code,
+      reason: 'expired_or_closed',
+      room: null,
+    });
+  }
+});
+
+arenaRoutes.post('/api/arena/rooms/:code/invite', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `arena:invite:user:${user.id}`, 10 * 60_000, 30),
+    countRateLimit(costEnv, `arena:invite:ip:${ctx.address}`, 10 * 60_000, 60),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new ApiError('发送房间邀请过于频繁，请稍后再试', 429);
+  }
+
+  const code = normalizeRoomCode(c.req.param('code'));
+  if (!code) {
+    throw new ApiError('无效的 6 位房间码', 400);
+  }
+
+  const body = await readBoundedJson(c.req.raw, 4096);
+  const rawTarget = body.targetUserId ?? body.friendUserId ?? body.userId;
+  const targetUserId = typeof rawTarget === 'string' ? rawTarget.trim() : '';
+  if (!targetUserId || targetUserId.length > 100) {
+    throw new ApiError('请指定有效的好友用户 ID', 400);
+  }
+  if (targetUserId === user.id) {
+    throw new ApiError('不能向自己发送房间邀请', 400);
+  }
+
+  const targetUser = await costEnv.DB.prepare(
+    'SELECT id, display_name, status FROM users WHERE id = ? LIMIT 1',
+  )
+    .bind(targetUserId)
+    .first<{ id: string; display_name: string; status: string }>();
+  if (!targetUser || targetUser.status !== 'active') {
+    throw new ApiError('目标用户不存在或不可用', 404);
+  }
+
+  const friends = await areUsersFriends(costEnv.DB, user.id, targetUserId);
+  if (!friends) {
+    throw new ApiError('仅可向互为好友的用户发送房间邀请', 403);
+  }
+
+  const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
+  const statusRes = await stub.fetch('https://arena.internal/status', { method: 'GET' });
+  if (!statusRes.ok) {
+    throw new ApiError('房间不存在或已关闭，无法发送邀请', 404);
+  }
+  const statusPayload = (await statusRes.json().catch(() => null)) as {
+    room?: ArenaLobbySummaryV65 | null;
+  } | null;
+  const room = statusPayload?.room ?? null;
+  if (!room) {
+    throw new ApiError('房间不存在或已关闭，无法发送邀请', 404);
+  }
+
+  const customNote =
+    typeof body.note === 'string'
+      ? body.note.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 120)
+      : '';
+  const minuteBucket = Math.floor(Date.now() / 60_000);
+  const notif = await emitUserNotification(costEnv.DB, {
+    userId: targetUserId,
+    kind: 'game_invite',
+    dedupeKey: `game_invite:${code}:${user.id}:${targetUserId}:${minuteBucket}`,
+    actorUserId: user.id,
+    actorName: user.displayName,
+    targetKind: 'arena_room',
+    targetId: code,
+    title: `${user.displayName} 邀请你加入沙暴行动房间 ${code}`,
+    body:
+      customNote ||
+      `${room.name}（${room.coopMode ? '好友协作' : room.mode} · 地图 ${room.mapId} · 房间码 ${code}）`,
+  });
+
+  return c.json(
+    {
+      ok: true,
+      invited: true,
+      code,
+      targetUserId,
+      notificationId: notif.id,
+      room,
+    },
+    201,
+  );
+});
+
 arenaRoutes.post('/api/arena/rooms', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
@@ -488,12 +819,47 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
 
   const body = await readBoundedJson(c.req.raw, 8192);
 
+  let presetId = '';
+  let presetConfig: ArenaRoomPresetConfig | null = null;
+  if (body.presetId !== undefined && body.presetId !== null && body.presetId !== '') {
+    if (typeof body.presetId !== 'string' || body.presetId.trim().length > 64) {
+      throw new ApiError('无效的房间预设标识', 400);
+    }
+    presetId = body.presetId.trim();
+    const presetRow = await costEnv.DB.prepare(
+      'SELECT id, user_id, name, config_json, created_at, updated_at FROM arena_room_presets WHERE id = ? AND user_id = ? LIMIT 1',
+    )
+      .bind(presetId, user.id)
+      .first<ArenaRoomPresetRow>();
+    if (!presetRow) {
+      throw new ApiError('指定的房间预设不存在或无权使用', 404);
+    }
+    presetConfig = parseStoredPresetConfig(presetRow.config_json);
+  }
+
   const name = sanitizeRoomName(body.name, '沙暴行动房间');
   const hostName = sanitizeArenaPlayerName(user.displayName, '火星特勤');
   const hostRankId = await getUserSandstormRankId(costEnv.DB, user.id);
-  const mode = parseMode(body.mode, 'elimination');
-  const mapId = parseMapId(body.mapId, 'dust');
-  const mutators = sanitizeSandstormMutators(body.mutators);
+  const mode = parsePresetMode(
+    body.mode !== undefined ? body.mode : presetConfig?.mode,
+    'elimination',
+  );
+  const mapId = parseMapId(
+    body.mapId !== undefined ? body.mapId : presetConfig?.mapId,
+    'dust',
+  );
+  const mutators = sanitizeSandstormMutators(
+    body.mutators !== undefined ? body.mutators : presetConfig?.mutators,
+  );
+  let coopMode = presetConfig?.coopMode ?? false;
+  if (body.coopMode !== undefined) {
+    if (typeof body.coopMode !== 'boolean') {
+      throw new ApiError('协作模式标识必须为布尔值', 400);
+    }
+    coopMode = body.coopMode;
+  }
+  const isRankedStandard = !presetId && mutators.length === 0 && !coopMode;
+
   const region = parseRegionHint(body.region);
   let isPublic = true;
   if (body.isPublic !== undefined) {
@@ -502,15 +868,42 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     }
     isPublic = body.isPublic;
   }
-  const maxHumans = parseIntInRange(body.maxHumans, '人数上限', 2, MAX_ROOM_HUMANS, MAX_ROOM_HUMANS);
-  const botCount = parseIntInRange(body.botCount, 'AI 数量', 0, 10, 4);
-  const botDifficulty = parseDifficulty(body.botDifficulty, 'veteran');
-  const roundsToWin = parseIntInRange(body.roundsToWin, '获胜回合数', 1, 9, 5);
-  const targetKills = parseIntInRange(body.targetKills, '目标击杀数', 1, 50, 25);
+  const maxHumans = parseIntInRange(
+    body.maxHumans !== undefined ? body.maxHumans : presetConfig?.maxHumans,
+    '人数上限',
+    2,
+    MAX_ROOM_HUMANS,
+    MAX_ROOM_HUMANS,
+  );
+  const botCount = parseIntInRange(
+    body.botCount !== undefined ? body.botCount : presetConfig?.botCount,
+    'AI 数量',
+    0,
+    10,
+    4,
+  );
+  const botDifficulty = parseDifficulty(
+    body.botDifficulty !== undefined ? body.botDifficulty : presetConfig?.botDifficulty,
+    'veteran',
+  );
+  const roundsToWin = parseIntInRange(
+    body.roundsToWin !== undefined ? body.roundsToWin : presetConfig?.roundsToWin,
+    '获胜回合数',
+    1,
+    9,
+    5,
+  );
+  const targetKills = parseIntInRange(
+    body.targetKills !== undefined ? body.targetKills : presetConfig?.targetKills,
+    '目标击杀数',
+    1,
+    50,
+    25,
+  );
 
   await sweepStaleLobbies(costEnv.DB);
 
-  let createdRoom: ArenaLobbySummary | null = null;
+  let createdRoom: ArenaLobbySummaryV65 | null = null;
   let roomCode = '';
 
   for (let attempt = 0; attempt < 6; attempt += 1) {
@@ -538,6 +931,9 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         botDifficulty,
         roundsToWin,
         targetKills,
+        isRankedStandard,
+        presetId,
+        coopMode,
       }),
     });
 
@@ -548,7 +944,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
       const errData = (await initRes.json().catch(() => ({}))) as { error?: string };
       throw new ApiError(errData.error || '创建房间失败', initRes.status);
     }
-    const json = (await initRes.json()) as { room: ArenaLobbySummary };
+    const json = (await initRes.json()) as { room: ArenaLobbySummaryV65 };
     createdRoom = json.room;
     roomCode = candidate;
     break;
@@ -757,6 +1153,8 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
   const isOnline = body.source === 'online';
   let roomCode = 'SOLO01';
   let matchId = '';
+  let isRankedStandard = true;
+  let coopMode = false;
 
   if (!isOnline) {
     const soloLimit = await countRateLimit(
@@ -806,6 +1204,9 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
       ok?: boolean;
       hostUserId?: string;
+      isRankedStandard?: boolean;
+      presetId?: string;
+      coopMode?: boolean;
       participants?: Array<{
         pid?: number;
         userId?: string;
@@ -813,6 +1214,8 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
         rankId?: string;
       }>;
     };
+    isRankedStandard = verifyJson.isRankedStandard === false ? false : true;
+    coopMode = Boolean(verifyJson.coopMode);
     const verifiedHostUserId =
       typeof verifyJson.hostUserId === 'string' ? verifyJson.hostUserId.trim() : '';
     const verifiedParticipants = Array.isArray(verifyJson.participants)
@@ -931,12 +1334,15 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     costEnv.DB,
     canonicalRecord,
     user.id,
+    { isRankedStandard, coopMode },
   );
   return c.json(
     {
       match: canonicalRecord,
       profile,
       newlyEarnedMedals,
+      isRankedStandard,
+      coopMode,
       ...(!inserted && settledParticipants === 0 ? { deduplicated: true } : {}),
     },
     inserted ? 201 : 200,
