@@ -2,6 +2,7 @@ import { env, SELF } from 'cloudflare:test';
 import { unzipSync } from 'fflate';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { resetTestDatabase } from './test-db';
+import { resetSchemaReadyForTests } from '../../src/server/db/schema';
 import { withCostLimits } from '../../src/server/middleware/cost-limits';
 import type { AppBindings } from '../../src/server/types';
 
@@ -119,12 +120,20 @@ describe('GET /api/admin/backup', () => {
     expect(files['manifest.json']).toBeDefined();
 
     const sqlText = new TextDecoder().decode(files['library.sql']);
+    expect(sqlText).toContain('CREATE TABLE IF NOT EXISTS security_sessions');
+    expect(sqlText).toContain('CREATE TABLE IF NOT EXISTS usage_limits');
+    expect(sqlText).toContain('CREATE TABLE IF NOT EXISTS vault_upload_chunks');
+    expect(sqlText).toContain('CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_shares_passcode_lookup_unique');
+    expect(sqlText).toContain('CREATE UNIQUE INDEX IF NOT EXISTS idx_sandstorm_parkour_user_map_track');
     expect(sqlText).toContain('INSERT INTO journeys');
     expect(sqlText).toContain('INSERT INTO media');
     expect(sqlText).toContain('INSERT INTO vault_files');
     expect(sqlText).toContain('INSERT INTO vault_shares');
-    expect(sqlText).not.toContain('security_sessions');
-    expect(sqlText).not.toContain('usage_limits');
+    expect(sqlText).not.toContain('INSERT INTO security_sessions');
+    expect(sqlText).not.toContain('INSERT INTO usage_limits');
+    expect(sqlText).not.toContain('INSERT INTO user_sessions');
+    expect(sqlText).not.toContain('INSERT INTO auth_challenges');
+    expect(sqlText).not.toContain('__schema_version__');
     expect(sqlText).not.toContain((env as unknown as AppBindings).SESSION_SECRET);
 
     const manifest = JSON.parse(new TextDecoder().decode(files['manifest.json'])) as {
@@ -150,5 +159,98 @@ describe('GET /api/admin/backup', () => {
         sha256: await sha256(expected),
       });
     }
+  });
+
+  it('S03: restores exported library.sql into a completely empty D1 DB and serves /api/library and /api/security/auth with 200 on first request', async () => {
+    const auth = await loginAsAdmin();
+
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO journeys (id,data) VALUES (?,?)').bind(
+        'j_restore_1',
+        JSON.stringify({
+          id: 'j_restore_1',
+          title: '灾备恢复验证',
+          subtitle: '空库直导',
+          startDate: '2026-10-01',
+          endDate: '2026-10-03',
+          visibility: 'public',
+          coverId: 'm_restore_1',
+          stops: [],
+          createdAt: '2026-10-03T00:00:00Z',
+        }),
+      ),
+      env.DB.prepare(
+        'INSERT INTO media (id,data,original,thumbnail,preview,hash) VALUES (?,?,?,?,?,?)',
+      ).bind(
+        'm_restore_1',
+        JSON.stringify({ id: 'm_restore_1', name: 'restore.jpg', size: 123 }),
+        'atlas/m_restore_1/original.jpg',
+        'atlas/m_restore_1/thumb-600.webp',
+        'atlas/m_restore_1/preview-1600.webp',
+        'hash-restore-1',
+      ),
+      env.DB.prepare(
+        "INSERT INTO admin_settings (key,data) VALUES ('site',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+      ).bind(JSON.stringify({ title: '恢复后站点', tagline: '山海可复原' })),
+    ]);
+
+    const exportRes = await SELF.fetch('http://127.0.0.1:5173/api/admin/backup?mode=sql', {
+      headers: { cookie: auth.cookies },
+    });
+    expect(exportRes.status).toBe(200);
+    const { sql } = (await exportRes.json()) as { sql: string };
+
+    // Must NOT dump __schema_version__ or __library_version__
+    const schemaVerHex = Array.from(new TextEncoder().encode('__schema_version__'))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    expect(sql).not.toContain('__schema_version__');
+    expect(sql.toLowerCase()).not.toContain(schemaVerHex);
+
+    // Wipe EVERY user table from D1 to simulate a brand-new empty D1 database
+    const existingTables = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+    ).all<{ name: string }>();
+    for (const row of existingTables.results) {
+      await env.DB.prepare(`DROP TABLE IF EXISTS "${row.name}"`).run();
+    }
+    resetSchemaReadyForTests();
+
+    // Execute every statement from exported library.sql into the fresh empty D1 DB
+    const statements = sql
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith('--'));
+    expect(statements.length).toBeGreaterThan(40);
+    for (const stmt of statements) {
+      await env.DB.prepare(stmt).run();
+    }
+
+    // Confirm all 35 tables were created by library.sql itself before any Worker request
+    const restoredTables = await env.DB.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+    ).all<{ name: string }>();
+    expect(restoredTables.results.length).toBe(35);
+
+    // Confirm __schema_version__ is absent right after SQL import
+    const verAfterImport = await env.DB.prepare(
+      "SELECT data FROM admin_settings WHERE key='__schema_version__'",
+    ).first<{ data: string }>();
+    expect(verAfterImport).toBeNull();
+
+    // First API requests against the freshly restored DB must succeed with 200 (never 503!)
+    const libRes = await SELF.fetch('http://127.0.0.1:5173/api/library');
+    expect(libRes.status).toBe(200);
+    const libJson = (await libRes.json()) as {
+      journeys: Array<{ id: string; title: string }>;
+      media: Array<{ id: string }>;
+      settings: { title: string };
+    };
+    expect(libJson.journeys.map((j) => j.id)).toEqual(['j_restore_1']);
+    expect(libJson.media.map((m) => m.id)).toEqual(['m_restore_1']);
+    expect(libJson.settings.title).toBe('恢复后站点');
+
+    const authRes = await SELF.fetch('http://127.0.0.1:5173/api/security/auth');
+    expect(authRes.status).toBe(200);
   });
 });

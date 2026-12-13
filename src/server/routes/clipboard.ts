@@ -1,8 +1,13 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
 import type { ClipboardClaimResponse, ClipboardCreateResponse } from '../../shared/types';
 import { object } from '../../shared/validators';
-import { countRateLimit, requireCloudUser, timingSafeEqualText } from '../middleware/security';
+import {
+  countRateLimit,
+  readBoundedJson,
+  requireCloudUser,
+  timingSafeEqualText,
+} from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
 export const clipboardRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
@@ -86,7 +91,7 @@ clipboardRoutes.post('/', async (c) => {
     throw new ApiError('创建闪传过于频繁，请稍后再试', 429);
   }
 
-  const rawBody = await c.req.json().catch(() => null);
+  const rawBody = await readBoundedJson(c.req.raw, 49152);
   const body = object(rawBody);
 
   if (typeof body.content !== 'string' || body.content.trim().length === 0) {
@@ -218,7 +223,63 @@ clipboardRoutes.get('/mine', async (c) => {
   return c.json({ drops });
 });
 
-clipboardRoutes.get('/:code', async (c) => {
+// B05: Explicit read-only HEAD handler so link previews / crawlers
+// checking existence never increment views or burn one-time drops.
+async function handleClipboardHead(
+  c: Context<{ Bindings: AppBindings; Variables: AppVariables }>,
+) {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `clipboard:claim:visitor:${ctx.visitorId}`, 15 * 60_000, 40),
+    countRateLimit(costEnv, `clipboard:claim:ip:${ctx.address}`, 15 * 60_000, 60),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new ApiError('提取尝试过于频繁，请稍后再试', 429);
+  }
+
+  const code = normalizeCodeParam(c.req.param('code'));
+  const row = await costEnv.DB.prepare(
+    'SELECT code, burn_after_read, views, max_views, expires_at FROM clipboard_drops WHERE code=?',
+  )
+    .bind(code)
+    .first<{
+      code: string;
+      burn_after_read: number;
+      views: number;
+      max_views: number;
+      expires_at: string;
+    }>();
+
+  if (!row) {
+    return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (
+    Date.parse(row.expires_at) <= nowMs ||
+    row.expires_at <= nowIso ||
+    Number(row.views) >= Number(row.max_views)
+  ) {
+    return new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  const remainingViews = Math.max(0, Number(row.max_views) - Number(row.views));
+  return new Response(null, {
+    status: 200,
+    headers: {
+      'Cache-Control': 'no-store',
+      'X-Clipboard-Burn-After-Read': Number(row.burn_after_read) === 1 ? '1' : '0',
+      'X-Clipboard-Remaining-Views': String(remainingViews),
+    },
+  });
+}
+
+async function handleClipboardClaim(
+  c: Context<{ Bindings: AppBindings; Variables: AppVariables }>,
+) {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
 
@@ -279,7 +340,15 @@ clipboardRoutes.get('/:code', async (c) => {
     burned,
   };
   return c.json(response, 200);
-});
+}
+
+// B05: Confirmed explicit POST claim used by the web client
+clipboardRoutes.post('/:code/claim', (c) => handleClipboardClaim(c));
+
+// Hono routes HEAD through GET handlers unless explicitly branched on c.req.method === 'HEAD'
+clipboardRoutes.on(['GET', 'HEAD'], '/:code', (c) =>
+  c.req.method === 'HEAD' ? handleClipboardHead(c) : handleClipboardClaim(c),
+);
 
 clipboardRoutes.delete('/:code', async (c) => {
   const costEnv = c.get('costEnv');

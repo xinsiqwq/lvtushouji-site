@@ -13,7 +13,7 @@ import {
 } from '../../shared/types';
 import { coordinates, date, id, object, text } from '../../shared/validators';
 import { buildSyncJourneyMediaStatements } from '../db/schema';
-import { requireCloudAdmin, timingSafeEqualText } from '../middleware/security';
+import { hmacHex, requireCloudAdmin, timingSafeEqualText } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
 function getEdgeCache(): Cache | null {
@@ -326,6 +326,144 @@ function parseSingleByteRange(
   return { start, end };
 }
 
+function isSafeDerivativeKey(key: string): boolean {
+  return /(?:^|\/)(?:thumb|preview|stripped)[^/]*\.(?:webp|jpg|jpeg|png)$/i.test(key);
+}
+
+/**
+ * Lossless server-side JPEG privacy stripper for fallback derivatives when a JPEG
+ * is uploaded without client-rendered WebP derivatives.
+ * Removes APP1 (EXIF/GPS/XMP), APP13 (IPTC), COM comments, non-ICC APP2 (MPF),
+ * and any trailing payload appended after the primary image EOI (Gain Map / Live Photo).
+ */
+function stripJpegMetadataServer(bytes: Uint8Array): Uint8Array | null {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return null;
+  }
+  const chunks: Uint8Array[] = [bytes.subarray(0, 2)];
+  let offset = 2;
+  let foundSosAndEoi = false;
+
+  while (offset < bytes.length) {
+    if (bytes[offset] !== 0xff) {
+      return null;
+    }
+    while (offset < bytes.length && bytes[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= bytes.length) return null;
+    const marker = bytes[offset]!;
+    offset += 1;
+
+    // Premature EOI before SOS
+    if (marker === 0xd9) {
+      return null;
+    }
+    // Standalone markers (TEM, RST0..RST7)
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      chunks.push(new Uint8Array([0xff, marker]));
+      continue;
+    }
+    // Start of Scan: scan entropy stream cleanly until primary EOI and truncate anything after
+    if (marker === 0xda) {
+      if (offset + 2 > bytes.length) return null;
+      const sosLen = (bytes[offset]! << 8) | bytes[offset + 1]!;
+      if (sosLen < 2 || offset + sosLen > bytes.length) return null;
+
+      let scan = offset + sosLen;
+      let eoiEnd = -1;
+      while (scan < bytes.length - 1) {
+        if (bytes[scan] !== 0xff) {
+          scan += 1;
+          continue;
+        }
+        let mIdx = scan + 1;
+        while (mIdx < bytes.length && bytes[mIdx] === 0xff) {
+          mIdx += 1;
+        }
+        if (mIdx >= bytes.length) break;
+        const m = bytes[mIdx]!;
+        if (m === 0x00 || (m >= 0xd0 && m <= 0xd7)) {
+          scan = mIdx + 1;
+          continue;
+        }
+        if (m === 0xd9) {
+          eoiEnd = mIdx + 1;
+          break;
+        }
+        if (m === 0x01) {
+          scan = mIdx + 1;
+          continue;
+        }
+        if (mIdx + 2 >= bytes.length) break;
+        const nextLen = (bytes[mIdx + 1]! << 8) | bytes[mIdx + 2]!;
+        if (nextLen < 2 || mIdx + 1 + nextLen > bytes.length) break;
+        scan = mIdx + 1 + nextLen;
+      }
+      if (eoiEnd < 0) return null;
+      chunks.push(new Uint8Array([0xff, 0xda]));
+      chunks.push(bytes.subarray(offset, eoiEnd));
+      foundSosAndEoi = true;
+      break;
+    }
+
+    // Variable-length pre-SOS marker segment
+    if (offset + 2 > bytes.length) return null;
+    const segLen = (bytes[offset]! << 8) | bytes[offset + 1]!;
+    if (segLen < 2 || offset + segLen > bytes.length) return null;
+
+    let keep = true;
+    if (marker === 0xe1 || marker === 0xfe) {
+      // Strip APP1 (EXIF/GPS/XMP) and COM (comments)
+      keep = false;
+    } else if (marker === 0xe2) {
+      // APP2: keep ONLY ICC_PROFILE\0 color profiles; strip MPF and other APP2 segments
+      const payloadStart = offset + 2;
+      const iccSig = 'ICC_PROFILE\0';
+      let isIcc = segLen - 2 >= iccSig.length;
+      if (isIcc) {
+        for (let i = 0; i < iccSig.length; i += 1) {
+          if (bytes[payloadStart + i] !== iccSig.charCodeAt(i)) {
+            isIcc = false;
+            break;
+          }
+        }
+      }
+      keep = isIcc;
+    } else if (marker >= 0xe3 && marker <= 0xef && marker !== 0xee) {
+      // Strip APP3..APP15 (incl. APP13 IPTC/Photoshop), keeping APP14 (Adobe color transform)
+      keep = false;
+    }
+
+    if (keep) {
+      chunks.push(new Uint8Array([0xff, marker]));
+      chunks.push(bytes.subarray(offset, offset + segLen));
+    }
+    offset += segLen;
+  }
+
+  if (!foundSosAndEoi) return null;
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  if (total < 20) return null;
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return out;
+}
+
+function buildBumpLibraryVersionStatement(db: D1Database): D1PreparedStatement {
+  const nextVer = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  return db
+    .prepare(
+      "INSERT INTO admin_settings (key, data) VALUES ('__library_version__', ?) ON CONFLICT(key) DO UPDATE SET data = excluded.data",
+    )
+    .bind(nextVer);
+}
+
 function contentTypeForKey(key: string, fallbackMime: string): string {
   if (key.endsWith('.webp')) return 'image/webp';
   if (key.endsWith('.jpg') || key.endsWith('.jpeg')) return 'image/jpeg';
@@ -334,24 +472,95 @@ function contentTypeForKey(key: string, fallbackMime: string): string {
 }
 
 atlasRoutes.get('/api/library', async (c) => {
-  const db = c.get('costEnv').DB;
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
   const ctx = c.get('cloudCtx');
 
-  const [journeyRows, mediaRows, settingsRow] = await Promise.all([
-    db.prepare('SELECT data FROM journeys ORDER BY rowid DESC').all<{ data: string }>(),
-    db.prepare('SELECT data FROM media ORDER BY rowid DESC').all<{ data: string }>(),
-    db.prepare("SELECT data FROM admin_settings WHERE key='site'").first<{ data: string }>(),
+  const rawShare = !ctx.authenticated ? c.req.query('share')?.trim() || '' : '';
+  const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
+  const scopeTag = ctx.authenticated
+    ? 'owner'
+    : shareParam
+      ? `share:${await hmacHex(costEnv.SESSION_SECRET, `lib-etag-share:${shareParam}`)}`
+      : 'visitor';
+
+  // Lightweight fingerprint check (4 tiny 1-row reads, zero full table scan / JSON parse)
+  // so ETag 304 hits skip loading and parsing all journey & media blobs.
+  const [verRes, jMetaRes, mMetaRes, settingsRes] = await db.batch([
+    db.prepare("SELECT data FROM admin_settings WHERE key='__library_version__'"),
+    db.prepare(
+      'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(data)), 0) AS bytes, COALESCE(MAX(rowid), 0) AS max_id FROM journeys',
+    ),
+    db.prepare(
+      'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(data)), 0) AS bytes, COALESCE(MAX(rowid), 0) AS max_id FROM media',
+    ),
+    db.prepare("SELECT data FROM admin_settings WHERE key='site'"),
   ]);
 
-  let journeys = journeyRows.results.map((r) => JSON.parse(r.data) as Journey);
-  let media = mediaRows.results.map((r) => JSON.parse(r.data) as Media);
+  const verRow = (verRes?.results?.[0] as { data?: string } | undefined) ?? null;
+  const jMeta = (jMetaRes?.results?.[0] as
+    | { cnt?: number; bytes?: number; max_id?: number }
+    | undefined) ?? { cnt: 0, bytes: 0, max_id: 0 };
+  const mMeta = (mMetaRes?.results?.[0] as
+    | { cnt?: number; bytes?: number; max_id?: number }
+    | undefined) ?? { cnt: 0, bytes: 0, max_id: 0 };
+  const settingsRow = (settingsRes?.results?.[0] as { data?: string } | undefined) ?? null;
 
-  if (!ctx.authenticated) {
-    const rawShare = c.req.query('share')?.trim() || '';
-    const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
+  const fingerprintInput = JSON.stringify([
+    'lib-v2',
+    scopeTag,
+    verRow?.data ?? '',
+    Number(jMeta.cnt ?? 0),
+    Number(jMeta.bytes ?? 0),
+    Number(jMeta.max_id ?? 0),
+    Number(mMeta.cnt ?? 0),
+    Number(mMeta.bytes ?? 0),
+    Number(mMeta.max_id ?? 0),
+    settingsRow?.data ?? '',
+  ]);
+  const etagDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(fingerprintInput));
+  const etag = `"${Array.from(new Uint8Array(etagDigest), (b) => b.toString(16).padStart(2, '0')).join('')}"`;
+
+  const ifNoneMatch = c.req.header('if-none-match') || '';
+  const unchanged =
+    ifNoneMatch.length > 0 &&
+    ifNoneMatch
+      .split(',')
+      .some((value) => value.trim() === '*' || value.trim().replace(/^W\//, '') === etag);
+
+  if (unchanged) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        Vary: 'Cookie',
+        'Cache-Control': 'private, no-cache',
+      },
+    });
+  }
+
+  let journeys: Journey[];
+  let media: Media[];
+
+  if (ctx.authenticated) {
+    const [journeyRows, mediaRows] = await Promise.all([
+      db.prepare('SELECT data FROM journeys ORDER BY rowid DESC').all<{ data: string }>(),
+      db.prepare('SELECT data FROM media ORDER BY rowid DESC').all<{ data: string }>(),
+    ]);
+    journeys = journeyRows.results.map((r) => JSON.parse(r.data) as Journey);
+    media = mediaRows.results.map((r) => JSON.parse(r.data) as Media);
+  } else {
+    // Only fetch public journeys unless a share token was provided
+    const journeyQuery = shareParam
+      ? db.prepare('SELECT data FROM journeys ORDER BY rowid DESC')
+      : db.prepare(
+          "SELECT data FROM journeys WHERE json_extract(data, '$.visibility') = 'public' ORDER BY rowid DESC",
+        );
+    const journeyRows = await journeyQuery.all<{ data: string }>();
+    const candidateJourneys = journeyRows.results.map((r) => JSON.parse(r.data) as Journey);
 
     const visibleJourneys: Journey[] = [];
-    for (const journey of journeys) {
+    for (const journey of candidateJourneys) {
       if (journey.visibility === 'public' || (await matchesShareToken(journey, shareParam))) {
         visibleJourneys.push(journey);
       }
@@ -367,7 +576,25 @@ atlasRoutes.get('/api/library', async (c) => {
       }
     }
     journeys = visibleJourneys.map(({ shareToken: _hidden, ...safeJourney }) => safeJourney);
-    media = media.filter((m) => visibleMediaIds.has(m.id));
+
+    if (visibleMediaIds.size === 0) {
+      media = [];
+    } else if (visibleMediaIds.size <= 90) {
+      const idList = [...visibleMediaIds];
+      const placeholders = idList.map(() => '?').join(',');
+      const mediaRows = await db
+        .prepare(`SELECT data FROM media WHERE id IN (${placeholders}) ORDER BY rowid DESC`)
+        .bind(...idList)
+        .all<{ data: string }>();
+      media = mediaRows.results.map((r) => JSON.parse(r.data) as Media);
+    } else {
+      const mediaRows = await db
+        .prepare('SELECT id, data FROM media ORDER BY rowid DESC')
+        .all<{ id: string; data: string }>();
+      media = mediaRows.results
+        .filter((r) => visibleMediaIds.has(r.id))
+        .map((r) => JSON.parse(r.data) as Media);
+    }
   }
 
   journeys.sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
@@ -385,14 +612,9 @@ atlasRoutes.get('/api/library', async (c) => {
   };
 
   const body = JSON.stringify(library);
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
-  const etag = `"${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')}"`;
-  const unchanged = (c.req.header('if-none-match') || '')
-    .split(',')
-    .some((value) => value.trim() === '*' || value.trim().replace(/^W\//, '') === etag);
 
-  return new Response(unchanged ? null : body, {
-    status: unchanged ? 304 : 200,
+  return new Response(body, {
+    status: 200,
     headers: {
       ETag: etag,
       Vary: 'Cookie',
@@ -802,6 +1024,14 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   const key =
     variant === 'thumbnail' ? row.thumbnail : variant === 'original' ? row.original : row.preview;
   const contentType = contentTypeForKey(key, mediaRecord.mime);
+
+  // S08 / F2.7 privacy boundary: NEVER serve raw unstripped original image bytes to non-admins,
+  // even when thumbnail/preview falls back to row.original.
+  const isImageMedia = mediaRecord.kind === 'image' || contentType.startsWith('image/');
+  if (!ctx.authenticated && isImageMedia && key === row.original && !isSafeDerivativeKey(key)) {
+    throw new ApiError('影像不存在', 404);
+  }
+
   const isPdf = contentType === 'application/pdf';
   const isPubliclyCacheable =
     publiclyVisible && !ctx.authenticated && !download && !isPdf && variant !== 'original';
@@ -908,13 +1138,43 @@ atlasRoutes.post('/api/media', async (c) => {
     throw new ApiError('单次最多上传 20 个文件', 400);
   }
 
-  const thumbEntry = form.get('thumbnail');
-  const previewEntry = form.get('preview');
-  const thumbFile = thumbEntry instanceof File ? thumbEntry : null;
-  const previewFile = previewEntry instanceof File ? previewEntry : null;
-  if (entries.length > 1 && (thumbFile || previewFile)) {
-    throw new ApiError('附带缩略图/预览图时每次仅支持上传单个主文件', 400);
-  }
+  // Support per-file derivatives on both single-file and multi-file uploads:
+  // - Single file: `thumbnail`/`preview`, `thumbnails`/`previews`, or `thumbnail_0`/`preview_0`
+  // - Multi-file: `thumbnails`/`previews` (same count as `files`), `thumbnail`/`preview` (same count),
+  //   or indexed `thumbnail_0..N` / `preview_0..N`
+  const resolveDerivativeFiles = (singularKey: 'thumbnail' | 'preview', pluralKey: 'thumbnails' | 'previews'): Array<File | null> => {
+    const label = singularKey === 'thumbnail' ? '缩略图' : '预览图';
+    const indexed = entries.map((_, idx) => {
+      const item = form.get(`${singularKey}_${idx}`);
+      return item instanceof File && item.size > 0 ? item : null;
+    });
+    const hasIndexed = indexed.some(Boolean);
+    const pluralList = form.getAll(pluralKey).filter((item): item is File => item instanceof File);
+    const singularList = form.getAll(singularKey).filter((item): item is File => item instanceof File);
+
+    if (hasIndexed) {
+      return indexed;
+    }
+    if (pluralList.length > 0) {
+      if (pluralList.length !== entries.length) {
+        throw new ApiError(`批量上传时 ${pluralKey}（${label}）数量必须与主文件数量一致`, 400);
+      }
+      return pluralList.map((f) => (f.size > 0 ? f : null));
+    }
+    if (singularList.length > 0) {
+      if (entries.length > 1 && singularList.length !== entries.length) {
+        throw new ApiError(`批量上传时 ${singularKey}（${label}）数量必须与主文件数量一致`, 400);
+      }
+      return entries.map((_, idx) => {
+        const f = singularList[idx];
+        return f && f.size > 0 ? f : null;
+      });
+    }
+    return entries.map(() => null);
+  };
+
+  const thumbFiles = resolveDerivativeFiles('thumbnail', 'thumbnails');
+  const previewFiles = resolveDerivativeFiles('preview', 'previews');
 
   const rawLat = form.get('lat');
   const rawLng = form.get('lng');
@@ -945,16 +1205,37 @@ atlasRoutes.post('/api/media', async (c) => {
 
   const confirmedParam = form.get('confirmed');
   const explicitConfirmed = confirmedParam === 'true' || confirmedParam === '1';
-  const confirmed =
-    coords.lat !== null && coords.lng !== null && (confirmedParam === null ? true : explicitConfirmed);
 
   const parsedExif = parseExifInput(form.get('exif'));
   const rawWidth = Number(form.get('width'));
   const rawHeight = Number(form.get('height'));
 
-  const created: Media[] = [];
+  // S08: Phase 1 — Validate ALL files, filenames, and derivatives BEFORE calling any MEDIA.put()
+  // so invalid requests (400/413/415) never leak orphan objects into R2.
+  type PreparedMediaUpload = {
+    bytes: Uint8Array;
+    detected: { mime: string; kind: Media['kind']; ext: string };
+    safeName: string;
+    hash: string;
+    thumbBytes: Uint8Array | null;
+    prevBytes: Uint8Array | null;
+    strippedJpegBytes: Uint8Array | null;
+    width: number;
+    height: number;
+    effectiveTakenAt: string | null;
+    effectiveLat: number | null;
+    effectiveLng: number | null;
+    effectiveConfirmed: boolean;
+    effectiveExif: ExifSummary | undefined;
+  };
 
-  for (const file of entries) {
+  const prepared: PreparedMediaUpload[] = [];
+
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const file = entries[idx]!;
+    const thumbFile = thumbFiles[idx] ?? null;
+    const previewFile = previewFiles[idx] ?? null;
+
     if (file.size <= 0) {
       throw new ApiError('上传文件不能为空', 400);
     }
@@ -963,6 +1244,9 @@ atlasRoutes.post('/api/media', async (c) => {
     }
 
     const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.byteLength <= 0) {
+      throw new ApiError('上传文件不能为空', 400);
+    }
     if (bytes.byteLength > CLOUD_MEDIA_LIMITS.maxFileBytes) {
       throw new ApiError('文件大小超过 16 MiB 单文件限制', 413);
     }
@@ -971,6 +1255,40 @@ atlasRoutes.post('/api/media', async (c) => {
     const detected = sniffImageKind(bytes, ext);
     if (!detected) {
       throw new ApiError('文件格式或内容签名不受支持', 415);
+    }
+
+    const safeName = text(file.name || `upload.${detected.ext}`, '文件名', 160, true);
+
+    let thumbBytes: Uint8Array | null = null;
+    if (thumbFile && thumbFile.size > 0) {
+      if (thumbFile.size > CLOUD_MEDIA_LIMITS.maxFileBytes) {
+        throw new ApiError('缩略图大小超过 16 MiB 限制', 413);
+      }
+      const candidateBytes = new Uint8Array(await thumbFile.arrayBuffer());
+      if (candidateBytes.byteLength > CLOUD_MEDIA_LIMITS.maxFileBytes) {
+        throw new ApiError('缩略图大小超过 16 MiB 限制', 413);
+      }
+      const thumbKind = sniffImageKind(candidateBytes, 'webp');
+      if (!thumbKind || thumbKind.mime !== 'image/webp') {
+        throw new ApiError('缩略图必须为有效的 WebP 格式', 415);
+      }
+      thumbBytes = candidateBytes;
+    }
+
+    let prevBytes: Uint8Array | null = null;
+    if (previewFile && previewFile.size > 0) {
+      if (previewFile.size > CLOUD_MEDIA_LIMITS.maxFileBytes) {
+        throw new ApiError('预览图大小超过 16 MiB 限制', 413);
+      }
+      const candidateBytes = new Uint8Array(await previewFile.arrayBuffer());
+      if (candidateBytes.byteLength > CLOUD_MEDIA_LIMITS.maxFileBytes) {
+        throw new ApiError('预览图大小超过 16 MiB 限制', 413);
+      }
+      const prevKind = sniffImageKind(candidateBytes, 'webp');
+      if (!prevKind || prevKind.mime !== 'image/webp') {
+        throw new ApiError('预览图必须为有效的 WebP 格式', 415);
+      }
+      prevBytes = candidateBytes;
     }
 
     const embedded = detected.mime === 'image/jpeg' ? extractJpegExif(bytes) : {};
@@ -984,8 +1302,46 @@ atlasRoutes.post('/api/media', async (c) => {
     const effectiveExif = parsedExif ?? embedded.exif;
 
     const hash = await sha256Hex(bytes);
+    const parsedDims = parseImageDimensions(bytes, detected.mime);
+    const width =
+      entries.length === 1 && Number.isInteger(rawWidth) && rawWidth > 0 && rawWidth <= 20_000
+        ? rawWidth
+        : parsedDims.width;
+    const height =
+      entries.length === 1 && Number.isInteger(rawHeight) && rawHeight > 0 && rawHeight <= 20_000
+        ? rawHeight
+        : parsedDims.height;
+
+    const strippedJpegBytes =
+      detected.mime === 'image/jpeg' && (!thumbBytes || !prevBytes)
+        ? stripJpegMetadataServer(bytes)
+        : null;
+
+    prepared.push({
+      bytes,
+      detected,
+      safeName,
+      hash,
+      thumbBytes,
+      prevBytes,
+      strippedJpegBytes,
+      width,
+      height,
+      effectiveTakenAt,
+      effectiveLat,
+      effectiveLng,
+      effectiveConfirmed,
+      effectiveExif,
+    });
+  }
+
+  // Phase 2 — All inputs validated; now persist to R2 and D1 cleanly
+  const created: Media[] = [];
+  let mutatedAny = false;
+
+  for (const item of prepared) {
     const existing = await costEnv.DB.prepare('SELECT data FROM media WHERE hash=?')
-      .bind(hash)
+      .bind(item.hash)
       .first<{ data: string }>();
     if (existing) {
       created.push(JSON.parse(existing.data) as Media);
@@ -993,81 +1349,84 @@ atlasRoutes.post('/api/media', async (c) => {
     }
 
     const mediaId = `m_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const originalKey = `atlas/${mediaId}/original.${detected.ext}`;
+    const originalKey = `atlas/${mediaId}/original.${item.detected.ext}`;
     let thumbnailKey = originalKey;
     let previewKey = originalKey;
+    const uploadedKeys: string[] = [];
 
-    await costEnv.MEDIA.put(originalKey, bytes, {
-      httpMetadata: { contentType: detected.mime },
-    });
-
-    if (thumbFile && thumbFile.size > 0) {
-      if (thumbFile.size > CLOUD_MEDIA_LIMITS.maxFileBytes) {
-        throw new ApiError('缩略图大小超过 16 MiB 限制', 413);
-      }
-      const thumbBytes = new Uint8Array(await thumbFile.arrayBuffer());
-      const thumbKind = sniffImageKind(thumbBytes, 'webp');
-      if (!thumbKind || thumbKind.mime !== 'image/webp') {
-        throw new ApiError('缩略图必须为有效的 WebP 格式', 415);
-      }
-      thumbnailKey = `atlas/${mediaId}/thumb-600.webp`;
-      await costEnv.MEDIA.put(thumbnailKey, thumbBytes, {
-        httpMetadata: { contentType: 'image/webp' },
+    try {
+      await costEnv.MEDIA.put(originalKey, item.bytes, {
+        httpMetadata: { contentType: item.detected.mime },
       });
-    }
+      uploadedKeys.push(originalKey);
 
-    if (previewFile && previewFile.size > 0) {
-      if (previewFile.size > CLOUD_MEDIA_LIMITS.maxFileBytes) {
-        throw new ApiError('预览图大小超过 16 MiB 限制', 413);
+      let strippedKey: string | null = null;
+      if (item.strippedJpegBytes) {
+        strippedKey = `atlas/${mediaId}/preview-safe.jpg`;
+        await costEnv.MEDIA.put(strippedKey, item.strippedJpegBytes, {
+          httpMetadata: { contentType: 'image/jpeg' },
+        });
+        uploadedKeys.push(strippedKey);
       }
-      const prevBytes = new Uint8Array(await previewFile.arrayBuffer());
-      const prevKind = sniffImageKind(prevBytes, 'webp');
-      if (!prevKind || prevKind.mime !== 'image/webp') {
-        throw new ApiError('预览图必须为有效的 WebP 格式', 415);
+
+      if (item.thumbBytes) {
+        thumbnailKey = `atlas/${mediaId}/thumb-600.webp`;
+        await costEnv.MEDIA.put(thumbnailKey, item.thumbBytes, {
+          httpMetadata: { contentType: 'image/webp' },
+        });
+        uploadedKeys.push(thumbnailKey);
+      } else if (strippedKey) {
+        thumbnailKey = strippedKey;
       }
-      previewKey = `atlas/${mediaId}/preview-1600.webp`;
-      await costEnv.MEDIA.put(previewKey, prevBytes, {
-        httpMetadata: { contentType: 'image/webp' },
-      });
+
+      if (item.prevBytes) {
+        previewKey = `atlas/${mediaId}/preview-1600.webp`;
+        await costEnv.MEDIA.put(previewKey, item.prevBytes, {
+          httpMetadata: { contentType: 'image/webp' },
+        });
+        uploadedKeys.push(previewKey);
+      } else if (strippedKey) {
+        previewKey = strippedKey;
+      }
+
+      const record: Media = {
+        hash: item.hash,
+        id: mediaId,
+        name: item.safeName,
+        url: `/api/files/${mediaId}?variant=preview`,
+        thumbnail: `/api/files/${mediaId}?variant=thumbnail`,
+        preview: `/api/files/${mediaId}?variant=preview`,
+        width: item.width,
+        height: item.height,
+        kind: item.detected.kind,
+        mime: item.detected.mime,
+        size: item.bytes.byteLength,
+        takenAt: item.effectiveTakenAt,
+        lat: item.effectiveLat,
+        lng: item.effectiveLng,
+        confirmed: item.effectiveConfirmed,
+        caption,
+        ...(item.effectiveExif ? { exif: item.effectiveExif } : {}),
+      };
+
+      await costEnv.DB.batch([
+        costEnv.DB.prepare(
+          'INSERT INTO media (id, data, original, thumbnail, preview, hash) VALUES (?, ?, ?, ?, ?, ?)',
+        ).bind(mediaId, JSON.stringify(record), originalKey, thumbnailKey, previewKey, item.hash),
+        buildBumpLibraryVersionStatement(costEnv.DB),
+      ]);
+
+      mutatedAny = true;
+      created.push(record);
+    } catch (err) {
+      if (uploadedKeys.length > 0) {
+        await costEnv.MEDIA.delete(uploadedKeys).catch(() => {});
+      }
+      throw err;
     }
-
-    const parsedDims = parseImageDimensions(bytes, detected.mime);
-    const width =
-      Number.isInteger(rawWidth) && rawWidth > 0 && rawWidth <= 20_000 ? rawWidth : parsedDims.width;
-    const height =
-      Number.isInteger(rawHeight) && rawHeight > 0 && rawHeight <= 20_000
-        ? rawHeight
-        : parsedDims.height;
-
-    const record: Media = {
-      hash,
-      id: mediaId,
-      name: text(file.name || `${mediaId}.${detected.ext}`, '文件名', 160, true),
-      url: `/api/files/${mediaId}?variant=preview`,
-      thumbnail: `/api/files/${mediaId}?variant=thumbnail`,
-      preview: `/api/files/${mediaId}?variant=preview`,
-      width,
-      height,
-      kind: detected.kind,
-      mime: detected.mime,
-      size: bytes.byteLength,
-      takenAt: effectiveTakenAt,
-      lat: effectiveLat,
-      lng: effectiveLng,
-      confirmed: effectiveConfirmed,
-      caption,
-      ...(effectiveExif ? { exif: effectiveExif } : {}),
-    };
-
-    await costEnv.DB.prepare(
-      'INSERT INTO media (id, data, original, thumbnail, preview, hash) VALUES (?, ?, ?, ?, ?, ?)',
-    )
-      .bind(mediaId, JSON.stringify(record), originalKey, thumbnailKey, previewKey, hash)
-      .run();
-
-    created.push(record);
   }
 
+  void mutatedAny;
   return c.json({ media: created }, 201);
 });
 
@@ -1122,9 +1481,13 @@ atlasRoutes.patch('/api/media', async (c) => {
       ...(nextExif ? { exif: nextExif } : {}),
     };
 
-    await costEnv.DB.prepare('UPDATE media SET data=? WHERE id=?')
-      .bind(JSON.stringify(merged), mediaId)
-      .run();
+    await costEnv.DB.batch([
+      costEnv.DB.prepare('UPDATE media SET data=? WHERE id=?').bind(
+        JSON.stringify(merged),
+        mediaId,
+      ),
+      buildBumpLibraryVersionStatement(costEnv.DB),
+    ]);
     updated.push(merged);
   }
 
@@ -1263,6 +1626,7 @@ atlasRoutes.post('/api/journeys', async (c) => {
       )
       .bind(journeyId, JSON.stringify(journey)),
     ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, [...referencedMediaIds]),
+    buildBumpLibraryVersionStatement(costEnv.DB),
   ]);
 
   return c.json({ journey });
