@@ -5,10 +5,13 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Gauge,
+  HardDrive,
   KeyRound,
   MessageSquare,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   ShieldAlert,
@@ -36,6 +39,7 @@ import type {
   RegistrationMode,
   RegistrationPolicy,
 } from '../../../shared/types';
+import type { QuotaPoolStatus, UserQuotaOverride } from '../../../shared/v70-contracts';
 import { apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
 import { useRouter } from '../../lib/router';
@@ -52,6 +56,58 @@ type AdminCommentItem = JourneyCommentItem & {
 type AdminUsersApiResponse = AdminUsersListResponse & {
   turnstileConfigured?: boolean;
 };
+
+type AdminUserQuotaRow = {
+  userId: string;
+  username: string;
+  displayName: string;
+  role: AccountRole;
+  status: AccountStatus;
+  hasOverride: boolean;
+  maxNetBytes: number;
+  maxMonthlyUploadBytes: number;
+  maxMonthlyApi: number;
+  netStorageUsed: number;
+  monthlyUploadUsed: number;
+  monthlyApiUsed: number;
+  overrideUpdatedAt: string | null;
+};
+
+type AdminUserQuotasResponse = {
+  defaults: {
+    maxNetBytes: number;
+    maxMonthlyUploadBytes: number;
+    maxMonthlyApi: number;
+  };
+  memberSharedPoolLimits: {
+    uploadBytes: number;
+    classA: number;
+    classB: number;
+    api: number;
+  };
+  ownerReservedMin: {
+    uploadBytes: number;
+    classA: number;
+    classB: number;
+    api: number;
+  };
+  overrides: UserQuotaOverride[];
+  users: AdminUserQuotaRow[];
+};
+
+const MIB = 1024 * 1024;
+
+function formatQuotaBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+  if (bytes < MIB) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * MIB) return `${(bytes / MIB).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * MIB)).toFixed(2)} GiB`;
+}
+
+function calcUsagePct(used: number, limit: number): number {
+  if (!Number.isFinite(limit) || limit <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((used / limit) * 100)));
+}
 
 const DEFAULT_POLICY: RegistrationPolicy = {
   mode: 'open',
@@ -214,6 +270,18 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
   const [detailError, setDetailError] = useState('');
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
 
+  // Dual-pool quota & per-user quota overrides state
+  const [quotaStatus, setQuotaStatus] = useState<QuotaPoolStatus | null>(null);
+  const [userQuotasById, setUserQuotasById] = useState<Record<string, AdminUserQuotaRow>>({});
+  const [quotaPoolCapBytes, setQuotaPoolCapBytes] = useState(600 * MIB);
+  const [quotaPoolCapApi, setQuotaPoolCapApi] = useState(60_000);
+  const [loadingQuota, setLoadingQuota] = useState(true);
+  const [quotaEditUserId, setQuotaEditUserId] = useState<string | null>(null);
+  const [quotaNetMibInput, setQuotaNetMibInput] = useState('50');
+  const [quotaMonthlyMibInput, setQuotaMonthlyMibInput] = useState('100');
+  const [quotaMonthlyApiInput, setQuotaMonthlyApiInput] = useState('5000');
+  const [savingQuotaUserId, setSavingQuotaUserId] = useState<string | null>(null);
+
   // Comments moderation state
   const [comments, setComments] = useState<AdminCommentItem[]>([]);
   const [commentFilter, setCommentFilter] = useState<'all' | 'visible' | 'hidden'>('all');
@@ -286,9 +354,37 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
     [commentFilter, onError],
   );
 
+  const loadQuotaGovernance = useCallback(async () => {
+    setLoadingQuota(true);
+    try {
+      const [statusRes, usersQuotaRes] = await Promise.all([
+        apiJson<QuotaPoolStatus>('/api/admin/quota-status', { cache: 'no-store' }),
+        apiJson<AdminUserQuotasResponse>('/api/admin/user-quotas', { cache: 'no-store' }),
+      ]);
+      setQuotaStatus(statusRes);
+      if (usersQuotaRes?.memberSharedPoolLimits) {
+        setQuotaPoolCapBytes(usersQuotaRes.memberSharedPoolLimits.uploadBytes);
+        setQuotaPoolCapApi(usersQuotaRes.memberSharedPoolLimits.api);
+      }
+      const nextMap: Record<string, AdminUserQuotaRow> = {};
+      for (const row of usersQuotaRes?.users ?? []) {
+        nextMap[row.userId] = row;
+      }
+      setUserQuotasById(nextMap);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '加载双池配额状态失败');
+    } finally {
+      setLoadingQuota(false);
+    }
+  }, [onError]);
+
   useEffect(() => {
     void loadUsersAndGovernance();
   }, [loadUsersAndGovernance]);
+
+  useEffect(() => {
+    void loadQuotaGovernance();
+  }, [loadQuotaGovernance]);
 
   useEffect(() => {
     void loadComments();
@@ -561,6 +657,70 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
     }
   };
 
+  const openQuotaEditor = (target: AdminUserSummary) => {
+    setBanPromptUserId(null);
+    setResetPwdUserId(null);
+    if (quotaEditUserId === target.id) {
+      setQuotaEditUserId(null);
+      return;
+    }
+    const existing = userQuotasById[target.id];
+    setQuotaEditUserId(target.id);
+    setQuotaNetMibInput(String(Math.round(((existing?.maxNetBytes ?? 50 * MIB) / MIB) * 10) / 10));
+    setQuotaMonthlyMibInput(
+      String(Math.round(((existing?.maxMonthlyUploadBytes ?? 100 * MIB) / MIB) * 10) / 10),
+    );
+    setQuotaMonthlyApiInput(String(existing?.maxMonthlyApi ?? 5000));
+  };
+
+  const handleSaveUserQuota = async (target: AdminUserSummary, reset = false) => {
+    onError('');
+    setSavingQuotaUserId(target.id);
+    try {
+      if (reset) {
+        await apiJson(`/api/admin/user-quotas/${encodeURIComponent(target.id)}`, {
+          method: 'PUT',
+          json: { reset: true },
+        });
+        setQuotaEditUserId(null);
+        await loadQuotaGovernance();
+        onStatus(`已将「${target.displayName}」的个人配额恢复为默认值。`);
+        return;
+      }
+
+      const maxNetBytes = Math.max(
+        0,
+        Math.min(quotaPoolCapBytes, Math.round((Number(quotaNetMibInput) || 0) * MIB)),
+      );
+      const maxMonthlyUploadBytes = Math.max(
+        0,
+        Math.min(quotaPoolCapBytes, Math.round((Number(quotaMonthlyMibInput) || 0) * MIB)),
+      );
+      const maxMonthlyApi = Math.max(
+        0,
+        Math.min(quotaPoolCapApi, Math.trunc(Number(quotaMonthlyApiInput) || 0)),
+      );
+
+      await apiJson(`/api/admin/user-quotas/${encodeURIComponent(target.id)}`, {
+        method: 'PUT',
+        json: {
+          maxNetBytes,
+          maxMonthlyUploadBytes,
+          maxMonthlyApi,
+        },
+      });
+      setQuotaEditUserId(null);
+      await loadQuotaGovernance();
+      onStatus(
+        `已更新「${target.displayName}」的配额覆盖（净存储 ${formatQuotaBytes(maxNetBytes)} · 月上传 ${formatQuotaBytes(maxMonthlyUploadBytes)} · 月 API ${maxMonthlyApi} 次）。`,
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '更新成员配额覆盖失败');
+    } finally {
+      setSavingQuotaUserId(null);
+    }
+  };
+
   const handleToggleCommentStatus = async (comment: AdminCommentItem) => {
     const nextStatus: 'visible' | 'hidden' =
       comment.status === 'visible' ? 'hidden' : 'visible';
@@ -613,6 +773,200 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
 
   return (
     <div className="space-y-8">
+      {/* 0. Dual-Pool Quota Overview (V5.3) */}
+      <section aria-label="双池云端配额总览" className="rounded-[20px] border border-hairline bg-surface p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="m-0 flex items-center gap-2 text-[18px] font-medium text-ink">
+              <HardDrive className="h-5 w-5 text-accent" aria-hidden="true" />
+              <span>双池配额隔离总览</span>
+            </h2>
+            <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
+              全局免费层硬上限拆分为「站主保底池」与「普通成员共享池」，单成员满额绝不锁死站主上传与管理；可在下方账号列表中覆盖单个成员限额。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={loadingQuota}
+            onClick={() => void loadQuotaGovernance()}
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12.5px] text-ink hover:bg-surface-hover disabled:opacity-50"
+          >
+            <RefreshCw
+              className={['h-3.5 w-3.5', loadingQuota ? 'animate-spin' : ''].join(' ')}
+              aria-hidden="true"
+            />
+            <span>刷新配额</span>
+          </button>
+        </div>
+
+        {loadingQuota && !quotaStatus ? (
+          <p className="mt-4 mb-0 text-[13px] text-ink-muted">正在读取双池配额实时状态……</p>
+        ) : quotaStatus ? (
+          <div className="mt-4 grid gap-3.5 lg:grid-cols-3">
+            {/* Global Hard Cap */}
+            <div className="rounded-[16px] border border-hairline bg-paper p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13.5px] font-medium text-ink">全站硬上限（Global）</span>
+                <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-muted">
+                  总容量池
+                </span>
+              </div>
+              <div className="mt-3 space-y-2.5 text-[12px]">
+                {[
+                  {
+                    label: '总上传存储',
+                    used: formatQuotaBytes(quotaStatus.global.uploadBytesUsed),
+                    limit: formatQuotaBytes(quotaStatus.global.uploadBytesLimit),
+                    pct: calcUsagePct(
+                      quotaStatus.global.uploadBytesUsed,
+                      quotaStatus.global.uploadBytesLimit,
+                    ),
+                  },
+                  {
+                    label: 'R2 Class A',
+                    used: quotaStatus.global.classAUsed.toLocaleString('zh-CN'),
+                    limit: quotaStatus.global.classALimit.toLocaleString('zh-CN'),
+                    pct: calcUsagePct(quotaStatus.global.classAUsed, quotaStatus.global.classALimit),
+                  },
+                  {
+                    label: 'R2 Class B',
+                    used: quotaStatus.global.classBUsed.toLocaleString('zh-CN'),
+                    limit: quotaStatus.global.classBLimit.toLocaleString('zh-CN'),
+                    pct: calcUsagePct(quotaStatus.global.classBUsed, quotaStatus.global.classBLimit),
+                  },
+                  {
+                    label: '月度 API 请求',
+                    used: quotaStatus.global.apiUsed.toLocaleString('zh-CN'),
+                    limit: quotaStatus.global.apiLimit.toLocaleString('zh-CN'),
+                    pct: calcUsagePct(quotaStatus.global.apiUsed, quotaStatus.global.apiLimit),
+                  },
+                ].map((metric) => (
+                  <div key={metric.label}>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-ink-muted">{metric.label}</span>
+                      <span className="tabular-nums-mono text-ink">
+                        {metric.used} / {metric.limit} ({metric.pct}%)
+                      </span>
+                    </div>
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface">
+                      <div
+                        className={`h-full rounded-full ${
+                          metric.pct >= 85 ? 'bg-postmark' : 'bg-accent'
+                        }`}
+                        style={{ width: `${metric.pct}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Owner Reserved Pool */}
+            <div className="rounded-[16px] border border-hairline bg-paper p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13.5px] font-medium text-ink">站主保底池（Reserved）</span>
+                <span className="rounded-full bg-accent/15 px-2 py-0.5 text-[11px] font-medium text-accent">
+                  永不被挤占
+                </span>
+              </div>
+              <dl className="mt-3 mb-0 grid grid-cols-2 gap-2.5 text-[12px]">
+                <div className="rounded-[12px] border border-hairline bg-surface p-2.5">
+                  <dt className="text-ink-muted">保底存储</dt>
+                  <dd className="tabular-nums-mono m-0 mt-1 text-[14px] font-semibold text-ink">
+                    {formatQuotaBytes(quotaStatus.ownerReservedMin.uploadBytes)}
+                  </dd>
+                </div>
+                <div className="rounded-[12px] border border-hairline bg-surface p-2.5">
+                  <dt className="text-ink-muted">保底 Class A</dt>
+                  <dd className="tabular-nums-mono m-0 mt-1 text-[14px] font-semibold text-ink">
+                    {quotaStatus.ownerReservedMin.classA.toLocaleString('zh-CN')}
+                  </dd>
+                </div>
+                <div className="rounded-[12px] border border-hairline bg-surface p-2.5">
+                  <dt className="text-ink-muted">保底 Class B</dt>
+                  <dd className="tabular-nums-mono m-0 mt-1 text-[14px] font-semibold text-ink">
+                    {quotaStatus.ownerReservedMin.classB.toLocaleString('zh-CN')}
+                  </dd>
+                </div>
+                <div className="rounded-[12px] border border-hairline bg-surface p-2.5">
+                  <dt className="text-ink-muted">保底月 API</dt>
+                  <dd className="tabular-nums-mono m-0 mt-1 text-[14px] font-semibold text-ink">
+                    {quotaStatus.ownerReservedMin.api.toLocaleString('zh-CN')}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+
+            {/* Member Shared Pool */}
+            <div className="rounded-[16px] border border-hairline bg-paper p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13.5px] font-medium text-ink">普通成员共享池（Shared）</span>
+                <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-muted">
+                  独立封顶
+                </span>
+              </div>
+              <div className="mt-3 space-y-2.5 text-[12px]">
+                {[
+                  {
+                    label: '成员共享上传',
+                    used: formatQuotaBytes(quotaStatus.memberSharedPool.uploadBytesUsed),
+                    limit: formatQuotaBytes(quotaStatus.memberSharedPool.uploadBytesLimit),
+                    pct: calcUsagePct(
+                      quotaStatus.memberSharedPool.uploadBytesUsed,
+                      quotaStatus.memberSharedPool.uploadBytesLimit,
+                    ),
+                  },
+                  {
+                    label: '成员 Class A',
+                    used: quotaStatus.memberSharedPool.classAUsed.toLocaleString('zh-CN'),
+                    limit: quotaStatus.memberSharedPool.classALimit.toLocaleString('zh-CN'),
+                    pct: calcUsagePct(
+                      quotaStatus.memberSharedPool.classAUsed,
+                      quotaStatus.memberSharedPool.classALimit,
+                    ),
+                  },
+                  {
+                    label: '成员 Class B',
+                    used: quotaStatus.memberSharedPool.classBUsed.toLocaleString('zh-CN'),
+                    limit: quotaStatus.memberSharedPool.classBLimit.toLocaleString('zh-CN'),
+                    pct: calcUsagePct(
+                      quotaStatus.memberSharedPool.classBUsed,
+                      quotaStatus.memberSharedPool.classBLimit,
+                    ),
+                  },
+                  {
+                    label: '成员月度 API',
+                    used: quotaStatus.memberSharedPool.apiUsed.toLocaleString('zh-CN'),
+                    limit: quotaStatus.memberSharedPool.apiLimit.toLocaleString('zh-CN'),
+                    pct: calcUsagePct(
+                      quotaStatus.memberSharedPool.apiUsed,
+                      quotaStatus.memberSharedPool.apiLimit,
+                    ),
+                  },
+                ].map((metric) => (
+                  <div key={metric.label}>
+                    <div className="flex justify-between gap-2">
+                      <span className="text-ink-muted">{metric.label}</span>
+                      <span className="tabular-nums-mono text-ink">
+                        {metric.used} / {metric.limit} ({metric.pct}%)
+                      </span>
+                    </div>
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-surface">
+                      <div
+                        className={`h-full rounded-full ${
+                          metric.pct >= 85 ? 'bg-postmark' : 'bg-accent'
+                        }`}
+                        style={{ width: `${metric.pct}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </section>
+
       {/* 1. Anti-Abuse Registration Policy */}
       <section aria-label="防批量注册策略" className="rounded-[20px] border border-hairline bg-surface p-5 sm:p-6">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1036,6 +1390,8 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
               const isBusy = patchingUserId === item.id;
               const showingBanBox = banPromptUserId === item.id;
               const showingResetBox = resetPwdUserId === item.id;
+              const showingQuotaBox = quotaEditUserId === item.id;
+              const userQuota = userQuotasById[item.id];
 
               return (
                 <article
@@ -1096,6 +1452,27 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
                           </span>
                         </div>
 
+                        {userQuota && (
+                          <div className="tabular-nums-mono mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-ink-muted">
+                            <span>
+                              净存储 {formatQuotaBytes(userQuota.netStorageUsed)} /{' '}
+                              {formatQuotaBytes(userQuota.maxNetBytes)}
+                            </span>
+                            <span>
+                              月上传 {formatQuotaBytes(userQuota.monthlyUploadUsed)} /{' '}
+                              {formatQuotaBytes(userQuota.maxMonthlyUploadBytes)}
+                            </span>
+                            <span>
+                              月 API {userQuota.monthlyApiUsed} / {userQuota.maxMonthlyApi}
+                            </span>
+                            {userQuota.hasOverride && (
+                              <span className="rounded-full bg-accent/15 px-2 py-0.5 text-[10.5px] font-medium text-accent">
+                                已自定义配额
+                              </span>
+                            )}
+                          </div>
+                        )}
+
                         {item.status === 'banned' && item.banReason && (
                           <div className="mt-1.5 text-[12px] text-postmark">
                             封禁原因：{item.banReason}
@@ -1135,8 +1512,18 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
 
                       <button
                         type="button"
+                        onClick={() => openQuotaEditor(item)}
+                        className="inline-flex min-h-[32px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:bg-surface-hover"
+                      >
+                        <Gauge className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                        <span>配额上限</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => {
                           setBanPromptUserId(null);
+                          setQuotaEditUserId(null);
                           setResetPwdUserId((prev) => (prev === item.id ? null : item.id));
                           setResetPwdInput('');
                           setShowResetPwd(false);
@@ -1206,6 +1593,86 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
                       >
                         取消
                       </button>
+                    </div>
+                  )}
+
+                  {/* Inline Quota Override Form */}
+                  {showingQuotaBox && (
+                    <div className="mt-3 space-y-3 rounded-[12px] border border-accent/35 bg-surface p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                        <span className="font-medium text-ink">
+                          单成员配额覆盖 · {item.displayName} (@{item.username})
+                        </span>
+                        <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                          上限不可超过普通成员共享池（{Math.round(quotaPoolCapBytes / MIB)} MiB /{' '}
+                          {quotaPoolCapApi.toLocaleString('zh-CN')} API）
+                        </span>
+                      </div>
+                      <div className="grid gap-2.5 sm:grid-cols-3">
+                        <label className="block text-[11.5px] text-ink-muted">
+                          <span>个人净存储上限（MiB）</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={Math.round(quotaPoolCapBytes / MIB)}
+                            step={1}
+                            value={quotaNetMibInput}
+                            onChange={(e) => setQuotaNetMibInput(e.target.value)}
+                            className="tabular-nums-mono mt-1 block w-full rounded-[8px] border border-hairline bg-page px-2.5 py-1.5 text-[12.5px] text-ink"
+                          />
+                        </label>
+                        <label className="block text-[11.5px] text-ink-muted">
+                          <span>个人月上传流量上限（MiB）</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={Math.round(quotaPoolCapBytes / MIB)}
+                            step={1}
+                            value={quotaMonthlyMibInput}
+                            onChange={(e) => setQuotaMonthlyMibInput(e.target.value)}
+                            className="tabular-nums-mono mt-1 block w-full rounded-[8px] border border-hairline bg-page px-2.5 py-1.5 text-[12.5px] text-ink"
+                          />
+                        </label>
+                        <label className="block text-[11.5px] text-ink-muted">
+                          <span>个人月 API 请求上限</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={quotaPoolCapApi}
+                            step={100}
+                            value={quotaMonthlyApiInput}
+                            onChange={(e) => setQuotaMonthlyApiInput(e.target.value)}
+                            className="tabular-nums-mono mt-1 block w-full rounded-[8px] border border-hairline bg-page px-2.5 py-1.5 text-[12.5px] text-ink"
+                          />
+                        </label>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={savingQuotaUserId === item.id}
+                          onClick={() => void handleSaveUserQuota(item, true)}
+                          className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-3 text-[12px] text-ink-muted hover:text-ink disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                          <span>恢复默认</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingQuotaUserId === item.id}
+                          onClick={() => setQuotaEditUserId(null)}
+                          className="min-h-[30px] rounded-full bg-page px-3 text-[12px] text-ink-muted"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={savingQuotaUserId === item.id}
+                          onClick={() => void handleSaveUserQuota(item, false)}
+                          className="min-h-[30px] rounded-full bg-cta-bg px-3.5 text-[12px] font-medium text-cta-text disabled:opacity-50"
+                        >
+                          {savingQuotaUserId === item.id ? '保存中…' : '保存配额覆盖'}
+                        </button>
+                      </div>
                     </div>
                   )}
 
