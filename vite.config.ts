@@ -116,7 +116,7 @@ function sandstormBundlePlugin(): Plugin {
       fs.writeFileSync(path.join(sandstormDir, libFile), libCode, 'utf8');
       fs.writeFileSync(path.join(sandstormDir, appFile), appCode, 'utf8');
 
-      // Replace the 27 sequential <script> tags with 2 content-hashed immutable bundles
+      // Replace sequential <script> tags with 2 content-hashed immutable bundles
       const firstScriptIdx = html.indexOf(`<script src="${libSrcs[0]}"></script>`);
       const lastScriptTag = `<script src="${appSrcs[appSrcs.length - 1]}"></script>`;
       const lastScriptIdx = html.lastIndexOf(lastScriptTag);
@@ -127,6 +127,57 @@ function sandstormBundlePlugin(): Plugin {
         `<script src="${libFile}"></script>\n<script src="${appFile}"></script>` +
         html.slice(lastScriptIdx + lastScriptTag.length);
       fs.writeFileSync(htmlPath, nextHtml, 'utf8');
+    },
+  };
+}
+
+export function applySwBuildHash(swContent: string, buildHash: string): string {
+  const cleanHash = buildHash.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'dev';
+  return swContent.replace(/__BUILD_HASH__/g, cleanHash);
+}
+
+function computeDeterministicOutDirHash(outDir: string): string {
+  const hash = crypto.createHash('sha256');
+  const walk = (dir: string): void => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      const relPath = path.relative(outDir, fullPath).replaceAll('\\', '/');
+      if (relPath === 'sw.js') continue;
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        hash.update(relPath);
+        hash.update('\0');
+        hash.update(fs.readFileSync(fullPath));
+        hash.update('\0');
+      }
+    }
+  };
+  if (fs.existsSync(outDir)) {
+    walk(outDir);
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+function swBuildHashPlugin(): Plugin {
+  return {
+    name: 'sw-build-hash',
+    apply: 'build',
+    closeBundle() {
+      const envName = (this as { environment?: { name?: string; config?: { build?: { outDir?: string } } } })
+        .environment?.name;
+      if (envName && envName !== 'client') return;
+      const outDir =
+        (this as { environment?: { config?: { build?: { outDir?: string } } } }).environment?.config
+          ?.build?.outDir || path.resolve('dist/client');
+      const swPath = path.join(outDir, 'sw.js');
+      if (!fs.existsSync(swPath)) return;
+      const raw = fs.readFileSync(swPath, 'utf8');
+      if (!raw.includes('__BUILD_HASH__')) return;
+      const buildHash = computeDeterministicOutDirHash(outDir);
+      const next = applySwBuildHash(raw, buildHash);
+      fs.writeFileSync(swPath, next, 'utf8');
     },
   };
 }
@@ -167,6 +218,7 @@ export default defineConfig({
     cloudflare(cloudflareConfigPath ? { configPath: cloudflareConfigPath } : undefined),
     fontCacheHeadersPlugin(),
     sandstormBundlePlugin(),
+    swBuildHashPlugin(),
     turnstileCspHeadersPlugin(),
   ],
   server: {

@@ -139,6 +139,21 @@ export type SandstormHonorId =
   | 'blade_emperor'
   | 'mars_marshal_seal';
 
+export type SandstormWeeklyRewardId =
+  | 'weekly_badge_orbital_chrono'
+  | 'weekly_badge_iwanna_survivor'
+  | 'weekly_badge_hyper_bhop'
+  | 'weekly_badge_apex_runner';
+
+export type SandstormWeeklyRewardMeta = {
+  id: SandstormWeeklyRewardId;
+  name: string;
+  description: string;
+  color: string;
+  kind: 'honor';
+  cosmeticOnly: true;
+};
+
 export type SandstormUnlockType = 'free' | 'honor' | 'admin';
 export type SandstormSkinStyle = 'pbr' | 'carved' | 'shader';
 export type SandstormRarity = 'common' | 'rare' | 'epic' | 'legendary' | 'mythic' | 'contraband';
@@ -1237,6 +1252,51 @@ export const SANDSTORM_HONORS: readonly SandstormHonorMeta[] = [
 export const SANDSTORM_HONOR_IDS: readonly SandstormHonorId[] = SANDSTORM_HONORS.map((h) => h.id);
 export const SANDSTORM_HONOR_SET: ReadonlySet<string> = new Set(SANDSTORM_HONOR_IDS);
 
+export const SANDSTORM_WEEKLY_REWARDS: readonly SandstormWeeklyRewardMeta[] = [
+  {
+    id: 'weekly_badge_orbital_chrono',
+    name: '星环时序徽章',
+    description: '完成星环身法圣殿每周官方签名挑战获赠的纯外观纪念徽章',
+    color: '#a855f7',
+    kind: 'honor',
+    cosmeticOnly: true,
+  },
+  {
+    id: 'weekly_badge_iwanna_survivor',
+    name: '异星坑爹塔征服印记',
+    description: '完成异星坑爹塔每周官方签名挑战获赠的纯外观纪念徽章',
+    color: '#ff3b5c',
+    kind: 'honor',
+    cosmeticOnly: true,
+  },
+  {
+    id: 'weekly_badge_hyper_bhop',
+    name: '超频连跳流光徽章',
+    description: '完成每周官方连跳竞速试炼获赠的纯外观纪念徽章',
+    color: '#38bdf8',
+    kind: 'honor',
+    cosmeticOnly: true,
+  },
+  {
+    id: 'weekly_badge_apex_runner',
+    name: '轨道极速先驱徽章',
+    description: '完成每周官方跑酷挑战获赠的纯外观纪念徽章',
+    color: '#f59e0b',
+    kind: 'honor',
+    cosmeticOnly: true,
+  },
+] as const;
+
+export const SANDSTORM_WEEKLY_REWARD_IDS: readonly SandstormWeeklyRewardId[] =
+  SANDSTORM_WEEKLY_REWARDS.map((r) => r.id);
+export const SANDSTORM_WEEKLY_REWARD_SET: ReadonlySet<string> = new Set(SANDSTORM_WEEKLY_REWARD_IDS);
+export const SANDSTORM_WEEKLY_REWARDS_BY_ID: Readonly<
+  Record<SandstormWeeklyRewardId, SandstormWeeklyRewardMeta>
+> = Object.fromEntries(SANDSTORM_WEEKLY_REWARDS.map((r) => [r.id, r])) as Record<
+  SandstormWeeklyRewardId,
+  SandstormWeeklyRewardMeta
+>;
+
 export const SANDSTORM_PARKOUR_TRACKS: readonly SandstormParkourTrack[] = [
   'hardcore',
   'autobhop',
@@ -1345,6 +1405,10 @@ export function isValidSandstormCharm(
 
 export function isValidSandstormHonor(raw: unknown): raw is SandstormHonorId {
   return typeof raw === 'string' && SANDSTORM_HONOR_SET.has(raw);
+}
+
+export function isValidWeeklyRewardId(raw: unknown): raw is SandstormWeeklyRewardId {
+  return typeof raw === 'string' && SANDSTORM_WEEKLY_REWARD_SET.has(raw);
 }
 
 export function isValidParkourTrack(raw: unknown): raw is SandstormParkourTrack {

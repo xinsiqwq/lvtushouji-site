@@ -989,6 +989,18 @@ class NetHost {
       this.forceStateSync();
       return;
     }
+    if (m.t === 'coop_cp') {
+      if (typeof Parkour !== 'undefined' && typeof Parkour.onCoopCheckpoint === 'function') {
+        Parkour.onCoopCheckpoint({
+          pid: Number(m.pid) || pid,
+          name: m.name || '',
+          cpIndex: m.cpIndex,
+          total: m.total,
+          elapsedMs: m.elapsedMs,
+        });
+      }
+      return;
+    }
 
     const a = this.byPid(pid);
     if (!a || a.disconnected) return;
@@ -1580,6 +1592,19 @@ class NetClient {
     } else if (m.t === 'po') {
       const sample = Math.max(1, Math.round(performance.now() - m.c));
       this.rtt = this.rtt == null ? sample : Math.round(this.rtt * 0.65 + sample * 0.35);
+      if (typeof PerfDiag !== 'undefined' && typeof PerfDiag.recordNet === 'function') {
+        try { PerfDiag.recordNet(this.rtt, 0); } catch (_) { /* ignore */ }
+      }
+    } else if (m.t === 'coop_cp') {
+      if (typeof Parkour !== 'undefined' && typeof Parkour.onCoopCheckpoint === 'function') {
+        Parkour.onCoopCheckpoint({
+          pid: Number(m.pid) || from,
+          name: m.name || '',
+          cpIndex: m.cpIndex,
+          total: m.total,
+          elapsedMs: m.elapsedMs,
+        });
+      }
     }
   }
 
@@ -2800,13 +2825,16 @@ function normLobbyMutators(raw) {
 }
 
 function normLobbyOpts(raw, fallback) {
-  const base = fallback || { mode: 'comp', diff: 'normal', size: 5, map: 'dust', ff: false, lowGrav: false, mutators: [] };
+  const base = fallback || { mode: 'comp', diff: 'normal', size: 5, map: 'dust', ff: false, lowGrav: false, mutators: [], coopMode: false, presetId: '' };
   const src = raw && typeof raw === 'object' ? raw : {};
   const mode = VALID_LOBBY_MODES.includes(src.mode) ? src.mode : (VALID_LOBBY_MODES.includes(base.mode) ? base.mode : 'comp');
   const mutators = normLobbyMutators(src.mutators !== undefined ? src.mutators : base.mutators);
   const rawSize = Number(src.size !== undefined ? src.size : base.size);
   const size = mode === 'wingman' ? 2 : clamp(Number.isFinite(rawSize) ? Math.round(rawSize) : 5, 1, 5);
   const lowGrav = mutators.includes('scout') ? true : !!(src.lowGrav !== undefined ? src.lowGrav : base.lowGrav);
+  const coopMode = !!(src.coopMode !== undefined ? src.coopMode : base.coopMode);
+  const rawPreset = src.presetId !== undefined ? src.presetId : base.presetId;
+  const presetId = typeof rawPreset === 'string' ? rawPreset.trim().slice(0, 64) : '';
   return {
     mode,
     diff: ['easy', 'normal', 'hard', 'cosmic'].includes(src.diff) ? src.diff : (base.diff || 'normal'),
@@ -2815,6 +2843,8 @@ function normLobbyOpts(raw, fallback) {
     ff: !!(src.ff !== undefined ? src.ff : base.ff),
     lowGrav,
     mutators,
+    coopMode,
+    presetId,
   };
 }
 
@@ -2852,7 +2882,13 @@ const Lobby = {
     ff: false,
     lowGrav: !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.lowGrav),
     mutators: normLobbyMutators(typeof Settings !== 'undefined' && Settings.data ? Settings.data.mutators : []),
+    coopMode: false,
+    presetId: '',
   },
+  isRankedStandard: true,
+  coopCheckpoints: [],
+  roomPresets: [],
+  friendsList: [],
   inGame: false, hostIn: false, hostGame: false,
   ctx: null, busy: false,
 
@@ -2983,6 +3019,19 @@ const Lobby = {
     $('lbRefresh').addEventListener('click', () => this.refreshPublicRooms({ manual: true }));
     $('lbCopyCode').addEventListener('click', () => this.copyRoomCode());
     $('lbCopyLink').addEventListener('click', () => this.copyInviteLink());
+    if ($('lbInviteBtn')) $('lbInviteBtn').addEventListener('click', () => this.inviteSelectedFriend());
+    if ($('lbPresetSelect')) {
+      $('lbPresetSelect').addEventListener('change', (e) => {
+        const pid = e.target ? String(e.target.value || '') : '';
+        const preset = this.roomPresets.find((p) => p.id === pid);
+        if (preset) {
+          this.applyPreset(preset);
+          this.status(`已套用预设「${preset.name}」（自定义房间不计入标准天梯）`);
+        } else {
+          this.opts.presetId = '';
+        }
+      });
+    }
     $('lbLeave').addEventListener('click', () => this.disconnect());
     $('lbStart').addEventListener('click', () => this.hostStart());
     $('lbJoinGame').addEventListener('click', () => this.conn && this.role === 'guest' && this.conn.send({ t: 'join' }));
@@ -3023,7 +3072,7 @@ const Lobby = {
       } else if (k === 'size') {
         if (this.opts.mode === 'wingman') return;
         this.opts.size = clamp(Number(v) || 5, 1, 5);
-      } else if (k === 'ff' || k === 'lowGrav') {
+      } else if (k === 'ff' || k === 'lowGrav' || k === 'coopMode') {
         this.opts[k] = v === '1';
       } else {
         this.opts[k] = v;
@@ -3058,18 +3107,37 @@ const Lobby = {
       }
     });
     window.addEventListener('message', (e) => {
-      if (e.origin !== location.origin || !e.data || e.data.type !== 'sandstorm:sync-room') return;
-      const code = normalizeRoomCode(e.data.code);
-      const wantRole = e.data.role === 'spec' ? 'spec' : 'guest';
-      if (code.length === 6) {
-        const sameRoom = this.roomCode === code;
-        const sameRole = this.role === wantRole || (wantRole === 'guest' && this.role === 'host');
-        if (!sameRoom || !sameRole) {
-          if (this.conn) this.disconnect(true);
-          this.openWithRoom(code, wantRole === 'spec' ? 'spec' : undefined);
+      if (e.origin !== location.origin || !e.data || typeof e.data !== 'object') return;
+      if (e.data.type === 'sandstorm:sync-room') {
+        const code = normalizeRoomCode(e.data.code);
+        const wantRole = e.data.role === 'spec' ? 'spec' : 'guest';
+        if (code.length === 6) {
+          const sameRoom = this.roomCode === code;
+          const sameRole = this.role === wantRole || (wantRole === 'guest' && this.role === 'host');
+          if (!sameRoom || !sameRole) {
+            if (this.conn) this.disconnect(true);
+            this.openWithRoom(code, wantRole === 'spec' ? 'spec' : undefined);
+          }
+        } else if (this.conn) {
+          this.disconnect();
         }
-      } else if (this.conn) {
-        this.disconnect();
+      } else if (e.data.type === 'sandstorm:launch-weekly') {
+        const ev = e.data.event && typeof e.data.event === 'object' ? e.data.event : null;
+        if (typeof Parkour !== 'undefined' && typeof Parkour.setPendingWeeklyEvent === 'function') {
+          Parkour.setPendingWeeklyEvent(ev);
+        }
+        if (typeof Engine !== 'undefined' && typeof Engine.startGame === 'function') {
+          const targetMap = (ev && (ev.mapId === 'orbital' || ev.mapId === 'iwanna')) ? ev.mapId : 'orbital';
+          Engine.opts = Object.assign({}, Engine.opts, { mode: 'parkour', map: targetMap, weeklyMode: true, weeklyEvent: ev });
+          void Engine.startGame({ opts: Engine.opts });
+        }
+      } else if (e.data.type === 'sandstorm:launch-preset') {
+        const preset = e.data.preset && typeof e.data.preset === 'object' ? e.data.preset : null;
+        if (preset) {
+          this.applyPreset(preset);
+          this.open();
+          if (!this.conn) void this.createRoom();
+        }
       }
     });
   },
@@ -3126,6 +3194,117 @@ const Lobby = {
     if (!this.conn) {
       this.refreshPublicRooms();
       this.startPublicPoll();
+    }
+    void this.refreshPresetsAndFriends();
+  },
+  applyPreset(preset) {
+    if (!preset || typeof preset !== 'object') return;
+    const cfg = preset.config && typeof preset.config === 'object' ? preset.config : preset;
+    const onlineToClient = {
+      elimination: 'comp',
+      wingman: 'wingman',
+      deathmatch: 'tdm',
+      ffa: 'ffa',
+      armsrace: 'armsrace',
+      retake: 'retake',
+      zombie: 'zombie',
+      parkour: 'parkour',
+      knife_arena: 'knife_arena',
+    };
+    const nextMode = onlineToClient[cfg.mode] || (VALID_LOBBY_MODES.includes(cfg.mode) ? cfg.mode : 'comp');
+    const nextDiff = cfg.botDifficulty === 'rookie' ? 'easy' : cfg.botDifficulty === 'commander' ? 'hard' : 'normal';
+    const nextSize = clamp(Math.ceil((Number(cfg.maxHumans) || 6) / 2), 1, 5);
+    this.opts = normLobbyOpts({
+      mode: nextMode,
+      map: cfg.mapId || 'dust',
+      diff: nextDiff,
+      size: nextSize,
+      mutators: Array.isArray(cfg.mutators) ? cfg.mutators : [],
+      coopMode: !!cfg.coopMode,
+      presetId: preset.id || '',
+    }, this.opts);
+  },
+  async refreshPresetsAndFriends() {
+    if (typeof SandstormAccount === 'undefined' || !SandstormAccount.isAuthenticated()) {
+      this.roomPresets = [];
+      this.friendsList = [];
+      this.renderPresetAndFriendPickers();
+      return;
+    }
+    const [pr, fr] = await Promise.all([
+      typeof SandstormAccount.fetchRoomPresets === 'function' ? SandstormAccount.fetchRoomPresets() : Promise.resolve({ presets: [] }),
+      typeof SandstormAccount.fetchFriends === 'function' ? SandstormAccount.fetchFriends() : Promise.resolve({ friends: [] }),
+    ]);
+    this.roomPresets = Array.isArray(pr && pr.presets) ? pr.presets : [];
+    this.friendsList = Array.isArray(fr && fr.friends) ? fr.friends : [];
+    this.renderPresetAndFriendPickers();
+  },
+  renderPresetAndFriendPickers() {
+    const presetSel = $('lbPresetSelect');
+    if (presetSel) {
+      const curVal = this.opts && this.opts.presetId ? this.opts.presetId : '';
+      presetSel.innerHTML = '<option value="">标准配置（计入天梯）</option>' +
+        this.roomPresets.map((p) => `<option value="${esc(p.id)}"${p.id === curVal ? ' selected' : ''}>${esc(p.name)}${p.config && p.config.coopMode ? ' [协作]' : ''}</option>`).join('');
+    }
+    const friendSel = $('lbInviteFriend');
+    const inviteWrap = $('lbInviteWrap');
+    if (friendSel) {
+      if (!this.friendsList.length) {
+        friendSel.innerHTML = '<option value="">暂无已添加好友</option>';
+      } else {
+        friendSel.innerHTML = '<option value="">选择好友发送邀请…</option>' +
+          this.friendsList.map((f) => `<option value="${esc(f.peerUserId)}">${esc(f.displayName || f.username || f.peerUserId)}</option>`).join('');
+      }
+    }
+    if (inviteWrap) {
+      inviteWrap.classList.toggle('hidden', !this.conn || !this.roomCode);
+    }
+  },
+  async inviteSelectedFriend() {
+    if (!this.roomCode || typeof SandstormAccount === 'undefined' || typeof SandstormAccount.inviteFriendToRoom !== 'function') return;
+    const sel = $('lbInviteFriend');
+    const targetUserId = sel ? String(sel.value || '').trim() : '';
+    if (!targetUserId) {
+      this.status('请先在下拉列表中选择一位好友', true);
+      return;
+    }
+    const res = await SandstormAccount.inviteFriendToRoom(this.roomCode, targetUserId);
+    if (res && res.invited) {
+      this.status(`已向好友发送房间 ${this.roomCode} 的站内游戏邀请`);
+    } else {
+      this.status((res && res.error) || '发送好友邀请失败', true);
+    }
+  },
+  sendCoopCheckpoint(cpIndex, total, elapsedMs) {
+    if (!this.conn || !this.opts || !this.opts.coopMode) return;
+    const payload = {
+      t: 'coop_cp',
+      pid: this.conn.id,
+      name: this.name || this.myName(),
+      cpIndex: Math.max(0, Math.trunc(Number(cpIndex) || 0)),
+      total: Math.max(1, Math.trunc(Number(total) || 15)),
+      elapsedMs: Math.max(0, Math.trunc(Number(elapsedMs) || 0)),
+    };
+    if (this.role === 'host') {
+      this.conn.sendTo('*', payload, true);
+    } else if (this.role === 'guest') {
+      this.conn.wsSend(payload);
+    }
+  },
+  _recordCoopCheckpoint(from, m) {
+    if (!m || m.t !== 'coop_cp') return;
+    const entry = {
+      pid: Number(m.pid) || from,
+      name: m.name || `特勤${Number(m.pid) || from}`,
+      cpIndex: Number(m.cpIndex) || 0,
+      total: Number(m.total) || 15,
+      elapsedMs: Number(m.elapsedMs) || 0,
+    };
+    const idx = this.coopCheckpoints.findIndex((c) => c.pid === entry.pid);
+    if (idx >= 0) this.coopCheckpoints[idx] = entry;
+    else if (this.coopCheckpoints.length < 16) this.coopCheckpoints.push(entry);
+    if (typeof Parkour !== 'undefined' && typeof Parkour.onCoopCheckpoint === 'function') {
+      Parkour.onCoopCheckpoint(entry);
     }
   },
   open() {
@@ -3315,6 +3494,8 @@ const Lobby = {
           mode,
           mapId,
           mutators: this.opts.mutators || [],
+          coopMode: !!this.opts.coopMode,
+          ...(this.opts.presetId ? { presetId: this.opts.presetId } : {}),
           region: this.region,
           isPublic,
           maxHumans,
@@ -3357,6 +3538,8 @@ const Lobby = {
     const myUserId = (hostWelcome && hostWelcome.userId) ||
       (typeof SandstormAccount !== 'undefined' ? SandstormAccount.getUserId() : '');
     this.conn = conn; this.role = 'host'; this.roomCode = code; this.name = verifiedName; this.hostIn = true; this.hostGame = false;
+    this.isRankedStandard = hostWelcome && hostWelcome.isRankedStandard === false ? false : (!this.opts.presetId && !this.opts.coopMode && (!this.opts.mutators || this.opts.mutators.length === 0));
+    this.coopCheckpoints = Array.isArray(hostWelcome && hostWelcome.coopCheckpoints) ? hostWelcome.coopCheckpoints.slice() : [];
     this.spectators = [];
     this.stopPublicPoll();
     conn.isPeerActive = (pid) => this.players.some((p) => p.pid === pid && !p.disconnected);
@@ -3405,13 +3588,24 @@ const Lobby = {
       this.hostIn = !!(welcome && welcome.host);
     } catch (e) {
       this.busy = false;
-      this.status(e && e.message ? e.message : '加入房间失败，请核对 6 位房间码', true);
+      let errMsg = (e && e.message) ? e.message : '加入房间失败，请核对 6 位房间码';
+      if (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.fetchRoomInviteStatus === 'function') {
+        const st = await SandstormAccount.fetchRoomInviteStatus(code);
+        if (st && st.valid === false && st.reason === 'expired_or_closed') {
+          errMsg = `房间 ${code} 邀请已过期或房间已关闭`;
+        }
+      }
+      this.status(errMsg, true);
       return;
     }
     this.busy = false;
     this.clearGracePeers();
     const verifiedName = (welcome && welcome.name) || name;
     this.conn = conn; this.role = joinRole; this.roomCode = code; this.name = verifiedName; this.hostGame = false;
+    this.isRankedStandard = welcome && welcome.isRankedStandard === false ? false : true;
+    if (welcome && typeof welcome.coopMode === 'boolean') this.opts.coopMode = welcome.coopMode;
+    if (welcome && typeof welcome.presetId === 'string') this.opts.presetId = welcome.presetId;
+    this.coopCheckpoints = Array.isArray(welcome && welcome.coopCheckpoints) ? welcome.coopCheckpoints.slice() : [];
     this.players = [];
     this.spectators = [];
     this.stopPublicPoll();
@@ -3700,6 +3894,7 @@ const Lobby = {
     if (m.t === 'team' && p && !this.inGame && (m.team === 'CT' || m.team === 'T')) { p.team = m.team; this.rememberTeams(); this.broadcast(); this.render(); return; }
     if (m.t === 'join' && p && this.inGame && !(Engine.game && Engine.game.actors.some((a) => a.remote && a.pid === from))) { this.addToGame(p); return; }
     if (m.t === 'bye') { if (this.inGame && Engine.game) Engine.game.removeRemote(from); return; }
+    if (m.t === 'coop_cp') { this._recordCoopCheckpoint(from, m); return; }
     if (this.ctx) this.ctx.onMessage(from, m);
   },
   // 大厅元数据必须经 WS 广播给 DO，保持 D1 公开房间列表同步
@@ -3735,7 +3930,7 @@ const Lobby = {
     }));
     this.inGame = true;
     Engine.startGame({
-      opts: Object.assign({}, this.opts, { team: me.team, name: me.name, humans }),
+      opts: Object.assign({}, this.opts, { team: me.team, name: me.name, humans, coopCheckpoints: this.coopCheckpoints.slice() }),
       ctx,
     }).then(() => {
       // 防止加载地图期间房主退出/断线/新一轮开始导致向已关闭通道发送陈旧 start
@@ -3953,6 +4148,7 @@ const Lobby = {
           name: this.name,
           spec: isSpec,
           spectatorOnly: isSpec,
+          coopCheckpoints: this.coopCheckpoints.slice(),
         }),
         ctx,
       }).then(() => {
@@ -3977,6 +4173,10 @@ const Lobby = {
       }
       return;
     }
+    if (m.t === 'coop_cp') {
+      this._recordCoopCheckpoint(from, m);
+      return;
+    }
     if (this.ctx) this.ctx.onMessage(from, m);
   },
 
@@ -3993,7 +4193,7 @@ const Lobby = {
     const muts = normLobbyMutators(O.mutators);
     const activeWepMut = muts.find((x) => x === 'pistol' || x === 'sniper' || x === 'scout') || '';
     const toggleMuts = new Set(['hsonly', 'nadefest', 'vampire', 'bighead', 'randomgun']);
-    const seg = (k, list) => `<div class="opt"><label>${{ mode: '模式', map: '战术地图', mut: '玩法词条', diff: '机器人难度', size: '每队人数（空位补 AI）', ff: '友军伤害', lowGrav: '重力模式' }[k]}</label><div class="seg${host ? '' : ' ro'}">${list.map(([v, l, extraCls]) => {
+    const seg = (k, list) => `<div class="opt"><label>${{ mode: '模式', map: '战术地图', mut: '玩法词条', diff: '机器人难度', size: '每队人数（空位补 AI）', ff: '友军伤害', lowGrav: '重力模式', coopMode: '协作房间' }[k]}</label><div class="seg${host ? '' : ' ro'}">${list.map(([v, l, extraCls]) => {
       let isOn = false;
       if (k === 'mut') {
         isOn = toggleMuts.has(v) ? muts.includes(v) : activeWepMut === v;
@@ -4012,7 +4212,8 @@ const Lobby = {
       seg('diff', [['easy', '新兵'], ['normal', '老兵'], ['hard', '精英'], ['cosmic', '宇宙级']]) +
       sizeHtml +
       seg('ff', [[0, '关'], [1, '开']]) +
-      seg('lowGrav', [[0, '标准'], [1, '火星 0.48g']]);
+      seg('lowGrav', [[0, '标准'], [1, '火星 0.48g']]) +
+      seg('coopMode', [[0, '竞技'], [1, '好友协作 (非排位)']]);
 
     const myPid = this.conn.id;
     const badgeOf = (p) => {
@@ -4050,15 +4251,20 @@ const Lobby = {
     $('lbPlayers').innerHTML = `<div class="lt ct"><h4>反恐精英 CT</h4>${col('CT')}</div><div class="lt t"><h4>恐怖分子 T</h4>${col('T')}</div>${specBadgeHtml}`;
 
     const specText = this.spectators.length > 0 ? ` · 观战席 ${this.spectators.length} 人` : '';
+    const customTag = O.coopMode
+      ? ' · 好友协作（检查点同步 / 不计标准天梯）'
+      : (O.presetId || (O.mutators && O.mutators.length > 0) || this.isRankedStandard === false)
+        ? ' · 自定义规则（不计标准天梯）'
+        : '';
     if (host) {
       const cnt = this.conn.p2pCounts();
       const linkSummary = this.players.length > 1
         ? ` · P2P 直连 ${cnt.direct}/${this.players.length - 1}`
         : ' · 支持 WebRTC P2P 自动直连';
-      $('lbRole').textContent = `你是房主（共 ${this.players.length} 名真人在线${linkSummary}${specText}）· 分享上方 6 位房号或邀请直链给好友即可实时联机`;
+      $('lbRole').textContent = `你是房主（共 ${this.players.length} 名真人在线${linkSummary}${specText}${customTag}）· 分享上方 6 位房号或邀请好友即可实时联机`;
     } else if (spec) {
       $('lbRole').textContent = this.hostIn
-        ? `你正在观战房间 ${this.roomCode || ''}（只读观战席 · 左/右键切换双方第一人称视角${specText}）`
+        ? `你正在观战房间 ${this.roomCode || ''}（只读观战席 · 左/右键切换双方第一人称视角${specText}${customTag}）`
         : `已进入观战房间 ${this.roomCode || ''}，等待房主上线…`;
     } else if (this.hostIn) {
       const linkDesc = this.conn.transport === 'p2p'
@@ -4066,10 +4272,11 @@ const Lobby = {
         : this.conn.transport === 'turn'
           ? 'TURN 加速通道已就绪'
           : '云端中继已就绪（后台尝试 P2P 直连）';
-      $('lbRole').textContent = `已加入云端房间 ${this.roomCode || ''} · ${linkDesc}${specText} · 对局设置由房主调整`;
+      $('lbRole').textContent = `已加入云端房间 ${this.roomCode || ''} · ${linkDesc}${specText}${customTag} · 对局设置由房主调整`;
     } else {
       $('lbRole').textContent = '已连接房间，等待房主上线…';
     }
+    this.renderPresetAndFriendPickers();
   },
 };
 function esc(s) {

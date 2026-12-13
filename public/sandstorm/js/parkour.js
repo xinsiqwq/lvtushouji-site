@@ -61,6 +61,7 @@ const Parkour = (() => {
   }
 
   let activeMode = null;
+  let pendingWeeklyEvent = null;
 
   function fmtMs(ms) {
     if (!(ms > 0) || !Number.isFinite(ms)) return '00:00.000';
@@ -319,6 +320,26 @@ const Parkour = (() => {
       this.ghostMesh = null;
       clearLegacyGhost(this.mapId);
 
+      // V6.5 周赛竞速 & 好友协作检查点同步状态
+      const optWeeklyEv = (g.opts && g.opts.weeklyEvent) || pendingWeeklyEvent || null;
+      pendingWeeklyEvent = null;
+      this.weeklyMode = !!(g.opts && (g.opts.weeklyMode || g.opts.weeklyEvent)) || !!(optWeeklyEv && optWeeklyEv.mapId === this.mapId);
+      this.weeklyEvent = this.weeklyMode ? optWeeklyEv : null;
+      this.weeklyRun = null;
+      this.weeklyPbMs = 0;
+      this.weeklyPbSplits = [];
+      this.weeklyStatus = this.weeklyMode ? '周赛准备中…' : '';
+      this.weeklyLastResult = null;
+      this._weeklyReqSeq = 0;
+
+      this.coopMode = !!(g.opts && g.opts.coopMode);
+      this.coopPeers = {};
+      if (this.coopMode && g.opts && Array.isArray(g.opts.coopCheckpoints)) {
+        for (const item of g.opts.coopCheckpoints) {
+          this.onCoopCheckpoint(item);
+        }
+      }
+
       this.beaconGroup = buildCheckpointBeacons(this.checkpoints, this.isIwanna);
       this.keys = { w: false, a: false, s: false, d: false, space: false, c: false };
       this._pulseT = 0;
@@ -336,6 +357,9 @@ const Parkour = (() => {
       }
       this.restartRun(true);
       activeMode = this;
+      if (this.weeklyMode) {
+        void this._initWeeklyContext();
+      }
       if (this.isIwanna) {
         g.center([
           `异星坑爹塔 · 3D I Wanna`,
@@ -436,6 +460,119 @@ const Parkour = (() => {
         P.switchTo((this.isIwanna && P.inv.secondary) ? 'secondary' : 'knife', true);
       }
       if (!silent && typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click', { vol: 0.45 });
+      if (this.weeklyMode) {
+        void this._startWeeklyRunSession();
+      }
+    }
+
+    async _initWeeklyContext() {
+      if (!this.weeklyMode || typeof SandstormAccount === 'undefined' || typeof SandstormAccount.fetchWeeklyCurrent !== 'function') {
+        return;
+      }
+      const data = await SandstormAccount.fetchWeeklyCurrent();
+      if (!data || !data.event || activeMode !== this) return;
+      this.weeklyEvent = data.event;
+      if (data.myBest && data.myBest.timeMs > 0) {
+        this.weeklyPbMs = data.myBest.timeMs;
+        if (Array.isArray(data.myBest.splitsMs) && data.myBest.splitsMs.length > 0) {
+          this.weeklyPbSplits = [0].concat(data.myBest.splitsMs);
+        }
+      }
+    }
+
+    async _startWeeklyRunSession() {
+      if (!this.weeklyMode) return;
+      this.weeklyRun = null;
+      this.weeklyLastResult = null;
+      if (typeof SandstormAccount === 'undefined' || !SandstormAccount.isAuthenticated || !SandstormAccount.isAuthenticated()) {
+        this.weeklyStatus = '未登录 · 仅本地练习';
+        return;
+      }
+      const seq = ++this._weeklyReqSeq;
+      this.weeklyStatus = '申请周赛防作弊令牌…';
+      const run = await SandstormAccount.startWeeklyRun();
+      if (seq !== this._weeklyReqSeq || activeMode !== this) return;
+      if (run && run.runToken) {
+        this.weeklyRun = run;
+        this.weeklyStatus = `周赛 ${run.weekId} · 已授权`;
+      } else {
+        this.weeklyStatus = '周赛令牌获取失败 · 本地计时';
+      }
+    }
+
+    _getReferenceSplits() {
+      if (this.weeklyMode && Array.isArray(this.weeklyPbSplits) && this.weeklyPbSplits.length > 1) {
+        return this.weeklyPbSplits;
+      }
+      return (this.pb && Array.isArray(this.pb.splits)) ? this.pb.splits : null;
+    }
+
+    _getReferencePbMs() {
+      if (this.weeklyMode && this.weeklyPbMs > 0) return this.weeklyPbMs;
+      return this.pb && this.pb.timeMs > 0 ? this.pb.timeMs : 0;
+    }
+
+    _buildWeeklySplits(timeMs) {
+      const expected = (this.weeklyEvent && this.weeklyEvent.rules && Number(this.weeklyEvent.rules.expectedCheckpoints))
+        || Math.max(1, this.total - 1);
+      const count = Math.max(1, Math.min(64, Math.trunc(expected)));
+      const out = new Array(count).fill(0);
+      for (let i = 1; i <= count; i++) {
+        const raw = Number(this.splits[i]);
+        if (Number.isFinite(raw) && raw > 0) {
+          out[i - 1] = Math.round(raw);
+        }
+      }
+      out[count - 1] = Math.max(count, Math.round(timeMs));
+      // 线性插值补齐跳过的检查点，并强制严格递增正整数
+      let prevVal = 0;
+      for (let i = 0; i < count; i++) {
+        if (out[i] <= prevVal) {
+          let nextIdx = i + 1;
+          while (nextIdx < count && out[nextIdx] <= prevVal) nextIdx++;
+          const nextVal = nextIdx < count ? out[nextIdx] : out[count - 1];
+          const steps = Math.max(1, nextIdx - i + 1);
+          const stepInc = Math.max(1, Math.floor((nextVal - prevVal) / steps));
+          out[i] = prevVal + stepInc;
+        }
+        prevVal = out[i];
+      }
+      out[count - 1] = Math.max(count, Math.round(timeMs));
+      for (let i = count - 2; i >= 0; i--) {
+        if (out[i] >= out[i + 1]) {
+          out[i] = Math.max(1, out[i + 1] - 1);
+        }
+      }
+      for (let i = 1; i < count; i++) {
+        if (out[i] <= out[i - 1]) out[i] = out[i - 1] + 1;
+      }
+      return out;
+    }
+
+    _emitCoopCheckpoint() {
+      if (!this.coopMode) return;
+      if (typeof Lobby !== 'undefined' && typeof Lobby.sendCoopCheckpoint === 'function') {
+        Lobby.sendCoopCheckpoint(this.cpIndex, Math.max(1, this.total - 1), Math.round(this.elapsedMs));
+      }
+    }
+
+    onCoopCheckpoint(entry) {
+      if (!entry || typeof entry !== 'object') return;
+      const pid = Number(entry.pid);
+      const cpIndex = Number(entry.cpIndex);
+      if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(cpIndex) || cpIndex < 0) return;
+      const keys = Object.keys(this.coopPeers);
+      if (!this.coopPeers[pid] && keys.length >= 16) {
+        delete this.coopPeers[keys[0]];
+      }
+      this.coopPeers[pid] = {
+        pid,
+        name: String(entry.name || `队友${pid}`).slice(0, 16),
+        cpIndex,
+        total: Math.max(1, Math.trunc(Number(entry.total) || Math.max(1, this.total - 1))),
+        elapsedMs: Math.max(0, Math.trunc(Number(entry.elapsedMs) || 0)),
+        updatedAt: Date.now(),
+      };
     }
 
     savePoint() {
@@ -578,12 +715,14 @@ const Parkour = (() => {
           }
           if (this.state === 'running') {
             this.splits[idx] = Math.round(this.elapsedMs);
-            if (this.pb && Array.isArray(this.pb.splits) && this.pb.splits[idx] > 0) {
-              this.splitDeltaMs = this.splits[idx] - this.pb.splits[idx];
+            const refSplits = this._getReferenceSplits();
+            if (refSplits && refSplits[idx] > 0) {
+              this.splitDeltaMs = this.splits[idx] - refSplits[idx];
               this.splitDeltaTimer = 3.2;
             } else {
               this.splitDeltaMs = null;
             }
+            this._emitCoopCheckpoint();
           }
         } else if (idx > this._maxReachedCp) {
           this._maxReachedCp = idx;
@@ -668,14 +807,46 @@ const Parkour = (() => {
           checkpointsUsed: this.checkpointsUsed,
         });
       }
-      // 异步提交 D1 云端竞速榜
-      void submitCloudParkour({
-        mapId: this.mapId,
-        track: this.track,
-        timeMs,
-        checkpointsUsed: this.checkpointsUsed,
-        peakSpeed: this.peakSpeedU,
-      });
+      // 异步提交 D1 云端竞速榜（周赛严格隔离至 /api/sandstorm/weekly/submit，绝不混入永久榜）
+      this._emitCoopCheckpoint();
+      if (this.weeklyMode) {
+        if (this.weeklyRun && this.weeklyRun.runToken && typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.submitWeeklyRun === 'function') {
+          const splitsMs = this._buildWeeklySplits(timeMs);
+          const expectedCp = splitsMs.length;
+          const runToken = this.weeklyRun.runToken;
+          this.weeklyRun = null;
+          this.weeklyStatus = '周赛成绩防作弊核验中…';
+          void SandstormAccount.submitWeeklyRun({
+            runToken,
+            reportedTimeMs: timeMs,
+            splitsMs,
+            checkpointsUsed: expectedCp,
+            peakSpeed: this.peakSpeedU,
+          }).then((res) => {
+            if (activeMode !== this) return;
+            this.weeklyLastResult = res;
+            if (res && res.accepted) {
+              this.weeklyPbMs = res.bestTimeMs || timeMs;
+              if (res.improved) this.weeklyPbSplits = [0].concat(splitsMs);
+              this.weeklyStatus = res.rewardGranted
+                ? `周赛 #${res.rank} · 已解锁限定徽章！`
+                : (res.improved ? `周赛新纪录 #${res.rank}` : `周赛已校验 · 排名 #${res.rank}`);
+            } else {
+              this.weeklyStatus = (res && res.error) ? `核验未通过：${res.error}` : '周赛核验失败';
+            }
+          });
+        } else {
+          this.weeklyStatus = '未登录或无有效周赛令牌 · 仅本地成绩';
+        }
+      } else {
+        void submitCloudParkour({
+          mapId: this.mapId,
+          track: this.track,
+          timeMs,
+          checkpointsUsed: this.checkpointsUsed,
+          peakSpeed: this.peakSpeedU,
+        });
+      }
     }
 
     handleInputs() {
@@ -875,12 +1046,14 @@ const Parkour = (() => {
               this.cpIndex = idx;
               this._maxReachedCp = Math.max(this._maxReachedCp, idx);
               this.splits[idx] = Math.round(this.elapsedMs);
-              if (this.pb && Array.isArray(this.pb.splits) && this.pb.splits[idx] > 0) {
-                this.splitDeltaMs = this.splits[idx] - this.pb.splits[idx];
+              const refSplits = this._getReferenceSplits();
+              if (refSplits && refSplits[idx] > 0) {
+                this.splitDeltaMs = this.splits[idx] - refSplits[idx];
                 this.splitDeltaTimer = 3.2;
               } else {
                 this.splitDeltaMs = null;
               }
+              this._emitCoopCheckpoint();
               if (idx === this.total - 1 || cp.isFinish) {
                 this._onFinishRun();
               } else {
@@ -937,6 +1110,10 @@ const Parkour = (() => {
     getHudState() {
       const P = this.g && this.g.player;
       const cp = this.checkpoints[this.cpIndex] || this.checkpoints[0];
+      const refPbMs = this._getReferencePbMs();
+      const liveDeltaMs = (this.splitDeltaTimer > 0 && this.splitDeltaMs != null)
+        ? this.splitDeltaMs
+        : (refPbMs > 0 && this.state === 'running' ? Math.round(this.elapsedMs - refPbMs) : null);
       return {
         active: true,
         mapId: this.mapId,
@@ -944,9 +1121,23 @@ const Parkour = (() => {
         state: this.state,
         elapsedMs: Math.round(this.elapsedMs),
         formattedTime: fmtMs(this.elapsedMs),
-        pbMs: this.pb ? this.pb.timeMs : 0,
-        pbFormatted: this.pb ? fmtMs(this.pb.timeMs) : '--:--.---',
+        pbMs: refPbMs,
+        pbFormatted: refPbMs > 0 ? fmtMs(refPbMs) : '--:--.---',
         splitDeltaMs: this.splitDeltaTimer > 0 ? this.splitDeltaMs : null,
+        liveDeltaMs,
+        splits: this.splits.slice(),
+        weeklyMode: this.weeklyMode,
+        weeklyEvent: this.weeklyEvent ? {
+          weekId: this.weeklyEvent.weekId || '',
+          title: this.weeklyEvent.title || '每周跑酷挑战',
+          mapId: this.weeklyEvent.mapId || this.mapId,
+          rewardLabel: (this.weeklyEvent.rules && this.weeklyEvent.rules.rewardLabel) || '',
+        } : null,
+        weeklyPbMs: this.weeklyPbMs,
+        weeklyPbFormatted: this.weeklyPbMs > 0 ? fmtMs(this.weeklyPbMs) : '--:--.---',
+        weeklyStatus: this.weeklyStatus || '',
+        coopMode: this.coopMode,
+        coopPeers: Object.values(this.coopPeers),
         speedU: this.speedU,
         peakSpeedU: this.peakSpeedU,
         cpIndex: this.cpIndex,
@@ -985,6 +1176,8 @@ const Parkour = (() => {
     savePoint() { return activeMode ? activeMode.savePoint() : false; },
     teleportBack() { return activeMode ? activeMode.teleportBack(false) : false; },
     restartRun() { if (activeMode) activeMode.restartRun(false); },
+    setPendingWeeklyEvent(ev) { pendingWeeklyEvent = ev && typeof ev === 'object' ? ev : null; },
+    onCoopCheckpoint(entry) { if (activeMode) activeMode.onCoopCheckpoint(entry); },
     getBestMs(mapId, track) {
       const pb = loadPB(mapId || 'orbital', track || 'hardcore');
       return pb ? pb.timeMs : 0;
