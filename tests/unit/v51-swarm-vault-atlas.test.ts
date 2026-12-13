@@ -1032,7 +1032,8 @@ describe('V5.1 Hardening: Migrations 0010, Vault (B01/B02/S07/B06/B07/B11/R01), 
     expect(rawJpegRes.status).toBe(201);
     const rawJpegId = ((await rawJpegRes.json()) as { media: Array<{ id: string }> }).media[0]!.id;
 
-    // Seed a legacy DB row where preview === original === 'atlas/m_legacy_raw/original.jpg'
+    // Seed a legacy JPEG row where preview === original === 'atlas/m_legacy_raw/original.jpg'
+    // and a legacy non-JPEG row where preview === original === 'atlas/m_legacy_png/original.png'
     const legacyBytes = makeSyntheticExifJpeg('LEGACY_RAW');
     await env.MEDIA.put('atlas/m_legacy_raw/original.jpg', legacyBytes);
     await env.DB.prepare(
@@ -1048,7 +1049,22 @@ describe('V5.1 Hardening: Migrations 0010, Vault (B01/B02/S07/B06/B07/B11/R01), 
       )
       .run();
 
-    // Publish a public journey referencing all 4 media items
+    const legacyPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    await env.MEDIA.put('atlas/m_legacy_png/original.png', legacyPngBytes);
+    await env.DB.prepare(
+      'INSERT INTO media (id,data,original,thumbnail,preview,hash) VALUES (?,?,?,?,?,?)',
+    )
+      .bind(
+        'm_legacy_png',
+        JSON.stringify({ id: 'm_legacy_png', name: 'legacy.png', kind: 'image', mime: 'image/png', size: legacyPngBytes.byteLength }),
+        'atlas/m_legacy_png/original.png',
+        'atlas/m_legacy_png/original.png',
+        'atlas/m_legacy_png/original.png',
+        'hash-legacy-png',
+      )
+      .run();
+
+    // Publish a public journey referencing all 5 media items
     const pubJourneyRes = await SELF.fetch(`${ORIGIN}/api/journeys`, {
       method: 'POST',
       headers: adminHeaders(auth),
@@ -1069,7 +1085,7 @@ describe('V5.1 Hardening: Migrations 0010, Vault (B01/B02/S07/B06/B07/B11/R01), 
             lng: 101.49,
             date: '2026-10-01',
             note: '',
-            mediaIds: [batchMedia[0]!.id, batchMedia[1]!.id, rawJpegId, 'm_legacy_raw'],
+            mediaIds: [batchMedia[0]!.id, batchMedia[1]!.id, rawJpegId, 'm_legacy_raw', 'm_legacy_png'],
           },
         ],
       }),
@@ -1101,13 +1117,25 @@ describe('V5.1 Hardening: Migrations 0010, Vault (B01/B02/S07/B06/B07/B11/R01), 
     const adminOrigText = new TextDecoder('latin1').decode(await adminOrig.arrayBuffer());
     expect(adminOrigText).toContain('SECRET_GPS_NO_DERIV');
 
-    // Legacy row whose preview === original ('original.jpg') -> REFUSED (404) for anonymous, 200 for admin!
+    // Legacy JPEG row whose preview === original ('original.jpg') -> stripped on the fly for anonymous (ZERO EXIF leak),
+    // ?variant=original still 404 for anonymous, and intact for admin!
     const anonLegacy = await SELF.fetch(`${ORIGIN}/api/files/m_legacy_raw?variant=preview`);
-    expect(anonLegacy.status).toBe(404);
-    const adminLegacy = await SELF.fetch(`${ORIGIN}/api/files/m_legacy_raw?variant=preview`, {
+    expect(anonLegacy.status).toBe(200);
+    const anonLegacyText = new TextDecoder('latin1').decode(await anonLegacy.arrayBuffer());
+    expect(anonLegacyText).not.toContain('SECRET_GPS_LEGACY_RAW');
+    expect(anonLegacyText).not.toContain('MPF_SECRET_LEGACY_RAW');
+    expect(anonLegacyText).not.toContain('COMMENT_LEGACY_RAW');
+    expect(anonLegacyText).not.toContain('TRAILING_LIVEPHOTO_LEGACY_RAW');
+    expect(anonLegacyText).toContain('ICC_PROFILE');
+    expect((await SELF.fetch(`${ORIGIN}/api/files/m_legacy_raw?variant=original`)).status).toBe(404);
+
+    // Legacy non-JPEG raw fallback row -> REFUSED (404) for anonymous (fail-closed), 200 for admin!
+    const anonLegacyPng = await SELF.fetch(`${ORIGIN}/api/files/m_legacy_png?variant=preview`);
+    expect(anonLegacyPng.status).toBe(404);
+    const adminLegacyPng = await SELF.fetch(`${ORIGIN}/api/files/m_legacy_png?variant=preview`, {
       headers: { cookie: auth.cookies },
     });
-    expect(adminLegacy.status).toBe(200);
+    expect(adminLegacyPng.status).toBe(200);
 
     // 3. /api/library ETag scoping & invalidation (including same-length mutation!)
     const visitorLib = await SELF.fetch(`${ORIGIN}/api/library`);

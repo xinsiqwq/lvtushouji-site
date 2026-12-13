@@ -336,7 +336,7 @@ function isSafeDerivativeKey(key: string): boolean {
  * Removes APP1 (EXIF/GPS/XMP), APP13 (IPTC), COM comments, non-ICC APP2 (MPF),
  * and any trailing payload appended after the primary image EOI (Gain Map / Live Photo).
  */
-function stripJpegMetadataServer(bytes: Uint8Array): Uint8Array | null {
+function stripJpegMetadataServer(bytes: Uint8Array): Uint8Array<ArrayBuffer> | null {
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
     return null;
   }
@@ -1027,8 +1027,12 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
 
   // S08 / F2.7 privacy boundary: NEVER serve raw unstripped original image bytes to non-admins,
   // even when thumbnail/preview falls back to row.original.
+  // For legacy/fallback JPEGs where thumbnail/preview still points to original.jpg, strip EXIF/GPS/XMP/IPTC/MPF/trailing
+  // payload on the fly (failing closed with 404 if stripping fails or for non-JPEG raw originals).
   const isImageMedia = mediaRecord.kind === 'image' || contentType.startsWith('image/');
-  if (!ctx.authenticated && isImageMedia && key === row.original && !isSafeDerivativeKey(key)) {
+  const needsOnTheFlyJpegStrip =
+    !ctx.authenticated && isImageMedia && key === row.original && !isSafeDerivativeKey(key);
+  if (needsOnTheFlyJpegStrip && contentType !== 'image/jpeg') {
     throw new ApiError('影像不存在', 404);
   }
 
@@ -1038,9 +1042,10 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
 
   const rangeHeader = c.req.header('range');
   const edgeCache = isPubliclyCacheable && !rangeHeader && c.req.method === 'GET' ? getEdgeCache() : null;
+  const cacheVariantTag = needsOnTheFlyJpegStrip ? 'stripped-jpeg' : 'raw';
   const cacheKey = edgeCache
     ? new Request(
-        `${new URL(c.req.url).origin}/__media_cache/${encodeURIComponent(key)}/${encodeURIComponent(row.hash || mediaId)}`,
+        `${new URL(c.req.url).origin}/__media_cache/${cacheVariantTag}/${encodeURIComponent(key)}/${encodeURIComponent(row.hash || mediaId)}`,
         { method: 'GET' },
       )
     : null;
@@ -1067,6 +1072,49 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
     const ext = key.endsWith('.webp') ? '.webp' : '';
     const safeName = `${mediaRecord.name.replace(/["\r\n]/g, '_')}${ext && !mediaRecord.name.endsWith(ext) ? ext : ''}`;
     headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
+  }
+
+  if (needsOnTheFlyJpegStrip) {
+    const obj = await costEnv.MEDIA.get(key);
+    if (!obj) {
+      throw new ApiError('媒体文件不存在', 404);
+    }
+    const rawBytes = new Uint8Array(await obj.arrayBuffer());
+    const strippedBytes = stripJpegMetadataServer(rawBytes);
+    if (!strippedBytes) {
+      throw new ApiError('影像不存在', 404);
+    }
+
+    const parsedRange = parseSingleByteRange(rangeHeader, strippedBytes.byteLength);
+    if (parsedRange === 'invalid') {
+      headers.set('Content-Range', `bytes */${strippedBytes.byteLength}`);
+      return new Response(null, { status: 416, headers });
+    }
+
+    if (c.req.method === 'HEAD') {
+      if (parsedRange === 'none') {
+        headers.set('Content-Length', String(strippedBytes.byteLength));
+        return new Response(null, { status: 200, headers });
+      }
+      const len = parsedRange.end - parsedRange.start + 1;
+      headers.set('Content-Length', String(len));
+      headers.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${strippedBytes.byteLength}`);
+      return new Response(null, { status: 206, headers });
+    }
+
+    if (parsedRange !== 'none') {
+      const slice = strippedBytes.slice(parsedRange.start, parsedRange.end + 1);
+      headers.set('Content-Length', String(slice.byteLength));
+      headers.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${strippedBytes.byteLength}`);
+      return new Response(slice, { status: 206, headers });
+    }
+
+    headers.set('Content-Length', String(strippedBytes.byteLength));
+    const response = new Response(strippedBytes, { status: 200, headers });
+    if (edgeCache && cacheKey) {
+      scheduleBg(c, edgeCache.put(cacheKey, response.clone()));
+    }
+    return response;
   }
 
   // Fast path: non-HEAD & non-Range GET executes a single R2 GET (saves 50% R2 Class B operations)
