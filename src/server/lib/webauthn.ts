@@ -15,7 +15,17 @@ import type { AppBindings, CloudContext } from '../types';
 
 const WEBAUTHN_CHALLENGE_TTL_MS = 5 * 60_000;
 const MAX_PASSKEYS_PER_USER = 20;
+// Keep registration/authentication userVerification aligned with server verification via one source of truth.
+// 'preferred' requests biometric/PIN verification whenever supported while preserving compatibility with
+// cross-platform desktop/synced passkeys that cannot enforce UV; requireUserVerification mirrors it cleanly.
+const PASSKEY_USER_VERIFICATION = 'preferred' as const;
 const encoder = new TextEncoder();
+
+function resolveRequireUserVerification(
+  expected: WebAuthnChallengeMeta['expectedUserVerification'] | undefined,
+): boolean {
+  return expected === 'required';
+}
 
 type WebAuthnChallengeMeta = {
   rpID: string;
@@ -121,7 +131,7 @@ export async function createPasskeyRegistrationOptions(
   }
 
   const { rpID, rpName, expectedOrigin } = resolveWebAuthnConfig(request, env);
-  const expectedUserVerification = 'preferred' as const;
+  const expectedUserVerification = PASSKEY_USER_VERIFICATION;
   const name = sanitizePasskeyName(opts.name, '通行密钥');
 
   const options = await generateRegistrationOptions({
@@ -209,7 +219,7 @@ export async function verifyPasskeyRegistration(
       expectedChallenge: consumed.challenge,
       expectedOrigin: meta.expectedOrigin,
       expectedRPID: meta.rpID,
-      requireUserVerification: meta.expectedUserVerification === 'required',
+      requireUserVerification: resolveRequireUserVerification(meta.expectedUserVerification),
     });
   } catch {
     throw new CloudSecurityError('通行密钥注册验证失败，请重试', 400);
@@ -233,25 +243,49 @@ export async function verifyPasskeyRegistration(
     throw new CloudSecurityError('该通行密钥已绑定账号，请勿重复添加', 409);
   }
 
-  await env.DB.prepare(
-    `INSERT INTO user_passkeys
-       (id, user_id, public_key, credential_type, device_type, backed_up, aaguid, name, transports_json, counter, registered_at, last_used_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+  const countRow = await env.DB.prepare(
+    'SELECT COUNT(*) AS cnt FROM user_passkeys WHERE user_id = ?',
   )
-    .bind(
-      credentialId,
-      user.id,
-      publicKeyB64,
-      info.credentialType || 'public-key',
-      info.credentialDeviceType || 'singleDevice',
-      backedUp,
-      info.aaguid || '',
-      name,
-      transportsJson,
-      Number(info.credential.counter ?? 0),
-      now,
+    .bind(user.id)
+    .first<{ cnt: number }>();
+  if (Number(countRow?.cnt ?? 0) >= MAX_PASSKEYS_PER_USER) {
+    throw new CloudSecurityError(`每个账号最多绑定 ${MAX_PASSKEYS_PER_USER} 个通行密钥`, 400);
+  }
+
+  let insertRes: D1Result<Record<string, unknown>>;
+  try {
+    insertRes = await env.DB.prepare(
+      `INSERT INTO user_passkeys
+         (id, user_id, public_key, credential_type, device_type, backed_up, aaguid, name, transports_json, counter, registered_at, last_used_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL
+       WHERE (SELECT COUNT(*) FROM user_passkeys WHERE user_id = ?) < ?`,
     )
-    .run();
+      .bind(
+        credentialId,
+        user.id,
+        publicKeyB64,
+        info.credentialType || 'public-key',
+        info.credentialDeviceType || 'singleDevice',
+        backedUp,
+        info.aaguid || '',
+        name,
+        transportsJson,
+        Number(info.credential.counter ?? 0),
+        now,
+        user.id,
+        MAX_PASSKEYS_PER_USER,
+      )
+      .run();
+  } catch (error) {
+    if (String(error).toLowerCase().includes('unique')) {
+      throw new CloudSecurityError('该通行密钥已绑定账号，请勿重复添加', 409);
+    }
+    throw error;
+  }
+
+  if (!insertRes.meta.changes) {
+    throw new CloudSecurityError(`每个账号最多绑定 ${MAX_PASSKEYS_PER_USER} 个通行密钥`, 400);
+  }
 
   return {
     id: credentialId,
@@ -271,7 +305,7 @@ export async function createPasskeyAuthenticationOptions(
   ctx: CloudContext,
 ): Promise<{ challengeId: string; options: PublicKeyCredentialRequestOptionsJSON }> {
   const { rpID, expectedOrigin } = resolveWebAuthnConfig(request, env);
-  const expectedUserVerification = 'preferred' as const;
+  const expectedUserVerification = PASSKEY_USER_VERIFICATION;
 
   const options = await generateAuthenticationOptions({
     rpID,
@@ -374,7 +408,7 @@ export async function verifyPasskeyAuthentication(
         counter: Number(joined.counter),
         transports: parseTransports(joined.transports_json),
       },
-      requireUserVerification: meta.expectedUserVerification === 'required',
+      requireUserVerification: resolveRequireUserVerification(meta.expectedUserVerification),
     });
   } catch {
     throw new CloudSecurityError('通行密钥验证失败', 401);

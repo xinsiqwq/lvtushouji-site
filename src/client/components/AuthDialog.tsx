@@ -215,6 +215,9 @@ export function AuthDialog() {
   const [registeredUsername, setRegisteredUsername] = useState('');
   const [recoverySavedConfirmed, setRecoverySavedConfirmed] = useState(false);
   const [recoveryCopied, setRecoveryCopied] = useState(false);
+  const mustConfirmRecovery = postStep === 'recovery_codes' || recoveryCodes.length > 0;
+  const mustConfirmRecoveryRef = useRef(false);
+  mustConfirmRecoveryRef.current = mustConfirmRecovery;
 
   // Post-login passkey promotion state
   const [promoBusy, setPromoBusy] = useState(false);
@@ -343,6 +346,12 @@ export function AuthDialog() {
     const dialog = dialogRef.current;
     if (!dialog) return;
 
+    const handleCancel = (event: Event) => {
+      if (mustConfirmRecoveryRef.current) {
+        event.preventDefault();
+      }
+    };
+
     const handleClose = () => {
       dialog.returnValue = '';
       abortConditional();
@@ -370,13 +379,13 @@ export function AuthDialog() {
     };
 
     const handlePointerDown = (event: PointerEvent) => {
-      if (supportsClosedBy) return;
+      if (supportsClosedBy || mustConfirmRecoveryRef.current) return;
       backdropPressOutsideRef.current =
         event.target === dialog && isOutsideDialog(event.clientX, event.clientY);
     };
 
     const handlePointerUp = (event: PointerEvent) => {
-      if (supportsClosedBy) return;
+      if (supportsClosedBy || mustConfirmRecoveryRef.current) return;
       const startedOutside = backdropPressOutsideRef.current;
       backdropPressOutsideRef.current = false;
       if (
@@ -388,10 +397,12 @@ export function AuthDialog() {
       }
     };
 
+    dialog.addEventListener('cancel', handleCancel);
     dialog.addEventListener('close', handleClose);
     dialog.addEventListener('pointerdown', handlePointerDown);
     dialog.addEventListener('pointerup', handlePointerUp);
     return () => {
+      dialog.removeEventListener('cancel', handleCancel);
       dialog.removeEventListener('close', handleClose);
       dialog.removeEventListener('pointerdown', handlePointerDown);
       dialog.removeEventListener('pointerup', handlePointerUp);
@@ -539,14 +550,18 @@ export function AuthDialog() {
   };
 
   const handleRequestClose = () => {
+    if (mustConfirmRecoveryRef.current) return;
     dialogRef.current?.close();
   };
 
   const finalizePendingAuth = async () => {
+    mustConfirmRecoveryRef.current = false;
+    setRecoveryCodes([]);
+    setPostStep(null);
     const pending = pendingAuthRef.current;
     pendingAuthRef.current = null;
     if (!pending) {
-      handleRequestClose();
+      dialogRef.current?.close();
       return;
     }
     await completeAuthSuccess(pending.payload, pending.kind);
@@ -792,7 +807,7 @@ export function AuthDialog() {
   return (
     <dialog
       ref={dialogRef}
-      {...({ closedby: 'any' } as Record<string, string>)}
+      {...({ closedby: mustConfirmRecovery ? 'none' : 'any' } as Record<string, string>)}
       aria-labelledby={titleId}
       className="auth-dialog m-auto w-[min(94vw,472px)] max-h-[90dvh] overflow-y-auto rounded-[24px] border border-hairline-strong bg-surface p-0 text-ink shadow-2xl"
     >
@@ -812,14 +827,16 @@ export function AuthDialog() {
               </p>
             )}
           </div>
-          <button
-            type="button"
-            onClick={handleRequestClose}
-            aria-label="关闭账号弹窗"
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-hairline bg-paper text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-hover hover:text-ink"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
+          {!mustConfirmRecovery && (
+            <button
+              type="button"
+              onClick={handleRequestClose}
+              aria-label="关闭账号弹窗"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-hairline bg-paper text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-hover hover:text-ink"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
         </div>
 
         {/* Optional trigger reason banner */}

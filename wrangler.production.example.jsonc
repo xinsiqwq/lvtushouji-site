@@ -50,7 +50,15 @@
     }
   ],
   "observability": {
-    "enabled": false
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 0.2
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    }
   },
   "vars": {
     "CF_WORKER_NAME": "lvtushouji-site",

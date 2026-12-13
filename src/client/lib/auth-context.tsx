@@ -287,6 +287,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [authDialogState, setAuthDialogState] = useState<AuthDialogState>({ open: false });
 
   const skipNextEventSyncRef = useRef(false);
+  const authSeqRef = useRef(0);
 
   const applyMeResponse = useCallback((me: AccountMeResponse) => {
     setUser(me.user ?? null);
@@ -298,14 +299,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshAuth = useCallback(async (): Promise<AccountMeResponse | null> => {
+    const seq = ++authSeqRef.current;
     try {
       const me = await readAccountMe();
+      if (seq !== authSeqRef.current) return null;
       applyMeResponse(me);
       return me;
     } catch {
       return null;
     } finally {
-      setLoading(false);
+      if (seq === authSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [applyMeResponse]);
 
@@ -362,6 +367,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       },
       kind: 'login' | 'register' | 'recover' = 'login',
     ) => {
+      authSeqRef.current += 1;
       setUser(payload.user);
       setIsAdmin(payload.user.role === 'admin');
       setCsrfToken(payload.csrfToken ?? null);
@@ -387,9 +393,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await apiJson('/api/account/logout', { method: 'POST' });
     } finally {
+      authSeqRef.current += 1;
       invalidateCsrfCache();
       clearOwnedSandstormCareerCacheOnLogout();
       setUser(null);
+      setIsAdmin(false);
       setSandstormProfile(null);
       setCsrfToken(null);
       notifyAuthChange('logout');

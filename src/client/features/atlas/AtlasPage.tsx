@@ -175,33 +175,47 @@ export function AtlasPage() {
     return () => window.removeEventListener('resize', syncViewport);
   }, []);
 
+  const requestSeqRef = useRef(0);
+  const authScopeKey = `${user?.id ?? ''}:${isAdmin ? '1' : '0'}`;
+
   const loadLibrary = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     const cached = getCachedSnapshot<Library>(libraryUrl);
     if (cached) {
       setLibrary(cached);
       setLoading(false);
     } else {
+      setLibrary(null);
       setLoading(true);
     }
     setError('');
     try {
       const data = await fetchCachedJson<Library>(libraryUrl, {
         onRevalidated: (fresh) => {
+          if (seq !== requestSeqRef.current) return;
           setLibrary(fresh as Library);
         },
       });
+      if (seq !== requestSeqRef.current) return;
       setLibrary(data);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       if (!cached) {
         setError(err instanceof Error ? err.message : '加载旅图档案失败');
       }
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [libraryUrl]);
+  }, [authScopeKey, libraryUrl]);
 
   useEffect(() => {
     void loadLibrary();
+    return () => {
+      requestSeqRef.current += 1;
+    };
   }, [loadLibrary]);
 
   const realJourneys = library?.journeys ?? [];

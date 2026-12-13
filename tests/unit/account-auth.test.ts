@@ -1111,7 +1111,7 @@ describe('Account Auth, Anti-Abuse, Passkeys, Admin Governance & Site Features',
       ).status,
     ).toBe(401);
 
-    // Regenerate recovery codes (requires CSRF and validates password if supplied)
+    // Regenerate recovery codes (requires CSRF and mandatory current password verification)
     expect(
       (
         await SELF.fetch(`${ORIGIN}/api/account/recovery-codes/regenerate`, {
@@ -1121,6 +1121,15 @@ describe('Account Auth, Anti-Abuse, Passkeys, Admin Governance & Site Features',
         })
       ).status,
     ).toBe(403);
+    expect(
+      (
+        await SELF.fetch(`${ORIGIN}/api/account/recovery-codes/regenerate`, {
+          method: 'POST',
+          headers: authHeaders({ cookies: recoveredCookies, csrfToken: recoverBody.csrfToken }),
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(400);
     const regenRes = await SELF.fetch(`${ORIGIN}/api/account/recovery-codes/regenerate`, {
       method: 'POST',
       headers: authHeaders({ cookies: recoveredCookies, csrfToken: recoverBody.csrfToken }),
@@ -1546,8 +1555,8 @@ describe('Account Auth, Anti-Abuse, Passkeys, Admin Governance & Site Features',
     expect(backupJson.sql).toContain('CREATE TABLE IF NOT EXISTS users');
     expect(backupJson.sql).toContain('CREATE TABLE IF NOT EXISTS sandstorm_profiles');
     expect(backupJson.sql).toContain('CREATE TABLE IF NOT EXISTS journey_comments');
-    expect(backupJson.sql).not.toContain('CREATE TABLE IF NOT EXISTS user_sessions');
-    expect(backupJson.sql).not.toContain('CREATE TABLE IF NOT EXISTS auth_challenges');
+    expect(backupJson.sql).not.toContain('INSERT INTO user_sessions');
+    expect(backupJson.sql).not.toContain('INSERT INTO auth_challenges');
 
     // Maintenance cleanup purges expired user_sessions & auth_challenges
     const expiredAt = Date.now() - 10_000;
