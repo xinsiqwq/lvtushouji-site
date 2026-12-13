@@ -587,6 +587,12 @@ test('[F1.4] T1-F1.4-01 32px rounded wide focal stage peeks into lower ~42vh at 
   expect(heroBox).not.toBeNull();
   expect(heroBox!.height).toBeGreaterThanOrEqual(760);
 
+  const dock = page.getByRole('navigation', { name: '太阳系行星快捷入口' });
+  const planets = dock.getByRole('link');
+  await expect(planets).toHaveCount(8);
+  await expect(dock).toBeVisible();
+  expect(await planets.evaluateAll((links) => new Set(links.map((link) => link.getBoundingClientRect().top)).size)).toBe(1);
+
   const stage = await findFocalStageLocator(page);
   await expect(stage).toBeVisible();
 
@@ -642,16 +648,13 @@ test('[F1.4] T1-F1.4-02 Focal stage renders real visual preview inside 32px clip
   errors.assertZeroErrors();
 });
 
-test('[F1.4] T1-F1.4-03 Natural mouse wheel scrolls page cleanly with zero JS wheel hijacking', async ({ page }) => {
+test('[F1.4] T1-F1.4-03 Wheel zooms the ready hero canvas and scrolls normally outside it', async ({ page }) => {
   const errors = attachErrorListeners(page);
   await page.goto('/');
   const canvas = page.locator('main canvas').first();
-  await expect(canvas).toBeVisible();
-
-  // Over hero solar canvas at top: wheel zooms the 3D scene instead of scrolling away
-  const box = await canvas.boundingBox();
-  expect(box).not.toBeNull();
-  await page.mouse.move(box!.x + box!.width * 0.5, box!.y + box!.height * 0.5);
+  await expect(canvas).toHaveAttribute('data-wheel-ready', 'true');
+  // hover() also waits for the texture loader to stop intercepting pointer events.
+  await canvas.hover();
   await page.mouse.wheel(0, -180);
   await page.mouse.wheel(0, -180);
   await expect.poll(async () => Number.parseFloat((await canvas.getAttribute('data-zoom')) || '0')).toBeGreaterThan(0.15);
@@ -667,10 +670,10 @@ test('[F1.4] T1-F1.4-03 Natural mouse wheel scrolls page cleanly with zero JS wh
   await expect(page.getByRole('button', { name: '向下浏览山海实景手记' })).toBeVisible();
   await page.getByRole('button', { name: '向下浏览山海实景手记' }).click({ force: true });
   await expect(stage).toBeInViewport();
+  await stage.hover();
   const baseScroll = await page.evaluate(() => window.scrollY);
   await page.mouse.wheel(0, 260);
-  await waitForTwoFrames(page);
-  expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(baseScroll + 80);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(baseScroll + 80);
 
   errors.assertZeroErrors();
 });
@@ -901,13 +904,16 @@ test('[F1.6] T1-F1.6-03 Surface (#F2F4F8 / #1E1F20) & Google Blue accent (#1A73E
     const tokens = await page.evaluate(() => {
       const labs = document.querySelector('#labs');
       const activeBar = document.querySelector('header nav a[aria-current="page"] span');
+      const cardLink = document.querySelector('section[aria-label="核心模块入口"] .text-accent-ink');
       return {
         labsBg: labs ? getComputedStyle(labs).backgroundColor : null,
         accentBg: activeBar ? getComputedStyle(activeBar).backgroundColor : null,
+        accentInk: cardLink ? getComputedStyle(cardLink).color : null,
       };
     });
     expect(tokens.labsBg).toBe(darkExpected ? 'rgb(30, 31, 32)' : 'rgb(242, 244, 248)');
     expect(tokens.accentBg).toBe(darkExpected ? 'rgb(138, 180, 248)' : 'rgb(26, 115, 232)');
+    expect(tokens.accentInk).toBe(darkExpected ? 'rgb(138, 180, 248)' : 'rgb(21, 88, 176)');
   };
 
   const initialDark = await isDarkColorScheme(page);

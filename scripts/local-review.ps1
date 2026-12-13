@@ -284,11 +284,9 @@ function Resolve-ReviewPort {
       }
       $cim = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerPid" -ErrorAction SilentlyContinue
       $cmdLine = if ($cim -and $cim.CommandLine) { $cim.CommandLine.ToLowerInvariant() } else { '' }
-      $isProjectVite = ($cmdLine -like '*vite*') -and (
-        $cmdLine.Contains($normRoot) -or
-        $cmdLine.Contains('lvtushouji') -or
-        ($cmdLine -like "*--port $candidate*")
-      )
+      # Require the actual CLI path, not just the port or a similarly named project.
+      $vitePath = Join-Path $normRoot 'node_modules\vite\bin\vite.js'
+      $isProjectVite = $cmdLine.Replace('/', '\') -match ('(?:^|[\s"])' + [regex]::Escape($vitePath) + '(?:[\s"]|$)')
       if ($isProjectVite) {
         Write-Host "[端口] 检测到旧的本地预览实例占用 $candidate (PID $ownerPid)，正在重启替换为最新实例..." -ForegroundColor Yellow
         Stop-ProcessTree -ProcessId $ownerPid
@@ -363,6 +361,7 @@ function Start-ReviewServer {
   )
 
   Stop-ActiveServer
+  Remove-Item Env:CLOUDFLARE_CONFIG_PATH -ErrorAction SilentlyContinue
 
   if (-not $script:UseDevMode) {
     $reason = Test-LocalBuildNeeded -Root $ProjectRoot -Force:$ForceRebuild

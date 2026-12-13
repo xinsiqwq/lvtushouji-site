@@ -1142,8 +1142,8 @@ test('[F1.7] T2-F1.7-02 Multi-slice Noto Sans SC & Noto Serif SC unicode-range +
   const cssRes = await page.request.get('/fonts/fonts.css');
   expect(cssRes.status()).toBe(200);
   const cssText = await cssRes.text();
-  expect(cssText).toContain('noto-sans-sc-500-core.woff2');
-  expect(cssText).toContain('noto-serif-sc-400-core.woff2');
+  expect(cssText).toMatch(/noto-sans-sc-500-core\.[a-f0-9]{8}\.woff2/);
+  expect(cssText).toMatch(/noto-serif-sc-400-core\.[a-f0-9]{8}\.woff2/);
 
   const glyphAudit = await page.evaluate(async () => {
     const sample = '把走过的山海夜空收进一册旅图观星台密匣实验馆整理台';

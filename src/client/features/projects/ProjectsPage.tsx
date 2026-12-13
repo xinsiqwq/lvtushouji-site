@@ -28,14 +28,11 @@ function buildVaultHref(link: ProjectLink): string {
     return `/vault?code=${encodeURIComponent(code)}`;
   }
   const href = link.href.trim();
-  if (href && href.startsWith('/')) {
-    return href;
-  }
-  return '/vault';
+  return isInternalHref(href) ? href : '/vault';
 }
 
 function isInternalHref(href: string): boolean {
-  return href.startsWith('/') && !href.startsWith('//');
+  return href.startsWith('/') && !href.startsWith('//') && !/[\\\t\r\n]/.test(href);
 }
 
 export default function ProjectsPage() {

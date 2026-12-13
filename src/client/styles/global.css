@@ -12,6 +12,7 @@
   --color-cta-bg: var(--color-cta-bg);
   --color-cta-text: var(--color-cta-text);
   --color-accent: var(--color-accent);
+  --color-accent-ink: var(--color-accent-ink);
   --color-postmark: var(--color-postmark);
   --color-hairline: var(--color-hairline);
   --color-hairline-strong: var(--color-hairline-strong);
@@ -692,11 +693,6 @@ progress.solar-loader-progress:indeterminate::-webkit-progress-value {
 }
 
 progress.solar-loader-progress:indeterminate::-moz-progress-bar {
-  display: none;
-  background: none;
-}
-
-progress.solar-loader-progress:indeterminate::slider-fill {
   display: none;
   background: none;
 }

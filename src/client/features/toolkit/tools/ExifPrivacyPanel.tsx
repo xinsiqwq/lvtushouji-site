@@ -22,7 +22,6 @@ interface DetailedExifAudit {
   fileName: string;
   fileSize: number;
   mime: string;
-  isJpeg: boolean;
   hasGps: boolean;
   lat: number | null;
   lng: number | null;
@@ -62,30 +61,31 @@ export function ExifPrivacyPanel() {
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [rawBytes, setRawBytes] = useState<Uint8Array | null>(null);
+  const [photo, setPhoto] = useState<File | null>(null);
+  const scanId = useRef(0);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [audit, setAudit] = useState<DetailedExifAudit | null>(null);
   const [stripResult, setStripResult] = useState<LosslessStripResult | null>(null);
 
   useEffect(() => {
-    return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-    };
-  }, [previewUrl]);
+    if (!photo) return;
+    const url = URL.createObjectURL(photo);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [photo]);
 
   const inspectFile = useCallback(async (file: File) => {
+    const id = ++scanId.current;
     setLoading(true);
     setError('');
+    setAudit(null);
+    setPhoto(null);
+    setPreviewUrl(null);
     setStripResult(null);
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
+      if (id !== scanId.current) return;
       const jpeg = isJpegBytes(buf);
-      setRawBytes(buf);
-
-      setPreviewUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return URL.createObjectURL(file);
-      });
 
       const exifrMod = await import('exifr');
       const parseFn = exifrMod.parse ?? exifrMod.default?.parse;
@@ -189,11 +189,12 @@ export function ExifPrivacyPanel() {
             .sort(([a], [b]) => a.localeCompare(b))
         : [];
 
+      if (id !== scanId.current) return;
+      setPhoto(file);
       setAudit({
         fileName: file.name,
         fileSize: file.size,
         mime: file.type || (jpeg ? 'image/jpeg' : 'application/octet-stream'),
-        isJpeg: jpeg,
         hasGps,
         lat,
         lng,
@@ -208,10 +209,12 @@ export function ExifPrivacyPanel() {
         allTagEntries,
         riskItems,
       });
+      // Warn about orientation before the user chooses a download format.
+      if (jpeg) setStripResult(stripJpegMetadataLossless(buf));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '解析 EXIF 元数据失败');
+      if (id === scanId.current) setError(err instanceof Error ? err.message : '解析 EXIF 元数据失败');
     } finally {
-      setLoading(false);
+      if (id === scanId.current) setLoading(false);
     }
   }, []);
 
@@ -229,13 +232,11 @@ export function ExifPrivacyPanel() {
   };
 
   const handleLosslessStripAndDownload = () => {
-    if (!rawBytes || !audit) return;
+    if (!stripResult || !audit) return;
     setError('');
     try {
-      const stripped = stripJpegMetadataLossless(rawBytes);
-      setStripResult(stripped);
       const baseName = audit.fileName.replace(/\.[^.]+$/, '') || 'photo';
-      const outBlob = new Blob([new Uint8Array(stripped.bytes)], { type: 'image/jpeg' });
+      const outBlob = new Blob([new Uint8Array(stripResult.bytes)], { type: 'image/jpeg' });
       downloadBlob(outBlob, `${baseName}-clean-lossless.jpg`);
     } catch (err) {
       setError(err instanceof Error ? err.message : '无损剥离失败');
@@ -243,21 +244,21 @@ export function ExifPrivacyPanel() {
   };
 
   const handleCanvasStripDownload = async () => {
-    if (!previewUrl || !audit) return;
+    if (!photo || !audit) return;
     setError('');
     try {
-      const img = new Image();
-      img.src = previewUrl;
-      await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = () => reject(new Error('无法解码图片'));
-      });
+      // Decode the original file once with EXIF rotation/mirroring applied.
       const canvas = document.createElement('canvas');
-      canvas.width = img.naturalWidth;
-      canvas.height = img.naturalHeight;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('浏览器不支持 Canvas 导出');
-      ctx.drawImage(img, 0, 0);
+      const bitmap = await createImageBitmap(photo, { imageOrientation: 'from-image' });
+      try {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('浏览器不支持 Canvas 导出');
+        ctx.drawImage(bitmap, 0, 0);
+      } finally {
+        bitmap.close();
+      }
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, 'image/png'),
       );
@@ -289,7 +290,7 @@ export function ExifPrivacyPanel() {
         </h3>
         <p className="m-0 max-w-[540px] text-[13px] leading-relaxed text-ink-muted">
           100% 本地浏览器解析：透视照片内隐藏的 GPS 坐标、设备序列号与拍摄时间。对 JPEG 文件直接剥离
-          APP1 / APP13 / COM 元数据段，完整保留 ICC 色彩配置与原始图像熵流，画质零代际损耗。
+          隐私元数据与附加照片、视频，保留主图压缩数据及 ICC 色彩配置。
         </p>
         <input
           ref={inputRef}
@@ -352,7 +353,23 @@ export function ExifPrivacyPanel() {
             </div>
 
             <div className="space-y-2.5 rounded-[18px] border border-hairline bg-surface p-4">
-              {audit.isJpeg ? (
+              {stripResult && stripResult.orientation !== 1 && (
+                <>
+                  <p className="m-0 text-[13px] leading-relaxed text-ink" role="status">
+                    此照片依赖 EXIF 方向标记（{stripResult.orientation}）。无损剥离后 JPEG
+                    可能旋转或翻转。选择 PNG 可保留预览方向。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCanvasStripDownload()}
+                    className="pill-cta-primary w-full justify-center"
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    <span>按正确方向重编码并下载 PNG</span>
+                  </button>
+                </>
+              )}
+              {stripResult ? (
                 <button
                   type="button"
                   onClick={handleLosslessStripAndDownload}
@@ -421,7 +438,12 @@ export function ExifPrivacyPanel() {
                     {stripResult.preservedIcc ? '已完整保留' : '无'}
                   </div>
                 </div>
-                {stripResult.removedSegments.length > 0 ? (
+                {stripResult.trailingBytes > 0 && (
+                  <p className="mt-2 mb-0 text-ink-muted">
+                    已移除主图后的附加数据（{formatBytes(stripResult.trailingBytes)}）
+                  </p>
+                )}
+                {stripResult.removedSegments.length > 0 && (
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {stripResult.removedSegments.map((seg, i) => (
                       <span
@@ -432,10 +454,6 @@ export function ExifPrivacyPanel() {
                       </span>
                     ))}
                   </div>
-                ) : (
-                  <p className="mt-2 mb-0 text-[12px] text-ink-muted">
-                    此 JPEG 未检测到 APP1/APP13/COM 隐私段，文件本身已很干净。
-                  </p>
                 )}
               </div>
             )}

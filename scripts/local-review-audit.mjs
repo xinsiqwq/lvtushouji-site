@@ -68,8 +68,7 @@ const PAGE_ROUTES = [
 
 const ASSET_ROUTES = [
   '/sandstorm/',
-  '/fonts/inter-400.woff2',
-  '/fonts/noto-sans-sc-400-core.woff2',
+  '/fonts/fonts.css',
   '/stellarium/vendor/stellarium-web-engine.wasm',
   '/cosmos/planets/earth-day.webp',
 ];
@@ -101,15 +100,37 @@ async function runAudit(origin, mode) {
     checks.push({ group: 'page', path: route, status: res.status });
   }
 
-  for (const route of ASSET_ROUTES) {
+  const assets = [...ASSET_ROUTES];
+  for (const route of assets) {
     const res = await fetchChecked(`${origin}${route}`);
     assert.equal(res.status, 200, `静态资产 ${route} 返回状态 ${res.status}，期望 200`);
     if (route === '/sandstorm/') {
       const html = await res.text();
-      summary.sandstormBundled = /bundle-lib\.[a-f0-9]+\.js/i.test(html) && /bundle-app\.[a-f0-9]+\.js/i.test(html);
+      const bundles = [...html.matchAll(/<script\b[^>]*\bsrc=["']((?:\.\/|\/sandstorm\/)?bundle-(lib|app)\.[a-f0-9]+\.js)["']/gi)];
+      if (mode === 'preview' || bundles.length) {
+        for (const kind of ['lib', 'app']) {
+          const src = bundles.find((match) => match[2] === kind)?.[1];
+          assert.ok(src, '缺少 bundle-' + kind + ' 脚本');
+          const url = new URL(src, res.url);
+          const script = await fetchChecked(url, { redirect: 'manual' });
+          assert.equal(script.status, 200, url.pathname + ' 加载失败');
+          assert.match(script.headers.get('content-type') ?? '', /javascript/i, url.pathname + ' 非 JavaScript');
+          assert.ok((await script.arrayBuffer()).byteLength, url.pathname + ' 为空');
+          checks.push({ group: 'asset', path: url.pathname, status: script.status });
+        }
+        summary.sandstormBundled = true;
+      }
+    } else if (route === '/fonts/fonts.css') {
+      const css = await res.text();
+      for (const stem of ['inter-400', 'noto-sans-sc-400-core']) {
+        const href = css.match(new RegExp('/fonts/' + stem + '\\.[a-f0-9]{8}\\.woff2'))?.[0];
+        assert.ok(href, '未找到哈希字体 ' + stem);
+        assets.push(href);
+      }
     } else {
       const buf = await res.arrayBuffer();
-      assert.ok(buf.byteLength > 0, `静态资产 ${route} 响应内容为空`);
+      assert.ok(buf.byteLength > 0, '静态资产为空 ' + route);
+      if (route.endsWith('.woff2')) assert.equal(Buffer.from(buf, 0, 4).toString(), 'wOF2', route);
     }
     checks.push({ group: 'asset', path: route, status: res.status });
   }

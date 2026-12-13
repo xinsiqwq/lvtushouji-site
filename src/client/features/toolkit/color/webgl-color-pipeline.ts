@@ -436,7 +436,7 @@ const vec3 LUMA_COEFF = vec3(0.2126, 0.7152, 0.0722);
 
 float srgbToLinear1(float c) {
   float v = max(0.0, c);
-  return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+  return v <= 0.04045 ? v / 12.92 : pow(max((v + 0.055) / 1.055, 0.0001), 2.4);
 }
 
 vec3 srgbToLinear(vec3 c) {
@@ -445,7 +445,7 @@ vec3 srgbToLinear(vec3 c) {
 
 float linearToSrgb1(float c) {
   float v = max(0.0, c);
-  return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+  return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(max(v, 0.0001), 1.0 / 2.4) - 0.055;
 }
 
 vec3 linearToSrgb(vec3 c) {
@@ -594,8 +594,8 @@ void main() {
     float l = clamp(lum, 0.0, 1.0);
     float wShadow = (1.0 - smoothstep(0.0, 0.55, l)) * (1.0 - l);
     float wHigh = smoothstep(0.35, 1.0, l) * l;
-    float wBlack = pow(1.0 - l, 3.0);
-    float wWhite = pow(l, 2.5);
+    float wBlack = pow(max(1.0 - l, 0.0001), 3.0);
+    float wWhite = pow(max(l, 0.0001), 2.5);
 
     float delta =
       (uShadows / 100.0) * 0.42 * wShadow +

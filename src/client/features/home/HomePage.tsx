@@ -477,14 +477,14 @@ export default function HomePage() {
         {/* Accessible & touch-friendly compact 8-planet quick dock on hero bottom-right (desktop) / subtle strip */}
         <nav
           aria-label="太阳系行星快捷入口"
-          className="absolute right-4 bottom-[66px] z-20 hidden max-w-[460px] flex-wrap justify-end gap-1.5 sm:right-7 sm:bottom-8 md:flex"
+          className="absolute right-7 bottom-16 z-20 hidden grid-cols-4 gap-1.5 md:grid lg:bottom-8 xl:flex"
         >
           {SOLAR_PLANETS.map((planet) => (
             <a
               key={planet.id}
               href={planet.portal.href}
               onClick={handleLink(planet.portal.href)}
-              className="inline-flex min-h-[28px] items-center gap-1.5 rounded-full border border-white/12 bg-[#101420]/45 px-2.5 text-[11.5px] text-white/78 no-underline backdrop-blur-md transition-colors hover:border-white/30 hover:bg-[#101420]/75 hover:text-white"
+              className="inline-flex min-h-[28px] items-center justify-center gap-1.5 rounded-full border border-white/12 bg-[#101420]/45 px-2 text-[11.5px] whitespace-nowrap text-white/78 no-underline backdrop-blur-md transition-colors hover:border-white/30 hover:bg-[#101420]/75 hover:text-white"
             >
               <span
                 aria-hidden="true"
@@ -594,7 +594,7 @@ export default function HomePage() {
                     {item.context}
                   </p>
                 </div>
-                <span className="mt-5 inline-flex items-center gap-1 text-[13.5px] font-medium text-accent">
+                <span className="mt-5 inline-flex items-center gap-1 text-[13.5px] font-medium text-accent-ink">
                   <span>{item.cta}</span>
                   <ArrowUpRight className="h-3.5 w-3.5 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5" aria-hidden="true" />
                 </span>
@@ -639,10 +639,10 @@ export default function HomePage() {
                     <span className="tabular-nums-mono text-[11.5px] text-postmark">已开放</span>
                   </div>
                   <p className="mt-2 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
-                    6 款高帧率经典街机、全站双轨英雄榜，以及 7 大模式 3D 第一人称联机战术射击「沙暴行动 v4.0」。
+                    6 款高帧率经典街机、全站双轨英雄榜，以及 10 大模式 3D 第一人称联机战术射击「沙暴行动 v5.0」。
                   </p>
                 </div>
-                <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent">
+                <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent-ink">
                   <span>进入游乐竞技场</span>
                   <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </span>
@@ -662,7 +662,7 @@ export default function HomePage() {
                     实时推算太阳系八大行星地心距、单程光行时、黄道落座、升降时刻与下次冲日/大距倒计时。
                   </p>
                 </div>
-                <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent">
+                <span className="mt-4 inline-flex items-center gap-1 text-[13px] font-medium text-accent-ink">
                   <span>翻开实时星历</span>
                   <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </span>

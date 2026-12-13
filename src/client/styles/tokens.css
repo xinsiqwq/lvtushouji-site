@@ -15,6 +15,7 @@
   --palette-cta-bg-light: #1f1f1f;
   --palette-cta-text-light: #ffffff;
   --palette-accent-light: #1a73e8;
+  --palette-accent-ink-light: #1558b0;
   --palette-postmark-light: #9a5b42;
   --palette-hairline-light: rgba(31, 31, 31, 0.08);
   --palette-hairline-strong-light: rgba(31, 31, 31, 0.14);
@@ -60,6 +61,7 @@
   --color-cta-bg: var(--palette-cta-bg-light);
   --color-cta-text: var(--palette-cta-text-light);
   --color-accent: var(--palette-accent-light);
+  --color-accent-ink: var(--palette-accent-ink-light);
   --color-postmark: var(--palette-postmark-light);
   --color-hairline: var(--palette-hairline-light);
   --color-hairline-strong: var(--palette-hairline-strong-light);
@@ -111,6 +113,7 @@
       --color-cta-bg: var(--palette-cta-bg-dark);
       --color-cta-text: var(--palette-cta-text-dark);
       --color-accent: var(--palette-accent-dark);
+      --color-accent-ink: var(--palette-accent-dark);
       --color-postmark: var(--palette-postmark-dark);
       --color-hairline: var(--palette-hairline-dark);
       --color-hairline-strong: var(--palette-hairline-strong-dark);
@@ -131,6 +134,7 @@
     --color-cta-bg: var(--palette-cta-bg-light);
     --color-cta-text: var(--palette-cta-text-light);
     --color-accent: var(--palette-accent-light);
+    --color-accent-ink: var(--palette-accent-ink-light);
     --color-postmark: var(--palette-postmark-light);
     --color-hairline: var(--palette-hairline-light);
     --color-hairline-strong: var(--palette-hairline-strong-light);
@@ -150,6 +154,7 @@
     --color-cta-bg: var(--palette-cta-bg-dark);
     --color-cta-text: var(--palette-cta-text-dark);
     --color-accent: var(--palette-accent-dark);
+    --color-accent-ink: var(--palette-accent-dark);
     --color-postmark: var(--palette-postmark-dark);
     --color-hairline: var(--palette-hairline-dark);
     --color-hairline-strong: var(--palette-hairline-strong-dark);
@@ -171,6 +176,7 @@
     --color-cta-bg: light-dark(var(--palette-cta-bg-light), var(--palette-cta-bg-dark));
     --color-cta-text: light-dark(var(--palette-cta-text-light), var(--palette-cta-text-dark));
     --color-accent: light-dark(var(--palette-accent-light), var(--palette-accent-dark));
+    --color-accent-ink: light-dark(var(--palette-accent-ink-light), var(--palette-accent-dark));
     --color-postmark: light-dark(var(--palette-postmark-light), var(--palette-postmark-dark));
     --color-hairline: light-dark(var(--palette-hairline-light), var(--palette-hairline-dark));
     --color-hairline-strong: light-dark(var(--palette-hairline-strong-light), var(--palette-hairline-strong-dark));
@@ -195,6 +201,7 @@
   --color-cta-bg: var(--palette-cta-bg-dark);
   --color-cta-text: var(--palette-cta-text-dark);
   --color-accent: var(--color-deep-space-accent);
+  --color-accent-ink: var(--color-deep-space-accent);
   --color-postmark: var(--palette-postmark-dark);
   --color-hairline: var(--color-deep-space-hairline);
   --color-hairline-strong: rgba(227, 227, 227, 0.22);

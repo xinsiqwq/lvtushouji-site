@@ -1,10 +1,8 @@
 /**
  * Pure Binary Lossless JPEG Metadata Stripper
  *
- * Removes EXIF/XMP (APP1 0xFFE1), IPTC/Photoshop (APP13 0xFFED), Picture Info (APP12 0xFFEC),
- * and Comment (COM 0xFFFE) segments while preserving JFIF (APP0 0xFFE0), ICC Color Profile
- * (APP2 0xFFE2), quantization/Huffman tables, and copying the entire SOS (0xFFDA) compressed
- * image bitstream byte-for-byte with ZERO re-encoding and ZERO generational quality loss.
+ * Copies main-image scans without re-encoding. Drops metadata between scans
+ * and anything after the main EOI, including secondary photos and motion video.
  */
 
 export interface JpegSegmentInfo {
@@ -25,14 +23,52 @@ export interface LosslessStripResult {
   preservedSegments: JpegSegmentInfo[];
   preservedIcc: boolean;
   entropyByteLength: number;
+  orientation: number;
+  trailingBytes: number;
 }
 
-const STRIP_MARKERS = new Set<number>([
-  0xe1, // APP1: EXIF / XMP / GPS
-  0xec, // APP12: Ducky / Picture Info
-  0xed, // APP13: Photoshop / IPTC
-  0xfe, // COM: Text Comment
-]);
+function hasPrefix(payload: Uint8Array, prefix: string): boolean {
+  for (let i = 0; i < prefix.length; i++) {
+    if (payload[i] !== prefix.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+// Read only the primary TIFF directory (IFD0), never a thumbnail's Orientation.
+function exifOrientation(payload: Uint8Array): number | undefined {
+  if (payload.length < 16 || !hasPrefix(payload, 'Exif\0\0')) return;
+  const tiff = new DataView(payload.buffer, payload.byteOffset + 6, payload.byteLength - 6);
+  const order = tiff.getUint16(0);
+  if (order !== 0x4949 && order !== 0x4d4d) return;
+  const little = order === 0x4949;
+  if (tiff.getUint16(2, little) !== 42) return;
+  const ifd = tiff.getUint32(4, little);
+  if (ifd < 8 || ifd + 2 > tiff.byteLength) return;
+  const count = tiff.getUint16(ifd, little);
+  for (let i = 0; i < count; i++) {
+    const entry = ifd + 2 + i * 12;
+    if (entry + 12 > tiff.byteLength) return;
+    if (tiff.getUint16(entry, little) !== 0x0112) continue;
+    if (tiff.getUint16(entry + 2, little) !== 3 || tiff.getUint32(entry + 4, little) !== 1) return;
+    const value = tiff.getUint16(entry + 8, little);
+    if (value >= 1 && value <= 8) return value;
+  }
+}
+
+function scanEnd(input: Uint8Array, start: number): number {
+  let pos = start;
+  while (pos < input.length) {
+    const markerStart = input.indexOf(0xff, pos);
+    if (markerStart < 0) break;
+    pos = markerStart + 1;
+    while (input[pos] === 0xff) pos++;
+    const marker = input[pos++];
+    // Stuffed FF and restart markers belong to the compressed scan.
+    if (marker === 0 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    return markerStart;
+  }
+  throw new Error('JPEG 缺少主图结束标记 EOI');
+}
 
 function markerLabel(markerByte: number, payload: Uint8Array): string {
   if (markerByte === 0xe0) return 'APP0 (JFIF)';
@@ -43,8 +79,7 @@ function markerLabel(markerByte: number, payload: Uint8Array): string {
     return 'APP1 (Metadata)';
   }
   if (markerByte === 0xe2) {
-    const head = new TextDecoder('latin1').decode(payload.subarray(0, 12));
-    if (head.startsWith('ICC_PROFILE')) return 'APP2 (ICC 色彩配置文件)';
+    if (hasPrefix(payload, 'ICC_PROFILE\0')) return 'APP2 (ICC 色彩配置文件)';
     return 'APP2';
   }
   if (markerByte === 0xec) return 'APP12 (Picture Info)';
@@ -74,16 +109,14 @@ export function stripJpegMetadataLossless(input: Uint8Array): LosslessStripResul
   const preservedSegments: JpegSegmentInfo[] = [];
   let preservedIcc = false;
   let entropyByteLength = 0;
+  let orientation: number | undefined;
+  let trailingBytes: number | undefined;
 
   let pos = 2;
   const len = input.length;
 
   while (pos < len) {
-    // Skip any 0xFF fill padding bytes
-    while (pos < len && input[pos] !== 0xff) {
-      pos += 1;
-    }
-    if (pos >= len - 1) break;
+    if (input[pos] !== 0xff) throw new Error('JPEG 段标记无效');
     const markerStart = pos;
     while (pos < len && input[pos] === 0xff) {
       pos += 1;
@@ -96,6 +129,8 @@ export function stripJpegMetadataLossless(input: Uint8Array): LosslessStripResul
     // EOI (0xFFD9)
     if (marker === 0xd9) {
       keptChunks.push(input.subarray(markerStart, pos));
+      entropyByteLength += pos - markerStart;
+      trailingBytes = len - pos;
       break;
     }
 
@@ -103,14 +138,6 @@ export function stripJpegMetadataLossless(input: Uint8Array): LosslessStripResul
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
       keptChunks.push(input.subarray(markerStart, pos));
       continue;
-    }
-
-    // SOS (0xFFDA): Start of Scan -> copy entire remaining entropy-coded stream byte-for-byte!
-    if (marker === 0xda) {
-      const remainder = input.subarray(markerStart);
-      keptChunks.push(remainder);
-      entropyByteLength = remainder.byteLength;
-      break;
     }
 
     if (pos + 2 > len) {
@@ -123,12 +150,26 @@ export function stripJpegMetadataLossless(input: Uint8Array): LosslessStripResul
     }
 
     const segEnd = pos + segLen;
+    if (marker === 0xda) {
+      // A progressive JPEG can have more tables and APP segments before the next SOS.
+      pos = scanEnd(input, segEnd);
+      keptChunks.push(input.subarray(markerStart, pos));
+      entropyByteLength += pos - markerStart;
+      continue;
+    }
+
     const payload = input.subarray(pos + 2, segEnd);
     const segSlice = input.subarray(markerStart, segEnd);
     const label = markerLabel(marker, payload);
     const markerHex = `0xFF${marker.toString(16).toUpperCase().padStart(2, '0')}`;
 
-    const shouldStrip = STRIP_MARKERS.has(marker);
+    if (marker === 0xe1) orientation ??= exifOrientation(payload);
+    const icc = marker === 0xe2 && hasPrefix(payload, 'ICC_PROFILE\0');
+    // Retain only thumbnail-free JFIF and color information from application segments.
+    const safeApp = icc ||
+      (marker === 0xe0 && payload.length === 14 && hasPrefix(payload, 'JFIF\0')) ||
+      (marker === 0xee && payload.length === 12 && hasPrefix(payload, 'Adobe'));
+    const shouldStrip = marker === 0xfe || (marker >= 0xe0 && marker <= 0xef && !safeApp);
     const info: JpegSegmentInfo = {
       markerHex,
       markerByte: marker,
@@ -141,9 +182,7 @@ export function stripJpegMetadataLossless(input: Uint8Array): LosslessStripResul
     if (shouldStrip) {
       removedSegments.push(info);
     } else {
-      if (marker === 0xe2 && label.includes('ICC')) {
-        preservedIcc = true;
-      }
+      if (icc) preservedIcc = true;
       preservedSegments.push(info);
       keptChunks.push(segSlice);
     }
@@ -151,6 +190,7 @@ export function stripJpegMetadataLossless(input: Uint8Array): LosslessStripResul
     pos = segEnd;
   }
 
+  if (trailingBytes === undefined) throw new Error('JPEG 缺少主图结束标记 EOI');
   let totalBytes = 0;
   for (const chunk of keptChunks) totalBytes += chunk.byteLength;
   const output = new Uint8Array(totalBytes);
@@ -169,5 +209,7 @@ export function stripJpegMetadataLossless(input: Uint8Array): LosslessStripResul
     preservedSegments,
     preservedIcc,
     entropyByteLength,
+    orientation: orientation ?? 1,
+    trailingBytes,
   };
 }

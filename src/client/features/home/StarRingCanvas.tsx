@@ -1528,8 +1528,6 @@ export default function StarRingCanvas({
     canvas.style.height = '100%';
     canvas.style.display = 'block';
     canvas.style.touchAction = 'pan-y';
-    container.innerHTML = '';
-    container.appendChild(canvas);
 
     gl.clearColor(0, 0, 0, 0);
     gl.clearDepth(1.0);
@@ -3117,6 +3115,9 @@ export default function StarRingCanvas({
     document.addEventListener('visibilitychange', onVisibilityChange);
     canvas.addEventListener('webglcontextlost', onContextLost);
 
+    // Mount only after the non-passive wheel handler and the other controls are live.
+    canvas.dataset.wheelReady = 'true';
+    container.replaceChildren(canvas);
     renderFrame();
     syncLoop();
 

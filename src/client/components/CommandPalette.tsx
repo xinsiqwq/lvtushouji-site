@@ -122,8 +122,8 @@ const STATIC_ARCADE: readonly PaletteItem[] = [
   {
     id: 'arcade-sandstorm',
     category: '游乐竞技',
-    title: '沙暴行动 · SANDSTORM v4.0',
-    subtitle: '7 大模式 3D 联机战术射击 · 5 张实战地图 · 21 款武器 × 9 款皮肤',
+    title: '沙暴行动 · SANDSTORM v5.0',
+    subtitle: '10 大模式 3D 联机战术射击 · 10 张实战地图 · 32 款武器 · 21 款涂装',
     href: '/arcade/arena',
     keywords: 'sandstorm fps shooter cs 3d 沙暴 射击 联机 竞技',
   },

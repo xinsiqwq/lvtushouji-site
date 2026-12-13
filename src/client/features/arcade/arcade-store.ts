@@ -10,7 +10,6 @@ import type {
 import { apiJson } from '../../lib/api';
 import {
   ALL_ARCADE_LEADERBOARD_GAMES,
-  ARCADE_GAMES,
   isArcadeGameId,
   isBetterArcadeScore,
 } from './arcade-catalog';
@@ -71,7 +70,7 @@ export function readLocalBests(): ArcadeLocalBests {
     if (!raw) return result;
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object') return result;
-    for (const game of ARCADE_GAMES) {
+    for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
       const value = (parsed as Record<string, unknown>)[game.id];
       if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
         result[game.id] = Math.round(value);
@@ -87,7 +86,7 @@ function writeLocalBests(bests: ArcadeLocalBests): void {
   if (typeof window === 'undefined') return;
   try {
     const serializable: ArcadeLocalBests = {};
-    for (const game of ARCADE_GAMES) {
+    for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
       const val = bests[game.id];
       if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
         serializable[game.id] = Math.round(val);

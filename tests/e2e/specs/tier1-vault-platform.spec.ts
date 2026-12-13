@@ -1019,7 +1019,7 @@ test.describe('Tier 1 — F5.1 Cloud-Native Stack & Lazy Chunks', () => {
     expect(setupRes.status).toBe(403);
     expect(setupRes.headers.get('x-content-type-options')).toBe('nosniff');
     expect(setupRes.headers.get('x-frame-options')).toBe('SAMEORIGIN');
-    expect(setupRes.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
+    expect(setupRes.headers.get('referrer-policy')).toBe('no-referrer');
     expect((setupRes.headers.get('cache-control') || '').toLowerCase()).toContain('no-store');
     const setupCsp = setupRes.headers.get('content-security-policy') || '';
     expect(setupCsp).toContain("default-src 'self'");
@@ -1056,7 +1056,11 @@ test.describe('Tier 1 — F5.1 Cloud-Native Stack & Lazy Chunks', () => {
 
   test('T1-F5.1-04 static /fonts/*.woff2 served with immutable long-cache headers', async () => {
     const client = createApiClient();
-    const fontRes = await client.request<Buffer>('/fonts/inter-400.woff2', {
+    const cssRes = await client.request<string>('/fonts/fonts.css', { responseType: 'text' });
+    expect(cssRes.status).toBe(200);
+    const fontPath = cssRes.text.match(/\/fonts\/inter-400\.[a-f0-9]{8}\.woff2/)?.[0];
+    expect(fontPath).toBeDefined();
+    const fontRes = await client.request<Buffer>(fontPath!, {
       method: 'GET',
       responseType: 'buffer',
     });
