@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Award,
+  Check,
   CheckCircle2,
   Download,
+  Globe,
   History,
   Lock,
   LogIn,
@@ -205,6 +207,10 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
+  const [pinningTarget, setPinningTarget] = useState<string | null>(null);
+  const [pinnedTarget, setPinnedTarget] = useState<string | null>(null);
+  const [pinFeedback, setPinFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
   useEffect(() => {
     setGuestCareer(readLocalCareer());
   }, [user, sandstormProfile]);
@@ -348,6 +354,62 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
     setConfirmReset(false);
   };
 
+  const handlePinToUniverse = useCallback(
+    async (custom?: { targetId: string; label: string; note: string }) => {
+      if (!user || pinningTarget) return;
+      const safeUserId = user.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) || 'player';
+      const targetId = custom?.targetId ?? `sandstorm_honor_${safeUserId}`;
+      const rankLabel = sandstormProfile?.rank?.rank?.name ?? '战术新兵';
+      const label = (custom?.label ?? `沙暴行动 · ${rankLabel}`).slice(0, 80);
+      const summaryParts = [
+        `联机天梯 ${sandstormProfile?.onlineRating ?? 1000}`,
+        `勋章 ${sandstormProfile?.medals?.length ?? 0}/${SANDSTORM_MEDALS.length}`,
+      ];
+      if (sandstormProfile?.parkourBestMs && sandstormProfile.parkourBestMs > 0) {
+        summaryParts.push(`跑酷最佳 ${formatParkourTime(sandstormProfile.parkourBestMs)}`);
+      }
+      const note = (custom?.note ?? summaryParts.join(' · ')).slice(0, 300);
+
+      // Deterministic pleasant coordinate on the planet globe based on targetId
+      let hash = 0;
+      for (let i = 0; i < targetId.length; i += 1) {
+        hash = (hash * 31 + targetId.charCodeAt(i)) | 0;
+      }
+      const planetLat = ((Math.abs(hash) % 100) - 50) * 1.1;
+      const planetLon = ((Math.abs(hash * 7) % 320) - 160);
+
+      setPinningTarget(targetId);
+      setPinFeedback(null);
+      try {
+        await apiJson('/api/universe/me/exhibits', {
+          method: 'POST',
+          json: {
+            sourceKind: 'arcade_honor',
+            targetId,
+            label,
+            note,
+            planetLat: Math.max(-75, Math.min(75, Math.round(planetLat * 10) / 10)),
+            planetLon: Math.max(-175, Math.min(175, Math.round(planetLon * 10) / 10)),
+            visibility: 'private',
+          },
+        });
+        setPinnedTarget(targetId);
+        setPinFeedback({
+          kind: 'ok',
+          text: `已将「${label}」收进你的私人星球（默认私密，可在星球编辑抽屉调整可见范围）。`,
+        });
+      } catch (err) {
+        setPinFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : '收进我的星球失败，请稍后重试',
+        });
+      } finally {
+        setPinningTarget(null);
+      }
+    },
+    [pinningTarget, sandstormProfile, user],
+  );
+
   const kd = effectiveCareer
     ? (effectiveCareer.kills / Math.max(1, effectiveCareer.deaths)).toFixed(2)
     : '—';
@@ -396,6 +458,21 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {user && (
+            <button
+              type="button"
+              disabled={pinningTarget !== null}
+              onClick={() => void handlePinToUniverse()}
+              className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-accent/40 bg-paper px-2.5 text-[11.5px] font-medium text-accent hover:bg-surface-hover disabled:opacity-50"
+            >
+              {pinnedTarget?.startsWith('sandstorm_honor_') ? (
+                <Check className="h-3 w-3" aria-hidden="true" />
+              ) : (
+                <Globe className="h-3 w-3" aria-hidden="true" />
+              )}
+              <span>{pinningTarget?.startsWith('sandstorm_honor_') ? '收藏中…' : '收进我的星球'}</span>
+            </button>
+          )}
           {user && sandstormProfile && (
             <button
               type="button"
@@ -438,6 +515,29 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
           )}
         </div>
       </div>
+
+      {/* Universe pin feedback */}
+      {pinFeedback && (
+        <div
+          role={pinFeedback.kind === 'err' ? 'alert' : 'status'}
+          className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[12px] border px-3 py-2 text-[12px] ${
+            pinFeedback.kind === 'err'
+              ? 'border-postmark/35 bg-paper text-postmark'
+              : 'border-accent/35 bg-paper text-ink'
+          }`}
+        >
+          <span>{pinFeedback.text}</span>
+          {pinFeedback.kind === 'ok' && (
+            <button
+              type="button"
+              onClick={() => navigate('/universe')}
+              className="shrink-0 font-medium text-accent hover:underline"
+            >
+              前往我的星球 →
+            </button>
+          )}
+        </div>
+      )}
 
       {/* ARIA Tabs */}
       <div
@@ -665,20 +765,35 @@ export function SandstormHonorWall({ matches }: { matches: ArenaMatchRecord[] })
                 <Sparkles className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
                 <span>荣耀铭印：</span>
               </span>
-              {earnedHonors.map((honor) => (
-                <span
-                  key={honor.id}
-                  title={honor.description}
-                  className="inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
-                  style={{
-                    color: honor.color,
-                    borderColor: `${honor.color}55`,
-                    backgroundColor: `${honor.color}14`,
-                  }}
-                >
-                  {honor.name}
-                </span>
-              ))}
+              {earnedHonors.map((honor) => {
+                const honorTargetId = `honor_${honor.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 80);
+                return (
+                  <button
+                    key={honor.id}
+                    type="button"
+                    disabled={pinningTarget !== null}
+                    onClick={() =>
+                      void handlePinToUniverse({
+                        targetId: honorTargetId,
+                        label: `沙暴铭印 · ${honor.name}`,
+                        note: honor.description,
+                      })
+                    }
+                    title={`${honor.description}（点击收进我的星球）`}
+                    className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-85 disabled:opacity-50"
+                    style={{
+                      color: honor.color,
+                      borderColor: `${honor.color}55`,
+                      backgroundColor: `${honor.color}14`,
+                    }}
+                  >
+                    <span>{honor.name}</span>
+                    {pinnedTarget === honorTargetId && (
+                      <Check className="h-3 w-3" aria-hidden="true" />
+                    )}
+                  </button>
+                );
+              })}
             </div>
           )}
 

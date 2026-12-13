@@ -35,6 +35,7 @@ const OpsAdminPanel = lazy(() =>
 const ProjectsAdminPanel = lazy(() =>
   import('./ProjectsAdminPanel').then((m) => ({ default: m.ProjectsAdminPanel })),
 );
+const SelectionAdminPanel = lazy(() => import('./SelectionAdminPanel'));
 const UsersAdminPanel = lazy(() =>
   import('./UsersAdminPanel').then((m) => ({ default: m.UsersAdminPanel })),
 );
@@ -44,6 +45,7 @@ const VaultAdminPanel = lazy(() =>
 
 type AdminTab =
   | 'atlas'
+  | 'selection'
   | 'vault'
   | 'projects'
   | 'cloudflare'
@@ -53,6 +55,7 @@ type AdminTab =
   | 'arcade';
 const VALID_TABS: readonly AdminTab[] = [
   'atlas',
+  'selection',
   'vault',
   'projects',
   'cloudflare',
@@ -907,6 +910,7 @@ export default function AdminPage() {
           {(
             [
               { id: 'atlas', label: '旅图整理' },
+              { id: 'selection', label: '选片相册' },
               { id: 'vault', label: '文件密匣' },
               { id: 'projects', label: '展柜与首页' },
               { id: 'cloudflare', label: 'Cloudflare 状态' },
@@ -967,6 +971,13 @@ export default function AdminPage() {
                   onStatus={setStatusMsg}
                   onError={setErrorMsg}
                   onDirtyChange={setEditorDirty}
+                />
+              )}
+              {activeTab === 'selection' && (
+                <SelectionAdminPanel
+                  media={snapshot.library.media}
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
                 />
               )}
               {activeTab === 'vault' && (
