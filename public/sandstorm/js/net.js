@@ -24,6 +24,31 @@ const NET_BINARY_META_MAX = 65000;
 const NET_SELF_LOCAL = /^(step_|jump$|land$|slidemove$|magout$|magin$|armor_break$)/;
 const NET_WS_PING_MS = 15_000;   // DO Hibernation 零计费保活心跳间隔
 const NET_MAX_RECONNECT = 3;
+const NET_FX_MAX_ARGS = 12;
+const NET_ALLOWED_FX = new Set([
+  'light',
+  'impact',
+  'knifeImpact',
+  'knifeBlood',
+  'blood',
+  'bloodPool',
+  'headshotSpark',
+  'tracer',
+  'shell',
+  'muzzle',
+  'slideDust',
+  'landDust',
+  'explosion',
+  'shatter',
+  'jumpPadBoost',
+  'energyPulse',
+  'iwannaDeath',
+  'flashPop',
+  'smoke',
+  'fire',
+  'steamPuff',
+  'zeusArc',
+]);
 
 const FALLBACK_ICE_SERVERS = [
   {
@@ -76,7 +101,7 @@ const nv = (v) => [r3(v.x), r3(v.y), r3(v.z)];
 const vn = (a, out = new THREE.Vector3()) => out.set(a[0], a[1], a[2]);
 // Effects 调用参数的序列化：Vector3 → {V:[x,y,z]}
 const fxEnc = (x) => (x && x.isVector3 ? { V: nv(x) } : x);
-const fxDec = (x) => (x && x.V ? vn(x.V) : x);
+const fxDec = (x) => (x && typeof x === 'object' && Array.isArray(x.V) && x.V.length >= 3 ? vn(x.V) : x);
 
 const _binEnc = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 const _binDec = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
@@ -2331,7 +2356,19 @@ class NetClient {
         g.playAt(ev.n, vn(ev.p), ev.o);
         break;
       }
-      case 'fx': if (Effects[ev.f]) Effects[ev.f](...ev.a.map(fxDec)); break;
+      case 'fx': {
+        if (
+          typeof ev.f === 'string' &&
+          NET_ALLOWED_FX.has(ev.f) &&
+          Array.isArray(ev.a) &&
+          ev.a.length <= NET_FX_MAX_ARGS &&
+          typeof Effects !== 'undefined' &&
+          typeof Effects[ev.f] === 'function'
+        ) {
+          Effects[ev.f](...ev.a.map(fxDec));
+        }
+        break;
+      }
       case 'dmg': {
         const k = A(ev.k), v = A(ev.v);
         if (v && (this.isSpectator || v !== P) && ev.g !== 'fall') {
@@ -2721,6 +2758,7 @@ const CALLSIGN_KEY = 'lvtushouji:arcade-callsign:v1';
 const NAME_KEY = 'sandstorm_fps_netname';
 const REGION_KEY = 'sandstorm_fps_region_v1';
 const PUBLIC_POLL_MS = 10_000;
+const PUBLIC_POLL_BACKOFF_MS = [10_000, 20_000, 45_000];
 const NET_RECONNECT_GRACE_MS = 8500;
 const VALID_LOBBY_MODES = ['comp', 'wingman', 'tdm', 'ffa', 'armsrace', 'retake', 'zombie', 'parkour', 'knife_arena'];
 const VALID_LOBBY_MUTATORS = ['pistol', 'sniper', 'scout', 'hsonly', 'nadefest', 'vampire', 'bighead', 'randomgun'];
@@ -2804,7 +2842,7 @@ async function copyText(text) {
 
 const Lobby = {
   conn: null, role: null, roomCode: null, players: [], spectators: [], gracePeers: new Map(),
-  publicRooms: [], publicLoading: false, publicTimer: null, lastTeams: {},
+  publicRooms: [], publicLoading: false, publicTimer: null, publicPollStep: 0, publicPollActive: false, _lastPublicSig: null, lastTeams: {},
   region: 'apac',
   opts: {
     mode: 'comp',
@@ -2844,18 +2882,53 @@ const Lobby = {
       Engine.quitToMenu(true);
     }
   },
+  publicRoomsSignature(rooms) {
+    if (!Array.isArray(rooms)) return '[]';
+    return JSON.stringify(rooms.map((r) => [
+      r && r.code ? String(r.code) : '',
+      r && r.map ? String(r.map) : '',
+      r && r.mode ? String(r.mode) : '',
+      Number(r && r.humanCount) || 0,
+      Number(r && r.maxHumans) || 0,
+      !!(r && r.inGame),
+      Number(r && r.scoreCT) || 0,
+      Number(r && r.scoreT) || 0,
+      r && (r.hostName || r.name) ? String(r.hostName || r.name) : '',
+    ]));
+  },
+  publicPollDelayMs() {
+    const idx = Math.max(0, Math.min(PUBLIC_POLL_BACKOFF_MS.length - 1, this.publicPollStep | 0));
+    return PUBLIC_POLL_BACKOFF_MS[idx] || PUBLIC_POLL_MS;
+  },
+  schedulePublicPoll() {
+    if (this.publicTimer) {
+      clearTimeout(this.publicTimer);
+      this.publicTimer = null;
+    }
+    const lobbyEl = $('lobby');
+    if (!this.publicPollActive || this.conn || !lobbyEl || lobbyEl.classList.contains('hidden') || document.hidden) {
+      return;
+    }
+    const delay = this.publicPollDelayMs();
+    this.publicTimer = setTimeout(() => {
+      this.publicTimer = null;
+      const el = $('lobby');
+      if (!this.publicPollActive || this.conn || !el || el.classList.contains('hidden') || document.hidden) return;
+      this.refreshPublicRooms({ auto: true });
+    }, delay);
+  },
   startPublicPoll() {
     this.stopPublicPoll();
-    if (this.conn || $('lobby').classList.contains('hidden') || document.hidden) return;
-    this.publicTimer = setInterval(() => {
-      if (!this.conn && !$('lobby').classList.contains('hidden') && !document.hidden) {
-        this.refreshPublicRooms();
-      }
-    }, PUBLIC_POLL_MS);
+    const lobbyEl = $('lobby');
+    if (this.conn || !lobbyEl || lobbyEl.classList.contains('hidden') || document.hidden) return;
+    this.publicPollActive = true;
+    this.publicPollStep = 0;
+    this.schedulePublicPoll();
   },
   stopPublicPoll() {
+    this.publicPollActive = false;
     if (this.publicTimer) {
-      clearInterval(this.publicTimer);
+      clearTimeout(this.publicTimer);
       this.publicTimer = null;
     }
   },
@@ -2907,7 +2980,7 @@ const Lobby = {
     $('lbBack').addEventListener('click', () => this.close());
     $('lbHost').addEventListener('click', () => this.createRoom());
     $('lbJoin').addEventListener('click', () => this.joinRoom($('lbCode').value));
-    $('lbRefresh').addEventListener('click', () => this.refreshPublicRooms());
+    $('lbRefresh').addEventListener('click', () => this.refreshPublicRooms({ manual: true }));
     $('lbCopyCode').addEventListener('click', () => this.copyRoomCode());
     $('lbCopyLink').addEventListener('click', () => this.copyInviteLink());
     $('lbLeave').addEventListener('click', () => this.disconnect());
@@ -3107,7 +3180,11 @@ const Lobby = {
     return n;
   },
 
-  async refreshPublicRooms() {
+  async refreshPublicRooms(opts = {}) {
+    const isAutoPoll = !!(opts && opts.auto);
+    if (!isAutoPoll) {
+      this.publicPollStep = 0;
+    }
     if (this.publicLoading) return;
     this.publicLoading = true;
     this.renderPublicRooms();
@@ -3115,12 +3192,25 @@ const Lobby = {
       const res = await fetch('/api/arena/rooms', { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
-      this.publicRooms = Array.isArray(data && data.rooms) ? data.rooms : [];
+      const nextRooms = Array.isArray(data && data.rooms) ? data.rooms : [];
+      const nextSig = this.publicRoomsSignature(nextRooms);
+      const changed = this._lastPublicSig !== null && nextSig !== this._lastPublicSig;
+      this._lastPublicSig = nextSig;
+      this.publicRooms = nextRooms;
+      if (!isAutoPoll || changed) {
+        this.publicPollStep = 0;
+      } else {
+        this.publicPollStep = Math.min(PUBLIC_POLL_BACKOFF_MS.length - 1, (this.publicPollStep | 0) + 1);
+      }
     } catch (e) {
       this.publicRooms = [];
+      this.publicPollStep = Math.min(PUBLIC_POLL_BACKOFF_MS.length - 1, (this.publicPollStep | 0) + 1);
     } finally {
       this.publicLoading = false;
       this.renderPublicRooms();
+      if (this.publicPollActive) {
+        this.schedulePublicPoll();
+      }
     }
   },
 
@@ -3953,7 +4043,7 @@ const Lobby = {
     };
     const verOf = (p) => (p.verified || p.userId) ? '<span class="lp-ver" title="已认证账号">✓</span>' : '';
     const col = (team) => this.players.filter((p) => p.team === team).map((p) =>
-      `<div class="lp${!spec && p.pid === myPid ? ' me' : ''}">${p.host ? '<i>房主</i>' : ''}${verOf(p)}${esc(p.name)}${rankOf(p)}${badgeOf(p)}${(!spec && (host || p.pid === myPid)) ? `<span class="sw" data-pid="${p.pid}" data-team="${team === 'CT' ? 'T' : 'CT'}">换到 ${team === 'CT' ? 'T' : 'CT'}</span>` : ''}</div>`).join('') || '<div class="lp empty">（空位由 AI 补齐）</div>';
+      `<div class="lp${!spec && p.pid === myPid ? ' me' : ''}">${p.host ? '<i>房主</i>' : ''}${verOf(p)}${esc(p.name)}${rankOf(p)}${badgeOf(p)}${(!spec && (host || p.pid === myPid)) ? `<span class="sw" data-pid="${Number(p.pid) || 0}" data-team="${team === 'CT' ? 'T' : 'CT'}">换到 ${team === 'CT' ? 'T' : 'CT'}</span>` : ''}</div>`).join('') || '<div class="lp empty">（空位由 AI 补齐）</div>';
     const specBadgeHtml = this.spectators.length
       ? `<div style="grid-column:1/-1;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 10px;border-radius:6px;background:rgba(255,255,255,.04);font-size:12px;color:#b8c7d9"><span class="lp-net turn">观战席 ${this.spectators.length}</span><span>${this.spectators.map((s) => esc(s.name || '观战者')).join(' · ')}</span></div>`
       : '';
@@ -3982,4 +4072,7 @@ const Lobby = {
     }
   },
 };
-function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function esc(s) {
+  if (typeof escHtml === 'function') return escHtml(s);
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}

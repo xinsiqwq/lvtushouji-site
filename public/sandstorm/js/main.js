@@ -67,7 +67,7 @@ const FinalShader = {
         vec3 acc = vec3(0.0);
         for (int i = 0; i < 10; i++) {
           float k = float(i) / 9.0;
-          acc += texture2D(tDiffuse, uv - d * blur * k * 0.08).rgb;
+          acc += sanitizeHDR(texture2D(tDiffuse, uv - d * blur * k * 0.08).rgb);
         }
         col = tonemapSRGB(acc * 0.1);
       } else {
@@ -827,9 +827,26 @@ const Engine = {
     const size = r.getDrawingBufferSize(new THREE.Vector2());
     size.x = Math.max(1, size.x); size.y = Math.max(1, size.y);
 
+    if (this.resolvePass) {
+      if (this.resolvePass.material) this.resolvePass.material.dispose();
+      // 保留 EffectComposer 共享 FullScreenQuad 几何体不被销毁，同时释放 resolvePass 材质与 fsQuad 引用
+      if (this.resolvePass.fsQuad) {
+        this.resolvePass.fsQuad.material = null;
+        this.resolvePass.fsQuad = null;
+      }
+      this.resolvePass = null;
+    }
     if (this.bloom && this.bloom.dispose) { this.bloom.dispose(); this.bloom = null; }
-    if (this.final) { if (this.final.material) this.final.material.dispose(); this.final = null; }
-    if (this.fxaa) { if (this.fxaa.material) this.fxaa.material.dispose(); this.fxaa = null; }
+    if (this.final) {
+      if (this.final.material) this.final.material.dispose();
+      if (this.final.fsQuad) { this.final.fsQuad.material = null; this.final.fsQuad = null; }
+      this.final = null;
+    }
+    if (this.fxaa) {
+      if (this.fxaa.material) this.fxaa.material.dispose();
+      if (this.fxaa.fsQuad) { this.fxaa.fsQuad.material = null; this.fxaa.fsQuad = null; }
+      this.fxaa = null;
+    }
     if (this.composer) {
       // 保留 EffectComposer 共享 FullScreenQuad 几何体不被销毁，同时完整释放 rt1/rt2 与 copyPass.material
       if (this.composer.copyPass && this.composer.copyPass.fsQuad) {
@@ -889,7 +906,10 @@ const Engine = {
     if (needMsaaBloomResolve && THREE.CopyShader) {
       const resolvePass = new THREE.ShaderPass(THREE.CopyShader);
       resolvePass.needsSwap = true;
+      this.resolvePass = resolvePass;
       comp.addPass(resolvePass);
+    } else {
+      this.resolvePass = null;
     }
     if (Q.bloom) {
       // 真 HDR HalfFloat Bloom（阈值 1.38 + 平滑过渡 0.22）：保持日光雪地/砂岩锐利不泛白，突出自发光灯具/枪口焰/曳光/火花/霓虹

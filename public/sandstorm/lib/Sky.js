@@ -93,7 +93,7 @@
 
 		float sunIntensity( float zenithAngleCos ) {
 			zenithAngleCos = clamp( zenithAngleCos, -1.0, 1.0 );
-			return EE * max( 0.0, 1.0 - pow( e, -( ( cutoffAngle - acos( zenithAngleCos ) ) / steepness ) ) );
+			return EE * max( 0.0, 1.0 - exp( -( ( cutoffAngle - acos( zenithAngleCos ) ) / steepness ) ) );
 		}
 
 		vec3 totalMie( float T ) {
@@ -156,12 +156,12 @@
 		const float ONE_OVER_FOURPI = 0.07957747154594767;
 
 		float rayleighPhase( float cosTheta ) {
-			return THREE_OVER_SIXTEENPI * ( 1.0 + pow( cosTheta, 2.0 ) );
+			return THREE_OVER_SIXTEENPI * ( 1.0 + cosTheta * cosTheta );
 		}
 
 		float hgPhase( float cosTheta, float g ) {
-			float g2 = pow( g, 2.0 );
-			float inverse = 1.0 / pow( 1.0 - 2.0 * g * cosTheta + g2, 1.5 );
+			float g2 = g * g;
+			float inverse = 1.0 / pow( max( 1.0 - 2.0 * g * cosTheta + g2, 0.0001 ), 1.5 );
 			return ONE_OVER_FOURPI * ( ( 1.0 - g2 ) * inverse );
 		}
 
@@ -171,8 +171,8 @@
 
 			// optical length
 			// cutoff angle at 90 to avoid singularity in next formula.
-			float zenithAngle = acos( max( 0.0, dot( up, direction ) ) );
-			float inverse = 1.0 / ( cos( zenithAngle ) + 0.15 * pow( 93.885 - ( ( zenithAngle * 180.0 ) / pi ), -1.253 ) );
+			float zenithAngle = acos( clamp( dot( up, direction ), 0.0, 1.0 ) );
+			float inverse = 1.0 / ( cos( zenithAngle ) + 0.15 * pow( max( 93.885 - ( ( zenithAngle * 180.0 ) / pi ), 0.0001 ), -1.253 ) );
 			float sR = rayleighZenithLength * inverse;
 			float sM = mieZenithLength * inverse;
 
@@ -188,11 +188,14 @@
 			float mPhase = hgPhase( cosTheta, mieDirectionalG );
 			vec3 betaMTheta = vBetaM * mPhase;
 
-			vec3 Lin = pow( vSunE * ( ( betaRTheta + betaMTheta ) / ( vBetaR + vBetaM ) ) * ( 1.0 - Fex ), vec3( 1.5 ) );
-			Lin *= mix( vec3( 1.0 ), pow( vSunE * ( ( betaRTheta + betaMTheta ) / ( vBetaR + vBetaM ) ) * Fex, vec3( 1.0 / 2.0 ) ), clamp( pow( 1.0 - dot( up, vSunDirection ), 5.0 ), 0.0, 1.0 ) );
+			vec3 betaSum = max( vBetaR + vBetaM, vec3( 0.000001 ) );
+			vec3 scatter = vSunE * ( ( betaRTheta + betaMTheta ) / betaSum );
+			vec3 Lin = pow( max( scatter * ( 1.0 - Fex ), vec3( 0.0001 ) ), vec3( 1.5 ) );
+			float sunZenithFade = clamp( pow( max( 1.0 - dot( up, vSunDirection ), 0.0001 ), 5.0 ), 0.0, 1.0 );
+			Lin *= mix( vec3( 1.0 ), pow( max( scatter * Fex, vec3( 0.0001 ) ), vec3( 1.0 / 2.0 ) ), sunZenithFade );
 
 			// nightsky
-			float theta = acos( direction.y ); // elevation --> y-axis, [-pi/2, pi/2]
+			float theta = acos( clamp( direction.y, -1.0, 1.0 ) ); // elevation --> y-axis, [-pi/2, pi/2]
 			float phi = atan( direction.z, direction.x ); // azimuth --> x-axis [-pi/2, pi/2]
 			vec2 uv = vec2( phi, theta ) / vec2( 2.0 * pi, pi ) + vec2( 0.5, 0.0 );
 			vec3 L0 = vec3( 0.1 ) * Fex;
@@ -203,7 +206,7 @@
 
 			vec3 texColor = ( Lin + L0 ) * 0.04 + vec3( 0.0, 0.0003, 0.00075 );
 
-			vec3 retColor = pow( texColor, vec3( 1.0 / ( 1.2 + ( 1.2 * vSunfade ) ) ) );
+			vec3 retColor = pow( max( texColor, vec3( 0.0001 ) ), vec3( 1.0 / ( 1.2 + ( 1.2 * vSunfade ) ) ) );
 
 			gl_FragColor = vec4( retColor, 1.0 );
 

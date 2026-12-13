@@ -9,6 +9,8 @@
 // ======================================================================
 const Optics = (() => {
   const RETICLE_MATS = [];
+  const RETICLE_MAT_CACHE = new Map();
+  const MAX_RETICLE_MATS = 16;
   let _glassMat = null;
   let _innerTubeMat = null;
   let _opticBodyMat = null;
@@ -352,6 +354,11 @@ const Optics = (() => {
   // 视差准直自发光分划 Shader 工厂（严格裁剪在孔径 r<=0.92 内 + CS2 速度动态模糊 uBlur）
   // mode: 0=AUG 1.5x Swarovski, 1=SG553 2.5x ACOG Chevron+BDC, 2=Holo EOTech 65-MOA Ring+1-MOA Dot
   function createReticleMaterial(mode, colorHex, accentHex, blurScale = 0.8) {
+    const cacheKey = `${mode}|${colorHex || 0}|${accentHex || 0}|${blurScale}`;
+    const existing = RETICLE_MAT_CACHE.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: _opticTime },
@@ -487,8 +494,42 @@ const Optics = (() => {
     mat.userData.isOpticReticle = true;
     mat.userData.opticMode = mode;
     mat.userData.blurScale = blurScale;
+    mat.userData.reticleCacheKey = cacheKey;
+    if (typeof mat.addEventListener === 'function') {
+      mat.addEventListener('dispose', () => {
+        if (RETICLE_MAT_CACHE.get(cacheKey) === mat) {
+          RETICLE_MAT_CACHE.delete(cacheKey);
+        }
+        const idx = RETICLE_MATS.indexOf(mat);
+        if (idx !== -1) RETICLE_MATS.splice(idx, 1);
+      });
+    }
+    while (RETICLE_MATS.length >= MAX_RETICLE_MATS) {
+      const oldest = RETICLE_MATS.shift();
+      if (oldest) {
+        const oldKey = oldest.userData && oldest.userData.reticleCacheKey;
+        if (oldKey && RETICLE_MAT_CACHE.get(oldKey) === oldest) {
+          RETICLE_MAT_CACHE.delete(oldKey);
+        }
+        if (typeof oldest.dispose === 'function') oldest.dispose();
+      }
+    }
+    RETICLE_MAT_CACHE.set(cacheKey, mat);
     RETICLE_MATS.push(mat);
     return mat;
+  }
+
+  function disposeReticleMaterials() {
+    const mats = RETICLE_MATS.splice(0, RETICLE_MATS.length);
+    RETICLE_MAT_CACHE.clear();
+    for (let i = 0; i < mats.length; i++) {
+      const m = mats[i];
+      if (m && typeof m.dispose === 'function') m.dispose();
+    }
+  }
+
+  function getReticleMaterialCount() {
+    return RETICLE_MATS.length;
   }
 
   function makeBox(w, h, d, mat, x, y, z, rx = 0, ry = 0, rz = 0) {
@@ -876,5 +917,7 @@ const Optics = (() => {
     updateOptics,
     getRuntimeState,
     getVignetteParams,
+    disposeReticleMaterials,
+    getReticleMaterialCount,
   };
 })();

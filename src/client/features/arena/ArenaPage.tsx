@@ -206,10 +206,16 @@ export default function ArenaPage() {
     );
   }, [loading, user, isAdmin, sandstormProfile, csrfToken]);
 
+  const pushAuthStateToIframeRef = useRef(pushAuthStateToIframe);
+
+  useEffect(() => {
+    pushAuthStateToIframeRef.current = pushAuthStateToIframe;
+  }, [pushAuthStateToIframe]);
+
   const handleIframeLoad = useCallback(() => {
-    pushAuthStateToIframe();
+    pushAuthStateToIframeRef.current();
     broadcastFullscreenState();
-  }, [broadcastFullscreenState, pushAuthStateToIframe]);
+  }, [broadcastFullscreenState]);
 
   useEffect(() => {
     pushAuthStateToIframe();
@@ -314,12 +320,13 @@ export default function ArenaPage() {
 
     const handleMessage = (event: MessageEvent<unknown>) => {
       if (event.origin !== window.location.origin) return;
+      if (!iframeRef.current?.contentWindow || event.source !== iframeRef.current?.contentWindow) return;
       if (!event.data || typeof event.data !== 'object') return;
 
       const payload = event.data as SandstormMessage;
 
       if (payload.type === 'sandstorm:request-auth-state') {
-        pushAuthStateToIframe();
+        pushAuthStateToIframeRef.current();
         broadcastFullscreenState();
         return;
       }
@@ -434,6 +441,11 @@ export default function ArenaPage() {
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
       document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
       window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [broadcastFullscreenState, navigate, openAuthDialog, setSandstormProfile]);
+
+  useEffect(() => {
+    return () => {
       kbLockWantedRef.current = false;
       kbLockedRef.current = false;
       const kb = (navigator as KeyboardLockNavigator).keyboard;
@@ -443,19 +455,26 @@ export default function ArenaPage() {
         // ignore
       }
       const doc = document as FullscreenDocument;
+      const activeFsEl = doc.fullscreenElement || doc.webkitFullscreenElement;
       if (
-        doc.fullscreenElement &&
-        (doc.fullscreenElement === containerRef.current ||
-          doc.fullscreenElement === iframeRef.current)
+        activeFsEl &&
+        (activeFsEl === containerRef.current || activeFsEl === iframeRef.current)
       ) {
         try {
-          void doc.exitFullscreen?.().catch(() => {});
+          if (doc.fullscreenElement && typeof doc.exitFullscreen === 'function') {
+            void doc.exitFullscreen().catch(() => {});
+          } else if (
+            doc.webkitFullscreenElement &&
+            typeof doc.webkitExitFullscreen === 'function'
+          ) {
+            void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+          }
         } catch {
           // ignore
         }
       }
     };
-  }, [broadcastFullscreenState, navigate, openAuthDialog, pushAuthStateToIframe, setSandstormProfile]);
+  }, []);
 
   useEffect(() => {
     const nextCode = extractRoomCodeFromSearch(search);

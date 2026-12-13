@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { applyTurnstileCspToHeaders } from '../../vite.config';
 
 const SANDSTORM_DIR = path.resolve(process.cwd(), 'public', 'sandstorm');
 
@@ -1712,30 +1713,56 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
   });
 
   it('enforces AGENTS.md anti-flicker invariants: zero unsafe GLSL pow() NaN bombs, Bloom NaN firewall, and zero coplanar parkour floors/walls', () => {
-    // 1. Static GLSL shader audit across public/sandstorm/js/*.js: forbid pow() patterns that produce NaN on D3D11/WebGL2
+    // 1. Static GLSL shader audit across public/sandstorm/js/*.js and public/sandstorm/lib/{Sky,FXAAShader,LuminosityHighPassShader,UnrealBloomPass}.js
     const jsDir = path.join(SANDSTORM_DIR, 'js');
+    const libDir = path.join(SANDSTORM_DIR, 'lib');
     const jsFiles = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
+    const libShaderFiles = ['Sky.js', 'FXAAShader.js', 'LuminosityHighPassShader.js', 'UnrealBloomPass.js'];
     const unsafePowPatterns: Array<{ name: string; re: RegExp }> = [
-      { name: 'pow(1.0 - max(dot(...), 0.0), ...)', re: /\bpow\s*\(\s*1\.0\s*-\s*max\s*\(\s*dot\s*\(/g },
-      { name: 'pow(max(0.0, ...), ...)', re: /\bpow\s*\(\s*max\s*\(\s*0\.0\s*,/g },
-      { name: 'pow(c, vec3(1.0 / 2.4)) without positive floor', re: /\bpow\s*\(\s*c\s*,\s*vec3\s*\(\s*1\.0\s*\/\s*2\.4\s*\)\s*\)/g },
+      { name: 'pow(1.0 - max(dot(...), 0.0), ...)', re: /\bpow\s*\(\s*1\.0\s*-\s*max\s*\(\s*dot\s*\(/ },
+      { name: 'pow(1.0 - dot(...), ...)', re: /\bpow\s*\(\s*1\.0\s*-\s*dot\s*\(/ },
+      { name: 'pow(max(0.0, ...), ...)', re: /\bpow\s*\(\s*max\s*\(\s*0\.0\s*,/ },
+      { name: 'pow(c, vec3(1.0 / 2.4)) without positive floor', re: /\bpow\s*\(\s*c\s*,\s*vec3\s*\(\s*1\.0\s*\/\s*2\.4\s*\)\s*\)/ },
+      { name: 'pow(dist, ...) without positive floor', re: /\bpow\s*\(\s*dist\s*,/ },
+      { name: 'pow(texColor, ...) without positive floor', re: /\bpow\s*\(\s*texColor\s*,/ },
     ];
     const violations: string[] = [];
     for (const file of jsFiles) {
       const src = fs.readFileSync(path.join(jsDir, file), 'utf8');
       for (const pat of unsafePowPatterns) {
         if (pat.re.test(src)) {
-          violations.push(`${file}: ${pat.name}`);
+          violations.push(`js/${file}: ${pat.name}`);
+        }
+      }
+    }
+    for (const file of libShaderFiles) {
+      const src = fs.readFileSync(path.join(libDir, file), 'utf8');
+      for (const pat of unsafePowPatterns) {
+        if (pat.re.test(src)) {
+          violations.push(`lib/${file}: ${pat.name}`);
+        }
+      }
+      // Every GLSL pow() call in scanned lib shaders (outside comments & Math.pow) must guard its base with max(...)
+      const stripped = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+      const powRe = /(?<!Math\.)\bpow\s*\(\s*([^,]+)/g;
+      for (const match of stripped.matchAll(powRe)) {
+        const baseExpr = (match[1] || '').trim();
+        if (!/^max\s*\(/.test(baseExpr)) {
+          violations.push(`lib/${file}: unguarded GLSL pow(${baseExpr}, ...)`);
         }
       }
     }
     expect(violations).toEqual([]);
 
-    // 2. Verify GPU NaN/Inf firewall exists in LuminosityHighPassShader.js and FinalShader (main.js)
+    // 2. Verify GPU NaN/Inf firewall exists in LuminosityHighPassShader.js and FinalShader (main.js),
+    //    including per-tap sanitizeHDR inside radial blur and resolvePass cleanup on composer rebuild
     const highPassSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'lib', 'LuminosityHighPassShader.js'), 'utf8');
     expect(highPassSrc).toContain('texel.r == texel.r');
     const mainSrc = fs.readFileSync(path.join(jsDir, 'main.js'), 'utf8');
     expect(mainSrc).toContain('sanitizeHDR');
+    expect(mainSrc).toContain('acc += sanitizeHDR(texture2D(tDiffuse');
+    expect(mainSrc).toContain('this.resolvePass = resolvePass');
+    expect(mainSrc).toContain('this.resolvePass.material.dispose()');
 
     // 3. Verify orbital & iwanna have zero overlapping/coplanar solid WorldBoxes (floor/wall Z-fighting guard)
     //    and orbital_deck uses BackSide shadow casting to eliminate self-shadow floor striping
@@ -2409,6 +2436,178 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(auditRes.heroModeFlag).toBe(true);
     expect(auditRes.restoredNormal).toBe(true);
     expect(auditRes.hasUiBusGetter).toBe(true);
+  });
+
+  it('enforces V5.1 hardening: Turnstile CSP build hook, net FX allowlist/backoff/esc, parkour track, bounded Optics reticles, MVP glowRing clearance, and persistent HUD skeletons', async () => {
+    // 1. Verify vite.config.ts applyTurnstileCspToHeaders with real public/_headers (Turnstile off & on)
+    const publicHeaders = fs.readFileSync(path.resolve(process.cwd(), 'public', '_headers'), 'utf8');
+    const offHeaders = applyTurnstileCspToHeaders(publicHeaders, '');
+    const onHeaders = applyTurnstileCspToHeaders(publicHeaders, '1x00000000000000000000AA');
+
+    const getCsp = (raw: string) => {
+      const m = raw.match(/^\s*Content-Security-Policy:\s*(.+)$/m);
+      return m ? m[1]!.trim() : '';
+    };
+    const offCsp = getCsp(offHeaders);
+    const onCsp = getCsp(onHeaders);
+    expect(offCsp).toContain("media-src 'self' blob:");
+    expect(offCsp).toContain("connect-src 'self' blob: https://*.tianditu.gov.cn");
+    expect(offCsp).toContain("'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='");
+    expect(offCsp).not.toContain('challenges.cloudflare.com');
+    expect(offCsp).not.toContain('frame-src');
+
+    expect(onCsp).toContain("media-src 'self' blob:");
+    expect(onCsp).toContain("script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4=' https://challenges.cloudflare.com");
+    expect(onCsp).toContain("connect-src 'self' blob: https://*.tianditu.gov.cn https://challenges.cloudflare.com");
+    expect(onCsp).toContain("frame-src 'self' https://challenges.cloudflare.com");
+
+    // 2. Verify net.js FX allowlist + arg bounds, esc() single-quote escaping, Lobby backoff, account track, Optics bounds, and MVP glowRing clearance
+    const runtimeRes = await vm.runInContext(
+      `(async () => {
+        // 2a. esc() escapes single quotes
+        const escOut = esc("a'b\\"c<d>&");
+
+        // 2b. NetClient FX allowlist + Array.isArray + <=12 args guard
+        const fxCalls = [];
+        const origKnifeBlood = Effects.knifeBlood;
+        const origClearAll = Effects.clearAll;
+        Effects.knifeBlood = (...args) => fxCalls.push(['knifeBlood', args.length, args[0] && args[0].isVector3]);
+        Effects.clearAll = () => fxCalls.push(['clearAll']);
+
+        const fakeClient = Object.create(NetClient.prototype);
+        fakeClient.g = { actors: [], player: { team: 'CT' }, mode: { id: 'comp' }, time: 1 };
+        fakeClient.myId = 1;
+        fakeClient.isSpectator = false;
+        fakeClient.byId = new Map();
+
+        // Dangerous / invalid calls MUST be ignored
+        fakeClient.event({ t: 'fx', f: 'clearAll', a: [] });
+        fakeClient.event({ t: 'fx', f: 'init', a: [null, null] });
+        fakeClient.event({ t: 'fx', f: 'constructor', a: [] });
+        fakeClient.event({ t: 'fx', f: 'knifeBlood', a: 'not-array' });
+        fakeClient.event({ t: 'fx', f: 'knifeBlood', a: new Array(13).fill(0) });
+        // Valid allowlisted call MUST succeed
+        fakeClient.event({ t: 'fx', f: 'knifeBlood', a: [{ V: [1, 2, 3] }, { V: [0, 1, 0] }, true, false] });
+
+        Effects.knifeBlood = origKnifeBlood;
+        Effects.clearAll = origClearAll;
+
+        // 2c. Lobby progressive backoff: 10s -> 20s -> 45s on unchanged/error, resets to 10s on change or manual refresh
+        const origFetch = globalThis.fetch;
+        let mockResp = { ok: true, json: async () => ({ rooms: [{ code: 'ABC123', map: 'dust', mode: 'elimination', humanCount: 2, maxHumans: 10, inGame: false }] }) };
+        globalThis.fetch = async () => mockResp;
+        Lobby.stopPublicPoll();
+        Lobby._lastPublicSig = null;
+        Lobby.publicPollStep = 0;
+        await Lobby.refreshPublicRooms({ manual: true });
+        const d0 = Lobby.publicPollDelayMs();
+        await Lobby.refreshPublicRooms({ auto: true }); // unchanged -> 20s
+        const d1 = Lobby.publicPollDelayMs();
+        await Lobby.refreshPublicRooms({ auto: true }); // unchanged -> 45s
+        const d2 = Lobby.publicPollDelayMs();
+        await Lobby.refreshPublicRooms({ auto: true }); // stays capped at 45s
+        const d3 = Lobby.publicPollDelayMs();
+        mockResp = { ok: true, json: async () => ({ rooms: [{ code: 'XYZ999', map: 'mars', mode: 'ffa', humanCount: 3, maxHumans: 10, inGame: true }] }) };
+        await Lobby.refreshPublicRooms({ auto: true }); // changed -> resets to 10s
+        const dChanged = Lobby.publicPollDelayMs();
+        mockResp = { ok: false, status: 503, json: async () => ({}) };
+        await Lobby.refreshPublicRooms({ auto: true }); // error -> 20s
+        const dErr = Lobby.publicPollDelayMs();
+        mockResp = { ok: true, json: async () => ({ rooms: [] }) };
+        await Lobby.refreshPublicRooms({ manual: true }); // manual -> resets to 10s
+        const dManual = Lobby.publicPollDelayMs();
+        Lobby.stopPublicPoll();
+        globalThis.fetch = origFetch;
+
+        // 2d. SandstormAccount.submitParkourScore respects valid track ('hardcore' | 'autobhop')
+        const prevUser = SandstormAccount.user;
+        SandstormAccount.user = null;
+        const pkAuto = await SandstormAccount.submitParkourScore({ mapId: 'orbital', track: 'autobhop', timeMs: 42000 });
+        const pkHard = await SandstormAccount.submitParkourScore({ mapId: 'orbital', track: 'hardcore', timeMs: 43000 });
+        const pkBad = await SandstormAccount.submitParkourScore({ mapId: 'orbital', track: 'invalid_track', timeMs: 44000 });
+        SandstormAccount.user = prevUser;
+
+        // 2e. Optics RETICLE_MATS deduplication, bounded eviction, and disposal pruning
+        Optics.disposeReticleMaterials();
+        const a1 = Optics.build('aug');
+        const a2 = Optics.build('aug');
+        const augDedupCount = Optics.getReticleMaterialCount();
+        const augSameMat = a1.reticleMat === a2.reticleMat;
+        for (let i = 0; i < 24; i++) {
+          Optics.build('holo', null, { color: 0x100000 + i, accent: 0x200000 + i });
+        }
+        const boundedCount = Optics.getReticleMaterialCount();
+        Optics.disposeReticleMaterials();
+        const afterDisposeCount = Optics.getReticleMaterialCount();
+
+        // 2f. KillcamMVP podium glowRing clearance (>= 0.02m above baseRing top 0.12)
+        const scene = new THREE.Scene();
+        const world = new World();
+        world.add(-10, -1, -10, 10, 0, 10, 'stone');
+        world.build();
+        const fakeMvpGame = {
+          scene,
+          world,
+          actors: [{ name: 'Ace', team: 'CT', kills: 12, deaths: 2, headshots: 6, damageDealt: 1200, mvp: 3, alive: true, pos: new THREE.Vector3(), inv: {} }],
+          map: { spawns: { CT: [new THREE.Vector3(0, 0, 0)], T: [] } },
+        };
+        KillcamMVP.startMvpPodium(fakeMvpGame);
+        let baseTop = 0;
+        let glowY = 0;
+        scene.traverse((o) => {
+          if (o.isMesh && o.geometry && o.geometry.type === 'CylinderGeometry' && Math.abs(o.position.y - 0.06) < 0.01) {
+            baseTop = o.position.y + 0.06;
+          }
+          if (o.isMesh && o.geometry && o.geometry.type === 'RingGeometry') {
+            glowY = o.position.y;
+          }
+        });
+        if (typeof KillcamMVP.reset === 'function') KillcamMVP.reset(scene);
+
+        return {
+          escOut,
+          fxCalls,
+          backoff: [d0, d1, d2, d3, dChanged, dErr, dManual],
+          pkTracks: [pkAuto.track, pkHard.track, pkBad.track],
+          augDedupCount,
+          augSameMat,
+          boundedCount,
+          afterDisposeCount,
+          baseTop,
+          glowY,
+        };
+      })()`,
+      ctx,
+    ) as {
+      escOut: string;
+      fxCalls: unknown[];
+      backoff: number[];
+      pkTracks: string[];
+      augDedupCount: number;
+      augSameMat: boolean;
+      boundedCount: number;
+      afterDisposeCount: number;
+      baseTop: number;
+      glowY: number;
+    };
+
+    expect(runtimeRes.escOut).toBe('a&#39;b&quot;c&lt;d&gt;&amp;');
+    expect(runtimeRes.fxCalls).toEqual([['knifeBlood', 4, true]]);
+    expect(runtimeRes.backoff).toEqual([10_000, 20_000, 45_000, 45_000, 10_000, 20_000, 10_000]);
+    expect(runtimeRes.pkTracks).toEqual(['autobhop', 'hardcore', 'hardcore']);
+    expect(runtimeRes.augDedupCount).toBe(1);
+    expect(runtimeRes.augSameMat).toBe(true);
+    expect(runtimeRes.boundedCount).toBeLessThanOrEqual(16);
+    expect(runtimeRes.afterDisposeCount).toBe(0);
+    expect(runtimeRes.glowY - runtimeRes.baseTop).toBeGreaterThanOrEqual(0.0199);
+
+    // 3. Verify hud.js hpbar maxHp scaling & persistent reloadBar / killcamHud DOM skeletons (zero innerHTML thrash)
+    const hudSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js', 'hud.js'), 'utf8');
+    expect(hudSrc).toContain('Math.max(100, Number(a.maxHp) || 100)');
+    expect(hudSrc).toContain('E.reloadBar._rlRefs');
+    expect(hudSrc).toContain('E.killcamHud._kcRefs');
+    expect(hudSrc).not.toContain("setHTML('reloadBar'");
+    expect(hudSrc).not.toContain("setHTML('killcamHud'");
   });
 });
 

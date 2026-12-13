@@ -1102,19 +1102,23 @@ const HUD = (() => {
         if (radarDeaths[i].t <= 0) radarDeaths.splice(i, 1);
       }
 
-      // 血量护甲（颜色分级 + 头盔图标 + 复活保护徽章）
+      // 血量护甲（颜色分级 + 头盔图标 + 复活保护徽章；按 maxHp 比例缩放以兼容生化母体/剑圣高血量）
       const a = view;
       const hpVal = Math.max(0, Math.ceil(a.hp));
       const apVal = Math.max(0, Math.ceil(a.armor));
+      const maxHp = Math.max(100, Number(a.maxHp) || 100);
+      const hpPct = clamp(((Number(a.hp) || 0) / maxHp) * 100, 0, 100);
       setText('hp', String(hpVal));
       setText('armor', String(apVal));
-      E.hpbar.style.width = clamp(a.hp, 0, 100) + '%';
-      E.armorbar.style.width = clamp(a.armor, 0, 100) + '%';
+      const hpW = Number(hpPct.toFixed(1)) + '%';
+      if (E.hpbar && cache.hpW !== hpW) { cache.hpW = hpW; E.hpbar.style.width = hpW; }
+      const apW = clamp(a.armor, 0, 100) + '%';
+      if (E.armorbar && cache.apW !== apW) { cache.apW = apW; E.armorbar.style.width = apW; }
       const helmSvg = '<svg class="ap-ico-svg" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 2a5 5 0 0 0-5 5v3.2c0 .6.4 1.1 1 1.3l1.5.5V9.5h5V12l1.5-.5c.6-.2 1-.7 1-1.3V7a5 5 0 0 0-5-5zm-2.5 5.8A1 1 0 0 1 6.5 7h3a1 1 0 0 1 1 .8H5.5z"/></svg>';
       setHTML('armorIco', a.helmet ? (helmSvg + '<span>头甲</span>') : '<span>AP</span>');
-      E.hpbox.classList.toggle('low', a.hp <= 25);
-      E.hpbox.classList.toggle('mid', a.hp > 25 && a.hp <= 60);
-      E.hpbox.classList.toggle('good', a.hp > 60);
+      E.hpbox.classList.toggle('low', hpPct <= 25);
+      E.hpbox.classList.toggle('mid', hpPct > 25 && hpPct <= 60);
+      E.hpbox.classList.toggle('good', hpPct > 60);
 
       const spProt = !!(a.alive && a.spawnProtect > 0.05);
       show('spawnProtBadge', spProt);
@@ -1256,21 +1260,53 @@ const HUD = (() => {
         E.adsVignette.classList.toggle('optic-acog', isHighMagOptic);
       }
 
-      // 准星下方换弹进度条（霰弹枪显示逐发装填刻度）
+      // 准星下方换弹进度条（持久化骨架 DOM 原地更新，杜绝每帧 innerHTML 抖动；霰弹枪显示逐发装填刻度）
       const showReload = !!(a.alive && a.reloading && def && def.reload && inFirstPerson);
       show('reloadBar', showReload);
-      if (showReload) {
+      if (showReload && E.reloadBar) {
+        let refs = E.reloadBar._rlRefs;
+        if (!refs) {
+          E.reloadBar.innerHTML =
+            `<div class="rl-head"><span data-r="lbl">换弹中</span><b data-r="val">0.0s</b></div>` +
+            `<div class="rl-track" data-r="track"><i data-r="fill"></i></div>` +
+            `<div class="rl-pips hidden" data-r="pips"></div>`;
+          refs = {};
+          E.reloadBar.querySelectorAll('[data-r]').forEach((el) => { refs[el.dataset.r] = el; });
+          refs.pipEls = [];
+          refs.pipCap = 0;
+          E.reloadBar._rlRefs = refs;
+        }
+        const setT = (el, txt) => { if (el && el.textContent !== txt) el.textContent = txt; };
         const rem = Math.max(0, (a.reloadEnd || 0) - g.time);
         const pct = clamp(1 - rem / Math.max(0.05, def.reload), 0, 1);
-        if (def.shellReload) {
-          const pips = [];
-          for (let i = 0; i < def.mag; i++) {
-            const st = i < w.mag ? 'on' : i === w.mag ? 'cur' : '';
-            pips.push(`<i class="${st}"></i>`);
+        const isShell = !!def.shellReload;
+        if (refs.track) refs.track.classList.toggle('hidden', isShell);
+        if (refs.pips) refs.pips.classList.toggle('hidden', !isShell);
+        if (isShell) {
+          const cap = Math.max(1, Number(def.mag) || 1);
+          setT(refs.lbl, '装填霰弹');
+          setT(refs.val, `${w.mag}/${cap}`);
+          if (refs.pips && refs.pipCap !== cap) {
+            refs.pipCap = cap;
+            refs.pips.textContent = '';
+            refs.pipEls = [];
+            for (let i = 0; i < cap; i++) {
+              const pip = document.createElement('i');
+              refs.pips.appendChild(pip);
+              refs.pipEls.push(pip);
+            }
           }
-          setHTML('reloadBar', `<div class="rl-head"><span>装填霰弹</span><b>${w.mag}/${def.mag}</b></div><div class="rl-pips">${pips.join('')}</div>`);
+          for (let i = 0; i < refs.pipEls.length; i++) {
+            const st = i < w.mag ? 'on' : i === w.mag ? 'cur' : '';
+            if (refs.pipEls[i].className !== st) refs.pipEls[i].className = st;
+          }
         } else {
-          setHTML('reloadBar', `<div class="rl-head"><span>换弹中</span><b>${rem.toFixed(1)}s</b></div><div class="rl-track"><i style="width:${(pct * 100).toFixed(1)}%"></i></div>`);
+          setT(refs.lbl, '换弹中');
+          setT(refs.val, `${rem.toFixed(1)}s`);
+          if (refs.fill) {
+            const fillW = (pct * 100).toFixed(1) + '%';
+            if (refs.fill.style.width !== fillW) refs.fill.style.width = fillW;
+          }
         }
       }
 
@@ -1550,33 +1586,53 @@ const HUD = (() => {
       // 4. Killcam + Medal Banner + Post-Match 3D MVP (KillcamMVP)
       const km = (typeof KillcamMVP !== 'undefined' && KillcamMVP.getState) ? KillcamMVP.getState() : null;
 
-      // 4a. Killcam HUD
+      // 4a. Killcam HUD（持久化骨架 DOM 原地更新，保持跳过/观看按钮节点稳定，杜绝点击丢事件与每帧 innerHTML 重建）
       const kc = km && km.killcam && (km.killcam.available || km.killcam.active) ? km.killcam : null;
       show('killcamHud', !!kc);
-      if (kc) {
-        const sig = `${kc.active ? 1 : 0}|${kc.killerName}|${kc.weaponName}|${kc.hs ? 1 : 0}|${kc.active ? Math.round(kc.progress * 50) : Math.ceil(kc.promptTimeLeft)}`;
-        if (sig !== killcamSig) {
-          killcamSig = sig;
-          const teamCls = kc.killerTeam === 'CT' ? 'cCT' : 'cT';
-          if (kc.active) {
-            setHTML(
-              'killcamHud',
-              `<div class="kc-bar playing">` +
-              `<span class="kc-rec">● REC 击杀回放</span>` +
-              `<span class="kc-info"><b class="${teamCls}">${esc(kc.killerName)}</b> · ${esc(kc.weaponName)}${kc.hs ? ' <i class="kc-hs">爆头</i>' : ''}</span>` +
-              `<div class="kc-prog"><i style="width:${(kc.progress * 100).toFixed(1)}%"></i></div>` +
-              `<button type="button" class="mini" data-kc-act="skip">按 R / 空格跳过</button>` +
-              `</div>`,
-            );
-          } else {
-            setHTML(
-              'killcamHud',
-              `<div class="kc-bar prompt">` +
-              `<span class="kc-info">击杀者：<b class="${teamCls}">${esc(kc.killerName)}</b> · ${esc(kc.weaponName)}</span>` +
-              `<button type="button" class="mini primary" data-kc-act="play">击杀回放 · 按 R 观看 (${Math.ceil(kc.promptTimeLeft)}s)</button>` +
-              `</div>`,
-            );
-          }
+      if (kc && E.killcamHud) {
+        let refs = E.killcamHud._kcRefs;
+        if (!refs) {
+          E.killcamHud.innerHTML =
+            `<div class="kc-bar prompt" data-r="bar">` +
+            `<span class="kc-rec hidden" data-r="rec">● REC 击杀回放</span>` +
+            `<span class="kc-info"><span data-r="prefix">击杀者：</span><b data-r="killer"></b><span data-r="weapon"></span> <i class="kc-hs hidden" data-r="hs">爆头</i></span>` +
+            `<div class="kc-prog hidden" data-r="prog"><i data-r="fill"></i></div>` +
+            `<button type="button" class="mini primary" data-r="btn" data-kc-act="play"></button>` +
+            `</div>`;
+          refs = {};
+          E.killcamHud.querySelectorAll('[data-r]').forEach((el) => { refs[el.dataset.r] = el; });
+          E.killcamHud._kcRefs = refs;
+          killcamSig = '';
+        }
+        const setT = (el, txt) => { if (el && el.textContent !== txt) el.textContent = txt; };
+        const isPlaying = !!kc.active;
+        const teamCls = kc.killerTeam === 'CT' ? 'cCT' : 'cT';
+        if (refs.bar) {
+          refs.bar.classList.toggle('playing', isPlaying);
+          refs.bar.classList.toggle('prompt', !isPlaying);
+        }
+        if (refs.rec) refs.rec.classList.toggle('hidden', !isPlaying);
+        if (refs.prefix) {
+          refs.prefix.classList.toggle('hidden', isPlaying);
+          if (!isPlaying) setT(refs.prefix, '击杀者：');
+        }
+        if (refs.killer) {
+          refs.killer.classList.toggle('cCT', teamCls === 'cCT');
+          refs.killer.classList.toggle('cT', teamCls === 'cT');
+          setT(refs.killer, String(kc.killerName || ''));
+        }
+        setT(refs.weapon, ` · ${kc.weaponName || ''}`);
+        if (refs.hs) refs.hs.classList.toggle('hidden', !(isPlaying && kc.hs));
+        if (refs.prog) refs.prog.classList.toggle('hidden', !isPlaying);
+        if (isPlaying && refs.fill) {
+          const fillW = (clamp(Number(kc.progress) || 0, 0, 1) * 100).toFixed(1) + '%';
+          if (refs.fill.style.width !== fillW) refs.fill.style.width = fillW;
+        }
+        if (refs.btn) {
+          const act = isPlaying ? 'skip' : 'play';
+          if (refs.btn.dataset.kcAct !== act) refs.btn.dataset.kcAct = act;
+          refs.btn.classList.toggle('primary', !isPlaying);
+          setT(refs.btn, isPlaying ? '按 R / 空格跳过' : `击杀回放 · 按 R 观看 (${Math.ceil(kc.promptTimeLeft)}s)`);
         }
       }
 
