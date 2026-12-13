@@ -252,7 +252,7 @@
 
 			// hacky way of reduces blurriness of mostly diagonal edges
 			// but reduces AA quality
-			dist = pow(dist, .5);
+			dist = pow( max( dist, 0.0001 ), .5 );
 
 			dist = 1. - dist;
 

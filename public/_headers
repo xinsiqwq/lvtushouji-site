@@ -4,7 +4,28 @@
   X-Frame-Options: SAMEORIGIN
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), payment=(), usb=(), geolocation=(self)
-  Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob: https://*.tianditu.gov.cn; font-src 'self'; connect-src 'self' https://*.tianditu.gov.cn
+  Content-Security-Policy: default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; img-src 'self' data: blob: https://*.tianditu.gov.cn; media-src 'self' blob:; font-src 'self'; connect-src 'self' blob: https://*.tianditu.gov.cn
+
+/
+  Cache-Control: public, max-age=0, must-revalidate
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/sandstorm/
+  Cache-Control: public, max-age=0, must-revalidate
+
+/sandstorm/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/sandstorm/glb-preview.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/stellarium/
+  Cache-Control: public, max-age=0, must-revalidate
+
+/stellarium/index.html
+  Cache-Control: public, max-age=0, must-revalidate
 
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
@@ -19,19 +40,19 @@
   Cache-Control: public, max-age=31536000, immutable
 
 /cosmos/*
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
 
 /demo/*
   Cache-Control: public, max-age=2592000, stale-while-revalidate=2592000
 
 /stellarium/vendor/*
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
 
 /stellarium/data/*
   Cache-Control: public, max-age=604800, stale-while-revalidate=2592000
 
 /sandstorm/lib/*
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
 
 /sandstorm/assets/*
   Cache-Control: public, max-age=86400, stale-while-revalidate=604800
