@@ -1,7 +1,7 @@
 import type { Journey } from '../../shared/types';
 
-export const CURRENT_SCHEMA_VERSION = '15';
-export const LATEST_MIGRATION_NAME = '0015_v70_shared_trips_passport_yearbook.sql';
+export const CURRENT_SCHEMA_VERSION = '16';
+export const LATEST_MIGRATION_NAME = '0016_v71_gdrive_shares.sql';
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1)",
@@ -147,6 +147,13 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS exhibitions (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, subtitle TEXT NOT NULL DEFAULT '', theme_preset TEXT NOT NULL DEFAULT 'darkroom' CHECK(theme_preset IN ('darkroom', 'gallery-warm', 'cosmos')), items_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), share_token_hash TEXT, share_token_lookup TEXT UNIQUE, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
   'CREATE UNIQUE INDEX IF NOT EXISTS idx_exhibitions_share_token_lookup ON exhibitions(share_token_lookup)',
   'CREATE INDEX IF NOT EXISTS idx_exhibitions_owner ON exhibitions(owner_user_id, updated_at DESC)',
+  // V7.1 Google Drive Controlled Share Proxy
+  "CREATE TABLE IF NOT EXISTS gdrive_shares (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')), drive_file_id TEXT NOT NULL, name TEXT NOT NULL, mime_type TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL DEFAULT 0 CHECK(size_bytes >= 0), passcode_hash TEXT NOT NULL, passcode_salt TEXT NOT NULL, passcode_lookup TEXT UNIQUE NOT NULL, note TEXT NOT NULL DEFAULT '', max_downloads INTEGER NOT NULL DEFAULT 20 CHECK(max_downloads >= 1), downloads INTEGER NOT NULL DEFAULT 0 CHECK(downloads >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_gdrive_shares_passcode_lookup ON gdrive_shares(passcode_lookup)',
+  'CREATE INDEX IF NOT EXISTS idx_gdrive_shares_active ON gdrive_shares(revoked_at, expires_at)',
+  "CREATE TABLE IF NOT EXISTS gdrive_tickets (id TEXT PRIMARY KEY, share_id TEXT NOT NULL, drive_file_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')), expires_at TEXT NOT NULL, visitor_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_gdrive_tickets_share ON gdrive_tickets(share_id)',
+  'CREATE INDEX IF NOT EXISTS idx_gdrive_tickets_expires ON gdrive_tickets(expires_at)',
 ];
 
 export const POST_MIGRATION_STATEMENTS: readonly string[] = [

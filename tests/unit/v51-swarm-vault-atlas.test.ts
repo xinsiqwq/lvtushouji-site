@@ -273,8 +273,8 @@ describe('V5.1 Hardening: Migrations 0010, Vault (B01/B02/S07/B06/B07/B11/R01), 
     expect(indexNames.has('idx_security_visitors_last_seen')).toBe(true);
     expect(indexNames.has('idx_vault_uploads_state_updated')).toBe(true);
 
-    // 5. Verify 0010 migration stamped '10' while schema.ts progressed cleanly to v15 & d1_migrations short-circuit works safely
-    expect(CURRENT_SCHEMA_VERSION).toBe('15');
+    // 5. Verify 0010 migration stamped '10' while schema.ts progressed cleanly to v16 & d1_migrations short-circuit works safely
+    expect(CURRENT_SCHEMA_VERSION).toBe('16');
     const ver = await env.DB.prepare(
       "SELECT data FROM admin_settings WHERE key='__schema_version__'",
     ).first<{ data: string }>();

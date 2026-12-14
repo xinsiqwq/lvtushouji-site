@@ -36,6 +36,7 @@ const ProjectsAdminPanel = lazy(() =>
   import('./ProjectsAdminPanel').then((m) => ({ default: m.ProjectsAdminPanel })),
 );
 const SelectionAdminPanel = lazy(() => import('./SelectionAdminPanel'));
+const GDriveAdminPanel = lazy(() => import('./GDriveAdminPanel'));
 const UsersAdminPanel = lazy(() =>
   import('./UsersAdminPanel').then((m) => ({ default: m.UsersAdminPanel })),
 );
@@ -47,6 +48,7 @@ type AdminTab =
   | 'atlas'
   | 'selection'
   | 'vault'
+  | 'gdrive'
   | 'projects'
   | 'cloudflare'
   | 'usage'
@@ -57,6 +59,7 @@ const VALID_TABS: readonly AdminTab[] = [
   'atlas',
   'selection',
   'vault',
+  'gdrive',
   'projects',
   'cloudflare',
   'usage',
@@ -912,6 +915,7 @@ export default function AdminPage() {
               { id: 'atlas', label: '旅图整理' },
               { id: 'selection', label: '选片相册' },
               { id: 'vault', label: '文件密匣' },
+              { id: 'gdrive', label: '谷歌云盘' },
               { id: 'projects', label: '展柜与首页' },
               { id: 'cloudflare', label: 'Cloudflare 状态' },
               { id: 'usage', label: '用量与备份' },
@@ -984,6 +988,12 @@ export default function AdminPage() {
                 <VaultAdminPanel
                   files={snapshot.vaultFiles}
                   onRefresh={refreshAdminSnapshot}
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
+                />
+              )}
+              {activeTab === 'gdrive' && (
+                <GDriveAdminPanel
                   onStatus={setStatusMsg}
                   onError={setErrorMsg}
                 />

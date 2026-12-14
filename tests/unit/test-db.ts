@@ -1,6 +1,9 @@
 import { applySchema, resetSchemaReadyForTests } from '../../src/server/db/schema';
 
 const TABLES = [
+  // V7.1 Google Drive controlled share proxy
+  'gdrive_tickets',
+  'gdrive_shares',
   // V7.0 Shared trips, passport, yearbook & 3D exhibitions
   'exhibitions',
   'yearbooks',

@@ -926,6 +926,29 @@ const BACKUP_TABLES = [
     schema:
       "CREATE TABLE IF NOT EXISTS exhibitions (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, subtitle TEXT NOT NULL DEFAULT '', theme_preset TEXT NOT NULL DEFAULT 'darkroom' CHECK(theme_preset IN ('darkroom', 'gallery-warm', 'cosmos')), items_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), share_token_hash TEXT, share_token_lookup TEXT UNIQUE, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
   },
+  {
+    name: 'gdrive_shares',
+    columns: [
+      'id',
+      'kind',
+      'drive_file_id',
+      'name',
+      'mime_type',
+      'size_bytes',
+      'passcode_hash',
+      'passcode_salt',
+      'passcode_lookup',
+      'note',
+      'max_downloads',
+      'downloads',
+      'expires_at',
+      'revoked_at',
+      'created_by',
+      'created_at',
+    ],
+    schema:
+      "CREATE TABLE IF NOT EXISTS gdrive_shares (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')), drive_file_id TEXT NOT NULL, name TEXT NOT NULL, mime_type TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL DEFAULT 0 CHECK(size_bytes >= 0), passcode_hash TEXT NOT NULL, passcode_salt TEXT NOT NULL, passcode_lookup TEXT UNIQUE NOT NULL, note TEXT NOT NULL DEFAULT '', max_downloads INTEGER NOT NULL DEFAULT 20 CHECK(max_downloads >= 1), downloads INTEGER NOT NULL DEFAULT 0 CHECK(downloads >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);",
+  },
 ] as const;
 
 const MAX_INLINE_ZIP_OBJECTS = 12;

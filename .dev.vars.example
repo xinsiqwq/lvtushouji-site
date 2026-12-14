@@ -15,3 +15,9 @@ CF_WORKER_NAME=lvtushouji-site
 # TURNSTILE_SITE_KEY=
 # TURNSTILE_SECRET=
 # TURNSTILE_HOSTNAMES=
+# Optional: Least-privilege Google Drive controlled share proxy (Service Account shared ONLY to 1 dedicated folder)
+# Provide either GDRIVE_SERVICE_ACCOUNT_JSON or the pair (GDRIVE_SERVICE_ACCOUNT_EMAIL + GDRIVE_PRIVATE_KEY)
+# GDRIVE_SERVICE_ACCOUNT_JSON=
+# GDRIVE_SERVICE_ACCOUNT_EMAIL=
+# GDRIVE_PRIVATE_KEY=
+# GDRIVE_ROOT_FOLDER_ID=

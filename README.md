@@ -144,7 +144,7 @@ npm run build
 3. 按顺序执行远程 D1 迁移、显式生产构建与部署：
 
 ```bash
-# 应用远程 D1 迁移（0001 至 0009，合流后包含 0010）
+# 应用远程 D1 迁移（0001 至 0016）
 npx wrangler d1 migrations apply lvtushouji-db --config wrangler.production.jsonc --remote
 
 # 使用生产配置构建产物（生成 .wrangler/deploy/config.json 指向 dist/lvtushouji_site）
@@ -157,7 +157,18 @@ npx wrangler deploy
 npm run build
 ```
 
-4. 在仓库根目录运行全量备份。脚本从同一份 SQL 快照提取 R2 引用，输出目录须为空。
+4. **可选：启用谷歌云盘受控代理（大陆网络可直连取件）**
+   - 在 Google Cloud 启用 Google Drive API，创建一个 Service Account 并下载 JSON 密钥；在你的 Google Drive 中新建一个专用共享文件夹，仅将该文件夹以 **查看者（Viewer）** 权限共享给该 Service Account 邮箱（浏览器地址栏 `/folders/<ID>` 即为目录 ID）。
+   - 本地开发可在 `.dev.vars` 中填写 `GDRIVE_ROOT_FOLDER_ID` 与 `GDRIVE_SERVICE_ACCOUNT_JSON`（或拆分为 `GDRIVE_SERVICE_ACCOUNT_EMAIL` + `GDRIVE_PRIVATE_KEY`，参见 `.dev.vars.example`）；生产环境写入 Worker Secrets：
+
+```bash
+npx wrangler secret put GDRIVE_ROOT_FOLDER_ID --config wrangler.production.jsonc
+npx wrangler secret put GDRIVE_SERVICE_ACCOUNT_JSON --config wrangler.production.jsonc
+```
+
+   - 配置完成后，在 `/admin` →「谷歌云盘」浏览该专用目录并为指定文件或子目录生成限时限次提取码；访客通过 `/vault?tab=gdrive` 即可由 Cloudflare Workers 边缘节点流式代理下载（支持断点续传 `Range`、Google 文档导出为 PDF/Office 与随时一键吊销，且不占用 R2 空间）。
+
+5. 在仓库根目录运行全量备份。脚本从同一份 SQL 快照提取 R2 引用，输出目录须为空。
 
 ```bash
 node scripts/backup-cloudflare.mjs --config wrangler.production.jsonc --remote --out backups/snapshot

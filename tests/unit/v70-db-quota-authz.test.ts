@@ -15,6 +15,7 @@ import mig0012 from '../../migrations/0012_v53_multiuser_collab_social.sql?raw';
 import mig0013 from '../../migrations/0013_v60_my_universe_capsules.sql?raw';
 import mig0014 from '../../migrations/0014_v65_sandstorm_weekly_friends.sql?raw';
 import mig0015 from '../../migrations/0015_v70_shared_trips_passport_yearbook.sql?raw';
+import mig0016 from '../../migrations/0016_v71_gdrive_shares.sql?raw';
 import {
   applySchema,
   CURRENT_SCHEMA_VERSION,
@@ -202,9 +203,9 @@ describe('V5.2–V7.0 Stage 1: Schema v15 Migrations, Dual-Pool Quota Isolation 
     await resetTestDatabase(env.DB);
   });
 
-  it('achieves 100% DDL parity between incremental migrations 0001..0015 and empty-DB applySchema(), preserving legacy owner_id defaults', async () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe('15');
-    expect(LATEST_MIGRATION_NAME).toBe('0015_v70_shared_trips_passport_yearbook.sql');
+  it('achieves 100% DDL parity between incremental migrations 0001..0016 and empty-DB applySchema(), preserving legacy owner_id defaults', async () => {
+    expect(CURRENT_SCHEMA_VERSION).toBe('16');
+    expect(LATEST_MIGRATION_NAME).toBe('0016_v71_gdrive_shares.sql');
 
     // 1. Fresh empty DB upgraded incrementally via SQL migrations 0001..0015
     await dropAllUserTables(env.DB);
@@ -244,8 +245,8 @@ describe('V5.2–V7.0 Stage 1: Schema v15 Migrations, Dual-Pool Quota Isolation 
       ),
     ]);
 
-    // Apply V5.2–V7.0 migrations 0011..0015 sequentially
-    for (const sql of [mig0011, mig0012, mig0013, mig0014, mig0015]) {
+    // Apply V5.2–V7.1 migrations 0011..0016 sequentially
+    for (const sql of [mig0011, mig0012, mig0013, mig0014, mig0015, mig0016]) {
       await execSqlScript(env.DB, sql);
     }
 
@@ -272,7 +273,7 @@ describe('V5.2–V7.0 Stage 1: Schema v15 Migrations, Dual-Pool Quota Isolation 
     const verAfterMig = await env.DB.prepare(
       "SELECT data FROM admin_settings WHERE key='__schema_version__'",
     ).first<{ data: string }>();
-    expect(verAfterMig?.data).toBe('15');
+    expect(verAfterMig?.data).toBe('16');
 
     // Verify constraints introduced by 0011..0015
     await expect(
@@ -290,7 +291,7 @@ describe('V5.2–V7.0 Stage 1: Schema v15 Migrations, Dual-Pool Quota Isolation 
     ).rejects.toThrow();
 
     const incrementalSnapshot = await inspectSchemaSnapshot(env.DB);
-    expect(incrementalSnapshot.tables.length).toBe(61);
+    expect(incrementalSnapshot.tables.length).toBe(63);
 
     // Running applySchema() on an already-migrated DB must be 100% idempotent
     resetSchemaReadyForTests();
@@ -415,7 +416,7 @@ describe('V5.2–V7.0 Stage 1: Schema v15 Migrations, Dual-Pool Quota Isolation 
     }
 
     const restoredSnapshot = await inspectSchemaSnapshot(env.DB);
-    expect(restoredSnapshot.tables.length).toBe(61);
+    expect(restoredSnapshot.tables.length).toBe(63);
 
     const restoredJourney = await env.DB.prepare(
       'SELECT owner_id, version FROM journeys WHERE id = ?',

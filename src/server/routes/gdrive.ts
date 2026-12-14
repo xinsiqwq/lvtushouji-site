@@ -1,0 +1,641 @@
+import { Hono } from 'hono';
+import { ApiError } from '../../shared/errors';
+import type {
+  GDriveAdminStatus,
+  GDriveRedeemResult,
+  GDriveShareCreateResponse,
+  GDriveShareKind,
+  GDriveShareSummary,
+} from '../../shared/gdrive-types';
+import { object, passcode, text } from '../../shared/validators';
+import {
+  assertValidDriveId,
+  GDRIVE_FOLDER_MIME,
+  getWorkspaceExportSpecs,
+  isGoogleWorkspaceDoc,
+  listGDriveFolderChildren,
+  maskServiceAccountEmail,
+  openGDriveDownloadStream,
+  resolveGDriveCredentials,
+  verifyGDriveFileWithinRoot,
+} from '../lib/gdrive';
+import {
+  countRateLimit,
+  hmacHex,
+  noteSecurityEvent,
+  randomHex,
+  readBoundedJson,
+  requireCloudAdmin,
+  timingSafeEqualText,
+} from '../middleware/security';
+import type { AppBindings, AppVariables } from '../types';
+
+export const gdriveRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+type GDriveShareRow = {
+  id: string;
+  kind: GDriveShareKind;
+  drive_file_id: string;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  passcode_hash: string;
+  passcode_salt: string;
+  passcode_lookup: string;
+  note: string;
+  max_downloads: number;
+  downloads: number;
+  expires_at: string;
+  revoked_at: string | null;
+  created_by: string;
+  created_at: string;
+};
+
+type GDriveTicketRow = {
+  id: string;
+  share_id: string;
+  drive_file_id: string;
+  kind: GDriveShareKind;
+  expires_at: string;
+  visitor_id: string;
+  created_at: string;
+};
+
+const PASSCODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const TICKET_MAX_TTL_MS = 24 * 3600_000;
+const REDEEM_WINDOW_MS = 15 * 60_000;
+const REDEEM_VISITOR_FAIL_LIMIT = 10;
+const REDEEM_IP_FAIL_LIMIT = 12;
+const STREAM_WINDOW_MS = 60_000;
+const STREAM_RATE_LIMIT = 60;
+
+function generateSafePasscode(length = 6): string {
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += PASSCODE_ALPHABET[bytes[i]! % PASSCODE_ALPHABET.length];
+  }
+  return out;
+}
+
+async function deriveGDrivePasscodeDigest(
+  normalized: string,
+  salt: string,
+  secret: string,
+): Promise<string> {
+  return hmacHex(secret, `gdrive-pass:${salt}:${normalized}`);
+}
+
+function mapShareSummary(row: GDriveShareRow, nowMs = Date.now()): GDriveShareSummary {
+  const downloads = Number(row.downloads);
+  const maxDownloads = Number(row.max_downloads);
+  const remainingDownloads = Math.max(0, maxDownloads - downloads);
+  const expired = Date.parse(row.expires_at) <= nowMs;
+  return {
+    id: row.id,
+    kind: row.kind,
+    driveFileId: row.drive_file_id,
+    name: row.name,
+    mimeType: row.mime_type,
+    sizeBytes: Number(row.size_bytes),
+    note: row.note,
+    maxDownloads,
+    downloads,
+    remainingDownloads,
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at,
+    active: row.revoked_at === null && !expired && remainingDownloads > 0,
+    createdAt: row.created_at,
+  };
+}
+
+async function isGDriveRedeemBlocked(
+  db: D1Database,
+  visitorId: string,
+  address: string,
+): Promise<boolean> {
+  const cutoffMs = Date.now() - REDEEM_WINDOW_MS;
+  const [vRes, iRes] = await db.batch([
+    db
+      .prepare('SELECT start, count FROM security_limits WHERE key=?')
+      .bind(`gdrive:redeem:visitor:${visitorId}`),
+    db
+      .prepare('SELECT start, count FROM security_limits WHERE key=?')
+      .bind(`gdrive:redeem:ip:${address}`),
+  ]);
+  const vRow = (vRes?.results?.[0] as { start: number; count: number } | undefined) ?? null;
+  const iRow = (iRes?.results?.[0] as { start: number; count: number } | undefined) ?? null;
+  const vCount = vRow && Number(vRow.start) > cutoffMs ? Number(vRow.count) : 0;
+  const iCount = iRow && Number(iRow.start) > cutoffMs ? Number(iRow.count) : 0;
+  return vCount >= REDEEM_VISITOR_FAIL_LIMIT || iCount >= REDEEM_IP_FAIL_LIMIT;
+}
+
+async function recordGDriveRedeemFailure(
+  env: Pick<AppBindings, 'DB'>,
+  visitorId: string,
+  address: string,
+): Promise<boolean> {
+  const exceeded = await Promise.all([
+    countRateLimit(env, `gdrive:redeem:visitor:${visitorId}`, REDEEM_WINDOW_MS, REDEEM_VISITOR_FAIL_LIMIT),
+    countRateLimit(env, `gdrive:redeem:ip:${address}`, REDEEM_WINDOW_MS, REDEEM_IP_FAIL_LIMIT),
+  ]);
+  return exceeded.some(Boolean);
+}
+
+async function resolveActiveTicketAndShare(
+  db: D1Database,
+  ticketId: string,
+): Promise<{ ticket: GDriveTicketRow; share: GDriveShareRow }> {
+  const cleanId = ticketId.trim();
+  if (!cleanId || cleanId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(cleanId)) {
+    throw new ApiError('下载票据无效', 400);
+  }
+  const ticket = await db
+    .prepare('SELECT * FROM gdrive_tickets WHERE id=?')
+    .bind(cleanId)
+    .first<GDriveTicketRow>();
+  if (!ticket) {
+    throw new ApiError('下载票据无效或已失效，请重新使用口令提取', 404);
+  }
+  const nowMs = Date.now();
+  if (Date.parse(ticket.expires_at) <= nowMs) {
+    await db.prepare('DELETE FROM gdrive_tickets WHERE id=?').bind(cleanId).run().catch(() => {});
+    throw new ApiError('本次下载票据已过期，请重新使用口令提取', 410);
+  }
+  const share = await db
+    .prepare('SELECT * FROM gdrive_shares WHERE id=?')
+    .bind(ticket.share_id)
+    .first<GDriveShareRow>();
+  if (!share || share.revoked_at !== null) {
+    throw new ApiError('该云盘分享已被撤销', 403);
+  }
+  if (Date.parse(share.expires_at) <= nowMs) {
+    throw new ApiError('该云盘分享已过期', 410);
+  }
+  return { ticket, share };
+}
+
+// ============================================================================
+// Admin Management Routes
+// ============================================================================
+
+gdriveRoutes.get('/admin/status', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const costEnv = c.get('costEnv');
+  const creds = resolveGDriveCredentials(costEnv);
+  const nowIso = new Date().toISOString();
+
+  const [totalRow, activeRow] = await costEnv.DB.batch([
+    costEnv.DB.prepare('SELECT COUNT(*) AS cnt FROM gdrive_shares'),
+    costEnv.DB.prepare(
+      'SELECT COUNT(*) AS cnt FROM gdrive_shares WHERE revoked_at IS NULL AND expires_at > ? AND downloads < max_downloads',
+    ).bind(nowIso),
+  ]);
+
+  const status: GDriveAdminStatus = {
+    configured: creds !== null,
+    rootFolderConfigured: Boolean((costEnv.GDRIVE_ROOT_FOLDER_ID ?? '').trim()),
+    accountEmailMasked: creds ? maskServiceAccountEmail(creds.clientEmail) : null,
+    shareCount: Number((totalRow?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0),
+    activeShareCount: Number((activeRow?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0),
+  };
+  return c.json(status);
+});
+
+gdriveRoutes.get('/admin/browse', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const costEnv = c.get('costEnv');
+  const creds = resolveGDriveCredentials(costEnv);
+  if (!creds) {
+    throw new ApiError('尚未配置谷歌云盘服务账号或专用共享目录 ID', 503);
+  }
+
+  const rawFolderId = c.req.query('folderId')?.trim() || creds.rootFolderId;
+  const pageToken = c.req.query('pageToken')?.trim() || undefined;
+  const result = await listGDriveFolderChildren(creds, rawFolderId, creds.rootFolderId, pageToken);
+  return c.json(result);
+});
+
+gdriveRoutes.get('/admin/shares', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const costEnv = c.get('costEnv');
+  const rows = await costEnv.DB.prepare('SELECT * FROM gdrive_shares ORDER BY created_at DESC LIMIT 200').all<GDriveShareRow>();
+  const nowMs = Date.now();
+  return c.json({
+    shares: rows.results.map((row) => mapShareSummary(row, nowMs)),
+  });
+});
+
+gdriveRoutes.post('/admin/shares', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const costEnv = c.get('costEnv');
+  const creds = resolveGDriveCredentials(costEnv);
+  if (!creds) {
+    throw new ApiError('尚未配置谷歌云盘服务账号或专用共享目录 ID', 503);
+  }
+
+  const body = object(await readBoundedJson(c.req.raw, 8192));
+  const driveFileId = assertValidDriveId(body.driveFileId, '云盘文件或目录 ID');
+  const note = typeof body.note === 'string' ? text(body.note, '分享备注', 200, false) : '';
+
+  const maxDownloadsRaw = body.maxDownloads === undefined ? 20 : Number(body.maxDownloads);
+  if (!Number.isInteger(maxDownloadsRaw) || maxDownloadsRaw < 1 || maxDownloadsRaw > 500) {
+    throw new ApiError('最大提取次数需为 1～500 之间的整数', 400);
+  }
+
+  const expiresHoursRaw = body.expiresInHours === undefined ? 72 : Number(body.expiresInHours);
+  if (!Number.isFinite(expiresHoursRaw) || expiresHoursRaw < 1 || expiresHoursRaw > 720) {
+    throw new ApiError('有效期需为 1～720 小时', 400);
+  }
+
+  // Strictly prove target resides within GDRIVE_ROOT_FOLDER_ID before creating share
+  const meta = await verifyGDriveFileWithinRoot(creds, driveFileId, creds.rootFolderId);
+  const kind: GDriveShareKind = meta.mimeType === GDRIVE_FOLDER_MIME ? 'folder' : 'file';
+  if (
+    kind === 'file' &&
+    meta.mimeType.startsWith('application/vnd.google-apps.') &&
+    !isGoogleWorkspaceDoc(meta.mimeType)
+  ) {
+    throw new ApiError('该谷歌云端原生类型暂不支持通过本站导出分享', 415);
+  }
+
+  const customRaw = typeof body.passcode === 'string' && body.passcode.trim() ? body.passcode.trim() : '';
+  const hasCustom = customRaw.length > 0;
+  const maxAttempts = hasCustom ? 1 : 6;
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + Math.round(expiresHoursRaw * 3600_000)).toISOString();
+  const createdBy = ctx.user?.id ?? '';
+
+  let shareId = '';
+  let plainPasscode = '';
+  let insertedRow: GDriveShareRow | null = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    plainPasscode = hasCustom ? passcode(customRaw) : generateSafePasscode(6);
+    const normalized = plainPasscode.toLowerCase();
+    const lookup = await hmacHex(costEnv.SESSION_SECRET, `gdrive-code:${normalized}`);
+    const salt = randomHex().slice(0, 24);
+    const digest = await deriveGDrivePasscodeDigest(normalized, salt, costEnv.SESSION_SECRET);
+    shareId = `gds_${randomHex().slice(0, 20)}`;
+
+    try {
+      await costEnv.DB.prepare(
+        `INSERT INTO gdrive_shares
+         (id, kind, drive_file_id, name, mime_type, size_bytes, passcode_hash, passcode_salt, passcode_lookup, note, max_downloads, downloads, expires_at, revoked_at, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?)`,
+      )
+        .bind(
+          shareId,
+          kind,
+          meta.id,
+          meta.name,
+          meta.mimeType,
+          meta.sizeBytes,
+          digest,
+          salt,
+          lookup,
+          note,
+          maxDownloadsRaw,
+          expiresAt,
+          createdBy,
+          nowIso,
+        )
+        .run();
+
+      insertedRow = {
+        id: shareId,
+        kind,
+        drive_file_id: meta.id,
+        name: meta.name,
+        mime_type: meta.mimeType,
+        size_bytes: meta.sizeBytes,
+        passcode_hash: digest,
+        passcode_salt: salt,
+        passcode_lookup: lookup,
+        note,
+        max_downloads: maxDownloadsRaw,
+        downloads: 0,
+        expires_at: expiresAt,
+        revoked_at: null,
+        created_by: createdBy,
+        created_at: nowIso,
+      };
+      break;
+    } catch (err) {
+      const msg = String(err).toLowerCase();
+      if (msg.includes('unique') || msg.includes('constraint')) {
+        if (hasCustom) {
+          throw new ApiError('该提取口令已被使用，请更换一个新的 6 位口令', 409);
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!insertedRow) {
+    throw new ApiError('生成唯一提取口令失败，请重试', 503);
+  }
+
+  noteSecurityEvent(ctx, 'policy', `gdrive_share_created:${shareId}:${kind}`);
+
+  const origin = new URL(c.req.url).origin;
+  const response: GDriveShareCreateResponse = {
+    share: mapShareSummary(insertedRow),
+    passcode: plainPasscode,
+    shareUrl: `${origin}/vault?tab=gdrive&g=${encodeURIComponent(plainPasscode)}`,
+  };
+  return c.json(response, 201);
+});
+
+gdriveRoutes.post('/admin/shares/:shareId/revoke', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const costEnv = c.get('costEnv');
+  const shareId = c.req.param('shareId').trim();
+  if (!shareId || !/^[A-Za-z0-9_-]{4,64}$/.test(shareId)) {
+    throw new ApiError('分享标识无效', 400);
+  }
+
+  const existing = await costEnv.DB.prepare('SELECT id FROM gdrive_shares WHERE id=?')
+    .bind(shareId)
+    .first<{ id: string }>();
+  if (!existing) {
+    throw new ApiError('未找到对应的云盘分享', 404);
+  }
+
+  const nowIso = new Date().toISOString();
+  await costEnv.DB.batch([
+    costEnv.DB.prepare('UPDATE gdrive_shares SET revoked_at = COALESCE(revoked_at, ?) WHERE id=?').bind(
+      nowIso,
+      shareId,
+    ),
+    costEnv.DB.prepare('DELETE FROM gdrive_tickets WHERE share_id=?').bind(shareId),
+  ]);
+
+  noteSecurityEvent(ctx, 'policy', `gdrive_share_revoked:${shareId}`);
+  return c.json({ ok: true, id: shareId, revokedAt: nowIso });
+});
+
+// ============================================================================
+// Visitor Redeem, Folder Browse & Resumable Streaming Download
+// ============================================================================
+
+gdriveRoutes.post('/redeem', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  const contentType = c.req.header('content-type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    throw new ApiError('提取请求必须使用 JSON', 400);
+  }
+
+  const body = object(await readBoundedJson(c.req.raw, 4096));
+
+  if (await isGDriveRedeemBlocked(costEnv.DB, ctx.visitorId, ctx.address)) {
+    throw new ApiError('提取尝试过于频繁，请稍后再试', 429);
+  }
+
+  const rawCode = passcode(body.code);
+  const normalized = rawCode.toLowerCase();
+
+  let requestId = '';
+  if (body.requestId !== undefined && body.requestId !== null && body.requestId !== '') {
+    if (typeof body.requestId !== 'string' || body.requestId.trim().length > 128) {
+      throw new ApiError('请求标识无效', 400);
+    }
+    requestId = body.requestId.trim();
+  }
+
+  const lookup = await hmacHex(costEnv.SESSION_SECRET, `gdrive-code:${normalized}`);
+  const row = await costEnv.DB.prepare('SELECT * FROM gdrive_shares WHERE passcode_lookup=?')
+    .bind(lookup)
+    .first<GDriveShareRow>();
+
+  let matchedShare: GDriveShareRow | null = null;
+  if (row) {
+    const computed = await deriveGDrivePasscodeDigest(normalized, row.passcode_salt, costEnv.SESSION_SECRET);
+    if (await timingSafeEqualText(computed, row.passcode_hash)) {
+      matchedShare = row;
+    }
+  }
+
+  if (!matchedShare) {
+    const blocked = await recordGDriveRedeemFailure(costEnv, ctx.visitorId, ctx.address);
+    if (blocked) {
+      throw new ApiError('提取尝试过于频繁，请稍后再试', 429);
+    }
+    return c.json({ error: '云盘提取口令无效或分享已失效' }, 401);
+  }
+
+  if (matchedShare.revoked_at !== null) {
+    return c.json({ error: '该云盘分享已被撤销', code: 'share_revoked' }, 403);
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (Date.parse(matchedShare.expires_at) <= nowMs) {
+    return c.json({ error: '该云盘分享已过期', code: 'share_expired' }, 410);
+  }
+
+  const buildPayload = (
+    ticketId: string,
+    ticketExpiresAt: string,
+    remainingDownloads: number,
+  ): GDriveRedeemResult => {
+    const exportSpecs = getWorkspaceExportSpecs(matchedShare!.mime_type);
+    return {
+      ticketId,
+      kind: matchedShare!.kind,
+      name: matchedShare!.name,
+      mimeType: matchedShare!.mime_type,
+      sizeBytes: Number(matchedShare!.size_bytes),
+      note: matchedShare!.note,
+      isGoogleWorkspaceDoc: exportSpecs.length > 0,
+      exportFormats: exportSpecs.map((s) => s.format),
+      downloadUrl: matchedShare!.kind === 'file' ? `/api/gdrive/tickets/${ticketId}/download` : null,
+      listUrl: matchedShare!.kind === 'folder' ? `/api/gdrive/tickets/${ticketId}/list` : null,
+      remainingDownloads,
+      expiresAt: ticketExpiresAt,
+      ticketExpiresAt,
+      shareExpiresAt: matchedShare!.expires_at,
+    };
+  };
+
+  const ticketId = requestId
+    ? `gdt_${(await hmacHex(costEnv.SESSION_SECRET, `gdrive-ticket:${matchedShare.id}:${ctx.visitorId}:${requestId}`)).slice(0, 28)}`
+    : `gdt_${randomHex().slice(0, 28)}`;
+
+  // Idempotent reuse of an already-issued valid ticket for the same visitor/request
+  const existingTicket = requestId
+    ? await costEnv.DB.prepare(
+        'SELECT * FROM gdrive_tickets WHERE id=? AND share_id=? AND expires_at > ?',
+      )
+        .bind(ticketId, matchedShare.id, nowIso)
+        .first<GDriveTicketRow>()
+    : await costEnv.DB.prepare(
+        'SELECT * FROM gdrive_tickets WHERE share_id=? AND visitor_id=? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1',
+      )
+        .bind(matchedShare.id, ctx.visitorId, nowIso)
+        .first<GDriveTicketRow>();
+
+  if (existingTicket) {
+    const remaining = Math.max(0, Number(matchedShare.max_downloads) - Number(matchedShare.downloads));
+    return c.json(buildPayload(existingTicket.id, existingTicket.expires_at, remaining));
+  }
+
+  const ticketExpiresAt = new Date(
+    Math.min(Date.parse(matchedShare.expires_at), nowMs + TICKET_MAX_TTL_MS),
+  ).toISOString();
+
+  // Atomic single-batch ticket issuance + conditional download count increment (B02 guarantee)
+  const batchRes = await costEnv.DB.batch([
+    costEnv.DB.prepare(
+      `INSERT OR IGNORE INTO gdrive_tickets (id, share_id, drive_file_id, kind, expires_at, visitor_id, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?
+       FROM gdrive_shares
+       WHERE id=? AND revoked_at IS NULL AND expires_at > ? AND downloads < max_downloads`,
+    ).bind(
+      ticketId,
+      matchedShare.id,
+      matchedShare.drive_file_id,
+      matchedShare.kind,
+      ticketExpiresAt,
+      ctx.visitorId,
+      nowIso,
+      matchedShare.id,
+      nowIso,
+    ),
+    costEnv.DB.prepare(
+      `UPDATE gdrive_shares
+       SET downloads = downloads + 1
+       WHERE id=? AND revoked_at IS NULL AND expires_at > ? AND downloads < max_downloads
+         AND (SELECT changes()) = 1`,
+    ).bind(matchedShare.id, nowIso),
+    costEnv.DB.prepare('SELECT downloads, max_downloads FROM gdrive_shares WHERE id=?').bind(matchedShare.id),
+    costEnv.DB.prepare('SELECT * FROM gdrive_tickets WHERE id=?').bind(ticketId),
+  ]);
+
+  const issuedTicket = (batchRes[3]?.results?.[0] as GDriveTicketRow | undefined) ?? null;
+  const freshCounts = (batchRes[2]?.results?.[0] as { downloads?: number; max_downloads?: number } | undefined) ?? null;
+
+  if (!issuedTicket) {
+    return c.json({ error: '该云盘分享的提取次数已用尽', code: 'downloads_exhausted' }, 410);
+  }
+
+  const remaining = Math.max(
+    0,
+    Number(freshCounts?.max_downloads ?? matchedShare.max_downloads) -
+      Number(freshCounts?.downloads ?? matchedShare.downloads),
+  );
+  return c.json(buildPayload(issuedTicket.id, issuedTicket.expires_at, remaining));
+});
+
+gdriveRoutes.get('/tickets/:ticketId/list', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  const exceeded = await countRateLimit(
+    costEnv,
+    `gdrive:stream:${ctx.address}`,
+    STREAM_WINDOW_MS,
+    STREAM_RATE_LIMIT,
+  );
+  if (exceeded) {
+    throw new ApiError('请求过于频繁，请稍后再试', 429);
+  }
+
+  const creds = resolveGDriveCredentials(costEnv);
+  if (!creds) {
+    throw new ApiError('谷歌云盘代理尚未启用', 503);
+  }
+
+  const { ticket } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
+  if (ticket.kind !== 'folder') {
+    throw new ApiError('该提取票据仅限单文件下载，不支持浏览目录', 403);
+  }
+
+  const targetFolderId = c.req.query('folderId')?.trim() || ticket.drive_file_id;
+  const pageToken = c.req.query('pageToken')?.trim() || undefined;
+
+  // Double boundary proof: first ensure shared folder is still inside root, then ensure requested folder is inside shared folder
+  await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderId);
+  const listing = await listGDriveFolderChildren(creds, targetFolderId, ticket.drive_file_id, pageToken);
+  return c.json(listing);
+});
+
+gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  const exceeded = await countRateLimit(
+    costEnv,
+    `gdrive:stream:${ctx.address}`,
+    STREAM_WINDOW_MS,
+    STREAM_RATE_LIMIT,
+  );
+  if (exceeded) {
+    throw new ApiError('下载请求过于频繁，请稍后再试', 429);
+  }
+
+  const creds = resolveGDriveCredentials(costEnv);
+  if (!creds) {
+    throw new ApiError('谷歌云盘代理尚未启用', 503);
+  }
+
+  const { ticket } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
+
+  let targetFileId: string;
+  if (ticket.kind === 'file') {
+    targetFileId = ticket.drive_file_id;
+  } else {
+    const requestedFileId = c.req.query('fileId')?.trim();
+    if (!requestedFileId) {
+      throw new ApiError('请指定要下载的文件 ID', 400);
+    }
+    targetFileId = assertValidDriveId(requestedFileId);
+  }
+
+  // Re-verify root boundary on every download so moving/unsharing a file takes effect immediately
+  const fileMeta =
+    ticket.kind === 'file'
+      ? await verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderId)
+      : await (async () => {
+          await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderId);
+          return verifyGDriveFileWithinRoot(creds, targetFileId, ticket.drive_file_id);
+        })();
+
+  const exportFormat = c.req.query('export')?.trim() || null;
+  const rangeHeader = c.req.header('range') ?? null;
+
+  const streamed = await openGDriveDownloadStream(creds, fileMeta, {
+    rangeHeader,
+    exportFormat,
+    method: c.req.method === 'HEAD' ? 'HEAD' : 'GET',
+  });
+
+  const headers = new Headers({
+    'Content-Type': streamed.contentType,
+    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(streamed.downloadFilename)}`,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "sandbox; default-src 'none'",
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'private, no-store',
+  });
+  if (streamed.acceptRanges) {
+    headers.set('Accept-Ranges', 'bytes');
+  }
+  if (streamed.contentLength) {
+    headers.set('Content-Length', streamed.contentLength);
+  }
+  if (streamed.contentRange) {
+    headers.set('Content-Range', streamed.contentRange);
+  }
+
+  return new Response(c.req.method === 'HEAD' ? null : streamed.body, {
+    status: streamed.status,
+    headers,
+  });
+});

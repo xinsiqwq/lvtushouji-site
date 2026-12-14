@@ -1,0 +1,563 @@
+import { env } from 'cloudflare:test';
+import { Hono } from 'hono';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ApiError } from '../../src/shared/errors';
+import type {
+  GDriveAdminStatus,
+  GDriveBrowseResponse,
+  GDriveRedeemResult,
+  GDriveShareCreateResponse,
+} from '../../src/shared/gdrive-types';
+import { ensureSchema } from '../../src/server/db/schema';
+import {
+  clearGDriveTokenCacheForTests,
+  GDRIVE_FOLDER_MIME,
+  mintServiceAccountJwt,
+  setGDriveFetchForTests,
+} from '../../src/server/lib/gdrive';
+import {
+  authorizeCloudMutation,
+  beginCloudRequest,
+  CloudSecurityError,
+  finishCloudResponse,
+} from '../../src/server/middleware/security';
+import { authRoutes } from '../../src/server/routes/auth';
+import { gdriveRoutes } from '../../src/server/routes/gdrive';
+import type { AppBindings, AppVariables } from '../../src/server/types';
+import { resetTestDatabase } from './test-db';
+
+const ORIGIN = 'http://127.0.0.1:5173';
+const ROOT_FOLDER_ID = '1RootSharedFolderId_123456';
+const SUB_FOLDER_ID = '1SubSharedFolderId_123456';
+const FILE_IN_SUB_ID = '1AllowedBinaryFile_123456';
+const DOC_IN_ROOT_ID = '1AllowedGoogleDoc__123456';
+const SECRET_OUTSIDE_ID = '1PrivateSecretFile_123456';
+const TRASHED_FILE_ID = '1TrashedDriveFile__123456';
+const SA_EMAIL = 'siteshare-bot@demo-project.iam.gserviceaccount.com';
+
+function toBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]!);
+  return btoa(bin);
+}
+
+function fromBase64Url(str: string): Uint8Array<ArrayBuffer> {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function generateTestRsaKeyPair(): Promise<{ privateKeyPem: string; publicKey: CryptoKey }> {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify'],
+  )) as CryptoKeyPair;
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+  const b64 = toBase64(pkcs8).replace(/(.{64})/g, '$1\n');
+  const privateKeyPem = `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----`;
+  return { privateKeyPem, publicKey: pair.publicKey };
+}
+
+function createTestApp(extraEnv: Partial<AppBindings> = {}) {
+  const app = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+  app.use('*', async (c, next) => {
+    const mergedEnv = { ...c.env, ...extraEnv } as AppBindings;
+    await ensureSchema(mergedEnv.DB);
+    c.set('costEnv', mergedEnv);
+    const ctx = await beginCloudRequest(c.req.raw, mergedEnv);
+    c.set('cloudCtx', ctx);
+    await authorizeCloudMutation(c.req.raw, ctx);
+    await next();
+    c.res = await finishCloudResponse(c.req.raw, mergedEnv, ctx, c.res);
+  });
+  app.route('/', authRoutes);
+  app.route('/api/gdrive', gdriveRoutes);
+  app.onError((error, c) => {
+    const known = error instanceof ApiError || error instanceof CloudSecurityError;
+    return c.json({ error: known ? error.message : 'unexpected error' }, known ? (error.status as 400) : 503);
+  });
+  return {
+    fetch: (input: string, init?: RequestInit) =>
+      app.fetch(new Request(input, init), { ...(env as unknown as AppBindings), ...extraEnv }),
+  };
+}
+
+function extractCookies(headers: Headers): string {
+  return headers
+    .getSetCookie()
+    .filter((c: string) => !c.includes('Max-Age=0'))
+    .map((c: string) => c.split(';')[0])
+    .join('; ');
+}
+
+async function setupAdmin(client: ReturnType<typeof createTestApp>) {
+  const res = await client.fetch(`${ORIGIN}/api/security/auth`, {
+    method: 'POST',
+    headers: {
+      origin: ORIGIN,
+      'content-type': 'application/json',
+      'x-travel-setup-token': (env as unknown as AppBindings).SETUP_TOKEN!,
+    },
+    body: JSON.stringify({ action: 'setup', password: 'gdrive-test-password-123' }),
+  });
+  expect(res.status).toBe(200);
+  const cookies = extractCookies(res.headers);
+  const json = (await res.json()) as { csrfToken: string };
+  return { cookies, csrfToken: json.csrfToken };
+}
+
+const BINARY_CONTENT = new TextEncoder().encode('HELLO-GOOGLE-DRIVE-STREAM-0123456789');
+
+function installMockGoogleDrive(options?: { simulateQuotaExceeded?: boolean }) {
+  const metaMap: Record<string, Record<string, unknown>> = {
+    [ROOT_FOLDER_ID]: {
+      id: ROOT_FOLDER_ID,
+      name: 'SiteShare',
+      mimeType: GDRIVE_FOLDER_MIME,
+      parents: ['1MyDriveOuterRoot_999'],
+      trashed: false,
+    },
+    [SUB_FOLDER_ID]: {
+      id: SUB_FOLDER_ID,
+      name: 'Trip2026',
+      mimeType: GDRIVE_FOLDER_MIME,
+      parents: [ROOT_FOLDER_ID],
+      trashed: false,
+    },
+    [FILE_IN_SUB_ID]: {
+      id: FILE_IN_SUB_ID,
+      name: 'chuanxi-raw.zip',
+      mimeType: 'application/zip',
+      size: String(BINARY_CONTENT.byteLength),
+      modifiedTime: '2026-12-10T10:00:00.000Z',
+      parents: [SUB_FOLDER_ID],
+      trashed: false,
+    },
+    [DOC_IN_ROOT_ID]: {
+      id: DOC_IN_ROOT_ID,
+      name: '外拍行程单',
+      mimeType: 'application/vnd.google-apps.document',
+      size: '0',
+      modifiedTime: '2026-12-11T10:00:00.000Z',
+      parents: [ROOT_FOLDER_ID],
+      trashed: false,
+    },
+    [SECRET_OUTSIDE_ID]: {
+      id: SECRET_OUTSIDE_ID,
+      name: 'private-tax.pdf',
+      mimeType: 'application/pdf',
+      size: '1024',
+      parents: ['1OtherPrivateFolder_888'],
+      trashed: false,
+    },
+    [TRASHED_FILE_ID]: {
+      id: TRASHED_FILE_ID,
+      name: 'deleted.zip',
+      mimeType: 'application/zip',
+      size: '512',
+      parents: [ROOT_FOLDER_ID],
+      trashed: true,
+    },
+  };
+
+  let tokenCalls = 0;
+
+  setGDriveFetchForTests(async (input, init) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const url = new URL(urlStr);
+
+    if (url.hostname === 'oauth2.googleapis.com' && url.pathname === '/token') {
+      tokenCalls += 1;
+      return Response.json({ access_token: 'mock-gdrive-access-token', expires_in: 3600 });
+    }
+
+    if (url.hostname === 'www.googleapis.com' && url.pathname.startsWith('/drive/v3/files')) {
+      const authHeader = new Headers(init?.headers).get('authorization');
+      if (authHeader !== 'Bearer mock-gdrive-access-token') {
+        return new Response('Unauthorized', { status: 401 });
+      }
+
+      // List folder children
+      if (url.pathname === '/drive/v3/files') {
+        const q = url.searchParams.get('q') ?? '';
+        const match = /'([^']+)' in parents/.exec(q);
+        const parentId = match?.[1] ?? '';
+        const children = Object.values(metaMap).filter(
+          (item) => Array.isArray(item.parents) && item.parents.includes(parentId) && item.trashed !== true,
+        );
+        return Response.json({ files: children });
+      }
+
+      // Export Google Workspace doc
+      const exportMatch = /^\/drive\/v3\/files\/([^/]+)\/export$/.exec(url.pathname);
+      if (exportMatch) {
+        const fileId = decodeURIComponent(exportMatch[1]!);
+        const mime = url.searchParams.get('mimeType') || 'application/pdf';
+        if (!metaMap[fileId]) return new Response('Not Found', { status: 404 });
+        const body = new TextEncoder().encode(`%PDF-1.4 MOCK EXPORT ${fileId} ${mime}`);
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': mime, 'content-length': String(body.byteLength) },
+        });
+      }
+
+      // File metadata or alt=media download
+      const fileMatch = /^\/drive\/v3\/files\/([^/]+)$/.exec(url.pathname);
+      if (fileMatch) {
+        const fileId = decodeURIComponent(fileMatch[1]!);
+        const meta = metaMap[fileId];
+        if (!meta) return new Response('Not Found', { status: 404 });
+
+        if (url.searchParams.get('alt') === 'media') {
+          if (options?.simulateQuotaExceeded) {
+            return Response.json(
+              { error: { errors: [{ reason: 'downloadQuotaExceeded' }] } },
+              { status: 403 },
+            );
+          }
+          const range = new Headers(init?.headers).get('range');
+          if (range) {
+            const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+            if (!m) return new Response(null, { status: 416 });
+            const start = Number(m[1]);
+            const end = m[2] ? Math.min(BINARY_CONTENT.byteLength - 1, Number(m[2])) : BINARY_CONTENT.byteLength - 1;
+            const slice = BINARY_CONTENT.slice(start, end + 1);
+            return new Response(slice, {
+              status: 206,
+              headers: {
+                'content-type': String(meta.mimeType),
+                'content-length': String(slice.byteLength),
+                'content-range': `bytes ${start}-${end}/${BINARY_CONTENT.byteLength}`,
+              },
+            });
+          }
+          return new Response(BINARY_CONTENT, {
+            status: 200,
+            headers: {
+              'content-type': String(meta.mimeType),
+              'content-length': String(BINARY_CONTENT.byteLength),
+            },
+          });
+        }
+
+        return Response.json(meta);
+      }
+    }
+
+    return new Response('Unhandled mock URL', { status: 500 });
+  });
+
+  return { getTokenCalls: () => tokenCalls };
+}
+
+describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
+  beforeEach(async () => {
+    await resetTestDatabase(env.DB);
+    setGDriveFetchForTests(null);
+    clearGDriveTokenCacheForTests();
+  });
+
+  afterEach(() => {
+    setGDriveFetchForTests(null);
+    clearGDriveTokenCacheForTests();
+  });
+
+  it('mints verifiable RS256 Service Account JWT using WebCrypto with zero third-party deps', async () => {
+    const { privateKeyPem, publicKey } = await generateTestRsaKeyPair();
+    const jwt = await mintServiceAccountJwt(SA_EMAIL, privateKeyPem, 1_700_000_000);
+    const parts = jwt.split('.');
+    expect(parts).toHaveLength(3);
+
+    const header = JSON.parse(new TextDecoder().decode(fromBase64Url(parts[0]!))) as Record<string, unknown>;
+    const payload = JSON.parse(new TextDecoder().decode(fromBase64Url(parts[1]!))) as Record<string, unknown>;
+    expect(header).toEqual({ alg: 'RS256', typ: 'JWT' });
+    expect(payload.iss).toBe(SA_EMAIL);
+    expect(payload.scope).toBe('https://www.googleapis.com/auth/drive.readonly');
+    expect(payload.exp).toBe(1_700_003_600);
+
+    const valid = await crypto.subtle.verify(
+      'RSASSA-PKCS1-v1_5',
+      publicKey,
+      fromBase64Url(parts[2]!),
+      new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+    );
+    expect(valid).toBe(true);
+  });
+
+  it('enforces root-folder boundary, passcode uniqueness, atomic redeem, Range 206 streaming, Docs export, and instant revoke', async () => {
+    const { privateKeyPem } = await generateTestRsaKeyPair();
+    const mock = installMockGoogleDrive();
+
+    // 1. Unconfigured environment reports configured=false and blocks browse with 503
+    const unconfClient = createTestApp({
+      GDRIVE_SERVICE_ACCOUNT_JSON: '',
+      GDRIVE_SERVICE_ACCOUNT_EMAIL: '',
+      GDRIVE_PRIVATE_KEY: '',
+      GDRIVE_ROOT_FOLDER_ID: '',
+    });
+    const adminUnconf = await setupAdmin(unconfClient);
+    const unconfStatus = (await (
+      await unconfClient.fetch(`${ORIGIN}/api/gdrive/admin/status`, {
+        headers: { cookie: adminUnconf.cookies },
+      })
+    ).json()) as GDriveAdminStatus;
+    expect(unconfStatus.configured).toBe(false);
+    expect(
+      (
+        await unconfClient.fetch(`${ORIGIN}/api/gdrive/admin/browse`, {
+          headers: { cookie: adminUnconf.cookies },
+        })
+      ).status,
+    ).toBe(503);
+
+    // 2. Configured environment using single JSON secret + dedicated root folder ID
+    const client = createTestApp({
+      GDRIVE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        client_email: SA_EMAIL,
+        private_key: privateKeyPem,
+      }),
+      GDRIVE_ROOT_FOLDER_ID: ROOT_FOLDER_ID,
+    });
+
+    const statusRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/status`, {
+      headers: { cookie: adminUnconf.cookies },
+    });
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as GDriveAdminStatus;
+    expect(statusJson.configured).toBe(true);
+    expect(statusJson.accountEmailMasked).toBe('si***@demo-project.iam.gserviceaccount.com');
+
+    // Admin browse lists SiteShare children (excludes trashed file)
+    const browseRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/browse`, {
+      headers: { cookie: adminUnconf.cookies },
+    });
+    expect(browseRes.status).toBe(200);
+    const browseJson = (await browseRes.json()) as GDriveBrowseResponse;
+    expect(browseJson.isRoot).toBe(true);
+    expect(browseJson.items.map((i) => i.id).sort()).toEqual([DOC_IN_ROOT_ID, SUB_FOLDER_ID].sort());
+
+    // Admin CANNOT share a file outside GDRIVE_ROOT_FOLDER_ID or a trashed file
+    const outsideAttempt = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: adminUnconf.cookies,
+        'x-travel-csrf': adminUnconf.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ driveFileId: SECRET_OUTSIDE_ID, passcode: 'OUT123' }),
+    });
+    expect(outsideAttempt.status).toBe(403);
+
+    const trashedAttempt = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: adminUnconf.cookies,
+        'x-travel-csrf': adminUnconf.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ driveFileId: TRASHED_FILE_ID, passcode: 'TRS123' }),
+    });
+    expect(trashedAttempt.status).toBe(404);
+
+    // 3. Create single-file share + verify case-insensitive passcode collision returns 409
+    const createFileShareRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: adminUnconf.cookies,
+        'x-travel-csrf': adminUnconf.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        driveFileId: FILE_IN_SUB_ID,
+        passcode: 'Ab12Cd',
+        maxDownloads: 2,
+        expiresInHours: 48,
+        note: '川西原片',
+      }),
+    });
+    expect(createFileShareRes.status).toBe(201);
+    const createdFileShare = (await createFileShareRes.json()) as GDriveShareCreateResponse;
+    expect(createdFileShare.passcode).toBe('Ab12Cd');
+    expect(createdFileShare.share.kind).toBe('file');
+
+    const dupCodeRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: adminUnconf.cookies,
+        'x-travel-csrf': adminUnconf.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ driveFileId: DOC_IN_ROOT_ID, passcode: 'ab12cd' }),
+    });
+    expect(dupCodeRes.status).toBe(409);
+
+    // 4. Visitor redeems with idempotent requestId (only decrements once for same visitor cookie)
+    const redeem1 = await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 'AB12CD', requestId: 'req-same-1' }),
+    });
+    expect(redeem1.status).toBe(200);
+    const visitorCookie = extractCookies(redeem1.headers);
+    const slip1 = (await redeem1.json()) as GDriveRedeemResult;
+    expect(slip1.remainingDownloads).toBe(1);
+    expect(slip1.ticketExpiresAt).toBeTruthy();
+    expect(slip1.shareExpiresAt).toBeTruthy();
+    expect(Date.parse(slip1.ticketExpiresAt)).toBeLessThan(Date.parse(slip1.shareExpiresAt));
+
+    const redeem1Repeat = await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: visitorCookie,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ code: 'AB12CD', requestId: 'req-same-1' }),
+    });
+    expect(redeem1Repeat.status).toBe(200);
+    const slip1Repeat = (await redeem1Repeat.json()) as GDriveRedeemResult;
+    expect(slip1Repeat.ticketId).toBe(slip1.ticketId);
+    expect(slip1Repeat.remainingDownloads).toBe(1);
+
+    // 5. Resumable Range 206 download + hardened attachment/sandbox headers + ignores tampered fileId
+    const rangeRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${slip1.ticketId}/download?fileId=${SECRET_OUTSIDE_ID}`,
+      { headers: { range: 'bytes=0-4' } },
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(await rangeRes.text()).toBe('HELLO');
+    expect(rangeRes.headers.get('content-disposition')).toContain('attachment');
+    expect(rangeRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(rangeRes.headers.get('content-security-policy')).toContain('sandbox');
+    expect(rangeRes.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(rangeRes.headers.get('content-range')).toBe(`bytes 0-4/${BINARY_CONTENT.byteLength}`);
+    expect(mock.getTokenCalls()).toBe(1); // OAuth token cached across API calls
+
+    // Single-file ticket cannot browse folder list
+    expect(
+      (await client.fetch(`${ORIGIN}/api/gdrive/tickets/${slip1.ticketId}/list`)).status,
+    ).toBe(403);
+
+    // 6. Google Workspace Doc export share
+    const createDocShare = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: adminUnconf.cookies,
+        'x-travel-csrf': adminUnconf.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ driveFileId: DOC_IN_ROOT_ID, passcode: 'DOC777' }),
+    });
+    expect(createDocShare.status).toBe(201);
+    const docSlip = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: 'DOC777' }),
+      })
+    ).json()) as GDriveRedeemResult;
+    expect(docSlip.isGoogleWorkspaceDoc).toBe(true);
+    expect(docSlip.exportFormats).toEqual(['pdf', 'docx']);
+
+    const docDownload = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${docSlip.ticketId}/download?export=pdf`,
+    );
+    expect(docDownload.status).toBe(200);
+    expect(docDownload.headers.get('content-type')).toContain('application/pdf');
+    expect(decodeURIComponent(docDownload.headers.get('content-disposition') ?? '')).toContain('.pdf');
+    expect(await docDownload.text()).toContain('%PDF-1.4 MOCK EXPORT');
+
+    // 7. Folder share: allows browsing & downloading inside SUB_FOLDER_ID, BLOCKS escaping to ROOT or SECRET
+    const createFolderShare = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: adminUnconf.cookies,
+        'x-travel-csrf': adminUnconf.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ driveFileId: SUB_FOLDER_ID, passcode: 'DIR888' }),
+    });
+    expect(createFolderShare.status).toBe(201);
+    const folderSlip = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: 'DIR888' }),
+      })
+    ).json()) as GDriveRedeemResult;
+    expect(folderSlip.kind).toBe('folder');
+
+    const subList = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/list`)
+    ).json()) as GDriveBrowseResponse;
+    expect(subList.items.map((i) => i.id)).toEqual([FILE_IN_SUB_ID]);
+
+    // Escape attempt upward to ROOT_FOLDER_ID or DOC_IN_ROOT_ID (parent is root, not sub) -> 403!
+    expect(
+      (
+        await client.fetch(
+          `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/list?folderId=${ROOT_FOLDER_ID}`,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await client.fetch(
+          `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/download?fileId=${DOC_IN_ROOT_ID}`,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await client.fetch(
+          `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/download?fileId=${SECRET_OUTSIDE_ID}`,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Valid file download inside shared subfolder succeeds
+    const subFileRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/download?fileId=${FILE_IN_SUB_ID}`,
+    );
+    expect(subFileRes.status).toBe(200);
+    expect(await subFileRes.text()).toBe('HELLO-GOOGLE-DRIVE-STREAM-0123456789');
+
+    // 8. Instant revocation invalidates active ticket immediately
+    const revokeRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/admin/shares/${createdFileShare.share.id}/revoke`,
+      {
+        method: 'POST',
+        headers: {
+          origin: ORIGIN,
+          cookie: adminUnconf.cookies,
+          'x-travel-csrf': adminUnconf.csrfToken,
+        },
+      },
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(
+      (await client.fetch(`${ORIGIN}/api/gdrive/tickets/${slip1.ticketId}/download`)).status,
+    ).toBe(404);
+
+    // 9. Upstream Google downloadQuotaExceeded maps cleanly to 429
+    installMockGoogleDrive({ simulateQuotaExceeded: true });
+    const quotaRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/download?fileId=${FILE_IN_SUB_ID}`,
+    );
+    expect(quotaRes.status).toBe(429);
+  });
+});

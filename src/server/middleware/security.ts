@@ -652,6 +652,7 @@ const PUBLIC_MUTATION_PATHS = new Set([
   '/api/clipboard',
   '/api/vault/redeem',
   '/api/vault/shares/redeem',
+  '/api/gdrive/redeem',
   '/api/security/visit',
 ]);
 

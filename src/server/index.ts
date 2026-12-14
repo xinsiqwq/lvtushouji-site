@@ -19,6 +19,7 @@ import { capsulesRoutes } from './routes/capsules';
 import { clipboardRoutes } from './routes/clipboard';
 import { cloudflareRoutes } from './routes/cloudflare';
 import { exhibitionsRoutes } from './routes/exhibitions';
+import { gdriveRoutes } from './routes/gdrive';
 import { inboxRoutes } from './routes/inbox';
 import { p2pSignalRoutes } from './routes/p2p-signal';
 import { plannerRoutes } from './routes/planner';
@@ -158,6 +159,7 @@ app.use('*', async (c, next) => {
       (path.startsWith('/api/security/') && path !== '/api/security/visit') ||
       path === '/api/admin' ||
       path.startsWith('/api/admin/') ||
+      path.startsWith('/api/gdrive/admin/') ||
       path === '/api/vault/shares' ||
       /^\/api\/vault\/shares\/[^/]+\/revoke$/.test(path));
   const isCfStatusPoll =
@@ -221,6 +223,7 @@ app.route('/api/admin/cloudflare', cloudflareRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/', atlasRoutes);
 app.route('/api/vault', vaultRoutes);
+app.route('/api/gdrive', gdriveRoutes);
 app.route('/api/clipboard', clipboardRoutes);
 
 app.all('/api/*', (c) => {

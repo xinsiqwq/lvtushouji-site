@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Ban,
   Check,
+  Cloud,
   Copy,
   Download,
   Eye,
@@ -26,7 +27,9 @@ import { qrToSvgPath } from '../../lib/qr-svg';
 import { useRouter } from '../../lib/router';
 import { P2PTransferPanel } from './P2PTransferPanel';
 
-type VaultMode = 'redeem' | 'p2p' | 'inbox';
+const GDriveVaultTab = lazy(() => import('./GDriveVaultTab'));
+
+type VaultMode = 'redeem' | 'gdrive' | 'p2p' | 'inbox';
 const MIB = 1024 * 1024;
 const MAX_INBOX_FILES = 20;
 const MAX_INBOX_MIB = 80;
@@ -106,8 +109,9 @@ function formatLocalDateTime(iso: string): string {
 function parseVaultModeFromSearch(search: string): VaultMode {
   const params = new URLSearchParams(search);
   if (params.get('code') || params.get('c')) return 'redeem';
+  if (params.get('g')) return 'gdrive';
   const raw = params.get('tab')?.trim();
-  if (raw === 'p2p' || raw === 'inbox') return raw;
+  if (raw === 'gdrive' || raw === 'p2p' || raw === 'inbox') return raw;
   return 'redeem';
 }
 
@@ -566,6 +570,21 @@ export default function VaultPage() {
             <button
               type="button"
               role="tab"
+              aria-selected={vaultMode === 'gdrive'}
+              onClick={() => setVaultMode('gdrive')}
+              className={[
+                'inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-colors',
+                vaultMode === 'gdrive'
+                  ? 'bg-cta-bg text-cta-text'
+                  : 'text-ink-muted hover:text-ink',
+              ].join(' ')}
+            >
+              <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>云盘提取</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={vaultMode === 'p2p'}
               onClick={() => setVaultMode('p2p')}
               className={[
@@ -861,6 +880,21 @@ export default function VaultPage() {
           </section>
         )}
           </>
+        )}
+
+        {/* MODE 1.5: Least-Privilege Google Drive Controlled Share */}
+        {vaultMode === 'gdrive' && (
+          <div className="panel-fade-in">
+            <Suspense
+              fallback={
+                <div className="mt-8 text-center text-[13px] text-ink-muted">
+                  正在载入云盘提取通道…
+                </div>
+              }
+            >
+              <GDriveVaultTab initialCode={new URLSearchParams(search).get('g') ?? ''} />
+            </Suspense>
+          </div>
         )}
 
         {/* MODE 2: WebRTC P2P Direct Transfer (Track B) */}

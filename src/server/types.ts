@@ -20,6 +20,10 @@ export type AppBindings = Env & {
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET?: string;
   TURNSTILE_HOSTNAMES?: string;
+  GDRIVE_SERVICE_ACCOUNT_JSON?: string;
+  GDRIVE_SERVICE_ACCOUNT_EMAIL?: string;
+  GDRIVE_PRIVATE_KEY?: string;
+  GDRIVE_ROOT_FOLDER_ID?: string;
 };
 
 export type CloudContext = {
