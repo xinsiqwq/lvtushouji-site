@@ -61,7 +61,13 @@ export function verifyInventory(manifest, sqlKeys, files, skipR2) {
   if (typeof manifest.skippedR2 !== 'boolean' || !Array.isArray(manifest.r2Keys)) {
     throw new Error('缺少 R2 清单或模式标识');
   }
+  // SQL is authoritative for users/<owner>/ and inbox/<invite>/ as well as legacy keys.
+  // Validate before clearing the expected file set for an explicit SQL-only restore.
   const expected = new Set(sqlKeys);
+  if (sqlKeys.some((key) => !isSafeR2Key(key))) throw new Error('SQL 中存在不安全的 R2 路径');
+  if (process.platform === 'win32' && new Set(sqlKeys.map((key) => key.toLowerCase())).size !== expected.size) {
+    throw new Error('R2 对象在 Windows 上存在路径冲突');
+  }
   function compare(keys, label) {
     if (keys.length !== expected.size || new Set(keys).size !== expected.size ||
         keys.some((key) => !isSafeR2Key(key) || !expected.has(key))) {

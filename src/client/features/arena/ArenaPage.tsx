@@ -7,9 +7,12 @@ import {
   isValidParkourTrack,
   onlineModeToClientMode,
 } from '../../../shared/sandstorm-catalog';
+import type { SandstormPerfDiagApi } from '../../../shared/v70-contracts';
 import type { SandstormProfile } from '../../../shared/types';
 import { useAuth } from '../../lib/auth-context';
 import { useRouter } from '../../lib/router';
+import { WeeklyChallengeCard, takeArenaLaunch, type ArenaLaunch } from '../arcade/WeeklyChallengeCard';
+import { FriendRoomPresetsPanel } from '../arcade/FriendRoomPresetsPanel';
 
 type SandstormMessage =
   | { type: 'sandstorm:navigate'; to?: unknown }
@@ -176,6 +179,52 @@ export default function ArenaPage() {
   const kbLockedRef = useRef<boolean>(false);
   const kbLockKeysRef = useRef<string[]>([...DEFAULT_KBLOCK_KEYS]);
   const matchActiveRef = useRef<boolean>(false);
+  const [matchActive, setMatchActive] = useState(false);
+  const [menuReady, setMenuReady] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [launchError, setLaunchError] = useState('');
+  const optionsRef = useRef<HTMLDialogElement>(null);
+  const readyWatch = useRef<MutationObserver | null>(null);
+
+  const [diagnostics, setDiagnostics] = useState(false);
+  const [adaptive, setAdaptive] = useState(false);
+  const [hasDiagnostics, setHasDiagnostics] = useState(false);
+  useEffect(() => {
+    const frame = iframeRef.current?.contentWindow as (Window & { PerfDiag?: SandstormPerfDiagApi }) | null;
+    const api = menuReady && frame?.PerfDiag;
+    setHasDiagnostics(!!api);
+    if (!api) return;
+    api.setVisible(diagnostics);
+    api.setDynamicDprEnabled(adaptive);
+  }, [menuReady, diagnostics, adaptive]);
+
+  const launch = useCallback((request: ArenaLaunch) => {
+    const frame = iframeRef.current;
+    if (!frame?.contentWindow || matchActiveRef.current) return;
+    if (request.type === 'sandstorm:launch-preset') {
+      // The engine's preset handler uses the lobby checkbox to set isPublic.
+      // Never create a public listing on a user's private-room shortcut.
+      const checkbox = frame.contentDocument?.querySelector<HTMLInputElement>('#lbPublic');
+      if (!checkbox) {
+        setLaunchError('大厅尚未准备好，请稍后重试。');
+        return;
+      }
+      checkbox.checked = false;
+    }
+    setLaunchError('');
+    optionsRef.current?.close();
+    pushAuthStateToIframeRef.current();
+    frame.contentWindow.postMessage(request, window.location.origin);
+    frame.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!menuReady || loading) return;
+    const request = takeArenaLaunch(user?.id ?? '', new URLSearchParams(search).get('launch'));
+    if (request) launch(request);
+  }, [menuReady, loading, user?.id, search, launch]);
+
+  useEffect(() => () => readyWatch.current?.disconnect(), []);
 
   const broadcastFullscreenState = useCallback(() => {
     const win = iframeRef.current?.contentWindow;
@@ -215,6 +264,19 @@ export default function ArenaPage() {
   const handleIframeLoad = useCallback(() => {
     pushAuthStateToIframeRef.current();
     broadcastFullscreenState();
+    // Lobby.init() installs the launch handlers after the asynchronous WebGL warmup.
+    readyWatch.current?.disconnect();
+    const loader = iframeRef.current?.contentDocument?.getElementById('loading');
+    setMenuReady(false);
+    if (!loader) return;
+    const check = () => {
+      if (!loader.classList.contains('hidden')) return;
+      readyWatch.current?.disconnect();
+      setMenuReady(true);
+    };
+    readyWatch.current = new MutationObserver(check);
+    readyWatch.current.observe(loader, { attributes: true, attributeFilter: ['class'] });
+    check();
   }, [broadcastFullscreenState]);
 
   useEffect(() => {
@@ -414,6 +476,8 @@ export default function ArenaPage() {
 
       if (payload.type === 'sandstorm:match-state') {
         matchActiveRef.current = Boolean(payload.active);
+        setMatchActive(matchActiveRef.current);
+        if (matchActiveRef.current) optionsRef.current?.close();
         return;
       }
 
@@ -501,6 +565,31 @@ export default function ArenaPage() {
       className="relative h-dvh w-screen overflow-hidden bg-[#0b0c0e]"
     >
       <h1 className="sr-only">沙暴行动 · SANDSTORM v5.0 3D 战术射击</h1>
+      {!matchActive && (
+        <button type="button" disabled={!menuReady} aria-haspopup="dialog"
+          onClick={() => { setShowShortcuts(true); optionsRef.current?.showModal(); }}
+          className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full border border-white/20 bg-black/75 px-4 py-2 text-xs text-white disabled:opacity-50">
+          周赛与好友房
+        </button>
+      )}
+      <dialog aria-label="周赛与好友房" ref={optionsRef} onClose={() => setShowShortcuts(false)}
+        className="m-auto max-h-[85dvh] w-[min(95vw,760px)] overflow-auto rounded-3xl border border-hairline bg-page p-4 text-ink backdrop:bg-black/55">
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="font-medium">周赛与好友房</h2>
+          <button type="button" className="pill-cta-secondary" onClick={() => optionsRef.current?.close()}>关闭</button>
+        </div>
+        {hasDiagnostics && <div className="mb-4 flex flex-wrap gap-4 text-sm">
+          <label className="flex items-center gap-2"><input type="checkbox" checked={diagnostics}
+            onChange={(event) => setDiagnostics(event.target.checked)} />显示性能与网络诊断</label>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={adaptive}
+            onChange={(event) => setAdaptive(event.target.checked)} />动态分辨率（65%–100%）</label>
+        </div>}
+        {launchError && <p role="alert">{launchError}</p>}
+        {showShortcuts && <div className="grid gap-3 md:grid-cols-2">
+          <WeeklyChallengeCard onLaunchWeekly={(event) => launch({ type: 'sandstorm:launch-weekly', event })} />
+          <FriendRoomPresetsPanel onLaunchRoom={(preset) => launch({ type: 'sandstorm:launch-preset', preset })} />
+        </div>}
+      </dialog>
       <iframe
         ref={iframeRef}
         src={iframeSrc}

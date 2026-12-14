@@ -8,11 +8,76 @@ import {
   pauseAudio,
   pauseTimer,
   resetTimer,
+  setTrackVolume,
+  toggleTrack,
+  type AmbienceTrackId,
   startTimer,
   stopAll,
   togglePlayAll,
   useAmbienceState,
 } from './ambience-audio';
+
+type Station = { name: string; mix: Partial<Record<AmbienceTrackId, number>> };
+const STATIONS: Station[] = [
+  { name: '天王星 · 极光夜航', mix: { wind: 0.42, brown: 0.21 } },
+  { name: '金星 · 云海电波', mix: { rain: 0.45, wind: 0.16 } },
+  { name: '火星 · 远征营地', mix: { fire: 0.49, brown: 0.17 } },
+];
+const SPECIALS: Record<string, Station> = {
+  '4-12': { name: '航天日 · 东方一号', mix: { fire: 0.25, wind: 0.32, brown: 0.45 } },
+  '7-21': { name: '月面足迹 · 静海', mix: { brown: 0.26, wind: 0.08 } },
+  '12-14': { name: '双子座 · 流星夜', mix: { rain: 0.21, fire: 0.23, wind: 0.17 } },
+};
+
+function stationsToday() {
+  const day = new Date();
+  const special = SPECIALS[`${day.getMonth() + 1}-${day.getDate()}`];
+  return special ? [special, ...STATIONS] : STATIONS;
+}
+
+function isStation(station: Station, state: ReturnType<typeof useAmbienceState>) {
+  return (Object.keys(state.tracks) as AmbienceTrackId[]).every((id) =>
+    station.mix[id] === undefined ? !state.tracks[id].enabled :
+      state.tracks[id].enabled && state.tracks[id].volume === station.mix[id],
+  );
+}
+
+// The existing player owns the sole audio graph and persistent dock. Never start it on mount.
+export function RadioTuner() {
+  const state = useAmbienceState();
+  const [index, setIndex] = useState(0);
+  const stations = stationsToday();
+  const station = stations[index] ?? stations[0];
+  const playing = state.isPlaying && isStation(station, state);
+  const toggle = () => {
+    if (playing) {
+      pauseAudio();
+      return;
+    }
+    stopAll();
+    for (const [id, volume] of Object.entries(station.mix)) {
+      setTrackVolume(id as AmbienceTrackId, volume);
+      toggleTrack(id as AmbienceTrackId);
+    }
+  };
+  return (
+    <section aria-label="星际电台" className="mt-5 flex flex-wrap items-center gap-2 border-t border-hairline pt-4 text-[13px]">
+      <div className="mr-auto">
+        <h3 className="m-0 text-sm font-medium">星际电台{stations.length > STATIONS.length ? ' · 今日限定' : ''}</h3>
+        <p className="m-0 mt-1 text-xs text-ink-muted">本地合成环境音 · 播放会切换专注台混音</p>
+      </div>
+      <select aria-label="选择电台" className="min-h-10 max-w-full rounded-xl border border-hairline bg-paper px-3"
+        value={index} onChange={(e) => setIndex(Number(e.target.value))}>
+        {stations.map((entry, i) => <option value={i} key={entry.name}>{entry.name}</option>)}
+      </select>
+      <button data-testid="radio-toggle" type="button" aria-pressed={playing} className="pill-cta-secondary" onClick={toggle}>
+        {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
+        {playing ? '暂停电台' : '播放电台'}
+      </button>
+      {state.audioError && <div role="alert" className="w-full text-postmark">{state.audioError}</div>}
+    </section>
+  );
+}
 
 export function AmbienceDock() {
   const state = useAmbienceState();
@@ -36,7 +101,8 @@ export function AmbienceDock() {
     return null;
   }
 
-  const soundLabel =
+  const station = stationsToday().find((entry) => isStation(entry, state));
+  const soundLabel = station ? station.name :
     activeLabels.length === 0
       ? '环境白噪音'
       : activeLabels.length === 1

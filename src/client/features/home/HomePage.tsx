@@ -162,10 +162,32 @@ function normalizeShowcaseFrames(raw?: HomeShowcaseFrame[]): StageFrame[] {
 }
 
 export default function HomePage() {
+  useEffect(() => {
+    if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
+    if (!document.querySelector('link[rel="manifest"]')) {
+      const link = document.createElement('link');
+      link.rel = 'manifest';
+      link.href = '/manifest.webmanifest';
+      document.head.appendChild(link);
+    }
+    if (navigator.serviceWorker.controller) return;
+    void navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
+      .then(({ active }) => {
+        const paths = performance.getEntriesByType('resource').map(({ name }) => new URL(name))
+          .filter((url) => url.origin === location.origin && !url.search &&
+            /^\/(?:assets|cosmos|fonts)\//.test(url.pathname))
+          .map((url) => url.pathname);
+        active?.postMessage({ type: 'warm-shell', paths });
+      }).catch((err) => console.warn('离线入口未启用', err));
+  }, []);
+
   const { navigate } = useRouter();
   const { resolved } = useTheme();
   const [ringPaused, setRingPaused] = useState(false);
   const [ephemerisMode, setEphemerisMode] = useState<'cinematic' | 'real'>('cinematic');
+  const [skyTheme, setSkyTheme] = useState<'classic' | 'meteor' | 'nebula'>('classic');
+  const [freeRoam, setFreeRoam] = useState(false);
+  const [staticSky, setStaticSky] = useState(false);
   const [sceneReady, setSceneReady] = useState(false);
   const [viewModified, setViewModified] = useState(false);
   const [resetViewTick, setResetViewTick] = useState(0);
@@ -409,6 +431,9 @@ export default function HomePage() {
           <StarRingCanvas
             paused={ringPaused}
             ephemerisMode={ephemerisMode}
+            skyTheme={skyTheme}
+            freeRoam={freeRoam}
+            onStaticChange={setStaticSky}
             theme={resolved}
             resetViewTick={resetViewTick}
             onViewModifiedChange={setViewModified}
@@ -418,7 +443,7 @@ export default function HomePage() {
         </Suspense>
         <SolarSystemLoader ready={sceneReady} />
 
-        <div className="absolute top-3.5 right-4 z-20 flex flex-wrap items-center justify-end gap-2 sm:right-7">
+        <div className="absolute top-3.5 right-4 z-20 flex max-w-[calc(100%-2rem)] flex-wrap items-center justify-end gap-2 sm:right-7">
           {viewModified && (
             <button
               type="button"
@@ -456,6 +481,17 @@ export default function HomePage() {
             {ringPaused ? <Play className="h-3.5 w-3.5" aria-hidden="true" /> : <Pause className="h-3.5 w-3.5" aria-hidden="true" />}
             <span>{ringPaused ? '恢复星轨' : '暂停星轨'}</span>
           </button>
+          <select aria-label="星空主题" value={skyTheme}
+            onChange={(event) => setSkyTheme(event.target.value as typeof skyTheme)}
+            className="min-h-9 rounded-full border border-white/15 bg-[#101420]/75 px-3 text-[12.5px] text-white">
+            <option value="classic">银河</option>
+            <option value="meteor">流星雨</option>
+            <option value="nebula">星云</option>
+          </select>
+          {!staticSky && <button type="button" aria-pressed={freeRoam} onClick={() => setFreeRoam(!freeRoam)}
+            className="min-h-9 rounded-full border border-white/15 bg-[#101420]/45 px-3.5 text-[12.5px] text-white hover:bg-[#101420]/75 aria-pressed:border-[#8ab4f8]/60 aria-pressed:bg-[#1a2742]">
+            自由漫游
+          </button>}
         </div>
 
         {/* Bottom-left museum exhibit caption lockup (quiet obsidian corner, clear of Sun corona & orbits) */}
@@ -470,7 +506,7 @@ export default function HomePage() {
             旅途手记 · 太阳系
           </h1>
           <div className="mt-1 text-[11px] tracking-[0.04em] text-white/38">
-            拖拽视角 · 滚轮缩放 · 点击行星
+            {freeRoam && !staticSky ? '拖拽转向 · WASD 移动 · 滚轮或双指进退' : '拖拽视角 · 滚轮缩放 · 点击行星'}
           </div>
         </div>
 

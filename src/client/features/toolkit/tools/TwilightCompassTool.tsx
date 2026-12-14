@@ -24,6 +24,9 @@ import {
   Sunrise,
   Sunset,
 } from 'lucide-react';
+import { buildShootPlanIcs, createEmptyTerrainMask, evaluateShootPlan, SENSOR_SPECS } from '../../../../shared/shoot-planner';
+import type { ShootPlanConfig, ShootTargetId } from '../../../../shared/v70-contracts';
+import { downloadBlob } from '../shared/toolkit-utils';
 import { useRouter } from '../../../lib/router';
 
 interface LocationPreset {
@@ -643,6 +646,233 @@ function dateToDialHour(date: Date | null, dayStartMs: number): number | null {
 
 const DIAL_HOUR_MARKS = [0, 3, 6, 9, 12, 15, 18, 21] as const;
 
+const TARGETS: Record<ShootTargetId, string> = {
+  milky_way: '银河中心', star_trails: '星轨', moonrise: '低空月亮', blue_hour: '蓝调时刻', custom_az: '指定方位',
+};
+const DIRECTIONS = ['北', '北东北', '东北', '东东北', '东', '东东南', '东南', '南东南', '南', '南西南', '西南', '西西南', '西', '西西北', '西北', '北西北'];
+const PLANNER_INPUT = 'mt-1 block min-h-10 w-full min-w-0 rounded-xl border border-hairline bg-paper px-2 text-[13px] text-ink';
+
+type FieldSite = { lat: number; lng: number; date: string; tz: number; event: string; eventTime: string };
+
+function LensField({ label, value, min, max, step = 1, onChange, testId }: {
+  label: string; value: number; min: number; max: number; step?: number;
+  onChange: (value: number) => void; testId?: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <label className="min-w-0 text-xs text-ink-muted">
+      {label}
+      <input
+        data-testid={testId}
+        className={PLANNER_INPUT}
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        value={draft ?? value}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          if (e.target.validity.valid && e.target.value !== '') onChange(e.target.valueAsNumber);
+        }}
+        onBlur={() => setDraft(null)}
+      />
+    </label>
+  );
+}
+
+function FramingDial({ fov, bearing, terrain }: { fov: number; bearing: number; terrain: number[] }) {
+  const point = (az: number, radius: number) => {
+    const a = az * Math.PI / 180;
+    return [120 + Math.sin(a) * radius, 120 - Math.cos(a) * radius].join(' ');
+  };
+  function wedge(az: number, angle: number, radius: number) {
+    return `M120 120 L${point(az - angle / 2, radius)} A${radius} ${radius} 0 0 1 ${point(az + angle / 2, radius)} Z`;
+  }
+  return (
+    <svg className="mx-auto w-full max-w-[235px]" viewBox="0 0 240 240" role="img"
+      aria-label={`水平取景角 ${fov}°，镜头朝向 ${bearing}°，赭色表示地形遮挡`}>
+      {[30, 60, 90].map((r) => <circle key={r} cx="120" cy="120" r={r} fill="none" stroke="currentColor" opacity=".2" />)}
+      {terrain.map((alt, i) => (
+        <g key={i}>
+          <path d={`M120 120 L${point(i * 22.5 - 11.25, 90)}`} stroke="currentColor" opacity=".14" />
+          {alt > 0 && <path d={wedge(i * 22.5, 22.5, alt)} className="fill-postmark" opacity=".55" />}
+        </g>
+      ))}
+      <path d={wedge(bearing, fov, 90)} className="fill-accent/20 stroke-accent" strokeWidth="1.5" />
+      <path d={`M120 120 L${point(bearing, 97)}`} className="stroke-accent" strokeDasharray="3 3" />
+      <circle cx="120" cy="120" r="4" className="fill-accent" />
+      <g fontSize="12" fill="currentColor" textAnchor="middle">
+        <text x="120" y="16">北</text><text x="228" y="124">东</text>
+        <text x="120" y="232">南</text><text x="12" y="124">西</text>
+      </g>
+    </svg>
+  );
+}
+
+async function downloadPlanCard(title: string, rows: string[], filename: string) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1080;
+  canvas.height = 280 + rows.length * 75;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('当前浏览器无法生成 PNG。');
+  ctx.fillStyle = '#101e2d';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#a5c8e9';
+  ctx.font = '26px monospace';
+  ctx.fillText('MERCURY    /    FIELD NOTES', 62, 76);
+  ctx.fillStyle = '#f3f6fb';
+  ctx.font = 'bold 52px sans-serif';
+  ctx.fillText(title, 60, 163, 960);
+  rows.forEach((row, i) => {
+    ctx.fillStyle = i < 2 ? '#cde7ff' : '#e6edf5';
+    ctx.font = '30px sans-serif';
+    ctx.fillText(row, 62, 250 + 75 * i, 956);
+  });
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) throw new Error('计划卡导出失败。');
+  downloadBlob(blob, filename + '.png');
+}
+
+function ShootPlanner({ lat, lng, date, tz, event, eventTime }: FieldSite) {
+  const [config, setConfig] = useState<ShootPlanConfig>(() => ({
+    sensor: 'ff', focalLengthMm: 24, aperture: 2.8, iso: 1600, ndStops: 0, focusDistanceM: 5,
+    target: event ? 'star_trails' : 'milky_way', starTrailMinutes: 60,
+    customAzimuthDeg: 180, customMinAltDeg: 25, shareHideExactCoords: true,
+  }));
+  const [terrain, setTerrain] = useState(createEmptyTerrainMask);
+  const [error, setError] = useState('');
+  const update = (patch: Partial<ShootPlanConfig>) => setConfig((prev) => ({ ...prev, ...patch }));
+  const report = useMemo(() => evaluateShootPlan({
+    lat, lng, planDate: date, tzOffsetMin: tz, terrainMask: terrain,
+    // The shared evaluator falls back to south for 0. Pass the equivalent 360° for north.
+    config: config.customAzimuthDeg === 0 ? { ...config, customAzimuthDeg: 360 } : config,
+  }), [lat, lng, date, tz, config, terrain]);
+  const { optics, windows } = report;
+  const bearing = config.target === 'custom_az' || config.target === 'star_trails'
+    ? config.customAzimuthDeg! : windows[0]?.peakTargetAzDeg ?? config.customAzimuthDeg!;
+  const settings = [
+    ['水平 / 垂直视角', `${optics.hfovDeg}° / ${optics.vfovDeg}°`],
+    ['景深范围', `${optics.dofNearM} m – ${optics.dofFarM === null ? '∞' : optics.dofFarM + ' m'}`],
+    ['超焦距', `${optics.hyperfocalM} m`],
+    ['NPF / 500 法则', `${optics.npfSec} s / ${optics.rule500Sec} s`],
+    ['ND 减光', `${optics.ndFactor}× · ${optics.ndAdjustedSec} s`],
+    ['星轨堆栈', `${optics.starTrailFrames} 张 × ${optics.starTrailFrameSec} s`],
+  ];
+  const title = TARGETS[config.target] + ' · 外拍计划';
+  const filename = 'shoot-' + date + '-' + config.target;
+  const hidden = config.shareHideExactCoords;
+  const exportPlan = async (kind: 'png' | 'ics') => {
+    setError('');
+    try {
+      if (kind === 'ics') {
+        const ics = buildShootPlanIcs({ id: filename, title, placeName: '', lat, lng, config }, report);
+        downloadBlob(new Blob([ics], { type: 'text/calendar;charset=utf-8' }), filename + '.ics');
+        return;
+      }
+      await downloadPlanCard(title, [
+        `${date} · ${formatUtcOffsetLabel(tz)} · ${hidden ? '机位已隐藏' : lat.toFixed(4) + ', ' + lng.toFixed(4)}`,
+        `${report.moonPhaseName} ${report.moonIlluminationPct}% · 镜头朝向 ${bearing}°`,
+        ...windows.map((w) => `${w.startLocalLabel} — ${w.endLocalLabel} · ${w.rating} · 峰值 ${w.peakTargetAzDeg}°`),
+        ...(windows.length ? [] : [report.reasonSummary]),
+        `${optics.sensorLabel} · ${config.focalLengthMm} mm · f/${config.aperture} · ISO ${config.iso}`,
+        ...settings.map(([name, value]) => name + '    ' + value),
+      ], filename);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '导出失败，请重试。');
+    }
+  };
+  return (
+    <section data-testid="shoot-planner" aria-label="外拍计划" className="space-y-4 rounded-[22px] border border-hairline bg-surface p-4 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="m-0 text-lg font-medium">外拍计划</h3>
+          <p className="m-0 mt-1 text-xs text-ink-muted">{date} 正午至次日正午 · {formatUtcOffsetLabel(tz)} · 每十分钟推算</p>
+        </div>
+        <select aria-label="拍摄目标" className="min-h-10 rounded-xl border border-hairline bg-paper px-3 text-sm"
+          value={config.target} onChange={(e) => update({ target: e.target.value as ShootTargetId })}>
+          {Object.entries(TARGETS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
+      </div>
+      {event && (
+        <p className="m-0 rounded-xl border border-hairline bg-paper p-3 text-[13px]">
+          天象参考 · {event} {eventTime}。请按拍摄地核对可见性，以下窗口按所选拍摄目标计算。
+        </p>
+      )}
+      <div className="grid min-w-0 gap-4 md:grid-cols-[minmax(160px,0.8fr)_minmax(0,2fr)]">
+        <div className="min-w-0 rounded-2xl border border-hairline bg-paper px-3 py-2">
+          <FramingDial fov={optics.hfovDeg} bearing={bearing} terrain={terrain} />
+          <p className="m-0 text-center text-xs text-ink-muted">朝向 {bearing}° · 等效 {optics.equivFocalMm} mm</p>
+        </div>
+        <div className="space-y-3">
+          <div className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-4">
+            <label className="col-span-2 min-w-0 text-xs text-ink-muted">画幅
+              <select data-testid="shoot-sensor" className={PLANNER_INPUT} value={config.sensor}
+                onChange={(e) => update({ sensor: e.target.value as ShootPlanConfig['sensor'] })}>
+                {Object.entries(SENSOR_SPECS).map(([id, spec]) => <option key={id} value={id}>{spec.label}</option>)}
+              </select>
+            </label>
+            <LensField label="焦距 mm" testId="shoot-focal" min={4} max={1200} value={config.focalLengthMm} onChange={(focalLengthMm) => update({ focalLengthMm })} />
+            <LensField label="光圈 f/" min={0.95} max={32} step={0.05} value={config.aperture} onChange={(aperture) => update({ aperture })} />
+            <LensField label="对焦距离 m" min={0.2} max={10000} step={0.1} value={config.focusDistanceM} onChange={(focusDistanceM) => update({ focusDistanceM })} />
+            <LensField label="感光度 ISO" min={25} max={204800} value={config.iso} onChange={(iso) => update({ iso })} />
+            <LensField label="ND 档数" min={0} max={15} value={config.ndStops} onChange={(ndStops) => update({ ndStops })} />
+            <LensField label="星轨时长 min" min={5} max={360} value={config.starTrailMinutes!} onChange={(starTrailMinutes) => update({ starTrailMinutes })} />
+            {(config.target === 'custom_az' || config.target === 'star_trails') && (
+              <LensField label="方位角 °" min={0} max={359} value={config.customAzimuthDeg!} onChange={(customAzimuthDeg) => update({ customAzimuthDeg })} />
+            )}
+            {config.target === 'custom_az' && (
+              <LensField label="目标仰角 °" min={5} max={85} value={config.customMinAltDeg!} onChange={(customMinAltDeg) => update({ customMinAltDeg })} />
+            )}
+          </div>
+          <dl className="m-0 grid grid-cols-2 gap-2 sm:grid-cols-3">
+            {settings.map(([name, value]) => (
+              <div key={name} className="rounded-xl border border-hairline bg-paper p-2.5">
+                <dt className="text-xs text-ink-muted">{name}</dt>
+                <dd className="tabular-nums-mono m-0 mt-1 text-[13px]">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="m-0 text-xs text-ink-muted">ND 基准快门为{config.target === 'blue_hour' ? ' 1/60 秒' : ' NPF 上限（最长 30 秒）'}。ISO 仅作拍摄记录。</p>
+        </div>
+      </div>
+      <details className="rounded-2xl border border-hairline bg-paper p-3 text-[13px]">
+        <summary className="cursor-pointer font-medium">16 方位地形遮挡 · 已标记 {terrain.filter(Boolean).length} 处</summary>
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
+          <span>输入山脊或建筑的仰角（0–90°）。赭色扇形越长，遮挡越高。</span>
+          <button type="button" className="pill-cta-secondary px-3" onClick={() => setTerrain(createEmptyTerrainMask())}>全部清零</button>
+        </div>
+        <div className="mt-3 grid grid-cols-4 gap-2 lg:grid-cols-8">
+          {DIRECTIONS.map((name, i) => (
+            <LensField key={name} label={name} min={0} max={90} step={0.1} value={terrain[i]} testId={'terrain-sector-' + i}
+              onChange={(value) => setTerrain((prev) => prev.map((v, j) => i === j ? value : v))} />
+          ))}
+        </div>
+      </details>
+      <div className="space-y-2 text-[13px]" role="status">
+        {windows.map((win) => (
+          <div key={win.startIso} className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <strong className="tabular-nums-mono">{win.startLocalLabel} – {win.endLocalLabel}</strong>
+            <span className="text-postmark">{win.rating}{win.crossesMidnight ? ' · 跨午夜' : ''}</span>
+            <span className="text-ink-muted">{win.explanation}</span>
+          </div>
+        ))}
+        {!windows.length && <p className="m-0 text-postmark">{report.reasonSummary}</p>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-hairline pt-3 text-[13px]">
+        <label className="mr-auto inline-flex items-center gap-2">
+          <input type="checkbox" checked={hidden} data-testid="shoot-hide-coords" onChange={(e) => update({ shareHideExactCoords: e.target.checked })} />
+          分享时隐藏精确坐标
+        </label>
+        <button type="button" data-testid="shoot-png" className="pill-cta-primary" onClick={() => void exportPlan('png')}>导出 PNG 计划卡</button>
+        <button type="button" data-testid="shoot-ics" className="pill-cta-secondary disabled:opacity-50"
+          disabled={!windows.length && !report.astroDuskIso && !report.sunsetIso}
+          onClick={() => void exportPlan('ics')}>{windows.length ? '首个窗口' : '暮光提醒'} .ics</button>
+      </div>
+      {error && <p role="alert" className="text-postmark">{error}</p>}
+    </section>
+  );
+}
+
 export default function TwilightCompassTool() {
   const { navigate, search } = useRouter();
   const initialPreset = LOCATION_PRESETS[0]!;
@@ -663,6 +893,8 @@ export default function TwilightCompassTool() {
     const qDate = params.get('date')?.trim() || '';
     return {
       hasCoords,
+      event: params.get('event')?.trim().slice(0, 40) || '',
+      eventTime: params.get('eventTime')?.trim().slice(0, 30) || '',
       lat: hasCoords ? qLat : initialPreset.lat,
       lng: hasCoords ? qLng : initialPreset.lng,
       place: hasCoords ? qPlace || '旅图站点' : initialPreset.name,
@@ -1021,6 +1253,8 @@ export default function TwilightCompassTool() {
           </p>
         )}
       </section>
+
+      <ShootPlanner lat={lat} lng={lng} tz={tzOffsetMin} date={dateYmd} event={queryInit.event} eventTime={queryInit.eventTime} />
 
       {/* Main Split: 24-Hour Circular SVG Twilight Dial + Tabular Schedule */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,410px)_minmax(0,1fr)]">

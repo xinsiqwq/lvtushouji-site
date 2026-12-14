@@ -19,6 +19,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { CompareSlider } from '../shared/BeforeAfterCompare';
 import {
   buildJpegPdfBlob,
   renderSourceToPdfPage,
@@ -469,16 +470,28 @@ export default function WatermarkPdfTool() {
   const [wmError, setWmError] = useState<string>('');
   const [exportingWm, setExportingWm] = useState<boolean>(false);
 
+  const [wmFiles, setWmFiles] = useState<File[]>([]);
+  const [wmIndex, setWmIndex] = useState(0);
+  const [wmTemplate, setWmTemplate] = useState('#{n} / {total}');
+  const [wmStart, setWmStart] = useState(1);
+  const [progress, setProgress] = useState(0);
+  const [compare, setCompare] = useState(false);
+  const [position, setPosition] = useState(0.5);
+  const requestId = useRef(0);
   const wmInputRef = useRef<HTMLInputElement | null>(null);
   const wmCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const docSourceRef = useRef<LoadedDocumentSource | null>(null);
   docSourceRef.current = docSource;
 
-  const effectiveWmText = useMemo(() => {
+  const multi = wmFiles.length > 1;
+  const serial = (index: number) => String(index + wmStart).padStart(3, '0');
+  const textFor = (index: number) => {
     const base = wmText.trim();
     if (!base) return '';
-    return appendDate ? `${base} · ${todayDashDate()}` : base;
-  }, [wmText, appendDate]);
+    const number = multi ? wmTemplate.replaceAll('{n}', serial(index)).replaceAll('{total}', String(wmFiles.length)) : '';
+    return [base, number, appendDate ? todayDashDate() : ''].filter(Boolean).join(' · ');
+  };
+  const effectiveWmText = textFor(wmIndex);
 
   const activeToneHex = useMemo(
     () => WATERMARK_TONES.find((t) => t.id === tone)?.hex ?? '#9A5B42',
@@ -486,11 +499,15 @@ export default function WatermarkPdfTool() {
   );
 
   const loadMockSpecimen = useCallback(async () => {
+    const id = ++requestId.current;
     setWmError('');
     try {
       const dataUrl = buildMockSpecimenDataUrl();
       if (!dataUrl) return;
       const img = await loadImage(dataUrl);
+      if (id !== requestId.current) return;
+      setWmFiles([]);
+      setWmIndex(0);
       if (docSourceRef.current?.isOwnedUrl) {
         releaseUrl(docSourceRef.current.url);
       }
@@ -509,7 +526,10 @@ export default function WatermarkPdfTool() {
   }, [releaseUrl]);
 
   const loadLocalDocument = useCallback(
-    async (file: File) => {
+    async (files: File[], index = 0) => {
+      if (files.length === 0) return;
+      const id = ++requestId.current;
+      const file = files[index];
       if (!file.type.startsWith('image/') && !/\.(jpe?g|png|webp|bmp)$/i.test(file.name)) {
         setWmError('请选取 JPG、PNG 或 WebP 格式的证件或扫描件。');
         return;
@@ -518,6 +538,12 @@ export default function WatermarkPdfTool() {
       const objUrl = trackUrl(URL.createObjectURL(file));
       try {
         const img = await loadImage(objUrl);
+        if (id !== requestId.current) {
+          releaseUrl(objUrl);
+          return;
+        }
+        setWmFiles(files);
+        setWmIndex(index);
         if (docSourceRef.current?.isOwnedUrl) {
           releaseUrl(docSourceRef.current.url);
         }
@@ -570,49 +596,59 @@ export default function WatermarkPdfTool() {
   ]);
 
   const handleWmFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
+    void loadLocalDocument(Array.from(event.target.files ?? []));
     event.target.value = '';
-    if (file) void loadLocalDocument(file);
   };
 
   const handleWmDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDraggingWm(false);
-    const file = event.dataTransfer.files?.[0];
-    if (file) void loadLocalDocument(file);
+    if (!exportingWm) void loadLocalDocument(Array.from(event.dataTransfer.files));
   };
 
   const exportWatermarkedImage = async (mime: 'image/png' | 'image/jpeg') => {
-    if (!docSource) return;
+    if (!docSource || !effectiveWmText || exportingWm) return;
     setExportingWm(true);
+    setProgress(0);
     setWmError('');
+    const ext = mime === 'image/png' ? 'png' : 'jpg';
+    const archive: Record<string, Uint8Array> = {};
+    const offscreen = document.createElement('canvas');
     try {
-      const offscreen = document.createElement('canvas');
-      renderWatermarkedCanvas(offscreen, {
-        img: docSource.img,
-        text: effectiveWmText,
-        angleDeg,
-        opacity: opacityPct / 100,
-        fontSizeScale,
-        spacingFactor,
-        colorHex: activeToneHex,
-        maxEdge: 0,
-        fillBackground: mime === 'image/jpeg' ? '#FFFFFF' : undefined,
-      });
-
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        offscreen.toBlob(
-          (res) => (res ? resolve(res) : reject(new Error('导出带水印图像失败。'))),
-          mime,
-          mime === 'image/jpeg' ? 0.94 : undefined,
-        );
-      });
-
-      const ext = mime === 'image/png' ? 'png' : 'jpg';
-      triggerDownload(blob, `${sanitizeFilename(docSource.name)}-watermarked.${ext}`);
+      // Only keep the current full-resolution decode, plus compressed files for the archive.
+      for (let i = 0; i < Math.max(1, wmFiles.length); i++) {
+        const url = i === wmIndex ? null : URL.createObjectURL(wmFiles[i]);
+        try {
+          const img = url ? await loadImage(url) : docSource.img;
+          renderWatermarkedCanvas(offscreen, {
+            img, text: textFor(i), angleDeg, opacity: opacityPct / 100,
+            fontSizeScale, spacingFactor, colorHex: activeToneHex, maxEdge: 0,
+            fillBackground: mime === 'image/jpeg' ? '#FFFFFF' : undefined,
+          });
+          const blob = await new Promise<Blob>((resolve, reject) => {
+            offscreen.toBlob(
+              (res) => res ? resolve(res) : reject(new Error('导出带水印图像失败。')),
+              mime,
+              mime === 'image/jpeg' ? 0.94 : undefined,
+            );
+          });
+          if (!multi) {
+            triggerDownload(blob, `${sanitizeFilename(docSource.name)}-watermarked.${ext}`);
+            return;
+          }
+          archive[`${serial(i)}-watermarked.${ext}`] = new Uint8Array(await blob.arrayBuffer());
+          setProgress(i + 1);
+        } finally {
+          if (url) URL.revokeObjectURL(url);
+        }
+      }
+      const { zipSync } = await import('fflate');
+      const bytes = zipSync(archive, { level: 0 });
+      triggerDownload(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }), 'watermarked-' + ext + '.zip');
     } catch (err) {
       setWmError(err instanceof Error ? err.message : '导出失败。');
     } finally {
+      offscreen.width = offscreen.height = 0;
       setExportingWm(false);
     }
   };
@@ -888,11 +924,20 @@ export default function WatermarkPdfTool() {
               ].join(' ')}
             >
               {docSource ? (
-                <canvas
-                  ref={wmCanvasRef}
-                  aria-label="证件防盗水印实时预览画布"
-                  className="block h-auto max-h-[62vh] w-auto max-w-full rounded-[12px] border border-hairline shadow-xs"
-                />
+                <div className="relative inline-flex max-w-full overflow-hidden rounded-[12px]">
+                  <canvas
+                    ref={wmCanvasRef}
+                    aria-label="证件防盗水印实时预览画布"
+                    className="block h-auto max-h-[62vh] w-auto max-w-full rounded-[12px] border border-hairline shadow-xs"
+                  />
+                  {compare && (
+                    <>
+                      <img src={docSource.url} alt="" className="absolute inset-0 h-full w-full bg-paper object-contain"
+                        style={{ clipPath: `inset(0 ${(1 - position) * 100}% 0 0)` }} />
+                      <CompareSlider beforeLabel="原件" afterLabel="水印后" position={position} onChange={setPosition} />
+                    </>
+                  )}
+                </div>
               ) : (
                 <div className="py-12 text-[13.5px] text-ink-muted">正在准备画布...</div>
               )}
@@ -909,8 +954,11 @@ export default function WatermarkPdfTool() {
                   </span>
                 )}
               </div>
+              <button type="button" aria-pressed={compare} onClick={() => setCompare(!compare)}
+                className="pill-cta-secondary px-3 text-xs">分屏对比</button>
               <button
                 type="button"
+                disabled={exportingWm}
                 onClick={() => void loadMockSpecimen()}
                 className="rounded-full border border-hairline bg-surface px-2.5 py-1 text-[11.5px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
               >
@@ -932,6 +980,8 @@ export default function WatermarkPdfTool() {
           <div className="min-w-0 space-y-4 rounded-[22px] border border-hairline bg-paper p-4 sm:p-5">
             <input
               ref={wmInputRef}
+              disabled={exportingWm}
+              multiple
               type="file"
               accept="image/*"
               onChange={handleWmFileChange}
@@ -946,9 +996,38 @@ export default function WatermarkPdfTool() {
                 className="pill-cta-secondary min-h-[36px] px-3.5 text-[12.5px]"
               >
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>选取证件 / 合同</span>
+                <span>选取证件 / 合同（可多选）</span>
               </button>
             </div>
+
+            {multi && (
+              <fieldset disabled={exportingWm} className="grid min-w-0 gap-2 rounded-2xl border border-hairline bg-surface p-3 text-[13px]">
+                <legend>批量编号 · 共 {wmFiles.length} 张</legend>
+                <select aria-label="预览批次文件" value={wmIndex}
+                  onChange={(e) => void loadLocalDocument(wmFiles, Number(e.target.value))}
+                  className="min-h-10 w-full min-w-0 rounded-xl border border-hairline bg-paper px-3">
+                  {wmFiles.map((file, index) => <option key={index} value={index}>{serial(index)} · {file.name}</option>)}
+                </select>
+                <div className="grid grid-cols-2 gap-2">
+                  <label>编号模板
+                    <select value={wmTemplate} data-testid="watermark-template" onChange={(e) => setWmTemplate(e.target.value)}
+                      className="mt-1 min-h-10 w-full rounded-xl border border-hairline bg-paper px-2">
+                      <option value="#{n} / {total}">#001 / 总数</option>
+                      <option value="第 {n} 份">第 001 份</option>
+                      <option value="COPY-{n}">COPY-001</option>
+                    </select>
+                  </label>
+                  <label>起始序号
+                    <input type="number" min={1} max={999999} value={wmStart}
+                      onChange={(e) => setWmStart(Math.max(1, Math.min(999999, Math.round(Number(e.target.value)))))}
+                      className="mt-1 min-h-10 w-full rounded-xl border border-hairline bg-paper px-2" />
+                  </label>
+                </div>
+                <div role="status" className="break-words text-ink-muted">
+                  {exportingWm ? `正在打包 ${progress} / ${wmFiles.length}` : effectiveWmText}
+                </div>
+              </fieldset>
+            )}
 
             {/* Watermark Text + Presets */}
             <div className="space-y-2">
@@ -1102,21 +1181,21 @@ export default function WatermarkPdfTool() {
             <div className="grid grid-cols-1 gap-2.5 border-t border-hairline pt-3.5 sm:grid-cols-2">
               <button
                 type="button"
-                disabled={!docSource || exportingWm}
+                disabled={!docSource || !effectiveWmText || exportingWm}
                 onClick={() => void exportWatermarkedImage('image/png')}
                 className="pill-cta-primary min-h-[42px] px-4 text-[13.5px] disabled:opacity-45"
               >
                 <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>下载无损 PNG</span>
+                <span>{multi ? '批量 PNG · ZIP' : '下载无损 PNG'}</span>
               </button>
               <button
                 type="button"
-                disabled={!docSource || exportingWm}
+                disabled={!docSource || !effectiveWmText || exportingWm}
                 onClick={() => void exportWatermarkedImage('image/jpeg')}
                 className="pill-cta-secondary min-h-[42px] px-4 text-[13.5px] disabled:opacity-45"
               >
                 <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>下载高清 JPEG</span>
+                <span>{multi ? '批量 JPEG · ZIP' : '下载高清 JPEG'}</span>
               </button>
             </div>
           </div>

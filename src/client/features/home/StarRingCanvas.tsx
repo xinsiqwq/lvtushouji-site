@@ -24,6 +24,9 @@ import {
 type StarRingCanvasProps = {
   paused: boolean;
   ephemerisMode?: 'cinematic' | 'real';
+  skyTheme?: 'classic' | 'meteor' | 'nebula';
+  freeRoam?: boolean;
+  onStaticChange?: (active: boolean) => void;
   theme?: ResolvedScheme;
   resetViewTick?: number;
   onViewModifiedChange?: (modified: boolean) => void;
@@ -114,6 +117,8 @@ precision highp float;
 uniform sampler2D uNoiseTex;
 uniform float uTime;
 uniform float uWarpBoost;
+uniform float uTheme;
+uniform vec2 uResolution;
 
 varying vec3 vSkyDir;
 
@@ -127,7 +132,7 @@ void main() {
   vec3 dir = normalize(vSkyDir);
   // Astronaut EVA ultra-clean abyssal black void (#04060A) + unmistakable counter-diagonal rifted Milky Way ribbon
   float elev = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-  float sunWarm = pow(clamp(dot(dir, normalize(vec3(-0.35, 0.08, -0.93))), 0.0, 1.0), 3.0);
+  float sunWarm = pow(max(dot(dir, normalize(vec3(-0.35, 0.08, -0.93))), 0.0001), 3.0);
   vec3 voidBase = mix(vec3(0.0012, 0.0017, 0.0032), vec3(0.0032, 0.0048, 0.0082), elev * 0.72);
   vec3 col = voidBase + vec3(0.004, 0.0035, 0.0025) * sunWarm * 0.45;
 
@@ -157,7 +162,7 @@ void main() {
 
   // Organic meandering Great Rift dark dust clouds
   float riftOffset = (nCoarse - 0.5) * 0.065 + (nRift - 0.5) * 0.055;
-  float riftBand = exp(-pow((gLat + riftOffset) * 26.0, 2.0));
+  float riftBand = exp(-pow(max(abs((gLat + riftOffset) * 26.0), 0.0001), 2.0));
   float riftMask = riftBand * smoothstep(0.32, 0.74, nRift * 0.62 + nCloud * 0.38);
 
   float denom = max(0.35, 1.0 + dot(dir, sFwdM));
@@ -174,6 +179,27 @@ void main() {
   float cornerCalm = smoothstep(-0.22, -0.02, proj.x) + smoothstep(-0.16, 0.02, proj.y);
   float mwCalm = mix(0.20, 1.0, clamp(cornerCalm, 0.0, 1.0));
   col += mwColor * mwCalm;
+
+  if (uTheme > 1.5) {
+    float veil = smoothstep(0.28, 0.8, nCoarse*.36 + nCloud*.39 + nFine*.25);
+    col += mix(vec3(.038,.14,.25), vec3(.27,.048,.14), nRift) * veil * (.36 + outerVeil);
+  } else if (uTheme > .5) {
+    // Screen-space radiant above the horizon. Each trail fades in and out once per flight.
+    vec2 pixel = (gl_FragCoord.xy - .5*uResolution) / uResolution.y;
+    for (int i=0; i<6; ++i) {
+      float cycle = uTime*.28 + float(i)*.167;
+      float t = fract(cycle);
+      vec2 seed = vec2(floor(cycle),float(i));
+      vec2 direction = normalize(vec2(hash12(seed+12.0)-.72,-.78));
+      vec2 head = vec2((hash12(seed+52.0)-.5)*1.7,.55) + direction*t*1.12;
+      vec2 delta = head-pixel;
+      float along = dot(delta,direction);
+      float across = dot(delta,vec2(-direction.y,direction.x));
+      float trail = smoothstep(-.002,.002,along) * (1.0-smoothstep(.0,.17,along));
+      float fade = smoothstep(.04,.19,t) * (1.0-smoothstep(.46,.86,t));
+      col += vec3(.36,.64,.95) * trail * fade * exp(-abs(across)*760.0);
+    }
+  }
 
   col *= 1.0 + uWarpBoost * 0.22 + 0.010 * sin(uTime * 0.18);
   vec3 aces = clamp((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14), 0.0, 1.0);
@@ -321,8 +347,8 @@ void main() {
   float spot = smoothstep(0.58, 0.78, spotNoise);
 
   // Solar limb darkening + hot incandescent chromosphere rim
-  float limb = pow(ndv, 0.42);
-  float rim = pow(1.0 - ndv, 3.0);
+  float limb = pow(max(ndv, 0.0001), 0.42);
+  float rim = pow(max(1.0 - ndv, 0.0001), 3.0);
 
   vec3 darkCell = vec3(1.05, 0.38, 0.05);
   vec3 photosphere = vec3(1.92, 1.08, 0.26);
@@ -334,7 +360,7 @@ void main() {
   col *= 0.55 + 0.68 * limb;
   col += vec3(1.75, 0.62, 0.12) * rim * 0.85;
 
-  gl_FragColor = vec4(pow(acesFilmic(col), vec3(0.90)), 1.0);
+  gl_FragColor = vec4(pow(max(acesFilmic(col), 0.0001), vec3(0.90)), 1.0);
 }
 `;
 
@@ -377,7 +403,7 @@ void main() {
   float rayA = 0.5 + 0.5 * sin(theta * 7.0 + uTime * 0.16);
   float rayB = 0.5 + 0.5 * cos(theta * 13.0 - uTime * 0.11 + 1.4);
   float rayC = 0.5 + 0.5 * sin(theta * 3.0 - uTime * 0.07 + 0.6);
-  float rays = (pow(rayA, 3.0) * 0.50 + pow(rayB, 4.0) * 0.30 + pow(rayC, 2.0) * 0.20) * exp(-dEdge * 6.4) * 0.32;
+  float rays = (pow(max(rayA, 0.0001), 3.0) * 0.50 + pow(max(rayB, 0.0001), 4.0) * 0.30 + pow(max(rayC, 0.0001), 2.0) * 0.20) * exp(-dEdge * 6.4) * 0.32;
 
   // Restrained horizontal anamorphic shimmer
   float anamorphic = exp(-abs(vQuad.y) * 30.0) * exp(-abs(vQuad.x) * 3.2) * 0.16;
@@ -465,8 +491,8 @@ float saturnRingDensity(float rNorm) {
   float cRing = smoothstep(0.0, 0.08, span) * (1.0 - smoothstep(0.20, 0.25, span)) * 0.26;
   float bRing = smoothstep(0.22, 0.28, span) * (1.0 - smoothstep(0.56, 0.60, span)) * 0.92;
   float aRing = smoothstep(0.65, 0.69, span) * (1.0 - smoothstep(0.95, 1.0, span)) * 0.68;
-  float cassini = 1.0 - 0.94 * exp(-pow((span - 0.615) * 32.0, 2.0));
-  float encke = 1.0 - 0.72 * exp(-pow((span - 0.875) * 58.0, 2.0));
+  float cassini = 1.0 - 0.94 * exp(-pow(max(abs((span - 0.615) * 32.0), 0.0001), 2.0));
+  float encke = 1.0 - 0.72 * exp(-pow(max(abs((span - 0.875) * 58.0), 0.0001), 2.0));
   float fine = 0.78 + 0.22 * sin(span * 115.0) * cos(span * 43.0);
   return clamp((cRing + bRing + aRing) * cassini * encke * fine, 0.0, 0.95);
 }
@@ -479,7 +505,7 @@ void main() {
 
   float ndlGeom = dot(Ngeom, L);
   float ndv = clamp(dot(Ngeom, V), 0.0, 1.0);
-  float fresnel = pow(1.0 - ndv, 3.2);
+  float fresnel = pow(max(1.0 - ndv, 0.0001), 3.2);
 
   // UV offset for slow super-rotating Venus atmosphere
   vec2 mainUv = uPlanetKind > 0.5 && uPlanetKind < 1.5
@@ -514,7 +540,7 @@ void main() {
   float ndlRaw = dot(N, L);
   float terminatorMask = smoothstep(-0.11, 0.13, ndlGeom);
   float diffuse = terminatorMask * max(0.0, ndlRaw * 0.94 + 0.06);
-  float terminatorTwilight = exp(-pow((ndlGeom - 0.01) * 7.6, 2.0));
+  float terminatorTwilight = exp(-pow(max(abs((ndlGeom - 0.01) * 7.6), 0.0001), 2.0));
 
   // Real-time 2-sample soft penumbra ring shadow projected onto Saturn's cloud deck
   float ringShadow = 1.0;
@@ -682,9 +708,9 @@ void main() {
   vec3 L = normalize(-vWorldPos);
 
   float rimDepth = clamp(abs(dot(N, V)) / 0.44, 0.0, 1.0);
-  float glowProfile = pow(rimDepth, 2.35);
+  float glowProfile = pow(max(rimDepth, 0.0001), 2.35);
   float sunWrap = smoothstep(-0.32, 0.52, dot(N, L));
-  float forwardScatter = pow(max(0.0, dot(V, -L)), 3.0) * 0.45;
+  float forwardScatter = pow(max(dot(V, -L), 0.0001), 3.0) * 0.45;
 
   float alpha = glowProfile * (sunWrap * 0.85 + forwardScatter + uHover * 0.28) * uAtmoDensity;
   vec3 col = uAtmoColor + vec3(0.30, 0.55, 0.90) * (uHover * 0.22);
@@ -740,8 +766,8 @@ void main() {
     float cRing = smoothstep(0.0, 0.07, span) * (1.0 - smoothstep(0.20, 0.24, span)) * 0.24;
     float bRing = smoothstep(0.22, 0.27, span) * (1.0 - smoothstep(0.56, 0.60, span)) * 0.88;
     float aRing = smoothstep(0.65, 0.69, span) * (1.0 - smoothstep(0.95, 1.0, span)) * 0.64;
-    float cassini = 1.0 - 0.94 * exp(-pow((span - 0.615) * 32.0, 2.0));
-    float encke = 1.0 - 0.74 * exp(-pow((span - 0.875) * 58.0, 2.0));
+    float cassini = 1.0 - 0.94 * exp(-pow(max(abs((span - 0.615) * 32.0), 0.0001), 2.0));
+    float encke = 1.0 - 0.74 * exp(-pow(max(abs((span - 0.875) * 58.0), 0.0001), 2.0));
     float ringlets = 0.78 + 0.22 * sin(span * 118.0) * cos(span * 47.0);
     density = clamp((cRing + bRing + aRing) * cassini * encke * ringlets, 0.0, 0.92);
 
@@ -752,8 +778,8 @@ void main() {
     ringCol = mix(ringCol, aTint, smoothstep(0.60, 0.74, span));
   } else {
     // Uranus epsilon ringlet profile
-    float epsilon = exp(-pow((span - 0.68) * 10.0, 2.0)) * 0.55;
-    float innerDust = exp(-pow((span - 0.30) * 8.0, 2.0)) * 0.24;
+    float epsilon = exp(-pow(max(abs((span - 0.68) * 10.0), 0.0001), 2.0)) * 0.55;
+    float innerDust = exp(-pow(max(abs((span - 0.30) * 8.0), 0.0001), 2.0)) * 0.24;
     density = clamp(epsilon + innerDust, 0.0, 0.65);
     ringCol = vec3(0.56, 0.76, 0.84);
   }
@@ -772,7 +798,7 @@ void main() {
     eclipseEdge = smoothstep(0.05, 0.42, sunVis) * (1.0 - smoothstep(0.45, 0.95, sunVis));
   }
 
-  float phaseScatter = 0.84 + 0.34 * pow(max(0.0, dot(V, -L)), 2.2);
+  float phaseScatter = 0.84 + 0.34 * pow(max(dot(V, -L), 0.0001), 2.2);
   vec3 litCol = mix(ringCol, vec3(0.95, 0.45, 0.20), eclipseEdge * 0.55);
   vec3 shaded = litCol * (0.045 + 1.08 * sunVis * phaseScatter) + ringCol * uHover * 0.28;
   gl_FragColor = vec4(shaded, density * (1.0 + uHover * 0.18));
@@ -864,7 +890,7 @@ void main() {
   vec3 toSunCenter = normalize(-ro);
   float hgCos = dot(rd, toSunCenter);
   float g = 0.56;
-  float hgPhase = (1.0 - g * g) / pow(max(0.05, 1.0 + g * g - 2.0 * g * hgCos), 1.5);
+  float hgPhase = (1.0 - g * g) / pow(max(max(0.05, 1.0 + g * g - 2.0 * g * hgCos), 0.0001), 1.5);
   float forwardGain = mix(0.82, 1.72, clamp(hgPhase * 0.24, 0.0, 1.0));
 
   vec3 fogAccum = vec3(0.0);
@@ -885,10 +911,10 @@ void main() {
       vec2 radialDir2 = pos.xz * invH;
       vec2 rayUv = radialDir2 * 0.34 + vec2(0.5 + uTime * 0.0035, 0.5 - uTime * 0.0028) + radialDir2 * (rSun * 0.0045);
       float rayNoise = texture2D(uNoiseTex, rayUv).b;
-      float sunRays = 0.58 + 0.58 * pow(clamp(rayNoise, 0.0, 1.0), 1.35);
+      float sunRays = 0.58 + 0.58 * pow(max(clamp(rayNoise, 0.0, 1.0), 0.0001), 1.35);
 
-      float radialFalloff = 1.0 / (1.0 + pow(rSun * 0.142, 1.38));
-      float beltDust = exp(-pow((rSun - 8.55) / 1.55, 2.0)) * 0.36;
+      float radialFalloff = 1.0 / (1.0 + pow(max(rSun * 0.142, 0.0001), 1.38));
+      float beltDust = exp(-pow(max(abs((rSun - 8.55) / 1.55), 0.0001), 2.0)) * 0.36;
 
       // Volumetric planetary crepuscular shadow shafts (Earth, Mars, Jupiter, Saturn)
       vec3 toSun = -pos / rSun;
@@ -1317,7 +1343,7 @@ const STATIC_OPTICAL_STARS = Array.from({ length: 48 }, (_, i) => {
 });
 
 /** Static SVG Option C fallback rendered under prefers-reduced-motion or when WebGL is unavailable. */
-function StaticOpticalBackdrop({ onNavigatePlanet }: { onNavigatePlanet: (planet: SolarPlanetSpec) => void }) {
+function StaticOpticalBackdrop({ onNavigatePlanet, skyTheme, ephemerisMode }: Pick<StarRingCanvasProps, 'onNavigatePlanet' | 'skyTheme' | 'ephemerisMode'>) {
   const staticSpots: Array<{ planet: SolarPlanetSpec; cx: number; cy: number; r: number; fill: string }> = [
     { planet: SOLAR_PLANETS[0]!, cx: 360, cy: 255, r: 5, fill: '#9EA3AD' },
     { planet: SOLAR_PLANETS[1]!, cx: 450, cy: 278, r: 8, fill: '#E7C188' },
@@ -1329,17 +1355,26 @@ function StaticOpticalBackdrop({ onNavigatePlanet }: { onNavigatePlanet: (planet
     { planet: SOLAR_PLANETS[7]!, cx: 1225, cy: 288, r: 14, fill: '#416CE1' },
   ];
 
+  const realSky = ephemerisMode === 'real';
+  if (realSky) {
+    const angles = computeRealHeliocentricAngles();
+    staticSpots.forEach((spot, i) => {
+      const radius = 92 + 71*i;
+      spot.cx = 720 + radius * Math.cos(angles[spot.planet.id]);
+      spot.cy = 420 + radius * .54 * Math.sin(angles[spot.planet.id]);
+    });
+  }
   return (
     <div
       aria-hidden="false"
       data-testid="star-ring-static-fallback"
       className="absolute inset-x-0 bottom-0 -top-[var(--nav-height)] overflow-hidden bg-[#05070c]"
       style={{
-        background:
+        background: skyTheme === 'nebula' ? 'radial-gradient(ellipse at 70% 30%, #573257, #183450 45%, #05070c 85%)' :
           'radial-gradient(45% 40% at 18% 25%, rgba(255, 198, 108, 0.22) 0%, rgba(255, 146, 56, 0.06) 36%, transparent 72%), #05070c',
       }}
     >
-      <svg viewBox="0 0 1440 840" preserveAspectRatio="xMidYMid slice" className="h-full w-full">
+      <svg viewBox="0 0 1440 840" preserveAspectRatio="xMidYMid meet" className="h-full w-full">
         <defs>
           <radialGradient id="solarSunGrad" cx="50%" cy="50%" r="50%">
             <stop offset="0%" stopColor="#FFFBE6" />
@@ -1352,13 +1387,15 @@ function StaticOpticalBackdrop({ onNavigatePlanet }: { onNavigatePlanet: (planet
             <circle key={idx} cx={star.cx} cy={star.cy} r={star.r} opacity={star.opacity} />
           ))}
         </g>
+        {skyTheme === 'meteor' && <path d="M805 44l-68 80M990 42l-82 130M1300 143l-23 66M733 562l-144 137" stroke="#acd7fc" opacity=".66" />}
         <g opacity="0.24" fill="none" stroke="#9FB4D6" strokeWidth="1">
-          {[140, 215, 310, 415, 595, 795, 965, 1110].map((rx) => (
+          {realSky ? staticSpots.map(({ planet }, i) => <ellipse key={planet.id} cx="720" cy="420" rx={92+71*i} ry={(92+71*i)*.54} />) :
+          [140, 215, 310, 415, 595, 795, 965, 1110].map((rx) => (
             <ellipse key={rx} cx="250" cy="210" rx={rx} ry={rx * 0.34} transform="rotate(14 250 210)" />
           ))}
         </g>
-        <circle cx="250" cy="210" r="88" fill="url(#solarSunGrad)" />
-        <circle cx="250" cy="210" r="46" fill="#FFD37B" />
+        <circle cx={realSky ? 720 : 250} cy={realSky ? 420 : 210} r="88" fill="url(#solarSunGrad)" />
+        <circle cx={realSky ? 720 : 250} cy={realSky ? 420 : 210} r="46" fill="#FFD37B" />
         {staticSpots.map(({ planet, cx, cy, r, fill }) => (
           <g
             key={planet.id}
@@ -1398,6 +1435,9 @@ function StaticOpticalBackdrop({ onNavigatePlanet }: { onNavigatePlanet: (planet
 export default function StarRingCanvas({
   paused,
   ephemerisMode = 'cinematic',
+  skyTheme = 'classic',
+  freeRoam = false,
+  onStaticChange,
   resetViewTick = 0,
   onViewModifiedChange,
   onNavigatePlanet,
@@ -1416,7 +1456,10 @@ export default function StarRingCanvas({
 
   const pausedRef = useRef(paused);
   const ephemerisModeRef = useRef<'cinematic' | 'real'>(ephemerisMode);
-  const realAnglesRef = useRef(computeRealHeliocentricAngles());
+  const skyThemeRef = useRef(skyTheme);
+  const roamRef = useRef(freeRoam);
+  skyThemeRef.current = skyTheme;
+  roamRef.current = freeRoam;
   const navigateRef = useRef(onNavigatePlanet);
   const onReadyRef = useRef(onReady);
   const onViewModifiedRef = useRef(onViewModifiedChange);
@@ -1436,12 +1479,11 @@ export default function StarRingCanvas({
     return 'none';
   });
 
-  const controlsRef = useRef<{ syncLoop: () => void; resetView: () => void } | null>(null);
+  const controlsRef = useRef<{ syncLoop: () => void; resetView: () => void; refresh: () => void } | null>(null);
   pausedRef.current = paused;
   ephemerisModeRef.current = ephemerisMode;
-  if (ephemerisMode === 'real') {
-    realAnglesRef.current = computeRealHeliocentricAngles();
-  }
+  useEffect(() => onStaticChange?.(fallbackMode !== 'none'), [fallbackMode, onStaticChange]);
+  useEffect(() => { controlsRef.current?.refresh(); }, [freeRoam, skyTheme, ephemerisMode]);
 
   useEffect(() => {
     if (resetViewTick > 0) {
@@ -1574,6 +1616,8 @@ export default function StarRingCanvas({
         uNoiseTex: { value: noiseTex },
         uTime: { value: 0 },
         uWarpBoost: { value: 0 },
+        uTheme: { value: 0 },
+        uResolution: { value: new Vec2() },
       },
     });
     const skyDomeMesh = new Mesh(gl, {
@@ -2245,9 +2289,22 @@ export default function StarRingCanvas({
     const zoomDir = new Vec3();
     const approachDir = new Vec3();
     const diveGoalPos = new Vec3();
+    const flightPos = new Vec3();
+    let heading = 0, elevation = 0, flying = false, moved = false;
+    const lookTowards = (point: Vec3) => {
+      const x = point.x-flightPos.x, z = point.z-flightPos.z;
+      heading = Math.atan2(x, -z);
+      elevation = Math.max(-1.49, Math.min(1.49, Math.atan2(point.y-flightPos.y, Math.hypot(x,z))));
+    };
+    const resetFlight = () => {
+      flightPos.copy(baseCamPos);
+      lookTowards(baseCamTarget);
+      moved = false;
+    };
 
     const syncViewModified = () => {
       const modified =
+        (flying && moved) ||
         Math.abs(zoomTarget) > 0.03 ||
         Math.abs(dragYawTarget) > 0.8 ||
         Math.abs(dragPitchTarget) > 0.5;
@@ -2263,13 +2320,23 @@ export default function StarRingCanvas({
       mars: -0.45,
     };
 
+    let realAngles = computeRealHeliocentricAngles();
+    let ephemerisMinute = -1;
     const updateBodiesAtElapsed = (t: number) => {
       sunMesh.rotation.y = t * 0.04;
       const isReal = ephemerisModeRef.current === 'real';
-      const realAngles = realAnglesRef.current;
+      const minute = Math.floor(Date.now() / 60_000);
+      if (isReal && minute !== ephemerisMinute) {
+        realAngles = computeRealHeliocentricAngles();
+        ephemerisMinute = minute;
+      }
       for (const item of planetRuntimes) {
         if (isReal) {
-          evaluateOrbitPoint(item.spec, realAngles[item.spec.id], item.orbitNode.position);
+          // The visual ellipse takes eccentric anomaly. Preserve the actual Sun-relative longitude.
+          const lon = realAngles[item.spec.id];
+          const e = item.spec.eccentricity;
+          const angle = Math.atan2(Math.sqrt(1 - e*e)*Math.sin(lon), e + Math.cos(lon));
+          evaluateOrbitPoint(item.spec, angle, item.orbitNode.position);
         } else {
           computePlanetPosition(item.spec, t, item.orbitNode.position);
         }
@@ -2579,6 +2646,12 @@ export default function StarRingCanvas({
             dive = null;
           }
         }
+      } else if (flying) {
+        if (Math.abs(camera.fov - baseFov) > .05) camera.perspective({ aspect: currentAspect, fov: baseFov });
+        curCamPos.copy(flightPos);
+        curCamTarget.set(Math.sin(heading)*Math.cos(elevation), Math.sin(elevation), -Math.cos(heading)*Math.cos(elevation)).add(flightPos);
+        camera.position.copy(curCamPos);
+        camera.lookAt(curCamTarget);
       } else {
         const activeFov =
           zoomCurrent >= 0
@@ -2657,6 +2730,8 @@ export default function StarRingCanvas({
       coronaMesh.quaternion.copy(camera.quaternion);
       skyDomeMesh.position.copy(camera.position);
       skyDomeProgram.uniforms.uTime.value = elapsed;
+      skyDomeProgram.uniforms.uTheme.value = skyThemeRef.current === 'nebula' ? 2 : skyThemeRef.current === 'meteor' ? 1 : 0;
+      skyDomeProgram.uniforms.uResolution.value.set(canvas.width, canvas.height);
       skyDomeProgram.uniforms.uWarpBoost.value = bgStarProgram.uniforms.uWarpBoost.value;
 
       camera.updateMatrixWorld();
@@ -2812,6 +2887,7 @@ export default function StarRingCanvas({
     };
 
     const resetView = () => {
+      resetFlight();
       zoomTarget = 0;
       zoomFocusIndex = -1;
       dragYawTarget = 0;
@@ -2830,7 +2906,40 @@ export default function StarRingCanvas({
       }
     };
 
-    controlsRef.current = { syncLoop, resetView };
+    const refresh = () => {
+      if (flying !== roamRef.current) {
+        flying = roamRef.current;
+        canvas.style.touchAction = flying ? 'none' : 'pan-y';
+        resetView();
+      }
+      canvas.dataset.skyTheme = skyThemeRef.current;
+      canvas.dataset.ephemeris = ephemerisModeRef.current;
+      canvas.dataset.freeRoam = String(flying);
+      renderFrame();
+    };
+    controlsRef.current = { syncLoop, resetView, refresh };
+
+    const fly = (forward: number, lateral: number) => {
+      const advance = forward * Math.cos(elevation);
+      flightPos.x += advance*Math.sin(heading) + lateral*Math.cos(heading);
+      flightPos.y += forward*Math.sin(elevation);
+      flightPos.z += -advance*Math.cos(heading) + lateral*Math.sin(heading);
+      const dist = flightPos.len();
+      if (dist < .0001) flightPos.set(0, 0, 3.4);
+      else if (dist < 3.4 || dist > 95) flightPos.scale(Math.max(3.4, Math.min(95, dist))/dist);
+      moved = true;
+      syncViewModified();
+      if (pausedRef.current) renderFrame();
+    };
+    const onFlightKey = (event: KeyboardEvent) => {
+      if (!flying || dive || window.scrollY > 24 || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey) return;
+      if (event.target instanceof Element && event.target.closest('input,textarea,select,dialog,[contenteditable]')) return;
+      const key = event.key.toLowerCase();
+      if (key === 'w') fly(.65, 0);
+      if (key === 's') fly(-.65, 0);
+      if (key === 'a') fly(0, -.65);
+      if (key === 'd') fly(0, .65);
+    };
 
     const toNdc = (clientX: number, clientY: number) => {
       if (rectDirty || !cachedRect) {
@@ -2878,6 +2987,11 @@ export default function StarRingCanvas({
       if (disposed || dive) return;
       const runtime = planetRuntimes[planetIndex];
       if (!runtime) return;
+      if (flying) {
+        lookTowards(runtime.worldPos);
+        fly(0, 0);
+        return;
+      }
 
       focusPlanetIndex = planetIndex;
       focusHoldUntil = elapsed + 6.5;
@@ -2937,6 +3051,12 @@ export default function StarRingCanvas({
         const dy = event.clientY - downY;
         movedSinceDown = Math.max(movedSinceDown, Math.hypot(dx, dy));
         if (movedSinceDown > 6) {
+          if (flying) {
+            heading -= stepX * .005;
+            elevation = Math.max(-1.49, Math.min(1.49, elevation + stepY * .005));
+            fly(0, 0);
+            return;
+          }
           focusPlanetIndex = -1;
           panOffsetXTarget = 0;
           dragYawTarget = Math.max(-16, Math.min(8, dragYawTarget + stepX * -0.032));
@@ -2996,6 +3116,10 @@ export default function StarRingCanvas({
       if (!Number.isFinite(rawDy) || rawDy === 0) return;
 
       const step = -Math.sign(rawDy) * Math.min(Math.abs(rawDy), 180) * 0.0014;
+      if (flying) {
+        fly(step * 6, 0);
+        return;
+      }
       const pos = toNdc(event.clientX, event.clientY);
       if (pos && pos.inside) {
         pointerInside = true;
@@ -3041,6 +3165,11 @@ export default function StarRingCanvas({
       if (dist === null) return;
       if (pinchPrevDist !== null) {
         const delta = (dist - pinchPrevDist) * 0.0045;
+        if (flying) {
+          fly(delta * 6, 0);
+          pinchPrevDist = dist;
+          return;
+        }
         zoomTarget = Math.max(-0.65, Math.min(1.0, zoomTarget + delta));
         if (zoomTarget <= 0.04) {
           zoomFocusIndex = -1;
@@ -3107,6 +3236,7 @@ export default function StarRingCanvas({
     window.addEventListener('scroll', markRectDirty, { passive: true });
     canvas.addEventListener('pointerleave', onPointerLeave, { passive: true });
     canvas.addEventListener('wheel', onWheel, { passive: false });
+    window.addEventListener('keydown', onFlightKey);
     canvas.addEventListener('dblclick', onDblClick);
     canvas.addEventListener('touchstart', onTouchStart, { passive: false });
     canvas.addEventListener('touchmove', onTouchMove, { passive: false });
@@ -3118,7 +3248,7 @@ export default function StarRingCanvas({
     // Mount only after the non-passive wheel handler and the other controls are live.
     canvas.dataset.wheelReady = 'true';
     container.replaceChildren(canvas);
-    renderFrame();
+    refresh();
     syncLoop();
 
     return () => {
@@ -3140,6 +3270,7 @@ export default function StarRingCanvas({
       window.removeEventListener('scroll', markRectDirty);
       canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('wheel', onWheel);
+      window.removeEventListener('keydown', onFlightKey);
       canvas.removeEventListener('dblclick', onDblClick);
       canvas.removeEventListener('touchstart', onTouchStart);
       canvas.removeEventListener('touchmove', onTouchMove);
@@ -3165,7 +3296,7 @@ export default function StarRingCanvas({
   }, [fallbackMode]);
 
   if (fallbackMode !== 'none') {
-    return <StaticOpticalBackdrop onNavigatePlanet={onNavigatePlanet} />;
+    return <StaticOpticalBackdrop onNavigatePlanet={onNavigatePlanet} skyTheme={skyTheme} ephemerisMode={ephemerisMode} />;
   }
 
   return (

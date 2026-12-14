@@ -30,6 +30,9 @@ import {
   peekToolkitHandoff,
   type ToolkitMediaHandoff,
 } from '../color/media-handoff';
+import { BeforeAfterCompare } from '../shared/BeforeAfterCompare';
+import { groupSimilarPhotos } from '../shared/photo-similarity';
+import type { PhotoSimilarityGroup } from '../../../../shared/v70-contracts';
 import { ExifPrivacyPanel } from './ExifPrivacyPanel';
 
 type DarkroomMode = 'compress' | 'frame' | 'exif';
@@ -67,6 +70,91 @@ interface BatchImageItem {
   outputWidth?: number;
   outputHeight?: number;
   outputExt?: string;
+}
+
+function BatchReview({ items }: { items: BatchImageItem[] }) {
+  const [groups, setGroups] = useState<PhotoSimilarityGroup[] | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState<number | null>(null);
+  const preview = selected === null ? null : items[selected];
+
+  const scan = async () => {
+    setScanning(true);
+    setError('');
+    try {
+      setGroups(await groupSimilarPhotos(items.map((item) => item.file)));
+    } catch {
+      setError('未能读取全部缩略图。请确认浏览器支持这些影像格式，再重试。');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  return (
+    <section aria-label="批量选片" className="space-y-3 rounded-[18px] border border-hairline bg-paper p-4 text-[13px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          data-testid="similarity-scan"
+          disabled={items.length < 2 || scanning}
+          onClick={() => void scan()}
+          className="pill-cta-secondary disabled:opacity-50"
+        >
+          {scanning ? '正在比对缩略图…' : '查找相似照片'}
+        </button>
+        <select
+          aria-label="选择压缩前后对比照片"
+          value={selected ?? ''}
+          onChange={(e) => setSelected(e.target.value === '' ? null : Number(e.target.value))}
+          className="min-h-10 min-w-0 max-w-full rounded-xl border border-hairline bg-surface px-3 text-ink"
+        >
+          <option value="">对比压缩前后</option>
+          {items.map((item, i) => (
+            <option key={item.id} disabled={!item.outputUrl} value={i}>{item.file.name}</option>
+          ))}
+        </select>
+      </div>
+      <p className="m-0 text-ink-muted">
+        比对两分钟内的照片，缺少拍摄时间时按文件修改时间分组。仅提供选片建议，保留所有原件。
+      </p>
+      {error && <p role="alert" className="text-postmark">{error}</p>}
+      {groups && (
+        <div className="space-y-3">
+          <div role="status">{groups.length ? `发现 ${groups.length} 组相似照片` : '未发现相似照片。'}</div>
+          {groups.map((group) => (
+            <div key={group.groupId} className="space-y-2">
+              <div className="text-xs text-ink-muted">{group.memberIndices.length} 张 · {group.reason}</div>
+              <div className="flex flex-wrap gap-2">
+                {group.memberIndices.map((index) => (
+                  <button
+                    key={items[index].id}
+                    type="button"
+                    onClick={() => setSelected(index)}
+                    aria-pressed={selected === index}
+                    className="w-24 rounded-xl border border-hairline p-1 aria-pressed:border-accent"
+                  >
+                    <img src={items[index].previewUrl} alt="" className="h-16 w-full rounded-lg object-contain" />
+                    <span className="block truncate text-xs">{items[index].file.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {preview?.outputUrl && (
+        <BeforeAfterCompare
+          beforeUrl={preview.previewUrl}
+          afterUrl={preview.outputUrl}
+          beforeLabel="原图"
+          afterLabel="压缩后"
+          aspectRatio={`${preview.origWidth} / ${preview.origHeight}`}
+          className="mx-auto max-h-[56vh] max-w-full"
+        />
+      )}
+    </section>
+  );
 }
 
 interface FramePhotoState {
@@ -1705,6 +1793,8 @@ async function runWithConcurrency<T>(
                   </button>
                 </div>
               </div>
+
+              <BatchReview key={items.map((item) => item.id).join(',')} items={items} />
 
               {/* Per-Image Results */}
               <div className="space-y-3">

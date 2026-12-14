@@ -80,6 +80,8 @@ import {
 } from './arcade-store';
 import { ScoreBoardPanel } from './ScoreBoardPanel';
 import { SandstormHonorWall } from './SandstormHonorWall';
+import { WeeklyChallengeCard, queueArenaLaunch } from './WeeklyChallengeCard';
+import { FriendRoomPresetsPanel } from './FriendRoomPresetsPanel';
 import { getTodayDateKey } from './daily-seed';
 
 const DinoRunnerGame = lazy(() => import('./games/DinoRunnerGame'));
@@ -895,6 +897,15 @@ export default function ArcadePage() {
                 })}
               </div>
             )}
+
+            <div className="mt-5 grid gap-4 lg:grid-cols-2">
+              <WeeklyChallengeCard onLaunchWeekly={(event) => {
+                if (user) navigate(queueArenaLaunch({ type: 'sandstorm:launch-weekly', event }, user.id));
+              }} />
+              <FriendRoomPresetsPanel onLaunchRoom={(preset) => {
+                if (user) navigate(queueArenaLaunch({ type: 'sandstorm:launch-preset', preset }, user.id));
+              }} />
+            </div>
 
             {/* Personal Career Dashboard + Recent Sandstorm Cloud Matches Honor Wall */}
             <SandstormHonorWall matches={arenaMatches} />

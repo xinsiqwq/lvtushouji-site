@@ -1,11 +1,30 @@
 {
-  "name": "旅途手记",
+  "id": "/",
+  "name": "旅途手记 · 外拍与星空",
   "short_name": "旅途手记",
-  "description": "把走过的山海与夜空收进一册",
-  "start_url": "/",
-  "display": "standalone",
-  "background_color": "#0b0c0e",
-  "theme_color": "#0b0c0e",
+  "description": "离线查看工具台，规划拍摄窗口，记录走过的山海与夜空。",
   "lang": "zh-CN",
-  "icons": []
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#131314",
+  "theme_color": "#101420",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20128%20128%22%3E%3Crect%20width%3D%22128%22%20height%3D%22128%22%20fill%3D%22%23101420%22%2F%3E%3Cg%20transform%3D%22rotate(-28%2064%2064)%22%3E%3Ccircle%20cx%3D%2264%22%20cy%3D%2264%22%20r%3D%2228%22%20fill%3D%22%238ab4f8%22%2F%3E%3Cellipse%20cx%3D%2264%22%20cy%3D%2264%22%20rx%3D%2248%22%20ry%3D%2213%22%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-width%3D%225%22%2F%3E%3Ccircle%20cx%3D%22105%22%20cy%3D%2242%22%20r%3D%225%22%20fill%3D%22%23ffd396%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "外拍计划",
+      "url": "/toolkit?tool=twilight"
+    },
+    {
+      "name": "天象日历",
+      "url": "/explore/uranus"
+    }
+  ]
 }

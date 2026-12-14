@@ -1,42 +1,85 @@
-// Track B (Codex) owns this file — static-shell-only PWA Service Worker.
-// HARD PRIVACY REDLINE: NEVER cache /api/*, /__setup, or any private media.
-const CACHE_NAME = 'lvtushouji-shell-__BUILD_HASH__';
-const STATIC_PREFIXES = ['/assets/', '/fonts/', '/cosmos/'];
-const STATIC_EXACT = ['/manifest.webmanifest', '/fonts/fonts.css'];
+'use strict';
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(self.skipWaiting());
+const PREFIX = 'lvtushouji-shell-';
+const CACHE_NAME = PREFIX + '__BUILD_HASH__';
+const SHELL = '/';
+const PAGES = new Set(['/', '/index.html', '/toolkit', '/explore/uranus', '/projects', '/arcade']);
+
+// Only names from the public build. Never use a supplied URL, cookies, or a route
+// containing a share token to populate the navigation fallback.
+function assetType(path) {
+  if (/^\/assets\/[\w.-]+-[\w-]{6,}\.js$/.test(path)) return /^(?:text|application)\/javascript\b/i;
+  if (/^\/assets\/[\w.-]+-[\w-]{6,}\.css$/.test(path) || path === '/fonts/fonts.css') return /^text\/css\b/i;
+  if (/^\/fonts\/[\w-]+\.[a-f0-9]{8}\.woff2$/.test(path)) return /^font\/woff2\b/i;
+  if (/^\/cosmos\/planets\/[a-z-]+\.webp$/.test(path)) return /^image\/webp\b/i;
+  if (path === '/manifest.webmanifest') return /^application\/(?:manifest\+)?json\b/i;
+  return null;
+}
+
+function cacheable(response, type) {
+  return response.status === 200 && response.type === 'basic' && !response.redirected &&
+    type.test(response.headers.get('content-type') || '') &&
+    !/private|no-store/i.test(response.headers.get('cache-control') || '') &&
+    !/(?:cookie|authorization|\*)/i.test(response.headers.get('vary') || '');
+}
+
+async function asset(path, type) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(path);
+  if (cached) return cached;
+  const response = await fetch(path, { credentials: 'omit', redirect: 'error' });
+  if (cacheable(response, type)) {
+    try { await cache.put(path, response.clone()); } catch (err) { console.warn('静态缓存空间不足', err); }
+  }
+  return response;
+}
+
+async function installShell() {
+  const response = await fetch(SHELL, { credentials: 'omit', cache: 'reload', redirect: 'error' });
+  if (!cacheable(response, /^text\/html\b/i)) throw new Error('静态入口不可缓存');
+  const html = await response.clone().text();
+  if (!/<body>\s*<div id="root"><\/div>\s*<\/body>/.test(html)) throw new Error('静态入口非空');
+  const paths = new Set(['/manifest.webmanifest', '/fonts/fonts.css']);
+  for (const [, path] of html.matchAll(/(?:src|href)="(\/[^"]+)"/g)) {
+    if (assetType(path)) paths.add(path);
+  }
+  await Promise.all([...paths].map(async (path) => {
+    const res = await asset(path, assetType(path));
+    if (!cacheable(res, assetType(path))) throw new Error('静态资源无效 ' + path);
+  }));
+  await (await caches.open(CACHE_NAME)).put(SHELL, response);
+  await self.skipWaiting();
+}
+
+self.addEventListener('install', (event) => event.waitUntil(installShell()));
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((k) => k.startsWith(PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k)));
+    await self.clients.claim();
+  })());
 });
 
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
-    ).then(() => self.clients.claim()),
-  );
+// The first page's lazy chunks may have loaded before this worker took control.
+self.addEventListener('message', (event) => {
+  if (event.data?.type !== 'warm-shell' || !Array.isArray(event.data.paths)) return;
+  const paths = [...new Set(event.data.paths.slice(0, 64))].filter((p) => typeof p === 'string' && assetType(p));
+  event.waitUntil(Promise.allSettled(paths.map((p) => asset(p, assetType(p)))));
 });
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET') return;
+  if (req.method !== 'GET' || req.headers.has('authorization') || req.headers.has('range')) return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname === '/__setup') return;
-  const isStatic =
-    STATIC_EXACT.includes(url.pathname) ||
-    STATIC_PREFIXES.some((prefix) => url.pathname.startsWith(prefix));
-  if (!isStatic) return;
-  event.respondWith(
-    caches.open(CACHE_NAME).then((cache) =>
-      cache.match(req).then((cached) => {
-        if (cached) return cached;
-        return fetch(req).then((res) => {
-          if (res.ok && res.type === 'basic') {
-            cache.put(req, res.clone());
-          }
-          return res;
-        });
-      }),
-    ),
-  );
+  const localTool = url.pathname === '/toolkit' && url.search === '?tool=twilight';
+  if (url.origin !== self.location.origin || (url.search && !localTool) || url.pathname.startsWith('/api/') ||
+      url.pathname.startsWith('/__setup')) return;
+  const path = url.pathname;
+  if (req.mode === 'navigate' && PAGES.has(path)) {
+    event.respondWith(fetch(req).catch(async () => (await caches.open(CACHE_NAME)).match(SHELL)
+      .then((res) => res || Response.error())));
+    return;
+  }
+  const type = assetType(path);
+  if (type) event.respondWith(asset(path, type).catch(() => fetch(req)));
 });

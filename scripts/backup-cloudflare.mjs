@@ -119,7 +119,7 @@ export function runWrangler(args, { capture = false } = {}, spawn = spawnSync) {
 export function isSafeR2Key(key) {
   if (typeof key !== 'string' || key.length > 1024 || key.includes('..')) return false;
   // Older media records use <mediaId>/original.ext without the atlas/ prefix.
-  if (!/^(?:(?:atlas|vault)\/[A-Za-z0-9_-]+\/[A-Za-z0-9._/-]+|[A-Za-z0-9_-]+\/(?:original|thumb(?:nail)?|preview)(?:-\d+)?\.[A-Za-z0-9]+)$/.test(key)) return false;
+  if (!/^(?:(?:atlas|vault|users|inbox)\/[A-Za-z0-9_-]+\/[A-Za-z0-9._/-]+|[A-Za-z0-9_-]+\/(?:original|thumb(?:nail)?|preview)(?:-\d+)?\.[A-Za-z0-9]+)$/.test(key)) return false;
   return key.split('/').every((part) => part && !part.endsWith('.') &&
     !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part));
 }
@@ -177,10 +177,23 @@ export async function collectR2Keys(query) {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new Error('快照对象 ID 无效');
     return id;
   };
+  // Legacy accepted submissions can retain the original inbox key. A rejected
+  // submission has already been deleted, and a later media purge releases its key.
+  const acceptedInbox = new Set();
+  for (const row of await rows('inbox_submissions', 'invite_id, r2_key, state')) {
+    if (row.state === 'rejected') continue;
+    const prefix = 'inbox/' + idOf(row.invite_id) + '/';
+    if (row.state === 'pending') add(row.r2_key, prefix);
+    else if (row.state === 'accepted' && isSafeR2Key(row.r2_key) && row.r2_key.startsWith(prefix)) {
+      acceptedInbox.add(row.r2_key);
+    } else throw new Error('收件箱状态或 R2 路径无效');
+  }
   const addMedia = (row) => {
     const id = idOf(row.id);
     for (const key of [row.original, row.thumbnail, row.preview]) {
-      add(key, key?.startsWith('atlas/') ? 'atlas/' + id + '/' : id + '/');
+      if (key?.startsWith('users/')) add(key, 'users/' + idOf(row.owner_id) + '/');
+      else if (acceptedInbox.has(key)) add(key, 'inbox/');
+      else add(key, key?.startsWith('atlas/') ? 'atlas/' + id + '/' : id + '/');
     }
   };
   const addPart = (id, index, total) => {
@@ -201,7 +214,7 @@ export async function collectR2Keys(query) {
     for (let i = 0; i < count; i++) addPart(id, i, count);
   };
 
-  for (const row of await rows('media', 'id, original, thumbnail, preview')) addMedia(row);
+  for (const row of await rows('media')) addMedia(row);
   for (const row of await rows('vault_files', 'id, r2_key, chunk_count')) addVault(row);
   for (const row of await rows('admin_trash', 'kind, data')) {
     if (row.kind === 'media') addMedia(JSON.parse(row.data));

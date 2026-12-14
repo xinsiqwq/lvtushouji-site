@@ -6,8 +6,6 @@ import {
   useState,
   type ChangeEvent,
   type DragEvent,
-  type KeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
   ArrowLeftRight,
@@ -31,6 +29,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { CompareSlider } from '../shared/BeforeAfterCompare';
 import { exifTakenAt } from '../../../../shared/dates';
 import { useRouter } from '../../../lib/router';
 import { parseCubeLut, serializeCubeLut } from '../color/cube-lut';
@@ -636,7 +635,6 @@ export default function PhotoGradeTool() {
   // Preview stage interactive controls
   const [splitEnabled, setSplitEnabled] = useState<boolean>(false);
   const [splitPosition, setSplitPosition] = useState<number>(0.5);
-  const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
   const [showOriginalHold, setShowOriginalHold] = useState<boolean>(false);
   const [webglError, setWebglError] = useState<string>('');
   const [histogram, setHistogram] = useState<HistogramData | null>(null);
@@ -649,7 +647,6 @@ export default function PhotoGradeTool() {
 
   // WebGL canvas & pipeline refs
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const splitOverlayRef = useRef<HTMLDivElement | null>(null);
   const pipelineRef = useRef<WebGLColorPipeline | null>(null);
   const rafRenderRef = useRef<number | null>(null);
   const lastHistTimeRef = useRef<number>(0);
@@ -1208,48 +1205,6 @@ export default function PhotoGradeTool() {
     }
   };
 
-  // Interactive Before/After Split-Screen Pointer Events
-  const updateSplitFromClientX = useCallback((clientX: number) => {
-    const el = splitOverlayRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const ratio = clamp((clientX - rect.left) / rect.width, 0.02, 0.98);
-    setSplitPosition(ratio);
-  }, []);
-
-  const handleSplitPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!splitEnabled) return;
-    e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setIsDraggingSplit(true);
-    updateSplitFromClientX(e.clientX);
-  };
-
-  const handleSplitPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isDraggingSplit) return;
-    updateSplitFromClientX(e.clientX);
-  };
-
-  const handleSplitPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isDraggingSplit) return;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    setIsDraggingSplit(false);
-  };
-
-  const handleSplitKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (!splitEnabled) return;
-    if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      setSplitPosition((p) => clamp(p - 0.03, 0.02, 0.98));
-    } else if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      setSplitPosition((p) => clamp(p + 0.03, 0.02, 0.98));
-    }
-  };
-
   // Full-resolution export
   const handleExportImage = async () => {
     if (!photo || !pipelineRef.current || isExporting) return;
@@ -1691,24 +1646,7 @@ export default function PhotoGradeTool() {
               )}
 
               {photo && !webglError && (
-                <div
-                  ref={splitOverlayRef}
-                  onPointerDown={handleSplitPointerDown}
-                  onPointerMove={handleSplitPointerMove}
-                  onPointerUp={handleSplitPointerUp}
-                  onPointerCancel={handleSplitPointerUp}
-                  onKeyDown={handleSplitKeyDown}
-                  role={splitEnabled ? 'slider' : undefined}
-                  tabIndex={splitEnabled ? 0 : undefined}
-                  aria-label={splitEnabled ? '原图与调色分屏对比位置' : undefined}
-                  aria-valuemin={splitEnabled ? 0 : undefined}
-                  aria-valuemax={splitEnabled ? 100 : undefined}
-                  aria-valuenow={splitEnabled ? Math.round(splitPosition * 100) : undefined}
-                  className={[
-                    'relative inline-flex max-w-full items-center justify-center leading-none',
-                    splitEnabled ? 'cursor-ew-resize touch-none select-none' : '',
-                  ].join(' ')}
-                >
+                <div className="relative inline-flex max-w-full items-center justify-center leading-none">
                   <canvas
                     ref={canvasRef}
                     aria-label="暗房一键调色 WebGL 实时预览画布"
@@ -1725,23 +1663,12 @@ export default function PhotoGradeTool() {
 
                   {/* Draggable Before/After Split Divider */}
                   {splitEnabled && !showOriginalHold && (
-                    <>
-                      <span className="pointer-events-none absolute top-3 left-3 rounded-full border border-white/20 bg-[#0b0c0e]/75 px-2.5 py-0.5 text-[11px] text-[#e3e3e3]">
-                        原图
-                      </span>
-                      <span className="pointer-events-none absolute top-3 right-3 rounded-full border border-white/20 bg-[#0b0c0e]/75 px-2.5 py-0.5 text-[11px] text-[#e3e3e3]">
-                        调色后
-                      </span>
-                      <div
-                        aria-hidden="true"
-                        style={{ left: `${(splitPosition * 100).toFixed(2)}%` }}
-                        className="pointer-events-none absolute inset-y-0 w-px -translate-x-1/2 bg-white/85 shadow-[0_0_6px_rgba(0,0,0,0.8)]"
-                      >
-                        <div className="absolute top-1/2 left-1/2 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/80 bg-[#0b0c0e]/85 text-[#e3e3e3] shadow-md">
-                          <ArrowLeftRight className="h-3.5 w-3.5" />
-                        </div>
-                      </div>
-                    </>
+                    <CompareSlider
+                      position={splitPosition}
+                      onChange={setSplitPosition}
+                      beforeLabel="原图"
+                      afterLabel="调色后"
+                    />
                   )}
                 </div>
               )}

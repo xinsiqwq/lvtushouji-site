@@ -35,6 +35,27 @@ function isInternalHref(href: string): boolean {
   return href.startsWith('/') && !href.startsWith('//') && !/[\\\t\r\n]/.test(href);
 }
 
+// Match the public references accepted by the projects API. Never render a legacy
+// private selection URL (or its note) as a public action.
+function showcaseLink(link: ProjectLink): '旅程专题' | '影像专题' | '受限' | null {
+  const raw = link.href.trim();
+  if (link.kind === 'vault' && !raw) return null;
+  if (!isInternalHref(raw) && !/^https?:\/\//i.test(raw)) return '受限';
+  try {
+    const url = new URL(raw, window.location.origin);
+    const path = decodeURIComponent(url.pathname);
+    if (/^\/selection(?:\/|$)/i.test(path)) return '受限';
+    if (url.origin !== window.location.origin) return null;
+    const query = url.searchParams;
+    if (query.has('journey') || query.has('journeyId') || /^\/(?:atlas|journeys)\//.test(path)) return '旅程专题';
+    if (['album', 'albumId', 'exhibition', 'exhibitionId'].some((key) => query.has(key)) ||
+        /^\/(?:exhibitions?|gallery|albums)\//.test(path)) return '影像专题';
+    return null;
+  } catch {
+    return '受限';
+  }
+}
+
 export default function ProjectsPage() {
   const { navigate } = useRouter();
   const [projects, setProjects] = useState<ProjectItem[]>([]);
@@ -312,7 +333,9 @@ export default function ProjectsPage() {
             filteredProjects.map((project) => {
               const versionText = formatVersionBadge(project.version);
               const updatedDay = formatDay(project.updatedAt);
-              const linkNotes = project.links
+              const topics = new Set(project.links.map(showcaseLink));
+              const publicLinks = project.links.filter((link) => showcaseLink(link) !== '受限');
+              const linkNotes = publicLinks
                 .map((item) => item.note?.trim())
                 .filter((note): note is string => Boolean(note));
 
@@ -330,6 +353,11 @@ export default function ProjectsPage() {
                           {project.category}
                         </span>
                       )}
+                      {(['旅程专题', '影像专题'] as const).map((topic) => (topics.has(topic) && (
+                        <span key={topic} className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 py-1 text-xs text-ink">
+                          <Layers size={13} aria-hidden="true" />{topic}
+                        </span>
+                      )))}
                       {versionText && (
                         <span className="tabular-nums-mono inline-flex items-center rounded-full border border-hairline bg-page/75 px-3 py-1 text-[12px] text-ink-muted">
                           {versionText}
@@ -446,10 +474,16 @@ export default function ProjectsPage() {
                   </div>
 
                   {/* Actions & Distribution Notes */}
-                  {(project.links.length > 0 || linkNotes.length > 0) && (
+                  {(topics.has('旅程专题') || topics.has('影像专题') || topics.has('受限')) && (
+                    <p className="mt-5 mb-0 rounded-xl border border-hairline bg-paper p-3 text-[13px] leading-relaxed text-ink-muted">
+                      专题仅关联公开旅程和展馆。内容撤销或转为私密后将无法访问。
+                      {topics.has('受限') && '已隐藏私密选片或不安全的链接。'}
+                    </p>
+                  )}
+                  {(publicLinks.length > 0 || linkNotes.length > 0) && (
                     <div className="mt-7 flex flex-col gap-3 border-t border-hairline pt-5 sm:flex-row sm:items-center sm:justify-between">
                       <div className="flex flex-wrap items-center gap-2.5">
-                        {project.links.map((link, lIdx) => renderActionLink(link, lIdx))}
+                        {publicLinks.map((link, lIdx) => renderActionLink(link, lIdx))}
                       </div>
 
                       {linkNotes.length > 0 && (

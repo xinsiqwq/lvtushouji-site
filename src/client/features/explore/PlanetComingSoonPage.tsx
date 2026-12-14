@@ -12,6 +12,13 @@ import {
   KM_PER_AU,
   Observer,
   PlanetOrbitalPeriod,
+  MakeTime,
+  RotateVector,
+  Rotation_EQJ_ECL,
+  Search,
+  SearchGlobalSolarEclipse,
+  SearchLunarEclipse,
+  SphereFromVector,
   SearchHourAngle,
   SearchMaxElongation,
   SearchPlanetApsis,
@@ -19,6 +26,7 @@ import {
   SearchRiseSet,
 } from 'astronomy-engine';
 import { ArrowLeft, ArrowUpRight, Compass, Orbit } from 'lucide-react';
+import { RadioTuner } from '../toolkit/AmbienceDock';
 import { formatDay } from '../../../shared/dates';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../lib/pointer-fx';
@@ -378,6 +386,123 @@ function computeSolarOrbitalNodes(date: Date): OrbitalNode[] {
   });
 }
 
+type EventKind = '冲日' | '大距' | '日食' | '月食' | '流星雨';
+type SkyEvent = { date: Date; title: string; kind: EventKind; target?: Body };
+
+// Peak solar longitudes (J2000) from IMO, Meteor Shower Calendar, table 5.
+// https://www.imo.net/files/meteor-shower/cal2026.pdf#page=25
+const SHOWERS = [
+  { name: '象限仪座', longitude: 283.15, month: 1 },
+  { name: '英仙座', longitude: 140, month: 8 },
+  { name: '双子座', longitude: 262.2, month: 12 },
+];
+
+function annualEvents(year: number): SkyEvent[] {
+  const events: SkyEvent[] = [];
+  const start = new Date(Date.UTC(year, 0, 1, -8));
+  const end = new Date(Date.UTC(year + 1, 0, 1, -8));
+  function collect(findNext: (date: Date) => SkyEvent) {
+    let cursor = start;
+    while (cursor < end) {
+      const event = findNext(cursor);
+      if (event.date < cursor || event.date >= end) break;
+      events.push(event);
+      cursor = new Date(event.date.getTime() + 86_400_000);
+    }
+  }
+  for (const planet of SOLAR_PLANETS) {
+    const body = PLANET_BODY_MAP[planet.id];
+    if (body === Body.Earth) continue;
+    if (body === Body.Venus || body === Body.Mercury) {
+      collect((from) => {
+        const result = SearchMaxElongation(body, from);
+        const side = result.visibility === 'evening' ? '东' : '西';
+        return { date: result.time.date, kind: '大距', target: body,
+          title: `${planet.nameZh}${side}大距 · ${result.elongation.toFixed(1)}°` };
+      });
+    } else {
+      collect((from) => ({
+        date: SearchRelativeLongitude(body, 0, from).date,
+        kind: '冲日', target: body, title: planet.nameZh + '冲日',
+      }));
+    }
+  }
+  collect((from) => {
+    const result = SearchGlobalSolarEclipse(from);
+    const title = result.kind === 'total' ? '日全食' : result.kind === 'annular' ? '日环食' : '日偏食';
+    return { date: result.peak.date, title, kind: '日食', target: Body.Sun };
+  });
+  collect((from) => {
+    const result = SearchLunarEclipse(from);
+    const title = result.kind === 'total' ? '月全食' : result.kind === 'partial' ? '月偏食' : '半影月食';
+    return { date: result.peak.date, title, kind: '月食', target: Body.Moon };
+  });
+  const rotation = Rotation_EQJ_ECL();
+  for (const shower of SHOWERS) {
+    const first = MakeTime(new Date(Date.UTC(year, shower.month - 1, 1)));
+    const peak = Search((t) => {
+      const sun = RotateVector(rotation, GeoVector(Body.Sun, t, true));
+      return SphereFromVector(sun).lon - shower.longitude;
+    }, first, first.AddDays(25));
+    if (peak) events.push({ date: peak.date, title: shower.name + '流星雨 · 估计极大', kind: '流星雨' });
+  }
+  return events.sort((a, b) => a.date.getTime() - b.date.getTime());
+}
+
+function AstroCalendar({ link }: { link: (href: string) => (event: MouseEvent<HTMLAnchorElement>) => void }) {
+  const current = new Date(Date.now() + 8 * 3600_000);
+  const [year, setYear] = useState(current.getUTCFullYear());
+  const [filter, setFilter] = useState('全部');
+  const events = useMemo(() => annualEvents(year), [year]);
+  const visible = events.filter((event) => filter === '全部' || event.kind === filter);
+  return (
+    <section aria-label="天象日历" data-testid="astro-calendar" className="mt-6 rounded-[24px] border border-hairline bg-surface p-4 sm:p-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="m-0 text-[21px] font-medium">天象日历</h2>
+        <div className="flex flex-wrap gap-2 text-sm">
+          <select aria-label="天象年份" value={year} onChange={(e) => setYear(Number(e.target.value))}
+            className="min-h-10 rounded-xl border border-hairline bg-paper px-3">
+            {Array.from({ length: 11 }, (_, i) => current.getUTCFullYear() + i - 5).map((y) => <option key={y} value={y}>{y} 年</option>)}
+          </select>
+          <select aria-label="天象类别" value={filter} onChange={(e) => setFilter(e.target.value)}
+            className="min-h-10 rounded-xl border border-hairline bg-paper px-3">
+            {['全部', '冲日', '大距', '日食', '月食', '流星雨'].map((kind) => <option key={kind}>{kind}</option>)}
+          </select>
+        </div>
+      </div>
+      <p className="my-3 text-[13px] leading-relaxed text-ink-muted">
+        北京时间（UTC+8）· 本地推算全球天象时刻。日月食列出食甚，流星雨按太阳黄经估算，实际极大时间和各地可见性可能不同。
+      </p>
+      <ul className="m-0 max-h-[390px] list-none divide-y divide-hairline overflow-y-auto rounded-2xl border border-hairline bg-paper px-4">
+        {visible.map((event) => {
+          const localTime = event.date.getTime() + 8 * 3600_000;
+          const stamp = new Date(localTime).toISOString().slice(0, 16);
+          const time = stamp + ':00+08:00';
+          const date = new Date(localTime - 12 * 3600_000).toISOString().slice(0, 10);
+          const obs = new URLSearchParams({ time });
+          if (event.target) obs.set('target', 'NAME ' + event.target);
+          const obsHref = '/observatory?' + obs;
+          const planHref = '/toolkit?' + new URLSearchParams({
+            tool: 'twilight', date, event: event.title, eventTime: stamp.replace('T', ' ') + ' UTC+8',
+          });
+          return (
+            <li key={event.title + stamp} className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3 text-[13px]">
+              <time dateTime={time} className="tabular-nums-mono text-ink-muted">{stamp.slice(5).replace('T', ' ')}</time>
+              <span className="mr-auto font-medium">{event.title}</span>
+              <div className="flex flex-wrap gap-2">
+                <a href={obsHref} onClick={link(obsHref)} data-testid="astro-observatory" className="pill-cta-secondary px-3">观星台</a>
+                <a href={planHref} onClick={link(planHref)} data-testid="astro-twilight" className="pill-cta-secondary px-3">外拍计划</a>
+              </div>
+            </li>
+          );
+        })}
+        {!visible.length && <li className="py-4 text-sm text-ink-muted">本年没有此类天象。</li>}
+      </ul>
+      <RadioTuner />
+    </section>
+  );
+}
+
 export default function PlanetComingSoonPage({ slug }: PlanetComingSoonPageProps) {
   const { navigate } = useRouter();
   const planet = findPlanetById(slug);
@@ -496,6 +621,8 @@ export default function PlanetComingSoonPage({ slug }: PlanetComingSoonPageProps
             </span>
           </div>
         </header>
+
+        {planet.id === 'uranus' && <AstroCalendar link={handleSpaLink} />}
 
         {/* Poetic Vignette Sheet */}
         <section
