@@ -42,6 +42,71 @@ import type { AppBindings, AppVariables } from './types';
 
 export { ArenaRoomDO } from './arena/ArenaRoomDO';
 
+const ACCEL_PING_WINDOW_MS = 60_000;
+const ACCEL_PING_MAX_PER_MIN = 60;
+const ACCEL_SPEED_MAX_PER_MIN = 12;
+const ACCEL_SPEED_MIN_BYTES = 64 * 1024;
+const ACCEL_SPEED_DEFAULT_BYTES = 1024 * 1024; // 1 MiB minimal-traffic probe
+const ACCEL_SPEED_MAX_BYTES = 2 * 1024 * 1024; // Hard 2 MiB ceiling to prevent bandwidth abuse
+const accelPingRateMap = new Map<string, { start: number; count: number }>();
+const accelSpeedRateMap = new Map<string, { start: number; count: number }>();
+
+// Reusable 64 KiB pseudo-random incompressible chunk (prevents gzip/brotli from faking speed)
+const SPEED_PROBE_CHUNK = (() => {
+  const buf = new Uint8Array(64 * 1024);
+  let x = 0x9e3779b9;
+  for (let i = 0; i < buf.length; i += 1) {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    buf[i] = x & 0xff;
+  }
+  return buf;
+})();
+
+function isInMemoryRateLimited(
+  request: Request,
+  bucket: Map<string, { start: number; count: number }>,
+  maxPerMin: number,
+): boolean {
+  const ip =
+    request.headers.get('cf-connecting-ip') ||
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'local';
+  const now = Date.now();
+  if (bucket.size > 500) {
+    for (const [k, v] of bucket.entries()) {
+      if (now - v.start >= ACCEL_PING_WINDOW_MS) bucket.delete(k);
+    }
+  }
+  const entry = bucket.get(ip);
+  if (!entry || now - entry.start >= ACCEL_PING_WINDOW_MS) {
+    bucket.set(ip, { start: now, count: 1 });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > maxPerMin;
+}
+
+function createSpeedProbeStream(totalBytes: number): ReadableStream<Uint8Array> {
+  let remaining = totalBytes;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (remaining <= 0) {
+        controller.close();
+        return;
+      }
+      if (remaining >= SPEED_PROBE_CHUNK.byteLength) {
+        controller.enqueue(SPEED_PROBE_CHUNK);
+        remaining -= SPEED_PROBE_CHUNK.byteLength;
+      } else {
+        controller.enqueue(SPEED_PROBE_CHUNK.subarray(0, remaining));
+        remaining = 0;
+      }
+    },
+  });
+}
+
 const app = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
 const BASE_CSP_DIRECTIVES = [
@@ -170,6 +235,15 @@ app.use('*', async (c, next) => {
     return new Response(null, { status: 204, headers: preflightHeaders });
   }
   if (path === '/api/gdrive/accel-ping' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
+    if (isInMemoryRateLimited(c.req.raw, accelPingRateMap, ACCEL_PING_MAX_PER_MIN)) {
+      return applySecurityHeaders(
+        Response.json({ error: '测速请求过于频繁，请稍后再试' }, { status: 429 }),
+        c.req.raw,
+        c.env,
+        activeAccelOrigins,
+        corsAllowedOrigin,
+      );
+    }
     const cfInfo = (c.req.raw as Request & { cf?: { colo?: string; country?: string } }).cf;
     const body =
       c.req.method === 'HEAD'
@@ -185,6 +259,38 @@ app.use('*', async (c, next) => {
     });
     return applySecurityHeaders(
       new Response(body, { status: 200, headers: pingHeaders }),
+      c.req.raw,
+      c.env,
+      activeAccelOrigins,
+      corsAllowedOrigin,
+    );
+  }
+  if (path === '/api/gdrive/accel-speed' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
+    if (isInMemoryRateLimited(c.req.raw, accelSpeedRateMap, ACCEL_SPEED_MAX_PER_MIN)) {
+      return applySecurityHeaders(
+        Response.json({ error: '测速过于频繁（每分钟最多 12 次），请稍后再试' }, { status: 429 }),
+        c.req.raw,
+        c.env,
+        activeAccelOrigins,
+        corsAllowedOrigin,
+      );
+    }
+    const rawBytes = Number(url.searchParams.get('bytes') ?? ACCEL_SPEED_DEFAULT_BYTES);
+    const totalBytes = Number.isFinite(rawBytes)
+      ? Math.max(ACCEL_SPEED_MIN_BYTES, Math.min(ACCEL_SPEED_MAX_BYTES, Math.trunc(rawBytes)))
+      : ACCEL_SPEED_DEFAULT_BYTES;
+    const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
+    const speedHeaders = new Headers({
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(totalBytes),
+      'Cache-Control': 'no-store, no-transform',
+      'X-Edge-Colo': typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL',
+    });
+    return applySecurityHeaders(
+      new Response(c.req.method === 'HEAD' ? null : createSpeedProbeStream(totalBytes), {
+        status: 200,
+        headers: speedHeaders,
+      }),
       c.req.raw,
       c.env,
       activeAccelOrigins,

@@ -1024,6 +1024,22 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     expect(evilPing.status).toBe(200);
     expect(evilPing.headers.get('access-control-allow-origin')).toBeNull();
 
+    // Minimal-traffic speed probe clamps size to [64 KiB, 2 MiB], returns incompressible bytes + strict CORS
+    const speedRes = await SELF.fetch(`${ORIGIN}/api/gdrive/accel-speed?bytes=65536`, {
+      headers: { origin: ORIGIN },
+    });
+    expect(speedRes.status).toBe(200);
+    expect(speedRes.headers.get('access-control-allow-origin')).toBe(ORIGIN);
+    expect(speedRes.headers.get('cache-control')).toContain('no-transform');
+    expect((await speedRes.arrayBuffer()).byteLength).toBe(65_536);
+
+    const clampedHead = await SELF.fetch(`${ORIGIN}/api/gdrive/accel-speed?bytes=999999999`, {
+      method: 'HEAD',
+      headers: { origin: ORIGIN },
+    });
+    expect(clampedHead.status).toBe(200);
+    expect(clampedHead.headers.get('content-length')).toBe(String(2 * 1024 * 1024));
+
     // 4. Edge Range chunk cache: 1st request MISSes & populates cache; 2nd request HITs without upstream fetch!
     const shareRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
       method: 'POST',

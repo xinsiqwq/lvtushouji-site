@@ -3,8 +3,12 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { resetTestDatabase } from './test-db';
 import {
   COST_LIMITS,
+  DAILY_COST_LIMITS,
   MAX_PUT_BYTES,
+  currentUsageDay,
   currentUsageMonth,
+  enforceCloudRequestLimit,
+  enforceGdriveDailyLimit,
   reserveUsage,
   withCostLimits,
 } from '../../src/server/middleware/cost-limits';
@@ -99,5 +103,26 @@ describe('cost-limits circuit breaker', () => {
     expect(
       await env.DB.prepare('SELECT value FROM usage_limits WHERE key=?').bind('new').first(),
     ).toBeNull();
+  });
+
+  it('enforces hard daily API request and Google Drive stream/egress circuit breakers for zero-billing safety', async () => {
+    const testEnv = env as unknown as AppBindings;
+    const day = currentUsageDay();
+
+    // Exhaust daily API limit -> non-admin blocked with 429, admin overflow allowed
+    await env.DB.prepare('INSERT INTO usage_limits VALUES (?,?)')
+      .bind(`api-requests:day:${day}`, DAILY_COST_LIMITS.apiRequests)
+      .run();
+    await expect(enforceCloudRequestLimit(testEnv)).rejects.toMatchObject({ status: 429 });
+    await expect(
+      enforceCloudRequestLimit(testEnv, { allowAdminOverflow: true }),
+    ).resolves.toBeUndefined();
+
+    // Exhaust daily Google Drive egress cap -> blocked with 429 before upstream fetch
+    await env.DB.prepare('INSERT INTO usage_limits VALUES (?,?)')
+      .bind(`gdrive-egress-bytes:day:${day}`, DAILY_COST_LIMITS.gdriveEgressBytes - 1024)
+      .run();
+    await expect(enforceGdriveDailyLimit(testEnv, 512)).resolves.toBeUndefined();
+    await expect(enforceGdriveDailyLimit(testEnv, 2048)).rejects.toMatchObject({ status: 429 });
   });
 });

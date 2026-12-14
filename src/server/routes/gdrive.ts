@@ -18,6 +18,7 @@ import {
   saveDownloadAccelConfig,
   toPublicDownloadAccelConfig,
 } from '../lib/download-accel';
+import { enforceGdriveDailyLimit } from '../middleware/cost-limits';
 import {
   assertValidDriveId,
   GDRIVE_FOLDER_MIME,
@@ -1025,6 +1026,7 @@ gdriveRoutes.get('/tickets/:ticketId/preview', async (c) => {
 
   const { ticket } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
   const fileMeta = await resolveAuthorizedTicketFile(creds, ticket, c.req.query('fileId'));
+  await enforceGdriveDailyLimit(costEnv, 128 * 1024);
 
   const rawSize = Number(c.req.query('size') ?? 960);
   const sizePx = Number.isFinite(rawSize) ? Math.max(240, Math.min(1280, Math.round(rawSize))) : 960;
@@ -1086,6 +1088,14 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
 
   const exportFormat = c.req.query('export')?.trim() || null;
   const rangeHeader = c.req.header('range') ?? null;
+  const fixedRangeForQuota = parseCacheableFixedByteRange(rangeHeader);
+  const estimatedTransferBytes =
+    c.req.method === 'HEAD'
+      ? 0
+      : fixedRangeForQuota
+        ? fixedRangeForQuota.length
+        : Math.max(0, Math.min(fileMeta.sizeBytes || 0, 2 * 1024 * 1024 * 1024));
+  await enforceGdriveDailyLimit(costEnv, estimatedTransferBytes);
 
   const buildAsciiFallbackName = (name: string): string => {
     const dot = name.lastIndexOf('.');

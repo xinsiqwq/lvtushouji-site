@@ -8,6 +8,19 @@ export interface AccelProbeResult {
   error?: string;
 }
 
+export interface AccelSpeedResult {
+  origin: string;
+  ok: boolean;
+  bytesTransferred: number;
+  ttfbMs: number | null;
+  transferMs: number | null;
+  speedBytesPerSec: number | null;
+  colo: string | null;
+  error?: string;
+}
+
+export const LIGHT_SPEED_PROBE_BYTES = 1024 * 1024; // 1 MiB minimal-traffic throughput test
+
 export interface ResolvedAccelRoute {
   activeOrigin: string;
   isAccelerated: boolean;
@@ -232,4 +245,103 @@ export function buildDownloadUrlForRoute(
   }
   const normalizedPath = relativePath.startsWith('/') ? relativePath : `/${relativePath}`;
   return `${route.activeOrigin.replace(/\/+$/, '')}${normalizedPath}`;
+}
+
+/**
+ * Lightweight 1 MiB uncompressible download throughput probe (0 D1/R2/Drive cost).
+ * Measures TTFB separately from body transfer time so reported MB/s reflects true link speed
+ * while consuming the absolute minimum traffic (~1 MB per tested node).
+ */
+export async function probeOriginDownloadSpeed(
+  origin: string,
+  bytes = LIGHT_SPEED_PROBE_BYTES,
+  timeoutMs = 10_000,
+  fetchImpl?: typeof fetch,
+): Promise<AccelSpeedResult> {
+  const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  const clampedBytes = Math.max(64 * 1024, Math.min(2 * 1024 * 1024, Math.trunc(bytes)));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const startedAt = nowFn();
+
+  try {
+    const isSame =
+      typeof window !== 'undefined' &&
+      cleanOrigin.toLowerCase() === window.location.origin.toLowerCase();
+    const res = await fetchFn(
+      `${cleanOrigin}/api/gdrive/accel-speed?bytes=${clampedBytes}&t=${Date.now()}`,
+      {
+        method: 'GET',
+        mode: isSame ? 'same-origin' : 'cors',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal,
+      },
+    );
+    const headersAt = nowFn();
+    const ttfbMs = Math.max(1, Math.round(headersAt - startedAt));
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return {
+        origin: cleanOrigin,
+        ok: false,
+        bytesTransferred: 0,
+        ttfbMs,
+        transferMs: null,
+        speedBytesPerSec: null,
+        colo: null,
+        error: res.status === 429 ? '测速过于频繁，请稍后再试' : `HTTP ${res.status}`,
+      };
+    }
+
+    let received = 0;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) received += value.byteLength;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      received = buf.byteLength;
+    }
+
+    const finishedAt = nowFn();
+    const transferMs = Math.max(1, Math.round(finishedAt - headersAt));
+    // Guard against tiny 1–5ms timer jitter when headers+body arrive in the same TCP burst
+    const effectiveSec = Math.max(0.015, (finishedAt - headersAt) / 1000);
+    const speedBytesPerSec = received > 0 ? Math.round(received / effectiveSec) : 0;
+    const colo = res.headers.get('x-edge-colo');
+
+    return {
+      origin: cleanOrigin,
+      ok: received > 0,
+      bytesTransferred: received,
+      ttfbMs,
+      transferMs,
+      speedBytesPerSec,
+      colo,
+    };
+  } catch (err) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
+    return {
+      origin: cleanOrigin,
+      ok: false,
+      bytesTransferred: 0,
+      ttfbMs: null,
+      transferMs: null,
+      speedBytesPerSec: null,
+      colo: null,
+      error: isAbort ? '测速超时' : 'CORS 或网络不可达',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }

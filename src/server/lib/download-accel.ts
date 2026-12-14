@@ -236,7 +236,7 @@ export function applyDownloadCorsHeaders(headers: Headers, allowedOrigin: string
   headers.set('Access-Control-Allow-Headers', 'Range');
   headers.set(
     'Access-Control-Expose-Headers',
-    'Content-Range, Content-Length, Content-Disposition, Accept-Ranges, X-Edge-Chunk-Cache',
+    'Content-Range, Content-Length, Content-Disposition, Accept-Ranges, X-Edge-Chunk-Cache, X-Edge-Colo',
   );
   headers.set('Access-Control-Max-Age', '86400');
   const existingVary = headers.get('Vary');
@@ -250,6 +250,7 @@ export function applyDownloadCorsHeaders(headers: Headers, allowedOrigin: string
 export function isDownloadAccelCorsPath(pathname: string): boolean {
   return (
     pathname === '/api/gdrive/accel-ping' ||
+    pathname === '/api/gdrive/accel-speed' ||
     pathname.startsWith('/api/vault/download/') ||
     (pathname.startsWith('/api/gdrive/tickets/') &&
       (pathname.endsWith('/download') || pathname.endsWith('/preview')))

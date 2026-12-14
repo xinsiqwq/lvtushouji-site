@@ -14,6 +14,14 @@ export const COST_LIMITS = Object.freeze({
   apiRequests: 200_000,
 });
 
+// Zero-billing daily hard caps: keep Workers invocations, D1 daily row writes, and
+// Google Drive proxy bandwidth strictly within free-tier safety margins every single day.
+export const DAILY_COST_LIMITS = Object.freeze({
+  apiRequests: 20_000,
+  gdriveStreams: 12_000,
+  gdriveEgressBytes: 50 * GIB,
+});
+
 // V5.3 Dual-Pool Quota Isolation:
 // Owner/admin always retains at least OWNER_RESERVED_MIN headroom even if regular members
 // completely exhaust MEMBER_SHARED_POOL_LIMITS.
@@ -44,6 +52,7 @@ const SAFE_R2_KEY_RE = /^[A-Za-z0-9_./-]+$/;
 const WINDOWS_RESERVED_PART_RE = /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i;
 
 export const currentUsageMonth = (): string => new Date().toISOString().slice(0, 7);
+export const currentUsageDay = (): string => new Date().toISOString().slice(0, 10);
 
 export const usageKeyMemberPoolUploadBytes = (): string => 'member-pool:r2-upload-bytes:lifetime';
 export const usageKeyMemberPoolClassA = (month = currentUsageMonth()): string =>
@@ -575,11 +584,59 @@ export async function enforceCloudRequestLimit(
   env: Pick<AppBindings, 'DB'>,
   options?: { allowAdminOverflow?: boolean },
 ): Promise<void> {
+  const monthKey = `api-requests:${currentUsageMonth()}`;
+  const dayKey = `api-requests:day:${currentUsageDay()}`;
   try {
-    await reserveUsage(env, `api-requests:${currentUsageMonth()}`, 1, COST_LIMITS.apiRequests);
+    await env.DB.batch([
+      incrementUsageStatement(env.DB, monthKey, 1),
+      quotaGuard(env.DB, monthKey, COST_LIMITS.apiRequests),
+      incrementUsageStatement(env.DB, dayKey, 1),
+      quotaGuard(env.DB, dayKey, DAILY_COST_LIMITS.apiRequests),
+    ]);
   } catch (error) {
+    if (isBatchGuardConflict(error)) {
+      if (options?.allowAdminOverflow) return;
+      throw new ApiError('今日或本月免费云端请求配额已达安全上限，已自动熔断防超额', 429);
+    }
     if (options?.allowAdminOverflow && error instanceof ApiError && error.status === 429) {
       return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Hard daily circuit-breaker for Google Drive proxy download/preview requests and
+ * estimated egress bytes so leaked passcodes or automated scripts can never exhaust
+ * Cloudflare free quotas or incur unexpected charges.
+ */
+export async function enforceGdriveDailyLimit(
+  env: Pick<AppBindings, 'DB'>,
+  estimatedBytes = 0,
+): Promise<void> {
+  const day = currentUsageDay();
+  const streamKey = `gdrive-streams:day:${day}`;
+  const bytesKey = `gdrive-egress-bytes:day:${day}`;
+  const safeBytes =
+    Number.isFinite(estimatedBytes) && estimatedBytes > 0
+      ? Math.min(Math.trunc(estimatedBytes), DAILY_COST_LIMITS.gdriveEgressBytes)
+      : 0;
+
+  const stmts: D1PreparedStatement[] = [
+    incrementUsageStatement(env.DB, streamKey, 1),
+    quotaGuard(env.DB, streamKey, DAILY_COST_LIMITS.gdriveStreams),
+  ];
+  if (safeBytes > 0) {
+    stmts.push(
+      incrementUsageStatement(env.DB, bytesKey, safeBytes),
+      quotaGuard(env.DB, bytesKey, DAILY_COST_LIMITS.gdriveEgressBytes),
+    );
+  }
+  try {
+    await env.DB.batch(stmts);
+  } catch (error) {
+    if (isBatchGuardConflict(error)) {
+      throw new ApiError('今日云盘免费流量/分片配额已达安全上限（防超额熔断），明日 UTC 00:00 自动恢复', 429);
     }
     throw error;
   }

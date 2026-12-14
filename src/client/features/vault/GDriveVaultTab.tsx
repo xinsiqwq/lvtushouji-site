@@ -15,6 +15,7 @@ import {
   Eye,
   FileText,
   Folder,
+  Gauge,
   KeyRound,
   Loader2,
   X,
@@ -28,7 +29,10 @@ import type {
 import { detectAppleBrowserAdvice, detectInAppBrowser } from '../../../shared/in-app-browser';
 import {
   buildDownloadUrlForRoute,
+  LIGHT_SPEED_PROBE_BYTES,
+  probeOriginDownloadSpeed,
   resolveBestDownloadRoute,
+  type AccelSpeedResult,
   type ResolvedAccelRoute,
 } from '../../lib/download-accel';
 import {
@@ -257,7 +261,24 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     'loading',
   );
   const [accelRoute, setAccelRoute] = useState<ResolvedAccelRoute | null>(null);
+  const [speedProbe, setSpeedProbe] = useState<AccelSpeedResult | null>(null);
+  const [testingSpeed, setTestingSpeed] = useState(false);
   const turbo = useTurboDownload();
+
+  const handleLightSpeedTest = async () => {
+    if (testingSpeed || typeof window === 'undefined') return;
+    setTestingSpeed(true);
+    try {
+      const targetOrigin =
+        accelRoute?.isAccelerated && accelRoute.activeOrigin
+          ? accelRoute.activeOrigin
+          : window.location.origin;
+      const res = await probeOriginDownloadSpeed(targetOrigin, LIGHT_SPEED_PROBE_BYTES, 10_000);
+      setSpeedProbe(res);
+    } finally {
+      setTestingSpeed(false);
+    }
+  };
 
   const mediaDialogRef = useRef<HTMLDialogElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -607,13 +628,34 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 <span>{formatBytes(slip.sizeBytes)}</span>
               </div>
             )}
-            <div>
+            <div className="flex flex-wrap items-center gap-1.5 sm:col-span-2">
               <span className="text-ink">传输方式：</span>
               <span>
                 {accelRoute?.isAccelerated
                   ? `高速优选节点（${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
                   : `本站边缘流式直传（断点续传${accelRoute?.edgeChunkCacheEnabled === false ? '' : ' · 边缘分片缓存'}）`}
               </span>
+              <button
+                type="button"
+                disabled={testingSpeed}
+                onClick={() => void handleLightSpeedTest()}
+                title="仅消耗 1 MB 流量，实测当前下载节点的真实单线程速度"
+                className="ml-auto inline-flex min-h-[24px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11px] text-ink hover:border-accent hover:text-accent disabled:opacity-50"
+              >
+                {testingSpeed ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Gauge className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{testingSpeed ? '测速中…' : '测速 (1 MB)'}</span>
+              </button>
+              {speedProbe && !testingSpeed && (
+                <span className={speedProbe.ok ? 'text-accent' : 'text-postmark'}>
+                  {speedProbe.ok && speedProbe.speedBytesPerSec
+                    ? `实测 ${formatBytes(speedProbe.speedBytesPerSec)}/s · 首包 ${speedProbe.ttfbMs} ms（耗 ${(speedProbe.bytesTransferred / (1024 * 1024)).toFixed(1)} MB）`
+                    : speedProbe.error || '测速失败'}
+                </span>
+              )}
             </div>
           </div>
 
