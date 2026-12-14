@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildChunkPlan,
   parseTotalSizeFromContentRange,
   runMultiRangeDownloadToWriter,
   sanitizePickerFilename,
+  supportsMultiRangeDiskDownload,
   type DiskWriter,
 } from '../../src/client/lib/multi-range-download';
 
@@ -222,5 +223,100 @@ describe('multi-range concurrent disk-streaming downloader', () => {
     expect(result.status).toBe('cancelled');
     expect(mem.getStats().closed).toBe(false);
     expect(mem.getStats().aborted).toBe(true);
+  });
+
+  describe('supportsMultiRangeDiskDownload device gating', () => {
+    const originalWindow = globalThis.window;
+    const originalNavigator = globalThis.navigator;
+
+    afterEach(() => {
+      Object.defineProperty(globalThis, 'window', {
+        value: originalWindow,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        value: originalNavigator,
+        configurable: true,
+        writable: true,
+      });
+    });
+
+    function mockBrowserEnv(opts: {
+      ua: string;
+      platform?: string;
+      maxTouchPoints?: number;
+      mobileHint?: boolean;
+      coarseTouchOnly?: boolean;
+      hasSavePicker: boolean;
+      isSecureContext?: boolean;
+    }) {
+      Object.defineProperty(globalThis, 'window', {
+        configurable: true,
+        writable: true,
+        value: {
+          isSecureContext: opts.isSecureContext ?? true,
+          showSaveFilePicker: opts.hasSavePicker ? async () => ({}) : undefined,
+          matchMedia: (query: string) => ({
+            matches:
+              query === '(pointer: coarse) and (hover: none)' ? Boolean(opts.coarseTouchOnly) : false,
+          }),
+        },
+      });
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: {
+          userAgent: opts.ua,
+          platform: opts.platform ?? 'Win32',
+          maxTouchPoints: opts.maxTouchPoints ?? 0,
+          userAgentData:
+            opts.mobileHint === undefined ? undefined : { mobile: opts.mobileHint },
+        },
+      });
+    }
+
+    it('enables turbo disk download on desktop Chrome/Edge (including touch laptops with trackpad)', () => {
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36',
+        platform: 'Win32',
+        maxTouchPoints: 10,
+        coarseTouchOnly: false,
+        hasSavePicker: true,
+      });
+      expect(supportsMultiRangeDiskDownload()).toBe(true);
+    });
+
+    it('blocks Android Chrome even in Desktop Site mode and blocks all Safari / iPadOS devices', () => {
+      // Android phone with "Desktop site" enabled spoofs X11 Linux UA, still has coarse touch-only pointer
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36',
+        platform: 'Linux armv8l',
+        maxTouchPoints: 5,
+        coarseTouchOnly: true,
+        hasSavePicker: true,
+      });
+      expect(supportsMultiRangeDiskDownload()).toBe(false);
+
+      // iPadOS Desktop Website mode reports Macintosh + MacIntel + multi-touch
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.6 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+        coarseTouchOnly: false,
+        hasSavePicker: true,
+      });
+      expect(supportsMultiRangeDiskDownload()).toBe(false);
+
+      // macOS Safari has no showSaveFilePicker
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.6 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 0,
+        coarseTouchOnly: false,
+        hasSavePicker: false,
+      });
+      expect(supportsMultiRangeDiskDownload()).toBe(false);
+    });
   });
 });

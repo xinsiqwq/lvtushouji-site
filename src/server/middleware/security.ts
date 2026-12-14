@@ -359,6 +359,7 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     (reqMethodUpper === 'GET' || reqMethodUpper === 'HEAD') &&
     (reqUrlForMode.pathname.startsWith('/api/files/') ||
       reqUrlForMode.pathname.startsWith('/api/atlas/tiles/') ||
+      reqUrlForMode.pathname.startsWith('/api/vault/download/') ||
       (reqUrlForMode.pathname.startsWith('/api/gdrive/tickets/') &&
         (reqUrlForMode.pathname.endsWith('/download') ||
           reqUrlForMode.pathname.endsWith('/preview'))));

@@ -142,6 +142,38 @@ function mapVaultFile(row: VaultFileRow): VaultFileRecord {
   };
 }
 
+function buildVaultContentDisposition(kind: 'inline' | 'attachment', rawName: string): string {
+  const safeName = (rawName || 'download.bin').replace(/["\r\n]/g, '_');
+  const dot = safeName.lastIndexOf('.');
+  const ext =
+    dot > 0 && dot < safeName.length - 1
+      ? safeName
+          .slice(dot)
+          .replace(/[^A-Za-z0-9.]/g, '')
+          .slice(0, 12)
+      : '';
+  const base = (dot > 0 ? safeName.slice(0, dot) : safeName)
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80);
+  const asciiFallback = `${base || 'download'}${ext}`;
+  const encodedUtf8 = encodeURIComponent(safeName).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `${kind}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
+function resolveVaultResponseContentType(rawMime: string | undefined, allowInline: boolean): string {
+  const baseMime = (rawMime || '').split(';')[0]!.trim().toLowerCase();
+  if (!allowInline && (baseMime.startsWith('video/') || baseMime.startsWith('audio/'))) {
+    // Force binary stream on media downloads so iOS Safari / WKWebView downloads the file
+    // directly instead of hijacking into a spinning inline media player.
+    return 'application/octet-stream';
+  }
+  return rawMime || 'application/octet-stream';
+}
+
 function parseSingleByteRange(
   header: string | null | undefined,
   total: number,
@@ -555,21 +587,24 @@ vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
 
   const totalSize = Number(fileRow.size);
   const chunkCount = Math.max(1, Number(fileRow.chunk_count));
-  const safeName = fileRow.name.replace(/["\r\n]/g, '_');
   const inlineRequested = c.req.query('inline') === '1';
   const baseMime = (fileRow.mime || '').split(';')[0]!.trim().toLowerCase();
   const allowInline = inlineRequested && SAFE_INLINE_MIMES.has(baseMime);
 
   const headers = new Headers({
-    'Content-Type': fileRow.mime || 'application/octet-stream',
-    'Content-Disposition': `${allowInline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    'Content-Type': resolveVaultResponseContentType(fileRow.mime, allowInline),
+    'Content-Disposition': buildVaultContentDisposition(
+      allowInline ? 'inline' : 'attachment',
+      fileRow.name,
+    ),
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': allowInline
+      ? "sandbox; default-src 'none'"
+      : "sandbox allow-downloads; default-src 'none'",
   });
-  if (allowInline) {
-    headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
-  }
 
   const parsedRange = parseSingleByteRange(c.req.header('range'), totalSize);
   if (parsedRange === 'invalid') {
@@ -730,20 +765,21 @@ vaultRoutes.get('/files/:id/download', async (c) => {
   }
 
   const totalSize = Math.max(0, Number(fileRow.size) || 0);
-  const safeName = fileRow.name.replace(/["\r\n]/g, '_');
   const baseMime = (fileRow.mime || '').split(';')[0]!.trim().toLowerCase();
   const wantInline = c.req.query('inline') === '1' && SAFE_INLINE_MIMES.has(baseMime);
   const headers = new Headers();
-  headers.set('Content-Type', fileRow.mime || 'application/octet-stream');
+  headers.set('Content-Type', resolveVaultResponseContentType(fileRow.mime, wantInline));
   headers.set(
     'Content-Disposition',
-    `${wantInline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    buildVaultContentDisposition(wantInline ? 'inline' : 'attachment', fileRow.name),
   );
   headers.set('Cache-Control', 'private, no-store');
   headers.set('X-Content-Type-Options', 'nosniff');
-  if (wantInline) {
-    headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
-  }
+  headers.set('Referrer-Policy', 'no-referrer');
+  headers.set(
+    'Content-Security-Policy',
+    wantInline ? "sandbox; default-src 'none'" : "sandbox allow-downloads; default-src 'none'",
+  );
 
   const chunkCount = Math.max(1, Number(fileRow.chunk_count) || 1);
   if (chunkCount === 1) {

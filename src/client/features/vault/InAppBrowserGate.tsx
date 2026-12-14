@@ -154,7 +154,7 @@ export function InAppBrowserGate({ info, passcode = '', mode }: Props) {
             选择 <strong>「在 {info.recommendedBrowser} 中打开」</strong>
           </li>
           <li>
-            跳转后即可验证提取、在线播放及完整保存原件
+            跳转后即可验证提取、快速预览及完整保存原件
             {info.isIos ? '到 iPhone「文件 → 下载项」' : ''}
           </li>
         </ol>

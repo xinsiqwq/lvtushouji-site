@@ -769,6 +769,27 @@ describe('Phase 1 expansion backend contracts', () => {
       expect(inlineHtml.status).toBe(200);
       expect(inlineHtml.headers.get('content-disposition')).toMatch(/^attachment;/);
       expect(inlineHtml.headers.get('x-content-type-options')).toBe('nosniff');
+
+      // Video attachment download forces application/octet-stream + ASCII fallback + allow-downloads CSP
+      // so iOS Safari / WKWebView downloads the MP4 cleanly instead of opening a stuck black player.
+      const mp4Url = await seedVaultTicket(
+        auth,
+        '朝朝测试视频.mp4',
+        'video/mp4',
+        '\x00\x00\x00\x18ftypmp42',
+        'VID001',
+      );
+      const mp4Download = await SELF.fetch(`${ORIGIN}${mp4Url}`);
+      expect(mp4Download.status).toBe(200);
+      expect(mp4Download.headers.get('content-type')).toBe('application/octet-stream');
+      expect(mp4Download.headers.get('content-disposition')).toBe(
+        `attachment; filename="download.mp4"; filename*=UTF-8''${encodeURIComponent('朝朝测试视频.mp4')}`,
+      );
+      expect(mp4Download.headers.get('content-security-policy')).toBe(
+        "sandbox allow-downloads; default-src 'none'",
+      );
+      expect(mp4Download.headers.get('referrer-policy')).toBe('no-referrer');
+      expect(mp4Download.headers.get('accept-ranges')).toBe('bytes');
     });
   });
 });

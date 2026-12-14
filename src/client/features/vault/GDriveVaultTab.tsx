@@ -285,7 +285,6 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     const dialog = mediaDialogRef.current;
     if (!dialog) return;
     if (previewMedia) {
-      setMediaStatus('loading');
       if (!dialog.open) {
         dialog.showModal();
       }
@@ -363,6 +362,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
       durationMs?: number | null;
     },
   ) => {
+    setMediaStatus('loading');
     setPreviewMedia({
       id,
       name,
@@ -679,7 +679,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 <span>
                   {turboTask.progress
                     ? `${turboTask.progress.percent.toFixed(1)}% · ${formatBytes(turboTask.progress.downloadedBytes)} / ${formatBytes(turboTask.progress.totalBytes)}`
-                    : '请在保存弹窗中选择保存位置并探测分片…'}
+                    : '请在弹出的系统保存窗口中点击「保存」，随后自动启动 6 线程并发下载…'}
                 </span>
                 <span>
                   {turboTask.progress && turboTask.progress.speedBytesPerSec > 0
@@ -722,6 +722,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   <a
                     key={fmt}
                     href={`${slip.downloadUrl}?export=${encodeURIComponent(fmt)}`}
+                    download={`${slip.name}.${fmt}`}
                     className={idx === 0 ? 'pill-cta-primary' : 'pill-cta-secondary'}
                   >
                     <Download className="h-4 w-4" aria-hidden="true" />
@@ -773,7 +774,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                           onClick={() =>
                             void handleStartTurboDownload('single', slip.name, slip.downloadUrl!)
                           }
-                          title="使用 6 路并发分片直接流式写入硬盘，高延迟网络提速 3~5 倍"
+                          title="先弹出保存位置，点「保存」即启动 6 路并发分片直写硬盘（高延迟提速 3~5 倍）"
                           className="pill-cta-primary disabled:opacity-50"
                         >
                           <Zap className="h-4 w-4" aria-hidden="true" />
@@ -941,6 +942,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               <a
                                 key={fmt}
                                 href={`/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}&export=${encodeURIComponent(fmt)}`}
+                                download={`${item.name}.${fmt}`}
                                 className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink hover:border-accent hover:text-accent"
                               >
                                 <Download className="h-3 w-3" aria-hidden="true" />
@@ -1010,7 +1012,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                           itemDownloadUrl,
                                         )
                                       }
-                                      title="6 线程并发分片流式直写硬盘（高延迟提速 3~5 倍）"
+                                      title="先弹出保存位置，点「保存」即启动 6 线程分片直写硬盘（高延迟提速 3~5 倍）"
                                       className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
                                     >
                                       <Zap className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1077,8 +1079,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
         }}
       >
         {previewMedia && (
-          <div className="flex flex-col overflow-hidden rounded-[22px] border border-hairline-strong bg-surface shadow-2xl">
-            <div className="flex items-center justify-between gap-3 border-b border-hairline px-4 py-3 sm:px-5">
+          <div className="flex max-h-full min-h-0 flex-col overflow-hidden rounded-[22px] border border-hairline-strong bg-surface shadow-2xl">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline px-4 py-3 sm:px-5">
               <div className="min-w-0">
                 <h1 id={mediaTitleId} className="m-0 truncate text-[15px] font-medium text-ink">
                   {previewMedia.name}
@@ -1107,7 +1109,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
               </button>
             </div>
 
-            <div className="bg-black/92 p-3 sm:p-4">
+            <div className="min-h-0 flex-1 overflow-auto overscroll-contain bg-black/92 p-3 sm:p-4">
               {previewMedia.kind === 'audio' ? (
                 <div className="flex flex-col items-center gap-3 py-8">
                   <audio
@@ -1125,7 +1127,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   />
                 </div>
               ) : previewMedia.previewImageUrl && mediaStatus !== 'error' ? (
-                <div className="relative flex min-h-[200px] items-center justify-center">
+                <div className="relative flex min-h-[180px] items-center justify-center">
                   {mediaStatus === 'loading' && (
                     <div className="absolute inset-0 flex items-center justify-center gap-2 text-[13px] text-white/80">
                       <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -1134,11 +1136,16 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   )}
                   <img
                     key={previewMedia.previewImageUrl}
+                    ref={(el) => {
+                      if (el && el.complete && el.naturalWidth > 0) {
+                        setMediaStatus((prev) => (prev === 'loading' ? 'ready' : prev));
+                      }
+                    }}
                     src={previewMedia.previewImageUrl}
                     alt={previewMedia.name}
                     onLoad={() => setMediaStatus('ready')}
                     onError={() => setMediaStatus('error')}
-                    className="mx-auto max-h-[66dvh] w-full rounded-[12px] object-contain"
+                    className="mx-auto max-h-[56dvh] w-full rounded-[12px] object-contain"
                   />
                 </div>
               ) : (
@@ -1149,7 +1156,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-hairline px-4 py-3 text-[12px] sm:px-5">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-hairline px-4 py-3 text-[12px] sm:px-5">
               <div className="min-w-0 flex-1 text-ink-muted">
                 {previewMedia.kind === 'video' ? (
                   <span>

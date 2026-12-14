@@ -774,6 +774,12 @@ export default function VaultPage() {
                     </button>
                   )}
                 </div>
+
+                {inAppInfo.isIos && (
+                  <p className="mt-3 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
+                    苹果 Safari 提示：点击「下载原件」并确认保存，等待地址栏蓝色下载箭头完成后，在系统「文件 → 下载项」即可查看或点击「存储视频」存入相册。
+                  </p>
+                )}
               </div>
 
               {qrData && (

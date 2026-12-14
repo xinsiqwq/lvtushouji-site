@@ -1228,9 +1228,8 @@ dialog.auth-dialog[open] {
   }
 }
 
-/* Google Drive inline media player & in-app browser guide native modal <dialog> */
-dialog.gdrive-media-dialog,
-dialog.gdrive-guide-dialog {
+/* Google Drive lightweight preview native modal <dialog> */
+dialog.gdrive-media-dialog {
   padding: 0;
   border: 0;
   background: transparent;
@@ -1247,16 +1246,7 @@ dialog.gdrive-media-dialog[open] {
   overflow: auto;
 }
 
-dialog.gdrive-guide-dialog[open] {
-  display: flex;
-  flex-direction: column;
-  margin: 12px 12px auto auto;
-  width: min(390px, calc(100vw - 24px));
-  overflow: auto;
-}
-
-dialog.gdrive-media-dialog:modal,
-dialog.gdrive-guide-dialog:modal {
+dialog.gdrive-media-dialog:modal {
   overscroll-behavior: contain;
 }
 
@@ -1265,11 +1255,4 @@ dialog.gdrive-media-dialog::backdrop {
   overscroll-behavior: contain;
   background: rgba(5, 8, 15, 0.78);
   backdrop-filter: blur(8px);
-}
-
-dialog.gdrive-guide-dialog::backdrop {
-  overflow: hidden;
-  overscroll-behavior: contain;
-  background: rgba(4, 7, 14, 0.84);
-  backdrop-filter: blur(6px);
 }

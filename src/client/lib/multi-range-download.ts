@@ -56,13 +56,27 @@ export const MULTI_RANGE_MIN_FILE_BYTES = MIN_RECOMMENDED_MULTI_BYTES;
 /**
  * Only returns true on desktop Chromium browsers (Chrome / Edge / Opera) over HTTPS
  * that support File System Access API disk streaming (`showSaveFilePicker`), ensuring
- * zero memory bloat and zero broken prompts on mobile / Safari / Firefox.
+ * zero memory bloat, avoiding Android SAF picker/non-ASCII quirks (even in "Desktop site"
+ * mode), and never showing broken prompts on mobile / Safari / Firefox.
  */
 export function supportsMultiRangeDiskDownload(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
   if (!window.isSecureContext) return false;
   const ua = navigator.userAgent || '';
   if (/iPhone|iPad|iPod|Android|Mobile|MicroMessenger|QQ\//i.test(ua)) return false;
+  const nav = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
+  if (nav.userAgentData?.mobile) return false;
+  // iPadOS Desktop Website mode reports Macintosh/MacIntel with multi-touch.
+  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1) return false;
+  // Mobile phones/tablets with "Desktop site" enabled spoof a Linux/Mac UA, but still
+  // expose a touch-only primary pointer (`pointer: coarse` + `hover: none`), unlike
+  // touchscreen Windows/Mac laptops which have a fine mouse/trackpad (`hover: hover`).
+  if (
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse) and (hover: none)').matches
+  ) {
+    return false;
+  }
   const w = window as WindowWithSavePicker;
   return typeof w.showSaveFilePicker === 'function';
 }

@@ -23,7 +23,7 @@ export function detectInAppBrowser(
 
   const rules: ReadonlyArray<{ re: RegExp; name: string }> = [
     { re: /MicroMessenger/i, name: '微信内置浏览器' },
-    { re: /QQ\/|V1_AND_SQ_|V1_IPH_SQ_/i, name: 'QQ 内置浏览器' },
+    { re: /QQ\/|V1_AND_SQ_|V1_IPH_SQ_|V1_IPD_SQ_|IPadQQ/i, name: 'QQ 内置浏览器' },
     { re: /Weibo/i, name: '微博内置浏览器' },
     { re: /DingTalk/i, name: '钉钉内置浏览器' },
     { re: /Aweme|Douyin|ByteLocale|BytedanceWebview/i, name: '抖音内置浏览器' },
