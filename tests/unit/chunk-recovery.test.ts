@@ -16,6 +16,9 @@ describe('chunk-recovery error detection', () => {
     const chunkErr = new Error('Loading chunk 42 failed');
     chunkErr.name = 'ChunkLoadError';
     expect(isChunkLoadError(chunkErr)).toBe(true);
+    expect(
+      isChunkLoadError(new TypeError("Cannot read properties of undefined (reading 'default')")),
+    ).toBe(true);
   });
 
   it('does not misclassify ordinary runtime errors as chunk load errors', () => {

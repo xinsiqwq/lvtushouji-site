@@ -31,6 +31,10 @@ export interface GDriveBrowseItem {
   modifiedTime: string | null;
   isGoogleWorkspaceDoc: boolean;
   exportFormats: GDriveExportFormat[];
+  hasThumbnail?: boolean;
+  mediaWidth?: number | null;
+  mediaHeight?: number | null;
+  durationMs?: number | null;
 }
 
 export interface GDriveBrowseResponse {
@@ -58,6 +62,10 @@ export interface GDriveShareSummary {
   createdAt: string;
   isBundle?: boolean;
   itemCount?: number;
+  hasThumbnail?: boolean;
+  mediaWidth?: number | null;
+  mediaHeight?: number | null;
+  durationMs?: number | null;
 }
 
 export interface GDriveShareCreateResponse {
@@ -83,4 +91,8 @@ export interface GDriveRedeemResult {
   shareExpiresAt: string;
   isBundle?: boolean;
   itemCount?: number;
+  hasThumbnail?: boolean;
+  mediaWidth?: number | null;
+  mediaHeight?: number | null;
+  durationMs?: number | null;
 }

@@ -35,14 +35,18 @@ type Props = {
 };
 
 type Crumb = { id: string; name: string };
-type PreviewKind = 'video' | 'audio' | 'image';
+type PreviewKind = 'video' | 'audio' | 'image' | 'doc';
 type PreviewMediaState = {
   id: string;
   name: string;
   sizeBytes: number;
   kind: PreviewKind;
   downloadUrl: string;
+  previewImageUrl: string | null;
   inlineUrl: string;
+  mediaWidth?: number | null;
+  mediaHeight?: number | null;
+  durationMs?: number | null;
 };
 type DownloadGuideState = {
   id: string;
@@ -70,8 +74,9 @@ function detectPreviewKind(
   mimeType: string,
   filename: string,
   isGoogleWorkspaceDoc: boolean,
+  hasThumbnail?: boolean,
 ): PreviewKind | null {
-  if (isGoogleWorkspaceDoc) return null;
+  if (isGoogleWorkspaceDoc) return hasThumbnail ? 'doc' : null;
   const mime = (mimeType || '').split(';')[0]!.trim().toLowerCase();
   const dot = filename.lastIndexOf('.');
   const ext = dot > 0 && dot < filename.length - 1 ? filename.slice(dot).toLowerCase() : '';
@@ -90,7 +95,26 @@ function detectPreviewKind(
   if (RASTER_IMAGE_MIMES.has(mime) || RASTER_IMAGE_EXTS.has(ext)) {
     return 'image';
   }
+  if (mime === 'application/pdf' || ext === '.pdf' || hasThumbnail) {
+    return 'doc';
+  }
   return null;
+}
+
+function formatDurationMs(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
+  const totalSec = Math.round(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function buildPreviewImageUrl(ticketId: string, fileId?: string, size = 1080): string {
+  const params = new URLSearchParams({ size: String(size) });
+  if (fileId) params.set('fileId', fileId);
+  return `/api/gdrive/tickets/${encodeURIComponent(ticketId)}/preview?${params.toString()}`;
 }
 
 function buildInlineMediaUrl(downloadUrl: string): string {
@@ -267,7 +291,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     const dialog = mediaDialogRef.current;
     if (!dialog) return;
     if (previewMedia) {
-      setMediaStatus(previewMedia.kind === 'image' ? 'ready' : 'loading');
+      setMediaStatus('loading');
       if (!dialog.open) {
         dialog.showModal();
       }
@@ -308,6 +332,12 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     sizeBytes: number,
     kind: PreviewKind,
     downloadUrl: string,
+    opts?: {
+      previewImageUrl?: string | null;
+      mediaWidth?: number | null;
+      mediaHeight?: number | null;
+      durationMs?: number | null;
+    },
   ) => {
     if (guideDialogRef.current?.open) {
       guideDialogRef.current.close();
@@ -319,7 +349,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
       sizeBytes,
       kind,
       downloadUrl,
+      previewImageUrl: opts?.previewImageUrl ?? null,
       inlineUrl: buildInlineMediaUrl(downloadUrl),
+      mediaWidth: opts?.mediaWidth ?? null,
+      mediaHeight: opts?.mediaHeight ?? null,
+      durationMs: opts?.durationMs ?? null,
     });
   };
 
@@ -697,7 +731,12 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                     slip.mimeType,
                     slip.name,
                     slip.isGoogleWorkspaceDoc,
+                    slip.hasThumbnail,
                   );
+                  const singlePreviewImg =
+                    singlePreviewKind && singlePreviewKind !== 'audio'
+                      ? buildPreviewImageUrl(slip.ticketId, undefined, 1080)
+                      : null;
                   return (
                     <>
                       {singlePreviewKind && (
@@ -710,16 +749,18 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               slip.sizeBytes,
                               singlePreviewKind,
                               slip.downloadUrl!,
+                              {
+                                previewImageUrl: singlePreviewImg,
+                                mediaWidth: slip.mediaWidth,
+                                mediaHeight: slip.mediaHeight,
+                                durationMs: slip.durationMs,
+                              },
                             )
                           }
-                          className="pill-cta-primary"
+                          className="pill-cta-secondary"
                         >
-                          {singlePreviewKind === 'image' ? (
-                            <Eye className="h-4 w-4" aria-hidden="true" />
-                          ) : (
-                            <Play className="h-4 w-4" aria-hidden="true" />
-                          )}
-                          <span>{singlePreviewKind === 'image' ? '在线预览' : '在线播放'}</span>
+                          <Eye className="h-4 w-4" aria-hidden="true" />
+                          <span>快速预览</span>
                         </button>
                       )}
                       <a
@@ -737,7 +778,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               : null,
                           })
                         }
-                        className={singlePreviewKind ? 'pill-cta-secondary' : 'pill-cta-primary'}
+                        className="pill-cta-primary"
                       >
                         <Download className="h-4 w-4" aria-hidden="true" />
                         <span>直接下载原件</span>
@@ -840,6 +881,16 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                           )}
                         {item.kind === 'folder' ? (
                           <Folder className="mt-0.5 h-4 w-4 shrink-0 text-accent sm:mt-0" aria-hidden="true" />
+                        ) : item.hasThumbnail ? (
+                          <img
+                            src={buildPreviewImageUrl(slip.ticketId, item.id, 240)}
+                            alt=""
+                            loading="lazy"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                            className="h-9 w-12 shrink-0 rounded-[6px] border border-hairline bg-black/20 object-cover"
+                          />
                         ) : (
                           <FileText className="mt-0.5 h-4 w-4 shrink-0 text-ink-muted sm:mt-0" aria-hidden="true" />
                         )}
@@ -857,12 +908,22 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               {item.name}
                             </div>
                           )}
-                          <div className="tabular-nums-mono mt-0.5 text-[11.5px] text-ink-muted">
-                            {item.kind === 'folder'
-                              ? '子目录'
-                              : item.isGoogleWorkspaceDoc
-                                ? `Google 文档 (${item.exportFormats.join('/').toUpperCase()})`
-                                : formatBytes(item.sizeBytes)}
+                          <div className="tabular-nums-mono mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-ink-muted">
+                            <span>
+                              {item.kind === 'folder'
+                                ? '子目录'
+                                : item.isGoogleWorkspaceDoc
+                                  ? `Google 文档 (${item.exportFormats.join('/').toUpperCase()})`
+                                  : formatBytes(item.sizeBytes)}
+                            </span>
+                            {item.mediaWidth && item.mediaHeight ? (
+                              <span>
+                                {item.mediaWidth}×{item.mediaHeight}
+                              </span>
+                            ) : null}
+                            {item.durationMs ? (
+                              <span>{formatDurationMs(item.durationMs)}</span>
+                            ) : null}
                           </div>
                         </div>
                       </div>
@@ -887,7 +948,12 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                 item.mimeType,
                                 item.name,
                                 item.isGoogleWorkspaceDoc,
+                                item.hasThumbnail,
                               );
+                              const itemPreviewImg =
+                                itemPreviewKind && itemPreviewKind !== 'audio'
+                                  ? buildPreviewImageUrl(slip.ticketId, item.id, 1080)
+                                  : null;
                               return (
                                 <>
                                   {itemPreviewKind && (
@@ -900,16 +966,18 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                           item.sizeBytes,
                                           itemPreviewKind,
                                           itemDownloadUrl,
+                                          {
+                                            previewImageUrl: itemPreviewImg,
+                                            mediaWidth: item.mediaWidth,
+                                            mediaHeight: item.mediaHeight,
+                                            durationMs: item.durationMs,
+                                          },
                                         )
                                       }
-                                      className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text hover:opacity-90"
+                                      className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent"
                                     >
-                                      {itemPreviewKind === 'image' ? (
-                                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                                      ) : (
-                                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                                      )}
-                                      <span>{itemPreviewKind === 'image' ? '预览' : '在线播放'}</span>
+                                      <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>预览</span>
                                     </button>
                                   )}
                                   <button
@@ -940,7 +1008,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                           : null,
                                       })
                                     }
-                                    className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent"
+                                    className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3.5 text-[12px] font-medium text-cta-text hover:opacity-90"
                                   >
                                     <Download className="h-3.5 w-3.5" aria-hidden="true" />
                                     <span>下载</span>
@@ -973,16 +1041,14 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
           )}
 
           <p className="mt-4 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
-            {isInAppDownloadBlocked
-              ? `${inAppName}提示：视频和图片可直接点「在线播放 / 预览」观看；如需把原件下载保存到手机相册或文件，请切到 ${externalBrowserName} 打开后再下载。`
-              : isIosDevice
-                ? '苹果 Safari 提示：视频可直接点「在线播放」，或逐个点击「下载」并确认保存；等待蓝色下载箭头走完后，在系统「文件 → 下载项」中即可直接播放或点击「存储视频」存入相册。'
-                : '提示：视频/音频/图片支持直接「在线播放」或流式下载原件；若在微信或苹果 QQ 内置页面需要保存大视频，请切换至 Safari / 系统默认浏览器操作。'}
+            {isIosDevice
+              ? '苹果 Safari 提示：可先点「预览」秒看高清封面与影片时长，再逐个点击「下载」并确认保存；等待蓝色下载箭头走完后，在系统「文件 → 下载项」中即可流畅播放或点击「存储视频」存入相册。'
+              : '提示：为适配高延迟网络环境，「预览」仅秒速加载轻量高清封面与影片参数，确认无误后点击「下载」即可断点续传高速保存原件（弱网可复制「直链」到下载器）。'}
           </p>
         </section>
       )}
 
-      {/* Native modal <dialog> for inline video/audio/image streaming playback */}
+      {/* Native modal <dialog> for ultra-fast lightweight cover/page preview (~70KB, ideal for high-latency networks) */}
       <dialog
         ref={mediaDialogRef}
         className="gdrive-media-dialog"
@@ -1001,15 +1067,24 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 <h1 id={mediaTitleId} className="m-0 truncate text-[15px] font-medium text-ink">
                   {previewMedia.name}
                 </h1>
-                <div className="tabular-nums-mono text-[11.5px] text-ink-muted">
-                  {formatBytes(previewMedia.sizeBytes)} · 分片流式直连播放
+                <div className="tabular-nums-mono mt-0.5 flex flex-wrap items-center gap-x-2 text-[11.5px] text-ink-muted">
+                  <span>{formatBytes(previewMedia.sizeBytes)}</span>
+                  {previewMedia.mediaWidth && previewMedia.mediaHeight ? (
+                    <span>
+                      · {previewMedia.mediaWidth}×{previewMedia.mediaHeight}
+                    </span>
+                  ) : null}
+                  {previewMedia.durationMs ? (
+                    <span>· 时长 {formatDurationMs(previewMedia.durationMs)}</span>
+                  ) : null}
+                  <span>· 轻量高清预览</span>
                 </div>
               </div>
               <button
                 type="button"
                 autoFocus
                 onClick={() => mediaDialogRef.current?.close()}
-                aria-label="关闭播放器"
+                aria-label="关闭预览"
                 className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-hairline bg-paper text-ink hover:border-accent hover:text-accent"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
@@ -1017,28 +1092,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
             </div>
 
             <div className="bg-black/92 p-3 sm:p-4">
-              {previewMedia.kind === 'video' && (
-                <video
-                  key={previewMedia.inlineUrl}
-                  ref={videoRef}
-                  src={previewMedia.inlineUrl}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  controlsList="nodownload"
-                  {...({
-                    'webkit-playsinline': 'true',
-                    'x5-playsinline': 'true',
-                  } as Record<string, string>)}
-                  onLoadedMetadata={() => setMediaStatus('ready')}
-                  onCanPlay={() => setMediaStatus('ready')}
-                  onPlaying={() => setMediaStatus('ready')}
-                  onWaiting={() => setMediaStatus('buffering')}
-                  onError={() => setMediaStatus('error')}
-                  className="mx-auto max-h-[66dvh] w-full rounded-[12px] bg-black object-contain"
-                />
-              )}
-              {previewMedia.kind === 'audio' && (
+              {previewMedia.kind === 'audio' ? (
                 <div className="flex flex-col items-center gap-3 py-8">
                   <audio
                     key={previewMedia.inlineUrl}
@@ -1054,31 +1108,41 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                     className="w-full max-w-[520px]"
                   />
                 </div>
-              )}
-              {previewMedia.kind === 'image' && (
-                <img
-                  src={previewMedia.inlineUrl}
-                  alt={previewMedia.name}
-                  onLoad={() => setMediaStatus('ready')}
-                  onError={() => setMediaStatus('error')}
-                  className="mx-auto max-h-[70dvh] w-full rounded-[12px] object-contain"
-                />
+              ) : previewMedia.previewImageUrl && mediaStatus !== 'error' ? (
+                <div className="relative flex min-h-[200px] items-center justify-center">
+                  {mediaStatus === 'loading' && (
+                    <div className="absolute inset-0 flex items-center justify-center gap-2 text-[13px] text-white/80">
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      <span>正在加载轻量预览图…</span>
+                    </div>
+                  )}
+                  <img
+                    key={previewMedia.previewImageUrl}
+                    src={previewMedia.previewImageUrl}
+                    alt={previewMedia.name}
+                    onLoad={() => setMediaStatus('ready')}
+                    onError={() => setMediaStatus('error')}
+                    className="mx-auto max-h-[66dvh] w-full rounded-[12px] object-contain"
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-[13px] text-white/75">
+                  <FileText className="h-8 w-8 text-white/50" aria-hidden="true" />
+                  <span>该文件暂未生成预览封面，请直接点击下方「下载原件」保存查看。</span>
+                </div>
               )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-hairline px-4 py-3 text-[12px] sm:px-5">
               <div className="min-w-0 flex-1 text-ink-muted">
-                {mediaStatus === 'error' ? (
-                  <span className="text-postmark">
-                    当前浏览器播放异常或编码不兼容，请切至 {externalBrowserName} 下载原件播放。
+                {previewMedia.kind === 'video' ? (
+                  <span>
+                    为适配大陆高延迟网络，此处展示轻量高清封面与影片参数，完整播放请点击右侧下载原件。
                   </span>
-                ) : mediaStatus === 'loading' || mediaStatus === 'buffering' ? (
-                  <span className="inline-flex items-center gap-1.5">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" aria-hidden="true" />
-                    <span>正在通过分片流式加载索引（大视频首帧约需 2~5 秒）…</span>
-                  </span>
+                ) : previewMedia.kind === 'audio' ? (
+                  <span>音频支持轻量试听，或点击右侧下载原件保存。</span>
                 ) : (
-                  <span>已就绪，支持拖动进度条跳转；如需保存本地，请点右侧下载原件。</span>
+                  <span>当前为压缩预览图（省流秒开），点击右侧可下载无损原件。</span>
                 )}
               </div>
 

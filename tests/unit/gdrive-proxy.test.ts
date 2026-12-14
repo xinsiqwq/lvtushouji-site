@@ -150,6 +150,9 @@ function installMockGoogleDrive(options?: { simulateQuotaExceeded?: boolean }) {
       modifiedTime: '2026-12-10T11:00:00.000Z',
       parents: [SUB_FOLDER_ID],
       trashed: false,
+      hasThumbnail: true,
+      thumbnailLink: 'https://lh3.googleusercontent.com/drive-storage/mock-video-thumb=s220',
+      videoMediaMetadata: { width: 1280, height: 720, durationMillis: '183999' },
     },
     [DOC_IN_ROOT_ID]: {
       id: DOC_IN_ROOT_ID,
@@ -187,6 +190,14 @@ function installMockGoogleDrive(options?: { simulateQuotaExceeded?: boolean }) {
     if (url.hostname === 'oauth2.googleapis.com' && url.pathname === '/token') {
       tokenCalls += 1;
       return Response.json({ access_token: 'mock-gdrive-access-token', expires_in: 3600 });
+    }
+
+    if (url.hostname === 'lh3.googleusercontent.com' && url.pathname.includes('mock-video-thumb')) {
+      const thumbBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      return new Response(thumbBytes, {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg', 'content-length': String(thumbBytes.byteLength) },
+      });
     }
 
     if (url.hostname === 'www.googleapis.com' && url.pathname.startsWith('/drive/v3/files')) {
@@ -540,6 +551,21 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
       await client.fetch(`${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/list`)
     ).json()) as GDriveBrowseResponse;
     expect(subList.items.map((i) => i.id).sort()).toEqual([FILE_IN_SUB_ID, VIDEO_IN_SUB_ID].sort());
+    const videoListItem = subList.items.find((i) => i.id === VIDEO_IN_SUB_ID);
+    expect(videoListItem?.hasThumbnail).toBe(true);
+    expect(videoListItem?.mediaWidth).toBe(1280);
+    expect(videoListItem?.mediaHeight).toBe(720);
+    expect(videoListItem?.durationMs).toBe(183999);
+
+    // Lightweight proxied thumbnail preview returns JPEG with private cache & strict sandbox CSP
+    const previewRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/preview?fileId=${VIDEO_IN_SUB_ID}&size=960`,
+    );
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.headers.get('content-type')).toBe('image/jpeg');
+    expect(previewRes.headers.get('cache-control')).toBe('private, max-age=1800');
+    expect(previewRes.headers.get('content-security-policy')).toBe("sandbox; default-src 'none'");
+    expect((await previewRes.arrayBuffer()).byteLength).toBe(6);
 
     // Video downloads must return application/octet-stream with ASCII fallback + RFC 5987 UTF-8 filename
     // so iOS Safari / WKWebView downloads the file cleanly instead of hijacking into a black inline player.

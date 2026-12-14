@@ -1,6 +1,8 @@
 const CHUNK_RELOAD_STORAGE_KEY = 'lvtushouji:chunk-reload-at';
 const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
 
+let reloadTriggeredInThisPage = false;
+
 const CHUNK_ERROR_PATTERNS = [
   /Failed to fetch dynamically imported module/i,
   /Importing a module script failed/i,
@@ -10,6 +12,10 @@ const CHUNK_ERROR_PATTERNS = [
   /Loading CSS chunk [\w-]+ failed/i,
   /Unable to preload CSS/i,
   /Expected a JavaScript(?:-or-Wasm)? module script/i,
+  // Vite's __vitePreload can resolve to undefined if a preload error was swallowed,
+  // causing React.lazy() to throw when accessing `.default` on the missing module.
+  /Cannot read properties of undefined \(reading ['"]default['"]\)/i,
+  /undefined is not an object \(evaluating ['"][^'"]*\.default['"]\)/i,
 ];
 
 export function isChunkLoadError(error: unknown): boolean {
@@ -28,6 +34,10 @@ export function isChunkLoadError(error: unknown): boolean {
   return CHUNK_ERROR_PATTERNS.some((pattern) => pattern.test(combined));
 }
 
+export function isChunkReloadInFlight(): boolean {
+  return reloadTriggeredInThisPage;
+}
+
 /**
  * Triggers a single guarded reload when a stale deployment chunk or transient
  * dynamic-import preload fails. A 15-second cooldown in sessionStorage prevents
@@ -35,6 +45,7 @@ export function isChunkLoadError(error: unknown): boolean {
  */
 export function tryRecoverChunkLoadError(): boolean {
   if (typeof window === 'undefined') return false;
+  if (reloadTriggeredInThisPage) return true;
   try {
     const now = Date.now();
     const rawLast = window.sessionStorage.getItem(CHUNK_RELOAD_STORAGE_KEY);
@@ -48,14 +59,18 @@ export function tryRecoverChunkLoadError(): boolean {
     return false;
   }
 
+  reloadTriggeredInThisPage = true;
   window.location.reload();
   return true;
 }
 
 export function installChunkLoadRecoveryListener(): void {
   if (typeof window === 'undefined') return;
-  window.addEventListener('vite:preloadError', (event) => {
-    event.preventDefault();
+  window.addEventListener('vite:preloadError', () => {
+    // IMPORTANT: Do NOT call event.preventDefault() here — preventing default makes
+    // Vite's __vitePreload resolve to `undefined`, causing React.lazy() to throw
+    // "Cannot read properties of undefined (reading 'default')" instead of a clean
+    // chunk error while the reload is in flight.
     tryRecoverChunkLoadError();
   });
 }

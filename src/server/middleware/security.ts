@@ -360,7 +360,8 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     (reqUrlForMode.pathname.startsWith('/api/files/') ||
       reqUrlForMode.pathname.startsWith('/api/atlas/tiles/') ||
       (reqUrlForMode.pathname.startsWith('/api/gdrive/tickets/') &&
-        reqUrlForMode.pathname.endsWith('/download')));
+        (reqUrlForMode.pathname.endsWith('/download') ||
+          reqUrlForMode.pathname.endsWith('/preview'))));
   const rateKeyPrefix = isStaticMediaOrTileRead ? 'media' : 'request';
   const mediaMissVisitorKey = `media:miss:visitor:${visitorId}`;
   const mediaMissIpKey = `media:miss:ip:${address}`;
@@ -1342,6 +1343,8 @@ export async function finishCloudResponse(
   const methodUpper = request.method.toUpperCase();
   const isGDriveDownload =
     path.startsWith('/api/gdrive/tickets/') && path.endsWith('/download');
+  const isGDrivePreview =
+    path.startsWith('/api/gdrive/tickets/') && path.endsWith('/preview');
   const isMidStreamRangeChunk =
     isGDriveDownload &&
     result.status === 206 &&
@@ -1355,6 +1358,7 @@ export async function finishCloudResponse(
       path === '/api/arena/rooms' ||
       path.startsWith('/api/files/') ||
       path.startsWith('/api/atlas/tiles/') ||
+      isGDrivePreview ||
       isMidStreamRangeChunk) &&
     result.status < 400 &&
     !info?.kind;
@@ -1364,7 +1368,8 @@ export async function finishCloudResponse(
     (methodUpper === 'GET' || methodUpper === 'HEAD') &&
     (path.startsWith('/api/files/') ||
       path.startsWith('/api/atlas/tiles/') ||
-      isGDriveDownload);
+      isGDriveDownload ||
+      isGDrivePreview);
   if (
     isStaticMediaOrTileRead &&
     !ctx.authenticated &&

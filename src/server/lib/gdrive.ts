@@ -23,7 +23,21 @@ export interface GDriveFileMeta {
   modifiedTime: string | null;
   parents: string[];
   trashed: boolean;
+  hasThumbnail?: boolean;
+  thumbnailLink?: string | null;
+  mediaWidth?: number | null;
+  mediaHeight?: number | null;
+  durationMs?: number | null;
 }
+
+const ALLOWED_THUMBNAIL_HOSTS = new Set([
+  'lh3.googleusercontent.com',
+  'lh4.googleusercontent.com',
+  'lh5.googleusercontent.com',
+  'lh6.googleusercontent.com',
+  'drive.google.com',
+  'docs.google.com',
+]);
 
 const WORKSPACE_EXPORT_SPECS: Readonly<
   Record<string, ReadonlyArray<{ format: GDriveExportFormat; mime: string; ext: string }>>
@@ -357,7 +371,39 @@ function mapRawDriveFile(raw: Record<string, unknown>): GDriveFileMeta {
     ? raw.parents.filter((p): p is string => typeof p === 'string' && GDRIVE_ID_RE.test(p))
     : [];
   const trashed = raw.trashed === true;
-  return { id, name, mimeType, sizeBytes, modifiedTime, parents, trashed };
+  const thumbnailLink =
+    typeof raw.thumbnailLink === 'string' && raw.thumbnailLink.startsWith('https://')
+      ? raw.thumbnailLink.trim()
+      : null;
+  const hasThumbnail = raw.hasThumbnail === true || Boolean(thumbnailLink);
+  const videoMeta =
+    raw.videoMediaMetadata && typeof raw.videoMediaMetadata === 'object'
+      ? (raw.videoMediaMetadata as Record<string, unknown>)
+      : null;
+  const imageMeta =
+    raw.imageMediaMetadata && typeof raw.imageMediaMetadata === 'object'
+      ? (raw.imageMediaMetadata as Record<string, unknown>)
+      : null;
+  const rawW = Number(videoMeta?.width ?? imageMeta?.width ?? NaN);
+  const rawH = Number(videoMeta?.height ?? imageMeta?.height ?? NaN);
+  const rawDur = Number(videoMeta?.durationMillis ?? NaN);
+  const mediaWidth = Number.isFinite(rawW) && rawW > 0 ? Math.round(rawW) : null;
+  const mediaHeight = Number.isFinite(rawH) && rawH > 0 ? Math.round(rawH) : null;
+  const durationMs = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : null;
+  return {
+    id,
+    name,
+    mimeType,
+    sizeBytes,
+    modifiedTime,
+    parents,
+    trashed,
+    hasThumbnail,
+    thumbnailLink,
+    mediaWidth,
+    mediaHeight,
+    durationMs,
+  };
 }
 
 export async function getGDriveFileMeta(
@@ -366,7 +412,7 @@ export async function getGDriveFileMeta(
 ): Promise<GDriveFileMeta> {
   const safeId = assertValidDriveId(fileId);
   const token = await getGDriveAccessToken(creds);
-  const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(safeId)}?fields=id,name,mimeType,size,modifiedTime,parents,trashed&supportsAllDrives=true`;
+  const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(safeId)}?fields=id,name,mimeType,size,modifiedTime,parents,trashed,hasThumbnail,thumbnailLink,videoMediaMetadata(width,height,durationMillis),imageMediaMetadata(width,height)&supportsAllDrives=true`;
   const res = await getFetch()(url, {
     method: 'GET',
     headers: { authorization: `Bearer ${token}` },
@@ -462,7 +508,8 @@ export async function listGDriveFolderChildren(
   const token = await getGDriveAccessToken(creds);
   const params = new URLSearchParams({
     q: `'${folderMeta.id}' in parents and trashed = false`,
-    fields: 'nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,trashed)',
+    fields:
+      'nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,trashed,hasThumbnail,thumbnailLink,videoMediaMetadata(width,height,durationMillis),imageMediaMetadata(width,height))',
     orderBy: 'folder,name_natural',
     pageSize: '60',
     supportsAllDrives: 'true',
@@ -504,6 +551,10 @@ export async function listGDriveFolderChildren(
       modifiedTime: meta.modifiedTime,
       isGoogleWorkspaceDoc: exportSpecs.length > 0,
       exportFormats: exportSpecs.map((s) => s.format),
+      hasThumbnail: Boolean(meta.hasThumbnail),
+      mediaWidth: meta.mediaWidth ?? null,
+      mediaHeight: meta.mediaHeight ?? null,
+      durationMs: meta.durationMs ?? null,
     });
   }
 
@@ -624,5 +675,57 @@ export async function openGDriveDownloadStream(
     contentRange: upstreamRes.headers.get('content-range'),
     acceptRanges: !isWorkspaceDoc,
     downloadFilename,
+  };
+}
+
+/**
+ * Proxies Google Drive's lightweight server-generated thumbnail/cover frame (~30–100 KB)
+ * so high-latency Mainland China visitors can preview videos, images, and docs instantly
+ * without buffering hundreds of megabytes of raw MP4 over the ocean.
+ */
+export async function openGDriveThumbnailStream(
+  creds: GDriveCredentials,
+  fileMeta: GDriveFileMeta,
+  sizePx = 960,
+): Promise<{
+  body: ReadableStream<Uint8Array> | null;
+  contentType: string;
+  contentLength: string | null;
+} | null> {
+  const rawLink = fileMeta.thumbnailLink?.trim();
+  if (!rawLink) return null;
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawLink);
+  } catch {
+    return null;
+  }
+  if (parsedUrl.protocol !== 'https:' || !ALLOWED_THUMBNAIL_HOSTS.has(parsedUrl.hostname)) {
+    return null;
+  }
+
+  const clamped = Math.max(240, Math.min(1280, Math.round(sizePx)));
+  const resizedUrl = rawLink.replace(/=s\d+$/, `=s${clamped}`);
+
+  const token = await getGDriveAccessToken(creds);
+  let upstreamRes = await getFetch()(resizedUrl, {
+    method: 'GET',
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if ((upstreamRes.status === 401 || upstreamRes.status === 403) && parsedUrl.hostname.endsWith('.googleusercontent.com')) {
+    upstreamRes = await getFetch()(resizedUrl, { method: 'GET' });
+  }
+  if (!upstreamRes.ok) {
+    return null;
+  }
+  const contentType = (upstreamRes.headers.get('content-type') || 'image/jpeg').split(';')[0]!.trim().toLowerCase();
+  if (!contentType.startsWith('image/') || contentType === 'image/svg+xml') {
+    return null;
+  }
+  return {
+    body: upstreamRes.body,
+    contentType,
+    contentLength: upstreamRes.headers.get('content-length'),
   };
 }

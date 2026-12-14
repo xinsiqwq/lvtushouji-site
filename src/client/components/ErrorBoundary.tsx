@@ -1,5 +1,9 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { isChunkLoadError, tryRecoverChunkLoadError } from '../lib/chunk-recovery';
+import {
+  isChunkLoadError,
+  isChunkReloadInFlight,
+  tryRecoverChunkLoadError,
+} from '../lib/chunk-recovery';
 
 type ErrorBoundaryProps = {
   children: ReactNode;
@@ -9,34 +13,44 @@ type ErrorBoundaryProps = {
 type ErrorBoundaryState = {
   hasError: boolean;
   isChunkError: boolean;
+  reloading: boolean;
   errorMessage: string;
 };
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { hasError: false, isChunkError: false, errorMessage: '' };
+  state: ErrorBoundaryState = {
+    hasError: false,
+    isChunkError: false,
+    reloading: false,
+    errorMessage: '',
+  };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    const chunkErr = isChunkLoadError(error);
+    const reloading = isChunkReloadInFlight();
+    const chunkErr = reloading || isChunkLoadError(error);
     const rawMsg = error instanceof Error ? error.message : String(error ?? '');
     return {
       hasError: true,
       isChunkError: chunkErr,
+      reloading,
       errorMessage: rawMsg.replace(/\s+/g, ' ').trim().slice(0, 180),
     };
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps): void {
     if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
-      this.setState({ hasError: false, isChunkError: false, errorMessage: '' });
+      this.setState({ hasError: false, isChunkError: false, reloading: false, errorMessage: '' });
     }
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error('页面渲染异常:', error, info.componentStack);
-    if (isChunkLoadError(error)) {
+    if (isChunkLoadError(error) || isChunkReloadInFlight()) {
       // Automatically reload once when a new deployment replaced old hashed JS chunks
       // or a transient network drop poisoned a lazy-loaded route module.
-      tryRecoverChunkLoadError();
+      if (tryRecoverChunkLoadError()) {
+        this.setState({ reloading: true, isChunkError: true });
+      }
     }
   }
 
@@ -45,12 +59,23 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       window.location.reload();
       return;
     }
-    this.setState({ hasError: false, isChunkError: false, errorMessage: '' });
+    this.setState({ hasError: false, isChunkError: false, reloading: false, errorMessage: '' });
   };
 
   render() {
     if (!this.state.hasError) {
       return this.props.children;
+    }
+
+    if (this.state.reloading) {
+      return (
+        <div
+          aria-busy="true"
+          className="mx-auto flex min-h-[60vh] max-w-[1280px] items-center justify-center px-6 py-16 text-[14px] text-ink-muted"
+        >
+          站点刚发布了新版本，正在为您自动刷新页面…
+        </div>
+      );
     }
 
     return (

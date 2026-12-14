@@ -20,8 +20,11 @@ import {
   listGDriveFolderChildren,
   maskServiceAccountEmail,
   openGDriveDownloadStream,
+  openGDriveThumbnailStream,
   resolveGDriveCredentials,
   verifyGDriveFileWithinRoot,
+  type GDriveCredentials,
+  type GDriveFileMeta,
 } from '../lib/gdrive';
 import {
   countRateLimit,
@@ -733,11 +736,31 @@ gdriveRoutes.get('/tickets/:ticketId/list', async (c) => {
   if (bundleEntries) {
     const requestedFolderId = c.req.query('folderId')?.trim() || '';
     if (!requestedFolderId || requestedFolderId === 'bundle-root') {
+      const baseItems = bundleEntries.map(bundleEntryToBrowseItem);
+      // Best-effort lightweight enrichment for curated bundle files so videos/images show
+      // resolution, duration, and instant Drive cover thumbnails.
+      const enrichedItems = await Promise.all(
+        baseItems.map(async (item, idx) => {
+          if (item.kind !== 'file' || idx >= 20) return item;
+          try {
+            const meta = await verifyGDriveFileWithinRoot(creds, item.id, creds.rootFolderIds);
+            return {
+              ...item,
+              hasThumbnail: Boolean(meta.hasThumbnail),
+              mediaWidth: meta.mediaWidth ?? null,
+              mediaHeight: meta.mediaHeight ?? null,
+              durationMs: meta.durationMs ?? null,
+            };
+          } catch {
+            return item;
+          }
+        }),
+      );
       const response: GDriveBrowseResponse = {
         folderId: 'bundle-root',
         folderName: share.name,
         isRoot: true,
-        items: bundleEntries.map(bundleEntryToBrowseItem),
+        items: enrichedItems,
         nextPageToken: null,
       };
       return c.json(response);
@@ -775,6 +798,113 @@ gdriveRoutes.get('/tickets/:ticketId/list', async (c) => {
   return c.json(listing);
 });
 
+async function resolveAuthorizedTicketFile(
+  creds: GDriveCredentials,
+  ticket: GDriveTicketRow,
+  requestedFileIdRaw: string | undefined,
+): Promise<GDriveFileMeta> {
+  let targetFileId: string;
+  if (ticket.kind === 'file') {
+    targetFileId = ticket.drive_file_id;
+  } else {
+    const requestedFileId = requestedFileIdRaw?.trim();
+    if (!requestedFileId) {
+      throw new ApiError('请指定要访问的文件 ID', 400);
+    }
+    targetFileId = assertValidDriveId(requestedFileId);
+  }
+
+  // Re-verify root boundary on every request so moving/unsharing a file takes effect immediately
+  const bundleEntries = parseBundleEntries(ticket.drive_file_id);
+  if (ticket.kind === 'file') {
+    return verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderIds);
+  }
+  if (bundleEntries) {
+    const directFile = bundleEntries.find((e) => e.kind === 'file' && e.id === targetFileId);
+    if (directFile) {
+      return verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderIds);
+    }
+    const allowedFolders = bundleEntries.filter((e) => e.kind === 'folder');
+    for (const folderEntry of allowedFolders) {
+      try {
+        await verifyGDriveFileWithinRoot(creds, folderEntry.id, creds.rootFolderIds);
+        return await verifyGDriveFileWithinRoot(creds, targetFileId, folderEntry.id);
+      } catch {
+        /* Try next selected folder in bundle */
+      }
+    }
+    throw new ApiError('该文件不在本次授权分享的精选列表中', 403);
+  }
+  await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderIds);
+  return verifyGDriveFileWithinRoot(creds, targetFileId, ticket.drive_file_id);
+}
+
+const PREVIEW_FALLBACK_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+
+gdriveRoutes.get('/tickets/:ticketId/preview', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  const exceeded = await countRateLimit(
+    costEnv,
+    `gdrive:stream:${ctx.address}`,
+    STREAM_WINDOW_MS,
+    STREAM_RATE_LIMIT,
+  );
+  if (exceeded) {
+    throw new ApiError('预览请求过于频繁，请稍后再试', 429);
+  }
+
+  const creds = resolveGDriveCredentials(costEnv);
+  if (!creds) {
+    throw new ApiError('谷歌云盘代理尚未启用', 503);
+  }
+
+  const { ticket } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
+  const fileMeta = await resolveAuthorizedTicketFile(creds, ticket, c.req.query('fileId'));
+
+  const rawSize = Number(c.req.query('size') ?? 960);
+  const sizePx = Number.isFinite(rawSize) ? Math.max(240, Math.min(1280, Math.round(rawSize))) : 960;
+
+  const thumb = await openGDriveThumbnailStream(creds, fileMeta, sizePx);
+  if (thumb) {
+    const headers = new Headers({
+      'Content-Type': thumb.contentType,
+      'Content-Disposition': 'inline',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'private, max-age=1800',
+    });
+    if (thumb.contentLength) headers.set('Content-Length', thumb.contentLength);
+    return new Response(thumb.body, { status: 200, headers });
+  }
+
+  // Fallback for small raster images when Google Drive hasn't generated a thumbnailLink yet
+  const baseMime = (fileMeta.mimeType || '').split(';')[0]!.trim().toLowerCase();
+  if (PREVIEW_FALLBACK_IMAGE_MIMES.has(baseMime) && fileMeta.sizeBytes > 0 && fileMeta.sizeBytes <= 4 * 1024 * 1024) {
+    const streamed = await openGDriveDownloadStream(creds, fileMeta, { method: 'GET' });
+    const headers = new Headers({
+      'Content-Type': baseMime,
+      'Content-Disposition': 'inline',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'",
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'private, max-age=1800',
+    });
+    if (streamed.contentLength) headers.set('Content-Length', streamed.contentLength);
+    return new Response(streamed.body, { status: 200, headers });
+  }
+
+  throw new ApiError('该文件暂无可用预览封面', 404);
+});
+
 gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
@@ -795,46 +925,7 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
   }
 
   const { ticket } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
-
-  let targetFileId: string;
-  if (ticket.kind === 'file') {
-    targetFileId = ticket.drive_file_id;
-  } else {
-    const requestedFileId = c.req.query('fileId')?.trim();
-    if (!requestedFileId) {
-      throw new ApiError('请指定要下载的文件 ID', 400);
-    }
-    targetFileId = assertValidDriveId(requestedFileId);
-  }
-
-  // Re-verify root boundary on every download so moving/unsharing a file takes effect immediately
-  const bundleEntries = parseBundleEntries(ticket.drive_file_id);
-  const fileMeta =
-    ticket.kind === 'file'
-      ? await verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderIds)
-      : bundleEntries
-        ? await (async () => {
-            const directFile = bundleEntries.find(
-              (e) => e.kind === 'file' && e.id === targetFileId,
-            );
-            if (directFile) {
-              return verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderIds);
-            }
-            const allowedFolders = bundleEntries.filter((e) => e.kind === 'folder');
-            for (const folderEntry of allowedFolders) {
-              try {
-                await verifyGDriveFileWithinRoot(creds, folderEntry.id, creds.rootFolderIds);
-                return await verifyGDriveFileWithinRoot(creds, targetFileId, folderEntry.id);
-              } catch {
-                /* Try next selected folder in bundle */
-              }
-            }
-            throw new ApiError('该文件不在本次授权分享的精选列表中', 403);
-          })()
-        : await (async () => {
-            await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderIds);
-            return verifyGDriveFileWithinRoot(creds, targetFileId, ticket.drive_file_id);
-          })();
+  const fileMeta = await resolveAuthorizedTicketFile(creds, ticket, c.req.query('fileId'));
 
   const exportFormat = c.req.query('export')?.trim() || null;
   const rangeHeader = c.req.header('range') ?? null;
