@@ -783,11 +783,26 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
     method: c.req.method === 'HEAD' ? 'HEAD' : 'GET',
   });
 
+  const buildAsciiFallbackName = (name: string): string => {
+    const dot = name.lastIndexOf('.');
+    const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot).replace(/[^A-Za-z0-9.]/g, '').slice(0, 12) : '';
+    const base = (dot > 0 ? name.slice(0, dot) : name)
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 80);
+    return `${base || 'download'}${ext}`;
+  };
+  const asciiFallback = buildAsciiFallbackName(streamed.downloadFilename);
+  const encodedUtf8 = encodeURIComponent(streamed.downloadFilename).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+
   const headers = new Headers({
     'Content-Type': streamed.contentType,
-    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(streamed.downloadFilename)}`,
+    'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
     'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "sandbox; default-src 'none'",
+    'Content-Security-Policy': "sandbox allow-downloads; default-src 'none'",
     'Referrer-Policy': 'no-referrer',
     'Cache-Control': 'private, no-store',
   });

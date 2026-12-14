@@ -62,14 +62,18 @@ type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respo
 
 let customFetchForTests: FetchLike | null = null;
 const tokenCache = new Map<string, { token: string; expiresAtMs: number }>();
+const verifiedMetaCache = new Map<string, { meta: GDriveFileMeta; expiresAtMs: number }>();
+const VERIFY_CACHE_TTL_MS = 60_000;
 
 export function setGDriveFetchForTests(fn: FetchLike | null): void {
   customFetchForTests = fn;
   tokenCache.clear();
+  verifiedMetaCache.clear();
 }
 
 export function clearGDriveTokenCacheForTests(): void {
   tokenCache.clear();
+  verifiedMetaCache.clear();
 }
 
 function getFetch(): FetchLike {
@@ -388,15 +392,26 @@ export async function verifyGDriveFileWithinRoot(
 ): Promise<GDriveFileMeta> {
   const safeTarget = assertValidDriveId(targetId);
   const rawRoots = Array.isArray(allowedRootId) ? allowedRootId : [allowedRootId];
-  const allowedSet = new Set<string>(
-    rawRoots.map((r) => assertValidDriveId(r, '允许访问目录标识')),
-  );
+  const safeRoots = rawRoots.map((r) => assertValidDriveId(r, '允许访问目录标识'));
+  const cacheKey = `${creds.clientEmail}|${safeRoots.slice().sort().join(',')}|${safeTarget}`;
+  const nowMs = Date.now();
+  const cached = verifiedMetaCache.get(cacheKey);
+  if (cached && cached.expiresAtMs > nowMs) {
+    return cached.meta;
+  }
+
+  const allowedSet = new Set<string>(safeRoots);
   const targetMeta = await getGDriveFileMeta(creds, safeTarget);
   if (targetMeta.trashed) {
     throw new ApiError('该云盘文件已被移入回收站', 404);
   }
+  const cacheAndReturn = (meta: GDriveFileMeta) => {
+    if (verifiedMetaCache.size > 500) verifiedMetaCache.clear();
+    verifiedMetaCache.set(cacheKey, { meta, expiresAtMs: Date.now() + VERIFY_CACHE_TTL_MS });
+    return meta;
+  };
   if (allowedSet.has(targetMeta.id)) {
-    return targetMeta;
+    return cacheAndReturn(targetMeta);
   }
 
   const visited = new Set<string>([targetMeta.id]);
@@ -404,7 +419,7 @@ export async function verifyGDriveFileWithinRoot(
 
   for (let depth = 0; depth < MAX_ANCESTOR_DEPTH && frontier.length > 0; depth += 1) {
     if (frontier.some((id) => allowedSet.has(id))) {
-      return targetMeta;
+      return cacheAndReturn(targetMeta);
     }
     const nextFrontier: string[] = [];
     for (const parentId of frontier) {
@@ -418,7 +433,7 @@ export async function verifyGDriveFileWithinRoot(
       }
       if (parentMeta.trashed) continue;
       if (allowedSet.has(parentMeta.id) || parentMeta.parents.some((p) => allowedSet.has(p))) {
-        return targetMeta;
+        return cacheAndReturn(targetMeta);
       }
       for (const grandParent of parentMeta.parents) {
         if (!visited.has(grandParent)) {

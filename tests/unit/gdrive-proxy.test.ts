@@ -439,8 +439,9 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     expect(rangeRes.status).toBe(206);
     expect(await rangeRes.text()).toBe('HELLO');
     expect(rangeRes.headers.get('content-disposition')).toContain('attachment');
+    expect(rangeRes.headers.get('content-disposition')).toMatch(/filename="[^"]+\.zip"/);
     expect(rangeRes.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(rangeRes.headers.get('content-security-policy')).toContain('sandbox');
+    expect(rangeRes.headers.get('content-security-policy')).toContain('sandbox allow-downloads');
     expect(rangeRes.headers.get('referrer-policy')).toBe('no-referrer');
     expect(rangeRes.headers.get('content-range')).toBe(`bytes 0-4/${BINARY_CONTENT.byteLength}`);
     expect(mock.getTokenCalls()).toBe(1); // OAuth token cached across API calls

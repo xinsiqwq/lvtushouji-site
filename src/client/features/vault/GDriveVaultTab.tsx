@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  Check,
   ChevronRight,
   Cloud,
+  Copy,
   Download,
   FileText,
   Folder,
@@ -89,6 +91,19 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
   const [batchDownloading, setBatchDownloading] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const handleCopyLink = async (id: string, relativePath: string) => {
+    if (typeof window === 'undefined' || !navigator.clipboard) return;
+    try {
+      const fullUrl = new URL(relativePath, window.location.origin).toString();
+      await navigator.clipboard.writeText(fullUrl);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+    } catch {
+      /* ignore */
+    }
+  };
 
   useEffect(() => {
     if (initialCode && PASSCODE_RE.test(initialCode)) {
@@ -361,10 +376,24 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   </a>
                 ))
               ) : (
-                <a href={slip.downloadUrl} className="pill-cta-primary">
-                  <Download className="h-4 w-4" aria-hidden="true" />
-                  <span>直接下载原件</span>
-                </a>
+                <>
+                  <a href={slip.downloadUrl} download={slip.name} className="pill-cta-primary">
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    <span>直接下载原件</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyLink('single', slip.downloadUrl!)}
+                    className="pill-cta-secondary"
+                  >
+                    {copiedId === 'single' ? (
+                      <Check className="h-4 w-4 text-accent" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    <span>{copiedId === 'single' ? '已复制直链' : '复制下载直链'}</span>
+                  </button>
+                </>
               )}
             </div>
           )}
@@ -484,13 +513,34 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               </a>
                             ))
                           ) : (
-                            <a
-                              href={`/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`}
-                              className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent"
-                            >
-                              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>下载</span>
-                            </a>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopyLink(
+                                    item.id,
+                                    `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`,
+                                  )
+                                }
+                                title="复制直链（可粘贴到 Safari / VLC / 下载器断点续传）"
+                                className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink-muted hover:border-accent hover:text-ink"
+                              >
+                                {copiedId === item.id ? (
+                                  <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+                                ) : (
+                                  <Copy className="h-3 w-3" aria-hidden="true" />
+                                )}
+                                <span>{copiedId === item.id ? '已复制' : '直链'}</span>
+                              </button>
+                              <a
+                                href={`/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`}
+                                download={item.name}
+                                className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent"
+                              >
+                                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>下载</span>
+                              </a>
+                            </>
                           )}
                         </div>
                       )}
@@ -512,6 +562,10 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   </button>
                 </div>
               )}
+
+              <p className="mt-3 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
+                苹果 iPhone / iPad 提示：建议在 Safari 中打开下载（微信或 QQ 内置浏览器可能拦截大文件保存）；大视频请等待 100% 下载完成后再打开播放，若遇到网络抖动可点击「直链」复制到支持断点续传的下载器或播放器（如 VLC / Infuse）。
+              </p>
             </div>
           )}
         </section>
