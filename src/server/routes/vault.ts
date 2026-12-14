@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
+import { detectInAppBrowser } from '../../shared/in-app-browser';
 import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
 import type { VaultFileRecord, VaultShareSummary } from '../../shared/types';
 import { date, id, object, passcode, text } from '../../shared/validators';
@@ -321,6 +322,14 @@ async function recordVaultRedeemFailure(
 vaultRoutes.post('/redeem', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+
+  const inApp = detectInAppBrowser(c.req.header('user-agent') || '');
+  if (inApp.blocked) {
+    throw new ApiError(
+      `当前为${inApp.appName}，不支持文件提取与下载。请点击右上角「···」选择在${inApp.recommendedBrowser}中打开后再提取（本次未消耗提取次数）`,
+      403,
+    );
+  }
 
   const contentType = c.req.header('content-type') || '';
   if (!contentType.toLowerCase().includes('application/json')) {

@@ -17,7 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import type { VaultRedeemResult } from '../../../shared/types';
+import { detectInAppBrowser } from '../../../shared/in-app-browser';
 import type { InboxInviteRecord, InboxSubmissionRecord } from '../../../shared/v70-contracts';
+import { InAppBrowserGate } from './InAppBrowserGate';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
 import { apiJson } from '../../lib/api';
@@ -119,6 +121,16 @@ export default function VaultPage() {
   const { search, navigate } = useRouter();
   const { user, isAdmin, openAuthDialog } = useAuth();
   const canManageInbox = Boolean(user || isAdmin);
+  const inAppInfo = useMemo(
+    () =>
+      detectInAppBrowser(
+        typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        typeof navigator !== 'undefined'
+          ? { platform: navigator.platform, maxTouchPoints: navigator.maxTouchPoints }
+          : undefined,
+      ),
+    [],
+  );
 
   const [vaultMode, setVaultModeState] = useState<VaultMode>(() => parseVaultModeFromSearch(search));
 
@@ -618,8 +630,11 @@ export default function VaultPage() {
         </div>
 
         {/* MODE 1: V5.1 Passcode Extraction (100% preserved) */}
-        {vaultMode === 'redeem' && (
-          <>
+        {vaultMode === 'redeem' &&
+          (inAppInfo.blocked ? (
+            <InAppBrowserGate info={inAppInfo} passcode={code} mode="redeem" />
+          ) : (
+            <>
             {/* Centered Gemini-style extraction capsule */}
             <form
               onSubmit={handleSubmit}
@@ -879,8 +894,8 @@ export default function VaultPage() {
             )}
           </section>
         )}
-          </>
-        )}
+            </>
+          ))}
 
         {/* MODE 1.5: Least-Privilege Google Drive Controlled Share */}
         {vaultMode === 'gdrive' && (

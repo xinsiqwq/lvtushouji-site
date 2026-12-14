@@ -413,7 +413,31 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     });
     expect(dupCodeRes.status).toBe(409);
 
-    // 4. Visitor redeems with idempotent requestId (only decrements once for same visitor cookie)
+    // 4. In-app browsers (QQ / WeChat) MUST be blocked with 403 BEFORE consuming any download count
+    const qqAndroidAttempt = await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+        'user-agent':
+          'Mozilla/5.0 (Linux; Android 17; V2454A; wv) AppleWebKit/537.36 Chrome/158.0 Mobile Safari/537.36 V1_AND_SQ_9.3.90 QQ/9.3.90.43625',
+      },
+      body: JSON.stringify({ code: 'AB12CD', requestId: 'req-qq-blocked' }),
+    });
+    expect(qqAndroidAttempt.status).toBe(403);
+    const wechatAttempt = await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+        'user-agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6_2 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.50',
+      },
+      body: JSON.stringify({ code: 'AB12CD', requestId: 'req-wx-blocked' }),
+    });
+    expect(wechatAttempt.status).toBe(403);
+
+    // 4b. Visitor in a supported browser redeems with idempotent requestId (still has full remainingDownloads=1)
     const redeem1 = await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
       method: 'POST',
       headers: { origin: ORIGIN, 'content-type': 'application/json' },

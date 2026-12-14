@@ -27,6 +27,8 @@ import type {
   GDriveBrowseResponse,
   GDriveRedeemResult,
 } from '../../../shared/gdrive-types';
+import { detectInAppBrowser } from '../../../shared/in-app-browser';
+import { InAppBrowserGate } from './InAppBrowserGate';
 
 type Props = {
   initialCode?: string;
@@ -235,29 +237,16 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const mediaTitleId = useId();
   const guideTitleId = useId();
 
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const isIosDevice =
-    /iPhone|iPad|iPod/i.test(ua) ||
-    (typeof navigator !== 'undefined' &&
-      navigator.platform === 'MacIntel' &&
-      navigator.maxTouchPoints > 1);
-  const isWeChat = /MicroMessenger/i.test(ua);
-  const isQqApp = /QQ\/|V1_AND_SQ_|V1_IPH_SQ_/i.test(ua);
-  const isInAppDownloadBlocked =
-    isWeChat ||
-    isQqApp ||
-    /Weibo|DingTalk|ByteLocale|Aweme|Douyin/i.test(ua) ||
-    (isIosDevice && /MQQBrowser/i.test(ua));
-  const inAppName = isWeChat
-    ? '微信内置浏览器'
-    : isQqApp
-      ? 'QQ 内置浏览器'
-      : /Weibo/i.test(ua)
-        ? '微博内置浏览器'
-        : /DingTalk/i.test(ua)
-          ? '钉钉内置浏览器'
-          : '内置浏览器';
-  const externalBrowserName = isIosDevice ? 'Safari 浏览器' : '系统默认浏览器';
+  const inAppInfo = detectInAppBrowser(
+    typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    typeof navigator !== 'undefined'
+      ? { platform: navigator.platform, maxTouchPoints: navigator.maxTouchPoints }
+      : undefined,
+  );
+  const isIosDevice = inAppInfo.isIos;
+  const isInAppDownloadBlocked = inAppInfo.blocked;
+  const inAppName = inAppInfo.appName || '内置浏览器';
+  const externalBrowserName = inAppInfo.recommendedBrowser;
 
   const stopActivePlayback = useCallback(() => {
     const v = videoRef.current;
@@ -527,6 +516,10 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   };
 
   const ticketExpired = slip ? Date.parse(slip.ticketExpiresAt) <= nowMs : false;
+
+  if (inAppInfo.blocked) {
+    return <InAppBrowserGate info={inAppInfo} passcode={code || initialCode} mode="gdrive" />;
+  }
 
   return (
     <div className="mx-auto max-w-[680px]">
