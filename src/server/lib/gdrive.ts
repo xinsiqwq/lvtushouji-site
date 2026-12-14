@@ -3,6 +3,7 @@ import type {
   GDriveBrowseItem,
   GDriveBrowseResponse,
   GDriveExportFormat,
+  GDriveRootSpec,
 } from '../../shared/gdrive-types';
 import type { AppBindings } from '../types';
 
@@ -79,6 +80,50 @@ export interface GDriveCredentials {
   clientEmail: string;
   privateKeyPem: string;
   rootFolderId: string;
+  rootFolders: GDriveRootSpec[];
+  rootFolderIds: string[];
+}
+
+function extractDriveFolderId(raw: string): string {
+  const trimmed = raw.trim();
+  const urlMatch = trimmed.match(/\/folders\/([A-Za-z0-9_-]{8,128})/);
+  if (urlMatch && urlMatch[1]) return urlMatch[1];
+  return trimmed;
+}
+
+export function parseGDriveRootFolders(rawPrimary?: string, rawExtra?: string): GDriveRootSpec[] {
+  const combined = [rawPrimary ?? '', rawExtra ?? '']
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(',');
+  if (!combined) return [];
+
+  const tokens = combined
+    .split(/[,\n;]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const seen = new Set<string>();
+  const out: GDriveRootSpec[] = [];
+
+  for (const token of tokens) {
+    let label = '';
+    let idCandidate = token;
+    // Support "Label:FolderId" or "Label=FolderId" (taking care not to split "https://...")
+    const sepIdx = token.search(/[:=]/);
+    if (sepIdx > 0 && !/^https?:\/\//i.test(token)) {
+      label = token.slice(0, sepIdx).trim().slice(0, 48);
+      idCandidate = token.slice(sepIdx + 1).trim();
+    }
+    const id = extractDriveFolderId(idCandidate);
+    if (!GDRIVE_ID_RE.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      label: label || (out.length === 0 ? '主云盘' : `云盘 ${out.length + 1}`),
+    });
+  }
+  return out;
 }
 
 export function resolveGDriveCredentials(
@@ -88,9 +133,10 @@ export function resolveGDriveCredentials(
     | 'GDRIVE_SERVICE_ACCOUNT_EMAIL'
     | 'GDRIVE_PRIVATE_KEY'
     | 'GDRIVE_ROOT_FOLDER_ID'
+    | 'GDRIVE_EXTRA_ROOTS'
   >,
 ): GDriveCredentials | null {
-  const rootFolderId = (env.GDRIVE_ROOT_FOLDER_ID ?? '').trim();
+  const rootFolders = parseGDriveRootFolders(env.GDRIVE_ROOT_FOLDER_ID, env.GDRIVE_EXTRA_ROOTS);
   let clientEmail = (env.GDRIVE_SERVICE_ACCOUNT_EMAIL ?? '').trim();
   let privateKeyPem = (env.GDRIVE_PRIVATE_KEY ?? '').trim();
 
@@ -109,14 +155,16 @@ export function resolveGDriveCredentials(
     }
   }
 
-  if (!clientEmail || !privateKeyPem || !rootFolderId || !GDRIVE_ID_RE.test(rootFolderId)) {
+  if (!clientEmail || !privateKeyPem || rootFolders.length === 0) {
     return null;
   }
 
   return {
     clientEmail,
     privateKeyPem: privateKeyPem.replace(/\\n/g, '\n'),
-    rootFolderId,
+    rootFolderId: rootFolders[0]!.id,
+    rootFolders,
+    rootFolderIds: rootFolders.map((r) => r.id),
   };
 }
 
@@ -135,6 +183,7 @@ export function isGDriveConfigured(
     | 'GDRIVE_SERVICE_ACCOUNT_EMAIL'
     | 'GDRIVE_PRIVATE_KEY'
     | 'GDRIVE_ROOT_FOLDER_ID'
+    | 'GDRIVE_EXTRA_ROOTS'
   >,
 ): boolean {
   return resolveGDriveCredentials(env) !== null;
@@ -330,20 +379,23 @@ export async function getGDriveFileMeta(
 
 /**
  * Security boundary proof: walks parent links upward to guarantee `targetId`
- * is either `allowedRootId` itself or a non-trashed strict descendant of it.
+ * is either one of `allowedRootIds` itself or a non-trashed strict descendant of one.
  */
 export async function verifyGDriveFileWithinRoot(
   creds: GDriveCredentials,
   targetId: string,
-  allowedRootId: string,
+  allowedRootId: string | readonly string[],
 ): Promise<GDriveFileMeta> {
   const safeTarget = assertValidDriveId(targetId);
-  const safeRoot = assertValidDriveId(allowedRootId, '允许访问目录标识');
+  const rawRoots = Array.isArray(allowedRootId) ? allowedRootId : [allowedRootId];
+  const allowedSet = new Set<string>(
+    rawRoots.map((r) => assertValidDriveId(r, '允许访问目录标识')),
+  );
   const targetMeta = await getGDriveFileMeta(creds, safeTarget);
   if (targetMeta.trashed) {
     throw new ApiError('该云盘文件已被移入回收站', 404);
   }
-  if (targetMeta.id === safeRoot) {
+  if (allowedSet.has(targetMeta.id)) {
     return targetMeta;
   }
 
@@ -351,7 +403,7 @@ export async function verifyGDriveFileWithinRoot(
   let frontier: string[] = [...targetMeta.parents];
 
   for (let depth = 0; depth < MAX_ANCESTOR_DEPTH && frontier.length > 0; depth += 1) {
-    if (frontier.includes(safeRoot)) {
+    if (frontier.some((id) => allowedSet.has(id))) {
       return targetMeta;
     }
     const nextFrontier: string[] = [];
@@ -365,7 +417,7 @@ export async function verifyGDriveFileWithinRoot(
         continue;
       }
       if (parentMeta.trashed) continue;
-      if (parentMeta.id === safeRoot || parentMeta.parents.includes(safeRoot)) {
+      if (allowedSet.has(parentMeta.id) || parentMeta.parents.some((p) => allowedSet.has(p))) {
         return targetMeta;
       }
       for (const grandParent of parentMeta.parents) {
@@ -383,13 +435,14 @@ export async function verifyGDriveFileWithinRoot(
 export async function listGDriveFolderChildren(
   creds: GDriveCredentials,
   folderId: string,
-  allowedRootId: string,
+  allowedRootId: string | readonly string[],
   pageToken?: string,
 ): Promise<GDriveBrowseResponse> {
   const folderMeta = await verifyGDriveFileWithinRoot(creds, folderId, allowedRootId);
   if (folderMeta.mimeType !== GDRIVE_FOLDER_MIME) {
     throw new ApiError('目标不是云盘文件夹', 400);
   }
+  const rootSet = new Set(Array.isArray(allowedRootId) ? allowedRootId : [allowedRootId]);
 
   const token = await getGDriveAccessToken(creds);
   const params = new URLSearchParams({
@@ -442,7 +495,7 @@ export async function listGDriveFolderChildren(
   return {
     folderId: folderMeta.id,
     folderName: folderMeta.name,
-    isRoot: folderMeta.id === allowedRootId,
+    isRoot: rootSet.has(folderMeta.id),
     items,
     nextPageToken: typeof payload?.nextPageToken === 'string' ? payload.nextPageToken : null,
   };

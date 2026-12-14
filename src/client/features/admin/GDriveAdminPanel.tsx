@@ -72,6 +72,7 @@ export default function GDriveAdminPanel({ onStatus, onError }: Props) {
   const [status, setStatus] = useState<GDriveAdminStatus | null>(null);
   const [shares, setShares] = useState<GDriveShareSummary[]>([]);
   const [loadingInit, setLoadingInit] = useState(true);
+  const [activeRootId, setActiveRootId] = useState<string>('');
 
   const [browse, setBrowse] = useState<GDriveBrowseResponse | null>(null);
   const [crumbs, setCrumbs] = useState<Crumb[]>([]);
@@ -92,7 +93,7 @@ export default function GDriveAdminPanel({ onStatus, onError }: Props) {
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
   const loadFolder = useCallback(
-    async (folderId?: string, nextTrail?: Crumb[]) => {
+    async (folderId?: string, nextTrail?: Crumb[], rootLabel?: string) => {
       setBrowsing(true);
       onError('');
       try {
@@ -104,7 +105,10 @@ export default function GDriveAdminPanel({ onStatus, onError }: Props) {
         if (nextTrail) {
           setCrumbs(nextTrail);
         } else {
-          setCrumbs([{ id: res.folderId, name: res.folderName || '专用共享目录' }]);
+          const displayRoot = rootLabel
+            ? `${rootLabel} (${res.folderName || '根目录'})`
+            : res.folderName || '专用共享目录';
+          setCrumbs([{ id: res.folderId, name: displayRoot }]);
         }
       } catch (err) {
         onError(err instanceof Error ? err.message : '读取谷歌云盘目录失败');
@@ -126,7 +130,9 @@ export default function GDriveAdminPanel({ onStatus, onError }: Props) {
       setStatus(st);
       setShares(Array.isArray(sh.shares) ? sh.shares : []);
       if (st.configured) {
-        await loadFolder();
+        const firstRoot = st.roots?.[0];
+        setActiveRootId(firstRoot?.id || '');
+        await loadFolder(firstRoot?.id, undefined, firstRoot?.label);
       } else {
         setBrowse(null);
       }
@@ -566,6 +572,39 @@ npx wrangler secret put GDRIVE_ROOT_FOLDER_ID --config wrangler.production.jsonc
       {/* Drive Folder Browser */}
       {status?.configured && (
         <section className="rounded-[20px] border border-hairline bg-surface p-5 sm:p-6">
+          {/* Multi-Drive Switcher */}
+          {status.roots && status.roots.length > 1 && (
+            <div className="mb-4 flex flex-wrap items-center gap-2 border-b border-hairline pb-3.5">
+              <span className="text-[12px] font-medium text-ink-muted">切换云盘：</span>
+              {status.roots.map((root) => {
+                const isActive = activeRootId === root.id;
+                return (
+                  <button
+                    key={root.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    onClick={() => {
+                      setActiveRootId(root.id);
+                      setFilterText('');
+                      void loadFolder(root.id, undefined, root.label);
+                    }}
+                    className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3.5 text-[12.5px] transition-colors ${
+                      isActive
+                        ? 'bg-cta-bg font-medium text-cta-text'
+                        : 'border border-hairline bg-paper text-ink hover:bg-surface-hover'
+                    }`}
+                  >
+                    <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{root.label}</span>
+                  </button>
+                );
+              })}
+              <span className="ml-auto text-[11.5px] text-ink-muted">
+                已支持跨云盘勾选合并打包为单个提取口令
+              </span>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <nav aria-label="云盘目录路径" className="flex flex-wrap items-center gap-1 text-[13px]">
               {crumbs.map((c, idx) => (

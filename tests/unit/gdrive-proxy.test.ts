@@ -622,4 +622,159 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     );
     expect(quotaRes.status).toBe(429);
   });
+
+  it('supports multiple Google Drive root folders across accounts, browsing each and creating cross-drive bundles', async () => {
+    const { privateKeyPem } = await generateTestRsaKeyPair();
+    const ROOT_TWO_ID = '1SecondDriveRootId_123456';
+    const FILE_IN_ROOT_TWO_ID = '1FileInSecondDrive_123456';
+    const OUTSIDE_BOTH_ID = '1OutsideBothDrives_123456';
+    const SECOND_BYTES = new TextEncoder().encode('SECOND-DRIVE-CONTENT-OK');
+
+    const filesMap: Record<
+      string,
+      { id: string; name: string; mimeType: string; size?: string; parents: string[]; trashed: boolean }
+    > = {
+      [ROOT_FOLDER_ID]: {
+        id: ROOT_FOLDER_ID,
+        name: 'fl',
+        mimeType: GDRIVE_FOLDER_MIME,
+        parents: [],
+        trashed: false,
+      },
+      [FILE_IN_SUB_ID]: {
+        id: FILE_IN_SUB_ID,
+        name: 'from-drive-1.bin',
+        mimeType: 'application/octet-stream',
+        size: String(BINARY_CONTENT.byteLength),
+        parents: [ROOT_FOLDER_ID],
+        trashed: false,
+      },
+      [ROOT_TWO_ID]: {
+        id: ROOT_TWO_ID,
+        name: 'bbq-share',
+        mimeType: GDRIVE_FOLDER_MIME,
+        parents: [],
+        trashed: false,
+      },
+      [FILE_IN_ROOT_TWO_ID]: {
+        id: FILE_IN_ROOT_TWO_ID,
+        name: 'from-drive-2.bin',
+        mimeType: 'application/octet-stream',
+        size: String(SECOND_BYTES.byteLength),
+        parents: [ROOT_TWO_ID],
+        trashed: false,
+      },
+      [OUTSIDE_BOTH_ID]: {
+        id: OUTSIDE_BOTH_ID,
+        name: 'unshared.bin',
+        mimeType: 'application/octet-stream',
+        size: '10',
+        parents: [],
+        trashed: false,
+      },
+    };
+
+    setGDriveFetchForTests(async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.hostname === 'oauth2.googleapis.com') {
+        return Response.json({ access_token: 'mock-multi-token', expires_in: 3600 });
+      }
+      if (url.pathname === '/drive/v3/files') {
+        const q = url.searchParams.get('q') || '';
+        const m = q.match(/'([^']+)' in parents/);
+        const pid = m ? m[1] : '';
+        return Response.json({
+          files: Object.values(filesMap).filter((f) => f.parents.includes(pid!)),
+        });
+      }
+      const idMatch = url.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/);
+      if (idMatch) {
+        const f = filesMap[decodeURIComponent(idMatch[1]!)];
+        if (!f) return new Response('Not Found', { status: 404 });
+        if (url.searchParams.get('alt') === 'media') {
+          const bytes = f.id === FILE_IN_ROOT_TWO_ID ? SECOND_BYTES : BINARY_CONTENT;
+          return new Response(bytes, { status: 200 });
+        }
+        return Response.json(f);
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const client = createTestApp({
+      GDRIVE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        client_email: SA_EMAIL,
+        private_key: privateKeyPem,
+      }),
+      GDRIVE_ROOT_FOLDER_ID: `主盘:${ROOT_FOLDER_ID},bbq060919:${ROOT_TWO_ID}`,
+    });
+    const admin = await setupAdmin(client);
+
+    const status = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/admin/status`, {
+        headers: { cookie: admin.cookies },
+      })
+    ).json()) as GDriveAdminStatus;
+    expect(status.configured).toBe(true);
+    expect(status.roots).toEqual([
+      { id: ROOT_FOLDER_ID, label: '主盘' },
+      { id: ROOT_TWO_ID, label: 'bbq060919' },
+    ]);
+
+    // Browse second drive root
+    const browse2 = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/admin/browse?folderId=${ROOT_TWO_ID}`, {
+        headers: { cookie: admin.cookies },
+      })
+    ).json()) as GDriveBrowseResponse;
+    expect(browse2.isRoot).toBe(true);
+    expect(browse2.items.map((i) => i.id)).toEqual([FILE_IN_ROOT_TWO_ID]);
+
+    // Cross-drive curated bundle combining file from Drive 1 + file from Drive 2
+    const bundleRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: admin.cookies,
+        'x-travel-csrf': admin.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        driveFileIds: [FILE_IN_SUB_ID, FILE_IN_ROOT_TWO_ID],
+        title: '双盘合集',
+        passcode: 'MLT123',
+      }),
+    });
+    expect(bundleRes.status).toBe(201);
+
+    const slip = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: 'MLT123' }),
+      })
+    ).json()) as GDriveRedeemResult;
+
+    const dl1 = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${slip.ticketId}/download?fileId=${FILE_IN_SUB_ID}`,
+    );
+    expect(dl1.status).toBe(200);
+    const dl2 = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${slip.ticketId}/download?fileId=${FILE_IN_ROOT_TWO_ID}`,
+    );
+    expect(dl2.status).toBe(200);
+    expect(await dl2.text()).toBe('SECOND-DRIVE-CONTENT-OK');
+
+    // File outside both roots still blocked 403
+    const outsideShare = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: admin.cookies,
+        'x-travel-csrf': admin.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ driveFileId: OUTSIDE_BOTH_ID, passcode: 'BAD999' }),
+    });
+    expect(outsideShare.status).toBe(403);
+  });
 });

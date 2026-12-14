@@ -8,12 +8,18 @@ export const GDRIVE_BUNDLE_MIME = 'application/vnd.lvtushouji.gdrive-bundle';
 
 export type GDriveExportFormat = 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'png';
 
+export interface GDriveRootSpec {
+  id: string;
+  label: string;
+}
+
 export interface GDriveAdminStatus {
   configured: boolean;
   rootFolderConfigured: boolean;
   accountEmailMasked: string | null;
   shareCount: number;
   activeShareCount: number;
+  roots?: GDriveRootSpec[];
 }
 
 export interface GDriveBrowseItem {

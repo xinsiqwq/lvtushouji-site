@@ -24,6 +24,7 @@ export type AppBindings = Env & {
   GDRIVE_SERVICE_ACCOUNT_EMAIL?: string;
   GDRIVE_PRIVATE_KEY?: string;
   GDRIVE_ROOT_FOLDER_ID?: string;
+  GDRIVE_EXTRA_ROOTS?: string;
 };
 
 export type CloudContext = {

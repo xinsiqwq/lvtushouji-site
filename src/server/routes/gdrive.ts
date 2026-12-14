@@ -249,10 +249,13 @@ gdriveRoutes.get('/admin/status', async (c) => {
 
   const status: GDriveAdminStatus = {
     configured: creds !== null,
-    rootFolderConfigured: Boolean((costEnv.GDRIVE_ROOT_FOLDER_ID ?? '').trim()),
+    rootFolderConfigured: Boolean(
+      (costEnv.GDRIVE_ROOT_FOLDER_ID ?? '').trim() || (costEnv.GDRIVE_EXTRA_ROOTS ?? '').trim(),
+    ),
     accountEmailMasked: creds ? maskServiceAccountEmail(creds.clientEmail) : null,
     shareCount: Number((totalRow?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0),
     activeShareCount: Number((activeRow?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0),
+    roots: creds ? creds.rootFolders : [],
   };
   return c.json(status);
 });
@@ -267,7 +270,7 @@ gdriveRoutes.get('/admin/browse', async (c) => {
 
   const rawFolderId = c.req.query('folderId')?.trim() || creds.rootFolderId;
   const pageToken = c.req.query('pageToken')?.trim() || undefined;
-  const result = await listGDriveFolderChildren(creds, rawFolderId, creds.rootFolderId, pageToken);
+  const result = await listGDriveFolderChildren(creds, rawFolderId, creds.rootFolderIds, pageToken);
   return c.json(result);
 });
 
@@ -329,7 +332,7 @@ gdriveRoutes.post('/admin/shares', async (c) => {
   for (let i = 0; i < rawIds.length; i += 6) {
     const chunk = rawIds.slice(i, i + 6);
     const metas = await Promise.all(
-      chunk.map((id) => verifyGDriveFileWithinRoot(creds, id, creds.rootFolderId)),
+      chunk.map((id) => verifyGDriveFileWithinRoot(creds, id, creds.rootFolderIds)),
     );
     for (const m of metas) {
       const entryKind: GDriveShareKind = m.mimeType === GDRIVE_FOLDER_MIME ? 'folder' : 'file';
@@ -697,15 +700,15 @@ gdriveRoutes.get('/tickets/:ticketId/list', async (c) => {
     if (!matchedAnchorId) {
       throw new ApiError('该目录不在本次授权分享的精选范围内', 403);
     }
-    await verifyGDriveFileWithinRoot(creds, matchedAnchorId, creds.rootFolderId);
+    await verifyGDriveFileWithinRoot(creds, matchedAnchorId, creds.rootFolderIds);
     const listing = await listGDriveFolderChildren(creds, validSubId, matchedAnchorId, pageToken);
     return c.json({ ...listing, isRoot: false });
   }
 
   const targetFolderId = c.req.query('folderId')?.trim() || ticket.drive_file_id;
 
-  // Double boundary proof: first ensure shared folder is still inside root, then ensure requested folder is inside shared folder
-  await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderId);
+  // Double boundary proof: first ensure shared folder is still inside any allowed root, then ensure requested folder is inside shared folder
+  await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderIds);
   const listing = await listGDriveFolderChildren(creds, targetFolderId, ticket.drive_file_id, pageToken);
   return c.json(listing);
 });
@@ -746,19 +749,19 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
   const bundleEntries = parseBundleEntries(ticket.drive_file_id);
   const fileMeta =
     ticket.kind === 'file'
-      ? await verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderId)
+      ? await verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderIds)
       : bundleEntries
         ? await (async () => {
             const directFile = bundleEntries.find(
               (e) => e.kind === 'file' && e.id === targetFileId,
             );
             if (directFile) {
-              return verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderId);
+              return verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderIds);
             }
             const allowedFolders = bundleEntries.filter((e) => e.kind === 'folder');
             for (const folderEntry of allowedFolders) {
               try {
-                await verifyGDriveFileWithinRoot(creds, folderEntry.id, creds.rootFolderId);
+                await verifyGDriveFileWithinRoot(creds, folderEntry.id, creds.rootFolderIds);
                 return await verifyGDriveFileWithinRoot(creds, targetFileId, folderEntry.id);
               } catch {
                 /* Try next selected folder in bundle */
@@ -767,7 +770,7 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
             throw new ApiError('该文件不在本次授权分享的精选列表中', 403);
           })()
         : await (async () => {
-            await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderId);
+            await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderIds);
             return verifyGDriveFileWithinRoot(creds, targetFileId, ticket.drive_file_id);
           })();
 
