@@ -70,8 +70,61 @@ const REDEEM_WINDOW_MS = 15 * 60_000;
 const REDEEM_VISITOR_FAIL_LIMIT = 10;
 const REDEEM_IP_FAIL_LIMIT = 12;
 const STREAM_WINDOW_MS = 60_000;
-const STREAM_RATE_LIMIT = 60;
+const STREAM_RATE_LIMIT = 240;
 const MAX_BUNDLE_ITEMS = 50;
+
+const INLINE_SAFE_MEDIA_MIMES = new Set<string>([
+  'video/mp4',
+  'video/quicktime',
+  'video/webm',
+  'video/ogg',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/aac',
+  'audio/ogg',
+  'audio/wav',
+  'audio/webm',
+  'audio/flac',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+
+const INLINE_SAFE_EXT_MIME: Readonly<Record<string, string>> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
+};
+
+function resolveInlineSafeMediaMime(rawContentType: string, filename: string): string | null {
+  const baseMime = rawContentType.split(';')[0]!.trim().toLowerCase();
+  if (INLINE_SAFE_MEDIA_MIMES.has(baseMime)) {
+    return baseMime;
+  }
+  if (!baseMime || baseMime === 'application/octet-stream' || baseMime === 'binary/octet-stream') {
+    const dot = filename.lastIndexOf('.');
+    if (dot > 0 && dot < filename.length - 1) {
+      const ext = filename.slice(dot).toLowerCase();
+      return INLINE_SAFE_EXT_MIME[ext] ?? null;
+    }
+  }
+  return null;
+}
 
 type GDriveBundleEntry = {
   id: string;
@@ -798,23 +851,35 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
     (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
   );
 
-  // Force application/octet-stream for media files so iOS Safari / WKWebView never hijacks
-  // video/audio downloads into a black inline player (especially when MP4 moov atom is at EOF).
+  // Explicit `?inline=1` serves only strictly allowlisted video/audio/raster-image types inline
+  // so visitors in WeChat / QQ in-app browsers can stream videos via `<video>` with HTTP Range.
+  // Default downloads force `application/octet-stream` for media so iOS Safari / WKWebView never
+  // hijacks downloads into a black inline player (especially when MP4 moov atom is at EOF).
   const isWorkspaceExport = isGoogleWorkspaceDoc(fileMeta.mimeType);
+  const wantsInline = c.req.query('inline') === '1';
+  const inlineSafeMime =
+    wantsInline && !isWorkspaceExport
+      ? resolveInlineSafeMediaMime(streamed.contentType, streamed.downloadFilename)
+      : null;
+
   const lowerContentType = streamed.contentType.toLowerCase();
-  const responseContentType =
-    !isWorkspaceExport &&
-    (lowerContentType.startsWith('video/') || lowerContentType.startsWith('audio/'))
+  const responseContentType = inlineSafeMime
+    ? inlineSafeMime
+    : !isWorkspaceExport &&
+        (lowerContentType.startsWith('video/') || lowerContentType.startsWith('audio/'))
       ? 'application/octet-stream'
       : streamed.contentType;
 
+  const dispositionKind = inlineSafeMime ? 'inline' : 'attachment';
   const headers = new Headers({
     'Content-Type': responseContentType,
-    'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
+    'Content-Disposition': `${dispositionKind}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
     'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "sandbox allow-downloads; default-src 'none'",
+    'Content-Security-Policy': inlineSafeMime
+      ? "sandbox; default-src 'none'"
+      : "sandbox allow-downloads; default-src 'none'",
     'Referrer-Policy': 'no-referrer',
-    'Cache-Control': 'private, no-store',
+    'Cache-Control': inlineSafeMime ? 'private, max-age=300' : 'private, no-store',
   });
   if (streamed.acceptRanges) {
     headers.set('Accept-Ranges', 'bytes');

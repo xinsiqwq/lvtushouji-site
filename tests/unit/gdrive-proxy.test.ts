@@ -532,6 +532,30 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     expect(videoRes.headers.get('accept-ranges')).toBe('bytes');
     expect(await videoRes.text()).toBe('HELLO');
 
+    // Explicit ?inline=1 on allowlisted video/mp4 streams inline with strict sandbox CSP + private cache
+    // so HTML5 <video> players inside WeChat / iOS QQ WKWebView can Range-seek moov and play smoothly.
+    const videoInlineRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/download?fileId=${VIDEO_IN_SUB_ID}&inline=1`,
+      { headers: { range: 'bytes=0-4' } },
+    );
+    expect(videoInlineRes.status).toBe(206);
+    expect(videoInlineRes.headers.get('content-type')).toBe('video/mp4');
+    expect(videoInlineRes.headers.get('content-disposition')).toBe(
+      `inline; filename="download.mp4"; filename*=UTF-8''${encodeURIComponent('朝朝办公室无雾.mp4')}`,
+    );
+    expect(videoInlineRes.headers.get('content-security-policy')).toBe("sandbox; default-src 'none'");
+    expect(videoInlineRes.headers.get('cache-control')).toBe('private, max-age=300');
+    expect(videoInlineRes.headers.get('accept-ranges')).toBe('bytes');
+    expect(await videoInlineRes.text()).toBe('HELLO');
+
+    // ?inline=1 on non-media types (e.g. application/zip) MUST ignore inline and stay attachment + no-store.
+    const zipInlineAttempt = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/download?fileId=${FILE_IN_SUB_ID}&inline=1`,
+    );
+    expect(zipInlineAttempt.status).toBe(200);
+    expect(zipInlineAttempt.headers.get('content-disposition')).toContain('attachment');
+    expect(zipInlineAttempt.headers.get('cache-control')).toBe('private, no-store');
+
     // Escape attempt upward to ROOT_FOLDER_ID or DOC_IN_ROOT_ID (parent is root, not sub) -> 403!
     expect(
       (

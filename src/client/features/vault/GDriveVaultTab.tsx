@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type MouseEvent,
+} from 'react';
 import {
   AlertTriangle,
   Check,
@@ -6,10 +14,13 @@ import {
   Cloud,
   Copy,
   Download,
+  Eye,
   FileText,
   Folder,
   KeyRound,
   Loader2,
+  Play,
+  X,
 } from 'lucide-react';
 import type {
   GDriveBrowseItem,
@@ -22,8 +33,93 @@ type Props = {
 };
 
 type Crumb = { id: string; name: string };
+type PreviewKind = 'video' | 'audio' | 'image';
+type PreviewMediaState = {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  kind: PreviewKind;
+  downloadUrl: string;
+  inlineUrl: string;
+};
+type DownloadGuideState = {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  downloadUrl: string;
+  previewKind: PreviewKind | null;
+  inlineUrl: string | null;
+};
 
 const PASSCODE_RE = /^[A-Za-z0-9]{6}$/;
+
+const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.ogg']);
+const AUDIO_EXTS = new Set(['.mp3', '.m4a', '.aac', '.wav', '.flac']);
+const RASTER_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+const RASTER_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
+
+function detectPreviewKind(
+  mimeType: string,
+  filename: string,
+  isGoogleWorkspaceDoc: boolean,
+): PreviewKind | null {
+  if (isGoogleWorkspaceDoc) return null;
+  const mime = (mimeType || '').split(';')[0]!.trim().toLowerCase();
+  const dot = filename.lastIndexOf('.');
+  const ext = dot > 0 && dot < filename.length - 1 ? filename.slice(dot).toLowerCase() : '';
+  if (
+    mime === 'video/mp4' ||
+    mime === 'video/quicktime' ||
+    mime === 'video/webm' ||
+    mime === 'video/ogg' ||
+    VIDEO_EXTS.has(ext)
+  ) {
+    return 'video';
+  }
+  if (mime.startsWith('audio/') || AUDIO_EXTS.has(ext)) {
+    return 'audio';
+  }
+  if (RASTER_IMAGE_MIMES.has(mime) || RASTER_IMAGE_EXTS.has(ext)) {
+    return 'image';
+  }
+  return null;
+}
+
+function buildInlineMediaUrl(downloadUrl: string): string {
+  return downloadUrl.includes('?') ? `${downloadUrl}&inline=1` : `${downloadUrl}?inline=1`;
+}
+
+function attachDialogLightDismissFallback(dialog: HTMLDialogElement): () => void {
+  if (typeof HTMLDialogElement === 'undefined' || 'closedBy' in HTMLDialogElement.prototype) {
+    return () => {};
+  }
+  const isOutside = (e: PointerEvent) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  const onPointerDown = (e: PointerEvent) => {
+    pressedOutside = isOutside(e);
+  };
+  const onPointerUp = (e: PointerEvent) => {
+    if (pressedOutside && isOutside(e)) {
+      dialog.close();
+    }
+    pressedOutside = false;
+  };
+  dialog.addEventListener('pointerdown', onPointerDown);
+  dialog.addEventListener('pointerup', onPointerUp);
+  return () => {
+    dialog.removeEventListener('pointerdown', onPointerDown);
+    dialog.removeEventListener('pointerup', onPointerUp);
+  };
+}
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—';
@@ -126,6 +222,18 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const [batchDownloading, setBatchDownloading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedPageUrl, setCopiedPageUrl] = useState(false);
+  const [previewMedia, setPreviewMedia] = useState<PreviewMediaState | null>(null);
+  const [mediaStatus, setMediaStatus] = useState<'loading' | 'buffering' | 'ready' | 'error'>(
+    'loading',
+  );
+  const [downloadGuide, setDownloadGuide] = useState<DownloadGuideState | null>(null);
+
+  const mediaDialogRef = useRef<HTMLDialogElement | null>(null);
+  const guideDialogRef = useRef<HTMLDialogElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const mediaTitleId = useId();
+  const guideTitleId = useId();
 
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   const isIosDevice =
@@ -133,8 +241,108 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     (typeof navigator !== 'undefined' &&
       navigator.platform === 'MacIntel' &&
       navigator.maxTouchPoints > 1);
-  const isIosInAppBrowser =
-    isIosDevice && /MicroMessenger|QQ\/|MQQBrowser|Weibo|DingTalk|ByteLocale/i.test(ua);
+  const isWeChat = /MicroMessenger/i.test(ua);
+  const isInAppDownloadBlocked =
+    isWeChat || (isIosDevice && /QQ\/|MQQBrowser|Weibo|DingTalk|ByteLocale/i.test(ua));
+  const inAppName = isWeChat
+    ? '微信内置浏览器'
+    : /QQ\//i.test(ua)
+      ? 'QQ 内置浏览器'
+      : /Weibo/i.test(ua)
+        ? '微博内置浏览器'
+        : /DingTalk/i.test(ua)
+          ? '钉钉内置浏览器'
+          : '内置浏览器';
+  const externalBrowserName = isIosDevice ? 'Safari 浏览器' : '系统默认浏览器';
+
+  const stopActivePlayback = useCallback(() => {
+    const v = videoRef.current;
+    if (v) {
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    }
+    const a = audioRef.current;
+    if (a) {
+      a.pause();
+      a.removeAttribute('src');
+      a.load();
+    }
+  }, []);
+
+  useEffect(() => {
+    const dialog = mediaDialogRef.current;
+    if (!dialog) return;
+    if (previewMedia) {
+      setMediaStatus(previewMedia.kind === 'image' ? 'ready' : 'loading');
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      stopActivePlayback();
+      dialog.close();
+    }
+  }, [previewMedia, stopActivePlayback]);
+
+  useEffect(() => {
+    const dialog = guideDialogRef.current;
+    if (!dialog) return;
+    if (downloadGuide) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [downloadGuide]);
+
+  useEffect(() => {
+    const cleanups: Array<() => void> = [];
+    if (mediaDialogRef.current) {
+      cleanups.push(attachDialogLightDismissFallback(mediaDialogRef.current));
+    }
+    if (guideDialogRef.current) {
+      cleanups.push(attachDialogLightDismissFallback(guideDialogRef.current));
+    }
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, []);
+
+  const openInlinePreview = (
+    id: string,
+    name: string,
+    sizeBytes: number,
+    kind: PreviewKind,
+    downloadUrl: string,
+  ) => {
+    if (guideDialogRef.current?.open) {
+      guideDialogRef.current.close();
+    }
+    setDownloadGuide(null);
+    setPreviewMedia({
+      id,
+      name,
+      sizeBytes,
+      kind,
+      downloadUrl,
+      inlineUrl: buildInlineMediaUrl(downloadUrl),
+    });
+  };
+
+  const handleGuardedDownloadClick = (
+    event: MouseEvent<HTMLAnchorElement>,
+    payload: DownloadGuideState,
+  ) => {
+    if (!isInAppDownloadBlocked) return;
+    event.preventDefault();
+    if (mediaDialogRef.current?.open) {
+      stopActivePlayback();
+      mediaDialogRef.current.close();
+    }
+    setPreviewMedia(null);
+    setDownloadGuide(payload);
+  };
 
   const handleCopyPageForSafari = async () => {
     if (typeof window === 'undefined') return;
@@ -318,7 +526,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
 
   return (
     <div className="mx-auto max-w-[680px]">
-      {isIosInAppBrowser && (
+      {isInAppDownloadBlocked && (
         <div
           role="note"
           className="mt-5 rounded-[18px] border border-postmark/45 bg-surface/95 p-4 text-[13px] shadow-md"
@@ -327,12 +535,12 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
             <AlertTriangle className="mt-0.5 h-4.5 w-4.5 shrink-0 text-postmark" aria-hidden="true" />
             <div className="min-w-0 flex-1 space-y-2">
               <div className="font-medium text-ink">
-                检测到你正在用苹果手机 QQ / 微信内置浏览器打开
+                当前为 {inAppName}：视频可直接「在线播放」，保存原件请切 {externalBrowserName}
               </div>
               <p className="m-0 leading-relaxed text-ink-muted">
-                苹果系统禁止内置页面直接保存大视频，点下载容易黑屏转圈。请点右上角{' '}
+                列表中的视频/音频/图片可直接点 <strong className="text-ink">「在线播放」</strong> 在当前页观看。如需把原件下载保存到手机，请点右上角{' '}
                 <strong className="text-ink">···</strong> → 选择{' '}
-                <strong className="text-ink">在默认浏览器 / Safari 中打开</strong>，或点下方按钮复制链接粘贴到 Safari 即可正常下载保存。
+                <strong className="text-ink">在 {externalBrowserName} 中打开</strong>，或一键复制链接前往粘贴。
               </p>
               <button
                 type="button"
@@ -344,7 +552,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 ) : (
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
-                <span>{copiedPageUrl ? '已复制提取链接，请打开 Safari 粘贴' : '复制本页链接（去 Safari 打开）'}</span>
+                <span>
+                  {copiedPageUrl
+                    ? `已复制提取链接，请打开 ${externalBrowserName} 粘贴`
+                    : `复制本页链接（去 ${externalBrowserName} 打开）`}
+                </span>
               </button>
             </div>
           </div>
@@ -465,24 +677,71 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   </a>
                 ))
               ) : (
-                <>
-                  <a href={slip.downloadUrl} download={slip.name} className="pill-cta-primary">
-                    <Download className="h-4 w-4" aria-hidden="true" />
-                    <span>直接下载原件</span>
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyLink('single', slip.downloadUrl!)}
-                    className="pill-cta-secondary"
-                  >
-                    {copiedId === 'single' ? (
-                      <Check className="h-4 w-4 text-accent" aria-hidden="true" />
-                    ) : (
-                      <Copy className="h-4 w-4" aria-hidden="true" />
-                    )}
-                    <span>{copiedId === 'single' ? '已复制直链' : '复制下载直链'}</span>
-                  </button>
-                </>
+                (() => {
+                  const singlePreviewKind = detectPreviewKind(
+                    slip.mimeType,
+                    slip.name,
+                    slip.isGoogleWorkspaceDoc,
+                  );
+                  return (
+                    <>
+                      {singlePreviewKind && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openInlinePreview(
+                              'single',
+                              slip.name,
+                              slip.sizeBytes,
+                              singlePreviewKind,
+                              slip.downloadUrl!,
+                            )
+                          }
+                          className="pill-cta-primary"
+                        >
+                          {singlePreviewKind === 'image' ? (
+                            <Eye className="h-4 w-4" aria-hidden="true" />
+                          ) : (
+                            <Play className="h-4 w-4" aria-hidden="true" />
+                          )}
+                          <span>{singlePreviewKind === 'image' ? '在线预览' : '在线播放'}</span>
+                        </button>
+                      )}
+                      <a
+                        href={slip.downloadUrl}
+                        download={slip.name}
+                        onClick={(e) =>
+                          handleGuardedDownloadClick(e, {
+                            id: 'single',
+                            name: slip.name,
+                            sizeBytes: slip.sizeBytes,
+                            downloadUrl: slip.downloadUrl!,
+                            previewKind: singlePreviewKind,
+                            inlineUrl: singlePreviewKind
+                              ? buildInlineMediaUrl(slip.downloadUrl!)
+                              : null,
+                          })
+                        }
+                        className={singlePreviewKind ? 'pill-cta-secondary' : 'pill-cta-primary'}
+                      >
+                        <Download className="h-4 w-4" aria-hidden="true" />
+                        <span>直接下载原件</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyLink('single', slip.downloadUrl!)}
+                        className="pill-cta-secondary"
+                      >
+                        {copiedId === 'single' ? (
+                          <Check className="h-4 w-4 text-accent" aria-hidden="true" />
+                        ) : (
+                          <Copy className="h-4 w-4" aria-hidden="true" />
+                        )}
+                        <span>{copiedId === 'single' ? '已复制直链' : '复制下载直链'}</span>
+                      </button>
+                    </>
+                  );
+                })()
               )}
             </div>
           )}
@@ -507,7 +766,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   ))}
                 </nav>
 
-                {downloadableFiles.length > 1 && !isIosDevice && (
+                {downloadableFiles.length > 1 && !isIosDevice && !isInAppDownloadBlocked && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -552,7 +811,10 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                       className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2">
-                        {item.kind === 'file' && downloadableFiles.length > 1 && !isIosDevice && (
+                        {item.kind === 'file' &&
+                          downloadableFiles.length > 1 &&
+                          !isIosDevice &&
+                          !isInAppDownloadBlocked && (
                           <input
                             type="checkbox"
                             checked={selectedFileIds.includes(item.id)}
@@ -602,34 +864,73 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               </a>
                             ))
                           ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleCopyLink(
-                                    item.id,
-                                    `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`,
-                                  )
-                                }
-                                title="复制直链（可粘贴到 Safari / VLC / 下载器断点续传）"
-                                className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink-muted hover:border-accent hover:text-ink"
-                              >
-                                {copiedId === item.id ? (
-                                  <Check className="h-3 w-3 text-accent" aria-hidden="true" />
-                                ) : (
-                                  <Copy className="h-3 w-3" aria-hidden="true" />
-                                )}
-                                <span>{copiedId === item.id ? '已复制' : '直链'}</span>
-                              </button>
-                              <a
-                                href={`/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`}
-                                download={item.name}
-                                className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent"
-                              >
-                                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>下载</span>
-                              </a>
-                            </>
+                            (() => {
+                              const itemDownloadUrl = `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`;
+                              const itemPreviewKind = detectPreviewKind(
+                                item.mimeType,
+                                item.name,
+                                item.isGoogleWorkspaceDoc,
+                              );
+                              return (
+                                <>
+                                  {itemPreviewKind && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        openInlinePreview(
+                                          item.id,
+                                          item.name,
+                                          item.sizeBytes,
+                                          itemPreviewKind,
+                                          itemDownloadUrl,
+                                        )
+                                      }
+                                      className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text hover:opacity-90"
+                                    >
+                                      {itemPreviewKind === 'image' ? (
+                                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                      ) : (
+                                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                                      )}
+                                      <span>{itemPreviewKind === 'image' ? '预览' : '在线播放'}</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyLink(item.id, itemDownloadUrl)}
+                                    title="复制直链（可粘贴到 Safari / VLC / 下载器断点续传）"
+                                    className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink-muted hover:border-accent hover:text-ink"
+                                  >
+                                    {copiedId === item.id ? (
+                                      <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+                                    ) : (
+                                      <Copy className="h-3 w-3" aria-hidden="true" />
+                                    )}
+                                    <span>{copiedId === item.id ? '已复制' : '直链'}</span>
+                                  </button>
+                                  <a
+                                    href={itemDownloadUrl}
+                                    download={item.name}
+                                    onClick={(e) =>
+                                      handleGuardedDownloadClick(e, {
+                                        id: item.id,
+                                        name: item.name,
+                                        sizeBytes: item.sizeBytes,
+                                        downloadUrl: itemDownloadUrl,
+                                        previewKind: itemPreviewKind,
+                                        inlineUrl: itemPreviewKind
+                                          ? buildInlineMediaUrl(itemDownloadUrl)
+                                          : null,
+                                      })
+                                    }
+                                    className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent"
+                                  >
+                                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>下载</span>
+                                  </a>
+                                </>
+                              );
+                            })()
                           )}
                         </div>
                       )}
@@ -655,12 +956,299 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
           )}
 
           <p className="mt-4 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
-            {isIosDevice
-              ? '苹果 Safari 提示：请逐个点击「下载」并确认保存，等待右下角蓝色下载箭头走完后，在系统「文件 → 下载项」中即可直接播放或点击「存储视频」存入相册。'
-              : '苹果 iPhone / iPad 提示：请务必在 Safari 中打开下载（QQ / 微信内置浏览器会拦截大视频保存）；大文件请等待 100% 下载完成后播放，弱网环境可复制「直链」到支持断点续传的工具下载。'}
+            {isInAppDownloadBlocked
+              ? `${inAppName}提示：视频和图片可直接点「在线播放 / 预览」观看；如需把原件下载保存到手机相册或文件，请切到 ${externalBrowserName} 打开后再下载。`
+              : isIosDevice
+                ? '苹果 Safari 提示：视频可直接点「在线播放」，或逐个点击「下载」并确认保存；等待蓝色下载箭头走完后，在系统「文件 → 下载项」中即可直接播放或点击「存储视频」存入相册。'
+                : '提示：视频/音频/图片支持直接「在线播放」或流式下载原件；若在微信或苹果 QQ 内置页面需要保存大视频，请切换至 Safari / 系统默认浏览器操作。'}
           </p>
         </section>
       )}
+
+      {/* Native modal <dialog> for inline video/audio/image streaming playback */}
+      <dialog
+        ref={mediaDialogRef}
+        className="gdrive-media-dialog"
+        aria-labelledby={mediaTitleId}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onClose={(e) => {
+          e.currentTarget.returnValue = '';
+          stopActivePlayback();
+          setPreviewMedia(null);
+        }}
+      >
+        {previewMedia && (
+          <div className="flex flex-col overflow-hidden rounded-[22px] border border-hairline-strong bg-surface shadow-2xl">
+            <div className="flex items-center justify-between gap-3 border-b border-hairline px-4 py-3 sm:px-5">
+              <div className="min-w-0">
+                <h1 id={mediaTitleId} className="m-0 truncate text-[15px] font-medium text-ink">
+                  {previewMedia.name}
+                </h1>
+                <div className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                  {formatBytes(previewMedia.sizeBytes)} · 分片流式直连播放
+                </div>
+              </div>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => mediaDialogRef.current?.close()}
+                aria-label="关闭播放器"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-hairline bg-paper text-ink hover:border-accent hover:text-accent"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="bg-black/92 p-3 sm:p-4">
+              {previewMedia.kind === 'video' && (
+                <video
+                  key={previewMedia.inlineUrl}
+                  ref={videoRef}
+                  src={previewMedia.inlineUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  controlsList="nodownload"
+                  {...({
+                    'webkit-playsinline': 'true',
+                    'x5-playsinline': 'true',
+                  } as Record<string, string>)}
+                  onLoadedMetadata={() => setMediaStatus('ready')}
+                  onCanPlay={() => setMediaStatus('ready')}
+                  onPlaying={() => setMediaStatus('ready')}
+                  onWaiting={() => setMediaStatus('buffering')}
+                  onError={() => setMediaStatus('error')}
+                  className="mx-auto max-h-[66dvh] w-full rounded-[12px] bg-black object-contain"
+                />
+              )}
+              {previewMedia.kind === 'audio' && (
+                <div className="flex flex-col items-center gap-3 py-8">
+                  <audio
+                    key={previewMedia.inlineUrl}
+                    ref={audioRef}
+                    src={previewMedia.inlineUrl}
+                    controls
+                    preload="metadata"
+                    controlsList="nodownload"
+                    onLoadedMetadata={() => setMediaStatus('ready')}
+                    onCanPlay={() => setMediaStatus('ready')}
+                    onWaiting={() => setMediaStatus('buffering')}
+                    onError={() => setMediaStatus('error')}
+                    className="w-full max-w-[520px]"
+                  />
+                </div>
+              )}
+              {previewMedia.kind === 'image' && (
+                <img
+                  src={previewMedia.inlineUrl}
+                  alt={previewMedia.name}
+                  onLoad={() => setMediaStatus('ready')}
+                  onError={() => setMediaStatus('error')}
+                  className="mx-auto max-h-[70dvh] w-full rounded-[12px] object-contain"
+                />
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-hairline px-4 py-3 text-[12px] sm:px-5">
+              <div className="min-w-0 flex-1 text-ink-muted">
+                {mediaStatus === 'error' ? (
+                  <span className="text-postmark">
+                    当前浏览器播放异常或编码不兼容，请切至 {externalBrowserName} 下载原件播放。
+                  </span>
+                ) : mediaStatus === 'loading' || mediaStatus === 'buffering' ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" aria-hidden="true" />
+                    <span>正在通过分片流式加载索引（大视频首帧约需 2~5 秒）…</span>
+                  </span>
+                ) : (
+                  <span>已就绪，支持拖动进度条跳转；如需保存本地，请点右侧下载原件。</span>
+                )}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyLink(`media-${previewMedia.id}`, previewMedia.downloadUrl)}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12px] text-ink hover:border-accent"
+                >
+                  {copiedId === `media-${previewMedia.id}` ? (
+                    <Check className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{copiedId === `media-${previewMedia.id}` ? '已复制直链' : '复制直链'}</span>
+                </button>
+                <a
+                  href={previewMedia.downloadUrl}
+                  download={previewMedia.name}
+                  onClick={(e) =>
+                    handleGuardedDownloadClick(e, {
+                      id: previewMedia.id,
+                      name: previewMedia.name,
+                      sizeBytes: previewMedia.sizeBytes,
+                      downloadUrl: previewMedia.downloadUrl,
+                      previewKind: previewMedia.kind,
+                      inlineUrl: previewMedia.inlineUrl,
+                    })
+                  }
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>下载原件</span>
+                </a>
+              </div>
+            </div>
+          </div>
+        )}
+      </dialog>
+
+      {/* Native modal <dialog> guiding WeChat / iOS QQ visitors to top-right "Open in Safari / Browser" */}
+      <dialog
+        ref={guideDialogRef}
+        className="gdrive-guide-dialog"
+        aria-labelledby={guideTitleId}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onClose={(e) => {
+          e.currentTarget.returnValue = '';
+          setDownloadGuide(null);
+        }}
+      >
+        {downloadGuide && (
+          <div className="flex flex-col gap-3">
+            <div className="flex items-end justify-end pr-3 text-white">
+              <div className="flex items-center gap-2 text-right">
+                <span className="rounded-full bg-white/15 px-3 py-1 text-[12px] font-medium backdrop-blur-sm">
+                  点右上角 ··· 切浏览器
+                </span>
+                <svg
+                  width="46"
+                  height="46"
+                  viewBox="0 0 48 48"
+                  fill="none"
+                  aria-hidden="true"
+                  className="shrink-0 text-white"
+                >
+                  <path
+                    d="M8 40C18 34 28 24 36 8M36 8L24 12M36 8L39 20"
+                    stroke="currentColor"
+                    strokeWidth="2.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </div>
+            </div>
+
+            <div className="rounded-[22px] border border-hairline-strong bg-surface p-5 shadow-2xl">
+              <div className="flex items-start justify-between gap-2">
+                <h1 id={guideTitleId} className="m-0 text-[16px] font-semibold text-ink">
+                  请用 {externalBrowserName} 下载原件
+                </h1>
+                <button
+                  type="button"
+                  onClick={() => guideDialogRef.current?.close()}
+                  aria-label="关闭引导提示"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hairline bg-paper text-ink-muted hover:text-ink"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              <p className="mt-2 mb-0 truncate text-[12px] text-ink-muted">
+                目标文件：{downloadGuide.name}（{formatBytes(downloadGuide.sizeBytes)}）
+              </p>
+
+              <ol className="mt-3.5 mb-0 space-y-2 rounded-[14px] bg-paper p-3.5 pl-7 text-[13px] leading-relaxed text-ink">
+                <li>
+                  点击右上角 <strong>···</strong>（部分版本在底部工具栏）
+                </li>
+                <li>
+                  选择 <strong>「在 {externalBrowserName} 中打开」</strong>
+                </li>
+                <li>
+                  在新页面点击「下载」即可完整保存
+                  {isIosDevice ? '到 iPhone「文件 → 下载项」并存入相册' : ''}
+                </li>
+              </ol>
+
+              <div className="mt-4 flex flex-col gap-2">
+                <button
+                  type="button"
+                  autoFocus
+                  onClick={() => void handleCopyPageForSafari()}
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-full bg-cta-bg px-4 text-[13px] font-medium text-cta-text hover:opacity-90"
+                >
+                  {copiedPageUrl ? (
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>
+                    {copiedPageUrl
+                      ? `已复制，请打开 ${externalBrowserName} 粘贴`
+                      : `一键复制本页链接（去 ${externalBrowserName} 粘贴）`}
+                  </span>
+                </button>
+
+                {downloadGuide.previewKind && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openInlinePreview(
+                        downloadGuide.id,
+                        downloadGuide.name,
+                        downloadGuide.sizeBytes,
+                        downloadGuide.previewKind!,
+                        downloadGuide.downloadUrl,
+                      )
+                    }
+                    className="inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-full border border-accent/45 bg-accent/10 px-4 text-[12.5px] font-medium text-accent hover:bg-accent/15"
+                  >
+                    {downloadGuide.previewKind === 'image' ? (
+                      <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {downloadGuide.previewKind === 'image'
+                        ? '只看图？直接在这里预览'
+                        : '只想看视频？先在这里在线播放'}
+                    </span>
+                  </button>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1 text-[12px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyLink(`guide-${downloadGuide.id}`, downloadGuide.downloadUrl)
+                    }
+                    className="inline-flex items-center gap-1 text-ink-muted hover:text-ink"
+                  >
+                    {copiedId === `guide-${downloadGuide.id}` ? (
+                      <Check className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {copiedId === `guide-${downloadGuide.id}` ? '已复制该文件直链' : '复制该文件直链'}
+                    </span>
+                  </button>
+
+                  <a
+                    href={downloadGuide.downloadUrl}
+                    download={downloadGuide.name}
+                    onClick={() => guideDialogRef.current?.close()}
+                    className="text-ink-muted underline underline-offset-2 hover:text-ink"
+                  >
+                    仍尝试直接下载
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </dialog>
     </div>
   );
 }

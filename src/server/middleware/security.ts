@@ -356,7 +356,9 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   const isStaticMediaOrTileRead =
     (reqMethodUpper === 'GET' || reqMethodUpper === 'HEAD') &&
     (reqUrlForMode.pathname.startsWith('/api/files/') ||
-      reqUrlForMode.pathname.startsWith('/api/atlas/tiles/'));
+      reqUrlForMode.pathname.startsWith('/api/atlas/tiles/') ||
+      (reqUrlForMode.pathname.startsWith('/api/gdrive/tickets/') &&
+        reqUrlForMode.pathname.endsWith('/download')));
   const rateKeyPrefix = isStaticMediaOrTileRead ? 'media' : 'request';
   const mediaMissVisitorKey = `media:miss:visitor:${visitorId}`;
   const mediaMissIpKey = `media:miss:ip:${address}`;
@@ -1336,6 +1338,12 @@ export async function finishCloudResponse(
   const path = new URL(request.url).pathname;
   const kind = info?.kind || (result.status >= 400 ? 'blocked' : 'access');
   const methodUpper = request.method.toUpperCase();
+  const isGDriveDownload =
+    path.startsWith('/api/gdrive/tickets/') && path.endsWith('/download');
+  const isMidStreamRangeChunk =
+    isGDriveDownload &&
+    result.status === 206 &&
+    !(request.headers.get('range') || '').trim().startsWith('bytes=0-');
   const polling =
     (methodUpper === 'GET' || methodUpper === 'HEAD') &&
     (path.startsWith('/api/security') ||
@@ -1344,14 +1352,17 @@ export async function finishCloudResponse(
       path.startsWith('/api/admin/cloudflare/access-logs') ||
       path === '/api/arena/rooms' ||
       path.startsWith('/api/files/') ||
-      path.startsWith('/api/atlas/tiles/')) &&
+      path.startsWith('/api/atlas/tiles/') ||
+      isMidStreamRangeChunk) &&
     result.status < 400 &&
     !info?.kind;
 
   const auditStatements: D1PreparedStatement[] = [];
   const isStaticMediaOrTileRead =
     (methodUpper === 'GET' || methodUpper === 'HEAD') &&
-    (path.startsWith('/api/files/') || path.startsWith('/api/atlas/tiles/'));
+    (path.startsWith('/api/files/') ||
+      path.startsWith('/api/atlas/tiles/') ||
+      isGDriveDownload);
   if (
     isStaticMediaOrTileRead &&
     !ctx.authenticated &&
