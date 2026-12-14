@@ -513,6 +513,7 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     reqMethodUpper === 'GET' &&
     (reqUrlForMode.pathname === '/api/security/auth' ||
       reqUrlForMode.pathname === '/api/account/me' ||
+      reqUrlForMode.pathname === '/api/gdrive/accel-config' ||
       (reqUrlForMode.pathname === '/api/admin/cloudflare/status' &&
         reqUrlForMode.searchParams.get('poll') === '1'));
 

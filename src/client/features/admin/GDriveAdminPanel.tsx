@@ -24,6 +24,7 @@ import type {
   GDriveShareSummary,
 } from '../../../shared/gdrive-types';
 import { apiJson } from '../../lib/api';
+import { DownloadAccelCard } from './DownloadAccelCard';
 
 type Props = {
   onStatus: (msg: string) => void;
@@ -849,6 +850,9 @@ npx wrangler secret put GDRIVE_ROOT_FOLDER_ID --config wrangler.production.jsonc
           )}
         </section>
       )}
+
+      {/* Download Acceleration & Edge Chunk Cache */}
+      <DownloadAccelCard onStatus={onStatus} onError={onError} />
 
       {/* Existing Shares Table */}
       <section className="rounded-[20px] border border-hairline bg-surface p-5 sm:p-6">

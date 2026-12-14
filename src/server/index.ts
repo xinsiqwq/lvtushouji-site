@@ -9,6 +9,12 @@ import {
   finishCloudResponse,
   isHttpsRequest,
 } from './middleware/security';
+import {
+  applyDownloadCorsHeaders,
+  getDownloadAccelConfig,
+  isDownloadAccelCorsPath,
+  isTrustedDownloadCorsOrigin,
+} from './lib/download-accel';
 import { accountRoutes } from './routes/account';
 import { adminRoutes } from './routes/admin';
 import { arcadeRoutes } from './routes/arcade';
@@ -51,16 +57,24 @@ const BASE_CSP_DIRECTIVES = [
   "font-src 'self'",
 ];
 
-function buildCspPolicy(env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>): string {
+function buildCspPolicy(
+  env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>,
+  extraConnectOrigins: readonly string[] = [],
+): string {
   const hasTurnstile = Boolean(env?.TURNSTILE_SITE_KEY?.trim());
+  const extraSuffix = extraConnectOrigins.length > 0 ? ` ${extraConnectOrigins.join(' ')}` : '';
+  const baseDirectives = extraSuffix
+    ? BASE_CSP_DIRECTIVES.map((d) => (d.startsWith('media-src ') ? `${d}${extraSuffix}` : d))
+    : BASE_CSP_DIRECTIVES;
+  const connectBase = hasTurnstile
+    ? "connect-src 'self' blob: https://*.tianditu.gov.cn https://challenges.cloudflare.com"
+    : "connect-src 'self' blob: https://*.tianditu.gov.cn";
   const directives = [
-    ...BASE_CSP_DIRECTIVES,
+    ...baseDirectives,
     hasTurnstile
       ? "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4=' https://challenges.cloudflare.com"
       : "script-src 'self' 'wasm-unsafe-eval' 'sha256-Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4='",
-    hasTurnstile
-      ? "connect-src 'self' blob: https://*.tianditu.gov.cn https://challenges.cloudflare.com"
-      : "connect-src 'self' blob: https://*.tianditu.gov.cn",
+    `${connectBase}${extraSuffix}`,
   ];
   if (hasTurnstile) {
     directives.push("frame-src 'self' https://challenges.cloudflare.com");
@@ -72,6 +86,8 @@ function applySecurityHeaders(
   response: Response,
   request: Request,
   env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>,
+  extraConnectOrigins: readonly string[] = [],
+  corsAllowedOrigin: string | null = null,
 ): Response {
   if (response.status === 101) {
     return response;
@@ -96,10 +112,13 @@ function applySecurityHeaders(
     'camera=(), microphone=(), payment=(), usb=(), geolocation=(self)',
   );
   if (!headers.has('Content-Security-Policy')) {
-    headers.set('Content-Security-Policy', buildCspPolicy(env));
+    headers.set('Content-Security-Policy', buildCspPolicy(env, extraConnectOrigins));
   }
   if (isHttpsRequest(request)) {
     headers.set('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  }
+  if (corsAllowedOrigin) {
+    applyDownloadCorsHeaders(headers, corsAllowedOrigin);
   }
   return new Response(response.body, {
     status: response.status,
@@ -137,12 +156,52 @@ app.use('*', async (c, next) => {
   }
 
   const path = url.pathname;
+  const accelCfg = await getDownloadAccelConfig(c.env.DB, c.env);
+  const activeAccelOrigins = accelCfg.enabled ? accelCfg.origins : [];
+  const corsAllowedOrigin = isDownloadAccelCorsPath(path)
+    ? isTrustedDownloadCorsOrigin(c.req.header('origin'), c.req.url, c.env, accelCfg.origins)
+    : null;
+
+  // Fast-path CORS preflight & edge latency ping for download acceleration nodes (zero D1 reads)
+  if (isDownloadAccelCorsPath(path) && c.req.method === 'OPTIONS') {
+    const preflightHeaders = new Headers({ 'Cache-Control': 'no-store' });
+    applyDownloadCorsHeaders(preflightHeaders, corsAllowedOrigin);
+    return new Response(null, { status: 204, headers: preflightHeaders });
+  }
+  if (path === '/api/gdrive/accel-ping' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
+    const cfInfo = (c.req.raw as Request & { cf?: { colo?: string; country?: string } }).cf;
+    const body =
+      c.req.method === 'HEAD'
+        ? null
+        : JSON.stringify({
+            ok: true,
+            colo: typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL',
+            ts: Date.now(),
+          });
+    const pingHeaders = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    return applySecurityHeaders(
+      new Response(body, { status: 200, headers: pingHeaders }),
+      c.req.raw,
+      c.env,
+      activeAccelOrigins,
+      corsAllowedOrigin,
+    );
+  }
+
   if (path !== '/__setup' && !path.startsWith('/api/')) {
     if (c.env.ASSETS) {
       const assetRes = await c.env.ASSETS.fetch(c.req.raw);
-      return applySecurityHeaders(assetRes, c.req.raw, c.env);
+      return applySecurityHeaders(assetRes, c.req.raw, c.env, activeAccelOrigins);
     }
-    return applySecurityHeaders(c.json({ error: 'Not Found' }, 404), c.req.raw, c.env);
+    return applySecurityHeaders(
+      c.json({ error: 'Not Found' }, 404),
+      c.req.raw,
+      c.env,
+      activeAccelOrigins,
+    );
   }
 
   await ensureSchema(c.env.DB);
@@ -199,7 +258,7 @@ app.use('*', async (c, next) => {
   await next();
 
   const finished = await finishCloudResponse(c.req.raw, costEnv, ctx, c.res, getWaitUntil(c));
-  c.res = applySecurityHeaders(finished, c.req.raw, costEnv);
+  c.res = applySecurityHeaders(finished, c.req.raw, costEnv, activeAccelOrigins, corsAllowedOrigin);
 });
 
 app.route('/', authRoutes);

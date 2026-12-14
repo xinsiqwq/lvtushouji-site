@@ -27,7 +27,12 @@ import type {
 } from '../../../shared/gdrive-types';
 import { detectAppleBrowserAdvice, detectInAppBrowser } from '../../../shared/in-app-browser';
 import {
-  IOS_MEMORY_TURBO_MAX_BYTES,
+  buildDownloadUrlForRoute,
+  resolveBestDownloadRoute,
+  type ResolvedAccelRoute,
+} from '../../lib/download-accel';
+import {
+  IOS_OPFS_TURBO_MAX_BYTES,
   resolveTurboDownloadPlan,
 } from '../../lib/multi-range-download';
 import { InAppBrowserGate } from './InAppBrowserGate';
@@ -251,6 +256,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const [mediaStatus, setMediaStatus] = useState<'loading' | 'buffering' | 'ready' | 'error'>(
     'loading',
   );
+  const [accelRoute, setAccelRoute] = useState<ResolvedAccelRoute | null>(null);
   const turbo = useTurboDownload();
 
   const mediaDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -293,6 +299,16 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     return attachDialogLightDismissFallback(mediaDialogRef.current);
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    void resolveBestDownloadRoute().then((route) => {
+      if (active) setAccelRoute(route);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const openInlinePreview = (
     id: string,
     name: string,
@@ -323,9 +339,10 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     });
   };
 
-  const handleCopyLink = async (id: string, relativePath: string) => {
+  const handleCopyLink = async (id: string, targetPathOrUrl: string) => {
     if (typeof window === 'undefined') return;
-    const fullUrl = new URL(relativePath, window.location.origin).toString();
+    const resolved = buildDownloadUrlForRoute(targetPathOrUrl, accelRoute);
+    const fullUrl = new URL(resolved, window.location.origin).toString();
     const ok = await copyTextWithFallback(fullUrl);
     if (ok) {
       setCopiedId(id);
@@ -469,9 +486,10 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
       for (let i = 0; i < picked.length; i += 1) {
         const item = picked[i]!;
         const fmt = item.isGoogleWorkspaceDoc ? item.exportFormats[0] : null;
-        const href = fmt
+        const rawHref = fmt
           ? `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}&export=${encodeURIComponent(fmt)}`
           : `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`;
+        const href = fmt ? rawHref : buildDownloadUrlForRoute(rawHref, accelRoute);
         const a = document.createElement('a');
         a.href = href;
         a.rel = 'noopener';
@@ -591,7 +609,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
             )}
             <div>
               <span className="text-ink">传输方式：</span>
-              <span>本站边缘流式直传（支持断点续传）</span>
+              <span>
+                {accelRoute?.isAccelerated
+                  ? `高速优选节点（${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
+                  : `本站边缘流式直传（断点续传${accelRoute?.edgeChunkCacheEnabled === false ? '' : ' · 边缘分片缓存'}）`}
+              </span>
             </div>
           </div>
 
@@ -599,8 +621,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
             advice={appleAdvice}
             hasLargeFiles={
               slip.kind === 'file'
-                ? slip.sizeBytes > IOS_MEMORY_TURBO_MAX_BYTES
-                : downloadableFiles.some((f) => f.sizeBytes > IOS_MEMORY_TURBO_MAX_BYTES)
+                ? slip.sizeBytes > IOS_OPFS_TURBO_MAX_BYTES
+                : downloadableFiles.some((f) => f.sizeBytes > IOS_OPFS_TURBO_MAX_BYTES)
             }
           />
 
@@ -675,7 +697,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                             void turbo.start({
                               id: 'single',
                               name: slip.name,
-                              downloadUrl: slip.downloadUrl!,
+                              downloadUrl: buildDownloadUrlForRoute(slip.downloadUrl!, accelRoute),
+                              fallbackUrl: slip.downloadUrl!,
                               sizeBytes: slip.sizeBytes,
                               mimeType: slip.mimeType,
                             })
@@ -683,7 +706,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                           title={
                             singleTurboPlan.requiresSavePicker
                               ? `先弹出保存位置，点「保存」即启动 ${singleTurboPlan.concurrency} 线程直写加速`
-                              : `${singleTurboPlan.concurrency} 线程并发加速下载（无需选目录）`
+                              : `${singleTurboPlan.concurrency} 线程${singleTurboPlan.usesOpfs ? ' OPFS 闪存沙盒' : ''}加速下载（无需选目录）`
                           }
                           className="pill-cta-primary disabled:opacity-50"
                         >
@@ -696,7 +719,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                         </button>
                       )}
                       <a
-                        href={slip.downloadUrl}
+                        href={buildDownloadUrlForRoute(slip.downloadUrl, accelRoute)}
                         download={slip.name}
                         className={singleTurboPlan ? 'pill-cta-secondary' : 'pill-cta-primary'}
                       >
@@ -921,7 +944,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                         void turbo.start({
                                           id: item.id,
                                           name: item.name,
-                                          downloadUrl: itemDownloadUrl,
+                                          downloadUrl: buildDownloadUrlForRoute(itemDownloadUrl, accelRoute),
+                                          fallbackUrl: itemDownloadUrl,
                                           sizeBytes: item.sizeBytes,
                                           mimeType: item.mimeType,
                                         })
@@ -929,7 +953,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                       title={
                                         itemTurboPlan.requiresSavePicker
                                           ? `先弹出保存位置，点「保存」即启动 ${itemTurboPlan.concurrency} 线程直写加速`
-                                          : `${itemTurboPlan.concurrency} 线程并发加速下载（无需选目录）`
+                                          : `${itemTurboPlan.concurrency} 线程${itemTurboPlan.usesOpfs ? ' OPFS 闪存沙盒' : ''}加速下载（无需选目录）`
                                       }
                                       className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
                                     >
@@ -938,7 +962,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                     </button>
                                   )}
                                   <a
-                                    href={itemDownloadUrl}
+                                    href={buildDownloadUrlForRoute(itemDownloadUrl, accelRoute)}
                                     download={item.name}
                                     className={
                                       itemTurboPlan
@@ -978,8 +1002,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
 
           <p className="mt-4 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
             {isIosDevice
-              ? '苹果 Safari 提示：≤ 150 MB 文件可直接点「极速下载」（4 线程拉完后轻点 0 秒保存至「文件」或「存相册」）；超大视频请点普通「下载」待蓝色箭头走完，或复制「直链」到 Alook / 夸克 / Documents 后台多线程下载。'
-              : '提示：≤ 200 MB 文件支持免选目录多线程极速下载，超大文件在电脑 Chrome / Edge 与安卓 Chrome 支持直写硬盘；如需锁屏后台下载，可复制「直链」到下载器断点续传。'}
+              ? '苹果 Safari 提示：≤ 1 GB 文件可直接点「极速下载」（OPFS 闪存低内存 4 线程直写，完成后轻点 1 下瞬间存「文件」或「相册」）；超过 1 GB 或需锁屏后台下载，请点普通「下载」或复制「直链」到 Alook / 夸克 / Documents。'
+              : '提示：手机 ≤ 1 GB 与 Mac Safari / Firefox ≤ 2 GB 支持免选目录 OPFS 多线程直写，电脑与安卓 Chrome 超大文件支持无限大直写硬盘；如需锁屏后台下载可复制「直链」到下载器。'}
           </p>
         </section>
       )}
@@ -1114,7 +1138,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                             void turbo.start({
                               id: target.id,
                               name: target.name,
-                              downloadUrl: target.downloadUrl,
+                              downloadUrl: buildDownloadUrlForRoute(target.downloadUrl, accelRoute),
+                              fallbackUrl: target.downloadUrl,
                               sizeBytes: target.sizeBytes,
                               mimeType: target.mimeType,
                             });
@@ -1126,7 +1151,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                         </button>
                       )}
                       <a
-                        href={previewMedia.downloadUrl}
+                        href={buildDownloadUrlForRoute(previewMedia.downloadUrl, accelRoute)}
                         download={previewMedia.name}
                         className={
                           previewTurboPlan

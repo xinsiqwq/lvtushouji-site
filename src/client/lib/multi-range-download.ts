@@ -1,4 +1,10 @@
 import { detectInAppBrowser } from '../../shared/in-app-browser';
+import {
+  createOpfsDiskWriter,
+  OpfsQuotaError,
+  OpfsUnavailableError,
+  supportsOpfsWorkerStreaming,
+} from './opfs-download';
 
 export interface DiskWriter {
   write: (position: number, data: Uint8Array) => Promise<void>;
@@ -17,14 +23,21 @@ export interface MultiRangeProgress {
   totalChunks: number;
 }
 
-export type TurboDownloadMode = 'disk' | 'memory-auto' | 'memory-manual';
+export type TurboDownloadMode =
+  | 'disk'
+  | 'opfs-auto'
+  | 'opfs-manual'
+  | 'memory-auto'
+  | 'memory-manual';
 
 export interface TurboDownloadPlan {
   mode: TurboDownloadMode;
   concurrency: number;
   maxTotalBytes: number;
+  memoryFallbackMaxBytes: number;
   isAndroid: boolean;
   isIos: boolean;
+  usesOpfs: boolean;
   requiresSavePicker: boolean;
   requiresManualSaveTap: boolean;
 }
@@ -33,11 +46,13 @@ export interface MultiRangeDownloadResult {
   status: 'completed' | 'cancelled';
   totalBytes: number;
   elapsedMs: number;
+  usedFallbackUrl?: boolean;
 }
 
 export interface AdaptiveTurboDownloadResult extends MultiRangeDownloadResult {
   mode: TurboDownloadMode;
   blob?: Blob;
+  cleanup?: () => Promise<void>;
 }
 
 export interface ChunkSpec {
@@ -74,6 +89,9 @@ export const MULTI_RANGE_MIN_FILE_BYTES = MIN_RECOMMENDED_MULTI_BYTES;
 export const ANDROID_MEMORY_TURBO_MAX_BYTES = 200 * 1024 * 1024;
 export const IOS_MEMORY_TURBO_MAX_BYTES = 150 * 1024 * 1024;
 export const DESKTOP_MEMORY_TURBO_MAX_BYTES = 200 * 1024 * 1024;
+export const ANDROID_OPFS_TURBO_MAX_BYTES = 1024 * 1024 * 1024;
+export const IOS_OPFS_TURBO_MAX_BYTES = 1024 * 1024 * 1024;
+export const DESKTOP_OPFS_TURBO_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 function detectRuntimeHints() {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
@@ -94,6 +112,7 @@ function detectRuntimeHints() {
     (/Android/i.test(ua) || Boolean(nav.userAgentData?.mobile) || isCoarseTouchOnly);
   const w = window as WindowWithSavePicker;
   const hasSavePicker = typeof w.showSaveFilePicker === 'function';
+  const hasOpfs = supportsOpfsWorkerStreaming();
   return {
     isSecureContext: Boolean(window.isSecureContext),
     inAppBlocked: inApp.blocked,
@@ -101,6 +120,7 @@ function detectRuntimeHints() {
     isAndroid,
     isCoarseTouchOnly,
     hasSavePicker,
+    hasOpfs,
   };
 }
 
@@ -119,11 +139,12 @@ export function supportsMultiRangeDiskDownload(): boolean {
  * Resolves the optimal multi-range turbo download strategy for the current device
  * and target file size:
  * - Desktop Chrome/Edge: unlimited-size 6-thread disk streaming (`showSaveFilePicker`).
- * - Android: <= 200 MB uses 5-thread zero-picker memory assembly + auto-save;
- *   > 200 MB uses 5-thread disk streaming when Chrome exposes `showSaveFilePicker`.
- * - iPhone / iPad Safari: <= 150 MB uses 4-thread memory assembly + explicit 1-tap instant save;
- *   > 150 MB falls back to native streaming download to avoid WKWebView OOM.
- * - macOS Safari / Desktop Firefox: <= 200 MB uses 6-thread memory assembly + auto-save.
+ * - Android: <= 1 GB uses 5-thread zero-picker OPFS flash streaming (or <= 200 MB memory fallback);
+ *   > 1 GB uses 5-thread `showSaveFilePicker` disk streaming on Android Chrome.
+ * - iPhone / iPad Safari: <= 1 GB uses 4-thread OPFS flash streaming (~20 MB RAM) + 1-tap instant save
+ *   (gracefully downgrades to <= 150 MB memory mode in Private Browsing);
+ *   > 1 GB falls back to native streaming download.
+ * - macOS Safari / Desktop Firefox: <= 2 GB uses 6-thread OPFS flash streaming (or <= 200 MB memory fallback).
  */
 export function resolveTurboDownloadPlan(fileSizeBytes: number): TurboDownloadPlan | null {
   const hints = detectRuntimeHints();
@@ -138,8 +159,10 @@ export function resolveTurboDownloadPlan(fileSizeBytes: number): TurboDownloadPl
       mode: 'disk',
       concurrency: 6,
       maxTotalBytes: Number.MAX_SAFE_INTEGER,
+      memoryFallbackMaxBytes: DESKTOP_MEMORY_TURBO_MAX_BYTES,
       isAndroid: false,
       isIos: false,
+      usesOpfs: false,
       requiresSavePicker: true,
       requiresManualSaveTap: false,
     };
@@ -147,13 +170,28 @@ export function resolveTurboDownloadPlan(fileSizeBytes: number): TurboDownloadPl
 
   // 2. Android phones / tablets (including Android Chrome in "Desktop site" mode)
   if (hints.isAndroid) {
-    if (fileSizeBytes > 0 && fileSizeBytes <= ANDROID_MEMORY_TURBO_MAX_BYTES) {
+    if (hints.hasOpfs && fileSizeBytes > 0 && fileSizeBytes <= ANDROID_OPFS_TURBO_MAX_BYTES) {
+      return {
+        mode: 'opfs-auto',
+        concurrency: 5,
+        maxTotalBytes: ANDROID_OPFS_TURBO_MAX_BYTES,
+        memoryFallbackMaxBytes: ANDROID_MEMORY_TURBO_MAX_BYTES,
+        isAndroid: true,
+        isIos: false,
+        usesOpfs: true,
+        requiresSavePicker: false,
+        requiresManualSaveTap: false,
+      };
+    }
+    if (!hints.hasOpfs && fileSizeBytes > 0 && fileSizeBytes <= ANDROID_MEMORY_TURBO_MAX_BYTES) {
       return {
         mode: 'memory-auto',
         concurrency: 5,
         maxTotalBytes: ANDROID_MEMORY_TURBO_MAX_BYTES,
+        memoryFallbackMaxBytes: ANDROID_MEMORY_TURBO_MAX_BYTES,
         isAndroid: true,
         isIos: false,
+        usesOpfs: false,
         requiresSavePicker: false,
         requiresManualSaveTap: false,
       };
@@ -163,8 +201,10 @@ export function resolveTurboDownloadPlan(fileSizeBytes: number): TurboDownloadPl
         mode: 'disk',
         concurrency: 5,
         maxTotalBytes: Number.MAX_SAFE_INTEGER,
+        memoryFallbackMaxBytes: ANDROID_MEMORY_TURBO_MAX_BYTES,
         isAndroid: true,
         isIos: false,
+        usesOpfs: false,
         requiresSavePicker: true,
         requiresManualSaveTap: false,
       };
@@ -174,13 +214,28 @@ export function resolveTurboDownloadPlan(fileSizeBytes: number): TurboDownloadPl
 
   // 3. iPhone / iPad (Safari & iOS WKWebView browsers)
   if (hints.isIos) {
-    if (fileSizeBytes > 0 && fileSizeBytes <= IOS_MEMORY_TURBO_MAX_BYTES) {
+    if (hints.hasOpfs && fileSizeBytes > 0 && fileSizeBytes <= IOS_OPFS_TURBO_MAX_BYTES) {
+      return {
+        mode: 'opfs-manual',
+        concurrency: 4,
+        maxTotalBytes: IOS_OPFS_TURBO_MAX_BYTES,
+        memoryFallbackMaxBytes: IOS_MEMORY_TURBO_MAX_BYTES,
+        isAndroid: false,
+        isIos: true,
+        usesOpfs: true,
+        requiresSavePicker: false,
+        requiresManualSaveTap: true,
+      };
+    }
+    if (!hints.hasOpfs && fileSizeBytes > 0 && fileSizeBytes <= IOS_MEMORY_TURBO_MAX_BYTES) {
       return {
         mode: 'memory-manual',
         concurrency: 4,
         maxTotalBytes: IOS_MEMORY_TURBO_MAX_BYTES,
+        memoryFallbackMaxBytes: IOS_MEMORY_TURBO_MAX_BYTES,
         isAndroid: false,
         isIos: true,
+        usesOpfs: false,
         requiresSavePicker: false,
         requiresManualSaveTap: true,
       };
@@ -189,13 +244,28 @@ export function resolveTurboDownloadPlan(fileSizeBytes: number): TurboDownloadPl
   }
 
   // 4. Desktop non-Chromium (macOS Safari, Firefox, etc.)
-  if (fileSizeBytes > 0 && fileSizeBytes <= DESKTOP_MEMORY_TURBO_MAX_BYTES) {
+  if (hints.hasOpfs && fileSizeBytes > 0 && fileSizeBytes <= DESKTOP_OPFS_TURBO_MAX_BYTES) {
+    return {
+      mode: 'opfs-auto',
+      concurrency: 6,
+      maxTotalBytes: DESKTOP_OPFS_TURBO_MAX_BYTES,
+      memoryFallbackMaxBytes: DESKTOP_MEMORY_TURBO_MAX_BYTES,
+      isAndroid: false,
+      isIos: false,
+      usesOpfs: true,
+      requiresSavePicker: false,
+      requiresManualSaveTap: false,
+    };
+  }
+  if (!hints.hasOpfs && fileSizeBytes > 0 && fileSizeBytes <= DESKTOP_MEMORY_TURBO_MAX_BYTES) {
     return {
       mode: 'memory-auto',
       concurrency: 6,
       maxTotalBytes: DESKTOP_MEMORY_TURBO_MAX_BYTES,
+      memoryFallbackMaxBytes: DESKTOP_MEMORY_TURBO_MAX_BYTES,
       isAndroid: false,
       isIos: false,
+      usesOpfs: false,
       requiresSavePicker: false,
       requiresManualSaveTap: false,
     };
@@ -356,8 +426,21 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
   return fallback;
 }
 
+function resolveFetchCredentials(targetUrl: string): RequestCredentials {
+  if (typeof window === 'undefined') return 'same-origin';
+  try {
+    const parsed = new URL(targetUrl, window.location.origin);
+    return parsed.origin.toLowerCase() === window.location.origin.toLowerCase()
+      ? 'same-origin'
+      : 'omit';
+  } catch {
+    return 'same-origin';
+  }
+}
+
 export async function runMultiRangeDownloadToWriter(opts: {
   url: string;
+  fallbackUrl?: string;
   writer: DiskWriter;
   signal?: AbortSignal;
   concurrency?: number;
@@ -371,6 +454,8 @@ export async function runMultiRangeDownloadToWriter(opts: {
   const fetchFn = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const internalAbort = new AbortController();
   const startedAt = Date.now();
+  let activeUrl = opts.url;
+  let usedFallbackUrl = false;
 
   const onExternalAbort = () => internalAbort.abort();
   if (opts.signal) {
@@ -389,13 +474,13 @@ export async function runMultiRangeDownloadToWriter(opts: {
   };
 
   try {
-    // 1. Authoritative 1-byte Range probe (with transient retry) to confirm 206 support and exact file size
+    // 1. Authoritative 1-byte Range probe (with transient retry + automatic accel-origin failover)
     let totalBytes: number | null = null;
     for (let probeAttempt = 0; probeAttempt <= 2; probeAttempt += 1) {
       try {
-        const probeRes = await fetchFn(opts.url, {
+        const probeRes = await fetchFn(activeUrl, {
           method: 'GET',
-          credentials: 'same-origin',
+          credentials: resolveFetchCredentials(activeUrl),
           headers: { Range: 'bytes=0-0' },
           signal: internalAbort.signal,
         });
@@ -429,9 +514,17 @@ export async function runMultiRangeDownloadToWriter(opts: {
         if (
           internalAbort.signal.aborted ||
           err instanceof NonRetryableDownloadError ||
-          (err instanceof DOMException && err.name === 'AbortError') ||
-          probeAttempt >= 2
+          (err instanceof DOMException && err.name === 'AbortError')
         ) {
+          throw err;
+        }
+        // If an acceleration origin failed on first probe, seamlessly switch to primary fallbackUrl!
+        if (!usedFallbackUrl && opts.fallbackUrl && opts.fallbackUrl !== activeUrl) {
+          activeUrl = opts.fallbackUrl;
+          usedFallbackUrl = true;
+          continue;
+        }
+        if (probeAttempt >= 2) {
           throw err;
         }
         await sleepAbortable(600 * (probeAttempt + 1), internalAbort.signal);
@@ -516,9 +609,9 @@ export async function runMultiRangeDownloadToWriter(opts: {
         }
         let chunkBytesCounted = 0;
         try {
-          const res = await fetchFn(opts.url, {
+          const res = await fetchFn(activeUrl, {
             method: 'GET',
-            credentials: 'same-origin',
+            credentials: resolveFetchCredentials(activeUrl),
             headers: { Range: `bytes=${chunk.start}-${chunk.end}` },
             signal: internalAbort.signal,
           });
@@ -634,6 +727,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
       status: 'completed',
       totalBytes,
       elapsedMs: Date.now() - startedAt,
+      usedFallbackUrl,
     };
   } catch (err) {
     await safeAbortWriter();
@@ -654,6 +748,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
  */
 export async function startMultiRangeDiskDownload(opts: {
   url: string;
+  fallbackUrl?: string;
   filename: string;
   concurrency?: number;
   isAndroid?: boolean;
@@ -689,6 +784,7 @@ export async function startMultiRangeDiskDownload(opts: {
 
   return runMultiRangeDownloadToWriter({
     url: opts.url,
+    fallbackUrl: opts.fallbackUrl,
     writer,
     concurrency: opts.concurrency,
     signal: opts.signal,
@@ -698,11 +794,13 @@ export async function startMultiRangeDiskDownload(opts: {
 
 /**
  * Adaptive multi-range turbo download across Desktop, Android, and iPhone/iPad Safari.
- * Picks disk streaming when appropriate and memory-assembled Blob download otherwise,
- * strictly respecting each platform's RAM ceiling and user-gesture rules.
+ * Uses direct disk streaming (`showSaveFilePicker`) on desktop Chromium, OPFS sandbox
+ * flash streaming (Web Worker `SyncAccessHandle`) for <= 1–2 GB mobile/Safari files,
+ * and silently downgrades to RAM-bounded memory assembly in Private Browsing mode.
  */
 export async function startAdaptiveTurboDownload(opts: {
   url: string;
+  fallbackUrl?: string;
   filename: string;
   sizeBytes: number;
   signal?: AbortSignal;
@@ -716,6 +814,7 @@ export async function startAdaptiveTurboDownload(opts: {
   if (plan.mode === 'disk') {
     const res = await startMultiRangeDiskDownload({
       url: opts.url,
+      fallbackUrl: opts.fallbackUrl,
       filename: opts.filename,
       concurrency: plan.concurrency,
       isAndroid: plan.isAndroid,
@@ -725,9 +824,74 @@ export async function startAdaptiveTurboDownload(opts: {
     return { ...res, mode: 'disk' };
   }
 
+  if (plan.mode === 'opfs-auto' || plan.mode === 'opfs-manual') {
+    try {
+      const opfs = await createOpfsDiskWriter(opts.sizeBytes);
+      const res = await runMultiRangeDownloadToWriter({
+        url: opts.url,
+        fallbackUrl: opts.fallbackUrl,
+        writer: opfs.writer,
+        concurrency: plan.concurrency,
+        maxTotalBytes: plan.maxTotalBytes,
+        signal: opts.signal,
+        onProgress: opts.onProgress,
+      });
+      if (res.status !== 'completed') {
+        await opfs.cleanup();
+        return { ...res, mode: plan.mode };
+      }
+      const blob = opfs.getBlob();
+      if (!blob) {
+        await opfs.cleanup();
+        throw new Error('未能读取 OPFS 沙盒缓存文件，请改点普通「下载」按钮');
+      }
+      return {
+        ...res,
+        mode: plan.mode,
+        blob,
+        cleanup: opfs.cleanup,
+      };
+    } catch (err) {
+      if (err instanceof OpfsQuotaError) {
+        throw err;
+      }
+      if (err instanceof OpfsUnavailableError) {
+        // Silent downgrade on Safari Private Browsing or restricted WebViews
+        if (opts.sizeBytes > 0 && opts.sizeBytes <= plan.memoryFallbackMaxBytes) {
+          const fallbackMode: TurboDownloadMode =
+            plan.mode === 'opfs-manual' ? 'memory-manual' : 'memory-auto';
+          const mem = createMemoryBlobWriter();
+          const res = await runMultiRangeDownloadToWriter({
+            url: opts.url,
+            fallbackUrl: opts.fallbackUrl,
+            writer: mem.writer,
+            concurrency: plan.concurrency,
+            maxTotalBytes: plan.memoryFallbackMaxBytes,
+            signal: opts.signal,
+            onProgress: opts.onProgress,
+          });
+          if (res.status !== 'completed') {
+            return { ...res, mode: fallbackMode };
+          }
+          const blob = mem.getBlob();
+          if (!blob) {
+            throw new Error('未能组装下载文件，请改点普通「下载」按钮');
+          }
+          return { ...res, mode: fallbackMode, blob };
+        }
+        const limitMb = Math.round(plan.memoryFallbackMaxBytes / (1024 * 1024));
+        throw new Error(
+          `当前处于无痕浏览或沙盒存储受限，超过 ${limitMb} MB 的文件请切回普通标签页或改点普通「下载」`,
+        );
+      }
+      throw err;
+    }
+  }
+
   const mem = createMemoryBlobWriter();
   const res = await runMultiRangeDownloadToWriter({
     url: opts.url,
+    fallbackUrl: opts.fallbackUrl,
     writer: mem.writer,
     concurrency: plan.concurrency,
     maxTotalBytes: plan.maxTotalBytes,

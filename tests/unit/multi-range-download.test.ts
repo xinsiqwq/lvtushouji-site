@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { detectAppleBrowserAdvice } from '../../src/shared/in-app-browser';
 import {
+  buildDownloadUrlForRoute,
+  selectBestDownloadRoute,
+} from '../../src/client/lib/download-accel';
+import {
   buildChunkPlan,
   createMemoryBlobWriter,
   parseTotalSizeFromContentRange,
@@ -11,6 +15,7 @@ import {
   supportsMultiRangeDiskDownload,
   type DiskWriter,
 } from '../../src/client/lib/multi-range-download';
+import { checkOpfsQuota, OpfsQuotaError } from '../../src/client/lib/opfs-download';
 
 function createMemoryDiskWriter(totalSize: number) {
   const output = new Uint8Array(totalSize);
@@ -232,6 +237,7 @@ describe('multi-range concurrent disk-streaming downloader', () => {
   describe('supportsMultiRangeDiskDownload device gating', () => {
     const originalWindow = globalThis.window;
     const originalNavigator = globalThis.navigator;
+    const originalWorker = globalThis.Worker;
 
     afterEach(() => {
       Object.defineProperty(globalThis, 'window', {
@@ -244,6 +250,11 @@ describe('multi-range concurrent disk-streaming downloader', () => {
         configurable: true,
         writable: true,
       });
+      Object.defineProperty(globalThis, 'Worker', {
+        value: originalWorker,
+        configurable: true,
+        writable: true,
+      });
     });
 
     function mockBrowserEnv(opts: {
@@ -253,13 +264,21 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       mobileHint?: boolean;
       coarseTouchOnly?: boolean;
       hasSavePicker: boolean;
+      hasOpfs?: boolean;
+      storageEstimate?: { quota: number; usage: number };
       isSecureContext?: boolean;
     }) {
+      Object.defineProperty(globalThis, 'Worker', {
+        configurable: true,
+        writable: true,
+        value: opts.hasOpfs ? class MockWorker {} : undefined,
+      });
       Object.defineProperty(globalThis, 'window', {
         configurable: true,
         writable: true,
         value: {
           isSecureContext: opts.isSecureContext ?? true,
+          location: { origin: 'https://lvtushouji.xyz' },
           showSaveFilePicker: opts.hasSavePicker ? async () => ({}) : undefined,
           matchMedia: (query: string) => ({
             matches:
@@ -276,6 +295,12 @@ describe('multi-range concurrent disk-streaming downloader', () => {
           maxTouchPoints: opts.maxTouchPoints ?? 0,
           userAgentData:
             opts.mobileHint === undefined ? undefined : { mobile: opts.mobileHint },
+          storage: opts.hasOpfs || opts.storageEstimate
+            ? {
+                getDirectory: opts.hasOpfs ? async () => ({}) : undefined,
+                estimate: opts.storageEstimate ? async () => opts.storageEstimate! : undefined,
+              }
+            : undefined,
         },
       });
     }
@@ -482,6 +507,123 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(ipadSafari.isIos).toBe(true);
       expect(ipadSafari.isIosSafari).toBe(true);
       expect(ipadSafari.isMacSafari).toBe(false);
+    });
+
+    it('unlocks OPFS flash streaming up to 1 GB on iPhone/Android and 2 GB on macOS Safari/Firefox with quota guard', async () => {
+      const MB = 1024 * 1024;
+
+      // iPhone Safari with OPFS: 600 MB -> opfs-manual (4 threads), > 1 GB -> null
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 Version/18.6 Mobile/15E148 Safari/604.1',
+        platform: 'iPhone',
+        maxTouchPoints: 5,
+        coarseTouchOnly: true,
+        hasSavePicker: false,
+        hasOpfs: true,
+        storageEstimate: { quota: 500 * MB, usage: 100 * MB },
+      });
+      const iosOpfs = resolveTurboDownloadPlan(600 * MB);
+      expect(iosOpfs?.mode).toBe('opfs-manual');
+      expect(iosOpfs?.usesOpfs).toBe(true);
+      expect(iosOpfs?.concurrency).toBe(4);
+      expect(resolveTurboDownloadPlan(1_200 * MB)).toBeNull();
+      // 400 MB free < 600 * 2.1 MB -> quota guard rejects before downloading
+      await expect(checkOpfsQuota(600 * MB)).rejects.toBeInstanceOf(OpfsQuotaError);
+      await expect(checkOpfsQuota(100 * MB)).resolves.toBeUndefined();
+
+      // Android Chrome with OPFS: 600 MB -> opfs-auto (zero folder picker!), 1.5 GB -> disk picker
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (Linux; Android 15; V2454A) AppleWebKit/537.36 Chrome/158.0.0.0 Mobile Safari/537.36',
+        platform: 'Linux armv8l',
+        maxTouchPoints: 5,
+        coarseTouchOnly: true,
+        hasSavePicker: true,
+        hasOpfs: true,
+      });
+      expect(resolveTurboDownloadPlan(600 * MB)?.mode).toBe('opfs-auto');
+      expect(resolveTurboDownloadPlan(600 * MB)?.requiresSavePicker).toBe(false);
+      expect(resolveTurboDownloadPlan(1_500 * MB)?.mode).toBe('disk');
+
+      // macOS Safari with OPFS: 1.5 GB -> opfs-auto (6 threads), 2.5 GB -> null
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.6 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 0,
+        coarseTouchOnly: false,
+        hasSavePicker: false,
+        hasOpfs: true,
+      });
+      expect(resolveTurboDownloadPlan(1_500 * MB)?.mode).toBe('opfs-auto');
+      expect(resolveTurboDownloadPlan(1_500 * MB)?.concurrency).toBe(6);
+      expect(resolveTurboDownloadPlan(2_500 * MB)).toBeNull();
+    });
+
+    it('auto-races acceleration origins and seamlessly fails over to primary origin when an accel node breaks', async () => {
+      const pickedFast = selectBestDownloadRoute({
+        primaryOrigin: 'https://lvtushouji.xyz',
+        primaryProbe: { origin: 'https://lvtushouji.xyz', ok: true, latencyMs: 220, colo: 'LAX' },
+        accelProbes: [
+          { origin: 'https://dl1.example.xyz', ok: false, latencyMs: null, colo: null, error: 'timeout' },
+          { origin: 'https://dl2.example.xyz', ok: true, latencyMs: 65, colo: 'HKG' },
+        ],
+        edgeChunkCacheEnabled: true,
+      });
+      expect(pickedFast.isAccelerated).toBe(true);
+      expect(pickedFast.activeOrigin).toBe('https://dl2.example.xyz');
+      expect(pickedFast.colo).toBe('HKG');
+      expect(buildDownloadUrlForRoute('/api/gdrive/tickets/t1/download', pickedFast)).toBe(
+        'https://dl2.example.xyz/api/gdrive/tickets/t1/download',
+      );
+
+      // Dead or slower accel origin stays on primary
+      const pickedPrimary = selectBestDownloadRoute({
+        primaryOrigin: 'https://lvtushouji.xyz',
+        primaryProbe: { origin: 'https://lvtushouji.xyz', ok: true, latencyMs: 90, colo: 'SIN' },
+        accelProbes: [
+          { origin: 'https://dl1.example.xyz', ok: false, latencyMs: null, colo: null },
+          { origin: 'https://dl2.example.xyz', ok: true, latencyMs: 110, colo: 'LAX' },
+        ],
+        edgeChunkCacheEnabled: true,
+      });
+      expect(pickedPrimary.isAccelerated).toBe(false);
+      expect(buildDownloadUrlForRoute('/api/gdrive/tickets/t1/download', pickedPrimary)).toBe(
+        '/api/gdrive/tickets/t1/download',
+      );
+
+      // Mid-probe failover: accel origin throws network error -> auto-switches to fallbackUrl
+      const source = makePatternBytes(8192);
+      const mem = createMemoryDiskWriter(source.byteLength);
+      const seenUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        seenUrls.push(urlStr);
+        if (urlStr.startsWith('https://dl-dead.example.xyz')) {
+          throw new TypeError('Failed to fetch');
+        }
+        const range = new Headers(init?.headers).get('range') || '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = source.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+        });
+      };
+
+      const res = await runMultiRangeDownloadToWriter({
+        url: 'https://dl-dead.example.xyz/api/gdrive/tickets/t9/download',
+        fallbackUrl: 'https://lvtushouji.xyz/api/gdrive/tickets/t9/download',
+        writer: mem.writer,
+        concurrency: 2,
+        chunkSizeBytes: 4096,
+        fetchImpl: mockFetch,
+      });
+      expect(res.status).toBe('completed');
+      expect(res.usedFallbackUrl).toBe(true);
+      expect(seenUrls[0]).toContain('dl-dead.example.xyz');
+      expect(seenUrls.some((u) => u.startsWith('https://lvtushouji.xyz/'))).toBe(true);
+      expect(mem.output).toEqual(source);
     });
   });
 });

@@ -27,7 +27,12 @@ import {
   useTurboDownload,
 } from './TurboDownloadPanel';
 import {
-  IOS_MEMORY_TURBO_MAX_BYTES,
+  buildDownloadUrlForRoute,
+  resolveBestDownloadRoute,
+  type ResolvedAccelRoute,
+} from '../../lib/download-accel';
+import {
+  IOS_OPFS_TURBO_MAX_BYTES,
   resolveTurboDownloadPlan,
 } from '../../lib/multi-range-download';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
@@ -140,7 +145,18 @@ export default function VaultPage() {
   );
   const inAppInfo = useMemo(() => detectInAppBrowser(navUa, navOpts), [navUa, navOpts]);
   const appleAdvice = useMemo(() => detectAppleBrowserAdvice(navUa, navOpts), [navUa, navOpts]);
+  const [accelRoute, setAccelRoute] = useState<ResolvedAccelRoute | null>(null);
   const vaultTurbo = useTurboDownload();
+
+  useEffect(() => {
+    let active = true;
+    void resolveBestDownloadRoute().then((route) => {
+      if (active) setAccelRoute(route);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const [vaultMode, setVaultModeState] = useState<VaultMode>(() => parseVaultModeFromSearch(search));
 
@@ -759,7 +775,8 @@ export default function VaultPage() {
                               void vaultTurbo.start({
                                 id: slip.ticketId,
                                 name: slip.fileName,
-                                downloadUrl: slip.downloadUrl,
+                                downloadUrl: buildDownloadUrlForRoute(slip.downloadUrl, accelRoute),
+                                fallbackUrl: slip.downloadUrl,
                                 sizeBytes: slip.fileSize,
                                 mimeType: slip.fileMime,
                               })
@@ -767,7 +784,7 @@ export default function VaultPage() {
                             title={
                               vaultTurboPlan.requiresSavePicker
                                 ? `先弹出保存位置，点「保存」即启动 ${vaultTurboPlan.concurrency} 线程直写加速`
-                                : `${vaultTurboPlan.concurrency} 线程并发加速下载（无需选目录）`
+                                : `${vaultTurboPlan.concurrency} 线程${vaultTurboPlan.usesOpfs ? ' OPFS 闪存沙盒' : ''}加速下载（无需选目录）`
                             }
                             className="pill-cta-primary disabled:opacity-50"
                           >
@@ -780,7 +797,7 @@ export default function VaultPage() {
                           </button>
                         )}
                         <a
-                          href={slip.downloadUrl}
+                          href={buildDownloadUrlForRoute(slip.downloadUrl, accelRoute)}
                           download={slip.fileName}
                           {...magneticHandlers}
                           className={vaultTurboPlan ? 'pill-cta-secondary' : 'pill-cta-primary'}
@@ -824,7 +841,7 @@ export default function VaultPage() {
 
                 {inAppInfo.isIos && (
                   <p className="mt-3 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
-                    苹果 Safari 提示：≤ 150 MB 文件支持「极速下载」（缓冲完点一下 0 秒保存至「文件」或「存相册」）；超大文件请点「下载原件」存入「文件 → 下载项」，或使用 Alook / 夸克 / Mac Chrome 加速下载。
+                    苹果 Safari 提示：≤ 1 GB 文件支持 OPFS 极速下载（低内存 4 线程直写，完成后轻点 1 下瞬间存「文件」或「相册」）；超过 1 GB 请点「下载原件」，或用 Alook / 夸克 / Mac Chrome 加速下载。
                   </p>
                 )}
               </div>
@@ -848,7 +865,7 @@ export default function VaultPage() {
 
             <AppleBrowserRecommendCard
               advice={appleAdvice}
-              hasLargeFiles={slip.fileSize > IOS_MEMORY_TURBO_MAX_BYTES}
+              hasLargeFiles={slip.fileSize > IOS_OPFS_TURBO_MAX_BYTES}
             />
 
             <TurboDownloadStatus

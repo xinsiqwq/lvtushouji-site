@@ -7,8 +7,10 @@ import {
   startAdaptiveTurboDownload,
   triggerBlobDownload,
   type MultiRangeProgress,
+  type TurboDownloadMode,
   type TurboDownloadPlan,
 } from '../../lib/multi-range-download';
+import { sweepStaleOpfsTurboFiles } from '../../lib/opfs-download';
 
 export interface ReadyTurboBlob {
   id: string;
@@ -18,8 +20,10 @@ export interface ReadyTurboBlob {
   mimeType: string;
   totalBytes: number;
   avgSpeedText: string;
-  mode: 'memory-auto' | 'memory-manual';
+  mode: Exclude<TurboDownloadMode, 'disk'>;
   isIos: boolean;
+  usedOpfs: boolean;
+  cleanup?: () => Promise<void>;
 }
 
 export interface ActiveTurboTask {
@@ -86,6 +90,7 @@ export function useTurboDownload() {
 
   const abortRef = useRef<AbortController | null>(null);
   const blobUrlRef = useRef<string | null>(null);
+  const cleanupRef = useRef<(() => Promise<void>) | null>(null);
 
   const revokeActiveBlob = useCallback(() => {
     if (blobUrlRef.current) {
@@ -95,6 +100,11 @@ export function useTurboDownload() {
         /* ignore */
       }
       blobUrlRef.current = null;
+    }
+    if (cleanupRef.current) {
+      const fn = cleanupRef.current;
+      cleanupRef.current = null;
+      void fn().catch(() => {});
     }
     setReadyBlob(null);
   }, []);
@@ -111,6 +121,8 @@ export function useTurboDownload() {
   }, [revokeActiveBlob]);
 
   useEffect(() => {
+    // Lazily clean up any orphaned OPFS temp files left over from previously closed tabs
+    void sweepStaleOpfsTurboFiles();
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
@@ -122,6 +134,11 @@ export function useTurboDownload() {
         }
         blobUrlRef.current = null;
       }
+      if (cleanupRef.current) {
+        const fn = cleanupRef.current;
+        cleanupRef.current = null;
+        void fn().catch(() => {});
+      }
     };
   }, []);
 
@@ -130,6 +147,7 @@ export function useTurboDownload() {
       id: string;
       name: string;
       downloadUrl: string;
+      fallbackUrl?: string;
       sizeBytes: number;
       mimeType?: string;
     }) => {
@@ -153,6 +171,7 @@ export function useTurboDownload() {
       try {
         const result = await startAdaptiveTurboDownload({
           url: opts.downloadUrl,
+          fallbackUrl: opts.fallbackUrl,
           filename: opts.name,
           sizeBytes: opts.sizeBytes,
           signal: controller.signal,
@@ -173,6 +192,9 @@ export function useTurboDownload() {
           } else if (result.blob) {
             const url = URL.createObjectURL(result.blob);
             blobUrlRef.current = url;
+            cleanupRef.current = result.cleanup ?? null;
+            const isManual = result.mode === 'memory-manual' || result.mode === 'opfs-manual';
+            const usedOpfs = result.mode === 'opfs-auto' || result.mode === 'opfs-manual';
             const nextReady: ReadyTurboBlob = {
               id: opts.id,
               name: opts.name,
@@ -183,10 +205,12 @@ export function useTurboDownload() {
               avgSpeedText,
               mode: result.mode,
               isIos: plan.isIos,
+              usedOpfs,
+              cleanup: result.cleanup,
             };
             setReadyBlob(nextReady);
 
-            if (result.mode === 'memory-auto') {
+            if (!isManual) {
               triggerBlobDownload(url, opts.name);
             }
           }
@@ -286,7 +310,7 @@ export function TurboDownloadStatus({
             <div className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
               <Zap className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
               <span className="truncate">
-                {task.plan.concurrency} 线程并发极速下载：{task.name}
+                {task.plan.concurrency} 线程{task.plan.usesOpfs ? ' OPFS 沙盒直写' : '并发极速下载'}：{task.name}
               </span>
             </div>
             <button
@@ -325,7 +349,9 @@ export function TurboDownloadStatus({
           </div>
           {(task.plan.isAndroid || task.plan.isIos) && (
             <p className="mt-1.5 mb-0 text-[11px] text-ink-muted">
-              手机端并发加速期间请保持浏览器在前台亮屏，完成后即可立即落盘保存。
+              {task.plan.usesOpfs
+                ? '正在通过 OPFS 闪存沙盒低内存直写，请保持浏览器前台亮屏，完成后即可瞬间保存并自动释放空间。'
+                : '手机端并发加速期间请保持浏览器在前台亮屏，完成后即可立即落盘保存。'}
             </p>
           )}
         </div>
@@ -342,16 +368,17 @@ export function TurboDownloadStatus({
               <div className="flex items-center gap-1.5 font-medium text-ink">
                 <Check className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
                 <span className="break-all">
-                  {readyBlob.mode === 'memory-manual'
-                    ? `已极速缓冲完成：${readyBlob.name}`
+                  {readyBlob.mode === 'memory-manual' || readyBlob.mode === 'opfs-manual'
+                    ? `已极速缓存完成：${readyBlob.name}`
                     : `已极速拉取并触发保存：${readyBlob.name}`}
                 </span>
               </div>
               <p className="mt-1 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
-                体积 {formatBytes(readyBlob.totalBytes)} · 平均速度 {readyBlob.avgSpeedText}。
-                {readyBlob.mode === 'memory-manual'
-                  ? ' 数据已在本地就绪，轻点下方按钮即可 0 秒保存（不重复消耗流量）。'
-                  : ' 若系统未自动开始保存，请点下方「立即保存」瞬间落盘；确认保存后可点右上角 × 释放缓存。'}
+                体积 {formatBytes(readyBlob.totalBytes)} · 平均速度 {readyBlob.avgSpeedText}
+                {readyBlob.usedOpfs ? ' · OPFS 闪存直写' : ''}。
+                {readyBlob.mode === 'memory-manual' || readyBlob.mode === 'opfs-manual'
+                  ? ' 数据已在本地闪存就绪，轻点下方按钮即可瞬间保存（保存完成后可点「释放缓存」清空临时空间）。'
+                  : ' 若系统未自动开始保存，请点下方「立即保存」瞬间落盘；确认保存后可点右上角 × 清空临时缓存。'}
               </p>
             </div>
             <button
@@ -487,8 +514,8 @@ export function AppleBrowserRecommendCard({
           {advice.isMacSafari ? (
             <>
               <strong className="text-ink">苹果 Mac 推荐浏览器：</strong>
-              当前 Safari 仅支持 ≤ 200 MB 极速下载；如需对超大视频开启
-              <strong className="text-ink">无上限 6 线程磁盘直写加速</strong>，推荐改用{' '}
+              当前 Safari 已支持 ≤ 2 GB OPFS 6 线程极速下载；如需对更大文件开启
+              <strong className="text-ink">无上限零拷贝磁盘直写</strong>，推荐改用{' '}
               <strong className="text-ink">Chrome</strong> 或{' '}
               <strong className="text-ink">Edge</strong> 打开本页。
             </>
@@ -497,13 +524,13 @@ export function AppleBrowserRecommendCard({
               <strong className="text-ink">苹果设备推荐浏览器：</strong>
               当前为 {advice.browserLabel}，优先推荐使用系统自带{' '}
               <strong className="text-ink">Safari</strong>{' '}
-              打开（支持 ≤ 150 MB 极速缓冲后一键存入「文件 / 相册」）；下载超大视频需后台多线程加速时，推荐复制直链到{' '}
+              打开（支持 ≤ 1 GB OPFS 闪存极速下载并一键存入「文件 / 相册」）；下载超大视频需后台多线程加速时，推荐复制直链到{' '}
               <strong className="text-ink">Alook / 夸克 / Documents</strong>。
             </>
           ) : (
             <>
-              <strong className="text-ink">苹果大文件加速建议：</strong>
-              超过 150 MB 的视频受 iPhone Safari 内存限制仅支持单线程下载；如需多线程后台满速下载，建议复制「直链」到{' '}
+              <strong className="text-ink">苹果超大文件加速建议：</strong>
+              超过 1 GB 的视频受 iPhone Safari 后台挂起与导出限制建议走原生下载；如需多线程锁屏后台满速，建议复制「直链」到{' '}
               <strong className="text-ink">Alook / 夸克 / Documents</strong>，或在 Mac 电脑使用{' '}
               <strong className="text-ink">Chrome / Edge</strong> 打开。
             </>

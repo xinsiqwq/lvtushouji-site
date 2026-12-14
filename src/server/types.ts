@@ -25,6 +25,7 @@ export type AppBindings = Env & {
   GDRIVE_PRIVATE_KEY?: string;
   GDRIVE_ROOT_FOLDER_ID?: string;
   GDRIVE_EXTRA_ROOTS?: string;
+  DOWNLOAD_ACCEL_ORIGINS?: string;
 };
 
 export type CloudContext = {

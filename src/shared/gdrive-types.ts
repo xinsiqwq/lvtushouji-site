@@ -13,6 +13,20 @@ export interface GDriveRootSpec {
   label: string;
 }
 
+export interface DownloadAccelConfig {
+  enabled: boolean;
+  origins: string[];
+  note: string;
+  edgeChunkCacheEnabled: boolean;
+  updatedAt: string | null;
+}
+
+export interface PublicDownloadAccelConfig {
+  enabled: boolean;
+  origins: string[];
+  edgeChunkCacheEnabled: boolean;
+}
+
 export interface GDriveAdminStatus {
   configured: boolean;
   rootFolderConfigured: boolean;

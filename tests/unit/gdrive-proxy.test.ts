@@ -1,14 +1,20 @@
-import { env } from 'cloudflare:test';
+import { env, SELF } from 'cloudflare:test';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ApiError } from '../../src/shared/errors';
 import type {
+  DownloadAccelConfig,
   GDriveAdminStatus,
   GDriveBrowseResponse,
   GDriveRedeemResult,
   GDriveShareCreateResponse,
+  PublicDownloadAccelConfig,
 } from '../../src/shared/gdrive-types';
 import { ensureSchema } from '../../src/server/db/schema';
+import {
+  isTrustedDownloadCorsOrigin,
+  normalizeAccelOrigin,
+} from '../../src/server/lib/download-accel';
 import {
   clearGDriveTokenCacheForTests,
   GDRIVE_FOLDER_MIME,
@@ -878,5 +884,208 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
       body: JSON.stringify({ driveFileId: OUTSIDE_BOTH_ID, passcode: 'BAD999' }),
     });
     expect(outsideShare.status).toBe(403);
+  });
+
+  it('caches bounded Range chunks in Cloudflare edge cache (0 upstream hits on repeat), respects instant revoke, and manages accel config + strict CORS', async () => {
+    const { privateKeyPem } = await generateTestRsaKeyPair();
+    let mediaUpstreamHits = 0;
+
+    setGDriveFetchForTests(async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.hostname === 'oauth2.googleapis.com') {
+        return Response.json({ access_token: 'mock-cache-token', expires_in: 3600 });
+      }
+      const idMatch = url.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/);
+      if (idMatch) {
+        const id = decodeURIComponent(idMatch[1]!);
+        if (id === ROOT_FOLDER_ID) {
+          return Response.json({
+            id: ROOT_FOLDER_ID,
+            name: 'Root',
+            mimeType: GDRIVE_FOLDER_MIME,
+            parents: [],
+            trashed: false,
+          });
+        }
+        if (id === VIDEO_IN_SUB_ID) {
+          if (url.searchParams.get('alt') === 'media') {
+            mediaUpstreamHits += 1;
+            const range = new Headers(init?.headers).get('range') || '';
+            const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+            if (m) {
+              const start = Number(m[1]);
+              const end = Number(m[2]);
+              const slice = BINARY_CONTENT.slice(start, end + 1);
+              return new Response(slice, {
+                status: 206,
+                headers: {
+                  'content-type': 'video/mp4',
+                  'content-length': String(slice.byteLength),
+                  'content-range': `bytes ${start}-${end}/${BINARY_CONTENT.byteLength}`,
+                },
+              });
+            }
+            return new Response(BINARY_CONTENT, { status: 200 });
+          }
+          return Response.json({
+            id: VIDEO_IN_SUB_ID,
+            name: '缓存测试视频.mp4',
+            mimeType: 'video/mp4',
+            size: String(BINARY_CONTENT.byteLength),
+            modifiedTime: '2026-12-14T18:00:00.000Z',
+            parents: [ROOT_FOLDER_ID],
+            trashed: false,
+          });
+        }
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const client = createTestApp({
+      GDRIVE_SERVICE_ACCOUNT_JSON: JSON.stringify({
+        client_email: SA_EMAIL,
+        private_key: privateKeyPem,
+      }),
+      GDRIVE_ROOT_FOLDER_ID: ROOT_FOLDER_ID,
+    });
+    const admin = await setupAdmin(client);
+
+    // 1. Validate origin sanitizer & strict CORS origin helper
+    expect(normalizeAccelOrigin('dl.example.xyz')).toBe('https://dl.example.xyz');
+    expect(normalizeAccelOrigin('https://DL.Example.XYZ/')).toBe('https://dl.example.xyz');
+    expect(normalizeAccelOrigin('http://dl.example.xyz')).toBeNull();
+    expect(normalizeAccelOrigin('https://1.2.3.4')).toBeNull();
+    expect(normalizeAccelOrigin('https://dl.example.xyz/path')).toBeNull();
+
+    expect(
+      isTrustedDownloadCorsOrigin('https://lvtushouji.xyz', 'https://dl.other.xyz/api/gdrive/accel-ping', {
+        CF_ZONE_NAME: 'lvtushouji.xyz',
+      }),
+    ).toBe('https://lvtushouji.xyz');
+    expect(
+      isTrustedDownloadCorsOrigin('https://evil.example', 'https://dl.other.xyz/api/gdrive/accel-ping', {
+        CF_ZONE_NAME: 'lvtushouji.xyz',
+      }),
+    ).toBeNull();
+
+    // 2. Admin accel config CRUD + validation + public read
+    const badSave = await client.fetch(`${ORIGIN}/api/gdrive/admin/accel`, {
+      method: 'PUT',
+      headers: {
+        origin: ORIGIN,
+        cookie: admin.cookies,
+        'x-travel-csrf': admin.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ enabled: true, origins: ['http://192.168.1.1'] }),
+    });
+    expect(badSave.status).toBe(400);
+
+    const goodSave = await client.fetch(`${ORIGIN}/api/gdrive/admin/accel`, {
+      method: 'PUT',
+      headers: {
+        origin: ORIGIN,
+        cookie: admin.cookies,
+        'x-travel-csrf': admin.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        enabled: true,
+        origins: ['https://dl1.fast-cf.xyz', 'dl2.fast-cf.xyz'],
+        note: 'CF SaaS 三网优选',
+        edgeChunkCacheEnabled: true,
+      }),
+    });
+    expect(goodSave.status).toBe(200);
+    const savedJson = (await goodSave.json()) as { config: DownloadAccelConfig };
+    expect(savedJson.config.enabled).toBe(true);
+    expect(savedJson.config.origins).toEqual(['https://dl1.fast-cf.xyz', 'https://dl2.fast-cf.xyz']);
+
+    const pubCfg = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/accel-config`)
+    ).json()) as PublicDownloadAccelConfig;
+    expect(pubCfg).toEqual({
+      enabled: true,
+      origins: ['https://dl1.fast-cf.xyz', 'https://dl2.fast-cf.xyz'],
+      edgeChunkCacheEnabled: true,
+    });
+
+    // 3. Edge ping & CORS preflight on main Worker (SELF)
+    const pingRes = await SELF.fetch(`${ORIGIN}/api/gdrive/accel-ping`, {
+      headers: { origin: ORIGIN },
+    });
+    expect(pingRes.status).toBe(200);
+    expect(pingRes.headers.get('access-control-allow-origin')).toBe(ORIGIN);
+    expect(((await pingRes.json()) as { ok: boolean }).ok).toBe(true);
+
+    const evilPing = await SELF.fetch(`${ORIGIN}/api/gdrive/accel-ping`, {
+      headers: { origin: 'https://evil.example' },
+    });
+    expect(evilPing.status).toBe(200);
+    expect(evilPing.headers.get('access-control-allow-origin')).toBeNull();
+
+    // 4. Edge Range chunk cache: 1st request MISSes & populates cache; 2nd request HITs without upstream fetch!
+    const shareRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: admin.cookies,
+        'x-travel-csrf': admin.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ driveFileId: VIDEO_IN_SUB_ID, passcode: 'CCH123' }),
+    });
+    expect(shareRes.status).toBe(201);
+    const createdShare = (await shareRes.json()) as GDriveShareCreateResponse;
+    const slip = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: 'CCH123' }),
+      })
+    ).json()) as GDriveRedeemResult;
+
+    const firstChunk = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${slip.ticketId}/download`,
+      { headers: { range: 'bytes=0-9' } },
+    );
+    expect(firstChunk.status).toBe(206);
+    expect(await firstChunk.text()).toBe('HELLO-GOOG');
+    expect(firstChunk.headers.get('content-type')).toBe('application/octet-stream');
+    expect(firstChunk.headers.get('x-edge-chunk-cache')).toBe('MISS');
+    expect(mediaUpstreamHits).toBe(1);
+
+    // Allow background cache.put to flush in test environment
+    await new Promise((r) => setTimeout(r, 25));
+
+    const secondChunk = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${slip.ticketId}/download`,
+      { headers: { range: 'bytes=0-9' } },
+    );
+    expect(secondChunk.status).toBe(206);
+    expect(await secondChunk.text()).toBe('HELLO-GOOG');
+    expect(secondChunk.headers.get('content-type')).toBe('application/octet-stream');
+    expect(secondChunk.headers.get('content-range')).toBe(`bytes 0-9/${BINARY_CONTENT.byteLength}`);
+    expect(secondChunk.headers.get('x-edge-chunk-cache')).toBe('HIT');
+    expect(mediaUpstreamHits).toBe(1); // Zero second upstream fetch!
+
+    // Revoking the share MUST block access even though the chunk is hot in edge cache!
+    const revokeRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/admin/shares/${createdShare.share.id}/revoke`,
+      {
+        method: 'POST',
+        headers: {
+          origin: ORIGIN,
+          cookie: admin.cookies,
+          'x-travel-csrf': admin.csrfToken,
+        },
+      },
+    );
+    expect(revokeRes.status).toBe(200);
+    const afterRevoke = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${slip.ticketId}/download`,
+      { headers: { range: 'bytes=0-9' } },
+    );
+    expect(afterRevoke.status).toBe(404);
   });
 });

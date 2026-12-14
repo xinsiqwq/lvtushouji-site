@@ -180,7 +180,7 @@ export function InAppBrowserGate({ info, passcode = '', mode }: Props) {
 
         <p className="mt-3.5 mb-0 text-center text-[11.5px] leading-relaxed text-ink-muted">
           {info.isIos
-            ? '苹果设备推荐：优先选系统 Safari（支持 ≤ 150 MB 极速缓冲保存与一键存相册）；下载超大视频需后台多线程时，可复制链接在 Alook / 夸克 / Documents 打开。'
+            ? '苹果设备推荐：优先选系统 Safari（支持 ≤ 1 GB OPFS 闪存极速下载与一键存相册）；下载超大视频需后台多线程时，可复制链接在 Alook / 夸克 / Documents 打开。'
             : '支持浏览器：Chrome · Edge · Firefox · Safari · 手机系统自带浏览器'}
         </p>
       </div>

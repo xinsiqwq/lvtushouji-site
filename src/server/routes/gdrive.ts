@@ -13,6 +13,12 @@ import {
 } from '../../shared/gdrive-types';
 import { object, passcode, text } from '../../shared/validators';
 import {
+  clearDownloadAccelCacheForTests,
+  getDownloadAccelConfig,
+  saveDownloadAccelConfig,
+  toPublicDownloadAccelConfig,
+} from '../lib/download-accel';
+import {
   assertValidDriveId,
   GDRIVE_FOLDER_MIME,
   getWorkspaceExportSpecs,
@@ -262,6 +268,51 @@ const ticketHotCache = new Map<
 
 export function clearGDriveRouteCachesForTests(): void {
   ticketHotCache.clear();
+  clearDownloadAccelCacheForTests();
+}
+
+const MAX_EDGE_CACHEABLE_CHUNK_BYTES = 8 * 1024 * 1024;
+const EDGE_CHUNK_CACHE_TTL_SECONDS = 3600;
+
+function parseCacheableFixedByteRange(
+  rangeHeader: string | null,
+): { start: number; end: number; length: number } | null {
+  if (!rangeHeader) return null;
+  const match = /^bytes=(\d+)-(\d+)$/i.exec(rangeHeader.trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+    return null;
+  }
+  const length = end - start + 1;
+  if (length <= 0 || length > MAX_EDGE_CACHEABLE_CHUNK_BYTES) return null;
+  return { start, end, length };
+}
+
+function getEdgeDefaultCache(): Cache | null {
+  try {
+    const cacheStorage = globalThis.caches as (CacheStorage & { default?: Cache }) | undefined;
+    return cacheStorage?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function scheduleBackground(
+  c: { executionCtx: { waitUntil(promise: Promise<unknown>): void } },
+  promise: Promise<unknown>,
+): void {
+  const safe = promise.catch(() => {});
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      c.executionCtx.waitUntil(safe);
+      return;
+    }
+  } catch {
+    /* Unit tests calling app.fetch directly without ExecutionContext */
+  }
+  void safe;
 }
 
 function evictTicketCacheForShare(shareId: string): void {
@@ -355,6 +406,47 @@ gdriveRoutes.get('/admin/status', async (c) => {
     roots: creds ? creds.rootFolders : [],
   };
   return c.json(status);
+});
+
+gdriveRoutes.get('/admin/accel', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const costEnv = c.get('costEnv');
+  const config = await getDownloadAccelConfig(costEnv.DB, costEnv);
+  return c.json({ config });
+});
+
+gdriveRoutes.put('/admin/accel', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const costEnv = c.get('costEnv');
+  const body = object(await readBoundedJson(c.req.raw, 4096));
+
+  const enabled = typeof body.enabled === 'boolean' ? body.enabled : false;
+  const edgeChunkCacheEnabled =
+    typeof body.edgeChunkCacheEnabled === 'boolean' ? body.edgeChunkCacheEnabled : true;
+  const note = typeof body.note === 'string' ? body.note.slice(0, 200) : '';
+  const origins = Array.isArray(body.origins)
+    ? body.origins.filter((v): v is string => typeof v === 'string')
+    : [];
+
+  try {
+    const saved = await saveDownloadAccelConfig(costEnv.DB, {
+      enabled,
+      origins,
+      note,
+      edgeChunkCacheEnabled,
+    });
+    noteSecurityEvent(ctx, 'policy', `download_accel_updated:${saved.enabled ? saved.origins.join(',') : 'off'}`);
+    return c.json({ config: saved });
+  } catch (err) {
+    throw new ApiError(err instanceof Error ? err.message : '加速配置参数无效', 400);
+  }
+});
+
+gdriveRoutes.get('/accel-config', async (c) => {
+  const costEnv = c.get('costEnv');
+  const config = await getDownloadAccelConfig(costEnv.DB, costEnv);
+  return c.json(toPublicDownloadAccelConfig(config));
 });
 
 gdriveRoutes.get('/admin/browse', async (c) => {
@@ -995,12 +1087,6 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
   const exportFormat = c.req.query('export')?.trim() || null;
   const rangeHeader = c.req.header('range') ?? null;
 
-  const streamed = await openGDriveDownloadStream(creds, fileMeta, {
-    rangeHeader,
-    exportFormat,
-    method: c.req.method === 'HEAD' ? 'HEAD' : 'GET',
-  });
-
   const buildAsciiFallbackName = (name: string): string => {
     const dot = name.lastIndexOf('.');
     const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot).replace(/[^A-Za-z0-9.]/g, '').slice(0, 12) : '';
@@ -1010,53 +1096,152 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
       .slice(0, 80);
     return `${base || 'download'}${ext}`;
   };
-  const asciiFallback = buildAsciiFallbackName(streamed.downloadFilename);
-  const encodedUtf8 = encodeURIComponent(streamed.downloadFilename).replace(
-    /[!'()*]/g,
-    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
 
-  // Explicit `?inline=1` serves only strictly allowlisted video/audio/raster-image types inline
-  // so visitors in WeChat / QQ in-app browsers can stream videos via `<video>` with HTTP Range.
-  // Default downloads force `application/octet-stream` for media so iOS Safari / WKWebView never
-  // hijacks downloads into a black inline player (especially when MP4 moov atom is at EOF).
+  const buildDownloadHeaders = (params: {
+    filename: string;
+    upstreamContentType: string;
+    isWorkspaceExport: boolean;
+    wantsInline: boolean;
+    acceptRanges: boolean;
+    contentLength: string | null;
+    contentRange: string | null;
+    edgeCacheStatus?: 'HIT' | 'MISS' | 'BYPASS';
+  }): Headers => {
+    const asciiFallback = buildAsciiFallbackName(params.filename);
+    const encodedUtf8 = encodeURIComponent(params.filename).replace(
+      /[!'()*]/g,
+      (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    const inlineSafeMime =
+      params.wantsInline && !params.isWorkspaceExport
+        ? resolveInlineSafeMediaMime(params.upstreamContentType, params.filename)
+        : null;
+    const lowerContentType = params.upstreamContentType.toLowerCase();
+    const responseContentType = inlineSafeMime
+      ? inlineSafeMime
+      : !params.isWorkspaceExport &&
+          (lowerContentType.startsWith('video/') || lowerContentType.startsWith('audio/'))
+        ? 'application/octet-stream'
+        : params.upstreamContentType;
+    const dispositionKind = inlineSafeMime ? 'inline' : 'attachment';
+    const headers = new Headers({
+      'Content-Type': responseContentType,
+      'Content-Disposition': `${dispositionKind}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': inlineSafeMime
+        ? "sandbox; default-src 'none'"
+        : "sandbox allow-downloads; default-src 'none'",
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': inlineSafeMime ? 'private, max-age=300' : 'private, no-store',
+    });
+    if (params.acceptRanges) {
+      headers.set('Accept-Ranges', 'bytes');
+    }
+    if (params.contentLength) {
+      headers.set('Content-Length', params.contentLength);
+    }
+    if (params.contentRange) {
+      headers.set('Content-Range', params.contentRange);
+    }
+    if (params.edgeCacheStatus) {
+      headers.set('X-Edge-Chunk-Cache', params.edgeCacheStatus);
+    }
+    return headers;
+  };
+
   const isWorkspaceExport = isGoogleWorkspaceDoc(fileMeta.mimeType);
   const wantsInline = c.req.query('inline') === '1';
-  const inlineSafeMime =
-    wantsInline && !isWorkspaceExport
-      ? resolveInlineSafeMediaMime(streamed.contentType, streamed.downloadFilename)
+  const cacheableRange =
+    c.req.method === 'GET' && !wantsInline && !isWorkspaceExport
+      ? parseCacheableFixedByteRange(rangeHeader)
+      : null;
+  const accelCfg = cacheableRange ? await getDownloadAccelConfig(costEnv.DB, costEnv) : null;
+  const edgeCache =
+    cacheableRange && accelCfg?.edgeChunkCacheEnabled ? getEdgeDefaultCache() : null;
+  const cacheVersionToken = fileMeta.modifiedTime || String(fileMeta.sizeBytes || 0);
+  const edgeCacheReq =
+    edgeCache && cacheableRange
+      ? new Request(
+          `https://gdrive-chunk-cache.internal/v1/${encodeURIComponent(fileMeta.id)}/${encodeURIComponent(cacheVersionToken)}/${cacheableRange.start}-${cacheableRange.end}`,
+          { method: 'GET' },
+        )
       : null;
 
-  const lowerContentType = streamed.contentType.toLowerCase();
-  const responseContentType = inlineSafeMime
-    ? inlineSafeMime
-    : !isWorkspaceExport &&
-        (lowerContentType.startsWith('video/') || lowerContentType.startsWith('audio/'))
-      ? 'application/octet-stream'
-      : streamed.contentType;
+  // Serve verified Range chunks directly from Cloudflare edge cache on HIT (0 Google Drive API calls)
+  if (edgeCache && edgeCacheReq) {
+    try {
+      const hit = await edgeCache.match(edgeCacheReq);
+      if (hit) {
+        const origRange = hit.headers.get('x-orig-content-range');
+        const origType = hit.headers.get('x-orig-content-type') || fileMeta.mimeType || 'application/octet-stream';
+        const origLen = hit.headers.get('content-length');
+        if (origRange) {
+          const hitHeaders = buildDownloadHeaders({
+            filename: fileMeta.name,
+            upstreamContentType: origType,
+            isWorkspaceExport: false,
+            wantsInline: false,
+            acceptRanges: true,
+            contentLength: origLen,
+            contentRange: origRange,
+            edgeCacheStatus: 'HIT',
+          });
+          return new Response(hit.body, { status: 206, headers: hitHeaders });
+        }
+      }
+    } catch {
+      /* Edge cache lookup error falls back transparently to Google Drive upstream */
+    }
+  }
 
-  const dispositionKind = inlineSafeMime ? 'inline' : 'attachment';
-  const headers = new Headers({
-    'Content-Type': responseContentType,
-    'Content-Disposition': `${dispositionKind}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
-    'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': inlineSafeMime
-      ? "sandbox; default-src 'none'"
-      : "sandbox allow-downloads; default-src 'none'",
-    'Referrer-Policy': 'no-referrer',
-    'Cache-Control': inlineSafeMime ? 'private, max-age=300' : 'private, no-store',
+  const streamed = await openGDriveDownloadStream(creds, fileMeta, {
+    rangeHeader,
+    exportFormat,
+    method: c.req.method === 'HEAD' ? 'HEAD' : 'GET',
   });
-  if (streamed.acceptRanges) {
-    headers.set('Accept-Ranges', 'bytes');
-  }
-  if (streamed.contentLength) {
-    headers.set('Content-Length', streamed.contentLength);
-  }
-  if (streamed.contentRange) {
-    headers.set('Content-Range', streamed.contentRange);
+
+  let responseBody: ReadableStream<Uint8Array> | null = c.req.method === 'HEAD' ? null : streamed.body;
+  let edgeCacheStatus: 'HIT' | 'MISS' | 'BYPASS' | undefined = edgeCache ? 'MISS' : undefined;
+
+  // Store bounded 206 Range chunks as status 200 in Cloudflare Cache API (CF rejects status 206 in cache.put)
+  if (
+    edgeCache &&
+    edgeCacheReq &&
+    cacheableRange &&
+    streamed.status === 206 &&
+    streamed.body &&
+    streamed.contentRange &&
+    c.req.method === 'GET'
+  ) {
+    const [clientStream, cacheStream] = streamed.body.tee();
+    responseBody = clientStream;
+    const cacheHeaders = new Headers({
+      'Content-Type': 'application/octet-stream',
+      'Cache-Control': `public, max-age=${EDGE_CHUNK_CACHE_TTL_SECONDS}`,
+      'X-Orig-Content-Range': streamed.contentRange,
+      'X-Orig-Content-Type': streamed.contentType || fileMeta.mimeType || 'application/octet-stream',
+    });
+    if (streamed.contentLength) {
+      cacheHeaders.set('Content-Length', streamed.contentLength);
+    }
+    const cacheResp = new Response(cacheStream, { status: 200, headers: cacheHeaders });
+    scheduleBackground(c, edgeCache.put(edgeCacheReq, cacheResp));
+  } else if (!edgeCache && rangeHeader) {
+    edgeCacheStatus = 'BYPASS';
   }
 
-  return new Response(c.req.method === 'HEAD' ? null : streamed.body, {
+  const headers = buildDownloadHeaders({
+    filename: streamed.downloadFilename,
+    upstreamContentType: streamed.contentType,
+    isWorkspaceExport,
+    wantsInline,
+    acceptRanges: streamed.acceptRanges,
+    contentLength: streamed.contentLength,
+    contentRange: streamed.contentRange,
+    edgeCacheStatus,
+  });
+
+  return new Response(responseBody, {
     status: streamed.status,
     headers,
   });
