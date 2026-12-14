@@ -1,0 +1,529 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Compass, Copy, Download, Share2, X, Zap } from 'lucide-react';
+import type { AppleBrowserAdvice } from '../../../shared/in-app-browser';
+import {
+  resolveTurboDownloadPlan,
+  sanitizePickerFilename,
+  startAdaptiveTurboDownload,
+  triggerBlobDownload,
+  type MultiRangeProgress,
+  type TurboDownloadPlan,
+} from '../../lib/multi-range-download';
+
+export interface ReadyTurboBlob {
+  id: string;
+  name: string;
+  url: string;
+  blob: Blob;
+  mimeType: string;
+  totalBytes: number;
+  avgSpeedText: string;
+  mode: 'memory-auto' | 'memory-manual';
+  isIos: boolean;
+}
+
+export interface ActiveTurboTask {
+  id: string;
+  name: string;
+  plan: TurboDownloadPlan;
+  progress: MultiRangeProgress | null;
+}
+
+export interface TurboNotice {
+  tone: 'ok' | 'err';
+  text: string;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function guessShareMime(filename: string, rawMime?: string): string {
+  const base = (rawMime || '').split(';')[0]!.trim().toLowerCase();
+  if (base && base !== 'application/octet-stream') return base;
+  const dot = filename.lastIndexOf('.');
+  const ext = dot > 0 ? filename.slice(dot).toLowerCase() : '';
+  const map: Record<string, string> = {
+    '.mp4': 'video/mp4',
+    '.m4v': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.webm': 'video/webm',
+    '.mp3': 'audio/mpeg',
+    '.m4a': 'audio/mp4',
+    '.wav': 'audio/wav',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.pdf': 'application/pdf',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function canShareLocalFile(blob: Blob, filename: string, mimeType: string): boolean {
+  if (typeof navigator === 'undefined' || typeof File === 'undefined') return false;
+  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+    return false;
+  }
+  try {
+    const file = new File([blob], sanitizePickerFilename(filename), {
+      type: guessShareMime(filename, mimeType),
+    });
+    return navigator.canShare({ files: [file] });
+  } catch {
+    return false;
+  }
+}
+
+export function useTurboDownload() {
+  const [task, setTask] = useState<ActiveTurboTask | null>(null);
+  const [readyBlob, setReadyBlob] = useState<ReadyTurboBlob | null>(null);
+  const [notice, setNotice] = useState<TurboNotice | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+
+  const revokeActiveBlob = useCallback(() => {
+    if (blobUrlRef.current) {
+      try {
+        URL.revokeObjectURL(blobUrlRef.current);
+      } catch {
+        /* ignore */
+      }
+      blobUrlRef.current = null;
+    }
+    setReadyBlob(null);
+  }, []);
+
+  const cancel = useCallback(() => {
+    abortRef.current?.abort();
+  }, []);
+
+  const reset = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    revokeActiveBlob();
+    setNotice(null);
+  }, [revokeActiveBlob]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (blobUrlRef.current) {
+        try {
+          URL.revokeObjectURL(blobUrlRef.current);
+        } catch {
+          /* ignore */
+        }
+        blobUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  const start = useCallback(
+    async (opts: {
+      id: string;
+      name: string;
+      downloadUrl: string;
+      sizeBytes: number;
+      mimeType?: string;
+    }) => {
+      if (abortRef.current) return;
+      const plan = resolveTurboDownloadPlan(opts.sizeBytes);
+      if (!plan) {
+        setNotice({
+          tone: 'err',
+          text: '当前浏览器或文件体积暂不支持极速下载，请改点普通「下载」或复制直链。',
+        });
+        return;
+      }
+
+      revokeActiveBlob();
+      setNotice(null);
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setTask({ id: opts.id, name: opts.name, plan, progress: null });
+
+      try {
+        const result = await startAdaptiveTurboDownload({
+          url: opts.downloadUrl,
+          filename: opts.name,
+          sizeBytes: opts.sizeBytes,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            setTask((prev) => (prev && prev.id === opts.id ? { ...prev, progress } : prev));
+          },
+        });
+
+        if (result.status === 'completed') {
+          const avgSec = Math.max(0.2, result.elapsedMs / 1000);
+          const avgSpeedText = `${formatBytes(Math.round(result.totalBytes / avgSec))}/s`;
+
+          if (result.mode === 'disk') {
+            setNotice({
+              tone: 'ok',
+              text: `已极速保存至本地：${opts.name}（平均 ${avgSpeedText}）`,
+            });
+          } else if (result.blob) {
+            const url = URL.createObjectURL(result.blob);
+            blobUrlRef.current = url;
+            const nextReady: ReadyTurboBlob = {
+              id: opts.id,
+              name: opts.name,
+              url,
+              blob: result.blob,
+              mimeType: opts.mimeType || '',
+              totalBytes: result.totalBytes,
+              avgSpeedText,
+              mode: result.mode,
+              isIos: plan.isIos,
+            };
+            setReadyBlob(nextReady);
+
+            if (result.mode === 'memory-auto') {
+              triggerBlobDownload(url, opts.name);
+            }
+          }
+        }
+      } catch (err) {
+        setNotice({
+          tone: 'err',
+          text:
+            err instanceof Error
+              ? `${err.message}（可改点普通「下载」或复制直链）`
+              : '多线程极速下载失败，请改用普通「下载」按钮',
+        });
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        setTask(null);
+      }
+    },
+    [revokeActiveBlob],
+  );
+
+  return {
+    task,
+    readyBlob,
+    notice,
+    start,
+    cancel,
+    reset,
+    clearReadyBlob: revokeActiveBlob,
+    clearNotice: () => setNotice(null),
+  };
+}
+
+export function TurboDownloadStatus({
+  task,
+  readyBlob,
+  notice,
+  onCancel,
+  onClearReadyBlob,
+  onClearNotice,
+}: {
+  task: ActiveTurboTask | null;
+  readyBlob: ReadyTurboBlob | null;
+  notice: TurboNotice | null;
+  onCancel: () => void;
+  onClearReadyBlob: () => void;
+  onClearNotice: () => void;
+}) {
+  const [shareHint, setShareHint] = useState('');
+  const statusContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setShareHint('');
+  }, [readyBlob?.id, readyBlob?.url]);
+
+  useEffect(() => {
+    if (!task && !readyBlob) return;
+    statusContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [task?.id, readyBlob?.id, readyBlob?.url]);
+
+  const handleNativeShare = async () => {
+    if (!readyBlob || typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
+      return;
+    }
+    try {
+      const file = new File([readyBlob.blob], sanitizePickerFilename(readyBlob.name), {
+        type: guessShareMime(readyBlob.name, readyBlob.mimeType),
+      });
+      await navigator.share({ files: [file], title: readyBlob.name });
+      setShareHint('已调起系统分享菜单');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setShareHint('请改点左侧「瞬间保存」按钮存入本地文件');
+    }
+  };
+
+  const showIosShare = useMemo(
+    () =>
+      Boolean(
+        readyBlob?.isIos && canShareLocalFile(readyBlob.blob, readyBlob.name, readyBlob.mimeType),
+      ),
+    [readyBlob],
+  );
+
+  if (!task && !readyBlob && !notice) return null;
+
+  return (
+    <div ref={statusContainerRef}>
+      {task && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-4 rounded-[14px] border border-accent/35 bg-paper px-4 py-3 text-[12.5px]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
+              <Zap className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+              <span className="truncate">
+                {task.plan.concurrency} 线程并发极速下载：{task.name}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onCancel}
+              className="rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11.5px] text-ink-muted hover:text-ink"
+            >
+              取消
+            </button>
+          </div>
+          <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface">
+            <div
+              className="h-full rounded-full bg-accent transition-[width] duration-150"
+              style={{ width: `${Math.max(2, task.progress?.percent ?? 2)}%` }}
+            />
+          </div>
+          <div className="tabular-nums-mono mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-muted">
+            <span>
+              {task.progress
+                ? `${task.progress.percent.toFixed(1)}% · ${formatBytes(task.progress.downloadedBytes)} / ${formatBytes(task.progress.totalBytes)}`
+                : task.plan.requiresSavePicker
+                  ? task.plan.isAndroid
+                    ? '请在弹出的系统目录中点右下角「保存」，随后自动启动并发直写…'
+                    : '请在弹出的系统保存窗口中点击「保存」，随后自动启动并发直写…'
+                  : '正在探测分片并建立多线程并发通道…'}
+            </span>
+            <span>
+              {task.progress && task.progress.speedBytesPerSec > 0
+                ? `${formatBytes(Math.round(task.progress.speedBytesPerSec))}/s${
+                    task.progress.etaSeconds !== null
+                      ? ` · 约剩余 ${task.progress.etaSeconds} 秒`
+                      : ''
+                  }`
+                : '正在连接…'}
+            </span>
+          </div>
+          {(task.plan.isAndroid || task.plan.isIos) && (
+            <p className="mt-1.5 mb-0 text-[11px] text-ink-muted">
+              手机端并发加速期间请保持浏览器在前台亮屏，完成后即可立即落盘保存。
+            </p>
+          )}
+        </div>
+      )}
+
+      {readyBlob && !task && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-4 rounded-[14px] border border-accent/45 bg-accent/10 px-4 py-3 text-[12.5px]"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 font-medium text-ink">
+                <Check className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
+                <span className="break-all">
+                  {readyBlob.mode === 'memory-manual'
+                    ? `已极速缓冲完成：${readyBlob.name}`
+                    : `已极速拉取并触发保存：${readyBlob.name}`}
+                </span>
+              </div>
+              <p className="mt-1 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
+                体积 {formatBytes(readyBlob.totalBytes)} · 平均速度 {readyBlob.avgSpeedText}。
+                {readyBlob.mode === 'memory-manual'
+                  ? ' 数据已在本地就绪，轻点下方按钮即可 0 秒保存（不重复消耗流量）。'
+                  : ' 若系统未自动开始保存，请点下方「立即保存」瞬间落盘；确认保存后可点右上角 × 释放缓存。'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClearReadyBlob}
+              aria-label="释放本地下载缓存"
+              title="释放本地下载缓存"
+              className="shrink-0 rounded-full p-1 text-ink-muted hover:bg-surface hover:text-ink"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <a
+              href={readyBlob.url}
+              download={sanitizePickerFilename(readyBlob.name)}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {readyBlob.isIos ? '瞬间保存到「文件」' : '立即保存到本地'}
+              </span>
+            </a>
+            {showIosShare && (
+              <button
+                type="button"
+                onClick={() => void handleNativeShare()}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3.5 text-[12px] text-ink hover:border-accent"
+              >
+                <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>存相册 / 分享</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClearReadyBlob}
+              className="inline-flex min-h-[32px] items-center rounded-full px-2.5 text-[11.5px] text-ink-muted hover:text-ink"
+            >
+              释放缓存
+            </button>
+          </div>
+          {shareHint && <p className="mt-1.5 mb-0 text-[11px] text-ink-muted">{shareHint}</p>}
+        </div>
+      )}
+
+      {notice && !task && (
+        <div
+          role="status"
+          className={`mt-4 flex items-center justify-between gap-2 rounded-[14px] border px-3.5 py-2.5 text-[12.5px] ${
+            notice.tone === 'ok'
+              ? 'border-accent/35 bg-accent/10 text-accent'
+              : 'border-postmark/35 bg-surface text-postmark'
+          }`}
+        >
+          <span className="min-w-0 flex-1 break-words">{notice.text}</span>
+          <button
+            type="button"
+            onClick={onClearNotice}
+            aria-label="关闭提示"
+            className="shrink-0 opacity-75 hover:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function fallbackExecCopyText(text: string): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function copyCurrentPageUrl(): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  const href = window.location.href;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard
+      .writeText(href)
+      .then(() => true)
+      .catch(() => fallbackExecCopyText(href));
+  }
+  return Promise.resolve(fallbackExecCopyText(href));
+}
+
+/**
+ * Tailored browser recommendation card for Apple users (iOS third-party browsers
+ * and macOS Safari) to guide them toward the fastest, most compatible browser.
+ */
+export function AppleBrowserRecommendCard({
+  advice,
+  hasLargeFiles = false,
+}: {
+  advice: AppleBrowserAdvice;
+  hasLargeFiles?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  if (!advice.isMacSafari && !advice.isIosThirdParty && !(advice.isIos && hasLargeFiles)) {
+    return null;
+  }
+
+  const handleCopy = async () => {
+    if (await copyCurrentPageUrl()) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2200);
+    }
+  };
+
+  return (
+    <div className="mt-4 flex flex-wrap items-start justify-between gap-2.5 rounded-[14px] border border-accent/25 bg-paper/90 px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-muted">
+      <div className="flex min-w-0 flex-1 items-start gap-2">
+        <Compass className="mt-0.5 h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
+        <p className="m-0">
+          {advice.isMacSafari ? (
+            <>
+              <strong className="text-ink">苹果 Mac 推荐浏览器：</strong>
+              当前 Safari 仅支持 ≤ 200 MB 极速下载；如需对超大视频开启
+              <strong className="text-ink">无上限 6 线程磁盘直写加速</strong>，推荐改用{' '}
+              <strong className="text-ink">Chrome</strong> 或{' '}
+              <strong className="text-ink">Edge</strong> 打开本页。
+            </>
+          ) : advice.isIosThirdParty ? (
+            <>
+              <strong className="text-ink">苹果设备推荐浏览器：</strong>
+              当前为 {advice.browserLabel}，优先推荐使用系统自带{' '}
+              <strong className="text-ink">Safari</strong>{' '}
+              打开（支持 ≤ 150 MB 极速缓冲后一键存入「文件 / 相册」）；下载超大视频需后台多线程加速时，推荐复制直链到{' '}
+              <strong className="text-ink">Alook / 夸克 / Documents</strong>。
+            </>
+          ) : (
+            <>
+              <strong className="text-ink">苹果大文件加速建议：</strong>
+              超过 150 MB 的视频受 iPhone Safari 内存限制仅支持单线程下载；如需多线程后台满速下载，建议复制「直链」到{' '}
+              <strong className="text-ink">Alook / 夸克 / Documents</strong>，或在 Mac 电脑使用{' '}
+              <strong className="text-ink">Chrome / Edge</strong> 打开。
+            </>
+          )}
+        </p>
+      </div>
+      {(advice.isMacSafari || advice.isIosThirdParty) && (
+        <button
+          type="button"
+          onClick={() => void handleCopy()}
+          className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink hover:border-accent"
+        >
+          {copied ? (
+            <Check className="h-3 w-3 text-accent" aria-hidden="true" />
+          ) : (
+            <Copy className="h-3 w-3" aria-hidden="true" />
+          )}
+          <span>{copied ? '已复制本页链接' : '复制本页链接'}</span>
+        </button>
+      )}
+    </div>
+  );
+}

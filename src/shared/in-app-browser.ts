@@ -5,6 +5,63 @@ export interface InAppBrowserInfo {
   recommendedBrowser: string;
 }
 
+export interface AppleBrowserAdvice {
+  isApple: boolean;
+  isIos: boolean;
+  isIosSafari: boolean;
+  isIosThirdParty: boolean;
+  isMacSafari: boolean;
+  browserLabel: string;
+}
+
+/**
+ * Classifies Apple devices and browsers (iPhone/iPad Safari, iOS third-party
+ * WKWebView browsers like Chrome/Edge/Firefox iOS, and macOS Safari) so the UI
+ * can recommend the most capable browser for large downloads on each platform.
+ */
+export function detectAppleBrowserAdvice(
+  userAgent: string,
+  opts?: { platform?: string; maxTouchPoints?: number },
+): AppleBrowserAdvice {
+  const ua = userAgent || '';
+  const isIos =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (opts?.platform === 'MacIntel' && (opts.maxTouchPoints ?? 0) > 1);
+  const isMacDesktop = !isIos && (/Macintosh|Mac OS X/i.test(ua) || opts?.platform === 'MacIntel');
+  const isThirdPartyOnIos =
+    isIos && /CriOS|EdgiOS|FxiOS|OPiOS|Quark|Alook|UCBrowser|MQQBrowser/i.test(ua);
+  const isIosSafari = isIos && !isThirdPartyOnIos && /Safari\//i.test(ua);
+  const isMacSafari =
+    isMacDesktop &&
+    /Safari\//i.test(ua) &&
+    !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\/|Vivaldi\//i.test(ua);
+
+  const browserLabel = isIos
+    ? /CriOS/i.test(ua)
+      ? 'Chrome (iOS)'
+      : /EdgiOS/i.test(ua)
+        ? 'Edge (iOS)'
+        : /FxiOS/i.test(ua)
+          ? 'Firefox (iOS)'
+          : /Alook/i.test(ua)
+            ? 'Alook'
+            : /Quark/i.test(ua)
+              ? '夸克'
+              : 'Safari'
+    : isMacSafari
+      ? 'macOS Safari'
+      : '';
+
+  return {
+    isApple: isIos || isMacDesktop,
+    isIos,
+    isIosSafari,
+    isIosThirdParty: isThirdPartyOnIos,
+    isMacSafari,
+    browserLabel,
+  };
+}
+
 /**
  * Identifies social/super-app embedded WebViews (WeChat, QQ, Weibo, DingTalk,
  * Douyin, Xiaohongshu, Alipay, Baidu App, etc.) that block or corrupt file

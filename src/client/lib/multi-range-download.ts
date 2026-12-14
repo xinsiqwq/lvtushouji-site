@@ -1,3 +1,5 @@
+import { detectInAppBrowser } from '../../shared/in-app-browser';
+
 export interface DiskWriter {
   write: (position: number, data: Uint8Array) => Promise<void>;
   close: () => Promise<void>;
@@ -15,10 +17,27 @@ export interface MultiRangeProgress {
   totalChunks: number;
 }
 
+export type TurboDownloadMode = 'disk' | 'memory-auto' | 'memory-manual';
+
+export interface TurboDownloadPlan {
+  mode: TurboDownloadMode;
+  concurrency: number;
+  maxTotalBytes: number;
+  isAndroid: boolean;
+  isIos: boolean;
+  requiresSavePicker: boolean;
+  requiresManualSaveTap: boolean;
+}
+
 export interface MultiRangeDownloadResult {
   status: 'completed' | 'cancelled';
   totalBytes: number;
   elapsedMs: number;
+}
+
+export interface AdaptiveTurboDownloadResult extends MultiRangeDownloadResult {
+  mode: TurboDownloadMode;
+  blob?: Blob;
 }
 
 export interface ChunkSpec {
@@ -43,7 +62,7 @@ type WindowWithSavePicker = Window & {
   }) => Promise<FilePickerHandle>;
 };
 
-const MIN_RECOMMENDED_MULTI_BYTES = 16 * 1024 * 1024;
+const MIN_RECOMMENDED_MULTI_BYTES = 8 * 1024 * 1024;
 const SMALL_CHUNK_BYTES = 4 * 1024 * 1024;
 const LARGE_CHUNK_BYTES = 6 * 1024 * 1024;
 const LARGE_FILE_THRESHOLD_BYTES = 400 * 1024 * 1024;
@@ -52,33 +71,137 @@ const DEFAULT_MAX_RETRIES = 4;
 const RETRY_DELAYS_MS = [600, 1500, 3000, 5000];
 
 export const MULTI_RANGE_MIN_FILE_BYTES = MIN_RECOMMENDED_MULTI_BYTES;
+export const ANDROID_MEMORY_TURBO_MAX_BYTES = 200 * 1024 * 1024;
+export const IOS_MEMORY_TURBO_MAX_BYTES = 150 * 1024 * 1024;
+export const DESKTOP_MEMORY_TURBO_MAX_BYTES = 200 * 1024 * 1024;
+
+function detectRuntimeHints() {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return null;
+  }
+  const ua = navigator.userAgent || '';
+  const nav = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
+  const inApp = detectInAppBrowser(ua, {
+    platform: navigator.platform,
+    maxTouchPoints: navigator.maxTouchPoints,
+  });
+  const isIos = inApp.isIos;
+  const isCoarseTouchOnly =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse) and (hover: none)').matches;
+  const isAndroid =
+    !isIos &&
+    (/Android/i.test(ua) || Boolean(nav.userAgentData?.mobile) || isCoarseTouchOnly);
+  const w = window as WindowWithSavePicker;
+  const hasSavePicker = typeof w.showSaveFilePicker === 'function';
+  return {
+    isSecureContext: Boolean(window.isSecureContext),
+    inAppBlocked: inApp.blocked,
+    isIos,
+    isAndroid,
+    isCoarseTouchOnly,
+    hasSavePicker,
+  };
+}
 
 /**
- * Only returns true on desktop Chromium browsers (Chrome / Edge / Opera) over HTTPS
- * that support File System Access API disk streaming (`showSaveFilePicker`), ensuring
- * zero memory bloat, avoiding Android SAF picker/non-ASCII quirks (even in "Desktop site"
- * mode), and never showing broken prompts on mobile / Safari / Firefox.
+ * Returns true only on desktop Chromium browsers (Chrome / Edge / Opera) over HTTPS
+ * that support unlimited-size File System Access API disk streaming (`showSaveFilePicker`).
  */
 export function supportsMultiRangeDiskDownload(): boolean {
-  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
-  if (!window.isSecureContext) return false;
-  const ua = navigator.userAgent || '';
-  if (/iPhone|iPad|iPod|Android|Mobile|MicroMessenger|QQ\//i.test(ua)) return false;
-  const nav = navigator as Navigator & { userAgentData?: { mobile?: boolean } };
-  if (nav.userAgentData?.mobile) return false;
-  // iPadOS Desktop Website mode reports Macintosh/MacIntel with multi-touch.
-  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1) return false;
-  // Mobile phones/tablets with "Desktop site" enabled spoof a Linux/Mac UA, but still
-  // expose a touch-only primary pointer (`pointer: coarse` + `hover: none`), unlike
-  // touchscreen Windows/Mac laptops which have a fine mouse/trackpad (`hover: hover`).
-  if (
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(pointer: coarse) and (hover: none)').matches
-  ) {
-    return false;
+  const hints = detectRuntimeHints();
+  if (!hints || !hints.isSecureContext || hints.inAppBlocked) return false;
+  if (hints.isIos || hints.isAndroid || hints.isCoarseTouchOnly) return false;
+  return hints.hasSavePicker;
+}
+
+/**
+ * Resolves the optimal multi-range turbo download strategy for the current device
+ * and target file size:
+ * - Desktop Chrome/Edge: unlimited-size 6-thread disk streaming (`showSaveFilePicker`).
+ * - Android: <= 200 MB uses 5-thread zero-picker memory assembly + auto-save;
+ *   > 200 MB uses 5-thread disk streaming when Chrome exposes `showSaveFilePicker`.
+ * - iPhone / iPad Safari: <= 150 MB uses 4-thread memory assembly + explicit 1-tap instant save;
+ *   > 150 MB falls back to native streaming download to avoid WKWebView OOM.
+ * - macOS Safari / Desktop Firefox: <= 200 MB uses 6-thread memory assembly + auto-save.
+ */
+export function resolveTurboDownloadPlan(fileSizeBytes: number): TurboDownloadPlan | null {
+  const hints = detectRuntimeHints();
+  if (!hints || !hints.isSecureContext || hints.inAppBlocked) return null;
+  if (Number.isFinite(fileSizeBytes) && fileSizeBytes > 0 && fileSizeBytes < MULTI_RANGE_MIN_FILE_BYTES) {
+    return null;
   }
-  const w = window as WindowWithSavePicker;
-  return typeof w.showSaveFilePicker === 'function';
+
+  // 1. Desktop Chromium (Windows / macOS / Linux Chrome, Edge, Opera)
+  if (!hints.isIos && !hints.isAndroid && !hints.isCoarseTouchOnly && hints.hasSavePicker) {
+    return {
+      mode: 'disk',
+      concurrency: 6,
+      maxTotalBytes: Number.MAX_SAFE_INTEGER,
+      isAndroid: false,
+      isIos: false,
+      requiresSavePicker: true,
+      requiresManualSaveTap: false,
+    };
+  }
+
+  // 2. Android phones / tablets (including Android Chrome in "Desktop site" mode)
+  if (hints.isAndroid) {
+    if (fileSizeBytes > 0 && fileSizeBytes <= ANDROID_MEMORY_TURBO_MAX_BYTES) {
+      return {
+        mode: 'memory-auto',
+        concurrency: 5,
+        maxTotalBytes: ANDROID_MEMORY_TURBO_MAX_BYTES,
+        isAndroid: true,
+        isIos: false,
+        requiresSavePicker: false,
+        requiresManualSaveTap: false,
+      };
+    }
+    if (hints.hasSavePicker) {
+      return {
+        mode: 'disk',
+        concurrency: 5,
+        maxTotalBytes: Number.MAX_SAFE_INTEGER,
+        isAndroid: true,
+        isIos: false,
+        requiresSavePicker: true,
+        requiresManualSaveTap: false,
+      };
+    }
+    return null;
+  }
+
+  // 3. iPhone / iPad (Safari & iOS WKWebView browsers)
+  if (hints.isIos) {
+    if (fileSizeBytes > 0 && fileSizeBytes <= IOS_MEMORY_TURBO_MAX_BYTES) {
+      return {
+        mode: 'memory-manual',
+        concurrency: 4,
+        maxTotalBytes: IOS_MEMORY_TURBO_MAX_BYTES,
+        isAndroid: false,
+        isIos: true,
+        requiresSavePicker: false,
+        requiresManualSaveTap: true,
+      };
+    }
+    return null;
+  }
+
+  // 4. Desktop non-Chromium (macOS Safari, Firefox, etc.)
+  if (fileSizeBytes > 0 && fileSizeBytes <= DESKTOP_MEMORY_TURBO_MAX_BYTES) {
+    return {
+      mode: 'memory-auto',
+      concurrency: 6,
+      maxTotalBytes: DESKTOP_MEMORY_TURBO_MAX_BYTES,
+      isAndroid: false,
+      isIos: false,
+      requiresSavePicker: false,
+      requiresManualSaveTap: false,
+    };
+  }
+
+  return null;
 }
 
 export function sanitizePickerFilename(rawName: string): string {
@@ -88,6 +211,87 @@ export function sanitizePickerFilename(rawName: string): string {
     .trim()
     .slice(0, 160);
   return cleaned || 'download.bin';
+}
+
+/**
+ * Workaround for Chromium Android SAF bug (#408345574) where non-ASCII filenames
+ * longer than 8 characters can trigger `InvalidStateError` in `createWritable()`.
+ * Pure ASCII filenames (e.g. `15.mp4`) and short names remain untouched.
+ */
+export function sanitizeAndroidSafFilename(rawName: string): string {
+  const cleaned = sanitizePickerFilename(rawName);
+  if (!/[^\x20-\x7e]/.test(cleaned) || cleaned.length <= 8) {
+    return cleaned;
+  }
+  const dot = cleaned.lastIndexOf('.');
+  const ext =
+    dot > 0 && dot < cleaned.length - 1
+      ? cleaned
+          .slice(dot)
+          .replace(/[^A-Za-z0-9.]/g, '')
+          .slice(0, 12)
+      : '';
+  const asciiStem = (dot > 0 ? cleaned.slice(0, dot) : cleaned)
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  return `${asciiStem || 'download'}${ext}`;
+}
+
+export function createMemoryBlobWriter(): {
+  writer: DiskWriter;
+  getBlob: () => Blob | null;
+} {
+  let records: Array<{ position: number; data: Uint8Array }> = [];
+  let assembledBlob: Blob | null = null;
+
+  const writer: DiskWriter = {
+    async write(position, data) {
+      records.push({ position, data });
+    },
+    async close() {
+      records.sort((a, b) => a.position - b.position);
+      let cursor = 0;
+      const parts: BlobPart[] = [];
+      for (const rec of records) {
+        if (rec.position !== cursor) {
+          records = [];
+          throw new Error(`分片拼接不连续（偏移 ${rec.position} != ${cursor}）`);
+        }
+        parts.push(rec.data as unknown as BlobPart);
+        cursor += rec.data.byteLength;
+      }
+      if (cursor <= 0) {
+        records = [];
+        throw new Error('下载内容为空，请重试');
+      }
+      // Force application/octet-stream so mobile Safari/Chrome saves the file instead
+      // of hijacking into an inline video player, while `download={filename}` preserves ext.
+      assembledBlob = new Blob(parts, { type: 'application/octet-stream' });
+      records = [];
+    },
+    async abort() {
+      records = [];
+      assembledBlob = null;
+    },
+  };
+
+  return {
+    writer,
+    getBlob: () => assembledBlob,
+  };
+}
+
+export function triggerBlobDownload(blobUrl: string, filename: string): void {
+  if (typeof document === 'undefined') return;
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = sanitizePickerFilename(filename);
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
 export function parseTotalSizeFromContentRange(header: string | null): number | null {
@@ -158,6 +362,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
   signal?: AbortSignal;
   concurrency?: number;
   chunkSizeBytes?: number;
+  maxTotalBytes?: number;
   maxRetries?: number;
   retryDelaysMs?: readonly number[];
   fetchImpl?: typeof fetch;
@@ -235,6 +440,12 @@ export async function runMultiRangeDownloadToWriter(opts: {
 
     if (!totalBytes) {
       throw new NonRetryableDownloadError('无法获取文件总大小，请使用普通「下载」按钮');
+    }
+    if (opts.maxTotalBytes && totalBytes > opts.maxTotalBytes) {
+      const limitMb = Math.round(opts.maxTotalBytes / (1024 * 1024));
+      throw new NonRetryableDownloadError(
+        `文件超过当前浏览器内存极速下载上限（${limitMb} MB），请改点普通「下载」或复制直链`,
+      );
     }
 
     const chunkSizeBytes = opts.chunkSizeBytes ?? pickChunkSizeBytes(totalBytes);
@@ -439,11 +650,13 @@ export async function runMultiRangeDownloadToWriter(opts: {
 
 /**
  * Prompts the user for a destination file synchronously inside the click gesture,
- * then streams the file directly to disk using 6 concurrent Range workers.
+ * then streams the file directly to disk using concurrent Range workers.
  */
 export async function startMultiRangeDiskDownload(opts: {
   url: string;
   filename: string;
+  concurrency?: number;
+  isAndroid?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: MultiRangeProgress) => void;
 }): Promise<MultiRangeDownloadResult> {
@@ -455,7 +668,9 @@ export async function startMultiRangeDiskDownload(opts: {
   let fileHandle: FilePickerHandle;
   try {
     fileHandle = await w.showSaveFilePicker({
-      suggestedName: sanitizePickerFilename(opts.filename),
+      suggestedName: opts.isAndroid
+        ? sanitizeAndroidSafFilename(opts.filename)
+        : sanitizePickerFilename(opts.filename),
       excludeAcceptAllOption: false,
     });
   } catch (err) {
@@ -475,7 +690,60 @@ export async function startMultiRangeDiskDownload(opts: {
   return runMultiRangeDownloadToWriter({
     url: opts.url,
     writer,
+    concurrency: opts.concurrency,
     signal: opts.signal,
     onProgress: opts.onProgress,
   });
+}
+
+/**
+ * Adaptive multi-range turbo download across Desktop, Android, and iPhone/iPad Safari.
+ * Picks disk streaming when appropriate and memory-assembled Blob download otherwise,
+ * strictly respecting each platform's RAM ceiling and user-gesture rules.
+ */
+export async function startAdaptiveTurboDownload(opts: {
+  url: string;
+  filename: string;
+  sizeBytes: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: MultiRangeProgress) => void;
+}): Promise<AdaptiveTurboDownloadResult> {
+  const plan = resolveTurboDownloadPlan(opts.sizeBytes);
+  if (!plan) {
+    throw new Error('当前设备或文件大小不支持极速下载，请改点普通「下载」按钮');
+  }
+
+  if (plan.mode === 'disk') {
+    const res = await startMultiRangeDiskDownload({
+      url: opts.url,
+      filename: opts.filename,
+      concurrency: plan.concurrency,
+      isAndroid: plan.isAndroid,
+      signal: opts.signal,
+      onProgress: opts.onProgress,
+    });
+    return { ...res, mode: 'disk' };
+  }
+
+  const mem = createMemoryBlobWriter();
+  const res = await runMultiRangeDownloadToWriter({
+    url: opts.url,
+    writer: mem.writer,
+    concurrency: plan.concurrency,
+    maxTotalBytes: plan.maxTotalBytes,
+    signal: opts.signal,
+    onProgress: opts.onProgress,
+  });
+  if (res.status !== 'completed') {
+    return { ...res, mode: plan.mode };
+  }
+  const blob = mem.getBlob();
+  if (!blob) {
+    throw new Error('未能组装下载文件，请改点普通「下载」按钮');
+  }
+  return {
+    ...res,
+    mode: plan.mode,
+    blob,
+  };
 }

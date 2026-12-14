@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { detectAppleBrowserAdvice } from '../../src/shared/in-app-browser';
 import {
   buildChunkPlan,
+  createMemoryBlobWriter,
   parseTotalSizeFromContentRange,
+  resolveTurboDownloadPlan,
   runMultiRangeDownloadToWriter,
+  sanitizeAndroidSafFilename,
   sanitizePickerFilename,
   supportsMultiRangeDiskDownload,
   type DiskWriter,
@@ -317,6 +321,167 @@ describe('multi-range concurrent disk-streaming downloader', () => {
         hasSavePicker: false,
       });
       expect(supportsMultiRangeDiskDownload()).toBe(false);
+    });
+
+    it('resolves adaptive mobile/desktop turbo plans by device capability and file size', () => {
+      const MB = 1024 * 1024;
+
+      // Desktop Chrome: unlimited disk streaming for >= 8 MB
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36',
+        platform: 'MacIntel',
+        maxTouchPoints: 0,
+        coarseTouchOnly: false,
+        hasSavePicker: true,
+      });
+      expect(resolveTurboDownloadPlan(5 * MB)).toBeNull();
+      expect(resolveTurboDownloadPlan(50 * MB)?.mode).toBe('disk');
+      expect(resolveTurboDownloadPlan(2_000 * MB)?.mode).toBe('disk');
+      expect(resolveTurboDownloadPlan(2_000 * MB)?.concurrency).toBe(6);
+
+      // Android Chrome (even in Desktop Site mode): <= 200 MB zero-picker memory-auto; > 200 MB disk picker
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36',
+        platform: 'Linux armv8l',
+        maxTouchPoints: 5,
+        coarseTouchOnly: true,
+        hasSavePicker: true,
+      });
+      const androidSmall = resolveTurboDownloadPlan(120 * MB);
+      expect(androidSmall?.mode).toBe('memory-auto');
+      expect(androidSmall?.requiresSavePicker).toBe(false);
+      expect(androidSmall?.concurrency).toBe(5);
+      const androidLarge = resolveTurboDownloadPlan(450 * MB);
+      expect(androidLarge?.mode).toBe('disk');
+      expect(androidLarge?.requiresSavePicker).toBe(true);
+      expect(androidLarge?.isAndroid).toBe(true);
+
+      // Android browser without showSaveFilePicker: <= 200 MB memory-auto, > 200 MB unsupported
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Mobile Safari/537.36',
+        platform: 'Linux armv8l',
+        maxTouchPoints: 5,
+        coarseTouchOnly: true,
+        hasSavePicker: false,
+      });
+      expect(resolveTurboDownloadPlan(120 * MB)?.mode).toBe('memory-auto');
+      expect(resolveTurboDownloadPlan(250 * MB)).toBeNull();
+
+      // iPhone Safari: <= 150 MB memory-manual (explicit tap save), > 150 MB null (OOM safety)
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 Version/18.6 Mobile/15E148 Safari/604.1',
+        platform: 'iPhone',
+        maxTouchPoints: 5,
+        coarseTouchOnly: true,
+        hasSavePicker: false,
+      });
+      const iosSmall = resolveTurboDownloadPlan(100 * MB);
+      expect(iosSmall?.mode).toBe('memory-manual');
+      expect(iosSmall?.requiresManualSaveTap).toBe(true);
+      expect(iosSmall?.concurrency).toBe(4);
+      expect(resolveTurboDownloadPlan(180 * MB)).toBeNull();
+
+      // macOS Safari: <= 200 MB memory-auto, > 200 MB null (recommends Chrome/Edge)
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.6 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 0,
+        coarseTouchOnly: false,
+        hasSavePicker: false,
+      });
+      expect(resolveTurboDownloadPlan(150 * MB)?.mode).toBe('memory-auto');
+      expect(resolveTurboDownloadPlan(260 * MB)).toBeNull();
+
+      // Blocked WeChat/QQ in-app browser: always null
+      mockBrowserEnv({
+        ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 MicroMessenger/8.0.50',
+        platform: 'iPhone',
+        maxTouchPoints: 5,
+        coarseTouchOnly: true,
+        hasSavePicker: false,
+      });
+      expect(resolveTurboDownloadPlan(50 * MB)).toBeNull();
+    });
+
+    it('sanitizes Android SAF filenames to avoid Chromium non-ASCII bug and enforces memory writer integrity + ceiling', async () => {
+      expect(sanitizeAndroidSafFilename('15.mp4')).toBe('15.mp4');
+      expect(sanitizeAndroidSafFilename('朝朝.mp4')).toBe('朝朝.mp4');
+      expect(sanitizeAndroidSafFilename('朝朝办公室无雾原片.mp4')).toBe('download.mp4');
+      expect(sanitizeAndroidSafFilename('朝朝_clip01_高清版.mp4')).toBe('clip01.mp4');
+
+      // Out-of-order chunk assembly into Blob with exact byte verification
+      const source = makePatternBytes(18_432);
+      const memWriter = createMemoryBlobWriter();
+      const mockFetch: typeof fetch = async (_input, init) => {
+        const range = new Headers(init?.headers).get('range') || '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        await new Promise((r) => setTimeout(r, start === 0 ? 15 : 2));
+        const slice = source.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+        });
+      };
+
+      const okRes = await runMultiRangeDownloadToWriter({
+        url: 'https://lvtushouji.xyz/api/vault/download/vt_mem_ok',
+        writer: memWriter.writer,
+        concurrency: 4,
+        chunkSizeBytes: 4096,
+        maxTotalBytes: 20_000,
+        fetchImpl: mockFetch,
+      });
+      expect(okRes.status).toBe('completed');
+      const blob = memWriter.getBlob();
+      expect(blob).not.toBeNull();
+      expect(blob!.type).toBe('application/octet-stream');
+      expect(new Uint8Array(await blob!.arrayBuffer())).toEqual(source);
+
+      // Server-probed size exceeding maxTotalBytes fails fast before downloading chunks
+      const memTooBig = createMemoryBlobWriter();
+      await expect(
+        runMultiRangeDownloadToWriter({
+          url: 'https://lvtushouji.xyz/api/vault/download/vt_too_big',
+          writer: memTooBig.writer,
+          maxTotalBytes: 10_000,
+          fetchImpl: mockFetch,
+        }),
+      ).rejects.toThrow('上限');
+      expect(memTooBig.getBlob()).toBeNull();
+    });
+
+    it('detects Apple browser variants accurately for tailored recommendations', () => {
+      const macSafari = detectAppleBrowserAdvice(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15',
+        { platform: 'MacIntel', maxTouchPoints: 0 },
+      );
+      expect(macSafari.isMacSafari).toBe(true);
+      expect(macSafari.isIos).toBe(false);
+
+      const macChrome = detectAppleBrowserAdvice(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36',
+        { platform: 'MacIntel', maxTouchPoints: 0 },
+      );
+      expect(macChrome.isMacSafari).toBe(false);
+      expect(macChrome.isApple).toBe(true);
+
+      const iosChrome = detectAppleBrowserAdvice(
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 CriOS/136.0.0.0 Mobile/15E148 Safari/604.1',
+        { platform: 'iPhone', maxTouchPoints: 5 },
+      );
+      expect(iosChrome.isIos).toBe(true);
+      expect(iosChrome.isIosThirdParty).toBe(true);
+      expect(iosChrome.browserLabel).toBe('Chrome (iOS)');
+
+      const ipadSafari = detectAppleBrowserAdvice(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.6 Safari/605.1.15',
+        { platform: 'MacIntel', maxTouchPoints: 5 },
+      );
+      expect(ipadSafari.isIos).toBe(true);
+      expect(ipadSafari.isIosSafari).toBe(true);
+      expect(ipadSafari.isMacSafari).toBe(false);
     });
   });
 });

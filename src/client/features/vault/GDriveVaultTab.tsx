@@ -25,14 +25,17 @@ import type {
   GDriveBrowseResponse,
   GDriveRedeemResult,
 } from '../../../shared/gdrive-types';
-import { detectInAppBrowser } from '../../../shared/in-app-browser';
+import { detectAppleBrowserAdvice, detectInAppBrowser } from '../../../shared/in-app-browser';
 import {
-  MULTI_RANGE_MIN_FILE_BYTES,
-  startMultiRangeDiskDownload,
-  supportsMultiRangeDiskDownload,
-  type MultiRangeProgress,
+  IOS_MEMORY_TURBO_MAX_BYTES,
+  resolveTurboDownloadPlan,
 } from '../../lib/multi-range-download';
 import { InAppBrowserGate } from './InAppBrowserGate';
+import {
+  AppleBrowserRecommendCard,
+  TurboDownloadStatus,
+  useTurboDownload,
+} from './TurboDownloadPanel';
 
 type Props = {
   initialCode?: string;
@@ -43,6 +46,7 @@ type PreviewKind = 'video' | 'audio' | 'image' | 'doc';
 type PreviewMediaState = {
   id: string;
   name: string;
+  mimeType: string;
   sizeBytes: number;
   kind: PreviewKind;
   downloadUrl: string;
@@ -247,29 +251,19 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const [mediaStatus, setMediaStatus] = useState<'loading' | 'buffering' | 'ready' | 'error'>(
     'loading',
   );
-  const [turboTask, setTurboTask] = useState<{
-    id: string;
-    name: string;
-    progress: MultiRangeProgress | null;
-  } | null>(null);
-  const [turboNotice, setTurboNotice] = useState<{
-    tone: 'ok' | 'err';
-    text: string;
-  } | null>(null);
+  const turbo = useTurboDownload();
 
   const mediaDialogRef = useRef<HTMLDialogElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const turboAbortRef = useRef<AbortController | null>(null);
   const mediaTitleId = useId();
 
-  const canMultiRange = supportsMultiRangeDiskDownload();
-
-  const inAppInfo = detectInAppBrowser(
-    typeof navigator !== 'undefined' ? navigator.userAgent : '',
+  const navUa = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const navOpts =
     typeof navigator !== 'undefined'
       ? { platform: navigator.platform, maxTouchPoints: navigator.maxTouchPoints }
-      : undefined,
-  );
+      : undefined;
+  const inAppInfo = detectInAppBrowser(navUa, navOpts);
+  const appleAdvice = detectAppleBrowserAdvice(navUa, navOpts);
   const isIosDevice = inAppInfo.isIos;
 
   const stopActivePlayback = useCallback(() => {
@@ -299,59 +293,10 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     return attachDialogLightDismissFallback(mediaDialogRef.current);
   }, []);
 
-  useEffect(() => {
-    return () => {
-      turboAbortRef.current?.abort();
-      turboAbortRef.current = null;
-    };
-  }, []);
-
-  const handleCancelTurboDownload = () => {
-    turboAbortRef.current?.abort();
-  };
-
-  const handleStartTurboDownload = async (id: string, name: string, downloadUrl: string) => {
-    if (turboTask) return;
-    setTurboNotice(null);
-    const controller = new AbortController();
-    turboAbortRef.current = controller;
-    setTurboTask({ id, name, progress: null });
-    try {
-      const result = await startMultiRangeDiskDownload({
-        url: downloadUrl,
-        filename: name,
-        signal: controller.signal,
-        onProgress: (progress) => {
-          setTurboTask((prev) => (prev && prev.id === id ? { ...prev, progress } : prev));
-        },
-      });
-      if (result.status === 'completed') {
-        const avgSec = Math.max(0.2, result.elapsedMs / 1000);
-        const avgSpeed = formatBytes(Math.round(result.totalBytes / avgSec));
-        setTurboNotice({
-          tone: 'ok',
-          text: `已极速保存至本地：${name}（平均 ${avgSpeed}/s）`,
-        });
-      }
-    } catch (err) {
-      setTurboNotice({
-        tone: 'err',
-        text:
-          err instanceof Error
-            ? `${err.message}（可改点普通「下载」或复制直链）`
-            : '多线程极速下载失败，请改用普通「下载」按钮',
-      });
-    } finally {
-      if (turboAbortRef.current === controller) {
-        turboAbortRef.current = null;
-      }
-      setTurboTask(null);
-    }
-  };
-
   const openInlinePreview = (
     id: string,
     name: string,
+    mimeType: string,
     sizeBytes: number,
     kind: PreviewKind,
     downloadUrl: string,
@@ -366,6 +311,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     setPreviewMedia({
       id,
       name,
+      mimeType,
       sizeBytes,
       kind,
       downloadUrl,
@@ -436,8 +382,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
       setError('请输入 6 位字母或数字组成的云盘提取口令');
       return;
     }
-    turboAbortRef.current?.abort();
-    setTurboNotice(null);
+    turbo.reset();
     setSubmitting(true);
     setError('');
     setListing(null);
@@ -650,70 +595,23 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
             </div>
           </div>
 
-          {turboTask && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="mt-4 rounded-[14px] border border-accent/35 bg-paper px-4 py-3 text-[12.5px]"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
-                  <Zap className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
-                  <span className="truncate">6 线程并发极速下载：{turboTask.name}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCancelTurboDownload}
-                  className="rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11.5px] text-ink-muted hover:text-ink"
-                >
-                  取消
-                </button>
-              </div>
-              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface">
-                <div
-                  className="h-full rounded-full bg-accent transition-[width] duration-150"
-                  style={{ width: `${Math.max(2, turboTask.progress?.percent ?? 2)}%` }}
-                />
-              </div>
-              <div className="tabular-nums-mono mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-muted">
-                <span>
-                  {turboTask.progress
-                    ? `${turboTask.progress.percent.toFixed(1)}% · ${formatBytes(turboTask.progress.downloadedBytes)} / ${formatBytes(turboTask.progress.totalBytes)}`
-                    : '请在弹出的系统保存窗口中点击「保存」，随后自动启动 6 线程并发下载…'}
-                </span>
-                <span>
-                  {turboTask.progress && turboTask.progress.speedBytesPerSec > 0
-                    ? `${formatBytes(Math.round(turboTask.progress.speedBytesPerSec))}/s${
-                        turboTask.progress.etaSeconds !== null
-                          ? ` · 约剩余 ${turboTask.progress.etaSeconds} 秒`
-                          : ''
-                      }`
-                    : '正在建立并发通道…'}
-                </span>
-              </div>
-            </div>
-          )}
+          <AppleBrowserRecommendCard
+            advice={appleAdvice}
+            hasLargeFiles={
+              slip.kind === 'file'
+                ? slip.sizeBytes > IOS_MEMORY_TURBO_MAX_BYTES
+                : downloadableFiles.some((f) => f.sizeBytes > IOS_MEMORY_TURBO_MAX_BYTES)
+            }
+          />
 
-          {turboNotice && !turboTask && (
-            <div
-              role="status"
-              className={`mt-4 flex items-center justify-between gap-2 rounded-[14px] border px-3.5 py-2.5 text-[12.5px] ${
-                turboNotice.tone === 'ok'
-                  ? 'border-accent/35 bg-accent/10 text-accent'
-                  : 'border-postmark/35 bg-surface text-postmark'
-              }`}
-            >
-              <span className="min-w-0 flex-1 break-words">{turboNotice.text}</span>
-              <button
-                type="button"
-                onClick={() => setTurboNotice(null)}
-                aria-label="关闭提示"
-                className="shrink-0 opacity-75 hover:opacity-100"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          )}
+          <TurboDownloadStatus
+            task={turbo.task}
+            readyBlob={turbo.readyBlob}
+            notice={turbo.notice}
+            onCancel={turbo.cancel}
+            onClearReadyBlob={turbo.clearReadyBlob}
+            onClearNotice={turbo.clearNotice}
+          />
 
           {slip.kind === 'file' && slip.downloadUrl && (
             <div className="mt-5 flex flex-wrap items-center gap-2.5">
@@ -741,6 +639,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                     singlePreviewKind && singlePreviewKind !== 'audio'
                       ? buildPreviewImageUrl(slip.ticketId, undefined, 1080)
                       : null;
+                  const singleTurboPlan = resolveTurboDownloadPlan(slip.sizeBytes);
                   return (
                     <>
                       {singlePreviewKind && (
@@ -750,6 +649,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                             openInlinePreview(
                               'single',
                               slip.name,
+                              slip.mimeType,
                               slip.sizeBytes,
                               singlePreviewKind,
                               slip.downloadUrl!,
@@ -767,28 +667,38 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                           <span>快速预览</span>
                         </button>
                       )}
-                      {canMultiRange && slip.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES && (
+                      {singleTurboPlan && (
                         <button
                           type="button"
-                          disabled={Boolean(turboTask)}
+                          disabled={Boolean(turbo.task)}
                           onClick={() =>
-                            void handleStartTurboDownload('single', slip.name, slip.downloadUrl!)
+                            void turbo.start({
+                              id: 'single',
+                              name: slip.name,
+                              downloadUrl: slip.downloadUrl!,
+                              sizeBytes: slip.sizeBytes,
+                              mimeType: slip.mimeType,
+                            })
                           }
-                          title="先弹出保存位置，点「保存」即启动 6 路并发分片直写硬盘（高延迟提速 3~5 倍）"
+                          title={
+                            singleTurboPlan.requiresSavePicker
+                              ? `先弹出保存位置，点「保存」即启动 ${singleTurboPlan.concurrency} 线程直写加速`
+                              : `${singleTurboPlan.concurrency} 线程并发加速下载（无需选目录）`
+                          }
                           className="pill-cta-primary disabled:opacity-50"
                         >
                           <Zap className="h-4 w-4" aria-hidden="true" />
-                          <span>{turboTask?.id === 'single' ? '极速下载中…' : '6 线程极速下载'}</span>
+                          <span>
+                            {turbo.task?.id === 'single'
+                              ? '极速下载中…'
+                              : `${singleTurboPlan.concurrency} 线程极速下载`}
+                          </span>
                         </button>
                       )}
                       <a
                         href={slip.downloadUrl}
                         download={slip.name}
-                        className={
-                          canMultiRange && slip.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES
-                            ? 'pill-cta-secondary'
-                            : 'pill-cta-primary'
-                        }
+                        className={singleTurboPlan ? 'pill-cta-secondary' : 'pill-cta-primary'}
                       >
                         <Download className="h-4 w-4" aria-hidden="true" />
                         <span>直接下载原件</span>
@@ -962,6 +872,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                 itemPreviewKind && itemPreviewKind !== 'audio'
                                   ? buildPreviewImageUrl(slip.ticketId, item.id, 1080)
                                   : null;
+                              const itemTurboPlan = resolveTurboDownloadPlan(item.sizeBytes);
                               return (
                                 <>
                                   {itemPreviewKind && (
@@ -971,6 +882,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                         openInlinePreview(
                                           item.id,
                                           item.name,
+                                          item.mimeType,
                                           item.sizeBytes,
                                           itemPreviewKind,
                                           itemDownloadUrl,
@@ -991,7 +903,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                   <button
                                     type="button"
                                     onClick={() => void handleCopyLink(item.id, itemDownloadUrl)}
-                                    title="复制直链（可粘贴到 Safari / VLC / 下载器断点续传）"
+                                    title="复制直链（可粘贴到 Alook / 夸克 / 1DM / ADM 多线程断点续传）"
                                     className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink-muted hover:border-accent hover:text-ink"
                                   >
                                     {copiedId === item.id ? (
@@ -1001,29 +913,35 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                     )}
                                     <span>{copiedId === item.id ? '已复制' : '直链'}</span>
                                   </button>
-                                  {canMultiRange && item.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES && (
+                                  {itemTurboPlan && (
                                     <button
                                       type="button"
-                                      disabled={Boolean(turboTask)}
+                                      disabled={Boolean(turbo.task)}
                                       onClick={() =>
-                                        void handleStartTurboDownload(
-                                          item.id,
-                                          item.name,
-                                          itemDownloadUrl,
-                                        )
+                                        void turbo.start({
+                                          id: item.id,
+                                          name: item.name,
+                                          downloadUrl: itemDownloadUrl,
+                                          sizeBytes: item.sizeBytes,
+                                          mimeType: item.mimeType,
+                                        })
                                       }
-                                      title="先弹出保存位置，点「保存」即启动 6 线程分片直写硬盘（高延迟提速 3~5 倍）"
+                                      title={
+                                        itemTurboPlan.requiresSavePicker
+                                          ? `先弹出保存位置，点「保存」即启动 ${itemTurboPlan.concurrency} 线程直写加速`
+                                          : `${itemTurboPlan.concurrency} 线程并发加速下载（无需选目录）`
+                                      }
                                       className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
                                     >
                                       <Zap className="h-3.5 w-3.5" aria-hidden="true" />
-                                      <span>{turboTask?.id === item.id ? '下载中…' : '极速下载'}</span>
+                                      <span>{turbo.task?.id === item.id ? '下载中…' : '极速下载'}</span>
                                     </button>
                                   )}
                                   <a
                                     href={itemDownloadUrl}
                                     download={item.name}
                                     className={
-                                      canMultiRange && item.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES
+                                      itemTurboPlan
                                         ? 'inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent'
                                         : 'inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3.5 text-[12px] font-medium text-cta-text hover:opacity-90'
                                     }
@@ -1060,8 +978,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
 
           <p className="mt-4 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
             {isIosDevice
-              ? '苹果 Safari 提示：可先点「预览」秒看高清封面与影片时长，再逐个点击「下载」并确认保存；等待蓝色下载箭头走完后，在系统「文件 → 下载项」中即可流畅播放或点击「存储视频」存入相册。'
-              : '提示：为适配高延迟网络环境，「预览」仅秒速加载轻量高清封面与影片参数，确认无误后点击「下载」即可断点续传高速保存原件（弱网可复制「直链」到下载器）。'}
+              ? '苹果 Safari 提示：≤ 150 MB 文件可直接点「极速下载」（4 线程拉完后轻点 0 秒保存至「文件」或「存相册」）；超大视频请点普通「下载」待蓝色箭头走完，或复制「直链」到 Alook / 夸克 / Documents 后台多线程下载。'
+              : '提示：≤ 200 MB 文件支持免选目录多线程极速下载，超大文件在电脑 Chrome / Edge 与安卓 Chrome 支持直写硬盘；如需锁屏后台下载，可复制「直链」到下载器断点续传。'}
           </p>
         </section>
       )}
@@ -1182,33 +1100,46 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   )}
                   <span>{copiedId === `media-${previewMedia.id}` ? '已复制直链' : '复制直链'}</span>
                 </button>
-                {canMultiRange && previewMedia.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES && (
-                  <button
-                    type="button"
-                    disabled={Boolean(turboTask)}
-                    onClick={() => {
-                      const target = previewMedia;
-                      mediaDialogRef.current?.close();
-                      void handleStartTurboDownload(target.id, target.name, target.downloadUrl);
-                    }}
-                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
-                  >
-                    <Zap className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>极速下载</span>
-                  </button>
-                )}
-                <a
-                  href={previewMedia.downloadUrl}
-                  download={previewMedia.name}
-                  className={
-                    canMultiRange && previewMedia.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES
-                      ? 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12px] text-ink hover:border-accent'
-                      : 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90'
-                  }
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>下载原件</span>
-                </a>
+                {(() => {
+                  const previewTurboPlan = resolveTurboDownloadPlan(previewMedia.sizeBytes);
+                  return (
+                    <>
+                      {previewTurboPlan && (
+                        <button
+                          type="button"
+                          disabled={Boolean(turbo.task)}
+                          onClick={() => {
+                            const target = previewMedia;
+                            mediaDialogRef.current?.close();
+                            void turbo.start({
+                              id: target.id,
+                              name: target.name,
+                              downloadUrl: target.downloadUrl,
+                              sizeBytes: target.sizeBytes,
+                              mimeType: target.mimeType,
+                            });
+                          }}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
+                        >
+                          <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>极速下载</span>
+                        </button>
+                      )}
+                      <a
+                        href={previewMedia.downloadUrl}
+                        download={previewMedia.name}
+                        className={
+                          previewTurboPlan
+                            ? 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12px] text-ink hover:border-accent'
+                            : 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90'
+                        }
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>下载原件</span>
+                      </a>
+                    </>
+                  );
+                })()}
               </div>
             </div>
           </div>

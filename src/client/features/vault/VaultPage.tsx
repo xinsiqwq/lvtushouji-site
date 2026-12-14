@@ -15,11 +15,21 @@ import {
   RefreshCw,
   Share2,
   X,
+  Zap,
 } from 'lucide-react';
 import type { VaultRedeemResult } from '../../../shared/types';
-import { detectInAppBrowser } from '../../../shared/in-app-browser';
+import { detectAppleBrowserAdvice, detectInAppBrowser } from '../../../shared/in-app-browser';
 import type { InboxInviteRecord, InboxSubmissionRecord } from '../../../shared/v70-contracts';
 import { InAppBrowserGate } from './InAppBrowserGate';
+import {
+  AppleBrowserRecommendCard,
+  TurboDownloadStatus,
+  useTurboDownload,
+} from './TurboDownloadPanel';
+import {
+  IOS_MEMORY_TURBO_MAX_BYTES,
+  resolveTurboDownloadPlan,
+} from '../../lib/multi-range-download';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
 import { apiJson } from '../../lib/api';
@@ -120,16 +130,17 @@ export default function VaultPage() {
   const { search, navigate } = useRouter();
   const { user, isAdmin, openAuthDialog } = useAuth();
   const canManageInbox = Boolean(user || isAdmin);
-  const inAppInfo = useMemo(
+  const navUa = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const navOpts = useMemo(
     () =>
-      detectInAppBrowser(
-        typeof navigator !== 'undefined' ? navigator.userAgent : '',
-        typeof navigator !== 'undefined'
-          ? { platform: navigator.platform, maxTouchPoints: navigator.maxTouchPoints }
-          : undefined,
-      ),
+      typeof navigator !== 'undefined'
+        ? { platform: navigator.platform, maxTouchPoints: navigator.maxTouchPoints }
+        : undefined,
     [],
   );
+  const inAppInfo = useMemo(() => detectInAppBrowser(navUa, navOpts), [navUa, navOpts]);
+  const appleAdvice = useMemo(() => detectAppleBrowserAdvice(navUa, navOpts), [navUa, navOpts]);
+  const vaultTurbo = useTurboDownload();
 
   const [vaultMode, setVaultModeState] = useState<VaultMode>(() => parseVaultModeFromSearch(search));
 
@@ -245,6 +256,7 @@ export default function VaultPage() {
       setSubmitting(true);
       setError('');
       setPrefilledFromLink(false);
+      vaultTurbo.reset();
       resetPreviewState();
       try {
         const requestId = getSessionRequestId(trimmed);
@@ -270,7 +282,7 @@ export default function VaultPage() {
         setSubmitting(false);
       }
     },
-    [resetPreviewState],
+    [resetPreviewState, vaultTurbo.reset],
   );
 
   // Prefill from ?code= or ?c= without auto-redeeming (prevents chat link previews & refreshes from burning quota)
@@ -735,15 +747,50 @@ export default function VaultPage() {
                 )}
 
                 <div className="mt-5 flex flex-wrap items-center gap-2.5">
-                  <a
-                    href={slip.downloadUrl}
-                    download={slip.fileName}
-                    {...magneticHandlers}
-                    className="pill-cta-primary"
-                  >
-                    <Download className="h-4 w-4" aria-hidden="true" />
-                    <span>下载原件</span>
-                  </a>
+                  {(() => {
+                    const vaultTurboPlan = resolveTurboDownloadPlan(slip.fileSize);
+                    return (
+                      <>
+                        {vaultTurboPlan && (
+                          <button
+                            type="button"
+                            disabled={Boolean(vaultTurbo.task)}
+                            onClick={() =>
+                              void vaultTurbo.start({
+                                id: slip.ticketId,
+                                name: slip.fileName,
+                                downloadUrl: slip.downloadUrl,
+                                sizeBytes: slip.fileSize,
+                                mimeType: slip.fileMime,
+                              })
+                            }
+                            title={
+                              vaultTurboPlan.requiresSavePicker
+                                ? `先弹出保存位置，点「保存」即启动 ${vaultTurboPlan.concurrency} 线程直写加速`
+                                : `${vaultTurboPlan.concurrency} 线程并发加速下载（无需选目录）`
+                            }
+                            className="pill-cta-primary disabled:opacity-50"
+                          >
+                            <Zap className="h-4 w-4" aria-hidden="true" />
+                            <span>
+                              {vaultTurbo.task?.id === slip.ticketId
+                                ? '极速下载中…'
+                                : `${vaultTurboPlan.concurrency} 线程极速下载`}
+                            </span>
+                          </button>
+                        )}
+                        <a
+                          href={slip.downloadUrl}
+                          download={slip.fileName}
+                          {...magneticHandlers}
+                          className={vaultTurboPlan ? 'pill-cta-secondary' : 'pill-cta-primary'}
+                        >
+                          <Download className="h-4 w-4" aria-hidden="true" />
+                          <span>下载原件</span>
+                        </a>
+                      </>
+                    );
+                  })()}
 
                   {canPreviewImage && (
                     <button
@@ -777,7 +824,7 @@ export default function VaultPage() {
 
                 {inAppInfo.isIos && (
                   <p className="mt-3 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
-                    苹果 Safari 提示：点击「下载原件」并确认保存，等待地址栏蓝色下载箭头完成后，在系统「文件 → 下载项」即可查看或点击「存储视频」存入相册。
+                    苹果 Safari 提示：≤ 150 MB 文件支持「极速下载」（缓冲完点一下 0 秒保存至「文件」或「存相册」）；超大文件请点「下载原件」存入「文件 → 下载项」，或使用 Alook / 夸克 / Mac Chrome 加速下载。
                   </p>
                 )}
               </div>
@@ -798,6 +845,20 @@ export default function VaultPage() {
                 </div>
               )}
             </div>
+
+            <AppleBrowserRecommendCard
+              advice={appleAdvice}
+              hasLargeFiles={slip.fileSize > IOS_MEMORY_TURBO_MAX_BYTES}
+            />
+
+            <TurboDownloadStatus
+              task={vaultTurbo.task}
+              readyBlob={vaultTurbo.readyBlob}
+              notice={vaultTurbo.notice}
+              onCancel={vaultTurbo.cancel}
+              onClearReadyBlob={vaultTurbo.clearReadyBlob}
+              onClearNotice={vaultTurbo.clearNotice}
+            />
 
             {/* Safe inline image preview (on-demand) */}
             {canPreviewImage && imagePreviewOpen && (
