@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { detectAppleBrowserAdvice } from '../../src/shared/in-app-browser';
 import {
   buildDownloadUrlForRoute,
+  probeOriginDownloadSpeed,
   selectBestDownloadRoute,
 } from '../../src/client/lib/download-accel';
 import {
@@ -624,6 +625,60 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(seenUrls[0]).toContain('dl-dead.example.xyz');
       expect(seenUrls.some((u) => u.startsWith('https://lvtushouji.xyz/'))).toBe(true);
       expect(mem.output).toEqual(source);
+    });
+
+    it('runs time-boxed 3-stream concurrent speed probe and caps transfer cleanly', async () => {
+      const requestedUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        requestedUrls.push(urlStr);
+        const chunk = new Uint8Array(64 * 1024);
+        let sent = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (init?.signal?.aborted || sent >= 4) {
+              try {
+                controller.close();
+              } catch {
+                /* already closed */
+              }
+              return;
+            }
+            await new Promise((r) => setTimeout(r, 15));
+            if (init?.signal?.aborted) {
+              try {
+                controller.close();
+              } catch {
+                /* already closed */
+              }
+              return;
+            }
+            sent += 1;
+            controller.enqueue(chunk);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'x-edge-colo': 'HKG',
+          },
+        });
+      };
+
+      const res = await probeOriginDownloadSpeed(
+        'https://dl1.lvtushouji.dpdns.org',
+        256 * 1024,
+        1_200,
+        mockFetch,
+      );
+      expect(requestedUrls.length).toBe(3);
+      expect(requestedUrls.every((u) => u.includes('/api/gdrive/accel-speed?bytes=262144'))).toBe(true);
+      expect(res.ok).toBe(true);
+      expect(res.colo).toBe('HKG');
+      expect(res.bytesTransferred).toBe(3 * 4 * 64 * 1024);
+      expect(res.speedBytesPerSec).not.toBeNull();
+      expect((res.speedBytesPerSec ?? 0) > 0).toBe(true);
     });
   });
 });

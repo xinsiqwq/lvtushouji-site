@@ -273,7 +273,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
         accelRoute?.isAccelerated && accelRoute.activeOrigin
           ? accelRoute.activeOrigin
           : window.location.origin;
-      const res = await probeOriginDownloadSpeed(targetOrigin, LIGHT_SPEED_PROBE_BYTES, 10_000);
+      const res = await probeOriginDownloadSpeed(targetOrigin, LIGHT_SPEED_PROBE_BYTES);
       setSpeedProbe(res);
     } finally {
       setTestingSpeed(false);
@@ -639,7 +639,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 type="button"
                 disabled={testingSpeed}
                 onClick={() => void handleLightSpeedTest()}
-                title="仅消耗 1 MB 流量，实测当前下载节点的真实单线程速度"
+                title="3 路并发限时 2.8 秒（封顶 ≤ 12 MB，剔除慢启动，实测真实下载速度）"
                 className="ml-auto inline-flex min-h-[24px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11px] text-ink hover:border-accent hover:text-accent disabled:opacity-50"
               >
                 {testingSpeed ? (
@@ -647,7 +647,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 ) : (
                   <Gauge className="h-3 w-3" aria-hidden="true" />
                 )}
-                <span>{testingSpeed ? '测速中…' : '测速 (1 MB)'}</span>
+                <span>{testingSpeed ? '测速中…' : '测速'}</span>
               </button>
               {speedProbe && !testingSpeed && (
                 <span className={speedProbe.ok ? 'text-accent' : 'text-postmark'}>

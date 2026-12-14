@@ -80,10 +80,10 @@ export function DownloadAccelCard({ onStatus, onError }: Props) {
     try {
       const list = [window.location.origin, ...targets.filter((t) => t.startsWith('https://'))];
       const unique = Array.from(new Set(list.map((v) => v.replace(/\/+$/, ''))));
-      // Run sequentially so nodes don't compete for bandwidth, using only 1 MiB per node
+      // Run sequentially (each node capped at 2.8s or 12 MiB across 3 streams for true steady-state speed)
       const collected: AccelSpeedResult[] = [];
       for (const origin of unique) {
-        const res = await probeOriginDownloadSpeed(origin, LIGHT_SPEED_PROBE_BYTES, 10_000);
+        const res = await probeOriginDownloadSpeed(origin, LIGHT_SPEED_PROBE_BYTES);
         collected.push(res);
         setSpeedResults([...collected]);
       }
@@ -297,7 +297,7 @@ export function DownloadAccelCard({ onStatus, onError }: Props) {
               type="button"
               disabled={speedTesting}
               onClick={() => void runLightSpeedTest(parseOrigins(originsText))}
-              title="每个节点仅拉取 1 MB 不可压缩测试包，实测单线程真实吞吐速度（零 Google / R2 / D1 消耗）"
+              title="3 路并发限时 2.8 秒（每节点封顶 ≤ 12 MB，自动剔除慢启动，零 Google / R2 / D1 消耗）"
               className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-accent/40 bg-accent/10 px-4 text-[12.5px] font-medium text-accent hover:bg-accent/15 disabled:opacity-50"
             >
               {speedTesting ? (
@@ -305,7 +305,7 @@ export function DownloadAccelCard({ onStatus, onError }: Props) {
               ) : (
                 <Gauge className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              <span>{speedTesting ? '轻量测速中…' : '轻量测速（每节点仅 1 MB）'}</span>
+              <span>{speedTesting ? '实测稳态速度中…' : '真实速度测试（2.8秒 / ≤12MB）'}</span>
             </button>
           </div>
 
@@ -314,7 +314,7 @@ export function DownloadAccelCard({ onStatus, onError }: Props) {
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 font-medium text-ink">
                   <Gauge className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                  <span>实测单线程吞吐（极速下载 4~6 线程通常再快 2.5~4 倍）</span>
+                  <span>实测稳态下载速度（3 路并发剔除慢启动，贴近极速下载真实速率）</span>
                 </span>
                 <span className="tabular-nums-mono text-[11px] text-ink-muted">
                   本次总耗流量{' '}
@@ -339,7 +339,8 @@ export function DownloadAccelCard({ onStatus, onError }: Props) {
                       <span className="inline-flex items-center gap-2 text-accent">
                         <strong className="font-semibold">{formatSpeed(item.speedBytesPerSec)}</strong>
                         <span className="text-ink-muted">
-                          首包 {item.ttfbMs} ms{item.colo ? ` · ${item.colo}` : ''}
+                          首包 {item.ttfbMs} ms · 耗 {(item.bytesTransferred / (1024 * 1024)).toFixed(1)} MB
+                          {item.colo ? ` · ${item.colo}` : ''}
                         </span>
                       </span>
                     ) : (

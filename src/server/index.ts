@@ -44,10 +44,10 @@ export { ArenaRoomDO } from './arena/ArenaRoomDO';
 
 const ACCEL_PING_WINDOW_MS = 60_000;
 const ACCEL_PING_MAX_PER_MIN = 60;
-const ACCEL_SPEED_MAX_PER_MIN = 12;
+const ACCEL_SPEED_MAX_PER_MIN = 36;
 const ACCEL_SPEED_MIN_BYTES = 64 * 1024;
-const ACCEL_SPEED_DEFAULT_BYTES = 1024 * 1024; // 1 MiB minimal-traffic probe
-const ACCEL_SPEED_MAX_BYTES = 2 * 1024 * 1024; // Hard 2 MiB ceiling to prevent bandwidth abuse
+const ACCEL_SPEED_DEFAULT_BYTES = 4 * 1024 * 1024; // 4 MiB per stream
+const ACCEL_SPEED_MAX_BYTES = 8 * 1024 * 1024; // Hard 8 MiB ceiling per request
 const accelPingRateMap = new Map<string, { start: number; count: number }>();
 const accelSpeedRateMap = new Map<string, { start: number; count: number }>();
 
@@ -268,7 +268,7 @@ app.use('*', async (c, next) => {
   if (path === '/api/gdrive/accel-speed' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
     if (isInMemoryRateLimited(c.req.raw, accelSpeedRateMap, ACCEL_SPEED_MAX_PER_MIN)) {
       return applySecurityHeaders(
-        Response.json({ error: '测速过于频繁（每分钟最多 12 次），请稍后再试' }, { status: 429 }),
+        Response.json({ error: '测速过于频繁，请稍后再试' }, { status: 429 }),
         c.req.raw,
         c.env,
         activeAccelOrigins,
