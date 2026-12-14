@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Ban,
   Check,
@@ -27,9 +27,8 @@ import { useAuth } from '../../lib/auth-context';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../lib/pointer-fx';
 import { qrToSvgPath } from '../../lib/qr-svg';
 import { useRouter } from '../../lib/router';
+import GDriveVaultTab from './GDriveVaultTab';
 import { P2PTransferPanel } from './P2PTransferPanel';
-
-const GDriveVaultTab = lazy(() => import('./GDriveVaultTab'));
 
 type VaultMode = 'redeem' | 'gdrive' | 'p2p' | 'inbox';
 const MIB = 1024 * 1024;
@@ -900,15 +899,7 @@ export default function VaultPage() {
         {/* MODE 1.5: Least-Privilege Google Drive Controlled Share */}
         {vaultMode === 'gdrive' && (
           <div className="panel-fade-in">
-            <Suspense
-              fallback={
-                <div className="mt-8 text-center text-[13px] text-ink-muted">
-                  正在载入云盘提取通道…
-                </div>
-              }
-            >
-              <GDriveVaultTab initialCode={new URLSearchParams(search).get('g') ?? ''} />
-            </Suspense>
+            <GDriveVaultTab initialCode={new URLSearchParams(search).get('g') ?? ''} />
           </div>
         )}
 

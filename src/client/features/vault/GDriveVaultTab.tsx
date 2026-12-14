@@ -21,6 +21,7 @@ import {
   Loader2,
   Play,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   GDriveBrowseItem,
@@ -28,6 +29,12 @@ import type {
   GDriveRedeemResult,
 } from '../../../shared/gdrive-types';
 import { detectInAppBrowser } from '../../../shared/in-app-browser';
+import {
+  MULTI_RANGE_MIN_FILE_BYTES,
+  startMultiRangeDiskDownload,
+  supportsMultiRangeDiskDownload,
+  type MultiRangeProgress,
+} from '../../lib/multi-range-download';
 import { InAppBrowserGate } from './InAppBrowserGate';
 
 type Props = {
@@ -253,13 +260,25 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     'loading',
   );
   const [downloadGuide, setDownloadGuide] = useState<DownloadGuideState | null>(null);
+  const [turboTask, setTurboTask] = useState<{
+    id: string;
+    name: string;
+    progress: MultiRangeProgress | null;
+  } | null>(null);
+  const [turboNotice, setTurboNotice] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   const mediaDialogRef = useRef<HTMLDialogElement | null>(null);
   const guideDialogRef = useRef<HTMLDialogElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const turboAbortRef = useRef<AbortController | null>(null);
   const mediaTitleId = useId();
   const guideTitleId = useId();
+
+  const canMultiRange = supportsMultiRangeDiskDownload();
 
   const inAppInfo = detectInAppBrowser(
     typeof navigator !== 'undefined' ? navigator.userAgent : '',
@@ -325,6 +344,56 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
       for (const fn of cleanups) fn();
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      turboAbortRef.current?.abort();
+      turboAbortRef.current = null;
+    };
+  }, []);
+
+  const handleCancelTurboDownload = () => {
+    turboAbortRef.current?.abort();
+  };
+
+  const handleStartTurboDownload = async (id: string, name: string, downloadUrl: string) => {
+    if (turboTask) return;
+    setTurboNotice(null);
+    const controller = new AbortController();
+    turboAbortRef.current = controller;
+    setTurboTask({ id, name, progress: null });
+    try {
+      const result = await startMultiRangeDiskDownload({
+        url: downloadUrl,
+        filename: name,
+        signal: controller.signal,
+        onProgress: (progress) => {
+          setTurboTask((prev) => (prev && prev.id === id ? { ...prev, progress } : prev));
+        },
+      });
+      if (result.status === 'completed') {
+        const avgSec = Math.max(0.2, result.elapsedMs / 1000);
+        const avgSpeed = formatBytes(Math.round(result.totalBytes / avgSec));
+        setTurboNotice({
+          tone: 'ok',
+          text: `已极速保存至本地：${name}（平均 ${avgSpeed}/s）`,
+        });
+      }
+    } catch (err) {
+      setTurboNotice({
+        tone: 'err',
+        text:
+          err instanceof Error
+            ? `${err.message}（可改点普通「下载」或复制直链）`
+            : '多线程极速下载失败，请改用普通「下载」按钮',
+      });
+    } finally {
+      if (turboAbortRef.current === controller) {
+        turboAbortRef.current = null;
+      }
+      setTurboTask(null);
+    }
+  };
 
   const openInlinePreview = (
     id: string,
@@ -712,6 +781,71 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
             </div>
           </div>
 
+          {turboTask && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mt-4 rounded-[14px] border border-accent/35 bg-paper px-4 py-3 text-[12.5px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
+                  <Zap className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                  <span className="truncate">6 线程并发极速下载：{turboTask.name}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCancelTurboDownload}
+                  className="rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11.5px] text-ink-muted hover:text-ink"
+                >
+                  取消
+                </button>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface">
+                <div
+                  className="h-full rounded-full bg-accent transition-[width] duration-150"
+                  style={{ width: `${Math.max(2, turboTask.progress?.percent ?? 2)}%` }}
+                />
+              </div>
+              <div className="tabular-nums-mono mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-muted">
+                <span>
+                  {turboTask.progress
+                    ? `${turboTask.progress.percent.toFixed(1)}% · ${formatBytes(turboTask.progress.downloadedBytes)} / ${formatBytes(turboTask.progress.totalBytes)}`
+                    : '请在保存弹窗中选择保存位置并探测分片…'}
+                </span>
+                <span>
+                  {turboTask.progress && turboTask.progress.speedBytesPerSec > 0
+                    ? `${formatBytes(Math.round(turboTask.progress.speedBytesPerSec))}/s${
+                        turboTask.progress.etaSeconds !== null
+                          ? ` · 约剩余 ${turboTask.progress.etaSeconds} 秒`
+                          : ''
+                      }`
+                    : '正在建立并发通道…'}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {turboNotice && !turboTask && (
+            <div
+              role="status"
+              className={`mt-4 flex items-center justify-between gap-2 rounded-[14px] border px-3.5 py-2.5 text-[12.5px] ${
+                turboNotice.tone === 'ok'
+                  ? 'border-accent/35 bg-accent/10 text-accent'
+                  : 'border-postmark/35 bg-surface text-postmark'
+              }`}
+            >
+              <span className="min-w-0 flex-1 break-words">{turboNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setTurboNotice(null)}
+                aria-label="关闭提示"
+                className="shrink-0 opacity-75 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
           {slip.kind === 'file' && slip.downloadUrl && (
             <div className="mt-5 flex flex-wrap items-center gap-2.5">
               {slip.isGoogleWorkspaceDoc ? (
@@ -763,6 +897,20 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                           <span>快速预览</span>
                         </button>
                       )}
+                      {canMultiRange && slip.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES && (
+                        <button
+                          type="button"
+                          disabled={Boolean(turboTask)}
+                          onClick={() =>
+                            void handleStartTurboDownload('single', slip.name, slip.downloadUrl!)
+                          }
+                          title="使用 6 路并发分片直接流式写入硬盘，高延迟网络提速 3~5 倍"
+                          className="pill-cta-primary disabled:opacity-50"
+                        >
+                          <Zap className="h-4 w-4" aria-hidden="true" />
+                          <span>{turboTask?.id === 'single' ? '极速下载中…' : '6 线程极速下载'}</span>
+                        </button>
+                      )}
                       <a
                         href={slip.downloadUrl}
                         download={slip.name}
@@ -778,7 +926,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               : null,
                           })
                         }
-                        className="pill-cta-primary"
+                        className={
+                          canMultiRange && slip.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES
+                            ? 'pill-cta-secondary'
+                            : 'pill-cta-primary'
+                        }
                       >
                         <Download className="h-4 w-4" aria-hidden="true" />
                         <span>直接下载原件</span>
@@ -993,6 +1145,24 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                     )}
                                     <span>{copiedId === item.id ? '已复制' : '直链'}</span>
                                   </button>
+                                  {canMultiRange && item.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES && (
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(turboTask)}
+                                      onClick={() =>
+                                        void handleStartTurboDownload(
+                                          item.id,
+                                          item.name,
+                                          itemDownloadUrl,
+                                        )
+                                      }
+                                      title="6 线程并发分片流式直写硬盘（高延迟提速 3~5 倍）"
+                                      className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
+                                    >
+                                      <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>{turboTask?.id === item.id ? '下载中…' : '极速下载'}</span>
+                                    </button>
+                                  )}
                                   <a
                                     href={itemDownloadUrl}
                                     download={item.name}
@@ -1008,7 +1178,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                           : null,
                                       })
                                     }
-                                    className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3.5 text-[12px] font-medium text-cta-text hover:opacity-90"
+                                    className={
+                                      canMultiRange && item.sizeBytes >= MULTI_RANGE_MIN_FILE_BYTES
+                                        ? 'inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent'
+                                        : 'inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3.5 text-[12px] font-medium text-cta-text hover:opacity-90'
+                                    }
                                   >
                                     <Download className="h-3.5 w-3.5" aria-hidden="true" />
                                     <span>下载</span>

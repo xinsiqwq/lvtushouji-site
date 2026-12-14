@@ -230,7 +230,7 @@ describe('GET /api/admin/backup', () => {
     const restoredTables = await env.DB.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
     ).all<{ name: string }>();
-    expect(restoredTables.results.length).toBe(63);
+    expect(restoredTables.results.length).toBe(64);
 
     // Confirm __schema_version__ is absent right after SQL import
     const verAfterImport = await env.DB.prepare(

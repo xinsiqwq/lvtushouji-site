@@ -1,0 +1,467 @@
+export interface DiskWriter {
+  write: (position: number, data: Uint8Array) => Promise<void>;
+  close: () => Promise<void>;
+  abort: () => Promise<void>;
+}
+
+export interface MultiRangeProgress {
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  etaSeconds: number | null;
+  activeWorkers: number;
+  completedChunks: number;
+  totalChunks: number;
+}
+
+export interface MultiRangeDownloadResult {
+  status: 'completed' | 'cancelled';
+  totalBytes: number;
+  elapsedMs: number;
+}
+
+export interface ChunkSpec {
+  index: number;
+  start: number;
+  end: number;
+  size: number;
+}
+
+type FilePickerHandle = {
+  createWritable: () => Promise<{
+    write: (data: { type: 'write'; position: number; data: Uint8Array }) => Promise<void>;
+    close: () => Promise<void>;
+    abort: () => Promise<void>;
+  }>;
+};
+
+type WindowWithSavePicker = Window & {
+  showSaveFilePicker?: (options?: {
+    suggestedName?: string;
+    excludeAcceptAllOption?: boolean;
+  }) => Promise<FilePickerHandle>;
+};
+
+const MIN_RECOMMENDED_MULTI_BYTES = 16 * 1024 * 1024;
+const SMALL_CHUNK_BYTES = 4 * 1024 * 1024;
+const LARGE_CHUNK_BYTES = 6 * 1024 * 1024;
+const LARGE_FILE_THRESHOLD_BYTES = 400 * 1024 * 1024;
+const DEFAULT_CONCURRENCY = 6;
+const DEFAULT_MAX_RETRIES = 4;
+const RETRY_DELAYS_MS = [600, 1500, 3000, 5000];
+
+export const MULTI_RANGE_MIN_FILE_BYTES = MIN_RECOMMENDED_MULTI_BYTES;
+
+/**
+ * Only returns true on desktop Chromium browsers (Chrome / Edge / Opera) over HTTPS
+ * that support File System Access API disk streaming (`showSaveFilePicker`), ensuring
+ * zero memory bloat and zero broken prompts on mobile / Safari / Firefox.
+ */
+export function supportsMultiRangeDiskDownload(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  if (!window.isSecureContext) return false;
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPad|iPod|Android|Mobile|MicroMessenger|QQ\//i.test(ua)) return false;
+  const w = window as WindowWithSavePicker;
+  return typeof w.showSaveFilePicker === 'function';
+}
+
+export function sanitizePickerFilename(rawName: string): string {
+  const cleaned = (rawName || '')
+    .replace(/[\u0000-\u001f\u007f<>:"/\\|?*]+/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 160);
+  return cleaned || 'download.bin';
+}
+
+export function parseTotalSizeFromContentRange(header: string | null): number | null {
+  if (!header) return null;
+  const m = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(header.trim());
+  if (!m) return null;
+  const total = Number(m[1]);
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
+export function pickChunkSizeBytes(totalBytes: number): number {
+  return totalBytes >= LARGE_FILE_THRESHOLD_BYTES ? LARGE_CHUNK_BYTES : SMALL_CHUNK_BYTES;
+}
+
+export function buildChunkPlan(totalBytes: number, chunkSizeBytes: number): ChunkSpec[] {
+  if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0) return [];
+  const step = Math.max(1, Math.floor(chunkSizeBytes));
+  const chunks: ChunkSpec[] = [];
+  let index = 0;
+  for (let start = 0; start < totalBytes; start += step) {
+    const end = Math.min(totalBytes - 1, start + step - 1);
+    chunks.push({ index, start, end, size: end - start + 1 });
+    index += 1;
+  }
+  return chunks;
+}
+
+class NonRetryableDownloadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableDownloadError';
+  }
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('application/json')) {
+      const json = (await res.json()) as { error?: unknown } | null;
+      if (json && typeof json.error === 'string' && json.error.trim()) {
+        return json.error.trim();
+      }
+    }
+  } catch {
+    /* ignore body parse error */
+  }
+  return fallback;
+}
+
+export async function runMultiRangeDownloadToWriter(opts: {
+  url: string;
+  writer: DiskWriter;
+  signal?: AbortSignal;
+  concurrency?: number;
+  chunkSizeBytes?: number;
+  maxRetries?: number;
+  retryDelaysMs?: readonly number[];
+  fetchImpl?: typeof fetch;
+  onProgress?: (progress: MultiRangeProgress) => void;
+}): Promise<MultiRangeDownloadResult> {
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const internalAbort = new AbortController();
+  const startedAt = Date.now();
+
+  const onExternalAbort = () => internalAbort.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      await opts.writer.abort().catch(() => {});
+      return { status: 'cancelled', totalBytes: 0, elapsedMs: 0 };
+    }
+    opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  let writerFinished = false;
+  const safeAbortWriter = async () => {
+    if (writerFinished) return;
+    writerFinished = true;
+    await opts.writer.abort().catch(() => {});
+  };
+
+  try {
+    // 1. Authoritative 1-byte Range probe (with transient retry) to confirm 206 support and exact file size
+    let totalBytes: number | null = null;
+    for (let probeAttempt = 0; probeAttempt <= 2; probeAttempt += 1) {
+      try {
+        const probeRes = await fetchFn(opts.url, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { Range: 'bytes=0-0' },
+          signal: internalAbort.signal,
+        });
+
+        if (
+          probeRes.status === 401 ||
+          probeRes.status === 403 ||
+          probeRes.status === 404 ||
+          probeRes.status === 410
+        ) {
+          const msg = await readErrorMessage(probeRes, '下载票据已失效或无权访问，请重新提取口令');
+          throw new NonRetryableDownloadError(msg);
+        }
+        if (probeRes.status === 200) {
+          await probeRes.body?.cancel().catch(() => {});
+          throw new NonRetryableDownloadError('该文件暂不支持多线程分片，请点击普通「下载」按钮');
+        }
+        if (probeRes.status !== 206) {
+          await probeRes.body?.cancel().catch(() => {});
+          throw new Error(`探测响应状态异常 (${probeRes.status})`);
+        }
+
+        const parsed = parseTotalSizeFromContentRange(probeRes.headers.get('content-range'));
+        await probeRes.body?.cancel().catch(() => {});
+        if (!parsed) {
+          throw new NonRetryableDownloadError('无法获取文件总大小，请使用普通「下载」按钮');
+        }
+        totalBytes = parsed;
+        break;
+      } catch (err) {
+        if (
+          internalAbort.signal.aborted ||
+          err instanceof NonRetryableDownloadError ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          probeAttempt >= 2
+        ) {
+          throw err;
+        }
+        await sleepAbortable(600 * (probeAttempt + 1), internalAbort.signal);
+      }
+    }
+
+    if (!totalBytes) {
+      throw new NonRetryableDownloadError('无法获取文件总大小，请使用普通「下载」按钮');
+    }
+
+    const chunkSizeBytes = opts.chunkSizeBytes ?? pickChunkSizeBytes(totalBytes);
+    const chunks = buildChunkPlan(totalBytes, chunkSizeBytes);
+    const concurrency = Math.max(1, Math.min(opts.concurrency ?? DEFAULT_CONCURRENCY, chunks.length));
+    const maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
+    const retryDelays = opts.retryDelaysMs ?? RETRY_DELAYS_MS;
+
+    // 2. Serialized disk write queue — FileSystemWritableFileStream does not allow concurrent writes
+    let writeChain: Promise<void> = Promise.resolve();
+    const enqueueWrite = (position: number, data: Uint8Array): Promise<void> => {
+      const next = writeChain.then(() => {
+        if (internalAbort.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        return opts.writer.write(position, data);
+      });
+      // Keep the chain alive even if an error occurs while propagating rejection to caller
+      writeChain = next.catch(() => {});
+      return next;
+    };
+
+    // 3. Sliding-window speed & throttled progress reporter
+    let downloadedBytes = 0;
+    let completedChunks = 0;
+    let activeWorkers = 0;
+    let lastEmitAt = 0;
+    const speedSamples: Array<{ t: number; bytes: number }> = [{ t: startedAt, bytes: 0 }];
+
+    const emitProgress = (force = false) => {
+      if (!opts.onProgress) return;
+      const now = Date.now();
+      if (!force && now - lastEmitAt < 180) return;
+      lastEmitAt = now;
+
+      speedSamples.push({ t: now, bytes: downloadedBytes });
+      while (speedSamples.length > 2 && now - speedSamples[0]!.t > 3_500) {
+        speedSamples.shift();
+      }
+      const oldest = speedSamples[0]!;
+      const dtSec = Math.max(0.2, (now - oldest.t) / 1000);
+      const speedBytesPerSec = Math.max(0, (downloadedBytes - oldest.bytes) / dtSec);
+      const remaining = Math.max(0, totalBytes - downloadedBytes);
+      const etaSeconds = speedBytesPerSec > 1024 ? Math.ceil(remaining / speedBytesPerSec) : null;
+
+      opts.onProgress({
+        downloadedBytes,
+        totalBytes,
+        percent: Math.min(100, (downloadedBytes / totalBytes) * 100),
+        speedBytesPerSec,
+        etaSeconds,
+        activeWorkers,
+        completedChunks,
+        totalChunks: chunks.length,
+      });
+    };
+
+    emitProgress(true);
+
+    // 4. Shared chunk work queue across N concurrent workers
+    let nextIdx = 0;
+    let fatalError: unknown = null;
+
+    const downloadSingleChunk = async (chunk: ChunkSpec): Promise<Uint8Array> => {
+      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        if (internalAbort.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        let chunkBytesCounted = 0;
+        try {
+          const res = await fetchFn(opts.url, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: { Range: `bytes=${chunk.start}-${chunk.end}` },
+            signal: internalAbort.signal,
+          });
+
+          if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+            const msg = await readErrorMessage(res, '下载票据已失效或被撤销，请重新提取');
+            throw new NonRetryableDownloadError(msg);
+          }
+          if (res.status !== 206) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(`分片响应状态异常 (${res.status})`);
+          }
+
+          const out = new Uint8Array(chunk.size);
+          let offset = 0;
+
+          if (res.body && typeof res.body.getReader === 'function') {
+            const reader = res.body.getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value || value.byteLength === 0) continue;
+                if (offset + value.byteLength > chunk.size) {
+                  throw new Error('分片长度超出预期范围');
+                }
+                out.set(value, offset);
+                offset += value.byteLength;
+                downloadedBytes += value.byteLength;
+                chunkBytesCounted += value.byteLength;
+                emitProgress(false);
+              }
+            } finally {
+              reader.releaseLock();
+            }
+          } else {
+            const ab = await res.arrayBuffer();
+            if (ab.byteLength !== chunk.size) {
+              throw new Error(`分片字节长度不完整 (${ab.byteLength}/${chunk.size})`);
+            }
+            out.set(new Uint8Array(ab), 0);
+            offset = ab.byteLength;
+            downloadedBytes += ab.byteLength;
+            chunkBytesCounted += ab.byteLength;
+            emitProgress(false);
+          }
+
+          if (offset !== chunk.size) {
+            throw new Error(`分片连接提前中断 (${offset}/${chunk.size})`);
+          }
+          return out;
+        } catch (err) {
+          if (chunkBytesCounted > 0) {
+            downloadedBytes = Math.max(0, downloadedBytes - chunkBytesCounted);
+            emitProgress(false);
+          }
+          if (
+            internalAbort.signal.aborted ||
+            err instanceof NonRetryableDownloadError ||
+            (err instanceof DOMException && err.name === 'AbortError') ||
+            attempt >= maxRetries
+          ) {
+            throw err;
+          }
+          const delayMs = retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 2000;
+          await sleepAbortable(delayMs, internalAbort.signal);
+        }
+      }
+      throw new Error('分片重试次数耗尽');
+    };
+
+    const worker = async () => {
+      activeWorkers += 1;
+      try {
+        while (!fatalError && !internalAbort.signal.aborted) {
+          const idx = nextIdx;
+          if (idx >= chunks.length) break;
+          nextIdx += 1;
+          const chunk = chunks[idx]!;
+          const data = await downloadSingleChunk(chunk);
+          await enqueueWrite(chunk.start, data);
+          completedChunks += 1;
+          emitProgress(false);
+        }
+      } catch (err) {
+        if (!fatalError) {
+          fatalError = err;
+          internalAbort.abort();
+        }
+      } finally {
+        activeWorkers -= 1;
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    await writeChain;
+
+    if (opts.signal?.aborted) {
+      await safeAbortWriter();
+      return { status: 'cancelled', totalBytes, elapsedMs: Date.now() - startedAt };
+    }
+    if (fatalError) {
+      throw fatalError;
+    }
+    if (completedChunks !== chunks.length) {
+      throw new Error(`下载未完整结束 (${completedChunks}/${chunks.length} 分片)`);
+    }
+
+    writerFinished = true;
+    await opts.writer.close();
+    emitProgress(true);
+    return {
+      status: 'completed',
+      totalBytes,
+      elapsedMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    await safeAbortWriter();
+    if (opts.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return { status: 'cancelled', totalBytes: 0, elapsedMs: Date.now() - startedAt };
+    }
+    throw err;
+  } finally {
+    if (opts.signal) {
+      opts.signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+/**
+ * Prompts the user for a destination file synchronously inside the click gesture,
+ * then streams the file directly to disk using 6 concurrent Range workers.
+ */
+export async function startMultiRangeDiskDownload(opts: {
+  url: string;
+  filename: string;
+  signal?: AbortSignal;
+  onProgress?: (progress: MultiRangeProgress) => void;
+}): Promise<MultiRangeDownloadResult> {
+  const w = window as WindowWithSavePicker;
+  if (typeof w.showSaveFilePicker !== 'function') {
+    throw new Error('当前浏览器不支持磁盘直写并发下载，请使用普通「下载」按钮');
+  }
+
+  let fileHandle: FilePickerHandle;
+  try {
+    fileHandle = await w.showSaveFilePicker({
+      suggestedName: sanitizePickerFilename(opts.filename),
+      excludeAcceptAllOption: false,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return { status: 'cancelled', totalBytes: 0, elapsedMs: 0 };
+    }
+    throw err;
+  }
+
+  const writable = await fileHandle.createWritable();
+  const writer: DiskWriter = {
+    write: (position, data) => writable.write({ type: 'write', position, data }),
+    close: () => writable.close(),
+    abort: () => writable.abort(),
+  };
+
+  return runMultiRangeDownloadToWriter({
+    url: opts.url,
+    writer,
+    signal: opts.signal,
+    onProgress: opts.onProgress,
+  });
+}

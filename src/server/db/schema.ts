@@ -1,7 +1,7 @@
 import type { Journey } from '../../shared/types';
 
-export const CURRENT_SCHEMA_VERSION = '16';
-export const LATEST_MIGRATION_NAME = '0016_v71_gdrive_shares.sql';
+export const CURRENT_SCHEMA_VERSION = '17';
+export const LATEST_MIGRATION_NAME = '0017_v72_ip_geo_cache.sql';
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1)",

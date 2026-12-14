@@ -22,7 +22,7 @@ import {
   finishCloudResponse,
 } from '../../src/server/middleware/security';
 import { authRoutes } from '../../src/server/routes/auth';
-import { gdriveRoutes } from '../../src/server/routes/gdrive';
+import { clearGDriveRouteCachesForTests, gdriveRoutes } from '../../src/server/routes/gdrive';
 import type { AppBindings, AppVariables } from '../../src/server/types';
 import { resetTestDatabase } from './test-db';
 
@@ -284,11 +284,13 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     await resetTestDatabase(env.DB);
     setGDriveFetchForTests(null);
     clearGDriveTokenCacheForTests();
+    clearGDriveRouteCachesForTests();
   });
 
   afterEach(() => {
     setGDriveFetchForTests(null);
     clearGDriveTokenCacheForTests();
+    clearGDriveRouteCachesForTests();
   });
 
   it('mints verifiable RS256 Service Account JWT using WebCrypto with zero third-party deps', async () => {

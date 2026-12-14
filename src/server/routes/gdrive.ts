@@ -254,6 +254,24 @@ async function recordGDriveRedeemFailure(
   return exceeded.some(Boolean);
 }
 
+const TICKET_HOT_CACHE_TTL_MS = 15_000;
+const ticketHotCache = new Map<
+  string,
+  { ticket: GDriveTicketRow; share: GDriveShareRow; cachedUntilMs: number }
+>();
+
+export function clearGDriveRouteCachesForTests(): void {
+  ticketHotCache.clear();
+}
+
+function evictTicketCacheForShare(shareId: string): void {
+  for (const [key, entry] of ticketHotCache.entries()) {
+    if (entry.share.id === shareId) {
+      ticketHotCache.delete(key);
+    }
+  }
+}
+
 async function resolveActiveTicketAndShare(
   db: D1Database,
   ticketId: string,
@@ -262,6 +280,20 @@ async function resolveActiveTicketAndShare(
   if (!cleanId || cleanId.length > 64 || !/^[A-Za-z0-9_-]+$/.test(cleanId)) {
     throw new ApiError('下载票据无效', 400);
   }
+  const nowMs = Date.now();
+  const cached = ticketHotCache.get(cleanId);
+  if (cached) {
+    if (
+      cached.cachedUntilMs > nowMs &&
+      cached.share.revoked_at === null &&
+      Date.parse(cached.ticket.expires_at) > nowMs &&
+      Date.parse(cached.share.expires_at) > nowMs
+    ) {
+      return { ticket: cached.ticket, share: cached.share };
+    }
+    ticketHotCache.delete(cleanId);
+  }
+
   const ticket = await db
     .prepare('SELECT * FROM gdrive_tickets WHERE id=?')
     .bind(cleanId)
@@ -269,7 +301,6 @@ async function resolveActiveTicketAndShare(
   if (!ticket) {
     throw new ApiError('下载票据无效或已失效，请重新使用口令提取', 404);
   }
-  const nowMs = Date.now();
   if (Date.parse(ticket.expires_at) <= nowMs) {
     await db.prepare('DELETE FROM gdrive_tickets WHERE id=?').bind(cleanId).run().catch(() => {});
     throw new ApiError('本次下载票据已过期，请重新使用口令提取', 410);
@@ -284,6 +315,15 @@ async function resolveActiveTicketAndShare(
   if (Date.parse(share.expires_at) <= nowMs) {
     throw new ApiError('该云盘分享已过期', 410);
   }
+
+  if (ticketHotCache.size >= 300) {
+    ticketHotCache.clear();
+  }
+  ticketHotCache.set(cleanId, {
+    ticket,
+    share,
+    cachedUntilMs: nowMs + TICKET_HOT_CACHE_TTL_MS,
+  });
   return { ticket, share };
 }
 
@@ -538,6 +578,7 @@ gdriveRoutes.post('/admin/shares/:shareId/revoke', async (c) => {
     ),
     costEnv.DB.prepare('DELETE FROM gdrive_tickets WHERE share_id=?').bind(shareId),
   ]);
+  evictTicketCacheForShare(shareId);
 
   noteSecurityEvent(ctx, 'policy', `gdrive_share_revoked:${shareId}`);
   return c.json({ ok: true, id: shareId, revokedAt: nowIso });
