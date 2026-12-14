@@ -423,12 +423,53 @@ export default function App() {
     return () => window.removeEventListener(AMBIENCE_ACTIVATED_EVENT, onActivate);
   }, [ambienceMounted]);
 
+  const lastVisitPathRef = useRef<string | null>(null);
+  const firstVisitRef = useRef(true);
+
   useEffect(() => {
     routeOrderRef.current = routeOrder(route.pathname, route.hash);
     if (typeof document !== 'undefined') {
       document.title = resolveDocumentTitle(route.pathname);
     }
   }, [route.hash, route.pathname]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (route.pathname === '/admin') return;
+    if (navigator.doNotTrack === '1') return;
+    const safePath = route.pathname || '/';
+    if (lastVisitPathRef.current === safePath) return;
+    lastVisitPathRef.current = safePath;
+
+    let ttfbMs: number | undefined;
+    if (firstVisitRef.current && typeof performance !== 'undefined') {
+      firstVisitRef.current = false;
+      const navEntry = performance.getEntriesByType?.('navigation')?.[0] as
+        | PerformanceNavigationTiming
+        | undefined;
+      if (navEntry && Number.isFinite(navEntry.responseStart - navEntry.requestStart)) {
+        const val = Math.round(navEntry.responseStart - navEntry.requestStart);
+        if (val >= 0 && val <= 60_000) ttfbMs = val;
+      }
+    }
+
+    const payload = {
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+      language: navigator.language || '',
+      viewport: { width: window.innerWidth || 0, height: window.innerHeight || 0 },
+      screen: { width: window.screen?.width || 0, height: window.screen?.height || 0 },
+      chapter: safePath,
+      ...(ttfbMs !== undefined ? { ttfbMs } : {}),
+    };
+
+    void fetch('/api/security/visit', {
+      method: 'POST',
+      credentials: 'same-origin',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }, [route.pathname]);
 
   useEffect(() => {
     const handlePopState = () => {

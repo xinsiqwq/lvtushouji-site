@@ -1,11 +1,14 @@
 import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
-import type {
-  GDriveAdminStatus,
-  GDriveRedeemResult,
-  GDriveShareCreateResponse,
-  GDriveShareKind,
-  GDriveShareSummary,
+import {
+  GDRIVE_BUNDLE_MIME,
+  type GDriveAdminStatus,
+  type GDriveBrowseItem,
+  type GDriveBrowseResponse,
+  type GDriveRedeemResult,
+  type GDriveShareCreateResponse,
+  type GDriveShareKind,
+  type GDriveShareSummary,
 } from '../../shared/gdrive-types';
 import { object, passcode, text } from '../../shared/validators';
 import {
@@ -68,6 +71,55 @@ const REDEEM_VISITOR_FAIL_LIMIT = 10;
 const REDEEM_IP_FAIL_LIMIT = 12;
 const STREAM_WINDOW_MS = 60_000;
 const STREAM_RATE_LIMIT = 60;
+const MAX_BUNDLE_ITEMS = 50;
+
+type GDriveBundleEntry = {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: GDriveShareKind;
+  sizeBytes: number;
+  modifiedTime: string | null;
+};
+
+function parseBundleEntries(rawDriveFileId: string): GDriveBundleEntry[] | null {
+  if (!rawDriveFileId.startsWith('bundle:')) return null;
+  try {
+    const parsed = JSON.parse(rawDriveFileId.slice('bundle:'.length)) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const valid: GDriveBundleEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      if (typeof obj.id !== 'string' || typeof obj.name !== 'string') continue;
+      valid.push({
+        id: obj.id,
+        name: obj.name,
+        mimeType: typeof obj.mimeType === 'string' ? obj.mimeType : '',
+        kind: obj.kind === 'folder' ? 'folder' : 'file',
+        sizeBytes: Number(obj.sizeBytes) || 0,
+        modifiedTime: typeof obj.modifiedTime === 'string' ? obj.modifiedTime : null,
+      });
+    }
+    return valid.length > 0 ? valid : null;
+  } catch {
+    return null;
+  }
+}
+
+function bundleEntryToBrowseItem(entry: GDriveBundleEntry): GDriveBrowseItem {
+  const exportSpecs = entry.kind === 'file' ? getWorkspaceExportSpecs(entry.mimeType) : [];
+  return {
+    id: entry.id,
+    name: entry.name,
+    mimeType: entry.mimeType,
+    kind: entry.kind,
+    sizeBytes: entry.sizeBytes,
+    modifiedTime: entry.modifiedTime,
+    isGoogleWorkspaceDoc: exportSpecs.length > 0,
+    exportFormats: exportSpecs.map((s) => s.format),
+  };
+}
 
 function generateSafePasscode(length = 6): string {
   const bytes = new Uint8Array(length);
@@ -92,10 +144,11 @@ function mapShareSummary(row: GDriveShareRow, nowMs = Date.now()): GDriveShareSu
   const maxDownloads = Number(row.max_downloads);
   const remainingDownloads = Math.max(0, maxDownloads - downloads);
   const expired = Date.parse(row.expires_at) <= nowMs;
+  const bundle = parseBundleEntries(row.drive_file_id);
   return {
     id: row.id,
     kind: row.kind,
-    driveFileId: row.drive_file_id,
+    driveFileId: bundle ? 'bundle' : row.drive_file_id,
     name: row.name,
     mimeType: row.mime_type,
     sizeBytes: Number(row.size_bytes),
@@ -107,6 +160,7 @@ function mapShareSummary(row: GDriveShareRow, nowMs = Date.now()): GDriveShareSu
     revokedAt: row.revoked_at,
     active: row.revoked_at === null && !expired && remainingDownloads > 0,
     createdAt: row.created_at,
+    ...(bundle ? { isBundle: true, itemCount: bundle.length } : {}),
   };
 }
 
@@ -236,9 +290,29 @@ gdriveRoutes.post('/admin/shares', async (c) => {
     throw new ApiError('尚未配置谷歌云盘服务账号或专用共享目录 ID', 503);
   }
 
-  const body = object(await readBoundedJson(c.req.raw, 8192));
-  const driveFileId = assertValidDriveId(body.driveFileId, '云盘文件或目录 ID');
+  const body = object(await readBoundedJson(c.req.raw, 16384));
   const note = typeof body.note === 'string' ? text(body.note, '分享备注', 200, false) : '';
+  const customTitle =
+    typeof body.title === 'string' && body.title.trim()
+      ? text(body.title, '分享标题', 120, false)
+      : '';
+
+  const rawIds: string[] = [];
+  if (Array.isArray(body.driveFileIds) && body.driveFileIds.length > 0) {
+    if (body.driveFileIds.length > MAX_BUNDLE_ITEMS) {
+      throw new ApiError(`单次多选打包最多支持 ${MAX_BUNDLE_ITEMS} 个文件或目录`, 400);
+    }
+    const seen = new Set<string>();
+    for (const rawItem of body.driveFileIds) {
+      const id = assertValidDriveId(rawItem, '云盘文件或目录 ID');
+      if (!seen.has(id)) {
+        seen.add(id);
+        rawIds.push(id);
+      }
+    }
+  } else {
+    rawIds.push(assertValidDriveId(body.driveFileId, '云盘文件或目录 ID'));
+  }
 
   const maxDownloadsRaw = body.maxDownloads === undefined ? 20 : Number(body.maxDownloads);
   if (!Number.isInteger(maxDownloadsRaw) || maxDownloadsRaw < 1 || maxDownloadsRaw > 500) {
@@ -250,16 +324,46 @@ gdriveRoutes.post('/admin/shares', async (c) => {
     throw new ApiError('有效期需为 1～720 小时', 400);
   }
 
-  // Strictly prove target resides within GDRIVE_ROOT_FOLDER_ID before creating share
-  const meta = await verifyGDriveFileWithinRoot(creds, driveFileId, creds.rootFolderId);
-  const kind: GDriveShareKind = meta.mimeType === GDRIVE_FOLDER_MIME ? 'folder' : 'file';
-  if (
-    kind === 'file' &&
-    meta.mimeType.startsWith('application/vnd.google-apps.') &&
-    !isGoogleWorkspaceDoc(meta.mimeType)
-  ) {
-    throw new ApiError('该谷歌云端原生类型暂不支持通过本站导出分享', 415);
+  // Strictly prove every target resides within GDRIVE_ROOT_FOLDER_ID before creating share
+  const verifiedEntries: GDriveBundleEntry[] = [];
+  for (let i = 0; i < rawIds.length; i += 6) {
+    const chunk = rawIds.slice(i, i + 6);
+    const metas = await Promise.all(
+      chunk.map((id) => verifyGDriveFileWithinRoot(creds, id, creds.rootFolderId)),
+    );
+    for (const m of metas) {
+      const entryKind: GDriveShareKind = m.mimeType === GDRIVE_FOLDER_MIME ? 'folder' : 'file';
+      if (
+        entryKind === 'file' &&
+        m.mimeType.startsWith('application/vnd.google-apps.') &&
+        !isGoogleWorkspaceDoc(m.mimeType)
+      ) {
+        throw new ApiError(`「${m.name}」为暂不支持导出的谷歌云端原生类型`, 415);
+      }
+      verifiedEntries.push({
+        id: m.id,
+        name: m.name,
+        mimeType: m.mimeType,
+        kind: entryKind,
+        sizeBytes: m.sizeBytes,
+        modifiedTime: m.modifiedTime,
+      });
+    }
   }
+
+  const isBundle = verifiedEntries.length > 1;
+  const singleEntry = verifiedEntries[0]!;
+  const kind: GDriveShareKind = isBundle ? 'folder' : singleEntry.kind;
+  const targetDriveFileId = isBundle
+    ? `bundle:${JSON.stringify(verifiedEntries)}`
+    : singleEntry.id;
+  const targetName = isBundle
+    ? customTitle || `${singleEntry.name} 等 ${verifiedEntries.length} 项`
+    : customTitle || singleEntry.name;
+  const targetMimeType = isBundle ? GDRIVE_BUNDLE_MIME : singleEntry.mimeType;
+  const targetSizeBytes = isBundle
+    ? verifiedEntries.reduce((sum, e) => sum + e.sizeBytes, 0)
+    : singleEntry.sizeBytes;
 
   const customRaw = typeof body.passcode === 'string' && body.passcode.trim() ? body.passcode.trim() : '';
   const hasCustom = customRaw.length > 0;
@@ -289,10 +393,10 @@ gdriveRoutes.post('/admin/shares', async (c) => {
         .bind(
           shareId,
           kind,
-          meta.id,
-          meta.name,
-          meta.mimeType,
-          meta.sizeBytes,
+          targetDriveFileId,
+          targetName,
+          targetMimeType,
+          targetSizeBytes,
           digest,
           salt,
           lookup,
@@ -307,10 +411,10 @@ gdriveRoutes.post('/admin/shares', async (c) => {
       insertedRow = {
         id: shareId,
         kind,
-        drive_file_id: meta.id,
-        name: meta.name,
-        mime_type: meta.mimeType,
-        size_bytes: meta.sizeBytes,
+        drive_file_id: targetDriveFileId,
+        name: targetName,
+        mime_type: targetMimeType,
+        size_bytes: targetSizeBytes,
         passcode_hash: digest,
         passcode_salt: salt,
         passcode_lookup: lookup,
@@ -446,6 +550,7 @@ gdriveRoutes.post('/redeem', async (c) => {
     remainingDownloads: number,
   ): GDriveRedeemResult => {
     const exportSpecs = getWorkspaceExportSpecs(matchedShare!.mime_type);
+    const bundle = parseBundleEntries(matchedShare!.drive_file_id);
     return {
       ticketId,
       kind: matchedShare!.kind,
@@ -461,6 +566,7 @@ gdriveRoutes.post('/redeem', async (c) => {
       expiresAt: ticketExpiresAt,
       ticketExpiresAt,
       shareExpiresAt: matchedShare!.expires_at,
+      ...(bundle ? { isBundle: true, itemCount: bundle.length } : {}),
     };
   };
 
@@ -552,13 +658,51 @@ gdriveRoutes.get('/tickets/:ticketId/list', async (c) => {
     throw new ApiError('谷歌云盘代理尚未启用', 503);
   }
 
-  const { ticket } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
+  const { ticket, share } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
   if (ticket.kind !== 'folder') {
     throw new ApiError('该提取票据仅限单文件下载，不支持浏览目录', 403);
   }
 
-  const targetFolderId = c.req.query('folderId')?.trim() || ticket.drive_file_id;
   const pageToken = c.req.query('pageToken')?.trim() || undefined;
+  const bundleEntries = parseBundleEntries(ticket.drive_file_id);
+  if (bundleEntries) {
+    const requestedFolderId = c.req.query('folderId')?.trim() || '';
+    if (!requestedFolderId || requestedFolderId === 'bundle-root') {
+      const response: GDriveBrowseResponse = {
+        folderId: 'bundle-root',
+        folderName: share.name,
+        isRoot: true,
+        items: bundleEntries.map(bundleEntryToBrowseItem),
+        nextPageToken: null,
+      };
+      return c.json(response);
+    }
+
+    const validSubId = assertValidDriveId(requestedFolderId, '子目录 ID');
+    const allowedFolders = bundleEntries.filter((e) => e.kind === 'folder');
+    let matchedAnchorId: string | null = null;
+    for (const folderEntry of allowedFolders) {
+      if (folderEntry.id === validSubId) {
+        matchedAnchorId = folderEntry.id;
+        break;
+      }
+      try {
+        await verifyGDriveFileWithinRoot(creds, validSubId, folderEntry.id);
+        matchedAnchorId = folderEntry.id;
+        break;
+      } catch {
+        /* Try next allowed folder in bundle */
+      }
+    }
+    if (!matchedAnchorId) {
+      throw new ApiError('该目录不在本次授权分享的精选范围内', 403);
+    }
+    await verifyGDriveFileWithinRoot(creds, matchedAnchorId, creds.rootFolderId);
+    const listing = await listGDriveFolderChildren(creds, validSubId, matchedAnchorId, pageToken);
+    return c.json({ ...listing, isRoot: false });
+  }
+
+  const targetFolderId = c.req.query('folderId')?.trim() || ticket.drive_file_id;
 
   // Double boundary proof: first ensure shared folder is still inside root, then ensure requested folder is inside shared folder
   await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderId);
@@ -599,13 +743,33 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
   }
 
   // Re-verify root boundary on every download so moving/unsharing a file takes effect immediately
+  const bundleEntries = parseBundleEntries(ticket.drive_file_id);
   const fileMeta =
     ticket.kind === 'file'
       ? await verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderId)
-      : await (async () => {
-          await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderId);
-          return verifyGDriveFileWithinRoot(creds, targetFileId, ticket.drive_file_id);
-        })();
+      : bundleEntries
+        ? await (async () => {
+            const directFile = bundleEntries.find(
+              (e) => e.kind === 'file' && e.id === targetFileId,
+            );
+            if (directFile) {
+              return verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderId);
+            }
+            const allowedFolders = bundleEntries.filter((e) => e.kind === 'folder');
+            for (const folderEntry of allowedFolders) {
+              try {
+                await verifyGDriveFileWithinRoot(creds, folderEntry.id, creds.rootFolderId);
+                return await verifyGDriveFileWithinRoot(creds, targetFileId, folderEntry.id);
+              } catch {
+                /* Try next selected folder in bundle */
+              }
+            }
+            throw new ApiError('该文件不在本次授权分享的精选列表中', 403);
+          })()
+        : await (async () => {
+            await verifyGDriveFileWithinRoot(creds, ticket.drive_file_id, creds.rootFolderId);
+            return verifyGDriveFileWithinRoot(creds, targetFileId, ticket.drive_file_id);
+          })();
 
   const exportFormat = c.req.query('export')?.trim() || null;
   const rangeHeader = c.req.header('range') ?? null;

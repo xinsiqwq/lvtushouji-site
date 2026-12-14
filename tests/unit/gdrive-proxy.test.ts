@@ -553,7 +553,69 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
       (await client.fetch(`${ORIGIN}/api/gdrive/tickets/${slip1.ticketId}/download`)).status,
     ).toBe(404);
 
-    // 9. Upstream Google downloadQuotaExceeded maps cleanly to 429
+    // 9. Multi-file curated bundle share (selected items only, rejects unselected items with 403)
+    const createBundleRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        cookie: adminUnconf.cookies,
+        'x-travel-csrf': adminUnconf.csrfToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        driveFileIds: [FILE_IN_SUB_ID, DOC_IN_ROOT_ID],
+        title: '精选两件套',
+        passcode: 'BND789',
+      }),
+    });
+    expect(createBundleRes.status).toBe(201);
+    const createdBundle = (await createBundleRes.json()) as GDriveShareCreateResponse;
+    expect(createdBundle.share.isBundle).toBe(true);
+    expect(createdBundle.share.itemCount).toBe(2);
+    expect(createdBundle.share.name).toBe('精选两件套');
+    expect(createdBundle.share.driveFileId).toBe('bundle');
+
+    const bundleRedeem = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/redeem`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: 'BND789' }),
+      })
+    ).json()) as GDriveRedeemResult;
+    expect(bundleRedeem.isBundle).toBe(true);
+    expect(bundleRedeem.itemCount).toBe(2);
+    expect(bundleRedeem.kind).toBe('folder');
+
+    const bundleList = (await (
+      await client.fetch(`${ORIGIN}/api/gdrive/tickets/${bundleRedeem.ticketId}/list`)
+    ).json()) as GDriveBrowseResponse;
+    expect(bundleList.folderId).toBe('bundle-root');
+    expect(bundleList.items.map((i) => i.id)).toEqual([FILE_IN_SUB_ID, DOC_IN_ROOT_ID]);
+
+    // Picked file inside bundle downloads 200
+    const bundleFileRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${bundleRedeem.ticketId}/download?fileId=${FILE_IN_SUB_ID}`,
+    );
+    expect(bundleFileRes.status).toBe(200);
+    expect(await bundleFileRes.text()).toBe('HELLO-GOOGLE-DRIVE-STREAM-0123456789');
+
+    // Unselected folder or outside file MUST be rejected 403
+    expect(
+      (
+        await client.fetch(
+          `${ORIGIN}/api/gdrive/tickets/${bundleRedeem.ticketId}/list?folderId=${SUB_FOLDER_ID}`,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await client.fetch(
+          `${ORIGIN}/api/gdrive/tickets/${bundleRedeem.ticketId}/download?fileId=${SECRET_OUTSIDE_ID}`,
+        )
+      ).status,
+    ).toBe(403);
+
+    // 10. Upstream Google downloadQuotaExceeded maps cleanly to 429
     installMockGoogleDrive({ simulateQuotaExceeded: true });
     const quotaRes = await client.fetch(
       `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/download?fileId=${FILE_IN_SUB_ID}`,

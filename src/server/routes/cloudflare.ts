@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import {
   CLOUDFLARE_REQUIRED_PERMISSIONS,
+  type AccessLogRange,
+  type AccessLogScope,
   type CloudflareAccountAnalytics,
   type CloudflareGlobalComponent,
   type CloudflareGlobalIncident,
@@ -18,6 +20,11 @@ import {
 } from '../../shared/cloudflare-types';
 import { ApiError } from '../../shared/errors';
 import { object } from '../../shared/validators';
+import {
+  buildChinaMonitor,
+  queryAccessLogs,
+  runChinaDnsProbe,
+} from '../lib/cloudflare-china-access';
 import { COST_LIMITS, currentUsageMonth } from '../middleware/cost-limits';
 import { noteSecurityEvent, requireCloudAdmin } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
@@ -93,12 +100,17 @@ type CacheEntry<T> = {
   storedAt: number;
 };
 
+const CHINA_ADJACENT_POP_PATTERN =
+  /hong\s*kong|\(hkg\)|singapore|\(sin\)|tokyo|\(nrt\)|osaka|\(kix\)|taipei|\(tpe\)|seoul|\(icn\)|san\s*jose|\(sjc\)|los\s*angeles|\(lax\)|seattle|\(sea\)|beijing|shanghai|guangzhou|shenzhen|china/i;
+
 const globalStatusCache = new Map<string, CacheEntry<CloudflareGlobalStatus>>();
 const accountAnalyticsCache = new Map<string, CacheEntry<CloudflareAccountAnalytics>>();
+let cachedAdjacentChinaComponents: CloudflareGlobalComponent[] = [];
 
 export function clearCloudflareStatusCache(): void {
   globalStatusCache.clear();
   accountAnalyticsCache.clear();
+  cachedAdjacentChinaComponents = [];
 }
 
 function parseRange(raw: string | undefined): CloudflareTimeRange {
@@ -575,6 +587,22 @@ async function fetchGlobalStatus(force: boolean): Promise<CloudflareGlobalStatus
       if (selectedComponents.length >= 16) break;
     }
 
+    const adjacentSeen = new Set<string>();
+    const adjacentComponents: CloudflareGlobalComponent[] = [];
+    for (const item of concrete) {
+      const name = (item.name || '').trim();
+      if (!name || adjacentSeen.has(name) || !CHINA_ADJACENT_POP_PATTERN.test(name)) continue;
+      adjacentSeen.add(name);
+      adjacentComponents.push({
+        id: item.id || name,
+        name,
+        status: item.status || 'unknown',
+        updatedAt: item.updated_at || new Date(now).toISOString(),
+      });
+      if (adjacentComponents.length >= 16) break;
+    }
+    cachedAdjacentChinaComponents = adjacentComponents;
+
     const mapIncident = (
       item: NonNullable<StatuspageSummaryPayload['incidents']>[number],
     ): CloudflareGlobalIncident => ({
@@ -1006,6 +1034,12 @@ async function fetchAccountAnalytics(
             cachedBytes?: number;
             encryptedRequests?: number;
             threats?: number;
+            countryMap?: Array<{
+              clientCountryName?: string;
+              requests?: number;
+              bytes?: number;
+              threats?: number;
+            }>;
           };
         }>;
       }>;
@@ -1361,7 +1395,15 @@ async function fetchAccountAnalytics(
                     filter: { date_geq: $startDate, date_leq: $endDate }
                   ) {
                     dimensions { date }
-                    sum { requests cachedRequests bytes cachedBytes encryptedRequests threats }
+                    sum {
+                      requests
+                      cachedRequests
+                      bytes
+                      cachedBytes
+                      encryptedRequests
+                      threats
+                      countryMap { clientCountryName requests bytes threats }
+                    }
                   }
                 }
               }
@@ -1377,7 +1419,15 @@ async function fetchAccountAnalytics(
                     filter: { datetime_geq: $start, datetime_leq: $end }
                   ) {
                     dimensions { datetime }
-                    sum { requests cachedRequests bytes cachedBytes encryptedRequests threats }
+                    sum {
+                      requests
+                      cachedRequests
+                      bytes
+                      cachedBytes
+                      encryptedRequests
+                      threats
+                      countryMap { clientCountryName requests bytes threats }
+                    }
                   }
                 }
               }
@@ -1402,6 +1452,10 @@ async function fetchAccountAnalytics(
         let cachedBytes = 0;
         let encryptedRequests = 0;
         let threats = 0;
+        let hasCountryMap = false;
+        let chinaRequests = 0;
+        let chinaBytes = 0;
+        let chinaThreats = 0;
         const series: CloudflareTrafficPoint[] = [];
 
         for (const g of groups) {
@@ -1417,6 +1471,16 @@ async function fetchAccountAnalytics(
           cachedBytes += cb;
           encryptedRequests += enc;
           threats += thr;
+          if (Array.isArray(g.sum?.countryMap)) {
+            hasCountryMap = true;
+            for (const cm of g.sum.countryMap) {
+              if ((cm.clientCountryName || '').toUpperCase() === 'CN') {
+                chinaRequests += Number(cm.requests ?? 0);
+                chinaBytes += Number(cm.bytes ?? 0);
+                chinaThreats += Number(cm.threats ?? 0);
+              }
+            }
+          }
           const ts = g.dimensions?.date || g.dimensions?.datetime || '';
           if (ts) {
             series.push({
@@ -1441,6 +1505,14 @@ async function fetchAccountAnalytics(
           httpsRatePct: requests > 0 ? Number(((encryptedRequests / requests) * 100).toFixed(1)) : 0,
           threats,
           series,
+          ...(hasCountryMap
+            ? {
+                chinaRequests,
+                chinaBytes,
+                chinaThreats,
+                chinaSharePct: requests > 0 ? Number(((chinaRequests / requests) * 100).toFixed(1)) : 0,
+              }
+            : {}),
         };
       })(),
     );
@@ -1506,6 +1578,13 @@ cloudflareRoutes.get('/status', async (c) => {
     fetchAccountAnalytics(c.env, host, range, force),
   ]);
 
+  const chinaMonitor = await buildChinaMonitor(
+    c.env.DB,
+    range,
+    account,
+    cachedAdjacentChinaComponents,
+  );
+
   const snapshot: CloudflareStatusSnapshot = {
     overall: computeOverallHealth(runtime, globalStatus, account),
     generatedAt: new Date().toISOString(),
@@ -1514,9 +1593,83 @@ cloudflareRoutes.get('/status', async (c) => {
     runtime,
     globalStatus,
     account,
+    chinaMonitor,
   };
 
   return c.json(snapshot);
+});
+
+cloudflareRoutes.post('/china-probe', async (c) => {
+  const reqHost = new URL(c.req.url).hostname;
+  const targetHost = c.env.CF_ZONE_NAME?.trim() || reqHost;
+  const token = c.env.CF_API_TOKEN?.trim() || '';
+
+  const result = await runChinaDnsProbe({
+    targetHost,
+    fetchZoneNetworkSettings: async () => {
+      if (!token) {
+        return { available: false, http3: null, ipv6: null, tls13: null, minTlsVersion: null };
+      }
+      const scope = await resolveCloudflareScope(token, c.env, new URL(c.req.url).host, {
+        strictZoneMatch: true,
+      });
+      if (!scope.zoneId) {
+        return { available: false, http3: null, ipv6: null, tls13: null, minTlsVersion: null };
+      }
+      const z = encodeURIComponent(scope.zoneId);
+      const [h3, v6, t13, minTls] = await Promise.all([
+        cfRestFetch<{ value?: string }>(token, `/zones/${z}/settings/http3`),
+        cfRestFetch<{ value?: string }>(token, `/zones/${z}/settings/ipv6`),
+        cfRestFetch<{ value?: string }>(token, `/zones/${z}/settings/tls_1_3`),
+        cfRestFetch<{ value?: string }>(token, `/zones/${z}/settings/min_tls_version`),
+      ]);
+      const anyOk = h3.ok || v6.ok || t13.ok || minTls.ok;
+      return {
+        available: anyOk,
+        http3: h3.ok && typeof h3.result?.value === 'string' ? h3.result.value : null,
+        ipv6: v6.ok && typeof v6.result?.value === 'string' ? v6.result.value : null,
+        tls13: t13.ok && typeof t13.result?.value === 'string' ? t13.result.value : null,
+        minTlsVersion: minTls.ok && typeof minTls.result?.value === 'string' ? minTls.result.value : null,
+      };
+    },
+  });
+
+  return c.json(result);
+});
+
+cloudflareRoutes.get('/access-logs', async (c) => {
+  const rawRange = c.req.query('range') || '7d';
+  const range: AccessLogRange =
+    rawRange === 'today' ||
+    rawRange === '24h' ||
+    rawRange === '7d' ||
+    rawRange === '30d' ||
+    rawRange === 'all'
+      ? rawRange
+      : '7d';
+
+  const rawScope = c.req.query('scope') || 'all';
+  const scope: AccessLogScope =
+    rawScope === 'cn' || rawScope === 'overseas' || rawScope === 'errors' ? rawScope : 'all';
+
+  const isp = (c.req.query('isp') || 'all').trim();
+  const device = (c.req.query('device') || 'all').trim();
+  const q = (c.req.query('q') || '').trim().slice(0, 120);
+  const limitRaw = Number(c.req.query('limit'));
+  const offsetRaw = Number(c.req.query('offset'));
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : 50;
+  const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.min(5000, Math.floor(offsetRaw)) : 0;
+
+  const data = await queryAccessLogs(c.env.DB, {
+    range,
+    scope,
+    isp,
+    device,
+    q,
+    limit,
+    offset,
+  });
+  return c.json(data);
 });
 
 cloudflareRoutes.post('/ops', async (c) => {

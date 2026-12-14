@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   CLOUDFLARE_PLAN_LIMITS,
+  type AccessLogScope,
   type CloudflareHealthLevel,
   type CloudflareOpsActionRequest,
   type CloudflareOpsActionResponse,
@@ -31,11 +32,13 @@ import {
   type CloudflareZoneSecurityLevel,
 } from '../../../shared/cloudflare-types';
 import { apiJson } from '../../lib/api';
+import { ChinaAccessMonitorCard } from './ChinaAccessMonitorCard';
 
 type CloudflareStatusPanelProps = {
   onStatus: (msg: string) => void;
   onError: (msg: string) => void;
   onSnapshotChange?: (snapshot: CloudflareStatusSnapshot) => void;
+  onOpenAccessLogs?: (scope?: AccessLogScope) => void;
 };
 
 type PollIntervalSec = 0 | 5 | 15 | 30;
@@ -187,6 +190,7 @@ export function CloudflareStatusPanel({
   onStatus,
   onError,
   onSnapshotChange,
+  onOpenAccessLogs,
 }: CloudflareStatusPanelProps) {
   const [snapshot, setSnapshot] = useState<CloudflareStatusSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
@@ -867,6 +871,17 @@ export function CloudflareStatusPanel({
             </div>
           </div>
         </section>
+      )}
+
+      {/* Section 1.5: Mainland China Access Monitoring & Active Diagnostics */}
+      {snapshot?.chinaMonitor && (
+        <ChinaAccessMonitorCard
+          monitor={snapshot.chinaMonitor}
+          siteHost={runtime?.edge.host || (typeof window !== 'undefined' ? window.location.host : '')}
+          onStatus={onStatus}
+          onError={onError}
+          onInspectLogs={(scope) => onOpenAccessLogs?.(scope)}
+        />
       )}
 
       {/* Section 2: Cloudflare Account Official Quotas & Zone Traffic */}

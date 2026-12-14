@@ -87,6 +87,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const [crumbs, setCrumbs] = useState<Crumb[]>([]);
   const [loadingList, setLoadingList] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
+  const [batchDownloading, setBatchDownloading] = useState(false);
 
   useEffect(() => {
     if (initialCode && PASSCODE_RE.test(initialCode)) {
@@ -117,6 +119,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
         throw new Error(data?.error || '读取云盘共享目录失败');
       }
       setListing(data);
+      setSelectedFileIds([]);
       if (nextTrail) {
         setCrumbs(nextTrail);
       } else {
@@ -198,6 +201,48 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     }
   };
 
+  const downloadableFiles = (listing?.items ?? []).filter((item) => item.kind === 'file');
+
+  const toggleSelectFile = (id: string) => {
+    setSelectedFileIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleSelectAllFiles = () => {
+    if (selectedFileIds.length === downloadableFiles.length) {
+      setSelectedFileIds([]);
+    } else {
+      setSelectedFileIds(downloadableFiles.map((f) => f.id));
+    }
+  };
+
+  const handleBatchDownload = async () => {
+    if (!slip || selectedFileIds.length === 0 || batchDownloading) return;
+    setBatchDownloading(true);
+    try {
+      const picked = downloadableFiles.filter((f) => selectedFileIds.includes(f.id));
+      for (let i = 0; i < picked.length; i += 1) {
+        const item = picked[i]!;
+        const fmt = item.isGoogleWorkspaceDoc ? item.exportFormats[0] : null;
+        const href = fmt
+          ? `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}&export=${encodeURIComponent(fmt)}`
+          : `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`;
+        const a = document.createElement('a');
+        a.href = href;
+        a.rel = 'noopener';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        if (i < picked.length - 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 450));
+        }
+      }
+    } finally {
+      setBatchDownloading(false);
+    }
+  };
+
   const ticketExpired = slip ? Date.parse(slip.ticketExpiresAt) <= nowMs : false;
 
   return (
@@ -264,6 +309,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   <FileText className="h-5 w-5 shrink-0 text-accent" aria-hidden="true" />
                 )}
                 <h2 className="m-0 truncate text-[18px] font-medium text-ink">{slip.name}</h2>
+                {slip.isBundle && (
+                  <span className="shrink-0 rounded-full bg-accent/15 px-2.5 py-0.5 text-[11px] font-medium text-accent">
+                    精选合集 · {slip.itemCount ?? 0} 项
+                  </span>
+                )}
               </div>
               {slip.note && (
                 <p className="mt-1.5 mb-0 text-[13px] text-ink-muted">站主备注：{slip.note}</p>
@@ -321,22 +371,53 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
 
           {slip.kind === 'folder' && (
             <div className="mt-5">
-              <nav aria-label="共享目录面包屑" className="flex flex-wrap items-center gap-1 text-[12.5px]">
-                {crumbs.map((c, idx) => (
-                  <span key={c.id} className="inline-flex items-center gap-1">
-                    {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <nav aria-label="共享目录面包屑" className="flex flex-wrap items-center gap-1 text-[12.5px]">
+                  {crumbs.map((c, idx) => (
+                    <span key={c.id} className="inline-flex items-center gap-1">
+                      {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />}
+                      <button
+                        type="button"
+                        onClick={() => void loadFolder(slip.ticketId, c.id, crumbs.slice(0, idx + 1))}
+                        className={`rounded-md px-1.5 py-0.5 hover:bg-surface-hover ${
+                          idx === crumbs.length - 1 ? 'font-medium text-ink' : 'text-ink-muted'
+                        }`}
+                      >
+                        {c.name}
+                      </button>
+                    </span>
+                  ))}
+                </nav>
+
+                {downloadableFiles.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => void loadFolder(slip.ticketId, c.id, crumbs.slice(0, idx + 1))}
-                      className={`rounded-md px-1.5 py-0.5 hover:bg-surface-hover ${
-                        idx === crumbs.length - 1 ? 'font-medium text-ink' : 'text-ink-muted'
-                      }`}
+                      onClick={handleSelectAllFiles}
+                      className="min-h-[30px] rounded-full border border-hairline bg-paper px-3 text-[11.5px] text-ink hover:bg-surface-hover"
                     >
-                      {c.name}
+                      {selectedFileIds.length === downloadableFiles.length
+                        ? '取消全选'
+                        : `全选文件 (${downloadableFiles.length})`}
                     </button>
-                  </span>
-                ))}
-              </nav>
+                    {selectedFileIds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={batchDownloading}
+                        onClick={() => void handleBatchDownload()}
+                        className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3.5 text-[11.5px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
+                      >
+                        <Download className="h-3 w-3" aria-hidden="true" />
+                        <span>
+                          {batchDownloading
+                            ? '正在触发下载…'
+                            : `批量下载已选 (${selectedFileIds.length})`}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {loadingList ? (
                 <div className="flex items-center justify-center gap-2 py-8 text-[13px] text-ink-muted">
@@ -353,6 +434,15 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                       className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2">
+                        {item.kind === 'file' && downloadableFiles.length > 1 && (
+                          <input
+                            type="checkbox"
+                            checked={selectedFileIds.includes(item.id)}
+                            onChange={() => toggleSelectFile(item.id)}
+                            aria-label={`勾选下载 ${item.name}`}
+                            className="h-4 w-4 shrink-0 cursor-pointer accent-accent"
+                          />
+                        )}
                         {item.kind === 'folder' ? (
                           <Folder className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
                         ) : (

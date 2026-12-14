@@ -4,6 +4,8 @@
 
 export type GDriveShareKind = 'file' | 'folder';
 
+export const GDRIVE_BUNDLE_MIME = 'application/vnd.lvtushouji.gdrive-bundle';
+
 export type GDriveExportFormat = 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'png';
 
 export interface GDriveAdminStatus {
@@ -48,6 +50,8 @@ export interface GDriveShareSummary {
   revokedAt: string | null;
   active: boolean;
   createdAt: string;
+  isBundle?: boolean;
+  itemCount?: number;
 }
 
 export interface GDriveShareCreateResponse {
@@ -71,4 +75,6 @@ export interface GDriveRedeemResult {
   expiresAt: string;
   ticketExpiresAt: string;
   shareExpiresAt: string;
+  isBundle?: boolean;
+  itemCount?: number;
 }

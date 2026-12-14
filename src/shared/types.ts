@@ -178,12 +178,36 @@ export type DeviceInfo = {
   language: string;
 };
 
+export type RequestIspGroup =
+  | 'telecom'
+  | 'unicom'
+  | 'mobile'
+  | 'cernet'
+  | 'other_cn'
+  | 'overseas'
+  | 'local';
+
+export type RequestGeoInfo = {
+  country: string | null;
+  region: string | null;
+  city: string | null;
+  colo: string | null;
+  asn: number | null;
+  asOrganization: string | null;
+  httpProtocol: string | null;
+  tlsVersion: string | null;
+  clientTcpRttMs: number | null;
+  isMainlandChina: boolean;
+  ispGroup: RequestIspGroup;
+};
+
 export type ClientInfo = {
   timezone: string;
   language: string;
   viewport: { width: number; height: number };
   screen: { width: number; height: number };
   chapter: string;
+  ttfbMs?: number | null;
 };
 
 export type SecurityEvent = {
@@ -201,6 +225,8 @@ export type SecurityEvent = {
   reasons: string[];
   referrer: string;
   device: DeviceInfo;
+  geo?: RequestGeoInfo | null;
+  pagePath?: string;
 };
 
 export type VisitorSummary = {
@@ -216,6 +242,7 @@ export type VisitorSummary = {
   blocked: boolean;
   authenticated: boolean;
   clientInfo: ClientInfo | null;
+  geo?: RequestGeoInfo | null;
 };
 
 export type VisitorDetail = {

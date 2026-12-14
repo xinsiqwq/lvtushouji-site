@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, Copy, KeyRound, ShieldCheck, Sparkles, X } from 'lucide-react';
-import type { CloudflareStatusSnapshot } from '../../../shared/cloudflare-types';
+import type { AccessLogScope, CloudflareStatusSnapshot } from '../../../shared/cloudflare-types';
 import type {
   AccountLoginResponse,
   AccountSessionUser,
@@ -37,6 +37,7 @@ const ProjectsAdminPanel = lazy(() =>
 );
 const SelectionAdminPanel = lazy(() => import('./SelectionAdminPanel'));
 const GDriveAdminPanel = lazy(() => import('./GDriveAdminPanel'));
+const AccessLogsPanel = lazy(() => import('./AccessLogsPanel'));
 const UsersAdminPanel = lazy(() =>
   import('./UsersAdminPanel').then((m) => ({ default: m.UsersAdminPanel })),
 );
@@ -51,6 +52,7 @@ type AdminTab =
   | 'gdrive'
   | 'projects'
   | 'cloudflare'
+  | 'access'
   | 'usage'
   | 'security'
   | 'users'
@@ -62,6 +64,7 @@ const VALID_TABS: readonly AdminTab[] = [
   'gdrive',
   'projects',
   'cloudflare',
+  'access',
   'usage',
   'security',
   'users',
@@ -97,6 +100,10 @@ export default function AdminPage() {
   const [cfLite, setCfLite] = useState<CloudflareStatusSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTabState] = useState<AdminTab>(() => parseTabFromSearch(search));
+  const [accessInitialScope, setAccessInitialScope] = useState<AccessLogScope>(() => {
+    const raw = new URLSearchParams(search).get('scope')?.trim();
+    return raw === 'cn' || raw === 'overseas' || raw === 'errors' ? raw : 'all';
+  });
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const dirtyRef = useRef(false);
@@ -918,6 +925,7 @@ export default function AdminPage() {
               { id: 'gdrive', label: '谷歌云盘' },
               { id: 'projects', label: '展柜与首页' },
               { id: 'cloudflare', label: 'Cloudflare 状态' },
+              { id: 'access', label: '访问记录' },
               { id: 'usage', label: '用量与备份' },
               { id: 'security', label: '安全与会话' },
               { id: 'users', label: '用户与防刷' },
@@ -1012,6 +1020,17 @@ export default function AdminPage() {
                   onStatus={setStatusMsg}
                   onError={setErrorMsg}
                   onSnapshotChange={setCfLite}
+                  onOpenAccessLogs={(scope = 'all') => {
+                    setAccessInitialScope(scope);
+                    setActiveTab('access');
+                  }}
+                />
+              )}
+              {activeTab === 'access' && (
+                <AccessLogsPanel
+                  initialScope={accessInitialScope}
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
                 />
               )}
               {(activeTab === 'usage' || activeTab === 'security') && (

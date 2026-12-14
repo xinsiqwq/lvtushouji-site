@@ -1,3 +1,5 @@
+import type { ClientInfo, DeviceInfo, RequestGeoInfo, RequestIspGroup, SecurityEvent } from './types';
+
 export type CloudflareTimeRange = 'today' | '24h' | '7d';
 export type CloudflarePlanTier = 'free' | 'paid';
 export type CloudflareHealthLevel = 'healthy' | 'degraded' | 'down';
@@ -253,10 +255,162 @@ export type CloudflareAccountAnalytics = {
     httpsRatePct: number;
     threats: number;
     series: CloudflareTrafficPoint[];
+    chinaRequests?: number;
+    chinaBytes?: number;
+    chinaThreats?: number;
+    chinaSharePct?: number;
   };
   zoneControls: CloudflareZoneControls | null;
   warnings: string[];
   permissionsGuide: CloudflarePermissionSpec[];
+};
+
+export type ChinaIspMetric = {
+  ispGroup: RequestIspGroup;
+  label: string;
+  requests: number;
+  uniqueIps: number;
+  errorCount: number;
+  avgRttMs: number | null;
+  topColo: string | null;
+};
+
+export type ChinaEdgePopMetric = {
+  colo: string;
+  label: string;
+  requests: number;
+  sharePct: number;
+  avgRttMs: number | null;
+  isLongDetour: boolean;
+};
+
+export type ChinaRegionMetric = {
+  region: string;
+  requests: number;
+  uniqueIps: number;
+};
+
+export type CloudflareChinaMonitor = {
+  generatedAt: string;
+  range: CloudflareTimeRange;
+  status: 'healthy' | 'degraded' | 'no_data';
+  statusLabel: string;
+  summary: {
+    totalRequests: number;
+    chinaRequests: number;
+    overseasRequests: number;
+    chinaSharePct: number;
+    chinaUniqueIps: number;
+    chinaSuccessRatePct: number | null;
+    chinaErrorCount: number;
+    chinaAvgRttMs: number | null;
+    chinaP50RttMs: number | null;
+    chinaP95RttMs: number | null;
+    overseasAvgRttMs: number | null;
+    lastChinaHitAt: string | null;
+    detourSharePct: number;
+    http3SharePct: number;
+  };
+  ispBreakdown: ChinaIspMetric[];
+  edgePops: ChinaEdgePopMetric[];
+  topRegions: ChinaRegionMetric[];
+  adjacentStatusComponents: CloudflareGlobalComponent[];
+  cfZoneChina: {
+    available: boolean;
+    requests: number;
+    bytes: number;
+    threats: number;
+    sharePct: number;
+  };
+  diagnostics: string[];
+};
+
+export type ChinaDnsResolverProbe = {
+  id: 'alidns' | 'dnspod' | 'cloudflare';
+  name: string;
+  regionLabel: string;
+  ok: boolean;
+  latencyMs: number;
+  aRecords: string[];
+  aaaaRecords: string[];
+  suspicious: boolean;
+  note: string;
+};
+
+export type CloudflareChinaProbeResult = {
+  probedAt: string;
+  targetHost: string;
+  resolvers: ChinaDnsResolverProbe[];
+  dnsConsistent: boolean;
+  zoneNetworkSettings: {
+    available: boolean;
+    http3: string | null;
+    ipv6: string | null;
+    tls13: string | null;
+    minTlsVersion: string | null;
+  };
+  verdict: 'healthy' | 'warning' | 'issue';
+  findings: string[];
+  recommendations: string[];
+};
+
+export type AccessLogRange = 'today' | '24h' | '7d' | '30d' | 'all';
+export type AccessLogScope = 'all' | 'cn' | 'overseas' | 'errors';
+
+export type CloudflareAccessLogItem = {
+  id: string;
+  at: string;
+  visitorId: string;
+  ip: string;
+  authenticated: boolean;
+  method: string;
+  path: string;
+  displayPath: string;
+  status: number;
+  kind: SecurityEvent['kind'];
+  referrer: string;
+  reasons: string[];
+  device: DeviceInfo;
+  geo: RequestGeoInfo | null;
+  clientInfo: ClientInfo | null;
+};
+
+export type CloudflareAccessVisitorItem = {
+  visitorId: string;
+  ip: string;
+  ips: string[];
+  firstSeen: string;
+  lastSeen: string;
+  requests: number;
+  denied: number;
+  authenticated: boolean;
+  blocked: boolean;
+  device: DeviceInfo;
+  geo: RequestGeoInfo | null;
+  clientInfo: ClientInfo | null;
+  avgRttMs: number | null;
+  topPaths: string[];
+};
+
+export type CloudflareAccessLogsResponse = {
+  generatedAt: string;
+  range: AccessLogRange;
+  scope: AccessLogScope;
+  total: number;
+  limit: number;
+  offset: number;
+  summary: {
+    totalRequests: number;
+    uniqueIps: number;
+    uniqueVisitors: number;
+    chinaRequests: number;
+    overseasRequests: number;
+    errorRequests: number;
+    mobileRequests: number;
+    desktopRequests: number;
+  };
+  items: CloudflareAccessLogItem[];
+  visitors: CloudflareAccessVisitorItem[];
 };
 
 export type CloudflareStatusSnapshot = {
@@ -267,6 +421,7 @@ export type CloudflareStatusSnapshot = {
   runtime: CloudflareRuntimeProbe;
   globalStatus: CloudflareGlobalStatus | null;
   account: CloudflareAccountAnalytics | null;
+  chinaMonitor?: CloudflareChinaMonitor | null;
 };
 
 export type CloudflareOpsActionRequest =

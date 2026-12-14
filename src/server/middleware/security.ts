@@ -9,6 +9,7 @@ import type {
   SecuritySnapshot,
   VisitorSummary,
 } from '../../shared/types';
+import { extractRequestGeo } from '../lib/request-geo';
 import type { AppBindings, CloudContext } from '../types';
 
 export class CloudSecurityError extends Error {
@@ -44,7 +45,7 @@ export const USER_SESSION_COOKIE_NAME = 'travel_user_session';
 const encoder = new TextEncoder();
 const metadata = new WeakMap<
   CloudContext,
-  { kind?: SecurityEvent['kind']; reasons: string[]; skipVisit?: boolean; finished?: boolean }
+  { kind?: SecurityEvent['kind']; reasons: string[]; skipVisit?: boolean; finished?: boolean; pagePath?: string }
 >();
 const lastSweep = new WeakMap<D1Database, number>();
 
@@ -114,33 +115,43 @@ export const formatCookie = (
 
 export function parseDevice(request: Request): DeviceInfo {
   const ua = clean(request.headers.get('user-agent'), 512);
-  const browser = /Edg\//i.test(ua)
-    ? 'Edge'
-    : /Firefox\//i.test(ua)
-      ? 'Firefox'
-      : /Chrome\//i.test(ua)
-        ? 'Chrome'
-        : /Safari\//i.test(ua)
-          ? 'Safari'
-          : /curl|wget|python|bot|spider/i.test(ua)
-            ? '自动化客户端'
-            : '未知';
-  const os = /Windows/i.test(ua)
-    ? 'Windows'
-    : /Android/i.test(ua)
-      ? 'Android'
-      : /iPhone|iPad/i.test(ua)
-        ? 'iOS'
-        : /Macintosh/i.test(ua)
-          ? 'macOS'
-          : /Linux/i.test(ua)
-            ? 'Linux'
-            : '未知';
+  const browser = /MicroMessenger/i.test(ua)
+    ? '微信内置'
+    : /Quark\//i.test(ua)
+      ? '夸克'
+      : /UCBrowser/i.test(ua)
+        ? 'UC 浏览器'
+        : /MQQBrowser|QQ\//i.test(ua)
+          ? 'QQ 浏览器'
+          : /Edg\//i.test(ua)
+            ? 'Edge'
+            : /Firefox\//i.test(ua)
+              ? 'Firefox'
+              : /Chrome\//i.test(ua)
+                ? 'Chrome'
+                : /Safari\//i.test(ua)
+                  ? 'Safari'
+                  : /curl|wget|python|bot|spider/i.test(ua)
+                    ? '自动化客户端'
+                    : '未知';
+  const os = /HarmonyOS|OpenHarmony/i.test(ua)
+    ? 'HarmonyOS'
+    : /Windows/i.test(ua)
+      ? 'Windows'
+      : /Android/i.test(ua)
+        ? 'Android'
+        : /iPhone|iPad/i.test(ua)
+          ? 'iOS'
+          : /Macintosh/i.test(ua)
+            ? 'macOS'
+            : /Linux/i.test(ua)
+              ? 'Linux'
+              : '未知';
   const type: DeviceInfo['type'] = /curl|wget|python|bot|spider/i.test(ua)
     ? 'script'
     : /iPad|Tablet/i.test(ua)
       ? 'tablet'
-      : /Mobi|Android|iPhone/i.test(ua)
+      : /Mobi|Android|iPhone|HarmonyOS|MicroMessenger/i.test(ua)
         ? 'mobile'
         : ua
           ? 'desktop'
@@ -1084,12 +1095,16 @@ export async function handleCloudSecurity(
         height: Math.max(0, Math.min(16384, Math.round(Number(v.height) || 0))),
       };
     };
+    const rawTtfb = Number(value.ttfbMs);
+    const ttfbMs =
+      Number.isFinite(rawTtfb) && rawTtfb >= 0 && rawTtfb <= 60_000 ? Math.round(rawTtfb) : null;
     const info = {
       timezone: clean(value.timezone, 80),
       language: clean(value.language, 80),
       viewport: size(value.viewport),
       screen: size(value.screen),
       chapter: clean(value.chapter, 120),
+      ...(ttfbMs !== null ? { ttfbMs } : {}),
     };
     const now = Date.now();
     await env.DB.prepare(
@@ -1108,7 +1123,11 @@ export async function handleCloudSecurity(
         JSON.stringify(info),
       )
       .run();
-    noteSecurityEvent(ctx, 'visit', '访问页面');
+    const visitEntry = metadata.get(ctx) || { reasons: [] };
+    visitEntry.kind = 'visit';
+    visitEntry.reasons.push('访问页面');
+    if (info.chapter) visitEntry.pagePath = info.chapter;
+    metadata.set(ctx, visitEntry);
     return Response.json({ ok: true });
   } else {
     requireCloudAdmin(ctx);
@@ -1322,6 +1341,7 @@ export async function finishCloudResponse(
     (path.startsWith('/api/security') ||
       path === '/api/account/me' ||
       path === '/api/admin/cloudflare/status' ||
+      path.startsWith('/api/admin/cloudflare/access-logs') ||
       path === '/api/arena/rooms' ||
       path.startsWith('/api/files/') ||
       path.startsWith('/api/atlas/tiles/')) &&
@@ -1368,6 +1388,7 @@ export async function finishCloudResponse(
     } catch {
       /* Omit invalid referrer. */
     }
+    const geo = extractRequestGeo(request);
     const event: SecurityEvent = {
       id: crypto.randomUUID(),
       at: iso(now),
@@ -1383,6 +1404,8 @@ export async function finishCloudResponse(
       reasons: info?.reasons || [],
       referrer,
       device: parseDevice(request),
+      geo,
+      ...(info?.pagePath ? { pagePath: info.pagePath } : {}),
     };
     auditStatements.push(
       env.DB.prepare(
