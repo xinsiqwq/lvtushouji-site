@@ -195,6 +195,30 @@ const STATIC_PLANETS: readonly PaletteItem[] = [
     keywords: `${p.nameZh} ${p.nameEn} ${p.portal.label} ${p.id} ${p.auLabel}`,
   })),
   {
+    id: 'space-universe',
+    category: '星系空间',
+    title: '我的星球',
+    subtitle: '程序化 3D 私人星球 · 展品地标 · 时光胶囊',
+    href: '/universe',
+    keywords: 'universe planet capsule 我的星球 私人星球 宇宙 胶囊',
+  },
+  {
+    id: 'space-passport',
+    category: '星系空间',
+    title: '旅行护照',
+    subtitle: '跨越里程 · 城市印章 · 历年复拍对照',
+    href: '/passport',
+    keywords: 'passport stamps revisit footprint 旅行护照 护照 印章 复拍 足迹',
+  },
+  {
+    id: 'space-yearbook',
+    category: '星系空间',
+    title: '年度回忆',
+    subtitle: '年度轨迹网页 · 交通方式动画 · 本地短片导出',
+    href: '/yearbook',
+    keywords: 'yearbook annual memory video 年度回忆 年报 回忆 短片',
+  },
+  {
     id: 'space-admin',
     category: '星系空间',
     title: '整理台 · 后台管理',
@@ -322,6 +346,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     };
   }, [onClose]);
 
+  // Privacy invariant: NEVER index private journeys or private/hidden planet exhibits.
   const dynamicItems = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [];
 
@@ -379,6 +404,9 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     if (!q) {
       return [
         ...STATIC_PLANETS.slice(1, 9),
+        STATIC_PLANETS.find((item) => item.id === 'space-universe')!,
+        STATIC_PLANETS.find((item) => item.id === 'space-passport')!,
+        STATIC_PLANETS.find((item) => item.id === 'space-yearbook')!,
         STATIC_TOOLS[1]!, // EXIF privacy inspector quick access
         STATIC_TOOLS[2]!, // Photo grade
         STATIC_ARCADE[0]!, // Sandstorm

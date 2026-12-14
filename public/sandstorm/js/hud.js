@@ -308,6 +308,32 @@ const HUD = (() => {
           else if (btn.dataset.kcAct === 'skip') KillcamMVP.stopKillcam();
         });
       }
+
+      // 可选安全挂钩：性能诊断与双摇杆触屏 HUD（由外部模块按需启用）
+      if (typeof PerfDiag !== 'undefined' && typeof PerfDiag.init === 'function') {
+        try { PerfDiag.init(E.hud || document.body); } catch (_) { /* ignore */ }
+      }
+      if (typeof TouchHud !== 'undefined' && typeof TouchHud.init === 'function') {
+        try {
+          TouchHud.init({
+            onMove(nx, ny) {
+              if (typeof Input !== 'undefined') Input.touchMove = { x: Number(nx) || 0, y: Number(ny) || 0 };
+            },
+            onLook(dx, dy) {
+              if (typeof Input !== 'undefined') {
+                Input.dx = (Input.dx || 0) + (Number(dx) || 0);
+                Input.dy = (Input.dy || 0) + (Number(dy) || 0);
+              }
+            },
+            onAction(action, pressed) {
+              if (typeof Input !== 'undefined' && Input.touchActions) {
+                Input.touchActions[action] = !!pressed;
+              }
+            },
+          });
+          if (typeof TouchHud.setVisible === 'function') TouchHud.setVisible(false);
+        } catch (_) { /* ignore */ }
+      }
     },
 
     bind(g) {
@@ -346,6 +372,12 @@ const HUD = (() => {
       }
       api.closeBuy();
       api.closeRadio(false);
+      if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') {
+        try {
+          const isTouch = typeof TouchHud.isTouchDevice === 'function' ? TouchHud.isTouchDevice() : false;
+          TouchHud.setVisible(isTouch);
+        } catch (_) { /* ignore */ }
+      }
     },
 
     get buyOpen() { return buyOpen; },
@@ -1353,6 +1385,12 @@ const HUD = (() => {
       } else setText('netgraph', '');
 
       // 交火复盘卡片、靶场 3.0 面板、v5 专属模式 HUD 与赛后 3D MVP
+      if (typeof PerfDiag !== 'undefined' && typeof PerfDiag.recordFrame === 'function') {
+        try {
+          const r = (g && g.renderer) || (typeof Engine !== 'undefined' ? Engine.renderer : null);
+          PerfDiag.recordFrame((Number(dt) || 0) * 1000, r);
+        } catch (_) { /* ignore */ }
+      }
       api.updateCombatSummary(g);
       api.updateRangePanel(g);
       api.updateV5Modules(g);
@@ -1405,6 +1443,8 @@ const HUD = (() => {
             `<div class="pk-timer-box"><span class="pk-time" data-r="time">00:00.000</span><span class="pk-delta hidden" data-r="delta"></span><span class="pk-pb" data-r="pb">PB --:--.---</span></div>` +
             `<div class="pk-cp"><span class="pk-stage hidden" data-r="stage"></span><div class="pk-cp-line"><span class="pk-cp-num">CP <b data-r="cp">0/15</b></span><span class="pk-cp-sep hidden" data-r="cpSep">·</span><span class="pk-cp-name hidden" data-r="cpName"></span></div></div>` +
             `</div>` +
+            `<div class="pk-weekly hidden" data-r="wkBar"><span class="pk-wk-tag" data-r="wkTag">WEEKLY</span><span class="pk-wk-delta" data-r="wkDelta">±0.000s</span><span class="pk-wk-splits" data-r="wkSplits"></span><span class="pk-wk-status" data-r="wkStatus"></span></div>` +
+            `<div class="pk-coop hidden" data-r="coopBar"><span class="pk-coop-lbl">好友协作</span><span class="pk-coop-peers" data-r="coopPeers"></span></div>` +
             `<div class="pk-lj-toast hidden" data-r="lj"><span class="pk-lj-badge">LJ</span><strong data-r="ljDist"></strong><span data-r="ljSub"></span></div>` +
             `<div class="pk-bottom">` +
             `<div class="pk-speed"><strong data-r="spd">0</strong><span data-r="peak">u/s · 峰值 0</span><span class="pk-chip hidden" data-r="surf"></span><span class="pk-chip iw-deaths hidden" data-r="deaths">💀 0</span><span class="pk-chip iw-dj ready hidden" data-r="dj">●</span></div>` +
@@ -1428,6 +1468,37 @@ const HUD = (() => {
           E.parkourHud._pkTimeTs = nowPerf;
           E.parkourHud._pkLastCp = pk.cpIndex;
           setT(refs.time, pk.formattedTime || '00:00.000');
+          if (refs.wkBar) {
+            const isWk = !!pk.weeklyMode;
+            refs.wkBar.classList.toggle('hidden', !isWk);
+            if (isWk) {
+              const evTitle = (pk.weeklyEvent && (pk.weeklyEvent.weekId ? `${pk.weeklyEvent.weekId} · ${pk.weeklyEvent.title || '周赛'}` : pk.weeklyEvent.title)) || '每周竞速挑战';
+              setT(refs.wkTag, evTitle);
+              const liveD = pk.liveDeltaMs;
+              const deltaTxt = liveD == null
+                ? '±0.000s'
+                : (liveD === 0 ? '±0.000s' : `${liveD > 0 ? '+' : '-'}${(Math.abs(liveD) / 1000).toFixed(3)}s`);
+              setT(refs.wkDelta, deltaTxt);
+              if (refs.wkDelta) {
+                refs.wkDelta.classList.toggle('ahead', liveD != null && liveD <= 0);
+                refs.wkDelta.classList.toggle('behind', liveD != null && liveD > 0);
+              }
+              const spCount = Array.isArray(pk.splits) ? Math.max(0, pk.splits.length - 1) : (pk.cpIndex || 0);
+              setT(refs.wkSplits, `分段 ${spCount}/${totalCp}`);
+              setT(refs.wkStatus, pk.weeklyStatus || '');
+            }
+          }
+          if (refs.coopBar) {
+            const isCoop = !!pk.coopMode;
+            refs.coopBar.classList.toggle('hidden', !isCoop);
+            if (isCoop) {
+              const peers = Array.isArray(pk.coopPeers) ? pk.coopPeers : [];
+              const peerTxt = peers.length
+                ? peers.slice(0, 4).map((p) => `${p.name} CP ${p.cpIndex}/${p.total}`).join(' · ')
+                : '等待好友同步检查点…';
+              setT(refs.coopPeers, peerTxt);
+            }
+          }
         }
         setT(refs.pb, `PB ${pk.pbFormatted || '--:--.---'}`);
         if (refs.delta) {
@@ -1436,7 +1507,7 @@ const HUD = (() => {
           if (hasD) {
             refs.delta.classList.toggle('ahead', dMs <= 0);
             refs.delta.classList.toggle('behind', dMs > 0);
-            setT(refs.delta, `${dMs <= 0 ? '' : '+'}${(dMs / 1000).toFixed(2)}s`);
+            setT(refs.delta, `${dMs <= 0 ? '-' : '+'}${(Math.abs(dMs) / 1000).toFixed(3)}s`);
           }
         }
         if (refs.stage) {

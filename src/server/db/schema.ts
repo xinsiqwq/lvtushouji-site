@@ -1,13 +1,13 @@
 import type { Journey } from '../../shared/types';
 
-export const CURRENT_SCHEMA_VERSION = '10';
-export const LATEST_MIGRATION_NAME = '0010_v51_hardening.sql';
+export const CURRENT_SCHEMA_VERSION = '15';
+export const LATEST_MIGRATION_NAME = '0015_v70_shared_trips_passport_yearbook.sql';
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
-  'CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL)',
+  "CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1)",
   'CREATE TABLE IF NOT EXISTS journey_media (media_id TEXT NOT NULL, journey_id TEXT NOT NULL, PRIMARY KEY (media_id, journey_id))',
   'CREATE INDEX IF NOT EXISTS journey_media_journey ON journey_media(journey_id)',
-  'CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, data TEXT NOT NULL, original TEXT NOT NULL, thumbnail TEXT NOT NULL, preview TEXT NOT NULL, hash TEXT)',
+  "CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, data TEXT NOT NULL, original TEXT NOT NULL, thumbnail TEXT NOT NULL, preview TEXT NOT NULL, hash TEXT, owner_id TEXT NOT NULL DEFAULT '')",
   'CREATE INDEX IF NOT EXISTS media_hash ON media(hash)',
   'CREATE TABLE IF NOT EXISTS admin_settings (key TEXT PRIMARY KEY, data TEXT NOT NULL)',
   "CREATE TABLE IF NOT EXISTS admin_trash (key TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('journey', 'media', 'vault_file')), record_id TEXT NOT NULL, removed_at TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(kind, record_id))",
@@ -40,7 +40,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS arcade_scores (id TEXT PRIMARY KEY, game_id TEXT NOT NULL, player_name TEXT NOT NULL, score INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}', visitor_id TEXT NOT NULL, created_at TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '')",
   'CREATE INDEX IF NOT EXISTS arcade_scores_desc ON arcade_scores(game_id, score DESC, created_at ASC)',
   'CREATE INDEX IF NOT EXISTS arcade_scores_asc ON arcade_scores(game_id, score ASC, created_at ASC)',
-  "CREATE TABLE IF NOT EXISTS arena_lobbies (code TEXT PRIMARY KEY, name TEXT NOT NULL, host_name TEXT NOT NULL, mode TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'dust', is_public INTEGER NOT NULL DEFAULT 1, phase TEXT NOT NULL DEFAULT 'lobby', human_count INTEGER NOT NULL DEFAULT 0, max_humans INTEGER NOT NULL DEFAULT 8, bot_count INTEGER NOT NULL DEFAULT 4, bot_difficulty TEXT NOT NULL DEFAULT 'veteran', rounds_to_win INTEGER NOT NULL DEFAULT 5, target_kills INTEGER NOT NULL DEFAULT 25, score_red INTEGER NOT NULL DEFAULT 0, score_blue INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS arena_lobbies (code TEXT PRIMARY KEY, name TEXT NOT NULL, host_name TEXT NOT NULL, mode TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'dust', is_public INTEGER NOT NULL DEFAULT 1, phase TEXT NOT NULL DEFAULT 'lobby', human_count INTEGER NOT NULL DEFAULT 0, max_humans INTEGER NOT NULL DEFAULT 8, bot_count INTEGER NOT NULL DEFAULT 4, bot_difficulty TEXT NOT NULL DEFAULT 'veteran', rounds_to_win INTEGER NOT NULL DEFAULT 5, target_kills INTEGER NOT NULL DEFAULT 25, score_red INTEGER NOT NULL DEFAULT 0, score_blue INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, is_ranked_standard INTEGER NOT NULL DEFAULT 1, preset_id TEXT NOT NULL DEFAULT '', coop_mode INTEGER NOT NULL DEFAULT 0)",
   'CREATE INDEX IF NOT EXISTS arena_lobbies_public ON arena_lobbies(is_public, updated_at DESC)',
   "CREATE TABLE IF NOT EXISTS arena_matches (id TEXT PRIMARY KEY, room_code TEXT NOT NULL, source TEXT NOT NULL CHECK(source IN ('online', 'solo')), mode TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'dust', winner_team TEXT NOT NULL, score_red INTEGER NOT NULL DEFAULT 0, score_blue INTEGER NOT NULL DEFAULT 0, mvp_name TEXT NOT NULL, mvp_kills INTEGER NOT NULL DEFAULT 0, mvp_deaths INTEGER NOT NULL DEFAULT 0, mvp_headshots INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, player_count INTEGER NOT NULL DEFAULT 1, bot_count INTEGER NOT NULL DEFAULT 0, players_json TEXT NOT NULL DEFAULT '[]', visitor_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, user_id TEXT NOT NULL DEFAULT '')",
   'CREATE INDEX IF NOT EXISTS arena_matches_created ON arena_matches(created_at DESC)',
@@ -70,11 +70,91 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS user_preferences (user_id TEXT PRIMARY KEY, prefs_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS journey_comments (id TEXT PRIMARY KEY, journey_id TEXT NOT NULL, user_id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'visible' CHECK(status IN ('visible','hidden')), created_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS journey_comments_journey ON journey_comments(journey_id, status, created_at DESC)',
+  // V5.2 Field Shoot Planner, Sky Observation Logs & Curated Gallery Selection
+  "CREATE TABLE IF NOT EXISTS shoot_plans (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, journey_id TEXT NOT NULL DEFAULT '', stop_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, place_name TEXT NOT NULL DEFAULT '', lat REAL NOT NULL, lng REAL NOT NULL, tz_offset_min INTEGER NOT NULL DEFAULT 480, plan_date TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', terrain_mask_json TEXT NOT NULL DEFAULT '[]', actual_taken_at TEXT, deviation_note TEXT NOT NULL DEFAULT '', linked_media_ids_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared_card')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_shoot_plans_user_updated ON shoot_plans(user_id, updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_shoot_plans_journey ON shoot_plans(journey_id, stop_id)',
+  "CREATE TABLE IF NOT EXISTS sky_observation_logs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, plan_id TEXT NOT NULL DEFAULT '', sky_spot_id TEXT NOT NULL DEFAULT '', observed_at TEXT NOT NULL, lat REAL NOT NULL, lng REAL NOT NULL, yaw REAL NOT NULL DEFAULT 0, pitch REAL NOT NULL DEFAULT 0.35, fov REAL NOT NULL DEFAULT 60, target_name TEXT NOT NULL DEFAULT '', seeing_rating INTEGER NOT NULL DEFAULT 3 CHECK(seeing_rating >= 1 AND seeing_rating <= 5), note TEXT NOT NULL DEFAULT '', linked_media_ids_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_sky_observation_logs_user ON sky_observation_logs(user_id, observed_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_sky_observation_logs_plan ON sky_observation_logs(plan_id)',
+  "CREATE TABLE IF NOT EXISTS gallery_selection_albums (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL, token_salt TEXT NOT NULL DEFAULT '', token_lookup TEXT UNIQUE NOT NULL, media_ids_json TEXT NOT NULL DEFAULT '[]', max_picks INTEGER NOT NULL DEFAULT 30 CHECK(max_picks >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_gallery_selection_albums_token_lookup ON gallery_selection_albums(token_lookup)',
+  'CREATE INDEX IF NOT EXISTS idx_gallery_selection_albums_owner ON gallery_selection_albums(owner_user_id, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_gallery_selection_albums_expires ON gallery_selection_albums(expires_at)',
+  "CREATE TABLE IF NOT EXISTS gallery_selection_picks (album_id TEXT NOT NULL, guest_session_id TEXT NOT NULL, media_id TEXT NOT NULL, guest_name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pick' CHECK(status IN ('pick', 'maybe')), note TEXT NOT NULL DEFAULT '', submitted_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (album_id, guest_session_id, media_id))",
+  'CREATE INDEX IF NOT EXISTS idx_gallery_selection_picks_album ON gallery_selection_picks(album_id, updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_gallery_selection_picks_media ON gallery_selection_picks(media_id)',
+  // V5.3 Multi-User Collaboration, Social Graph, Notifications, Achievements, Quotas, Inbox & WebRTC P2P
+  "CREATE TABLE IF NOT EXISTS resource_members (id TEXT PRIMARY KEY, resource_kind TEXT NOT NULL CHECK(resource_kind IN ('journey', 'selection_album')), resource_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'viewer' CHECK(role IN ('collaborator', 'viewer')), invited_by TEXT NOT NULL DEFAULT '', expires_at TEXT, revoked_at TEXT, created_at TEXT NOT NULL, UNIQUE(resource_kind, resource_id, user_id))",
+  'CREATE INDEX IF NOT EXISTS idx_resource_members_resource ON resource_members(resource_kind, resource_id, revoked_at)',
+  'CREATE INDEX IF NOT EXISTS idx_resource_members_user ON resource_members(user_id, resource_kind, revoked_at)',
+  "CREATE TABLE IF NOT EXISTS user_relationships (user_a TEXT NOT NULL, user_b TEXT NOT NULL, requester_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'declined', 'blocked')), blocked_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, CHECK(user_a < user_b), PRIMARY KEY (user_a, user_b))",
+  'CREATE INDEX IF NOT EXISTS idx_user_relationships_user_a ON user_relationships(user_a, status)',
+  'CREATE INDEX IF NOT EXISTS idx_user_relationships_user_b ON user_relationships(user_b, status)',
+  "CREATE TABLE IF NOT EXISTS user_notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('selection_submitted', 'journey_invite', 'friend_request', 'inbox_submission', 'planet_note', 'game_invite', 'achievement')), dedupe_key TEXT NOT NULL, actor_user_id TEXT NOT NULL DEFAULT '', actor_name TEXT NOT NULL DEFAULT '', target_kind TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', read_at TEXT, muted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(user_id, dedupe_key))",
+  'CREATE INDEX IF NOT EXISTS idx_user_notifications_user_created ON user_notifications(user_id, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_user_notifications_user_unread ON user_notifications(user_id, read_at, muted)',
+  "CREATE TABLE IF NOT EXISTS user_achievements (user_id TEXT NOT NULL, achievement_id TEXT NOT NULL, source_event_id TEXT NOT NULL DEFAULT '', unlocked_at TEXT NOT NULL, PRIMARY KEY (user_id, achievement_id))",
+  'CREATE INDEX IF NOT EXISTS idx_user_achievements_user ON user_achievements(user_id, unlocked_at DESC)',
+  'CREATE TABLE IF NOT EXISTS user_quota_overrides (user_id TEXT PRIMARY KEY, max_net_bytes INTEGER NOT NULL CHECK(max_net_bytes >= 0), max_monthly_upload_bytes INTEGER NOT NULL CHECK(max_monthly_upload_bytes >= 0), max_monthly_api INTEGER NOT NULL CHECK(max_monthly_api >= 0), updated_at TEXT NOT NULL)',
+  "CREATE TABLE IF NOT EXISTS inbox_invites (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', target_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, token_hash TEXT NOT NULL, token_salt TEXT NOT NULL DEFAULT '', token_lookup TEXT UNIQUE NOT NULL, max_files INTEGER NOT NULL DEFAULT 20 CHECK(max_files >= 1), max_bytes INTEGER NOT NULL DEFAULT 104857600 CHECK(max_bytes >= 1), used_files INTEGER NOT NULL DEFAULT 0 CHECK(used_files >= 0), used_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_bytes >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL)",
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_invites_token_lookup ON inbox_invites(token_lookup)',
+  'CREATE INDEX IF NOT EXISTS idx_inbox_invites_owner ON inbox_invites(owner_user_id, created_at DESC)',
+  "CREATE TABLE IF NOT EXISTS inbox_submissions (id TEXT PRIMARY KEY, invite_id TEXT NOT NULL, submitter_user_id TEXT NOT NULL DEFAULT '', submitter_label TEXT NOT NULL DEFAULT '', file_name TEXT NOT NULL, mime TEXT NOT NULL, byte_size INTEGER NOT NULL CHECK(byte_size >= 0), sha256 TEXT NOT NULL DEFAULT '', r2_key TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending', 'accepted', 'rejected')), reviewed_at TEXT, reviewed_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_inbox_submissions_invite ON inbox_submissions(invite_id, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_inbox_submissions_state ON inbox_submissions(state, created_at DESC)',
+  "CREATE TABLE IF NOT EXISTS p2p_signal_rooms (code TEXT PRIMARY KEY, creator_user_id TEXT NOT NULL DEFAULT '', creator_visitor_id TEXT NOT NULL DEFAULT '', peer_user_id TEXT NOT NULL DEFAULT '', peer_visitor_id TEXT NOT NULL DEFAULT '', offer_json TEXT, answer_json TEXT, candidates_a_json TEXT NOT NULL DEFAULT '[]', candidates_b_json TEXT NOT NULL DEFAULT '[]', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_p2p_signal_rooms_expires ON p2p_signal_rooms(expires_at)',
+  // V6.0 My Universe & Time Capsules
+  "CREATE TABLE IF NOT EXISTS user_planets (user_id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, seed INTEGER NOT NULL DEFAULT 1, theme_json TEXT NOT NULL DEFAULT '{}', layout_version INTEGER NOT NULL DEFAULT 1, bio TEXT NOT NULL DEFAULT '', bgm_preset TEXT NOT NULL DEFAULT 'silent', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), anniversary_unlocked_year INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_user_planets_slug ON user_planets(slug)',
+  'CREATE INDEX IF NOT EXISTS idx_user_planets_visibility ON user_planets(visibility, updated_at DESC)',
+  "CREATE TABLE IF NOT EXISTS planet_exhibits (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, source_kind TEXT NOT NULL CHECK(source_kind IN ('journey', 'media', 'sky_log', 'arcade_honor', 'achievement')), target_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', planet_lat REAL NOT NULL DEFAULT 0, planet_lon REAL NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_planet_exhibits_user ON planet_exhibits(user_id, sort_order ASC, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_planet_exhibits_target ON planet_exhibits(source_kind, target_id)',
+  "CREATE TABLE IF NOT EXISTS planet_guestbook (id TEXT PRIMARY KEY, planet_user_id TEXT NOT NULL, author_user_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note' CHECK(kind IN ('footprint', 'note', 'stardust')), content TEXT NOT NULL DEFAULT '', planet_lat REAL NOT NULL DEFAULT 0, planet_lon REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'visible' CHECK(status IN ('visible', 'hidden', 'deleted')), created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_planet_guestbook_planet ON planet_guestbook(planet_user_id, status, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_planet_guestbook_author ON planet_guestbook(author_user_id, created_at DESC)',
+  "CREATE TABLE IF NOT EXISTS time_capsules (id TEXT PRIMARY KEY, sender_user_id TEXT NOT NULL, recipient_user_id TEXT NOT NULL, planet_user_id TEXT NOT NULL, title TEXT NOT NULL, body_text TEXT NOT NULL DEFAULT '', linked_refs_json TEXT NOT NULL DEFAULT '[]', unlock_at INTEGER NOT NULL, opened_at INTEGER, status TEXT NOT NULL DEFAULT 'sealed' CHECK(status IN ('sealed', 'opened', 'revoked')), created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_time_capsules_planet ON time_capsules(planet_user_id, status, unlock_at ASC)',
+  'CREATE INDEX IF NOT EXISTS idx_time_capsules_recipient ON time_capsules(recipient_user_id, status, unlock_at ASC)',
+  'CREATE INDEX IF NOT EXISTS idx_time_capsules_sender ON time_capsules(sender_user_id, created_at DESC)',
+  // V6.5 SANDSTORM Weekly Parkour & Friend Room Presets
+  "CREATE TABLE IF NOT EXISTS sandstorm_weekly_events (week_id TEXT PRIMARY KEY, map_id TEXT NOT NULL DEFAULT 'orbital' CHECK(map_id IN ('orbital', 'iwanna')), map_version TEXT NOT NULL DEFAULT 'v1', track TEXT NOT NULL DEFAULT 'hardcore' CHECK(track IN ('hardcore', 'autobhop')), rule_hash TEXT NOT NULL, title TEXT NOT NULL, rules_json TEXT NOT NULL DEFAULT '{}', starts_at TEXT NOT NULL, ends_at TEXT NOT NULL, created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_sandstorm_weekly_events_window ON sandstorm_weekly_events(starts_at, ends_at)',
+  "CREATE TABLE IF NOT EXISTS sandstorm_weekly_runs (id TEXT PRIMARY KEY, week_id TEXT NOT NULL, user_id TEXT NOT NULL, map_id TEXT NOT NULL CHECK(map_id IN ('orbital', 'iwanna')), map_version TEXT NOT NULL DEFAULT 'v1', track TEXT NOT NULL CHECK(track IN ('hardcore', 'autobhop')), rule_hash TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, started_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, consumed_at_ms INTEGER, reported_time_ms INTEGER, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'completed', 'rejected', 'expired')), created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_sandstorm_weekly_runs_user ON sandstorm_weekly_runs(user_id, week_id, started_at_ms DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_sandstorm_weekly_runs_expires ON sandstorm_weekly_runs(expires_at_ms)',
+  "CREATE TABLE IF NOT EXISTS sandstorm_weekly_scores (id TEXT PRIMARY KEY, week_id TEXT NOT NULL, map_id TEXT NOT NULL CHECK(map_id IN ('orbital', 'iwanna')), map_version TEXT NOT NULL DEFAULT 'v1', rule_hash TEXT NOT NULL, track TEXT NOT NULL CHECK(track IN ('hardcore', 'autobhop')), user_id TEXT NOT NULL, username TEXT NOT NULL, time_ms INTEGER NOT NULL CHECK(time_ms > 0), splits_json TEXT NOT NULL DEFAULT '[]', checkpoints_used INTEGER NOT NULL DEFAULT 0, peak_speed REAL NOT NULL DEFAULT 0, run_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(week_id, map_version, rule_hash, track, user_id))",
+  'CREATE INDEX IF NOT EXISTS idx_sandstorm_weekly_scores_board ON sandstorm_weekly_scores(week_id, map_version, rule_hash, track, time_ms ASC, updated_at ASC)',
+  'CREATE INDEX IF NOT EXISTS idx_sandstorm_weekly_scores_user ON sandstorm_weekly_scores(user_id, week_id)',
+  "CREATE TABLE IF NOT EXISTS sandstorm_weekly_rewards (user_id TEXT NOT NULL, week_id TEXT NOT NULL, reward_id TEXT NOT NULL, run_id TEXT NOT NULL DEFAULT '', granted_at TEXT NOT NULL, PRIMARY KEY (user_id, week_id, reward_id))",
+  'CREATE INDEX IF NOT EXISTS idx_sandstorm_weekly_rewards_user ON sandstorm_weekly_rewards(user_id, granted_at DESC)',
+  "CREATE TABLE IF NOT EXISTS arena_room_presets (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_arena_room_presets_user ON arena_room_presets(user_id, updated_at DESC)',
+  // V7.0 Shared Trips, AA Ledger, Conflict Resolution, Revisit Links, Yearbooks & 3D Exhibitions
+  "CREATE TABLE IF NOT EXISTS journey_expenses (id TEXT PRIMARY KEY, journey_id TEXT NOT NULL, created_by TEXT NOT NULL, payer_user_id TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'other' CHECK(category IN ('transport', 'lodging', 'food', 'ticket', 'gear', 'other')), title TEXT NOT NULL, amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0), currency TEXT NOT NULL DEFAULT 'CNY', split_mode TEXT NOT NULL DEFAULT 'equal' CHECK(split_mode IN ('equal', 'custom', 'personal')), splits_json TEXT NOT NULL DEFAULT '{}', is_private INTEGER NOT NULL DEFAULT 0 CHECK(is_private IN (0, 1)), spent_at TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_journey_expenses_journey ON journey_expenses(journey_id, spent_at DESC, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_journey_expenses_creator ON journey_expenses(created_by, is_private)',
+  "CREATE TABLE IF NOT EXISTS journey_edit_conflicts (id TEXT PRIMARY KEY, journey_id TEXT NOT NULL, entity_kind TEXT NOT NULL CHECK(entity_kind IN ('stop', 'expense')), entity_id TEXT NOT NULL, base_version INTEGER NOT NULL, local_user_id TEXT NOT NULL, local_payload_json TEXT NOT NULL DEFAULT '{}', remote_payload_json TEXT NOT NULL DEFAULT '{}', resolved_at TEXT, created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_journey_edit_conflicts_journey ON journey_edit_conflicts(journey_id, resolved_at, created_at DESC)',
+  "CREATE TABLE IF NOT EXISTS media_revisit_links (id TEXT PRIMARY KEY, stop_id TEXT NOT NULL, journey_id TEXT NOT NULL, media_a_id TEXT NOT NULL, media_b_id TEXT NOT NULL, owner_user_id TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_media_revisit_links_journey ON media_revisit_links(journey_id, stop_id)',
+  'CREATE INDEX IF NOT EXISTS idx_media_revisit_links_media ON media_revisit_links(media_a_id, media_b_id)',
+  "CREATE TABLE IF NOT EXISTS yearbooks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, year_start TEXT NOT NULL, year_end TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', soundtrack_preset TEXT NOT NULL DEFAULT 'silent', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), share_token_hash TEXT, share_token_lookup TEXT UNIQUE, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_yearbooks_share_token_lookup ON yearbooks(share_token_lookup)',
+  'CREATE INDEX IF NOT EXISTS idx_yearbooks_user ON yearbooks(user_id, updated_at DESC)',
+  "CREATE TABLE IF NOT EXISTS exhibitions (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, subtitle TEXT NOT NULL DEFAULT '', theme_preset TEXT NOT NULL DEFAULT 'darkroom' CHECK(theme_preset IN ('darkroom', 'gallery-warm', 'cosmos')), items_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), share_token_hash TEXT, share_token_lookup TEXT UNIQUE, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_exhibitions_share_token_lookup ON exhibitions(share_token_lookup)',
+  'CREATE INDEX IF NOT EXISTS idx_exhibitions_owner ON exhibitions(owner_user_id, updated_at DESC)',
 ];
 
 export const POST_MIGRATION_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS arena_matches_user ON arena_matches(user_id)',
   'CREATE INDEX IF NOT EXISTS clipboard_drops_user ON clipboard_drops(user_id)',
+  'CREATE INDEX IF NOT EXISTS idx_journeys_owner ON journeys(owner_id)',
+  'CREATE INDEX IF NOT EXISTS idx_media_owner ON media(owner_id)',
+  'CREATE INDEX IF NOT EXISTS idx_arena_lobbies_ranked ON arena_lobbies(is_ranked_standard, is_public, updated_at DESC)',
 ];
 
 export const UNIQUE_HARDENING_INDEX_STATEMENTS: readonly string[] = [
@@ -90,6 +170,8 @@ export const FULL_DDL_STATEMENTS: readonly string[] = [
 
 const COLUMN_MIGRATIONS: ReadonlyArray<{
   table:
+    | 'journeys'
+    | 'media'
     | 'arena_lobbies'
     | 'arena_matches'
     | 'vault_files'
@@ -101,9 +183,39 @@ const COLUMN_MIGRATIONS: ReadonlyArray<{
   alterSql: string;
 }> = [
   {
+    table: 'journeys',
+    column: 'owner_id',
+    alterSql: "ALTER TABLE journeys ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'journeys',
+    column: 'version',
+    alterSql: 'ALTER TABLE journeys ADD COLUMN version INTEGER NOT NULL DEFAULT 1',
+  },
+  {
+    table: 'media',
+    column: 'owner_id',
+    alterSql: "ALTER TABLE media ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
     table: 'arena_lobbies',
     column: 'map_id',
     alterSql: "ALTER TABLE arena_lobbies ADD COLUMN map_id TEXT NOT NULL DEFAULT 'dust'",
+  },
+  {
+    table: 'arena_lobbies',
+    column: 'is_ranked_standard',
+    alterSql: 'ALTER TABLE arena_lobbies ADD COLUMN is_ranked_standard INTEGER NOT NULL DEFAULT 1',
+  },
+  {
+    table: 'arena_lobbies',
+    column: 'preset_id',
+    alterSql: "ALTER TABLE arena_lobbies ADD COLUMN preset_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'arena_lobbies',
+    column: 'coop_mode',
+    alterSql: 'ALTER TABLE arena_lobbies ADD COLUMN coop_mode INTEGER NOT NULL DEFAULT 0',
   },
   {
     table: 'arena_matches',

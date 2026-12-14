@@ -1,18 +1,24 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState, type MouseEvent } from 'react';
 import {
+  Bell,
   ChevronDown,
   Gamepad2,
   LogOut,
+  Map as MapIcon,
   Menu,
+  Orbit,
   Search,
   Settings,
   UserCircle2,
   UserRound,
 } from 'lucide-react';
+import { apiJson } from '../lib/api';
 import { useAuth } from '../lib/auth-context';
 import { useRouter } from '../lib/router';
 import { AvatarBadge } from './AvatarBadge';
 import { ThemeToggle } from './ThemeToggle';
+
+const LazyNotificationDrawer = lazy(() => import('../features/social/NotificationDrawer'));
 
 type NavItem = {
   href: string;
@@ -48,6 +54,8 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
   const accountPopoverRef = useRef<HTMLDivElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [overHero, setOverHero] = useState(isHome);
   const [isCompactViewport, setIsCompactViewport] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -115,6 +123,29 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       el.removeEventListener('toggle', onToggle);
     };
   }, [usePopoverNav]);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setNotifOpen(false);
+      setUnreadCount(0);
+      return;
+    }
+    let cancelled = false;
+    apiJson<{ unreadCount?: number }>('/api/social/notifications?unreadOnly=1&limit=1', {
+      cache: 'no-store',
+    })
+      .then((res) => {
+        if (!cancelled && typeof res?.unreadCount === 'number') {
+          setUnreadCount(Math.max(0, res.unreadCount));
+        }
+      })
+      .catch(() => {
+        /* Ignore transient notification badge fetch failures */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
 
   useEffect(() => {
     if (!user) {
@@ -366,6 +397,28 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
             </button>
           )}
 
+          {user && (
+            <button
+              type="button"
+              onClick={() => setNotifOpen((prev) => !prev)}
+              aria-expanded={notifOpen}
+              aria-label={unreadCount > 0 ? `站内消息（${unreadCount} 条未读）` : '站内消息'}
+              title="站内消息"
+              className={
+                isCosmicFloating
+                  ? 'relative inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-white/15 bg-[#101420]/45 text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 sm:h-10 sm:w-10'
+                  : 'relative inline-flex min-h-[34px] w-[34px] shrink-0 items-center justify-center rounded-full border border-hairline bg-surface/85 text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-hover hover:text-ink'
+              }
+            >
+              <Bell className="h-3.5 w-3.5" aria-hidden="true" />
+              {unreadCount > 0 && (
+                <span className="tabular-nums-mono pointer-events-none absolute -top-1 -right-1 inline-flex min-h-[16px] min-w-[16px] items-center justify-center rounded-full bg-postmark px-1 text-[10px] leading-none font-semibold text-white">
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              )}
+            </button>
+          )}
+
           {/* Account control */}
           {!user ? (
             <button
@@ -450,6 +503,36 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
                   </a>
 
                   <a
+                    href="/universe"
+                    onClick={handleAccountLinkClick('/universe')}
+                    aria-current={pathname === '/universe' ? 'page' : undefined}
+                    className={[
+                      'flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13.5px] no-underline transition-colors',
+                      pathname === '/universe'
+                        ? 'bg-surface-hover/85 font-medium text-ink'
+                        : 'text-ink-muted hover:bg-surface-hover/70 hover:text-ink',
+                    ].join(' ')}
+                  >
+                    <Orbit className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>我的星球</span>
+                  </a>
+
+                  <a
+                    href="/passport"
+                    onClick={handleAccountLinkClick('/passport')}
+                    aria-current={pathname === '/passport' ? 'page' : undefined}
+                    className={[
+                      'flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13.5px] no-underline transition-colors',
+                      pathname === '/passport'
+                        ? 'bg-surface-hover/85 font-medium text-ink'
+                        : 'text-ink-muted hover:bg-surface-hover/70 hover:text-ink',
+                    ].join(' ')}
+                  >
+                    <MapIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>旅行护照</span>
+                  </a>
+
+                  <a
                     href="/arcade"
                     onClick={handleAccountLinkClick('/arcade')}
                     aria-current={pathname === '/arcade' ? 'page' : undefined}
@@ -499,6 +582,19 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
           <ThemeToggle variant={isCosmicFloating ? 'cosmic-glass' : 'default'} />
         </div>
       </div>
+      {user && notifOpen && (
+        <Suspense fallback={null}>
+          <LazyNotificationDrawer
+            open={notifOpen}
+            onClose={() => setNotifOpen(false)}
+            onUnreadCountChange={(count) => setUnreadCount(Math.max(0, count))}
+            onNavigateTarget={(href) => {
+              setNotifOpen(false);
+              navigate(href);
+            }}
+          />
+        </Suspense>
+      )}
     </header>
   );
 }

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
-import type { ProjectItem, ProjectLink, ProjectMetric } from '../../shared/types';
+import type { Journey, ProjectItem, ProjectLink, ProjectMetric } from '../../shared/types';
 import { id, object, text } from '../../shared/validators';
 import { requireCloudAdmin } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
@@ -228,6 +228,137 @@ function normalizeSlug(raw: unknown, fallbackId: string): string {
   return trimmed;
 }
 
+async function verifyPublicJourneyRef(db: D1Database, journeyId: string): Promise<void> {
+  const row = await db
+    .prepare('SELECT data FROM journeys WHERE id = ?')
+    .bind(journeyId)
+    .first<{ data: string }>();
+  if (!row) {
+    throw new ApiError(`专题引用的旅程不存在: ${journeyId}`, 400);
+  }
+  let parsed: Journey | null = null;
+  try {
+    parsed = JSON.parse(row.data) as Journey;
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || parsed.visibility !== 'public') {
+    throw new ApiError('专题只能关联公开（public）旅程，禁止链接私密旅程', 400);
+  }
+}
+
+async function verifyPublicExhibitionOrAlbumRef(db: D1Database, targetId: string): Promise<void> {
+  // Selection albums are token-gated private links, NEVER public showcase targets
+  const selRow = await db
+    .prepare('SELECT id FROM gallery_selection_albums WHERE id = ? LIMIT 1')
+    .bind(targetId)
+    .first<{ id: string }>();
+  if (selRow) {
+    throw new ApiError('专题不能直接关联私密选片相册，请使用公开旅程或公开影像展馆', 400);
+  }
+
+  const exhRow = await db
+    .prepare('SELECT visibility, revoked_at FROM exhibitions WHERE id = ? LIMIT 1')
+    .bind(targetId)
+    .first<{ visibility: string; revoked_at: string | null }>();
+  if (exhRow) {
+    if (exhRow.visibility !== 'public' || exhRow.revoked_at !== null) {
+      throw new ApiError('专题关联的影像展馆必须处于公开（public）且未撤销状态', 400);
+    }
+    return;
+  }
+
+  const journeyRow = await db
+    .prepare('SELECT data FROM journeys WHERE id = ? LIMIT 1')
+    .bind(targetId)
+    .first<{ data: string }>();
+  if (journeyRow) {
+    let parsed: Journey | null = null;
+    try {
+      parsed = JSON.parse(journeyRow.data) as Journey;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || parsed.visibility !== 'public') {
+      throw new ApiError('专题只能关联公开（public）旅程，禁止链接私密旅程', 400);
+    }
+    return;
+  }
+
+  throw new ApiError(`专题关联的旅程或展馆不存在或未公开: ${targetId}`, 400);
+}
+
+async function verifyProjectShowcaseTargets(
+  db: D1Database,
+  links: readonly ProjectLink[],
+  body: Record<string, unknown>,
+): Promise<void> {
+  const journeyIds = new Set<string>();
+  const albumOrExhibitionIds = new Set<string>();
+
+  for (const field of ['journeyId', 'linkedJourneyId'] as const) {
+    const raw = body[field];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+      journeyIds.add(id(String(raw).trim()));
+    }
+  }
+  for (const field of ['albumId', 'exhibitionId'] as const) {
+    const raw = body[field];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+      albumOrExhibitionIds.add(id(String(raw).trim()));
+    }
+  }
+
+  for (const link of links) {
+    if (!link.href.startsWith('/')) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(link.href, 'http://local.invalid');
+    } catch {
+      continue;
+    }
+
+    const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    if (pathname.startsWith('/selection/')) {
+      throw new ApiError('专题不能关联私密选片链接，请关联公开旅程或公开影像展馆', 400);
+    }
+
+    const qJourney = (parsed.searchParams.get('journey') || parsed.searchParams.get('journeyId') || '').trim();
+    if (qJourney) {
+      journeyIds.add(id(qJourney));
+    }
+    const qAlbum = (
+      parsed.searchParams.get('album') ||
+      parsed.searchParams.get('albumId') ||
+      parsed.searchParams.get('exhibition') ||
+      parsed.searchParams.get('exhibitionId') ||
+      ''
+    ).trim();
+    if (qAlbum) {
+      albumOrExhibitionIds.add(id(qAlbum));
+    }
+
+    const journeyPathMatch = /^\/(?:atlas|journeys)\/([A-Za-z0-9_-]{1,100})$/.exec(pathname);
+    if (journeyPathMatch) {
+      journeyIds.add(id(journeyPathMatch[1]!));
+    }
+
+    const exhibitionPathMatch = /^\/(?:exhibition|exhibitions|gallery|albums)\/([A-Za-z0-9_-]{1,100})$/.exec(
+      pathname,
+    );
+    if (exhibitionPathMatch) {
+      albumOrExhibitionIds.add(id(exhibitionPathMatch[1]!));
+    }
+  }
+
+  for (const jid of journeyIds) {
+    await verifyPublicJourneyRef(db, jid);
+  }
+  for (const targetId of albumOrExhibitionIds) {
+    await verifyPublicExhibitionOrAlbumRef(db, targetId);
+  }
+}
+
 projectsRoutes.get('/api/projects', async (c) => {
   const db = c.get('costEnv').DB;
   const all = await listAllProjects(db);
@@ -280,6 +411,8 @@ projectsRoutes.post('/api/admin/projects', async (c) => {
   const highlights = validateStringList(body.highlights, '核心亮点', 20, 300);
   const metrics = validateMetrics(body.metrics);
   const links = validateLinks(body.links);
+
+  await verifyProjectShowcaseTargets(db, links, body);
 
   let requirements: string | undefined;
   if (body.requirements !== undefined && body.requirements !== null && String(body.requirements).trim() !== '') {

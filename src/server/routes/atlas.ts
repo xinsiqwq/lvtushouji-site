@@ -11,10 +11,42 @@ import {
   type SiteSettings,
   type Stop,
 } from '../../shared/types';
+import type {
+  JourneyEditConflictRecord,
+  ResourceMemberRecord,
+  ResourceMemberRole,
+} from '../../shared/v70-contracts';
 import { coordinates, date, id, object, text } from '../../shared/validators';
-import { buildSyncJourneyMediaStatements } from '../db/schema';
-import { hmacHex, requireCloudAdmin, timingSafeEqualText } from '../middleware/security';
-import type { AppBindings, AppVariables } from '../types';
+import { buildSyncJourneyMediaStatements, extractJourneyMediaIds } from '../db/schema';
+import {
+  canDeleteMedia,
+  canEditJourney,
+  canPublishOrDeleteJourney,
+  canReadJourney,
+  emitUserNotification,
+  getResourceMemberRole,
+  getUserAuthzVersion,
+  isBlockedBetween,
+  isOwnerOrAdmin,
+  isSiteAdmin,
+  revokeResourceMember,
+  unlockUserAchievement,
+  userAuthzVersionKey,
+} from '../lib/authz';
+import {
+  assertMemberR2Prefix,
+  releaseMemberNetStorage,
+  reserveMemberUploadQuota,
+} from '../middleware/cost-limits';
+import {
+  hmacHex,
+  readBoundedJson,
+  requireCloudAdmin,
+  requireCloudUser,
+  timingSafeEqualText,
+} from '../middleware/security';
+import type { AppBindings, AppVariables, CloudContext } from '../types';
+import { verifySelectionAlbumToken } from './selection';
 
 function getEdgeCache(): Cache | null {
   try {
@@ -52,7 +84,31 @@ type MediaRow = {
   thumbnail: string;
   preview: string;
   hash: string | null;
+  owner_id?: string;
 };
+
+type JourneyDbRow = {
+  id: string;
+  data: string;
+  owner_id?: string;
+  version?: number;
+};
+
+function requireAtlasWriter(ctx: CloudContext): { isAdmin: boolean; ownerId: string; userId: string | null } {
+  if (isSiteAdmin(ctx)) {
+    return {
+      isAdmin: true,
+      ownerId: '',
+      userId: ctx.user?.id ?? null,
+    };
+  }
+  const user = requireCloudUser(ctx);
+  return {
+    isAdmin: false,
+    ownerId: user.id,
+    userId: user.id,
+  };
+}
 
 const TIANDITU_LAYERS = new Set(['vec_w', 'cva_w', 'img_w', 'cia_w', 'ter_w', 'cta_w']);
 
@@ -476,26 +532,35 @@ atlasRoutes.get('/api/library', async (c) => {
   const db = costEnv.DB;
   const ctx = c.get('cloudCtx');
 
-  const rawShare = !ctx.authenticated ? c.req.query('share')?.trim() || '' : '';
+  const isAdmin = isSiteAdmin(ctx);
+  const activeUser = !isAdmin && ctx.user && ctx.user.status === 'active' ? ctx.user : null;
+  const rawShare = !isAdmin ? c.req.query('share')?.trim() || '' : '';
   const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
-  const scopeTag = ctx.authenticated
-    ? 'owner'
-    : shareParam
-      ? `share:${await hmacHex(costEnv.SESSION_SECRET, `lib-etag-share:${shareParam}`)}`
-      : 'visitor';
 
-  // Lightweight fingerprint check (4 tiny 1-row reads, zero full table scan / JSON parse)
-  // so ETag 304 hits skip loading and parsing all journey & media blobs.
-  const [verRes, jMetaRes, mMetaRes, settingsRes] = await db.batch([
-    db.prepare("SELECT data FROM admin_settings WHERE key='__library_version__'"),
-    db.prepare(
-      'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(data)), 0) AS bytes, COALESCE(MAX(rowid), 0) AS max_id FROM journeys',
-    ),
-    db.prepare(
-      'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(data)), 0) AS bytes, COALESCE(MAX(rowid), 0) AS max_id FROM media',
-    ),
-    db.prepare("SELECT data FROM admin_settings WHERE key='site'"),
+  const [userAuthzVer, shareHash, batchRes] = await Promise.all([
+    activeUser ? getUserAuthzVersion(db, activeUser.id) : Promise.resolve(''),
+    shareParam ? hmacHex(costEnv.SESSION_SECRET, `lib-etag-share:${shareParam}`) : Promise.resolve(''),
+    db.batch([
+      db.prepare("SELECT data FROM admin_settings WHERE key='__library_version__'"),
+      db.prepare(
+        'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(data)), 0) AS bytes, COALESCE(MAX(rowid), 0) AS max_id FROM journeys',
+      ),
+      db.prepare(
+        'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(data)), 0) AS bytes, COALESCE(MAX(rowid), 0) AS max_id FROM media',
+      ),
+      db.prepare("SELECT data FROM admin_settings WHERE key='site'"),
+    ]),
   ]);
+
+  const scopeTag = isAdmin
+    ? 'owner'
+    : activeUser
+      ? `user:${activeUser.id}:${userAuthzVer}${shareHash ? `:share:${shareHash}` : ''}`
+      : shareHash
+        ? `share:${shareHash}`
+        : 'visitor';
+
+  const [verRes, jMetaRes, mMetaRes, settingsRes] = batchRes;
 
   const verRow = (verRes?.results?.[0] as { data?: string } | undefined) ?? null;
   const jMeta = (jMetaRes?.results?.[0] as
@@ -507,9 +572,10 @@ atlasRoutes.get('/api/library', async (c) => {
   const settingsRow = (settingsRes?.results?.[0] as { data?: string } | undefined) ?? null;
 
   const fingerprintInput = JSON.stringify([
-    'lib-v2',
+    'lib-v3',
     scopeTag,
     verRow?.data ?? '',
+    userAuthzVer,
     Number(jMeta.cnt ?? 0),
     Number(jMeta.bytes ?? 0),
     Number(jMeta.max_id ?? 0),
@@ -542,13 +608,86 @@ atlasRoutes.get('/api/library', async (c) => {
   let journeys: Journey[];
   let media: Media[];
 
-  if (ctx.authenticated) {
+  if (isAdmin) {
     const [journeyRows, mediaRows] = await Promise.all([
       db.prepare('SELECT data FROM journeys ORDER BY rowid DESC').all<{ data: string }>(),
       db.prepare('SELECT data FROM media ORDER BY rowid DESC').all<{ data: string }>(),
     ]);
     journeys = journeyRows.results.map((r) => JSON.parse(r.data) as Journey);
     media = mediaRows.results.map((r) => JSON.parse(r.data) as Media);
+  } else if (activeUser) {
+    const nowIso = new Date().toISOString();
+    const [memberRows, journeyRows] = await Promise.all([
+      db
+        .prepare(
+          `SELECT resource_id
+           FROM resource_members
+           WHERE resource_kind = 'journey'
+             AND user_id = ?
+             AND revoked_at IS NULL
+             AND (expires_at IS NULL OR expires_at > ?)`,
+        )
+        .bind(activeUser.id, nowIso)
+        .all<{ resource_id: string }>(),
+      db.prepare('SELECT id, data, owner_id FROM journeys ORDER BY rowid DESC').all<JourneyDbRow>(),
+    ]);
+    const memberJourneyIds = new Set(memberRows.results.map((r) => r.resource_id));
+
+    const visibleJourneys: Journey[] = [];
+    const visibleMediaIds = new Set<string>();
+
+    for (const row of journeyRows.results) {
+      const parsed = JSON.parse(row.data) as Journey;
+      const ownerId = row.owner_id ?? '';
+      const isOwned = ownerId !== '' && ownerId === activeUser.id;
+      const isPublic = parsed.visibility === 'public';
+      const isMember = memberJourneyIds.has(parsed.id);
+      const isShareMatch = !isOwned && !isPublic && !isMember && (await matchesShareToken(parsed, shareParam));
+
+      if (!isOwned && !isPublic && !isMember && !isShareMatch) {
+        continue;
+      }
+
+      if (parsed.coverId) visibleMediaIds.add(parsed.coverId);
+      for (const stop of parsed.stops ?? []) {
+        for (const mid of stop.mediaIds ?? []) {
+          visibleMediaIds.add(mid);
+        }
+      }
+
+      if (isOwned) {
+        visibleJourneys.push(parsed);
+      } else {
+        const { shareToken: _hidden, ...safeJourney } = parsed;
+        visibleJourneys.push(safeJourney);
+      }
+    }
+
+    journeys = visibleJourneys;
+
+    if (visibleMediaIds.size <= 90) {
+      const idList = [...visibleMediaIds];
+      const mediaRows =
+        idList.length > 0
+          ? await db
+              .prepare(
+                `SELECT data FROM media WHERE owner_id = ? OR id IN (${idList.map(() => '?').join(',')}) ORDER BY rowid DESC`,
+              )
+              .bind(activeUser.id, ...idList)
+              .all<{ data: string }>()
+          : await db
+              .prepare('SELECT data FROM media WHERE owner_id = ? ORDER BY rowid DESC')
+              .bind(activeUser.id)
+              .all<{ data: string }>();
+      media = mediaRows.results.map((r) => JSON.parse(r.data) as Media);
+    } else {
+      const mediaRows = await db
+        .prepare('SELECT id, data, owner_id FROM media ORDER BY rowid DESC')
+        .all<{ id: string; data: string; owner_id: string }>();
+      media = mediaRows.results
+        .filter((r) => r.owner_id === activeUser.id || visibleMediaIds.has(r.id))
+        .map((r) => JSON.parse(r.data) as Media);
+    }
   } else {
     // Only fetch public journeys unless a share token was provided
     const journeyQuery = shareParam
@@ -607,7 +746,7 @@ atlasRoutes.get('/api/library', async (c) => {
     settings,
     access: {
       protected: true,
-      role: ctx.authenticated ? 'owner' : 'visitor',
+      role: isAdmin ? 'owner' : 'visitor',
     },
   };
 
@@ -942,8 +1081,8 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
 
-  // F2.7 privacy boundary: raw original media (containing unstripped EXIF/GPS/serials) is admin-only
-  if (variant === 'original' && !ctx.authenticated) {
+  // F2.7 privacy boundary: raw original media (containing unstripped EXIF/GPS/serials) is strictly owner/admin-only
+  if (variant === 'original' && !isSiteAdmin(ctx) && !ctx.user) {
     throw new ApiError('影像不存在', 404);
   }
 
@@ -952,15 +1091,24 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
     throw new ApiError('影像不存在', 404);
   }
 
+  const mediaOwnerId = row.owner_id ?? '';
+  const isMediaOwner = isOwnerOrAdmin(ctx, mediaOwnerId);
+
+  if (variant === 'original' && !isMediaOwner) {
+    throw new ApiError('影像不存在', 404);
+  }
+
   let publiclyVisible = false;
-  if (!ctx.authenticated) {
+  let authorizedViaAlbum = false;
+  if (!isMediaOwner) {
     const rawShare = c.req.query('share')?.trim() || '';
     const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
+    const rawAlbum = c.req.query('album')?.trim() || '';
     const filePrefix = `/api/files/${mediaId}`;
 
     const [indexedJourneysRes, indexPresentRes, settingsRes, projectCoverRes] = await costEnv.DB.batch([
       costEnv.DB.prepare(
-        `SELECT j.data FROM journey_media jm
+        `SELECT j.data, j.owner_id FROM journey_media jm
          JOIN journeys j ON j.id = jm.journey_id
          WHERE jm.media_id = ?`,
       ).bind(mediaId),
@@ -988,30 +1136,48 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
     }
 
     if (!visible) {
-      let candidateJourneys = ((indexedJourneysRes?.results ?? []) as Array<{ data: string }>).map(
-        (r) => JSON.parse(r.data) as Journey,
-      );
+      let candidateRows = (indexedJourneysRes?.results ?? []) as Array<{
+        data: string;
+        owner_id?: string;
+      }>;
       const hasIndexRows = (indexPresentRes?.results?.length ?? 0) > 0;
-      if (candidateJourneys.length === 0 && !hasIndexRows) {
+      if (candidateRows.length === 0 && !hasIndexRows) {
         // Fallback only when journey_media has not yet been populated (e.g. direct SQL test seeding)
-        const allRes = await costEnv.DB.prepare('SELECT data FROM journeys').all<{ data: string }>();
-        candidateJourneys = allRes.results
-          .map((r) => JSON.parse(r.data) as Journey)
-          .filter(
-            (j) => j.coverId === mediaId || j.stops.some((s) => s.mediaIds.includes(mediaId)),
-          );
+        const allRes = await costEnv.DB.prepare('SELECT data, owner_id FROM journeys').all<{
+          data: string;
+          owner_id?: string;
+        }>();
+        candidateRows = allRes.results.filter((r) => {
+          const j = JSON.parse(r.data) as Journey;
+          return j.coverId === mediaId || j.stops.some((s) => s.mediaIds.includes(mediaId));
+        });
       }
 
-      for (const journey of candidateJourneys) {
+      for (const candidateRow of candidateRows) {
+        const journey = JSON.parse(candidateRow.data) as Journey;
+        const jOwnerId = candidateRow.owner_id ?? '';
         if (journey.visibility === 'public') {
           visible = true;
           publiclyVisible = true;
           break;
         }
-        if (await matchesShareToken(journey, shareParam)) {
+        if (await canReadJourney(costEnv.DB, ctx, journey, jOwnerId, shareParam)) {
           visible = true;
           break;
         }
+      }
+    }
+
+    // V5.2 curated selection album token: strictly thumbnail/preview ONLY (never original!)
+    if (!visible && rawAlbum && (variant === 'thumbnail' || variant === 'preview')) {
+      const verifiedAlbum = await verifySelectionAlbumToken(
+        costEnv.DB,
+        costEnv.SESSION_SECRET,
+        rawAlbum,
+      );
+      if (verifiedAlbum.status === 'ok' && verifiedAlbum.mediaIds.includes(mediaId)) {
+        visible = true;
+        authorizedViaAlbum = true;
       }
     }
 
@@ -1025,20 +1191,20 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
     variant === 'thumbnail' ? row.thumbnail : variant === 'original' ? row.original : row.preview;
   const contentType = contentTypeForKey(key, mediaRecord.mime);
 
-  // S08 / F2.7 privacy boundary: NEVER serve raw unstripped original image bytes to non-admins,
+  // S08 / F2.7 privacy boundary: NEVER serve raw unstripped original image bytes to non-owners,
   // even when thumbnail/preview falls back to row.original.
   // For legacy/fallback JPEGs where thumbnail/preview still points to original.jpg, strip EXIF/GPS/XMP/IPTC/MPF/trailing
   // payload on the fly (failing closed with 404 if stripping fails or for non-JPEG raw originals).
   const isImageMedia = mediaRecord.kind === 'image' || contentType.startsWith('image/');
   const needsOnTheFlyJpegStrip =
-    !ctx.authenticated && isImageMedia && key === row.original && !isSafeDerivativeKey(key);
+    !isMediaOwner && isImageMedia && key === row.original && !isSafeDerivativeKey(key);
   if (needsOnTheFlyJpegStrip && contentType !== 'image/jpeg') {
     throw new ApiError('影像不存在', 404);
   }
 
   const isPdf = contentType === 'application/pdf';
   const isPubliclyCacheable =
-    publiclyVisible && !ctx.authenticated && !download && !isPdf && variant !== 'original';
+    publiclyVisible && !isMediaOwner && !download && !isPdf && variant !== 'original';
 
   const rangeHeader = c.req.header('range');
   const edgeCache = isPubliclyCacheable && !rangeHeader && c.req.method === 'GET' ? getEdgeCache() : null;
@@ -1060,7 +1226,11 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   const headers = new Headers({
     'Content-Type': contentType,
     'Accept-Ranges': 'bytes',
-    'Cache-Control': isPubliclyCacheable ? 'public, max-age=31536000, immutable' : 'private, max-age=3600',
+    'Cache-Control': isPubliclyCacheable
+      ? 'public, max-age=31536000, immutable'
+      : authorizedViaAlbum
+        ? 'private, no-store'
+        : 'private, max-age=3600',
     'X-Content-Type-Options': 'nosniff',
   });
   if (isPdf) {
@@ -1169,7 +1339,8 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
 });
 
 atlasRoutes.post('/api/media', async (c) => {
-  requireCloudAdmin(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  const actor = requireAtlasWriter(ctx);
   const costEnv = c.get('costEnv');
 
   const contentType = c.req.header('content-type') || '';
@@ -1383,95 +1554,169 @@ atlasRoutes.post('/api/media', async (c) => {
     });
   }
 
-  // Phase 2 — All inputs validated; now persist to R2 and D1 cleanly
-  const created: Media[] = [];
-  let mutatedAny = false;
+  // Phase 2 — All inputs validated; check owner-scoped deduplication and reserve member quotas BEFORE any R2 PUT
+  const deduped = new Map<number, Media>();
+  let totalMemberBytes = 0;
+  let totalMemberPuts = 0;
 
-  for (const item of prepared) {
-    const existing = await costEnv.DB.prepare('SELECT data FROM media WHERE hash=?')
-      .bind(item.hash)
+  for (let i = 0; i < prepared.length; i += 1) {
+    const item = prepared[i]!;
+    const existing = await costEnv.DB.prepare('SELECT data FROM media WHERE hash=? AND owner_id=?')
+      .bind(item.hash, actor.ownerId)
       .first<{ data: string }>();
     if (existing) {
-      created.push(JSON.parse(existing.data) as Media);
+      deduped.set(i, JSON.parse(existing.data) as Media);
       continue;
     }
-
-    const mediaId = `m_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const originalKey = `atlas/${mediaId}/original.${item.detected.ext}`;
-    let thumbnailKey = originalKey;
-    let previewKey = originalKey;
-    const uploadedKeys: string[] = [];
-
-    try {
-      await costEnv.MEDIA.put(originalKey, item.bytes, {
-        httpMetadata: { contentType: item.detected.mime },
-      });
-      uploadedKeys.push(originalKey);
-
-      let strippedKey: string | null = null;
+    if (!actor.isAdmin) {
+      totalMemberBytes += item.bytes.byteLength;
+      totalMemberPuts += 1;
       if (item.strippedJpegBytes) {
-        strippedKey = `atlas/${mediaId}/preview-safe.jpg`;
-        await costEnv.MEDIA.put(strippedKey, item.strippedJpegBytes, {
-          httpMetadata: { contentType: 'image/jpeg' },
-        });
-        uploadedKeys.push(strippedKey);
+        totalMemberBytes += item.strippedJpegBytes.byteLength;
+        totalMemberPuts += 1;
       }
-
       if (item.thumbBytes) {
-        thumbnailKey = `atlas/${mediaId}/thumb-600.webp`;
-        await costEnv.MEDIA.put(thumbnailKey, item.thumbBytes, {
-          httpMetadata: { contentType: 'image/webp' },
-        });
-        uploadedKeys.push(thumbnailKey);
-      } else if (strippedKey) {
-        thumbnailKey = strippedKey;
+        totalMemberBytes += item.thumbBytes.byteLength;
+        totalMemberPuts += 1;
       }
-
       if (item.prevBytes) {
-        previewKey = `atlas/${mediaId}/preview-1600.webp`;
-        await costEnv.MEDIA.put(previewKey, item.prevBytes, {
-          httpMetadata: { contentType: 'image/webp' },
-        });
-        uploadedKeys.push(previewKey);
-      } else if (strippedKey) {
-        previewKey = strippedKey;
+        totalMemberBytes += item.prevBytes.byteLength;
+        totalMemberPuts += 1;
       }
-
-      const record: Media = {
-        hash: item.hash,
-        id: mediaId,
-        name: item.safeName,
-        url: `/api/files/${mediaId}?variant=preview`,
-        thumbnail: `/api/files/${mediaId}?variant=thumbnail`,
-        preview: `/api/files/${mediaId}?variant=preview`,
-        width: item.width,
-        height: item.height,
-        kind: item.detected.kind,
-        mime: item.detected.mime,
-        size: item.bytes.byteLength,
-        takenAt: item.effectiveTakenAt,
-        lat: item.effectiveLat,
-        lng: item.effectiveLng,
-        confirmed: item.effectiveConfirmed,
-        caption,
-        ...(item.effectiveExif ? { exif: item.effectiveExif } : {}),
-      };
-
-      await costEnv.DB.batch([
-        costEnv.DB.prepare(
-          'INSERT INTO media (id, data, original, thumbnail, preview, hash) VALUES (?, ?, ?, ?, ?, ?)',
-        ).bind(mediaId, JSON.stringify(record), originalKey, thumbnailKey, previewKey, item.hash),
-        buildBumpLibraryVersionStatement(costEnv.DB),
-      ]);
-
-      mutatedAny = true;
-      created.push(record);
-    } catch (err) {
-      if (uploadedKeys.length > 0) {
-        await costEnv.MEDIA.delete(uploadedKeys).catch(() => {});
-      }
-      throw err;
     }
+  }
+
+  if (!actor.isAdmin && (totalMemberBytes > 0 || totalMemberPuts > 0)) {
+    await reserveMemberUploadQuota(costEnv, actor.ownerId, totalMemberBytes, totalMemberPuts, {
+      isAdmin: false,
+    });
+  }
+
+  const created: Media[] = [];
+  let committedMemberBytes = 0;
+  let mutatedAny = false;
+
+  const buildMediaKey = (mediaId: string, filename: string): string => {
+    if (actor.isAdmin) {
+      return `atlas/${mediaId}/${filename}`;
+    }
+    return assertMemberR2Prefix(
+      actor.ownerId,
+      `users/${actor.ownerId}/media/${mediaId}/${filename}`,
+      'user_media',
+    );
+  };
+
+  try {
+    for (let i = 0; i < prepared.length; i += 1) {
+      const existingMedia = deduped.get(i);
+      if (existingMedia) {
+        created.push(existingMedia);
+        continue;
+      }
+
+      const item = prepared[i]!;
+      const mediaId = `m_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const originalKey = buildMediaKey(mediaId, `original.${item.detected.ext}`);
+      let thumbnailKey = originalKey;
+      let previewKey = originalKey;
+      const uploadedKeys: string[] = [];
+      let itemBytes = item.bytes.byteLength;
+
+      try {
+        await costEnv.MEDIA.put(originalKey, item.bytes, {
+          httpMetadata: { contentType: item.detected.mime },
+        });
+        uploadedKeys.push(originalKey);
+
+        let strippedKey: string | null = null;
+        if (item.strippedJpegBytes) {
+          strippedKey = buildMediaKey(mediaId, 'preview-safe.jpg');
+          await costEnv.MEDIA.put(strippedKey, item.strippedJpegBytes, {
+            httpMetadata: { contentType: 'image/jpeg' },
+          });
+          uploadedKeys.push(strippedKey);
+          itemBytes += item.strippedJpegBytes.byteLength;
+        }
+
+        if (item.thumbBytes) {
+          thumbnailKey = buildMediaKey(mediaId, 'thumb-600.webp');
+          await costEnv.MEDIA.put(thumbnailKey, item.thumbBytes, {
+            httpMetadata: { contentType: 'image/webp' },
+          });
+          uploadedKeys.push(thumbnailKey);
+          itemBytes += item.thumbBytes.byteLength;
+        } else if (strippedKey) {
+          thumbnailKey = strippedKey;
+        }
+
+        if (item.prevBytes) {
+          previewKey = buildMediaKey(mediaId, 'preview-1600.webp');
+          await costEnv.MEDIA.put(previewKey, item.prevBytes, {
+            httpMetadata: { contentType: 'image/webp' },
+          });
+          uploadedKeys.push(previewKey);
+          itemBytes += item.prevBytes.byteLength;
+        } else if (strippedKey) {
+          previewKey = strippedKey;
+        }
+
+        const record: Media = {
+          hash: item.hash,
+          id: mediaId,
+          name: item.safeName,
+          url: `/api/files/${mediaId}?variant=preview`,
+          thumbnail: `/api/files/${mediaId}?variant=thumbnail`,
+          preview: `/api/files/${mediaId}?variant=preview`,
+          width: item.width,
+          height: item.height,
+          kind: item.detected.kind,
+          mime: item.detected.mime,
+          size: item.bytes.byteLength,
+          takenAt: item.effectiveTakenAt,
+          lat: item.effectiveLat,
+          lng: item.effectiveLng,
+          confirmed: item.effectiveConfirmed,
+          caption,
+          ...(item.effectiveExif ? { exif: item.effectiveExif } : {}),
+        };
+
+        await costEnv.DB.batch([
+          costEnv.DB.prepare(
+            'INSERT INTO media (id, data, original, thumbnail, preview, hash, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          ).bind(
+            mediaId,
+            JSON.stringify(record),
+            originalKey,
+            thumbnailKey,
+            previewKey,
+            item.hash,
+            actor.ownerId,
+          ),
+          buildBumpLibraryVersionStatement(costEnv.DB),
+        ]);
+
+        if (!actor.isAdmin) {
+          committedMemberBytes += itemBytes;
+        }
+        mutatedAny = true;
+        created.push(record);
+      } catch (err) {
+        if (uploadedKeys.length > 0) {
+          await costEnv.MEDIA.delete(uploadedKeys).catch(() => {});
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (!actor.isAdmin && totalMemberBytes > committedMemberBytes) {
+      await releaseMemberNetStorage(
+        costEnv,
+        actor.ownerId,
+        totalMemberBytes - committedMemberBytes,
+      ).catch(() => {});
+    }
+    throw err;
   }
 
   void mutatedAny;
@@ -1479,7 +1724,8 @@ atlasRoutes.post('/api/media', async (c) => {
 });
 
 atlasRoutes.patch('/api/media', async (c) => {
-  requireCloudAdmin(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  requireAtlasWriter(ctx);
   const costEnv = c.get('costEnv');
   const rawBody = await c.req.json().catch(() => null);
 
@@ -1497,11 +1743,14 @@ atlasRoutes.patch('/api/media', async (c) => {
   for (const rawItem of items) {
     const patch = object(rawItem);
     const mediaId = id(patch.id);
-    const row = await costEnv.DB.prepare('SELECT data FROM media WHERE id=?')
+    const row = await costEnv.DB.prepare('SELECT data, owner_id FROM media WHERE id=?')
       .bind(mediaId)
-      .first<{ data: string }>();
+      .first<{ data: string; owner_id?: string }>();
     if (!row) {
       throw new ApiError('影像不存在', 404);
+    }
+    if (!isOwnerOrAdmin(ctx, row.owner_id ?? '')) {
+      throw new ApiError('无权修改他人影像', 403);
     }
 
     const current = JSON.parse(row.data) as Media;
@@ -1545,62 +1794,147 @@ atlasRoutes.patch('/api/media', async (c) => {
   return c.json({ media: updated[0] });
 });
 
-atlasRoutes.post('/api/journeys', async (c) => {
-  requireCloudAdmin(c.get('cloudCtx'));
+atlasRoutes.delete('/api/media/:id', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireAtlasWriter(ctx);
   const costEnv = c.get('costEnv');
-  const body = object(await c.req.json().catch(() => null));
+  const mediaId = id(c.req.param('id'));
 
-  const journeyId = body.id !== undefined ? id(body.id) : `journey_${crypto.randomUUID().slice(0, 8)}`;
-  const title = text(body.title, '旅程标题', 120, true);
-  const subtitle =
-    body.subtitle !== undefined ? text(body.subtitle, '旅程副标题', 500, false) : '';
-  const startDate = date(body.startDate, '开始日期', false)!;
-  const endDate = date(body.endDate, '结束日期', false)!;
-  if (startDate.slice(0, 10) > endDate.slice(0, 10)) {
-    throw new ApiError('结束日期不能早于开始日期', 400);
+  const row = await costEnv.DB.prepare(
+    'SELECT id, data, original, thumbnail, preview, owner_id FROM media WHERE id = ?',
+  )
+    .bind(mediaId)
+    .first<MediaRow>();
+  if (!row) {
+    throw new ApiError('影像不存在', 404);
+  }
+  const ownerId = row.owner_id ?? '';
+  if (!canDeleteMedia(ctx, ownerId)) {
+    throw new ApiError('仅影像所有者或管理员可删除该影像', 403);
   }
 
-  const visibility = body.visibility === 'public' ? 'public' : body.visibility === 'private' ? 'private' : null;
-  if (!visibility) {
-    throw new ApiError('旅程可见性必须为 public 或 private', 400);
+  // Prevent breaking site showcase, project covers, or another user's journey references
+  const filePrefix = `/api/files/${mediaId}`;
+  const [settingsRow, projectRef, journeyRefs] = await Promise.all([
+    costEnv.DB.prepare("SELECT data FROM admin_settings WHERE key='site'").first<{ data: string }>(),
+    costEnv.DB.prepare(
+      `SELECT 1 AS matched FROM projects
+       WHERE json_extract(data, '$.coverUrl') = ? OR json_extract(data, '$.coverUrl') LIKE ?
+       LIMIT 1`,
+    )
+      .bind(filePrefix, `${filePrefix}?%`)
+      .first<{ matched: number }>(),
+    costEnv.DB.prepare(
+      `SELECT j.id, j.owner_id FROM journey_media jm
+       JOIN journeys j ON j.id = jm.journey_id
+       WHERE jm.media_id = ?`,
+    )
+      .bind(mediaId)
+      .all<{ id: string; owner_id?: string }>(),
+  ]);
+
+  if (isMediaInHomeShowcase(parseSiteSettings(settingsRow?.data), mediaId) || projectRef) {
+    throw new ApiError('该影像正在首页精选或作品展柜中使用，请先解除引用后再删除', 409);
+  }
+  if (!isSiteAdmin(ctx) && journeyRefs.results.some((j) => !isOwnerOrAdmin(ctx, j.owner_id ?? ''))) {
+    throw new ApiError('该影像正被他人旅程引用，请先移出旅程后再删除', 409);
   }
 
-  let coverId: string | null = null;
-  if (body.coverId !== undefined && body.coverId !== null && body.coverId !== '') {
-    coverId = id(body.coverId);
-  }
-
-  let sortOrder = 0;
-  if (body.sortOrder !== undefined) {
-    if (typeof body.sortOrder !== 'number' || !Number.isFinite(body.sortOrder)) {
-      throw new ApiError('排序权重必须为有效数字', 400);
+  let releaseBytes = 0;
+  try {
+    const parsed = JSON.parse(row.data) as Media;
+    if (typeof parsed.size === 'number' && Number.isSafeInteger(parsed.size) && parsed.size > 0) {
+      releaseBytes = parsed.size;
     }
-    sortOrder = Math.round(body.sortOrder);
+  } catch {
+    releaseBytes = 0;
   }
 
-  let requestedShareToken: string | null | undefined;
-  if (body.shareToken !== undefined) {
-    if (body.shareToken === null || body.shareToken === '') {
-      requestedShareToken = null;
-    } else if (typeof body.shareToken === 'string' && SHARE_TOKEN_RE.test(body.shareToken)) {
-      requestedShareToken = body.shareToken;
-    } else {
-      throw new ApiError('同行私密分享令牌需为 12～48 位字母、数字、下划线或连字符', 400);
+  const keysToDelete = [...new Set([row.original, row.thumbnail, row.preview].filter(Boolean))];
+  await costEnv.DB.batch([
+    costEnv.DB.prepare('DELETE FROM media WHERE id = ?').bind(mediaId),
+    costEnv.DB.prepare('DELETE FROM journey_media WHERE media_id = ?').bind(mediaId),
+    costEnv.DB.prepare('DELETE FROM media_revisit_links WHERE media_a_id = ? OR media_b_id = ?').bind(
+      mediaId,
+      mediaId,
+    ),
+    buildBumpLibraryVersionStatement(costEnv.DB),
+  ]);
+
+  if (keysToDelete.length > 0) {
+    await costEnv.MEDIA.delete(keysToDelete).catch(() => {});
+  }
+  if (ownerId !== '' && releaseBytes > 0) {
+    await releaseMemberNetStorage(costEnv, ownerId, releaseBytes).catch(() => {});
+  }
+
+  return c.json({ ok: true, id: mediaId });
+});
+
+async function verifyJourneyMediaReferences(
+  db: D1Database,
+  ctx: CloudContext,
+  referencedMediaIds: ReadonlySet<string>,
+  alreadyReferenced: ReadonlySet<string>,
+): Promise<void> {
+  if (referencedMediaIds.size === 0) return;
+
+  const ids = [...referencedMediaIds];
+  const placeholders = ids.map(() => '?').join(',');
+  const existingRows = await db
+    .prepare(`SELECT id, owner_id FROM media WHERE id IN (${placeholders})`)
+    .bind(...ids)
+    .all<{ id: string; owner_id?: string }>();
+  const ownerMap = new Map<string, string>();
+  for (const r of existingRows.results) {
+    ownerMap.set(r.id, r.owner_id ?? '');
+  }
+
+  for (const ref of ids) {
+    if (!ownerMap.has(ref)) {
+      throw new ApiError(`引用的影像不存在: ${ref}`, 404);
     }
   }
 
-  if (!Array.isArray(body.stops)) {
+  if (isSiteAdmin(ctx)) return;
+
+  const newlyAdded = ids.filter((mid) => !alreadyReferenced.has(mid));
+  for (const mid of newlyAdded) {
+    if (isOwnerOrAdmin(ctx, ownerMap.get(mid) ?? '')) continue;
+    const pubRef = await db
+      .prepare(
+        `SELECT j.data, j.owner_id FROM journey_media jm
+         JOIN journeys j ON j.id = jm.journey_id
+         WHERE jm.media_id = ?`,
+      )
+      .bind(mid)
+      .all<{ data: string; owner_id?: string }>();
+    let readable = false;
+    for (const r of pubRef.results) {
+      const parsed = JSON.parse(r.data) as Journey;
+      if (await canReadJourney(db, ctx, parsed, r.owner_id ?? '')) {
+        readable = true;
+        break;
+      }
+    }
+    if (!readable) {
+      throw new ApiError(`无权引用他人私有影像: ${mid}`, 403);
+    }
+  }
+}
+
+function parseStopsList(
+  rawStops: unknown,
+  referencedMediaIds: Set<string>,
+): Stop[] {
+  if (!Array.isArray(rawStops)) {
     throw new ApiError('站点列表必须为数组', 400);
   }
-  if (body.stops.length > 200) {
+  if (rawStops.length > 200) {
     throw new ApiError('单段旅程最多包含 200 个站点', 400);
   }
-
   const seenStopIds = new Set<string>();
-  const referencedMediaIds = new Set<string>();
-  if (coverId) referencedMediaIds.add(coverId);
-
-  const stops: Stop[] = body.stops.map((rawStop) => {
+  return rawStops.map((rawStop) => {
     const s = object(rawStop);
     const stopId = id(s.id);
     if (seenStopIds.has(stopId)) {
@@ -1623,7 +1957,7 @@ atlasRoutes.post('/api/journeys', async (c) => {
       return mid;
     });
 
-    return {
+    const out: Stop & { elevationM?: number } = {
       id: stopId,
       name: stopName,
       region,
@@ -1633,22 +1967,221 @@ atlasRoutes.post('/api/journeys', async (c) => {
       note,
       mediaIds,
     };
+    if (
+      typeof s.elevationM === 'number' &&
+      Number.isFinite(s.elevationM) &&
+      s.elevationM > -500 &&
+      s.elevationM < 9000
+    ) {
+      out.elevationM = Math.round(s.elevationM);
+    }
+    return out;
   });
+}
 
-  if (referencedMediaIds.size > 0) {
-    const existingRows = await costEnv.DB.prepare('SELECT id FROM media').all<{ id: string }>();
-    const existingSet = new Set(existingRows.results.map((r) => r.id));
-    for (const ref of referencedMediaIds) {
-      if (!existingSet.has(ref)) {
-        throw new ApiError(`引用的影像不存在: ${ref}`, 404);
-      }
+async function recordJourneyConflict(
+  db: D1Database,
+  journeyId: string,
+  entityId: string,
+  baseVersion: number,
+  localUserId: string,
+  localJourney: Journey,
+  remoteJourney: Journey,
+): Promise<JourneyEditConflictRecord> {
+  const conflictId = `conf_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const createdAt = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO journey_edit_conflicts
+         (id, journey_id, entity_kind, entity_id, base_version, local_user_id,
+          local_payload_json, remote_payload_json, resolved_at, created_at)
+       VALUES (?, ?, 'stop', ?, ?, ?, ?, ?, NULL, ?)`,
+    )
+    .bind(
+      conflictId,
+      journeyId,
+      entityId,
+      baseVersion,
+      localUserId,
+      JSON.stringify(localJourney),
+      JSON.stringify(remoteJourney),
+      createdAt,
+    )
+    .run();
+
+  return {
+    id: conflictId,
+    journeyId,
+    entityKind: 'stop',
+    entityId,
+    baseVersion,
+    localUserId,
+    localPayload: localJourney as unknown as Record<string, unknown>,
+    remotePayload: remoteJourney as unknown as Record<string, unknown>,
+    resolvedAt: null,
+    createdAt,
+  };
+}
+
+async function handleJourneyUpsertOrPatch(
+  costEnv: AppBindings,
+  ctx: CloudContext,
+  body: Record<string, unknown>,
+  explicitId?: string,
+  requireExisting = false,
+): Promise<{ status: 200 | 409; payload: Record<string, unknown> }> {
+  const actor = requireAtlasWriter(ctx);
+  const journeyId = explicitId
+    ? explicitId
+    : body.id !== undefined
+      ? id(body.id)
+      : `journey_${crypto.randomUUID().slice(0, 8)}`;
+
+  const existingRow = await costEnv.DB.prepare(
+    'SELECT id, data, owner_id, version FROM journeys WHERE id=?',
+  )
+    .bind(journeyId)
+    .first<JourneyDbRow>();
+
+  if (requireExisting && !existingRow) {
+    throw new ApiError('旅程不存在', 404);
+  }
+
+  const existingJourney = existingRow ? (JSON.parse(existingRow.data) as Journey) : null;
+  const existingOwnerId = existingRow?.owner_id ?? '';
+  const currentVersion = Number(existingRow?.version ?? 1);
+
+  if (existingRow) {
+    const editable = await canEditJourney(costEnv.DB, ctx, existingOwnerId, journeyId);
+    if (!editable) {
+      throw new ApiError('无权编辑此旅程', 403);
     }
   }
 
-  const existingRow = await costEnv.DB.prepare('SELECT data FROM journeys WHERE id=?')
-    .bind(journeyId)
-    .first<{ data: string }>();
-  const existingJourney = existingRow ? (JSON.parse(existingRow.data) as Journey) : null;
+  const title =
+    body.title !== undefined
+      ? text(body.title, '旅程标题', 120, true)
+      : existingJourney
+        ? existingJourney.title
+        : text(body.title, '旅程标题', 120, true);
+
+  const subtitle =
+    body.subtitle !== undefined
+      ? body.subtitle === null
+        ? ''
+        : text(body.subtitle, '旅程副标题', 500, false)
+      : existingJourney
+        ? existingJourney.subtitle
+        : '';
+
+  const startDate =
+    body.startDate !== undefined
+      ? date(body.startDate, '开始日期', false)!
+      : existingJourney
+        ? existingJourney.startDate
+        : date(body.startDate, '开始日期', false)!;
+
+  const endDate =
+    body.endDate !== undefined
+      ? date(body.endDate, '结束日期', false)!
+      : existingJourney
+        ? existingJourney.endDate
+        : date(body.endDate, '结束日期', false)!;
+
+  if (startDate.slice(0, 10) > endDate.slice(0, 10)) {
+    throw new ApiError('结束日期不能早于开始日期', 400);
+  }
+
+  let visibility: 'public' | 'private';
+  if (body.visibility !== undefined) {
+    if (body.visibility !== 'public' && body.visibility !== 'private') {
+      throw new ApiError('旅程可见性必须为 public 或 private', 400);
+    }
+    visibility = body.visibility;
+  } else if (existingJourney) {
+    visibility = existingJourney.visibility;
+  } else {
+    throw new ApiError('旅程可见性必须为 public 或 private', 400);
+  }
+
+  let coverId: string | null;
+  if (body.coverId !== undefined) {
+    coverId = body.coverId === null || body.coverId === '' ? null : id(body.coverId);
+  } else {
+    coverId = existingJourney ? existingJourney.coverId : null;
+  }
+
+  let sortOrder = existingJourney?.sortOrder ?? 0;
+  if (body.sortOrder !== undefined) {
+    if (typeof body.sortOrder !== 'number' || !Number.isFinite(body.sortOrder)) {
+      throw new ApiError('排序权重必须为有效数字', 400);
+    }
+    sortOrder = Math.round(body.sortOrder);
+  }
+
+  let requestedShareToken: string | null | undefined;
+  if (body.shareToken !== undefined) {
+    if (body.shareToken === null || body.shareToken === '') {
+      requestedShareToken = null;
+    } else if (typeof body.shareToken === 'string' && SHARE_TOKEN_RE.test(body.shareToken)) {
+      requestedShareToken = body.shareToken;
+    } else {
+      throw new ApiError('同行私密分享令牌需为 12～48 位字母、数字、下划线或连字符', 400);
+    }
+  }
+
+  // Collaborator guardrails: CANNOT publish/change visibility or shareToken on another user's journey!
+  if (existingRow && existingJourney && !canPublishOrDeleteJourney(ctx, existingOwnerId)) {
+    if (visibility !== existingJourney.visibility) {
+      throw new ApiError('协作者无权发布或修改旅程可见性', 403);
+    }
+    if (
+      requestedShareToken !== undefined &&
+      requestedShareToken !== (existingJourney.shareToken ?? null)
+    ) {
+      throw new ApiError('协作者无权修改旅程分享令牌', 403);
+    }
+  }
+
+  const referencedMediaIds = new Set<string>();
+  if (coverId) referencedMediaIds.add(coverId);
+
+  let stops: Stop[];
+  if (body.stops !== undefined) {
+    stops = parseStopsList(body.stops, referencedMediaIds);
+  } else if (existingJourney) {
+    stops = existingJourney.stops;
+    for (const s of stops) {
+      for (const mid of s.mediaIds ?? []) {
+        referencedMediaIds.add(mid);
+      }
+    }
+  } else {
+    throw new ApiError('站点列表必须为数组', 400);
+  }
+
+  const alreadyReferenced = new Set<string>(
+    existingJourney ? extractJourneyMediaIds(existingJourney) : [],
+  );
+  await verifyJourneyMediaReferences(costEnv.DB, ctx, referencedMediaIds, alreadyReferenced);
+
+  let baseVersion: number | null = null;
+  if (body.baseVersion !== undefined && body.baseVersion !== null) {
+    if (
+      typeof body.baseVersion !== 'number' ||
+      !Number.isInteger(body.baseVersion) ||
+      body.baseVersion < 0
+    ) {
+      throw new ApiError('版本号 baseVersion 必须为非负整数', 400);
+    }
+    baseVersion = body.baseVersion;
+  }
+
+  const conflictEntityId =
+    typeof body.conflictEntityId === 'string' && body.conflictEntityId.trim()
+      ? id(body.conflictEntityId.trim())
+      : journeyId;
+
   const existingCreatedAt = existingJourney ? existingJourney.createdAt : new Date().toISOString();
   const effectiveShareToken =
     requestedShareToken !== undefined ? requestedShareToken : (existingJourney?.shareToken ?? null);
@@ -1667,15 +2200,436 @@ atlasRoutes.post('/api/journeys', async (c) => {
     ...(effectiveShareToken ? { shareToken: effectiveShareToken } : { shareToken: null }),
   };
 
+  if (!existingRow) {
+    await costEnv.DB.batch([
+      costEnv.DB.prepare(
+        'INSERT INTO journeys (id, data, owner_id, version) VALUES (?, ?, ?, 1)',
+      ).bind(journeyId, JSON.stringify(journey), actor.ownerId),
+      ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, [...referencedMediaIds]),
+      buildBumpLibraryVersionStatement(costEnv.DB),
+    ]);
+
+    if (actor.userId) {
+      await unlockUserAchievement(costEnv.DB, actor.userId, 'first_journey_archived', journeyId, {
+        notify: true,
+      });
+    }
+
+    return {
+      status: 200,
+      payload: { journey, version: 1, ownerId: actor.ownerId },
+    };
+  }
+
+  // V7.0 Optimistic locking check
+  if (baseVersion !== null && baseVersion < currentVersion) {
+    const conflict = await recordJourneyConflict(
+      costEnv.DB,
+      journeyId,
+      conflictEntityId,
+      baseVersion,
+      actor.ownerId,
+      journey,
+      existingJourney!,
+    );
+    return {
+      status: 409,
+      payload: {
+        error: '旅程已被他人更新，已保留本地与云端双版本待合并',
+        currentVersion,
+        conflict,
+      },
+    };
+  }
+
+  if (baseVersion !== null) {
+    const updateRes = await costEnv.DB.prepare(
+      'UPDATE journeys SET data = ?, version = version + 1 WHERE id = ? AND version = ?',
+    )
+      .bind(JSON.stringify(journey), journeyId, currentVersion)
+      .run();
+
+    if (Number(updateRes.meta.changes ?? 0) === 0) {
+      const latestRow = await costEnv.DB.prepare('SELECT data, version FROM journeys WHERE id = ?')
+        .bind(journeyId)
+        .first<{ data: string; version?: number }>();
+      const latestJourney = latestRow ? (JSON.parse(latestRow.data) as Journey) : existingJourney!;
+      const latestVersion = Number(latestRow?.version ?? currentVersion + 1);
+      const conflict = await recordJourneyConflict(
+        costEnv.DB,
+        journeyId,
+        conflictEntityId,
+        baseVersion,
+        actor.ownerId,
+        journey,
+        latestJourney,
+      );
+      return {
+        status: 409,
+        payload: {
+          error: '旅程发生并发更新，已保留双版本冲突待合并',
+          currentVersion: latestVersion,
+          conflict,
+        },
+      };
+    }
+
+    await costEnv.DB.batch([
+      ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, [...referencedMediaIds]),
+      buildBumpLibraryVersionStatement(costEnv.DB),
+    ]);
+  } else {
+    await costEnv.DB.batch([
+      costEnv.DB.prepare('UPDATE journeys SET data = ?, version = version + 1 WHERE id = ?').bind(
+        JSON.stringify(journey),
+        journeyId,
+      ),
+      ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, [...referencedMediaIds]),
+      buildBumpLibraryVersionStatement(costEnv.DB),
+    ]);
+  }
+
+  return {
+    status: 200,
+    payload: {
+      journey: canPublishOrDeleteJourney(ctx, existingOwnerId)
+        ? journey
+        : (({ shareToken: _hidden, ...safe }) => safe)(journey),
+      version: currentVersion + 1,
+      ownerId: existingOwnerId,
+    },
+  };
+}
+
+atlasRoutes.get('/api/journeys/:id', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const journeyId = id(c.req.param('id'));
+  const rawShare = c.req.query('share')?.trim() || '';
+  const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
+
+  const row = await costEnv.DB.prepare(
+    'SELECT id, data, owner_id, version FROM journeys WHERE id = ?',
+  )
+    .bind(journeyId)
+    .first<JourneyDbRow>();
+  if (!row) {
+    throw new ApiError('旅程不存在', 404);
+  }
+
+  const journey = JSON.parse(row.data) as Journey;
+  const ownerId = row.owner_id ?? '';
+  const readable = await canReadJourney(costEnv.DB, ctx, journey, ownerId, shareParam);
+  if (!readable) {
+    throw new ApiError('旅程不存在', 404);
+  }
+
+  const isOwner = isOwnerOrAdmin(ctx, ownerId);
+  let role: 'owner' | ResourceMemberRole | 'visitor' = 'visitor';
+  if (isOwner) {
+    role = 'owner';
+  } else if (ctx.user && ctx.user.status === 'active') {
+    role = (await getResourceMemberRole(costEnv.DB, 'journey', journeyId, ctx.user.id)) ?? 'visitor';
+  }
+
+  const safeJourney = isOwner
+    ? journey
+    : (({ shareToken: _hidden, ...rest }) => rest)(journey);
+
+  return c.json({
+    journey: safeJourney,
+    version: Number(row.version ?? 1),
+    ownerId,
+    role,
+  });
+});
+
+atlasRoutes.post('/api/journeys', async (c) => {
+  const ctx = c.get('cloudCtx');
+  const costEnv = c.get('costEnv');
+  const body = await readBoundedJson(c.req.raw, 524288);
+  const result = await handleJourneyUpsertOrPatch(costEnv, ctx, body, undefined, false);
+  return c.json(result.payload, result.status);
+});
+
+atlasRoutes.patch('/api/journeys/:id', async (c) => {
+  const ctx = c.get('cloudCtx');
+  const costEnv = c.get('costEnv');
+  const journeyId = id(c.req.param('id'));
+  const body = await readBoundedJson(c.req.raw, 524288);
+  const result = await handleJourneyUpsertOrPatch(costEnv, ctx, body, journeyId, true);
+  return c.json(result.payload, result.status);
+});
+
+atlasRoutes.delete('/api/journeys/:id', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireAtlasWriter(ctx);
+  const costEnv = c.get('costEnv');
+  const journeyId = id(c.req.param('id'));
+
+  const row = await costEnv.DB.prepare('SELECT id, owner_id FROM journeys WHERE id = ?')
+    .bind(journeyId)
+    .first<{ id: string; owner_id?: string }>();
+  if (!row) {
+    throw new ApiError('旅程不存在', 404);
+  }
+  if (!canPublishOrDeleteJourney(ctx, row.owner_id ?? '')) {
+    throw new ApiError('仅旅程所有者或管理员可删除旅程', 403);
+  }
+
   await costEnv.DB.batch([
-    costEnv.DB
-      .prepare(
-        'INSERT INTO journeys (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
-      )
-      .bind(journeyId, JSON.stringify(journey)),
-    ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, [...referencedMediaIds]),
+    costEnv.DB.prepare('DELETE FROM journeys WHERE id = ?').bind(journeyId),
+    costEnv.DB.prepare('DELETE FROM journey_media WHERE journey_id = ?').bind(journeyId),
+    costEnv.DB.prepare(
+      "DELETE FROM resource_members WHERE resource_kind = 'journey' AND resource_id = ?",
+    ).bind(journeyId),
+    costEnv.DB.prepare('DELETE FROM journey_expenses WHERE journey_id = ?').bind(journeyId),
+    costEnv.DB.prepare('DELETE FROM journey_edit_conflicts WHERE journey_id = ?').bind(journeyId),
+    costEnv.DB.prepare('DELETE FROM media_revisit_links WHERE journey_id = ?').bind(journeyId),
     buildBumpLibraryVersionStatement(costEnv.DB),
   ]);
 
-  return c.json({ journey });
+  return c.json({ ok: true, id: journeyId });
+});
+
+// ============================================================================
+// V5.3 Journey Collaborator Management
+// ============================================================================
+
+type JoinedResourceMemberRow = {
+  id: string;
+  resource_kind: 'journey' | 'selection_album';
+  resource_id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  avatar_preset: string;
+  role: ResourceMemberRole;
+  invited_by: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+};
+
+function mapResourceMemberRow(row: JoinedResourceMemberRow): ResourceMemberRecord {
+  return {
+    id: row.id,
+    resourceKind: row.resource_kind,
+    resourceId: row.resource_id,
+    userId: row.user_id,
+    username: row.username,
+    displayName: row.display_name,
+    avatarPreset: row.avatar_preset || 'orbit',
+    role: row.role === 'collaborator' ? 'collaborator' : 'viewer',
+    invitedBy: row.invited_by || '',
+    expiresAt: row.expires_at ?? null,
+    revokedAt: row.revoked_at ?? null,
+    createdAt: row.created_at,
+  };
+}
+
+atlasRoutes.get('/api/journeys/:id/members', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireAtlasWriter(ctx);
+  const costEnv = c.get('costEnv');
+  const journeyId = id(c.req.param('id'));
+
+  const row = await costEnv.DB.prepare('SELECT id, owner_id FROM journeys WHERE id = ?')
+    .bind(journeyId)
+    .first<{ id: string; owner_id?: string }>();
+  if (!row) {
+    throw new ApiError('旅程不存在', 404);
+  }
+
+  const ownerId = row.owner_id ?? '';
+  const isOwner = isOwnerOrAdmin(ctx, ownerId);
+  const selfRole =
+    !isOwner && ctx.user
+      ? await getResourceMemberRole(costEnv.DB, 'journey', journeyId, ctx.user.id)
+      : null;
+
+  if (!isOwner && selfRole === null) {
+    throw new ApiError('无权查看该旅程的成员列表', 403);
+  }
+
+  const nowIso = new Date().toISOString();
+  const memberRes = await costEnv.DB.prepare(
+    `SELECT rm.id, rm.resource_kind, rm.resource_id, rm.user_id, rm.role,
+            rm.invited_by, rm.expires_at, rm.revoked_at, rm.created_at,
+            u.username, u.display_name, u.avatar_preset
+     FROM resource_members rm
+     JOIN users u ON u.id = rm.user_id
+     WHERE rm.resource_kind = 'journey'
+       AND rm.resource_id = ?
+       AND rm.revoked_at IS NULL
+       AND (rm.expires_at IS NULL OR rm.expires_at > ?)
+     ORDER BY rm.created_at ASC`,
+  )
+    .bind(journeyId, nowIso)
+    .all<JoinedResourceMemberRow>();
+
+  return c.json({
+    ownerId,
+    members: memberRes.results.map(mapResourceMemberRow),
+  });
+});
+
+atlasRoutes.post('/api/journeys/:id/members', async (c) => {
+  const ctx = c.get('cloudCtx');
+  const actor = requireAtlasWriter(ctx);
+  const costEnv = c.get('costEnv');
+  const journeyId = id(c.req.param('id'));
+
+  const journeyRow = await costEnv.DB.prepare('SELECT id, data, owner_id FROM journeys WHERE id = ?')
+    .bind(journeyId)
+    .first<{ id: string; data: string; owner_id?: string }>();
+  if (!journeyRow) {
+    throw new ApiError('旅程不存在', 404);
+  }
+
+  const ownerId = journeyRow.owner_id ?? '';
+  if (!canPublishOrDeleteJourney(ctx, ownerId)) {
+    throw new ApiError('仅旅程所有者或管理员可邀请协作者', 403);
+  }
+
+  const body = await readBoundedJson(c.req.raw, 8192);
+  const roleRaw = body.role === undefined ? 'collaborator' : body.role;
+  if (roleRaw !== 'collaborator' && roleRaw !== 'viewer') {
+    throw new ApiError('成员角色必须为 collaborator 或 viewer', 400);
+  }
+  const role: ResourceMemberRole = roleRaw;
+
+  let expiresAt: string | null = null;
+  if (body.expiresAt !== undefined && body.expiresAt !== null && String(body.expiresAt).trim() !== '') {
+    const parsed = date(body.expiresAt, '权限过期时间', false)!;
+    const ms = Date.parse(parsed);
+    if (!Number.isFinite(ms) || ms <= Date.now()) {
+      throw new ApiError('权限过期时间必须晚于当前时间', 400);
+    }
+    expiresAt = new Date(ms).toISOString();
+  }
+
+  let targetUser: {
+    id: string;
+    username: string;
+    display_name: string;
+    avatar_preset: string;
+    status: string;
+  } | null = null;
+
+  if (typeof body.userId === 'string' && body.userId.trim()) {
+    const uid = id(body.userId.trim());
+    targetUser = await costEnv.DB.prepare(
+      'SELECT id, username, display_name, avatar_preset, status FROM users WHERE id = ? LIMIT 1',
+    )
+      .bind(uid)
+      .first();
+  } else if (typeof body.username === 'string' && body.username.trim()) {
+    const uname = body.username.trim().toLowerCase();
+    targetUser = await costEnv.DB.prepare(
+      'SELECT id, username, display_name, avatar_preset, status FROM users WHERE username_lower = ? LIMIT 1',
+    )
+      .bind(uname)
+      .first();
+  } else {
+    throw new ApiError('请提供要邀请的用户 userId 或 username', 400);
+  }
+
+  if (!targetUser || targetUser.status !== 'active') {
+    throw new ApiError('目标用户不存在或已被停用', 404);
+  }
+  if ((ownerId && targetUser.id === ownerId) || (actor.userId && targetUser.id === actor.userId)) {
+    throw new ApiError('不能将旅程所有者重复添加为协作者', 400);
+  }
+  if (actor.userId && (await isBlockedBetween(costEnv.DB, actor.userId, targetUser.id))) {
+    throw new ApiError('当前用户关系存在屏蔽限制，无法发出协作邀请', 403);
+  }
+
+  const nowIso = new Date().toISOString();
+  const memberId = `rm_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const authzStamp = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+
+  await costEnv.DB.batch([
+    costEnv.DB.prepare(
+      `INSERT INTO resource_members
+         (id, resource_kind, resource_id, user_id, role, invited_by, expires_at, revoked_at, created_at)
+       VALUES (?, 'journey', ?, ?, ?, ?, ?, NULL, ?)
+       ON CONFLICT(resource_kind, resource_id, user_id) DO UPDATE SET
+         role = excluded.role,
+         invited_by = excluded.invited_by,
+         expires_at = excluded.expires_at,
+         revoked_at = NULL`,
+    ).bind(memberId, journeyId, targetUser.id, role, actor.ownerId, expiresAt, nowIso),
+    buildBumpLibraryVersionStatement(costEnv.DB),
+    costEnv.DB.prepare(
+      'INSERT INTO admin_settings (key, data) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET data = excluded.data',
+    ).bind(userAuthzVersionKey(targetUser.id), authzStamp),
+  ]);
+
+  const savedRow = await costEnv.DB.prepare(
+    `SELECT rm.id, rm.resource_kind, rm.resource_id, rm.user_id, rm.role,
+            rm.invited_by, rm.expires_at, rm.revoked_at, rm.created_at,
+            u.username, u.display_name, u.avatar_preset
+     FROM resource_members rm
+     JOIN users u ON u.id = rm.user_id
+     WHERE rm.resource_kind = 'journey' AND rm.resource_id = ? AND rm.user_id = ?
+     LIMIT 1`,
+  )
+    .bind(journeyId, targetUser.id)
+    .first<JoinedResourceMemberRow>();
+
+  const journey = JSON.parse(journeyRow.data) as Journey;
+  await emitUserNotification(costEnv.DB, {
+    userId: targetUser.id,
+    kind: 'journey_invite',
+    dedupeKey: `journey_invite:${journeyId}:${targetUser.id}:${role}`,
+    actorUserId: actor.userId ?? '',
+    actorName: ctx.user?.displayName || ctx.user?.username || '站主',
+    targetKind: 'journey',
+    targetId: journeyId,
+    title: `受邀加入旅程「${journey.title}」`,
+    body:
+      role === 'collaborator'
+        ? '你已被设为该旅程的协作者，可补充站点、手记与自己的影像草稿。'
+        : '你已获得该私密旅程的查看权限。',
+  });
+
+  if (role === 'collaborator') {
+    await unlockUserAchievement(costEnv.DB, targetUser.id, 'first_collab_trip', journeyId, {
+      notify: true,
+    });
+    const inviterAchUserId = actor.userId || ownerId;
+    if (inviterAchUserId) {
+      await unlockUserAchievement(costEnv.DB, inviterAchUserId, 'first_collab_trip', journeyId, {
+        notify: true,
+      });
+    }
+  }
+
+  return c.json({ member: mapResourceMemberRow(savedRow!) }, 201);
+});
+
+atlasRoutes.delete('/api/journeys/:id/members/:userId', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireAtlasWriter(ctx);
+  const costEnv = c.get('costEnv');
+  const journeyId = id(c.req.param('id'));
+  const targetUserId = id(c.req.param('userId'));
+
+  const journeyRow = await costEnv.DB.prepare('SELECT id, owner_id FROM journeys WHERE id = ?')
+    .bind(journeyId)
+    .first<{ id: string; owner_id?: string }>();
+  if (!journeyRow) {
+    throw new ApiError('旅程不存在', 404);
+  }
+
+  const ownerId = journeyRow.owner_id ?? '';
+  const isOwner = canPublishOrDeleteJourney(ctx, ownerId);
+  const isSelfLeave = Boolean(ctx.user && ctx.user.id === targetUserId);
+  if (!isOwner && !isSelfLeave) {
+    throw new ApiError('仅旅程所有者或管理员可移除协作者', 403);
+  }
+
+  const revoked = await revokeResourceMember(costEnv.DB, 'journey', journeyId, targetUserId);
+  return c.json({ ok: true, ...revoked });
 });

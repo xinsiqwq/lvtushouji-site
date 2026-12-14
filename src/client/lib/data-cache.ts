@@ -62,6 +62,15 @@ export function invalidateCache(prefix?: string): void {
   }
 }
 
+/**
+ * Atomically bumps `cacheEpoch`, aborts all in-flight SWR requests, and drops
+ * library / collaborator / social / universe / exhibition caches so auth or
+ * authorization changes (revocation, logout, user switch) take effect immediately.
+ */
+export function invalidateLibraryAndAuthzCaches(): void {
+  invalidateCache();
+}
+
 export interface FetchCachedOptions {
   ttlMs?: number;
   forceRefresh?: boolean;

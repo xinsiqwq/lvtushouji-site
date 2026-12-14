@@ -118,12 +118,16 @@ const LobbyUI = (() => {
     size: 5,
     region: 'apac',
     isPublic: true,
+    coopMode: false,
+    presetId: '',
     mutators: [],
   };
-  let hallBoard = 'online'; // 'online' | 'xp' | 'parkour'
+  let cloudPresets = [];
+  let hallBoard = 'online'; // 'online' | 'xp' | 'parkour' | 'weekly'
   let hallParkourMap = 'orbital'; // 'orbital' | 'iwanna'
   let hallParkourTrack = 'hardcore';
   let hallEntries = [];
+  let hallWeekly = null;
   let hallHistory = [];
   let hallLoading = false;
   let initialized = false;
@@ -341,6 +345,8 @@ const LobbyUI = (() => {
       const isLive = r.phase === 'live' || r.phase === 'freeze' || r.phase === 'round_over';
       const scoreHtml = isLive ? `<span class="cr-score">CT ${Number(r.scoreBlue) || 0} : ${Number(r.scoreRed) || 0} T</span>` : '';
       const full = Number(r.humanCount) >= Number(r.maxHumans);
+      const roomBadges = (r.coopMode ? '<span class="lbpub-state">好友协作</span>' : '') +
+        (r.isRankedStandard === false && !r.coopMode ? '<span class="lbpub-state">自定义</span>' : '');
       const actions = full
         ? `<button type="button" class="mini primary" data-cloud-spec="${esc(r.code)}">观战</button>`
         : (isLive
@@ -348,7 +354,7 @@ const LobbyUI = (() => {
           : `<button type="button" class="mini primary" data-cloud-join="${esc(r.code)}">一键参战</button>`);
       return `<div class="cloud-room-card">` +
         `<div class="cr-left">` +
-        `<div class="cr-top"><span class="lbpub-code">${esc(r.code)}</span><strong>${esc(r.hostName || r.name || '沙暴战局')}</strong><span class="lbpub-state${isLive ? ' live' : ''}">${isLive ? '激战中' : '候场中'}</span></div>` +
+        `<div class="cr-top"><span class="lbpub-code">${esc(r.code)}</span><strong>${esc(r.hostName || r.name || '沙暴战局')}</strong><span class="lbpub-state${isLive ? ' live' : ''}">${isLive ? '激战中' : '候场中'}</span>${roomBadges}</div>` +
         `<div class="cr-sub"><span>${esc(mp.name)}</span><span>·</span><span>${esc(modeName)}</span><span>·</span><span>${Number(r.humanCount) || 0}/${Number(r.maxHumans) || 10} 真人</span>${scoreHtml}</div>` +
         `</div>` +
         `<div class="cr-actions">${actions}</div>` +
@@ -390,7 +396,40 @@ const LobbyUI = (() => {
     }
     const pubChk = $('cloudPublicChk');
     if (pubChk) pubChk.checked = !!cloudDraft.isPublic;
+    const coopChk = $('cloudCoopChk');
+    if (coopChk) coopChk.checked = !!cloudDraft.coopMode;
+    renderCloudPresets();
     renderCloudRoomList();
+  }
+
+  async function refreshCloudPresets() {
+    if (typeof SandstormAccount === 'undefined' || !SandstormAccount.isAuthenticated() || typeof SandstormAccount.fetchRoomPresets !== 'function') {
+      cloudPresets = [];
+      renderCloudPresets();
+      return;
+    }
+    const res = await SandstormAccount.fetchRoomPresets();
+    cloudPresets = Array.isArray(res && res.presets) ? res.presets : [];
+    renderCloudPresets();
+  }
+
+  function renderCloudPresets() {
+    const box = $('cloudPresetList');
+    if (!box) return;
+    if (!cloudPresets.length) {
+      box.innerHTML = '<div class="cloud-empty">暂无已保存房间预设（登录可保存最多 12 套好友房配置）</div>';
+      return;
+    }
+    box.innerHTML = cloudPresets.map((p) => {
+      const active = cloudDraft.presetId === p.id;
+      const cfg = p.config || {};
+      const mLabel = ONLINE_MODE_LABELS[cfg.mode] || cfg.mode || '爆破';
+      const mp = MAP_BY_ID[cfg.mapId] || MAPS[0];
+      return `<div class="cr-preset-item${active ? ' on' : ''}">` +
+        `<button type="button" class="cc-pill${active ? ' on' : ''}" data-cpreset-apply="${esc(p.id)}">${esc(p.name)} · ${esc(mp.name)} · ${esc(mLabel)}${cfg.coopMode ? ' · 协作' : ''}</button>` +
+        `<button type="button" class="mini" data-cpreset-del="${esc(p.id)}" title="删除预设">×</button>` +
+        `</div>`;
+    }).join('');
   }
 
   // ---------------- Tab 4: 悬赏与军衔 ----------------
@@ -490,7 +529,10 @@ const LobbyUI = (() => {
     renderHallTab();
     try {
       if (typeof SandstormAccount !== 'undefined') {
-        if (hallBoard === 'parkour') {
+        if (hallBoard === 'weekly' && typeof SandstormAccount.fetchWeeklyCurrent === 'function') {
+          hallWeekly = await SandstormAccount.fetchWeeklyCurrent();
+          hallEntries = (hallWeekly && Array.isArray(hallWeekly.leaderboard)) ? hallWeekly.leaderboard : [];
+        } else if (hallBoard === 'parkour') {
           const r = await SandstormAccount.fetchParkourLeaderboard(hallParkourMap, hallParkourTrack, 20);
           hallEntries = r.entries || [];
         } else if (hallBoard === 'online') {
@@ -583,9 +625,9 @@ const LobbyUI = (() => {
       lbRowsHtml = '<div class="cloud-empty">正在读取云端榜单…</div>';
     } else if (!hallEntries.length) {
       lbRowsHtml = '<div class="cloud-empty">暂无上榜记录 · 成为首位登顶的特勤干员！</div>';
-    } else if (hallBoard === 'parkour') {
+    } else if (hallBoard === 'parkour' || hallBoard === 'weekly') {
       lbRowsHtml = hallEntries.map((e, idx) =>
-        `<div class="lb-row"><span class="lb-rank">#${idx + 1}</span><span class="lb-user">${esc(e.username || e.displayName || '特勤')}</span><span class="lb-stat">${fmtMs(e.timeMs || e.time_ms)}</span><span class="lb-sub">${Math.round(e.peakSpeed || e.peak_speed || 0)} u/s · 存点 ${e.checkpointsUsed ?? e.checkpoints_used ?? 0}</span></div>`,
+        `<div class="lb-row"><span class="lb-rank">#${e.rank || (idx + 1)}</span><span class="lb-user">${esc(e.username || e.displayName || '特勤')}</span><span class="lb-stat">${fmtMs(e.timeMs || e.time_ms)}</span><span class="lb-sub">${Math.round(e.peakSpeed || e.peak_speed || 0)} u/s · 存点 ${e.checkpointsUsed ?? e.checkpoints_used ?? 0}</span></div>`,
       ).join('');
     } else {
       lbRowsHtml = hallEntries.map((e, idx) => {
@@ -616,7 +658,12 @@ const LobbyUI = (() => {
         `<button type="button" class="hall-subpill${hallParkourMap === 'orbital' ? ' on' : ''}" data-pk-map="orbital">星环身法圣殿</button>` +
         `<button type="button" class="hall-subpill${hallParkourMap === 'iwanna' ? ' on' : ''}" data-pk-map="iwanna">异星坑爹塔</button>` +
         `</div>`
-      : '';
+      : (hallBoard === 'weekly' && hallWeekly && hallWeekly.event
+        ? `<div class="hall-subpills">` +
+          `<span>${esc(hallWeekly.event.weekId)} · ${esc(hallWeekly.event.title)}${hallWeekly.event.rules && hallWeekly.event.rules.rewardLabel ? ' · 徽章：' + esc(hallWeekly.event.rules.rewardLabel) : ''}${hallWeekly.rewardUnlocked ? ' (已解锁 ✓)' : ''}</span>` +
+          `<button type="button" class="mini primary" data-launch-weekly="1">立即挑战本周赛道</button>` +
+          `</div>`
+        : '');
 
     host.innerHTML =
       `<div class="hall-grid">` +
@@ -636,6 +683,7 @@ const LobbyUI = (() => {
       `<button type="button" class="hall-lb-tab${hallBoard === 'online' ? ' on' : ''}" data-hboard="online">天梯排位</button>` +
       `<button type="button" class="hall-lb-tab${hallBoard === 'xp' ? ' on' : ''}" data-hboard="xp">军衔经验</button>` +
       `<button type="button" class="hall-lb-tab${hallBoard === 'parkour' ? ' on' : ''}" data-hboard="parkour">星际跑酷</button>` +
+      `<button type="button" class="hall-lb-tab${hallBoard === 'weekly' ? ' on' : ''}" data-hboard="weekly">每周挑战</button>` +
       `</div></div>${parkourTrackPills}<div class="lb-table">${lbRowsHtml}</div></section>` +
       `</div>` +
       `<section class="hall-card hall-medals"><div class="hc-head"><h3>战术荣誉勋章墙</h3><span>已点亮 ${earnedSet.size} / ${MEDALS_16.length}</span></div><div class="medal-grid">${medalsHtml}</div></section>` +
@@ -682,6 +730,7 @@ const LobbyUI = (() => {
       } else if (next === 'cloud') {
         renderCloudTab();
         void refreshCloudRooms();
+        void refreshCloudPresets();
         startCloudPoll();
       } else if (next === 'contracts') {
         stopCloudPoll();
@@ -856,12 +905,70 @@ const LobbyUI = (() => {
           cloudDraft.region = creg.dataset.creg;
           renderCloudTab();
           if (typeof Sound !== 'undefined') Sound.play('ui_click');
+          return;
+        }
+        const applyPresetBtn = t.closest('[data-cpreset-apply]');
+        if (applyPresetBtn) {
+          const pid = applyPresetBtn.dataset.cpresetApply;
+          const preset = cloudPresets.find((p) => p.id === pid);
+          if (preset && preset.config) {
+            const onlineToClient = {
+              elimination: 'comp', wingman: 'wingman', deathmatch: 'tdm', ffa: 'ffa',
+              armsrace: 'armsrace', retake: 'retake', zombie: 'zombie', parkour: 'parkour', knife_arena: 'knife_arena',
+            };
+            cloudDraft.presetId = preset.id;
+            cloudDraft.mode = onlineToClient[preset.config.mode] || 'comp';
+            cloudDraft.map = preset.config.mapId || 'dust';
+            cloudDraft.coopMode = !!preset.config.coopMode;
+            cloudDraft.mutators = Array.isArray(preset.config.mutators) ? preset.config.mutators.slice() : [];
+            renderCloudTab();
+            if (typeof Sound !== 'undefined') Sound.play('ui_click');
+          }
+          return;
+        }
+        const delPresetBtn = t.closest('[data-cpreset-del]');
+        if (delPresetBtn && typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.deleteRoomPreset === 'function') {
+          const pid = delPresetBtn.dataset.cpresetDel;
+          void SandstormAccount.deleteRoomPreset(pid).then(() => {
+            if (cloudDraft.presetId === pid) cloudDraft.presetId = '';
+            void refreshCloudPresets();
+          });
         }
       });
     }
 
     if ($('btnCloudRefresh')) $('btnCloudRefresh').addEventListener('click', () => { if (typeof Sound !== 'undefined') Sound.play('ui_click'); void refreshCloudRooms(); });
     if ($('cloudPublicChk')) $('cloudPublicChk').addEventListener('change', (e) => { cloudDraft.isPublic = !!e.target.checked; });
+    if ($('cloudCoopChk')) $('cloudCoopChk').addEventListener('change', (e) => { cloudDraft.coopMode = !!e.target.checked; });
+    if ($('btnCloudSavePreset')) {
+      $('btnCloudSavePreset').addEventListener('click', () => {
+        if (typeof SandstormAccount === 'undefined' || !SandstormAccount.isAuthenticated()) {
+          if (typeof SandstormAccount !== 'undefined') SandstormAccount.requireAuth('保存自定义房间预设需先登录账号');
+          return;
+        }
+        const nameInput = $('cloudPresetName');
+        const rawName = (nameInput && nameInput.value ? nameInput.value.trim() : '') || `${(MODE_BY_ID[cloudDraft.mode] || MODES[0]).short} · ${(MAP_BY_ID[cloudDraft.map] || MAPS[0]).name}`;
+        const modeObj = MODE_BY_ID[cloudDraft.mode] || MODES[0];
+        const cfg = {
+          mode: modeObj.onlineId || 'elimination',
+          mapId: cloudDraft.map || 'dust',
+          maxHumans: cloudDraft.mode === 'wingman' ? 4 : Math.max(2, Math.min(10, (Engine.opts.size || 5) * 2)),
+          botCount: 4,
+          botDifficulty: 'veteran',
+          roundsToWin: 5,
+          targetKills: 25,
+          coopMode: !!cloudDraft.coopMode,
+          mutators: cloudDraft.mutators.slice(),
+        };
+        void SandstormAccount.saveRoomPreset(rawName.slice(0, 40), cfg).then((res) => {
+          if (res && res.preset) {
+            cloudDraft.presetId = res.preset.id;
+            if (nameInput) nameInput.value = '';
+            void refreshCloudPresets();
+          }
+        });
+      });
+    }
     if ($('btnCloudCreate')) {
       $('btnCloudCreate').addEventListener('click', () => {
         if (typeof Lobby === 'undefined') return;
@@ -873,6 +980,8 @@ const LobbyUI = (() => {
             mode: cloudDraft.mode,
             map: cloudDraft.map,
             mutators: cloudDraft.mutators.slice(),
+            coopMode: !!cloudDraft.coopMode,
+            presetId: cloudDraft.presetId || '',
             size: cloudDraft.mode === 'wingman' ? 2 : (Engine.opts.size || 5),
             diff: Engine.opts.diff || 'normal',
             lowGrav: Engine.opts.lowGrav || cloudDraft.mutators.includes('scout'),
@@ -957,6 +1066,24 @@ const LobbyUI = (() => {
           if (typeof Sound !== 'undefined') Sound.play('ui_click');
           void refreshHallData();
           return;
+        }
+        const launchWk = e.target && e.target.closest && e.target.closest('[data-launch-weekly]');
+        if (launchWk && hallWeekly && hallWeekly.event && typeof Engine !== 'undefined') {
+          if (typeof Sound !== 'undefined') Sound.play('ui_click');
+          if (typeof Parkour !== 'undefined' && typeof Parkour.setPendingWeeklyEvent === 'function') {
+            Parkour.setPendingWeeklyEvent(hallWeekly.event);
+          }
+          Engine.opts = Object.assign({}, Engine.opts, {
+            mode: 'parkour',
+            map: hallWeekly.event.mapId || 'orbital',
+            weeklyMode: true,
+            weeklyEvent: hallWeekly.event,
+          });
+          if (typeof Engine.startGameFromUserGesture === 'function') {
+            Engine.startGameFromUserGesture();
+          } else if (typeof Engine.startGame === 'function') {
+            void Engine.startGame({ opts: Engine.opts });
+          }
         }
       });
     }

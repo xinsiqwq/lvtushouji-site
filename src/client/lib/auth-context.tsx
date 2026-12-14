@@ -26,6 +26,9 @@ import {
   readAccountMe,
   setCachedCsrfToken,
 } from './api';
+import { invalidateLibraryAndAuthzCaches } from './data-cache';
+import { purgeOtherUsersOfflinePlans } from './offline-plans-db';
+import { purgeOtherUsersOfflineQueues } from './offline-trip-queue';
 import { setThemePreference, THEME_STORAGE_KEY } from './theme';
 
 export type AuthDialogTab = 'login' | 'register' | 'recover' | 'passkey' | 'account';
@@ -288,8 +291,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const skipNextEventSyncRef = useRef(false);
   const authSeqRef = useRef(0);
+  const lastActiveUserIdRef = useRef<string | null>(null);
 
   const applyMeResponse = useCallback((me: AccountMeResponse) => {
+    const nextUserId = me.user?.id ?? null;
+    const prevUserId = lastActiveUserIdRef.current;
+    if (prevUserId !== nextUserId) {
+      if (prevUserId !== null) {
+        invalidateLibraryAndAuthzCaches();
+      }
+      lastActiveUserIdRef.current = nextUserId;
+      void purgeOtherUsersOfflinePlans(nextUserId);
+      void purgeOtherUsersOfflineQueues(nextUserId);
+    } else if (nextUserId === null) {
+      void purgeOtherUsersOfflinePlans(null);
+      void purgeOtherUsersOfflineQueues(null);
+    }
     setUser(me.user ?? null);
     setIsAdmin(Boolean(me.isAdmin));
     setHasLegacyPassword(Boolean(me.hasLegacyPassword));
@@ -368,6 +385,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       kind: 'login' | 'register' | 'recover' = 'login',
     ) => {
       authSeqRef.current += 1;
+      const nextUserId = payload.user.id;
+      if (lastActiveUserIdRef.current && lastActiveUserIdRef.current !== nextUserId) {
+        invalidateLibraryAndAuthzCaches();
+      }
+      lastActiveUserIdRef.current = nextUserId;
+      await Promise.allSettled([
+        purgeOtherUsersOfflinePlans(nextUserId),
+        purgeOtherUsersOfflineQueues(nextUserId),
+      ]);
       setUser(payload.user);
       setIsAdmin(payload.user.role === 'admin');
       setCsrfToken(payload.csrfToken ?? null);
@@ -394,8 +420,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await apiJson('/api/account/logout', { method: 'POST' });
     } finally {
       authSeqRef.current += 1;
+      lastActiveUserIdRef.current = null;
       invalidateCsrfCache();
+      invalidateLibraryAndAuthzCaches();
       clearOwnedSandstormCareerCacheOnLogout();
+      await Promise.allSettled([
+        purgeOtherUsersOfflinePlans(null),
+        purgeOtherUsersOfflineQueues(null),
+      ]);
       setUser(null);
       setIsAdmin(false);
       setSandstormProfile(null);

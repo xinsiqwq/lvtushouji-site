@@ -6,8 +6,10 @@ import {
   Camera,
   Compass,
   MapPin,
+  Orbit,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
 } from 'lucide-react';
 import { formatDay } from '../../../shared/dates';
 import type {
@@ -25,6 +27,10 @@ import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { createCardPointerHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
 import { setToolkitHandoff } from '../toolkit/color/media-handoff';
+import {
+  ExhibitionPublisherDialog,
+  type ExhibitionCandidateItem,
+} from './ExhibitionPublisherDialog';
 
 type OrientationFilter = 'all' | 'landscape' | 'portrait';
 
@@ -87,6 +93,9 @@ export default function GalleryPage() {
 
   const [bookmarkedMediaIds, setBookmarkedMediaIds] = useState<Set<string>>(() => new Set());
   const [bookmarkBusyId, setBookmarkBusyId] = useState<string | null>(null);
+  const [exhibitionDialogOpen, setExhibitionDialogOpen] = useState(false);
+  const [planetBusyId, setPlanetBusyId] = useState<string | null>(null);
+  const [planetNotice, setPlanetNotice] = useState('');
 
   const [darkroomIndex, setDarkroomIndex] = useState<number | null>(null);
   const [returnFocusEl, setReturnFocusEl] = useState<HTMLElement | null>(null);
@@ -427,6 +436,53 @@ export default function GalleryPage() {
     }
   }, [darkroomIndex, darkroomPhotos.length]);
 
+  const handleCollectMediaToPlanet = useCallback(
+    async (mediaId: string, label: string, note: string) => {
+      if (!user) {
+        openAuthDialog({ reason: '登录后即可将摄影作品收进你的私人 3D 星球' });
+        return;
+      }
+      if (planetBusyId === mediaId) return;
+      setPlanetBusyId(mediaId);
+      setPlanetNotice('');
+      try {
+        await apiJson('/api/universe/me/exhibits', {
+          method: 'POST',
+          json: {
+            sourceKind: 'media',
+            targetId: mediaId,
+            label: (label || '影集作品').slice(0, 80),
+            note: (note || '').slice(0, 300),
+            visibility: 'private',
+          },
+        });
+        setPlanetNotice(`已将「${label || '作品'}」收进我的星球（默认私密）。`);
+      } catch (err) {
+        setPlanetNotice(err instanceof Error ? err.message : '收进我的星球失败');
+      } finally {
+        setPlanetBusyId(null);
+      }
+    },
+    [openAuthDialog, planetBusyId, user],
+  );
+
+  const exhibitionCandidates = useMemo<ExhibitionCandidateItem[]>(() => {
+    const source = filteredFrames.length > 0 ? filteredFrames : allFrames;
+    return source.slice(0, 40).map((frame) => ({
+      mediaId: frame.media.id,
+      title: frame.stopName,
+      caption: frame.caption,
+      thumbnailUrl:
+        frame.media.thumbnail ||
+        frame.media.preview ||
+        `/api/files/${frame.media.id}?variant=thumbnail`,
+      locationLabel: frame.region || frame.journeyTitle,
+      authorLabel: '旅图公开归档',
+      visibilityLabel: '公开旅程作品',
+      dominantHex: '#334155',
+    }));
+  }, [allFrames, filteredFrames]);
+
   const handleSpaLink = (href: string) => (event: MouseEvent<HTMLAnchorElement>) => {
     if (
       event.defaultPrevented ||
@@ -461,13 +517,29 @@ export default function GalleryPage() {
             </p>
           </div>
 
-          <div className="flex shrink-0 items-center gap-3">
+          <div className="flex flex-wrap shrink-0 items-center gap-2.5">
             {!loading && allFrames.length > 0 && (
               <span className="tabular-nums-mono text-[12.5px] text-ink-muted">
                 {hasActiveFilter
                   ? `已筛出 ${filteredFrames.length} / ${allFrames.length} 帧`
                   : `共收录 ${allFrames.length} 帧公开原片`}
               </span>
+            )}
+            {allFrames.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!user) {
+                    openAuthDialog({ reason: '登录后即可策展并发布 3D 摄影展馆' });
+                    return;
+                  }
+                  setExhibitionDialogOpen(true);
+                }}
+                className="pill-cta-primary min-h-[38px] px-4 text-[13px]"
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>发布 3D 展馆</span>
+              </button>
             )}
             <a
               href="/atlas"
@@ -479,6 +551,15 @@ export default function GalleryPage() {
             </a>
           </div>
         </header>
+
+        {planetNotice && (
+          <p
+            role="status"
+            className="mt-4 mb-0 rounded-[14px] border border-accent/35 bg-surface px-4 py-2 text-[12.5px] text-accent"
+          >
+            {planetNotice}
+          </p>
+        )}
 
         {/* Contact-Sheet Filter Bar */}
         {!loading && !error && allFrames.length > 0 && (
@@ -771,6 +852,22 @@ export default function GalleryPage() {
                             )}
                             <button
                               type="button"
+                              disabled={planetBusyId === frame.media.id}
+                              onClick={() =>
+                                void handleCollectMediaToPlanet(
+                                  frame.media.id,
+                                  frame.stopName,
+                                  frame.caption,
+                                )
+                              }
+                              aria-label={`将 ${frame.stopName} 收进我的星球`}
+                              title="收进我的星球"
+                              className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-hairline bg-surface/70 text-ink-muted transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-50"
+                            >
+                              <Orbit className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
                               disabled={bookmarkBusyId === frame.media.id}
                               onClick={() => void handleTogglePhotoBookmark(frame.media.id)}
                               aria-pressed={bookmarkedMediaIds.has(frame.media.id)}
@@ -834,8 +931,40 @@ export default function GalleryPage() {
                           )}
 
                           {exifLine && (
-                            <div className="tabular-nums-mono mt-2.5 border-t border-hairline pt-2 text-[11.5px] text-ink-muted">
-                              {exifLine}
+                            <div
+                              aria-label="相机参数卡"
+                              className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-hairline pt-2"
+                            >
+                              {frame.media.exif?.model && (
+                                <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] font-medium text-ink">
+                                  {frame.media.exif.model}
+                                </span>
+                              )}
+                              {frame.media.exif?.lens && (
+                                <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-muted">
+                                  {frame.media.exif.lens}
+                                </span>
+                              )}
+                              {frame.media.exif?.focalLength && (
+                                <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-muted">
+                                  {frame.media.exif.focalLength}
+                                </span>
+                              )}
+                              {frame.media.exif?.aperture && (
+                                <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-muted">
+                                  {frame.media.exif.aperture}
+                                </span>
+                              )}
+                              {frame.media.exif?.shutter && (
+                                <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-muted">
+                                  {frame.media.exif.shutter}
+                                </span>
+                              )}
+                              {frame.media.exif?.iso && (
+                                <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-muted">
+                                  ISO {frame.media.exif.iso}
+                                </span>
+                              )}
                             </div>
                           )}
                         </figcaption>
@@ -926,6 +1055,17 @@ export default function GalleryPage() {
               )}
               <button
                 type="button"
+                disabled={planetBusyId === photo.id}
+                onClick={() =>
+                  void handleCollectMediaToPlanet(photo.id, photo.title, photo.caption || '')
+                }
+                className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-2.5 text-[11.5px] text-ink transition-colors hover:bg-surface-hover disabled:opacity-50"
+              >
+                <Orbit className="h-3 w-3 text-accent" aria-hidden="true" />
+                <span>{planetBusyId === photo.id ? '收藏中…' : '收进我的星球'}</span>
+              </button>
+              <button
+                type="button"
                 disabled={sendingToGrade}
                 onClick={() => void sendPhotoToGrade(photo)}
                 className="inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-paper px-2.5 text-[11.5px] text-accent transition-colors hover:bg-surface-hover disabled:opacity-50"
@@ -936,6 +1076,13 @@ export default function GalleryPage() {
             </>
           );
         }}
+      />
+
+      <ExhibitionPublisherDialog
+        open={exhibitionDialogOpen}
+        onClose={() => setExhibitionDialogOpen(false)}
+        candidates={exhibitionCandidates}
+        onOpenExhibition={(href) => navigate(href)}
       />
     </div>
   );

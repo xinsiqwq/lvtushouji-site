@@ -35,6 +35,13 @@ const ArenaPage = lazy(() => import('./features/arena/ArenaPage'));
 const AmbienceDock = lazy(() => import('./features/toolkit/AmbienceDock'));
 const CommandPalette = lazy(() => import('./components/CommandPalette'));
 const PlanetComingSoonPage = lazy(() => import('./features/explore/PlanetComingSoonPage'));
+const GallerySelectionPage = lazy(() => import('./features/gallery/GallerySelectionPage'));
+const InboxSubmitPage = lazy(() => import('./features/vault/InboxSubmitPage'));
+const UniversePage = lazy(() => import('./features/universe/UniversePage'));
+const UniversePublicPage = lazy(() => import('./features/universe/UniversePublicPage'));
+const TravelPassportView = lazy(() => import('./features/atlas/TravelPassportView'));
+const YearbookEditorPage = lazy(() => import('./features/yearbook/YearbookEditorPage'));
+const ExhibitionPublicPage = lazy(() => import('./features/gallery/ExhibitionPublicPage'));
 
 function readLocation(): RouteState {
   if (typeof window === 'undefined') {
@@ -153,6 +160,21 @@ function isArenaPathname(pathname: string): boolean {
   return pathname === '/arcade/arena' || pathname.startsWith('/arcade/arena/');
 }
 
+function safeDecodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function matchSingleSegment(pathname: string, prefix: string): string | null {
+  if (!pathname.startsWith(prefix)) return null;
+  const rest = pathname.slice(prefix.length);
+  if (!rest || rest.includes('/')) return null;
+  return safeDecodeSegment(rest);
+}
+
 function RouteFocusBoundary({
   intent,
   initialHash,
@@ -228,10 +250,20 @@ function routeOrder(pathname: string, hash: string): number {
   if (pathname === '/' && hash === '#labs') return 8;
   if (pathname.startsWith('/explore/')) return 8;
   if (isArenaPathname(pathname)) return 6;
+  if (matchSingleSegment(pathname, '/selection/') !== null) return 2;
+  if (matchSingleSegment(pathname, '/exhibition/') !== null) return 2;
+  if (matchSingleSegment(pathname, '/inbox/') !== null) return 7;
+  if (
+    matchSingleSegment(pathname, '/u/') !== null ||
+    matchSingleSegment(pathname, '/yearbook/') !== null
+  ) {
+    return 8;
+  }
   switch (pathname) {
     case '/':
       return 0;
     case '/atlas':
+    case '/passport':
       return 1;
     case '/gallery':
       return 2;
@@ -251,6 +283,8 @@ function routeOrder(pathname: string, hash: string): number {
     case '/labs':
       return 8;
     case '/account':
+    case '/universe':
+    case '/yearbook':
       return 8;
     case '/admin':
       return 9;
@@ -269,6 +303,8 @@ function resolveDocumentTitle(pathname: string): string {
       return '旅途手记 · 把走过的山海与夜空收进一册';
     case '/atlas':
       return '旅图 · 旅途手记';
+    case '/passport':
+      return '旅行护照 · 旅途手记';
     case '/gallery':
       return '暗房影集 · 旅途手记';
     case '/observatory':
@@ -287,11 +323,30 @@ function resolveDocumentTitle(pathname: string): string {
       return '文件密匣 · 旅途手记';
     case '/account':
       return '个人中心 · 旅途手记';
+    case '/universe':
+      return '我的星球 · 旅途手记';
+    case '/yearbook':
+      return '年度回忆 · 旅途手记';
     case '/admin':
       return '整理台 · 旅途手记';
     default:
       if (pathname.startsWith('/explore/')) {
         return '实时星历 · 旅途手记';
+      }
+      if (matchSingleSegment(pathname, '/selection/') !== null) {
+        return '限定选片 · 旅途手记';
+      }
+      if (matchSingleSegment(pathname, '/inbox/') !== null) {
+        return '单向收件箱 · 旅途手记';
+      }
+      if (matchSingleSegment(pathname, '/u/') !== null) {
+        return '星际拜访 · 旅途手记';
+      }
+      if (matchSingleSegment(pathname, '/yearbook/') !== null) {
+        return '年度回忆 · 旅途手记';
+      }
+      if (matchSingleSegment(pathname, '/exhibition/') !== null) {
+        return '3D 摄影展馆 · 旅途手记';
       }
       return '页面未找到 · 旅途手记';
   }
@@ -530,6 +585,8 @@ export default function App() {
         return <HomePage />;
       case '/atlas':
         return <AtlasPage />;
+      case '/passport':
+        return <TravelPassportView />;
       case '/gallery':
         return <GalleryPage />;
       case '/observatory':
@@ -548,13 +605,38 @@ export default function App() {
         return <VaultPage />;
       case '/account':
         return <AccountPage />;
+      case '/universe':
+        return <UniversePage />;
+      case '/yearbook':
+        return <YearbookEditorPage />;
       case '/admin':
         return <AdminPage />;
-      default:
+      default: {
         if (route.pathname.startsWith('/explore/')) {
           return <PlanetComingSoonPage slug={route.pathname.slice('/explore/'.length)} />;
         }
+        const selectionToken = matchSingleSegment(route.pathname, '/selection/');
+        if (selectionToken !== null) {
+          return <GallerySelectionPage token={selectionToken} />;
+        }
+        const inboxToken = matchSingleSegment(route.pathname, '/inbox/');
+        if (inboxToken !== null) {
+          return <InboxSubmitPage token={inboxToken} />;
+        }
+        const universeSlug = matchSingleSegment(route.pathname, '/u/');
+        if (universeSlug !== null) {
+          return <UniversePublicPage slug={universeSlug} />;
+        }
+        const yearbookToken = matchSingleSegment(route.pathname, '/yearbook/');
+        if (yearbookToken !== null) {
+          return <YearbookEditorPage shareToken={yearbookToken} />;
+        }
+        const exhibitionToken = matchSingleSegment(route.pathname, '/exhibition/');
+        if (exhibitionToken !== null) {
+          return <ExhibitionPublicPage token={exhibitionToken} />;
+        }
         return <NotFoundView onHome={() => navigate('/')} />;
+      }
     }
   };
 

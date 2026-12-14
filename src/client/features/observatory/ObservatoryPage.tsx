@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   Bookmark,
   Calendar,
   Check,
@@ -8,6 +9,7 @@ import {
   Link2,
   MapPin,
   Minus,
+  Orbit,
   Plus,
   RotateCcw,
   Search,
@@ -23,6 +25,7 @@ import type {
   UserSkySpot,
   UserSkySpotsResponse,
 } from '../../../shared/types';
+import type { SkyObservationLogRecord } from '../../../shared/v70-contracts';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
@@ -96,6 +99,24 @@ function addCalendarDays(ymd: string, deltaDays: number): string {
 
 function parseNightTimeSpec(rawTime: string): ParsedNightTime {
   const trimmed = rawTime.trim();
+  const ymdOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (ymdOnly) {
+    const year = Number(ymdOnly[1]);
+    const month = Number(ymdOnly[2]);
+    const day = Number(ymdOnly[3]);
+    const nightStart = new Date(year, month - 1, day, 19, 0, 0, 0);
+    if (Number.isFinite(nightStart.getTime())) {
+      return {
+        baseNight: nightStart,
+        eveningDate: trimmed,
+        sliderMinutes: 150, // 21:30 local default
+        exactIso: null,
+        displayDay: formatDay(trimmed),
+        displayClock: null,
+      };
+    }
+  }
+
   const parsedMs = trimmed ? Date.parse(trimmed) : NaN;
   const timeMatch = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(trimmed);
   const now = Number.isFinite(parsedMs) ? new Date(parsedMs) : new Date();
@@ -160,6 +181,8 @@ function parseInitialParams(search: string): {
   lat: number;
   lng: number;
   place: string;
+  planId: string;
+  initialView: { yaw: number; pitch: number; fov: number } | null;
 } & ParsedNightTime {
   const params = new URLSearchParams(search);
   const rawLat = params.get('lat');
@@ -173,12 +196,31 @@ function parseInitialParams(search: string): {
     rawLng.trim() !== '' &&
     validSkyPosition(parsedLat, parsedLng);
 
-  const parsedTime = parseNightTimeSpec(params.get('time') || '');
+  const parsedTime = parseNightTimeSpec(params.get('time') || params.get('date') || '');
+
+  const rawAz = params.get('az');
+  const rawAlt = params.get('alt');
+  const rawFov = params.get('fov');
+  const parsedAz = rawAz !== null && rawAz.trim() !== '' ? Number(rawAz) : NaN;
+  const parsedAlt = rawAlt !== null && rawAlt.trim() !== '' ? Number(rawAlt) : NaN;
+  const parsedFov = rawFov !== null && rawFov.trim() !== '' ? Number(rawFov) : NaN;
+  const hasAzAlt =
+    (Number.isFinite(parsedAz) && parsedAz >= -360 && parsedAz <= 360) ||
+    (Number.isFinite(parsedAlt) && parsedAlt >= -90 && parsedAlt <= 90);
+  const initialView = hasAzAlt
+    ? {
+        yaw: Number.isFinite(parsedAz) ? parsedAz : 180,
+        pitch: Number.isFinite(parsedAlt) ? parsedAlt : 35,
+        fov: Number.isFinite(parsedFov) && parsedFov >= 5 && parsedFov <= 150 ? parsedFov : 75,
+      }
+    : null;
 
   return {
     lat: hasValidCoords ? parsedLat : 39.9042,
     lng: hasValidCoords ? parsedLng : 116.4074,
     place: hasValidCoords ? params.get('place') || '旅图站点' : '北京参考位置',
+    planId: params.get('planId')?.trim() || '',
+    initialView,
     ...parsedTime,
   };
 }
@@ -225,9 +267,22 @@ export default function ObservatoryPage() {
   const [spotSaving, setSpotSaving] = useState(false);
   const [spotError, setSpotError] = useState('');
   const [deletingSpotId, setDeletingSpotId] = useState<string | null>(null);
+  const [skyLogs, setSkyLogs] = useState<SkyObservationLogRecord[]>([]);
+  const [skyLogsOpen, setSkyLogsOpen] = useState(false);
+  const [skyLogsLoading, setSkyLogsLoading] = useState(false);
+  const [logTargetDraft, setLogTargetDraft] = useState('');
+  const [logSeeingDraft, setLogSeeingDraft] = useState(4);
+  const [logNoteDraft, setLogNoteDraft] = useState('');
+  const [logLinkedMediaIds, setLogLinkedMediaIds] = useState<string[]>([]);
+  const [logSaving, setLogSaving] = useState(false);
+  const [logError, setLogError] = useState('');
+  const [deletingLogId, setDeletingLogId] = useState<string | null>(null);
+  const [libraryPhotos, setLibraryPhotos] = useState<Media[]>([]);
   const [copiedSkyLink, setCopiedSkyLink] = useState(false);
   const [exportingPostcard, setExportingPostcard] = useState(false);
-  const pendingSpotViewRef = useRef<{ yaw: number; pitch: number; fov: number } | null>(null);
+  const pendingSpotViewRef = useRef<{ yaw: number; pitch: number; fov: number } | null>(
+    initial.initialView,
+  );
   const queryTargetId = useMemo(
     () => new URLSearchParams(search).get('target')?.trim() || '',
     [search],
@@ -317,7 +372,7 @@ export default function ObservatoryPage() {
     ...settings,
   };
 
-  // Sync URL query params when arriving from Atlas "回望此地当夜星空"
+  // Sync URL query params when arriving from Atlas, Shoot Planner, or Uranus Ephemeris
   useEffect(() => {
     setPosition({ lat: initial.lat, lng: initial.lng, name: initial.place });
     setDraftLat(String(initial.lat));
@@ -328,7 +383,36 @@ export default function ObservatoryPage() {
     setExactIsoOverride(initial.exactIso);
     setClockOverride(initial.displayClock);
     setDisplayDayOverride(initial.displayClock ? initial.displayDay : null);
+    if (initial.initialView) {
+      pendingSpotViewRef.current = initial.initialView;
+    }
   }, [initial]);
+
+  useEffect(() => {
+    if (!user?.id) {
+      setSkyLogs([]);
+      setLogError('');
+      return;
+    }
+    let cancelled = false;
+    setSkyLogsLoading(true);
+    const qs = initial.planId ? `?planId=${encodeURIComponent(initial.planId)}` : '';
+    apiJson<{ logs: SkyObservationLogRecord[] }>(`/api/user/sky-logs${qs}`, { cache: 'no-store' })
+      .then((res) => {
+        if (!cancelled) {
+          setSkyLogs(Array.isArray(res.logs) ? res.logs : []);
+        }
+      })
+      .catch(() => {
+        /* Ignore sky-log fetch errors */
+      })
+      .finally(() => {
+        if (!cancelled) setSkyLogsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initial.planId, user?.id]);
 
   useEffect(() => {
     if (!user?.id) {
@@ -365,6 +449,7 @@ export default function ObservatoryPage() {
       for (const m of data.media ?? []) {
         mediaMap.set(m.id, m);
       }
+      setLibraryPhotos((data.media ?? []).filter((m) => m.kind === 'image').slice(0, 24));
       const items: SkyBookmark[] = [];
       for (const journey of data.journeys ?? []) {
         if (journey.visibility !== 'public') continue;
@@ -678,6 +763,103 @@ export default function ObservatoryPage() {
     }
   };
 
+  const handleCreateSkyLog = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!user || logSaving) return;
+    setLogSaving(true);
+    setLogError('');
+    try {
+      const targetName =
+        logTargetDraft.trim() || skyState?.selected?.name || selectedTarget?.name || position.name;
+      const res = await apiJson<{ log: SkyObservationLogRecord; achievementUnlocked?: boolean }>(
+        '/api/user/sky-logs',
+        {
+          method: 'POST',
+          json: {
+            planId: initial.planId || undefined,
+            observedAt: activeDate.toISOString(),
+            lat: Number(position.lat.toFixed(6)),
+            lng: Number(position.lng.toFixed(6)),
+            yaw: Number((skyState?.yaw ?? 180).toFixed(2)),
+            pitch: Number((skyState?.pitch ?? 42).toFixed(2)),
+            fov: Number((skyState?.fov ?? 85).toFixed(2)),
+            targetName: targetName.slice(0, 80),
+            seeingRating: logSeeingDraft,
+            note: logNoteDraft.trim().slice(0, 1000),
+            linkedMediaIds: logLinkedMediaIds,
+          },
+        },
+      );
+      if (res?.log) {
+        setSkyLogs((prev) => [res.log, ...prev]);
+        setLogNoteDraft('');
+        setLogTargetDraft('');
+        setLogLinkedMediaIds([]);
+        setNotice(
+          res.achievementUnlocked
+            ? `已保存观测日志「${res.log.targetName || '当夜观测'}」，并解锁成就！`
+            : `已保存观测日志「${res.log.targetName || '当夜观测'}」。`,
+        );
+      }
+    } catch (err) {
+      setLogError(err instanceof Error ? err.message : '保存观测日志失败');
+    } finally {
+      setLogSaving(false);
+    }
+  };
+
+  const handleDeleteSkyLog = async (logId: string) => {
+    if (!user || deletingLogId) return;
+    setDeletingLogId(logId);
+    setLogError('');
+    try {
+      await apiJson<{ ok: boolean }>(`/api/user/sky-logs/${encodeURIComponent(logId)}`, {
+        method: 'DELETE',
+      });
+      setSkyLogs((prev) => prev.filter((item) => item.id !== logId));
+    } catch (err) {
+      setLogError(err instanceof Error ? err.message : '删除观测日志失败');
+    } finally {
+      setDeletingLogId(null);
+    }
+  };
+
+  const handleJumpToSkyLog = (log: SkyObservationLogRecord) => {
+    const parsedTime = parseNightTimeSpec(log.observedAt);
+    pendingSpotViewRef.current = { yaw: log.yaw, pitch: log.pitch, fov: log.fov };
+    setSelectedTarget(null);
+    setPosition({ lat: log.lat, lng: log.lng, name: log.targetName || '观测日志坐标' });
+    setDraftLat(String(log.lat));
+    setDraftLng(String(log.lng));
+    setBaseNight(parsedTime.baseNight);
+    setEveningDate(parsedTime.eveningDate);
+    setSliderMinutes(parsedTime.sliderMinutes);
+    setExactIsoOverride(parsedTime.exactIso);
+    setClockOverride(parsedTime.displayClock);
+    setDisplayDayOverride(parsedTime.displayClock ? parsedTime.displayDay : null);
+    setSkyLogsOpen(false);
+    setNotice(`已恢复观测日志「${log.targetName || log.observedAt.slice(0, 10)}」当夜视角。`);
+  };
+
+  const handleCollectSkyLogToPlanet = async (log: SkyObservationLogRecord) => {
+    if (!user) return;
+    try {
+      await apiJson('/api/universe/me/exhibits', {
+        method: 'POST',
+        json: {
+          sourceKind: 'sky_log',
+          targetId: log.id,
+          label: (log.targetName || '星空观测日志').slice(0, 80),
+          note: (log.note || `视宁度 ${log.seeingRating}/5`).slice(0, 300),
+          visibility: 'private',
+        },
+      });
+      setNotice(`已将观测日志「${log.targetName || '夜空记录'}」收进我的星球。`);
+    } catch (err) {
+      setLogError(err instanceof Error ? err.message : '收进我的星球失败');
+    }
+  };
+
   const activeInfo = skyState?.selected ?? null;
   const activeDisplayDay = displayDayOverride
     ? displayDayOverride
@@ -784,6 +966,26 @@ export default function ObservatoryPage() {
             {user && skySpots.length > 0 && (
               <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
                 {skySpots.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setCoordOpen(false);
+              setBookmarksOpen(false);
+              setSkySpotsOpen(false);
+              setSkyLogsOpen((v) => !v);
+            }}
+            aria-expanded={skyLogsOpen}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3.5 text-[13px] text-ink hover:bg-surface-hover"
+          >
+            <BookOpen className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+            <span>观测日志</span>
+            {user && skyLogs.length > 0 && (
+              <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                {skyLogs.length}
               </span>
             )}
           </button>
@@ -1069,6 +1271,214 @@ export default function ObservatoryPage() {
                     </div>
                   ))}
                 </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sky Observation Logs Drawer (V5.2) */}
+      {skyLogsOpen && (
+        <div
+          aria-label="星空观测日志"
+          className="mb-4 rounded-[20px] border border-hairline bg-surface p-4"
+        >
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <BookOpen className="h-4 w-4 text-accent" aria-hidden="true" />
+              <span className="text-[13.5px] font-medium text-ink">
+                星空观测日志
+                {initial.planId ? ` · 计划 ${initial.planId}` : ''}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSkyLogsOpen(false)}
+              aria-label="关闭观测日志"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-page/70 text-ink-muted hover:bg-surface-hover hover:text-ink"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
+          {!user ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-hairline bg-paper px-4 py-3">
+              <span className="text-[13px] text-ink-muted">
+                登录后即可记录每次实拍观测的视角、视宁度评分与关联成片。
+              </span>
+              <button
+                type="button"
+                onClick={() => openAuthDialog({ reason: '登录后即可记录与同步星空观测日志' })}
+                className="pill-cta-primary min-h-[34px] px-4 text-[12.5px]"
+              >
+                登录记录观测日志
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <form
+                onSubmit={(e) => void handleCreateSkyLog(e)}
+                className="space-y-2.5 rounded-[16px] border border-hairline bg-paper p-3.5"
+              >
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <label className="text-[12px] text-ink-muted">
+                    观测目标
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={logTargetDraft}
+                      onChange={(e) => setLogTargetDraft(e.target.value)}
+                      placeholder={
+                        skyState?.selected?.name || selectedTarget?.name || '例如：银河核心 / 仙女座星系'
+                      }
+                      className="mt-1 block w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
+                    />
+                  </label>
+                  <label className="text-[12px] text-ink-muted">
+                    视宁度评分（1–5）
+                    <select
+                      value={logSeeingDraft}
+                      onChange={(e) => setLogSeeingDraft(Number(e.target.value))}
+                      className="mt-1 block w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
+                    >
+                      <option value={5}>5 · 极佳通透（Bortle 1–2）</option>
+                      <option value={4}>4 · 晴朗少云</option>
+                      <option value={3}>3 · 一般可用</option>
+                      <option value={2}>2 · 薄雾/光害偏重</option>
+                      <option value={1}>1 · 视宁度差</option>
+                    </select>
+                  </label>
+                  <label className="text-[12px] text-ink-muted">
+                    观测笔记（可选）
+                    <input
+                      type="text"
+                      maxLength={1000}
+                      value={logNoteDraft}
+                      onChange={(e) => setLogNoteDraft(e.target.value)}
+                      placeholder="云量、风速、实拍参数与偏差记录"
+                      className="mt-1 block w-full rounded-[10px] border border-hairline bg-surface px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
+                    />
+                  </label>
+                </div>
+
+                {libraryPhotos.length > 0 && (
+                  <div>
+                    <div className="mb-1.5 text-[11.5px] text-ink-muted">
+                      关联本次实拍成片（已选 {logLinkedMediaIds.length} 张）
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {libraryPhotos.slice(0, 12).map((photo) => {
+                        const checked = logLinkedMediaIds.includes(photo.id);
+                        return (
+                          <button
+                            key={photo.id}
+                            type="button"
+                            aria-pressed={checked}
+                            onClick={() =>
+                              setLogLinkedMediaIds((prev) =>
+                                prev.includes(photo.id)
+                                  ? prev.filter((idVal) => idVal !== photo.id)
+                                  : [...prev, photo.id].slice(0, 30),
+                              )
+                            }
+                            className={[
+                              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors',
+                              checked
+                                ? 'border-accent/55 bg-accent/10 font-medium text-accent'
+                                : 'border-hairline bg-surface text-ink-muted hover:text-ink',
+                            ].join(' ')}
+                          >
+                            <span className="max-w-[120px] truncate">
+                              {photo.caption || photo.name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                    将记录当前坐标 {position.lat.toFixed(3)}°, {position.lng.toFixed(3)}° · 方位{' '}
+                    {(skyState?.yaw ?? 180).toFixed(1)}° / 仰角 {(skyState?.pitch ?? 42).toFixed(1)}°
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={logSaving}
+                    className="rounded-full bg-cta-bg px-4 py-1.5 text-[12px] font-medium text-cta-text disabled:opacity-50"
+                  >
+                    {logSaving ? '记录中…' : '保存当前观测日志'}
+                  </button>
+                </div>
+                {logError && (
+                  <p role="alert" className="m-0 text-[12px] text-postmark">
+                    {logError}
+                  </p>
+                )}
+              </form>
+
+              {skyLogsLoading ? (
+                <p className="m-0 text-[12.5px] text-ink-muted">正在加载观测日志……</p>
+              ) : skyLogs.length === 0 ? (
+                <p className="m-0 text-[12.5px] text-ink-muted">
+                  暂无星空观测日志，调整好星图视角后即可记录并关联你的实拍作品。
+                </p>
+              ) : (
+                <ul className="m-0 list-none space-y-2 p-0">
+                  {skyLogs.map((log) => (
+                    <li
+                      key={log.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToSkyLog(log)}
+                            className="bg-transparent p-0 text-left text-[13px] font-medium text-ink hover:text-accent"
+                          >
+                            {log.targetName || '星空观测记录'}
+                          </button>
+                          <span className="tabular-nums-mono text-[11px] text-postmark">
+                            视宁度 {'★'.repeat(Math.max(1, Math.min(5, log.seeingRating)))}
+                          </span>
+                          <span className="tabular-nums-mono text-[11px] text-ink-muted">
+                            {log.observedAt.slice(0, 16).replace('T', ' ')}
+                          </span>
+                          {log.linkedMediaIds.length > 0 && (
+                            <span className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[10.5px] text-ink-muted">
+                              关联 {log.linkedMediaIds.length} 张成片
+                            </span>
+                          )}
+                        </div>
+                        {log.note && (
+                          <p className="mt-1 mb-0 text-[12px] text-ink-muted">{log.note}</p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCollectSkyLogToPlanet(log)}
+                          aria-label={`将观测日志 ${log.targetName} 收进我的星球`}
+                          title="收进我的星球"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-hairline bg-surface text-ink-muted hover:text-accent"
+                        >
+                          <Orbit className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingLogId === log.id}
+                          onClick={() => void handleDeleteSkyLog(log.id)}
+                          aria-label={`删除观测日志 ${log.targetName}`}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-hairline bg-surface text-ink-muted hover:border-postmark/40 hover:text-postmark disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
           )}

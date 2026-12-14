@@ -7,6 +7,7 @@ import {
 } from 'react';
 import {
   Award,
+  BookOpen,
   Bookmark,
   Check,
   ClipboardCopy,
@@ -17,6 +18,8 @@ import {
   EyeOff,
   Fingerprint,
   Gamepad2,
+  Globe,
+  HardDrive,
   KeyRound,
   Laptop,
   Loader2,
@@ -29,8 +32,11 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Stamp,
   Trash2,
+  Trophy,
   UserRound,
+  Users,
 } from 'lucide-react';
 import {
   AVATAR_PRESET_META,
@@ -39,6 +45,7 @@ import {
   type AvatarPresetId,
 } from '../../../shared/sandstorm-ranks';
 import type {
+  AccountMeResponse,
   AccountRecoveryCodesResponse,
   ArcadeGameId,
   ArcadeUserBestEntry,
@@ -53,6 +60,10 @@ import type {
   UserSkySpot,
   UserSkySpotsResponse,
 } from '../../../shared/types';
+import type {
+  QuotaPoolStatus,
+  UserAchievementItem,
+} from '../../../shared/v70-contracts';
 import { AvatarBadge } from '../../components/AvatarBadge';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { apiJson } from '../../lib/api';
@@ -70,9 +81,16 @@ import {
   formatArcadeScore,
   getArcadeGameMeta,
 } from '../arcade/arcade-catalog';
+import { AchievementsGrid } from '../social/AchievementsGrid';
+import { FriendsPanel } from '../social/FriendsPanel';
 
-type AccountTab = 'profile' | 'collections' | 'security';
-const VALID_TABS: readonly AccountTab[] = ['profile', 'collections', 'security'];
+type AccountTab = 'profile' | 'social' | 'collections' | 'security';
+const VALID_TABS: readonly AccountTab[] = ['profile', 'social', 'collections', 'security'];
+
+type AccountMeExtended = AccountMeResponse & {
+  quotaSummary?: QuotaPoolStatus['selfQuota'] | null;
+  planetSlug?: string | null;
+};
 
 type ClipboardMineDrop = {
   code: string;
@@ -114,6 +132,18 @@ function formatWinRate(wins: number, matches: number): string {
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   return `${(bytes / 1024).toFixed(1)} KiB`;
+}
+
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function quotaPercent(used: number, limit: number): number {
+  if (!Number.isFinite(limit) || limit <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((used / limit) * 100)));
 }
 
 function authMethodLabel(method: string): string {
@@ -182,6 +212,12 @@ export default function AccountPage() {
   const [avatarPreset, setAvatarPreset] = useState<AvatarPresetId>('orbit');
   const [bio, setBio] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
+
+  // V5.3–V7.0 Quota, Universe slug & Achievements state
+  const [quotaSummary, setQuotaSummary] = useState<QuotaPoolStatus['selfQuota'] | null>(null);
+  const [planetSlug, setPlanetSlug] = useState<string | null>(null);
+  const [unlockedAchievements, setUnlockedAchievements] = useState<UserAchievementItem[]>([]);
+  const [achievementsLoading, setAchievementsLoading] = useState(false);
 
   // Collections state
   const [collectionsLoading, setCollectionsLoading] = useState(false);
@@ -296,14 +332,53 @@ export default function AccountPage() {
     }
   }, [user]);
 
+  const loadAccountOverviewExtras = useCallback(async () => {
+    if (!user) {
+      setQuotaSummary(null);
+      setPlanetSlug(null);
+      setUnlockedAchievements([]);
+      return;
+    }
+    setAchievementsLoading(true);
+    try {
+      const [meRes, achRes] = await Promise.allSettled([
+        apiJson<AccountMeExtended>('/api/account/me', { cache: 'no-store' }),
+        apiJson<{ unlocked?: UserAchievementItem[] }>('/api/social/achievements', {
+          cache: 'no-store',
+        }),
+      ]);
+      if (meRes.status === 'fulfilled' && meRes.value) {
+        setQuotaSummary(meRes.value.quotaSummary ?? null);
+        setPlanetSlug(typeof meRes.value.planetSlug === 'string' ? meRes.value.planetSlug : null);
+      }
+      if (achRes.status === 'fulfilled' && Array.isArray(achRes.value?.unlocked)) {
+        setUnlockedAchievements(achRes.value.unlocked);
+      }
+    } finally {
+      setAchievementsLoading(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) {
+      setQuotaSummary(null);
+      setPlanetSlug(null);
+      setUnlockedAchievements([]);
+      return;
+    }
+    void loadAccountOverviewExtras();
+  }, [loadAccountOverviewExtras, user]);
+
   useEffect(() => {
     if (!user) return;
     if (activeTab === 'collections') {
       void loadCollections();
     } else if (activeTab === 'security') {
       void loadSecurity();
+    } else if (activeTab === 'social') {
+      void loadAccountOverviewExtras();
     }
-  }, [activeTab, loadCollections, loadSecurity, user]);
+  }, [activeTab, loadAccountOverviewExtras, loadCollections, loadSecurity, user]);
 
   const journeyMap = useMemo(() => {
     const map = new Map<string, { title: string; subtitle: string; stopCount: number }>();
@@ -680,12 +755,45 @@ export default function AccountPage() {
 
             <div className="flex flex-wrap items-center gap-2">
               <a
+                href="/universe"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/universe');
+                }}
+                className="pill-cta-primary min-h-[38px] px-4 text-[13px]"
+              >
+                <Globe className="h-4 w-4" aria-hidden="true" />
+                <span>进入我的星球</span>
+              </a>
+              <a
+                href="/passport"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/passport');
+                }}
+                className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
+              >
+                <Stamp className="h-4 w-4" aria-hidden="true" />
+                <span>旅行护照</span>
+              </a>
+              <a
+                href="/yearbook"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/yearbook');
+                }}
+                className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
+              >
+                <BookOpen className="h-4 w-4" aria-hidden="true" />
+                <span>年度回忆</span>
+              </a>
+              <a
                 href="/arcade/arena"
                 onClick={(e) => {
                   e.preventDefault();
                   navigate('/arcade/arena');
                 }}
-                className="pill-cta-secondary min-h-[38px] px-4 text-[13px]"
+                className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
               >
                 <Gamepad2 className="h-4 w-4" aria-hidden="true" />
                 <span>进入沙暴战场</span>
@@ -693,7 +801,7 @@ export default function AccountPage() {
               <button
                 type="button"
                 onClick={() => void logout()}
-                className="pill-cta-secondary min-h-[38px] px-4 text-[13px] text-postmark"
+                className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px] text-postmark"
               >
                 <LogOut className="h-4 w-4" aria-hidden="true" />
                 <span>退出登录</span>
@@ -707,6 +815,7 @@ export default function AccountPage() {
           {(
             [
               { id: 'profile', label: '沙暴档案与资料', icon: Award },
+              { id: 'social', label: '好友与成就', icon: Users },
               { id: 'collections', label: '全站收藏与工具', icon: Bookmark },
               { id: 'security', label: '安全与通行密钥', icon: Shield },
             ] as const
@@ -747,9 +856,11 @@ export default function AccountPage() {
 
         {/* TAB 1: Profile + Sandstorm Career */}
         {activeTab === 'profile' && (
-          <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
-            {/* Profile Editor */}
-            <section className="account-panel-card p-5 sm:p-6">
+          <div className="mt-5 space-y-5">
+            <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
+              <div className="space-y-5">
+                {/* Profile Editor */}
+                <section className="account-panel-card p-5 sm:p-6">
               <h2 className="m-0 text-[18px] font-medium text-ink">账号资料与几何徽章</h2>
               <p className="mt-1 mb-0 text-[13px] text-ink-muted">
                 游戏代号会同步显示在沙暴联机房、街机排行榜和旅途留言中。
@@ -831,6 +942,68 @@ export default function AccountPage() {
                 </button>
               </form>
             </section>
+
+                {/* User Cloud Quota Summary */}
+                {quotaSummary && (
+                  <section aria-label="个人云端配额概览" className="account-panel-card p-5 sm:p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="m-0 flex items-center gap-2 text-[17px] font-medium text-ink">
+                        <HardDrive className="h-4 w-4 text-accent" aria-hidden="true" />
+                        <span>个人云端配额</span>
+                      </h2>
+                      <span className="rounded-full border border-hairline bg-paper px-2.5 py-0.5 text-[11.5px] text-ink-muted">
+                        {isAdmin ? '站主保底通道' : '成员独立配额'}
+                      </span>
+                    </div>
+                    <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
+                      双池隔离保障全站存储与免费层额度稳定；删除文件后净存储占用即时释放。
+                    </p>
+
+                    <div className="mt-4 space-y-3">
+                      {[
+                        {
+                          label: '净存储占用',
+                          usedLabel: formatStorageBytes(quotaSummary.netStorageUsed),
+                          limitLabel: formatStorageBytes(quotaSummary.maxNetBytes),
+                          pct: quotaPercent(quotaSummary.netStorageUsed, quotaSummary.maxNetBytes),
+                        },
+                        {
+                          label: '本月上传流量',
+                          usedLabel: formatStorageBytes(quotaSummary.monthlyUploadUsed),
+                          limitLabel: formatStorageBytes(quotaSummary.maxMonthlyUploadBytes),
+                          pct: quotaPercent(
+                            quotaSummary.monthlyUploadUsed,
+                            quotaSummary.maxMonthlyUploadBytes,
+                          ),
+                        },
+                        {
+                          label: '本月 API 请求',
+                          usedLabel: quotaSummary.monthlyApiUsed.toLocaleString('zh-CN'),
+                          limitLabel: quotaSummary.maxMonthlyApi.toLocaleString('zh-CN'),
+                          pct: quotaPercent(quotaSummary.monthlyApiUsed, quotaSummary.maxMonthlyApi),
+                        },
+                      ].map((row) => (
+                        <div key={row.label} className="rounded-[12px] border border-hairline bg-paper p-3">
+                          <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                            <span className="font-medium text-ink">{row.label}</span>
+                            <span className="tabular-nums-mono text-ink-muted">
+                              {row.usedLabel} / {row.limitLabel} ({row.pct}%)
+                            </span>
+                          </div>
+                          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                            <div
+                              className={`h-full rounded-full transition-all ${
+                                row.pct >= 90 ? 'bg-postmark' : 'bg-accent'
+                              }`}
+                              style={{ width: `${row.pct}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </div>
 
             {/* Sandstorm Career & Medals */}
             <div className="space-y-5">
@@ -1030,6 +1203,118 @@ export default function AccountPage() {
                 </div>
               </section>
             </div>
+          </div>
+
+            {/* Compact Cross-Site Achievements Overview */}
+            <section aria-label="全站外观成就" className="account-panel-card p-5 sm:p-6">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="m-0 flex items-center gap-2 text-[18px] font-medium text-ink">
+                    <Trophy className="h-4 w-4 text-accent" aria-hidden="true" />
+                    <span>全站外观成就</span>
+                  </h2>
+                  <p className="mt-1 mb-0 text-[12.5px] text-ink-muted">
+                    纯外观收藏徽章，可收进你的私人星球展台展示（不影响任何对局数值）。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('social')}
+                  className="text-[13px] font-medium text-accent hover:underline"
+                >
+                  好友与完整成就 →
+                </button>
+              </div>
+              <AchievementsGrid unlocked={unlockedAchievements} compact />
+            </section>
+          </div>
+        )}
+
+        {/* TAB 2: Social, Friends & Achievements */}
+        {activeTab === 'social' && (
+          <div className="mt-5 space-y-5">
+            {/* Quick Destinations Strip */}
+            <section className="account-panel-card p-5 sm:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="m-0 text-[18px] font-medium text-ink">个人星际主页与回忆册</h2>
+                  <p className="mt-1 mb-0 text-[13px] text-ink-muted">
+                    管理你的 3D 私人星球、查看旅途护照印章，或把这一年的山海整理成可分享的年度回忆。
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => navigate('/universe')}
+                    className="pill-cta-primary min-h-[38px] px-4 text-[13px]"
+                  >
+                    <Globe className="h-4 w-4" aria-hidden="true" />
+                    <span>进入我的星球</span>
+                  </button>
+                  {planetSlug && (
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/u/${encodeURIComponent(planetSlug)}`)}
+                      className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
+                    >
+                      <span>访问公开页 /u/{planetSlug}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => navigate('/passport')}
+                    className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
+                  >
+                    <Stamp className="h-4 w-4" aria-hidden="true" />
+                    <span>旅行护照</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/yearbook')}
+                    className="pill-cta-secondary min-h-[38px] px-3.5 text-[13px]"
+                  >
+                    <BookOpen className="h-4 w-4" aria-hidden="true" />
+                    <span>年度回忆</span>
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* Friends Panel (Track B) */}
+            <FriendsPanel
+              currentUserId={user.id}
+              onNavigateProfile={(slugOrUsername) =>
+                navigate(`/u/${encodeURIComponent(slugOrUsername)}`)
+              }
+            />
+
+            {/* Achievements Grid (Track B) */}
+            <section aria-label="全站外观成就墙" className="account-panel-card p-5 sm:p-6">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="m-0 flex items-center gap-2 text-[18px] font-medium text-ink">
+                    <Trophy className="h-5 w-5 text-accent" aria-hidden="true" />
+                    <span>全站外观成就</span>
+                  </h2>
+                  <p className="mt-1 mb-0 text-[13px] text-ink-muted">
+                    已解锁 {unlockedAchievements.length} 枚外观成就徽章。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={achievementsLoading}
+                  onClick={() => void loadAccountOverviewExtras()}
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3 text-[12px] text-ink hover:bg-surface-hover disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${achievementsLoading ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>刷新成就</span>
+                </button>
+              </div>
+              <AchievementsGrid unlocked={unlockedAchievements} />
+            </section>
           </div>
         )}
 

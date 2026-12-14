@@ -17,6 +17,8 @@ import type {
   UserSessionSummary,
   UserSessionsResponse,
 } from '../../shared/types';
+import type { QuotaPoolStatus } from '../../shared/v70-contracts';
+import { getQuotaPoolStatus } from '../middleware/cost-limits';
 import {
   enforceRegistrationGuards,
   issueRegistrationChallenge,
@@ -297,17 +299,28 @@ async function issueUserSession(
 accountRoutes.get('/api/account/me', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
-  const sandstormProfile = ctx.user
-    ? await fetchSandstormProfile(costEnv.DB, ctx.user.id, ctx.isAdmin || ctx.user.role === 'admin')
-    : null;
+  const [sandstormProfile, quotaStatus, planetRow] = ctx.user
+    ? await Promise.all([
+        fetchSandstormProfile(costEnv.DB, ctx.user.id, ctx.isAdmin || ctx.user.role === 'admin'),
+        getQuotaPoolStatus(costEnv, ctx.user.id),
+        costEnv.DB.prepare('SELECT slug FROM user_planets WHERE user_id = ? LIMIT 1')
+          .bind(ctx.user.id)
+          .first<{ slug: string }>(),
+      ])
+    : [null, null, null];
 
-  const response: AccountMeResponse = {
+  const response: AccountMeResponse & {
+    quotaSummary: QuotaPoolStatus['selfQuota'] | null;
+    planetSlug: string | null;
+  } = {
     authenticated: Boolean(ctx.user),
     isAdmin: ctx.isAdmin,
     hasLegacyPassword: ctx.configured,
     csrfToken: ctx.csrfToken,
     user: ctx.user,
     sandstormProfile,
+    quotaSummary: quotaStatus?.selfQuota ?? null,
+    planetSlug: planetRow?.slug ?? null,
   };
   return c.json(response);
 });

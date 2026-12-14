@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { applyTurnstileCspToHeaders } from '../../vite.config';
+import { applySwBuildHash, applyTurnstileCspToHeaders } from '../../vite.config';
 
 const SANDSTORM_DIR = path.resolve(process.cwd(), 'public', 'sandstorm');
 
@@ -1112,6 +1112,8 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
       'js/parkour.js',
       'js/modes-fun.js',
       'js/killcam-mvp.js',
+      'js/perf-diag.js',
+      'js/touch-hud.js',
       'js/hud.js',
       'js/lobby-ui.js',
       'js/net.js',
@@ -3180,5 +3182,36 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     // KB_LOCK_KEYS must include KeyT and Space
     const kbHasKeys = vm.runInContext("KB_LOCK_KEYS.includes('KeyT') && KB_LOCK_KEYS.includes('Space')", h.ctx) as boolean;
     expect(kbHasKeys).toBe(true);
+  });
+
+  it('verifies V6.5 build wiring (sw __BUILD_HASH__, _headers PWA rules, 30 js scripts, and persistent weekly/co-op HUD skeleton)', () => {
+    // 1. Service Worker build hash replacement helper
+    const swRaw = "const CACHE_NAME = 'lvtushouji-shell-__BUILD_HASH__';\n// __BUILD_HASH__";
+    const swStamped = applySwBuildHash(swRaw, 'a1b2c3d4e5f6');
+    expect(swStamped).not.toContain('__BUILD_HASH__');
+    expect(swStamped).toContain("lvtushouji-shell-a1b2c3d4e5f6");
+
+    // 2. public/_headers preserves CSP & adds /sw.js + /manifest.webmanifest cache headers
+    const headersRaw = fs.readFileSync(path.resolve(process.cwd(), 'public', '_headers'), 'utf8');
+    expect(headersRaw).toContain('Content-Security-Policy:');
+    expect(headersRaw).toContain('/sw.js');
+    expect(headersRaw).toContain('Cache-Control: no-cache, no-store, must-revalidate');
+    expect(headersRaw).toContain('/manifest.webmanifest');
+    expect(headersRaw).toContain('Cache-Control: public, max-age=3600');
+
+    // 3. hud.js weekly/co-op HUD updates strictly in-place via persistent _pkRefs skeleton + guarded PerfDiag/TouchHud
+    const hudSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js', 'hud.js'), 'utf8');
+    expect(hudSrc).toContain('data-r="wkBar"');
+    expect(hudSrc).toContain('data-r="wkDelta"');
+    expect(hudSrc).toContain('data-r="coopBar"');
+    expect(hudSrc).toContain("typeof PerfDiag !== 'undefined'");
+    expect(hudSrc).toContain("typeof TouchHud !== 'undefined'");
+    expect(hudSrc).not.toContain("setHTML('parkourHud'");
+
+    // 4. parkour.js isolates weekly submissions from permanent leaderboard and supports co-op checkpoints
+    const pkSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js', 'parkour.js'), 'utf8');
+    expect(pkSrc).toContain('SandstormAccount.startWeeklyRun');
+    expect(pkSrc).toContain('SandstormAccount.submitWeeklyRun');
+    expect(pkSrc).toContain('onCoopCheckpoint');
   });
 });

@@ -10,23 +10,33 @@ import {
 } from 'react';
 import {
   Bookmark,
+  CalendarClock,
+  Check,
   ChevronDown,
   ChevronUp,
+  CloudOff,
+  Columns2,
   Compass,
   Download,
+  GitMerge,
   Globe2,
   Images,
   Layers,
   LogIn,
   MapPin,
   MessageSquare,
+  Orbit,
   Palette,
+  Receipt,
   Route,
   Search,
   Send,
   Sparkles,
+  Stamp,
   Sunrise,
   Trash2,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { localDay } from '../../../shared/dates';
@@ -41,11 +51,26 @@ import type {
   UserBookmarkItem,
   UserBookmarksResponse,
 } from '../../../shared/types';
+import type {
+  ResourceMemberRecord,
+  ResourceMemberRole,
+  ShootPlanRecord,
+} from '../../../shared/v70-contracts';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
-import { apiJson } from '../../lib/api';
+import { ApiClientError, apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
-import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
+import {
+  fetchCachedJson,
+  getCachedSnapshot,
+  invalidateLibraryAndAuthzCaches,
+} from '../../lib/data-cache';
+import {
+  listOfflinePlans,
+  removeOfflinePlan,
+  saveOfflinePlan,
+  type OfflineShootPlanRecord,
+} from '../../lib/offline-plans-db';
 import { useRouter } from '../../lib/router';
 import { useTheme } from '../../lib/theme';
 import { setToolkitHandoff } from '../toolkit/color/media-handoff';
@@ -60,7 +85,10 @@ import { AtlasFootprintsOverview } from './AtlasFootprintsOverview';
 import { AtlasStopCard } from './AtlasStopCard';
 import { AtlasTimelineBar, type PlaybackSpeed } from './AtlasTimelineBar';
 import { DEMO_JOURNEY_ID, DEMO_SAMPLE_JOURNEY, DEMO_SAMPLE_MEDIA } from './demo-journey';
+import { RevisitCompareDrawer } from './RevisitCompareDrawer';
 import { buildJourneyGeoJson, buildJourneyGpx, downloadTextFile } from './route-export';
+import { TripConflictResolver } from './TripConflictResolver';
+import { TripExpenseLedger } from './TripExpenseLedger';
 
 const LazyAtlasMap = lazy(() => import('./AtlasMap'));
 
@@ -150,6 +178,25 @@ export function AtlasPage() {
   const [commentSubmitting, setCommentSubmitting] = useState(false);
   const [commentSubmitError, setCommentSubmitError] = useState('');
   const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
+
+  // V5.2–V7.0 collaborative trip panels (planner, members, ledger, conflicts, revisit, universe)
+  const [activeToolPanel, setActiveToolPanel] = useState<
+    null | 'planner' | 'members' | 'ledger' | 'conflicts'
+  >(null);
+  const [revisitDrawerOpen, setRevisitDrawerOpen] = useState(false);
+  const [journeyPlans, setJourneyPlans] = useState<ShootPlanRecord[]>([]);
+  const [offlinePlans, setOfflinePlans] = useState<OfflineShootPlanRecord[]>([]);
+  const [plansLoading, setPlansLoading] = useState(false);
+  const [plansNotice, setPlansNotice] = useState('');
+  const [members, setMembers] = useState<ResourceMemberRecord[]>([]);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [membersError, setMembersError] = useState('');
+  const [inviteUsername, setInviteUsername] = useState('');
+  const [inviteRole, setInviteRole] = useState<ResourceMemberRole>('collaborator');
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
+  const [planetBusy, setPlanetBusy] = useState(false);
+  const [planetStatus, setPlanetStatus] = useState('');
 
   // Tablist scroll-edge detection & roving keyboard refs
   const tabScrollerRef = useRef<HTMLDivElement>(null);
@@ -859,6 +906,223 @@ export function AtlasPage() {
 
   const activeStop = stops[clampedStopIndex] ?? null;
 
+  const isRealJourney = Boolean(activeJourney && activeJourney.id !== DEMO_JOURNEY_ID);
+
+  useEffect(() => {
+    setActiveToolPanel(null);
+    setPlanetStatus('');
+    setMembersError('');
+    setPlansNotice('');
+  }, [activeJourney?.id]);
+
+  // Load shoot plans + user-partitioned opt-in offline plans when planner panel opens
+  const loadJourneyPlans = useCallback(async () => {
+    if (!activeJourney || !isRealJourney || !user?.id) {
+      setJourneyPlans([]);
+      setOfflinePlans([]);
+      return;
+    }
+    setPlansLoading(true);
+    setPlansNotice('');
+    try {
+      const [offlineList, cloudRes] = await Promise.all([
+        listOfflinePlans(user.id),
+        apiJson<{ plans: ShootPlanRecord[] }>(
+          `/api/planner/plans?journeyId=${encodeURIComponent(activeJourney.id)}`,
+          { cache: 'no-store' },
+        ).catch(() => null),
+      ]);
+      setOfflinePlans(
+        offlineList.filter((p) => !p.journeyId || p.journeyId === activeJourney.id),
+      );
+      if (cloudRes && Array.isArray(cloudRes.plans)) {
+        setJourneyPlans(cloudRes.plans);
+      } else {
+        setJourneyPlans([]);
+        if (offlineList.length > 0) {
+          setPlansNotice('当前处于离线模式，仅展示你已手动授权缓存到本地的外拍计划。');
+        }
+      }
+    } finally {
+      setPlansLoading(false);
+    }
+  }, [activeJourney, isRealJourney, user?.id]);
+
+  useEffect(() => {
+    if (activeToolPanel === 'planner') {
+      void loadJourneyPlans();
+    }
+  }, [activeToolPanel, loadJourneyPlans]);
+
+  const handleToggleOfflinePlan = useCallback(
+    async (plan: ShootPlanRecord, isCached: boolean) => {
+      if (!user?.id) return;
+      if (isCached) {
+        await removeOfflinePlan(user.id, plan.id);
+        setPlansNotice(`已从本机离线缓存移除「${plan.title}」。`);
+      } else {
+        const saved = await saveOfflinePlan(user.id, { ...plan, optInOffline: true });
+        setPlansNotice(
+          saved
+            ? `已将「${plan.title}」手动缓存到本机离线库（登出时将自动清除）。`
+            : '未能写入本机离线缓存。',
+        );
+      }
+      const nextOffline = await listOfflinePlans(user.id);
+      setOfflinePlans(
+        nextOffline.filter((p) => !p.journeyId || p.journeyId === activeJourney?.id),
+      );
+    },
+    [activeJourney?.id, user?.id],
+  );
+
+  // Collaborator members drawer
+  const loadMembers = useCallback(async () => {
+    if (!activeJourney || !isRealJourney || (!user && !isAdmin)) {
+      setMembers([]);
+      return;
+    }
+    setMembersLoading(true);
+    setMembersError('');
+    try {
+      const res = await apiJson<{ members: ResourceMemberRecord[] }>(
+        `/api/journeys/${encodeURIComponent(activeJourney.id)}/members`,
+        { cache: 'no-store' },
+      );
+      setMembers(Array.isArray(res.members) ? res.members : []);
+    } catch (err) {
+      setMembers([]);
+      if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
+        setMembersError('仅旅程所有者或受邀成员可查看与管理协作者列表。');
+      } else {
+        setMembersError(err instanceof Error ? err.message : '加载协作者列表失败');
+      }
+    } finally {
+      setMembersLoading(false);
+    }
+  }, [activeJourney, isAdmin, isRealJourney, user]);
+
+  useEffect(() => {
+    if (activeToolPanel === 'members') {
+      void loadMembers();
+    }
+  }, [activeToolPanel, loadMembers]);
+
+  const handleInviteCollaborator = useCallback(
+    async (event: React.FormEvent) => {
+      event.preventDefault();
+      if (!activeJourney || !isRealJourney || inviteBusy) return;
+      const uname = inviteUsername.trim();
+      if (!uname) {
+        setMembersError('请输入要邀请的用户名。');
+        return;
+      }
+      setInviteBusy(true);
+      setMembersError('');
+      try {
+        await apiJson<{ member: ResourceMemberRecord }>(
+          `/api/journeys/${encodeURIComponent(activeJourney.id)}/members`,
+          {
+            method: 'POST',
+            json: { username: uname, role: inviteRole },
+          },
+        );
+        setInviteUsername('');
+        invalidateLibraryAndAuthzCaches();
+        await loadMembers();
+      } catch (err) {
+        setMembersError(err instanceof Error ? err.message : '邀请协作者失败');
+      } finally {
+        setInviteBusy(false);
+      }
+    },
+    [activeJourney, inviteBusy, inviteRole, inviteUsername, isRealJourney, loadMembers],
+  );
+
+  const handleRevokeCollaborator = useCallback(
+    async (targetUserId: string) => {
+      if (!activeJourney || !isRealJourney || revokingUserId) return;
+      setRevokingUserId(targetUserId);
+      setMembersError('');
+      try {
+        await apiJson<{ ok: boolean }>(
+          `/api/journeys/${encodeURIComponent(activeJourney.id)}/members/${encodeURIComponent(targetUserId)}`,
+          { method: 'DELETE' },
+        );
+        invalidateLibraryAndAuthzCaches();
+        await loadMembers();
+      } catch (err) {
+        setMembersError(err instanceof Error ? err.message : '移除协作者失败');
+      } finally {
+        setRevokingUserId(null);
+      }
+    },
+    [activeJourney, isRealJourney, loadMembers, revokingUserId],
+  );
+
+  const handleCollectJourneyToPlanet = useCallback(async () => {
+    if (!activeJourney || !isRealJourney || planetBusy) return;
+    if (!user) {
+      openAuthDialog({ reason: '登录后即可将旅途收进你的私人 3D 星球' });
+      return;
+    }
+    setPlanetBusy(true);
+    setPlanetStatus('');
+    try {
+      await apiJson('/api/universe/me/exhibits', {
+        method: 'POST',
+        json: {
+          sourceKind: 'journey',
+          targetId: activeJourney.id,
+          label: activeJourney.title.slice(0, 80),
+          note: (activeJourney.subtitle || '').slice(0, 300),
+          visibility: 'private',
+        },
+      });
+      setPlanetStatus('已收进我的星球（默认私密，可在星球编辑面板公开）');
+    } catch (err) {
+      setPlanetStatus(err instanceof Error ? err.message : '收进我的星球失败');
+    } finally {
+      setPlanetBusy(false);
+    }
+  }, [activeJourney, isRealJourney, openAuthDialog, planetBusy, user]);
+
+  const buildActiveStopPlannerHref = useCallback((): string => {
+    const params = new URLSearchParams({ tool: 'twilight' });
+    if (activeStop && isValidCoord(activeStop.lat, activeStop.lng)) {
+      params.set('lat', activeStop.lat.toFixed(4));
+      params.set('lng', activeStop.lng.toFixed(4));
+      if (activeStop.name) params.set('place', activeStop.name);
+      if (activeStop.date && /^\d{4}-\d{2}-\d{2}/.test(activeStop.date)) {
+        params.set('date', activeStop.date.slice(0, 10));
+      }
+    }
+    if (activeJourney && isRealJourney) {
+      params.set('journeyId', activeJourney.id);
+    }
+    if (activeStop?.id) {
+      params.set('stopId', activeStop.id);
+    }
+    return `/toolkit?${params.toString()}`;
+  }, [activeJourney, activeStop, isRealJourney]);
+
+  const activeJourneyMedia = useMemo(() => {
+    if (!activeJourney) return [];
+    const seen = new Set<string>();
+    const list: Media[] = [];
+    for (const s of activeJourney.stops) {
+      for (const mid of s.mediaIds) {
+        if (seen.has(mid)) continue;
+        const m = mediaById.get(mid);
+        if (m) {
+          seen.add(mid);
+          list.push(m);
+        }
+      }
+    }
+    return list;
+  }, [activeJourney, mediaById]);
+
   const mobileExpanded = isMobile && drawerOpen;
 
   return (
@@ -1250,6 +1514,374 @@ export function AtlasPage() {
             </div>
           )}
 
+          {/* V5.2–V7.0 Concise Field Planner, Collaboration, AA Ledger, Conflict, Revisit & Passport Strip */}
+          {activeJourney && isRealJourney && !mobileExpanded && (
+            <div
+              aria-label="行程外拍与协同工具栏"
+              className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[18px] border border-hairline bg-paper/85 px-3.5 py-2 sm:mb-4"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onNavigate(buildActiveStopPlannerHref())}
+                  className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-[12px] font-medium text-ink transition-colors hover:border-accent/50 hover:text-accent"
+                >
+                  <Sunrise className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
+                  <span>制定外拍计划</span>
+                </button>
+
+                {user && (
+                  <button
+                    type="button"
+                    aria-pressed={activeToolPanel === 'planner'}
+                    onClick={() =>
+                      setActiveToolPanel((prev) => (prev === 'planner' ? null : 'planner'))
+                    }
+                    className={[
+                      'inline-flex min-h-[30px] items-center gap-1.5 rounded-full border px-3 text-[12px] transition-colors',
+                      activeToolPanel === 'planner'
+                        ? 'border-accent/55 bg-accent/10 font-medium text-accent'
+                        : 'border-hairline bg-surface text-ink-muted hover:text-ink',
+                    ].join(' ')}
+                  >
+                    <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>外拍计划卡</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setRevisitDrawerOpen(true)}
+                  className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
+                >
+                  <Columns2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                  <span>历年复拍</span>
+                </button>
+
+                {(user || isAdmin) && (
+                  <>
+                    <button
+                      type="button"
+                      aria-pressed={activeToolPanel === 'members'}
+                      onClick={() =>
+                        setActiveToolPanel((prev) => (prev === 'members' ? null : 'members'))
+                      }
+                      className={[
+                        'inline-flex min-h-[30px] items-center gap-1.5 rounded-full border px-3 text-[12px] transition-colors',
+                        activeToolPanel === 'members'
+                          ? 'border-accent/55 bg-accent/10 font-medium text-accent'
+                          : 'border-hairline bg-surface text-ink-muted hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <Users className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>协作者</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={activeToolPanel === 'ledger'}
+                      onClick={() =>
+                        setActiveToolPanel((prev) => (prev === 'ledger' ? null : 'ledger'))
+                      }
+                      className={[
+                        'inline-flex min-h-[30px] items-center gap-1.5 rounded-full border px-3 text-[12px] transition-colors',
+                        activeToolPanel === 'ledger'
+                          ? 'border-accent/55 bg-accent/10 font-medium text-accent'
+                          : 'border-hairline bg-surface text-ink-muted hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <Receipt className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>AA 账本</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={activeToolPanel === 'conflicts'}
+                      onClick={() =>
+                        setActiveToolPanel((prev) => (prev === 'conflicts' ? null : 'conflicts'))
+                      }
+                      className={[
+                        'inline-flex min-h-[30px] items-center gap-1.5 rounded-full border px-3 text-[12px] transition-colors',
+                        activeToolPanel === 'conflicts'
+                          ? 'border-postmark/55 bg-postmark/10 font-medium text-postmark'
+                          : 'border-hairline bg-surface text-ink-muted hover:text-ink',
+                      ].join(' ')}
+                    >
+                      <GitMerge className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>冲突合并</span>
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={planetBusy}
+                  onClick={() => void handleCollectJourneyToPlanet()}
+                  className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink-muted transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-50"
+                >
+                  <Orbit className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                  <span>{planetBusy ? '收藏中…' : '收进我的星球'}</span>
+                </button>
+
+                <a
+                  href="/passport"
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                    e.preventDefault();
+                    onNavigate('/passport');
+                  }}
+                  className="inline-flex min-h-[30px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink-muted no-underline transition-colors hover:border-hairline-strong hover:text-ink"
+                >
+                  <Stamp className="h-3.5 w-3.5 text-postmark" aria-hidden="true" />
+                  <span>旅行护照</span>
+                </a>
+              </div>
+            </div>
+          )}
+
+          {planetStatus && (
+            <p
+              role="status"
+              className="mb-3 rounded-[14px] border border-accent/35 bg-surface px-4 py-2 text-[12.5px] text-accent"
+            >
+              {planetStatus}
+            </p>
+          )}
+
+          {/* Field Shoot Plans + Opt-in Offline Cache Drawer */}
+          {activeToolPanel === 'planner' && activeJourney && isRealJourney && user && (
+            <section
+              aria-label="外拍计划卡与离线缓存"
+              className="mb-4 rounded-[22px] border border-hairline bg-surface/95 p-4 sm:p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
+                <div className="flex items-center gap-2">
+                  <CalendarClock className="h-4 w-4 text-accent" aria-hidden="true" />
+                  <h2 className="m-0 text-[15px] font-medium text-ink">
+                    外拍计划卡 · {activeJourney.title}
+                  </h2>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(buildActiveStopPlannerHref())}
+                    className="rounded-full bg-cta-bg px-3 py-1 text-[12px] font-medium text-cta-text"
+                  >
+                    新建外拍计划
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveToolPanel(null)}
+                    aria-label="关闭外拍计划卡"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-hairline bg-paper text-ink-muted hover:text-ink"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <p className="mt-2.5 mb-0 text-[12px] text-ink-muted">
+                私有机位默认绝不自动缓存到本机，仅在你手动勾选「缓存离线」后写入当前账号隔离分区，登出时自动清除。
+              </p>
+              {plansNotice && (
+                <p role="status" className="mt-2 mb-0 text-[12.5px] text-accent">
+                  {plansNotice}
+                </p>
+              )}
+              {plansLoading ? (
+                <p className="mt-3 mb-0 text-[13px] text-ink-muted">正在加载外拍计划……</p>
+              ) : (
+                (() => {
+                  const offlineMap = new Map(offlinePlans.map((p) => [p.id, p]));
+                  const mergedPlans: ShootPlanRecord[] = [
+                    ...journeyPlans,
+                    ...offlinePlans.filter((op) => !journeyPlans.some((jp) => jp.id === op.id)),
+                  ];
+                  if (mergedPlans.length === 0) {
+                    return (
+                      <p className="mt-3 mb-0 rounded-[14px] border border-hairline bg-paper/65 px-4 py-4 text-center text-[13px] text-ink-muted">
+                        此旅程尚无关联的外拍计划卡，点击「新建外拍计划」即可携带当前站点经纬度前往罗盘推演。
+                      </p>
+                    );
+                  }
+                  return (
+                    <ul className="m-0 mt-3 list-none space-y-2 p-0">
+                      {mergedPlans.map((plan) => {
+                        const isCached = offlineMap.has(plan.id);
+                        return (
+                          <li
+                            key={plan.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[13.5px] font-medium text-ink">
+                                  {plan.title}
+                                </span>
+                                <span className="tabular-nums-mono text-[11.5px] text-postmark">
+                                  {plan.planDate}
+                                </span>
+                                {isCached && (
+                                  <span className="inline-flex items-center gap-1 rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 text-[10.5px] text-accent">
+                                    <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                                    <span>已缓存离线</span>
+                                  </span>
+                                )}
+                              </div>
+                              <div className="tabular-nums-mono mt-0.5 text-[11.5px] text-ink-muted">
+                                {plan.placeName || '未命名机位'} · {plan.config.focalLengthMm}mm f/
+                                {plan.config.aperture} · 目标 {plan.config.target}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleOfflinePlan(plan, isCached)}
+                                className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink-muted hover:text-ink"
+                              >
+                                <CloudOff className="h-3 w-3" aria-hidden="true" />
+                                <span>{isCached ? '移除离线缓存' : '缓存到本地离线'}</span>
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  );
+                })()
+              )}
+            </section>
+          )}
+
+          {/* Collaborator Invite / Revoke Drawer */}
+          {activeToolPanel === 'members' && activeJourney && isRealJourney && (user || isAdmin) && (
+            <section
+              aria-label="旅程协作者管理"
+              className="mb-4 rounded-[22px] border border-hairline bg-surface/95 p-4 sm:p-5"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-hairline pb-3">
+                <div className="flex items-center gap-2">
+                  <Users className="h-4 w-4 text-accent" aria-hidden="true" />
+                  <h2 className="m-0 text-[15px] font-medium text-ink">
+                    旅程协作者 · {activeJourney.title}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveToolPanel(null)}
+                  aria-label="关闭协作者管理"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-hairline bg-paper text-ink-muted hover:text-ink"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => void handleInviteCollaborator(e)}
+                className="mt-3 flex flex-wrap items-end gap-2"
+              >
+                <label className="min-w-[180px] flex-1 text-[12px] text-ink-muted">
+                  邀请用户名（好友关系不会自动授权，需按旅程显式邀请）
+                  <input
+                    type="text"
+                    value={inviteUsername}
+                    onChange={(e) => setInviteUsername(e.target.value)}
+                    placeholder="输入成员用户名"
+                    className="mt-1 block w-full rounded-[10px] border border-hairline bg-paper px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
+                  />
+                </label>
+                <label className="text-[12px] text-ink-muted">
+                  角色
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as ResourceMemberRole)}
+                    className="mt-1 block rounded-[10px] border border-hairline bg-paper px-3 py-1.5 text-[13px] text-ink outline-none focus:border-accent"
+                  >
+                    <option value="collaborator">协作者（可补站点与账本）</option>
+                    <option value="viewer">仅查看（私密旅程可读）</option>
+                  </select>
+                </label>
+                <button
+                  type="submit"
+                  disabled={inviteBusy}
+                  className="inline-flex min-h-[34px] items-center gap-1 rounded-full bg-cta-bg px-4 text-[12.5px] font-medium text-cta-text disabled:opacity-50"
+                >
+                  <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{inviteBusy ? '邀请中…' : '邀请加入'}</span>
+                </button>
+              </form>
+
+              {membersError && (
+                <p role="alert" className="mt-2.5 mb-0 text-[12.5px] text-postmark">
+                  {membersError}
+                </p>
+              )}
+
+              <div className="mt-3">
+                {membersLoading ? (
+                  <p className="m-0 text-[12.5px] text-ink-muted">正在加载协作者列表……</p>
+                ) : members.length === 0 ? (
+                  <p className="m-0 text-[12.5px] text-ink-muted">
+                    当前暂无受邀协作者。撤权后成员将立即失去该旅程的读写与预览权限。
+                  </p>
+                ) : (
+                  <ul className="m-0 list-none space-y-2 p-0">
+                    {members.map((m) => (
+                      <li
+                        key={m.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-hairline bg-paper px-3.5 py-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="text-[13px] font-medium text-ink">{m.displayName}</span>
+                          <span className="tabular-nums-mono ml-2 text-[11.5px] text-ink-muted">
+                            @{m.username}
+                          </span>
+                          <span className="ml-2 rounded-full border border-hairline bg-surface px-2 py-0.5 text-[10.5px] text-ink-muted">
+                            {m.role === 'collaborator' ? '协作者' : '只读成员'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={revokingUserId === m.userId}
+                          onClick={() => void handleRevokeCollaborator(m.userId)}
+                          className="rounded-full border border-hairline bg-surface px-3 py-1 text-[11.5px] text-ink-muted transition-colors hover:border-postmark/45 hover:text-postmark disabled:opacity-50"
+                        >
+                          {revokingUserId === m.userId ? '撤销中…' : '撤销权限'}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* Shared Trip AA & Personal Expense Ledger */}
+          {activeToolPanel === 'ledger' && activeJourney && isRealJourney && (user || isAdmin) && (
+            <TripExpenseLedger
+              journeyId={activeJourney.id}
+              journeyTitle={activeJourney.title}
+              currentUserId={user?.id ?? null}
+              isAdmin={isAdmin}
+              onConflictCreated={() => setActiveToolPanel('conflicts')}
+              onClose={() => setActiveToolPanel(null)}
+            />
+          )}
+
+          {/* Dual-Version Conflict Resolver */}
+          {activeToolPanel === 'conflicts' && activeJourney && isRealJourney && (user || isAdmin) && (
+            <TripConflictResolver
+              journeyId={activeJourney.id}
+              currentUserId={user?.id ?? (isAdmin ? 'admin' : null)}
+              onResolved={() => {
+                invalidateLibraryAndAuthzCaches();
+                void loadLibrary();
+              }}
+              onClose={() => setActiveToolPanel(null)}
+            />
+          )}
+
           {/* Desktop Timeline Playback Scrubber (Top / Main Workspace Control) */}
           {!isMobile && (
             <AtlasTimelineBar
@@ -1573,6 +2205,20 @@ export function AtlasPage() {
             </section>
           )}
         </>
+      )}
+
+      {/* Revisit Before/After Comparison Drawer */}
+      {activeJourney && isRealJourney && (
+        <RevisitCompareDrawer
+          open={revisitDrawerOpen}
+          onClose={() => setRevisitDrawerOpen(false)}
+          journeyId={activeJourney.id}
+          stopId={activeStop?.id}
+          stopName={activeStop?.name || activeJourney.title}
+          availableMedia={activeJourneyMedia}
+          canEdit={Boolean(user || isAdmin)}
+          shareToken={shareToken}
+        />
       )}
 
       {/* Darkroom Full-Frame Photo Viewer with Observatory + PhotoGrade + Gallery Handoff */}
