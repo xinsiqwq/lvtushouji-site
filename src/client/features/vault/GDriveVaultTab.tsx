@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronRight,
   Cloud,
@@ -77,6 +78,38 @@ function getSessionRequestId(passcodeValue: string): string {
   }
 }
 
+function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard
+      .writeText(text)
+      .then(() => true)
+      .catch(() => fallbackExecCopy(text));
+  }
+  return Promise.resolve(fallbackExecCopy(text));
+}
+
+function fallbackExecCopy(text: string): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const [code, setCode] = useState(initialCode);
   const [prefilled, setPrefilled] = useState(Boolean(initialCode));
@@ -92,16 +125,39 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
   const [batchDownloading, setBatchDownloading] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedPageUrl, setCopiedPageUrl] = useState(false);
+
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isIosDevice =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (typeof navigator !== 'undefined' &&
+      navigator.platform === 'MacIntel' &&
+      navigator.maxTouchPoints > 1);
+  const isIosInAppBrowser =
+    isIosDevice && /MicroMessenger|QQ\/|MQQBrowser|Weibo|DingTalk|ByteLocale/i.test(ua);
+
+  const handleCopyPageForSafari = async () => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', 'gdrive');
+    const cleaned = code.trim().replace(/[\s-]+/g, '');
+    if (PASSCODE_RE.test(cleaned)) {
+      url.searchParams.set('g', cleaned);
+    }
+    const ok = await copyTextWithFallback(url.toString());
+    if (ok) {
+      setCopiedPageUrl(true);
+      window.setTimeout(() => setCopiedPageUrl(false), 2500);
+    }
+  };
 
   const handleCopyLink = async (id: string, relativePath: string) => {
-    if (typeof window === 'undefined' || !navigator.clipboard) return;
-    try {
-      const fullUrl = new URL(relativePath, window.location.origin).toString();
-      await navigator.clipboard.writeText(fullUrl);
+    if (typeof window === 'undefined') return;
+    const fullUrl = new URL(relativePath, window.location.origin).toString();
+    const ok = await copyTextWithFallback(fullUrl);
+    if (ok) {
       setCopiedId(id);
       window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
-    } catch {
-      /* ignore */
     }
   };
 
@@ -262,6 +318,39 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
 
   return (
     <div className="mx-auto max-w-[680px]">
+      {isIosInAppBrowser && (
+        <div
+          role="note"
+          className="mt-5 rounded-[18px] border border-postmark/45 bg-surface/95 p-4 text-[13px] shadow-md"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4.5 w-4.5 shrink-0 text-postmark" aria-hidden="true" />
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="font-medium text-ink">
+                检测到你正在用苹果手机 QQ / 微信内置浏览器打开
+              </div>
+              <p className="m-0 leading-relaxed text-ink-muted">
+                苹果系统禁止内置页面直接保存大视频，点下载容易黑屏转圈。请点右上角{' '}
+                <strong className="text-ink">···</strong> → 选择{' '}
+                <strong className="text-ink">在默认浏览器 / Safari 中打开</strong>，或点下方按钮复制链接粘贴到 Safari 即可正常下载保存。
+              </p>
+              <button
+                type="button"
+                onClick={() => void handleCopyPageForSafari()}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12.5px] font-medium text-cta-text hover:opacity-90"
+              >
+                {copiedPageUrl ? (
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{copiedPageUrl ? '已复制提取链接，请打开 Safari 粘贴' : '复制本页链接（去 Safari 打开）'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <form
         onSubmit={handleSubmit}
         className="mt-7 flex items-center gap-2 rounded-full border border-hairline-strong bg-surface/90 p-1.5 pl-5 shadow-lg backdrop-blur-md transition-colors focus-within:border-accent"
@@ -418,7 +507,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   ))}
                 </nav>
 
-                {downloadableFiles.length > 1 && (
+                {downloadableFiles.length > 1 && !isIosDevice && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
@@ -463,7 +552,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                       className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2">
-                        {item.kind === 'file' && downloadableFiles.length > 1 && (
+                        {item.kind === 'file' && downloadableFiles.length > 1 && !isIosDevice && (
                           <input
                             type="checkbox"
                             checked={selectedFileIds.includes(item.id)}
@@ -562,12 +651,14 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   </button>
                 </div>
               )}
-
-              <p className="mt-3 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
-                苹果 iPhone / iPad 提示：建议在 Safari 中打开下载（微信或 QQ 内置浏览器可能拦截大文件保存）；大视频请等待 100% 下载完成后再打开播放，若遇到网络抖动可点击「直链」复制到支持断点续传的下载器或播放器（如 VLC / Infuse）。
-              </p>
             </div>
           )}
+
+          <p className="mt-4 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
+            {isIosDevice
+              ? '苹果 Safari 提示：请逐个点击「下载」并确认保存，等待右下角蓝色下载箭头走完后，在系统「文件 → 下载项」中即可直接播放或点击「存储视频」存入相册。'
+              : '苹果 iPhone / iPad 提示：请务必在 Safari 中打开下载（QQ / 微信内置浏览器会拦截大视频保存）；大文件请等待 100% 下载完成后播放，弱网环境可复制「直链」到支持断点续传的工具下载。'}
+          </p>
         </section>
       )}
     </div>

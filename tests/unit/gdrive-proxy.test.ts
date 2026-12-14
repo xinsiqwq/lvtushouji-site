@@ -31,6 +31,7 @@ const ROOT_FOLDER_ID = '1RootSharedFolderId_123456';
 const SUB_FOLDER_ID = '1SubSharedFolderId_123456';
 const FILE_IN_SUB_ID = '1AllowedBinaryFile_123456';
 const DOC_IN_ROOT_ID = '1AllowedGoogleDoc__123456';
+const VIDEO_IN_SUB_ID = '1AllowedMp4Video___123456';
 const SECRET_OUTSIDE_ID = '1PrivateSecretFile_123456';
 const TRASHED_FILE_ID = '1TrashedDriveFile__123456';
 const SA_EMAIL = 'siteshare-bot@demo-project.iam.gserviceaccount.com';
@@ -138,6 +139,15 @@ function installMockGoogleDrive(options?: { simulateQuotaExceeded?: boolean }) {
       mimeType: 'application/zip',
       size: String(BINARY_CONTENT.byteLength),
       modifiedTime: '2026-12-10T10:00:00.000Z',
+      parents: [SUB_FOLDER_ID],
+      trashed: false,
+    },
+    [VIDEO_IN_SUB_ID]: {
+      id: VIDEO_IN_SUB_ID,
+      name: '朝朝办公室无雾.mp4',
+      mimeType: 'video/mp4',
+      size: String(BINARY_CONTENT.byteLength),
+      modifiedTime: '2026-12-10T11:00:00.000Z',
       parents: [SUB_FOLDER_ID],
       trashed: false,
     },
@@ -505,7 +515,22 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     const subList = (await (
       await client.fetch(`${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/list`)
     ).json()) as GDriveBrowseResponse;
-    expect(subList.items.map((i) => i.id)).toEqual([FILE_IN_SUB_ID]);
+    expect(subList.items.map((i) => i.id).sort()).toEqual([FILE_IN_SUB_ID, VIDEO_IN_SUB_ID].sort());
+
+    // Video downloads must return application/octet-stream with ASCII fallback + RFC 5987 UTF-8 filename
+    // so iOS Safari / WKWebView downloads the file cleanly instead of hijacking into a black inline player.
+    const videoRes = await client.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${folderSlip.ticketId}/download?fileId=${VIDEO_IN_SUB_ID}`,
+      { headers: { range: 'bytes=0-4' } },
+    );
+    expect(videoRes.status).toBe(206);
+    expect(videoRes.headers.get('content-type')).toBe('application/octet-stream');
+    expect(videoRes.headers.get('content-disposition')).toBe(
+      `attachment; filename="download.mp4"; filename*=UTF-8''${encodeURIComponent('朝朝办公室无雾.mp4')}`,
+    );
+    expect(videoRes.headers.get('content-security-policy')).toContain('sandbox allow-downloads');
+    expect(videoRes.headers.get('accept-ranges')).toBe('bytes');
+    expect(await videoRes.text()).toBe('HELLO');
 
     // Escape attempt upward to ROOT_FOLDER_ID or DOC_IN_ROOT_ID (parent is root, not sub) -> 403!
     expect(

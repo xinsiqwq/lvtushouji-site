@@ -798,8 +798,18 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
     (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
   );
 
+  // Force application/octet-stream for media files so iOS Safari / WKWebView never hijacks
+  // video/audio downloads into a black inline player (especially when MP4 moov atom is at EOF).
+  const isWorkspaceExport = isGoogleWorkspaceDoc(fileMeta.mimeType);
+  const lowerContentType = streamed.contentType.toLowerCase();
+  const responseContentType =
+    !isWorkspaceExport &&
+    (lowerContentType.startsWith('video/') || lowerContentType.startsWith('audio/'))
+      ? 'application/octet-stream'
+      : streamed.contentType;
+
   const headers = new Headers({
-    'Content-Type': streamed.contentType,
+    'Content-Type': responseContentType,
     'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': "sandbox allow-downloads; default-src 'none'",
