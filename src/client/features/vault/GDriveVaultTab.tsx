@@ -242,11 +242,15 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
       navigator.platform === 'MacIntel' &&
       navigator.maxTouchPoints > 1);
   const isWeChat = /MicroMessenger/i.test(ua);
+  const isQqApp = /QQ\/|V1_AND_SQ_|V1_IPH_SQ_/i.test(ua);
   const isInAppDownloadBlocked =
-    isWeChat || (isIosDevice && /QQ\/|MQQBrowser|Weibo|DingTalk|ByteLocale/i.test(ua));
+    isWeChat ||
+    isQqApp ||
+    /Weibo|DingTalk|ByteLocale|Aweme|Douyin/i.test(ua) ||
+    (isIosDevice && /MQQBrowser/i.test(ua));
   const inAppName = isWeChat
     ? '微信内置浏览器'
-    : /QQ\//i.test(ua)
+    : isQqApp
       ? 'QQ 内置浏览器'
       : /Weibo/i.test(ua)
         ? '微博内置浏览器'
@@ -542,22 +546,40 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 <strong className="text-ink">···</strong> → 选择{' '}
                 <strong className="text-ink">在 {externalBrowserName} 中打开</strong>，或一键复制链接前往粘贴。
               </p>
-              <button
-                type="button"
-                onClick={() => void handleCopyPageForSafari()}
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12.5px] font-medium text-cta-text hover:opacity-90"
-              >
-                {copiedPageUrl ? (
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>
-                  {copiedPageUrl
-                    ? `已复制提取链接，请打开 ${externalBrowserName} 粘贴`
-                    : `复制本页链接（去 ${externalBrowserName} 打开）`}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPageForSafari()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12.5px] font-medium text-cta-text hover:opacity-90"
+                >
+                  {copiedPageUrl ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {copiedPageUrl
+                      ? `已复制提取链接，请打开 ${externalBrowserName} 粘贴`
+                      : `复制本页链接（去 ${externalBrowserName} 打开）`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDownloadGuide({
+                      id: 'page',
+                      name: slip?.name || '当前分享页面',
+                      sizeBytes: slip?.sizeBytes || 0,
+                      downloadUrl: '',
+                      previewKind: null,
+                      inlineUrl: null,
+                    })
+                  }
+                  className="inline-flex min-h-[36px] items-center rounded-full border border-hairline bg-paper px-3.5 text-[12px] text-ink hover:border-accent"
+                >
+                  切浏览器图示指引
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -808,39 +830,41 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   {(listing?.items ?? []).map((item) => (
                     <li
                       key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5"
+                      className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-3"
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <div className="flex w-full min-w-0 items-start gap-2.5 sm:w-auto sm:flex-1 sm:items-center">
                         {item.kind === 'file' &&
                           downloadableFiles.length > 1 &&
                           !isIosDevice &&
                           !isInAppDownloadBlocked && (
-                          <input
-                            type="checkbox"
-                            checked={selectedFileIds.includes(item.id)}
-                            onChange={() => toggleSelectFile(item.id)}
-                            aria-label={`勾选下载 ${item.name}`}
-                            className="h-4 w-4 shrink-0 cursor-pointer accent-accent"
-                          />
-                        )}
+                            <input
+                              type="checkbox"
+                              checked={selectedFileIds.includes(item.id)}
+                              onChange={() => toggleSelectFile(item.id)}
+                              aria-label={`勾选下载 ${item.name}`}
+                              className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-accent sm:mt-0"
+                            />
+                          )}
                         {item.kind === 'folder' ? (
-                          <Folder className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
+                          <Folder className="mt-0.5 h-4 w-4 shrink-0 text-accent sm:mt-0" aria-hidden="true" />
                         ) : (
-                          <FileText className="h-4 w-4 shrink-0 text-ink-muted" aria-hidden="true" />
+                          <FileText className="mt-0.5 h-4 w-4 shrink-0 text-ink-muted sm:mt-0" aria-hidden="true" />
                         )}
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           {item.kind === 'folder' ? (
                             <button
                               type="button"
                               onClick={() => handleEnterFolder(item)}
-                              className="truncate text-left text-[13.5px] font-medium text-ink hover:text-accent hover:underline"
+                              className="block max-w-full break-all text-left text-[13.5px] font-medium leading-snug text-ink hover:text-accent hover:underline sm:truncate"
                             >
                               {item.name}
                             </button>
                           ) : (
-                            <div className="truncate text-[13.5px] text-ink">{item.name}</div>
+                            <div className="break-all text-[13.5px] font-medium leading-snug text-ink sm:truncate">
+                              {item.name}
+                            </div>
                           )}
-                          <div className="tabular-nums-mono text-[11px] text-ink-muted">
+                          <div className="tabular-nums-mono mt-0.5 text-[11.5px] text-ink-muted">
                             {item.kind === 'folder'
                               ? '子目录'
                               : item.isGoogleWorkspaceDoc
@@ -851,7 +875,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                       </div>
 
                       {item.kind === 'file' && (
-                        <div className="flex shrink-0 flex-wrap gap-1.5">
+                        <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
                           {item.isGoogleWorkspaceDoc ? (
                             item.exportFormats.map((fmt) => (
                               <a
@@ -1154,13 +1178,16 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 </button>
               </div>
 
-              <p className="mt-2 mb-0 truncate text-[12px] text-ink-muted">
-                目标文件：{downloadGuide.name}（{formatBytes(downloadGuide.sizeBytes)}）
-              </p>
+              {downloadGuide.downloadUrl && (
+                <p className="mt-2 mb-0 break-all text-[12px] text-ink-muted">
+                  目标文件：{downloadGuide.name}
+                  {downloadGuide.sizeBytes > 0 ? `（${formatBytes(downloadGuide.sizeBytes)}）` : ''}
+                </p>
+              )}
 
               <ol className="mt-3.5 mb-0 space-y-2 rounded-[14px] bg-paper p-3.5 pl-7 text-[13px] leading-relaxed text-ink">
                 <li>
-                  点击右上角 <strong>···</strong>（部分版本在底部工具栏）
+                  点击右上角 <strong>···</strong>（部分版本在底部菜单栏）
                 </li>
                 <li>
                   选择 <strong>「在 {externalBrowserName} 中打开」</strong>
@@ -1217,33 +1244,35 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   </button>
                 )}
 
-                <div className="flex items-center justify-between gap-2 pt-1 text-[12px]">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopyLink(`guide-${downloadGuide.id}`, downloadGuide.downloadUrl)
-                    }
-                    className="inline-flex items-center gap-1 text-ink-muted hover:text-ink"
-                  >
-                    {copiedId === `guide-${downloadGuide.id}` ? (
-                      <Check className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    <span>
-                      {copiedId === `guide-${downloadGuide.id}` ? '已复制该文件直链' : '复制该文件直链'}
-                    </span>
-                  </button>
+                {downloadGuide.downloadUrl && (
+                  <div className="flex items-center justify-between gap-2 pt-1 text-[12px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyLink(`guide-${downloadGuide.id}`, downloadGuide.downloadUrl)
+                      }
+                      className="inline-flex items-center gap-1 text-ink-muted hover:text-ink"
+                    >
+                      {copiedId === `guide-${downloadGuide.id}` ? (
+                        <Check className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {copiedId === `guide-${downloadGuide.id}` ? '已复制该文件直链' : '复制该文件直链'}
+                      </span>
+                    </button>
 
-                  <a
-                    href={downloadGuide.downloadUrl}
-                    download={downloadGuide.name}
-                    onClick={() => guideDialogRef.current?.close()}
-                    className="text-ink-muted underline underline-offset-2 hover:text-ink"
-                  >
-                    仍尝试直接下载
-                  </a>
-                </div>
+                    <a
+                      href={downloadGuide.downloadUrl}
+                      download={downloadGuide.name}
+                      onClick={() => guideDialogRef.current?.close()}
+                      className="text-ink-muted underline underline-offset-2 hover:text-ink"
+                    >
+                      仍尝试直接下载
+                    </a>
+                  </div>
+                )}
               </div>
             </div>
           </div>

@@ -121,8 +121,10 @@ export function parseDevice(request: Request): DeviceInfo {
       ? '夸克'
       : /UCBrowser/i.test(ua)
         ? 'UC 浏览器'
-        : /MQQBrowser|QQ\//i.test(ua)
-          ? 'QQ 浏览器'
+        : /QQ\/|V1_AND_SQ_|V1_IPH_SQ_/i.test(ua)
+          ? 'QQ 内置'
+          : /MQQBrowser/i.test(ua)
+            ? 'QQ 浏览器'
           : /Edg\//i.test(ua)
             ? 'Edge'
             : /Firefox\//i.test(ua)
