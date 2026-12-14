@@ -174,13 +174,13 @@ export default function GDriveAdminPanel({ onStatus, onError }: Props) {
     try {
       const res = await apiJson<GDriveShareCreateResponse>('/api/gdrive/admin/shares', {
         method: 'POST',
-        body: JSON.stringify({
+        json: {
           driveFileId: selectedTarget.id,
           passcode: customPasscode.trim() || undefined,
           maxDownloads,
           expiresInHours,
           note: note.trim(),
-        }),
+        },
       });
       setLastCreated(res);
       setShares((prev) => [res.share, ...prev]);
