@@ -357,6 +357,15 @@ export type CloudflareChinaProbeResult = {
 export type AccessLogRange = 'today' | '24h' | '7d' | '30d' | 'all';
 export type AccessLogScope = 'all' | 'cn' | 'overseas' | 'errors';
 
+export type CloudflareAccessTrailStep = {
+  at: string;
+  path: string;
+  label: string;
+  method: string;
+  status: number;
+  kind: SecurityEvent['kind'];
+};
+
 export type CloudflareAccessLogItem = {
   id: string;
   at: string;
@@ -371,6 +380,9 @@ export type CloudflareAccessLogItem = {
   referrer: string;
   reasons: string[];
   device: DeviceInfo;
+  deviceModel?: string | null;
+  proxySuspected?: boolean;
+  networkRoute?: string;
   geo: RequestGeoInfo | null;
   clientInfo: ClientInfo | null;
 };
@@ -386,10 +398,14 @@ export type CloudflareAccessVisitorItem = {
   authenticated: boolean;
   blocked: boolean;
   device: DeviceInfo;
+  deviceModel?: string | null;
+  proxySuspected?: boolean;
+  networkRoute?: string;
   geo: RequestGeoInfo | null;
   clientInfo: ClientInfo | null;
   avgRttMs: number | null;
   topPaths: string[];
+  routeTrail?: CloudflareAccessTrailStep[];
 };
 
 export type CloudflareAccessLogsResponse = {

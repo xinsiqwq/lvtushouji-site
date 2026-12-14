@@ -7,6 +7,7 @@ import type {
   ChinaRegionMetric,
   CloudflareAccessLogItem,
   CloudflareAccessLogsResponse,
+  CloudflareAccessTrailStep,
   CloudflareAccessVisitorItem,
   CloudflareAccountAnalytics,
   CloudflareChinaMonitor,
@@ -15,6 +16,7 @@ import type {
   CloudflareTimeRange,
 } from '../../shared/cloudflare-types';
 import type { ClientInfo, RequestGeoInfo, RequestIspGroup, SecurityEvent } from '../../shared/types';
+import { detectIpVersion, enrichIpGeoBatch, mergePreciseGeo } from './ip-geo-enrich';
 import { formatColoLabel, isLongDetourColo, ISP_GROUP_LABELS } from './request-geo';
 
 const DOH_TIMEOUT_MS = 5_000;
@@ -525,6 +527,116 @@ export async function runChinaDnsProbe(opts: {
   };
 }
 
+const CN_TIMEZONES = new Set(['Asia/Shanghai', 'Asia/Chongqing', 'Asia/Harbin', 'Asia/Urumqi']);
+const GREATER_CHINA_CODES = new Set(['CN', 'HK', 'MO', 'TW']);
+
+export function parseDeviceModel(ua: string): string | null {
+  const s = (ua || '').trim();
+  if (!s) return null;
+
+  const iphone = /iPhone;\s*CPU iPhone OS (\d+[_\d]*)/i.exec(s);
+  if (iphone) return `iPhone · iOS ${iphone[1]!.replace(/_/g, '.')}`;
+  if (/\biPhone\b/i.test(s)) return 'iPhone';
+
+  const ipad = /iPad;\s*CPU OS (\d+[_\d]*)/i.exec(s);
+  if (ipad) return `iPad · iPadOS ${ipad[1]!.replace(/_/g, '.')}`;
+  if (/\biPad\b/i.test(s)) return 'iPad';
+
+  const androidBuild = /Android\s+([0-9.]+)\s*;\s*([^;)]+?)\s+Build\//i.exec(s);
+  if (androidBuild) {
+    const model = androidBuild[2]!.replace(/^(?:U|zh-cn|zh-CN|en-US)\s*;\s*/i, '').trim();
+    if (model && !/^K$/i.test(model)) {
+      return `Android ${androidBuild[1]} · ${model}`;
+    }
+    return `Android ${androidBuild[1]}`;
+  }
+  const androidSimple = /Android\s+([0-9.]+)(?:\s*;\s*([^;)]+))?/i.exec(s);
+  if (androidSimple) {
+    const raw = (androidSimple[2] || '').trim();
+    if (raw && !/^(?:wv|K|Mobile|Linux|U|zh-cn|en-us)$/i.test(raw)) {
+      return `Android ${androidSimple[1]} · ${raw}`;
+    }
+    return `Android ${androidSimple[1]}`;
+  }
+
+  const mac = /Mac OS X (\d+[_\d]*)/i.exec(s);
+  if (mac) return `macOS ${mac[1]!.replace(/_/g, '.')}`;
+
+  const win = /Windows NT (\d+\.\d+)/i.exec(s);
+  if (win) return win[1] === '10.0' ? 'Windows 10/11' : `Windows NT ${win[1]}`;
+
+  return null;
+}
+
+function detectProxySuspected(
+  geo: RequestGeoInfo | null,
+  clientInfo: ClientInfo | null,
+  device: SecurityEvent['device'],
+): boolean {
+  if (!geo?.country || GREATER_CHINA_CODES.has(geo.country.toUpperCase())) return false;
+  if (clientInfo?.timezone && CN_TIMEZONES.has(clientInfo.timezone)) return true;
+  if (!clientInfo?.timezone && /^zh-cn\b/i.test(device.language || '')) return true;
+  return false;
+}
+
+function formatCompactLocation(geo: RequestGeoInfo | null): string {
+  if (!geo) return '未知归属';
+  const parts: string[] = [];
+  if (geo.region) parts.push(geo.region);
+  if (geo.city && geo.city !== geo.region) parts.push(geo.city);
+  if (geo.district && geo.district !== geo.city && geo.district !== geo.region) {
+    parts.push(geo.district);
+  }
+  if (parts.length > 0) return parts.join('·');
+  return geo.country === 'CN' ? '中国大陆' : geo.country || '未知归属';
+}
+
+function buildNetworkRoute(ip: string, geo: RequestGeoInfo | null): string {
+  const ipTag = detectIpVersion(ip) === 'ipv6' ? 'IPv6' : 'IPv4';
+  const loc = formatCompactLocation(geo);
+  const isp =
+    geo?.ispDetail ||
+    (geo?.ispGroup && geo.ispGroup !== 'local' ? ISP_GROUP_LABELS[geo.ispGroup] : '') ||
+    geo?.asOrganization ||
+    '';
+  const clientPart = [loc, isp, ipTag].filter(Boolean).join(' · ');
+  const edgePart = geo?.colo ? formatColoLabel(geo.colo) : '边缘节点';
+  const linkBits = [
+    geo?.clientTcpRttMs !== null && geo?.clientTcpRttMs !== undefined
+      ? `${geo.clientTcpRttMs}ms`
+      : '',
+    geo?.httpProtocol || '',
+  ].filter(Boolean);
+  const hop = linkBits.length > 0 ? `──(${linkBits.join(' · ')})──▶` : '──▶';
+  return `客户机 (${clientPart}) ${hop} ${edgePart} ──▶ 本站`;
+}
+
+function formatTrailLabel(displayPath: string, method: string, kind: SecurityEvent['kind']): string {
+  const path = displayPath || '/';
+  if (kind === 'visit') {
+    if (path === '/' || path.startsWith('/?')) return '首页';
+    if (path.startsWith('/vault?tab=gdrive')) return '文件密匣·云盘';
+    if (path.startsWith('/vault')) return '文件密匣';
+    if (path.startsWith('/atlas')) return '旅图';
+    if (path.startsWith('/gallery')) return '影集';
+    if (path.startsWith('/observatory')) return '观星台';
+    if (path.startsWith('/projects')) return '展柜';
+    if (path.startsWith('/toolkit')) return '工具台';
+    if (path.startsWith('/arcade') || path.startsWith('/arena')) return '游乐场';
+    if (path.startsWith('/universe')) return '星历';
+    if (path.startsWith('/admin')) return '整理台';
+    return path;
+  }
+  if (path === '/api/gdrive/redeem') return '提取云盘口令';
+  if (/^\/api\/gdrive\/tickets\/[^/]+\/list/.test(path)) return '浏览云盘目录';
+  if (/^\/api\/gdrive\/tickets\/[^/]+\/download/.test(path)) return '下载/播放云盘文件';
+  if (path === '/api/vault/redeem') return '提取密匣口令';
+  if (/^\/api\/vault\/tickets\/[^/]+\/download/.test(path)) return '下载密匣文件';
+  if (path.startsWith('/api/gdrive/admin')) return '云盘后台操作';
+  if (path.startsWith('/api/admin')) return '整理台接口';
+  return `${method} ${path}`;
+}
+
 export async function queryAccessLogs(
   db: D1Database,
   params: {
@@ -535,6 +647,7 @@ export async function queryAccessLogs(
     q: string;
     limit: number;
     offset: number;
+    refreshGeo?: boolean;
   },
 ): Promise<CloudflareAccessLogsResponse> {
   const nowMs = Date.now();
@@ -558,6 +671,22 @@ export async function queryAccessLogs(
       }>(),
     db.prepare('SELECT type, value FROM security_blocks').all<{ type: string; value: string }>(),
   ]);
+
+  const parsedRows: Array<{ atMs: number; ev: SecurityEvent }> = [];
+  const candidateIps: string[] = [];
+  for (const row of eventsRes.results) {
+    const ev = parseEventRow(row.data);
+    if (!ev) continue;
+    const atMs = Number(row.at) || Date.parse(ev.at) || nowMs;
+    parsedRows.push({ atMs, ev });
+    if (ev.address) candidateIps.push(ev.address);
+  }
+
+  // Enrich visitor IPs via D1 7-day cache + dual-source precision geo (fixes CN egress misattribution).
+  const preciseGeoMap = await enrichIpGeoBatch(db, candidateIps, {
+    maxLiveLookups: params.refreshGeo ? 18 : 10,
+    forceRefresh: Boolean(params.refreshGeo),
+  });
 
   const visitorMetaMap = new Map<
     string,
@@ -605,23 +734,27 @@ export async function queryAccessLogs(
     authenticated: boolean;
     blocked: boolean;
     device: SecurityEvent['device'];
+    deviceModel: string | null;
+    proxySuspected: boolean;
+    networkRoute: string;
     geo: RequestGeoInfo | null;
     clientInfo: ClientInfo | null;
     rtts: number[];
     pathCounts: Map<string, number>;
+    rawSteps: Array<{ atMs: number; step: CloudflareAccessTrailStep }>;
   };
   const visitorAggMap = new Map<string, VisitorAgg>();
 
-  for (const row of eventsRes.results) {
-    const ev = parseEventRow(row.data);
-    if (!ev) continue;
-
+  for (const { atMs, ev } of parsedRows) {
     const meta = visitorMetaMap.get(ev.visitorId);
-    const geo = ev.geo ?? null;
+    const geo = mergePreciseGeo(ev.address, ev.geo ?? null, preciseGeoMap.get(ev.address));
     const displayPath =
       ev.kind === 'visit' && (ev.pagePath || meta?.clientInfo?.chapter)
         ? ev.pagePath || meta?.clientInfo?.chapter || ev.path
         : ev.path;
+    const deviceModel = parseDeviceModel(ev.device.userAgent);
+    const proxySuspected = detectProxySuspected(geo, meta?.clientInfo ?? null, ev.device);
+    const networkRoute = buildNetworkRoute(ev.address, geo);
 
     // Scope filter
     if (params.scope === 'cn' && !geo?.isMainlandChina) continue;
@@ -638,7 +771,7 @@ export async function queryAccessLogs(
       if (ev.device.type !== deviceFilter) continue;
     }
 
-    // Free-text query filter
+    // Free-text query filter (runs AFTER high-precision geo merge so province/city/district searches hit!)
     if (qLower) {
       const hay = [
         ev.address,
@@ -649,13 +782,18 @@ export async function queryAccessLogs(
         String(ev.status),
         ev.device.browser,
         ev.device.os,
+        deviceModel || '',
         ev.device.userAgent,
         ev.referrer,
         geo?.country || '',
         geo?.region || '',
         geo?.city || '',
+        geo?.district || '',
+        geo?.edgeRegion || '',
+        geo?.edgeCity || '',
         geo?.colo || '',
         geo?.asOrganization || '',
+        geo?.ispDetail || '',
         geo?.asn ? `AS${geo.asn}` : '',
         geo?.ispGroup ? ISP_GROUP_LABELS[geo.ispGroup] : '',
       ]
@@ -678,6 +816,9 @@ export async function queryAccessLogs(
       referrer: ev.referrer,
       reasons: ev.reasons,
       device: ev.device,
+      deviceModel,
+      proxySuspected,
+      networkRoute,
       geo,
       clientInfo: meta?.clientInfo ?? null,
     };
@@ -691,7 +832,15 @@ export async function queryAccessLogs(
     if (item.device.type === 'mobile' || item.device.type === 'tablet') mobileRequests += 1;
     else if (item.device.type === 'desktop') desktopRequests += 1;
 
-    const atMs = Number(row.at) || Date.parse(ev.at) || nowMs;
+    const trailStep: CloudflareAccessTrailStep = {
+      at: ev.at,
+      path: displayPath,
+      label: formatTrailLabel(displayPath, ev.method, ev.kind),
+      method: ev.method,
+      status: ev.status,
+      kind: ev.kind,
+    };
+
     const existing = visitorAggMap.get(ev.visitorId);
     if (!existing) {
       const pathCounts = new Map<string, number>();
@@ -708,10 +857,14 @@ export async function queryAccessLogs(
         blocked:
           blockSet.has(`visitor:${ev.visitorId}`) || blockSet.has(`ip:${ev.address}`),
         device: ev.device,
+        deviceModel,
+        proxySuspected,
+        networkRoute,
         geo,
         clientInfo: item.clientInfo,
         rtts: geo?.clientTcpRttMs !== null && geo?.clientTcpRttMs !== undefined ? [geo.clientTcpRttMs] : [],
         pathCounts,
+        rawSteps: [{ atMs, step: trailStep }],
       });
     } else {
       existing.requests += 1;
@@ -720,35 +873,62 @@ export async function queryAccessLogs(
       if (atMs < existing.firstSeenMs) existing.firstSeenMs = atMs;
       if (atMs > existing.lastSeenMs) existing.lastSeenMs = atMs;
       if (!existing.geo && geo) existing.geo = geo;
+      if (!existing.deviceModel && deviceModel) existing.deviceModel = deviceModel;
+      if (proxySuspected) existing.proxySuspected = true;
       if (geo?.clientTcpRttMs !== null && geo?.clientTcpRttMs !== undefined) {
         existing.rtts.push(geo.clientTcpRttMs);
       }
       existing.pathCounts.set(displayPath, (existing.pathCounts.get(displayPath) ?? 0) + 1);
+      if (existing.rawSteps.length < 80) {
+        existing.rawSteps.push({ atMs, step: trailStep });
+      }
     }
   }
 
   const visitors: CloudflareAccessVisitorItem[] = [...visitorAggMap.values()]
     .sort((a, b) => b.lastSeenMs - a.lastSeenMs)
     .slice(0, 120)
-    .map((v) => ({
-      visitorId: v.visitorId,
-      ip: v.ip,
-      ips: [...v.ips],
-      firstSeen: new Date(v.firstSeenMs).toISOString(),
-      lastSeen: new Date(v.lastSeenMs).toISOString(),
-      requests: v.requests,
-      denied: v.denied,
-      authenticated: v.authenticated,
-      blocked: v.blocked,
-      device: v.device,
-      geo: v.geo,
-      clientInfo: v.clientInfo,
-      avgRttMs: avg(v.rtts),
-      topPaths: [...v.pathCounts.entries()]
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 5)
-        .map(([p]) => p),
-    }));
+    .map((v) => {
+      // Chronological route trail (oldest -> newest), collapsing immediate duplicates
+      const ordered = v.rawSteps.slice().sort((a, b) => a.atMs - b.atMs);
+      const compactTrail: CloudflareAccessTrailStep[] = [];
+      for (const entry of ordered) {
+        const prev = compactTrail[compactTrail.length - 1];
+        if (
+          prev &&
+          prev.path === entry.step.path &&
+          prev.method === entry.step.method &&
+          prev.status === entry.step.status
+        ) {
+          prev.at = entry.step.at;
+          continue;
+        }
+        compactTrail.push({ ...entry.step });
+      }
+      return {
+        visitorId: v.visitorId,
+        ip: v.ip,
+        ips: [...v.ips],
+        firstSeen: new Date(v.firstSeenMs).toISOString(),
+        lastSeen: new Date(v.lastSeenMs).toISOString(),
+        requests: v.requests,
+        denied: v.denied,
+        authenticated: v.authenticated,
+        blocked: v.blocked,
+        device: v.device,
+        deviceModel: v.deviceModel,
+        proxySuspected: v.proxySuspected,
+        networkRoute: v.networkRoute,
+        geo: v.geo,
+        clientInfo: v.clientInfo,
+        avgRttMs: avg(v.rtts),
+        topPaths: [...v.pathCounts.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([p]) => p),
+        routeTrail: compactTrail.slice(-16),
+      };
+    });
 
   const pagedItems = matchedItems.slice(params.offset, params.offset + params.limit);
 

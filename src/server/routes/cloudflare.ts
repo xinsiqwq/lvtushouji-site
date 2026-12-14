@@ -1660,6 +1660,8 @@ cloudflareRoutes.get('/access-logs', async (c) => {
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : 50;
   const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.min(5000, Math.floor(offsetRaw)) : 0;
 
+  const refreshGeo = c.req.query('refreshGeo') === '1';
+
   const data = await queryAccessLogs(c.env.DB, {
     range,
     scope,
@@ -1668,6 +1670,7 @@ cloudflareRoutes.get('/access-logs', async (c) => {
     q,
     limit,
     offset,
+    refreshGeo,
   });
   return c.json(data);
 });

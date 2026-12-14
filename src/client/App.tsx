@@ -437,7 +437,14 @@ export default function App() {
     if (typeof window === 'undefined') return;
     if (route.pathname === '/admin') return;
     if (navigator.doNotTrack === '1') return;
-    const safePath = route.pathname || '/';
+    const rawParams = new URLSearchParams(route.search || '');
+    const safeParams = new URLSearchParams();
+    for (const key of ['tab', 'tool', 'scope', 'view', 'mode', 'map']) {
+      const val = rawParams.get(key)?.trim();
+      if (val) safeParams.set(key, val.slice(0, 40));
+    }
+    const qs = safeParams.toString();
+    const safePath = `${route.pathname || '/'}${qs ? `?${qs}` : ''}`;
     if (lastVisitPathRef.current === safePath) return;
     lastVisitPathRef.current = safePath;
 
@@ -469,7 +476,7 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }).catch(() => {});
-  }, [route.pathname]);
+  }, [route.pathname, route.search]);
 
   useEffect(() => {
     const handlePopState = () => {

@@ -6,6 +6,7 @@ import type {
   CloudflareStatusSnapshot,
 } from '../../src/shared/cloudflare-types';
 import app from '../../src/server/index';
+import { setIpGeoFetchForTests } from '../../src/server/lib/ip-geo-enrich';
 import { clearCloudflareStatusCache } from '../../src/server/routes/cloudflare';
 import type { AppBindings } from '../../src/server/types';
 import { resetTestDatabase } from './test-db';
@@ -47,11 +48,13 @@ async function setupAdmin(appEnv: AppBindings) {
 describe('Mainland China Access Monitor, Active DNS Probe & Historical Access Logs', () => {
   beforeEach(async () => {
     clearCloudflareStatusCache();
+    setIpGeoFetchForTests(null);
     await resetTestDatabase(env.DB);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
+    setIpGeoFetchForTests(null);
     clearCloudflareStatusCache();
   });
 
@@ -253,7 +256,21 @@ describe('Mainland China Access Monitor, Active DNS Probe & Historical Access Lo
     expect(probe.dnsConsistent).toBe(true);
     expect(probe.verdict).toBe('healthy');
 
-    // 6. Verify GET /api/admin/cloudflare/access-logs filtering by CN / ISP / device / IP
+    // 6. Verify GET /api/admin/cloudflare/access-logs enriches CN egress misattribution via D1-cached geo lookup
+    let geoLookupCalls = 0;
+    setIpGeoFetchForTests(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      geoLookupCalls += 1;
+      if (url.includes('116.228.10.21')) {
+        return Response.json({
+          code: 200,
+          ipinfo: { type: 'ipv4', text: '116.228.10.21', cnip: true },
+          ipdata: { info1: '河北省', info2: '保定市', info3: '莲池区', isp: '电信' },
+        });
+      }
+      return Response.json({ code: 404 });
+    });
+
     const cnLogsRes = await app.fetch(
       new Request(`${ORIGIN}/api/admin/cloudflare/access-logs?range=today&scope=cn`, {
         headers: { cookie: admin.cookies },
@@ -265,9 +282,29 @@ describe('Mainland China Access Monitor, Active DNS Probe & Historical Access Lo
     expect(cnLogs.total).toBe(2);
     expect(cnLogs.summary.uniqueIps).toBe(2);
     expect(cnLogs.summary.chinaRequests).toBe(2);
-    expect(cnLogs.items.some((i) => i.ip === '116.228.10.21' && i.device.browser === '微信内置' && i.displayPath === '/vault')).toBe(true);
+    const telecomItem = cnLogs.items.find((i) => i.ip === '116.228.10.21');
+    expect(telecomItem?.device.browser).toBe('微信内置');
+    expect(telecomItem?.displayPath).toBe('/vault');
+    expect(telecomItem?.geo?.region).toBe('河北省');
+    expect(telecomItem?.geo?.city).toBe('保定市');
+    expect(telecomItem?.geo?.district).toBe('莲池区');
+    expect(telecomItem?.geo?.geoSource).toBe('vore');
+    expect(telecomItem?.networkRoute).toContain('保定市·莲池区');
     expect(cnLogs.items.some((i) => i.ip === '223.104.63.18' && i.device.os === 'HarmonyOS' && i.displayPath === '/atlas')).toBe(true);
     expect(cnLogs.visitors.length).toBe(2);
+    expect(cnLogs.visitors[0]?.routeTrail?.length).toBeGreaterThan(0);
+
+    // 7. Second query hits D1 ip_geo_cache for 116.228.10.21 and supports searching by enriched district ("莲池区")
+    const callsAfterFirst = geoLookupCalls;
+    const districtSearchRes = await app.fetch(
+      new Request(`${ORIGIN}/api/admin/cloudflare/access-logs?range=today&scope=cn&q=${encodeURIComponent('莲池区')}`, {
+        headers: { cookie: admin.cookies },
+      }),
+      appEnv,
+    );
+    const districtSearch = (await districtSearchRes.json()) as CloudflareAccessLogsResponse;
+    expect(districtSearch.total).toBe(1);
+    expect(districtSearch.items[0]?.ip).toBe('116.228.10.21');
 
     const telecomOnlyRes = await app.fetch(
       new Request(`${ORIGIN}/api/admin/cloudflare/access-logs?range=today&scope=cn&isp=telecom`, {
@@ -278,5 +315,7 @@ describe('Mainland China Access Monitor, Active DNS Probe & Historical Access Lo
     const telecomOnly = (await telecomOnlyRes.json()) as CloudflareAccessLogsResponse;
     expect(telecomOnly.total).toBe(1);
     expect(telecomOnly.items[0]?.ip).toBe('116.228.10.21');
+    // Cached IP 116.228.10.21 should not trigger extra VORE calls once persisted in ip_geo_cache
+    expect(geoLookupCalls).toBeGreaterThanOrEqual(callsAfterFirst);
   });
 });

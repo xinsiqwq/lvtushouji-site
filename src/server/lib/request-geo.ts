@@ -2,7 +2,7 @@ import type { RequestGeoInfo, RequestIspGroup } from '../../shared/types';
 
 const TELECOM_ASNS = new Set([4134, 4809, 4812, 4813, 4816, 23724, 134774, 137693]);
 const UNICOM_ASNS = new Set([4837, 9929, 17621, 17622, 17623, 17816, 134542, 134543]);
-const MOBILE_ASNS = new Set([9808, 24400, 24547, 56040, 56041, 56042, 56044, 56046, 56047, 56048, 134810]);
+const MOBILE_ASNS = new Set([9808, 24400, 24547, 56040, 56041, 56042, 56044, 56045, 56046, 56047, 56048, 134810]);
 const CERNET_ASNS = new Set([4538, 7497, 23910, 23911, 24348, 24350]);
 
 const NEAR_ASIA_COLOS = new Set([
@@ -115,16 +115,28 @@ export function classifyIspGroup(
   if (cc !== 'CN') return 'overseas';
 
   const org = (asOrganization || '').trim();
-  if ((asn !== null && TELECOM_ASNS.has(asn)) || /chinanet|china\s*telecom|chinatelecom|ctnet/i.test(org)) {
+  if (
+    (asn !== null && TELECOM_ASNS.has(asn)) ||
+    /chinanet|china\s*telecom|chinatelecom|ctnet|电信/i.test(org)
+  ) {
     return 'telecom';
   }
-  if ((asn !== null && UNICOM_ASNS.has(asn)) || /unicom|cncgroup|china169/i.test(org)) {
+  if (
+    (asn !== null && UNICOM_ASNS.has(asn)) ||
+    /unicom|cncgroup|china169|联通/i.test(org)
+  ) {
     return 'unicom';
   }
-  if ((asn !== null && MOBILE_ASNS.has(asn)) || /china\s*mobile|cmnet|cmcc|tietong/i.test(org)) {
+  if (
+    (asn !== null && MOBILE_ASNS.has(asn)) ||
+    /china\s*mobile|cmnet|cmcc|tietong|移动|铁通/i.test(org)
+  ) {
     return 'mobile';
   }
-  if ((asn !== null && CERNET_ASNS.has(asn)) || /cernet|cstnet|education/i.test(org)) {
+  if (
+    (asn !== null && CERNET_ASNS.has(asn)) ||
+    /cernet|cstnet|education|教育|科技网/i.test(org)
+  ) {
     return 'cernet';
   }
   return 'other_cn';

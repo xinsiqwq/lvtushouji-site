@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -10,6 +11,8 @@ import {
   Globe,
   Laptop,
   Loader2,
+  MapPin,
+  Network,
   RefreshCw,
   Search,
   Smartphone,
@@ -70,11 +73,30 @@ function formatDateTime(iso: string): string {
 }
 
 function formatGeoLocation(geo: RequestGeoInfo | null): string {
-  if (!geo || !geo.country) return '本地 / 未采集';
-  const parts = [geo.country === 'CN' ? '中国大陆' : geo.country];
-  if (geo.region) parts.push(geo.region);
-  if (geo.city && geo.city !== geo.region) parts.push(geo.city);
+  if (!geo || (!geo.country && !geo.region && !geo.city)) return '本地 / 未采集';
+  const parts: string[] = [];
+  if (geo.country) parts.push(geo.country === 'CN' ? '中国大陆' : geo.country);
+  if (geo.region && !parts.includes(geo.region)) parts.push(geo.region);
+  if (geo.city && !parts.includes(geo.city)) parts.push(geo.city);
+  if (geo.district && !parts.includes(geo.district)) parts.push(geo.district);
   return parts.join(' · ');
+}
+
+function formatEdgeCorrectionNote(geo: RequestGeoInfo | null): string | null {
+  if (!geo || !geo.geoSource || geo.geoSource === 'cloudflare') return null;
+  const orig = [geo.edgeRegion, geo.edgeCity]
+    .filter((x, idx, arr): x is string => Boolean(x) && arr.indexOf(x) === idx)
+    .join(' · ');
+  if (!orig) return null;
+  const cur = [geo.region, geo.city].filter(Boolean).join(' · ');
+  if (orig.toLowerCase() === cur.toLowerCase()) return null;
+  return `已纠偏（CF 原始出口判定：${orig}）`;
+}
+
+function formatGeoSourceLabel(source?: RequestGeoInfo['geoSource']): string {
+  if (source === 'vore') return '高精度国内库 (VORE)';
+  if (source === 'ipwhois') return 'IPWhois 精确库';
+  return 'Cloudflare 边缘库';
 }
 
 function DeviceTypeIcon({ type }: { type: DeviceInfo['type'] }) {
@@ -117,6 +139,7 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
       nextDevice?: string;
       nextQuery?: string;
       nextOffset?: number;
+      refreshGeo?: boolean;
     }) => {
       const targetRange = opts?.nextRange ?? range;
       const targetScope = opts?.nextScope ?? scope;
@@ -137,18 +160,22 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
           offset: String(targetOffset),
         });
         if (targetQuery.trim()) params.set('q', targetQuery.trim());
+        if (opts?.refreshGeo) params.set('refreshGeo', '1');
         const res = await apiJson<CloudflareAccessLogsResponse>(
           `/api/admin/cloudflare/access-logs?${params.toString()}`,
           { cache: 'no-store' },
         );
         setData(res);
+        if (opts?.refreshGeo) {
+          onStatus?.('已使用高精度国内/全球 IP 库重新校准归属地与网络路径');
+        }
       } catch (err) {
         onError?.(err instanceof Error ? err.message : '加载历史访问记录失败');
       } finally {
         setLoading(false);
       }
     },
-    [appliedQuery, device, isp, offset, onError, range, scope],
+    [appliedQuery, device, isp, offset, onError, onStatus, range, scope],
   );
 
   useEffect(() => {
@@ -184,21 +211,27 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
     const headers = [
       '时间',
       'IP',
+      'IP版本',
       '国家/地区',
       '省份',
       '城市',
+      '区/县',
+      '定位来源',
       '运营商分类',
+      '精准运营商',
       'ASN',
-      '运营商组织',
       '边缘节点',
       'TCP延迟(ms)',
       '协议',
+      '网络路径',
       '方法',
       '路径',
       '状态码',
       '类型',
       '浏览器',
       '操作系统',
+      '客户机型号',
+      '疑似代理',
       '设备类型',
       '语言',
       '分辨率',
@@ -210,21 +243,27 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
       [
         item.at,
         item.ip,
+        item.geo?.ipVersion ?? '',
         item.geo?.country ?? '',
         item.geo?.region ?? '',
         item.geo?.city ?? '',
+        item.geo?.district ?? '',
+        formatGeoSourceLabel(item.geo?.geoSource),
         item.geo ? ISP_LABELS[item.geo.ispGroup] : '',
+        item.geo?.ispDetail ?? item.geo?.asOrganization ?? '',
         item.geo?.asn ? `AS${item.geo.asn}` : '',
-        item.geo?.asOrganization ?? '',
         item.geo?.colo ?? '',
         item.geo?.clientTcpRttMs ?? '',
         item.geo?.httpProtocol ?? '',
+        item.networkRoute ?? '',
         item.method,
         item.displayPath,
         item.status,
         KIND_LABELS[item.kind],
         item.device.browser,
         item.device.os,
+        item.deviceModel ?? '',
+        item.proxySuspected ? '是' : '否',
         item.device.type,
         item.device.language,
         item.clientInfo?.screen?.width
@@ -262,13 +301,22 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
           <div>
             <h2 className="m-0 flex items-center gap-2 text-[18px] font-medium text-ink">
               <Users className="h-4.5 w-4.5 text-accent" aria-hidden="true" />
-              <span>历史访问记录（访客 IP · 归属地 · 运营商 · 设备）</span>
+              <span>历史访问记录（客户机精确归属 · 网络链路 · 访问路径）</span>
             </h2>
             <p className="mt-1 mb-0 text-[13px] text-ink-muted">
-              基于 Cloudflare 边缘遥测与站点审计流水记录每次页面访问与接口请求，支持按中国大陆/海外、运营商、设备类型与 IP 检索溯源。
+              自动结合国内高精度 IPv4/IPv6 区县归属地库与 Cloudflare 边缘遥测，纠偏大陆国际出口误判，完整还原客户机网络路径与站内访问轨迹。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void fetchLogs({ refreshGeo: true })}
+              disabled={loading}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-accent/40 bg-accent/10 px-3.5 text-[12.5px] font-medium text-accent transition-colors hover:bg-accent/15 disabled:opacity-45"
+            >
+              <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>校准精确定位</span>
+            </button>
             <button
               type="button"
               onClick={handleExportCsv}
@@ -538,8 +586,8 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                           {KIND_LABELS[item.kind]}
                         </span>
 
-                        {/* IP + copy + filter */}
-                        <div className="flex items-center gap-1">
+                        {/* IP + version badge + copy + filter */}
+                        <div className="flex flex-wrap items-center gap-1">
                           <button
                             type="button"
                             onClick={() => handleFilterByIp(item.ip)}
@@ -548,6 +596,26 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                           >
                             {item.ip}
                           </button>
+                          {item.geo?.ipVersion && (
+                            <span
+                              title={
+                                item.geo.ipVersion === 'ipv6'
+                                  ? 'IPv6 终端直连地址（精确到客户机）'
+                                  : 'IPv4 公网出口地址（可能经过运营商 NAT）'
+                              }
+                              className="rounded bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-muted"
+                            >
+                              {item.geo.ipVersion === 'ipv6' ? 'IPv6 终端' : 'IPv4 出口'}
+                            </span>
+                          )}
+                          {item.proxySuspected && (
+                            <span
+                              title="公网 IP 位于海外，但客户机时区/语言为中国大陆，疑似通过 VPN 或代理出口访问"
+                              className="cf-tone-warn rounded px-1.5 py-0.5 text-[10px] font-medium"
+                            >
+                              疑似代理
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleCopyIp(item.ip)}
@@ -563,14 +631,14 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                         </div>
 
                         {/* Geo & ISP */}
-                        <span className="inline-flex items-center gap-1 text-ink-muted">
+                        <span className="inline-flex flex-wrap items-center gap-1 text-ink-muted">
                           <Globe className="h-3 w-3 shrink-0" aria-hidden="true" />
                           <span className={item.geo?.isMainlandChina ? 'font-medium text-accent' : ''}>
                             {formatGeoLocation(item.geo)}
                           </span>
-                          {item.geo?.ispGroup && item.geo.ispGroup !== 'local' && (
+                          {(item.geo?.ispDetail || (item.geo?.ispGroup && item.geo.ispGroup !== 'local')) && (
                             <span className="rounded bg-surface px-1.5 py-0.5 text-[10.5px]">
-                              {ISP_LABELS[item.geo.ispGroup]}
+                              {item.geo?.ispDetail || ISP_LABELS[item.geo!.ispGroup]}
                             </span>
                           )}
                         </span>
@@ -578,7 +646,7 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                         {/* Edge Colo & RTT */}
                         {item.geo?.colo && (
                           <span className="tabular-nums-mono rounded bg-surface px-1.5 py-0.5 text-[11px] text-ink-muted">
-                            {item.geo.colo}
+                            → {item.geo.colo}
                             {item.geo.clientTcpRttMs !== null ? ` · ${item.geo.clientTcpRttMs}ms` : ''}
                             {item.geo.httpProtocol ? ` · ${item.geo.httpProtocol}` : ''}
                           </span>
@@ -588,7 +656,7 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                         <span className="inline-flex items-center gap-1 text-ink">
                           <DeviceTypeIcon type={item.device.type} />
                           <span>
-                            {item.device.browser} / {item.device.os}
+                            {item.device.browser} · {item.deviceModel || item.device.os}
                           </span>
                         </span>
 
@@ -617,20 +685,36 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                       </div>
 
                       {isOpen && (
-                        <div className="space-y-1.5 border-t border-hairline bg-surface/60 px-4 py-3 text-[12px] text-ink-muted">
+                        <div className="space-y-2 border-t border-hairline bg-surface/60 px-4 py-3 text-[12px] text-ink-muted">
+                          {item.networkRoute && (
+                            <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-hairline bg-paper px-3 py-2 text-[11.5px] text-ink">
+                              <Network className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                              <span className="font-medium">网络路径：</span>
+                              <span className="tabular-nums-mono break-all">{item.networkRoute}</span>
+                            </div>
+                          )}
                           <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
                             <div>
-                              <span className="text-ink">完整路径：</span>
+                              <span className="text-ink">完整请求路径：</span>
                               <span className="tabular-nums-mono break-all">
                                 {item.method} {item.path}
                                 {item.displayPath !== item.path ? ` (页面: ${item.displayPath})` : ''}
                               </span>
                             </div>
                             <div>
+                              <span className="text-ink">精确定位来源：</span>
+                              <span>
+                                {formatGeoSourceLabel(item.geo?.geoSource)}
+                                {formatEdgeCorrectionNote(item.geo)
+                                  ? ` · ${formatEdgeCorrectionNote(item.geo)}`
+                                  : ''}
+                              </span>
+                            </div>
+                            <div>
                               <span className="text-ink">ASN / 运营商：</span>
                               <span className="tabular-nums-mono">
                                 {item.geo?.asn ? `AS${item.geo.asn} ` : ''}
-                                {item.geo?.asOrganization || '—'}
+                                {item.geo?.ispDetail || item.geo?.asOrganization || '—'}
                               </span>
                             </div>
                             <div>
@@ -729,15 +813,28 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                 key={v.visitorId}
                 className="flex flex-col justify-between gap-3 rounded-[16px] border border-hairline bg-paper p-4"
               >
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <span className="tabular-nums-mono text-[14px] font-semibold text-ink">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="tabular-nums-mono break-all text-[13.5px] font-semibold text-ink">
                         {v.ip}
                       </span>
+                      {v.geo?.ipVersion && (
+                        <span className="rounded-full bg-surface px-2 py-0.5 text-[10px] font-medium text-ink-muted">
+                          {v.geo.ipVersion === 'ipv6' ? 'IPv6 终端' : 'IPv4 出口'}
+                        </span>
+                      )}
                       {v.ips.length > 1 && (
-                        <span className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] text-ink-muted">
+                        <span
+                          title={`该客户机关联 IP：${v.ips.join(', ')}`}
+                          className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] text-ink-muted"
+                        >
                           +{v.ips.length - 1} IP
+                        </span>
+                      )}
+                      {v.proxySuspected && (
+                        <span className="cf-tone-warn rounded-full px-2 py-0.5 text-[10px] font-medium">
+                          疑似代理/VPN
                         </span>
                       )}
                       {v.authenticated && (
@@ -756,28 +853,34 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                     </span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 text-[12px] text-ink-muted">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-ink-muted">
                     <span className={v.geo?.isMainlandChina ? 'font-medium text-accent' : ''}>
                       {formatGeoLocation(v.geo)}
                     </span>
-                    {v.geo?.ispGroup && v.geo.ispGroup !== 'local' && (
+                    {(v.geo?.ispDetail || (v.geo?.ispGroup && v.geo.ispGroup !== 'local')) && (
                       <span className="rounded bg-surface px-1.5 py-0.5 text-[11px]">
-                        {ISP_LABELS[v.geo.ispGroup]}
-                        {v.geo.asn ? ` AS${v.geo.asn}` : ''}
+                        {v.geo?.ispDetail || ISP_LABELS[v.geo!.ispGroup]}
+                        {v.geo?.asn ? ` AS${v.geo.asn}` : ''}
                       </span>
                     )}
-                    {v.geo?.colo && (
-                      <span className="tabular-nums-mono rounded bg-surface px-1.5 py-0.5 text-[11px]">
-                        节点 {v.geo.colo}
-                        {v.avgRttMs !== null ? ` · 均延迟 ${v.avgRttMs}ms` : ''}
+                    {formatEdgeCorrectionNote(v.geo) && (
+                      <span className="rounded bg-accent/10 px-1.5 py-0.5 text-[10.5px] text-accent">
+                        {formatEdgeCorrectionNote(v.geo)}
                       </span>
                     )}
                   </div>
 
+                  {v.networkRoute && (
+                    <div className="flex items-start gap-1.5 rounded-[10px] border border-hairline bg-surface/70 px-2.5 py-1.5 text-[11px] text-ink-muted">
+                      <Network className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
+                      <span className="tabular-nums-mono break-all leading-relaxed">{v.networkRoute}</span>
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center gap-2 text-[12px] text-ink">
                     <DeviceTypeIcon type={v.device.type} />
                     <span>
-                      {v.device.browser} · {v.device.os}
+                      {v.device.browser} · {v.deviceModel || v.device.os}
                     </span>
                     {v.clientInfo?.screen?.width ? (
                       <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
@@ -793,7 +896,34 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                     UA: {v.device.userAgent || '—'}
                   </p>
 
-                  {v.topPaths.length > 0 && (
+                  {v.routeTrail && v.routeTrail.length > 0 ? (
+                    <div className="space-y-1 pt-0.5">
+                      <div className="text-[10.5px] font-medium text-ink-muted">
+                        客户机访问路径轨迹（按时间先后）：
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {v.routeTrail.map((step, idx) => (
+                          <span key={`${step.at}-${idx}`} className="inline-flex items-center gap-1">
+                            {idx > 0 && (
+                              <ArrowRight className="h-3 w-3 shrink-0 text-ink-muted/70" aria-hidden="true" />
+                            )}
+                            <span
+                              title={`${formatDateTime(step.at)} · ${step.method} ${step.path} (${step.status})`}
+                              className={`tabular-nums-mono max-w-[180px] truncate rounded px-1.5 py-0.5 text-[10.5px] ${
+                                step.status >= 400
+                                  ? 'cf-tone-warn'
+                                  : step.kind === 'visit'
+                                    ? 'bg-accent/12 text-accent'
+                                    : 'bg-surface text-ink-muted'
+                              }`}
+                            >
+                              {step.label}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : v.topPaths.length > 0 ? (
                     <div className="flex flex-wrap gap-1 pt-0.5">
                       {v.topPaths.map((p) => (
                         <span
@@ -804,20 +934,29 @@ export default function AccessLogsPanel({ initialScope = 'all', onStatus, onErro
                         </span>
                       ))}
                     </div>
-                  )}
+                  ) : null}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2.5 text-[11.5px] text-ink-muted">
                   <span className="tabular-nums-mono">
                     最近访问：{formatDateTime(v.lastSeen)}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => handleFilterByIp(v.ip)}
-                    className="rounded-full border border-hairline bg-surface px-3 py-1 text-[11.5px] text-ink hover:bg-surface-hover"
-                  >
-                    查看该 IP 明细
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleFilterByIp(v.visitorId)}
+                      className="rounded-full border border-hairline bg-surface px-2.5 py-1 text-[11px] text-ink hover:bg-surface-hover"
+                    >
+                      按客户机明细
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleFilterByIp(v.ip)}
+                      className="rounded-full border border-hairline bg-surface px-2.5 py-1 text-[11px] text-ink hover:bg-surface-hover"
+                    >
+                      按 IP 明细
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}

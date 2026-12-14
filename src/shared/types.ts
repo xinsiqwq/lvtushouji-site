@@ -191,14 +191,22 @@ export type RequestGeoInfo = {
   country: string | null;
   region: string | null;
   city: string | null;
+  district?: string | null;
   colo: string | null;
   asn: number | null;
   asOrganization: string | null;
+  ispDetail?: string | null;
   httpProtocol: string | null;
   tlsVersion: string | null;
   clientTcpRttMs: number | null;
   isMainlandChina: boolean;
   ispGroup: RequestIspGroup;
+  geoSource?: 'vore' | 'ipwhois' | 'cloudflare';
+  edgeRegion?: string | null;
+  edgeCity?: string | null;
+  ipVersion?: 'ipv4' | 'ipv6';
+  latitude?: number | null;
+  longitude?: number | null;
 };
 
 export type ClientInfo = {
