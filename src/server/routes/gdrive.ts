@@ -653,6 +653,22 @@ gdriveRoutes.post('/redeem', async (c) => {
     return c.json({ error: '该云盘分享已过期', code: 'share_expired' }, 410);
   }
 
+  let singleFileMeta: GDriveFileMeta | null = null;
+  if (matchedShare.kind === 'file') {
+    const creds = resolveGDriveCredentials(costEnv);
+    if (creds) {
+      try {
+        singleFileMeta = await verifyGDriveFileWithinRoot(
+          creds,
+          matchedShare.drive_file_id,
+          creds.rootFolderIds,
+        );
+      } catch {
+        singleFileMeta = null;
+      }
+    }
+  }
+
   const buildPayload = (
     ticketId: string,
     ticketExpiresAt: string,
@@ -676,6 +692,14 @@ gdriveRoutes.post('/redeem', async (c) => {
       ticketExpiresAt,
       shareExpiresAt: matchedShare!.expires_at,
       ...(bundle ? { isBundle: true, itemCount: bundle.length } : {}),
+      ...(singleFileMeta
+        ? {
+            hasThumbnail: Boolean(singleFileMeta.hasThumbnail),
+            mediaWidth: singleFileMeta.mediaWidth ?? null,
+            mediaHeight: singleFileMeta.mediaHeight ?? null,
+            durationMs: singleFileMeta.durationMs ?? null,
+          }
+        : {}),
     };
   };
 

@@ -747,7 +747,11 @@ export async function queryAccessLogs(
 
   for (const { atMs, ev } of parsedRows) {
     const meta = visitorMetaMap.get(ev.visitorId);
-    const geo = mergePreciseGeo(ev.address, ev.geo ?? null, preciseGeoMap.get(ev.address));
+    const geo = mergePreciseGeo(
+      ev.address,
+      ev.geo ?? null,
+      preciseGeoMap.get((ev.address || '').trim().toLowerCase()),
+    );
     const displayPath =
       ev.kind === 'visit' && (ev.pagePath || meta?.clientInfo?.chapter)
         ? ev.pagePath || meta?.clientInfo?.chapter || ev.path

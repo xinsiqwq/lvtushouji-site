@@ -193,7 +193,7 @@ export async function enrichIpGeoBatch(
   ips: readonly string[],
   opts?: { maxLiveLookups?: number; forceRefresh?: boolean; skipLiveLookup?: boolean },
 ): Promise<Map<string, PreciseIpGeoRecord>> {
-  const uniquePublicIps = [...new Set(ips.map((ip) => ip.trim()).filter(isPublicLookupIp))];
+  const uniquePublicIps = [...new Set(ips.map((ip) => ip.trim().toLowerCase()).filter(isPublicLookupIp))];
   const result = new Map<string, PreciseIpGeoRecord>();
   if (uniquePublicIps.length === 0) return result;
 
