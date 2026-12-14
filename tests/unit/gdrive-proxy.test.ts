@@ -1103,5 +1103,13 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
       { headers: { range: 'bytes=0-9' } },
     );
     expect(afterRevoke.status).toBe(404);
+
+    // Real main Worker (SELF) error responses on download CORS paths must still carry CORS headers
+    const corsErrRes = await SELF.fetch(
+      `${ORIGIN}/api/gdrive/tickets/${slip.ticketId}/download`,
+      { headers: { origin: ORIGIN, range: 'bytes=0-9' } },
+    );
+    expect([404, 503]).toContain(corsErrRes.status);
+    expect(corsErrRes.headers.get('access-control-allow-origin')).toBe(ORIGIN);
   });
 });

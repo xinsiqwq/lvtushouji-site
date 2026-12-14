@@ -680,5 +680,110 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(res.speedBytesPerSec).not.toBeNull();
       expect((res.speedBytesPerSec ?? 0) > 0).toBe(true);
     });
+
+    it('rejects low-ping throttled accel nodes via throughput-first routing and switches to faster accel during peak slowdown', () => {
+      // Off-peak case: dl1 has lower ping (214ms) than primary (471ms) but is throttled to 210 KB/s vs 11.46 MB/s
+      const offPeak = selectBestDownloadRoute({
+        primaryOrigin: 'https://lvtushouji.xyz',
+        primaryProbe: {
+          origin: 'https://lvtushouji.xyz',
+          ok: true,
+          latencyMs: 471,
+          colo: 'SEA',
+          speedBytesPerSec: 11.46 * 1024 * 1024,
+        },
+        accelProbes: [
+          {
+            origin: 'https://dl1.lvtushouji.dpdns.org',
+            ok: true,
+            latencyMs: 214,
+            colo: 'HKG',
+            speedBytesPerSec: 210 * 1024,
+          },
+          {
+            origin: 'https://dl2.lvtushouji.dpdns.org',
+            ok: true,
+            latencyMs: 273,
+            colo: 'LHR',
+            speedBytesPerSec: 6.05 * 1024 * 1024,
+          },
+        ],
+        edgeChunkCacheEnabled: true,
+      });
+      expect(offPeak.isAccelerated).toBe(false);
+      expect(offPeak.activeOrigin).toBe('https://lvtushouji.xyz');
+
+      // Evening peak case: primary slows to 800 KB/s, dl1 still throttled (210 KB/s), dl2 delivers 6.05 MB/s -> picks dl2!
+      const eveningPeak = selectBestDownloadRoute({
+        primaryOrigin: 'https://lvtushouji.xyz',
+        primaryProbe: {
+          origin: 'https://lvtushouji.xyz',
+          ok: true,
+          latencyMs: 520,
+          colo: 'SEA',
+          speedBytesPerSec: 800 * 1024,
+        },
+        accelProbes: [
+          {
+            origin: 'https://dl1.lvtushouji.dpdns.org',
+            ok: true,
+            latencyMs: 214,
+            colo: 'HKG',
+            speedBytesPerSec: 210 * 1024,
+          },
+          {
+            origin: 'https://dl2.lvtushouji.dpdns.org',
+            ok: true,
+            latencyMs: 273,
+            colo: 'LHR',
+            speedBytesPerSec: 6.05 * 1024 * 1024,
+          },
+        ],
+        edgeChunkCacheEnabled: true,
+      });
+      expect(eveningPeak.isAccelerated).toBe(true);
+      expect(eveningPeak.activeOrigin).toBe('https://dl2.lvtushouji.dpdns.org');
+      expect(eveningPeak.colo).toBe('LHR');
+    });
+
+    it('fails over seamlessly to primary mid-download when an accel node stalls or crawls slowly', async () => {
+      const source = makePatternBytes(16_384);
+      const mem = createMemoryDiskWriter(source.byteLength);
+      const seenUrls: string[] = [];
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        seenUrls.push(urlStr);
+        const range = new Headers(init?.headers).get('range') || '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = source.slice(start, end + 1);
+        // Simulate crawling accel node (~50 KB/s -> 4 KiB takes 80ms), fast primary (2ms)
+        if (urlStr.startsWith('https://dl-slow.example.xyz') && end > 0) {
+          await new Promise((r) => setTimeout(r, 85));
+        }
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+        });
+      };
+
+      const res = await runMultiRangeDownloadToWriter({
+        url: 'https://dl-slow.example.xyz/api/gdrive/tickets/t10/download',
+        fallbackUrl: 'https://lvtushouji.xyz/api/gdrive/tickets/t10/download',
+        writer: mem.writer,
+        concurrency: 1,
+        chunkSizeBytes: 4096,
+        slowFailoverWindowMs: 60,
+        slowFailoverBytesPerSec: 200 * 1024,
+        fetchImpl: mockFetch,
+      });
+      expect(res.status).toBe('completed');
+      expect(res.usedFallbackUrl).toBe(true);
+      expect(seenUrls[0]).toContain('dl-slow.example.xyz');
+      expect(seenUrls.some((u) => u.startsWith('https://lvtushouji.xyz/'))).toBe(true);
+      expect(mem.output).toEqual(source);
+    });
   });
 });

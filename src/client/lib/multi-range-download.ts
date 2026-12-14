@@ -448,6 +448,8 @@ export async function runMultiRangeDownloadToWriter(opts: {
   maxTotalBytes?: number;
   maxRetries?: number;
   retryDelaysMs?: readonly number[];
+  slowFailoverBytesPerSec?: number;
+  slowFailoverWindowMs?: number;
   fetchImpl?: typeof fetch;
   onProgress?: (progress: MultiRangeProgress) => void;
 }): Promise<MultiRangeDownloadResult> {
@@ -456,6 +458,15 @@ export async function runMultiRangeDownloadToWriter(opts: {
   const startedAt = Date.now();
   let activeUrl = opts.url;
   let usedFallbackUrl = false;
+
+  const switchToFallbackUrl = (): boolean => {
+    if (!usedFallbackUrl && opts.fallbackUrl && opts.fallbackUrl !== activeUrl) {
+      activeUrl = opts.fallbackUrl;
+      usedFallbackUrl = true;
+      return true;
+    }
+    return false;
+  };
 
   const onExternalAbort = () => internalAbort.abort();
   if (opts.signal) {
@@ -519,9 +530,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
           throw err;
         }
         // If an acceleration origin failed on first probe, seamlessly switch to primary fallbackUrl!
-        if (!usedFallbackUrl && opts.fallbackUrl && opts.fallbackUrl !== activeUrl) {
-          activeUrl = opts.fallbackUrl;
-          usedFallbackUrl = true;
+        if (switchToFallbackUrl()) {
           continue;
         }
         if (probeAttempt >= 2) {
@@ -561,17 +570,20 @@ export async function runMultiRangeDownloadToWriter(opts: {
       return next;
     };
 
-    // 3. Sliding-window speed & throttled progress reporter
+    // 3. Sliding-window speed, throttled progress reporter, and slow-accel auto-failover
     let downloadedBytes = 0;
     let completedChunks = 0;
     let activeWorkers = 0;
     let lastEmitAt = 0;
-    const speedSamples: Array<{ t: number; bytes: number }> = [{ t: startedAt, bytes: 0 }];
+    const transferStartedAt = Date.now();
+    const slowFailoverBytesPerSec = opts.slowFailoverBytesPerSec ?? 350 * 1024;
+    const slowFailoverWindowMs = opts.slowFailoverWindowMs ?? 4_500;
+    const progressThrottleMs = Math.min(180, Math.max(20, slowFailoverWindowMs));
+    const speedSamples: Array<{ t: number; bytes: number }> = [{ t: transferStartedAt, bytes: 0 }];
 
-    const emitProgress = (force = false) => {
-      if (!opts.onProgress) return;
+    const evaluateSpeedAndProgress = (force = false) => {
       const now = Date.now();
-      if (!force && now - lastEmitAt < 180) return;
+      if (!force && now - lastEmitAt < progressThrottleMs) return;
       lastEmitAt = now;
 
       speedSamples.push({ t: now, bytes: downloadedBytes });
@@ -581,6 +593,21 @@ export async function runMultiRangeDownloadToWriter(opts: {
       const oldest = speedSamples[0]!;
       const dtSec = Math.max(0.2, (now - oldest.t) / 1000);
       const speedBytesPerSec = Math.max(0, (downloadedBytes - oldest.bytes) / dtSec);
+
+      // If an acceleration origin crawls below threshold after warmup, seamlessly switch remaining chunks to primary
+      if (
+        !usedFallbackUrl &&
+        opts.fallbackUrl &&
+        opts.fallbackUrl !== activeUrl &&
+        slowFailoverBytesPerSec > 0 &&
+        downloadedBytes < totalBytes &&
+        now - transferStartedAt >= slowFailoverWindowMs &&
+        speedBytesPerSec < slowFailoverBytesPerSec
+      ) {
+        switchToFallbackUrl();
+      }
+
+      if (!opts.onProgress) return;
       const remaining = Math.max(0, totalBytes - downloadedBytes);
       const etaSeconds = speedBytesPerSec > 1024 ? Math.ceil(remaining / speedBytesPerSec) : null;
 
@@ -595,6 +622,8 @@ export async function runMultiRangeDownloadToWriter(opts: {
         totalChunks: chunks.length,
       });
     };
+
+    const emitProgress = evaluateSpeedAndProgress;
 
     emitProgress(true);
 
@@ -676,7 +705,11 @@ export async function runMultiRangeDownloadToWriter(opts: {
           ) {
             throw err;
           }
-          const delayMs = retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 2000;
+          // Immediately fail over from a failing acceleration origin to primary fallbackUrl on first error
+          const switchedNow = switchToFallbackUrl();
+          const delayMs = switchedNow
+            ? Math.min(150, retryDelays[0] ?? 150)
+            : (retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 2000);
           await sleepAbortable(delayMs, internalAbort.signal);
         }
       }

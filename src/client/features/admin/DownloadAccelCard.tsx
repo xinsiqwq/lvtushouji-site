@@ -226,9 +226,9 @@ export function DownloadAccelCard({ onStatus, onError }: Props) {
                 className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
               />
               <div className="text-[12.5px]">
-                <div className="font-medium text-ink">启用第三方下载加速域名（自动竞速 + 容灾）</div>
+                <div className="font-medium text-ink">启用第三方下载加速域名（吞吐择优 + 慢速自动回切）</div>
                 <div className="mt-0.5 text-[11.5px] text-ink-muted">
-                  开启后访客自动优选最低延迟节点下载；填错或节点失效时自动回退主站。
+                  开启后访客先做轻量化吞吐校验，仅加速节点实测明显快于主站时才切换；若下载中拥堵掉速或报错，自动无感切回主站。
                 </div>
               </div>
             </label>
@@ -329,22 +329,24 @@ export function DownloadAccelCard({ onStatus, onError }: Props) {
                 {speedResults.map((item) => (
                   <li
                     key={item.origin}
-                    className="tabular-nums-mono flex flex-wrap items-center justify-between gap-2 rounded-[10px] bg-surface px-3 py-1.5"
+                    className="tabular-nums-mono flex flex-col gap-1 rounded-[10px] bg-surface px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2"
                   >
-                    <span className="truncate text-ink">
+                    <span className="min-w-0 truncate text-ink">
                       {item.origin}
                       {item.origin === currentOrigin ? '（主站）' : ''}
                     </span>
                     {item.ok ? (
-                      <span className="inline-flex items-center gap-2 text-accent">
-                        <strong className="font-semibold">{formatSpeed(item.speedBytesPerSec)}</strong>
-                        <span className="text-ink-muted">
+                      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-accent sm:justify-end">
+                        <strong className="shrink-0 whitespace-nowrap font-semibold">
+                          {formatSpeed(item.speedBytesPerSec)}
+                        </strong>
+                        <span className="whitespace-nowrap text-[11.5px] text-ink-muted">
                           首包 {item.ttfbMs} ms · 耗 {(item.bytesTransferred / (1024 * 1024)).toFixed(1)} MB
                           {item.colo ? ` · ${item.colo}` : ''}
                         </span>
                       </span>
                     ) : (
-                      <span className="text-postmark">{item.error || '不可达'}</span>
+                      <span className="shrink-0 text-postmark">{item.error || '不可达'}</span>
                     )}
                   </li>
                 ))}

@@ -44,7 +44,7 @@ export { ArenaRoomDO } from './arena/ArenaRoomDO';
 
 const ACCEL_PING_WINDOW_MS = 60_000;
 const ACCEL_PING_MAX_PER_MIN = 60;
-const ACCEL_SPEED_MAX_PER_MIN = 36;
+const ACCEL_SPEED_MAX_PER_MIN = 48;
 const ACCEL_SPEED_MIN_BYTES = 64 * 1024;
 const ACCEL_SPEED_DEFAULT_BYTES = 4 * 1024 * 1024; // 4 MiB per stream
 const ACCEL_SPEED_MAX_BYTES = 8 * 1024 * 1024; // Hard 8 MiB ceiling per request
@@ -436,7 +436,29 @@ app.onError(async (error, c) => {
       response = Response.json({ error: '云端服务额度或存储暂不可用，请稍后重试' }, { status: 503 });
     }
   }
-  return applySecurityHeaders(response, c.req.raw, costEnv ?? c.env);
+  let activeAccelOrigins: readonly string[] = [];
+  let corsAllowedOrigin: string | null = null;
+  if (isDownloadAccelCorsPath(path)) {
+    const accelCfg = await getDownloadAccelConfig((costEnv ?? c.env).DB, costEnv ?? c.env).catch(
+      () => null,
+    );
+    if (accelCfg) {
+      activeAccelOrigins = accelCfg.enabled ? accelCfg.origins : [];
+      corsAllowedOrigin = isTrustedDownloadCorsOrigin(
+        c.req.header('origin'),
+        c.req.url,
+        costEnv ?? c.env,
+        accelCfg.origins,
+      );
+    }
+  }
+  return applySecurityHeaders(
+    response,
+    c.req.raw,
+    costEnv ?? c.env,
+    activeAccelOrigins,
+    corsAllowedOrigin,
+  );
 });
 
 export default app;

@@ -288,7 +288,7 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
           }`}
         >
           {usePopoverNav ? (
-            <nav aria-label="主导航" className="relative flex items-center">
+            <nav aria-label="主导航" className="relative flex shrink-0 items-center">
               <button
                 type="button"
                 popoverTarget={menuId}
@@ -297,8 +297,8 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
                 aria-expanded={menuOpen}
                 className={
                   isCosmicFloating
-                    ? 'home-nav-trigger inline-flex h-9 items-center gap-1 rounded-full border border-white/15 bg-[#101420]/45 px-2.5 text-[13px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 min-[380px]:gap-2 min-[380px]:px-4 min-[380px]:text-[13.5px] sm:h-10 sm:px-[18px] sm:text-[14px]'
-                    : 'home-nav-trigger inline-flex min-h-[34px] items-center gap-1 rounded-full border border-hairline bg-surface/85 px-2.5 text-[12.5px] font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover min-[380px]:gap-1.5 min-[380px]:px-3.5 min-[380px]:text-[13px]'
+                    ? 'home-nav-trigger inline-flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-white/15 bg-[#101420]/45 px-2.5 text-[13px] font-medium text-[#f1f3f4] shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 min-[380px]:gap-2 min-[380px]:px-4 min-[380px]:text-[13.5px] sm:h-10 sm:px-[18px] sm:text-[14px]'
+                    : 'home-nav-trigger inline-flex min-h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-hairline bg-surface/85 px-2.5 text-[12.5px] font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-hover min-[380px]:gap-1.5 min-[380px]:px-3.5 min-[380px]:text-[13px]'
                 }
               >
                 <Menu

@@ -632,15 +632,15 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
               <span className="text-ink">传输方式：</span>
               <span>
                 {accelRoute?.isAccelerated
-                  ? `高速优选节点（${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
-                  : `本站边缘流式直传（断点续传${accelRoute?.edgeChunkCacheEnabled === false ? '' : ' · 边缘分片缓存'}）`}
+                  ? `高速优选节点（${accelRoute.speedBytesPerSec ? `约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
+                  : `本站边缘流式直传（${accelRoute?.speedBytesPerSec ? `约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute?.colo ? `${accelRoute.colo} · ` : ''}${accelRoute?.edgeChunkCacheEnabled === false ? '断点续传' : '边缘分片缓存'}）`}
               </span>
               <button
                 type="button"
                 disabled={testingSpeed}
                 onClick={() => void handleLightSpeedTest()}
                 title="3 路并发限时 2.8 秒（封顶 ≤ 12 MB，剔除慢启动，实测真实下载速度）"
-                className="ml-auto inline-flex min-h-[24px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11px] text-ink hover:border-accent hover:text-accent disabled:opacity-50"
+                className="ml-auto inline-flex min-h-[24px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-hairline bg-surface px-2.5 text-[11px] text-ink hover:border-accent hover:text-accent disabled:opacity-50"
               >
                 {testingSpeed ? (
                   <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />

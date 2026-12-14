@@ -5,6 +5,7 @@ export interface AccelProbeResult {
   ok: boolean;
   latencyMs: number | null;
   colo: string | null;
+  speedBytesPerSec?: number | null;
   error?: string;
 }
 
@@ -23,11 +24,18 @@ export const LIGHT_SPEED_PROBE_BYTES = 4 * 1024 * 1024; // 4 MiB per stream (up 
 export const LIGHT_SPEED_PROBE_STREAMS = 3;
 export const LIGHT_SPEED_PROBE_DURATION_MS = 2_800;
 
+export const QUICK_ROUTE_PROBE_BYTES = 384 * 1024; // 384 KiB quick single-stream check to reject throttled nodes
+export const QUICK_ROUTE_PROBE_DURATION_MS = 700;
+const MIN_ACCEL_ACCEPTABLE_BPS = 400 * 1024; // Never prefer an accel node crawling < 400 KB/s when primary works
+const MIN_ACCEL_SPEED_GAIN_RATIO = 1.15; // Accel must beat primary by >= 15%
+const MIN_ACCEL_SPEED_GAIN_BPS = 128 * 1024; // ...and at least +128 KB/s
+
 export interface ResolvedAccelRoute {
   activeOrigin: string;
   isAccelerated: boolean;
   latencyMs: number | null;
   colo: string | null;
+  speedBytesPerSec?: number | null;
   primaryLatencyMs: number | null;
   edgeChunkCacheEnabled: boolean;
 }
@@ -109,8 +117,81 @@ export async function probeSingleAccelOrigin(
 }
 
 /**
- * Pure selection logic choosing the fastest healthy acceleration origin over primary,
- * automatically falling back to primary whenever accel origins fail or aren't faster.
+ * Ultra-light single-stream throughput sample (<= 384 KiB or <= 700ms, whichever finishes first).
+ * Used during automatic route selection so low-ping but bandwidth-throttled Anycast nodes
+ * (e.g. 200ms ping / 200 KB/s) never beat a faster primary origin.
+ */
+export async function probeQuickOriginThroughput(
+  origin: string,
+  maxBytes = QUICK_ROUTE_PROBE_BYTES,
+  durationMs = QUICK_ROUTE_PROBE_DURATION_MS,
+  fetchImpl?: typeof fetch,
+): Promise<number | null> {
+  const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  const bytes = Math.max(64 * 1024, Math.min(1024 * 1024, Math.trunc(maxBytes)));
+  const controller = new AbortController();
+  const nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const hardTimer = setTimeout(() => controller.abort(), Math.max(durationMs + 2_000, 2_500));
+  let stopTimer: ReturnType<typeof setTimeout> | null = null;
+  let headerAt: number | null = null;
+  let received = 0;
+
+  try {
+    const isSame =
+      typeof window !== 'undefined' &&
+      cleanOrigin.toLowerCase() === window.location.origin.toLowerCase();
+    const res = await fetchFn(
+      `${cleanOrigin}/api/gdrive/accel-speed?bytes=${bytes}&q=1&t=${Date.now()}`,
+      {
+        method: 'GET',
+        mode: isSame ? 'same-origin' : 'cors',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal,
+      },
+    );
+    headerAt = nowFn();
+    stopTimer = setTimeout(() => controller.abort(), durationMs);
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            received += value.byteLength;
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const ab = await res.arrayBuffer();
+      received += ab.byteLength;
+    }
+  } catch {
+    /* Expected AbortError on time-box stop, or network error */
+  } finally {
+    clearTimeout(hardTimer);
+    if (stopTimer !== null) clearTimeout(stopTimer);
+  }
+
+  if (received <= 0 || headerAt === null) {
+    return null;
+  }
+  const elapsedSec = Math.max(0.02, (nowFn() - headerAt) / 1000);
+  return Math.round(received / elapsedSec);
+}
+
+/**
+ * Pure selection logic choosing the fastest healthy acceleration origin over primary.
+ * Prefers measured throughput whenever available (preventing low-ping throttled nodes
+ * from beating a faster primary), and falls back to ping latency when throughput is absent.
  */
 export function selectBestDownloadRoute(opts: {
   primaryOrigin: string;
@@ -118,21 +199,79 @@ export function selectBestDownloadRoute(opts: {
   accelProbes: readonly AccelProbeResult[];
   edgeChunkCacheEnabled: boolean;
 }): ResolvedAccelRoute {
-  const healthyAccels = opts.accelProbes
-    .filter((p) => p.ok && p.latencyMs !== null)
-    .sort((a, b) => (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity));
-  const bestAccel = healthyAccels[0] ?? null;
-  const primaryMs = opts.primaryProbe?.ok ? opts.primaryProbe.latencyMs : null;
+  const primaryOk = Boolean(opts.primaryProbe?.ok && opts.primaryProbe.latencyMs !== null);
+  const primaryMs = primaryOk ? opts.primaryProbe!.latencyMs : null;
+  const primarySpeed =
+    primaryOk && typeof opts.primaryProbe?.speedBytesPerSec === 'number'
+      ? opts.primaryProbe.speedBytesPerSec
+      : null;
+
+  const healthyAccels = opts.accelProbes.filter((p) => p.ok && p.latencyMs !== null);
+  const hasThroughputData =
+    primarySpeed !== null ||
+    healthyAccels.some((p) => typeof p.speedBytesPerSec === 'number');
+
+  if (hasThroughputData) {
+    const rankedAccels = [...healthyAccels].sort((a, b) => {
+      const speedDiff = (b.speedBytesPerSec ?? -1) - (a.speedBytesPerSec ?? -1);
+      if (speedDiff !== 0) return speedDiff;
+      return (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity);
+    });
+    const bestAccel = rankedAccels[0] ?? null;
+    if (bestAccel && bestAccel.latencyMs !== null) {
+      const accelSpeed =
+        typeof bestAccel.speedBytesPerSec === 'number' ? bestAccel.speedBytesPerSec : null;
+      const shouldPreferAccel =
+        !primaryOk
+          ? accelSpeed === null || accelSpeed > 0
+          : accelSpeed !== null &&
+            accelSpeed >= MIN_ACCEL_ACCEPTABLE_BPS &&
+            (primarySpeed === null ||
+              primarySpeed <= 0 ||
+              (accelSpeed >= primarySpeed * MIN_ACCEL_SPEED_GAIN_RATIO &&
+                accelSpeed >= primarySpeed + MIN_ACCEL_SPEED_GAIN_BPS));
+
+      if (shouldPreferAccel) {
+        return {
+          activeOrigin: bestAccel.origin,
+          isAccelerated: true,
+          latencyMs: bestAccel.latencyMs,
+          colo: bestAccel.colo,
+          speedBytesPerSec: accelSpeed,
+          primaryLatencyMs: primaryMs,
+          edgeChunkCacheEnabled: opts.edgeChunkCacheEnabled,
+        };
+      }
+    }
+
+    return {
+      activeOrigin: opts.primaryOrigin,
+      isAccelerated: false,
+      latencyMs: primaryMs,
+      colo: opts.primaryProbe?.colo ?? null,
+      speedBytesPerSec: primarySpeed,
+      primaryLatencyMs: primaryMs,
+      edgeChunkCacheEnabled: opts.edgeChunkCacheEnabled,
+    };
+  }
+
+  const rankedByLatency = [...healthyAccels].sort(
+    (a, b) => (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity),
+  );
+  const bestAccel = rankedByLatency[0] ?? null;
 
   if (bestAccel && bestAccel.latencyMs !== null) {
     const shouldPreferAccel =
-      primaryMs === null || bestAccel.latencyMs <= primaryMs - MIN_WIN_SAVING_MS || bestAccel.latencyMs <= primaryMs * 0.85;
+      primaryMs === null ||
+      bestAccel.latencyMs <= primaryMs - MIN_WIN_SAVING_MS ||
+      bestAccel.latencyMs <= primaryMs * 0.85;
     if (shouldPreferAccel) {
       return {
         activeOrigin: bestAccel.origin,
         isAccelerated: true,
         latencyMs: bestAccel.latencyMs,
         colo: bestAccel.colo,
+        speedBytesPerSec: null,
         primaryLatencyMs: primaryMs,
         edgeChunkCacheEnabled: opts.edgeChunkCacheEnabled,
       };
@@ -144,6 +283,7 @@ export function selectBestDownloadRoute(opts: {
     isAccelerated: false,
     latencyMs: primaryMs,
     colo: opts.primaryProbe?.colo ?? null,
+    speedBytesPerSec: null,
     primaryLatencyMs: primaryMs,
     edgeChunkCacheEnabled: opts.edgeChunkCacheEnabled,
   };
@@ -207,6 +347,24 @@ export async function resolveBestDownloadRoute(): Promise<ResolvedAccelRoute> {
         probeSingleAccelOrigin(primaryOrigin, RACE_TIMEOUT_MS),
         ...origins.map((origin) => probeSingleAccelOrigin(origin, RACE_TIMEOUT_MS)),
       ]);
+
+      // Phase 2: Quick single-stream throughput check (<= 384 KiB or <= 700ms per healthy node)
+      // Run sequentially so primary and accel nodes don't contend on the user's cellular link.
+      const healthyAccels = accelProbes.filter((p) => p.ok && p.latencyMs !== null);
+      if (healthyAccels.length > 0) {
+        if (primaryProbe.ok) {
+          primaryProbe.speedBytesPerSec = await probeQuickOriginThroughput(primaryOrigin);
+        }
+        const primaryMs = primaryProbe.ok ? (primaryProbe.latencyMs ?? Infinity) : Infinity;
+        for (const probe of healthyAccels) {
+          // Skip obviously stalled high-latency accel nodes when primary already pinged healthy
+          if (primaryMs <= 1_200 && (probe.latencyMs ?? Infinity) > 2_000) {
+            probe.speedBytesPerSec = 0;
+            continue;
+          }
+          probe.speedBytesPerSec = await probeQuickOriginThroughput(probe.origin);
+        }
+      }
 
       const picked = selectBestDownloadRoute({
         primaryOrigin,
