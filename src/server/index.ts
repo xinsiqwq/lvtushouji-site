@@ -111,7 +111,8 @@ function applySecurityHeaders(
     'Permissions-Policy',
     'camera=(), microphone=(), payment=(), usb=(), geolocation=(self)',
   );
-  if (!headers.has('Content-Security-Policy')) {
+  const isHtmlDoc = (headers.get('content-type') || '').toLowerCase().includes('text/html');
+  if (!headers.has('Content-Security-Policy') || (isHtmlDoc && extraConnectOrigins.length > 0)) {
     headers.set('Content-Security-Policy', buildCspPolicy(env, extraConnectOrigins));
   }
   if (isHttpsRequest(request)) {
@@ -194,7 +195,17 @@ app.use('*', async (c, next) => {
   if (path !== '/__setup' && !path.startsWith('/api/')) {
     if (c.env.ASSETS) {
       const assetRes = await c.env.ASSETS.fetch(c.req.raw);
-      return applySecurityHeaders(assetRes, c.req.raw, c.env, activeAccelOrigins);
+      const res = applySecurityHeaders(assetRes, c.req.raw, c.env, activeAccelOrigins);
+      if (activeAccelOrigins.includes(url.origin.toLowerCase())) {
+        const noindexHeaders = new Headers(res.headers);
+        noindexHeaders.set('X-Robots-Tag', 'noindex, nofollow');
+        return new Response(res.body, {
+          status: res.status,
+          statusText: res.statusText,
+          headers: noindexHeaders,
+        });
+      }
+      return res;
     }
     return applySecurityHeaders(
       c.json({ error: 'Not Found' }, 404),
