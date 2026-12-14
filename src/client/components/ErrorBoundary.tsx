@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { isChunkLoadError, tryRecoverChunkLoadError } from '../lib/chunk-recovery';
 
 type ErrorBoundaryProps = {
   children: ReactNode;
@@ -7,24 +8,45 @@ type ErrorBoundaryProps = {
 
 type ErrorBoundaryState = {
   hasError: boolean;
+  isChunkError: boolean;
+  errorMessage: string;
 };
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { hasError: false };
+  state: ErrorBoundaryState = { hasError: false, isChunkError: false, errorMessage: '' };
 
-  static getDerivedStateFromError(): ErrorBoundaryState {
-    return { hasError: true };
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    const chunkErr = isChunkLoadError(error);
+    const rawMsg = error instanceof Error ? error.message : String(error ?? '');
+    return {
+      hasError: true,
+      isChunkError: chunkErr,
+      errorMessage: rawMsg.replace(/\s+/g, ' ').trim().slice(0, 180),
+    };
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps): void {
     if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
-      this.setState({ hasError: false });
+      this.setState({ hasError: false, isChunkError: false, errorMessage: '' });
     }
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error('页面渲染异常:', error, info.componentStack);
+    if (isChunkLoadError(error)) {
+      // Automatically reload once when a new deployment replaced old hashed JS chunks
+      // or a transient network drop poisoned a lazy-loaded route module.
+      tryRecoverChunkLoadError();
+    }
   }
+
+  private handleRetry = (): void => {
+    if (this.state.isChunkError && typeof window !== 'undefined') {
+      window.location.reload();
+      return;
+    }
+    this.setState({ hasError: false, isChunkError: false, errorMessage: '' });
+  };
 
   render() {
     if (!this.state.hasError) {
@@ -38,19 +60,31 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           className="w-full max-w-[480px] rounded-[20px] bg-surface p-8 text-left"
         >
           <h1 tabIndex={-1} className="text-[22px] font-medium tracking-[-0.02em] text-ink">
-            这一页暂时没能顺利打开
+            {this.state.isChunkError ? '页面版本已更新，需要刷新一下' : '这一页暂时没能顺利打开'}
           </h1>
           <p className="mt-3 text-[15px] text-ink-muted">
-            可以刷新重试，或先回到首页看看别的记录。
+            {this.state.isChunkError
+              ? '站点刚刚发布了新版本，或当前网络波动导致子模块加载中断，刷新即可加载最新页面。'
+              : '可以刷新重试，或先回到首页看看别的记录。'}
           </p>
+          {this.state.errorMessage && (
+            <p className="mt-3 break-all rounded-[10px] bg-paper px-3 py-2 font-mono text-[11.5px] text-ink-muted">
+              {this.state.errorMessage}
+            </p>
+          )}
           <div className="mt-6 flex flex-wrap gap-3">
-            <button
-              type="button"
-              className="pill-cta-primary"
-              onClick={() => this.setState({ hasError: false })}
-            >
-              重试
+            <button type="button" className="pill-cta-primary" onClick={this.handleRetry}>
+              {this.state.isChunkError ? '立即刷新' : '重试'}
             </button>
+            {!this.state.isChunkError && (
+              <button
+                type="button"
+                className="pill-cta-secondary"
+                onClick={() => window.location.reload()}
+              >
+                刷新整页
+              </button>
+            )}
             <a href="/" className="pill-cta-secondary">
               返回首页
             </a>
