@@ -31,6 +31,7 @@ import {
   ACCEL_ORIGIN_DEGRADED_EVENT,
   buildDownloadUrlForRoute,
   buildStripeUrlsForRoute,
+  clearOriginCooldown,
   LIGHT_SPEED_PROBE_BYTES,
   probeOriginDownloadSpeed,
   resolveBestDownloadRoute,
@@ -307,6 +308,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
           ? effectiveRoute.activeOrigin
           : window.location.origin;
       const res = await probeOriginDownloadSpeed(targetOrigin, LIGHT_SPEED_PROBE_BYTES);
+      if (res.ok && res.speedBytesPerSec && res.speedBytesPerSec >= 400 * 1024) {
+        clearOriginCooldown(targetOrigin);
+      }
       setSpeedProbe(res);
       logClientEvent(
         res.ok ? 'info' : 'warn',
@@ -812,6 +816,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   value={manualOrigin ?? '__auto__'}
                   onChange={(e) => {
                     const next = e.target.value === '__auto__' ? null : e.target.value;
+                    if (next) {
+                      clearOriginCooldown(next);
+                    } else {
+                      clearOriginCooldown();
+                    }
                     setManualOrigin(next);
                     setSpeedProbe(null);
                     logClientEvent(

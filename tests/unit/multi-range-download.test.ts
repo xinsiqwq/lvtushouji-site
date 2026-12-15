@@ -1040,7 +1040,7 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(mem.output).toEqual(source);
     });
 
-    it('puts unhealthy acceleration origins on a 15-minute cooldown so subsequent selections skip them', () => {
+    it('puts unhealthy acceleration origins on a 3-minute cooldown so subsequent selections skip them', () => {
       clearDownloadAccelClientCache();
       expect(isOriginOnCooldown('https://dl1.lvtushouji.dpdns.org')).toBe(false);
       markOriginUnhealthy('https://dl1.lvtushouji.dpdns.org/', '实测掉速至 20 KB/s');
@@ -1048,6 +1048,48 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(isOriginOnCooldown('https://dl2.lvtushouji.dpdns.org')).toBe(false);
       clearDownloadAccelClientCache();
       expect(isOriginOnCooldown('https://dl1.lvtushouji.dpdns.org')).toBe(false);
+    });
+
+    it('never falsely blacklists a healthy accel node during slow cold-start TTFB or moderate per-thread multi-stream throughput', async () => {
+      const source = makePatternBytes(24_576);
+      const mem = createMemoryDiskWriter(source.byteLength);
+      const degradedOrigins: string[] = [];
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        const range = new Headers(init?.headers).get('range') || '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+
+        // Simulate realistic cold Google Drive TTFB (120ms > slowFailoverWindowMs=80ms, < headerTimeoutMs=320ms),
+        // followed by healthy fast streaming across 3 concurrent threads.
+        if (urlStr.startsWith('https://dl1.aws.example') && end > 0) {
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        const slice = source.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+        });
+      };
+
+      const res = await runMultiRangeDownloadToWriter({
+        url: 'https://dl1.aws.example/api/gdrive/tickets/t13/download',
+        fallbackUrl: 'https://lvtushouji.xyz/api/gdrive/tickets/t13/download',
+        writer: mem.writer,
+        concurrency: 3,
+        chunkSizeBytes: 8192,
+        slowFailoverWindowMs: 80,
+        slowFailoverBytesPerSec: 120 * 1024,
+        fetchImpl: mockFetch,
+        onOriginDegraded: (origin) => degradedOrigins.push(origin),
+      });
+
+      expect(res.status).toBe('completed');
+      expect(res.usedFallbackUrl).toBe(false);
+      expect(degradedOrigins).toEqual([]);
+      expect(mem.output).toEqual(source);
     });
   });
 });

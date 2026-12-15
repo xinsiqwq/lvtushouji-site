@@ -54,7 +54,7 @@ export interface ResolvedAccelRoute {
 }
 
 export const ACCEL_ORIGIN_DEGRADED_EVENT = 'lvtushouji:accel-origin-degraded';
-const BAD_ORIGIN_COOLDOWN_MS = 15 * 60_000;
+const BAD_ORIGIN_COOLDOWN_MS = 3 * 60_000;
 const BAD_ORIGIN_STORAGE_KEY = 'lvtushouji:bad-accel-origins';
 const ROUTE_CACHE_TTL_MS = 5 * 60_000;
 const RACE_TIMEOUT_MS = 2_500;
@@ -121,14 +121,39 @@ export function markOriginUnhealthy(origin: string, reason = '下载掉速或异
     }
   }
   cachedRoute = null;
-  logClientEvent('warn', 'route', `加速节点已拉入 15 分钟冷却：${clean}（${reason}）`, {
+  logClientEvent('warn', 'route', `加速节点已拉入 3 分钟冷却：${clean}（${reason}）`, {
     host: clean.replace(/^https?:\/\//, ''),
-    meta: { origin: clean, reason, cooldownMin: 15 },
+    meta: { origin: clean, reason, cooldownMin: 3 },
   });
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent(ACCEL_ORIGIN_DEGRADED_EVENT, { detail: { origin: clean, reason } }),
     );
+  }
+}
+
+export function clearOriginCooldown(origin?: string): void {
+  if (origin) {
+    const clean = origin.replace(/\/+$/, '').toLowerCase();
+    badOriginCooldowns.delete(clean);
+  } else {
+    badOriginCooldowns.clear();
+  }
+  cachedRoute = null;
+  if (typeof window !== 'undefined') {
+    try {
+      if (!origin || badOriginCooldowns.size === 0) {
+        window.sessionStorage.removeItem(BAD_ORIGIN_STORAGE_KEY);
+      } else {
+        const obj: Record<string, number> = {};
+        for (const [k, v] of badOriginCooldowns.entries()) {
+          if (v > Date.now()) obj[k] = v;
+        }
+        window.sessionStorage.setItem(BAD_ORIGIN_STORAGE_KEY, JSON.stringify(obj));
+      }
+    } catch {
+      /* Ignore */
+    }
   }
 }
 

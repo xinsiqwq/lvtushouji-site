@@ -822,16 +822,27 @@ export async function runMultiRangeDownloadToWriter(opts: {
     let activeWorkers = 0;
     let lastEmitAt = 0;
     let peakSpeedBytesPerSec = 0;
+    let firstTransferByteAt: number | null = null;
     const transferStartedAt = Date.now();
-    const slowFailoverBytesPerSec = opts.slowFailoverBytesPerSec ?? 350 * 1024;
-    const slowFailoverWindowMs = opts.slowFailoverWindowMs ?? 4_500;
-    const stallTimeoutMs = Math.max(6_000, slowFailoverWindowMs + 1_500);
+    // Aggregate speed threshold across all threads on an origin (180 KB/s default);
+    // evaluated ONLY after first bytes arrive so cold Google Drive TTFB (2-6s) never triggers false kills.
+    const slowFailoverBytesPerSec = opts.slowFailoverBytesPerSec ?? 180 * 1024;
+    const slowFailoverWindowMs = opts.slowFailoverWindowMs ?? 10_000;
+    const headerTimeoutMs =
+      opts.slowFailoverWindowMs !== undefined
+        ? Math.max(500, opts.slowFailoverWindowMs * 4)
+        : 18_000;
+    const stallTimeoutMs =
+      opts.slowFailoverWindowMs !== undefined
+        ? Math.max(250, opts.slowFailoverWindowMs + 150)
+        : 12_000;
     const progressThrottleMs = Math.min(180, Math.max(20, slowFailoverWindowMs));
     const speedSamples: Array<{ t: number; bytes: number }> = [{ t: transferStartedAt, bytes: 0 }];
 
     type ActiveSegment = {
       url: string;
       startedAt: number;
+      firstByteAt: number | null;
       lastByteAt: number;
       bytesInAttempt: number;
       samples: Array<{ t: number; bytes: number }>;
@@ -866,18 +877,20 @@ export async function runMultiRangeDownloadToWriter(opts: {
         peakSpeedBytesPerSec = speedBytesPerSec;
       }
 
-      // If an acceleration origin crawls below threshold after warmup, prune it AND abort stuck in-flight streams!
+      // Only failover on sustained aggregate crawl AFTER streaming has actually begun
+      // (never during initial cold Google Drive TTFB!).
       if (
         !usedFallbackUrl &&
         opts.fallbackUrl &&
         opts.fallbackUrl !== activeUrl &&
         slowFailoverBytesPerSec > 0 &&
         downloadedBytes < totalBytes &&
-        now - transferStartedAt >= slowFailoverWindowMs &&
+        firstTransferByteAt !== null &&
+        now - firstTransferByteAt >= slowFailoverWindowMs &&
         speedBytesPerSec < slowFailoverBytesPerSec
       ) {
         const prevUrl = activeUrl;
-        if (switchToFallbackUrl()) {
+        if (switchToFallbackUrl(`总体速率跌至 ${Math.round(speedBytesPerSec / 1024)} KB/s`)) {
           abortAllSegmentsOnUrl(prevUrl);
         }
       }
@@ -900,15 +913,19 @@ export async function runMultiRangeDownloadToWriter(opts: {
 
     const emitProgress = evaluateSpeedAndProgress;
 
-    // 400 ms heartbeat: keeps displayed speed honest during pauses AND actively aborts stuck/crawling streams
+    // 400 ms heartbeat: keeps displayed speed honest during pauses AND actively aborts truly stuck/crawling streams
     const heartbeatMs = Math.min(400, Math.max(40, Math.floor(slowFailoverWindowMs / 2)));
     const heartbeatTimer = setInterval(() => {
       if (internalAbort.signal.aborted) return;
       const now = Date.now();
       emitProgress(true);
 
+      // Compute sliding-window speed per segment AND aggregate speed per origin so 5 threads at
+      // 300 KB/s each (= 1.5 MB/s total!) are never mistaken for a crawling origin.
+      const segSpeedMap = new Map<ActiveSegment, number>();
+      const originAggSpeedMap = new Map<string, number>();
       for (const seg of activeSegments) {
-        if (seg.abortedByWatchdog) continue;
+        if (seg.abortedByWatchdog || seg.firstByteAt === null) continue;
         seg.samples.push({ t: now, bytes: seg.bytesInAttempt });
         while (seg.samples.length > 2 && now - seg.samples[0]!.t > 3_000) {
           seg.samples.shift();
@@ -916,30 +933,73 @@ export async function runMultiRangeDownloadToWriter(opts: {
         const segOldest = seg.samples[0]!;
         const segDt = Math.max(0.3, (now - segOldest.t) / 1000);
         const segSpeed = Math.max(0, (seg.bytesInAttempt - segOldest.bytes) / segDt);
+        segSpeedMap.set(seg, segSpeed);
+        originAggSpeedMap.set(seg.url, (originAggSpeedMap.get(seg.url) ?? 0) + segSpeed);
+      }
 
+      const perThreadCrawlFloor =
+        concurrency <= 1
+          ? slowFailoverBytesPerSec
+          : Math.min(
+              slowFailoverBytesPerSec,
+              Math.max(50 * 1024, Math.floor(slowFailoverBytesPerSec / concurrency)),
+            );
+
+      for (const seg of activeSegments) {
+        if (seg.abortedByWatchdog) continue;
+
+        // Phase A: still waiting for HTTP headers / first byte (allow generous 18s for Google Drive cold open)
+        if (seg.firstByteAt === null) {
+          if (now - seg.startedAt >= headerTimeoutMs) {
+            const reason = `首包响应超时 (${Math.round(headerTimeoutMs / 1000)} 秒)`;
+            logClientEvent('warn', 'download', `看门狗掐断异常流：${reason}`, {
+              host: extractOriginSafe(seg.url).replace(/^https?:\/\//, ''),
+              meta: {
+                url: extractOriginSafe(seg.url),
+                phase: 'ttfb',
+                downloadedMb: Number((downloadedBytes / (1024 * 1024)).toFixed(2)),
+                totalMb: Number((totalBytes / (1024 * 1024)).toFixed(2)),
+              },
+            });
+            if (seg.url !== opts.fallbackUrl) {
+              pruneStripeUrl(seg.url, reason);
+              abortAllSegmentsOnUrl(seg.url);
+            } else {
+              seg.abortedByWatchdog = true;
+              seg.abort();
+            }
+          }
+          continue;
+        }
+
+        // Phase B: streaming bytes (evaluate mid-stream stall & sustained per-origin aggregate crawl)
+        const segSpeed = segSpeedMap.get(seg) ?? 0;
+        const originAggSpeed = originAggSpeedMap.get(seg.url) ?? segSpeed;
         const isStalled = now - seg.lastByteAt >= stallTimeoutMs;
         const isAccelCrawl =
           slowFailoverBytesPerSec > 0 &&
           Boolean(opts.fallbackUrl) &&
           seg.url !== opts.fallbackUrl &&
-          now - seg.startedAt >= slowFailoverWindowMs &&
-          segSpeed < slowFailoverBytesPerSec;
+          now - seg.firstByteAt >= slowFailoverWindowMs &&
+          originAggSpeed < slowFailoverBytesPerSec &&
+          segSpeed < perThreadCrawlFloor;
         const isTailCrawl =
           seg.canTailRescue &&
           nextIdx >= chunks.length &&
-          now - seg.startedAt >= slowFailoverWindowMs &&
-          segSpeed < 220 * 1024 &&
-          peakSpeedBytesPerSec >= 800 * 1024;
+          now - seg.firstByteAt >= slowFailoverWindowMs &&
+          segSpeed < 180 * 1024 &&
+          peakSpeedBytesPerSec >= 1024 * 1024;
 
         if (isStalled || isAccelCrawl) {
           const reason = isStalled
-            ? `连接停滞超 ${Math.round(stallTimeoutMs / 1000)} 秒`
-            : `加速节点掉速至 ${Math.round(segSpeed / 1024)} KB/s`;
+            ? `传输停滞超 ${Math.round(stallTimeoutMs / 1000)} 秒`
+            : `加速节点总速跌至 ${Math.round(originAggSpeed / 1024)} KB/s`;
           logClientEvent('warn', 'download', `看门狗掐断异常流：${reason}`, {
             host: extractOriginSafe(seg.url).replace(/^https?:\/\//, ''),
             meta: {
               url: extractOriginSafe(seg.url),
               segSpeedKbps: Math.round(segSpeed / 1024),
+              originAggKbps: Math.round(originAggSpeed / 1024),
               downloadedMb: Number((downloadedBytes / (1024 * 1024)).toFixed(2)),
               totalMb: Number((totalBytes / (1024 * 1024)).toFixed(2)),
             },
@@ -1009,6 +1069,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
         const segState: ActiveSegment = {
           url: chunkUrl,
           startedAt: attemptStartedAt,
+          firstByteAt: null,
           lastByteAt: attemptStartedAt,
           bytesInAttempt: 0,
           samples: [{ t: attemptStartedAt, bytes: 0 }],
@@ -1069,6 +1130,15 @@ export async function runMultiRangeDownloadToWriter(opts: {
                   throw new Error('分片长度超出预期范围');
                 }
                 const now = Date.now();
+                if (firstTransferByteAt === null) {
+                  firstTransferByteAt = now;
+                  speedSamples.length = 0;
+                  speedSamples.push({ t: now, bytes: downloadedBytes });
+                }
+                if (segState.firstByteAt === null) {
+                  segState.firstByteAt = now;
+                  segState.samples = [{ t: now, bytes: 0 }];
+                }
                 downloadedBytes += value.byteLength;
                 unflushedCounted += value.byteLength;
                 segState.bytesInAttempt += value.byteLength;
@@ -1096,9 +1166,18 @@ export async function runMultiRangeDownloadToWriter(opts: {
               throw new Error(`分片字节长度不完整 (${ab.byteLength}/${remainingExpected})`);
             }
             const bytes = new Uint8Array(ab);
+            const now = Date.now();
+            if (firstTransferByteAt === null) {
+              firstTransferByteAt = now;
+              speedSamples.length = 0;
+              speedSamples.push({ t: now, bytes: downloadedBytes });
+            }
+            if (segState.firstByteAt === null) {
+              segState.firstByteAt = now;
+            }
             downloadedBytes += bytes.byteLength;
             segState.bytesInAttempt += bytes.byteLength;
-            segState.lastByteAt = Date.now();
+            segState.lastByteAt = now;
             const writePos = chunk.start + writtenOffset;
             writtenOffset += bytes.byteLength;
             const wp = enqueueWrite(writePos, bytes);
@@ -1116,11 +1195,18 @@ export async function runMultiRangeDownloadToWriter(opts: {
 
           if (slowFailoverBytesPerSec > 0 && chunkUrl !== opts.fallbackUrl) {
             const chunkElapsedMs = Date.now() - attemptStartedAt;
+            const perThreadFloor =
+              concurrency <= 1
+                ? slowFailoverBytesPerSec
+                : Math.min(
+                    slowFailoverBytesPerSec,
+                    Math.max(50 * 1024, Math.floor(slowFailoverBytesPerSec / concurrency)),
+                  );
             if (
               chunkElapsedMs >= slowFailoverWindowMs &&
-              segState.bytesInAttempt / (chunkElapsedMs / 1000) < slowFailoverBytesPerSec
+              segState.bytesInAttempt / (chunkElapsedMs / 1000) < perThreadFloor
             ) {
-              pruneStripeUrl(chunkUrl);
+              pruneStripeUrl(chunkUrl, `单分片均速跌至 ${Math.round(segState.bytesInAttempt / (chunkElapsedMs / 1000) / 1024)} KB/s`);
             }
           }
 
