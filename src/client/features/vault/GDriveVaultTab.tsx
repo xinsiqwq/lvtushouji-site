@@ -29,6 +29,7 @@ import type {
 import { detectAppleBrowserAdvice, detectInAppBrowser } from '../../../shared/in-app-browser';
 import {
   buildDownloadUrlForRoute,
+  buildStripeUrlsForRoute,
   LIGHT_SPEED_PROBE_BYTES,
   probeOriginDownloadSpeed,
   resolveBestDownloadRoute,
@@ -631,9 +632,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
             <div className="flex flex-wrap items-center gap-1.5 sm:col-span-2">
               <span className="text-ink">传输方式：</span>
               <span>
-                {accelRoute?.isAccelerated
-                  ? `高速优选节点（${accelRoute.speedBytesPerSec ? `约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
-                  : `本站边缘流式直传（${accelRoute?.speedBytesPerSec ? `约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute?.colo ? `${accelRoute.colo} · ` : ''}${accelRoute?.edgeChunkCacheEnabled === false ? '断点续传' : '边缘分片缓存'}）`}
+                {(accelRoute?.stripeOrigins?.length ?? 0) >= 2
+                  ? `多线聚合加速（${accelRoute!.stripeOrigins!.length} 节点独立并发 · ${accelRoute!.stripeOrigins!.map((s) => s.colo || 'EDGE').join(' + ')} · 自动容灾）`
+                  : accelRoute?.isAccelerated
+                    ? `高速优选节点（${accelRoute.speedBytesPerSec ? `约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
+                    : `本站边缘流式直传（${accelRoute?.speedBytesPerSec ? `约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute?.colo ? `${accelRoute.colo} · ` : ''}${accelRoute?.edgeChunkCacheEnabled === false ? '断点续传' : '边缘分片缓存'}）`}
               </span>
               <button
                 type="button"
@@ -741,6 +744,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               name: slip.name,
                               downloadUrl: buildDownloadUrlForRoute(slip.downloadUrl!, accelRoute),
                               fallbackUrl: slip.downloadUrl!,
+                              stripeUrls: buildStripeUrlsForRoute(slip.downloadUrl!, accelRoute),
                               sizeBytes: slip.sizeBytes,
                               mimeType: slip.mimeType,
                             })
@@ -988,6 +992,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                           name: item.name,
                                           downloadUrl: buildDownloadUrlForRoute(itemDownloadUrl, accelRoute),
                                           fallbackUrl: itemDownloadUrl,
+                                          stripeUrls: buildStripeUrlsForRoute(itemDownloadUrl, accelRoute),
                                           sizeBytes: item.sizeBytes,
                                           mimeType: item.mimeType,
                                         })
@@ -1182,6 +1187,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               name: target.name,
                               downloadUrl: buildDownloadUrlForRoute(target.downloadUrl, accelRoute),
                               fallbackUrl: target.downloadUrl,
+                              stripeUrls: buildStripeUrlsForRoute(target.downloadUrl, accelRoute),
                               sizeBytes: target.sizeBytes,
                               mimeType: target.mimeType,
                             });

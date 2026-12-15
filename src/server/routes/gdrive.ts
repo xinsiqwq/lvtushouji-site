@@ -18,7 +18,11 @@ import {
   saveDownloadAccelConfig,
   toPublicDownloadAccelConfig,
 } from '../lib/download-accel';
-import { enforceGdriveDailyLimit } from '../middleware/cost-limits';
+import {
+  clearHotQuotaSnapshotForTests,
+  enforceGdriveDailyLimit,
+  meterHotGdriveRangeChunk,
+} from '../middleware/cost-limits';
 import {
   assertValidDriveId,
   GDRIVE_FOLDER_MIME,
@@ -266,14 +270,80 @@ const ticketHotCache = new Map<
   string,
   { ticket: GDriveTicketRow; share: GDriveShareRow; cachedUntilMs: number }
 >();
+const hotGdriveAllowedIps = new Map<string, number>();
+const hotGdriveIpRates = new Map<string, { start: number; count: number }>();
 
 export function clearGDriveRouteCachesForTests(): void {
   ticketHotCache.clear();
+  hotGdriveAllowedIps.clear();
+  hotGdriveIpRates.clear();
+  clearHotQuotaSnapshotForTests();
   clearDownloadAccelCacheForTests();
 }
 
-const MAX_EDGE_CACHEABLE_CHUNK_BYTES = 8 * 1024 * 1024;
+const MAX_EDGE_CACHEABLE_CHUNK_BYTES = 16 * 1024 * 1024;
 const EDGE_CHUNK_CACHE_TTL_SECONDS = 3600;
+
+function extractHotClientIp(request: Request): string {
+  return (
+    request.headers.get('cf-connecting-ip') ||
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'local'
+  );
+}
+
+function isHotGdriveIpRateLimited(ip: string): boolean {
+  const now = Date.now();
+  if (hotGdriveIpRates.size > 500) {
+    for (const [k, v] of hotGdriveIpRates.entries()) {
+      if (now - v.start >= STREAM_WINDOW_MS) hotGdriveIpRates.delete(k);
+    }
+  }
+  const entry = hotGdriveIpRates.get(ip);
+  if (!entry || now - entry.start >= STREAM_WINDOW_MS) {
+    hotGdriveIpRates.set(ip, { start: now, count: 1 });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > STREAM_RATE_LIMIT;
+}
+
+function getWarmValidTicket(
+  ticketId: string,
+  nowMs = Date.now(),
+): { ticket: GDriveTicketRow; share: GDriveShareRow } | null {
+  const cleanId = ticketId.trim();
+  const cached = ticketHotCache.get(cleanId);
+  if (!cached) return null;
+  if (
+    cached.cachedUntilMs > nowMs &&
+    cached.share.revoked_at === null &&
+    Date.parse(cached.ticket.expires_at) > nowMs &&
+    Date.parse(cached.share.expires_at) > nowMs
+  ) {
+    return { ticket: cached.ticket, share: cached.share };
+  }
+  ticketHotCache.delete(cleanId);
+  return null;
+}
+
+/**
+ * Checks whether an incoming Range chunk request (`start > 0`) can bypass 4 serial D1 write locks
+ * because the ticket is hot-cached (evicted instantly on revoke) and the caller IP recently passed
+ * full synchronous security blocklist verification.
+ */
+export function canUseHotGdriveRangeFastPath(request: Request, ticketId: string): boolean {
+  if (request.method !== 'GET') return false;
+  const range = parseCacheableFixedByteRange(request.headers.get('range'));
+  if (!range || range.start <= 0) return false;
+  const url = new URL(request.url);
+  if (url.searchParams.get('inline') === '1' || url.searchParams.get('export')) return false;
+  const nowMs = Date.now();
+  if (!getWarmValidTicket(ticketId, nowMs)) return false;
+  const ip = extractHotClientIp(request);
+  const ipExp = hotGdriveAllowedIps.get(ip) ?? 0;
+  return ipExp > nowMs;
+}
 
 function parseCacheableFixedByteRange(
   rangeHeader: string | null,
@@ -1026,6 +1096,13 @@ gdriveRoutes.get('/tickets/:ticketId/preview', async (c) => {
 
   const { ticket } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
   const fileMeta = await resolveAuthorizedTicketFile(creds, ticket, c.req.query('fileId'));
+
+  // Mark this caller IP as recently blocklist-verified for 15s so subsequent multi-range chunks
+  // (`start > 0`) on the same warm ticket can run through the zero-D1-blocking fast path.
+  if (hotGdriveAllowedIps.size > 500) {
+    hotGdriveAllowedIps.clear();
+  }
+  hotGdriveAllowedIps.set(extractHotClientIp(c.req.raw), Date.now() + TICKET_HOT_CACHE_TTL_MS);
   await enforceGdriveDailyLimit(costEnv, 128 * 1024);
 
   const rawSize = Number(c.req.query('size') ?? 960);
@@ -1085,6 +1162,13 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
 
   const { ticket } = await resolveActiveTicketAndShare(costEnv.DB, c.req.param('ticketId'));
   const fileMeta = await resolveAuthorizedTicketFile(creds, ticket, c.req.query('fileId'));
+
+  // Mark this caller IP as recently blocklist-verified for 15s so subsequent multi-range chunks
+  // (`start > 0`) on the same warm ticket can run through the zero-D1-blocking fast path.
+  if (hotGdriveAllowedIps.size > 500) {
+    hotGdriveAllowedIps.clear();
+  }
+  hotGdriveAllowedIps.set(extractHotClientIp(c.req.raw), Date.now() + TICKET_HOT_CACHE_TTL_MS);
 
   const exportFormat = c.req.query('export')?.trim() || null;
   const rangeHeader = c.req.header('range') ?? null;
@@ -1256,3 +1340,157 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
     headers,
   });
 });
+
+/**
+ * Zero-D1-blocking fast path for multi-range chunks (`start > 0`) of an already-verified warm
+ * Google Drive ticket. Returns `null` to fall back seamlessly to the full middleware pipeline
+ * whenever caches expire, a share is revoked, or parameters aren't fast-path eligible.
+ */
+export async function handleHotGdriveRangeDownload(
+  request: Request,
+  env: AppBindings,
+  ticketId: string,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<Response | null> {
+  if (!canUseHotGdriveRangeFastPath(request, ticketId)) {
+    return null;
+  }
+  const ip = extractHotClientIp(request);
+  if (isHotGdriveIpRateLimited(ip)) {
+    return Response.json({ error: '下载请求过于频繁，请稍后再试' }, { status: 429 });
+  }
+  const creds = resolveGDriveCredentials(env);
+  if (!creds) return null;
+
+  const warm = getWarmValidTicket(ticketId);
+  if (!warm) return null;
+
+  const url = new URL(request.url);
+  const rangeHeader = request.headers.get('range');
+  const cacheableRange = parseCacheableFixedByteRange(rangeHeader);
+  if (!cacheableRange || cacheableRange.start <= 0) return null;
+
+  const fileMeta = await resolveAuthorizedTicketFile(
+    creds,
+    warm.ticket,
+    url.searchParams.get('fileId') ?? undefined,
+  );
+  if (isGoogleWorkspaceDoc(fileMeta.mimeType)) return null;
+
+  await meterHotGdriveRangeChunk(env, cacheableRange.length, waitUntil);
+
+  const buildFastHeaders = (params: {
+    upstreamContentType: string;
+    contentLength: string | null;
+    contentRange: string | null;
+    edgeCacheStatus?: 'HIT' | 'MISS' | 'BYPASS';
+  }): Headers => {
+    const dot = fileMeta.name.lastIndexOf('.');
+    const ext =
+      dot > 0 && dot < fileMeta.name.length - 1
+        ? fileMeta.name
+            .slice(dot)
+            .replace(/[^A-Za-z0-9.]/g, '')
+            .slice(0, 12)
+        : '';
+    const base = (dot > 0 ? fileMeta.name.slice(0, dot) : fileMeta.name)
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 80);
+    const asciiFallback = `${base || 'download'}${ext}`;
+    const encodedUtf8 = encodeURIComponent(fileMeta.name).replace(
+      /[!'()*]/g,
+      (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+    );
+    const lowerType = params.upstreamContentType.toLowerCase();
+    const contentType =
+      lowerType.startsWith('video/') || lowerType.startsWith('audio/')
+        ? 'application/octet-stream'
+        : params.upstreamContentType;
+    const headers = new Headers({
+      'Content-Type': contentType,
+      'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox allow-downloads; default-src 'none'",
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'private, no-store',
+      'Accept-Ranges': 'bytes',
+    });
+    if (params.contentLength) headers.set('Content-Length', params.contentLength);
+    if (params.contentRange) headers.set('Content-Range', params.contentRange);
+    if (params.edgeCacheStatus) headers.set('X-Edge-Chunk-Cache', params.edgeCacheStatus);
+    return headers;
+  };
+
+  const accelCfg = await getDownloadAccelConfig(env.DB, env);
+  const edgeCache = accelCfg.edgeChunkCacheEnabled ? getEdgeDefaultCache() : null;
+  const cacheVersionToken = fileMeta.modifiedTime || String(fileMeta.sizeBytes || 0);
+  const edgeCacheReq = edgeCache
+    ? new Request(
+        `https://gdrive-chunk-cache.internal/v1/${encodeURIComponent(fileMeta.id)}/${encodeURIComponent(cacheVersionToken)}/${cacheableRange.start}-${cacheableRange.end}`,
+        { method: 'GET' },
+      )
+    : null;
+
+  if (edgeCache && edgeCacheReq) {
+    try {
+      const hit = await edgeCache.match(edgeCacheReq);
+      if (hit) {
+        const origRange = hit.headers.get('x-orig-content-range');
+        const origType =
+          hit.headers.get('x-orig-content-type') || fileMeta.mimeType || 'application/octet-stream';
+        const origLen = hit.headers.get('content-length');
+        if (origRange) {
+          return new Response(hit.body, {
+            status: 206,
+            headers: buildFastHeaders({
+              upstreamContentType: origType,
+              contentLength: origLen,
+              contentRange: origRange,
+              edgeCacheStatus: 'HIT',
+            }),
+          });
+        }
+      }
+    } catch {
+      /* Fall back transparently to Google Drive upstream */
+    }
+  }
+
+  const streamed = await openGDriveDownloadStream(creds, fileMeta, {
+    rangeHeader,
+    method: 'GET',
+  });
+
+  let responseBody = streamed.body;
+  let edgeCacheStatus: 'HIT' | 'MISS' | 'BYPASS' | undefined = edgeCache ? 'MISS' : 'BYPASS';
+
+  if (edgeCache && edgeCacheReq && streamed.status === 206 && streamed.body && streamed.contentRange) {
+    const [clientStream, cacheStream] = streamed.body.tee();
+    responseBody = clientStream;
+    const cacheHeaders = new Headers({
+      'Content-Type': 'application/octet-stream',
+      'Cache-Control': `public, max-age=${EDGE_CHUNK_CACHE_TTL_SECONDS}`,
+      'X-Orig-Content-Range': streamed.contentRange,
+      'X-Orig-Content-Type':
+        streamed.contentType || fileMeta.mimeType || 'application/octet-stream',
+    });
+    if (streamed.contentLength) {
+      cacheHeaders.set('Content-Length', streamed.contentLength);
+    }
+    const cacheResp = new Response(cacheStream, { status: 200, headers: cacheHeaders });
+    const putPromise = edgeCache.put(edgeCacheReq, cacheResp).catch(() => {});
+    if (waitUntil) waitUntil(putPromise);
+    else void putPromise;
+  }
+
+  return new Response(responseBody, {
+    status: streamed.status,
+    headers: buildFastHeaders({
+      upstreamContentType: streamed.contentType,
+      contentLength: streamed.contentLength,
+      contentRange: streamed.contentRange,
+      edgeCacheStatus,
+    }),
+  });
+}

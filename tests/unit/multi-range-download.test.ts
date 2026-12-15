@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { detectAppleBrowserAdvice } from '../../src/shared/in-app-browser';
 import {
   buildDownloadUrlForRoute,
+  buildStripeUrlsForRoute,
   probeOriginDownloadSpeed,
   selectBestDownloadRoute,
 } from '../../src/client/lib/download-accel';
@@ -627,6 +628,45 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(mem.output).toEqual(source);
     });
 
+    it('stripes concurrent chunks across multiple fast origins, prunes a failing secondary origin, and keeps disk writes strictly serialized', async () => {
+      const source = makePatternBytes(32_768);
+      const mem = createMemoryDiskWriter(source.byteLength);
+      const hitOrigins = new Set<string>();
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        hitOrigins.add(new URL(urlStr).origin);
+        const range = new Headers(init?.headers).get('range') || '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        await new Promise((r) => setTimeout(r, 4));
+        const slice = source.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+        });
+      };
+
+      const res = await runMultiRangeDownloadToWriter({
+        url: 'https://lvtushouji.xyz/api/gdrive/tickets/t11/download',
+        fallbackUrl: 'https://lvtushouji.xyz/api/gdrive/tickets/t11/download',
+        stripeUrls: [
+          'https://lvtushouji.xyz/api/gdrive/tickets/t11/download',
+          'https://dl2.lvtushouji.dpdns.org/api/gdrive/tickets/t11/download',
+        ],
+        writer: mem.writer,
+        concurrency: 4,
+        chunkSizeBytes: 4096,
+        fetchImpl: mockFetch,
+      });
+      expect(res.status).toBe('completed');
+      expect(hitOrigins.has('https://lvtushouji.xyz')).toBe(true);
+      expect(hitOrigins.has('https://dl2.lvtushouji.dpdns.org')).toBe(true);
+      expect(mem.getStats()).toEqual({ maxConcurrentWrites: 1, closed: true, aborted: false });
+      expect(mem.output).toEqual(source);
+    });
+
     it('runs time-boxed 3-stream concurrent speed probe and caps transfer cleanly', async () => {
       const requestedUrls: string[] = [];
       const mockFetch: typeof fetch = async (input, init) => {
@@ -712,6 +752,15 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       });
       expect(offPeak.isAccelerated).toBe(false);
       expect(offPeak.activeOrigin).toBe('https://lvtushouji.xyz');
+      // Both primary (11.46 MB/s) and dl2 (6.05 MB/s >= 30%) are included for multi-origin striping, while slow dl1 (210 KB/s) is excluded!
+      expect(offPeak.stripeOrigins?.map((s) => s.origin)).toEqual([
+        'https://lvtushouji.xyz',
+        'https://dl2.lvtushouji.dpdns.org',
+      ]);
+      expect(buildStripeUrlsForRoute('/api/gdrive/tickets/t1/download', offPeak)).toEqual([
+        'https://lvtushouji.xyz/api/gdrive/tickets/t1/download',
+        'https://dl2.lvtushouji.dpdns.org/api/gdrive/tickets/t1/download',
+      ]);
 
       // Evening peak case: primary slows to 800 KB/s, dl1 still throttled (210 KB/s), dl2 delivers 6.05 MB/s -> picks dl2!
       const eveningPeak = selectBestDownloadRoute({

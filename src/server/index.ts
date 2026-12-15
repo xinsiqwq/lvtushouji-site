@@ -25,7 +25,11 @@ import { capsulesRoutes } from './routes/capsules';
 import { clipboardRoutes } from './routes/clipboard';
 import { cloudflareRoutes } from './routes/cloudflare';
 import { exhibitionsRoutes } from './routes/exhibitions';
-import { gdriveRoutes } from './routes/gdrive';
+import {
+  canUseHotGdriveRangeFastPath,
+  gdriveRoutes,
+  handleHotGdriveRangeDownload,
+} from './routes/gdrive';
 import { inboxRoutes } from './routes/inbox';
 import { p2pSignalRoutes } from './routes/p2p-signal';
 import { plannerRoutes } from './routes/planner';
@@ -296,6 +300,28 @@ app.use('*', async (c, next) => {
       activeAccelOrigins,
       corsAllowedOrigin,
     );
+  }
+
+  // Zero-D1-blocking fast path for subsequent multi-range chunks (`start > 0`) on warm verified tickets
+  if (c.req.method === 'GET' && path.startsWith('/api/gdrive/tickets/') && path.endsWith('/download')) {
+    const hotMatch = /^\/api\/gdrive\/tickets\/([A-Za-z0-9_-]{4,64})\/download$/.exec(path);
+    if (hotMatch && canUseHotGdriveRangeFastPath(c.req.raw, hotMatch[1]!)) {
+      const fastResp = await handleHotGdriveRangeDownload(
+        c.req.raw,
+        c.env,
+        hotMatch[1]!,
+        getWaitUntil(c),
+      );
+      if (fastResp) {
+        return applySecurityHeaders(
+          fastResp,
+          c.req.raw,
+          c.env,
+          activeAccelOrigins,
+          corsAllowedOrigin,
+        );
+      }
+    }
   }
 
   if (path !== '/__setup' && !path.startsWith('/api/')) {

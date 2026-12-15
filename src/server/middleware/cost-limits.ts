@@ -642,6 +642,123 @@ export async function enforceGdriveDailyLimit(
   }
 }
 
+type HotQuotaSnapshot = {
+  day: string;
+  month: string;
+  syncedAtMs: number;
+  dayApi: number;
+  monthApi: number;
+  dayStreams: number;
+  dayEgress: number;
+};
+
+const HOT_QUOTA_SYNC_TTL_MS = 30_000;
+const HOT_QUOTA_SYNC_THRESHOLD_RATIO = 0.85;
+let hotQuotaSnapshot: HotQuotaSnapshot | null = null;
+
+export function clearHotQuotaSnapshotForTests(): void {
+  hotQuotaSnapshot = null;
+}
+
+function incrementUsageReturningStatement(
+  db: D1Database,
+  key: string,
+  amount: number,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO usage_limits (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = value + excluded.value
+       RETURNING value`,
+    )
+    .bind(key, amount);
+}
+
+/**
+ * Single-batch metering for hot Google Drive multi-range download chunks (`start > 0`).
+ * When the isolate has a fresh headroom snapshot safely below 85% of every free-tier hard cap
+ * and `waitUntil` is available, the combined D1 write runs asynchronously in the background
+ * (0 ms blocking TTFB, eliminating 4x SQLite write-lock contention per chunk). Near any cap or
+ * on a cold isolate, it awaits synchronously so hard zero-billing limits remain airtight.
+ */
+export async function meterHotGdriveRangeChunk(
+  env: Pick<AppBindings, 'DB'>,
+  estimatedBytes = 0,
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<void> {
+  const nowMs = Date.now();
+  const day = currentUsageDay();
+  const month = currentUsageMonth();
+  const safeBytes =
+    Number.isFinite(estimatedBytes) && estimatedBytes > 0
+      ? Math.min(Math.trunc(estimatedBytes), DAILY_COST_LIMITS.gdriveEgressBytes)
+      : 0;
+
+  const monthApiKey = `api-requests:${month}`;
+  const dayApiKey = `api-requests:day:${day}`;
+  const streamKey = `gdrive-streams:day:${day}`;
+  const bytesKey = `gdrive-egress-bytes:day:${day}`;
+
+  const runCombinedBatch = async (): Promise<void> => {
+    const stmts: D1PreparedStatement[] = [
+      incrementUsageReturningStatement(env.DB, monthApiKey, 1),
+      quotaGuard(env.DB, monthApiKey, COST_LIMITS.apiRequests),
+      incrementUsageReturningStatement(env.DB, dayApiKey, 1),
+      quotaGuard(env.DB, dayApiKey, DAILY_COST_LIMITS.apiRequests),
+      incrementUsageReturningStatement(env.DB, streamKey, 1),
+      quotaGuard(env.DB, streamKey, DAILY_COST_LIMITS.gdriveStreams),
+    ];
+    if (safeBytes > 0) {
+      stmts.push(
+        incrementUsageReturningStatement(env.DB, bytesKey, safeBytes),
+        quotaGuard(env.DB, bytesKey, DAILY_COST_LIMITS.gdriveEgressBytes),
+      );
+    }
+    const results = await env.DB.batch(stmts);
+    const readVal = (idx: number): number =>
+      Number(((results[idx]?.results?.[0] as { value?: number } | undefined)?.value ?? 0));
+    hotQuotaSnapshot = {
+      day,
+      month,
+      syncedAtMs: Date.now(),
+      monthApi: readVal(0),
+      dayApi: readVal(2),
+      dayStreams: readVal(4),
+      dayEgress: safeBytes > 0 ? readVal(6) : (hotQuotaSnapshot?.day === day ? hotQuotaSnapshot.dayEgress : 0),
+    };
+  };
+
+  const canDefer =
+    Boolean(waitUntil) &&
+    hotQuotaSnapshot !== null &&
+    hotQuotaSnapshot.day === day &&
+    hotQuotaSnapshot.month === month &&
+    nowMs - hotQuotaSnapshot.syncedAtMs < HOT_QUOTA_SYNC_TTL_MS &&
+    hotQuotaSnapshot.monthApi + 1 < COST_LIMITS.apiRequests * HOT_QUOTA_SYNC_THRESHOLD_RATIO &&
+    hotQuotaSnapshot.dayApi + 1 < DAILY_COST_LIMITS.apiRequests * HOT_QUOTA_SYNC_THRESHOLD_RATIO &&
+    hotQuotaSnapshot.dayStreams + 1 < DAILY_COST_LIMITS.gdriveStreams * HOT_QUOTA_SYNC_THRESHOLD_RATIO &&
+    hotQuotaSnapshot.dayEgress + safeBytes <
+      DAILY_COST_LIMITS.gdriveEgressBytes * HOT_QUOTA_SYNC_THRESHOLD_RATIO;
+
+  if (canDefer && waitUntil && hotQuotaSnapshot) {
+    hotQuotaSnapshot.monthApi += 1;
+    hotQuotaSnapshot.dayApi += 1;
+    hotQuotaSnapshot.dayStreams += 1;
+    hotQuotaSnapshot.dayEgress += safeBytes;
+    waitUntil(runCombinedBatch().catch(() => {}));
+    return;
+  }
+
+  try {
+    await runCombinedBatch();
+  } catch (error) {
+    if (isBatchGuardConflict(error)) {
+      throw new ApiError('今日云盘免费流量/分片配额已达安全上限（防超额熔断），明日 UTC 00:00 自动恢复', 429);
+    }
+    throw error;
+  }
+}
+
 export function withCostLimits<T extends Pick<AppBindings, 'DB' | 'MEDIA'>>(env: T): T {
   const bucket = env.MEDIA;
   const wrapped = new Proxy(bucket, {

@@ -30,6 +30,7 @@ export interface ActiveTurboTask {
   id: string;
   name: string;
   plan: TurboDownloadPlan;
+  stripeCount: number;
   progress: MultiRangeProgress | null;
 }
 
@@ -148,6 +149,7 @@ export function useTurboDownload() {
       name: string;
       downloadUrl: string;
       fallbackUrl?: string;
+      stripeUrls?: readonly string[];
       sizeBytes: number;
       mimeType?: string;
     }) => {
@@ -166,12 +168,14 @@ export function useTurboDownload() {
 
       const controller = new AbortController();
       abortRef.current = controller;
-      setTask({ id: opts.id, name: opts.name, plan, progress: null });
+      const stripeCount = Math.max(1, opts.stripeUrls?.length ?? 1);
+      setTask({ id: opts.id, name: opts.name, plan, stripeCount, progress: null });
 
       try {
         const result = await startAdaptiveTurboDownload({
           url: opts.downloadUrl,
           fallbackUrl: opts.fallbackUrl,
+          stripeUrls: opts.stripeUrls,
           filename: opts.name,
           sizeBytes: opts.sizeBytes,
           signal: controller.signal,
@@ -310,6 +314,7 @@ export function TurboDownloadStatus({
             <div className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
               <Zap className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden="true" />
               <span className="truncate">
+                {task.stripeCount >= 2 ? `${task.stripeCount} 节点聚合 · ` : ''}
                 {task.plan.concurrency} 线程{task.plan.usesOpfs ? ' OPFS 沙盒直写' : '并发极速下载'}：{task.name}
               </span>
             </div>

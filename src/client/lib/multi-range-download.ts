@@ -78,9 +78,12 @@ type WindowWithSavePicker = Window & {
 };
 
 const MIN_RECOMMENDED_MULTI_BYTES = 8 * 1024 * 1024;
-const SMALL_CHUNK_BYTES = 4 * 1024 * 1024;
-const LARGE_CHUNK_BYTES = 6 * 1024 * 1024;
-const LARGE_FILE_THRESHOLD_BYTES = 400 * 1024 * 1024;
+const MIN_ADAPTIVE_CHUNK_BYTES = 4 * 1024 * 1024;
+const SMALL_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB baseline (2x fewer GDrive Range handshakes)
+const MEDIUM_CHUNK_BYTES = 12 * 1024 * 1024; // 12 MiB for 64–256 MiB desktop files
+const LARGE_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB (matches 16 MiB Cloudflare edge cache cap)
+const MEDIUM_FILE_THRESHOLD_BYTES = 64 * 1024 * 1024;
+const LARGE_FILE_THRESHOLD_BYTES = 256 * 1024 * 1024;
 const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_MAX_RETRIES = 4;
 const RETRY_DELAYS_MS = [600, 1500, 3000, 5000];
@@ -372,8 +375,27 @@ export function parseTotalSizeFromContentRange(header: string | null): number | 
   return Number.isSafeInteger(total) && total > 0 ? total : null;
 }
 
-export function pickChunkSizeBytes(totalBytes: number): number {
-  return totalBytes >= LARGE_FILE_THRESHOLD_BYTES ? LARGE_CHUNK_BYTES : SMALL_CHUNK_BYTES;
+export function pickChunkSizeBytes(
+  totalBytes: number,
+  options?: { concurrency?: number; isMobile?: boolean },
+): number {
+  const concurrency = Math.max(2, options?.concurrency ?? DEFAULT_CONCURRENCY);
+  let target: number;
+  if (options?.isMobile) {
+    target = totalBytes >= 200 * 1024 * 1024 ? 10 * 1024 * 1024 : SMALL_CHUNK_BYTES;
+  } else if (totalBytes >= LARGE_FILE_THRESHOLD_BYTES) {
+    target = LARGE_CHUNK_BYTES;
+  } else if (totalBytes >= MEDIUM_FILE_THRESHOLD_BYTES) {
+    target = MEDIUM_CHUNK_BYTES;
+  } else {
+    target = SMALL_CHUNK_BYTES;
+  }
+  // Ensure medium files (e.g. 16–32 MB) still split across active workers rather than starving concurrency
+  const evenSplit = Math.ceil(totalBytes / concurrency);
+  if (evenSplit < target) {
+    return Math.max(MIN_ADAPTIVE_CHUNK_BYTES, Math.min(target, evenSplit));
+  }
+  return target;
 }
 
 export function buildChunkPlan(totalBytes: number, chunkSizeBytes: number): ChunkSpec[] {
@@ -441,10 +463,12 @@ function resolveFetchCredentials(targetUrl: string): RequestCredentials {
 export async function runMultiRangeDownloadToWriter(opts: {
   url: string;
   fallbackUrl?: string;
+  stripeUrls?: readonly string[];
   writer: DiskWriter;
   signal?: AbortSignal;
   concurrency?: number;
   chunkSizeBytes?: number;
+  isMobile?: boolean;
   maxTotalBytes?: number;
   maxRetries?: number;
   retryDelaysMs?: readonly number[];
@@ -459,13 +483,47 @@ export async function runMultiRangeDownloadToWriter(opts: {
   let activeUrl = opts.url;
   let usedFallbackUrl = false;
 
+  // Build deduplicated multi-origin stripe pool (fastest origin first) for independent TCP/QUIC pipes
+  const stripePool: string[] = [];
+  for (const candidate of [opts.url, ...(opts.stripeUrls ?? [])]) {
+    if (candidate && !stripePool.includes(candidate)) {
+      stripePool.push(candidate);
+    }
+  }
+  const removedUrls = new Set<string>();
+  const getLiveStripeUrls = (): string[] => {
+    const live = stripePool.filter((u) => !removedUrls.has(u));
+    if (live.length > 0) return live;
+    return [activeUrl];
+  };
+
   const switchToFallbackUrl = (): boolean => {
     if (!usedFallbackUrl && opts.fallbackUrl && opts.fallbackUrl !== activeUrl) {
+      removedUrls.add(activeUrl);
       activeUrl = opts.fallbackUrl;
+      if (!stripePool.includes(activeUrl)) {
+        stripePool.unshift(activeUrl);
+      }
+      removedUrls.delete(activeUrl);
       usedFallbackUrl = true;
       return true;
     }
     return false;
+  };
+
+  const pruneStripeUrl = (badUrl: string): boolean => {
+    if (badUrl === opts.fallbackUrl) return false;
+    if (removedUrls.has(badUrl)) return false;
+    const liveBefore = getLiveStripeUrls();
+    if (liveBefore.length > 1) {
+      removedUrls.add(badUrl);
+      if (activeUrl === badUrl) {
+        activeUrl = getLiveStripeUrls()[0] ?? opts.fallbackUrl ?? opts.url;
+        if (activeUrl === opts.fallbackUrl) usedFallbackUrl = true;
+      }
+      return true;
+    }
+    return switchToFallbackUrl();
   };
 
   const onExternalAbort = () => internalAbort.abort();
@@ -550,24 +608,48 @@ export async function runMultiRangeDownloadToWriter(opts: {
       );
     }
 
-    const chunkSizeBytes = opts.chunkSizeBytes ?? pickChunkSizeBytes(totalBytes);
+    const requestedConcurrency = opts.concurrency ?? DEFAULT_CONCURRENCY;
+    const chunkSizeBytes =
+      opts.chunkSizeBytes ??
+      pickChunkSizeBytes(totalBytes, {
+        concurrency: requestedConcurrency,
+        isMobile: opts.isMobile,
+      });
     const chunks = buildChunkPlan(totalBytes, chunkSizeBytes);
-    const concurrency = Math.max(1, Math.min(opts.concurrency ?? DEFAULT_CONCURRENCY, chunks.length));
+    const concurrency = Math.max(1, Math.min(requestedConcurrency, chunks.length));
     const maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
     const retryDelays = opts.retryDelaysMs ?? RETRY_DELAYS_MS;
 
-    // 2. Serialized disk write queue — FileSystemWritableFileStream does not allow concurrent writes
+    // 2. Non-blocking serialized disk write pipeline (strictly 1 concurrent write, up to 2 queued for network saturation)
     let writeChain: Promise<void> = Promise.resolve();
+    let pendingWrites = 0;
+    let writeFatalError: unknown = null;
     const enqueueWrite = (position: number, data: Uint8Array): Promise<void> => {
-      const next = writeChain.then(() => {
+      pendingWrites += 1;
+      const next = writeChain.then(async () => {
         if (internalAbort.signal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
-        return opts.writer.write(position, data);
+        await opts.writer.write(position, data);
       });
-      // Keep the chain alive even if an error occurs while propagating rejection to caller
-      writeChain = next.catch(() => {});
-      return next;
+      const tracked = next.then(
+        () => {
+          pendingWrites = Math.max(0, pendingWrites - 1);
+          completedChunks += 1;
+          emitProgress(false);
+        },
+        (err) => {
+          pendingWrites = Math.max(0, pendingWrites - 1);
+          if (!writeFatalError && !internalAbort.signal.aborted) {
+            writeFatalError = err;
+            internalAbort.abort();
+          }
+          throw err;
+        },
+      );
+      // Keep the chain alive even if an error occurs while propagating rejection cleanly
+      writeChain = tracked.catch(() => {});
+      return tracked;
     };
 
     // 3. Sliding-window speed, throttled progress reporter, and slow-accel auto-failover
@@ -627,20 +709,38 @@ export async function runMultiRangeDownloadToWriter(opts: {
 
     emitProgress(true);
 
-    // 4. Shared chunk work queue across N concurrent workers
+    // 4. Shared chunk work queue across N concurrent workers (weighted multi-origin striping)
     let nextIdx = 0;
     let fatalError: unknown = null;
 
-    const downloadSingleChunk = async (chunk: ChunkSpec): Promise<Uint8Array> => {
+    const pickUrlForWorker = (workerId: number, chunkIndex: number): string => {
+      const live = getLiveStripeUrls();
+      if (live.length <= 1) return live[0] ?? activeUrl;
+      // Give the very last tail chunk to the fastest origin to avoid secondary stragglers
+      if (chunks.length >= 4 && chunkIndex === chunks.length - 1) {
+        return live[0]!;
+      }
+      // Allocate ~60% of workers to fastest origin (index 0) and distribute rest across secondary origins
+      const primarySlots = Math.max(1, Math.ceil(concurrency * 0.6));
+      if (workerId < primarySlots) {
+        return live[0]!;
+      }
+      const secondaryIdx = 1 + ((workerId - primarySlots) % (live.length - 1));
+      return live[secondaryIdx]!;
+    };
+
+    const downloadSingleChunk = async (chunk: ChunkSpec, workerId: number): Promise<Uint8Array> => {
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         if (internalAbort.signal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
+        const chunkUrl = pickUrlForWorker(workerId, chunk.index);
+        const chunkStartedAt = Date.now();
         let chunkBytesCounted = 0;
         try {
-          const res = await fetchFn(activeUrl, {
+          const res = await fetchFn(chunkUrl, {
             method: 'GET',
-            credentials: resolveFetchCredentials(activeUrl),
+            credentials: resolveFetchCredentials(chunkUrl),
             headers: { Range: `bytes=${chunk.start}-${chunk.end}` },
             signal: internalAbort.signal,
           });
@@ -691,6 +791,18 @@ export async function runMultiRangeDownloadToWriter(opts: {
           if (offset !== chunk.size) {
             throw new Error(`分片连接提前中断 (${offset}/${chunk.size})`);
           }
+
+          // Prune any secondary stripe origin that crawls below the slow-node threshold
+          if (slowFailoverBytesPerSec > 0 && chunkUrl !== opts.fallbackUrl) {
+            const chunkElapsedMs = Date.now() - chunkStartedAt;
+            if (
+              chunkElapsedMs >= slowFailoverWindowMs &&
+              chunk.size / (chunkElapsedMs / 1000) < slowFailoverBytesPerSec
+            ) {
+              pruneStripeUrl(chunkUrl);
+            }
+          }
+
           return out;
         } catch (err) {
           if (chunkBytesCounted > 0) {
@@ -705,8 +817,8 @@ export async function runMultiRangeDownloadToWriter(opts: {
           ) {
             throw err;
           }
-          // Immediately fail over from a failing acceleration origin to primary fallbackUrl on first error
-          const switchedNow = switchToFallbackUrl();
+          // Immediately prune a failing stripe/accel origin and retry cleanly on healthy primary
+          const switchedNow = pruneStripeUrl(chunkUrl);
           const delayMs = switchedNow
             ? Math.min(150, retryDelays[0] ?? 150)
             : (retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 2000);
@@ -716,18 +828,20 @@ export async function runMultiRangeDownloadToWriter(opts: {
       throw new Error('分片重试次数耗尽');
     };
 
-    const worker = async () => {
+    const worker = async (workerId: number) => {
       activeWorkers += 1;
       try {
-        while (!fatalError && !internalAbort.signal.aborted) {
+        while (!fatalError && !writeFatalError && !internalAbort.signal.aborted) {
           const idx = nextIdx;
           if (idx >= chunks.length) break;
           nextIdx += 1;
           const chunk = chunks[idx]!;
-          const data = await downloadSingleChunk(chunk);
-          await enqueueWrite(chunk.start, data);
-          completedChunks += 1;
-          emitProgress(false);
+          const data = await downloadSingleChunk(chunk, workerId);
+          const writePromise = enqueueWrite(chunk.start, data);
+          // Backpressure cap: keep at most 2 completed chunks queued in RAM while saturating network
+          if (pendingWrites >= 2) {
+            await writePromise;
+          }
         }
       } catch (err) {
         if (!fatalError) {
@@ -739,12 +853,15 @@ export async function runMultiRangeDownloadToWriter(opts: {
       }
     };
 
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    await Promise.all(Array.from({ length: concurrency }, (_, workerId) => worker(workerId)));
     await writeChain;
 
     if (opts.signal?.aborted) {
       await safeAbortWriter();
       return { status: 'cancelled', totalBytes, elapsedMs: Date.now() - startedAt };
+    }
+    if (writeFatalError) {
+      throw writeFatalError;
     }
     if (fatalError) {
       throw fatalError;
@@ -782,6 +899,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
 export async function startMultiRangeDiskDownload(opts: {
   url: string;
   fallbackUrl?: string;
+  stripeUrls?: readonly string[];
   filename: string;
   concurrency?: number;
   isAndroid?: boolean;
@@ -818,8 +936,10 @@ export async function startMultiRangeDiskDownload(opts: {
   return runMultiRangeDownloadToWriter({
     url: opts.url,
     fallbackUrl: opts.fallbackUrl,
+    stripeUrls: opts.stripeUrls,
     writer,
     concurrency: opts.concurrency,
+    isMobile: opts.isAndroid,
     signal: opts.signal,
     onProgress: opts.onProgress,
   });
@@ -834,6 +954,7 @@ export async function startMultiRangeDiskDownload(opts: {
 export async function startAdaptiveTurboDownload(opts: {
   url: string;
   fallbackUrl?: string;
+  stripeUrls?: readonly string[];
   filename: string;
   sizeBytes: number;
   signal?: AbortSignal;
@@ -844,10 +965,13 @@ export async function startAdaptiveTurboDownload(opts: {
     throw new Error('当前设备或文件大小不支持极速下载，请改点普通「下载」按钮');
   }
 
+  const isMobile = plan.isAndroid || plan.isIos;
+
   if (plan.mode === 'disk') {
     const res = await startMultiRangeDiskDownload({
       url: opts.url,
       fallbackUrl: opts.fallbackUrl,
+      stripeUrls: opts.stripeUrls,
       filename: opts.filename,
       concurrency: plan.concurrency,
       isAndroid: plan.isAndroid,
@@ -863,8 +987,10 @@ export async function startAdaptiveTurboDownload(opts: {
       const res = await runMultiRangeDownloadToWriter({
         url: opts.url,
         fallbackUrl: opts.fallbackUrl,
+        stripeUrls: opts.stripeUrls,
         writer: opfs.writer,
         concurrency: plan.concurrency,
+        isMobile,
         maxTotalBytes: plan.maxTotalBytes,
         signal: opts.signal,
         onProgress: opts.onProgress,
@@ -897,8 +1023,10 @@ export async function startAdaptiveTurboDownload(opts: {
           const res = await runMultiRangeDownloadToWriter({
             url: opts.url,
             fallbackUrl: opts.fallbackUrl,
+            stripeUrls: opts.stripeUrls,
             writer: mem.writer,
             concurrency: plan.concurrency,
+            isMobile,
             maxTotalBytes: plan.memoryFallbackMaxBytes,
             signal: opts.signal,
             onProgress: opts.onProgress,
@@ -925,8 +1053,10 @@ export async function startAdaptiveTurboDownload(opts: {
   const res = await runMultiRangeDownloadToWriter({
     url: opts.url,
     fallbackUrl: opts.fallbackUrl,
+    stripeUrls: opts.stripeUrls,
     writer: mem.writer,
     concurrency: plan.concurrency,
+    isMobile,
     maxTotalBytes: plan.maxTotalBytes,
     signal: opts.signal,
     onProgress: opts.onProgress,

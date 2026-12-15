@@ -28,7 +28,12 @@ import {
   finishCloudResponse,
 } from '../../src/server/middleware/security';
 import { authRoutes } from '../../src/server/routes/auth';
-import { clearGDriveRouteCachesForTests, gdriveRoutes } from '../../src/server/routes/gdrive';
+import {
+  canUseHotGdriveRangeFastPath,
+  clearGDriveRouteCachesForTests,
+  gdriveRoutes,
+  handleHotGdriveRangeDownload,
+} from '../../src/server/routes/gdrive';
 import type { AppBindings, AppVariables } from '../../src/server/types';
 import { resetTestDatabase } from './test-db';
 
@@ -348,13 +353,14 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     ).toBe(503);
 
     // 2. Configured environment using single JSON secret + dedicated root folder ID
-    const client = createTestApp({
+    const gdriveEnv = {
       GDRIVE_SERVICE_ACCOUNT_JSON: JSON.stringify({
         client_email: SA_EMAIL,
         private_key: privateKeyPem,
       }),
       GDRIVE_ROOT_FOLDER_ID: ROOT_FOLDER_ID,
-    });
+    };
+    const client = createTestApp(gdriveEnv);
 
     const statusRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/status`, {
       headers: { cookie: adminUnconf.cookies },
@@ -941,13 +947,14 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
       return new Response('Not Found', { status: 404 });
     });
 
-    const client = createTestApp({
+    const gdriveEnv = {
       GDRIVE_SERVICE_ACCOUNT_JSON: JSON.stringify({
         client_email: SA_EMAIL,
         private_key: privateKeyPem,
       }),
       GDRIVE_ROOT_FOLDER_ID: ROOT_FOLDER_ID,
-    });
+    };
+    const client = createTestApp(gdriveEnv);
     const admin = await setupAdmin(client);
 
     // 1. Validate origin sanitizer & strict CORS origin helper
@@ -1085,7 +1092,23 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
     expect(secondChunk.headers.get('x-edge-chunk-cache')).toBe('HIT');
     expect(mediaUpstreamHits).toBe(1); // Zero second upstream fetch!
 
-    // Revoking the share MUST block access even though the chunk is hot in edge cache!
+    // Subsequent chunk (`start > 0`) on warm ticket runs directly through zero-D1-blocking fast path
+    const tailReq = new Request(
+      `${ORIGIN}/api/gdrive/tickets/${slip.ticketId}/download`,
+      { headers: { range: 'bytes=10-19' } },
+    );
+    expect(canUseHotGdriveRangeFastPath(tailReq, slip.ticketId)).toBe(true);
+    const tailChunk = await handleHotGdriveRangeDownload(
+      tailReq,
+      { ...(env as unknown as AppBindings), ...gdriveEnv },
+      slip.ticketId,
+    );
+    expect(tailChunk).not.toBeNull();
+    expect(tailChunk!.status).toBe(206);
+    expect(await tailChunk!.text()).toBe('LE-DRIVE-S');
+    expect(tailChunk!.headers.get('content-range')).toBe(`bytes 10-19/${BINARY_CONTENT.byteLength}`);
+
+    // Revoking the share MUST block both fast path and normal path immediately!
     const revokeRes = await client.fetch(
       `${ORIGIN}/api/gdrive/admin/shares/${createdShare.share.id}/revoke`,
       {
@@ -1098,6 +1121,7 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
       },
     );
     expect(revokeRes.status).toBe(200);
+    expect(canUseHotGdriveRangeFastPath(tailReq, slip.ticketId)).toBe(false);
     const afterRevoke = await client.fetch(
       `${ORIGIN}/api/gdrive/tickets/${slip.ticketId}/download`,
       { headers: { range: 'bytes=0-9' } },

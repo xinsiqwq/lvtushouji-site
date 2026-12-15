@@ -30,6 +30,13 @@ const MIN_ACCEL_ACCEPTABLE_BPS = 400 * 1024; // Never prefer an accel node crawl
 const MIN_ACCEL_SPEED_GAIN_RATIO = 1.15; // Accel must beat primary by >= 15%
 const MIN_ACCEL_SPEED_GAIN_BPS = 128 * 1024; // ...and at least +128 KB/s
 
+export interface StripeOriginCandidate {
+  origin: string;
+  speedBytesPerSec: number | null;
+  latencyMs: number | null;
+  colo: string | null;
+}
+
 export interface ResolvedAccelRoute {
   activeOrigin: string;
   isAccelerated: boolean;
@@ -38,6 +45,8 @@ export interface ResolvedAccelRoute {
   speedBytesPerSec?: number | null;
   primaryLatencyMs: number | null;
   edgeChunkCacheEnabled: boolean;
+  /** All healthy fast origins eligible for simultaneous multi-TCP/QUIC connection striping (fastest first). */
+  stripeOrigins?: StripeOriginCandidate[];
 }
 
 const ROUTE_CACHE_TTL_MS = 5 * 60_000;
@@ -218,6 +227,42 @@ export function selectBestDownloadRoute(opts: {
       return (a.latencyMs ?? Infinity) - (b.latencyMs ?? Infinity);
     });
     const bestAccel = rankedAccels[0] ?? null;
+
+    // Build multi-origin stripe candidates (all distinct healthy origins reaching >= max(400 KB/s, 30% of top speed))
+    const allMeasured: StripeOriginCandidate[] = [];
+    if (primaryOk) {
+      allMeasured.push({
+        origin: opts.primaryOrigin,
+        speedBytesPerSec: primarySpeed,
+        latencyMs: primaryMs,
+        colo: opts.primaryProbe?.colo ?? null,
+      });
+    }
+    for (const p of rankedAccels) {
+      if (p.origin.toLowerCase() !== opts.primaryOrigin.toLowerCase()) {
+        allMeasured.push({
+          origin: p.origin,
+          speedBytesPerSec: typeof p.speedBytesPerSec === 'number' ? p.speedBytesPerSec : null,
+          latencyMs: p.latencyMs,
+          colo: p.colo,
+        });
+      }
+    }
+    allMeasured.sort((a, b) => (b.speedBytesPerSec ?? -1) - (a.speedBytesPerSec ?? -1));
+    const topSpeed = allMeasured[0]?.speedBytesPerSec ?? 0;
+    const minStripeSpeed = Math.max(MIN_ACCEL_ACCEPTABLE_BPS, topSpeed * 0.3);
+
+    const buildStripeList = (winnerOrigin: string): StripeOriginCandidate[] => {
+      const winner = allMeasured.find((c) => c.origin === winnerOrigin);
+      const extras = allMeasured.filter(
+        (c) =>
+          c.origin !== winnerOrigin &&
+          typeof c.speedBytesPerSec === 'number' &&
+          c.speedBytesPerSec >= minStripeSpeed,
+      );
+      return winner ? [winner, ...extras] : extras;
+    };
+
     if (bestAccel && bestAccel.latencyMs !== null) {
       const accelSpeed =
         typeof bestAccel.speedBytesPerSec === 'number' ? bestAccel.speedBytesPerSec : null;
@@ -240,6 +285,7 @@ export function selectBestDownloadRoute(opts: {
           speedBytesPerSec: accelSpeed,
           primaryLatencyMs: primaryMs,
           edgeChunkCacheEnabled: opts.edgeChunkCacheEnabled,
+          stripeOrigins: buildStripeList(bestAccel.origin),
         };
       }
     }
@@ -252,6 +298,7 @@ export function selectBestDownloadRoute(opts: {
       speedBytesPerSec: primarySpeed,
       primaryLatencyMs: primaryMs,
       edgeChunkCacheEnabled: opts.edgeChunkCacheEnabled,
+      stripeOrigins: buildStripeList(opts.primaryOrigin),
     };
   }
 
@@ -405,6 +452,37 @@ export function buildDownloadUrlForRoute(
   }
   const normalizedPath = relativePath.startsWith('/') ? relativePath : `/${relativePath}`;
   return `${route.activeOrigin.replace(/\/+$/, '')}${normalizedPath}`;
+}
+
+/**
+ * Builds deduplicated download URLs across all fast stripe origins (fastest first)
+ * so Turbo Download opens independent TCP/QUIC connections across multiple Cloudflare edges
+ * instead of coalescing all browser fetch streams onto a single HTTP/2 socket.
+ */
+export function buildStripeUrlsForRoute(
+  relativePath: string,
+  route: ResolvedAccelRoute | null,
+): string[] {
+  if (/^https?:\/\//i.test(relativePath)) {
+    return [relativePath];
+  }
+  const normalizedPath = relativePath.startsWith('/') ? relativePath : `/${relativePath}`;
+  const currentOrigin =
+    typeof window !== 'undefined' ? window.location.origin.replace(/\/+$/, '').toLowerCase() : '';
+  const candidates = route?.stripeOrigins ?? [];
+  if (candidates.length === 0) {
+    return [buildDownloadUrlForRoute(relativePath, route)];
+  }
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  for (const item of candidates) {
+    const clean = item.origin.replace(/\/+$/, '');
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    urls.push(key === currentOrigin ? normalizedPath : `${clean}${normalizedPath}`);
+  }
+  return urls.length > 0 ? urls : [buildDownloadUrlForRoute(relativePath, route)];
 }
 
 /**
