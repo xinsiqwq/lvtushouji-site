@@ -16,6 +16,7 @@ import { apiJson } from '../lib/api';
 import { useAuth } from '../lib/auth-context';
 import { useRouter } from '../lib/router';
 import { AvatarBadge } from './AvatarBadge';
+import { SecretWordmark } from './SecretWordmark';
 import { ThemeToggle } from './ThemeToggle';
 
 const LazyNotificationDrawer = lazy(() => import('../features/social/NotificationDrawer'));
@@ -270,14 +271,15 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       >
         <a
           href="/"
+          aria-label="Secret 首页"
           onClick={handleClick('/', usePopoverNav)}
           className={
             isCosmicFloating
-              ? 'inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-full border border-white/15 bg-[#101420]/45 px-3 text-[13px] font-medium tracking-[0.01em] text-[#f1f3f4] no-underline shadow-[0_4px_20px_rgba(0,0,0,0.22)] backdrop-blur-md transition-colors hover:border-white/28 hover:bg-[#101420]/65 min-[380px]:px-4 min-[380px]:text-[14px] sm:h-10 sm:px-[18px] sm:text-[15px]'
-              : 'shrink-0 whitespace-nowrap text-[13.5px] font-medium tracking-[-0.02em] text-ink no-underline min-[380px]:text-[14px] sm:text-[15px]'
+              ? 'group inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-full border border-[#e3c48e]/22 bg-[#101420]/50 px-3 no-underline shadow-[0_4px_20px_rgba(0,0,0,0.28)] backdrop-blur-md transition-colors hover:border-[#e3c48e]/45 hover:bg-[#101420]/72 min-[380px]:px-4 sm:h-10 sm:px-[18px]'
+              : 'group inline-flex shrink-0 items-center whitespace-nowrap py-1 no-underline'
           }
         >
-          旅途手记
+          <SecretWordmark variant="nav" tone={isCosmicFloating ? 'cosmic' : 'auto'} />
         </a>
 
         <div

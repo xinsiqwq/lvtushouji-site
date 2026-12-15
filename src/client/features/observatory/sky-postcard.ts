@@ -213,7 +213,7 @@ export async function renderSkyPostcardBlob(options: SkyPostcardOptions): Promis
   ctx.font = `500 22px ${sansStack}`;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
-  ctx.fillText('旅途手记 · 观星台', 88, 122);
+  ctx.fillText('Secret · 观星台', 88, 122);
 
   ctx.fillStyle = '#5F6368';
   ctx.font = `400 22px ${monoStack}`;

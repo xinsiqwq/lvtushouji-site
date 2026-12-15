@@ -180,7 +180,7 @@ function medalTierMeta(tier: 'bronze' | 'silver' | 'gold' | 'mythic'): {
 function downloadCodesTxt(username: string, codes: readonly string[]): void {
   const safeName = username.replace(/[^A-Za-z0-9_-]/g, '') || 'account';
   const text = [
-    '旅途手记 · 账号恢复码备份',
+    'Secret · 账号恢复码备份',
     `账号名: ${username}`,
     `生成时间: ${new Date().toISOString()}`,
     '',

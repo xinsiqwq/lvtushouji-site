@@ -16,6 +16,7 @@ import {
   type ProjectItem,
 } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { SecretWordmark } from '../../components/SecretWordmark';
 import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { createCardPointerHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
@@ -495,17 +496,20 @@ export default function HomePage() {
         </div>
 
         {/* Bottom-left museum exhibit caption lockup (quiet obsidian corner, clear of Sun corona & orbits) */}
-        <div className="pointer-events-none absolute bottom-[72px] left-4 z-20 border-l border-white/20 pl-3.5 sm:bottom-8 sm:left-7">
-          <div className="tabular-nums-mono mb-1 text-[10.5px] tracking-[0.14em] text-white/45 uppercase">
+        <div className="pointer-events-none absolute bottom-[72px] left-4 z-20 border-l border-[#e3c48e]/35 pl-3.5 sm:bottom-8 sm:left-7">
+          <div className="tabular-nums-mono mb-1 text-[10.5px] tracking-[0.14em] text-[#e8d5b2]/55 uppercase">
             SOLAR SYSTEM · J2000 · 0.39–30.1 AU
           </div>
           <h1
             tabIndex={-1}
-            className="display-h1 text-[19px] text-white/88 sm:text-[22px]"
+            className="display-h1 flex items-baseline gap-2.5 text-white/90"
           >
-            旅途手记 · 太阳系
+            <SecretWordmark variant="hero" tone="cosmic" />
+            <span className="text-[14px] font-normal tracking-[0.12em] text-white/55 sm:text-[15px]">
+              · 太阳系
+            </span>
           </h1>
-          <div className="mt-1 text-[11px] tracking-[0.04em] text-white/38">
+          <div className="mt-1.5 text-[11px] tracking-[0.04em] text-white/38">
             {freeRoam && !staticSky ? '拖拽转向 · WASD 移动 · 滚轮或双指进退' : '拖拽视角 · 滚轮缩放 · 点击行星'}
           </div>
         </div>

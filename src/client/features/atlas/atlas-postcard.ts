@@ -286,7 +286,7 @@ export async function renderAtlasPostcardBlob(options: AtlasPostcardOptions): Pr
   ctx.font = `500 22px ${sansStack}`;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
-  ctx.fillText('旅途手记 · 地球旅图', 88, 122);
+  ctx.fillText('Secret · 地球旅图', 88, 122);
 
   ctx.fillStyle = '#5F6368';
   ctx.font = `400 21px ${monoStack}`;

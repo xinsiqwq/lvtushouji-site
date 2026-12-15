@@ -153,7 +153,7 @@ export type ProjectItem = {
 };
 
 export const DEFAULT_SITE_SETTINGS: SiteSettings = {
-  title: '旅途手记',
+  title: 'Secret',
   tagline: '把走过的山海，和看过的夜空收进一册。',
 };
 

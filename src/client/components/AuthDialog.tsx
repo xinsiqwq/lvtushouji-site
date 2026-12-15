@@ -139,7 +139,7 @@ function loadTurnstileScript(): Promise<TurnstileApi> {
 function downloadRecoveryCodesFile(username: string, codes: readonly string[]): void {
   const safeName = username.replace(/[^A-Za-z0-9_-]/g, '') || 'account';
   const content = [
-    '旅途手记 · 账号恢复码备份',
+    'Secret · 账号恢复码备份',
     `账号名: ${username}`,
     `生成时间: ${new Date().toISOString()}`,
     '',
@@ -799,10 +799,10 @@ export function AuthDialog() {
       : postStep === 'passkey_promo'
         ? '为此设备启用面容/指纹通行密钥？'
         : activeTab === 'register'
-          ? '注册旅途手记账号'
+          ? '注册 Secret 账号'
           : activeTab === 'recover'
             ? '使用恢复码重置密码'
-            : '登录旅途手记';
+            : '登录 Secret';
 
   return (
     <dialog

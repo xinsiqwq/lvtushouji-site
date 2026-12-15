@@ -72,7 +72,7 @@ export function resolveWebAuthnConfig(
   const expectedOrigin = env.WEBAUTHN_ORIGIN?.trim() || reqUrl.origin;
   return {
     rpID,
-    rpName: '旅途手记',
+    rpName: 'Secret',
     expectedOrigin,
   };
 }

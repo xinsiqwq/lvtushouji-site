@@ -295,60 +295,60 @@ function routeOrder(pathname: string, hash: string): number {
 
 function resolveDocumentTitle(pathname: string): string {
   if (isArenaPathname(pathname)) {
-    return '沙暴行动 SANDSTORM v5.0 · 旅途手记';
+    return '沙暴行动 SANDSTORM v5.0 · Secret';
   }
   switch (pathname) {
     case '/':
     case '/labs':
-      return '旅途手记 · 把走过的山海与夜空收进一册';
+      return 'Secret · 把走过的山海与夜空收进一册';
     case '/atlas':
-      return '旅图 · 旅途手记';
+      return '旅图 · Secret';
     case '/passport':
-      return '旅行护照 · 旅途手记';
+      return '旅行护照 · Secret';
     case '/gallery':
-      return '暗房影集 · 旅途手记';
+      return '暗房影集 · Secret';
     case '/observatory':
-      return '观星台 · 旅途手记';
+      return '观星台 · Secret';
     case '/projects':
-      return '作品展柜 · 旅途手记';
+      return '作品展柜 · Secret';
     case '/toolkit':
     case '/tools':
-      return '实用工具台 · 旅途手记';
+      return '实用工具台 · Secret';
     case '/arcade':
     case '/arena':
-      return '火星游乐竞技场 · 旅途手记';
+      return '火星游乐竞技场 · Secret';
     case '/arcade/arena':
-      return '沙暴行动 SANDSTORM · 旅途手记';
+      return '沙暴行动 SANDSTORM · Secret';
     case '/vault':
-      return '文件密匣 · 旅途手记';
+      return '文件密匣 · Secret';
     case '/account':
-      return '个人中心 · 旅途手记';
+      return '个人中心 · Secret';
     case '/universe':
-      return '我的星球 · 旅途手记';
+      return '我的星球 · Secret';
     case '/yearbook':
-      return '年度回忆 · 旅途手记';
+      return '年度回忆 · Secret';
     case '/admin':
-      return '整理台 · 旅途手记';
+      return '整理台 · Secret';
     default:
       if (pathname.startsWith('/explore/')) {
-        return '实时星历 · 旅途手记';
+        return '实时星历 · Secret';
       }
       if (matchSingleSegment(pathname, '/selection/') !== null) {
-        return '限定选片 · 旅途手记';
+        return '限定选片 · Secret';
       }
       if (matchSingleSegment(pathname, '/inbox/') !== null) {
-        return '单向收件箱 · 旅途手记';
+        return '单向收件箱 · Secret';
       }
       if (matchSingleSegment(pathname, '/u/') !== null) {
-        return '星际拜访 · 旅途手记';
+        return '星际拜访 · Secret';
       }
       if (matchSingleSegment(pathname, '/yearbook/') !== null) {
-        return '年度回忆 · 旅途手记';
+        return '年度回忆 · Secret';
       }
       if (matchSingleSegment(pathname, '/exhibition/') !== null) {
-        return '3D 摄影展馆 · 旅途手记';
+        return '3D 摄影展馆 · Secret';
       }
-      return '页面未找到 · 旅途手记';
+      return '页面未找到 · Secret';
   }
 }
 

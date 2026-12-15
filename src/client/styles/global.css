@@ -1256,3 +1256,175 @@ dialog.gdrive-media-dialog::backdrop {
   background: rgba(5, 8, 15, 0.78);
   backdrop-filter: blur(8px);
 }
+
+/* Cinema-inspired Secret wordmark (homage to 2007 film *Secret* / 不能说的秘密) */
+.secret-wordmark {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  line-height: 1;
+  user-select: none;
+}
+
+.secret-wordmark-text {
+  font-family: var(--font-brand);
+  font-style: italic;
+  font-weight: 500;
+  letter-spacing: 0.045em;
+  line-height: 0.96;
+  padding-right: 0.08em;
+  transition: filter 320ms var(--ease-editorial), opacity 320ms var(--ease-editorial);
+}
+
+.secret-wordmark-initial {
+  font-size: 1.16em;
+  letter-spacing: 0.01em;
+}
+
+.secret-wordmark--nav .secret-wordmark-text {
+  font-size: 20px;
+}
+
+@media (min-width: 380px) {
+  .secret-wordmark--nav .secret-wordmark-text {
+    font-size: 22px;
+  }
+}
+
+@media (min-width: 640px) {
+  .secret-wordmark--nav .secret-wordmark-text {
+    font-size: 24px;
+  }
+}
+
+.secret-wordmark--hero .secret-wordmark-text {
+  font-size: 28px;
+  letter-spacing: 0.055em;
+}
+
+@media (min-width: 640px) {
+  .secret-wordmark--hero .secret-wordmark-text {
+    font-size: 33px;
+  }
+}
+
+/* Light editorial ink tone */
+.secret-wordmark--auto {
+  color: var(--color-ink);
+}
+
+.secret-wordmark--auto .secret-wordmark-text {
+  color: #211c17;
+  background: linear-gradient(115deg, #1b1714 0%, #523e2a 55%, #1f1a16 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.secret-wordmark--auto .secret-wordmark-black-key {
+  fill: #7d5f3c;
+  opacity: 0.88;
+  transition: opacity 280ms var(--ease-editorial);
+}
+
+/* Dark theme & Cosmic hero warm antique ivory-champagne candlelight tone */
+.secret-wordmark--cosmic {
+  color: #efe1c6;
+}
+
+.secret-wordmark--cosmic .secret-wordmark-text {
+  color: #f6ead4;
+  background: linear-gradient(115deg, #fffdf7 0%, #f0dbb6 54%, #cfa973 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 0 12px rgba(226, 194, 138, 0.16));
+}
+
+.secret-wordmark--cosmic .secret-wordmark-black-key {
+  fill: #e3c48e;
+  opacity: 0.9;
+  transition: opacity 280ms var(--ease-editorial);
+}
+
+:root[data-theme='dark'] .secret-wordmark--auto {
+  color: #efe1c6;
+}
+
+:root[data-theme='dark'] .secret-wordmark--auto .secret-wordmark-text {
+  color: #f6ead4;
+  background: linear-gradient(115deg, #fffdf7 0%, #f0dbb6 54%, #cfa973 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 0 10px rgba(226, 194, 138, 0.14));
+}
+
+:root[data-theme='dark'] .secret-wordmark--auto .secret-wordmark-black-key {
+  fill: #e3c48e;
+  opacity: 0.88;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .secret-wordmark--auto {
+    color: #efe1c6;
+  }
+
+  :root:not([data-theme='light']) .secret-wordmark--auto .secret-wordmark-text {
+    color: #f6ead4;
+    background: linear-gradient(115deg, #fffdf7 0%, #f0dbb6 54%, #cfa973 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 0 10px rgba(226, 194, 138, 0.14));
+  }
+
+  :root:not([data-theme='light']) .secret-wordmark--auto .secret-wordmark-black-key {
+    fill: #e3c48e;
+    opacity: 0.88;
+  }
+}
+
+.secret-wordmark-keys {
+  opacity: 0.82;
+  transform: translateY(0.5px);
+  transition: opacity 280ms var(--ease-editorial), transform 280ms var(--ease-editorial);
+}
+
+.secret-wordmark-hairline {
+  position: absolute;
+  right: 2px;
+  bottom: -4px;
+  left: 2px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, rgba(212, 178, 120, 0.72) 50%, transparent 100%);
+  transform: scaleX(0);
+  transform-origin: center;
+  opacity: 0;
+  transition: transform 360ms var(--ease-editorial), opacity 360ms var(--ease-editorial);
+}
+
+.group:hover .secret-wordmark--nav .secret-wordmark-hairline,
+.group:focus-visible .secret-wordmark--nav .secret-wordmark-hairline {
+  transform: scaleX(1);
+  opacity: 1;
+}
+
+.group:hover .secret-wordmark--nav .secret-wordmark-keys {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.group:hover .secret-wordmark--cosmic .secret-wordmark-text,
+:root[data-theme='dark'] .group:hover .secret-wordmark--auto .secret-wordmark-text {
+  filter: drop-shadow(0 0 16px rgba(235, 204, 148, 0.3));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .secret-wordmark-text,
+  .secret-wordmark-keys,
+  .secret-wordmark-hairline {
+    transition: none;
+  }
+}

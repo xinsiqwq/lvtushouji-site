@@ -72,6 +72,7 @@
   /* Typography */
   --font-sans: 'Inter', 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Source Han Sans SC', ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-serif: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', Georgia, serif;
+  --font-brand: 'Cormorant Garamond', 'Baskerville', 'Palatino Linotype', 'Book Antiqua', 'Noto Serif SC', Georgia, serif;
   --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, 'Cascadia Mono', Consolas, monospace;
 
   /* Layout & Motion Scales */

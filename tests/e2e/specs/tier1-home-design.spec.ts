@@ -128,7 +128,7 @@ test('[F1.1] T1-F1.1-01 TopNav landmark, brand link & 6 route links render clean
 
   const brand = header.locator('a[href="/"]').first();
   await expect(brand).toBeVisible();
-  await expect(brand).toContainText('旅途手记');
+  await expect(brand).toContainText('Secret');
 
   const nav = await ensureNavExpanded(page);
   await expect(nav).toBeVisible();
