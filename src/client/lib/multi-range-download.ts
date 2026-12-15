@@ -125,7 +125,18 @@ export function recommendDownloadMode(opts: {
   const combinedText = combinedSpeed ? formatRecommendSpeed(combinedSpeed) : null;
 
   // Minimum file size where multi-origin striping pays back Range setup / Save-As / OPFS export overhead
-  const minStripeFileBytes = isIosManual ? 60 * MB : isDirectDisk ? 48 * MB : 32 * MB;
+  const isUltraFastSingle = singleSpeed !== null && singleSpeed >= 10 * MB;
+  const minStripeFileBytes = isIosManual
+    ? isUltraFastSingle
+      ? 80 * MB
+      : 60 * MB
+    : isDirectDisk
+      ? isUltraFastSingle
+        ? 64 * MB
+        : 48 * MB
+      : isUltraFastSingle
+        ? 80 * MB
+        : 32 * MB;
   const hasRealStripeGain =
     stripeCount >= 2 &&
     (singleSpeed === null ||

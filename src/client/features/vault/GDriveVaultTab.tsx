@@ -322,15 +322,28 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     return attachDialogLightDismissFallback(mediaDialogRef.current);
   }, []);
 
+  const slipHasLargeFile = slip
+    ? slip.kind === 'file'
+      ? !slip.isGoogleWorkspaceDoc && slip.sizeBytes >= 8 * 1024 * 1024
+      : (listing?.items ?? []).some(
+          (item) => item.kind === 'file' && !item.isGoogleWorkspaceDoc && item.sizeBytes >= 8 * 1024 * 1024,
+        )
+    : false;
+
+  const slipReadyForRouteProbe = Boolean(slip && (slip.kind === 'file' || listing !== null));
+
+  // On-demand accurate steady-state route probing: 0 bytes on passcode screen, runs real
+  // 2-stream warmup-trimmed probe once a >= 8 MB file slip is redeemed (cached 5 minutes).
   useEffect(() => {
+    if (!slipReadyForRouteProbe) return;
     let active = true;
-    void resolveBestDownloadRoute().then((route) => {
+    void resolveBestDownloadRoute({ measureThroughput: slipHasLargeFile }).then((route) => {
       if (active) setAccelRoute(route);
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [slip?.ticketId, slipReadyForRouteProbe, slipHasLargeFile]);
 
   const openInlinePreview = (
     id: string,
@@ -542,9 +555,21 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     speedProbe?.ok && speedProbe.ttfbMs ? speedProbe.ttfbMs : (accelRoute?.latencyMs ?? null);
   const routeStripeOrigins = accelRoute?.stripeOrigins ?? [];
   const routeStripeCount = Math.max(1, routeStripeOrigins.length);
+  const routeActiveOriginClean = (
+    accelRoute?.activeOrigin ||
+    (typeof window !== 'undefined' ? window.location.origin : '')
+  )
+    .replace(/\/+$/, '')
+    .toLowerCase();
   const routeCombinedStripeSpeed =
     routeStripeOrigins.length >= 2
-      ? routeStripeOrigins.reduce((sum, item) => sum + (item.speedBytesPerSec ?? 0), 0) || null
+      ? routeStripeOrigins.reduce((sum, item) => {
+          const isMeasuredActive =
+            speedProbe?.ok &&
+            speedProbe.speedBytesPerSec &&
+            item.origin.replace(/\/+$/, '').toLowerCase() === routeActiveOriginClean;
+          return sum + (isMeasuredActive ? speedProbe.speedBytesPerSec! : (item.speedBytesPerSec ?? 0));
+        }, 0) || null
       : routeSpeedBytesPerSec;
 
   const getRecommendationForSize = (sizeBytes: number) =>
@@ -556,7 +581,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
       combinedStripeSpeedBytesPerSec: routeCombinedStripeSpeed,
       latencyMs: routeLatencyMs,
       effectiveConnectionType,
-      isProbing: accelRoute === null,
+      isProbing:
+        accelRoute === null ||
+        (slipHasLargeFile && typeof accelRoute.speedBytesPerSec !== 'number' && !speedProbe?.ok),
     });
 
   const slipRepresentativeBytes = slip

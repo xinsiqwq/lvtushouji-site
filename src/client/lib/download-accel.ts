@@ -24,8 +24,9 @@ export const LIGHT_SPEED_PROBE_BYTES = 4 * 1024 * 1024; // 4 MiB per stream (up 
 export const LIGHT_SPEED_PROBE_STREAMS = 3;
 export const LIGHT_SPEED_PROBE_DURATION_MS = 2_800;
 
-export const QUICK_ROUTE_PROBE_BYTES = 384 * 1024; // 384 KiB quick single-stream check to reject throttled nodes
-export const QUICK_ROUTE_PROBE_DURATION_MS = 700;
+export const QUICK_ROUTE_PROBE_BYTES = 1536 * 1024; // 1.5 MiB per stream × 2 streams (<= 3 MiB cap)
+export const QUICK_ROUTE_PROBE_STREAMS = 2;
+export const QUICK_ROUTE_PROBE_DURATION_MS = 1_500;
 const MIN_ACCEL_ACCEPTABLE_BPS = 400 * 1024; // Never prefer an accel node crawling < 400 KB/s when primary works
 const MIN_ACCEL_SPEED_GAIN_RATIO = 1.15; // Accel must beat primary by >= 15%
 const MIN_ACCEL_SPEED_GAIN_BPS = 128 * 1024; // ...and at least +128 KB/s
@@ -54,11 +55,13 @@ const RACE_TIMEOUT_MS = 2_500;
 const MIN_WIN_SAVING_MS = 20;
 
 let cachedRoute: { value: ResolvedAccelRoute; expiresAt: number } | null = null;
-let inflightRoutePromise: Promise<ResolvedAccelRoute> | null = null;
+let inflightPingPromise: Promise<ResolvedAccelRoute> | null = null;
+let inflightThroughputPromise: Promise<ResolvedAccelRoute> | null = null;
 
 export function clearDownloadAccelClientCache(): void {
   cachedRoute = null;
-  inflightRoutePromise = null;
+  inflightPingPromise = null;
+  inflightThroughputPromise = null;
 }
 
 export async function probeSingleAccelOrigin(
@@ -126,75 +129,25 @@ export async function probeSingleAccelOrigin(
 }
 
 /**
- * Ultra-light single-stream throughput sample (<= 384 KiB or <= 700ms, whichever finishes first).
- * Used during automatic route selection so low-ping but bandwidth-throttled Anycast nodes
- * (e.g. 200ms ping / 200 KB/s) never beat a faster primary origin.
+ * Warmup-trimmed 2-stream steady-state throughput probe (<= 3 MiB OR <= 1.5s, whichever hits first;
+ * trims initial 280ms TCP/QUIC slow-start so high-RTT fast links aren't falsely under-reported).
+ * Slow congested nodes (~200 KB/s) abort at 1.5s using only ~300 KB.
  */
 export async function probeQuickOriginThroughput(
   origin: string,
-  maxBytes = QUICK_ROUTE_PROBE_BYTES,
+  perStreamBytes = QUICK_ROUTE_PROBE_BYTES,
   durationMs = QUICK_ROUTE_PROBE_DURATION_MS,
   fetchImpl?: typeof fetch,
 ): Promise<number | null> {
-  const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const cleanOrigin = origin.replace(/\/+$/, '');
-  const bytes = Math.max(64 * 1024, Math.min(1024 * 1024, Math.trunc(maxBytes)));
-  const controller = new AbortController();
-  const nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-  const hardTimer = setTimeout(() => controller.abort(), Math.max(durationMs + 2_000, 2_500));
-  let stopTimer: ReturnType<typeof setTimeout> | null = null;
-  let headerAt: number | null = null;
-  let received = 0;
-
-  try {
-    const isSame =
-      typeof window !== 'undefined' &&
-      cleanOrigin.toLowerCase() === window.location.origin.toLowerCase();
-    const res = await fetchFn(
-      `${cleanOrigin}/api/gdrive/accel-speed?bytes=${bytes}&q=1&t=${Date.now()}`,
-      {
-        method: 'GET',
-        mode: isSame ? 'same-origin' : 'cors',
-        credentials: 'omit',
-        cache: 'no-store',
-        signal: controller.signal,
-      },
-    );
-    headerAt = nowFn();
-    stopTimer = setTimeout(() => controller.abort(), durationMs);
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return null;
-    }
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            received += value.byteLength;
-          }
-        }
-      } finally {
-        reader.releaseLock();
-      }
-    } else {
-      const ab = await res.arrayBuffer();
-      received += ab.byteLength;
-    }
-  } catch {
-    /* Expected AbortError on time-box stop, or network error */
-  } finally {
-    clearTimeout(hardTimer);
-    if (stopTimer !== null) clearTimeout(stopTimer);
-  }
-
-  if (received <= 0 || headerAt === null) {
-    return null;
-  }
-  const elapsedSec = Math.max(0.02, (nowFn() - headerAt) / 1000);
-  return Math.round(received / elapsedSec);
+  const res = await probeOriginDownloadSpeed(
+    origin,
+    perStreamBytes,
+    durationMs,
+    fetchImpl,
+    QUICK_ROUTE_PROBE_STREAMS,
+    280,
+  );
+  return res.ok && res.speedBytesPerSec && res.speedBytesPerSec > 0 ? res.speedBytesPerSec : null;
 }
 
 /**
@@ -341,7 +294,9 @@ export function selectBestDownloadRoute(opts: {
  * against primary with a 2.5s timeout. Cached for 5 minutes; automatically fails
  * over to primary origin if no acceleration node is faster or reachable.
  */
-export async function resolveBestDownloadRoute(): Promise<ResolvedAccelRoute> {
+export async function resolveBestDownloadRoute(options?: {
+  measureThroughput?: boolean;
+}): Promise<ResolvedAccelRoute> {
   if (typeof window === 'undefined') {
     return {
       activeOrigin: '',
@@ -353,17 +308,25 @@ export async function resolveBestDownloadRoute(): Promise<ResolvedAccelRoute> {
     };
   }
 
+  const wantThroughput = options?.measureThroughput ?? true;
   const now = Date.now();
-  if (cachedRoute && cachedRoute.expiresAt > now) {
+  if (
+    cachedRoute &&
+    cachedRoute.expiresAt > now &&
+    (!wantThroughput || typeof cachedRoute.value.speedBytesPerSec === 'number')
+  ) {
     return cachedRoute.value;
   }
-  if (inflightRoutePromise) {
-    return inflightRoutePromise;
+  if (wantThroughput) {
+    if (inflightThroughputPromise) return inflightThroughputPromise;
+  } else {
+    if (inflightThroughputPromise) return inflightThroughputPromise;
+    if (inflightPingPromise) return inflightPingPromise;
   }
 
   const primaryOrigin = window.location.origin;
 
-  inflightRoutePromise = (async (): Promise<ResolvedAccelRoute> => {
+  const taskPromise = (async (): Promise<ResolvedAccelRoute> => {
     try {
       const cfgRes = await fetch('/api/gdrive/accel-config', {
         method: 'GET',
@@ -377,12 +340,13 @@ export async function resolveBestDownloadRoute(): Promise<ResolvedAccelRoute> {
           : [];
       const edgeChunkCacheEnabled = cfg?.edgeChunkCacheEnabled ?? true;
 
-      if (origins.length === 0) {
+      if (origins.length === 0 && !wantThroughput) {
         const direct: ResolvedAccelRoute = {
           activeOrigin: primaryOrigin,
           isAccelerated: false,
           latencyMs: null,
           colo: null,
+          speedBytesPerSec: null,
           primaryLatencyMs: null,
           edgeChunkCacheEnabled,
         };
@@ -395,14 +359,14 @@ export async function resolveBestDownloadRoute(): Promise<ResolvedAccelRoute> {
         ...origins.map((origin) => probeSingleAccelOrigin(origin, RACE_TIMEOUT_MS)),
       ]);
 
-      // Phase 2: Quick single-stream throughput check (<= 384 KiB or <= 700ms per healthy node)
-      // Run sequentially so primary and accel nodes don't contend on the user's cellular link.
-      const healthyAccels = accelProbes.filter((p) => p.ok && p.latencyMs !== null);
-      if (healthyAccels.length > 0) {
+      // Phase 2: Warmup-trimmed 2-stream steady-state check (<= 3 MiB or <= 1.5s per healthy node).
+      // Run sequentially so origins don't contend on the user's cellular link.
+      if (wantThroughput) {
         if (primaryProbe.ok) {
           primaryProbe.speedBytesPerSec = await probeQuickOriginThroughput(primaryOrigin);
         }
         const primaryMs = primaryProbe.ok ? (primaryProbe.latencyMs ?? Infinity) : Infinity;
+        const healthyAccels = accelProbes.filter((p) => p.ok && p.latencyMs !== null);
         for (const probe of healthyAccels) {
           // Skip obviously stalled high-latency accel nodes when primary already pinged healthy
           if (primaryMs <= 1_200 && (probe.latencyMs ?? Infinity) > 2_000) {
@@ -427,17 +391,28 @@ export async function resolveBestDownloadRoute(): Promise<ResolvedAccelRoute> {
         isAccelerated: false,
         latencyMs: null,
         colo: null,
+        speedBytesPerSec: null,
         primaryLatencyMs: null,
         edgeChunkCacheEnabled: true,
       };
       cachedRoute = { value: fallback, expiresAt: Date.now() + 60_000 };
       return fallback;
     } finally {
-      inflightRoutePromise = null;
+      if (wantThroughput) {
+        inflightThroughputPromise = null;
+      } else {
+        inflightPingPromise = null;
+      }
     }
   })();
 
-  return inflightRoutePromise;
+  if (wantThroughput) {
+    inflightThroughputPromise = taskPromise;
+  } else {
+    inflightPingPromise = taskPromise;
+  }
+
+  return taskPromise;
 }
 
 export function buildDownloadUrlForRoute(
@@ -495,11 +470,13 @@ export async function probeOriginDownloadSpeed(
   perStreamBytes = LIGHT_SPEED_PROBE_BYTES,
   durationMs = LIGHT_SPEED_PROBE_DURATION_MS,
   fetchImpl?: typeof fetch,
+  streamCount = LIGHT_SPEED_PROBE_STREAMS,
+  warmupTrimMs = 350,
 ): Promise<AccelSpeedResult> {
   const fetchFn = fetchImpl ?? globalThis.fetch.bind(globalThis);
   const cleanOrigin = origin.replace(/\/+$/, '');
   const streamBytes = Math.max(256 * 1024, Math.min(8 * 1024 * 1024, Math.trunc(perStreamBytes)));
-  const streams = LIGHT_SPEED_PROBE_STREAMS;
+  const streams = Math.max(1, Math.min(4, Math.trunc(streamCount)));
   const controller = new AbortController();
   const nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
   const startedAt = nowFn();
@@ -605,13 +582,13 @@ export async function probeOriginDownloadSpeed(
   const transferStart = firstHeaderAt ?? startedAt;
   const totalTransferMs = Math.max(1, Math.round(finishedAt - transferStart));
 
-  // Discard initial 350ms TCP/QUIC slow-start warmup when enough steady-state window remains
-  const warmupCutoff = transferStart + 350;
+  // Discard initial TCP/QUIC slow-start warmup when enough steady-state window remains
+  const warmupCutoff = transferStart + warmupTrimMs;
   let speedBytesPerSec = Math.round(totalReceived / Math.max(0.05, totalTransferMs / 1000));
-  if (finishedAt - warmupCutoff >= 400 && samples.length >= 2) {
+  if (finishedAt - warmupCutoff >= 300 && samples.length >= 2) {
     const baseSample = samples.find((s) => s.t >= warmupCutoff);
     const lastSample = samples[samples.length - 1]!;
-    if (baseSample && lastSample.t - baseSample.t >= 350 && lastSample.bytes > baseSample.bytes) {
+    if (baseSample && lastSample.t - baseSample.t >= 250 && lastSample.bytes > baseSample.bytes) {
       const steadySec = (lastSample.t - baseSample.t) / 1000;
       speedBytesPerSec = Math.round((lastSample.bytes - baseSample.bytes) / steadySec);
     }
