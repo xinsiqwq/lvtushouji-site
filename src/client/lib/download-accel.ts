@@ -46,6 +46,7 @@ export interface ResolvedAccelRoute {
   colo: string | null;
   speedBytesPerSec?: number | null;
   primaryLatencyMs: number | null;
+  primarySpeedBytesPerSec?: number | null;
   edgeChunkCacheEnabled: boolean;
   /** All healthy fast origins eligible for simultaneous multi-TCP/QUIC connection striping (fastest first). */
   stripeOrigins?: StripeOriginCandidate[];
@@ -361,6 +362,7 @@ export function selectBestDownloadRoute(opts: {
           colo: bestAccel.colo,
           speedBytesPerSec: accelSpeed,
           primaryLatencyMs: primaryMs,
+          primarySpeedBytesPerSec: primarySpeed,
           edgeChunkCacheEnabled: opts.edgeChunkCacheEnabled,
           stripeOrigins: buildStripeList(bestAccel.origin),
         };
@@ -374,6 +376,7 @@ export function selectBestDownloadRoute(opts: {
       colo: opts.primaryProbe?.colo ?? null,
       speedBytesPerSec: primarySpeed,
       primaryLatencyMs: primaryMs,
+      primarySpeedBytesPerSec: primarySpeed,
       edgeChunkCacheEnabled: opts.edgeChunkCacheEnabled,
       stripeOrigins: buildStripeList(opts.primaryOrigin),
     };
@@ -483,16 +486,30 @@ export async function resolveBestDownloadRoute(options?: {
         return direct;
       }
 
-      const [primaryProbe, ...accelProbes] = await Promise.all([
+      const [primaryProbe, ...initialAccelProbes] = await Promise.all([
         probeSingleAccelOrigin(primaryOrigin, RACE_TIMEOUT_MS),
         ...origins.map((origin) => probeSingleAccelOrigin(origin, RACE_TIMEOUT_MS)),
       ]);
+      const accelProbes = [...initialAccelProbes];
 
       // Phase 2: Warmup-trimmed 2-stream steady-state check (<= 3 MiB or <= 1.5s per healthy node).
       // Run sequentially so origins don't contend on the user's cellular link.
       if (wantThroughput) {
         if (primaryProbe.ok) {
           primaryProbe.speedBytesPerSec = await probeQuickOriginThroughput(primaryOrigin);
+        }
+        // Rescue guard: if primary is dead or crawling (< 250 KB/s) and all accel origins were on
+        // cooldown, automatically unban configured accel origins instead of trapping the user on dead primary!
+        const primaryDeadOrCrawling =
+          !primaryProbe.ok ||
+          typeof primaryProbe.speedBytesPerSec !== 'number' ||
+          primaryProbe.speedBytesPerSec < 250 * 1024;
+        if (primaryDeadOrCrawling && accelProbes.length === 0 && configuredOrigins.length > 0) {
+          clearOriginCooldown();
+          const rescuedProbes = await Promise.all(
+            configuredOrigins.map((origin) => probeSingleAccelOrigin(origin, RACE_TIMEOUT_MS)),
+          );
+          accelProbes.push(...rescuedProbes);
         }
         const primaryMs = primaryProbe.ok ? (primaryProbe.latencyMs ?? Infinity) : Infinity;
         const healthyAccels = accelProbes.filter((p) => p.ok && p.latencyMs !== null);

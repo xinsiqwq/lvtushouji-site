@@ -610,6 +610,8 @@ function resolveFetchCredentials(targetUrl: string): RequestCredentials {
 export async function runMultiRangeDownloadToWriter(opts: {
   url: string;
   fallbackUrl?: string;
+  /** Whether fallbackUrl (primary origin) probed healthy & fast enough to fail over to on speed dips. Defaults true. */
+  fallbackHealthy?: boolean;
   stripeUrls?: readonly string[];
   writer: DiskWriter;
   signal?: AbortSignal;
@@ -824,20 +826,23 @@ export async function runMultiRangeDownloadToWriter(opts: {
     let peakSpeedBytesPerSec = 0;
     let firstTransferByteAt: number | null = null;
     const transferStartedAt = Date.now();
-    // Aggregate speed threshold across all threads on an origin (180 KB/s default);
-    // evaluated ONLY after first bytes arrive so cold Google Drive TTFB (2-6s) never triggers false kills.
-    const slowFailoverBytesPerSec = opts.slowFailoverBytesPerSec ?? 180 * 1024;
-    const slowFailoverWindowMs = opts.slowFailoverWindowMs ?? 10_000;
-    const headerTimeoutMs =
-      opts.slowFailoverWindowMs !== undefined
-        ? Math.max(500, opts.slowFailoverWindowMs * 4)
-        : 18_000;
-    const stallTimeoutMs =
-      opts.slowFailoverWindowMs !== undefined
-        ? Math.max(250, opts.slowFailoverWindowMs + 150)
-        : 12_000;
+    const fallbackHealthy = opts.fallbackHealthy ?? true;
+    const isCustomSlowTuning = opts.slowFailoverWindowMs !== undefined;
+    // Aggregate speed threshold across all threads on an origin (64 KB/s default so normal
+    // cross-border cellular fluctuations like 130-170 KB/s never cause suicidal fallbacks).
+    const slowFailoverBytesPerSec = opts.slowFailoverBytesPerSec ?? 64 * 1024;
+    const slowFailoverWindowMs = opts.slowFailoverWindowMs ?? 15_000;
+    const requiredSlowTicks = isCustomSlowTuning ? 1 : 5;
+    const headerTimeoutMs = isCustomSlowTuning
+      ? Math.max(500, slowFailoverWindowMs * 4)
+      : 18_000;
+    const stallTimeoutMs = isCustomSlowTuning
+      ? Math.max(250, slowFailoverWindowMs + 150)
+      : 12_000;
     const progressThrottleMs = Math.min(180, Math.max(20, slowFailoverWindowMs));
     const speedSamples: Array<{ t: number; bytes: number }> = [{ t: transferStartedAt, bytes: 0 }];
+    let globalSlowTicks = 0;
+    const originSlowTicks = new Map<string, number>();
 
     type ActiveSegment = {
       url: string;
@@ -878,20 +883,28 @@ export async function runMultiRangeDownloadToWriter(opts: {
       }
 
       // Only failover on sustained aggregate crawl AFTER streaming has actually begun
-      // (never during initial cold Google Drive TTFB!).
+      // AND ONLY when primary fallbackUrl is actually known to be healthy (never jump off
+      // a working AWS/accel node onto a dead 17 KB/s primary!).
       if (
+        fallbackHealthy &&
         !usedFallbackUrl &&
         opts.fallbackUrl &&
         opts.fallbackUrl !== activeUrl &&
         slowFailoverBytesPerSec > 0 &&
         downloadedBytes < totalBytes &&
         firstTransferByteAt !== null &&
-        now - firstTransferByteAt >= slowFailoverWindowMs &&
-        speedBytesPerSec < slowFailoverBytesPerSec
+        now - firstTransferByteAt >= slowFailoverWindowMs
       ) {
-        const prevUrl = activeUrl;
-        if (switchToFallbackUrl(`总体速率跌至 ${Math.round(speedBytesPerSec / 1024)} KB/s`)) {
-          abortAllSegmentsOnUrl(prevUrl);
+        if (speedBytesPerSec < slowFailoverBytesPerSec) {
+          globalSlowTicks += 1;
+          if (globalSlowTicks >= requiredSlowTicks) {
+            const prevUrl = activeUrl;
+            if (switchToFallbackUrl(`总体速率持续跌至 ${Math.round(speedBytesPerSec / 1024)} KB/s`)) {
+              abortAllSegmentsOnUrl(prevUrl);
+            }
+          }
+        } else {
+          globalSlowTicks = 0;
         }
       }
 
@@ -976,13 +989,25 @@ export async function runMultiRangeDownloadToWriter(opts: {
         const segSpeed = segSpeedMap.get(seg) ?? 0;
         const originAggSpeed = originAggSpeedMap.get(seg.url) ?? segSpeed;
         const isStalled = now - seg.lastByteAt >= stallTimeoutMs;
-        const isAccelCrawl =
+        const canDropThisOriginForSpeed =
+          seg.url !== opts.fallbackUrl && (getLiveStripeUrls().length > 1 || fallbackHealthy);
+        let isAccelCrawl = false;
+        if (
+          canDropThisOriginForSpeed &&
           slowFailoverBytesPerSec > 0 &&
           Boolean(opts.fallbackUrl) &&
-          seg.url !== opts.fallbackUrl &&
-          now - seg.firstByteAt >= slowFailoverWindowMs &&
-          originAggSpeed < slowFailoverBytesPerSec &&
-          segSpeed < perThreadCrawlFloor;
+          now - seg.firstByteAt >= slowFailoverWindowMs
+        ) {
+          if (originAggSpeed < slowFailoverBytesPerSec && segSpeed < perThreadCrawlFloor) {
+            const nextTicks = (originSlowTicks.get(seg.url) ?? 0) + 1;
+            originSlowTicks.set(seg.url, nextTicks);
+            if (nextTicks >= requiredSlowTicks) {
+              isAccelCrawl = true;
+            }
+          } else {
+            originSlowTicks.set(seg.url, 0);
+          }
+        }
         const isTailCrawl =
           seg.canTailRescue &&
           nextIdx >= chunks.length &&
@@ -993,7 +1018,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
         if (isStalled || isAccelCrawl) {
           const reason = isStalled
             ? `传输停滞超 ${Math.round(stallTimeoutMs / 1000)} 秒`
-            : `加速节点总速跌至 ${Math.round(originAggSpeed / 1024)} KB/s`;
+            : `加速节点持续掉速至 ${Math.round(originAggSpeed / 1024)} KB/s`;
           logClientEvent('warn', 'download', `看门狗掐断异常流：${reason}`, {
             host: extractOriginSafe(seg.url).replace(/^https?:\/\//, ''),
             meta: {
@@ -1004,10 +1029,11 @@ export async function runMultiRangeDownloadToWriter(opts: {
               totalMb: Number((totalBytes / (1024 * 1024)).toFixed(2)),
             },
           });
-          if (seg.url !== opts.fallbackUrl) {
+          if (seg.url !== opts.fallbackUrl && (getLiveStripeUrls().length > 1 || fallbackHealthy)) {
             pruneStripeUrl(seg.url, reason);
             abortAllSegmentsOnUrl(seg.url);
           } else {
+            // Do not abandon the last working accel node onto a dead primary — simply recycle this stalled socket!
             seg.abortedByWatchdog = true;
             seg.abort();
           }
@@ -1193,14 +1219,18 @@ export async function runMultiRangeDownloadToWriter(opts: {
 
           await flushStage(true);
 
-          if (slowFailoverBytesPerSec > 0 && chunkUrl !== opts.fallbackUrl) {
+          if (
+            slowFailoverBytesPerSec > 0 &&
+            chunkUrl !== opts.fallbackUrl &&
+            (getLiveStripeUrls().length > 1 || fallbackHealthy)
+          ) {
             const chunkElapsedMs = Date.now() - attemptStartedAt;
             const perThreadFloor =
               concurrency <= 1
                 ? slowFailoverBytesPerSec
                 : Math.min(
                     slowFailoverBytesPerSec,
-                    Math.max(50 * 1024, Math.floor(slowFailoverBytesPerSec / concurrency)),
+                    Math.max(32 * 1024, Math.floor(slowFailoverBytesPerSec / concurrency)),
                   );
             if (
               chunkElapsedMs >= slowFailoverWindowMs &&
@@ -1226,7 +1256,8 @@ export async function runMultiRangeDownloadToWriter(opts: {
             throw err;
           }
 
-          const switchedNow = pruneStripeUrl(chunkUrl);
+          const canFailoverOnErr = getLiveStripeUrls().length > 1 || fallbackHealthy || attempt >= 1;
+          const switchedNow = canFailoverOnErr ? pruneStripeUrl(chunkUrl) : false;
           if (segState.abortedByWatchdog) {
             watchdogRescues += 1;
             if (switchedNow || watchdogRescues <= 2) {
@@ -1324,6 +1355,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
 export async function startMultiRangeDiskDownload(opts: {
   url: string;
   fallbackUrl?: string;
+  fallbackHealthy?: boolean;
   stripeUrls?: readonly string[];
   filename: string;
   concurrency?: number;
@@ -1362,6 +1394,7 @@ export async function startMultiRangeDiskDownload(opts: {
   return runMultiRangeDownloadToWriter({
     url: opts.url,
     fallbackUrl: opts.fallbackUrl,
+    fallbackHealthy: opts.fallbackHealthy,
     stripeUrls: opts.stripeUrls,
     writer,
     concurrency: opts.concurrency,
@@ -1381,6 +1414,7 @@ export async function startMultiRangeDiskDownload(opts: {
 export async function startAdaptiveTurboDownload(opts: {
   url: string;
   fallbackUrl?: string;
+  fallbackHealthy?: boolean;
   stripeUrls?: readonly string[];
   filename: string;
   sizeBytes: number;
@@ -1399,6 +1433,7 @@ export async function startAdaptiveTurboDownload(opts: {
     const res = await startMultiRangeDiskDownload({
       url: opts.url,
       fallbackUrl: opts.fallbackUrl,
+      fallbackHealthy: opts.fallbackHealthy,
       stripeUrls: opts.stripeUrls,
       filename: opts.filename,
       concurrency: plan.concurrency,
@@ -1416,6 +1451,7 @@ export async function startAdaptiveTurboDownload(opts: {
       const res = await runMultiRangeDownloadToWriter({
         url: opts.url,
         fallbackUrl: opts.fallbackUrl,
+        fallbackHealthy: opts.fallbackHealthy,
         stripeUrls: opts.stripeUrls,
         writer: opfs.writer,
         concurrency: plan.concurrency,
@@ -1453,6 +1489,7 @@ export async function startAdaptiveTurboDownload(opts: {
           const res = await runMultiRangeDownloadToWriter({
             url: opts.url,
             fallbackUrl: opts.fallbackUrl,
+            fallbackHealthy: opts.fallbackHealthy,
             stripeUrls: opts.stripeUrls,
             writer: mem.writer,
             concurrency: plan.concurrency,
@@ -1484,12 +1521,14 @@ export async function startAdaptiveTurboDownload(opts: {
   const res = await runMultiRangeDownloadToWriter({
     url: opts.url,
     fallbackUrl: opts.fallbackUrl,
+    fallbackHealthy: opts.fallbackHealthy,
     stripeUrls: opts.stripeUrls,
     writer: mem.writer,
     concurrency: plan.concurrency,
     isMobile,
     maxTotalBytes: plan.maxTotalBytes,
     signal: opts.signal,
+    onOriginDegraded: opts.onOriginDegraded,
     onProgress: opts.onProgress,
   });
   if (res.status !== 'completed') {

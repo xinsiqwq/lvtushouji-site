@@ -272,6 +272,10 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const turbo = useTurboDownload();
 
   const primaryOriginUrl = typeof window !== 'undefined' ? window.location.origin : '';
+  const primaryFallbackHealthy =
+    !manualOrigin &&
+    typeof accelRoute?.primarySpeedBytesPerSec === 'number' &&
+    accelRoute.primarySpeedBytesPerSec >= 250 * 1024;
   const effectiveRoute: ResolvedAccelRoute | null =
     manualOrigin && primaryOriginUrl
       ? {
@@ -977,6 +981,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               name: slip.name,
                               downloadUrl: buildDownloadUrlForRoute(slip.downloadUrl!, effectiveRoute),
                               fallbackUrl: slip.downloadUrl!,
+                              fallbackHealthy: primaryFallbackHealthy,
                               stripeUrls: buildStripeUrlsForRoute(slip.downloadUrl!, effectiveRoute),
                               sizeBytes: slip.sizeBytes,
                               mimeType: slip.mimeType,
@@ -1228,6 +1233,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                           name: item.name,
                                           downloadUrl: buildDownloadUrlForRoute(itemDownloadUrl, effectiveRoute),
                                           fallbackUrl: itemDownloadUrl,
+                                          fallbackHealthy: primaryFallbackHealthy,
                                           stripeUrls: buildStripeUrlsForRoute(itemDownloadUrl, effectiveRoute),
                                           sizeBytes: item.sizeBytes,
                                           mimeType: item.mimeType,
@@ -1431,6 +1437,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               name: target.name,
                               downloadUrl: buildDownloadUrlForRoute(target.downloadUrl, effectiveRoute),
                               fallbackUrl: target.downloadUrl,
+                              fallbackHealthy: primaryFallbackHealthy,
                               stripeUrls: buildStripeUrlsForRoute(target.downloadUrl, effectiveRoute),
                               sizeBytes: target.sizeBytes,
                               mimeType: target.mimeType,

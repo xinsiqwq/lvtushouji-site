@@ -1091,5 +1091,50 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(degradedOrigins).toEqual([]);
       expect(mem.output).toEqual(source);
     });
+
+    it('never abandons the last working accel origin onto an unhealthy/dead primary on temporary speed dips', async () => {
+      const source = makePatternBytes(16_384);
+      const mem = createMemoryDiskWriter(source.byteLength);
+      const seenOrigins: string[] = [];
+      const degradedOrigins: string[] = [];
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        seenOrigins.push(new URL(urlStr).origin);
+        const range = new Headers(init?.headers).get('range') || '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+
+        // Simulate a brief speed dip on dl1 while primary (lvtushouji.xyz) is known unhealthy (`fallbackHealthy: false`)
+        if (urlStr.startsWith('https://dl1.aws.example') && end > 0) {
+          await new Promise((r) => setTimeout(r, 90));
+        }
+        const slice = source.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+        });
+      };
+
+      const res = await runMultiRangeDownloadToWriter({
+        url: 'https://dl1.aws.example/api/gdrive/tickets/t14/download',
+        fallbackUrl: 'https://lvtushouji.xyz/api/gdrive/tickets/t14/download',
+        fallbackHealthy: false,
+        writer: mem.writer,
+        concurrency: 2,
+        chunkSizeBytes: 8192,
+        slowFailoverWindowMs: 60,
+        slowFailoverBytesPerSec: 200 * 1024,
+        fetchImpl: mockFetch,
+        onOriginDegraded: (origin) => degradedOrigins.push(origin),
+      });
+
+      expect(res.status).toBe('completed');
+      expect(res.usedFallbackUrl).toBe(false);
+      expect(degradedOrigins).toEqual([]);
+      expect(seenOrigins.every((o) => o === 'https://dl1.aws.example')).toBe(true);
+      expect(mem.output).toEqual(source);
+    });
   });
 });

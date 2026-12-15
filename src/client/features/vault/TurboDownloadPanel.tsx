@@ -164,6 +164,7 @@ export function useTurboDownload() {
       name: string;
       downloadUrl: string;
       fallbackUrl?: string;
+      fallbackHealthy?: boolean;
       stripeUrls?: readonly string[];
       sizeBytes: number;
       mimeType?: string;
@@ -205,12 +206,15 @@ export function useTurboDownload() {
         const result = await startAdaptiveTurboDownload({
           url: opts.downloadUrl,
           fallbackUrl: opts.fallbackUrl,
+          fallbackHealthy: opts.fallbackHealthy,
           stripeUrls: opts.stripeUrls,
           filename: opts.name,
           sizeBytes: opts.sizeBytes,
           signal: controller.signal,
           onOriginDegraded: (origin, reason) => {
-            markOriginUnhealthy(origin, reason);
+            if (opts.fallbackHealthy !== false || stripeCount > 1) {
+              markOriginUnhealthy(origin, reason);
+            }
           },
           onProgress: (progress) => {
             setTask((prev) => (prev && prev.id === opts.id ? { ...prev, progress } : prev));
