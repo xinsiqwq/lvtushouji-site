@@ -953,6 +953,83 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(
         recommendDownloadMode({ fileSizeBytes: 4 * MB, plan: null, isProbing: true }).preferred,
       ).toBe('direct');
+
+      // 7. Chrome RTT-derived effectiveType='3g' MUST NOT override real measured speed (3.02 MB/s) -> DIRECT!
+      expect(
+        recommendDownloadMode({
+          fileSizeBytes: 572 * MB,
+          plan: androidOpfs,
+          stripeCount: 1,
+          measuredSpeedBytesPerSec: 3.02 * MB,
+          latencyMs: 836,
+          effectiveConnectionType: '3g',
+        }).preferred,
+      ).toBe('direct');
+    });
+
+    it('actively aborts a hung/crawling in-flight accel stream and finishes seamlessly on primary fallback', async () => {
+      const source = makePatternBytes(12_288);
+      const mem = createMemoryDiskWriter(source.byteLength);
+      let hungAborted = false;
+      const seenOrigins: string[] = [];
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        seenOrigins.push(new URL(urlStr).origin);
+        const range = new Headers(init?.headers).get('range') || '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+
+        // Probe on dl1 succeeds; actual chunk on dl1 hangs at 1 byte forever until actively aborted by watchdog!
+        if (urlStr.startsWith('https://dl1.hung.example') && end > 0) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(source.slice(start, start + 1));
+              init?.signal?.addEventListener(
+                'abort',
+                () => {
+                  hungAborted = true;
+                  try {
+                    controller.error(new DOMException('Aborted', 'AbortError'));
+                  } catch {
+                    /* ignore */
+                  }
+                },
+                { once: true },
+              );
+            },
+          });
+          return new Response(stream, {
+            status: 206,
+            headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+          });
+        }
+
+        const slice = source.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+        });
+      };
+
+      const res = await runMultiRangeDownloadToWriter({
+        url: 'https://dl1.hung.example/api/gdrive/tickets/t12/download',
+        fallbackUrl: 'https://lvtushouji.xyz/api/gdrive/tickets/t12/download',
+        writer: mem.writer,
+        concurrency: 2,
+        chunkSizeBytes: 6144,
+        slowFailoverWindowMs: 80,
+        slowFailoverBytesPerSec: 100 * 1024,
+        retryDelaysMs: [10, 20],
+        fetchImpl: mockFetch,
+      });
+
+      expect(hungAborted).toBe(true);
+      expect(res.status).toBe('completed');
+      expect(res.usedFallbackUrl).toBe(true);
+      expect(seenOrigins).toContain('https://lvtushouji.xyz');
+      expect(mem.output).toEqual(source);
     });
   });
 });

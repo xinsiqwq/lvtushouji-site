@@ -265,7 +265,7 @@ async function recordGDriveRedeemFailure(
   return exceeded.some(Boolean);
 }
 
-const TICKET_HOT_CACHE_TTL_MS = 15_000;
+const TICKET_HOT_CACHE_TTL_MS = 60_000;
 const ticketHotCache = new Map<
   string,
   { ticket: GDriveTicketRow; share: GDriveShareRow; cachedUntilMs: number }
@@ -281,8 +281,32 @@ export function clearGDriveRouteCachesForTests(): void {
   clearDownloadAccelCacheForTests();
 }
 
-const MAX_EDGE_CACHEABLE_CHUNK_BYTES = 16 * 1024 * 1024;
+const MAX_EDGE_CACHEABLE_CHUNK_BYTES = 8 * 1024 * 1024; // Only tee() <= 8 MiB into CF edge cache; > 8 MiB streams zero-copy with zero tee() backpressure stutter
+const MAX_HOT_FASTPATH_RANGE_BYTES = 64 * 1024 * 1024;
 const EDGE_CHUNK_CACHE_TTL_SECONDS = 3600;
+
+function parseBoundedFixedByteRange(
+  rangeHeader: string | null,
+  maxBytes: number,
+): { start: number; end: number; length: number } | null {
+  if (!rangeHeader) return null;
+  const match = /^bytes=(\d+)-(\d+)$/i.exec(rangeHeader.trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+    return null;
+  }
+  const length = end - start + 1;
+  if (length <= 0 || length > maxBytes) return null;
+  return { start, end, length };
+}
+
+function parseCacheableFixedByteRange(
+  rangeHeader: string | null,
+): { start: number; end: number; length: number } | null {
+  return parseBoundedFixedByteRange(rangeHeader, MAX_EDGE_CACHEABLE_CHUNK_BYTES);
+}
 
 function extractHotClientIp(request: Request): string {
   return (
@@ -334,7 +358,10 @@ function getWarmValidTicket(
  */
 export function canUseHotGdriveRangeFastPath(request: Request, ticketId: string): boolean {
   if (request.method !== 'GET') return false;
-  const range = parseCacheableFixedByteRange(request.headers.get('range'));
+  const range = parseBoundedFixedByteRange(
+    request.headers.get('range'),
+    MAX_HOT_FASTPATH_RANGE_BYTES,
+  );
   if (!range || range.start <= 0) return false;
   const url = new URL(request.url);
   if (url.searchParams.get('inline') === '1' || url.searchParams.get('export')) return false;
@@ -343,22 +370,6 @@ export function canUseHotGdriveRangeFastPath(request: Request, ticketId: string)
   const ip = extractHotClientIp(request);
   const ipExp = hotGdriveAllowedIps.get(ip) ?? 0;
   return ipExp > nowMs;
-}
-
-function parseCacheableFixedByteRange(
-  rangeHeader: string | null,
-): { start: number; end: number; length: number } | null {
-  if (!rangeHeader) return null;
-  const match = /^bytes=(\d+)-(\d+)$/i.exec(rangeHeader.trim());
-  if (!match) return null;
-  const start = Number(match[1]);
-  const end = Number(match[2]);
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
-    return null;
-  }
-  const length = end - start + 1;
-  if (length <= 0 || length > MAX_EDGE_CACHEABLE_CHUNK_BYTES) return null;
-  return { start, end, length };
 }
 
 function getEdgeDefaultCache(): Cache | null {
@@ -1172,7 +1183,7 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
 
   const exportFormat = c.req.query('export')?.trim() || null;
   const rangeHeader = c.req.header('range') ?? null;
-  const fixedRangeForQuota = parseCacheableFixedByteRange(rangeHeader);
+  const fixedRangeForQuota = parseBoundedFixedByteRange(rangeHeader, 2 * 1024 * 1024 * 1024);
   const estimatedTransferBytes =
     c.req.method === 'HEAD'
       ? 0
@@ -1367,8 +1378,9 @@ export async function handleHotGdriveRangeDownload(
 
   const url = new URL(request.url);
   const rangeHeader = request.headers.get('range');
+  const fastRange = parseBoundedFixedByteRange(rangeHeader, MAX_HOT_FASTPATH_RANGE_BYTES);
+  if (!fastRange || fastRange.start <= 0) return null;
   const cacheableRange = parseCacheableFixedByteRange(rangeHeader);
-  if (!cacheableRange || cacheableRange.start <= 0) return null;
 
   const fileMeta = await resolveAuthorizedTicketFile(
     creds,
@@ -1377,7 +1389,7 @@ export async function handleHotGdriveRangeDownload(
   );
   if (isGoogleWorkspaceDoc(fileMeta.mimeType)) return null;
 
-  await meterHotGdriveRangeChunk(env, cacheableRange.length, waitUntil);
+  await meterHotGdriveRangeChunk(env, fastRange.length, waitUntil);
 
   const buildFastHeaders = (params: {
     upstreamContentType: string;
@@ -1422,15 +1434,16 @@ export async function handleHotGdriveRangeDownload(
     return headers;
   };
 
-  const accelCfg = await getDownloadAccelConfig(env.DB, env);
-  const edgeCache = accelCfg.edgeChunkCacheEnabled ? getEdgeDefaultCache() : null;
+  const accelCfg = cacheableRange ? await getDownloadAccelConfig(env.DB, env) : null;
+  const edgeCache = cacheableRange && accelCfg?.edgeChunkCacheEnabled ? getEdgeDefaultCache() : null;
   const cacheVersionToken = fileMeta.modifiedTime || String(fileMeta.sizeBytes || 0);
-  const edgeCacheReq = edgeCache
-    ? new Request(
-        `https://gdrive-chunk-cache.internal/v1/${encodeURIComponent(fileMeta.id)}/${encodeURIComponent(cacheVersionToken)}/${cacheableRange.start}-${cacheableRange.end}`,
-        { method: 'GET' },
-      )
-    : null;
+  const edgeCacheReq =
+    edgeCache && cacheableRange
+      ? new Request(
+          `https://gdrive-chunk-cache.internal/v1/${encodeURIComponent(fileMeta.id)}/${encodeURIComponent(cacheVersionToken)}/${cacheableRange.start}-${cacheableRange.end}`,
+          { method: 'GET' },
+        )
+      : null;
 
   if (edgeCache && edgeCacheReq) {
     try {

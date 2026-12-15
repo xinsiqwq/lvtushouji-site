@@ -704,8 +704,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 {(accelRoute?.stripeOrigins?.length ?? 0) >= 2
                   ? `多线聚合加速（${accelRoute!.stripeOrigins!.length} 节点独立并发 · ${accelRoute!.stripeOrigins!.map((s) => s.colo || 'EDGE').join(' + ')} · 自动容灾）`
                   : accelRoute?.isAccelerated
-                    ? `高速优选节点（${accelRoute.speedBytesPerSec ? `约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
-                    : `本站边缘流式直传（${accelRoute?.speedBytesPerSec ? `约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute?.colo ? `${accelRoute.colo} · ` : ''}${accelRoute?.edgeChunkCacheEnabled === false ? '断点续传' : '边缘分片缓存'}）`}
+                    ? `高速优选节点（${accelRoute.speedBytesPerSec ? `边缘约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
+                    : `本站边缘流式直传（${accelRoute?.speedBytesPerSec ? `边缘约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute?.colo ? `${accelRoute.colo} · ` : ''}${accelRoute?.edgeChunkCacheEnabled === false ? '断点续传' : '边缘分片缓存'}）`}
               </span>
               <button
                 type="button"

@@ -449,7 +449,7 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
                 }
               >
                 <AvatarBadge preset={user.avatarPreset} size="xs" />
-                <span className="max-w-[44px] truncate min-[380px]:max-w-[84px] sm:max-w-[116px]">
+                <span className="hidden max-w-[84px] truncate min-[430px]:inline sm:max-w-[116px]">
                   {user.displayName}
                 </span>
                 <ChevronDown

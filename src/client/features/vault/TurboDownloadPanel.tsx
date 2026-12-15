@@ -47,6 +47,19 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return '';
+  if (seconds < 60) return ` · 约剩余 ${Math.max(1, Math.round(seconds))} 秒`;
+  if (seconds < 3600) {
+    const m = Math.floor(seconds / 60);
+    const s = Math.round(seconds % 60);
+    return s > 0 ? ` · 约剩余 ${m} 分 ${s} 秒` : ` · 约剩余 ${m} 分钟`;
+  }
+  const h = Math.floor(seconds / 3600);
+  const m = Math.round((seconds % 3600) / 60);
+  return h >= 2 ? ' · 线路较慢，正在自动优选切线…' : ` · 约剩余 ${h} 小时 ${m} 分`;
+}
+
 function guessShareMime(filename: string, rawMime?: string): string {
   const base = (rawMime || '').split(';')[0]!.trim().toLowerCase();
   if (base && base !== 'application/octet-stream') return base;
@@ -344,11 +357,7 @@ export function TurboDownloadStatus({
             </span>
             <span>
               {task.progress && task.progress.speedBytesPerSec > 0
-                ? `${formatBytes(Math.round(task.progress.speedBytesPerSec))}/s${
-                    task.progress.etaSeconds !== null
-                      ? ` · 约剩余 ${task.progress.etaSeconds} 秒`
-                      : ''
-                  }`
+                ? `${formatBytes(Math.round(task.progress.speedBytesPerSec))}/s${formatEta(task.progress.etaSeconds)}`
                 : '正在连接…'}
             </span>
           </div>

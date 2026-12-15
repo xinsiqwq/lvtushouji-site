@@ -219,6 +219,12 @@ export function selectBestDownloadRoute(opts: {
     if (bestAccel && bestAccel.latencyMs !== null) {
       const accelSpeed =
         typeof bestAccel.speedBytesPerSec === 'number' ? bestAccel.speedBytesPerSec : null;
+      // Penalize congested high-ping accel nodes (> 600ms and noticeably worse than primary) so brief bursts don't hijack stable primary
+      const isCongestedHighPing =
+        primaryMs !== null &&
+        bestAccel.latencyMs > 600 &&
+        primaryMs < bestAccel.latencyMs * 0.75;
+      const requiredRatio = isCongestedHighPing ? 1.5 : MIN_ACCEL_SPEED_GAIN_RATIO;
       const shouldPreferAccel =
         !primaryOk
           ? accelSpeed === null || accelSpeed > 0
@@ -226,7 +232,7 @@ export function selectBestDownloadRoute(opts: {
             accelSpeed >= MIN_ACCEL_ACCEPTABLE_BPS &&
             (primarySpeed === null ||
               primarySpeed <= 0 ||
-              (accelSpeed >= primarySpeed * MIN_ACCEL_SPEED_GAIN_RATIO &&
+              (accelSpeed >= primarySpeed * requiredRatio &&
                 accelSpeed >= primarySpeed + MIN_ACCEL_SPEED_GAIN_BPS));
 
       if (shouldPreferAccel) {

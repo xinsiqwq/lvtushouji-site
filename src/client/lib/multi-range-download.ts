@@ -156,10 +156,10 @@ export function recommendDownloadMode(opts: {
     };
   }
 
-  // 4. Single-origin fragile / very slow link (< 1.2 MB/s or 2G/3G) on large files (>= 50 MB):
-  // Recommend Turbo honestly for chunk auto-retry & disconnect resilience (not fake single-pipe speedup)
+  // 4. Single-origin fragile / very slow link (< 1.2 MB/s, or 2G/3G ONLY when real speed is unknown) on large files (>= 50 MB).
+  // Never let Chromium's RTT-based `effectiveType: '3g'` override a real measured speed >= 1.2 MB/s!
   const isSlowFragileSingle =
-    isWeakRadio || (singleSpeed !== null && singleSpeed < 1.2 * MB);
+    singleSpeed !== null ? singleSpeed < 1.2 * MB : isWeakRadio;
   if (isSlowFragileSingle && opts.fileSizeBytes >= 50 * MB) {
     const detail = singleText ? `当前单线仅约 ${singleText}` : '当前移动信号较弱';
     return {
@@ -224,9 +224,10 @@ type WindowWithSavePicker = Window & {
 
 const MIN_RECOMMENDED_MULTI_BYTES = 8 * 1024 * 1024;
 const MIN_ADAPTIVE_CHUNK_BYTES = 4 * 1024 * 1024;
-const SMALL_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB baseline (2x fewer GDrive Range handshakes)
-const MEDIUM_CHUNK_BYTES = 12 * 1024 * 1024; // 12 MiB for 64–256 MiB desktop files
-const LARGE_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB (matches 16 MiB Cloudflare edge cache cap)
+const SMALL_CHUNK_BYTES = 12 * 1024 * 1024; // 12 MiB (> 8 MiB bypasses Worker tee() cache stutter)
+const MEDIUM_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MiB smooth continuous segments for 64–256 MiB files
+const LARGE_CHUNK_BYTES = 24 * 1024 * 1024; // 24 MiB continuous segments for large desktop files
+const STREAM_WRITE_BLOCK_BYTES = 512 * 1024; // 512 KiB progressive write blocks (low RAM, smooth flash I/O)
 const MEDIUM_FILE_THRESHOLD_BYTES = 64 * 1024 * 1024;
 const LARGE_FILE_THRESHOLD_BYTES = 256 * 1024 * 1024;
 const DEFAULT_CONCURRENCY = 6;
@@ -527,7 +528,7 @@ export function pickChunkSizeBytes(
   const concurrency = Math.max(2, options?.concurrency ?? DEFAULT_CONCURRENCY);
   let target: number;
   if (options?.isMobile) {
-    target = totalBytes >= 200 * 1024 * 1024 ? 10 * 1024 * 1024 : SMALL_CHUNK_BYTES;
+    target = totalBytes >= 160 * 1024 * 1024 ? 16 * 1024 * 1024 : SMALL_CHUNK_BYTES;
   } else if (totalBytes >= LARGE_FILE_THRESHOLD_BYTES) {
     target = LARGE_CHUNK_BYTES;
   } else if (totalBytes >= MEDIUM_FILE_THRESHOLD_BYTES) {
@@ -535,7 +536,7 @@ export function pickChunkSizeBytes(
   } else {
     target = SMALL_CHUNK_BYTES;
   }
-  // Ensure medium files (e.g. 16–32 MB) still split across active workers rather than starving concurrency
+  // Ensure medium files still split across active workers rather than starving concurrency
   const evenSplit = Math.ceil(totalBytes / concurrency);
   if (evenSplit < target) {
     return Math.max(MIN_ADAPTIVE_CHUNK_BYTES, Math.min(target, evenSplit));
@@ -765,7 +766,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
     const maxRetries = Math.max(0, opts.maxRetries ?? DEFAULT_MAX_RETRIES);
     const retryDelays = opts.retryDelaysMs ?? RETRY_DELAYS_MS;
 
-    // 2. Non-blocking serialized disk write pipeline (strictly 1 concurrent write, up to 2 queued for network saturation)
+    // 2. Non-blocking serialized disk write pipeline (512 KiB progressive blocks, strictly 1 concurrent write)
     let writeChain: Promise<void> = Promise.resolve();
     let pendingWrites = 0;
     let writeFatalError: unknown = null;
@@ -780,8 +781,6 @@ export async function runMultiRangeDownloadToWriter(opts: {
       const tracked = next.then(
         () => {
           pendingWrites = Math.max(0, pendingWrites - 1);
-          completedChunks += 1;
-          emitProgress(false);
         },
         (err) => {
           pendingWrites = Math.max(0, pendingWrites - 1);
@@ -797,16 +796,39 @@ export async function runMultiRangeDownloadToWriter(opts: {
       return tracked;
     };
 
-    // 3. Sliding-window speed, throttled progress reporter, and slow-accel auto-failover
+    // 3. Real-time sliding-window speed heartbeat + active in-flight stall/crawl rescue watchdog
     let downloadedBytes = 0;
     let completedChunks = 0;
     let activeWorkers = 0;
     let lastEmitAt = 0;
+    let peakSpeedBytesPerSec = 0;
     const transferStartedAt = Date.now();
     const slowFailoverBytesPerSec = opts.slowFailoverBytesPerSec ?? 350 * 1024;
     const slowFailoverWindowMs = opts.slowFailoverWindowMs ?? 4_500;
+    const stallTimeoutMs = Math.max(6_000, slowFailoverWindowMs + 1_500);
     const progressThrottleMs = Math.min(180, Math.max(20, slowFailoverWindowMs));
     const speedSamples: Array<{ t: number; bytes: number }> = [{ t: transferStartedAt, bytes: 0 }];
+
+    type ActiveSegment = {
+      url: string;
+      startedAt: number;
+      lastByteAt: number;
+      bytesInAttempt: number;
+      samples: Array<{ t: number; bytes: number }>;
+      abortedByWatchdog: boolean;
+      canTailRescue: boolean;
+      abort: () => void;
+    };
+    const activeSegments = new Set<ActiveSegment>();
+
+    const abortAllSegmentsOnUrl = (badUrl: string) => {
+      for (const seg of activeSegments) {
+        if (seg.url === badUrl && !seg.abortedByWatchdog) {
+          seg.abortedByWatchdog = true;
+          seg.abort();
+        }
+      }
+    };
 
     const evaluateSpeedAndProgress = (force = false) => {
       const now = Date.now();
@@ -814,14 +836,17 @@ export async function runMultiRangeDownloadToWriter(opts: {
       lastEmitAt = now;
 
       speedSamples.push({ t: now, bytes: downloadedBytes });
-      while (speedSamples.length > 2 && now - speedSamples[0]!.t > 3_500) {
+      while (speedSamples.length > 2 && now - speedSamples[0]!.t > 3_000) {
         speedSamples.shift();
       }
       const oldest = speedSamples[0]!;
-      const dtSec = Math.max(0.2, (now - oldest.t) / 1000);
+      const dtSec = Math.max(0.25, (now - oldest.t) / 1000);
       const speedBytesPerSec = Math.max(0, (downloadedBytes - oldest.bytes) / dtSec);
+      if (speedBytesPerSec > peakSpeedBytesPerSec) {
+        peakSpeedBytesPerSec = speedBytesPerSec;
+      }
 
-      // If an acceleration origin crawls below threshold after warmup, seamlessly switch remaining chunks to primary
+      // If an acceleration origin crawls below threshold after warmup, prune it AND abort stuck in-flight streams!
       if (
         !usedFallbackUrl &&
         opts.fallbackUrl &&
@@ -831,7 +856,10 @@ export async function runMultiRangeDownloadToWriter(opts: {
         now - transferStartedAt >= slowFailoverWindowMs &&
         speedBytesPerSec < slowFailoverBytesPerSec
       ) {
-        switchToFallbackUrl();
+        const prevUrl = activeUrl;
+        if (switchToFallbackUrl()) {
+          abortAllSegmentsOnUrl(prevUrl);
+        }
       }
 
       if (!opts.onProgress) return;
@@ -852,20 +880,65 @@ export async function runMultiRangeDownloadToWriter(opts: {
 
     const emitProgress = evaluateSpeedAndProgress;
 
+    // 400 ms heartbeat: keeps displayed speed honest during pauses AND actively aborts stuck/crawling streams
+    const heartbeatMs = Math.min(400, Math.max(40, Math.floor(slowFailoverWindowMs / 2)));
+    const heartbeatTimer = setInterval(() => {
+      if (internalAbort.signal.aborted) return;
+      const now = Date.now();
+      emitProgress(true);
+
+      for (const seg of activeSegments) {
+        if (seg.abortedByWatchdog) continue;
+        seg.samples.push({ t: now, bytes: seg.bytesInAttempt });
+        while (seg.samples.length > 2 && now - seg.samples[0]!.t > 3_000) {
+          seg.samples.shift();
+        }
+        const segOldest = seg.samples[0]!;
+        const segDt = Math.max(0.3, (now - segOldest.t) / 1000);
+        const segSpeed = Math.max(0, (seg.bytesInAttempt - segOldest.bytes) / segDt);
+
+        const isStalled = now - seg.lastByteAt >= stallTimeoutMs;
+        const isAccelCrawl =
+          slowFailoverBytesPerSec > 0 &&
+          Boolean(opts.fallbackUrl) &&
+          seg.url !== opts.fallbackUrl &&
+          now - seg.startedAt >= slowFailoverWindowMs &&
+          segSpeed < slowFailoverBytesPerSec;
+        const isTailCrawl =
+          seg.canTailRescue &&
+          nextIdx >= chunks.length &&
+          now - seg.startedAt >= slowFailoverWindowMs &&
+          segSpeed < 220 * 1024 &&
+          peakSpeedBytesPerSec >= 800 * 1024;
+
+        if (isStalled || isAccelCrawl) {
+          if (seg.url !== opts.fallbackUrl) {
+            pruneStripeUrl(seg.url);
+            abortAllSegmentsOnUrl(seg.url);
+          } else {
+            seg.abortedByWatchdog = true;
+            seg.abort();
+          }
+        } else if (isTailCrawl) {
+          seg.abortedByWatchdog = true;
+          seg.abort();
+        }
+      }
+    }, heartbeatMs);
+
     emitProgress(true);
 
-    // 4. Shared chunk work queue across N concurrent workers (weighted multi-origin striping)
+    // 4. Shared segment queue across N concurrent workers (weighted multi-origin striping + 512 KiB streaming writes)
     let nextIdx = 0;
     let fatalError: unknown = null;
 
     const pickUrlForWorker = (workerId: number, chunkIndex: number): string => {
       const live = getLiveStripeUrls();
       if (live.length <= 1) return live[0] ?? activeUrl;
-      // Give the very last tail chunk to the fastest origin to avoid secondary stragglers
+      // Give the last tail chunk to the fastest origin to avoid secondary stragglers
       if (chunks.length >= 4 && chunkIndex === chunks.length - 1) {
         return live[0]!;
       }
-      // Allocate ~60% of workers to fastest origin (index 0) and distribute rest across secondary origins
       const primarySlots = Math.max(1, Math.ceil(concurrency * 0.6));
       if (workerId < primarySlots) {
         return live[0]!;
@@ -874,20 +947,65 @@ export async function runMultiRangeDownloadToWriter(opts: {
       return live[secondaryIdx]!;
     };
 
-    const downloadSingleChunk = async (chunk: ChunkSpec, workerId: number): Promise<Uint8Array> => {
+    const streamSegmentToWriter = async (chunk: ChunkSpec, workerId: number): Promise<void> => {
+      let writtenOffset = 0;
+      let watchdogRescues = 0;
+
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         if (internalAbort.signal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
+        const remainingStart = chunk.start + writtenOffset;
+        const remainingExpected = chunk.size - writtenOffset;
+        if (remainingExpected <= 0) return;
+
         const chunkUrl = pickUrlForWorker(workerId, chunk.index);
-        const chunkStartedAt = Date.now();
-        let chunkBytesCounted = 0;
+        const segAbort = new AbortController();
+        const forwardAbort = () => segAbort.abort();
+        internalAbort.signal.addEventListener('abort', forwardAbort, { once: true });
+
+        const attemptStartedAt = Date.now();
+        const segState: ActiveSegment = {
+          url: chunkUrl,
+          startedAt: attemptStartedAt,
+          lastByteAt: attemptStartedAt,
+          bytesInAttempt: 0,
+          samples: [{ t: attemptStartedAt, bytes: 0 }],
+          abortedByWatchdog: false,
+          canTailRescue: watchdogRescues < 2,
+          abort: () => segAbort.abort(),
+        };
+        activeSegments.add(segState);
+
+        let stageBuf = new Uint8Array(Math.min(STREAM_WRITE_BLOCK_BYTES, remainingExpected));
+        let stageLen = 0;
+        let unflushedCounted = 0;
+
+        const flushStage = async (force: boolean) => {
+          if (stageLen <= 0) return;
+          if (!force && stageLen < stageBuf.byteLength) return;
+          const block = stageLen === stageBuf.byteLength ? stageBuf : stageBuf.slice(0, stageLen);
+          const writePos = chunk.start + writtenOffset;
+          writtenOffset += block.byteLength;
+          unflushedCounted = Math.max(0, unflushedCounted - block.byteLength);
+          const nextRem = Math.max(0, chunk.size - writtenOffset);
+          stageBuf =
+            nextRem > 0
+              ? new Uint8Array(Math.min(STREAM_WRITE_BLOCK_BYTES, nextRem))
+              : new Uint8Array(0);
+          stageLen = 0;
+          const wp = enqueueWrite(writePos, block);
+          if (pendingWrites >= 4) {
+            await wp;
+          }
+        };
+
         try {
           const res = await fetchFn(chunkUrl, {
             method: 'GET',
             credentials: resolveFetchCredentials(chunkUrl),
-            headers: { Range: `bytes=${chunk.start}-${chunk.end}` },
-            signal: internalAbort.signal,
+            headers: { Range: `bytes=${remainingStart}-${chunk.end}` },
+            signal: segAbort.signal,
           });
 
           if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
@@ -899,9 +1017,6 @@ export async function runMultiRangeDownloadToWriter(opts: {
             throw new Error(`分片响应状态异常 (${res.status})`);
           }
 
-          const out = new Uint8Array(chunk.size);
-          let offset = 0;
-
           if (res.body && typeof res.body.getReader === 'function') {
             const reader = res.body.getReader();
             try {
@@ -909,13 +1024,26 @@ export async function runMultiRangeDownloadToWriter(opts: {
                 const { done, value } = await reader.read();
                 if (done) break;
                 if (!value || value.byteLength === 0) continue;
-                if (offset + value.byteLength > chunk.size) {
+                if (writtenOffset + stageLen + value.byteLength > chunk.size) {
                   throw new Error('分片长度超出预期范围');
                 }
-                out.set(value, offset);
-                offset += value.byteLength;
+                const now = Date.now();
                 downloadedBytes += value.byteLength;
-                chunkBytesCounted += value.byteLength;
+                unflushedCounted += value.byteLength;
+                segState.bytesInAttempt += value.byteLength;
+                segState.lastByteAt = now;
+
+                let srcOffset = 0;
+                while (srcOffset < value.byteLength) {
+                  const space = stageBuf.byteLength - stageLen;
+                  const toCopy = Math.min(space, value.byteLength - srcOffset);
+                  stageBuf.set(value.subarray(srcOffset, srcOffset + toCopy), stageLen);
+                  stageLen += toCopy;
+                  srcOffset += toCopy;
+                  if (stageLen >= stageBuf.byteLength) {
+                    await flushStage(false);
+                  }
+                }
                 emitProgress(false);
               }
             } finally {
@@ -923,51 +1051,73 @@ export async function runMultiRangeDownloadToWriter(opts: {
             }
           } else {
             const ab = await res.arrayBuffer();
-            if (ab.byteLength !== chunk.size) {
-              throw new Error(`分片字节长度不完整 (${ab.byteLength}/${chunk.size})`);
+            if (ab.byteLength !== remainingExpected) {
+              throw new Error(`分片字节长度不完整 (${ab.byteLength}/${remainingExpected})`);
             }
-            out.set(new Uint8Array(ab), 0);
-            offset = ab.byteLength;
-            downloadedBytes += ab.byteLength;
-            chunkBytesCounted += ab.byteLength;
+            const bytes = new Uint8Array(ab);
+            downloadedBytes += bytes.byteLength;
+            segState.bytesInAttempt += bytes.byteLength;
+            segState.lastByteAt = Date.now();
+            const writePos = chunk.start + writtenOffset;
+            writtenOffset += bytes.byteLength;
+            const wp = enqueueWrite(writePos, bytes);
+            if (pendingWrites >= 4) {
+              await wp;
+            }
             emitProgress(false);
           }
 
-          if (offset !== chunk.size) {
-            throw new Error(`分片连接提前中断 (${offset}/${chunk.size})`);
+          if (writtenOffset + stageLen !== chunk.size) {
+            throw new Error(`分片连接提前中断 (${writtenOffset + stageLen}/${chunk.size})`);
           }
 
-          // Prune any secondary stripe origin that crawls below the slow-node threshold
+          await flushStage(true);
+
           if (slowFailoverBytesPerSec > 0 && chunkUrl !== opts.fallbackUrl) {
-            const chunkElapsedMs = Date.now() - chunkStartedAt;
+            const chunkElapsedMs = Date.now() - attemptStartedAt;
             if (
               chunkElapsedMs >= slowFailoverWindowMs &&
-              chunk.size / (chunkElapsedMs / 1000) < slowFailoverBytesPerSec
+              segState.bytesInAttempt / (chunkElapsedMs / 1000) < slowFailoverBytesPerSec
             ) {
               pruneStripeUrl(chunkUrl);
             }
           }
 
-          return out;
+          completedChunks += 1;
+          emitProgress(false);
+          return;
         } catch (err) {
-          if (chunkBytesCounted > 0) {
-            downloadedBytes = Math.max(0, downloadedBytes - chunkBytesCounted);
+          if (unflushedCounted > 0) {
+            downloadedBytes = Math.max(0, downloadedBytes - unflushedCounted);
             emitProgress(false);
           }
           if (
             internalAbort.signal.aborted ||
             err instanceof NonRetryableDownloadError ||
-            (err instanceof DOMException && err.name === 'AbortError') ||
-            attempt >= maxRetries
+            (!segState.abortedByWatchdog && err instanceof DOMException && err.name === 'AbortError')
           ) {
             throw err;
           }
-          // Immediately prune a failing stripe/accel origin and retry cleanly on healthy primary
+
           const switchedNow = pruneStripeUrl(chunkUrl);
-          const delayMs = switchedNow
-            ? Math.min(150, retryDelays[0] ?? 150)
-            : (retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 2000);
+          if (segState.abortedByWatchdog) {
+            watchdogRescues += 1;
+            if (switchedNow || watchdogRescues <= 2) {
+              // Do not burn normal retry budget when rescuing a stalled/crawling socket
+              attempt -= 1;
+            }
+          }
+          if (attempt >= maxRetries) {
+            throw err;
+          }
+          const delayMs =
+            switchedNow || segState.abortedByWatchdog
+              ? Math.min(120, retryDelays[0] ?? 120)
+              : (retryDelays[Math.min(Math.max(0, attempt), retryDelays.length - 1)] ?? 2000);
           await sleepAbortable(delayMs, internalAbort.signal);
+        } finally {
+          activeSegments.delete(segState);
+          internalAbort.signal.removeEventListener('abort', forwardAbort);
         }
       }
       throw new Error('分片重试次数耗尽');
@@ -976,17 +1126,16 @@ export async function runMultiRangeDownloadToWriter(opts: {
     const worker = async (workerId: number) => {
       activeWorkers += 1;
       try {
+        // Gentle staggered launch (80 ms apart) spreads upstream seeks evenly so speed stays smooth
+        if (workerId > 0 && chunks.length >= 4 && chunkSizeBytes >= 1024 * 1024) {
+          await sleepAbortable(workerId * 80, internalAbort.signal);
+        }
         while (!fatalError && !writeFatalError && !internalAbort.signal.aborted) {
           const idx = nextIdx;
           if (idx >= chunks.length) break;
           nextIdx += 1;
           const chunk = chunks[idx]!;
-          const data = await downloadSingleChunk(chunk, workerId);
-          const writePromise = enqueueWrite(chunk.start, data);
-          // Backpressure cap: keep at most 2 completed chunks queued in RAM while saturating network
-          if (pendingWrites >= 2) {
-            await writePromise;
-          }
+          await streamSegmentToWriter(chunk, workerId);
         }
       } catch (err) {
         if (!fatalError) {
@@ -998,8 +1147,12 @@ export async function runMultiRangeDownloadToWriter(opts: {
       }
     };
 
-    await Promise.all(Array.from({ length: concurrency }, (_, workerId) => worker(workerId)));
-    await writeChain;
+    try {
+      await Promise.all(Array.from({ length: concurrency }, (_, workerId) => worker(workerId)));
+      await writeChain;
+    } finally {
+      clearInterval(heartbeatTimer);
+    }
 
     if (opts.signal?.aborted) {
       await safeAbortWriter();
