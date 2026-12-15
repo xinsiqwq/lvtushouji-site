@@ -675,6 +675,8 @@ const PUBLIC_MUTATION_PATHS = new Set([
   '/api/security/visit',
 ]);
 
+const TRUSTED_MIRROR_ORIGINS = new Set<string>(['https://cn.lvtushouji.dpdns.org']);
+
 export async function authorizeCloudMutation(request: Request, ctx: CloudContext): Promise<void> {
   if (['GET', 'HEAD', 'OPTIONS'].includes(request.method.toUpperCase())) return;
   let sameOrigin = false;
@@ -682,7 +684,9 @@ export async function authorizeCloudMutation(request: Request, ctx: CloudContext
   try {
     const reqUrl = new URL(request.url);
     pathname = reqUrl.pathname;
-    sameOrigin = new URL(request.headers.get('origin') || '').origin === reqUrl.origin;
+    const reqOrigin = new URL(request.headers.get('origin') || '').origin.toLowerCase();
+    sameOrigin =
+      reqOrigin === reqUrl.origin.toLowerCase() || TRUSTED_MIRROR_ORIGINS.has(reqOrigin);
   } catch {
     /* Missing or invalid origin. */
   }

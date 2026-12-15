@@ -970,6 +970,16 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
       }),
     ).toBe('https://lvtushouji.xyz');
     expect(
+      isTrustedDownloadCorsOrigin('https://cn.lvtushouji.dpdns.org', 'https://dl1.lvtushouji.dpdns.org/api/gdrive/accel-ping', {
+        CF_ZONE_NAME: 'lvtushouji.xyz',
+      }),
+    ).toBe('https://cn.lvtushouji.dpdns.org');
+    expect(
+      isTrustedDownloadCorsOrigin('http://cn.lvtushouji.dpdns.org', 'https://dl1.lvtushouji.dpdns.org/api/gdrive/accel-ping', {
+        CF_ZONE_NAME: 'lvtushouji.xyz',
+      }),
+    ).toBeNull();
+    expect(
       isTrustedDownloadCorsOrigin('https://evil.example', 'https://dl.other.xyz/api/gdrive/accel-ping', {
         CF_ZONE_NAME: 'lvtushouji.xyz',
       }),

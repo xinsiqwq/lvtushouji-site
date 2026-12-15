@@ -222,6 +222,10 @@ export function isTrustedDownloadCorsOrigin(
     }
   }
 
+  if (normalizedOrigin === 'https://cn.lvtushouji.dpdns.org') {
+    return parsed.origin;
+  }
+
   if (accelOrigins.includes(normalizedOrigin)) {
     return parsed.origin;
   }

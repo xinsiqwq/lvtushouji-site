@@ -224,4 +224,19 @@ describe('Site-wide diagnostic logging (app_logs)', () => {
     expect(afterData.items.length).toBe(0);
     expect(afterData.summary.total).toBe(0);
   });
+
+  it('accepts trusted CloudFront full-site mirror origin (cn.lvtushouji.dpdns.org)', async () => {
+    const mirrorRes = await SELF.fetch(`${ORIGIN}/api/logs/ingest`, {
+      method: 'POST',
+      headers: {
+        origin: 'https://cn.lvtushouji.dpdns.org',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        items: [{ level: 'info', category: 'general', message: 'mirror origin check' }],
+      }),
+    });
+    expect(mirrorRes.status).toBe(200);
+    expect(await mirrorRes.json()).toEqual({ ok: true, accepted: 1 });
+  });
 });
