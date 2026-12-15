@@ -10,6 +10,7 @@ import {
   buildChunkPlan,
   createMemoryBlobWriter,
   parseTotalSizeFromContentRange,
+  recommendDownloadMode,
   resolveTurboDownloadPlan,
   runMultiRangeDownloadToWriter,
   sanitizeAndroidSafFilename,
@@ -833,6 +834,125 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(seenUrls[0]).toContain('dl-slow.example.xyz');
       expect(seenUrls.some((u) => u.startsWith('https://lvtushouji.xyz/'))).toBe(true);
       expect(mem.output).toEqual(source);
+    });
+
+    it('accurately recommends turbo vs direct download across single-origin, multi-origin, weak-link, and iOS scenarios', () => {
+      const MB = 1024 * 1024;
+      const androidOpfs = {
+        mode: 'opfs-auto' as const,
+        concurrency: 5,
+        maxTotalBytes: 1024 * MB,
+        memoryFallbackMaxBytes: 200 * MB,
+        isAndroid: true,
+        isIos: false,
+        usesOpfs: true,
+        requiresSavePicker: false,
+        requiresManualSaveTap: false,
+      };
+      const iosManual = {
+        mode: 'opfs-manual' as const,
+        concurrency: 4,
+        maxTotalBytes: 1024 * MB,
+        memoryFallbackMaxBytes: 150 * MB,
+        isAndroid: false,
+        isIos: true,
+        usesOpfs: true,
+        requiresSavePicker: false,
+        requiresManualSaveTap: true,
+      };
+      const desktopDisk = {
+        mode: 'disk' as const,
+        concurrency: 6,
+        maxTotalBytes: Number.MAX_SAFE_INTEGER,
+        memoryFallbackMaxBytes: 0,
+        isAndroid: false,
+        isIos: false,
+        usesOpfs: false,
+        requiresSavePicker: true,
+        requiresManualSaveTap: false,
+      };
+
+      // 1. Probing in progress -> neutral pending (never guesses prematurely!)
+      expect(
+        recommendDownloadMode({ fileSizeBytes: 120 * MB, plan: androidOpfs, isProbing: true })
+          .preferred,
+      ).toBe('pending');
+
+      // 2. Single fast OR medium origin (2.5 MB/s or 11.46 MB/s, high RTT 450ms, stripeCount=1) -> DIRECT!
+      // Single-origin HTTP/2 coalesces fetch streams onto 1 pipe, so direct download is faster/cleaner.
+      expect(
+        recommendDownloadMode({
+          fileSizeBytes: 120 * MB,
+          plan: androidOpfs,
+          stripeCount: 1,
+          measuredSpeedBytesPerSec: 3.5 * MB,
+          latencyMs: 450,
+        }).preferred,
+      ).toBe('direct');
+      expect(
+        recommendDownloadMode({
+          fileSizeBytes: 120 * MB,
+          plan: desktopDisk,
+          stripeCount: 1,
+          measuredSpeedBytesPerSec: 11.46 * MB,
+          latencyMs: 471,
+        }).preferred,
+      ).toBe('direct');
+
+      // 3. Multi-origin striping (>= 2 fast origins, +53% combined gain) on large files -> TURBO!
+      const multiAndroid = recommendDownloadMode({
+        fileSizeBytes: 120 * MB,
+        plan: androidOpfs,
+        stripeCount: 2,
+        measuredSpeedBytesPerSec: 11.46 * MB,
+        combinedStripeSpeedBytesPerSec: 17.51 * MB,
+      });
+      expect(multiAndroid.preferred).toBe('turbo');
+      expect(multiAndroid.reason).toContain('2 个高速节点');
+
+      // 4. Even with 2 fast origins, a small 20 MB file (or 40 MB on iOS manual) -> DIRECT (faster than picker/OPFS tap)
+      expect(
+        recommendDownloadMode({
+          fileSizeBytes: 20 * MB,
+          plan: desktopDisk,
+          stripeCount: 2,
+          measuredSpeedBytesPerSec: 11.46 * MB,
+          combinedStripeSpeedBytesPerSec: 17.51 * MB,
+        }).preferred,
+      ).toBe('direct');
+      expect(
+        recommendDownloadMode({
+          fileSizeBytes: 40 * MB,
+          plan: iosManual,
+          stripeCount: 2,
+          measuredSpeedBytesPerSec: 10 * MB,
+          combinedStripeSpeedBytesPerSec: 16 * MB,
+        }).preferred,
+      ).toBe('direct');
+      expect(
+        recommendDownloadMode({
+          fileSizeBytes: 120 * MB,
+          plan: iosManual,
+          stripeCount: 2,
+          measuredSpeedBytesPerSec: 10 * MB,
+          combinedStripeSpeedBytesPerSec: 16 * MB,
+        }).preferred,
+      ).toBe('turbo');
+
+      // 5. Fragile slow single link (< 1.2 MB/s) on large file (>= 50 MB) -> TURBO for chunk retry safety
+      expect(
+        recommendDownloadMode({
+          fileSizeBytes: 150 * MB,
+          plan: androidOpfs,
+          stripeCount: 1,
+          measuredSpeedBytesPerSec: 700 * 1024,
+        }).preferred,
+      ).toBe('turbo');
+
+      // 6. Small file (< 8 MB, plan=null) -> DIRECT immediately even while probing
+      expect(
+        recommendDownloadMode({ fileSizeBytes: 4 * MB, plan: null, isProbing: true }).preferred,
+      ).toBe('direct');
     });
   });
 });

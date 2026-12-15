@@ -55,6 +55,140 @@ export interface AdaptiveTurboDownloadResult extends MultiRangeDownloadResult {
   cleanup?: () => Promise<void>;
 }
 
+export interface DownloadModeRecommendation {
+  preferred: 'turbo' | 'direct' | 'pending';
+  badge: string;
+  reason: string;
+}
+
+function formatRecommendSpeed(bps: number): string {
+  if (bps < 1024 * 1024) return `${Math.round(bps / 1024)} KB/s`;
+  return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+/**
+ * Recommends either multi-range Turbo Download or browser-native Direct Download
+ * strictly grounded in real measured network physics (HTTP/2 single-origin coalescing vs
+ * multi-origin TCP/QUIC striping, per-device write overhead, and weak-link disconnect risk).
+ */
+export function recommendDownloadMode(opts: {
+  fileSizeBytes: number;
+  plan: TurboDownloadPlan | null;
+  stripeCount?: number;
+  measuredSpeedBytesPerSec?: number | null;
+  combinedStripeSpeedBytesPerSec?: number | null;
+  latencyMs?: number | null;
+  effectiveConnectionType?: string | null;
+  isProbing?: boolean;
+}): DownloadModeRecommendation {
+  const MB = 1024 * 1024;
+  const stripeCount = Math.max(1, opts.stripeCount ?? 1);
+  const singleSpeed =
+    typeof opts.measuredSpeedBytesPerSec === 'number' && opts.measuredSpeedBytesPerSec > 0
+      ? opts.measuredSpeedBytesPerSec
+      : null;
+  const combinedSpeed =
+    typeof opts.combinedStripeSpeedBytesPerSec === 'number' && opts.combinedStripeSpeedBytesPerSec > 0
+      ? opts.combinedStripeSpeedBytesPerSec
+      : singleSpeed;
+  const effType = (opts.effectiveConnectionType || '').toLowerCase();
+  const isWeakRadio = effType === 'slow-2g' || effType === '2g' || effType === '3g';
+
+  // 1. Certain regardless of network: file < 8 MB or unsupported / over browser sandbox cap
+  if (!opts.plan) {
+    if (opts.fileSizeBytes > 0 && opts.fileSizeBytes < MIN_RECOMMENDED_MULTI_BYTES) {
+      return {
+        preferred: 'direct',
+        badge: '推荐普通下载',
+        reason: '文件体积较小（< 8 MB），普通下载一键秒存，无需分片开销。',
+      };
+    }
+    return {
+      preferred: 'direct',
+      badge: '推荐普通下载',
+      reason: '当前浏览器或文件体积超出沙盒极速下载上限，直接下载（或复制直链给外部下载器）更稳妥。',
+    };
+  }
+
+  // 2. Do not guess before initial route/speed probe finishes
+  if (opts.isProbing) {
+    return {
+      preferred: 'pending',
+      badge: '检测网络中…',
+      reason: '正在实测当前可用节点与带宽，1 秒内自动为你推荐更快的下载方式。',
+    };
+  }
+
+  const isDirectDisk = opts.plan.mode === 'disk';
+  const isIosManual = opts.plan.isIos && opts.plan.requiresManualSaveTap;
+  const singleText = singleSpeed ? formatRecommendSpeed(singleSpeed) : null;
+  const combinedText = combinedSpeed ? formatRecommendSpeed(combinedSpeed) : null;
+
+  // Minimum file size where multi-origin striping pays back Range setup / Save-As / OPFS export overhead
+  const minStripeFileBytes = isIosManual ? 60 * MB : isDirectDisk ? 48 * MB : 32 * MB;
+  const hasRealStripeGain =
+    stripeCount >= 2 &&
+    (singleSpeed === null ||
+      combinedSpeed === null ||
+      combinedSpeed >= singleSpeed * 1.3);
+
+  // 3. True multi-origin striping (>= 2 independent fast TCP/QUIC edges) on sufficiently large files
+  if (hasRealStripeGain && opts.fileSizeBytes >= minStripeFileBytes) {
+    const speedHint =
+      singleText && combinedText && combinedSpeed && singleSpeed && combinedSpeed > singleSpeed
+        ? `（单线约 ${singleText}，多线可叠加至约 ${combinedText}）`
+        : '';
+    return {
+      preferred: 'turbo',
+      badge: '推荐极速下载',
+      reason: `检测到 ${stripeCount} 个高速节点可建立独立通道并发拉取${speedHint}，${isDirectDisk ? '且桌面端支持磁盘直写，' : ''}大文件更快且自带分片重传。`,
+    };
+  }
+
+  // 4. Single-origin fragile / very slow link (< 1.2 MB/s or 2G/3G) on large files (>= 50 MB):
+  // Recommend Turbo honestly for chunk auto-retry & disconnect resilience (not fake single-pipe speedup)
+  const isSlowFragileSingle =
+    isWeakRadio || (singleSpeed !== null && singleSpeed < 1.2 * MB);
+  if (isSlowFragileSingle && opts.fileSizeBytes >= 50 * MB) {
+    const detail = singleText ? `当前单线仅约 ${singleText}` : '当前移动信号较弱';
+    return {
+      preferred: 'turbo',
+      badge: '推荐极速下载',
+      reason: `${detail}，大文件普通直下中途断流需从头再来；极速下载支持分片自动重传，更不容易失败。`,
+    };
+  }
+
+  // 5. All remaining cases: either single fast/decent origin (HTTP/2 coalesces single-origin fetch onto 1 pipe)
+  // OR smaller file (< 32–60 MB) where browser-native direct download finishes in seconds with zero extra copy step
+  if (stripeCount >= 2 && opts.fileSizeBytes < minStripeFileBytes) {
+    return {
+      preferred: 'direct',
+      badge: '推荐普通下载',
+      reason: isIosManual
+        ? `文件不大${singleText ? `且当前单线约 ${singleText}` : ''}，iOS 直接下载省去等待沙盒组装与二次点保存，最快最顺手。`
+        : `文件不大${singleText ? `且当前单线约 ${singleText}` : ''}，普通下载数秒即可直存完成，无需分片与弹窗开销。`,
+    };
+  }
+
+  if (singleText) {
+    return {
+      preferred: 'direct',
+      badge: '推荐普通下载',
+      reason: isIosManual
+        ? `当前仅 1 个高速节点（实测约 ${singleText}），iOS 直接下载无需沙盒二次转存与手动点保存，最快最稳；仅断流时再换极速下载。`
+        : opts.plan.usesOpfs
+          ? `当前仅 1 个高速节点（实测约 ${singleText}），浏览器直接下载无分片重启与本地转存开销，一步到位更快；仅断流时再换极速下载。`
+          : `当前仅 1 个高速节点（实测约 ${singleText}），普通单流直下无分片重启开销即可跑满带宽；若中途易断流可改用极速下载。`,
+    };
+  }
+
+  return {
+    preferred: 'direct',
+    badge: '推荐普通下载',
+    reason: '当前仅单节点可用，浏览器原生直接下载一步到位最省心；若遇下载偏慢或中途断流可随时切换极速下载。',
+  };
+}
+
 export interface ChunkSpec {
   index: number;
   start: number;

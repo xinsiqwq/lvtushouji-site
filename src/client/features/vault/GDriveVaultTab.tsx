@@ -38,6 +38,7 @@ import {
 } from '../../lib/download-accel';
 import {
   IOS_OPFS_TURBO_MAX_BYTES,
+  recommendDownloadMode,
   resolveTurboDownloadPlan,
 } from '../../lib/multi-range-download';
 import { InAppBrowserGate } from './InAppBrowserGate';
@@ -528,6 +529,47 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   };
 
   const ticketExpired = slip ? Date.parse(slip.ticketExpiresAt) <= nowMs : false;
+  const effectiveConnectionType =
+    typeof navigator !== 'undefined'
+      ? ((navigator as Navigator & { connection?: { effectiveType?: string } }).connection
+          ?.effectiveType ?? null)
+      : null;
+  const routeSpeedBytesPerSec =
+    speedProbe?.ok && speedProbe.speedBytesPerSec
+      ? speedProbe.speedBytesPerSec
+      : (accelRoute?.speedBytesPerSec ?? null);
+  const routeLatencyMs =
+    speedProbe?.ok && speedProbe.ttfbMs ? speedProbe.ttfbMs : (accelRoute?.latencyMs ?? null);
+  const routeStripeOrigins = accelRoute?.stripeOrigins ?? [];
+  const routeStripeCount = Math.max(1, routeStripeOrigins.length);
+  const routeCombinedStripeSpeed =
+    routeStripeOrigins.length >= 2
+      ? routeStripeOrigins.reduce((sum, item) => sum + (item.speedBytesPerSec ?? 0), 0) || null
+      : routeSpeedBytesPerSec;
+
+  const getRecommendationForSize = (sizeBytes: number) =>
+    recommendDownloadMode({
+      fileSizeBytes: sizeBytes,
+      plan: resolveTurboDownloadPlan(sizeBytes),
+      stripeCount: routeStripeCount,
+      measuredSpeedBytesPerSec: routeSpeedBytesPerSec,
+      combinedStripeSpeedBytesPerSec: routeCombinedStripeSpeed,
+      latencyMs: routeLatencyMs,
+      effectiveConnectionType,
+      isProbing: accelRoute === null,
+    });
+
+  const slipRepresentativeBytes = slip
+    ? slip.kind === 'file'
+      ? slip.isGoogleWorkspaceDoc
+        ? 0
+        : slip.sizeBytes
+      : downloadableFiles
+          .filter((f) => !f.isGoogleWorkspaceDoc)
+          .reduce((max, f) => Math.max(max, f.sizeBytes), 0)
+    : 0;
+  const slipRecommendation =
+    slip && slipRepresentativeBytes > 0 ? getRecommendationForSize(slipRepresentativeBytes) : null;
 
   if (inAppInfo.blocked) {
     return <InAppBrowserGate info={inAppInfo} passcode={code || initialCode} mode="gdrive" />;
@@ -660,6 +702,31 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 </span>
               )}
             </div>
+            {slipRecommendation && (
+              <div className="flex flex-wrap items-start gap-2 border-t border-hairline/70 pt-2 sm:col-span-2">
+                <span
+                  className={
+                    slipRecommendation.preferred === 'turbo'
+                      ? 'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-accent/15 px-2.5 py-0.5 text-[11px] font-medium text-accent'
+                      : slipRecommendation.preferred === 'pending'
+                        ? 'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11px] text-ink-muted'
+                        : 'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink'
+                  }
+                >
+                  {slipRecommendation.preferred === 'turbo' ? (
+                    <Zap className="h-3 w-3" aria-hidden="true" />
+                  ) : slipRecommendation.preferred === 'pending' ? (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  <span>{slipRecommendation.badge}</span>
+                </span>
+                <span className="min-w-0 flex-1 leading-relaxed text-ink-muted">
+                  {slipRecommendation.reason}
+                </span>
+              </div>
+            )}
           </div>
 
           <AppleBrowserRecommendCard
@@ -707,6 +774,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                       ? buildPreviewImageUrl(slip.ticketId, undefined, 1080)
                       : null;
                   const singleTurboPlan = resolveTurboDownloadPlan(slip.sizeBytes);
+                  const singleRec = getRecommendationForSize(slip.sizeBytes);
+                  const preferSingleTurbo = Boolean(singleTurboPlan) && singleRec.preferred === 'turbo';
                   return (
                     <>
                       {singlePreviewKind && (
@@ -754,7 +823,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               ? `先弹出保存位置，点「保存」即启动 ${singleTurboPlan.concurrency} 线程直写加速`
                               : `${singleTurboPlan.concurrency} 线程${singleTurboPlan.usesOpfs ? ' OPFS 闪存沙盒' : ''}加速下载（无需选目录）`
                           }
-                          className="pill-cta-primary disabled:opacity-50"
+                          className={`${preferSingleTurbo ? 'pill-cta-primary' : 'pill-cta-secondary'} disabled:opacity-50`}
                         >
                           <Zap className="h-4 w-4" aria-hidden="true" />
                           <span>
@@ -767,7 +836,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                       <a
                         href={buildDownloadUrlForRoute(slip.downloadUrl, accelRoute)}
                         download={slip.name}
-                        className={singleTurboPlan ? 'pill-cta-secondary' : 'pill-cta-primary'}
+                        className={preferSingleTurbo ? 'pill-cta-secondary' : 'pill-cta-primary'}
                       >
                         <Download className="h-4 w-4" aria-hidden="true" />
                         <span>直接下载原件</span>
@@ -942,6 +1011,8 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                   ? buildPreviewImageUrl(slip.ticketId, item.id, 1080)
                                   : null;
                               const itemTurboPlan = resolveTurboDownloadPlan(item.sizeBytes);
+                              const itemRec = getRecommendationForSize(item.sizeBytes);
+                              const preferItemTurbo = Boolean(itemTurboPlan) && itemRec.preferred === 'turbo';
                               return (
                                 <>
                                   {itemPreviewKind && (
@@ -1002,7 +1073,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                           ? `先弹出保存位置，点「保存」即启动 ${itemTurboPlan.concurrency} 线程直写加速`
                                           : `${itemTurboPlan.concurrency} 线程${itemTurboPlan.usesOpfs ? ' OPFS 闪存沙盒' : ''}加速下载（无需选目录）`
                                       }
-                                      className="inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
+                                      className={
+                                        preferItemTurbo
+                                          ? 'inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50'
+                                          : 'inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent disabled:opacity-50'
+                                      }
                                     >
                                       <Zap className="h-3.5 w-3.5" aria-hidden="true" />
                                       <span>{turbo.task?.id === item.id ? '下载中…' : '极速下载'}</span>
@@ -1012,7 +1087,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                     href={buildDownloadUrlForRoute(itemDownloadUrl, accelRoute)}
                                     download={item.name}
                                     className={
-                                      itemTurboPlan
+                                      preferItemTurbo
                                         ? 'inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent'
                                         : 'inline-flex min-h-[30px] items-center gap-1 rounded-full bg-cta-bg px-3.5 text-[12px] font-medium text-cta-text hover:opacity-90'
                                     }
@@ -1173,6 +1248,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                 </button>
                 {(() => {
                   const previewTurboPlan = resolveTurboDownloadPlan(previewMedia.sizeBytes);
+                  const previewRec = getRecommendationForSize(previewMedia.sizeBytes);
+                  const preferPreviewTurbo =
+                    Boolean(previewTurboPlan) && previewRec.preferred === 'turbo';
                   return (
                     <>
                       {previewTurboPlan && (
@@ -1192,7 +1270,11 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                               mimeType: target.mimeType,
                             });
                           }}
-                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50"
+                          className={
+                            preferPreviewTurbo
+                              ? 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90 disabled:opacity-50'
+                              : 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12px] text-ink hover:border-accent disabled:opacity-50'
+                          }
                         >
                           <Zap className="h-3.5 w-3.5" aria-hidden="true" />
                           <span>极速下载</span>
@@ -1202,7 +1284,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                         href={buildDownloadUrlForRoute(previewMedia.downloadUrl, accelRoute)}
                         download={previewMedia.name}
                         className={
-                          previewTurboPlan
+                          preferPreviewTurbo
                             ? 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12px] text-ink hover:border-accent'
                             : 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90'
                         }
