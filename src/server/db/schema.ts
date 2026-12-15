@@ -1,7 +1,7 @@
 import type { Journey } from '../../shared/types';
 
-export const CURRENT_SCHEMA_VERSION = '17';
-export const LATEST_MIGRATION_NAME = '0017_v72_ip_geo_cache.sql';
+export const CURRENT_SCHEMA_VERSION = '18';
+export const LATEST_MIGRATION_NAME = '0018_v73_app_logs.sql';
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1)",
@@ -155,6 +155,11 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS gdrive_tickets (id TEXT PRIMARY KEY, share_id TEXT NOT NULL, drive_file_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')), expires_at TEXT NOT NULL, visitor_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS idx_gdrive_tickets_share ON gdrive_tickets(share_id)',
   'CREATE INDEX IF NOT EXISTS idx_gdrive_tickets_expires ON gdrive_tickets(expires_at)',
+  // V7.3 Site-wide diagnostic logging (client + server)
+  "CREATE TABLE IF NOT EXISTS app_logs (id TEXT PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL CHECK(level IN ('debug', 'info', 'warn', 'error')), source TEXT NOT NULL CHECK(source IN ('client', 'server')), category TEXT NOT NULL, message TEXT NOT NULL, path TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', status INTEGER, duration_ms INTEGER, request_id TEXT NOT NULL DEFAULT '', visitor_id TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', colo TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '', device_json TEXT NOT NULL DEFAULT '{}', meta_json TEXT NOT NULL DEFAULT '{}')",
+  'CREATE INDEX IF NOT EXISTS idx_app_logs_at ON app_logs(at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_app_logs_level_at ON app_logs(level, at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_app_logs_category_at ON app_logs(category, at DESC)',
 ];
 
 export const POST_MIGRATION_STATEMENTS: readonly string[] = [

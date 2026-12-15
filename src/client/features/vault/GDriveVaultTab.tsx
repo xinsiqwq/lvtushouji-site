@@ -28,6 +28,7 @@ import type {
 } from '../../../shared/gdrive-types';
 import { detectAppleBrowserAdvice, detectInAppBrowser } from '../../../shared/in-app-browser';
 import {
+  ACCEL_ORIGIN_DEGRADED_EVENT,
   buildDownloadUrlForRoute,
   buildStripeUrlsForRoute,
   LIGHT_SPEED_PROBE_BYTES,
@@ -36,6 +37,7 @@ import {
   type AccelSpeedResult,
   type ResolvedAccelRoute,
 } from '../../lib/download-accel';
+import { logClientEvent } from '../../lib/logger';
 import {
   IOS_OPFS_TURBO_MAX_BYTES,
   recommendDownloadMode,
@@ -263,23 +265,83 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
     'loading',
   );
   const [accelRoute, setAccelRoute] = useState<ResolvedAccelRoute | null>(null);
+  const [manualOrigin, setManualOrigin] = useState<string | null>(null);
   const [speedProbe, setSpeedProbe] = useState<AccelSpeedResult | null>(null);
   const [testingSpeed, setTestingSpeed] = useState(false);
   const turbo = useTurboDownload();
+
+  const primaryOriginUrl = typeof window !== 'undefined' ? window.location.origin : '';
+  const effectiveRoute: ResolvedAccelRoute | null =
+    manualOrigin && primaryOriginUrl
+      ? {
+          activeOrigin: manualOrigin,
+          isAccelerated: manualOrigin.toLowerCase() !== primaryOriginUrl.toLowerCase(),
+          latencyMs: null,
+          colo: null,
+          speedBytesPerSec:
+            speedProbe?.ok &&
+            speedProbe.origin.replace(/\/+$/, '').toLowerCase() ===
+              manualOrigin.replace(/\/+$/, '').toLowerCase()
+              ? speedProbe.speedBytesPerSec
+              : null,
+          primaryLatencyMs: accelRoute?.primaryLatencyMs ?? null,
+          edgeChunkCacheEnabled: accelRoute?.edgeChunkCacheEnabled ?? true,
+          stripeOrigins: [
+            {
+              origin: manualOrigin,
+              speedBytesPerSec: null,
+              latencyMs: null,
+              colo: null,
+            },
+          ],
+          allCandidateOrigins: accelRoute?.allCandidateOrigins,
+        }
+      : accelRoute;
 
   const handleLightSpeedTest = async () => {
     if (testingSpeed || typeof window === 'undefined') return;
     setTestingSpeed(true);
     try {
       const targetOrigin =
-        accelRoute?.isAccelerated && accelRoute.activeOrigin
-          ? accelRoute.activeOrigin
+        effectiveRoute?.isAccelerated && effectiveRoute.activeOrigin
+          ? effectiveRoute.activeOrigin
           : window.location.origin;
       const res = await probeOriginDownloadSpeed(targetOrigin, LIGHT_SPEED_PROBE_BYTES);
       setSpeedProbe(res);
+      logClientEvent(
+        res.ok ? 'info' : 'warn',
+        'route',
+        res.ok
+          ? `访客手动测速：${targetOrigin.replace(/^https?:\/\//, '')} ${res.speedBytesPerSec ? `${formatBytes(res.speedBytesPerSec)}/s` : '—'}（首包 ${res.ttfbMs} ms · ${res.colo || 'EDGE'}）`
+          : `访客手动测速失败：${targetOrigin.replace(/^https?:\/\//, '')}（${res.error || '不可达'}）`,
+        {
+          host: targetOrigin.replace(/^https?:\/\//, ''),
+          meta: {
+            ok: res.ok,
+            kbps: res.speedBytesPerSec ? Math.round(res.speedBytesPerSec / 1024) : null,
+            ttfbMs: res.ttfbMs,
+            colo: res.colo,
+            bytesTransferred: res.bytesTransferred,
+          },
+        },
+      );
     } finally {
       setTestingSpeed(false);
     }
+  };
+
+  const logDirectDownloadClick = (fileName: string, sizeBytes: number) => {
+    const activeHost = (effectiveRoute?.activeOrigin || primaryOriginUrl).replace(/^https?:\/\//, '');
+    logClientEvent('info', 'download', `点击直接下载：${fileName}（${formatBytes(sizeBytes)} · ${activeHost}）`, {
+      host: activeHost,
+      meta: {
+        fileName,
+        sizeBytes,
+        isAccelerated: Boolean(effectiveRoute?.isAccelerated),
+        colo: effectiveRoute?.colo ?? null,
+        manualOverride: Boolean(manualOrigin),
+      },
+    });
   };
 
   const mediaDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -332,6 +394,40 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
 
   const slipReadyForRouteProbe = Boolean(slip && (slip.kind === 'file' || listing !== null));
 
+  // Automatically fall back UI & direct-download links to primary whenever an accel origin degrades
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onDegraded = (event: Event) => {
+      const detail = (event as CustomEvent<{ origin?: string; reason?: string }>).detail;
+      const bad = (detail?.origin || '').replace(/\/+$/, '').toLowerCase();
+      if (!bad) return;
+      setManualOrigin((prev) =>
+        prev && prev.replace(/\/+$/, '').toLowerCase() === bad ? window.location.origin : prev,
+      );
+      setAccelRoute((prev) => {
+        if (!prev) return prev;
+        const primary = window.location.origin;
+        const nextStripes = (prev.stripeOrigins ?? []).filter(
+          (s) => s.origin.replace(/\/+$/, '').toLowerCase() !== bad,
+        );
+        const activeWasBad = prev.activeOrigin.replace(/\/+$/, '').toLowerCase() === bad;
+        if (!activeWasBad && nextStripes.length === (prev.stripeOrigins ?? []).length) {
+          return prev;
+        }
+        return {
+          ...prev,
+          activeOrigin: activeWasBad ? primary : prev.activeOrigin,
+          isAccelerated: activeWasBad ? false : prev.isAccelerated,
+          colo: activeWasBad ? null : prev.colo,
+          speedBytesPerSec: activeWasBad ? null : prev.speedBytesPerSec,
+          stripeOrigins: nextStripes,
+        };
+      });
+    };
+    window.addEventListener(ACCEL_ORIGIN_DEGRADED_EVENT, onDegraded);
+    return () => window.removeEventListener(ACCEL_ORIGIN_DEGRADED_EVENT, onDegraded);
+  }, []);
+
   // On-demand accurate steady-state route probing: 0 bytes on passcode screen, runs real
   // 2-stream warmup-trimmed probe once a >= 8 MB file slip is redeemed (cached 5 minutes).
   useEffect(() => {
@@ -377,7 +473,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
 
   const handleCopyLink = async (id: string, targetPathOrUrl: string) => {
     if (typeof window === 'undefined') return;
-    const resolved = buildDownloadUrlForRoute(targetPathOrUrl, accelRoute);
+    const resolved = buildDownloadUrlForRoute(targetPathOrUrl, effectiveRoute);
     const fullUrl = new URL(resolved, window.location.origin).toString();
     const ok = await copyTextWithFallback(fullUrl);
     if (ok) {
@@ -525,7 +621,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
         const rawHref = fmt
           ? `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}&export=${encodeURIComponent(fmt)}`
           : `/api/gdrive/tickets/${encodeURIComponent(slip.ticketId)}/download?fileId=${encodeURIComponent(item.id)}`;
-        const href = fmt ? rawHref : buildDownloadUrlForRoute(rawHref, accelRoute);
+        const href = fmt ? rawHref : buildDownloadUrlForRoute(rawHref, effectiveRoute);
         const a = document.createElement('a');
         a.href = href;
         a.rel = 'noopener';
@@ -550,13 +646,13 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const routeSpeedBytesPerSec =
     speedProbe?.ok && speedProbe.speedBytesPerSec
       ? speedProbe.speedBytesPerSec
-      : (accelRoute?.speedBytesPerSec ?? null);
+      : (effectiveRoute?.speedBytesPerSec ?? null);
   const routeLatencyMs =
-    speedProbe?.ok && speedProbe.ttfbMs ? speedProbe.ttfbMs : (accelRoute?.latencyMs ?? null);
-  const routeStripeOrigins = accelRoute?.stripeOrigins ?? [];
+    speedProbe?.ok && speedProbe.ttfbMs ? speedProbe.ttfbMs : (effectiveRoute?.latencyMs ?? null);
+  const routeStripeOrigins = effectiveRoute?.stripeOrigins ?? [];
   const routeStripeCount = Math.max(1, routeStripeOrigins.length);
   const routeActiveOriginClean = (
-    accelRoute?.activeOrigin ||
+    effectiveRoute?.activeOrigin ||
     (typeof window !== 'undefined' ? window.location.origin : '')
   )
     .replace(/\/+$/, '')
@@ -582,8 +678,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
       latencyMs: routeLatencyMs,
       effectiveConnectionType,
       isProbing:
-        accelRoute === null ||
-        (slipHasLargeFile && typeof accelRoute.speedBytesPerSec !== 'number' && !speedProbe?.ok),
+        !manualOrigin &&
+        (effectiveRoute === null ||
+          (slipHasLargeFile && typeof effectiveRoute.speedBytesPerSec !== 'number' && !speedProbe?.ok)),
     });
 
   const slipRepresentativeBytes = slip
@@ -701,17 +798,48 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
             <div className="flex flex-wrap items-center gap-1.5 sm:col-span-2">
               <span className="text-ink">传输方式：</span>
               <span>
-                {(accelRoute?.stripeOrigins?.length ?? 0) >= 2
-                  ? `多线聚合加速（${accelRoute!.stripeOrigins!.length} 节点独立并发 · ${accelRoute!.stripeOrigins!.map((s) => s.colo || 'EDGE').join(' + ')} · 自动容灾）`
-                  : accelRoute?.isAccelerated
-                    ? `高速优选节点（${accelRoute.speedBytesPerSec ? `边缘约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute.latencyMs ?? '—'} ms${accelRoute.colo ? ` · ${accelRoute.colo}` : ''} · 自动容灾）`
-                    : `本站边缘流式直传（${accelRoute?.speedBytesPerSec ? `边缘约 ${formatBytes(accelRoute.speedBytesPerSec)}/s · ` : ''}${accelRoute?.colo ? `${accelRoute.colo} · ` : ''}${accelRoute?.edgeChunkCacheEnabled === false ? '断点续传' : '边缘分片缓存'}）`}
+                {manualOrigin
+                  ? `已手动指定：${manualOrigin.replace(/^https?:\/\//, '')}${manualOrigin.toLowerCase() === primaryOriginUrl.toLowerCase() ? '（主站）' : ''}`
+                  : (effectiveRoute?.stripeOrigins?.length ?? 0) >= 2
+                    ? `多线聚合加速（${effectiveRoute!.stripeOrigins!.length} 节点并发 · ${effectiveRoute!.stripeOrigins!.map((s) => s.colo || 'EDGE').join(' + ')} · 自动容灾）`
+                    : effectiveRoute?.isAccelerated
+                      ? `优选节点 ${effectiveRoute.activeOrigin.replace(/^https?:\/\//, '')}（${effectiveRoute.speedBytesPerSec ? `边缘约 ${formatBytes(effectiveRoute.speedBytesPerSec)}/s · ` : ''}${effectiveRoute.latencyMs ?? '—'} ms${effectiveRoute.colo ? ` · ${effectiveRoute.colo}` : ''}）`
+                      : `主站直传 ${primaryOriginUrl.replace(/^https?:\/\//, '')}（${effectiveRoute?.speedBytesPerSec ? `边缘约 ${formatBytes(effectiveRoute.speedBytesPerSec)}/s · ` : ''}${effectiveRoute?.colo ? `${effectiveRoute.colo} · ` : ''}${effectiveRoute?.edgeChunkCacheEnabled === false ? '断点续传' : '边缘缓存'}）`}
               </span>
+              {(accelRoute?.allCandidateOrigins?.length ?? 0) > 1 && (
+                <select
+                  aria-label="切换下载线路节点"
+                  value={manualOrigin ?? '__auto__'}
+                  onChange={(e) => {
+                    const next = e.target.value === '__auto__' ? null : e.target.value;
+                    setManualOrigin(next);
+                    setSpeedProbe(null);
+                    logClientEvent(
+                      'info',
+                      'route',
+                      next
+                        ? `访客手动切换下载线路至：${next.replace(/^https?:\/\//, '')}`
+                        : '访客切回自动优选线路',
+                      { host: (next || primaryOriginUrl).replace(/^https?:\/\//, '') },
+                    );
+                  }}
+                  className="min-h-[24px] rounded-full border border-hairline bg-surface px-2 text-[11px] text-ink outline-none hover:border-accent"
+                >
+                  <option value="__auto__">线路：自动优选</option>
+                  {(accelRoute?.allCandidateOrigins ?? []).map((orig) => (
+                    <option key={orig} value={orig}>
+                      {orig.toLowerCase() === primaryOriginUrl.toLowerCase()
+                        ? `主站 (${orig.replace(/^https?:\/\//, '')})`
+                        : `节点 (${orig.replace(/^https?:\/\//, '')})`}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 disabled={testingSpeed}
                 onClick={() => void handleLightSpeedTest()}
-                title="3 路并发限时 2.8 秒（封顶 ≤ 12 MB，剔除慢启动，实测真实下载速度）"
+                title="3 路并发限时 2.8 秒（封顶 ≤ 12 MB，剔除慢启动，实测当前线路边缘速度）"
                 className="ml-auto inline-flex min-h-[24px] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-hairline bg-surface px-2.5 text-[11px] text-ink hover:border-accent hover:text-accent disabled:opacity-50"
               >
                 {testingSpeed ? (
@@ -838,9 +966,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                             void turbo.start({
                               id: 'single',
                               name: slip.name,
-                              downloadUrl: buildDownloadUrlForRoute(slip.downloadUrl!, accelRoute),
+                              downloadUrl: buildDownloadUrlForRoute(slip.downloadUrl!, effectiveRoute),
                               fallbackUrl: slip.downloadUrl!,
-                              stripeUrls: buildStripeUrlsForRoute(slip.downloadUrl!, accelRoute),
+                              stripeUrls: buildStripeUrlsForRoute(slip.downloadUrl!, effectiveRoute),
                               sizeBytes: slip.sizeBytes,
                               mimeType: slip.mimeType,
                             })
@@ -861,8 +989,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                         </button>
                       )}
                       <a
-                        href={buildDownloadUrlForRoute(slip.downloadUrl, accelRoute)}
+                        href={buildDownloadUrlForRoute(slip.downloadUrl, effectiveRoute)}
                         download={slip.name}
+                        onClick={() => logDirectDownloadClick(slip.name, slip.sizeBytes)}
                         className={preferSingleTurbo ? 'pill-cta-secondary' : 'pill-cta-primary'}
                       >
                         <Download className="h-4 w-4" aria-hidden="true" />
@@ -1088,9 +1217,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                         void turbo.start({
                                           id: item.id,
                                           name: item.name,
-                                          downloadUrl: buildDownloadUrlForRoute(itemDownloadUrl, accelRoute),
+                                          downloadUrl: buildDownloadUrlForRoute(itemDownloadUrl, effectiveRoute),
                                           fallbackUrl: itemDownloadUrl,
-                                          stripeUrls: buildStripeUrlsForRoute(itemDownloadUrl, accelRoute),
+                                          stripeUrls: buildStripeUrlsForRoute(itemDownloadUrl, effectiveRoute),
                                           sizeBytes: item.sizeBytes,
                                           mimeType: item.mimeType,
                                         })
@@ -1111,8 +1240,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                                     </button>
                                   )}
                                   <a
-                                    href={buildDownloadUrlForRoute(itemDownloadUrl, accelRoute)}
+                                    href={buildDownloadUrlForRoute(itemDownloadUrl, effectiveRoute)}
                                     download={item.name}
+                                    onClick={() => logDirectDownloadClick(item.name, item.sizeBytes)}
                                     className={
                                       preferItemTurbo
                                         ? 'inline-flex min-h-[30px] items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[12px] text-ink hover:border-accent hover:text-accent'
@@ -1290,9 +1420,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                             void turbo.start({
                               id: target.id,
                               name: target.name,
-                              downloadUrl: buildDownloadUrlForRoute(target.downloadUrl, accelRoute),
+                              downloadUrl: buildDownloadUrlForRoute(target.downloadUrl, effectiveRoute),
                               fallbackUrl: target.downloadUrl,
-                              stripeUrls: buildStripeUrlsForRoute(target.downloadUrl, accelRoute),
+                              stripeUrls: buildStripeUrlsForRoute(target.downloadUrl, effectiveRoute),
                               sizeBytes: target.sizeBytes,
                               mimeType: target.mimeType,
                             });
@@ -1308,8 +1438,9 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                         </button>
                       )}
                       <a
-                        href={buildDownloadUrlForRoute(previewMedia.downloadUrl, accelRoute)}
+                        href={buildDownloadUrlForRoute(previewMedia.downloadUrl, effectiveRoute)}
                         download={previewMedia.name}
+                        onClick={() => logDirectDownloadClick(previewMedia.name, previewMedia.sizeBytes)}
                         className={
                           preferPreviewTurbo
                             ? 'inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12px] text-ink hover:border-accent'

@@ -226,11 +226,11 @@ describe('GET /api/admin/backup', () => {
       await env.DB.prepare(stmt).run();
     }
 
-    // Confirm all 61 tables (V1..V7.0 schema v15) were created by library.sql itself before any Worker request
+    // Confirm all 65 tables (V1..V7.3 schema v18) were created by library.sql itself before any Worker request
     const restoredTables = await env.DB.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
     ).all<{ name: string }>();
-    expect(restoredTables.results.length).toBe(64);
+    expect(restoredTables.results.length).toBe(65);
 
     // Confirm __schema_version__ is absent right after SQL import
     const verAfterImport = await env.DB.prepare(

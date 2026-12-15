@@ -1,4 +1,5 @@
 import type { PublicDownloadAccelConfig } from '../../shared/gdrive-types';
+import { logClientEvent } from './logger';
 
 export interface AccelProbeResult {
   origin: string;
@@ -48,8 +49,13 @@ export interface ResolvedAccelRoute {
   edgeChunkCacheEnabled: boolean;
   /** All healthy fast origins eligible for simultaneous multi-TCP/QUIC connection striping (fastest first). */
   stripeOrigins?: StripeOriginCandidate[];
+  /** All configured candidate origins including primary, for optional manual switching in UI. */
+  allCandidateOrigins?: string[];
 }
 
+export const ACCEL_ORIGIN_DEGRADED_EVENT = 'lvtushouji:accel-origin-degraded';
+const BAD_ORIGIN_COOLDOWN_MS = 15 * 60_000;
+const BAD_ORIGIN_STORAGE_KEY = 'lvtushouji:bad-accel-origins';
 const ROUTE_CACHE_TTL_MS = 5 * 60_000;
 const RACE_TIMEOUT_MS = 2_500;
 const MIN_WIN_SAVING_MS = 20;
@@ -57,11 +63,87 @@ const MIN_WIN_SAVING_MS = 20;
 let cachedRoute: { value: ResolvedAccelRoute; expiresAt: number } | null = null;
 let inflightPingPromise: Promise<ResolvedAccelRoute> | null = null;
 let inflightThroughputPromise: Promise<ResolvedAccelRoute> | null = null;
+const badOriginCooldowns = new Map<string, number>();
+
+function readPersistedBadOrigins(): Map<string, number> {
+  const now = Date.now();
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage.getItem(BAD_ORIGIN_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, number>;
+        for (const [k, exp] of Object.entries(parsed)) {
+          if (typeof exp === 'number' && exp > now) {
+            badOriginCooldowns.set(k, Math.max(badOriginCooldowns.get(k) ?? 0, exp));
+          }
+        }
+      }
+    } catch {
+      /* Ignore storage errors in private mode */
+    }
+  }
+  for (const [k, exp] of badOriginCooldowns.entries()) {
+    if (exp <= now) badOriginCooldowns.delete(k);
+  }
+  return badOriginCooldowns;
+}
+
+export function isOriginOnCooldown(origin: string): boolean {
+  const clean = origin.replace(/\/+$/, '').toLowerCase();
+  const map = readPersistedBadOrigins();
+  return (map.get(clean) ?? 0) > Date.now();
+}
+
+/**
+ * Places a failing or crawling acceleration origin into a 15-minute cooldown so neither
+ * Turbo Download nor browser-native Direct Download (`<a>`) gets trapped on it again.
+ */
+export function markOriginUnhealthy(origin: string, reason = '下载掉速或异常'): void {
+  const clean = origin.replace(/\/+$/, '').toLowerCase();
+  if (!clean) return;
+  if (
+    typeof window !== 'undefined' &&
+    clean === window.location.origin.replace(/\/+$/, '').toLowerCase()
+  ) {
+    return;
+  }
+  const exp = Date.now() + BAD_ORIGIN_COOLDOWN_MS;
+  badOriginCooldowns.set(clean, exp);
+  if (typeof window !== 'undefined') {
+    try {
+      const obj: Record<string, number> = {};
+      for (const [k, v] of badOriginCooldowns.entries()) {
+        if (v > Date.now()) obj[k] = v;
+      }
+      window.sessionStorage.setItem(BAD_ORIGIN_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      /* Ignore storage errors */
+    }
+  }
+  cachedRoute = null;
+  logClientEvent('warn', 'route', `加速节点已拉入 15 分钟冷却：${clean}（${reason}）`, {
+    host: clean.replace(/^https?:\/\//, ''),
+    meta: { origin: clean, reason, cooldownMin: 15 },
+  });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(ACCEL_ORIGIN_DEGRADED_EVENT, { detail: { origin: clean, reason } }),
+    );
+  }
+}
 
 export function clearDownloadAccelClientCache(): void {
   cachedRoute = null;
   inflightPingPromise = null;
   inflightThroughputPromise = null;
+  badOriginCooldowns.clear();
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.removeItem(BAD_ORIGIN_STORAGE_KEY);
+    } catch {
+      /* Ignore */
+    }
+  }
 }
 
 export async function probeSingleAccelOrigin(
@@ -340,10 +422,14 @@ export async function resolveBestDownloadRoute(options?: {
         cache: 'no-store',
       });
       const cfg = (await cfgRes.json().catch(() => null)) as PublicDownloadAccelConfig | null;
-      const origins =
+      const configuredOrigins =
         cfg?.enabled && Array.isArray(cfg.origins)
           ? cfg.origins.filter((o) => typeof o === 'string' && o.startsWith('https://'))
           : [];
+      const origins = configuredOrigins.filter((o) => !isOriginOnCooldown(o));
+      const allCandidateOrigins = Array.from(
+        new Set([primaryOrigin, ...configuredOrigins].map((o) => o.replace(/\/+$/, ''))),
+      );
       const edgeChunkCacheEnabled = cfg?.edgeChunkCacheEnabled ?? true;
 
       if (origins.length === 0 && !wantThroughput) {
@@ -355,6 +441,7 @@ export async function resolveBestDownloadRoute(options?: {
           speedBytesPerSec: null,
           primaryLatencyMs: null,
           edgeChunkCacheEnabled,
+          allCandidateOrigins,
         };
         cachedRoute = { value: direct, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS };
         return direct;
@@ -383,12 +470,38 @@ export async function resolveBestDownloadRoute(options?: {
         }
       }
 
-      const picked = selectBestDownloadRoute({
-        primaryOrigin,
-        primaryProbe,
-        accelProbes,
-        edgeChunkCacheEnabled,
-      });
+      const picked: ResolvedAccelRoute = {
+        ...selectBestDownloadRoute({
+          primaryOrigin,
+          primaryProbe,
+          accelProbes,
+          edgeChunkCacheEnabled,
+        }),
+        allCandidateOrigins,
+      };
+      if (wantThroughput) {
+        logClientEvent(
+          'info',
+          'route',
+          `自动选路完成：采用 ${picked.activeOrigin.replace(/^https?:\/\//, '')}${picked.colo ? ` (${picked.colo})` : ''}`,
+          {
+            host: picked.activeOrigin.replace(/^https?:\/\//, ''),
+            meta: {
+              isAccelerated: picked.isAccelerated,
+              speedKbps: picked.speedBytesPerSec ? Math.round(picked.speedBytesPerSec / 1024) : null,
+              latencyMs: picked.latencyMs,
+              stripeCount: picked.stripeOrigins?.length ?? 1,
+              probes: [primaryProbe, ...accelProbes].map((p) => ({
+                origin: p.origin.replace(/^https?:\/\//, ''),
+                ok: p.ok,
+                ms: p.latencyMs,
+                colo: p.colo,
+                kbps: typeof p.speedBytesPerSec === 'number' ? Math.round(p.speedBytesPerSec / 1024) : null,
+              })),
+            },
+          },
+        );
+      }
       cachedRoute = { value: picked, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS };
       return picked;
     } catch {

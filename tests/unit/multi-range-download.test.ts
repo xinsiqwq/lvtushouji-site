@@ -3,6 +3,9 @@ import { detectAppleBrowserAdvice } from '../../src/shared/in-app-browser';
 import {
   buildDownloadUrlForRoute,
   buildStripeUrlsForRoute,
+  clearDownloadAccelClientCache,
+  isOriginOnCooldown,
+  markOriginUnhealthy,
   probeOriginDownloadSpeed,
   selectBestDownloadRoute,
 } from '../../src/client/lib/download-accel';
@@ -1013,6 +1016,7 @@ describe('multi-range concurrent disk-streaming downloader', () => {
         });
       };
 
+      const degradedOrigins: string[] = [];
       const res = await runMultiRangeDownloadToWriter({
         url: 'https://dl1.hung.example/api/gdrive/tickets/t12/download',
         fallbackUrl: 'https://lvtushouji.xyz/api/gdrive/tickets/t12/download',
@@ -1023,13 +1027,27 @@ describe('multi-range concurrent disk-streaming downloader', () => {
         slowFailoverBytesPerSec: 100 * 1024,
         retryDelaysMs: [10, 20],
         fetchImpl: mockFetch,
+        onOriginDegraded: (badOrigin) => {
+          degradedOrigins.push(badOrigin);
+        },
       });
 
       expect(hungAborted).toBe(true);
       expect(res.status).toBe('completed');
       expect(res.usedFallbackUrl).toBe(true);
+      expect(degradedOrigins).toContain('https://dl1.hung.example');
       expect(seenOrigins).toContain('https://lvtushouji.xyz');
       expect(mem.output).toEqual(source);
+    });
+
+    it('puts unhealthy acceleration origins on a 15-minute cooldown so subsequent selections skip them', () => {
+      clearDownloadAccelClientCache();
+      expect(isOriginOnCooldown('https://dl1.lvtushouji.dpdns.org')).toBe(false);
+      markOriginUnhealthy('https://dl1.lvtushouji.dpdns.org/', '实测掉速至 20 KB/s');
+      expect(isOriginOnCooldown('https://dl1.lvtushouji.dpdns.org')).toBe(true);
+      expect(isOriginOnCooldown('https://dl2.lvtushouji.dpdns.org')).toBe(false);
+      clearDownloadAccelClientCache();
+      expect(isOriginOnCooldown('https://dl1.lvtushouji.dpdns.org')).toBe(false);
     });
   });
 });

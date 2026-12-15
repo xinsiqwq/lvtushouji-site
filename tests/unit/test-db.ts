@@ -1,6 +1,8 @@
 import { applySchema, resetSchemaReadyForTests } from '../../src/server/db/schema';
 
 const TABLES = [
+  // V7.3 Site-wide diagnostic logs
+  'app_logs',
   // V7.1 Google Drive controlled share proxy
   'gdrive_tickets',
   'gdrive_shares',

@@ -1,4 +1,5 @@
 import { detectInAppBrowser } from '../../shared/in-app-browser';
+import { logClientEvent } from './logger';
 import {
   createOpfsDiskWriter,
   OpfsQuotaError,
@@ -620,6 +621,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
   retryDelaysMs?: readonly number[];
   slowFailoverBytesPerSec?: number;
   slowFailoverWindowMs?: number;
+  onOriginDegraded?: (origin: string, reason: string) => void;
   fetchImpl?: typeof fetch;
   onProgress?: (progress: MultiRangeProgress) => void;
 }): Promise<MultiRangeDownloadResult> {
@@ -628,6 +630,21 @@ export async function runMultiRangeDownloadToWriter(opts: {
   const startedAt = Date.now();
   let activeUrl = opts.url;
   let usedFallbackUrl = false;
+
+  const extractOriginSafe = (u: string): string => {
+    try {
+      return new URL(u, typeof window !== 'undefined' ? window.location.origin : 'https://lvtushouji.xyz').origin;
+    } catch {
+      return '';
+    }
+  };
+
+  const notifyOriginDegraded = (badUrl: string, reason: string) => {
+    const origin = extractOriginSafe(badUrl);
+    if (!origin) return;
+    if (opts.fallbackUrl && origin === extractOriginSafe(opts.fallbackUrl)) return;
+    opts.onOriginDegraded?.(origin, reason);
+  };
 
   // Build deduplicated multi-origin stripe pool (fastest origin first) for independent TCP/QUIC pipes
   const stripePool: string[] = [];
@@ -643,8 +660,9 @@ export async function runMultiRangeDownloadToWriter(opts: {
     return [activeUrl];
   };
 
-  const switchToFallbackUrl = (): boolean => {
+  const switchToFallbackUrl = (reason = '节点异常切回主站'): boolean => {
     if (!usedFallbackUrl && opts.fallbackUrl && opts.fallbackUrl !== activeUrl) {
+      const prevUrl = activeUrl;
       removedUrls.add(activeUrl);
       activeUrl = opts.fallbackUrl;
       if (!stripePool.includes(activeUrl)) {
@@ -652,24 +670,26 @@ export async function runMultiRangeDownloadToWriter(opts: {
       }
       removedUrls.delete(activeUrl);
       usedFallbackUrl = true;
+      notifyOriginDegraded(prevUrl, reason);
       return true;
     }
     return false;
   };
 
-  const pruneStripeUrl = (badUrl: string): boolean => {
+  const pruneStripeUrl = (badUrl: string, reason = '节点掉速或出错'): boolean => {
     if (badUrl === opts.fallbackUrl) return false;
     if (removedUrls.has(badUrl)) return false;
     const liveBefore = getLiveStripeUrls();
     if (liveBefore.length > 1) {
       removedUrls.add(badUrl);
+      notifyOriginDegraded(badUrl, reason);
       if (activeUrl === badUrl) {
         activeUrl = getLiveStripeUrls()[0] ?? opts.fallbackUrl ?? opts.url;
         if (activeUrl === opts.fallbackUrl) usedFallbackUrl = true;
       }
       return true;
     }
-    return switchToFallbackUrl();
+    return switchToFallbackUrl(reason);
   };
 
   const onExternalAbort = () => internalAbort.abort();
@@ -912,14 +932,35 @@ export async function runMultiRangeDownloadToWriter(opts: {
           peakSpeedBytesPerSec >= 800 * 1024;
 
         if (isStalled || isAccelCrawl) {
+          const reason = isStalled
+            ? `连接停滞超 ${Math.round(stallTimeoutMs / 1000)} 秒`
+            : `加速节点掉速至 ${Math.round(segSpeed / 1024)} KB/s`;
+          logClientEvent('warn', 'download', `看门狗掐断异常流：${reason}`, {
+            host: extractOriginSafe(seg.url).replace(/^https?:\/\//, ''),
+            meta: {
+              url: extractOriginSafe(seg.url),
+              segSpeedKbps: Math.round(segSpeed / 1024),
+              downloadedMb: Number((downloadedBytes / (1024 * 1024)).toFixed(2)),
+              totalMb: Number((totalBytes / (1024 * 1024)).toFixed(2)),
+            },
+          });
           if (seg.url !== opts.fallbackUrl) {
-            pruneStripeUrl(seg.url);
+            pruneStripeUrl(seg.url, reason);
             abortAllSegmentsOnUrl(seg.url);
           } else {
             seg.abortedByWatchdog = true;
             seg.abort();
           }
         } else if (isTailCrawl) {
+          logClientEvent(
+            'warn',
+            'download',
+            `尾块拖尾抢救：速度降至 ${Math.round(segSpeed / 1024)} KB/s（峰值 ${Math.round(peakSpeedBytesPerSec / 1024)} KB/s）`,
+            {
+              host: extractOriginSafe(seg.url).replace(/^https?:\/\//, ''),
+              meta: { segSpeedKbps: Math.round(segSpeed / 1024) },
+            },
+          );
           seg.abortedByWatchdog = true;
           seg.abort();
         }
@@ -1202,6 +1243,7 @@ export async function startMultiRangeDiskDownload(opts: {
   concurrency?: number;
   isAndroid?: boolean;
   signal?: AbortSignal;
+  onOriginDegraded?: (origin: string, reason: string) => void;
   onProgress?: (progress: MultiRangeProgress) => void;
 }): Promise<MultiRangeDownloadResult> {
   const w = window as WindowWithSavePicker;
@@ -1239,6 +1281,7 @@ export async function startMultiRangeDiskDownload(opts: {
     concurrency: opts.concurrency,
     isMobile: opts.isAndroid,
     signal: opts.signal,
+    onOriginDegraded: opts.onOriginDegraded,
     onProgress: opts.onProgress,
   });
 }
@@ -1256,6 +1299,7 @@ export async function startAdaptiveTurboDownload(opts: {
   filename: string;
   sizeBytes: number;
   signal?: AbortSignal;
+  onOriginDegraded?: (origin: string, reason: string) => void;
   onProgress?: (progress: MultiRangeProgress) => void;
 }): Promise<AdaptiveTurboDownloadResult> {
   const plan = resolveTurboDownloadPlan(opts.sizeBytes);
@@ -1274,6 +1318,7 @@ export async function startAdaptiveTurboDownload(opts: {
       concurrency: plan.concurrency,
       isAndroid: plan.isAndroid,
       signal: opts.signal,
+      onOriginDegraded: opts.onOriginDegraded,
       onProgress: opts.onProgress,
     });
     return { ...res, mode: 'disk' };
@@ -1291,6 +1336,7 @@ export async function startAdaptiveTurboDownload(opts: {
         isMobile,
         maxTotalBytes: plan.maxTotalBytes,
         signal: opts.signal,
+        onOriginDegraded: opts.onOriginDegraded,
         onProgress: opts.onProgress,
       });
       if (res.status !== 'completed') {
@@ -1327,6 +1373,7 @@ export async function startAdaptiveTurboDownload(opts: {
             isMobile,
             maxTotalBytes: plan.memoryFallbackMaxBytes,
             signal: opts.signal,
+            onOriginDegraded: opts.onOriginDegraded,
             onProgress: opts.onProgress,
           });
           if (res.status !== 'completed') {

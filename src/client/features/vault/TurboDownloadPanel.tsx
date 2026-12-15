@@ -10,6 +10,8 @@ import {
   type TurboDownloadMode,
   type TurboDownloadPlan,
 } from '../../lib/multi-range-download';
+import { markOriginUnhealthy } from '../../lib/download-accel';
+import { logClientEvent } from '../../lib/logger';
 import { sweepStaleOpfsTurboFiles } from '../../lib/opfs-download';
 
 export interface ReadyTurboBlob {
@@ -185,6 +187,21 @@ export function useTurboDownload() {
       setTask({ id: opts.id, name: opts.name, plan, stripeCount, progress: null });
 
       try {
+        logClientEvent('info', 'download', `开始极速下载：${opts.name}（${formatBytes(opts.sizeBytes)}）`, {
+          meta: {
+            mode: plan.mode,
+            concurrency: plan.concurrency,
+            stripeCount,
+            sizeBytes: opts.sizeBytes,
+            targets: (opts.stripeUrls ?? [opts.downloadUrl]).map((u) => {
+              try {
+                return new URL(u, window.location.origin).host;
+              } catch {
+                return u;
+              }
+            }),
+          },
+        });
         const result = await startAdaptiveTurboDownload({
           url: opts.downloadUrl,
           fallbackUrl: opts.fallbackUrl,
@@ -192,6 +209,9 @@ export function useTurboDownload() {
           filename: opts.name,
           sizeBytes: opts.sizeBytes,
           signal: controller.signal,
+          onOriginDegraded: (origin, reason) => {
+            markOriginUnhealthy(origin, reason);
+          },
           onProgress: (progress) => {
             setTask((prev) => (prev && prev.id === opts.id ? { ...prev, progress } : prev));
           },
@@ -199,7 +219,22 @@ export function useTurboDownload() {
 
         if (result.status === 'completed') {
           const avgSec = Math.max(0.2, result.elapsedMs / 1000);
-          const avgSpeedText = `${formatBytes(Math.round(result.totalBytes / avgSec))}/s`;
+          const avgBps = Math.round(result.totalBytes / avgSec);
+          const avgSpeedText = `${formatBytes(avgBps)}/s`;
+          logClientEvent(
+            'info',
+            'download',
+            `极速下载完成：${opts.name}（均速 ${avgSpeedText}，用时 ${avgSec.toFixed(1)}s${result.usedFallbackUrl ? '，中途已切回主站' : ''}）`,
+            {
+              durationMs: result.elapsedMs,
+              meta: {
+                mode: result.mode,
+                totalBytes: result.totalBytes,
+                avgKbps: Math.round(avgBps / 1024),
+                usedFallbackUrl: Boolean(result.usedFallbackUrl),
+              },
+            },
+          );
 
           if (result.mode === 'disk') {
             setNotice({
@@ -233,6 +268,11 @@ export function useTurboDownload() {
           }
         }
       } catch (err) {
+        const errText = err instanceof Error ? err.message : String(err);
+        logClientEvent('error', 'download', `极速下载失败：${opts.name}（${errText}）`, {
+          meta: { mode: plan.mode, sizeBytes: opts.sizeBytes, error: errText },
+          immediate: true,
+        });
         setNotice({
           tone: 'err',
           text:

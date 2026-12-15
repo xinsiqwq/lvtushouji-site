@@ -1,3 +1,4 @@
+import { logClientEvent } from './logger';
 import type {
   AccountMeResponse,
   AdminSandstormGrantRequest,
@@ -130,6 +131,7 @@ export async function apiFetch(input: string, options: RequestInit = {}): Promis
     if (token) headers.set('X-Travel-CSRF', token);
   }
 
+  const reqStartedAt = Date.now();
   const doFetch = (reqHeaders: Headers) =>
     fetch(input, {
       ...options,
@@ -138,7 +140,23 @@ export async function apiFetch(input: string, options: RequestInit = {}): Promis
       credentials: 'same-origin',
     });
 
-  let response = await doFetch(headers);
+  let response: Response;
+  try {
+    response = await doFetch(headers);
+  } catch (err) {
+    const isAbort =
+      (err instanceof DOMException && err.name === 'AbortError') ||
+      (err instanceof Error && err.name === 'AbortError');
+    if (!isAbort && !input.startsWith('/api/logs/ingest')) {
+      logClientEvent('error', 'api', `网络请求中断：${method} ${input}`, {
+        path: input,
+        method,
+        durationMs: Date.now() - reqStartedAt,
+        meta: { error: err instanceof Error ? err.message : String(err) },
+      });
+    }
+    throw err;
+  }
 
   const isAuthEndpoint =
     input === '/api/security/auth' ||
@@ -173,6 +191,24 @@ export async function apiFetch(input: string, options: RequestInit = {}): Promis
     ) {
       window.dispatchEvent(new CustomEvent(DATA_MUTATED_EVENT));
     }
+  }
+
+  const reqDurationMs = Date.now() - reqStartedAt;
+  if (
+    !input.startsWith('/api/logs/ingest') &&
+    !input.startsWith('/api/admin/logs') &&
+    (response.status >= 500 || response.status === 429 || reqDurationMs >= 4_000)
+  ) {
+    logClientEvent(
+      response.status >= 500 ? 'error' : 'warn',
+      'api',
+      response.status >= 500
+        ? `接口报错 (${response.status})：${method} ${input}`
+        : response.status === 429
+          ? `接口触发限流 (429)：${method} ${input}`
+          : `接口响应缓慢 (${reqDurationMs} ms)：${method} ${input}`,
+      { path: input, method, status: response.status, durationMs: reqDurationMs },
+    );
   }
 
   return response;

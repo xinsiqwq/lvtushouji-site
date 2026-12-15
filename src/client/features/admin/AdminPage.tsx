@@ -38,6 +38,7 @@ const ProjectsAdminPanel = lazy(() =>
 const SelectionAdminPanel = lazy(() => import('./SelectionAdminPanel'));
 const GDriveAdminPanel = lazy(() => import('./GDriveAdminPanel'));
 const AccessLogsPanel = lazy(() => import('./AccessLogsPanel'));
+const SystemLogsPanel = lazy(() => import('./SystemLogsPanel'));
 const UsersAdminPanel = lazy(() =>
   import('./UsersAdminPanel').then((m) => ({ default: m.UsersAdminPanel })),
 );
@@ -53,6 +54,7 @@ type AdminTab =
   | 'projects'
   | 'cloudflare'
   | 'access'
+  | 'logs'
   | 'usage'
   | 'security'
   | 'users'
@@ -65,6 +67,7 @@ const VALID_TABS: readonly AdminTab[] = [
   'projects',
   'cloudflare',
   'access',
+  'logs',
   'usage',
   'security',
   'users',
@@ -926,6 +929,7 @@ export default function AdminPage() {
               { id: 'projects', label: '展柜与首页' },
               { id: 'cloudflare', label: 'Cloudflare 状态' },
               { id: 'access', label: '访问记录' },
+              { id: 'logs', label: '系统日志' },
               { id: 'usage', label: '用量与备份' },
               { id: 'security', label: '安全与会话' },
               { id: 'users', label: '用户与防刷' },
@@ -1029,6 +1033,12 @@ export default function AdminPage() {
               {activeTab === 'access' && (
                 <AccessLogsPanel
                   initialScope={accessInitialScope}
+                  onStatus={setStatusMsg}
+                  onError={setErrorMsg}
+                />
+              )}
+              {activeTab === 'logs' && (
+                <SystemLogsPanel
                   onStatus={setStatusMsg}
                   onError={setErrorMsg}
                 />

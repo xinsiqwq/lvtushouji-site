@@ -12,6 +12,7 @@ import {
   type GDriveShareSummary,
 } from '../../shared/gdrive-types';
 import { object, passcode, text } from '../../shared/validators';
+import { writeAppLog } from '../lib/app-logger';
 import {
   clearDownloadAccelCacheForTests,
   getDownloadAccelConfig,
@@ -1299,11 +1300,46 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
     }
   }
 
+  const upstreamStartedAt = Date.now();
   const streamed = await openGDriveDownloadStream(creds, fileMeta, {
     rangeHeader,
     exportFormat,
     method: c.req.method === 'HEAD' ? 'HEAD' : 'GET',
   });
+  const upstreamTtfbMs = Date.now() - upstreamStartedAt;
+
+  // Log direct full-file downloads (1 entry per download) and any slow upstream Range seeks (>= 1.5s)
+  if (c.req.method === 'GET' && (!rangeHeader || upstreamTtfbMs >= 1_500)) {
+    const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
+    const reqUrl = new URL(c.req.url);
+    void writeAppLog(
+      costEnv,
+      {
+        level: upstreamTtfbMs >= 2_500 ? 'warn' : 'info',
+        source: 'server',
+        category: 'gdrive',
+        message: !rangeHeader
+          ? `云盘直传开始：${fileMeta.name}（上游首包 ${upstreamTtfbMs} ms）`
+          : `云盘分片上游较慢：${fileMeta.name}（${upstreamTtfbMs} ms）`,
+        path: reqUrl.pathname,
+        method: 'GET',
+        status: streamed.status,
+        durationMs: upstreamTtfbMs,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        colo: typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL',
+        host: reqUrl.host,
+        meta: {
+          fileName: fileMeta.name,
+          sizeBytes: fileMeta.sizeBytes,
+          range: rangeHeader,
+          cacheable: Boolean(cacheableRange),
+          edgeCache: edgeCache ? 'MISS' : 'BYPASS',
+        },
+      },
+      (p) => scheduleBackground(c, p),
+    );
+  }
 
   let responseBody: ReadableStream<Uint8Array> | null = c.req.method === 'HEAD' ? null : streamed.body;
   let edgeCacheStatus: 'HIT' | 'MISS' | 'BYPASS' | undefined = edgeCache ? 'MISS' : undefined;

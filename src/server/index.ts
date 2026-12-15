@@ -8,7 +8,9 @@ import {
   CloudSecurityError,
   finishCloudResponse,
   isHttpsRequest,
+  parseDevice,
 } from './middleware/security';
+import { writeAppLog } from './lib/app-logger';
 import {
   applyDownloadCorsHeaders,
   getDownloadAccelConfig,
@@ -31,6 +33,7 @@ import {
   handleHotGdriveRangeDownload,
 } from './routes/gdrive';
 import { inboxRoutes } from './routes/inbox';
+import { logsRoutes } from './routes/logs';
 import { p2pSignalRoutes } from './routes/p2p-signal';
 import { plannerRoutes } from './routes/planner';
 import { projectsRoutes } from './routes/projects';
@@ -398,7 +401,55 @@ app.use('*', async (c, next) => {
   }
   await authorizeCloudMutation(c.req.raw, ctx);
 
+  const reqStartedAt = Date.now();
   await next();
+
+  const durationMs = Date.now() - reqStartedAt;
+  const resStatus = c.res.status;
+  if (
+    path.startsWith('/api/') &&
+    path !== '/api/logs/ingest' &&
+    path !== '/api/admin/logs' &&
+    (resStatus >= 500 || resStatus === 429 || durationMs >= 2_500)
+  ) {
+    const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
+    const device = parseDevice(c.req.raw);
+    const category = path.startsWith('/api/gdrive')
+      ? 'gdrive'
+      : path.startsWith('/api/vault')
+        ? 'vault'
+        : path.startsWith('/api/account') || path.startsWith('/api/security')
+          ? 'auth'
+          : 'api';
+    void writeAppLog(
+      costEnv,
+      {
+        level: resStatus >= 500 ? 'error' : 'warn',
+        source: 'server',
+        category,
+        message:
+          resStatus >= 500
+            ? `服务端接口错误 (${resStatus}) ${c.req.method} ${path}`
+            : resStatus === 429
+              ? `触发限流/熔断 (429) ${c.req.method} ${path}`
+              : `接口响应较慢 (${durationMs} ms) ${c.req.method} ${path}`,
+        path,
+        method: c.req.method,
+        status: resStatus,
+        durationMs,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        colo: typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL',
+        host: url.host,
+        device: { browser: device.browser, os: device.os, type: device.type },
+        meta: {
+          range: c.req.header('range') ?? null,
+          edgeCache: c.res.headers.get('x-edge-chunk-cache') ?? null,
+        },
+      },
+      getWaitUntil(c),
+    );
+  }
 
   const finished = await finishCloudResponse(c.req.raw, costEnv, ctx, c.res, getWaitUntil(c));
   c.res = applySecurityHeaders(finished, c.req.raw, costEnv, activeAccelOrigins, corsAllowedOrigin);
@@ -416,6 +467,7 @@ app.route('/', selectionRoutes);
 app.route('/', tripsRoutes);
 app.route('/', socialRoutes);
 app.route('/', inboxRoutes);
+app.route('/', logsRoutes);
 app.route('/', p2pSignalRoutes);
 app.route('/', universeRoutes);
 app.route('/', capsulesRoutes);
@@ -455,6 +507,41 @@ app.onError(async (error, c) => {
   }
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+  if (path.startsWith('/api/') && path !== '/api/logs/ingest') {
+    const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
+    const device = parseDevice(c.req.raw);
+    const errObj = error instanceof Error ? error : null;
+    const category = path.startsWith('/api/gdrive')
+      ? 'gdrive'
+      : path.startsWith('/api/vault')
+        ? 'vault'
+        : path.startsWith('/api/account') || path.startsWith('/api/security')
+          ? 'auth'
+          : 'api';
+    void writeAppLog(
+      costEnv ?? c.env,
+      {
+        level: status >= 500 || !known ? 'error' : 'warn',
+        source: 'server',
+        category,
+        message: `${status} ${message}`,
+        path,
+        method: c.req.method,
+        status,
+        visitorId: ctx?.visitorId ?? '',
+        address: ctx?.address ?? c.req.header('cf-connecting-ip') ?? '',
+        colo: typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL',
+        host: new URL(c.req.url).host,
+        device: { browser: device.browser, os: device.os, type: device.type },
+        meta: {
+          known,
+          errorName: errObj?.name ?? 'Error',
+          ...(status >= 500 && errObj?.stack ? { stack: errObj.stack.slice(0, 600) } : {}),
+        },
+      },
+      getWaitUntil(c),
+    );
+  }
   if (path.startsWith('/api/') && costEnv && ctx) {
     try {
       response = await finishCloudResponse(c.req.raw, costEnv, ctx, response, getWaitUntil(c));
