@@ -12,6 +12,9 @@ export const COST_LIMITS = Object.freeze({
   classA: 10_000,
   classB: 100_000,
   apiRequests: 200_000,
+  // Hard monthly Google Drive proxy egress cap (750 GiB ≈ 805 GB, staying safely under
+  // AWS CloudFront's 1 TB / month permanent free tier with ~200 GB safety margin)
+  gdriveMonthlyEgressBytes: 750 * GIB,
 });
 
 // Zero-billing daily hard caps: keep Workers invocations, D1 daily row writes, and
@@ -615,8 +618,10 @@ export async function enforceGdriveDailyLimit(
   estimatedBytes = 0,
 ): Promise<void> {
   const day = currentUsageDay();
+  const month = currentUsageMonth();
   const streamKey = `gdrive-streams:day:${day}`;
   const bytesKey = `gdrive-egress-bytes:day:${day}`;
+  const monthBytesKey = `gdrive-egress-bytes:month:${month}`;
   const safeBytes =
     Number.isFinite(estimatedBytes) && estimatedBytes > 0
       ? Math.min(Math.trunc(estimatedBytes), DAILY_COST_LIMITS.gdriveEgressBytes)
@@ -630,13 +635,15 @@ export async function enforceGdriveDailyLimit(
     stmts.push(
       incrementUsageStatement(env.DB, bytesKey, safeBytes),
       quotaGuard(env.DB, bytesKey, DAILY_COST_LIMITS.gdriveEgressBytes),
+      incrementUsageStatement(env.DB, monthBytesKey, safeBytes),
+      quotaGuard(env.DB, monthBytesKey, COST_LIMITS.gdriveMonthlyEgressBytes),
     );
   }
   try {
     await env.DB.batch(stmts);
   } catch (error) {
     if (isBatchGuardConflict(error)) {
-      throw new ApiError('今日云盘免费流量/分片配额已达安全上限（防超额熔断），明日 UTC 00:00 自动恢复', 429);
+      throw new ApiError('云盘免费流量/分片配额已达安全上限（防超额熔断），请次日或下月自动恢复', 429);
     }
     throw error;
   }
@@ -650,6 +657,7 @@ type HotQuotaSnapshot = {
   monthApi: number;
   dayStreams: number;
   dayEgress: number;
+  monthEgress: number;
 };
 
 const HOT_QUOTA_SYNC_TTL_MS = 30_000;
@@ -698,6 +706,7 @@ export async function meterHotGdriveRangeChunk(
   const dayApiKey = `api-requests:day:${day}`;
   const streamKey = `gdrive-streams:day:${day}`;
   const bytesKey = `gdrive-egress-bytes:day:${day}`;
+  const monthBytesKey = `gdrive-egress-bytes:month:${month}`;
 
   const runCombinedBatch = async (): Promise<void> => {
     const stmts: D1PreparedStatement[] = [
@@ -712,6 +721,8 @@ export async function meterHotGdriveRangeChunk(
       stmts.push(
         incrementUsageReturningStatement(env.DB, bytesKey, safeBytes),
         quotaGuard(env.DB, bytesKey, DAILY_COST_LIMITS.gdriveEgressBytes),
+        incrementUsageReturningStatement(env.DB, monthBytesKey, safeBytes),
+        quotaGuard(env.DB, monthBytesKey, COST_LIMITS.gdriveMonthlyEgressBytes),
       );
     }
     const results = await env.DB.batch(stmts);
@@ -725,6 +736,8 @@ export async function meterHotGdriveRangeChunk(
       dayApi: readVal(2),
       dayStreams: readVal(4),
       dayEgress: safeBytes > 0 ? readVal(6) : (hotQuotaSnapshot?.day === day ? hotQuotaSnapshot.dayEgress : 0),
+      monthEgress:
+        safeBytes > 0 ? readVal(8) : (hotQuotaSnapshot?.month === month ? hotQuotaSnapshot.monthEgress : 0),
     };
   };
 
@@ -738,13 +751,16 @@ export async function meterHotGdriveRangeChunk(
     hotQuotaSnapshot.dayApi + 1 < DAILY_COST_LIMITS.apiRequests * HOT_QUOTA_SYNC_THRESHOLD_RATIO &&
     hotQuotaSnapshot.dayStreams + 1 < DAILY_COST_LIMITS.gdriveStreams * HOT_QUOTA_SYNC_THRESHOLD_RATIO &&
     hotQuotaSnapshot.dayEgress + safeBytes <
-      DAILY_COST_LIMITS.gdriveEgressBytes * HOT_QUOTA_SYNC_THRESHOLD_RATIO;
+      DAILY_COST_LIMITS.gdriveEgressBytes * HOT_QUOTA_SYNC_THRESHOLD_RATIO &&
+    hotQuotaSnapshot.monthEgress + safeBytes <
+      COST_LIMITS.gdriveMonthlyEgressBytes * HOT_QUOTA_SYNC_THRESHOLD_RATIO;
 
   if (canDefer && waitUntil && hotQuotaSnapshot) {
     hotQuotaSnapshot.monthApi += 1;
     hotQuotaSnapshot.dayApi += 1;
     hotQuotaSnapshot.dayStreams += 1;
     hotQuotaSnapshot.dayEgress += safeBytes;
+    hotQuotaSnapshot.monthEgress += safeBytes;
     waitUntil(runCombinedBatch().catch(() => {}));
     return;
   }
@@ -753,7 +769,7 @@ export async function meterHotGdriveRangeChunk(
     await runCombinedBatch();
   } catch (error) {
     if (isBatchGuardConflict(error)) {
-      throw new ApiError('今日云盘免费流量/分片配额已达安全上限（防超额熔断），明日 UTC 00:00 自动恢复', 429);
+      throw new ApiError('云盘免费流量/分片配额已达安全上限（防超额熔断），请次日或下月自动恢复', 429);
     }
     throw error;
   }

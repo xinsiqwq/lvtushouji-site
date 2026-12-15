@@ -124,5 +124,16 @@ describe('cost-limits circuit breaker', () => {
       .run();
     await expect(enforceGdriveDailyLimit(testEnv, 512)).resolves.toBeUndefined();
     await expect(enforceGdriveDailyLimit(testEnv, 2048)).rejects.toMatchObject({ status: 429 });
+
+    // Exhaust monthly Google Drive egress cap (750 GiB safety ceiling under AWS CloudFront 1 TB free tier)
+    const month = currentUsageMonth();
+    await env.DB.prepare('DELETE FROM usage_limits WHERE key = ?')
+      .bind(`gdrive-egress-bytes:day:${day}`)
+      .run();
+    await env.DB.prepare('INSERT OR REPLACE INTO usage_limits VALUES (?,?)')
+      .bind(`gdrive-egress-bytes:month:${month}`, COST_LIMITS.gdriveMonthlyEgressBytes - 1024)
+      .run();
+    await expect(enforceGdriveDailyLimit(testEnv, 512)).resolves.toBeUndefined();
+    await expect(enforceGdriveDailyLimit(testEnv, 2048)).rejects.toMatchObject({ status: 429 });
   });
 });

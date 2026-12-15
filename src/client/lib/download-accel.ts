@@ -146,6 +146,17 @@ export function clearDownloadAccelClientCache(): void {
   }
 }
 
+function extractEdgeColoLabel(res: Response, fallbackColo?: string | null): string | null {
+  const cfPop = res.headers.get('x-amz-cf-pop');
+  if (cfPop) {
+    const match = /^([A-Za-z]{3})/.exec(cfPop.trim());
+    if (match) return `AWS-${match[1]!.toUpperCase()}`;
+  }
+  const edgeColo = res.headers.get('x-edge-colo');
+  if (edgeColo && edgeColo.trim()) return edgeColo.trim();
+  return typeof fallbackColo === 'string' && fallbackColo.trim() ? fallbackColo.trim() : null;
+}
+
 export async function probeSingleAccelOrigin(
   origin: string,
   timeoutMs = 4_500,
@@ -194,7 +205,7 @@ export async function probeSingleAccelOrigin(
       origin: cleanOrigin,
       ok: true,
       latencyMs: elapsed,
-      colo: typeof data.colo === 'string' ? data.colo : null,
+      colo: extractEdgeColoLabel(res, data.colo),
     };
   } catch (err) {
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
@@ -638,7 +649,7 @@ export async function probeOriginDownloadSpeed(
         armDurationStop();
       }
       if (!colo) {
-        colo = res.headers.get('x-edge-colo');
+        colo = extractEdgeColoLabel(res, null);
       }
       if (!res.ok) {
         lastError = res.status === 429 ? '测速过于频繁，请稍后再试' : `HTTP ${res.status}`;

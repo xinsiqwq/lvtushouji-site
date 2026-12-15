@@ -236,7 +236,7 @@ export function applyDownloadCorsHeaders(headers: Headers, allowedOrigin: string
   headers.set('Access-Control-Allow-Headers', 'Range');
   headers.set(
     'Access-Control-Expose-Headers',
-    'Content-Range, Content-Length, Content-Disposition, Accept-Ranges, X-Edge-Chunk-Cache, X-Edge-Colo',
+    'Content-Range, Content-Length, Content-Disposition, Accept-Ranges, X-Edge-Chunk-Cache, X-Edge-Colo, X-Amz-Cf-Pop',
   );
   headers.set('Access-Control-Max-Age', '86400');
   const existingVary = headers.get('Vary');
