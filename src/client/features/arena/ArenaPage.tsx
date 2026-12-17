@@ -380,6 +380,50 @@ export default function ArenaPage() {
       event.returnValue = '';
     };
 
+    // 防止 Edge 触控板横滑后退 / 鼠标手势后退 / 侧键 Mouse4 / Alt+Left 在对局进行中直接退回上一页
+    const prevHtmlOverscroll = document.documentElement.style.overscrollBehavior;
+    const prevBodyOverscroll = document.body.style.overscrollBehavior;
+    document.documentElement.style.overscrollBehavior = 'none';
+    document.body.style.overscrollBehavior = 'none';
+
+    const handlePopState = () => {
+      if (!matchActiveRef.current) return;
+      try {
+        window.history.pushState({ sandstormMatchGuard: true }, '', window.location.href);
+      } catch {
+        // ignore
+      }
+      iframeRef.current?.focus();
+    };
+
+    const handleTopKeyDown = (event: KeyboardEvent) => {
+      if (!matchActiveRef.current) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      if (event.code === 'F12' || ((event.ctrlKey || event.metaKey) && event.shiftKey && (event.code === 'KeyI' || event.code === 'KeyJ'))) {
+        return;
+      }
+      const ctrlDanger = (event.ctrlKey || event.metaKey) && (
+        event.code === 'KeyW' || event.code === 'KeyR' || event.code === 'KeyT' ||
+        event.code === 'KeyS' || event.code === 'KeyD' || event.code === 'KeyF' ||
+        event.code === 'KeyG' || event.code === 'Tab'
+      );
+      const altNav = event.altKey && (event.code === 'ArrowLeft' || event.code === 'ArrowRight');
+      if (ctrlDanger || altNav || event.code === 'Backspace') {
+        event.preventDefault();
+      }
+    };
+
+    const handleTopSideButton = (event: MouseEvent) => {
+      if (!matchActiveRef.current) return;
+      if (event.button === 3 || event.button === 4) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
     const handleMessage = (event: MessageEvent<unknown>) => {
       if (event.origin !== window.location.origin) return;
       if (!iframeRef.current?.contentWindow || event.source !== iframeRef.current?.contentWindow) return;
@@ -475,9 +519,20 @@ export default function ArenaPage() {
       }
 
       if (payload.type === 'sandstorm:match-state') {
-        matchActiveRef.current = Boolean(payload.active);
-        setMatchActive(matchActiveRef.current);
-        if (matchActiveRef.current) optionsRef.current?.close();
+        const nextActive = Boolean(payload.active);
+        const wasActive = matchActiveRef.current;
+        matchActiveRef.current = nextActive;
+        setMatchActive(nextActive);
+        if (nextActive) {
+          optionsRef.current?.close();
+          if (!wasActive) {
+            try {
+              window.history.pushState({ sandstormMatchGuard: true }, '', window.location.href);
+            } catch {
+              // ignore
+            }
+          }
+        }
         return;
       }
 
@@ -500,11 +555,21 @@ export default function ArenaPage() {
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
     window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('keydown', handleTopKeyDown, true);
+    window.addEventListener('mousedown', handleTopSideButton, true);
+    window.addEventListener('auxclick', handleTopSideButton, true);
     return () => {
+      document.documentElement.style.overscrollBehavior = prevHtmlOverscroll;
+      document.body.style.overscrollBehavior = prevBodyOverscroll;
       window.removeEventListener('message', handleMessage);
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
       document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('keydown', handleTopKeyDown, true);
+      window.removeEventListener('mousedown', handleTopSideButton, true);
+      window.removeEventListener('auxclick', handleTopSideButton, true);
     };
   }, [broadcastFullscreenState, navigate, openAuthDialog, setSandstormProfile]);
 

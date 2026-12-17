@@ -2440,6 +2440,94 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(auditRes.hasUiBusGetter).toBe(true);
   });
 
+  it('prevents desktop TouchHud false-positives, enforces 3P weapon LOD & character frustum/shadow culling, keeps QUALITY.high shadow at 2048, and removes bare plastic Char_Skin from arms_t.glb', () => {
+    const touchSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/touch-hud.js'), 'utf8');
+    const perfSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/perf-diag.js'), 'utf8');
+    const mainSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/main.js'), 'utf8');
+    const gltfSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/gltf-models.js'), 'utf8');
+
+    // 1. TouchHud must never treat touchscreen Windows laptops (pointer: fine + maxTouchPoints > 0) as mobile touch UI
+    const desktopWin: Record<string, unknown> = {
+      navigator: { maxTouchPoints: 10 },
+      innerWidth: 1920,
+      innerHeight: 1080,
+      document: { pointerLockElement: null },
+      matchMedia: (q: string) => ({
+        matches: q === '(any-pointer: coarse)' || q === '(pointer: fine)',
+      }),
+    };
+    vm.runInNewContext(touchSrc, desktopWin);
+    const desktopTouchHud = desktopWin.TouchHud as { isTouchDevice: () => boolean };
+    expect(desktopTouchHud.isTouchDevice()).toBe(false);
+
+    const mobileWin: Record<string, unknown> = {
+      navigator: { maxTouchPoints: 5 },
+      innerWidth: 844,
+      innerHeight: 390,
+      document: { pointerLockElement: null },
+      matchMedia: (q: string) => ({
+        matches: q === '(pointer: coarse) and (hover: none)',
+      }),
+    };
+    vm.runInNewContext(touchSrc, mobileWin);
+    const mobileTouchHud = mobileWin.TouchHud as { isTouchDevice: () => boolean };
+    expect(mobileTouchHud.isTouchDevice()).toBe(true);
+    expect(touchSrc).toContain('pointerlockchange');
+    expect(touchSrc).toContain("document.getElementById('hud')");
+
+    // 2. PerfDiag early-exits when both overlay and dynamic DPR are off
+    expect(perfSrc).toContain('if (!visible && !dynamic) return;');
+
+    // 3. QUALITY.high uses 2048 shadow map (4x lower fill-rate vs 4096)
+    expect(mainSrc).toMatch(/high:\s*\{[^}]*shadow:\s*2048/);
+
+    // 4. GLTFCharacters enables frustum culling + primary-only shadow casting, and Models.thirdPerson uses lightweight no-shadow LOD
+    expect(gltfSrc).toContain('mesh.frustumCulled = true;');
+    expect(gltfSrc).toContain('isSmallTrimPart');
+    const lodRes = vm.runInContext(
+      `(() => {
+        const tp = Models.thirdPerson('ak47', 'asiimov', 0);
+        let castShadowCount = 0;
+        let meshCount = 0;
+        tp.group.traverse((o) => {
+          if (o.isMesh) {
+            meshCount++;
+            if (o.castShadow) castShadowCount++;
+          }
+        });
+        return { isGLB: !!tp.isGLB, meshCount, castShadowCount };
+      })()`,
+      ctx,
+    ) as { isGLB: boolean; meshCount: number; castShadowCount: number };
+    expect(lodRes.isGLB).toBe(false);
+    expect(lodRes.meshCount).toBeGreaterThan(0);
+    expect(lodRes.castShadowCount).toBe(0);
+
+    // 5. arms_t.glb uses full tactical desert camo sleeves + tactical gloves (no untextured plastic Char_Skin forearm)
+    const armsBuf = fs.readFileSync(path.join(SANDSTORM_DIR, 'assets/models/arms/arms_t.glb'));
+    const jsonLen = armsBuf.readUInt32LE(12);
+    const armsGltf = JSON.parse(armsBuf.subarray(20, 20 + jsonLen).toString('utf8')) as {
+      materials?: Array<{ name?: string }>;
+    };
+    const matNames = (armsGltf.materials || []).map((m) => m.name || '');
+    expect(matNames).toContain('Char_Cloth_T');
+    expect(matNames).toContain('Char_Glove');
+    expect(matNames).not.toContain('Char_Skin');
+
+    // 6. Edge browser anti-exit hardening: iframe beforeunload, WebGL context recovery, overscroll-behavior: none, and ArenaPage popstate/shortcut guards
+    const styleSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'css/style.css'), 'utf8');
+    const coreSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/core.js'), 'utf8');
+    const arenaTsx = fs.readFileSync(path.resolve(process.cwd(), 'src/client/features/arena/ArenaPage.tsx'), 'utf8');
+    expect(mainSrc).toContain("window.addEventListener('beforeunload'");
+    expect(mainSrc).toContain("canvas.addEventListener('webglcontextlost'");
+    expect(mainSrc).toContain("canvas.addEventListener('webglcontextrestored'");
+    expect(styleSrc).toContain('overscroll-behavior: none;');
+    expect(coreSrc).toContain("e.code === 'Backspace'");
+    expect(coreSrc).toContain('e.button === 2 && this.isGameActive()');
+    expect(arenaTsx).toContain("window.addEventListener('popstate', handlePopState)");
+    expect(arenaTsx).toContain("overscrollBehavior = 'none'");
+  });
+
   it('enforces V5.1 hardening: Turnstile CSP build hook, net FX allowlist/backoff/esc, parkour track, bounded Optics reticles, MVP glowRing clearance, and persistent HUD skeletons', async () => {
     // 1. Verify vite.config.ts applyTurnstileCspToHeaders with real public/_headers (Turnstile off & on)
     const publicHeaders = fs.readFileSync(path.resolve(process.cwd(), 'public', '_headers'), 'utf8');

@@ -381,19 +381,19 @@ function buildAK47() {
   const magMat = mag.get('Accent_steel_stamped');
   const chrome = bolt.get('Keep_bolt_chrome');
 
-  // Stamped receiver with front/rear trunnion tapers
+  // Stamped receiver with front/rear trunnion tapers (crisp low-frequency UV so CS2 skins read cleanly)
   steel.addLoft([
-    MeshBuilder.rectRing(0.036, 0.056, 0.004, 2, 0, 0.029, 0.025),
-    MeshBuilder.rectRing(0.042, 0.062, 0.004, 2, 0, 0.030, 0.015),
-    MeshBuilder.rectRing(0.043, 0.063, 0.004, 2, 0, 0.030, -0.140),
-    MeshBuilder.rectRing(0.044, 0.064, 0.004, 2, 0, 0.031, -0.245),
-    MeshBuilder.rectRing(0.040, 0.058, 0.004, 2, 0, 0.032, -0.275),
-  ], { capStart: true, capEnd: true, uvScale: 4.5 });
+    MeshBuilder.rectRing(0.036, 0.056, 0.0032, 2, 0, 0.029, 0.025),
+    MeshBuilder.rectRing(0.042, 0.062, 0.0034, 2, 0, 0.030, 0.015),
+    MeshBuilder.rectRing(0.043, 0.063, 0.0034, 2, 0, 0.030, -0.140),
+    MeshBuilder.rectRing(0.044, 0.064, 0.0034, 2, 0, 0.031, -0.245),
+    MeshBuilder.rectRing(0.040, 0.058, 0.0032, 2, 0, 0.032, -0.275),
+  ], { capStart: true, capEnd: true, uvScale: 1.9 });
 
   // Magwell skirt, dimples & paddle release
-  steel.addBevelBox(0.038, 0.016, 0.092, 0.003, 0, -0.005, -0.172);
-  steel.addBevelBox(0.012, 0.026, 0.016, 0.002, 0, -0.017, -0.118, 0.25);
-  addTriggerGroup(steel, steelDark, -0.106, -0.036, -0.001, -0.036, 0.012);
+  steelDark.addBevelBox(0.038, 0.015, 0.092, 0.0024, 0, -0.005, -0.172);
+  steelDark.addBevelBox(0.012, 0.026, 0.016, 0.002, 0, -0.017, -0.118, 0.25);
+  addTriggerGroup(steelDark, steelDark, -0.106, -0.036, -0.001, -0.036, 0.012);
 
   // Classic AKM cross rivets
   for (const [ry, rz] of [[0.044, -0.252], [0.026, -0.245], [0.016, -0.228], [0.018, -0.105], [0.018, -0.068], [0.044, 0.004], [0.020, 0.002]]) {
@@ -406,70 +406,81 @@ function buildAK47() {
   steelDark.addBevelBox(0.007, 0.018, 0.115, 0.002, -0.0245, 0.038, -0.075);
   steelDark.addBevelBox(0.009, 0.009, 0.095, 0.0015, -0.026, 0.044, -0.075);
 
-  // Ribbed arched dust cover (3 transverse AKM ribs)
+  // Sleek low-profile ribbed stamped AKM dust cover (Primary_steel_stamped so full-wrap skins flow seamlessly across receiver + cover)
   const coverRings = [];
   for (let i = 0; i <= 16; i++) {
     const t = i / 16;
-    const z = lerp(0.024, -0.242, t);
-    const endTaper = t < 0.08 ? t / 0.08 : t > 0.92 ? (1 - t) / 0.08 : 1;
+    const z = lerp(0.022, -0.244, t);
+    const endTaper = t < 0.07 ? t / 0.07 : t > 0.93 ? (1 - t) / 0.07 : 1;
     let rib = 0;
-    for (const rz of [-0.04, -0.10, -0.16]) {
+    for (const rz of [-0.045, -0.105, -0.165]) {
       const dz = Math.abs(z - rz);
-      if (dz < 0.012) rib += Math.cos((dz / 0.012) * Math.PI * 0.5) * 0.0032;
+      if (dz < 0.010) rib += Math.cos((dz / 0.010) * Math.PI * 0.5) * 0.0024;
     }
-    coverRings.push(MeshBuilder.rectRing(lerp(0.034, 0.040, endTaper) + rib * 0.6, lerp(0.022, 0.028, endTaper) + rib, 0.008, 2, 0, 0.070 + rib * 0.4, z, 0, 0.007));
+    coverRings.push(MeshBuilder.rectRing(
+      lerp(0.035, 0.041, endTaper) + rib * 0.45,
+      lerp(0.014, 0.019, endTaper) + rib * 0.85,
+      0.0042,
+      2,
+      0,
+      0.066 + rib * 0.35,
+      z,
+      0,
+      0.0035,
+    ));
   }
-  steelDark.addLoft(coverRings, { capStart: true, capEnd: true, uvScale: 5.0 });
-  steel.addBevelBox(0.012, 0.011, 0.012, 0.002, 0, 0.068, 0.029);
+  steel.addLoft(coverRings, { capStart: true, capEnd: true, uvScale: 2.0 });
+  // Rear dust-cover latch button in crisp dark machined steel (prevents chaotic skin stripes on tiny button)
+  steelDark.addBevelBox(0.011, 0.010, 0.012, 0.0018, 0, 0.064, 0.027);
 
   // Rear tangent sight block + dual tritium dots
-  steel.addLoft([
-    MeshBuilder.rectRing(0.036, 0.034, 0.004, 2, 0, 0.076, -0.242),
-    MeshBuilder.rectRing(0.034, 0.038, 0.004, 2, 0, 0.080, -0.270),
-    MeshBuilder.rectRing(0.028, 0.028, 0.003, 2, 0, 0.077, -0.312),
-  ], { capStart: true, capEnd: true, uvScale: 6.0 });
-  steelDark.addBevelBox(0.016, 0.006, 0.062, 0.0015, 0, 0.097, -0.268, 0.05);
-  steelDark.addBevelBox(0.020, 0.010, 0.010, 0.002, 0, 0.100, -0.246);
-  for (const sx of [-1, 1]) addCrispBox(glow, 0.0026, 0.0026, 0.0026, 0.0005, sx * 0.0052, 0.103, -0.242);
+  steelDark.addLoft([
+    MeshBuilder.rectRing(0.036, 0.030, 0.0035, 2, 0, 0.074, -0.242),
+    MeshBuilder.rectRing(0.034, 0.034, 0.0035, 2, 0, 0.078, -0.270),
+    MeshBuilder.rectRing(0.028, 0.026, 0.003, 2, 0, 0.075, -0.312),
+  ], { capStart: true, capEnd: true, uvScale: 2.8 });
+  steelDark.addBevelBox(0.016, 0.006, 0.062, 0.0015, 0, 0.095, -0.268, 0.05);
+  steelDark.addBevelBox(0.020, 0.010, 0.010, 0.002, 0, 0.098, -0.246);
+  for (const sx of [-1, 1]) addCrispBox(glow, 0.0026, 0.0026, 0.0026, 0.0005, sx * 0.0052, 0.101, -0.242);
 
-  // Laminated birch palm-swell lower & arched upper handguards
+  // Laminated birch palm-swell lower & arched upper handguards (clean low-frequency UV)
   const lowerRings = [];
   for (let i = 0; i <= 10; i++) {
     const t = i / 10;
     const swell = Math.sin(t * Math.PI);
-    lowerRings.push(MeshBuilder.rectRing(0.044 + swell * 0.012, 0.046 + Math.sin(Math.pow(t, 0.85) * Math.PI) * 0.007, 0.012, 2, 0, 0.022 - swell * 0.002, lerp(-0.278, -0.478, t)));
+    lowerRings.push(MeshBuilder.rectRing(0.044 + swell * 0.011, 0.044 + Math.sin(Math.pow(t, 0.85) * Math.PI) * 0.006, 0.009, 2, 0, 0.022 - swell * 0.002, lerp(-0.278, -0.478, t)));
   }
-  wood.addLoft(lowerRings, { capStart: true, capEnd: true, uvScale: 4.0 });
-  steel.addBevelBox(0.046, 0.048, 0.012, 0.007, 0, 0.024, -0.276);
-  steel.addBevelBox(0.042, 0.044, 0.014, 0.007, 0, 0.025, -0.483);
+  wood.addLoft(lowerRings, { capStart: true, capEnd: true, uvScale: 2.1 });
+  steelDark.addBevelBox(0.046, 0.046, 0.012, 0.006, 0, 0.024, -0.276);
+  steelDark.addBevelBox(0.042, 0.042, 0.014, 0.006, 0, 0.025, -0.483);
 
   const upperRings = [];
   for (let i = 0; i <= 8; i++) {
     const t = i / 8;
     const bulge = Math.sin(t * Math.PI);
-    upperRings.push(MeshBuilder.rectRing(0.034 + bulge * 0.007, 0.024 + bulge * 0.005, 0.009, 2, 0, 0.072, lerp(-0.312, -0.468, t), 0, 0.004));
+    upperRings.push(MeshBuilder.rectRing(0.034 + bulge * 0.006, 0.022 + bulge * 0.004, 0.007, 2, 0, 0.070, lerp(-0.312, -0.468, t), 0, 0.003));
   }
-  wood.addLoft(upperRings, { capStart: true, capEnd: true, uvScale: 4.5 });
+  wood.addLoft(upperRings, { capStart: true, capEnd: true, uvScale: 2.2 });
   for (let i = 0; i < 3; i++) addCrispBox(steelDark, 0.046, 0.006, 0.032, 0.001, 0, 0.050, -0.342 - i * 0.044);
 
-  // Gas tube, 45° gas block, stepped barrel, iconic slant brake, cleaning rod, front sight hood
+  // Gas tube, 45° gas block, stepped barrel, iconic slant brake, cleaning rod, front sight hood (all dark machined steel)
   steelDark.addLatheZ([[-0.466, 0.0105], [-0.474, 0.0115], [-0.542, 0.0102], [-0.556, 0.012]], 16, 0, 0.072, 0);
-  steel.addCylAxis([0, 0.036, -0.578], [0, 0.074, -0.548], 0.013, 0.012, 14);
-  steel.addBevelBox(0.024, 0.042, 0.032, 0.005, 0, 0.055, -0.562, 0.35);
+  steelDark.addCylAxis([0, 0.036, -0.578], [0, 0.074, -0.548], 0.013, 0.012, 14);
+  steelDark.addBevelBox(0.024, 0.042, 0.032, 0.005, 0, 0.055, -0.562, 0.35);
   steelDark.addLatheZ([
     [-0.475, 0.0118], [-0.560, 0.0112], [-0.568, 0.0104], [-0.695, 0.0098],
     [-0.728, 0.0095], [-0.734, 0.0126], [-0.742, 0.0118], [-0.788, 0.0122],
   ], 20, 0, 0.036, 0, { slantEnd: 0.72 });
-  steel.addLatheZ([[-0.784, 0.0056], [-0.792, 0.0056]], 12, 0, 0.036, 0);
+  steelDark.addLatheZ([[-0.784, 0.0056], [-0.792, 0.0056]], 12, 0, 0.036, 0);
   steelDark.addLatheZ([[-0.482, 0.0032], [-0.715, 0.0032], [-0.722, 0.0055]], 10, 0, 0.0165, 0);
-  steel.addBevelBox(0.014, 0.016, 0.024, 0.002, 0, 0.019, -0.575);
+  steelDark.addBevelBox(0.014, 0.016, 0.024, 0.002, 0, 0.019, -0.575);
 
   // Front sight tower + hooded ears + green tritium post
-  steel.addBevelBox(0.022, 0.044, 0.030, 0.004, 0, 0.056, -0.706, -0.14);
-  steel.addBevelBox(0.018, 0.034, 0.018, 0.003, 0, 0.086, -0.708);
-  steel.addCylAxis([-0.0085, 0.095, -0.708], [-0.0085, 0.118, -0.708], 0.0025, 0.0023, 8);
-  steel.addCylAxis([0.0085, 0.095, -0.708], [0.0085, 0.118, -0.708], 0.0025, 0.0023, 8);
-  steel.addCylAxis([-0.008, 0.118, -0.708], [0.008, 0.118, -0.708], 0.0021, 0.0021, 8);
+  steelDark.addBevelBox(0.022, 0.044, 0.030, 0.004, 0, 0.056, -0.706, -0.14);
+  steelDark.addBevelBox(0.018, 0.034, 0.018, 0.003, 0, 0.086, -0.708);
+  steelDark.addCylAxis([-0.0085, 0.095, -0.708], [-0.0085, 0.118, -0.708], 0.0025, 0.0023, 8);
+  steelDark.addCylAxis([0.0085, 0.095, -0.708], [0.0085, 0.118, -0.708], 0.0025, 0.0023, 8);
+  steelDark.addCylAxis([-0.008, 0.118, -0.708], [0.008, 0.118, -0.708], 0.0021, 0.0021, 8);
   steelDark.addCylAxis([0, 0.094, -0.708], [0, 0.109, -0.708], 0.0018, 0.0015, 8);
   addCrispBox(glow, 0.0032, 0.0034, 0.0038, 0.0007, 0, 0.111, -0.708);
 
@@ -481,13 +492,13 @@ function buildAK47() {
     MeshBuilder.rectRing(0.039, 0.078, 0.011, 2, 0, 0.001, 0.195, 0.08),
     MeshBuilder.rectRing(0.042, 0.098, 0.011, 2, 0, -0.014, 0.268, 0.08),
     MeshBuilder.rectRing(0.042, 0.108, 0.009, 2, 0, -0.020, 0.292, 0.08),
-  ], { capStart: true, capEnd: true, uvScale: 3.6 });
+  ], { capStart: true, capEnd: true, uvScale: 2.0 });
   steelDark.addBevelBox(0.044, 0.112, 0.014, 0.006, 0, -0.021, 0.298, 0.08);
-  steel.addCylAxis([0, -0.066, 0.245], [0, -0.080, 0.248], 0.004, 0.004, 8);
-  steel.addBevelBox(0.018, 0.006, 0.018, 0.002, 0, -0.082, 0.248);
+  steelDark.addCylAxis([0, -0.066, 0.245], [0, -0.080, 0.248], 0.004, 0.004, 8);
+  steelDark.addBevelBox(0.018, 0.006, 0.018, 0.002, 0, -0.082, 0.248);
 
   // Checkered bakelite grip
-  addContouredGrip(grip, steel, { yTop: 0.002, yBot: -0.096, zTop: -0.018, zBot: 0.012, w: 0.029, d: 0.044 });
+  addContouredGrip(grip, steelDark, { yTop: 0.002, yBot: -0.096, zTop: -0.018, zBot: 0.012, w: 0.029, d: 0.044 });
 
   // Curved ribbed 30-rd magazine (local origin at magwell)
   addCurvedRibbedMag(magMat, { steps: 12, radCurve: 0.34, maxAng: 0.64, wTop: 0.027, wBot: 0.026, dTop: 0.072, dBot: 0.068 });

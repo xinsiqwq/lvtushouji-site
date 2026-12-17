@@ -375,7 +375,7 @@ const HUD = (() => {
       if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') {
         try {
           const isTouch = typeof TouchHud.isTouchDevice === 'function' ? TouchHud.isTouchDevice() : false;
-          TouchHud.setVisible(isTouch);
+          TouchHud.setVisible(isTouch && !document.pointerLockElement);
         } catch (_) { /* ignore */ }
       }
     },

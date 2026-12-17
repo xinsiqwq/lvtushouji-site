@@ -6,7 +6,7 @@
 const QUALITY = {
   low:    { label: '低',   pr: 0.75, shadow: 1024, msaa: 0, bloom: false, fxaa: true },
   medium: { label: '中',   pr: 1.0,  shadow: 2048, msaa: 0, bloom: true,  fxaa: true },
-  high:   { label: '高',   pr: 1.0,  shadow: 4096, msaa: 4, bloom: true,  fxaa: false },
+  high:   { label: '高',   pr: 1.0,  shadow: 2048, msaa: 4, bloom: true,  fxaa: false },
   ultra:  { label: '极致', pr: 2.0,  shadow: 4096, msaa: 4, bloom: true,  fxaa: false },
 };
 
@@ -255,6 +255,29 @@ const Engine = {
     await this.step(0.02, '初始化渲染器');
     const canvas = $('game');
     const r = this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', stencil: false });
+    this._contextLost = false;
+    if (canvas && canvas.addEventListener) {
+      canvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        this._contextLost = true;
+        this.showClickToPlayPill('GPU 上下文短暂中断，正在自动恢复渲染…');
+      }, false);
+      canvas.addEventListener('webglcontextrestored', () => {
+        this._contextLost = false;
+        try {
+          this.buildComposer();
+          if (this.map && this.map.lighting) this.applyMapLighting(this.map.lighting, this.map.weather);
+        } catch (err) { console.warn('[WebGL] context restore rebuild failed:', err); }
+        this.showClickToPlayPill('渲染已恢复 · 点击画面继续对局');
+      }, false);
+    }
+    // iframe 内部独立注册 beforeunload：玩家在 iframe 内点击即拥有粘性激活，可拦截 Edge Ctrl+W / 右键关闭手势 / 误刷新
+    window.addEventListener('beforeunload', (e) => {
+      if (this.game && !this.game.over) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
     r.outputEncoding = THREE.LinearEncoding;
     r.toneMapping = THREE.NoToneMapping;
     r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -313,34 +336,7 @@ const Engine = {
     if (typeof GLTFWeapons !== 'undefined') {
       GLTFWeapons.setEnabled(glbOn);
       GLTFWeapons.onReady((wid) => {
-        if (typeof Models !== 'undefined' && Models.clearThirdPersonCache) Models.clearThirdPersonCache(wid);
         if (this.vm && this.vm.invalidateWeapon) this.vm.invalidateWeapon(wid);
-        if (this.game) {
-          if (Array.isArray(this.game.actors)) {
-            for (const a of this.game.actors) {
-              if (!a || !a.model || a.model.ragdoll || !a.weapon) continue;
-              if (!wid || a.weapon.id === wid) {
-                const sk = a.skinOf ? a.skinOf(a.weapon.id) : Skins.forWeapon(a.weapon.id);
-                const wv = a.wearOf ? a.wearOf(a.weapon.id) : (Skins.wearForWeapon ? Skins.wearForWeapon(a.weapon.id) : 0);
-                a.model.weaponKey = '';
-                a.model.setWeapon(a.weapon.id, sk, wv);
-              }
-            }
-          }
-          if (Array.isArray(this.game.drops)) {
-            for (const d of this.game.drops) {
-              const dropWid = d && (d.c4 ? 'c4' : (d.inst && d.inst.id));
-              if (!dropWid || (wid && dropWid !== wid) || !d.mesh) continue;
-              const mdl = Models.thirdPerson(dropWid, d.c4 ? 'default' : (d.skinId || 'default'));
-              mdl.group.position.copy(d.mesh.position);
-              mdl.group.rotation.copy(d.mesh.rotation);
-              if (d.mesh.parent) d.mesh.parent.remove(d.mesh);
-              if (Models.disposeObject) Models.disposeObject(d.mesh);
-              d.mesh = mdl.group;
-              this.scene.add(d.mesh);
-            }
-          }
-        }
         if (this.armory && this.armory.open && (!wid || this.armory.wid === wid)) {
           this.rebuildArmoryModel();
         }
@@ -405,7 +401,6 @@ const Engine = {
     if (typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled()) {
       for (const wid of Object.keys(GLTFWeapons.REGISTRY)) {
         if (GLTFWeapons.isReady(wid)) {
-          if (Models.clearThirdPersonCache) Models.clearThirdPersonCache(wid);
           if (this.vm && this.vm.invalidateWeapon) this.vm.invalidateWeapon(wid);
         }
       }
@@ -1194,7 +1189,11 @@ const Engine = {
     this.acc = 0;
     Input.softActive = this.forceRun;
     Input.focusCanvas();
-    // 恢复对局仅重锁鼠标、不再重复申请全屏，彻底杜绝「继续游戏 → 全屏重排 → 再次掉锁自暂停」循环
+    // 恢复对局仅重锁鼠标、不再重复申请全屏，彻底杜绝「继续游戏 → 全屏重排 → 再次掉锁自暂停」循环；
+    // 若当前处于全屏则同步续期 Keyboard Lock，持续锁住 Edge Ctrl+W / Ctrl+R / Alt 组合键
+    if (Input.isFullscreen() && Settings.data.kbLock !== false) {
+      Input.syncKeyboardLock(true);
+    }
     if (!this.forceRun) Input.lock({ skipFullscreen: true });
   },
   showClickToPlayPill(msg) {
@@ -1344,6 +1343,7 @@ const Engine = {
       fu.grain.value = grainAmt;
     }
 
+    if (this._contextLost) return;
     this.composer.readBuffer = this.composer.renderTarget1;
     this.composer.writeBuffer = this.composer.renderTarget2;
     this.composer.render(dt);

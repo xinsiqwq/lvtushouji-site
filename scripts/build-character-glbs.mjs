@@ -1170,37 +1170,37 @@ function build1PSleeve(isCT) {
       { y: 0.166, rx: 0.014, rz: 0.013, p: 2.0 },
     ], 12, null, { capStart: false, capEnd: true, uvScale: 5.0 });
   } else {
+    // T-side full tactical desert-camo combat sleeve + armored wrist strap (replaces smooth plastic bare forearm)
     const fold = (amp, phase) => (a) => {
-      const w = 1 + amp * Math.sin(a * 4 + phase);
+      const w = 1 + amp * Math.sin(a * 4 + phase) + amp * 0.35 * Math.cos(a * 6 - phase);
       return [w, w, 0];
     };
     addAnatomicalLoft(cloth, [
       { y: -0.166, rx: 0.018, rz: 0.018, p: 2.0 },
-      { y: -0.156, rx: 0.038, rz: 0.037, p: 2.05 },
-      { y: -0.125, rx: 0.046, rz: 0.045, p: 2.05, mod: fold(0.035, 0.4) },
-      { y: -0.072, rx: 0.047, rz: 0.046, p: 2.05, mod: fold(0.040, 1.5) },
-      { y: -0.042, rx: 0.050, rz: 0.049, p: 2.1,  mod: fold(0.032, 2.4) },
-      { y: -0.016, rx: 0.049, rz: 0.048, p: 2.1,  mod: fold(0.028, 3.1) },
-      { y: -0.008, rx: 0.041, rz: 0.040, p: 2.05 },
-    ], 14, null, { capStart: true, capEnd: true, uvScale: 4.0, uScale: 1.3 });
+      { y: -0.158, rx: 0.036, rz: 0.035, p: 2.05 },
+      { y: -0.132, rx: 0.045, rz: 0.044, p: 2.05, mod: fold(0.034, 0.4) },
+      { y: -0.085, rx: 0.047, rz: 0.045, p: 2.05, mod: fold(0.040, 1.5) },
+      { y: -0.030, rx: 0.044, rz: 0.042, p: 2.05, mod: fold(0.035, 2.5) },
+      { y:  0.030, rx: 0.040, rz: 0.038, p: 2.05, mod: fold(0.030, 3.6) },
+      { y:  0.082, rx: 0.036, rz: 0.034, p: 2.05, mod: fold(0.024, 4.7) },
+      { y:  0.110, rx: 0.034, rz: 0.032, p: 2.10 },
+      { y:  0.120, rx: 0.0385, rz: 0.0365, p: 2.15 },
+      { y:  0.146, rx: 0.0375, rz: 0.0355, p: 2.15 },
+      { y:  0.152, rx: 0.032, rz: 0.030, p: 2.10 },
+    ], 14, null, { capStart: true, capEnd: false, uvScale: 4.0, uScale: 1.3 });
 
-    // Sculpted muscular forearm emerging from rolled cuff up to strictly y = +0.166
-    addAnatomicalLoft(skin, [
-      { y: -0.028, rx: 0.040, rz: 0.039, p: 2.0 },
-      { y:  0.008, rx: 0.042, rz: 0.040, p: 2.05 },
-      { y:  0.055, rx: 0.038, rz: 0.036, p: 2.05 },
-      { y:  0.105, rx: 0.033, rz: 0.030, p: 2.1 },
-      { y:  0.145, rx: 0.031, rz: 0.027, p: 2.1 },
-      { y:  0.160, rx: 0.025, rz: 0.022, p: 2.0 },
-      { y:  0.166, rx: 0.014, rz: 0.013, p: 2.0 },
-    ], 14, null, { capStart: false, capEnd: true, uvScale: 4.5, uScale: 1.2 });
-
-    // Tactical paracord / leather wrist wrap band
+    // Dual desert-combat tactical wrist wrap + leather storm cuff strictly up to y = +0.166
     addAnatomicalLoft(glove, [
-      { y: 0.110, rx: 0.0352, rz: 0.0322, p: 2.1 },
-      { y: 0.123, rx: 0.0358, rz: 0.0328, p: 2.15 },
-      { y: 0.136, rx: 0.0348, rz: 0.0318, p: 2.1 },
+      { y: 0.114, rx: 0.0394, rz: 0.0374, p: 2.15 },
+      { y: 0.126, rx: 0.0402, rz: 0.0382, p: 2.15 },
+      { y: 0.140, rx: 0.0392, rz: 0.0372, p: 2.15 },
     ], 14, null, { capStart: false, capEnd: false, uvScale: 6.0 });
+    addSolidBox(glove, 0.020, 0.015, 0.011, 0, 0.127, 0.0375);
+    addAnatomicalLoft(glove, [
+      { y: 0.145, rx: 0.032, rz: 0.030, p: 2.05 },
+      { y: 0.159, rx: 0.026, rz: 0.024, p: 2.00 },
+      { y: 0.166, rx: 0.014, rz: 0.013, p: 2.00 },
+    ], 12, null, { capStart: false, capEnd: true, uvScale: 5.0 });
   }
 
   return pool.toPrimitives();
@@ -1235,30 +1235,16 @@ function build1PFist(side, isCT) {
     const p4 = [-0.022 * side * k, y, -0.014 * k];
     const p5 = [-0.022 * side * k, y,  0.005];
 
-    if (isCT) {
-      glove.addTube(
-        [p0, p1, p2, p3, p4, p5],
-        (t) => {
-          const bulge = 1 + 0.08 * Math.exp(-Math.pow((t - 0.4) / 0.12, 2));
-          return [lerp(rBase, rBase * 0.78, t) * bulge, lerp(rBase * 0.95, rBase * 0.76, t) * bulge];
-        },
-        8,
-        { capStart: false, capEnd: true, uvScale: 8.0 },
-      );
-    } else {
-      glove.addTube(
-        [p0, p1, p2, p3],
-        (t) => [lerp(rBase * 1.04, rBase * 0.94, t), lerp(rBase * 0.98, rBase * 0.90, t)],
-        8,
-        { capStart: false, capEnd: true, uvScale: 8.0 },
-      );
-      skin.addTube(
-        [p3, p4, p5],
-        (t) => [lerp(rBase * 0.86, rBase * 0.74, t), lerp(rBase * 0.84, rBase * 0.72, t)],
-        8,
-        { capStart: false, capEnd: true, uvScale: 8.0 },
-      );
-    }
+    // Full armored tactical gloves for both CT & T (avoids untextured plastic skin tubes in 1P close-up)
+    glove.addTube(
+      [p0, p1, p2, p3, p4, p5],
+      (t) => {
+        const bulge = 1 + 0.08 * Math.exp(-Math.pow((t - 0.4) / 0.12, 2));
+        return [lerp(rBase, rBase * 0.78, t) * bulge, lerp(rBase * 0.95, rBase * 0.76, t) * bulge];
+      },
+      8,
+      { capStart: false, capEnd: true, uvScale: 8.0 },
+    );
   }
 
   // Sculpted thumb wrapping over top-inner grip
@@ -1268,12 +1254,7 @@ function build1PFist(side, isCT) {
     [-0.019 * side, 0.043,  0.010],
     [-0.028 * side, 0.045, -0.012],
   ];
-  if (isCT) {
-    glove.addTube(thumbPts, (t) => [lerp(0.0115, 0.0086, t), lerp(0.0105, 0.0082, t)], 8, { capStart: false, capEnd: true, uvScale: 8.0 });
-  } else {
-    glove.addTube(thumbPts.slice(0, 3), (t) => [lerp(0.0118, 0.0102, t), lerp(0.0108, 0.0094, t)], 8, { capStart: false, capEnd: true, uvScale: 8.0 });
-    skin.addTube(thumbPts.slice(2), (t) => [lerp(0.0095, 0.0082, t), lerp(0.0090, 0.0078, t)], 8, { capStart: false, capEnd: true, uvScale: 8.0 });
-  }
+  glove.addTube(thumbPts, (t) => [lerp(0.0115, 0.0086, t), lerp(0.0105, 0.0082, t)], 8, { capStart: false, capEnd: true, uvScale: 8.0 });
 
   // Tactical wrist cuff + velcro strap
   addChamferBox(glove, 0.056, 0.038, 0.062, 0.014, 0.019 * side, -0.036, 0.048, 0.38, 0, 0, 0.004, 2);
@@ -1313,27 +1294,12 @@ function build1PSupportHand(side, isCT) {
     const p3 = [0.031 * side,  topY * 0.85, z];
     const p4 = [0.022 * side,  topY, z];
 
-    if (isCT) {
-      glove.addTube(
-        [p0, p1, p2, p3, p4],
-        (t) => [lerp(rBase, rBase * 0.78, t), lerp(rBase * 0.95, rBase * 0.75, t)],
-        8,
-        { capStart: false, capEnd: true, uvScale: 8.0 },
-      );
-    } else {
-      glove.addTube(
-        [p0, p1, p2],
-        (t) => [lerp(rBase * 1.04, rBase * 0.92, t), lerp(rBase * 0.98, rBase * 0.88, t)],
-        8,
-        { capStart: false, capEnd: true, uvScale: 8.0 },
-      );
-      skin.addTube(
-        [p2, p3, p4],
-        (t) => [lerp(rBase * 0.86, rBase * 0.74, t), lerp(rBase * 0.82, rBase * 0.72, t)],
-        8,
-        { capStart: false, capEnd: true, uvScale: 8.0 },
-      );
-    }
+    glove.addTube(
+      [p0, p1, p2, p3, p4],
+      (t) => [lerp(rBase, rBase * 0.78, t), lerp(rBase * 0.95, rBase * 0.75, t)],
+      8,
+      { capStart: false, capEnd: true, uvScale: 8.0 },
+    );
   }
 
   // Sculpted thumb gripping along inner upper edge of handguard
@@ -1344,12 +1310,7 @@ function build1PSupportHand(side, isCT) {
     [-0.034 * side,  0.018, -0.022],
     [-0.026 * side,  0.022, -0.036],
   ];
-  if (isCT) {
-    glove.addTube(thumbPts, (t) => [lerp(0.0115, 0.0084, t), lerp(0.0105, 0.0080, t)], 8, { capStart: false, capEnd: true, uvScale: 8.0 });
-  } else {
-    glove.addTube(thumbPts.slice(0, 3), (t) => [lerp(0.0118, 0.0100, t), lerp(0.0108, 0.0094, t)], 8, { capStart: false, capEnd: true, uvScale: 8.0 });
-    skin.addTube(thumbPts.slice(2), (t) => [lerp(0.0094, 0.0080, t), lerp(0.0090, 0.0076, t)], 8, { capStart: false, capEnd: true, uvScale: 8.0 });
-  }
+  glove.addTube(thumbPts, (t) => [lerp(0.0115, 0.0084, t), lerp(0.0105, 0.0080, t)], 8, { capStart: false, capEnd: true, uvScale: 8.0 });
 
   return pool.toPrimitives();
 }

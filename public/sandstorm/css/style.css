@@ -78,6 +78,7 @@ html, body {
   margin: 0;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   background: #0b0c0e;
   color: var(--txt);
   font-family: var(--font);

@@ -1,6 +1,8 @@
 'use strict';
 (function (global) {
   let panel, listeners;
+  let desktopLocked = false;
+  let matchBound = false;
   const releases = new Set();
 
   function cancelAll() {
@@ -13,15 +15,30 @@
     if (listeners) listeners.abort();
     if (panel) panel.remove();
     listeners = panel = null;
+    desktopLocked = false;
+    matchBound = false;
+  }
+
+  function isPointerLocked() {
+    return !!(global.document && global.document.pointerLockElement);
   }
 
   function setVisible(visible) {
-    if (!visible) cancelAll();
-    if (panel) panel.hidden = !visible;
+    matchBound = !!visible;
+    const show = !!visible && !desktopLocked && !isPointerLocked();
+    if (!show) cancelAll();
+    if (panel) panel.hidden = !show;
   }
 
   function isTouchDevice() {
-    return !!(global.navigator?.maxTouchPoints > 0 || global.matchMedia?.('(any-pointer: coarse)').matches);
+    if (isPointerLocked() || desktopLocked) return false;
+    const mm = typeof global.matchMedia === 'function' ? global.matchMedia.bind(global) : null;
+    // 严格区分真手机/平板与带触屏的 Windows 笔记本：
+    // 仅当主输入为粗指针且无精细悬停鼠标，或窄屏无精细指针触控设备时默认启用虚拟触屏摇杆
+    if (mm && mm('(pointer: coarse) and (hover: none)').matches) return true;
+    const hasFineMouse = !!(mm && mm('(pointer: fine)').matches);
+    const minDim = Math.min(Number(global.innerWidth) || 0, Number(global.innerHeight) || 0);
+    return !!(global.navigator?.maxTouchPoints > 0 && !hasFineMouse && minDim > 0 && minDim < 900);
   }
 
   function init(callbacks) {
@@ -125,8 +142,8 @@
         } else movement(nx, ny);
       }
       const element = control(look ? '视角' : '移动',
-        (look ? 'right:calc(var(--key) + 20px);' : 'left:5%;') +
-        'bottom:8%;width:var(--pad);height:var(--pad);',
+        (look ? 'right:calc(var(--key) + 24px);bottom:18%;' : 'left:5%;bottom:14%;') +
+        'width:var(--pad);height:var(--pad);',
         function (event) {
           const rect = element.getBoundingClientRect();
           radius = rect.width * 0.3;
@@ -143,20 +160,48 @@
     stick(false);
     stick(true);
     const actions = [
-      ['fire', '开火', 'right:10px;bottom:calc(8% + var(--key) + 8px)'],
-      ['jump', '跳跃', 'right:10px;bottom:8%'],
-      ['ads', '瞄准', 'right:10px;bottom:calc(8% + 2 * var(--key) + 16px)'],
-      ['reload', '换弹', 'right:calc(var(--key) + 24px);bottom:calc(8% + var(--pad) + 10px)'],
-      ['crouch', '蹲下', 'left:5%;bottom:calc(8% + var(--pad) + 10px)'],
+      ['fire', '开火', 'right:12px;bottom:calc(18% + var(--key) + 10px)'],
+      ['jump', '跳跃', 'right:12px;bottom:18%'],
+      ['ads', '瞄准', 'right:12px;bottom:calc(18% + 2 * var(--key) + 20px)'],
+      ['reload', '换弹', 'right:calc(var(--key) + 24px);bottom:calc(18% + var(--pad) + 10px)'],
+      ['crouch', '蹲下', 'left:5%;bottom:calc(14% + var(--pad) + 10px)'],
     ];
     for (const [action, label, position] of actions) {
       const button = control(label, position, () => buttonState(action, true), null,
         () => buttonState(action, false));
       button.dataset.action = action;
     }
-    document.body.appendChild(panel);
+    const host = document.getElementById('hud') || document.body;
+    host.appendChild(panel);
     global.addEventListener('blur', cancelAll, options);
     document.addEventListener('visibilitychange', cancelAll, options);
+    // 桌面端锁鼠 / 物理键鼠交互立即隐藏触屏层；真实触摸时在未锁鼠且对局中按需唤醒
+    document.addEventListener('pointerlockchange', function () {
+      if (isPointerLocked()) {
+        desktopLocked = true;
+        cancelAll();
+        if (panel) panel.hidden = true;
+      }
+    }, options);
+    global.addEventListener('pointerdown', function (event) {
+      if (event.pointerType === 'mouse') {
+        desktopLocked = true;
+        cancelAll();
+        if (panel) panel.hidden = true;
+      } else if (event.pointerType === 'touch' && !isPointerLocked()) {
+        desktopLocked = false;
+        const hudHidden = !!(panel && panel.parentElement && panel.parentElement.classList && panel.parentElement.classList.contains('hidden'));
+        if (!hudHidden && panel && (matchBound || panel.parentElement?.id === 'hud')) panel.hidden = false;
+      }
+    }, { signal: listeners.signal, passive: true });
+    global.addEventListener('keydown', function (event) {
+      if (!event.isTrusted) return;
+      if (event.code && (event.code.startsWith('Key') || event.code.startsWith('Digit') || event.code === 'Space')) {
+        desktopLocked = true;
+        cancelAll();
+        if (panel) panel.hidden = true;
+      }
+    }, { signal: listeners.signal, passive: true });
     setVisible(isTouchDevice());
   }
 

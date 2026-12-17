@@ -75,7 +75,7 @@ const FlowTextureLib = (() => {
     Char_Plain_CT:          { baseId: 'camo_ct',        useAlbedo: false, useMetalMap: false, fallbackColor: 0x3e4652, albedoTint: 0x3e4652, metal: 0.04, rough: 0.78, mrRough: 0.94, normalScale: 0.55, env: 0.68 },
     Char_Plain_T:           { baseId: 'camo_t',         useAlbedo: false, useMetalMap: false, fallbackColor: 0x826c4e, albedoTint: 0x826c4e, metal: 0.03, rough: 0.82, mrRough: 0.96, normalScale: 0.55, env: 0.65 },
     Char_Glove:             { baseId: 'glove_tactical', useAlbedo: true,  useMetalMap: false, fallbackColor: 0x3e434c, albedoTint: 0xebeff5, metal: 0.08, rough: 0.70, mrRough: 0.94, normalScale: 0.70, env: 0.76 },
-    Char_Skin:              { baseId: null,             fallbackColor: 0xb88668, metal: 0.0, rough: 0.68, env: 0.56 },
+    Char_Skin:              { baseId: null,             fallbackColor: 0xb4846a, metal: 0.0, rough: 0.86, env: 0.30 },
     Char_Lens_CT:           { baseId: null,             fallbackColor: 0x22547c, metal: 0.45, rough: 0.08, emissive: 0x103048, emissiveIntensity: 0.24, env: 1.65 },
     Char_Lens_T:            { baseId: null,             fallbackColor: 0x683c16, metal: 0.40, rough: 0.10, emissive: 0x2e1404, emissiveIntensity: 0.20, env: 1.55 },
     Char_Accent_Band_CT:    { baseId: null,             fallbackColor: 0x3888ff, metal: 0.05, rough: 0.55, emissive: 0x1244a0, emissiveIntensity: 0.28, env: 0.80 },
@@ -107,8 +107,8 @@ const FlowTextureLib = (() => {
   }
 
   function getAniso() {
-    if (typeof Tex !== 'undefined' && typeof Tex.aniso === 'number' && Tex.aniso > 0) return Tex.aniso;
-    return 8;
+    if (typeof Tex !== 'undefined' && typeof Tex.aniso === 'number' && Tex.aniso > 0) return Math.min(4, Tex.aniso);
+    return 4;
   }
 
   function getLoader() {
@@ -610,7 +610,7 @@ const GLTFWeapons = (() => {
   function tuneLoadedScene(scene) {
     scene.traverse((o) => {
       if (!o.isMesh) return;
-      o.castShadow = true;
+      o.castShadow = false;
       o.receiveShadow = false;
       if (o.geometry) {
         if (!o.geometry.attributes.normal) o.geometry.computeVertexNormals();
@@ -1058,7 +1058,8 @@ const GLTFCharacters = (() => {
         geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(nextW, 4));
       }
 
-      geo.computeBoundingSphere();
+      // 宽松固定角色包围球（中心 0.95m，半径 1.75m）覆盖蹲跑/伸臂动作，支持安全视锥剔除避免视野外全量蒙皮计算
+      geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.95, 0), 1.75);
       geo.userData = Object.assign({}, geo.userData, { shared: true });
 
       const pos = geo.attributes.position;
@@ -1270,14 +1271,22 @@ const GLTFCharacters = (() => {
       ? Models.SHADOW_ONLY
       : null;
 
+    const isSmallTrimPart = (part) => {
+      const nm = ((part && part.material && part.material.name) || (part && part.name) || '').toLowerCase();
+      return nm.includes('lens') || nm.includes('accent_band') || nm.includes('glove') || nm.includes('skin') || nm.includes('wrap');
+    };
+
     const attached = [];
     for (let i = 0; i < entry.parts.length; i++) {
       const p = entry.parts[i];
+      const castSh = !isSmallTrimPart(p);
+      // 仅主体大轮廓（布料/战术装具/下装）投射阴影，跳过镜片/袖标/手套/露肤/头巾等小件，削减 60%+ 蒙皮阴影 DrawCall
+      if (shadowMat && !castSh) continue;
       const mesh = new THREE.SkinnedMesh(p.geometry, shadowMat || p.material);
       mesh.name = p.name;
-      mesh.castShadow = true;
+      mesh.castShadow = castSh;
       mesh.receiveShadow = false;
-      mesh.frustumCulled = false;
+      mesh.frustumCulled = true;
       if (humanoid.layer != null) mesh.layers.set(humanoid.layer);
       humanoid.root.add(mesh);
       // 必须传入单位 Matrix4，避免热替换时 SkinnedMesh.bind() 重算 boneInverses 破坏活跃姿态

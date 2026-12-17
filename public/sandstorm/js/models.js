@@ -1660,28 +1660,23 @@ const Models = (() => {
     }
   }
   function thirdPerson(id, skinId = 'default', wear = 0) {
-    if (typeof GLTFWeapons !== 'undefined' && typeof GLTFWeapons.ensureLoaded === 'function') {
-      GLTFWeapons.ensureLoaded(id);
-    }
+    // 远景 3P 机器人与地面武器使用合批轻量程序化几何（~450 tris / 2-3 DC，关闭远景枪械阴影），
+    // 将 5k+ 面高精度 GLB 专供 1P ViewModel / 3D 军械工坊 / 检视台，彻底消除多人同屏高模掉帧
     const wq = Math.round(clamp(Number(wear) || 0, 0, 0.75) * 10) / 10;
-    const wantGLB = typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
     const key = id + ':' + (skinId || 'default') + ':' + wq.toFixed(1);
-    if (tpCache[key] && !!tpCache[key].isGLB !== wantGLB) {
-      delete tpCache[key];
-    }
     if (!tpCache[key]) {
-      const w = weapon(id, skinId, { thirdPerson: true, wear: wq });
+      const w = weapon(id, skinId, { thirdPerson: true, procedural: true, wear: wq });
       const holder = new THREE.Group(); holder.add(w.group);
       const merged = mergeChildren(w.group, holder);
       for (const m of merged) if (m.geometry) m.geometry.userData.shared = true;
       disposeObject(w.group);
-      tpCache[key] = { meshes: merged, muzzle: w.muzzle.position.clone(), grip: w.grip.clone(), guard: w.guard.clone(), pistol: w.pistol, isGLB: !!w.isGLB };
+      tpCache[key] = { meshes: merged, muzzle: w.muzzle.position.clone(), grip: w.grip.clone(), guard: w.guard.clone(), pistol: w.pistol, isGLB: false };
     }
     const c = tpCache[key];
     const g = new THREE.Group();
-    for (const m of c.meshes) { const mm = new THREE.Mesh(m.geometry, m.material); mm.castShadow = true; g.add(mm); }
+    for (const m of c.meshes) { const mm = new THREE.Mesh(m.geometry, m.material); mm.castShadow = false; g.add(mm); }
     const muzzle = node(g, c.muzzle.x, c.muzzle.y, c.muzzle.z);
-    return { group: g, muzzle, grip: c.grip, guard: c.guard, pistol: c.pistol, id, skinId: skinId || 'default', isGLB: !!c.isGLB };
+    return { group: g, muzzle, grip: c.grip, guard: c.guard, pistol: c.pistol, id, skinId: skinId || 'default', isGLB: false };
   }
 
   // ---------------- 角色材质（含 CT / T / 赤岩异变母体 / 终极特勤剑圣） ----------------

@@ -690,13 +690,14 @@ const Input = {
           if (e.code === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.code === 'KeyI' || e.code === 'KeyJ'))) {
             return;
           }
-          // 窗口化非全屏下抑制 Ctrl+W/D/S/R/T/F/G/A/C/Tab 与 Alt/F1/F2 防止误触系统热键打断对局
+          // 窗口化非全屏下抑制 Ctrl+W/D/S/R/T/F/G/A/C/Tab、Alt+方向键、Backspace 与 F1/F2 防止 Edge 误关标签页或后退退出
           const ctrlDanger = (e.ctrlKey || e.metaKey) && (
             e.code === 'KeyW' || e.code === 'KeyD' || e.code === 'KeyS' || e.code === 'KeyR' ||
             e.code === 'KeyT' || e.code === 'KeyF' || e.code === 'KeyG' || e.code === 'KeyA' ||
             e.code === 'KeyC' || e.code === 'Tab'
           );
-          if (ctrlDanger || e.code === 'AltLeft' || e.code === 'AltRight' || e.code === 'F1' || e.code === 'F2') {
+          const altNav = e.altKey && (e.code === 'ArrowLeft' || e.code === 'ArrowRight');
+          if (ctrlDanger || altNav || e.code === 'Backspace' || e.code === 'AltLeft' || e.code === 'AltRight' || e.code === 'F1' || e.code === 'F2') {
             e.preventDefault();
           }
         }
@@ -802,6 +803,10 @@ const Input = {
       }
       // 阻止浏览器侧键（Mouse4 / Mouse5）在对局期间触发前进/后退
       if (isSideBackForwardBlocked(e)) {
+        e.preventDefault();
+      }
+      // 对局中画布上的右键按下始终拦截默认行为，降低 Edge 右键鼠标手势误触“后退/关页”风险
+      if (e.button === 2 && this.isGameActive() && e.target === this.canvas) {
         e.preventDefault();
       }
       if (this.locked) {
@@ -910,6 +915,10 @@ const Input = {
         this._clearSoftFire();
         this.dragging = false; this.dragBtn = -1; this.wheelAcc = 0;
         this._fsRelockScheduled = false;
+        // 每次重新锁定指针时若已在全屏，立即续期 Keyboard Lock（防止 Edge 掉锁再锁后 Ctrl+W 穿透）
+        if (this.isFullscreen() && Settings.data.kbLock !== false) {
+          this.syncKeyboardLock(true);
+        }
         if (this.onLock) this.onLock();
       } else {
         const now = performance.now();

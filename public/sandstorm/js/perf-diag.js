@@ -54,6 +54,7 @@
   }
 
   function recordFrame(dtMs, target) {
+    if (!visible && !dynamic) return;
     if (!Number.isFinite(dtMs) || dtMs <= 0 || dtMs > 1000) return;
     if (target && target !== renderer) {
       const ratio = target.getPixelRatio ? target.getPixelRatio() : global.devicePixelRatio;
