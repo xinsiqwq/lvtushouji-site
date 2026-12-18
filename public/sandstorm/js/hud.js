@@ -42,6 +42,12 @@ const HUD = (() => {
   let lastPrompt = '';
   let parkourSig = '', zombieSig = '', killcamSig = '', mvpSig = '', medalSig = '', testFireSig = '', knifeBarSig = '';
   let iwannaDeathSig = '', iwannaToastSig = '';
+  let chatOpen = false, chatScope = 'all', chatSig = '';
+  const CHAT_MAX_NODES = 10;
+  const chatItems = [];
+  const chatNodes = [];
+  let mapVoteState = null;
+  let netDiagLastTs = 0, netDiagSig = '', timeoutSig = '', scoreboardSig = '';
   let scopeSwayX = 0, scopeSwayY = 0, scopeRangeM = null, scopeRangeT = 0;
   let scopeLastW = 0, scopeLastH = 0, scopeLastDpr = 0;
   const scopeRayHit = {};
@@ -82,6 +88,118 @@ const HUD = (() => {
       Input.focusCanvas();
       Input.lock();
     }
+  }
+
+  function ensureChatPool() {
+    if (!E.chatFeed || chatNodes.length) return;
+    E.chatFeed.textContent = '';
+    for (let i = 0; i < CHAT_MAX_NODES; i++) {
+      const row = document.createElement('div');
+      row.className = 'chat-msg hidden';
+      const tag = document.createElement('span');
+      tag.className = 'chat-tag';
+      const nameEl = document.createElement('b');
+      nameEl.className = 'chat-name';
+      const txtEl = document.createElement('span');
+      txtEl.className = 'chat-text';
+      row.appendChild(tag);
+      row.appendChild(nameEl);
+      row.appendChild(txtEl);
+      E.chatFeed.appendChild(row);
+      chatNodes.push({ row, tag, nameEl, txtEl });
+    }
+  }
+
+  function renderChatPool() {
+    if (!E.chatFeed) return;
+    ensureChatPool();
+    const len = chatItems.length;
+    for (let i = 0; i < CHAT_MAX_NODES; i++) {
+      const slot = chatNodes[i];
+      if (!slot) continue;
+      if (i >= len) {
+        if (!slot.row.classList.contains('hidden')) slot.row.classList.add('hidden');
+        continue;
+      }
+      const item = chatItems[i];
+      const tagText = item.role === 'spec' ? '[观战]' : (item.scope === 'team' ? '[队内]' : '[全员]');
+      const teamCls = item.role === 'spec' ? 'spec' : (item.team === 'CT' ? 'cCT' : (item.team === 'T' ? 'cT' : ''));
+      const rowCls = `chat-msg ${item.role === 'spec' ? 'is-spec' : (item.scope === 'team' ? 'is-team' : 'is-all')}`;
+      if (slot.row.className !== rowCls) slot.row.className = rowCls;
+      if (slot.tag.textContent !== tagText) slot.tag.textContent = tagText;
+      const nameCls = `chat-name ${teamCls}`;
+      if (slot.nameEl.className !== nameCls) slot.nameEl.className = nameCls;
+      const nm = `${item.name || '玩家'}: `;
+      if (slot.nameEl.textContent !== nm) slot.nameEl.textContent = nm;
+      if (slot.txtEl.textContent !== item.text) slot.txtEl.textContent = item.text;
+      const op = chatOpen ? 1 : (item.t <= 1.2 ? clamp(item.t / 1.2, 0, 1) : 1);
+      const opStr = op.toFixed(2);
+      if (slot.row.style.opacity !== opStr) slot.row.style.opacity = opStr;
+    }
+  }
+
+  function syncChatScopeBtn() {
+    if (!E.chatScopeBtn) return;
+    const isTeam = chatScope === 'team';
+    E.chatScopeBtn.textContent = isTeam ? '[队内]' : '[全员]';
+    E.chatScopeBtn.classList.toggle('team', isTeam);
+    E.chatScopeBtn.classList.toggle('all', !isTeam);
+  }
+
+  function sendChatText(raw) {
+    const clean = String(raw || '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 160);
+    if (!clean) return false;
+    if (typeof Lobby !== 'undefined' && typeof Lobby.sendChat === 'function') {
+      Lobby.sendChat(clean, chatScope);
+    } else if (game && game.player) {
+      api.addChat({
+        from: 0,
+        name: game.player.name || '你',
+        role: game.spectating ? 'spec' : 'guest',
+        scope: chatScope,
+        team: game.player.team,
+        text: clean,
+        ts: Date.now(),
+      });
+    }
+    return true;
+  }
+
+  function mapDisplayName(mapId) {
+    if (!mapId) return '';
+    if (typeof LobbyUI !== 'undefined' && LobbyUI.MAP_BY_ID && LobbyUI.MAP_BY_ID[mapId]) {
+      return LobbyUI.MAP_BY_ID[mapId].name;
+    }
+    if (typeof MapGen !== 'undefined' && Array.isArray(MapGen.MAPS)) {
+      const m = MapGen.MAPS.find((x) => x.id === mapId);
+      if (m) return m.name;
+    }
+    return String(mapId);
+  }
+
+  function buildMapVoteHtml(isHost) {
+    if (!mapVoteState || !Array.isArray(mapVoteState.candidates) || !mapVoteState.candidates.length) return '';
+    const counts = mapVoteState.counts || {};
+    const myVote = mapVoteState.myVote || '';
+    const winner = mapVoteState.winner || '';
+    const remSec = mapVoteState.endsAt ? Math.max(0, Math.ceil((mapVoteState.endsAt - Date.now()) / 1000)) : 0;
+    const cards = mapVoteState.candidates.slice(0, 3).map((cid) => {
+      const cnt = Number(counts[cid]) || 0;
+      const isMine = myVote === cid;
+      const isWin = winner && winner === cid;
+      const cls = ['mv-card', isMine ? 'mine' : '', isWin ? 'winner' : ''].filter(Boolean).join(' ');
+      return `<button type="button" class="${cls}" data-vote-map="${esc(cid)}">` +
+        `<span class="mv-name">${esc(mapDisplayName(cid))}</span>` +
+        `<span class="mv-count">${cnt} 票${isWin ? ' · 当选' : (isMine ? ' · 已投' : '')}</span>` +
+        `</button>`;
+    }).join('');
+    const title = winner
+      ? `下一张地图已选定：${esc(mapDisplayName(winner))}`
+      : `下局地图投票${remSec > 0 ? ` (${remSec}s)` : ''}`;
+    const hostBtn = isHost
+      ? `<button type="button" class="mini primary mv-start" data-pm-act="rematch">立即无缝开下一局</button>`
+      : '';
+    return `<div class="mv-wrap"><div class="mv-head"><span class="mv-title">${title}</span>${hostBtn}</div><div class="mv-cards">${cards}</div></div>`;
   }
 
   function buildRadioWheelDom() {
@@ -206,6 +324,7 @@ const HUD = (() => {
         'bottomCenterStack', 'dmgSummary', 'deathinfo', 'spectate',
         'scoreboard', 'buymenu', 'vcursor', 'tags', 'radioWheel', 'postMatchBar',
         'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud', 'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar',
+        'netDiagPill', 'timeoutBanner', 'chatOverlay', 'chatFeed', 'chatBar', 'chatScopeBtn', 'chatInput', 'chatSendBtn',
       ]) E[id] = $(id);
       E.tctx = E.tags.getContext('2d');
       E.rctx = E.radar.getContext('2d');
@@ -276,12 +395,33 @@ const HUD = (() => {
 
       // 赛后交互式结算条与 3D MVP 覆盖层事件委托
       const handlePostAction = (e) => {
+        const voteBtn = e.target && e.target.closest && e.target.closest('[data-vote-map]');
+        if (voteBtn) {
+          const mapId = voteBtn.dataset.voteMap;
+          if (mapId) {
+            if (mapVoteState) mapVoteState.myVote = mapId;
+            if (typeof Lobby !== 'undefined' && typeof Lobby.castMapVote === 'function') {
+              Lobby.castMapVote(mapId);
+            }
+            if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+            postMatchSig = '';
+            mvpSig = '';
+            if (game) {
+              api.updatePostMatch(game);
+              api.updateV5Modules(game);
+            }
+          }
+          return;
+        }
         const act = e.target && e.target.closest && e.target.closest('[data-pm-act]');
         if (!act) return;
         const kind = act.dataset.pmAct;
         Sound.play('ui_click', { vol: 0.45 });
         if (kind === 'rematch') {
-          if (game && typeof game.rematch === 'function') {
+          const votedWinner = mapVoteState && mapVoteState.winner ? mapVoteState.winner : undefined;
+          if (game && game.net && typeof Lobby !== 'undefined' && Lobby.role === 'host' && typeof Lobby.hostRematch === 'function') {
+            Lobby.hostRematch(votedWinner);
+          } else if (game && typeof game.rematch === 'function') {
             game.rematch();
           } else if (game && game.net && typeof Lobby !== 'undefined' && Lobby.role === 'host') {
             Lobby.hostStart();
@@ -298,6 +438,87 @@ const HUD = (() => {
       };
       if (E.postMatchBar) E.postMatchBar.addEventListener('click', handlePostAction);
       if (E.mvpOverlay) E.mvpOverlay.addEventListener('click', handlePostAction);
+
+      // 计分板交互（语音静音 / 申请战术暂停）
+      if (E.scoreboard) {
+        E.scoreboard.addEventListener('click', (e) => {
+          const muteBtn = e.target && e.target.closest && e.target.closest('[data-voice-mute-pid]');
+          if (muteBtn) {
+            const pid = Number(muteBtn.dataset.voiceMutePid);
+            if (pid > 0 && typeof VoiceChat !== 'undefined' && typeof VoiceChat.toggleMutePeer === 'function') {
+              VoiceChat.toggleMutePeer(pid);
+              scoreboardSig = '';
+              if (game) api.scoreboard(true, game);
+            }
+            return;
+          }
+          const actBtn = e.target && e.target.closest && e.target.closest('[data-sb-act]');
+          if (actBtn && actBtn.dataset.sbAct === 'timeout' && game) {
+            if (game.net && typeof Lobby !== 'undefined' && Lobby.role !== 'host' && typeof game.net.send === 'function') {
+              game.net.send({ t: 'timeout_req' });
+            } else if (typeof game.requestTimeout === 'function') {
+              game.requestTimeout(game.player ? game.player.team : 'CT');
+            } else if (game.net && typeof game.net.send === 'function') {
+              game.net.send({ t: 'timeout_req' });
+            }
+            if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          }
+        });
+      }
+
+      // 战术暂停横幅（房主提前结束暂停）
+      if (E.timeoutBanner) {
+        E.timeoutBanner.addEventListener('click', (e) => {
+          const btn = e.target && e.target.closest && e.target.closest('[data-to-act="cancel"]');
+          if (btn && game && typeof game.cancelTimeout === 'function') {
+            game.cancelTimeout();
+            if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          }
+        });
+      }
+
+      // 局内聊天栏交互
+      if (E.chatFeed) ensureChatPool();
+      if (E.chatScopeBtn) {
+        E.chatScopeBtn.addEventListener('click', () => {
+          chatScope = chatScope === 'team' ? 'all' : 'team';
+          syncChatScopeBtn();
+          if (E.chatInput) E.chatInput.focus();
+        });
+      }
+      if (E.chatSendBtn) {
+        E.chatSendBtn.addEventListener('click', () => {
+          if (E.chatInput) sendChatText(E.chatInput.value);
+          api.closeChat(true);
+        });
+      }
+      if (E.chatBar) {
+        E.chatBar.addEventListener('click', (e) => {
+          const chip = e.target && e.target.closest && e.target.closest('[data-chat-quick]');
+          if (chip) {
+            sendChatText(chip.dataset.chatQuick);
+            api.closeChat(true);
+          }
+        });
+      }
+      if (E.chatInput) {
+        E.chatInput.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            sendChatText(E.chatInput.value);
+            api.closeChat(true);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            api.closeChat(true);
+          } else if (e.key === 'Tab') {
+            e.preventDefault();
+            chatScope = chatScope === 'team' ? 'all' : 'team';
+            syncChatScopeBtn();
+          }
+        });
+        E.chatInput.addEventListener('keyup', (e) => e.stopPropagation());
+      }
 
       // Killcam 回放条点击观看/跳过
       if (E.killcamHud) {
@@ -330,10 +551,26 @@ const HUD = (() => {
                 Input.touchActions[action] = !!pressed;
               }
             },
+            onSwitch() {
+              if (typeof Input !== 'undefined') Input.touchSwitch = true;
+            },
+            onPause() {
+              if (typeof Engine !== 'undefined' && typeof Engine.pause === 'function') Engine.pause();
+            },
           });
           if (typeof TouchHud.setVisible === 'function') TouchHud.setVisible(false);
         } catch (_) { /* ignore */ }
       }
+    },
+
+    syncTouchHud() {
+      if (typeof TouchHud === 'undefined' || typeof TouchHud.setVisible !== 'function') return;
+      try {
+        const blocked = !game || !!game.over || buyOpen || radioOpen || chatOpen || postMatchShown ||
+          (typeof Engine !== 'undefined' && (Engine.paused || (Engine.armory && Engine.armory.open)));
+        const isTouch = typeof TouchHud.isTouchDevice === 'function' ? TouchHud.isTouchDevice() : false;
+        TouchHud.setVisible(!blocked && isTouch && !document.pointerLockElement);
+      } catch (_) { /* ignore */ }
     },
 
     bind(g) {
@@ -356,6 +593,10 @@ const HUD = (() => {
       for (const k in cache) delete cache[k];
       crossKey = ''; buySig = ''; spraySig = '';
       parkourSig = ''; iwannaDeathSig = ''; iwannaToastSig = ''; zombieSig = ''; killcamSig = ''; mvpSig = ''; medalSig = ''; testFireSig = ''; knifeBarSig = '';
+      netDiagLastTs = 0; netDiagSig = ''; timeoutSig = ''; scoreboardSig = '';
+      mapVoteState = null;
+      chatItems.length = 0; chatSig = '';
+      renderChatPool();
       if (E.hud) {
         E.hud.classList.remove('mode-range', 'mode-ffa', 'mode-parkour', 'mode-zombie', 'mode-testfire');
       }
@@ -366,23 +607,87 @@ const HUD = (() => {
         'arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'scope', 'adsVignette',
         'deathinfo', 'spectate', 'progress', 'reloadBar', 'nadeThrowPill', 'contextPrompt',
         'spawnProtBadge', 'postMatchBar', 'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
-        'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar',
+        'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar', 'netDiagPill', 'timeoutBanner',
       ]) {
         show(id, false);
       }
       api.closeBuy();
       api.closeRadio(false);
-      if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') {
-        try {
-          const isTouch = typeof TouchHud.isTouchDevice === 'function' ? TouchHud.isTouchDevice() : false;
-          TouchHud.setVisible(isTouch && !document.pointerLockElement);
-        } catch (_) { /* ignore */ }
-      }
+      api.closeChat(false);
+      api.syncTouchHud();
     },
 
     get buyOpen() { return buyOpen; },
     get radioOpen() { return radioOpen; },
     get postMatchHold() { return postMatchHold; },
+    get isChatOpen() { return chatOpen; },
+
+    openChat(scope) {
+      if (buyOpen) api.closeBuy();
+      if (radioOpen) api.closeRadio(false);
+      chatOpen = true;
+      chatScope = scope === 'team' ? 'team' : 'all';
+      syncChatScopeBtn();
+      show('chatBar', true);
+      renderChatPool();
+      if (typeof Input !== 'undefined' && Input.locked && typeof document !== 'undefined' && document.exitPointerLock) {
+        try { document.exitPointerLock(); } catch (_) { /* ignore */ }
+      }
+      if (E.chatInput) {
+        E.chatInput.value = '';
+        setTimeout(() => { if (chatOpen && E.chatInput) E.chatInput.focus(); }, 0);
+      }
+      api.syncTouchHud();
+    },
+    closeChat(relock = true) {
+      const wasOpen = chatOpen;
+      chatOpen = false;
+      show('chatBar', false);
+      if (E.chatInput) {
+        E.chatInput.value = '';
+        try { E.chatInput.blur(); } catch (_) { /* ignore */ }
+      }
+      renderChatPool();
+      api.syncTouchHud();
+      if (wasOpen && relock) recoverLockAfterBuy();
+    },
+    addChat(msg) {
+      if (!msg || typeof msg !== 'object') return;
+      const cleanText = String(msg.text == null ? '' : msg.text).replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 160);
+      if (!cleanText) return;
+      chatItems.push({
+        from: Number(msg.from) || 0,
+        name: String(msg.name || '玩家').slice(0, 24),
+        role: msg.role === 'spec' ? 'spec' : (msg.role === 'host' ? 'host' : 'guest'),
+        scope: msg.scope === 'team' ? 'team' : 'all',
+        team: msg.team === 'CT' || msg.team === 'T' ? msg.team : '',
+        text: cleanText,
+        ts: Number(msg.ts) || Date.now(),
+        t: 11.0,
+      });
+      while (chatItems.length > CHAT_MAX_NODES) chatItems.shift();
+      renderChatPool();
+    },
+    updateMapVote(payload) {
+      if (!payload || !Array.isArray(payload.candidates)) {
+        mapVoteState = null;
+      } else {
+        const prevMine = mapVoteState && mapVoteState.myVote ? mapVoteState.myVote : '';
+        mapVoteState = {
+          candidates: payload.candidates.slice(0, 3),
+          counts: payload.counts && typeof payload.counts === 'object' ? Object.assign({}, payload.counts) : {},
+          winner: payload.winner || '',
+          endsAt: Number(payload.endsAt) || 0,
+          myVote: payload.myVote != null ? String(payload.myVote) : prevMine,
+        };
+      }
+      postMatchSig = '';
+      mvpSig = '';
+      if (game && game.over) {
+        api.updatePostMatch(game);
+        api.updateV5Modules(game);
+      }
+    },
 
     drawCrosshair(extra, hide, offX = 0, offY = 0) {
       const S = Settings.data;
@@ -962,7 +1267,7 @@ const HUD = (() => {
       ctx.textAlign = 'center';
       ctx.font = '500 12px "Inter", "Noto Sans SC", system-ui, sans-serif';
 
-      if (!isFFA) {
+      if (!isFFA && !(g.spectating && g.specXray)) {
         for (const a of g.actors) {
           if (!a.alive || a === view || a.team !== team) continue;
           g.aimPoint(a, 'head', v); v.y += 0.32;
@@ -980,6 +1285,76 @@ const HUD = (() => {
         }
       }
       ctx.globalAlpha = 1;
+
+      // 观战 2D 战术透视 X-Ray（零 WebGL 着色器修改，完全安全防 Bloom/NaN 闪烁）
+      if (g.spectating && g.specXray && Array.isArray(g.actors)) {
+        const camFwdX = _hp1.set(0, 0, -1).applyQuaternion(cam.quaternion);
+        for (const a of g.actors) {
+          if (!a || !a.alive) continue;
+          if (!g.specFreeCam && g.specFirstPerson && a === view) continue;
+          const rx = a.renderPos ? a.renderPos.x : a.pos.x;
+          const ry = a.renderPos ? a.renderPos.y : a.pos.y;
+          const rz = a.renderPos ? a.renderPos.z : a.pos.z;
+          const topY = ry + (a.ducked ? 1.42 : 1.82);
+          _hp2.set(rx - eye.x, ry + 0.9 - eye.y, rz - eye.z);
+          if (_hp2.dot(camFwdX) < 0.35) continue;
+          const dist = _hp2.length();
+          _hv.set(rx, topY, rz).project(cam);
+          _he.set(rx, ry, rz).project(cam);
+          if (_hv.z > 1 || _he.z > 1) continue;
+          const sxTop = (_hv.x * 0.5 + 0.5) * W;
+          const syTop = (-_hv.y * 0.5 + 0.5) * H;
+          const syBot = (-_he.y * 0.5 + 0.5) * H;
+          const boxH = clamp(syBot - syTop, 18, H * 0.85);
+          const boxW = clamp(boxH * 0.48, 12, W * 0.45);
+          const bx = sxTop - boxW * 0.5;
+          const by = syTop;
+          if (bx + boxW < -10 || bx > W + 10 || by + boxH < -10 || by > H + 10) continue;
+
+          const xCol = a.team === 'CT' ? pal.ct : pal.t;
+          const maxHp = Math.max(100, Number(a.maxHp) || 100);
+          const hpFrac = clamp((Number(a.hp) || 0) / maxHp, 0, 1);
+
+          ctx.save();
+          // 半透明外描边与战术四角框
+          ctx.strokeStyle = 'rgba(0,0,0,0.68)';
+          ctx.lineWidth = 3;
+          ctx.strokeRect(bx, by, boxW, boxH);
+          ctx.strokeStyle = xCol;
+          ctx.lineWidth = 1.5;
+          ctx.globalAlpha = clamp(1.15 - dist / 95, 0.55, 0.92);
+          ctx.strokeRect(bx, by, boxW, boxH);
+
+          // 左侧竖向 HP 条
+          const hpX = bx - 5;
+          ctx.fillStyle = 'rgba(0,0,0,0.72)';
+          ctx.fillRect(hpX - 1, by - 1, 4, boxH + 2);
+          ctx.fillStyle = hpFrac > 0.6 ? '#62e39a' : (hpFrac > 0.25 ? '#ffbe4d' : '#ff4d4d');
+          const hpH = boxH * hpFrac;
+          ctx.fillRect(hpX, by + (boxH - hpH), 2, hpH);
+
+          // 顶部名称 + C4 徽章 + 底部武器名
+          const hasC4 = !!(a.inv && a.inv.c4);
+          const nmLbl = (a.name || '') + (hasC4 ? ' [C4]' : '');
+          ctx.font = '600 11px "Inter", "Noto Sans SC", system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = 'rgba(0,0,0,0.82)';
+          ctx.fillText(nmLbl, sxTop + 1, by - 5);
+          ctx.fillStyle = hasC4 ? '#ffd24d' : xCol;
+          ctx.fillText(nmLbl, sxTop, by - 6);
+
+          const wDef = a.weapon && a.weapon.def;
+          if (wDef && dist < 58) {
+            const wLbl = `${wDef.short || wDef.name || ''} · ${Math.ceil(a.hp || 0)}HP`;
+            ctx.font = '500 10px "JetBrains Mono", ui-monospace, monospace';
+            ctx.fillStyle = 'rgba(0,0,0,0.8)';
+            ctx.fillText(wLbl, sxTop + 1, by + boxH + 12);
+            ctx.fillStyle = '#e8e2d6';
+            ctx.fillText(wLbl, sxTop, by + boxH + 11);
+          }
+          ctx.restore();
+        }
+      }
 
       // 3D 战术标点（同队可见，屏幕边缘柔顺贴边 + 尾段 0.8s 淡出）
       if (Array.isArray(g.pings) && g.pings.length) {
@@ -1132,6 +1507,17 @@ const HUD = (() => {
       for (let i = radarDeaths.length - 1; i >= 0; i--) {
         radarDeaths[i].t -= dt;
         if (radarDeaths[i].t <= 0) radarDeaths.splice(i, 1);
+      }
+      if (chatItems.length) {
+        let chatDirty = false;
+        for (let i = chatItems.length - 1; i >= 0; i--) {
+          if (!chatOpen) {
+            chatItems[i].t -= dt;
+            if (chatItems[i].t <= 1.2) chatDirty = true;
+            if (chatItems[i].t <= 0) { chatItems.splice(i, 1); chatDirty = true; }
+          }
+        }
+        if (chatDirty) renderChatPool();
       }
 
       // 血量护甲（颜色分级 + 头盔图标 + 复活保护徽章；按 maxHp 比例缩放以兼容生化母体/剑圣高血量）
@@ -1394,12 +1780,96 @@ const HUD = (() => {
       api.updateCombatSummary(g);
       api.updateRangePanel(g);
       api.updateV5Modules(g);
+      api.updateNetDiagPill(g);
+      api.updateTimeoutBanner(g);
       api.updatePostMatch(g);
 
       // 雷达
       radarT -= dt;
       if (radarT <= 0) { radarT = 1 / 30; api.drawRadar(g, a); }
       api.updateBuy(g);
+    },
+
+    updateNetDiagPill(g) {
+      if (!E.netDiagPill) return;
+      const isOnline = !!(g && g.net);
+      show('netDiagPill', isOnline);
+      if (!isOnline) return;
+      const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (nowPerf - netDiagLastTs < 250) return;
+      netDiagLastTs = nowPerf;
+      let refs = E.netDiagPill._ndRefs;
+      if (!refs) {
+        refs = {};
+        E.netDiagPill.querySelectorAll('[data-r]').forEach((el) => { refs[el.dataset.r] = el; });
+        E.netDiagPill._ndRefs = refs;
+      }
+      const n = g.net;
+      const rttVal = n.rtt != null ? Math.round(n.rtt) : (g.player && g.player.ping != null ? Math.round(g.player.ping) : null);
+      const jitVal = Math.round(Number(n.jitterMs) || 0);
+      const lossVal = Math.max(0, Math.min(100, Number(n.lossPct) || 0));
+      let trKey = 'ws';
+      if (n.transport === 'p2p' || n.transport === 'turn' || n.transport === 'ws') trKey = n.transport;
+      else if (n.host && typeof n.p2pCounts === 'function') {
+        const c = n.p2pCounts();
+        if (c && c.direct > 0) trKey = 'p2p';
+        else if (c && c.turn > 0) trKey = 'turn';
+      }
+      const trLabel = trKey.toUpperCase();
+      const anySpeaking = typeof VoiceChat !== 'undefined' && !!(VoiceChat.isSpeaking || (VoiceChat.speakingPids && VoiceChat.speakingPids.size > 0));
+      const rttCls = rttVal == null ? 'nd-rtt' : (rttVal < 50 ? 'nd-rtt good' : (rttVal < 110 ? 'nd-rtt mid' : 'nd-rtt bad'));
+      const sig = `${rttVal}|${jitVal}|${lossVal.toFixed(1)}|${trKey}|${anySpeaking ? 1 : 0}`;
+      if (sig === netDiagSig) return;
+      netDiagSig = sig;
+      if (refs.rtt) {
+        const rtTxt = rttVal != null ? `${rttVal}ms` : '--ms';
+        if (refs.rtt.textContent !== rtTxt) refs.rtt.textContent = rtTxt;
+        if (refs.rtt.className !== rttCls) refs.rtt.className = rttCls;
+      }
+      if (refs.jit) {
+        const jtTxt = `±${jitVal}`;
+        if (refs.jit.textContent !== jtTxt) refs.jit.textContent = jtTxt;
+      }
+      if (refs.loss) {
+        const lsTxt = `${lossVal.toFixed(lossVal > 0 && lossVal < 10 ? 1 : 0)}%`;
+        if (refs.loss.textContent !== lsTxt) refs.loss.textContent = lsTxt;
+        refs.loss.classList.toggle('bad', lossVal >= 3);
+      }
+      if (refs.tr) {
+        if (refs.tr.textContent !== trLabel) refs.tr.textContent = trLabel;
+        const trCls = `nd-tr ${trKey}`;
+        if (refs.tr.className !== trCls) refs.tr.className = trCls;
+      }
+      if (refs.spk) refs.spk.classList.toggle('speaking', anySpeaking);
+    },
+
+    updateTimeoutBanner(g) {
+      if (!E.timeoutBanner) return;
+      const left = Math.max(0, Number(g && g.timeoutLeft) || 0);
+      const on = left > 0.05;
+      show('timeoutBanner', on);
+      if (!on) { timeoutSig = ''; return; }
+      let refs = E.timeoutBanner._toRefs;
+      if (!refs) {
+        refs = {};
+        E.timeoutBanner.querySelectorAll('[data-r]').forEach((el) => { refs[el.dataset.r] = el; });
+        E.timeoutBanner._toRefs = refs;
+      }
+      const team = g.timeoutTeam === 'CT' || g.timeoutTeam === 'T' ? g.timeoutTeam : '';
+      const isHost = !g.net || (typeof Lobby !== 'undefined' && Lobby.role === 'host');
+      const secs = Math.ceil(left);
+      const sig = `${team}|${secs}|${isHost ? 1 : 0}`;
+      if (sig === timeoutSig) return;
+      timeoutSig = sig;
+      if (refs.title) {
+        const tTxt = team ? `战术暂停 · ${team}` : '战术暂停';
+        if (refs.title.textContent !== tTxt) refs.title.textContent = tTxt;
+      }
+      if (refs.time) {
+        const sTxt = `${secs}s`;
+        if (refs.time.textContent !== sTxt) refs.time.textContent = sTxt;
+      }
+      if (refs.cancel) refs.cancel.classList.toggle('hidden', !isHost);
     },
 
     updateV5Modules(g) {
@@ -1733,11 +2203,15 @@ const HUD = (() => {
       if (mvp) {
         const isNet = !!g.net;
         const canRematch = !isNet || (typeof Lobby !== 'undefined' && Lobby.role === 'host');
-        const sig = `${mvp.name}|${mvp.title}|${mvp.weaponName}|${mvp.skinName}|${mvp.kills}/${mvp.deaths}|${canRematch ? 1 : 0}`;
+        const mvCounts = mapVoteState && mapVoteState.counts ? Object.values(mapVoteState.counts).join(',') : '';
+        const mvRem = mapVoteState && mapVoteState.endsAt ? Math.max(0, Math.ceil((mapVoteState.endsAt - Date.now()) / 1000)) : 0;
+        const sig = `${mvp.name}|${mvp.title}|${mvp.weaponName}|${mvp.skinName}|${mvp.kills}/${mvp.deaths}|${canRematch ? 1 : 0}|${mapVoteState ? mapVoteState.winner : ''}|${mapVoteState ? mapVoteState.myVote : ''}|${mvCounts}|${mvRem}`;
         if (sig !== mvpSig) {
           mvpSig = sig;
           const tCls = mvp.team === 'CT' ? 'cCT' : 'cT';
           const skinTxt = mvp.skinName && mvp.skinId !== 'default' ? ` · ${esc(mvp.skinName)}` : '';
+          const mapVoteHtml = buildMapVoteHtml(canRematch);
+          const rematchLabel = isNet && mapVoteState ? '立即无缝开下一局' : '再来一局';
           setHTML(
             'mvpOverlay',
             `<div class="mvp-cinematic">` +
@@ -1752,8 +2226,9 @@ const HUD = (() => {
             `<span><b>${mvp.headshots || 0}</b> 爆头</span>` +
             `<span><b>${mvp.damage || 0}</b> 输出</span>` +
             `</div>` +
+            `${mapVoteHtml}` +
             `<div class="mvp-actions">` +
-            (canRematch ? '<button type="button" class="primary" data-pm-act="rematch">再来一局</button>' : '') +
+            (canRematch ? `<button type="button" class="primary" data-pm-act="rematch">${rematchLabel}</button>` : '') +
             `<button type="button" data-pm-act="menu">${isNet ? '返回联机大厅' : '返回战术大厅'}</button>` +
             `</div>` +
             `</div>` +
@@ -2162,11 +2637,19 @@ const HUD = (() => {
     hideDeath() { show('deathinfo', false); },
     spectate(text) {
       if (!text) { show('spectate', false); return; }
-      if (game && game.spectating && game.viewTarget && game.viewTarget.alive) {
-        const pov = game.specFirstPerson ? '第一人称' : '第三人称';
-        setText('spectate', `观战：${game.viewTarget.name} [${pov}] · V / 空格切换视角 · 左/右键切视角`);
-        show('spectate', true);
-        return;
+      if (game && game.spectating) {
+        const xrayTxt = game.specXray ? '透视: 开' : '透视: 关';
+        if (game.specFreeCam) {
+          setText('spectate', `自由视角 [${xrayTxt}] · WASD 飞行 · 空格/C 升降 · Shift 加速 · F 返回跟随 · X 透视开关 · Enter 观战聊天`);
+          show('spectate', true);
+          return;
+        }
+        if (game.viewTarget && game.viewTarget.alive) {
+          const pov = game.specFirstPerson ? '第一人称' : '第三人称';
+          setText('spectate', `观战：${game.viewTarget.name} [${pov} · ${xrayTxt}] · 左/右键切换视角 · F 自由漫游 · X 透视开关 · Enter 观战聊天`);
+          show('spectate', true);
+          return;
+        }
       }
       setText('spectate', text);
       show('spectate', true);
@@ -2174,30 +2657,66 @@ const HUD = (() => {
 
     scoreboard(on, g) {
       show('scoreboard', on);
-      if (!on) return;
+      if (!on) { scoreboardSig = ''; return; }
       const md = g.mode, P = g.player;
       const isAR = md.id === 'armsrace';
       const isFFA = md.id === 'ffa';
+      const isNet = !!g.net;
       const ladderLen = (md.ladder && md.ladder.length) || (typeof ARMS_RACE_LADDER !== 'undefined' ? ARMS_RACE_LADDER.length : 12);
+      const voiceApi = typeof VoiceChat !== 'undefined' ? VoiceChat : null;
+      const isRoundMode = md.id === 'comp' || md.id === 'wingman' || md.id === 'retake';
+      const canTimeout = isNet && isRoundMode && !g.over && !g.spectatorOnly && (!g.opts || g.opts.tacticalTimeout !== false);
+      const sbSig = [
+        md.id, md.score ? md.score.CT : 0, md.score ? md.score.T : 0, g.timeoutLeft ? Math.ceil(g.timeoutLeft) : 0,
+        g.actors.map((a) => [
+          a.name, a.team, a.alive ? 1 : 0, a.kills, a.assists, a.deaths, Math.round(a.damageDealt || 0),
+          a.headshots || 0, a.mvp || 0, a.money || 0, a.ping != null ? Math.round(a.ping) : '',
+          a.transport || '', a.lossPct != null ? Math.round(a.lossPct) : '',
+          a.pid && voiceApi && voiceApi.isPeerSpeaking && voiceApi.isPeerSpeaking(a.pid) ? 1 : 0,
+          a.pid && voiceApi && voiceApi.isPeerMuted && voiceApi.isPeerMuted(a.pid) ? 1 : 0,
+        ].join(':')).join(';'),
+      ].join('|');
+      if (sbSig === scoreboardSig) return;
+      scoreboardSig = sbSig;
+
+      const pingCell = (a) => {
+        if (a.isBot) return '<td class="n sb-ping-bot">BOT</td>';
+        if (!isNet) return '<td class="n">本机</td>';
+        const pv = a.ping != null ? Math.round(a.ping) : (a === P && g.net.rtt != null ? Math.round(g.net.rtt) : null);
+        const cls = pv == null ? '' : (pv < 50 ? 'ping-good' : (pv < 110 ? 'ping-mid' : 'ping-bad'));
+        const lossTitle = a.lossPct > 0 ? ` title="丢包 ${Number(a.lossPct).toFixed(1)}%"` : '';
+        const trRaw = String(a.transport || (a === P && g.net.transport ? g.net.transport : 'ws')).toLowerCase();
+        const trCls = trRaw === 'p2p' ? 'p2p' : (trRaw === 'turn' ? 'turn' : 'ws');
+        const trPill = `<span class="sb-tr ${trCls}">${trCls.toUpperCase()}</span>`;
+        const pingTxt = pv != null ? `${pv}ms` : (a === P ? '你' : '--');
+        return `<td class="n sb-net-cell"${lossTitle}>${trPill}<span class="${cls}">${pingTxt}</span></td>`;
+      };
+      const voiceBadge = (a) => {
+        if (!isNet || a.isBot || !a.pid || a === P || !voiceApi) return '';
+        const speaking = !!(voiceApi.isPeerSpeaking && voiceApi.isPeerSpeaking(a.pid));
+        const muted = !!(voiceApi.isPeerMuted && voiceApi.isPeerMuted(a.pid));
+        return `<button type="button" class="sb-voice-btn${speaking ? ' speaking' : ''}${muted ? ' muted' : ''}" data-voice-mute-pid="${Number(a.pid)}" title="${muted ? '取消静音' : '静音此玩家'}">${muted ? '🔇' : (speaking ? '🔊' : '🔈')}</button>`;
+      };
       const row = (a) => {
         const arCol = isAR ? `<td class="n">${Math.min(ladderLen, (a.arLevel || 0) + 1)}/${ladderLen}</td>` : '';
         const dmg = Math.round(a.damageDealt || 0);
         const hs = a.headshots || 0;
         const canSeeGear = !isFFA && a.team === P.team;
-        return `<tr class="${a === P ? 'me' : ''} ${a.alive ? '' : 'dead'}"><td><span class="${isFFA ? '' : 'c' + esc(a.team)}">${esc(a.name)}</span>${a.inv.c4 && canSeeGear ? ' <span class="tag-c4">[C4]</span>' : ''}${a.inv.defuser && canSeeGear ? ' <span class="tag-kit">[钳]</span>' : ''}</td>${arCol}<td class="n">${a.kills}</td><td class="n">${a.assists}</td><td class="n">${a.deaths}</td><td class="n">${dmg}</td><td class="n">${hs}</td><td class="n">${a.mvp > 0 ? a.mvp : '—'}</td><td class="n">${canSeeGear && !md.infiniteMoney ? '$' + a.money : ''}</td><td class="n">${a.isBot ? 'BOT' : a.ping != null ? a.ping + 'ms' : g.net ? (a === P ? '你' : '玩家') : '本机'}</td></tr>`;
+        return `<tr class="${a === P ? 'me' : ''} ${a.alive ? '' : 'dead'}"><td><span class="${isFFA ? '' : 'c' + esc(a.team)}">${esc(a.name)}</span>${voiceBadge(a)}${a.inv.c4 && canSeeGear ? ' <span class="tag-c4">[C4]</span>' : ''}${a.inv.defuser && canSeeGear ? ' <span class="tag-kit">[钳]</span>' : ''}</td>${arCol}<td class="n">${a.kills}</td><td class="n">${a.assists}</td><td class="n">${a.deaths}</td><td class="n">${dmg}</td><td class="n">${hs}</td><td class="n">${a.mvp > 0 ? a.mvp : '—'}</td><td class="n">${canSeeGear && !md.infiniteMoney ? '$' + a.money : ''}</td>${pingCell(a)}</tr>`;
       };
       const mapName = (g.map && g.map.name) || '炽沙小镇';
       const gravTag = (g.opts && g.opts.lowGrav) ? ' · 火星低重力 0.48g' : '';
       const diffLbl = (typeof DIFFS !== 'undefined' && DIFFS[g.opts.diff] && DIFFS[g.opts.diff].label) || g.opts.diff || '';
-      const header = `<div class="sb-meta">${esc(md.title)} · ${esc(mapName)}${gravTag} · 难度：${esc(diffLbl)}</div>`;
+      const timeoutBtn = canTimeout ? ` <button type="button" class="mini sb-timeout-btn" data-sb-act="timeout">申请战术暂停</button>` : '';
+      const header = `<div class="sb-meta"><span>${esc(md.title)} · ${esc(mapName)}${gravTag} · 难度：${esc(diffLbl)}</span>${timeoutBtn}</div>`;
       if (isFFA) {
         const list = g.actors.slice().sort((x, y) => (y.kills - x.kills) || (y.damageDealt - x.damageDealt) || (x.deaths - y.deaths));
-        setHTML('scoreboard', header + `<h3><span>自由混战排行</span><span>目标 ${md.limit || 30} 击杀</span></h3><table><thead><tr><th scope="col">玩家</th><th scope="col" class="n">击杀</th><th scope="col" class="n">助攻</th><th scope="col" class="n">死亡</th><th scope="col" class="n">伤害</th><th scope="col" class="n">爆头</th><th scope="col" class="n">MVP</th><th scope="col" class="n"></th><th scope="col" class="n">延迟</th></tr></thead><tbody>${list.map(row).join('')}</tbody></table>`);
+        setHTML('scoreboard', header + `<h3><span>自由混战排行</span><span>目标 ${md.limit || 30} 击杀</span></h3><table><thead><tr><th scope="col">玩家</th><th scope="col" class="n">击杀</th><th scope="col" class="n">助攻</th><th scope="col" class="n">死亡</th><th scope="col" class="n">伤害</th><th scope="col" class="n">爆头</th><th scope="col" class="n">MVP</th><th scope="col" class="n"></th><th scope="col" class="n sb-col-net">链路/延迟</th></tr></thead><tbody>${list.map(row).join('')}</tbody></table>`);
         return;
       }
       const tbl = (t) => {
         const list = g.actors.filter((x) => x.team === t).sort((x, y) => (isAR ? ((y.arLevel || 0) - (x.arLevel || 0)) || ((y.arProgress || 0) - (x.arProgress || 0)) : 0) || (y.kills - x.kills) || (x.deaths - y.deaths));
-        return `<h3><span class="c${t}">${t === 'CT' ? '反恐精英' : '恐怖分子'}</span><span class="c${t}">${md.score ? md.score[t] : ''}</span></h3><table><thead><tr><th scope="col">玩家</th>${isAR ? '<th scope="col" class="n">阶位</th>' : ''}<th scope="col" class="n">击杀</th><th scope="col" class="n">助攻</th><th scope="col" class="n">死亡</th><th scope="col" class="n">伤害</th><th scope="col" class="n">爆头</th><th scope="col" class="n">MVP</th><th scope="col" class="n">金钱</th><th scope="col" class="n">延迟</th></tr></thead><tbody>${list.map(row).join('')}</tbody></table>`;
+        return `<h3><span class="c${t}">${t === 'CT' ? '反恐精英' : '恐怖分子'}</span><span class="c${t}">${md.score ? md.score[t] : ''}</span></h3><table><thead><tr><th scope="col">玩家</th>${isAR ? '<th scope="col" class="n">阶位</th>' : ''}<th scope="col" class="n">击杀</th><th scope="col" class="n">助攻</th><th scope="col" class="n">死亡</th><th scope="col" class="n">伤害</th><th scope="col" class="n">爆头</th><th scope="col" class="n">MVP</th><th scope="col" class="n">金钱</th><th scope="col" class="n sb-col-net">链路/延迟</th></tr></thead><tbody>${list.map(row).join('')}</tbody></table>`;
       };
       setHTML('scoreboard', header + tbl('CT') + tbl('T'));
     },
@@ -2211,6 +2730,7 @@ const HUD = (() => {
       if (g) game = g;
       show('radioWheel', true);
       updateRadioHighlight();
+      api.syncTouchHud();
     },
     closeRadio(commit, g) {
       if (!radioOpen) return;
@@ -2219,6 +2739,7 @@ const HUD = (() => {
       radioSel = -1;
       radioOffX = 0; radioOffY = 0;
       show('radioWheel', false);
+      api.syncTouchHud();
       if (commit && sel >= 0) triggerRadioCmd(g || game, sel);
     },
     toggleRadio(g) {
@@ -2271,6 +2792,7 @@ const HUD = (() => {
       postMatchShown = true;
       document.body.classList.add('match-over');
       show('postMatchBar', true);
+      api.syncTouchHud();
       api.renderPostMatch(g, remSec);
     },
     hidePostMatch() {
@@ -2279,6 +2801,7 @@ const HUD = (() => {
       postMatchSig = '';
       document.body.classList.remove('match-over');
       show('postMatchBar', false);
+      api.syncTouchHud();
     },
     updatePostMatch(g) {
       if (!g || !g.over) {
@@ -2297,7 +2820,9 @@ const HUD = (() => {
       const isNet = !!g.net;
       const canRematch = !isNet || (typeof Lobby !== 'undefined' && Lobby.role === 'host');
       const remTxt = postMatchHold ? '已暂停自动返回' : (remSec != null ? `${remSec}s 后自动返回` : '');
-      const sig = `${mvp ? mvp.name : ''}|${mvp ? mvp.kills : 0}|${dmgKing ? dmgKing.name : ''}|${remTxt}|${postMatchHold ? 1 : 0}|${canRematch ? 1 : 0}`;
+      const mvCounts = mapVoteState && mapVoteState.counts ? Object.values(mapVoteState.counts).join(',') : '';
+      const mvRem = mapVoteState && mapVoteState.endsAt ? Math.max(0, Math.ceil((mapVoteState.endsAt - Date.now()) / 1000)) : 0;
+      const sig = `${mvp ? mvp.name : ''}|${mvp ? mvp.kills : 0}|${dmgKing ? dmgKing.name : ''}|${remTxt}|${postMatchHold ? 1 : 0}|${canRematch ? 1 : 0}|${mapVoteState ? mapVoteState.winner : ''}|${mapVoteState ? mapVoteState.myVote : ''}|${mvCounts}|${mvRem}`;
       if (sig === postMatchSig) return;
       postMatchSig = sig;
       const mvpCls = mvp && mvp.team ? ('c' + esc(mvp.team)) : '';
@@ -2306,8 +2831,10 @@ const HUD = (() => {
       if (dmgKing && dmgKing !== mvp && (dmgKing.damageDealt || 0) > 0) {
         hl.push(`<span class="pm-chip">输出之王 <b>${esc(dmgKing.name)}</b> ${Math.round(dmgKing.damageDealt)}</span>`);
       }
+      const mapVoteHtml = buildMapVoteHtml(canRematch);
+      const rematchLabel = isNet && mapVoteState ? '立即无缝开下一局' : '再来一局';
       const rematchBtn = canRematch
-        ? `<button type="button" class="primary" data-pm-act="rematch">再来一局</button>`
+        ? `<button type="button" class="primary" data-pm-act="rematch">${rematchLabel}</button>`
         : '';
       const backLabel = isNet ? '返回联机大厅' : '返回主菜单';
       setHTML(
@@ -2320,7 +2847,8 @@ const HUD = (() => {
         `${rematchBtn}` +
         `<button type="button" data-pm-act="menu">${backLabel}</button>` +
         `</div>` +
-        `</div>`
+        `</div>` +
+        `${mapVoteHtml}`
       );
     },
 
@@ -2331,12 +2859,14 @@ const HUD = (() => {
       clearVHover();
       show('buymenu', true); show('vcursor', Input.locked);
       Input.cursorX = innerWidth / 2; Input.cursorY = innerHeight / 2;
+      api.syncTouchHud();
       api.renderBuy(g);
     },
     closeBuy() {
       buyOpen = false; buySig = '';
       clearVHover();
       show('buymenu', false); show('vcursor', false);
+      api.syncTouchHud();
     },
     renderBuy(g) {
       const P = g.player, md = g.mode;

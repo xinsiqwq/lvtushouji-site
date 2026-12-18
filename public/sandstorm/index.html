@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>沙暴行动 · SANDSTORM v5.0</title>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <link rel="stylesheet" href="css/style.css">
@@ -34,6 +34,15 @@
     <div id="money">$800</div>
     <div id="buyhint" class="hidden">按 <b>B</b> 购买</div>
     <div id="netgraph"></div>
+    <div id="netDiagPill" class="hidden" aria-live="off">
+      <span class="nd-dot" data-r="spk"></span>
+      <span class="nd-rtt" data-r="rtt">--ms</span>
+      <span class="nd-sep">·</span>
+      <span class="nd-jit" data-r="jit">±0</span>
+      <span class="nd-sep">·</span>
+      <span class="nd-loss" data-r="loss">0%</span>
+      <span class="nd-tr ws" data-r="tr">WS</span>
+    </div>
   </div>
 
   <!-- 顶部比分与计时 -->
@@ -41,6 +50,12 @@
     <div class="side ct"><div class="alive" id="aliveCT"></div><div class="score" id="scoreCT">0</div></div>
     <div id="timerBox"><div id="timer">1:55</div><div id="bombIcon" class="hidden">C4</div></div>
     <div class="side t"><div class="score" id="scoreT">0</div><div class="alive" id="aliveT"></div></div>
+  </div>
+  <div id="timeoutBanner" class="hidden" role="status" aria-live="polite">
+    <span class="to-dot"></span>
+    <strong data-r="title">战术暂停</strong>
+    <span class="to-time" data-r="time">30s</span>
+    <button type="button" class="mini hidden" data-r="cancel" data-to-act="cancel">结束暂停</button>
   </div>
   <div id="arBar" class="hidden"></div>
 
@@ -97,6 +112,25 @@
     <div id="dmgSummary" class="hidden"></div>
     <div id="deathinfo" class="hidden"></div>
     <div id="spectate" class="hidden"></div>
+  </div>
+
+  <!-- 局内战术聊天浮层 -->
+  <div id="chatOverlay">
+    <div id="chatFeed" aria-live="polite"></div>
+    <div id="chatBar" class="hidden" role="region" aria-label="局内聊天">
+      <div class="chat-quick" role="group" aria-label="快捷短语">
+        <button type="button" class="chat-chip" data-chat-quick="GG">GG</button>
+        <button type="button" class="chat-chip" data-chat-quick="等一下">等一下</button>
+        <button type="button" class="chat-chip" data-chat-quick="换图">换图</button>
+        <button type="button" class="chat-chip" data-chat-quick="发把枪">发把枪</button>
+      </div>
+      <div class="chat-input-row">
+        <button type="button" id="chatScopeBtn" class="chat-scope all" title="切换全员/队内聊天">[全员]</button>
+        <label for="chatInput" class="visually-hidden">聊天消息</label>
+        <input id="chatInput" type="text" maxlength="160" spellcheck="false" autocomplete="off" placeholder="回车发送 · Esc 取消…">
+        <button type="button" id="chatSendBtn" class="mini primary">发送</button>
+      </div>
+    </div>
   </div>
 
   <!-- 赛后 3D MVP 特写覆盖层 -->
@@ -216,8 +250,12 @@
             <h2>公开活跃房间</h2>
             <small>WebRTC P2P 直连 + DO 信令 · 每 10 秒自动刷新 · 一键加入或观战</small>
           </div>
-          <button type="button" id="btnCloudRefresh" class="mini">刷新列表</button>
+          <div class="cloud-head-actions">
+            <button type="button" id="btnCloudQuickPlay" class="mini primary">快速匹配</button>
+            <button type="button" id="btnCloudRefresh" class="mini">刷新列表</button>
+          </div>
         </div>
+        <div id="cloudFriendsActive" class="friends-active-strip hidden" aria-label="好友在线战局"></div>
         <div id="cloudRoomList" class="cloud-room-list"></div>
       </div>
 
@@ -227,6 +265,8 @@
           <div class="cloud-direct-row">
             <label for="cloudDirectCode" class="visually-hidden">6 位房间码</label>
             <input id="cloudDirectCode" maxlength="6" spellcheck="false" autocomplete="off" placeholder="输入 6 位码">
+            <label for="cloudJoinPass" class="visually-hidden">房间密码（可选）</label>
+            <input id="cloudJoinPass" type="password" maxlength="16" autocomplete="off" placeholder="密码(可选)" class="pass-input">
             <button type="button" id="btnCloudDirectJoin" class="primary">加入</button>
             <button type="button" id="btnCloudDirectSpec">观战</button>
           </div>
@@ -237,6 +277,10 @@
             <h3>创建云端房间</h3>
             <label class="lbchk" for="cloudPublicChk"><input type="checkbox" id="cloudPublicChk" checked><span>公开至列表</span></label>
             <label class="lbchk" for="cloudCoopChk"><input type="checkbox" id="cloudCoopChk"><span>好友协作(非排位)</span></label>
+          </div>
+          <div class="cc-sec cc-pass-row">
+            <label class="cc-lbl" for="cloudRoomPass">房间密码（可选，4–16 位）</label>
+            <input id="cloudRoomPass" type="password" maxlength="16" autocomplete="new-password" placeholder="留空表示无密码" class="pass-input wide">
           </div>
           <div class="cc-sec">
             <span class="cc-lbl">自定义房间预设（最多 12 套）</span>
@@ -260,7 +304,7 @@
             <div class="cc-pills" id="cloudCreateMuts"></div>
           </div>
           <div class="cc-sec">
-            <span class="cc-lbl">中继节点</span>
+            <span class="cc-lbl">中继节点 <span id="cloudRegionPing" class="region-ping">--ms</span></span>
             <div class="cc-pills" id="cloudCreateRegion">
               <button type="button" class="cc-pill on" data-creg="apac">亚太 APAC</button>
               <button type="button" class="cc-pill" data-creg="apac-ne">东北亚 日韩</button>
@@ -303,7 +347,7 @@
           <label class="lbchk" for="lbPublic"><input type="checkbox" id="lbPublic" checked><span>公开房间（在大厅列表展示）</span></label>
         </div>
         <div class="lbregion-row">
-          <span class="lbregion-label">中继节点</span>
+          <span class="lbregion-label">中继节点 <span id="lbRegionPing" class="region-ping">--ms</span></span>
           <div class="seg" id="lbRegion">
             <b data-r="apac" class="on" tabindex="0" role="button" aria-pressed="true">亚太 APAC</b>
             <b data-r="apac-ne" tabindex="0" role="button" aria-pressed="false">东北亚 日韩</b>
@@ -311,19 +355,27 @@
             <b data-r="wnam" tabindex="0" role="button" aria-pressed="false">美西</b>
           </div>
         </div>
+        <div class="lbregion-row">
+          <label class="lbregion-label" for="lbRoomPass">建房密码</label>
+          <input id="lbRoomPass" type="password" maxlength="16" autocomplete="new-password" placeholder="可选 4–16 位，留空无密码" class="pass-input wide">
+        </div>
         <div class="lbregion-row" id="lbPresetRow">
           <label class="lbregion-label" for="lbPresetSelect">房间预设</label>
           <select id="lbPresetSelect"><option value="">标准配置（计入天梯）</option></select>
         </div>
         <div class="row-actions left tight">
           <button type="button" id="lbHost" class="primary">创建云端房间</button>
+          <button type="button" id="lbQuickPlay" class="mini">快速匹配</button>
           <div class="lbjoinbox">
             <label for="lbCode" class="visually-hidden">6 位房间码</label>
             <input id="lbCode" maxlength="6" spellcheck="false" autocomplete="off" placeholder="6 位房间码">
+            <label for="lbJoinPass" class="visually-hidden">房间密码（可选）</label>
+            <input id="lbJoinPass" type="password" maxlength="16" autocomplete="off" placeholder="密码(可选)" class="pass-input">
             <button type="button" id="lbJoin">加入房间</button>
           </div>
         </div>
       </div>
+      <div id="lbFriendsActive" class="friends-active-strip hidden" aria-label="好友在线战局"></div>
       <div class="lbpub">
         <div class="lbpub-head">
           <span>公开活跃房间 <small class="lbpub-auto">每 10 秒自动刷新</small></span>
@@ -342,6 +394,8 @@
           <strong id="lbRoomCode" class="lbcode-val">------</strong>
         </div>
         <div class="lbcodebar-actions">
+          <span id="lbCountdown" class="lb-countdown hidden" aria-live="polite"></span>
+          <label class="lbchk hidden" id="lbLockWrap" for="lbLockRoom"><input type="checkbox" id="lbLockRoom"><span>锁定房间</span></label>
           <button type="button" id="lbCopyCode" class="mini">复制房号</button>
           <button type="button" id="lbCopyLink" class="mini">复制邀请直链</button>
         </div>
@@ -351,11 +405,29 @@
         <select id="lbInviteFriend"><option value="">选择好友发送邀请…</option></select>
         <button type="button" id="lbInviteBtn" class="mini primary">发送游戏邀请</button>
       </div>
+      <div id="lbVoiceBar" class="lb-voice-bar" role="region" aria-label="语音通话控制">
+        <button type="button" id="lbVoiceToggle" class="mini" aria-pressed="false">开启麦克风</button>
+        <button type="button" id="lbVoiceMode" class="mini">按键说话 (V)</button>
+        <button type="button" id="lbVoiceScope" class="mini">队内语音</button>
+        <span id="lbVoiceStatus" class="lb-voice-status">语音已关闭（默认静音）</span>
+      </div>
       <div class="lbrole" id="lbRole"></div>
       <div class="lbteams" id="lbPlayers"></div>
       <div class="opts" id="lbOpts"></div>
+      <div id="lbChatWrap" class="lb-chat-wrap" role="region" aria-label="房间聊天">
+        <div id="lbChatList" class="lb-chat-list" aria-live="polite"></div>
+        <div class="lb-chat-row">
+          <button type="button" id="lbChatScope" class="chat-scope all mini" title="切换全员/队内聊天">[全员]</button>
+          <label for="lbChatInput" class="visually-hidden">房间聊天输入</label>
+          <input id="lbChatInput" type="text" maxlength="160" spellcheck="false" autocomplete="off" placeholder="在房间内发送消息…">
+          <button type="button" id="lbChatSend" class="mini primary">发送</button>
+        </div>
+      </div>
       <div class="row-actions left">
         <button type="button" id="lbStart" class="primary">开始对局</button>
+        <button type="button" id="lbReady" class="mini">准备</button>
+        <button type="button" id="lbAutoBalance" class="mini hidden">自动平衡队伍</button>
+        <button type="button" id="lbSwitchRole" class="mini">切观战</button>
         <button type="button" id="lbJoinGame" class="primary hidden">加入进行中的对局</button>
         <button type="button" id="lbLeave">离开房间</button>
       </div>

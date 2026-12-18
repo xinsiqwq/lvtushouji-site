@@ -10,6 +10,7 @@ import {
 import type { SandstormPerfDiagApi } from '../../../shared/v70-contracts';
 import type { SandstormProfile } from '../../../shared/types';
 import { useAuth } from '../../lib/auth-context';
+import { logClientEvent } from '../../lib/logger';
 import { useRouter } from '../../lib/router';
 import { WeeklyChallengeCard, takeArenaLaunch, type ArenaLaunch } from '../arcade/WeeklyChallengeCard';
 import { FriendRoomPresetsPanel } from '../arcade/FriendRoomPresetsPanel';
@@ -18,12 +19,16 @@ type SandstormMessage =
   | { type: 'sandstorm:navigate'; to?: unknown }
   | { type: 'sandstorm:exitToArcade' }
   | { type: 'sandstorm:room'; code?: unknown }
+  | { type: 'sandstorm:ready' }
+  | { type: 'sandstorm:join'; code?: unknown; role?: unknown }
   | { type: 'sandstorm:fullscreen'; active?: unknown; kbLock?: unknown; keys?: unknown }
   | { type: 'sandstorm:kblock'; lock?: unknown; enabled?: unknown; keys?: unknown }
   | { type: 'sandstorm:match-state'; active?: unknown }
   | { type: 'sandstorm:require-auth'; reason?: unknown }
   | { type: 'sandstorm:request-auth-state' }
   | { type: 'sandstorm:profile-updated'; profile?: unknown };
+
+const ARENA_IFRAME_LOAD_TIMEOUT_MS = 22_000;
 
 type KeyboardLockNavigator = Navigator & {
   keyboard?: {
@@ -170,10 +175,13 @@ export default function ArenaPage() {
   const { user, isAdmin, loading, csrfToken, sandstormProfile, openAuthDialog, setSandstormProfile } =
     useAuth();
 
-  // Freeze initial iframe URL so sandstorm:room history.replaceState updates never reload WebGL
+  // Freeze initial iframe URL so sandstorm:room URL sync never reloads WebGL;
+  // increment reloadNonce only when the user explicitly clicks Retry after a load timeout/error.
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeSrc] = useState<string>(() => buildSandstormSrc(search));
   const containerRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const searchRef = useRef<string>(search);
   const lastSyncedRoomRef = useRef<string>(extractRoomCodeFromSearch(search));
   const kbLockWantedRef = useRef<boolean>(false);
   const kbLockedRef = useRef<boolean>(false);
@@ -181,10 +189,46 @@ export default function ArenaPage() {
   const matchActiveRef = useRef<boolean>(false);
   const [matchActive, setMatchActive] = useState(false);
   const [menuReady, setMenuReady] = useState(false);
+  const [iframeLoadError, setIframeLoadError] = useState('');
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [launchError, setLaunchError] = useState('');
   const optionsRef = useRef<HTMLDialogElement>(null);
   const readyWatch = useRef<MutationObserver | null>(null);
+  const loadTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    searchRef.current = search;
+  }, [search]);
+
+  const clearLoadTimeout = useCallback(() => {
+    if (loadTimeoutRef.current !== null) {
+      clearTimeout(loadTimeoutRef.current);
+      loadTimeoutRef.current = null;
+    }
+  }, []);
+
+  const markMenuReady = useCallback(() => {
+    clearLoadTimeout();
+    readyWatch.current?.disconnect();
+    setIframeLoadError('');
+    setMenuReady(true);
+  }, [clearLoadTimeout]);
+
+  useEffect(() => {
+    clearLoadTimeout();
+    setIframeLoadError('');
+    setMenuReady(false);
+    loadTimeoutRef.current = setTimeout(() => {
+      loadTimeoutRef.current = null;
+      setIframeLoadError('沙暴行动 3D 引擎加载超时（可能是脚本受阻、弱网或浏览器 WebGL 不可用），请点击重试。');
+      logClientEvent('error', 'arena', 'Sandstorm iframe 引擎加载超时', {
+        meta: { iframeSrc, reloadNonce },
+      });
+    }, ARENA_IFRAME_LOAD_TIMEOUT_MS);
+    return () => {
+      clearLoadTimeout();
+    };
+  }, [clearLoadTimeout, iframeSrc, reloadNonce]);
 
   const [diagnostics, setDiagnostics] = useState(false);
   const [adaptive, setAdaptive] = useState(false);
@@ -266,18 +310,38 @@ export default function ArenaPage() {
     broadcastFullscreenState();
     // Lobby.init() installs the launch handlers after the asynchronous WebGL warmup.
     readyWatch.current?.disconnect();
-    const loader = iframeRef.current?.contentDocument?.getElementById('loading');
-    setMenuReady(false);
-    if (!loader) return;
+    let loader: HTMLElement | null = null;
+    try {
+      loader = iframeRef.current?.contentDocument?.getElementById('loading') ?? null;
+    } catch {
+      loader = null;
+    }
+    if (!loader) {
+      // Cross-origin or unexpected HTML error page inside iframe — fail fast instead of hanging silently
+      logClientEvent('warn', 'arena', 'Sandstorm iframe 未找到 #loading 节点，可能返回了异常页', {
+        meta: { iframeSrc },
+      });
+      return;
+    }
     const check = () => {
-      if (!loader.classList.contains('hidden')) return;
-      readyWatch.current?.disconnect();
-      setMenuReady(true);
+      if (!loader || !loader.classList.contains('hidden')) return;
+      markMenuReady();
+      // Re-push auth state once engine boot completes so Lobby/SandstormAccount never misses initial login state
+      pushAuthStateToIframeRef.current();
+      logClientEvent('info', 'arena', 'Sandstorm 3D 引擎就绪', {
+        meta: { hasRoomParam: Boolean(lastSyncedRoomRef.current) },
+      });
     };
     readyWatch.current = new MutationObserver(check);
     readyWatch.current.observe(loader, { attributes: true, attributeFilter: ['class'] });
     check();
-  }, [broadcastFullscreenState]);
+  }, [broadcastFullscreenState, iframeSrc, markMenuReady]);
+
+  const handleRetryIframe = useCallback(() => {
+    setIframeLoadError('');
+    setMenuReady(false);
+    setReloadNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     pushAuthStateToIframe();
@@ -416,12 +480,33 @@ export default function ArenaPage() {
       }
     };
 
-    const handleTopSideButton = (event: MouseEvent) => {
+    const isEditableOrDialogTarget = (target: EventTarget | null): boolean => {
+      const el = target instanceof HTMLElement ? target : null;
+      if (!el) return false;
+      return Boolean(
+        el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.isContentEditable ||
+          el.closest('dialog[open]'),
+      );
+    };
+
+    const handleTopMouseGestureGuard = (event: MouseEvent | PointerEvent) => {
       if (!matchActiveRef.current) return;
       if (event.button === 3 || event.button === 4) {
         event.preventDefault();
         event.stopPropagation();
+        return;
       }
+      if ((event.button === 2 || (event.buttons & 2) !== 0) && !isEditableOrDialogTarget(event.target)) {
+        event.preventDefault();
+      }
+    };
+
+    const handleTopContextOrDragGuard = (event: Event) => {
+      if (!matchActiveRef.current) return;
+      if (isEditableOrDialogTarget(event.target)) return;
+      event.preventDefault();
     };
 
     const handleMessage = (event: MessageEvent<unknown>) => {
@@ -430,6 +515,12 @@ export default function ArenaPage() {
       if (!event.data || typeof event.data !== 'object') return;
 
       const payload = event.data as SandstormMessage;
+
+      if (payload.type === 'sandstorm:ready') {
+        markMenuReady();
+        pushAuthStateToIframeRef.current();
+        return;
+      }
 
       if (payload.type === 'sandstorm:request-auth-state') {
         pushAuthStateToIframeRef.current();
@@ -442,9 +533,22 @@ export default function ArenaPage() {
           typeof payload.reason === 'string' && payload.reason.trim()
             ? payload.reason.trim()
             : '登录账号即可同步云端档案、皮肤库存并开启 6 位房间码联机';
+        logClientEvent('info', 'arena', 'Sandstorm 联机触发登录弹窗', {
+          meta: { hasRoom: Boolean(lastSyncedRoomRef.current) },
+        });
         // Release container fullscreen so host-level <AuthDialog> top-layer is always visible
         void releaseAllLocksAndFullscreen().finally(() => {
-          openAuthDialog({ tab: 'login', reason });
+          openAuthDialog({
+            tab: 'login',
+            reason,
+            onSuccess: () => {
+              // Immediately re-focus iframe and push fresh auth state after dialog closes
+              window.setTimeout(() => {
+                pushAuthStateToIframeRef.current();
+                iframeRef.current?.focus();
+              }, 0);
+            },
+          });
         });
         return;
       }
@@ -536,18 +640,31 @@ export default function ArenaPage() {
         return;
       }
 
-      if (payload.type === 'sandstorm:room') {
+      if (payload.type === 'sandstorm:room' || payload.type === 'sandstorm:join') {
         const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
         const normalized = code.length === 6 ? code : '';
         lastSyncedRoomRef.current = normalized;
-        const nextUrl =
-          normalized.length === 6
-            ? `/arcade/arena?room=${encodeURIComponent(normalized)}`
-            : '/arcade/arena';
+        // Preserve existing query params (mode/map/role/mutator/etc.) and go through RouterContext
+        // so `useRouter().search` stays in sync without reloading the WebGL iframe.
+        const params = new URLSearchParams(searchRef.current);
+        if (normalized.length === 6) {
+          params.set('room', normalized);
+          if (payload.type === 'sandstorm:join' && payload.role === 'spec') {
+            params.set('role', 'spec');
+          }
+        } else {
+          params.delete('room');
+          params.delete('role');
+        }
+        const qs = params.toString();
+        const nextUrl = qs ? `/arcade/arena?${qs}` : '/arcade/arena';
         const currentUrl = `${window.location.pathname}${window.location.search}`;
         if (nextUrl !== currentUrl) {
-          window.history.replaceState(null, '', nextUrl);
+          navigate(nextUrl, { replace: true });
         }
+        logClientEvent('info', 'arena', normalized ? '同步联机房间状态' : '已退出联机房间', {
+          meta: { inRoom: Boolean(normalized) },
+        });
       }
     };
 
@@ -557,8 +674,11 @@ export default function ArenaPage() {
     window.addEventListener('beforeunload', handleBeforeUnload);
     window.addEventListener('popstate', handlePopState);
     window.addEventListener('keydown', handleTopKeyDown, true);
-    window.addEventListener('mousedown', handleTopSideButton, true);
-    window.addEventListener('auxclick', handleTopSideButton, true);
+    window.addEventListener('pointerdown', handleTopMouseGestureGuard, true);
+    window.addEventListener('mousedown', handleTopMouseGestureGuard, true);
+    window.addEventListener('auxclick', handleTopMouseGestureGuard, true);
+    window.addEventListener('contextmenu', handleTopContextOrDragGuard, true);
+    window.addEventListener('dragstart', handleTopContextOrDragGuard, true);
     return () => {
       document.documentElement.style.overscrollBehavior = prevHtmlOverscroll;
       document.body.style.overscrollBehavior = prevBodyOverscroll;
@@ -568,10 +688,13 @@ export default function ArenaPage() {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('keydown', handleTopKeyDown, true);
-      window.removeEventListener('mousedown', handleTopSideButton, true);
-      window.removeEventListener('auxclick', handleTopSideButton, true);
+      window.removeEventListener('pointerdown', handleTopMouseGestureGuard, true);
+      window.removeEventListener('mousedown', handleTopMouseGestureGuard, true);
+      window.removeEventListener('auxclick', handleTopMouseGestureGuard, true);
+      window.removeEventListener('contextmenu', handleTopContextOrDragGuard, true);
+      window.removeEventListener('dragstart', handleTopContextOrDragGuard, true);
     };
-  }, [broadcastFullscreenState, navigate, openAuthDialog, setSandstormProfile]);
+  }, [broadcastFullscreenState, markMenuReady, navigate, openAuthDialog, setSandstormProfile]);
 
   useEffect(() => {
     return () => {
@@ -608,6 +731,8 @@ export default function ArenaPage() {
   useEffect(() => {
     const nextCode = extractRoomCodeFromSearch(search);
     if (nextCode === lastSyncedRoomRef.current) return;
+    // Wait until iframe engine is ready before posting sync-room, otherwise early postMessage is dropped
+    if (!menuReady) return;
     lastSyncedRoomRef.current = nextCode;
     const nextRole =
       (new URLSearchParams(search).get('role') || '').trim().toLowerCase() === 'spec'
@@ -621,7 +746,12 @@ export default function ArenaPage() {
       },
       window.location.origin,
     );
-  }, [search]);
+  }, [menuReady, search]);
+
+  const effectiveIframeSrc =
+    reloadNonce > 0
+      ? `${iframeSrc}${iframeSrc.includes('?') ? '&' : '?'}r=${reloadNonce}`
+      : iframeSrc;
 
   return (
     <div
@@ -630,6 +760,30 @@ export default function ArenaPage() {
       className="relative h-dvh w-screen overflow-hidden bg-[#0b0c0e]"
     >
       <h1 className="sr-only">沙暴行动 · SANDSTORM v5.0 3D 战术射击</h1>
+      {iframeLoadError && !menuReady && (
+        <div
+          role="alert"
+          className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-4 bg-[#0b0c0e]/95 px-6 text-center text-white"
+        >
+          <p className="m-0 max-w-md text-sm leading-relaxed text-white/85">{iframeLoadError}</p>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={handleRetryIframe}
+              className="rounded-full bg-white px-5 py-2 text-xs font-medium text-black hover:opacity-90"
+            >
+              重新加载战场
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/arcade')}
+              className="rounded-full border border-white/25 bg-white/10 px-5 py-2 text-xs text-white hover:bg-white/20"
+            >
+              返回游乐场
+            </button>
+          </div>
+        </div>
+      )}
       {!matchActive && (
         <button type="button" disabled={!menuReady} aria-haspopup="dialog"
           onClick={() => { setShowShortcuts(true); optionsRef.current?.showModal(); }}
@@ -656,11 +810,19 @@ export default function ArenaPage() {
         </div>}
       </dialog>
       <iframe
+        key={reloadNonce}
         ref={iframeRef}
-        src={iframeSrc}
+        src={effectiveIframeSrc}
         onLoad={handleIframeLoad}
+        onError={() => {
+          clearLoadTimeout();
+          setIframeLoadError('沙暴行动战场页面加载失败，请检查网络后点击重试。');
+          logClientEvent('error', 'arena', 'Sandstorm iframe 触发 onError', {
+            meta: { iframeSrc },
+          });
+        }}
         title="沙暴行动 · SANDSTORM v5.0 3D 战术射击"
-        allow="fullscreen; autoplay; clipboard-write"
+        allow="fullscreen; autoplay; clipboard-write; pointer-lock; microphone"
         className="block h-full w-full border-0"
       />
     </div>

@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
 import type { ClipboardClaimResponse, ClipboardCreateResponse } from '../../shared/types';
 import { object } from '../../shared/validators';
+import { writeAppLog } from '../lib/app-logger';
 import {
   countRateLimit,
   readBoundedJson,
@@ -11,6 +12,19 @@ import {
 import type { AppBindings, AppVariables } from '../types';
 
 export const clipboardRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
 
 type ClipboardDropRow = {
   code: string;
@@ -277,6 +291,157 @@ async function handleClipboardHead(
   });
 }
 
+async function consumeClipboardRow(
+  c: Context<{ Bindings: AppBindings; Variables: AppVariables }>,
+  row: ClipboardDropRow,
+  nowIso: string,
+  viaPostClaim: boolean,
+) {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const code = row.code;
+
+  const updated = await costEnv.DB.prepare(
+    `UPDATE clipboard_drops
+     SET views = views + 1
+     WHERE code = ? AND expires_at > ? AND views < max_views
+     RETURNING views`,
+  )
+    .bind(code, nowIso)
+    .first<{ views: number }>();
+
+  if (!updated) {
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: '闪传口令不存在或已失效' }, 404);
+  }
+
+  const newViews = Number(updated.views);
+  const maxViews = Number(row.max_views);
+  const burnAfterRead = Number(row.burn_after_read) === 1;
+  const burned = burnAfterRead || newViews >= maxViews;
+  const remainingViews = burned ? 0 : Math.max(0, maxViews - newViews);
+  const sizeBytes = encoder.encode(row.content).byteLength;
+
+  if (burned) {
+    await costEnv.DB.prepare('DELETE FROM clipboard_drops WHERE code=?').bind(code).run();
+  }
+
+  if (viaPostClaim || burnAfterRead || burned) {
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'info',
+        source: 'server',
+        category: 'clipboard',
+        message: burned
+          ? 'Clipboard drop claimed and burned'
+          : 'Clipboard drop claimed via explicit POST',
+        path: c.req.path,
+        method: c.req.method,
+        status: 200,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: {
+          codePrefix: code.slice(0, 2),
+          kind: burnAfterRead ? 'burn_after_read' : 'standard',
+          burned,
+          views: newViews,
+          maxViews,
+          remainingViews,
+          sizeBytes,
+          viaPostClaim,
+        },
+      },
+      getWaitUntilSafe(c),
+    );
+  }
+
+  const item: ClipboardClaimResponse & {
+    views: number;
+    maxViews: number;
+    sizeBytes: number;
+    requiresClaim: false;
+  } = {
+    code: row.code,
+    content: row.content,
+    burnAfterRead,
+    views: newViews,
+    maxViews,
+    remainingViews,
+    sizeBytes,
+    expiresAt: row.expires_at,
+    createdAt: row.created_at,
+    burned,
+    requiresClaim: false,
+  };
+  c.header('Cache-Control', 'no-store');
+  return c.json({ ...item, item, requiresClaim: false }, 200);
+}
+
+async function handleClipboardRead(
+  c: Context<{ Bindings: AppBindings; Variables: AppVariables }>,
+) {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `clipboard:claim:visitor:${ctx.visitorId}`, 15 * 60_000, 40),
+    countRateLimit(costEnv, `clipboard:claim:ip:${ctx.address}`, 15 * 60_000, 60),
+  ]);
+  if (limits.some(Boolean)) {
+    throw new ApiError('提取尝试过于频繁，请稍后再试', 429);
+  }
+
+  const code = normalizeCodeParam(c.req.param('code'));
+  const row = await costEnv.DB.prepare('SELECT * FROM clipboard_drops WHERE code=?')
+    .bind(code)
+    .first<ClipboardDropRow>();
+
+  if (!row) {
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: '闪传口令不存在或已失效' }, 404);
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const views = Number(row.views);
+  const maxViews = Number(row.max_views);
+  if (Date.parse(row.expires_at) <= nowMs || row.expires_at <= nowIso) {
+    await costEnv.DB.prepare('DELETE FROM clipboard_drops WHERE code=?').bind(code).run();
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: '闪传口令不存在或已失效' }, 404);
+  }
+  if (views >= maxViews) {
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: '闪传口令不存在或已失效' }, 404);
+  }
+
+  // P1-23: Burn-after-read drops MUST NEVER increment views or self-destruct on GET.
+  // Return read-only metadata with requiresClaim: true so only explicit CSRF-protected POST /:code/claim consumes it.
+  if (Number(row.burn_after_read) === 1) {
+    const remainingViews = Math.max(0, maxViews - views);
+    const sizeBytes = encoder.encode(row.content).byteLength;
+    const itemMeta = {
+      code: row.code,
+      content: null,
+      burnAfterRead: true,
+      views,
+      maxViews,
+      remainingViews,
+      sizeBytes,
+      expiresAt: row.expires_at,
+      createdAt: row.created_at,
+      burned: false,
+      requiresClaim: true as const,
+    };
+    c.header('Cache-Control', 'no-store');
+    return c.json({ ...itemMeta, item: itemMeta, requiresClaim: true as const }, 200);
+  }
+
+  // Non-burn-after-read drops preserve backwards-compatible GET extraction
+  return consumeClipboardRow(c, row, nowIso, false);
+}
+
 async function handleClipboardClaim(
   c: Context<{ Bindings: AppBindings; Variables: AppVariables }>,
 ) {
@@ -297,6 +462,7 @@ async function handleClipboardClaim(
     .first<ClipboardDropRow>();
 
   if (!row) {
+    c.header('Cache-Control', 'no-store');
     return c.json({ error: '闪传口令不存在或已失效' }, 404);
   }
 
@@ -304,50 +470,19 @@ async function handleClipboardClaim(
   const nowIso = new Date(nowMs).toISOString();
   if (Date.parse(row.expires_at) <= nowMs || row.expires_at <= nowIso) {
     await costEnv.DB.prepare('DELETE FROM clipboard_drops WHERE code=?').bind(code).run();
+    c.header('Cache-Control', 'no-store');
     return c.json({ error: '闪传口令不存在或已失效' }, 404);
   }
 
-  const updated = await costEnv.DB.prepare(
-    `UPDATE clipboard_drops
-     SET views = views + 1
-     WHERE code = ? AND expires_at > ? AND views < max_views
-     RETURNING views`,
-  )
-    .bind(code, nowIso)
-    .first<{ views: number }>();
-
-  if (!updated) {
-    return c.json({ error: '闪传口令不存在或已失效' }, 404);
-  }
-
-  const newViews = Number(updated.views);
-  const maxViews = Number(row.max_views);
-  const burnAfterRead = Number(row.burn_after_read) === 1;
-  const burned = burnAfterRead || newViews >= maxViews;
-  const remainingViews = burned ? 0 : Math.max(0, maxViews - newViews);
-
-  if (burned) {
-    await costEnv.DB.prepare('DELETE FROM clipboard_drops WHERE code=?').bind(code).run();
-  }
-
-  const response: ClipboardClaimResponse = {
-    code: row.code,
-    content: row.content,
-    burnAfterRead,
-    remainingViews,
-    expiresAt: row.expires_at,
-    createdAt: row.created_at,
-    burned,
-  };
-  return c.json(response, 200);
+  return consumeClipboardRow(c, row, nowIso, true);
 }
 
-// B05: Confirmed explicit POST claim used by the web client
+// B05 / P1-23: Confirmed explicit POST claim (protected by global Origin + CSRF middleware)
 clipboardRoutes.post('/:code/claim', (c) => handleClipboardClaim(c));
 
 // Hono routes HEAD through GET handlers unless explicitly branched on c.req.method === 'HEAD'
 clipboardRoutes.on(['GET', 'HEAD'], '/:code', (c) =>
-  c.req.method === 'HEAD' ? handleClipboardHead(c) : handleClipboardClaim(c),
+  c.req.method === 'HEAD' ? handleClipboardHead(c) : handleClipboardRead(c),
 );
 
 clipboardRoutes.delete('/:code', async (c) => {

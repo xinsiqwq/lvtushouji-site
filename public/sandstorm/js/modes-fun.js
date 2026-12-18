@@ -130,10 +130,16 @@ const FunModes = (() => {
         blending: THREE.AdditiveBlending,
         side: THREE.DoubleSide,
         depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
       }),
     );
     ring.position.y = 0.04;
     g.add(crate, band, beam, ring);
+    g.traverse((o) => {
+      if (o.material) o.material.userData = Object.assign(o.material.userData || {}, { owned: true });
+    });
     g.userData = { crate, beam, ring };
     return g;
   }

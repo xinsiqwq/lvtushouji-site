@@ -15,8 +15,10 @@ export interface PreciseIpGeoRecord {
 }
 
 const CACHE_TTL_MS = 7 * 86_400_000;
+const NEGATIVE_CACHE_TTL_MS = 20 * 60_000;
 const LOOKUP_TIMEOUT_MS = 2_400;
-const MAX_DEFAULT_LIVE_LOOKUPS = 10;
+const MAX_DEFAULT_LIVE_LOOKUPS = 3;
+const MAX_HARD_LIVE_LOOKUPS = 6;
 
 let fetchOverride: typeof fetch | null = null;
 
@@ -191,14 +193,21 @@ async function lookupLiveIpGeo(ip: string): Promise<PreciseIpGeoRecord | null> {
 export async function enrichIpGeoBatch(
   db: D1Database,
   ips: readonly string[],
-  opts?: { maxLiveLookups?: number; forceRefresh?: boolean; skipLiveLookup?: boolean },
+  opts?: {
+    maxLiveLookups?: number;
+    forceRefresh?: boolean;
+    skipLiveLookup?: boolean;
+    thirdPartyEnabled?: boolean;
+  },
 ): Promise<Map<string, PreciseIpGeoRecord>> {
   const uniquePublicIps = [...new Set(ips.map((ip) => ip.trim().toLowerCase()).filter(isPublicLookupIp))];
   const result = new Map<string, PreciseIpGeoRecord>();
+  const negativeCached = new Set<string>();
   if (uniquePublicIps.length === 0) return result;
 
   const nowMs = Date.now();
   const minUpdatedAt = nowMs - CACHE_TTL_MS;
+  const minNegativeAt = nowMs - NEGATIVE_CACHE_TTL_MS;
 
   if (!opts?.forceRefresh) {
     try {
@@ -215,9 +224,18 @@ export async function enrichIpGeoBatch(
 
         for (const row of rows.results) {
           try {
-            const parsed = JSON.parse(row.payload) as PreciseIpGeoRecord;
-            if (parsed && (parsed.region || parsed.city || parsed.country)) {
-              result.set(row.ip, parsed);
+            const parsed = JSON.parse(row.payload) as
+              | (PreciseIpGeoRecord & { _miss?: boolean })
+              | { _miss: true };
+            if (parsed && '_miss' in parsed && parsed._miss === true) {
+              if (Number(row.updated_at) > minNegativeAt) {
+                negativeCached.add(row.ip);
+              }
+              continue;
+            }
+            const rec = parsed as PreciseIpGeoRecord;
+            if (rec && (rec.region || rec.city || rec.country)) {
+              result.set(row.ip, rec);
             }
           } catch {
             /* ignore malformed cache row */
@@ -229,12 +247,15 @@ export async function enrichIpGeoBatch(
     }
   }
 
-  if (opts?.skipLiveLookup) {
+  if (opts?.skipLiveLookup || opts?.thirdPartyEnabled === false) {
     return result;
   }
 
-  const maxLive = Math.max(0, opts?.maxLiveLookups ?? MAX_DEFAULT_LIVE_LOOKUPS);
-  const missing = uniquePublicIps.filter((ip) => !result.has(ip)).slice(0, maxLive);
+  const requestedLive = opts?.maxLiveLookups ?? MAX_DEFAULT_LIVE_LOOKUPS;
+  const maxLive = Math.max(0, Math.min(MAX_HARD_LIVE_LOOKUPS, Math.trunc(requestedLive)));
+  const missing = uniquePublicIps
+    .filter((ip) => !result.has(ip) && !negativeCached.has(ip))
+    .slice(0, maxLive);
   if (missing.length === 0) return result;
 
   const fetched = await Promise.all(
@@ -243,7 +264,17 @@ export async function enrichIpGeoBatch(
 
   const upserts: D1PreparedStatement[] = [];
   for (const entry of fetched) {
-    if (!entry.record) continue;
+    if (!entry.record) {
+      // Write 20-minute negative cache entry so failed IPs do not repeatedly hammer third-party APIs
+      upserts.push(
+        db
+          .prepare(
+            'INSERT INTO ip_geo_cache(ip, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(ip) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at',
+          )
+          .bind(entry.ip, JSON.stringify({ _miss: true }), nowMs),
+      );
+      continue;
+    }
     result.set(entry.ip, entry.record);
     upserts.push(
       db

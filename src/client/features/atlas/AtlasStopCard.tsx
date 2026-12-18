@@ -293,7 +293,7 @@ export function AtlasStopCard({
                     : 'block h-auto w-full rounded-[8px]'
                 }
               />
-              <span className="pointer-events-none absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-full bg-[#0b0c0e]/70 px-2.5 py-1 text-[11px] text-white/90 opacity-0 backdrop-blur-sm transition-opacity group-hover:opacity-100">
+              <span className="touch-reveal-badge pointer-events-none absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-full bg-[#0b0c0e]/70 px-2.5 py-1 text-[11px] text-white/90 opacity-0 backdrop-blur-sm transition-opacity group-hover:opacity-100">
                 <Expand className="h-3 w-3" aria-hidden="true" />
                 <span>暗房细看</span>
               </span>

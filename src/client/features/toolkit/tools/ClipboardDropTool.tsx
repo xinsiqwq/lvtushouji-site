@@ -19,7 +19,10 @@ import type {
   ClipboardCreateRequest,
   ClipboardCreateResponse,
 } from '../../../../shared/types';
+import { copyTextSafe } from '../../../components/clipboard-safe';
+import { triggerSafeBlobDownload } from '../../../components/canvas-compat';
 import { apiJson } from '../../../lib/api';
+import { logClientEvent } from '../../../lib/logger';
 import { useAuth } from '../../../lib/auth-context';
 import { createCardPointerHandlers, createMagneticHandlers } from '../../../lib/pointer-fx';
 import { readSessionDraft, writeSessionDraft } from '../shared/draft-store';
@@ -69,29 +72,101 @@ function formatCountdown(expiresAt: string, nowMs: number): string {
   return `剩余 ${secs} 秒`;
 }
 
-async function copyTextSafe(text: string): Promise<boolean> {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
+type ClipboardInspectMeta = {
+  code: string;
+  burnAfterRead: boolean;
+  remainingViews: number;
+  expiresAt: string;
+  createdAt: string;
+  sizeBytes?: number;
+};
+
+type RawClipboardApiPayload = {
+  requiresClaim?: boolean;
+  burned?: boolean;
+  code?: string;
+  content?: string | null;
+  burnAfterRead?: boolean;
+  remainingViews?: number;
+  expiresAt?: string;
+  createdAt?: string;
+  sizeBytes?: number;
+  item?: {
+    code?: string;
+    content?: string | null;
+    burnAfterRead?: boolean;
+    remainingViews?: number;
+    expiresAt?: string;
+    createdAt?: string;
+    burned?: boolean;
+    requiresClaim?: boolean;
+    sizeBytes?: number;
+  } | null;
+};
+
+function parseClipboardPayload(
+  raw: RawClipboardApiPayload,
+  fallbackCode: string,
+): { requiresClaim: true; meta: ClipboardInspectMeta } | { requiresClaim: false; slip: ClipboardClaimResponse } {
+  const source = raw.item && typeof raw.item === 'object' ? raw.item : raw;
+  const code = typeof source.code === 'string' && source.code ? source.code : fallbackCode;
+  const burnAfterRead = Boolean(source.burnAfterRead ?? raw.burnAfterRead);
+  const remainingViews =
+    typeof source.remainingViews === 'number' && Number.isFinite(source.remainingViews)
+      ? source.remainingViews
+      : typeof raw.remainingViews === 'number' && Number.isFinite(raw.remainingViews)
+        ? raw.remainingViews
+        : 0;
+  const expiresAt =
+    typeof source.expiresAt === 'string'
+      ? source.expiresAt
+      : typeof raw.expiresAt === 'string'
+        ? raw.expiresAt
+        : '';
+  const createdAt =
+    typeof source.createdAt === 'string'
+      ? source.createdAt
+      : typeof raw.createdAt === 'string'
+        ? raw.createdAt
+        : '';
+  const sizeBytes =
+    typeof source.sizeBytes === 'number' && Number.isFinite(source.sizeBytes)
+      ? source.sizeBytes
+      : typeof raw.sizeBytes === 'number' && Number.isFinite(raw.sizeBytes)
+        ? raw.sizeBytes
+        : undefined;
+  const content = typeof source.content === 'string' ? source.content : null;
+  const needsClaim = Boolean(
+    raw.requiresClaim || source.requiresClaim || (burnAfterRead && content === null),
+  );
+
+  if (needsClaim || content === null) {
+    return {
+      requiresClaim: true,
+      meta: {
+        code,
+        burnAfterRead: burnAfterRead || true,
+        remainingViews,
+        expiresAt,
+        createdAt,
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+      },
+    };
   }
-  try {
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.setAttribute('readonly', '');
-    area.style.position = 'fixed';
-    area.style.opacity = '0';
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand('copy');
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
+
+  const burned = Boolean(raw.burned ?? source.burned ?? (burnAfterRead || remainingViews <= 0));
+  return {
+    requiresClaim: false,
+    slip: {
+      code,
+      content,
+      burnAfterRead,
+      remainingViews,
+      expiresAt,
+      createdAt,
+      burned,
+    },
+  };
 }
 
 export default function ClipboardDropTool() {
@@ -131,7 +206,9 @@ export default function ClipboardDropTool() {
   // Claim state
   const [claimCode, setClaimCode] = useState('');
   const [claiming, setClaiming] = useState(false);
+  const [confirmingBurnClaim, setConfirmingBurnClaim] = useState(false);
   const [claimError, setClaimError] = useState('');
+  const [pendingBurnMeta, setPendingBurnMeta] = useState<ClipboardInspectMeta | null>(null);
   const [claimedSlip, setClaimedSlip] = useState<ClipboardClaimResponse | null>(null);
 
   // Account cloud drops state
@@ -162,10 +239,10 @@ export default function ClipboardDropTool() {
   }, []);
 
   useEffect(() => {
-    if (!createdSlip && !claimedSlip && myDrops.length === 0) return;
+    if (!createdSlip && !claimedSlip && !pendingBurnMeta && myDrops.length === 0) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [createdSlip, claimedSlip, myDrops.length]);
+  }, [createdSlip, claimedSlip, pendingBurnMeta, myDrops.length]);
 
   const loadMyDrops = useCallback(async () => {
     if (!user?.id) {
@@ -202,9 +279,59 @@ export default function ClipboardDropTool() {
   const handleCopy = useCallback(
     async (key: string, text: string) => {
       const ok = await copyTextSafe(text);
-      if (ok) triggerCopied(key);
+      if (ok) {
+        triggerCopied(key);
+      } else {
+        logClientEvent('warn', 'toolkit', '剪贴板写入被浏览器拒绝', { meta: { key } });
+      }
     },
     [triggerCopied],
+  );
+
+  const executeBurnClaim = useCallback(
+    async (code: string) => {
+      const normalized = code.trim().toUpperCase();
+      if (!CODE_RE.test(normalized)) {
+        setClaimError('请输入完整的 6 位字母或数字闪传口令。');
+        return;
+      }
+
+      setConfirmingBurnClaim(true);
+      setClaimError('');
+      try {
+        const raw = await apiJson<RawClipboardApiPayload>(
+          `/api/clipboard/${encodeURIComponent(normalized)}/claim`,
+          {
+            method: 'POST',
+            json: {},
+            cache: 'no-store',
+          },
+        );
+        const parsed = parseClipboardPayload(raw, normalized);
+        if (parsed.requiresClaim) {
+          throw new Error('服务器未返回闪传正文，请重试。');
+        }
+        setPendingBurnMeta(null);
+        setClaimedSlip(parsed.slip);
+        setNowMs(Date.now());
+        logClientEvent('info', 'toolkit', '阅后即焚闪传已确认提取并销毁', {
+          meta: { burned: parsed.slip.burned },
+        });
+        if (user?.id) {
+          void loadMyDrops();
+        }
+      } catch (err) {
+        setClaimedSlip(null);
+        const msg = err instanceof Error ? err.message : '闪传口令不存在或已失效。';
+        setClaimError(msg);
+        logClientEvent('warn', 'toolkit', '阅后即焚闪传提取失败', {
+          meta: { reason: msg.slice(0, 120) },
+        });
+      } finally {
+        setConfirmingBurnClaim(false);
+      }
+    },
+    [loadMyDrops, user?.id],
   );
 
   const claimClipboard = useCallback(
@@ -217,22 +344,34 @@ export default function ClipboardDropTool() {
 
       setClaiming(true);
       setClaimError('');
+      setPendingBurnMeta(null);
       try {
-        const data = await apiJson<ClipboardClaimResponse>(
-          `/api/clipboard/${encodeURIComponent(normalized)}/claim`,
+        // Step 1: GET /api/clipboard/:code
+        // For burn-after-read drops, the server returns read-only metadata with requiresClaim=true
+        // without incrementing views or deleting the drop, letting the user confirm before POST /claim.
+        const raw = await apiJson<RawClipboardApiPayload>(
+          `/api/clipboard/${encodeURIComponent(normalized)}`,
           {
-            method: 'POST',
-            json: {},
+            method: 'GET',
             cache: 'no-store',
           },
         );
-        setClaimedSlip(data);
-        setNowMs(Date.now());
-        if (user?.id) {
-          void loadMyDrops();
+        const parsed = parseClipboardPayload(raw, normalized);
+        if (parsed.requiresClaim) {
+          setClaimedSlip(null);
+          setPendingBurnMeta(parsed.meta);
+          setNowMs(Date.now());
+        } else {
+          setPendingBurnMeta(null);
+          setClaimedSlip(parsed.slip);
+          setNowMs(Date.now());
+          if (user?.id) {
+            void loadMyDrops();
+          }
         }
       } catch (err) {
         setClaimedSlip(null);
+        setPendingBurnMeta(null);
         setClaimError(err instanceof Error ? err.message : '闪传口令不存在或已失效。');
       } finally {
         setClaiming(false);
@@ -325,12 +464,7 @@ export default function ClipboardDropTool() {
   const handleDownloadClaimedText = () => {
     if (!claimedSlip) return;
     const blob = new Blob([claimedSlip.content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `clipboard-${claimedSlip.code}.txt`;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    triggerSafeBlobDownload(blob, `clipboard-${claimedSlip.code}.txt`, 15_000);
   };
 
   const handleDestroyMine = async (code: string) => {
@@ -776,6 +910,54 @@ export default function ClipboardDropTool() {
             >
               {claimError}
             </p>
+          )}
+
+          {pendingBurnMeta && !claimedSlip && (
+            <section
+              aria-label="阅后即焚确认提取"
+              role="region"
+              className="panel-fade-in mx-auto max-w-[540px] rounded-[22px] border border-postmark/40 bg-paper p-5 shadow-sm sm:p-6"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="tabular-nums-mono rounded-full border border-hairline bg-surface px-3 py-1 text-[12.5px] font-medium tracking-[0.12em] text-ink">
+                  {pendingBurnMeta.code}
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full border border-postmark/35 bg-postmark/10 px-3 py-1 text-[12px] font-medium text-postmark">
+                  <Flame className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>阅后即焚 · 尚未拆封</span>
+                </span>
+                {pendingBurnMeta.expiresAt && (
+                  <span className="tabular-nums-mono inline-flex items-center gap-1 text-[12px] text-ink-muted">
+                    <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{formatCountdown(pendingBurnMeta.expiresAt, nowMs)}</span>
+                  </span>
+                )}
+              </div>
+
+              <p className="mt-3 mb-0 text-[13.5px] leading-relaxed text-ink-muted">
+                该闪传启用了「阅后即焚」保护。刚才仅核验了口令有效性与元信息，服务器尚未扣减次数或删除内容。确认提取后正文将仅展示一次并立即从数据库永久销毁。
+              </p>
+
+              <div className="mt-4 flex flex-wrap items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={confirmingBurnClaim}
+                  onClick={() => setPendingBurnMeta(null)}
+                  className="pill-cta-secondary min-h-[38px] px-4 text-[13px]"
+                >
+                  暂不拆封
+                </button>
+                <button
+                  type="button"
+                  disabled={confirmingBurnClaim}
+                  onClick={() => void executeBurnClaim(pendingBurnMeta.code)}
+                  className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-full bg-postmark px-4 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  <Flame className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{confirmingBurnClaim ? '拆封销毁中…' : '确认提取并立即销毁'}</span>
+                </button>
+              </div>
+            </section>
           )}
 
           {claimedSlip && (

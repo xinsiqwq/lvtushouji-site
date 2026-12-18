@@ -16,6 +16,7 @@ import type {
   SelectionPickStatus,
 } from '../../../shared/v70-contracts';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { useOverlayDialogA11y } from '../../components/use-dialog-a11y';
 import { ApiClientError, apiJson } from '../../lib/api';
 
 export interface GallerySelectionPageProps {
@@ -63,12 +64,14 @@ export function GallerySelectionPage({ token }: GallerySelectionPageProps) {
   const [fatalMessage, setFatalMessage] = useState('');
   const [actionError, setActionError] = useState('');
   const [actionNotice, setActionNotice] = useState('');
+  const closeLightbox = useCallback(() => setLightboxMedia(null), []);
   const [busyMediaId, setBusyMediaId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submittedAt, setSubmittedAt] = useState<string | null>(null);
   const [filterMode, setFilterMode] = useState<'all' | 'pick' | 'maybe'>('all');
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [lightboxMedia, setLightboxMedia] = useState<SelectionAlbumMediaItem | null>(null);
+  useOverlayDialogA11y(Boolean(lightboxMedia), closeLightbox);
 
   const loadAlbum = useCallback(async () => {
     setLoading(true);
@@ -487,7 +490,7 @@ export function GallerySelectionPage({ token }: GallerySelectionPageProps) {
             if (e.target === e.currentTarget) setLightboxMedia(null);
           }}
         >
-          <div className="relative max-h-[92vh] max-w-[92vw]">
+          <div className="relative max-h-[92dvh] max-w-[92vw]">
             <button
               type="button"
               onClick={() => setLightboxMedia(null)}
@@ -499,7 +502,7 @@ export function GallerySelectionPage({ token }: GallerySelectionPageProps) {
             <img
               src={lightboxMedia.preview}
               alt={lightboxMedia.caption || lightboxMedia.name}
-              className="max-h-[84vh] max-w-[90vw] rounded-[12px] object-contain"
+              className="max-h-[84dvh] max-w-[90vw] rounded-[12px] object-contain"
             />
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-white/85">
               <span>{lightboxMedia.name}</span>

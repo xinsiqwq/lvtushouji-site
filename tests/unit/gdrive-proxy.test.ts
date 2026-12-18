@@ -1055,7 +1055,7 @@ describe('V7.1 Least-Privilege Google Drive Controlled Share Proxy', () => {
       headers: { origin: ORIGIN },
     });
     expect(clampedHead.status).toBe(200);
-    expect(clampedHead.headers.get('content-length')).toBe(String(8 * 1024 * 1024));
+    expect(clampedHead.headers.get('content-length')).toBe(String(2 * 1024 * 1024));
 
     // 4. Edge Range chunk cache: 1st request MISSes & populates cache; 2nd request HITs without upstream fetch!
     const shareRes = await client.fetch(`${ORIGIN}/api/gdrive/admin/shares`, {

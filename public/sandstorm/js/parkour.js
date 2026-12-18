@@ -203,6 +203,7 @@ const Parkour = (() => {
         polygonOffsetFactor: -2,
         polygonOffsetUnits: -2,
       });
+      rMat.userData = Object.assign(rMat.userData || {}, { owned: true });
       const ring = new THREE.Mesh(rg, rMat);
       ring.position.set(cp.pos.x, cp.pos.y + 0.05, cp.pos.z);
       ring.userData = { cpIndex: i, baseOpacity: rMat.opacity };
@@ -210,16 +211,18 @@ const Parkour = (() => {
 
       if (isFinish) {
         // 仅终点台保留低矮地面光环边（避免起点 2m 高透明柱墙穿摄像机近裁剪面导致全屏绿闪）
+        const cylMat = new THREE.MeshBasicMaterial({
+          color: col,
+          transparent: true,
+          opacity: 0.22,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        cylMat.userData = Object.assign(cylMat.userData || {}, { owned: true });
         const cyl = new THREE.Mesh(
           new THREE.CylinderGeometry(1.38, 1.38, 0.36, 24, 1, true),
-          new THREE.MeshBasicMaterial({
-            color: col,
-            transparent: true,
-            opacity: 0.22,
-            blending: THREE.AdditiveBlending,
-            side: THREE.DoubleSide,
-            depthWrite: false,
-          }),
+          cylMat,
         );
         cyl.position.set(cp.pos.x, cp.pos.y + 0.20, cp.pos.z);
         group.add(cyl);
@@ -869,7 +872,7 @@ const Parkour = (() => {
       P.enableDoubleJump = this.isIwanna;
       if (this.isIwanna && P.inv && P.inv.secondary) {
         const sb = P.inv.secondary;
-        if (sb.ammo < sb.def.mag) sb.ammo = sb.def.mag;
+        if (sb.mag < sb.def.mag) sb.mag = sb.def.mag;
         if (sb.reserve < 99) sb.reserve = 999;
       }
       if (!P.alive) {

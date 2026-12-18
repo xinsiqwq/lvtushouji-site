@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { ACHIEVEMENT_CATALOG, isAchievementId } from '../../shared/achievements';
 import { ApiError } from '../../shared/errors';
 import { isAvatarPreset } from '../../shared/sandstorm-ranks';
@@ -10,8 +10,8 @@ import type {
   UserAchievementItem,
 } from '../../shared/v70-contracts';
 import { id } from '../../shared/validators';
+import { writeAppLog } from '../lib/app-logger';
 import {
-  emitUserNotification,
   normalizePair,
   unlockUserAchievement,
 } from '../lib/authz';
@@ -20,6 +20,67 @@ import { countRateLimit, readBoundedJson, requireCloudUser } from '../middleware
 import type { AppBindings, AppVariables } from '../types';
 
 export const socialRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
+
+async function upsertRefreshingNotification(
+  db: D1Database,
+  params: {
+    userId: string;
+    kind: NotificationKind;
+    dedupeKey: string;
+    actorUserId?: string;
+    actorName?: string;
+    targetKind?: string;
+    targetId?: string;
+    title: string;
+    body?: string;
+  },
+): Promise<void> {
+  const notifId = `ntf_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const createdAt = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO user_notifications
+         (id, user_id, kind, dedupe_key, actor_user_id, actor_name, target_kind, target_id,
+          title, body, read_at, muted, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?)
+       ON CONFLICT(user_id, dedupe_key) DO UPDATE SET
+         actor_user_id = excluded.actor_user_id,
+         actor_name = excluded.actor_name,
+         target_kind = excluded.target_kind,
+         target_id = excluded.target_id,
+         title = excluded.title,
+         body = excluded.body,
+         read_at = NULL,
+         created_at = excluded.created_at`,
+    )
+    .bind(
+      notifId,
+      params.userId,
+      params.kind,
+      params.dedupeKey.slice(0, 160),
+      (params.actorUserId ?? '').slice(0, 100),
+      (params.actorName ?? '').slice(0, 80),
+      (params.targetKind ?? '').slice(0, 60),
+      (params.targetId ?? '').slice(0, 120),
+      params.title.slice(0, 160),
+      (params.body ?? '').slice(0, 500),
+      createdAt,
+    )
+    .run();
+}
 
 type RelationshipJoinedRow = {
   user_a: string;
@@ -246,7 +307,8 @@ socialRoutes.post('/api/social/friends/request', async (c) => {
       .bind(user.id, nowIso, userA, userB)
       .run();
 
-    await emitUserNotification(costEnv.DB, {
+    // P2-9: Reset read_at = NULL & created_at on re-sent friend request
+    await upsertRefreshingNotification(costEnv.DB, {
       userId: target.id,
       kind: 'friend_request',
       dedupeKey: `friend_request:${user.id}:${target.id}`,
@@ -304,7 +366,7 @@ socialRoutes.post('/api/social/friends/request', async (c) => {
     });
   }
 
-  await emitUserNotification(costEnv.DB, {
+  await upsertRefreshingNotification(costEnv.DB, {
     userId: target.id,
     kind: 'friend_request',
     dedupeKey: `friend_request:${user.id}:${target.id}`,
@@ -408,7 +470,7 @@ socialRoutes.post('/api/social/friends/:peerUserId/respond', async (c) => {
       unlockUserAchievement(costEnv.DB, peer.id, 'first_friend_connected', sourceEventId, {
         notify: true,
       }),
-      emitUserNotification(costEnv.DB, {
+      upsertRefreshingNotification(costEnv.DB, {
         userId: peer.id,
         kind: 'friend_request',
         dedupeKey: `friend_accepted:${userA}:${userB}`,
@@ -482,11 +544,28 @@ socialRoutes.post('/api/social/friends/:peerUserId/block', async (c) => {
 
   // Never let a blocked user overwrite peer's block ownership so they cannot later unblock themselves
   if (existing && existing.status === 'blocked' && existing.blocked_by !== user.id) {
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'warn',
+        source: 'server',
+        category: 'social',
+        message: 'Preserved existing peer block ownership on reverse block request',
+        path: c.req.path,
+        method: c.req.method,
+        status: 200,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { actorUserId: user.id, peerUserId },
+      },
+      getWaitUntilSafe(c),
+    );
     return c.json({ ok: true, status: 'blocked' as const, peerUserId });
   }
 
+  // P2-9: Atomic conditional upsert guard prevents concurrent mutual blocks from overwriting blocked_by
   const nowIso = new Date().toISOString();
-  await costEnv.DB.prepare(
+  const blockRes = await costEnv.DB.prepare(
     `INSERT INTO user_relationships
        (user_a, user_b, requester_id, status, blocked_by, created_at, updated_at)
      VALUES (?, ?, ?, 'blocked', ?, ?, ?)
@@ -494,10 +573,31 @@ socialRoutes.post('/api/social/friends/:peerUserId/block', async (c) => {
        requester_id = excluded.requester_id,
        status = 'blocked',
        blocked_by = excluded.blocked_by,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+     WHERE user_relationships.status != 'blocked'
+        OR user_relationships.blocked_by = excluded.blocked_by`,
   )
     .bind(userA, userB, user.id, user.id, nowIso, nowIso)
     .run();
+
+  if (Number(blockRes.meta.changes ?? 0) === 0) {
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'warn',
+        source: 'server',
+        category: 'social',
+        message: 'Atomic block upsert prevented concurrent overwrite of peer blocked_by',
+        path: c.req.path,
+        method: c.req.method,
+        status: 200,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { actorUserId: user.id, peerUserId },
+      },
+      getWaitUntilSafe(c),
+    );
+  }
 
   return c.json({ ok: true, status: 'blocked' as const, peerUserId });
 });

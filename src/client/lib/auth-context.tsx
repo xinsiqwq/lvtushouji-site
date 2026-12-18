@@ -27,9 +27,14 @@ import {
   setCachedCsrfToken,
 } from './api';
 import { invalidateLibraryAndAuthzCaches } from './data-cache';
+import { logClientEvent } from './logger';
 import { purgeOtherUsersOfflinePlans } from './offline-plans-db';
 import { purgeOtherUsersOfflineQueues } from './offline-trip-queue';
 import { setThemePreference, THEME_STORAGE_KEY } from './theme';
+import {
+  clearOwnedArcadeBestCacheOnLogout,
+  readMergeableLocalArcadeBests,
+} from '../features/arcade/arcade-store';
 
 export type AuthDialogTab = 'login' | 'register' | 'recover' | 'passkey' | 'account';
 
@@ -72,7 +77,6 @@ const SANDSTORM_SYNC_META_KEY = 'sandstorm_sync_meta_v1';
 const SANDSTORM_CAREER_KEY = 'sandstorm_career_v1';
 const SANDSTORM_GUEST_DELTA_KEY = 'sandstorm_guest_delta_v1';
 const SANDSTORM_SETTINGS_KEY = 'sandstorm_fps_settings_v1';
-const ARCADE_BEST_STORAGE_KEY = 'lvtushouji:arcade-best:v1';
 
 type SandstormSyncMeta = {
   ownerUserId: string;
@@ -80,6 +84,33 @@ type SandstormSyncMeta = {
 };
 
 let inflightSyncPromise: Promise<void> | null = null;
+
+function safeStorageGet(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    /* ignore storage errors */
+  }
+}
 
 function safeParseJsonObject(raw: string | null): Record<string, unknown> | null {
   if (!raw) return null;
@@ -95,39 +126,25 @@ function safeParseJsonObject(raw: string | null): Record<string, unknown> | null
 }
 
 function readSandstormSyncMeta(): SandstormSyncMeta {
-  if (typeof window === 'undefined') return { ownerUserId: '', legacyMigrated: false };
-  try {
-    const parsed = safeParseJsonObject(window.localStorage.getItem(SANDSTORM_SYNC_META_KEY));
-    if (!parsed) return { ownerUserId: '', legacyMigrated: false };
-    return {
-      ownerUserId: typeof parsed.ownerUserId === 'string' ? parsed.ownerUserId : '',
-      legacyMigrated: Boolean(parsed.legacyMigrated),
-    };
-  } catch {
-    return { ownerUserId: '', legacyMigrated: false };
-  }
+  const parsed = safeParseJsonObject(safeStorageGet(SANDSTORM_SYNC_META_KEY));
+  if (!parsed) return { ownerUserId: '', legacyMigrated: false };
+  return {
+    ownerUserId: typeof parsed.ownerUserId === 'string' ? parsed.ownerUserId : '',
+    legacyMigrated: Boolean(parsed.legacyMigrated),
+  };
 }
 
 function writeSandstormSyncMeta(meta: SandstormSyncMeta): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(SANDSTORM_SYNC_META_KEY, JSON.stringify(meta));
-  } catch {
-    /* ignore storage errors */
-  }
+  safeStorageSet(SANDSTORM_SYNC_META_KEY, JSON.stringify(meta));
 }
 
 function clearOwnedSandstormCareerCacheOnLogout(): void {
   if (typeof window === 'undefined') return;
-  try {
-    const meta = readSandstormSyncMeta();
-    const cachedCareer = safeParseJsonObject(window.localStorage.getItem(SANDSTORM_CAREER_KEY));
-    if (meta.ownerUserId || (cachedCareer && typeof cachedCareer._ownerUserId === 'string')) {
-      window.localStorage.removeItem(SANDSTORM_CAREER_KEY);
-      writeSandstormSyncMeta({ ownerUserId: '', legacyMigrated: true });
-    }
-  } catch {
-    /* ignore storage errors */
+  const meta = readSandstormSyncMeta();
+  const cachedCareer = safeParseJsonObject(safeStorageGet(SANDSTORM_CAREER_KEY));
+  if (meta.ownerUserId || (cachedCareer && typeof cachedCareer._ownerUserId === 'string')) {
+    safeStorageRemove(SANDSTORM_CAREER_KEY);
+    writeSandstormSyncMeta({ ownerUserId: '', legacyMigrated: true });
   }
 }
 
@@ -146,24 +163,18 @@ export async function syncLocalDataToCloud(
     // 1. Sandstorm local career/delta/settings -> POST /api/sandstorm/sync
     const syncMeta = readSandstormSyncMeta();
     if (userId && syncMeta.ownerUserId && syncMeta.ownerUserId !== userId) {
-      try {
-        window.localStorage.removeItem(SANDSTORM_CAREER_KEY);
-      } catch {
-        /* ignore */
-      }
+      safeStorageRemove(SANDSTORM_CAREER_KEY);
     }
 
-    const guestDeltaRaw = safeParseJsonObject(
-      window.localStorage.getItem(SANDSTORM_GUEST_DELTA_KEY),
-    );
-    const careerRaw = safeParseJsonObject(window.localStorage.getItem(SANDSTORM_CAREER_KEY));
+    const guestDeltaRaw = safeParseJsonObject(safeStorageGet(SANDSTORM_GUEST_DELTA_KEY));
+    const careerRaw = safeParseJsonObject(safeStorageGet(SANDSTORM_CAREER_KEY));
     const hasUnownedLegacyCareer = Boolean(
       !syncMeta.legacyMigrated &&
         careerRaw &&
         !(typeof careerRaw._ownerUserId === 'string' && careerRaw._ownerUserId.trim().length > 0),
     );
     const careerDelta = guestDeltaRaw ?? (hasUnownedLegacyCareer ? careerRaw : null);
-    const settingsRaw = safeParseJsonObject(window.localStorage.getItem(SANDSTORM_SETTINGS_KEY));
+    const settingsRaw = safeParseJsonObject(safeStorageGet(SANDSTORM_SETTINGS_KEY));
     const rangeBest =
       settingsRaw &&
       settingsRaw.rangeBest &&
@@ -183,28 +194,20 @@ export async function syncLocalDataToCloud(
           },
         })
           .then((res) => {
-            try {
-              window.localStorage.removeItem(SANDSTORM_GUEST_DELTA_KEY);
-              if (userId) {
-                writeSandstormSyncMeta({ ownerUserId: userId, legacyMigrated: true });
-              }
-              if (res?.profile?.careerTotal) {
-                const cachedCareer = userId
-                  ? { ...res.profile.careerTotal, _ownerUserId: userId }
-                  : { ...res.profile.careerTotal };
-                window.localStorage.setItem(SANDSTORM_CAREER_KEY, JSON.stringify(cachedCareer));
-              }
-              if (res?.profile?.settings && typeof res.profile.settings === 'object') {
-                const latestLocal =
-                  safeParseJsonObject(window.localStorage.getItem(SANDSTORM_SETTINGS_KEY)) ?? {};
-                const mergedSettings = { ...latestLocal, ...res.profile.settings };
-                window.localStorage.setItem(
-                  SANDSTORM_SETTINGS_KEY,
-                  JSON.stringify(mergedSettings),
-                );
-              }
-            } catch {
-              /* ignore storage write errors */
+            safeStorageRemove(SANDSTORM_GUEST_DELTA_KEY);
+            if (userId) {
+              writeSandstormSyncMeta({ ownerUserId: userId, legacyMigrated: true });
+            }
+            if (res?.profile?.careerTotal) {
+              const cachedCareer = userId
+                ? { ...res.profile.careerTotal, _ownerUserId: userId }
+                : { ...res.profile.careerTotal };
+              safeStorageSet(SANDSTORM_CAREER_KEY, JSON.stringify(cachedCareer));
+            }
+            if (res?.profile?.settings && typeof res.profile.settings === 'object') {
+              const latestLocal = safeParseJsonObject(safeStorageGet(SANDSTORM_SETTINGS_KEY)) ?? {};
+              const mergedSettings = { ...latestLocal, ...res.profile.settings };
+              safeStorageSet(SANDSTORM_SETTINGS_KEY, JSON.stringify(mergedSettings));
             }
             if (res?.profile) {
               onProfileUpdated?.(res.profile);
@@ -218,26 +221,31 @@ export async function syncLocalDataToCloud(
       writeSandstormSyncMeta({ ownerUserId: userId, legacyMigrated: true });
     }
 
-    // 2. Arcade bests -> POST /api/arcade/bests/merge
-    const arcadeBests = safeParseJsonObject(window.localStorage.getItem(ARCADE_BEST_STORAGE_KEY));
-    if (arcadeBests && Object.keys(arcadeBests).length > 0) {
-      tasks.push(
-        apiJson('/api/arcade/bests/merge', {
-          method: 'POST',
-          json: { bests: arcadeBests },
-        })
-          .then(() => undefined)
-          .catch(() => {
-            /* Best-effort sync */
-          }),
-      );
+    // 2. Arcade bests -> POST /api/arcade/bests/merge (strictly owned by `userId` to prevent cross-account contamination)
+    if (userId) {
+      let mergeableBests: Record<string, unknown> = {};
+      try {
+        mergeableBests = readMergeableLocalArcadeBests(userId) as Record<string, unknown>;
+      } catch {
+        mergeableBests = {};
+      }
+      if (mergeableBests && Object.keys(mergeableBests).length > 0) {
+        tasks.push(
+          apiJson('/api/arcade/bests/merge', {
+            method: 'POST',
+            json: { bests: mergeableBests },
+          })
+            .then(() => undefined)
+            .catch(() => {
+              /* Best-effort sync */
+            }),
+        );
+      }
     }
 
     // 3. Theme / Ambience preferences -> PATCH or GET /api/account/preferences
-    const themePref = window.localStorage.getItem(THEME_STORAGE_KEY);
-    const ambiencePrefs = safeParseJsonObject(
-      window.localStorage.getItem('travel:ambience-prefs:v1'),
-    );
+    const themePref = safeStorageGet(THEME_STORAGE_KEY);
+    const ambiencePrefs = safeParseJsonObject(safeStorageGet('travel:ambience-prefs:v1'));
     if (themePref === 'light' || themePref === 'dark' || ambiencePrefs) {
       tasks.push(
         apiJson('/api/account/preferences', {
@@ -259,7 +267,7 @@ export async function syncLocalDataToCloud(
             const cloudTheme = res?.prefs?.theme;
             if (
               (cloudTheme === 'light' || cloudTheme === 'dark') &&
-              !window.localStorage.getItem(THEME_STORAGE_KEY)
+              !safeStorageGet(THEME_STORAGE_KEY)
             ) {
               setThemePreference(cloudTheme);
             }
@@ -275,6 +283,8 @@ export async function syncLocalDataToCloud(
 
   try {
     await inflightSyncPromise;
+  } catch {
+    /* Best-effort sync must never block auth completion */
   } finally {
     inflightSyncPromise = null;
   }
@@ -289,9 +299,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [sandstormProfile, setSandstormProfile] = useState<SandstormProfile | null>(null);
   const [authDialogState, setAuthDialogState] = useState<AuthDialogState>({ open: false });
 
-  const skipNextEventSyncRef = useRef(false);
+  const skipNextAuthEventRef = useRef(false);
   const authSeqRef = useRef(0);
   const lastActiveUserIdRef = useRef<string | null>(null);
+  const dialogOnSuccessRef = useRef<((user: AccountSessionUser) => void) | undefined>(undefined);
 
   const applyMeResponse = useCallback((me: AccountMeResponse) => {
     const nextUserId = me.user?.id ?? null;
@@ -338,17 +349,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onAuthChange = (event: Event) => {
+      if (skipNextAuthEventRef.current) {
+        skipNextAuthEventRef.current = false;
+        return;
+      }
       const detail = (event as CustomEvent<{ kind?: string }>).detail;
       const kind = detail?.kind;
       void refreshAuth().then((me) => {
-        if (
-          me?.user &&
-          (kind === 'login' || kind === 'register' || kind === 'recover') &&
-          !skipNextEventSyncRef.current
-        ) {
+        if (me?.user && (kind === 'login' || kind === 'register' || kind === 'recover')) {
           void syncLocalDataToCloud(me.user.id, (profile) => setSandstormProfile(profile));
         }
-        skipNextEventSyncRef.current = false;
       });
     };
     const onAuthRequired = () => {
@@ -363,6 +373,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refreshAuth]);
 
   const openAuthDialog = useCallback((options?: AuthDialogOptions) => {
+    dialogOnSuccessRef.current = options?.onSuccess;
     setAuthDialogState({
       open: true,
       tab: options?.tab ?? 'login',
@@ -372,7 +383,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const closeAuthDialog = useCallback(() => {
-    setAuthDialogState((prev) => ({ ...prev, open: false }));
+    dialogOnSuccessRef.current = undefined;
+    setAuthDialogState((prev) => ({ ...prev, open: false, onSuccess: undefined }));
   }, []);
 
   const completeAuthSuccess = useCallback(
@@ -403,19 +415,32 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
       setLoading(false);
 
-      skipNextEventSyncRef.current = true;
+      // State is already applied authoritatively from the auth payload; suppress the redundant
+      // self-triggered /api/account/me refresh while still broadcasting AUTH_CHANGE_EVENT to other listeners.
+      skipNextAuthEventRef.current = true;
       notifyAuthChange(kind, payload.csrfToken ?? null);
+      logClientEvent('info', 'auth', `账号认证成功 (${kind})`, {
+        meta: { kind, isAdmin: payload.user.role === 'admin' },
+      });
 
-      await syncLocalDataToCloud(payload.user.id, (profile) => setSandstormProfile(profile));
+      try {
+        await syncLocalDataToCloud(payload.user.id, (profile) => setSandstormProfile(profile));
+      } catch (err) {
+        logClientEvent('warn', 'auth', '登录后本地数据云同步异常，已跳过', {
+          meta: { error: err instanceof Error ? err.message : String(err) },
+        });
+      }
 
-      const callback = authDialogState.onSuccess;
+      const callback = dialogOnSuccessRef.current;
+      dialogOnSuccessRef.current = undefined;
       setAuthDialogState((prev) => ({ ...prev, open: false, onSuccess: undefined }));
       callback?.(payload.user);
     },
-    [authDialogState.onSuccess],
+    [],
   );
 
   const logout = useCallback(async () => {
+    const prevUserId = lastActiveUserIdRef.current;
     try {
       await apiJson('/api/account/logout', { method: 'POST' });
     } finally {
@@ -424,6 +449,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       invalidateCsrfCache();
       invalidateLibraryAndAuthzCaches();
       clearOwnedSandstormCareerCacheOnLogout();
+      try {
+        clearOwnedArcadeBestCacheOnLogout(prevUserId);
+      } catch {
+        /* ignore storage errors */
+      }
       await Promise.allSettled([
         purgeOtherUsersOfflinePlans(null),
         purgeOtherUsersOfflineQueues(null),
@@ -432,7 +462,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setIsAdmin(false);
       setSandstormProfile(null);
       setCsrfToken(null);
+      skipNextAuthEventRef.current = true;
       notifyAuthChange('logout');
+      logClientEvent('info', 'auth', '账号已安全退出并清理本地离线缓存');
     }
   }, []);
 

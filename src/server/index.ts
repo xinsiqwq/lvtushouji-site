@@ -6,16 +6,21 @@ import {
   authorizeCloudMutation,
   beginCloudRequest,
   CloudSecurityError,
+  cookieValue,
+  countRateLimit,
   finishCloudResponse,
   isHttpsRequest,
   parseDevice,
+  resolveClientAddress,
+  USER_SESSION_COOKIE_NAME,
 } from './middleware/security';
-import { writeAppLog } from './lib/app-logger';
+import { classifyApiLogCategory, writeAppLog } from './lib/app-logger';
 import {
   applyDownloadCorsHeaders,
   getDownloadAccelConfig,
   isDownloadAccelCorsPath,
   isTrustedDownloadCorsOrigin,
+  resolveTrustedMirrorOrigin,
 } from './lib/download-accel';
 import { accountRoutes } from './routes/account';
 import { adminRoutes } from './routes/admin';
@@ -51,10 +56,10 @@ export { ArenaRoomDO } from './arena/ArenaRoomDO';
 
 const ACCEL_PING_WINDOW_MS = 60_000;
 const ACCEL_PING_MAX_PER_MIN = 60;
-const ACCEL_SPEED_MAX_PER_MIN = 48;
+const ACCEL_SPEED_MAX_PER_MIN = 20;
 const ACCEL_SPEED_MIN_BYTES = 64 * 1024;
-const ACCEL_SPEED_DEFAULT_BYTES = 4 * 1024 * 1024; // 4 MiB per stream
-const ACCEL_SPEED_MAX_BYTES = 8 * 1024 * 1024; // Hard 8 MiB ceiling per request
+const ACCEL_SPEED_DEFAULT_BYTES = 1 * 1024 * 1024; // 1 MiB per stream
+const ACCEL_SPEED_MAX_BYTES = 2 * 1024 * 1024; // Hard 2 MiB ceiling per request
 const accelPingRateMap = new Map<string, { start: number; count: number }>();
 const accelSpeedRateMap = new Map<string, { start: number; count: number }>();
 
@@ -132,15 +137,19 @@ const BASE_CSP_DIRECTIVES = [
 function buildCspPolicy(
   env?: Pick<AppBindings, 'TURNSTILE_SITE_KEY'>,
   extraConnectOrigins: readonly string[] = [],
+  allowLocalWs = false,
 ): string {
   const hasTurnstile = Boolean(env?.TURNSTILE_SITE_KEY?.trim());
   const extraSuffix = extraConnectOrigins.length > 0 ? ` ${extraConnectOrigins.join(' ')}` : '';
   const baseDirectives = extraSuffix
     ? BASE_CSP_DIRECTIVES.map((d) => (d.startsWith('media-src ') ? `${d}${extraSuffix}` : d))
     : BASE_CSP_DIRECTIVES;
+  // Explicitly allow wss: (and ws: on loopback dev) so Safari/WebKit never blocks Sandstorm WS upgrades,
+  // placed after challenges.cloudflare.com to preserve V5.1 CSP directive prefix contracts.
+  const wsDirectives = allowLocalWs ? ' wss: ws:' : ' wss:';
   const connectBase = hasTurnstile
-    ? "connect-src 'self' blob: https://*.tianditu.gov.cn https://challenges.cloudflare.com"
-    : "connect-src 'self' blob: https://*.tianditu.gov.cn";
+    ? `connect-src 'self' blob: https://*.tianditu.gov.cn https://challenges.cloudflare.com${wsDirectives}`
+    : `connect-src 'self' blob: https://*.tianditu.gov.cn${wsDirectives}`;
   const directives = [
     ...baseDirectives,
     hasTurnstile
@@ -170,7 +179,11 @@ function applySecurityHeaders(
   if (!headers.has('Referrer-Policy')) {
     headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   }
-  const pathname = new URL(request.url).pathname;
+  const parsedReqUrl = new URL(request.url);
+  const pathname = parsedReqUrl.pathname;
+  const allowLocalWs =
+    parsedReqUrl.protocol === 'http:' &&
+    ['127.0.0.1', 'localhost', '[::1]'].includes(parsedReqUrl.hostname);
   if (pathname === '/__setup' || pathname.startsWith('/api/')) {
     if (!headers.has('Cache-Control')) {
       headers.set('Cache-Control', 'no-store');
@@ -181,11 +194,11 @@ function applySecurityHeaders(
   }
   headers.set(
     'Permissions-Policy',
-    'camera=(), microphone=(), payment=(), usb=(), geolocation=(self)',
+    'camera=(), microphone=(self), payment=(), usb=(), geolocation=(self)',
   );
   const isHtmlDoc = (headers.get('content-type') || '').toLowerCase().includes('text/html');
-  if (!headers.has('Content-Security-Policy') || (isHtmlDoc && extraConnectOrigins.length > 0)) {
-    headers.set('Content-Security-Policy', buildCspPolicy(env, extraConnectOrigins));
+  if (!headers.has('Content-Security-Policy') || isHtmlDoc) {
+    headers.set('Content-Security-Policy', buildCspPolicy(env, extraConnectOrigins, allowLocalWs));
   }
   if (isHttpsRequest(request)) {
     headers.set('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
@@ -229,14 +242,27 @@ app.use('*', async (c, next) => {
   }
 
   const path = url.pathname;
-  const accelCfg = await getDownloadAccelConfig(c.env.DB, c.env);
-  const activeAccelOrigins = accelCfg.enabled ? accelCfg.origins : [];
-  const corsAllowedOrigin = isDownloadAccelCorsPath(path)
-    ? isTrustedDownloadCorsOrigin(c.req.header('origin'), c.req.url, c.env, accelCfg.origins)
-    : null;
+  const isApiOrSetup = path === '/__setup' || path.startsWith('/api/');
+  const isAccelCors = isDownloadAccelCorsPath(path);
+  let activeAccelOrigins: readonly string[] = [];
+  let corsAllowedOrigin: string | null = null;
+
+  // Only read download-accel config on accel CORS paths or non-API HTML routes (never pre-schema on unrelated API calls)
+  if (isAccelCors || !isApiOrSetup) {
+    const accelCfg = await getDownloadAccelConfig(c.env.DB, c.env);
+    activeAccelOrigins = accelCfg.enabled ? accelCfg.origins : [];
+    if (isAccelCors) {
+      corsAllowedOrigin = isTrustedDownloadCorsOrigin(
+        c.req.header('origin'),
+        c.req.url,
+        c.env,
+        accelCfg.origins,
+      );
+    }
+  }
 
   // Fast-path CORS preflight & edge latency ping for download acceleration nodes (zero D1 reads)
-  if (isDownloadAccelCorsPath(path) && c.req.method === 'OPTIONS') {
+  if (isAccelCors && c.req.method === 'OPTIONS') {
     const preflightHeaders = new Headers({ 'Cache-Control': 'no-store' });
     applyDownloadCorsHeaders(preflightHeaders, corsAllowedOrigin);
     return new Response(null, { status: 204, headers: preflightHeaders });
@@ -273,7 +299,40 @@ app.use('*', async (c, next) => {
     );
   }
   if (path === '/api/gdrive/accel-speed' && (c.req.method === 'GET' || c.req.method === 'HEAD')) {
-    if (isInMemoryRateLimited(c.req.raw, accelSpeedRateMap, ACCEL_SPEED_MAX_PER_MIN)) {
+    await ensureSchema(c.env.DB);
+    await enforceCloudRequestLimit(c.env);
+    const resolvedAddr = await resolveClientAddress(c.req.raw, c.env).catch(() => ({
+      address: '127.0.0.1',
+      addressSource: 'signed-proxy' as const,
+      isSharedMirrorEgress: false,
+    }));
+    if (!resolvedAddr.isSharedMirrorEgress) {
+      const blocked = await c.env.DB.prepare(
+        "SELECT id FROM security_blocks WHERE type='ip' AND value=? LIMIT 1",
+      )
+        .bind(resolvedAddr.address)
+        .first<{ id: string }>();
+      if (blocked) {
+        return applySecurityHeaders(
+          Response.json({ error: '此访问已被限制' }, { status: 403 }),
+          c.req.raw,
+          c.env,
+          activeAccelOrigins,
+          corsAllowedOrigin,
+        );
+      }
+    }
+    const hasSessionOrTicket = Boolean(
+      cookieValue(c.req.raw, USER_SESSION_COOKIE_NAME) ||
+        cookieValue(c.req.raw, 'travel_session') ||
+        (url.searchParams.get('ticket') || '').trim().length >= 8,
+    );
+    const d1SpeedLimit = hasSessionOrTicket ? 24 : 12;
+    const speedLimitKey = resolvedAddr.isSharedMirrorEgress
+      ? `accel:speed:mirror:${cookieValue(c.req.raw, 'travel_visitor').slice(0, 32) || resolvedAddr.address}`
+      : `accel:speed:ip:${resolvedAddr.address}`;
+    const d1Exceeded = await countRateLimit(c.env, speedLimitKey, 60_000, d1SpeedLimit);
+    if (d1Exceeded || isInMemoryRateLimited(c.req.raw, accelSpeedRateMap, ACCEL_SPEED_MAX_PER_MIN)) {
       return applySecurityHeaders(
         Response.json({ error: '测速过于频繁，请稍后再试' }, { status: 429 }),
         c.req.raw,
@@ -305,10 +364,12 @@ app.use('*', async (c, next) => {
     );
   }
 
-  // Zero-D1-blocking fast path for subsequent multi-range chunks (`start > 0`) on warm verified tickets
+  // Fast path for subsequent multi-range chunks (`start > 0`) on warm verified tickets
+  // (still executes 0-lock read-only D1 revocation & blocklist verification before Edge Cache / upstream)
   if (c.req.method === 'GET' && path.startsWith('/api/gdrive/tickets/') && path.endsWith('/download')) {
     const hotMatch = /^\/api\/gdrive\/tickets\/([A-Za-z0-9_-]{4,64})\/download$/.exec(path);
     if (hotMatch && canUseHotGdriveRangeFastPath(c.req.raw, hotMatch[1]!)) {
+      await ensureSchema(c.env.DB);
       const fastResp = await handleHotGdriveRangeDownload(
         c.req.raw,
         c.env,
@@ -327,11 +388,14 @@ app.use('*', async (c, next) => {
     }
   }
 
-  if (path !== '/__setup' && !path.startsWith('/api/')) {
+  if (!isApiOrSetup) {
     if (c.env.ASSETS) {
       const assetRes = await c.env.ASSETS.fetch(c.req.raw);
       const res = applySecurityHeaders(assetRes, c.req.raw, c.env, activeAccelOrigins);
-      if (activeAccelOrigins.includes(url.origin.toLowerCase())) {
+      const isAccelOrMirrorHost =
+        activeAccelOrigins.includes(url.origin.toLowerCase()) ||
+        Boolean(resolveTrustedMirrorOrigin(c.req.raw));
+      if (isAccelOrMirrorHost) {
         const noindexHeaders = new Headers(res.headers);
         noindexHeaders.set('X-Robots-Tag', 'noindex, nofollow');
         return new Response(res.body, {
@@ -402,47 +466,69 @@ app.use('*', async (c, next) => {
   await authorizeCloudMutation(c.req.raw, ctx);
 
   const reqStartedAt = Date.now();
+  const requestId = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
   await next();
 
   const durationMs = Date.now() - reqStartedAt;
   const resStatus = c.res.status;
-  if (
+  const methodUpper = c.req.method.toUpperCase();
+  const isLogSelfPath = path === '/api/logs/ingest' || path.startsWith('/api/admin/logs');
+  const isNoisyAnonProbe =
+    (resStatus === 401 && (path === '/api/account/me' || path === '/api/security/auth')) ||
+    (methodUpper === 'POST' && path === '/api/security/visit' && resStatus < 400);
+  const isWriteSuccess =
+    resStatus >= 200 &&
+    resStatus < 300 &&
+    (methodUpper === 'POST' ||
+      methodUpper === 'PUT' ||
+      methodUpper === 'PATCH' ||
+      methodUpper === 'DELETE');
+  const shouldAuditLog =
     path.startsWith('/api/') &&
-    path !== '/api/logs/ingest' &&
-    path !== '/api/admin/logs' &&
-    (resStatus >= 500 || resStatus === 429 || durationMs >= 2_500)
-  ) {
+    !isLogSelfPath &&
+    !isNoisyAnonProbe &&
+    (resStatus >= 400 || durationMs >= 2_500 || isWriteSuccess);
+
+  if (shouldAuditLog) {
     const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
     const device = parseDevice(c.req.raw);
-    const category = path.startsWith('/api/gdrive')
-      ? 'gdrive'
-      : path.startsWith('/api/vault')
-        ? 'vault'
-        : path.startsWith('/api/account') || path.startsWith('/api/security')
-          ? 'auth'
-          : 'api';
+    const category = classifyApiLogCategory(path);
+    const level =
+      resStatus >= 500
+        ? 'error'
+        : resStatus >= 400 || durationMs >= 2_500
+          ? 'warn'
+          : 'info';
+    const message =
+      resStatus >= 500
+        ? `服务端接口错误 (${resStatus}) ${methodUpper} ${path}`
+        : resStatus === 429
+          ? `触发限流/熔断 (429) ${methodUpper} ${path}`
+          : resStatus >= 400
+            ? `接口请求被拒 (${resStatus}) ${methodUpper} ${path}`
+            : durationMs >= 2_500
+              ? `接口响应较慢 (${durationMs} ms) ${methodUpper} ${path}`
+              : `业务写操作成功 (${resStatus}) ${methodUpper} ${path}`;
     void writeAppLog(
       costEnv,
       {
-        level: resStatus >= 500 ? 'error' : 'warn',
+        level,
         source: 'server',
         category,
-        message:
-          resStatus >= 500
-            ? `服务端接口错误 (${resStatus}) ${c.req.method} ${path}`
-            : resStatus === 429
-              ? `触发限流/熔断 (429) ${c.req.method} ${path}`
-              : `接口响应较慢 (${durationMs} ms) ${c.req.method} ${path}`,
+        message,
         path,
-        method: c.req.method,
+        method: methodUpper,
         status: resStatus,
         durationMs,
+        requestId,
         visitorId: ctx.visitorId,
         address: ctx.address,
         colo: typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL',
         host: url.host,
         device: { browser: device.browser, os: device.os, type: device.type },
         meta: {
+          userId: ctx.user?.id ?? null,
+          isAdmin: ctx.isAdmin,
           range: c.req.header('range') ?? null,
           edgeCache: c.res.headers.get('x-edge-chunk-cache') ?? null,
         },
@@ -488,7 +574,12 @@ app.onError(async (error, c) => {
   const known = error instanceof ApiError || error instanceof CloudSecurityError;
   const status = known ? error.status : 503;
   const message = known ? error.message : '云端服务暂时无法完成请求，请稍后重试';
-  let response: Response = Response.json({ error: message }, { status });
+  const errorCode = error instanceof CloudSecurityError ? error.code : undefined;
+  const extraHeaders = error instanceof CloudSecurityError ? error.headers : undefined;
+  let response: Response = Response.json(
+    errorCode ? { error: message, code: errorCode } : { error: message },
+    { status, ...(extraHeaders ? { headers: extraHeaders } : {}) },
+  );
 
   const path = new URL(c.req.url).pathname;
   if (!known) {
@@ -507,17 +598,18 @@ app.onError(async (error, c) => {
   }
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
-  if (path.startsWith('/api/') && path !== '/api/logs/ingest') {
+  const isNoisyAnon401 =
+    status === 401 && (path === '/api/account/me' || path === '/api/security/auth');
+  if (
+    path.startsWith('/api/') &&
+    path !== '/api/logs/ingest' &&
+    !path.startsWith('/api/admin/logs') &&
+    !isNoisyAnon401
+  ) {
     const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
     const device = parseDevice(c.req.raw);
     const errObj = error instanceof Error ? error : null;
-    const category = path.startsWith('/api/gdrive')
-      ? 'gdrive'
-      : path.startsWith('/api/vault')
-        ? 'vault'
-        : path.startsWith('/api/account') || path.startsWith('/api/security')
-          ? 'auth'
-          : 'api';
+    const category = classifyApiLogCategory(path);
     void writeAppLog(
       costEnv ?? c.env,
       {
@@ -535,6 +627,8 @@ app.onError(async (error, c) => {
         device: { browser: device.browser, os: device.os, type: device.type },
         meta: {
           known,
+          ...(errorCode ? { code: errorCode } : {}),
+          userId: ctx?.user?.id ?? null,
           errorName: errObj?.name ?? 'Error',
           ...(status >= 500 && errObj?.stack ? { stack: errObj.stack.slice(0, 600) } : {}),
         },

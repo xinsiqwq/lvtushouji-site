@@ -1942,7 +1942,7 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
           }
           pointerDownOutsideRef.current = false;
         }}
-        className="m-auto max-h-[86vh] w-[min(94vw,720px)] overflow-hidden rounded-[22px] border border-hairline bg-page p-0 text-ink shadow-[0_24px_80px_rgba(0,0,0,0.28)]"
+        className="m-auto max-h-[86dvh] w-[min(94vw,720px)] overflow-hidden rounded-[22px] border border-hairline bg-page p-0 text-ink shadow-[0_24px_80px_rgba(0,0,0,0.28)]"
       >
         <div className="flex items-center justify-between gap-3 border-b border-hairline bg-surface px-5 py-4">
           <div className="min-w-0">
@@ -1969,7 +1969,7 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
           </button>
         </div>
 
-        <div className="max-h-[calc(86vh-74px)] space-y-5 overflow-y-auto p-5">
+        <div className="max-h-[calc(86dvh-74px)] space-y-5 overflow-y-auto p-5">
           {loadingDetail && (
             <p className="m-0 text-[13px] text-ink-muted">正在加载账号详细信息……</p>
           )}

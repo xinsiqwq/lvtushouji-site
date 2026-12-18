@@ -1,5 +1,5 @@
 import { useState, type MouseEvent } from 'react';
-import { ArrowUpRight, Pause, Play, Volume2, X } from 'lucide-react';
+import { ArrowUpRight, Minimize2, Pause, Play, Volume2, X } from 'lucide-react';
 import { useRouter } from '../../lib/router';
 import {
   formatCountdown,
@@ -83,6 +83,7 @@ export function AmbienceDock() {
   const state = useAmbienceState();
   const { pathname, search, navigate } = useRouter();
   const [pausedFromDock, setPausedFromDock] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
 
   const onToolkit = pathname === '/toolkit' || pathname.startsWith('/toolkit/');
   const activeTool = onToolkit ? new URLSearchParams(search).get('tool') : null;
@@ -160,11 +161,45 @@ export function AmbienceDock() {
       ? 'bg-postmark'
       : 'bg-accent';
 
+  const safeDockStyle = {
+    right: 'calc(1rem + env(safe-area-inset-right, 0px))',
+    bottom: 'calc(1rem + env(safe-area-inset-bottom, 0px))',
+    maxWidth:
+      'calc(100vw - 2rem - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))',
+  };
+
+  if (collapsed) {
+    return (
+      <aside
+        aria-label="专注计时与环境音伴随浮窗（已收起）"
+        data-ambience-dock={isActive ? 'active' : 'paused'}
+        style={safeDockStyle}
+        className="fixed z-30"
+      >
+        <button
+          type="button"
+          onClick={() => setCollapsed(false)}
+          aria-label="展开专注与环境音浮窗"
+          title="展开专注与环境音浮窗"
+          className="inline-flex h-10 items-center gap-1.5 rounded-full border border-hairline-strong bg-surface/92 px-3 text-[12px] font-medium text-ink shadow-[0_8px_28px_rgba(0,0,0,0.16)] backdrop-blur-md transition-colors hover:bg-surface-hover"
+        >
+          <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${indicatorTone}`} />
+          {showTimer ? (
+            <span className="tabular-nums-mono">{formatCountdown(state.remainingSeconds)}</span>
+          ) : (
+            <Volume2 className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+          )}
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside
       aria-label="专注计时与环境音伴随浮窗"
       data-ambience-dock={isActive ? 'active' : 'paused'}
-      className="fixed right-4 bottom-4 z-30 flex max-w-[calc(100vw-2rem)] items-center gap-1.5 rounded-full border border-hairline-strong bg-surface/92 px-2.5 py-1.5 text-ink shadow-[0_8px_28px_rgba(0,0,0,0.16)] backdrop-blur-md"
+      style={safeDockStyle}
+      className="fixed z-30 flex items-center gap-1.5 rounded-full border border-hairline-strong bg-surface/92 px-2.5 py-1.5 text-ink shadow-[0_8px_28px_rgba(0,0,0,0.16)] backdrop-blur-md"
     >
       <a
         href="/toolkit?tool=focus"
@@ -220,6 +255,16 @@ export function AmbienceDock() {
           ) : (
             <Play className="h-3.5 w-3.5" aria-hidden="true" />
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setCollapsed(true)}
+          aria-label="收起伴随浮窗"
+          title="收起为角落胶囊"
+          className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-hairline bg-transparent text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-hover hover:text-ink"
+        >
+          <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
 
         <button

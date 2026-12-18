@@ -19,6 +19,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { roundedRectPath } from '../../../components/canvas-compat';
 import { CompareSlider } from '../shared/BeforeAfterCompare';
 import {
   buildJpegPdfBlob,
@@ -148,20 +149,20 @@ function buildMockSpecimenDataUrl(): string {
   ctx.shadowOffsetY = 10;
   ctx.fillStyle = '#FAF8F4';
   ctx.beginPath();
-  ctx.roundRect(cardX, cardY, cardW, cardH, 28);
+  roundedRectPath(ctx, cardX, cardY, cardW, cardH, 28);
   ctx.fill();
   ctx.restore();
 
   ctx.strokeStyle = 'rgba(31, 31, 31, 0.12)';
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.roundRect(cardX, cardY, cardW, cardH, 28);
+  roundedRectPath(ctx, cardX, cardY, cardW, cardH, 28);
   ctx.stroke();
 
   // Subtle geometric security guilloche arcs
   ctx.save();
   ctx.beginPath();
-  ctx.roundRect(cardX, cardY, cardW, cardH, 28);
+  roundedRectPath(ctx, cardX, cardY, cardW, cardH, 28);
   ctx.clip();
   ctx.strokeStyle = 'rgba(26, 115, 232, 0.08)';
   ctx.lineWidth = 1.5;
@@ -215,7 +216,7 @@ function buildMockSpecimenDataUrl(): string {
   const photoH = 264;
   ctx.fillStyle = '#E4E9F1';
   ctx.beginPath();
-  ctx.roundRect(photoX, photoY, photoW, photoH, 16);
+  roundedRectPath(ctx, photoX, photoY, photoW, photoH, 16);
   ctx.fill();
   ctx.strokeStyle = 'rgba(31, 31, 31, 0.10)';
   ctx.lineWidth = 1.5;

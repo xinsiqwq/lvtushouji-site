@@ -1640,11 +1640,37 @@ const Models = (() => {
     if (!obj || typeof obj.traverse !== 'function') return;
     const seenGeo = new Set();
     const seenSkel = new Set();
+    const seenMat = new Set();
+    const seenTex = new Set();
+    const disposeTex = (t) => {
+      if (t && typeof t.dispose === 'function' && t.userData && t.userData.owned && !seenTex.has(t)) {
+        seenTex.add(t);
+        t.dispose();
+      }
+    };
+    const disposeMat = (m) => {
+      if (!m || seenMat.has(m)) return;
+      if (m.userData && m.userData.owned) {
+        seenMat.add(m);
+        for (const tk of ['map', 'emissiveMap', 'alphaMap', 'normalMap', 'roughnessMap', 'metalnessMap']) {
+          disposeTex(m[tk]);
+        }
+        if (typeof m.dispose === 'function') m.dispose();
+      }
+    };
     obj.traverse((o) => {
       const g = o.geometry;
       if (g && typeof g.dispose === 'function' && !(g.userData && g.userData.shared) && !seenGeo.has(g)) {
         seenGeo.add(g);
         g.dispose();
+      }
+      if (o.material) {
+        if (Array.isArray(o.material)) o.material.forEach(disposeMat);
+        else disposeMat(o.material);
+      }
+      if (o.userData && o.userData.statTrak) {
+        disposeTex(o.userData.statTrak.tex);
+        disposeMat(o.userData.statTrak.scrMat);
       }
       if (o.isSkinnedMesh && o.skeleton && typeof o.skeleton.dispose === 'function' && !seenSkel.has(o.skeleton)) {
         seenSkel.add(o.skeleton);
@@ -1656,7 +1682,17 @@ const Models = (() => {
   const tpCache = {};
   function clearThirdPersonCache(id) {
     for (const k of Object.keys(tpCache)) {
-      if (!id || k.startsWith(id + ':')) delete tpCache[k];
+      if (!id || k.startsWith(id + ':')) {
+        const entry = tpCache[k];
+        if (entry && Array.isArray(entry.meshes)) {
+          for (const m of entry.meshes) {
+            if (m && m.geometry && typeof m.geometry.dispose === 'function') {
+              m.geometry.dispose();
+            }
+          }
+        }
+        delete tpCache[k];
+      }
     }
   }
   function thirdPerson(id, skinId = 'default', wear = 0) {

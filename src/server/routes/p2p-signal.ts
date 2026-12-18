@@ -1,6 +1,9 @@
 import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
+import type { ArenaIceServer } from '../../shared/types';
 import type { P2PSignalRoomState } from '../../shared/v70-contracts';
+import { writeAppLog } from '../lib/app-logger';
+import { resolveWebRtcIceServers } from '../lib/turn-ice';
 import { enforceMemberApiQuota } from '../middleware/cost-limits';
 import { countRateLimit, readBoundedJson, requireCloudUser } from '../middleware/security';
 import type { AppBindings, AppVariables, CloudContext } from '../types';
@@ -8,6 +11,8 @@ import type { AppBindings, AppVariables, CloudContext } from '../types';
 export const p2pSignalRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
 const ROOM_TTL_MS = 15 * 60_000;
+const PURGE_THROTTLE_MS = 5 * 60_000;
+const MAX_SIGNAL_CAS_RETRIES = 5;
 const MAX_SIGNAL_JSON_BYTES = 32 * 1024;
 const MAX_CANDIDATES_PER_SIDE = 40;
 const MAX_SDP_CHARS = 24_000;
@@ -15,6 +20,7 @@ const MAX_CANDIDATE_CHARS = 2048;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROOM_CODE_RE = /^[A-Z0-9]{8}$/;
 const encoder = new TextEncoder();
+const lastPurgeByDb = new WeakMap<D1Database, number>();
 
 type P2PSignalRoomRow = {
   code: string;
@@ -101,7 +107,11 @@ function resolveParticipantRole(
   return null;
 }
 
-function mapRoomState(row: P2PSignalRoomRow, role: 'sender' | 'receiver'): P2PSignalRoomState {
+function mapRoomState(
+  row: P2PSignalRoomRow,
+  role: 'sender' | 'receiver',
+  iceServers?: ArenaIceServer[],
+): P2PSignalRoomState & { iceServers?: ArenaIceServer[] } {
   return {
     code: row.code,
     role,
@@ -110,11 +120,38 @@ function mapRoomState(row: P2PSignalRoomRow, role: 'sender' | 'receiver'): P2PSi
     candidatesA: parseCandidatesJson(row.candidates_a_json),
     candidatesB: parseCandidatesJson(row.candidates_b_json),
     expiresAt: Number(row.expires_at),
+    ...(iceServers ? { iceServers } : {}),
   };
 }
 
-async function purgeExpiredRooms(db: D1Database, nowMs: number): Promise<void> {
+async function purgeExpiredRoomsThrottled(db: D1Database, nowMs: number): Promise<void> {
+  const last = lastPurgeByDb.get(db) ?? 0;
+  if (nowMs - last < PURGE_THROTTLE_MS) return;
+  lastPurgeByDb.set(db, nowMs);
   await db.prepare('DELETE FROM p2p_signal_rooms WHERE expires_at <= ?').bind(nowMs).run();
+}
+
+async function loadActiveP2PRoom(
+  db: D1Database,
+  code: string,
+  nowMs: number,
+): Promise<P2PSignalRoomRow> {
+  const row = await db
+    .prepare('SELECT * FROM p2p_signal_rooms WHERE code = ? LIMIT 1')
+    .bind(code)
+    .first<P2PSignalRoomRow>();
+  if (!row) {
+    throw new ApiError('直传房间不存在或已过期', 404);
+  }
+  if (Number(row.expires_at) <= nowMs) {
+    await db
+      .prepare('DELETE FROM p2p_signal_rooms WHERE code = ? AND expires_at <= ?')
+      .bind(code, nowMs)
+      .run()
+      .catch(() => {});
+    throw new ApiError('直传房间不存在或已过期', 404);
+  }
+  return row;
 }
 
 p2pSignalRoutes.post('/api/p2p/sessions', async (c) => {
@@ -141,7 +178,7 @@ p2pSignalRoutes.post('/api/p2p/sessions', async (c) => {
   }
 
   const nowMs = Date.now();
-  await purgeExpiredRooms(costEnv.DB, nowMs);
+  await purgeExpiredRoomsThrottled(costEnv.DB, nowMs);
   const expiresAt = nowMs + ROOM_TTL_MS;
 
   let createdCode = '';
@@ -166,7 +203,24 @@ p2pSignalRoutes.post('/api/p2p/sessions', async (c) => {
     throw new ApiError('无法分配直传房间口令，请重试', 503);
   }
 
-  const state: P2PSignalRoomState = {
+  const { iceServers, turnEnabled } = await resolveWebRtcIceServers(
+    costEnv,
+    `p2p:${createdCode}`,
+  );
+  void writeAppLog(costEnv, {
+    level: 'info',
+    source: 'server',
+    category: 'p2p',
+    message: `创建 P2P 直传房间 (${createdCode.slice(0, 4)}****)`,
+    path: '/api/p2p/sessions',
+    method: 'POST',
+    status: 201,
+    visitorId: ctx.visitorId,
+    address: ctx.address,
+    meta: { userId: user.id, turnEnabled },
+  });
+
+  const state: P2PSignalRoomState & { iceServers: ArenaIceServer[] } = {
     code: createdCode,
     role: 'sender',
     offer: initialOffer,
@@ -174,6 +228,7 @@ p2pSignalRoutes.post('/api/p2p/sessions', async (c) => {
     candidatesA: [],
     candidatesB: [],
     expiresAt,
+    iceServers,
   };
   return c.json(state, 201);
 });
@@ -192,16 +247,9 @@ p2pSignalRoutes.post('/api/p2p/sessions/:code/join', async (c) => {
 
   const code = normalizeRoomCode(c.req.param('code'));
   const nowMs = Date.now();
-  await purgeExpiredRooms(costEnv.DB, nowMs);
+  await purgeExpiredRoomsThrottled(costEnv.DB, nowMs);
 
-  const row = await costEnv.DB.prepare(
-    'SELECT * FROM p2p_signal_rooms WHERE code = ? AND expires_at > ? LIMIT 1',
-  )
-    .bind(code, nowMs)
-    .first<P2PSignalRoomRow>();
-  if (!row) {
-    throw new ApiError('直传房间不存在或已过期', 404);
-  }
+  const row = await loadActiveP2PRoom(costEnv.DB, code, nowMs);
 
   const userId = ctx.user?.id ?? '';
   if (row.creator_user_id && userId && row.creator_user_id === userId) {
@@ -210,7 +258,8 @@ p2pSignalRoutes.post('/api/p2p/sessions/:code/join', async (c) => {
 
   const existingRole = resolveParticipantRole(row, ctx);
   if (existingRole === 'receiver') {
-    return c.json(mapRoomState(row, 'receiver'));
+    const { iceServers } = await resolveWebRtcIceServers(costEnv, `p2p:${code}`);
+    return c.json(mapRoomState(row, 'receiver', iceServers));
   }
 
   if (row.peer_user_id || row.peer_visitor_id) {
@@ -229,13 +278,27 @@ p2pSignalRoutes.post('/api/p2p/sessions/:code/join', async (c) => {
     throw new ApiError('直传房间已被占用或已过期', 409);
   }
 
+  const { iceServers, turnEnabled } = await resolveWebRtcIceServers(costEnv, `p2p:${code}`);
+  void writeAppLog(costEnv, {
+    level: 'info',
+    source: 'server',
+    category: 'p2p',
+    message: `接收方加入 P2P 直传房间 (${code.slice(0, 4)}****)`,
+    path: `/api/p2p/sessions/${code}/join`,
+    method: 'POST',
+    status: 200,
+    visitorId: ctx.visitorId,
+    address: ctx.address,
+    meta: { userId: userId || null, turnEnabled },
+  });
+
   const updatedRow: P2PSignalRoomRow = {
     ...row,
     peer_user_id: userId,
     peer_visitor_id: ctx.visitorId,
     updated_at: nowMs,
   };
-  return c.json(mapRoomState(updatedRow, 'receiver'));
+  return c.json(mapRoomState(updatedRow, 'receiver', iceServers));
 });
 
 p2pSignalRoutes.get('/api/p2p/sessions/:code/signal', async (c) => {
@@ -244,23 +307,17 @@ p2pSignalRoutes.get('/api/p2p/sessions/:code/signal', async (c) => {
 
   const code = normalizeRoomCode(c.req.param('code'));
   const nowMs = Date.now();
-  await purgeExpiredRooms(costEnv.DB, nowMs);
+  await purgeExpiredRoomsThrottled(costEnv.DB, nowMs);
 
-  const row = await costEnv.DB.prepare(
-    'SELECT * FROM p2p_signal_rooms WHERE code = ? AND expires_at > ? LIMIT 1',
-  )
-    .bind(code, nowMs)
-    .first<P2PSignalRoomRow>();
-  if (!row) {
-    throw new ApiError('直传房间不存在或已过期', 404);
-  }
+  const row = await loadActiveP2PRoom(costEnv.DB, code, nowMs);
 
   const role = resolveParticipantRole(row, ctx);
   if (!role) {
     throw new ApiError('无权访问该直传房间信令', 403);
   }
 
-  return c.json(mapRoomState(row, role));
+  const { iceServers } = await resolveWebRtcIceServers(costEnv, `p2p:${code}`);
+  return c.json(mapRoomState(row, role, iceServers));
 });
 
 p2pSignalRoutes.post('/api/p2p/sessions/:code/signal', async (c) => {
@@ -280,26 +337,7 @@ p2pSignalRoutes.post('/api/p2p/sessions/:code/signal', async (c) => {
 
   const code = normalizeRoomCode(c.req.param('code'));
   const nowMs = Date.now();
-  await purgeExpiredRooms(costEnv.DB, nowMs);
-
-  const row = await costEnv.DB.prepare(
-    'SELECT * FROM p2p_signal_rooms WHERE code = ? AND expires_at > ? LIMIT 1',
-  )
-    .bind(code, nowMs)
-    .first<P2PSignalRoomRow>();
-  if (!row) {
-    throw new ApiError('直传房间不存在或已过期', 404);
-  }
-
-  const role = resolveParticipantRole(row, ctx);
-  if (!role) {
-    throw new ApiError('无权向该直传房间写入信令', 403);
-  }
-
-  let nextOffer = row.offer_json;
-  let nextAnswer = row.answer_json;
-  const nextCandidatesA = parseCandidatesJson(row.candidates_a_json);
-  const nextCandidatesB = parseCandidatesJson(row.candidates_b_json);
+  await purgeExpiredRoomsThrottled(costEnv.DB, nowMs);
 
   const incomingCandidates: string[] = [];
   if (body.candidate !== undefined && body.candidate !== null) {
@@ -314,58 +352,137 @@ p2pSignalRoutes.post('/api/p2p/sessions/:code/signal', async (c) => {
     }
   }
 
-  if (role === 'sender') {
-    if (body.answer !== undefined) {
-      throw new ApiError('发送方不能覆盖接收方的 Answer SDP', 403);
+  // Validate role, SDP bounds, and apply minimal column-scoped updates + optimistic CAS for ICE arrays
+  let finalRole: 'sender' | 'receiver' | null = null;
+  let updated = false;
+
+  for (let attempt = 0; attempt < MAX_SIGNAL_CAS_RETRIES; attempt += 1) {
+    const row = await loadActiveP2PRoom(costEnv.DB, code, nowMs);
+
+    const role = resolveParticipantRole(row, ctx);
+    if (!role) {
+      throw new ApiError('无权向该直传房间写入信令', 403);
     }
-    if (body.offer !== undefined && body.offer !== null) {
-      nextOffer = serializeSignalText(body.offer, 'Offer SDP', MAX_SDP_CHARS);
-    }
-    for (const cand of incomingCandidates) {
-      if (nextCandidatesA.length >= MAX_CANDIDATES_PER_SIDE) break;
-      if (!nextCandidatesA.includes(cand)) {
-        nextCandidatesA.push(cand);
+    finalRole = role;
+
+    if (role === 'sender') {
+      if (body.answer !== undefined) {
+        throw new ApiError('发送方不能覆盖接收方的 Answer SDP', 403);
       }
-    }
-  } else {
-    if (body.offer !== undefined) {
-      throw new ApiError('接收方不能覆盖发送方的 Offer SDP', 403);
-    }
-    if (body.answer !== undefined && body.answer !== null) {
-      nextAnswer = serializeSignalText(body.answer, 'Answer SDP', MAX_SDP_CHARS);
-    }
-    for (const cand of incomingCandidates) {
-      if (nextCandidatesB.length >= MAX_CANDIDATES_PER_SIDE) break;
-      if (!nextCandidatesB.includes(cand)) {
-        nextCandidatesB.push(cand);
+      const hasOfferUpdate = body.offer !== undefined && body.offer !== null;
+      const offerText = hasOfferUpdate
+        ? serializeSignalText(body.offer, 'Offer SDP', MAX_SDP_CHARS)
+        : null;
+
+      if (incomingCandidates.length > 0) {
+        const nextA = parseCandidatesJson(row.candidates_a_json);
+        for (const cand of incomingCandidates) {
+          if (nextA.length >= MAX_CANDIDATES_PER_SIDE) break;
+          if (!nextA.includes(cand)) nextA.push(cand);
+        }
+        const serializedA = JSON.stringify(nextA);
+        if (encoder.encode(serializedA).byteLength > MAX_SIGNAL_JSON_BYTES) {
+          throw new ApiError('ICE 候选总大小超过 32 KiB 限制', 413);
+        }
+        const res = hasOfferUpdate
+          ? await costEnv.DB.prepare(
+              `UPDATE p2p_signal_rooms
+               SET offer_json = ?, candidates_a_json = ?, updated_at = ?
+               WHERE code = ? AND expires_at > ? AND candidates_a_json = ?`,
+            )
+              .bind(offerText, serializedA, nowMs, code, nowMs, row.candidates_a_json)
+              .run()
+          : await costEnv.DB.prepare(
+              `UPDATE p2p_signal_rooms
+               SET candidates_a_json = ?, updated_at = ?
+               WHERE code = ? AND expires_at > ? AND candidates_a_json = ?`,
+            )
+              .bind(serializedA, nowMs, code, nowMs, row.candidates_a_json)
+              .run();
+        if (Number(res.meta.changes ?? 0) > 0) {
+          updated = true;
+          break;
+        }
+        continue;
       }
+
+      if (hasOfferUpdate) {
+        const res = await costEnv.DB.prepare(
+          `UPDATE p2p_signal_rooms
+           SET offer_json = ?, updated_at = ?
+           WHERE code = ? AND expires_at > ?`,
+        )
+          .bind(offerText, nowMs, code, nowMs)
+          .run();
+        if (Number(res.meta.changes ?? 0) === 0) {
+          throw new ApiError('直传房间不存在或已过期', 404);
+        }
+      }
+      updated = true;
+      break;
+    } else {
+      if (body.offer !== undefined) {
+        throw new ApiError('接收方不能覆盖发送方的 Offer SDP', 403);
+      }
+      const hasAnswerUpdate = body.answer !== undefined && body.answer !== null;
+      const answerText = hasAnswerUpdate
+        ? serializeSignalText(body.answer, 'Answer SDP', MAX_SDP_CHARS)
+        : null;
+
+      if (incomingCandidates.length > 0) {
+        const nextB = parseCandidatesJson(row.candidates_b_json);
+        for (const cand of incomingCandidates) {
+          if (nextB.length >= MAX_CANDIDATES_PER_SIDE) break;
+          if (!nextB.includes(cand)) nextB.push(cand);
+        }
+        const serializedB = JSON.stringify(nextB);
+        if (encoder.encode(serializedB).byteLength > MAX_SIGNAL_JSON_BYTES) {
+          throw new ApiError('ICE 候选总大小超过 32 KiB 限制', 413);
+        }
+        const res = hasAnswerUpdate
+          ? await costEnv.DB.prepare(
+              `UPDATE p2p_signal_rooms
+               SET answer_json = ?, candidates_b_json = ?, updated_at = ?
+               WHERE code = ? AND expires_at > ? AND candidates_b_json = ?`,
+            )
+              .bind(answerText, serializedB, nowMs, code, nowMs, row.candidates_b_json)
+              .run()
+          : await costEnv.DB.prepare(
+              `UPDATE p2p_signal_rooms
+               SET candidates_b_json = ?, updated_at = ?
+               WHERE code = ? AND expires_at > ? AND candidates_b_json = ?`,
+            )
+              .bind(serializedB, nowMs, code, nowMs, row.candidates_b_json)
+              .run();
+        if (Number(res.meta.changes ?? 0) > 0) {
+          updated = true;
+          break;
+        }
+        continue;
+      }
+
+      if (hasAnswerUpdate) {
+        const res = await costEnv.DB.prepare(
+          `UPDATE p2p_signal_rooms
+           SET answer_json = ?, updated_at = ?
+           WHERE code = ? AND expires_at > ?`,
+        )
+          .bind(answerText, nowMs, code, nowMs)
+          .run();
+        if (Number(res.meta.changes ?? 0) === 0) {
+          throw new ApiError('直传房间不存在或已过期', 404);
+        }
+      }
+      updated = true;
+      break;
     }
   }
 
-  const serializedA = JSON.stringify(nextCandidatesA);
-  const serializedB = JSON.stringify(nextCandidatesB);
-  if (
-    encoder.encode(serializedA).byteLength > MAX_SIGNAL_JSON_BYTES ||
-    encoder.encode(serializedB).byteLength > MAX_SIGNAL_JSON_BYTES
-  ) {
-    throw new ApiError('ICE 候选总大小超过 32 KiB 限制', 413);
+  if (!updated || !finalRole) {
+    throw new ApiError('信令并发冲突，请稍后重试', 409);
   }
 
-  await costEnv.DB.prepare(
-    `UPDATE p2p_signal_rooms
-     SET offer_json = ?, answer_json = ?, candidates_a_json = ?, candidates_b_json = ?, updated_at = ?
-     WHERE code = ? AND expires_at > ?`,
-  )
-    .bind(nextOffer, nextAnswer, serializedA, serializedB, nowMs, code, nowMs)
-    .run();
+  const latest = await loadActiveP2PRoom(costEnv.DB, code, nowMs);
 
-  const updatedRow: P2PSignalRoomRow = {
-    ...row,
-    offer_json: nextOffer,
-    answer_json: nextAnswer,
-    candidates_a_json: serializedA,
-    candidates_b_json: serializedB,
-    updated_at: nowMs,
-  };
-  return c.json(mapRoomState(updatedRow, role));
+  return c.json(mapRoomState(latest, finalRole));
 });

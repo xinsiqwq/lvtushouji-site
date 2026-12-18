@@ -23,6 +23,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { clampCanvasDimensions } from '../../../components/canvas-compat';
+import { logClientEvent } from '../../../lib/logger';
 import { exifTakenAt, formatDay } from '../../../../shared/dates';
 import { useRouter } from '../../../lib/router';
 import {
@@ -453,56 +455,74 @@ async function encodeCleanImage(
     const longest = Math.max(naturalW, naturalH);
     const scale = maxEdge > 0 && longest > maxEdge ? maxEdge / longest : 1;
 
-    const targetW = Math.max(1, Math.round(srcW * scale));
-    const targetH = Math.max(1, Math.round(srcH * scale));
-    const outW = shouldManualRotate && needsSwap ? targetH : targetW;
-    const outH = shouldManualRotate && needsSwap ? targetW : targetH;
+    const rawTargetW = Math.max(1, Math.round(srcW * scale));
+    const rawTargetH = Math.max(1, Math.round(srcH * scale));
+    const rawOutW = shouldManualRotate && needsSwap ? rawTargetH : rawTargetW;
+    const rawOutH = shouldManualRotate && needsSwap ? rawTargetW : rawTargetH;
+
+    // Respect iOS Safari 16.7MP 2D Canvas backing-store limit (clamped to <=14MP on mobile / <=36MP desktop)
+    const clampedOut = clampCanvasDimensions(rawOutW, rawOutH);
+    const areaRatio = Math.min(1, clampedOut.width / Math.max(1, rawOutW));
+    const outW = clampedOut.width;
+    const outH = clampedOut.height;
+    const targetW = Math.max(1, Math.round(rawTargetW * areaRatio));
+    const targetH = Math.max(1, Math.round(rawTargetH * areaRatio));
 
     const canvas = document.createElement('canvas');
     canvas.width = outW;
     canvas.height = outH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('浏览器不支持 Canvas 2D 编码。');
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('浏览器不支持 Canvas 2D 编码。');
 
-    if (format === 'image/jpeg') {
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, outW, outH);
+      if (format === 'image/jpeg') {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, outW, outH);
+      }
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.save();
+      if (shouldManualRotate && bitmap) {
+        if (orientation === 2) ctx.transform(-1, 0, 0, 1, targetW, 0);
+        else if (orientation === 3) ctx.transform(-1, 0, 0, -1, targetW, targetH);
+        else if (orientation === 4) ctx.transform(1, 0, 0, -1, 0, targetH);
+        else if (orientation === 5) ctx.transform(0, 1, 1, 0, 0, 0);
+        else if (orientation === 6) ctx.transform(0, 1, -1, 0, targetH, 0);
+        else if (orientation === 7) ctx.transform(0, -1, -1, 0, targetH, targetW);
+        else if (orientation === 8) ctx.transform(0, -1, 1, 0, 0, targetW);
+        ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+      } else if (bitmap) {
+        ctx.drawImage(bitmap, 0, 0, outW, outH);
+      } else if (fallbackImg) {
+        ctx.drawImage(fallbackImg, 0, 0, outW, outH);
+      }
+      ctx.restore();
+
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (res) => (res ? resolve(res) : reject(new Error('画布导出失败，请尝试缩小尺寸或更换格式。'))),
+          format,
+          format === 'image/png' ? undefined : quality,
+        );
+      });
+
+      return {
+        blob,
+        origWidth: naturalW,
+        origHeight: naturalH,
+        width: outW,
+        height: outH,
+      };
+    } catch (err) {
+      logClientEvent('warn', 'toolkit', '暗房压图编码失败', {
+        meta: { outW, outH, format, reason: err instanceof Error ? err.message.slice(0, 140) : String(err) },
+      });
+      throw err;
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
-
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.save();
-    if (shouldManualRotate && bitmap) {
-      if (orientation === 2) ctx.transform(-1, 0, 0, 1, targetW, 0);
-      else if (orientation === 3) ctx.transform(-1, 0, 0, -1, targetW, targetH);
-      else if (orientation === 4) ctx.transform(1, 0, 0, -1, 0, targetH);
-      else if (orientation === 5) ctx.transform(0, 1, 1, 0, 0, 0);
-      else if (orientation === 6) ctx.transform(0, 1, -1, 0, targetH, 0);
-      else if (orientation === 7) ctx.transform(0, -1, -1, 0, targetH, targetW);
-      else if (orientation === 8) ctx.transform(0, -1, 1, 0, 0, targetW);
-      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-    } else if (bitmap) {
-      ctx.drawImage(bitmap, 0, 0, outW, outH);
-    } else if (fallbackImg) {
-      ctx.drawImage(fallbackImg, 0, 0, outW, outH);
-    }
-    ctx.restore();
-
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (res) => (res ? resolve(res) : reject(new Error('画布导出失败，请尝试缩小尺寸或更换格式。'))),
-        format,
-        format === 'image/png' ? undefined : quality,
-      );
-    });
-
-    return {
-      blob,
-      origWidth: naturalW,
-      origHeight: naturalH,
-      width: outW,
-      height: outH,
-    };
   } finally {
     bitmap?.close();
     if (tempUrl) URL.revokeObjectURL(tempUrl);

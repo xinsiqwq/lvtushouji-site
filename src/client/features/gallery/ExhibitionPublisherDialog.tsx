@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, MapPinOff, ShieldCheck, Sparkles, X } from 'lucide-react';
 import type { ExhibitionRecord, UniverseVisibility } from '../../../shared/v70-contracts';
+import { copyTextSafe } from '../../components/clipboard-safe';
+import { useOverlayDialogA11y } from '../../components/use-dialog-a11y';
 import { apiJson } from '../../lib/api';
 
 export interface ExhibitionCandidateItem {
@@ -50,6 +52,9 @@ export function ExhibitionPublisherDialog({
     shareToken: string;
   } | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copyError, setCopyError] = useState('');
+
+  useOverlayDialogA11y(open, onClose);
 
   useEffect(() => {
     if (!open) return;
@@ -57,6 +62,7 @@ export function ExhibitionPublisherDialog({
     setPublishedResult(null);
     setPrivacyConfirmed(false);
     setCopiedLink(false);
+    setCopyError('');
     const initial: Record<string, DraftItemState> = {};
     candidates.slice(0, 40).forEach((item, idx) => {
       initial[item.mediaId] = {
@@ -153,7 +159,7 @@ export function ExhibitionPublisherDialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="max-h-[90vh] w-full max-w-[820px] overflow-y-auto rounded-[24px] border border-hairline-strong bg-surface p-5 shadow-2xl sm:p-6">
+      <div className="max-h-[90dvh] w-full max-w-[820px] overflow-y-auto rounded-[24px] border border-hairline-strong bg-surface p-5 shadow-2xl sm:p-6">
         <div className="flex items-center justify-between gap-3 border-b border-hairline pb-3.5">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-accent" aria-hidden="true" />
@@ -191,11 +197,13 @@ export function ExhibitionPublisherDialog({
                   <button
                     type="button"
                     onClick={async () => {
-                      try {
-                        await navigator.clipboard?.writeText(shareFullUrl);
+                      const ok = await copyTextSafe(shareFullUrl);
+                      if (ok) {
                         setCopiedLink(true);
-                      } catch {
-                        /* ignore clipboard error */
+                        setCopyError('');
+                      } else {
+                        setCopiedLink(false);
+                        setCopyError('浏览器未授予剪贴板权限，请手动全选上方输入框复制链接。');
                       }
                     }}
                     className="inline-flex min-h-[34px] items-center gap-1 rounded-full border border-hairline bg-surface px-3.5 text-[12px] text-ink hover:bg-surface-hover"
@@ -221,6 +229,11 @@ export function ExhibitionPublisherDialog({
                     </button>
                   )}
                 </div>
+              )}
+              {copyError && (
+                <p role="alert" className="mt-2 mb-0 text-[12px] text-postmark">
+                  {copyError}
+                </p>
               )}
             </div>
             <div className="flex justify-end">

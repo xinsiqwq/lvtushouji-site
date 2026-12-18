@@ -985,7 +985,9 @@ const Sound = (() => {
   const api = {
     get ctx() { return ctx; },
     get uiBus() { return uiBus; },
+    get sfxBus() { return sfxBus; },
     get masterBus() { return master; },
+    onInterrupted: null,
     ready: false,
     init() {
       if (ctx) return;
@@ -1008,7 +1010,14 @@ const Sound = (() => {
       revIn = ctx.createGain(); revIn.gain.value = 0.32; revIn.connect(rev); rev.connect(sfxBus);
       if ('onstatechange' in ctx) {
         ctx.onstatechange = () => {
-          if (ctx && ctx.state === 'running' && ambStarted && !windNode) api.setAmbience(ambKind);
+          if (!ctx) return;
+          if (ctx.state === 'running' && ambStarted && !windNode) {
+            api.setAmbience(ambKind);
+          } else if (ctx.state === 'interrupted' || ctx.state === 'suspended') {
+            if (typeof api.onInterrupted === 'function') {
+              try { api.onInterrupted(ctx.state); } catch (_) { /* ignore */ }
+            }
+          }
         };
       }
       synthAll();

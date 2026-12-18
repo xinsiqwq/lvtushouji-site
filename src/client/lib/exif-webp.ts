@@ -7,6 +7,8 @@ export type InspectedImageMeta = {
   lat: number | null;
   lng: number | null;
   orientation: number;
+  exifWidth?: number | null;
+  exifHeight?: number | null;
   exif?: ExifSummary;
 };
 
@@ -122,9 +124,18 @@ async function encodeScaledWebp(
     const ctx = canvas.getContext('2d');
     if (ctx) {
       await drawToCanvas(canvas, ctx);
-      const blob = await canvas.convertToBlob({ type: 'image/webp', quality });
-      if (blob.type === 'image/webp') {
-        return { blob, width: outW, height: outH };
+      try {
+        const blob = await canvas.convertToBlob({ type: 'image/webp', quality });
+        if (blob.type === 'image/webp') {
+          return { blob, width: outW, height: outH };
+        }
+        // Browser does not support WebP encoding (e.g. older Safari -> PNG fallback): use JPEG instead of bloated PNG
+        const jpegBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+        if (jpegBlob.type === 'image/jpeg') {
+          return { blob: jpegBlob, width: outW, height: outH };
+        }
+      } catch {
+        /* Fallback to HTMLCanvasElement path below */
       }
     }
   }
@@ -136,14 +147,26 @@ async function encodeScaledWebp(
   if (!ctx) throw new Error('浏览器不支持 Canvas 2D 编码');
   await drawToCanvas(canvas, ctx);
 
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (result) => (result ? resolve(result) : reject(new Error('WebP 编码失败'))),
-      'image/webp',
-      quality,
-    );
-  });
-  return { blob, width: outW, height: outH };
+  const encodeCanvas = (mime: string): Promise<Blob> =>
+    new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (result) => (result ? resolve(result) : reject(new Error(`${mime} 编码失败`))),
+        mime,
+        quality,
+      );
+    });
+
+  try {
+    let blob = await encodeCanvas('image/webp');
+    if (blob.type !== 'image/webp') {
+      // Older Safari silently encodes `image/png` when `image/webp` is unsupported; downgrade to compact JPEG.
+      blob = await encodeCanvas('image/jpeg');
+    }
+    return { blob, width: outW, height: outH };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 /**
@@ -210,6 +233,10 @@ export async function inspectAtlasImageMeta(file: File): Promise<InspectedImageM
     typeof tags?.Orientation === 'number' && Number.isInteger(tags.Orientation)
       ? tags.Orientation
       : 1;
+  const rawExifW = tags?.ExifImageWidth ?? tags?.ImageWidth;
+  const rawExifH = tags?.ExifImageHeight ?? tags?.ImageHeight;
+  const exifWidth = typeof rawExifW === 'number' && rawExifW > 0 ? Math.round(rawExifW) : null;
+  const exifHeight = typeof rawExifH === 'number' && rawExifH > 0 ? Math.round(rawExifH) : null;
 
   const exif: ExifSummary = {};
   if (tags) {
@@ -236,8 +263,27 @@ export async function inspectAtlasImageMeta(file: File): Promise<InspectedImageM
     lat,
     lng,
     orientation,
+    exifWidth,
+    exifHeight,
     ...(Object.keys(exif).length > 0 ? { exif } : {}),
   };
+}
+
+function didBitmapAutoOrient(
+  bitmap: ImageBitmap,
+  orientation: number,
+  exifWidth?: number | null,
+  exifHeight?: number | null,
+): boolean {
+  const needsSwap = orientation === 5 || orientation === 6 || orientation === 7 || orientation === 8;
+  if (!needsSwap || !exifWidth || !exifHeight || exifWidth === exifHeight) {
+    return true;
+  }
+  // EXIF ImageWidth/Height store raw sensor dimensions before rotation.
+  // If the bitmap still matches the raw un-swapped aspect orientation, the browser ignored `imageOrientation: 'from-image'`.
+  const rawIsLandscape = exifWidth > exifHeight;
+  const bitmapIsLandscape = bitmap.width > bitmap.height;
+  return rawIsLandscape !== bitmapIsLandscape;
 }
 
 /** Lazy-loads exifr, extracts authentic EXIF/GPS (without fabricating missing coords), handles orientation 6/8, and encodes 600px/1600px WebP variants without upscaling. */
@@ -248,6 +294,12 @@ export async function processAtlasImage(file: File): Promise<ProcessedAtlasImage
   let autoOrientedByBitmap = true;
   try {
     bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    autoOrientedByBitmap = didBitmapAutoOrient(
+      bitmap,
+      meta.orientation,
+      meta.exifWidth,
+      meta.exifHeight,
+    );
   } catch {
     autoOrientedByBitmap = false;
     bitmap = await createImageBitmap(file);

@@ -21,6 +21,12 @@ import {
   isSiteAdmin,
   type AuthzContext,
 } from '../lib/authz';
+import {
+  D1_IN_BATCH_SIZE,
+  chunkValues,
+  placeholders,
+  uniqueNonEmptyStrings,
+} from '../lib/d1-batch';
 import { enforceMemberApiQuota } from '../middleware/cost-limits';
 import {
   countRateLimit,
@@ -142,17 +148,6 @@ function parseSiteSettings(raw: string | null | undefined): SiteSettings {
   return parsed ? { ...DEFAULT_SITE_SETTINGS, ...parsed } : { ...DEFAULT_SITE_SETTINGS };
 }
 
-function collectJourneyMediaRefs(journey: Journey): string[] {
-  const out = new Set<string>();
-  if (journey.coverId) out.add(journey.coverId);
-  for (const stop of journey.stops ?? []) {
-    for (const mid of stop.mediaIds ?? []) {
-      if (mid) out.add(mid);
-    }
-  }
-  return [...out];
-}
-
 function isMediaInHomeShowcase(settings: SiteSettings, mediaId: string): boolean {
   if (!Array.isArray(settings.homeShowcase)) return false;
   const prefix = `/api/files/${mediaId}`;
@@ -180,14 +175,6 @@ function extractSafeRegionLabels(journey: Journey, mediaId: string): string[] {
   return [...labels];
 }
 
-function chunkArray<T>(items: readonly T[], size = 50): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    chunks.push(items.slice(i, i + size));
-  }
-  return chunks;
-}
-
 /**
  * Loads current journey existence, trash status, ownership, and parsed payload for a set of journey IDs.
  */
@@ -195,7 +182,7 @@ export async function loadJourneyAccessMap(
   db: D1Database,
   journeyIds: readonly string[],
 ): Promise<Map<string, JourneyAccessEntry>> {
-  const uniqueIds = [...new Set(journeyIds.filter((v) => typeof v === 'string' && v.length > 0))];
+  const uniqueIds = uniqueNonEmptyStrings(journeyIds);
   const map = new Map<string, JourneyAccessEntry>();
   if (uniqueIds.length === 0) return map;
 
@@ -209,17 +196,15 @@ export async function loadJourneyAccessMap(
     });
   }
 
-  const chunks = chunkArray(uniqueIds, 50);
+  const chunks = chunkValues(uniqueIds, D1_IN_BATCH_SIZE);
   const stmts: D1PreparedStatement[] = [];
   for (const chunk of chunks) {
-    const placeholders = chunk.map(() => '?').join(',');
+    const ph = placeholders(chunk.length);
     stmts.push(
-      db
-        .prepare(`SELECT id, data, owner_id FROM journeys WHERE id IN (${placeholders})`)
-        .bind(...chunk),
+      db.prepare(`SELECT id, data, owner_id FROM journeys WHERE id IN (${ph})`).bind(...chunk),
       db
         .prepare(
-          `SELECT record_id FROM admin_trash WHERE kind = 'journey' AND record_id IN (${placeholders})`,
+          `SELECT record_id FROM admin_trash WHERE kind = 'journey' AND record_id IN (${ph})`,
         )
         .bind(...chunk),
     );
@@ -258,12 +243,15 @@ export async function loadJourneyAccessMap(
 /**
  * Loads comprehensive real-time media visibility & parent-journey state for cross-module
  * revocation sync across Exhibitions, Yearbooks, Universe, and Time Capsules.
+ *
+ * P1-27: Uses the `journey_media` index + chunked `loadJourneyAccessMap` lookups instead of
+ * full-table scans over `journeys` / `admin_trash`.
  */
 export async function loadMediaAccessMap(
   db: D1Database,
   mediaIds: readonly string[],
 ): Promise<Map<string, MediaAccessEntry>> {
-  const uniqueIds = [...new Set(mediaIds.filter((v) => typeof v === 'string' && v.length > 0))];
+  const uniqueIds = uniqueNonEmptyStrings(mediaIds);
   const map = new Map<string, MediaAccessEntry>();
   if (uniqueIds.length === 0) return map;
 
@@ -285,45 +273,35 @@ export async function loadMediaAccessMap(
     });
   }
 
-  const chunks = chunkArray(uniqueIds, 50);
+  const chunks = chunkValues(uniqueIds, D1_IN_BATCH_SIZE);
   const stmts: D1PreparedStatement[] = [
-    db.prepare('SELECT id, data, owner_id FROM journeys'),
-    db.prepare("SELECT record_id, data FROM admin_trash WHERE kind = 'journey'"),
     db.prepare("SELECT data FROM admin_settings WHERE key = 'site' LIMIT 1"),
     db.prepare(
       "SELECT json_extract(data, '$.coverUrl') AS cover_url FROM projects WHERE json_extract(data, '$.status') = 'published'",
     ),
   ];
   for (const chunk of chunks) {
-    const placeholders = chunk.map(() => '?').join(',');
+    const ph = placeholders(chunk.length);
     stmts.push(
+      db.prepare(`SELECT id, data, owner_id FROM media WHERE id IN (${ph})`).bind(...chunk),
       db
-        .prepare(`SELECT id, data, owner_id FROM media WHERE id IN (${placeholders})`)
+        .prepare(`SELECT record_id FROM admin_trash WHERE kind = 'media' AND record_id IN (${ph})`)
         .bind(...chunk),
       db
-        .prepare(
-          `SELECT record_id FROM admin_trash WHERE kind = 'media' AND record_id IN (${placeholders})`,
-        )
-        .bind(...chunk),
-      db
-        .prepare(
-          `SELECT media_id, journey_id FROM journey_media WHERE media_id IN (${placeholders})`,
-        )
+        .prepare(`SELECT media_id, journey_id FROM journey_media WHERE media_id IN (${ph})`)
         .bind(...chunk),
     );
   }
 
   const results = await db.batch(stmts);
-  const allJourneysRes = results[0];
-  const trashedJourneysRes = results[1];
-  const siteSettingsRes = results[2];
-  const publishedProjectsRes = results[3];
+  const siteSettingsRes = results[0];
+  const publishedProjectsRes = results[1];
 
   const mediaRows: MediaDbRow[] = [];
   const trashedMediaSet = new Set<string>();
   const journeyMediaRows: Array<{ media_id: string; journey_id: string }> = [];
   for (let i = 0; i < chunks.length; i += 1) {
-    const base = 4 + i * 3;
+    const base = 2 + i * 3;
     mediaRows.push(...((results[base]?.results ?? []) as MediaDbRow[]));
     for (const r of (results[base + 1]?.results ?? []) as Array<{ record_id: string }>) {
       trashedMediaSet.add(r.record_id);
@@ -360,7 +338,12 @@ export async function loadMediaAccessMap(
     if (entry) entry.trashed = true;
   }
 
-  const trashedJourneyIds = new Set<string>();
+  const referencedJourneyIds = uniqueNonEmptyStrings(journeyMediaRows.map((row) => row.journey_id));
+  const journeyAccessMap =
+    referencedJourneyIds.length > 0
+      ? await loadJourneyAccessMap(db, referencedJourneyIds)
+      : new Map<string, JourneyAccessEntry>();
+
   const parentSets = new Map<string, Set<string>>();
   const publicSets = new Map<string, Set<string>>();
   const privateSets = new Map<string, Set<string>>();
@@ -375,50 +358,14 @@ export async function loadMediaAccessMap(
     return s;
   };
 
-  for (const row of (trashedJourneysRes?.results ?? []) as Array<{
-    record_id: string;
-    data: string;
-  }>) {
-    trashedJourneyIds.add(row.record_id);
-    const parsedTrash = parseJsonObject<{ record?: Journey } & Partial<Journey>>(row.data);
-    const trashJourney = parsedTrash?.record ?? (parsedTrash as Journey | null);
-    if (trashJourney) {
-      for (const mid of collectJourneyMediaRefs(trashJourney)) {
-        if (targetSet.has(mid)) {
-          ensureSet(parentSets, mid).add(row.record_id);
-        }
-      }
-    }
-  }
-
-  const activeJourneyById = new Map<string, Journey>();
-  for (const row of (allJourneysRes?.results ?? []) as JourneyDbRow[]) {
-    if (trashedJourneyIds.has(row.id)) continue;
-    const journey = parseJsonObject<Journey>(row.data);
-    if (!journey) continue;
-    activeJourneyById.set(row.id, journey);
-    for (const mid of collectJourneyMediaRefs(journey)) {
-      if (!targetSet.has(mid)) continue;
-      ensureSet(parentSets, mid).add(row.id);
-      if (journey.visibility === 'public') {
-        ensureSet(publicSets, mid).add(row.id);
-        for (const label of extractSafeRegionLabels(journey, mid)) {
-          ensureSet(regionSets, mid).add(label);
-        }
-      } else {
-        ensureSet(privateSets, mid).add(row.id);
-      }
-    }
-  }
-
   for (const row of journeyMediaRows) {
     if (!targetSet.has(row.media_id)) continue;
     ensureSet(parentSets, row.media_id).add(row.journey_id);
-    const activeJourney = activeJourneyById.get(row.journey_id);
-    if (activeJourney) {
-      if (activeJourney.visibility === 'public') {
+    const jEntry = journeyAccessMap.get(row.journey_id);
+    if (jEntry && jEntry.exists && !jEntry.trashed && jEntry.journey) {
+      if (jEntry.journey.visibility === 'public') {
         ensureSet(publicSets, row.media_id).add(row.journey_id);
-        for (const label of extractSafeRegionLabels(activeJourney, row.media_id)) {
+        for (const label of extractSafeRegionLabels(jEntry.journey, row.media_id)) {
           ensureSet(regionSets, row.media_id).add(label);
         }
       } else {

@@ -1,4 +1,6 @@
 import type { Map as MapLibreMap } from 'maplibre-gl';
+import { createTimeoutSignal } from '../../lib/api';
+import { logClientEvent } from '../../lib/logger';
 import type { ResolvedScheme } from '../../lib/theme';
 
 export type TiandituMode = 'vec' | 'img' | 'ter';
@@ -7,6 +9,8 @@ export type TiandituRuntimeState = {
   configured: boolean;
   directToken: string | null;
 };
+
+const TIANDITU_FETCH_TIMEOUT_MS = 5_000;
 
 export const TIANDITU_LAYERS: Record<
   TiandituMode,
@@ -37,27 +41,77 @@ export function getMapErrorSourceId(event: unknown): string {
   return String((event as { sourceId?: unknown }).sourceId ?? '');
 }
 
-export async function fetchTiandituRuntimeState(): Promise<TiandituRuntimeState> {
-  const cfgRes = await fetch('/api/atlas/config', { cache: 'no-store' });
-  if (!cfgRes.ok) return { configured: false, directToken: null };
-  const cfg = (await cfgRes.json()) as {
-    tiandituConfigured?: boolean;
-    tiandituMode?: 'browser' | 'proxy' | 'none';
-  };
-  if (!cfg.tiandituConfigured) {
-    return { configured: false, directToken: null };
-  }
-  if (cfg.tiandituMode === 'browser') {
-    const keyRes = await fetch('/api/atlas/browser-token', { cache: 'no-store' });
-    if (keyRes.ok) {
-      const payload = (await keyRes.json()) as { token?: string };
-      const token = payload.token?.trim();
-      if (token) {
-        return { configured: true, directToken: token };
-      }
+export async function fetchTiandituRuntimeState(
+  parentSignal?: AbortSignal,
+): Promise<TiandituRuntimeState> {
+  const cfgTimeout = createTimeoutSignal(TIANDITU_FETCH_TIMEOUT_MS, parentSignal);
+  let cfgRes: Response;
+  try {
+    cfgRes = await fetch('/api/atlas/config', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: cfgTimeout.signal,
+    });
+  } catch (err) {
+    if (!parentSignal?.aborted) {
+      logClientEvent('warn', 'atlas', '天地图配置拉取失败，保留本地离线底图', {
+        path: '/api/atlas/config',
+        meta: { error: err instanceof Error ? err.message : String(err) },
+      });
     }
     return { configured: false, directToken: null };
+  } finally {
+    cfgTimeout.cleanup();
   }
+
+  if (!cfgRes.ok) {
+    logClientEvent('warn', 'atlas', `天地图配置接口响应异常 (${cfgRes.status})`, {
+      path: '/api/atlas/config',
+      status: cfgRes.status,
+    });
+    return { configured: false, directToken: null };
+  }
+
+  const cfg = (await cfgRes.json().catch(() => null)) as {
+    tiandituConfigured?: boolean;
+    tiandituMode?: 'browser' | 'proxy' | 'none';
+    proxyAvailable?: boolean;
+  } | null;
+  if (!cfg?.tiandituConfigured) {
+    return { configured: false, directToken: null };
+  }
+
+  if (cfg.tiandituMode === 'browser') {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (parentSignal?.aborted) return { configured: false, directToken: null };
+      const keyTimeout = createTimeoutSignal(TIANDITU_FETCH_TIMEOUT_MS, parentSignal);
+      try {
+        const keyRes = await fetch('/api/atlas/browser-token', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          signal: keyTimeout.signal,
+        });
+        if (keyRes.ok) {
+          const payload = (await keyRes.json().catch(() => null)) as { token?: string } | null;
+          const token = payload?.token?.trim();
+          if (token) {
+            return { configured: true, directToken: token };
+          }
+        }
+      } catch {
+        /* retry once then degrade cleanly */
+      } finally {
+        keyTimeout.cleanup();
+      }
+    }
+    // If browser token fails transiently, fall back to same-origin tile proxy when supported
+    // (or let AtlasMap fall back to local vector basemap cleanly on proxy 404/503).
+    logClientEvent('warn', 'atlas', '天地图直连 Token 获取失败，已尝试降级为同源代理模式', {
+      path: '/api/atlas/browser-token',
+    });
+    return { configured: cfg.proxyAvailable !== false, directToken: null };
+  }
+
   return { configured: true, directToken: null };
 }
 

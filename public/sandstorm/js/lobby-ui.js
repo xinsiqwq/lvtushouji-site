@@ -345,7 +345,9 @@ const LobbyUI = (() => {
       const isLive = r.phase === 'live' || r.phase === 'freeze' || r.phase === 'round_over';
       const scoreHtml = isLive ? `<span class="cr-score">CT ${Number(r.scoreBlue) || 0} : ${Number(r.scoreRed) || 0} T</span>` : '';
       const full = Number(r.humanCount) >= Number(r.maxHumans);
-      const roomBadges = (r.coopMode ? '<span class="lbpub-state">好友协作</span>' : '') +
+      const roomBadges = (r.hasPassword ? '<span class="lbpub-state pass">🔒 密码</span>' : '') +
+        (r.locked ? '<span class="lbpub-state lock">已锁</span>' : '') +
+        (r.coopMode ? '<span class="lbpub-state">好友协作</span>' : '') +
         (r.isRankedStandard === false && !r.coopMode ? '<span class="lbpub-state">自定义</span>' : '');
       const actions = full
         ? `<button type="button" class="mini primary" data-cloud-spec="${esc(r.code)}">观战</button>`
@@ -400,6 +402,49 @@ const LobbyUI = (() => {
     if (coopChk) coopChk.checked = !!cloudDraft.coopMode;
     renderCloudPresets();
     renderCloudRoomList();
+  }
+
+  function renderCloudFriendsActive(list) {
+    const box = $('cloudFriendsActive');
+    if (!box) return;
+    const rows = Array.isArray(list) ? list : [];
+    if (!rows.length) {
+      box.classList.add('hidden');
+      box.textContent = '';
+      return;
+    }
+    box.classList.remove('hidden');
+    box.innerHTML = `<span class="fa-lbl">好友正在玩</span>` + rows.slice(0, 6).map((f) => {
+      const code = esc(f.roomCode || f.code || '');
+      const name = esc(f.displayName || f.username || f.name || '好友');
+      const mp = MAP_BY_ID[f.mapId] || MAPS[0];
+      const full = Number(f.humanCount) >= Number(f.maxHumans) || !!f.locked;
+      const lockBadge = f.hasPassword ? ' 🔒' : '';
+      const btn = full
+        ? `<button type="button" class="mini" data-friend-spec="${code}">观战</button>`
+        : `<button type="button" class="mini primary" data-friend-join="${code}">加入</button><button type="button" class="mini" data-friend-spec="${code}">观战</button>`;
+      return `<div class="fa-chip"><strong class="fa-name">${name}${lockBadge}</strong><span class="fa-meta">${esc(mp.name)} · ${Number(f.humanCount) || 0}/${Number(f.maxHumans) || 10}${f.locked ? ' · 已锁' : ''}</span>${btn}</div>`;
+    }).join('');
+  }
+
+  async function refreshCloudFriendsAndPing() {
+    if (typeof Lobby !== 'undefined' && typeof Lobby.refreshFriendsActive === 'function') {
+      try {
+        const res = await Lobby.refreshFriendsActive();
+        renderCloudFriendsActive(Array.isArray(res) ? res : (res && res.friends));
+      } catch (_) { /* ignore */ }
+    } else if (typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated()) {
+      try {
+        const r = await fetch('/api/arena/friends-active', { cache: 'no-store' });
+        if (r.ok) {
+          const d = await r.json().catch(() => null);
+          renderCloudFriendsActive(d && d.friends);
+        }
+      } catch (_) { /* ignore */ }
+    }
+    if (typeof Lobby !== 'undefined' && typeof Lobby.probeRegionLatency === 'function') {
+      try { await Lobby.probeRegionLatency(); } catch (_) { /* ignore */ }
+    }
   }
 
   async function refreshCloudPresets() {
@@ -731,6 +776,7 @@ const LobbyUI = (() => {
         renderCloudTab();
         void refreshCloudRooms();
         void refreshCloudPresets();
+        void refreshCloudFriendsAndPing();
         startCloudPoll();
       } else if (next === 'contracts') {
         stopCloudPoll();
@@ -857,12 +903,26 @@ const LobbyUI = (() => {
         if (openRm && typeof Lobby !== 'undefined') { Lobby.open(); return; }
         const joinBtn = t.closest('[data-cloud-join]');
         if (joinBtn && typeof Lobby !== 'undefined') {
+          if ($('lbJoinPass') && $('cloudJoinPass')) $('lbJoinPass').value = $('cloudJoinPass').value;
           Lobby.openWithRoom(joinBtn.dataset.cloudJoin, 'guest');
           return;
         }
         const specBtn = t.closest('[data-cloud-spec]');
         if (specBtn && typeof Lobby !== 'undefined') {
+          if ($('lbJoinPass') && $('cloudJoinPass')) $('lbJoinPass').value = $('cloudJoinPass').value;
           Lobby.openWithRoom(specBtn.dataset.cloudSpec, 'spec');
+          return;
+        }
+        const fJoin = t.closest('[data-friend-join]');
+        if (fJoin && typeof Lobby !== 'undefined') {
+          if ($('lbJoinPass') && $('cloudJoinPass')) $('lbJoinPass').value = $('cloudJoinPass').value;
+          Lobby.openWithRoom(fJoin.dataset.friendJoin, 'guest');
+          return;
+        }
+        const fSpec = t.closest('[data-friend-spec]');
+        if (fSpec && typeof Lobby !== 'undefined') {
+          if ($('lbJoinPass') && $('cloudJoinPass')) $('lbJoinPass').value = $('cloudJoinPass').value;
+          Lobby.openWithRoom(fSpec.dataset.friendSpec, 'spec');
           return;
         }
         const cmode = t.closest('[data-cmode]');
@@ -937,7 +997,18 @@ const LobbyUI = (() => {
       });
     }
 
-    if ($('btnCloudRefresh')) $('btnCloudRefresh').addEventListener('click', () => { if (typeof Sound !== 'undefined') Sound.play('ui_click'); void refreshCloudRooms(); });
+    if ($('btnCloudQuickPlay')) {
+      $('btnCloudQuickPlay').addEventListener('click', () => {
+        if (typeof Sound !== 'undefined') Sound.play('ui_click');
+        if (typeof Lobby !== 'undefined' && typeof Lobby.quickPlay === 'function') {
+          void Lobby.quickPlay();
+        } else if (typeof Lobby !== 'undefined' && cloudRooms.length) {
+          const open = cloudRooms.find((r) => !r.hasPassword && !r.locked && Number(r.humanCount) < Number(r.maxHumans));
+          if (open) Lobby.openWithRoom(open.code, 'guest');
+        }
+      });
+    }
+    if ($('btnCloudRefresh')) $('btnCloudRefresh').addEventListener('click', () => { if (typeof Sound !== 'undefined') Sound.play('ui_click'); void refreshCloudRooms(); void refreshCloudFriendsAndPing(); });
     if ($('cloudPublicChk')) $('cloudPublicChk').addEventListener('change', (e) => { cloudDraft.isPublic = !!e.target.checked; });
     if ($('cloudCoopChk')) $('cloudCoopChk').addEventListener('change', (e) => { cloudDraft.coopMode = !!e.target.checked; });
     if ($('btnCloudSavePreset')) {
@@ -975,7 +1046,9 @@ const LobbyUI = (() => {
         const doCreate = () => {
           Lobby.region = cloudDraft.region || 'apac';
           if ($('lbPublic')) $('lbPublic').checked = !!cloudDraft.isPublic;
-          Lobby.open();
+          if ($('lbRoomPass') && $('cloudRoomPass')) $('lbRoomPass').value = $('cloudRoomPass').value;
+          if (typeof Lobby._openAfterAuth === 'function') Lobby._openAfterAuth();
+          else void Lobby.open();
           Lobby.opts = Object.assign({}, Lobby.opts, {
             mode: cloudDraft.mode,
             map: cloudDraft.map,
@@ -986,13 +1059,18 @@ const LobbyUI = (() => {
             diff: Engine.opts.diff || 'normal',
             lowGrav: Engine.opts.lowGrav || cloudDraft.mutators.includes('scout'),
           });
-          if (!Lobby.conn) Lobby.createRoom();
+          void Lobby.createRoom();
         };
-        if (typeof SandstormAccount !== 'undefined' && !SandstormAccount.isAuthenticated()) {
-          SandstormAccount.requireAuth('创建云端联机房间需先登录账号', doCreate);
-        } else {
-          doCreate();
-        }
+        void (async () => {
+          if (typeof SandstormAccount !== 'undefined' && !SandstormAccount.ready && typeof SandstormAccount.whenReady === 'function') {
+            await SandstormAccount.whenReady(2500);
+          }
+          if (typeof SandstormAccount !== 'undefined' && !SandstormAccount.isAuthenticated()) {
+            SandstormAccount.requireAuth('创建云端联机房间需先登录账号', doCreate);
+          } else {
+            doCreate();
+          }
+        })();
       });
     }
     const codeIn = $('cloudDirectCode');
@@ -1010,12 +1088,18 @@ const LobbyUI = (() => {
     }
     if ($('btnCloudDirectJoin')) {
       $('btnCloudDirectJoin').addEventListener('click', () => {
-        if (typeof Lobby !== 'undefined' && codeIn) Lobby.openWithRoom(codeIn.value, 'guest');
+        if (typeof Lobby !== 'undefined' && codeIn) {
+          if ($('lbJoinPass') && $('cloudJoinPass')) $('lbJoinPass').value = $('cloudJoinPass').value;
+          Lobby.openWithRoom(codeIn.value, 'guest');
+        }
       });
     }
     if ($('btnCloudDirectSpec')) {
       $('btnCloudDirectSpec').addEventListener('click', () => {
-        if (typeof Lobby !== 'undefined' && codeIn) Lobby.openWithRoom(codeIn.value, 'spec');
+        if (typeof Lobby !== 'undefined' && codeIn) {
+          if ($('lbJoinPass') && $('cloudJoinPass')) $('lbJoinPass').value = $('cloudJoinPass').value;
+          Lobby.openWithRoom(codeIn.value, 'spec');
+        }
       });
     }
 
@@ -1073,16 +1157,19 @@ const LobbyUI = (() => {
           if (typeof Parkour !== 'undefined' && typeof Parkour.setPendingWeeklyEvent === 'function') {
             Parkour.setPendingWeeklyEvent(hallWeekly.event);
           }
-          Engine.opts = Object.assign({}, Engine.opts, {
+          const targetMap = (hallWeekly.event.mapId === 'orbital' || hallWeekly.event.mapId === 'iwanna')
+            ? hallWeekly.event.mapId
+            : 'orbital';
+          const weeklyOverride = {
             mode: 'parkour',
-            map: hallWeekly.event.mapId || 'orbital',
+            map: targetMap,
             weeklyMode: true,
             weeklyEvent: hallWeekly.event,
-          });
+          };
           if (typeof Engine.startGameFromUserGesture === 'function') {
-            Engine.startGameFromUserGesture();
+            void Engine.startGameFromUserGesture(null, { overrideOpts: weeklyOverride });
           } else if (typeof Engine.startGame === 'function') {
-            void Engine.startGame({ opts: Engine.opts });
+            void Engine.startGame(null, { overrideOpts: weeklyOverride });
           }
         }
       });

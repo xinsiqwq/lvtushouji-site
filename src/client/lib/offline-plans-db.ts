@@ -18,11 +18,18 @@ export interface OfflineShootPlanRecord extends ShootPlanRecord {
   optInOffline: true;
   cachedAt: string;
   report?: ShootPlanReport | null;
+  /** True when IndexedDB persistence failed (e.g. private mode / quota) and record only lives in tab RAM. */
+  memoryOnly?: boolean;
 }
 
 type StoredPlanEntry = OfflineShootPlanRecord;
 
 const memoryStore = new Map<string, StoredPlanEntry>();
+let lastPlanPersistenceMemoryOnly = false;
+
+export function isOfflinePlansMemoryOnly(): boolean {
+  return lastPlanPersistenceMemoryOnly;
+}
 
 function normalizeUserId(userId: string | null | undefined): string {
   return typeof userId === 'string' ? userId.trim() : '';
@@ -148,19 +155,24 @@ export async function saveOfflinePlan(
     cachedAt: new Date().toISOString(),
   });
 
+  let persistedToIdb = false;
   const db = await openPlansDb();
   if (db) {
     try {
-      const ok = await idbPut(db, entry);
-      if (ok) {
-        memoryStore.set(storageKey, entry);
-        return true;
-      }
+      persistedToIdb = await idbPut(db, entry);
     } finally {
       db.close();
     }
   }
 
+  lastPlanPersistenceMemoryOnly = !persistedToIdb;
+  if (persistedToIdb) {
+    entry.memoryOnly = false;
+    memoryStore.set(storageKey, entry);
+    return true;
+  }
+
+  entry.memoryOnly = true;
   memoryStore.set(storageKey, entry);
   return true;
 }
@@ -173,18 +185,34 @@ export async function listOfflinePlans(userId: string): Promise<OfflineShootPlan
   if (!uid) return [];
   const prefix = `plan:${uid}:`;
 
-  let allEntries: StoredPlanEntry[] | null = null;
+  let idbEntries: StoredPlanEntry[] | null = null;
   const db = await openPlansDb();
   if (db) {
     try {
-      allEntries = await idbGetAll(db);
+      idbEntries = await idbGetAll(db);
     } finally {
       db.close();
     }
   }
 
-  const source = allEntries ?? [...memoryStore.values()];
-  return source
+  // Merge IndexedDB entries with any memory-only fallback entries by storageKey so
+  // records saved during IDB failure/quota pressure are never silently lost on read.
+  const merged = new Map<string, StoredPlanEntry>();
+  if (idbEntries) {
+    for (const item of idbEntries) {
+      if (item && item.storageKey) {
+        merged.set(item.storageKey, item);
+      }
+    }
+  }
+  for (const [key, item] of memoryStore.entries()) {
+    const existing = merged.get(key);
+    if (!existing || item.memoryOnly || item.cachedAt > existing.cachedAt) {
+      merged.set(key, item);
+    }
+  }
+
+  return [...merged.values()]
     .filter((entry) => entry && entry.userId === uid && entry.storageKey.startsWith(prefix))
     .map((entry) => cloneEntry(entry))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.cachedAt.localeCompare(a.cachedAt));

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Pause, Play, RotateCcw } from 'lucide-react';
+import { roundedRectPath } from '../../../components/canvas-compat';
 import type { ArcadeGameProps } from '../arcade-catalog';
 import { arcadeSfx } from '../arcade-sfx';
 import { createDailyRng } from '../daily-seed';
@@ -1180,27 +1181,27 @@ export default function DinoRunnerGame({
           // Shaded column base
           ctx.fillStyle = shadeColor;
           ctx.beginPath();
-          ctx.roundRect(cx, topY, colW, colH, [4, 4, 1, 1]);
+          roundedRectPath(ctx, cx, topY, colW, colH, [4, 4, 1, 1]);
           ctx.fill();
 
           // Lit left facet
           ctx.fillStyle = litColor;
           ctx.beginPath();
-          ctx.roundRect(cx, topY, colW * 0.52, colH, [4, 1, 0, 1]);
+          roundedRectPath(ctx, cx, topY, colW * 0.52, colH, [4, 1, 0, 1]);
           ctx.fill();
 
           // Edge stroke
           ctx.strokeStyle = edgeColor;
           ctx.lineWidth = 1.25;
           ctx.beginPath();
-          ctx.roundRect(cx, topY, colW, colH, [4, 4, 1, 1]);
+          roundedRectPath(ctx, cx, topY, colW, colH, [4, 4, 1, 1]);
           ctx.stroke();
 
           const armY = topY + colH * 0.36;
           const armX = armDir < 0 ? cx - 6 : cx + colW;
           ctx.fillStyle = armDir < 0 ? litColor : shadeColor;
           ctx.beginPath();
-          ctx.roundRect(armX, armY - 8, 6, 13, 2);
+          roundedRectPath(ctx, armX, armY - 8, 6, 13, 2);
           ctx.fill();
           ctx.stroke();
         };
@@ -1346,7 +1347,7 @@ export default function DinoRunnerGame({
         const stride = Math.sin(runCycle);
         ctx.fillStyle = shadeFill;
         ctx.beginPath();
-        ctx.roundRect(x + 15 - stride * 4, dy + 18, 5, 10, 2);
+        roundedRectPath(ctx, x + 15 - stride * 4, dy + 18, 5, 10, 2);
         ctx.fill();
 
         // Sculpted forward-leaning torso
@@ -1362,7 +1363,7 @@ export default function DinoRunnerGame({
         // Dorsal aero stripe
         ctx.fillStyle = accentFill;
         ctx.beginPath();
-        ctx.roundRect(x + 15, dy + 6.5, 16, 2.6, 1.2);
+        roundedRectPath(ctx, x + 15, dy + 6.5, 16, 2.6, 1.2);
         ctx.fill();
 
         // Aerodynamic forward head
@@ -1379,7 +1380,7 @@ export default function DinoRunnerGame({
         // Visor with specular glass reflection
         ctx.fillStyle = isDead ? '#c96a48' : '#10141c';
         ctx.beginPath();
-        ctx.roundRect(x + 41, dy + 4.5, 8.5, 4.5, 1.5);
+        roundedRectPath(ctx, x + 41, dy + 4.5, 8.5, 4.5, 1.5);
         ctx.fill();
         ctx.fillStyle = isDead ? '#fff5dc' : 'rgba(255,255,255,0.68)';
         ctx.fillRect(x + 42.5, dy + 5.2, 3.2, 1.3);
@@ -1387,7 +1388,7 @@ export default function DinoRunnerGame({
         // Front crouched leg
         ctx.fillStyle = bodyFill;
         ctx.beginPath();
-        ctx.roundRect(x + 27 + stride * 4, dy + 18, 5, 10, 2);
+        roundedRectPath(ctx, x + 27 + stride * 4, dy + 18, 5, 10, 2);
         ctx.fill();
       } else {
         const dy = y + bob;
@@ -1409,14 +1410,14 @@ export default function DinoRunnerGame({
         ctx.fillStyle = shadeFill;
         if (!grounded || isDead) {
           ctx.beginPath();
-          ctx.roundRect(x + 12, dy + 35, 5, 11, 2);
+          roundedRectPath(ctx, x + 12, dy + 35, 5, 11, 2);
           ctx.fill();
           ctx.fillRect(x + 12, dy + 45, 7.5, 2.5);
         } else {
           const lx = x + 13 - swing * 4.5;
           const ly = dy + 35 - liftA * 0.5;
           ctx.beginPath();
-          ctx.roundRect(lx, ly, 4.8, 12.5 - liftA * 0.4, 2);
+          roundedRectPath(ctx, lx, ly, 4.8, 12.5 - liftA * 0.4, 2);
           ctx.fill();
           ctx.fillRect(lx, ly + 11 - liftA * 0.4, 7.5, 2.3);
         }
@@ -1450,7 +1451,7 @@ export default function DinoRunnerGame({
         // Articulated forearm
         ctx.fillStyle = bodyFill;
         ctx.beginPath();
-        ctx.roundRect(x + 25, dy + 21, 8, 3.4, 1.5);
+        roundedRectPath(ctx, x + 25, dy + 21, 8, 3.4, 1.5);
         ctx.fill();
 
         // Angled mechanical head with jawline
@@ -1486,7 +1487,7 @@ export default function DinoRunnerGame({
         } else {
           ctx.fillStyle = '#10141c';
           ctx.beginPath();
-          ctx.roundRect(x + 26.5, dy + 3.8, 8.2, 4.4, 1.5);
+          roundedRectPath(ctx, x + 26.5, dy + 3.8, 8.2, 4.4, 1.5);
           ctx.fill();
           // Crisp specular glass streak
           ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
@@ -1499,14 +1500,14 @@ export default function DinoRunnerGame({
         ctx.fillStyle = bodyFill;
         if (!grounded || isDead) {
           ctx.beginPath();
-          ctx.roundRect(x + 20, dy + 35, 5, 11, 2);
+          roundedRectPath(ctx, x + 20, dy + 35, 5, 11, 2);
           ctx.fill();
           ctx.fillRect(x + 20, dy + 45, 7.5, 2.5);
         } else {
           const lx = x + 19 + swing * 4.5;
           const ly = dy + 35 - liftB * 0.5;
           ctx.beginPath();
-          ctx.roundRect(lx, ly, 4.8, 12.5 - liftB * 0.4, 2);
+          roundedRectPath(ctx, lx, ly, 4.8, 12.5 - liftB * 0.4, 2);
           ctx.fill();
           ctx.fillRect(lx, ly + 11 - liftB * 0.4, 7.5, 2.3);
         }
@@ -1681,7 +1682,7 @@ export default function DinoRunnerGame({
         mg.addColorStop(1, lerpRgb(a.horizonGlow, b.horizonGlow, t, 0));
         ctx.fillStyle = mg;
         ctx.beginPath();
-        ctx.roundRect(band.x, band.y, band.w, band.h, 8);
+        roundedRectPath(ctx, band.x, band.y, band.w, band.h, 8);
         ctx.fill();
       }
 

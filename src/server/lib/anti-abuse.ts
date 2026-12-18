@@ -4,6 +4,7 @@ import {
   noteSecurityEvent,
   randomHex,
 } from '../middleware/security';
+import { TRUSTED_MIRROR_HOSTS } from './download-accel';
 import type {
   AccountRegisterChallengeResponse,
   RegistrationMode,
@@ -16,7 +17,7 @@ export const DEFAULT_REGISTRATION_POLICY: RegistrationPolicy = {
   dailyCap: 50,
   powBits: 17,
   maxPerIp24h: 3,
-  maxPerSubnet24h: 6,
+  maxPerSubnet24h: 12,
   maxPerVisitor24h: 2,
   minFormMs: 1500,
 };
@@ -287,7 +288,8 @@ export async function verifyTurnstileToken(
     .split(',')
     .map((h) => h.trim().toLowerCase())
     .filter(Boolean);
-  const allowedHosts = configuredHosts.length > 0 ? configuredHosts : [reqHostLower];
+  const baseHosts = configuredHosts.length > 0 ? configuredHosts : [reqHostLower];
+  const allowedHosts = [...new Set([...baseHosts, ...TRUSTED_MIRROR_HOSTS])];
   if (!responseHost || !allowedHosts.includes(responseHost)) {
     throw new CloudSecurityError('人机验证来源域名不匹配', 403);
   }
@@ -386,12 +388,22 @@ export async function refundRegistrationInvite(db: D1Database, code: string): Pr
     .run();
 }
 
+export async function refundRegistrationDailyCap(db: D1Database, now = Date.now()): Promise<void> {
+  const dayStart = utcDayStartMs(now);
+  const dayKey = new Date(dayStart).toISOString().slice(0, 10);
+  await db
+    .prepare('UPDATE security_limits SET count = MAX(0, count - 1) WHERE key = ? AND start = ?')
+    .bind(`reg:daily:${dayKey}`, dayStart)
+    .run();
+}
+
 export async function enforceRegistrationGuards(
   request: Request,
   env: AppBindings,
   ctx: CloudContext,
   body: Record<string, unknown>,
-): Promise<{ inviteCodeUsed: string }> {
+  opts?: { preQuotaCheck?: () => Promise<void> },
+): Promise<{ inviteCodeUsed: string; dailyCapClaimed: boolean }> {
   const now = Date.now();
 
   // 1. Honeypot
@@ -471,6 +483,11 @@ export async function enforceRegistrationGuards(
   const reqHostname = new URL(request.url).hostname;
   await verifyTurnstileToken(env, turnstileToken, ctx.address, reqHostname);
 
+  // 4.5 Caller pre-quota check (e.g. username uniqueness) BEFORE burning 24h rate limits & dailyCap
+  if (opts?.preQuotaCheck) {
+    await opts.preQuotaCheck();
+  }
+
   // 5. Multi-tier rate limiting
   const subnet = extractSubnetKey(ctx.address);
   const ip1hLimit = Math.min(policy.maxPerIp24h, Math.max(3, Math.ceil(policy.maxPerIp24h / 2)));
@@ -483,6 +500,30 @@ export async function enforceRegistrationGuards(
   if (limits.some(Boolean)) {
     noteSecurityEvent(ctx, 'blocked', '注册频率限制');
     throw new CloudSecurityError('当前网络或设备注册次数已达上限，请稍后再试', 429);
+  }
+
+  // 5.5 Atomic dailyCap reservation (prevents concurrent signup TOCTOU burst)
+  let dailyCapClaimed = false;
+  if (policy.mode === 'open' && !inviteCode) {
+    const dayStart = utcDayStartMs(now);
+    const dayKey = new Date(dayStart).toISOString().slice(0, 10);
+    const dailyKey = `reg:daily:${dayKey}`;
+    const claimedRow = await env.DB.prepare(
+      `INSERT INTO security_limits (key, start, count)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         start = CASE WHEN start < ? THEN excluded.start ELSE start END,
+         count = CASE WHEN start < ? THEN excluded.count ELSE MAX(count, ?) + 1 END
+       RETURNING count`,
+    )
+      .bind(dailyKey, dayStart, todayCount + 1, dayStart, dayStart, todayCount)
+      .first<{ count: number }>();
+    const claimedCount = Number(claimedRow?.count ?? todayCount + 1);
+    if (claimedCount > policy.dailyCap) {
+      await refundRegistrationDailyCap(env.DB, now);
+      throw new CloudSecurityError('今日公开注册名额已满，请明日再试或凭邀请码注册', 429);
+    }
+    dailyCapClaimed = true;
   }
 
   // 6. Atomically consume invite code ONLY after all security checks succeed
@@ -499,5 +540,5 @@ export async function enforceRegistrationGuards(
     }
   }
 
-  return { inviteCodeUsed: inviteCode };
+  return { inviteCodeUsed: inviteCode, dailyCapClaimed };
 }

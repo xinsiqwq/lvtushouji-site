@@ -27,9 +27,12 @@ import type {
 } from '../../../shared/types';
 import type { SkyObservationLogRecord } from '../../../shared/v70-contracts';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { isCoarsePointerDevice } from '../../components/canvas-compat';
+import { copyTextSafe } from '../../components/clipboard-safe';
 import { apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
 import { fetchCachedJson } from '../../lib/data-cache';
+import { logClientEvent } from '../../lib/logger';
 import { useRouter } from '../../lib/router';
 import {
   findSkyTargets,
@@ -344,6 +347,10 @@ export default function ObservatoryPage() {
   const [fatalError, setFatalError] = useState('');
   const [notice, setNotice] = useState('');
   const [fallback, setFallback] = useState(false);
+  const [skyLogsLoadError, setSkyLogsLoadError] = useState('');
+  const [skyLogsRetryTick, setSkyLogsRetryTick] = useState(0);
+  const [skySpotsLoadError, setSkySpotsLoadError] = useState('');
+  const [skySpotsRetryTick, setSkySpotsRetryTick] = useState(0);
   const [generation, setGeneration] = useState(0);
   const [session, setSession] = useState(() =>
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -392,10 +399,12 @@ export default function ObservatoryPage() {
     if (!user?.id) {
       setSkyLogs([]);
       setLogError('');
+      setSkyLogsLoadError('');
       return;
     }
     let cancelled = false;
     setSkyLogsLoading(true);
+    setSkyLogsLoadError('');
     const qs = initial.planId ? `?planId=${encodeURIComponent(initial.planId)}` : '';
     apiJson<{ logs: SkyObservationLogRecord[] }>(`/api/user/sky-logs${qs}`, { cache: 'no-store' })
       .then((res) => {
@@ -403,8 +412,12 @@ export default function ObservatoryPage() {
           setSkyLogs(Array.isArray(res.logs) ? res.logs : []);
         }
       })
-      .catch(() => {
-        /* Ignore sky-log fetch errors */
+      .catch((err) => {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : '加载星空观测日志失败，请稍后重试。';
+          setSkyLogsLoadError(msg);
+          logClientEvent('warn', 'observatory', `观星日志加载失败：${msg.slice(0, 140)}`);
+        }
       })
       .finally(() => {
         if (!cancelled) setSkyLogsLoading(false);
@@ -412,25 +425,31 @@ export default function ObservatoryPage() {
     return () => {
       cancelled = true;
     };
-  }, [initial.planId, user?.id]);
+  }, [initial.planId, skyLogsRetryTick, user?.id]);
 
   useEffect(() => {
     if (!user?.id) {
       setSkySpots([]);
       setSpotFormOpen(false);
       setSpotError('');
+      setSkySpotsLoadError('');
       return;
     }
     let cancelled = false;
     setSkySpotsLoading(true);
+    setSkySpotsLoadError('');
     apiJson<UserSkySpotsResponse>('/api/account/sky-spots', { cache: 'no-store' })
       .then((res) => {
         if (!cancelled) {
           setSkySpots(Array.isArray(res.spots) ? res.spots : []);
         }
       })
-      .catch(() => {
-        /* Ignore sky-spot fetch errors */
+      .catch((err) => {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : '读取已保存观星点失败，请稍后重试。';
+          setSkySpotsLoadError(msg);
+          logClientEvent('warn', 'observatory', `观星点加载失败：${msg.slice(0, 140)}`);
+        }
       })
       .finally(() => {
         if (!cancelled) setSkySpotsLoading(false);
@@ -438,7 +457,7 @@ export default function ObservatoryPage() {
     return () => {
       cancelled = true;
     };
-  }, [user?.id]);
+  }, [skySpotsRetryTick, user?.id]);
 
   // Quietly load public Atlas stops for bidirectional "快门下的星空" bookmarks
   useEffect(() => {
@@ -510,12 +529,17 @@ export default function ObservatoryPage() {
 
   useEffect(() => {
     if (!session || fallback) return;
+    const timeoutMs = isCoarsePointerDevice() ? 12_000 : 24_000;
     const timer = window.setTimeout(() => {
       if (!readyRef.current) {
         setStatus('error');
         setFatalError('这片星空暂时没有展开，可以重试或切换简版方位图。');
+        logClientEvent('warn', 'observatory', 'Stellarium 星图引擎加载超时', {
+          durationMs: timeoutMs,
+          meta: { mobile: isCoarsePointerDevice() },
+        });
       }
-    }, 30_000);
+    }, timeoutMs);
 
     const onMessage = (event: MessageEvent) => {
       if (
@@ -535,6 +559,10 @@ export default function ObservatoryPage() {
           pendingSpotViewRef.current = null;
         }
         post(document.hidden ? 'pause' : 'resume');
+      } else if (msg.type === 'bfcache_restored') {
+        post('configure', configRef.current);
+        post(document.hidden ? 'pause' : 'resume');
+        logClientEvent('info', 'observatory', 'Stellarium 引擎从 bfcache 恢复渲染');
       } else if (msg.type === 'state' && isSkyState(msg.state)) {
         setSkyState(msg.state);
         if (msg.state.ready) {
@@ -554,6 +582,9 @@ export default function ObservatoryPage() {
           window.clearTimeout(timer);
           setStatus('error');
           setFatalError(errText || '星图引擎加载失败。');
+          logClientEvent('error', 'observatory', `Stellarium 致命异常：${(errText || 'engine_failed').slice(0, 140)}`, {
+            meta: { code: typeof msg.error === 'object' ? msg.error?.code : undefined },
+          });
         } else {
           setNotice(errText || '暂时没有找到该天体。');
         }
@@ -1031,12 +1062,12 @@ export default function ObservatoryPage() {
                 params.set('target', selectedTarget.id);
               }
               const url = `${window.location.origin}/observatory?${params.toString()}`;
-              try {
-                await navigator.clipboard?.writeText(url);
+              const copied = await copyTextSafe(url);
+              if (copied) {
                 setCopiedSkyLink(true);
                 window.setTimeout(() => setCopiedSkyLink(false), 2000);
-              } catch {
-                // Ignore clipboard failure
+              } else {
+                setNotice('浏览器未授予剪贴板权限，请手动从地址栏复制链接。');
               }
             }}
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-hairline bg-surface px-3.5 text-[13px] text-ink transition-colors hover:bg-surface-hover"
@@ -1234,6 +1265,20 @@ export default function ObservatoryPage() {
 
               {skySpotsLoading ? (
                 <p className="m-0 text-[12.5px] text-ink-muted">正在读取已保存的观星点……</p>
+              ) : skySpotsLoadError ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-postmark/35 bg-paper px-3.5 py-2.5 text-[12.5px] text-postmark"
+                >
+                  <span>观星点加载失败：{skySpotsLoadError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSkySpotsRetryTick((n) => n + 1)}
+                    className="rounded-full border border-hairline bg-surface px-3 py-1 text-[12px] text-ink hover:bg-surface-hover"
+                  >
+                    重试加载
+                  </button>
+                </div>
               ) : skySpots.length === 0 ? (
                 <p className="m-0 text-[12.5px] text-ink-muted">
                   暂无保存的观星点，调整好星空角度后点击「收藏当前视角」即可记录。
@@ -1420,6 +1465,20 @@ export default function ObservatoryPage() {
 
               {skyLogsLoading ? (
                 <p className="m-0 text-[12.5px] text-ink-muted">正在加载观测日志……</p>
+              ) : skyLogsLoadError ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-postmark/35 bg-paper px-3.5 py-2.5 text-[12.5px] text-postmark"
+                >
+                  <span>星空观测日志加载失败：{skyLogsLoadError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSkyLogsRetryTick((n) => n + 1)}
+                    className="rounded-full border border-hairline bg-surface px-3 py-1 text-[12px] text-ink hover:bg-surface-hover"
+                  >
+                    重试加载
+                  </button>
+                </div>
               ) : skyLogs.length === 0 ? (
                 <p className="m-0 text-[12.5px] text-ink-muted">
                   暂无星空观测日志，调整好星图视角后即可记录并关联你的实拍作品。
@@ -1547,20 +1606,27 @@ export default function ObservatoryPage() {
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px]">
             {/* Left: Same-Origin Stellarium WASM Canvas */}
-            <div className="relative h-[58vh] min-h-[420px] w-full bg-page lg:h-[640px]">
+            <div className="relative h-[58dvh] min-h-[420px] w-full bg-page lg:h-[640px]">
               <iframe
                 key={session}
                 ref={iframeRef}
                 title="同源实时星图"
                 src={`/stellarium/index.html?session=${encodeURIComponent(session)}`}
-                onError={() => setFallback(true)}
+                onError={() => {
+                  logClientEvent('warn', 'observatory', 'Stellarium iframe 加载异常，降级轻量星图');
+                  setFallback(true);
+                }}
                 onLoad={(event) => {
                   try {
                     const href = event.currentTarget.contentDocument?.location?.href ?? '';
                     if (!href.includes('/stellarium/')) {
+                      logClientEvent('warn', 'observatory', 'Stellarium iframe 路径异常，降级轻量星图', {
+                        meta: { href: href.slice(0, 120) },
+                      });
                       setFallback(true);
                     }
                   } catch {
+                    logClientEvent('warn', 'observatory', 'Stellarium iframe 访问受限，降级轻量星图');
                     setFallback(true);
                   }
                 }}
@@ -1570,9 +1636,19 @@ export default function ObservatoryPage() {
               {status === 'loading' && (
                 <div
                   role="status"
-                  className="pointer-events-none absolute top-3 left-3 rounded-full border border-hairline bg-page/80 px-3.5 py-1.5 text-[12.5px] text-ink-muted backdrop-blur-sm"
+                  className="absolute top-3 left-3 flex flex-wrap items-center gap-2 rounded-full border border-hairline bg-page/85 px-3.5 py-1.5 text-[12.5px] text-ink-muted backdrop-blur-sm"
                 >
-                  正在展开星表与银河视窗……
+                  <span>正在展开星表与银河视窗……</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      logClientEvent('info', 'observatory', '用户手动切换轻量方位星图');
+                      setFallback(true);
+                    }}
+                    className="rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11.5px] text-ink transition-colors hover:bg-surface-hover"
+                  >
+                    切换轻量星图
+                  </button>
                 </div>
               )}
 

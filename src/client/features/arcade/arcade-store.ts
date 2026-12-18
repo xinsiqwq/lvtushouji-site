@@ -15,9 +15,16 @@ import {
 } from './arcade-catalog';
 
 const ARCADE_BEST_STORAGE_KEY = 'lvtushouji:arcade-best:v1';
+const ARCADE_GUEST_BEST_STORAGE_KEY = 'lvtushouji:arcade-best:guest:v1';
 const ARCADE_CALLSIGN_STORAGE_KEY = 'lvtushouji:arcade-callsign:v1';
 
+export type ArcadeBestEntry = number;
 export type ArcadeLocalBests = Partial<Record<ArcadeGameId, number>>;
+
+type StoredArcadeBestsEnvelope = {
+  ownerUserId: string | null;
+  bests: ArcadeLocalBests;
+};
 
 export type ArcadeSubmitPayload = {
   gameId: ArcadeGameId;
@@ -62,27 +69,54 @@ export function sanitizeCallsign(raw: string): string {
     .slice(0, 16);
 }
 
-export function readLocalBests(): ArcadeLocalBests {
+function extractBestsFromRecord(source: Record<string, unknown>): ArcadeLocalBests {
   const result: ArcadeLocalBests = {};
-  if (typeof window === 'undefined') return result;
-  try {
-    const raw = window.localStorage.getItem(ARCADE_BEST_STORAGE_KEY);
-    if (!raw) return result;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object') return result;
-    for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
-      const value = (parsed as Record<string, unknown>)[game.id];
-      if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-        result[game.id] = Math.round(value);
-      }
+  for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
+    const value = source[game.id];
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      result[game.id] = Math.round(value);
     }
-  } catch {
-    /* Ignore malformed storage payload */
   }
   return result;
 }
 
-function writeLocalBests(bests: ArcadeLocalBests): void {
+function normalizeOwnerUserId(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  return null;
+}
+
+function readStoredEnvelope(storageKey: string): StoredArcadeBestsEnvelope {
+  if (typeof window === 'undefined') {
+    return { ownerUserId: null, bests: {} };
+  }
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return { ownerUserId: null, bests: {} };
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ownerUserId: null, bests: {} };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const ownerUserId = normalizeOwnerUserId(obj.ownerUserId ?? obj._ownerUserId);
+    const nested =
+      obj.bests && typeof obj.bests === 'object' && !Array.isArray(obj.bests)
+        ? (obj.bests as Record<string, unknown>)
+        : null;
+    const bests = nested ? extractBestsFromRecord(nested) : extractBestsFromRecord(obj);
+    return { ownerUserId, bests };
+  } catch {
+    return { ownerUserId: null, bests: {} };
+  }
+}
+
+function writeStoredEnvelope(
+  storageKey: string,
+  ownerUserId: string | null,
+  bests: ArcadeLocalBests,
+): void {
   if (typeof window === 'undefined') return;
   try {
     const serializable: ArcadeLocalBests = {};
@@ -92,23 +126,175 @@ function writeLocalBests(bests: ArcadeLocalBests): void {
         serializable[game.id] = Math.round(val);
       }
     }
-    window.localStorage.setItem(ARCADE_BEST_STORAGE_KEY, JSON.stringify(serializable));
+    const payload: StoredArcadeBestsEnvelope = {
+      ownerUserId: normalizeOwnerUserId(ownerUserId),
+      bests: serializable,
+    };
+    window.localStorage.setItem(storageKey, JSON.stringify(payload));
   } catch {
     /* Storage quota or private mode */
+  }
+}
+
+function mergeBestMaps(base: ArcadeLocalBests, incoming: ArcadeLocalBests): ArcadeLocalBests {
+  const merged: ArcadeLocalBests = { ...base };
+  for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
+    const candidate = incoming[game.id];
+    if (typeof candidate !== 'number' || !Number.isFinite(candidate) || candidate <= 0) {
+      continue;
+    }
+    const current = merged[game.id] ?? null;
+    if (isBetterArcadeScore(game.id, candidate, current)) {
+      merged[game.id] = Math.round(candidate);
+    }
+  }
+  return merged;
+}
+
+function stashUnownedPrimaryToGuestIfNeeded(): void {
+  if (typeof window === 'undefined') return;
+  const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+  if (primary.ownerUserId === null && Object.keys(primary.bests).length > 0) {
+    const existingGuest = readStoredEnvelope(ARCADE_GUEST_BEST_STORAGE_KEY);
+    const mergedGuest = mergeBestMaps(existingGuest.bests, primary.bests);
+    writeStoredEnvelope(ARCADE_GUEST_BEST_STORAGE_KEY, null, mergedGuest);
+  }
+}
+
+function readUnownedGuestBestsRaw(): ArcadeLocalBests {
+  const guestStash = readStoredEnvelope(ARCADE_GUEST_BEST_STORAGE_KEY);
+  const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+  const primaryGuest = primary.ownerUserId === null ? primary.bests : {};
+  return mergeBestMaps(guestStash.bests, primaryGuest);
+}
+
+export function readLocalBests(ownerUserId?: string | null): ArcadeLocalBests {
+  const normalizedTarget = normalizeOwnerUserId(ownerUserId);
+  if (normalizedTarget) {
+    const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+    return primary.ownerUserId === normalizedTarget ? primary.bests : {};
+  }
+  if (ownerUserId === null) {
+    return readUnownedGuestBestsRaw();
+  }
+  const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+  return primary.ownerUserId === null ? readUnownedGuestBestsRaw() : primary.bests;
+}
+
+export function writeOwnedLocalBests(userId: string, bests: ArcadeLocalBests): void {
+  const normalized = normalizeOwnerUserId(userId);
+  if (!normalized) return;
+  stashUnownedPrimaryToGuestIfNeeded();
+  writeStoredEnvelope(ARCADE_BEST_STORAGE_KEY, normalized, bests);
+}
+
+export function readMergeableLocalArcadeBests(targetUserId: string): ArcadeLocalBests {
+  const normalized = normalizeOwnerUserId(targetUserId);
+  if (!normalized) return {};
+  const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+  if (primary.ownerUserId !== normalized) {
+    return {};
+  }
+  return filterValidLocalBestsForMerge(primary.bests);
+}
+
+export function clearOwnedArcadeBestCacheOnLogout(userId?: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+    if (!primary.ownerUserId) return;
+    const normalized = normalizeOwnerUserId(userId);
+    if (!normalized || primary.ownerUserId === normalized) {
+      window.localStorage.removeItem(ARCADE_BEST_STORAGE_KEY);
+    }
+  } catch {
+    /* Ignore storage errors */
+  }
+}
+
+export function tagLocalArcadeBestsOwner(userId: string): void {
+  const normalized = normalizeOwnerUserId(userId);
+  if (!normalized) return;
+  const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+  if (primary.ownerUserId && primary.ownerUserId !== normalized) {
+    return;
+  }
+  if (Object.keys(primary.bests).length > 0) {
+    writeStoredEnvelope(ARCADE_BEST_STORAGE_KEY, normalized, primary.bests);
+  }
+}
+
+export function hasUnownedGuestArcadeBests(): boolean {
+  const guest = filterValidLocalBestsForMerge(readUnownedGuestBestsRaw());
+  return Object.keys(guest).length > 0;
+}
+
+export function claimGuestArcadeBestsForUser(userId: string): ArcadeLocalBests {
+  const normalized = normalizeOwnerUserId(userId);
+  if (!normalized) return {};
+  const guest = filterValidLocalBestsForMerge(readUnownedGuestBestsRaw());
+  if (Object.keys(guest).length === 0) return {};
+
+  const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+  const ownedExisting = primary.ownerUserId === normalized ? primary.bests : {};
+  const combined = mergeBestMaps(ownedExisting, guest);
+  writeStoredEnvelope(ARCADE_BEST_STORAGE_KEY, normalized, combined);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(ARCADE_GUEST_BEST_STORAGE_KEY);
+    } catch {
+      /* Ignore storage errors */
+    }
+  }
+  return guest;
+}
+
+export function dismissUnownedGuestArcadeBests(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(ARCADE_GUEST_BEST_STORAGE_KEY);
+    const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+    if (primary.ownerUserId === null) {
+      window.localStorage.removeItem(ARCADE_BEST_STORAGE_KEY);
+    }
+  } catch {
+    /* Ignore storage errors */
   }
 }
 
 export function recordLocalBest(
   gameId: ArcadeGameId,
   score: number,
+  ownerUserId?: string | null,
 ): { best: number; isNewBest: boolean } {
-  const bests = readLocalBests();
-  const current = typeof bests[gameId] === 'number' ? bests[gameId] : null;
+  const normalizedOwner = normalizeOwnerUserId(ownerUserId);
   const candidate = Number.isFinite(score) ? Math.round(score) : 0;
 
+  if (normalizedOwner) {
+    stashUnownedPrimaryToGuestIfNeeded();
+    const bests = readLocalBests(normalizedOwner);
+    const current = typeof bests[gameId] === 'number' ? bests[gameId] : null;
+    if (isBetterArcadeScore(gameId, candidate, current)) {
+      bests[gameId] = candidate;
+      writeStoredEnvelope(ARCADE_BEST_STORAGE_KEY, normalizedOwner, bests);
+      return { best: candidate, isNewBest: true };
+    }
+    return {
+      best: current ?? Math.max(0, candidate),
+      isNewBest: false,
+    };
+  }
+
+  const bests = readUnownedGuestBestsRaw();
+  const current = typeof bests[gameId] === 'number' ? bests[gameId] : null;
   if (isBetterArcadeScore(gameId, candidate, current)) {
     bests[gameId] = candidate;
-    writeLocalBests(bests);
+    const primary = readStoredEnvelope(ARCADE_BEST_STORAGE_KEY);
+    if (primary.ownerUserId === null) {
+      writeStoredEnvelope(ARCADE_BEST_STORAGE_KEY, null, bests);
+    } else {
+      writeStoredEnvelope(ARCADE_GUEST_BEST_STORAGE_KEY, null, bests);
+    }
     return { best: candidate, isNewBest: true };
   }
 

@@ -260,6 +260,7 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
   const [batchDownloading, setBatchDownloading] = useState(false);
+  const [batchNotice, setBatchNotice] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [previewMedia, setPreviewMedia] = useState<PreviewMediaState | null>(null);
   const [mediaStatus, setMediaStatus] = useState<'loading' | 'buffering' | 'ready' | 'error'>(
@@ -620,9 +621,15 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
 
   const handleBatchDownload = async () => {
     if (!slip || selectedFileIds.length === 0 || batchDownloading) return;
+    const picked = downloadableFiles.filter((f) => selectedFileIds.includes(f.id));
+    if (picked.length === 0) return;
     setBatchDownloading(true);
+    setBatchNotice(
+      picked.length > 1
+        ? `正在依次触发 ${picked.length} 个文件下载：如浏览器地址栏弹出「允许下载多个文件」，请点击允许；若部分文件未开始可单独点击或复制直链。`
+        : '',
+    );
     try {
-      const picked = downloadableFiles.filter((f) => selectedFileIds.includes(f.id));
       for (let i = 0; i < picked.length; i += 1) {
         const item = picked[i]!;
         const fmt = item.isGoogleWorkspaceDoc ? item.exportFormats[0] : null;
@@ -1079,6 +1086,15 @@ export default function GDriveVaultTab({ initialCode = '' }: Props) {
                   </div>
                 )}
               </div>
+
+              {batchNotice && (
+                <p
+                  role="status"
+                  className="mt-2.5 mb-0 rounded-[10px] border border-accent/25 bg-accent/8 px-3 py-2 text-[11.5px] leading-relaxed text-ink-muted"
+                >
+                  {batchNotice}
+                </p>
+              )}
 
               {loadingList ? (
                 <div className="flex items-center justify-center gap-2 py-8 text-[13px] text-ink-muted">

@@ -14,6 +14,8 @@ import { markOriginUnhealthy } from '../../lib/download-accel';
 import { logClientEvent } from '../../lib/logger';
 import { sweepStaleOpfsTurboFiles } from '../../lib/opfs-download';
 
+export type LocalDeliveryReceipt = 'writing' | 'saved' | 'ready' | 'export-triggered' | 'error';
+
 export interface ReadyTurboBlob {
   id: string;
   name: string;
@@ -25,6 +27,7 @@ export interface ReadyTurboBlob {
   mode: Exclude<TurboDownloadMode, 'disk'>;
   isIos: boolean;
   usedOpfs: boolean;
+  deliveryState: LocalDeliveryReceipt;
   cleanup?: () => Promise<void>;
 }
 
@@ -99,6 +102,8 @@ function canShareLocalFile(blob: Blob, filename: string, mimeType: string): bool
   }
 }
 
+const OPFS_AUTO_CLEANUP_GRACE_MS = 90_000;
+
 export function useTurboDownload() {
   const [task, setTask] = useState<ActiveTurboTask | null>(null);
   const [readyBlob, setReadyBlob] = useState<ReadyTurboBlob | null>(null);
@@ -107,23 +112,54 @@ export function useTurboDownload() {
   const abortRef = useRef<AbortController | null>(null);
   const blobUrlRef = useRef<string | null>(null);
   const cleanupRef = useRef<(() => Promise<void>) | null>(null);
+  const activeAutoOpfsRef = useRef(false);
 
-  const revokeActiveBlob = useCallback(() => {
-    if (blobUrlRef.current) {
+  const releaseBlobResources = useCallback((deferOpfsCleanup: boolean) => {
+    const urlToRevoke = blobUrlRef.current;
+    const cleanupFn = cleanupRef.current;
+    const wasAutoOpfs = activeAutoOpfsRef.current;
+    blobUrlRef.current = null;
+    cleanupRef.current = null;
+    activeAutoOpfsRef.current = false;
+
+    if (deferOpfsCleanup && wasAutoOpfs) {
+      // Do NOT immediately delete the backing OPFS temp file or revoke the Blob URL when
+      // `opfs-auto` just kicked off a browser copy to Downloads (which can take several seconds
+      // for 500 MB–2 GB videos). Schedule a deferred release; if the tab closes sooner,
+      // `sweepStaleOpfsTurboFiles` will reclaim it safely.
+      if (typeof window !== 'undefined' && (urlToRevoke || cleanupFn)) {
+        window.setTimeout(() => {
+          if (urlToRevoke) {
+            try {
+              URL.revokeObjectURL(urlToRevoke);
+            } catch {
+              /* ignore */
+            }
+          }
+          if (cleanupFn) {
+            void cleanupFn().catch(() => {});
+          }
+        }, OPFS_AUTO_CLEANUP_GRACE_MS);
+      }
+      return;
+    }
+
+    if (urlToRevoke) {
       try {
-        URL.revokeObjectURL(blobUrlRef.current);
+        URL.revokeObjectURL(urlToRevoke);
       } catch {
         /* ignore */
       }
-      blobUrlRef.current = null;
     }
-    if (cleanupRef.current) {
-      const fn = cleanupRef.current;
-      cleanupRef.current = null;
-      void fn().catch(() => {});
+    if (cleanupFn) {
+      void cleanupFn().catch(() => {});
     }
-    setReadyBlob(null);
   }, []);
+
+  const revokeActiveBlob = useCallback(() => {
+    releaseBlobResources(false);
+    setReadyBlob(null);
+  }, [releaseBlobResources]);
 
   const cancel = useCallback(() => {
     abortRef.current?.abort();
@@ -132,9 +168,10 @@ export function useTurboDownload() {
   const reset = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
-    revokeActiveBlob();
+    releaseBlobResources(true);
+    setReadyBlob(null);
     setNotice(null);
-  }, [revokeActiveBlob]);
+  }, [releaseBlobResources]);
 
   useEffect(() => {
     // Lazily clean up any orphaned OPFS temp files left over from previously closed tabs
@@ -142,21 +179,9 @@ export function useTurboDownload() {
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
-      if (blobUrlRef.current) {
-        try {
-          URL.revokeObjectURL(blobUrlRef.current);
-        } catch {
-          /* ignore */
-        }
-        blobUrlRef.current = null;
-      }
-      if (cleanupRef.current) {
-        const fn = cleanupRef.current;
-        cleanupRef.current = null;
-        void fn().catch(() => {});
-      }
+      releaseBlobResources(true);
     };
-  }, []);
+  }, [releaseBlobResources]);
 
   const start = useCallback(
     async (opts: {
@@ -179,7 +204,8 @@ export function useTurboDownload() {
         return;
       }
 
-      revokeActiveBlob();
+      releaseBlobResources(true);
+      setReadyBlob(null);
       setNotice(null);
 
       const controller = new AbortController();
@@ -188,7 +214,8 @@ export function useTurboDownload() {
       setTask({ id: opts.id, name: opts.name, plan, stripeCount, progress: null });
 
       try {
-        logClientEvent('info', 'download', `开始极速下载：${opts.name}（${formatBytes(opts.sizeBytes)}）`, {
+        // Never include filenames or passcodes in diagnostic logs
+        logClientEvent('info', 'download', `开始极速下载（${formatBytes(opts.sizeBytes)}）`, {
           meta: {
             mode: plan.mode,
             concurrency: plan.concurrency,
@@ -198,7 +225,7 @@ export function useTurboDownload() {
               try {
                 return new URL(u, window.location.origin).host;
               } catch {
-                return u;
+                return 'origin';
               }
             }),
           },
@@ -228,7 +255,7 @@ export function useTurboDownload() {
           logClientEvent(
             'info',
             'download',
-            `极速下载完成：${opts.name}（均速 ${avgSpeedText}，用时 ${avgSec.toFixed(1)}s${result.usedFallbackUrl ? '，中途已切回主站' : ''}）`,
+            `极速下载完成（均速 ${avgSpeedText}，用时 ${avgSec.toFixed(1)}s${result.usedFallbackUrl ? '，中途已切回主站' : ''}）`,
             {
               durationMs: result.elapsedMs,
               meta: {
@@ -251,6 +278,15 @@ export function useTurboDownload() {
             cleanupRef.current = result.cleanup ?? null;
             const isManual = result.mode === 'memory-manual' || result.mode === 'opfs-manual';
             const usedOpfs = result.mode === 'opfs-auto' || result.mode === 'opfs-manual';
+            activeAutoOpfsRef.current = result.mode === 'opfs-auto';
+            let deliveryState: LocalDeliveryReceipt = isManual ? 'ready' : 'export-triggered';
+            if (!isManual) {
+              try {
+                triggerBlobDownload(url, opts.name);
+              } catch {
+                deliveryState = 'error';
+              }
+            }
             const nextReady: ReadyTurboBlob = {
               id: opts.id,
               name: opts.name,
@@ -262,18 +298,15 @@ export function useTurboDownload() {
               mode: result.mode,
               isIos: plan.isIos,
               usedOpfs,
+              deliveryState,
               cleanup: result.cleanup,
             };
             setReadyBlob(nextReady);
-
-            if (!isManual) {
-              triggerBlobDownload(url, opts.name);
-            }
           }
         }
       } catch (err) {
         const errText = err instanceof Error ? err.message : String(err);
-        logClientEvent('error', 'download', `极速下载失败：${opts.name}（${errText}）`, {
+        logClientEvent('error', 'download', `极速下载失败（${errText}）`, {
           meta: { mode: plan.mode, sizeBytes: opts.sizeBytes, error: errText },
           immediate: true,
         });
@@ -291,7 +324,7 @@ export function useTurboDownload() {
         setTask(null);
       }
     },
-    [revokeActiveBlob],
+    [releaseBlobResources],
   );
 
   return {
@@ -322,10 +355,12 @@ export function TurboDownloadStatus({
   onClearNotice: () => void;
 }) {
   const [shareHint, setShareHint] = useState('');
+  const [manualSaved, setManualSaved] = useState(false);
   const statusContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setShareHint('');
+    setManualSaved(false);
   }, [readyBlob?.id, readyBlob?.url]);
 
   useEffect(() => {
@@ -426,17 +461,23 @@ export function TurboDownloadStatus({
               <div className="flex items-center gap-1.5 font-medium text-ink">
                 <Check className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
                 <span className="break-all">
-                  {readyBlob.mode === 'memory-manual' || readyBlob.mode === 'opfs-manual'
-                    ? `已极速缓存完成：${readyBlob.name}`
-                    : `已极速拉取并触发保存：${readyBlob.name}`}
+                  {readyBlob.deliveryState === 'error'
+                    ? `自动保存被拦截，请手动保存：${readyBlob.name}`
+                    : manualSaved
+                      ? `已触发本地保存：${readyBlob.name}`
+                      : readyBlob.mode === 'memory-manual' || readyBlob.mode === 'opfs-manual'
+                        ? `本地缓存已就绪（待手动保存）：${readyBlob.name}`
+                        : `正在导出到本地下载目录：${readyBlob.name}`}
                 </span>
               </div>
               <p className="mt-1 mb-0 text-[11.5px] leading-relaxed text-ink-muted">
                 体积 {formatBytes(readyBlob.totalBytes)} · 平均速度 {readyBlob.avgSpeedText}
                 {readyBlob.usedOpfs ? ' · OPFS 闪存直写' : ''}。
-                {readyBlob.mode === 'memory-manual' || readyBlob.mode === 'opfs-manual'
-                  ? ' 数据已在本地闪存就绪，轻点下方按钮即可瞬间保存（保存完成后可点「释放缓存」清空临时空间）。'
-                  : ' 若系统未自动开始保存，请点下方「立即保存」瞬间落盘；确认保存后可点右上角 × 清空临时缓存。'}
+                {readyBlob.deliveryState === 'error'
+                  ? ' 浏览器拦截了自动触发保存，请轻点下方按钮重试落盘；或点「释放缓存」清空临时空间。'
+                  : readyBlob.mode === 'memory-manual' || readyBlob.mode === 'opfs-manual'
+                    ? ' 数据已在本地闪存就绪，轻点下方按钮即可保存；确认下载栏完成后再点「释放缓存」清空临时空间。'
+                    : ' 已请求浏览器拷贝至系统下载目录，请等待下载栏显示完成再关闭页面；若未弹出可点下方「重新保存」，确认落盘后可点「释放缓存」。'}
               </p>
             </div>
             <button
@@ -454,11 +495,18 @@ export function TurboDownloadStatus({
             <a
               href={readyBlob.url}
               download={sanitizePickerFilename(readyBlob.name)}
+              onClick={() => setManualSaved(true)}
               className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-cta-bg px-4 text-[12px] font-medium text-cta-text hover:opacity-90"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
-                {readyBlob.isIos ? '瞬间保存到「文件」' : '立即保存到本地'}
+                {readyBlob.deliveryState === 'error'
+                  ? '重试保存到本地'
+                  : readyBlob.isIos
+                    ? '瞬间保存到「文件」'
+                    : readyBlob.mode === 'opfs-auto' || readyBlob.mode === 'memory-auto'
+                      ? '重新保存到本地'
+                      : '立即保存到本地'}
               </span>
             </a>
             {showIosShare && (

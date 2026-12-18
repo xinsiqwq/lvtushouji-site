@@ -76,22 +76,61 @@ type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respo
 
 let customFetchForTests: FetchLike | null = null;
 const tokenCache = new Map<string, { token: string; expiresAtMs: number }>();
+const inFlightTokenPromises = new Map<string, Promise<string>>();
 const verifiedMetaCache = new Map<string, { meta: GDriveFileMeta; expiresAtMs: number }>();
-const VERIFY_CACHE_TTL_MS = 60_000;
+const VERIFY_CACHE_TTL_MS = 5_000;
+const GDRIVE_TOKEN_TIMEOUT_MS = 12_000;
+const GDRIVE_META_TIMEOUT_MS = 12_000;
+const GDRIVE_LIST_TIMEOUT_MS = 15_000;
+const GDRIVE_STREAM_TTFB_TIMEOUT_MS = 20_000;
+const GDRIVE_THUMB_TIMEOUT_MS = 12_000;
+const MAX_THUMBNAIL_REDIRECTS = 2;
 
 export function setGDriveFetchForTests(fn: FetchLike | null): void {
   customFetchForTests = fn;
   tokenCache.clear();
+  inFlightTokenPromises.clear();
   verifiedMetaCache.clear();
 }
 
 export function clearGDriveTokenCacheForTests(): void {
   tokenCache.clear();
+  inFlightTokenPromises.clear();
   verifiedMetaCache.clear();
 }
 
 function getFetch(): FetchLike {
   return customFetchForTests ?? ((input, init) => fetch(input, init));
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  clearAfterHeaders = false,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await getFetch()(url, { ...init, signal: controller.signal });
+    if (clearAfterHeaders) {
+      clearTimeout(timer);
+    }
+    return res;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new ApiError('谷歌云盘上游请求超时，请稍后重试', 504);
+    }
+    throw err;
+  } finally {
+    if (!clearAfterHeaders) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export function invalidateGDriveAccessToken(clientEmail: string): void {
+  tokenCache.delete(clientEmail);
 }
 
 export interface GDriveCredentials {
@@ -295,46 +334,108 @@ export async function mintServiceAccountJwt(
   return `${signingInput}.${base64UrlEncode(new Uint8Array(sigBuf))}`;
 }
 
-export async function getGDriveAccessToken(creds: GDriveCredentials): Promise<string> {
+export async function getGDriveAccessToken(
+  creds: GDriveCredentials,
+  forceRefresh = false,
+): Promise<string> {
   const nowMs = Date.now();
-  const cached = tokenCache.get(creds.clientEmail);
-  if (cached && cached.expiresAtMs > nowMs + 60_000) {
-    return cached.token;
+  if (!forceRefresh) {
+    const cached = tokenCache.get(creds.clientEmail);
+    if (cached && cached.expiresAtMs > nowMs + 60_000) {
+      return cached.token;
+    }
+    const existing = inFlightTokenPromises.get(creds.clientEmail);
+    if (existing) {
+      return existing;
+    }
+  } else {
+    tokenCache.delete(creds.clientEmail);
   }
 
-  const assertion = await mintServiceAccountJwt(creds.clientEmail, creds.privateKeyPem);
-  const body = new URLSearchParams({
-    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-    assertion,
-  });
+  const mintPromise = (async () => {
+    const assertion = await mintServiceAccountJwt(creds.clientEmail, creds.privateKeyPem);
+    const body = new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    });
 
-  const res = await getFetch()(GOOGLE_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
+    const res = await fetchWithTimeout(
+      GOOGLE_TOKEN_URL,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      },
+      GDRIVE_TOKEN_TIMEOUT_MS,
+    );
 
-  if (!res.ok) {
-    throw new ApiError('无法向 Google 获取云盘访问令牌，请核对服务账号凭据', 502);
+    if (!res.ok) {
+      throw new ApiError('无法向 Google 获取云盘访问令牌，请核对服务账号凭据', 502);
+    }
+
+    const json = (await res.json().catch(() => null)) as {
+      access_token?: unknown;
+      expires_in?: unknown;
+    } | null;
+    if (!json || typeof json.access_token !== 'string' || !json.access_token) {
+      throw new ApiError('Google 令牌响应格式异常', 502);
+    }
+
+    const expiresInSec =
+      typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) && json.expires_in > 60
+        ? json.expires_in
+        : 3500;
+    tokenCache.set(creds.clientEmail, {
+      token: json.access_token,
+      expiresAtMs: Date.now() + expiresInSec * 1000,
+    });
+    return json.access_token;
+  })();
+
+  if (!forceRefresh) {
+    inFlightTokenPromises.set(creds.clientEmail, mintPromise);
   }
-
-  const json = (await res.json().catch(() => null)) as {
-    access_token?: unknown;
-    expires_in?: unknown;
-  } | null;
-  if (!json || typeof json.access_token !== 'string' || !json.access_token) {
-    throw new ApiError('Google 令牌响应格式异常', 502);
+  try {
+    return await mintPromise;
+  } finally {
+    if (inFlightTokenPromises.get(creds.clientEmail) === mintPromise) {
+      inFlightTokenPromises.delete(creds.clientEmail);
+    }
   }
+}
 
-  const expiresInSec =
-    typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) && json.expires_in > 60
-      ? json.expires_in
-      : 3500;
-  tokenCache.set(creds.clientEmail, {
-    token: json.access_token,
-    expiresAtMs: nowMs + expiresInSec * 1000,
-  });
-  return json.access_token;
+async function fetchDriveWithAuthRetry(
+  creds: GDriveCredentials,
+  url: string,
+  init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> },
+  timeoutMs: number,
+  clearAfterHeaders = false,
+): Promise<Response> {
+  const token = await getGDriveAccessToken(creds);
+  let res = await fetchWithTimeout(
+    url,
+    {
+      ...init,
+      headers: { ...(init.headers ?? {}), authorization: `Bearer ${token}` },
+    },
+    timeoutMs,
+    clearAfterHeaders,
+  );
+  if (res.status === 401) {
+    invalidateGDriveAccessToken(creds.clientEmail);
+    await res.body?.cancel().catch(() => {});
+    const freshToken = await getGDriveAccessToken(creds, true);
+    res = await fetchWithTimeout(
+      url,
+      {
+        ...init,
+        headers: { ...(init.headers ?? {}), authorization: `Bearer ${freshToken}` },
+      },
+      timeoutMs,
+      clearAfterHeaders,
+    );
+  }
+  return res;
 }
 
 async function parseUpstreamDriveError(res: Response): Promise<ApiError> {
@@ -411,12 +512,8 @@ export async function getGDriveFileMeta(
   fileId: string,
 ): Promise<GDriveFileMeta> {
   const safeId = assertValidDriveId(fileId);
-  const token = await getGDriveAccessToken(creds);
   const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(safeId)}?fields=id,name,mimeType,size,modifiedTime,parents,trashed,hasThumbnail,thumbnailLink,videoMediaMetadata(width,height,durationMillis),imageMediaMetadata(width,height)&supportsAllDrives=true`;
-  const res = await getFetch()(url, {
-    method: 'GET',
-    headers: { authorization: `Bearer ${token}` },
-  });
+  const res = await fetchDriveWithAuthRetry(creds, url, { method: 'GET' }, GDRIVE_META_TIMEOUT_MS);
   if (!res.ok) {
     throw await parseUpstreamDriveError(res);
   }
@@ -427,6 +524,11 @@ export async function getGDriveFileMeta(
   return mapRawDriveFile(raw);
 }
 
+export interface VerifyGDriveRootOptions {
+  ancestorCache?: Map<string, boolean>;
+  budget?: { remaining: number };
+}
+
 /**
  * Security boundary proof: walks parent links upward to guarantee `targetId`
  * is either one of `allowedRootIds` itself or a non-trashed strict descendant of one.
@@ -435,6 +537,7 @@ export async function verifyGDriveFileWithinRoot(
   creds: GDriveCredentials,
   targetId: string,
   allowedRootId: string | readonly string[],
+  options?: VerifyGDriveRootOptions,
 ): Promise<GDriveFileMeta> {
   const safeTarget = assertValidDriveId(targetId);
   const rawRoots = Array.isArray(allowedRootId) ? allowedRootId : [allowedRootId];
@@ -446,14 +549,29 @@ export async function verifyGDriveFileWithinRoot(
     return cached.meta;
   }
 
+  const consumeBudget = () => {
+    if (options?.budget) {
+      if (options.budget.remaining <= 0) {
+        throw new ApiError('单次目录校验请求数量已达上限，请缩小批量范围后重试', 400);
+      }
+      options.budget.remaining -= 1;
+    }
+  };
+
   const allowedSet = new Set<string>(safeRoots);
+  const ancestorCache = options?.ancestorCache;
+  consumeBudget();
   const targetMeta = await getGDriveFileMeta(creds, safeTarget);
   if (targetMeta.trashed) {
     throw new ApiError('该云盘文件已被移入回收站', 404);
   }
-  const cacheAndReturn = (meta: GDriveFileMeta) => {
+  const cacheAndReturn = (meta: GDriveFileMeta, provenAncestors: readonly string[] = []) => {
     if (verifiedMetaCache.size > 500) verifiedMetaCache.clear();
     verifiedMetaCache.set(cacheKey, { meta, expiresAtMs: Date.now() + VERIFY_CACHE_TTL_MS });
+    if (ancestorCache) {
+      if (meta.mimeType === GDRIVE_FOLDER_MIME) ancestorCache.set(meta.id, true);
+      for (const anc of provenAncestors) ancestorCache.set(anc, true);
+    }
     return meta;
   };
   if (allowedSet.has(targetMeta.id)) {
@@ -462,15 +580,18 @@ export async function verifyGDriveFileWithinRoot(
 
   const visited = new Set<string>([targetMeta.id]);
   let frontier: string[] = [...targetMeta.parents];
+  const walkedFolders: string[] = [];
 
   for (let depth = 0; depth < MAX_ANCESTOR_DEPTH && frontier.length > 0; depth += 1) {
-    if (frontier.some((id) => allowedSet.has(id))) {
-      return cacheAndReturn(targetMeta);
+    if (frontier.some((id) => allowedSet.has(id) || ancestorCache?.get(id) === true)) {
+      return cacheAndReturn(targetMeta, walkedFolders);
     }
     const nextFrontier: string[] = [];
     for (const parentId of frontier) {
       if (visited.has(parentId)) continue;
+      if (ancestorCache?.get(parentId) === false) continue;
       visited.add(parentId);
+      consumeBudget();
       let parentMeta: GDriveFileMeta;
       try {
         parentMeta = await getGDriveFileMeta(creds, parentId);
@@ -478,8 +599,12 @@ export async function verifyGDriveFileWithinRoot(
         continue;
       }
       if (parentMeta.trashed) continue;
-      if (allowedSet.has(parentMeta.id) || parentMeta.parents.some((p) => allowedSet.has(p))) {
-        return cacheAndReturn(targetMeta);
+      walkedFolders.push(parentMeta.id);
+      if (
+        allowedSet.has(parentMeta.id) ||
+        parentMeta.parents.some((p) => allowedSet.has(p) || ancestorCache?.get(p) === true)
+      ) {
+        return cacheAndReturn(targetMeta, walkedFolders);
       }
       for (const grandParent of parentMeta.parents) {
         if (!visited.has(grandParent)) {
@@ -490,6 +615,9 @@ export async function verifyGDriveFileWithinRoot(
     frontier = nextFrontier;
   }
 
+  if (ancestorCache) {
+    for (const f of walkedFolders) ancestorCache.set(f, false);
+  }
   throw new ApiError('目标文件不在允许共享的云盘目录范围内', 403);
 }
 
@@ -505,7 +633,6 @@ export async function listGDriveFolderChildren(
   }
   const rootSet = new Set(Array.isArray(allowedRootId) ? allowedRootId : [allowedRootId]);
 
-  const token = await getGDriveAccessToken(creds);
   const params = new URLSearchParams({
     q: `'${folderMeta.id}' in parents and trashed = false`,
     fields:
@@ -519,10 +646,12 @@ export async function listGDriveFolderChildren(
     params.set('pageToken', pageToken.trim());
   }
 
-  const res = await getFetch()(`${DRIVE_API_BASE}/files?${params.toString()}`, {
-    method: 'GET',
-    headers: { authorization: `Bearer ${token}` },
-  });
+  const res = await fetchDriveWithAuthRetry(
+    creds,
+    `${DRIVE_API_BASE}/files?${params.toString()}`,
+    { method: 'GET' },
+    GDRIVE_LIST_TIMEOUT_MS,
+  );
   if (!res.ok) {
     throw await parseUpstreamDriveError(res);
   }
@@ -599,7 +728,6 @@ export async function openGDriveDownloadStream(
     throw new ApiError('文件夹不能直接下载，请选择其中的具体文件', 400);
   }
 
-  const token = await getGDriveAccessToken(creds);
   const exportSpecs = getWorkspaceExportSpecs(fileMeta.mimeType);
   const isWorkspaceDoc = exportSpecs.length > 0;
 
@@ -622,9 +750,7 @@ export async function openGDriveDownloadStream(
     };
   }
 
-  const upstreamHeaders: Record<string, string> = {
-    authorization: `Bearer ${token}`,
-  };
+  const upstreamHeaders: Record<string, string> = {};
 
   let url: string;
   let fallbackContentType = fileMeta.mimeType || 'application/octet-stream';
@@ -648,10 +774,16 @@ export async function openGDriveDownloadStream(
     }
   }
 
-  const upstreamRes = await getFetch()(url, {
-    method: 'GET',
-    headers: upstreamHeaders,
-  });
+  const upstreamRes = await fetchDriveWithAuthRetry(
+    creds,
+    url,
+    {
+      method: 'GET',
+      headers: upstreamHeaders,
+    },
+    GDRIVE_STREAM_TTFB_TIMEOUT_MS,
+    true,
+  );
 
   if (upstreamRes.status === 416) {
     throw new ApiError('请求的分片范围超出文件大小', 416);
@@ -708,15 +840,61 @@ export async function openGDriveThumbnailStream(
   const clamped = Math.max(240, Math.min(1280, Math.round(sizePx)));
   const resizedUrl = rawLink.replace(/=s\d+$/, `=s${clamped}`);
 
-  const token = await getGDriveAccessToken(creds);
-  let upstreamRes = await getFetch()(resizedUrl, {
-    method: 'GET',
-    headers: { authorization: `Bearer ${token}` },
-  });
-  if ((upstreamRes.status === 401 || upstreamRes.status === 403) && parsedUrl.hostname.endsWith('.googleusercontent.com')) {
-    upstreamRes = await getFetch()(resizedUrl, { method: 'GET' });
+  const isAllowedThumbHost = (hostname: string): boolean =>
+    ALLOWED_THUMBNAIL_HOSTS.has(hostname) || hostname.endsWith('.googleusercontent.com');
+
+  const fetchThumbSafely = async (startUrl: string, withAuth: boolean): Promise<Response | null> => {
+    let currentUrl = startUrl;
+    for (let hop = 0; hop <= MAX_THUMBNAIL_REDIRECTS; hop += 1) {
+      let curParsed: URL;
+      try {
+        curParsed = new URL(currentUrl);
+      } catch {
+        return null;
+      }
+      if (curParsed.protocol !== 'https:' || !isAllowedThumbHost(curParsed.hostname)) {
+        return null;
+      }
+      const res = withAuth
+        ? await fetchDriveWithAuthRetry(
+            creds,
+            currentUrl,
+            { method: 'GET', redirect: 'manual' },
+            GDRIVE_THUMB_TIMEOUT_MS,
+            true,
+          )
+        : await fetchWithTimeout(
+            currentUrl,
+            { method: 'GET', redirect: 'manual' },
+            GDRIVE_THUMB_TIMEOUT_MS,
+            true,
+          );
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        await res.body?.cancel().catch(() => {});
+        if (!location) return null;
+        try {
+          currentUrl = new URL(location, currentUrl).toString();
+        } catch {
+          return null;
+        }
+        continue;
+      }
+      return res;
+    }
+    return null;
+  };
+
+  let upstreamRes = await fetchThumbSafely(resizedUrl, true);
+  if (
+    upstreamRes &&
+    (upstreamRes.status === 401 || upstreamRes.status === 403) &&
+    parsedUrl.hostname.endsWith('.googleusercontent.com')
+  ) {
+    await upstreamRes.body?.cancel().catch(() => {});
+    upstreamRes = await fetchThumbSafely(resizedUrl, false);
   }
-  if (!upstreamRes.ok) {
+  if (!upstreamRes || !upstreamRes.ok) {
     return null;
   }
   const contentType = (upstreamRes.headers.get('content-type') || 'image/jpeg').split(';')[0]!.trim().toLowerCase();

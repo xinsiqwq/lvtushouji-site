@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { getAchievementDef, isAchievementId } from '../../shared/achievements';
 import { ApiError } from '../../shared/errors';
 import { isAvatarPreset } from '../../shared/sandstorm-ranks';
@@ -13,13 +13,16 @@ import type {
   UserPlanetRecord,
 } from '../../shared/v70-contracts';
 import { id } from '../../shared/validators';
+import { writeAppLog } from '../lib/app-logger';
 import {
   areUsersFriends,
   canReadJourney,
   emitUserNotification,
   isBlockedBetween,
+  isOwnerOrAdmin,
   type AuthzContext,
 } from '../lib/authz';
+import { queryInChunks, uniqueNonEmptyStrings } from '../lib/d1-batch';
 import { enforceMemberApiQuota } from '../middleware/cost-limits';
 import { countRateLimit, readBoundedJson, requireCloudUser } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
@@ -34,6 +37,19 @@ import {
 } from './exhibitions';
 
 export const universeRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
 
 const MAX_EXHIBITS_PER_PLANET = 60;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
@@ -392,23 +408,23 @@ async function resolvePlanetExhibits(
     { id: string; user_id: string; target_name: string; observed_at: string; seeing_rating: number }
   >();
   if (skyLogIds.length > 0) {
-    const uniqueSky = [...new Set(skyLogIds)];
-    const placeholders = uniqueSky.map(() => '?').join(',');
-    const skyRes = await db
-      .prepare(
-        `SELECT id, user_id, target_name, observed_at, seeing_rating
-         FROM sky_observation_logs
-         WHERE id IN (${placeholders})`,
-      )
-      .bind(...uniqueSky)
-      .all<{
-        id: string;
-        user_id: string;
-        target_name: string;
-        observed_at: string;
-        seeing_rating: number;
-      }>();
-    for (const r of skyRes.results) {
+    const uniqueSky = uniqueNonEmptyStrings(skyLogIds);
+    const skyRows = await queryInChunks<{
+      id: string;
+      user_id: string;
+      target_name: string;
+      observed_at: string;
+      seeing_rating: number;
+    }>(db, uniqueSky, (chunk, ph) =>
+      db
+        .prepare(
+          `SELECT id, user_id, target_name, observed_at, seeing_rating
+           FROM sky_observation_logs
+           WHERE id IN (${ph})`,
+        )
+        .bind(...chunk),
+    );
+    for (const r of skyRows) {
       skyLogsById.set(r.id, r);
     }
   }
@@ -717,6 +733,107 @@ universeRoutes.put('/api/universe/me', async (c) => {
   });
 });
 
+async function verifyExhibitReferenceAuthorization(
+  c: Context<{ Bindings: AppBindings; Variables: AppVariables }>,
+  costEnv: AppBindings,
+  ctx: AuthzContext & { visitorId: string; address: string },
+  userId: string,
+  sourceKind: PlanetExhibitKind,
+  targetId: string,
+  visibility: UniverseVisibility,
+  isUpdate: boolean,
+): Promise<void> {
+  const isPublicPublish = visibility !== 'private';
+
+  if (sourceKind === 'journey') {
+    const jMap = await loadJourneyAccessMap(costEnv.DB, [targetId]);
+    const entry = jMap.get(targetId);
+    if (!entry || !entry.exists || entry.trashed || !entry.journey) {
+      throw new ApiError('目标旅途不存在', isUpdate ? 403 : 404);
+    }
+    const readable = await canReadJourney(costEnv.DB, ctx, entry.journey, entry.ownerId);
+    const canExpose =
+      readable &&
+      (!isPublicPublish || isOwnerOrAdmin(ctx, entry.ownerId) || entry.journey.visibility === 'public');
+    if (!canExpose) {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'warn',
+          source: 'server',
+          category: 'universe',
+          message: isUpdate
+            ? 'Blocked universe exhibit visibility escalation for unauthorized journey'
+            : 'Blocked unauthorized journey exhibit creation',
+          path: c.req.path,
+          method: c.req.method,
+          status: 403,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: { userId, sourceKind, targetId, visibility },
+        },
+        getWaitUntilSafe(c),
+      );
+      throw new ApiError('无权将该旅途公开或对好友展示为星球展品', 403);
+    }
+    return;
+  }
+
+  if (sourceKind === 'media') {
+    const mMap = await loadMediaAccessMap(costEnv.DB, [targetId]);
+    const entry = mMap.get(targetId);
+    const allowed = await canCallerReferenceMedia(costEnv.DB, ctx, entry, isPublicPublish);
+    if (!allowed) {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'warn',
+          source: 'server',
+          category: 'universe',
+          message: isUpdate
+            ? 'Blocked universe exhibit visibility escalation for unauthorized media'
+            : 'Blocked unauthorized media exhibit creation',
+          path: c.req.path,
+          method: c.req.method,
+          status: isUpdate ? 403 : 400,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: { userId, sourceKind, targetId, visibility },
+        },
+        getWaitUntilSafe(c),
+      );
+      throw new ApiError('目标影像不存在或无权以当前可见性展示', isUpdate ? 403 : 400);
+    }
+    return;
+  }
+
+  if (sourceKind === 'sky_log') {
+    const sky = await costEnv.DB.prepare(
+      'SELECT id FROM sky_observation_logs WHERE id = ? AND user_id = ? LIMIT 1',
+    )
+      .bind(targetId, userId)
+      .first<{ id: string }>();
+    if (!sky) {
+      throw new ApiError('目标观测日志不存在或无权引用', isUpdate ? 403 : 404);
+    }
+    return;
+  }
+
+  if (sourceKind === 'achievement') {
+    if (!isAchievementId(targetId)) {
+      throw new ApiError('无效的成就标识', 400);
+    }
+    const unlocked = await costEnv.DB.prepare(
+      'SELECT 1 AS ok FROM user_achievements WHERE user_id = ? AND achievement_id = ? LIMIT 1',
+    )
+      .bind(userId, targetId)
+      .first<{ ok: number }>();
+    if (!unlocked) {
+      throw new ApiError('尚未解锁该成就，无法展示', isUpdate ? 403 : 400);
+    }
+  }
+}
+
 universeRoutes.post('/api/universe/me/exhibits', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
@@ -764,46 +881,17 @@ universeRoutes.post('/api/universe/me/exhibits', async (c) => {
   }
   const visibility = parseVisibility(body.visibility, 'private');
 
-  // Verify target exists and caller is authorized to reference it (zero media duplication)
-  if (sourceKind === 'journey') {
-    const jMap = await loadJourneyAccessMap(costEnv.DB, [targetId]);
-    const entry = jMap.get(targetId);
-    if (!entry || !entry.exists || entry.trashed || !entry.journey) {
-      throw new ApiError('目标旅途不存在', 404);
-    }
-    const readable = await canReadJourney(costEnv.DB, ctx, entry.journey, entry.ownerId);
-    if (!readable) {
-      throw new ApiError('无权引用该旅途作为星球展品', 403);
-    }
-  } else if (sourceKind === 'media') {
-    const mMap = await loadMediaAccessMap(costEnv.DB, [targetId]);
-    const entry = mMap.get(targetId);
-    const allowed = await canCallerReferenceMedia(costEnv.DB, ctx, entry, visibility !== 'private');
-    if (!allowed) {
-      throw new ApiError('目标影像不存在或无权引用', 400);
-    }
-  } else if (sourceKind === 'sky_log') {
-    const sky = await costEnv.DB.prepare(
-      'SELECT id FROM sky_observation_logs WHERE id = ? AND user_id = ? LIMIT 1',
-    )
-      .bind(targetId, user.id)
-      .first<{ id: string }>();
-    if (!sky) {
-      throw new ApiError('目标观测日志不存在或无权引用', 404);
-    }
-  } else if (sourceKind === 'achievement') {
-    if (!isAchievementId(targetId)) {
-      throw new ApiError('无效的成就标识', 400);
-    }
-    const unlocked = await costEnv.DB.prepare(
-      'SELECT 1 AS ok FROM user_achievements WHERE user_id = ? AND achievement_id = ? LIMIT 1',
-    )
-      .bind(user.id, targetId)
-      .first<{ ok: number }>();
-    if (!unlocked) {
-      throw new ApiError('尚未解锁该成就，无法展示', 400);
-    }
-  }
+  // Verify target exists and caller is authorized to reference it at requested visibility
+  await verifyExhibitReferenceAuthorization(
+    c,
+    costEnv,
+    ctx,
+    user.id,
+    sourceKind,
+    targetId,
+    visibility,
+    false,
+  );
 
   const exhibitId = `exb_${randomUrlToken(10)}`;
   const createdAt = new Date().toISOString();
@@ -889,6 +977,20 @@ universeRoutes.patch('/api/universe/me/exhibits/:id', async (c) => {
     body.visibility !== undefined
       ? parseVisibility(body.visibility, existing.visibility)
       : existing.visibility;
+
+  // P1-27: Re-verify underlying resource authorization whenever visibility is elevated or kept non-private
+  if (nextVisibility !== 'private') {
+    await verifyExhibitReferenceAuthorization(
+      c,
+      costEnv,
+      ctx,
+      user.id,
+      existing.source_kind,
+      existing.target_id,
+      nextVisibility,
+      true,
+    );
+  }
 
   await costEnv.DB.prepare(
     `UPDATE planet_exhibits

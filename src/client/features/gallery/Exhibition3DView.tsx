@@ -187,7 +187,11 @@ function GalleryWalk({ items, theme, select, fallback }: TourProps) {
     let drag: { x: number; y: number; yaw: number; distance: number; id: number } | null = null;
     canvas.onpointerdown = (event) => {
       if (event.button !== 0 || drag) return;
-      canvas.setPointerCapture(event.pointerId);
+      try {
+        canvas.setPointerCapture(event.pointerId);
+      } catch {
+        /* Ignore synthetic pointer events */
+      }
       drag = { id: event.pointerId, x: event.clientX, y: event.clientY, yaw: view.yaw, distance: view.distance };
     };
     canvas.onpointermove = (event) => {
@@ -197,7 +201,18 @@ function GalleryWalk({ items, theme, select, fallback }: TourProps) {
       animate();
     };
     canvas.onpointerup = (event) => {
-      if (event.pointerId !== drag?.id || Math.hypot(event.clientX-drag.x, event.clientY-drag.y) > 5) return;
+      if (event.pointerId !== drag?.id) return;
+      const startX = drag.x;
+      const startY = drag.y;
+      drag = null;
+      if (canvas.hasPointerCapture?.(event.pointerId)) {
+        try {
+          canvas.releasePointerCapture(event.pointerId);
+        } catch {
+          /* Ignore */
+        }
+      }
+      if (Math.hypot(event.clientX - startX, event.clientY - startY) > 5) return;
       const box = canvas.getBoundingClientRect();
       const point = new Vec3((event.clientX-box.left)/box.width*2-1, 1-(event.clientY-box.top)/box.height*2, 0);
       camera.unproject(point);
@@ -211,6 +226,7 @@ function GalleryWalk({ items, theme, select, fallback }: TourProps) {
         else move.current(i);
       }
     };
+    canvas.onpointercancel = () => { drag = null; };
     canvas.onlostpointercapture = () => { drag = null; };
     canvas.style.touchAction = 'none';
     canvas.style.cursor = 'grab';

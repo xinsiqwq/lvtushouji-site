@@ -110,7 +110,7 @@ describe('Phase 2 Cross-Device Clipboard API (/api/clipboard)', () => {
     expect(r2Counters.results).toEqual([]);
   });
 
-  it('enforces atomic burn-after-read (forces maxViews=1, 2nd claim returns 404)', async () => {
+  it('enforces P1-23 read-only GET metadata for burn-after-read and atomic POST /:code/claim burn', async () => {
     const createRes = await SELF.fetch(`${ORIGIN}/api/clipboard`, {
       method: 'POST',
       headers: { origin: ORIGIN, 'content-type': 'application/json' },
@@ -126,17 +126,75 @@ describe('Phase 2 Cross-Device Clipboard API (/api/clipboard)', () => {
     expect(created.burnAfterRead).toBe(true);
     expect(created.maxViews).toBe(1);
 
-    const first = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}`);
+    // P1-23: GET on burn-after-read returns read-only metadata (requiresClaim: true, content: null)
+    // and NEVER increments views or deletes the row (prevents GET CSRF / link-preview self-destruct)
+    for (let i = 0; i < 2; i += 1) {
+      const metaRes = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}`);
+      expect(metaRes.status).toBe(200);
+      expect(metaRes.headers.get('cache-control')).toBe('no-store');
+      const metaJson = (await metaRes.json()) as {
+        code: string;
+        content: string | null;
+        burnAfterRead: boolean;
+        burned: boolean;
+        remainingViews: number;
+        requiresClaim: boolean;
+        item: {
+          code: string;
+          content: string | null;
+          requiresClaim: boolean;
+          burnAfterRead: boolean;
+        };
+      };
+      expect(metaJson.code).toBe(created.code);
+      expect(metaJson.content).toBeNull();
+      expect(metaJson.burnAfterRead).toBe(true);
+      expect(metaJson.burned).toBe(false);
+      expect(metaJson.remainingViews).toBe(1);
+      expect(metaJson.requiresClaim).toBe(true);
+      expect(metaJson.item.requiresClaim).toBe(true);
+      expect(metaJson.item.content).toBeNull();
+    }
+
+    const rowAfterGet = await env.DB.prepare(
+      'SELECT views, max_views FROM clipboard_drops WHERE code=?',
+    )
+      .bind(created.code)
+      .first<{ views: number; max_views: number }>();
+    expect(rowAfterGet).toEqual({ views: 0, max_views: 1 });
+
+    // POST /:code/claim without Origin is rejected with 403 (CSRF/Origin protection)
+    const noOriginClaim = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}/claim`, {
+      method: 'POST',
+    });
+    expect(noOriginClaim.status).toBe(403);
+
+    // Explicit POST /:code/claim with valid Origin burns and returns content
+    const first = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}/claim`, {
+      method: 'POST',
+      headers: { origin: ORIGIN },
+    });
     expect(first.status).toBe(200);
-    const firstJson = (await first.json()) as ClipboardClaimResponse;
+    const firstJson = (await first.json()) as ClipboardClaimResponse & {
+      item: ClipboardClaimResponse;
+    };
     expect(firstJson.content).toBe('one-time-secret-token');
     expect(firstJson.burnAfterRead).toBe(true);
     expect(firstJson.burned).toBe(true);
     expect(firstJson.remainingViews).toBe(0);
+    expect(firstJson.item.content).toBe('one-time-secret-token');
+    expect(firstJson.item.burned).toBe(true);
 
-    // Row already removed; 2nd read returns 404
-    const second = await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}`);
-    expect(second.status).toBe(404);
+    // Row already removed; subsequent GET and POST /claim both return 404
+    expect((await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}`)).status).toBe(404);
+    expect(
+      (
+        await SELF.fetch(`${ORIGIN}/api/clipboard/${created.code}/claim`, {
+          method: 'POST',
+          headers: { origin: ORIGIN },
+        })
+      ).status,
+    ).toBe(404);
   });
 
   it('rejects empty content, invalid options, and payloads exceeding 32 KiB UTF-8', async () => {

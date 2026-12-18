@@ -8,6 +8,17 @@ CF_ACCOUNT_ID=
 CF_ZONE_ID=
 CF_ZONE_NAME=
 CF_WORKER_NAME=lvtushouji-site
+CF_D1_DATABASE_ID=
+CF_R2_BUCKET_NAME=
+# Optional: Cloudflare Calls TURN credentials for Arena / Vault WebRTC P2P relay
+# CF_TURN_KEY_ID=
+# CF_TURN_API_TOKEN=
+# Optional: Download acceleration edge origins (comma-separated https:// origins)
+# DOWNLOAD_ACCEL_ORIGINS=
+# Optional: Shared secret header (X-CloudFront-Origin-Verify) sent by CloudFront full-site mirror to trust CloudFront-Viewer-Address
+# CLOUDFRONT_ORIGIN_VERIFY=
+# Optional: Set to '1' to enable third-party IP geolocation fallback when request.cf metadata is absent
+# IP_GEO_THIRD_PARTY_ENABLED=
 # Optional: WebAuthn Passkey RP / Origin overrides (auto-derived from request URL when omitted)
 # WEBAUTHN_RP_ID=
 # WEBAUTHN_ORIGIN=

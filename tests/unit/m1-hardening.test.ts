@@ -185,18 +185,33 @@ describe('M1 Hardening: Cache-Control, F2.7 privacy, admin gameplay CSRF, backup
     expect(adminOrig.status).toBe(200);
     expect(await adminOrig.text()).toBe('original-raw-exif-gps');
 
-    // 4. Anonymous public preview returns immutable Cache-Control and uses only 1 R2 Class B (no redundant HEAD)
+    // 4. P1-27: Anonymous public preview returns short revalidatable Cache-Control + ETag (supports 304)
+    //    and uses at most 1 R2 Class B (no redundant HEAD)
     const beforeClassB = await env.DB.prepare(
       "SELECT value FROM usage_limits WHERE key LIKE 'r2-class-b:%'",
     ).first<{ value: number }>();
     const prevRes = await SELF.fetch(`${ORIGIN}/api/files/m_cache?variant=preview`);
     expect(prevRes.status).toBe(200);
-    expect(prevRes.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    expect(prevRes.headers.get('cache-control')).toBe('public, max-age=300, must-revalidate');
+    const etag = prevRes.headers.get('etag');
+    expect(etag).toBeTruthy();
     expect(await prevRes.text()).toBe('preview-webp-m1');
     const afterClassB = await env.DB.prepare(
       "SELECT value FROM usage_limits WHERE key LIKE 'r2-class-b:%'",
     ).first<{ value: number }>();
     expect(Number(afterClassB?.value ?? 0) - Number(beforeClassB?.value ?? 0)).toBeLessThanOrEqual(1);
+
+    // Conditional revalidation with matching ETag returns 304 without extra R2 read
+    const revalRes = await SELF.fetch(`${ORIGIN}/api/files/m_cache?variant=preview`, {
+      headers: { 'if-none-match': etag! },
+    });
+    expect(revalRes.status).toBe(304);
+    expect(revalRes.headers.get('etag')).toBe(etag);
+    expect(revalRes.headers.get('cache-control')).toBe('public, max-age=300, must-revalidate');
+    const afterRevalClassB = await env.DB.prepare(
+      "SELECT value FROM usage_limits WHERE key LIKE 'r2-class-b:%'",
+    ).first<{ value: number }>();
+    expect(Number(afterRevalClassB?.value ?? 0)).toBe(Number(afterClassB?.value ?? 0));
   });
 
   it('enforces authenticated user session, X-Travel-CSRF, and same-origin on Sandstorm rooms/matches and Arcade scores', async () => {

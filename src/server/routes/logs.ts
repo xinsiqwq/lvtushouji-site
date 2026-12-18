@@ -10,18 +10,73 @@ import {
   type AppLogRow,
   type WriteAppLogInput,
 } from '../lib/app-logger';
-import { parseDevice, readBoundedJson, requireCloudAdmin } from '../middleware/security';
+import {
+  countRateLimit,
+  parseDevice,
+  readBoundedJson,
+  requireCloudAdmin,
+} from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
 export const logsRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
 const INGEST_WINDOW_MS = 60_000;
 const INGEST_MAX_BATCHES_PER_MIN = 30;
-const INGEST_MAX_ITEMS_PER_BATCH = 20;
+const INGEST_MAX_ITEMS_PER_BATCH_AUTH = 20;
+const INGEST_MAX_ITEMS_PER_BATCH_ANON = 15;
 const ingestRateMap = new Map<string, { start: number; count: number }>();
 
 export function clearLogIngestRatesForTests(): void {
   ingestRateMap.clear();
+}
+
+export function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+function buildLogFilterWhere(params: {
+  level: string;
+  source: string;
+  category: string;
+  q: string;
+  before: number | null;
+}): { whereSql: string; binds: unknown[] } {
+  const where: string[] = [];
+  const binds: unknown[] = [];
+
+  if (
+    params.level === 'debug' ||
+    params.level === 'info' ||
+    params.level === 'warn' ||
+    params.level === 'error'
+  ) {
+    where.push('level = ?');
+    binds.push(params.level);
+  }
+  if (params.source === 'client' || params.source === 'server') {
+    where.push('source = ?');
+    binds.push(params.source);
+  }
+  if (params.category && params.category !== 'all') {
+    where.push('category = ?');
+    binds.push(params.category);
+  }
+  if (params.before !== null) {
+    where.push('at < ?');
+    binds.push(params.before);
+  }
+  if (params.q) {
+    const pattern = `%${escapeSqlLikePattern(params.q)}%`;
+    where.push(
+      "(message LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR address LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\' OR colo LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR meta_json LIKE ? ESCAPE '\\')",
+    );
+    binds.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+  }
+
+  return {
+    whereSql: where.length > 0 ? `WHERE ${where.join(' AND ')}` : '',
+    binds,
+  };
 }
 
 function isIngestRateLimited(ip: string): boolean {
@@ -61,7 +116,16 @@ logsRoutes.post('/api/logs/ingest', async (c) => {
   const ctx = c.get('cloudCtx');
   const costEnv = c.get('costEnv');
 
-  if (isIngestRateLimited(ctx.address)) {
+  const rateKey = ctx.user
+    ? `logs:ingest:user:${ctx.user.id}`
+    : `logs:ingest:ip:${ctx.address}`;
+  const d1Limited = await countRateLimit(
+    costEnv,
+    rateKey,
+    INGEST_WINDOW_MS,
+    INGEST_MAX_BATCHES_PER_MIN,
+  );
+  if (d1Limited || isIngestRateLimited(ctx.user ? `u:${ctx.user.id}` : ctx.address)) {
     return c.json({ ok: false, accepted: 0, rateLimited: true }, 429);
   }
 
@@ -84,9 +148,10 @@ logsRoutes.post('/api/logs/ingest', async (c) => {
   const colo = typeof cfInfo?.colo === 'string' ? cfInfo.colo : 'LOCAL';
   const reqHost = new URL(c.req.url).host;
   const device = parseDevice(c.req.raw);
+  const maxItems = ctx.user || ctx.isAdmin ? INGEST_MAX_ITEMS_PER_BATCH_AUTH : INGEST_MAX_ITEMS_PER_BATCH_ANON;
 
   const items: WriteAppLogInput[] = [];
-  for (const raw of rawItems.slice(0, INGEST_MAX_ITEMS_PER_BATCH)) {
+  for (const raw of rawItems.slice(0, maxItems)) {
     if (!raw || typeof raw !== 'object') continue;
     const msg = typeof raw.message === 'string' ? raw.message.trim() : '';
     if (!msg) continue;
@@ -133,34 +198,7 @@ logsRoutes.get('/api/admin/logs', async (c) => {
   const rawBefore = Number(c.req.query('before') ?? 0);
   const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.trunc(rawBefore) : null;
 
-  const where: string[] = [];
-  const binds: unknown[] = [];
-
-  if (level === 'debug' || level === 'info' || level === 'warn' || level === 'error') {
-    where.push('level = ?');
-    binds.push(level);
-  }
-  if (source === 'client' || source === 'server') {
-    where.push('source = ?');
-    binds.push(source);
-  }
-  if (category && category !== 'all') {
-    where.push('category = ?');
-    binds.push(category);
-  }
-  if (before !== null) {
-    where.push('at < ?');
-    binds.push(before);
-  }
-  if (q) {
-    const pattern = `%${q}%`;
-    where.push(
-      '(message LIKE ? OR path LIKE ? OR address LIKE ? OR host LIKE ? OR colo LIKE ? OR category LIKE ? OR meta_json LIKE ?)',
-    );
-    binds.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern);
-  }
-
-  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const { whereSql, binds } = buildLogFilterWhere({ level, source, category, q, before });
   const since24h = Date.now() - 86_400_000;
 
   const [rowsRes, summaryRes, catsRes] = await db.batch([
@@ -178,7 +216,7 @@ logsRoutes.get('/api/admin/logs', async (c) => {
          FROM app_logs`,
       )
       .bind(since24h, since24h, since24h, since24h),
-    db.prepare('SELECT DISTINCT category FROM app_logs ORDER BY category ASC LIMIT 40'),
+    db.prepare('SELECT DISTINCT category FROM app_logs ORDER BY category ASC LIMIT 60'),
   ]);
 
   const rawRows = (rowsRes?.results ?? []) as AppLogRow[];
@@ -211,8 +249,16 @@ logsRoutes.get('/api/admin/logs', async (c) => {
 logsRoutes.get('/api/admin/logs/export', async (c) => {
   requireCloudAdmin(c.get('cloudCtx'));
   const db = c.get('costEnv').DB;
+  const level = (c.req.query('level') || '').trim().toLowerCase();
+  const source = (c.req.query('source') || '').trim().toLowerCase();
+  const category = (c.req.query('category') || '').trim().toLowerCase();
+  const q = (c.req.query('q') || '').trim().slice(0, 100);
+  const { whereSql, binds } = buildLogFilterWhere({ level, source, category, q, before: null });
   const rows = (
-    await db.prepare('SELECT * FROM app_logs ORDER BY at DESC LIMIT 1000').all<AppLogRow>()
+    await db
+      .prepare(`SELECT * FROM app_logs ${whereSql} ORDER BY at DESC LIMIT 1000`)
+      .bind(...binds)
+      .all<AppLogRow>()
   ).results;
   const payload = {
     exportedAt: new Date().toISOString(),

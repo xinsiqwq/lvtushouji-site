@@ -47,7 +47,9 @@ export function detectAppleBrowserAdvice(
             ? 'Alook'
             : /Quark/i.test(ua)
               ? '夸克'
-              : 'Safari'
+              : /MQQBrowser/i.test(ua)
+                ? 'QQ 浏览器'
+                : 'Safari'
     : isMacSafari
       ? 'macOS Safari'
       : '';
@@ -100,7 +102,9 @@ export function detectInAppBrowser(
     }
   }
 
-  if (isIos && /MQQBrowser/i.test(ua)) {
+  // Narrow QQ in-app WebView check: standalone iOS QQ Browser App (`MQQBrowser` without `QQ/` or `Qzone`)
+  // supports full downloads and must not be blocked; only block embedded QQ/TIM/Qzone WebViews.
+  if (isIos && /MQQBrowser/i.test(ua) && /(?:^|\s)(?:QQ|TIM|Qzone)\//i.test(ua)) {
     return {
       blocked: true,
       isIos,

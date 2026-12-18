@@ -1,5 +1,6 @@
 import type { JourneyEditConflictRecord } from '../../shared/v70-contracts';
 import { apiFetch } from './api';
+import { logClientEvent } from './logger';
 
 const DB_NAME = 'lvtushouji-offline-trip-queue-v1';
 const DB_VERSION = 1;
@@ -33,6 +34,8 @@ export interface OfflineTripEditRecord {
   status: OfflineTripEditStatus;
   conflict: JourneyEditConflictRecord | null;
   lastError: string | null;
+  /** True when IndexedDB write failed and this edit is only held in current-tab memory. */
+  memoryOnly?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -49,9 +52,16 @@ export interface OfflineQueueReplayResult {
   failed: OfflineTripEditRecord[];
   deferred: OfflineTripEditRecord[];
   remaining: OfflineTripEditRecord[];
+  authRequired?: boolean;
 }
 
 const memoryQueue = new Map<string, OfflineTripEditRecord>();
+const inflightReplayByUser = new Map<string, Promise<OfflineQueueReplayResult>>();
+let lastQueuePersistenceMemoryOnly = false;
+
+export function isOfflineQueueMemoryOnly(): boolean {
+  return lastQueuePersistenceMemoryOnly;
+}
 
 function normalizeText(val: string | null | undefined): string {
   return typeof val === 'string' ? val.trim() : '';
@@ -167,17 +177,21 @@ async function idbDeleteKeys(db: IDBDatabase, keys: readonly string[]): Promise<
   });
 }
 
-async function saveRecord(entry: OfflineTripEditRecord): Promise<void> {
+async function saveRecord(entry: OfflineTripEditRecord): Promise<{ persistedToIdb: boolean }> {
   const cloned = cloneRecord(entry);
-  memoryQueue.set(cloned.storageKey, cloned);
+  let persistedToIdb = false;
   const db = await openQueueDb();
   if (db) {
     try {
-      await idbPut(db, cloned);
+      persistedToIdb = await idbPut(db, { ...cloned, memoryOnly: false });
     } finally {
       db.close();
     }
   }
+  lastQueuePersistenceMemoryOnly = !persistedToIdb;
+  cloned.memoryOnly = !persistedToIdb;
+  memoryQueue.set(cloned.storageKey, cloned);
+  return { persistedToIdb };
 }
 
 async function deleteRecordByKey(storageKey: string): Promise<boolean> {
@@ -243,8 +257,13 @@ export async function enqueueOfflineEdit(
     updatedAt: nowIso,
   };
 
-  await saveRecord(record);
-  return cloneRecord(record);
+  const { persistedToIdb } = await saveRecord(record);
+  if (!persistedToIdb) {
+    logClientEvent('warn', 'offline', 'IndexedDB 不可用，离线行程编辑仅暂存于当前标签页内存', {
+      meta: { entityKind: record.entityKind, method: record.method },
+    });
+  }
+  return cloneRecord({ ...record, memoryOnly: !persistedToIdb });
 }
 
 /**
@@ -258,18 +277,34 @@ export async function listOfflineEdits(
   if (!uid) return [];
   const prefix = `edit:${uid}:`;
 
-  let allEntries: OfflineTripEditRecord[] | null = null;
+  let idbEntries: OfflineTripEditRecord[] | null = null;
   const db = await openQueueDb();
   if (db) {
     try {
-      allEntries = await idbGetAll(db);
+      idbEntries = await idbGetAll(db);
     } finally {
       db.close();
     }
   }
 
-  const source = allEntries ?? [...memoryQueue.values()];
-  return source
+  // Merge IDB entries with memoryQueue by storageKey so memory-only fallback edits
+  // (saved when IDB quota/private mode blocked writes) never disappear on list().
+  const merged = new Map<string, OfflineTripEditRecord>();
+  if (idbEntries) {
+    for (const item of idbEntries) {
+      if (item && item.storageKey) {
+        merged.set(item.storageKey, item);
+      }
+    }
+  }
+  for (const [key, item] of memoryQueue.entries()) {
+    const existing = merged.get(key);
+    if (!existing || item.memoryOnly || item.updatedAt > existing.updatedAt) {
+      merged.set(key, item);
+    }
+  }
+
+  return [...merged.values()]
     .filter((entry) => {
       if (!entry || entry.userId !== uid || !entry.storageKey.startsWith(prefix)) return false;
       if (filter?.journeyId && entry.journeyId !== filter.journeyId) return false;
@@ -340,12 +375,47 @@ function extractConflictFromBody(
   };
 }
 
+function extractNextVersionFromResponse(parsed: unknown): number | null {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const candidates: unknown[] = [
+    obj.version,
+    (obj.expense as Record<string, unknown> | undefined)?.version,
+    (obj.journey as Record<string, unknown> | undefined)?.version,
+    (obj.stop as Record<string, unknown> | undefined)?.version,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isInteger(val) && val >= 0) {
+      return val;
+    }
+  }
+  return null;
+}
+
+async function withCrossTabLock<T>(lockName: string, fn: () => Promise<T>): Promise<T> {
+  const nav =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & {
+          locks?: { request: <R>(name: string, cb: () => Promise<R>) => Promise<R> };
+        })
+      : null;
+  if (nav?.locks && typeof nav.locks.request === 'function') {
+    try {
+      return await nav.locks.request(lockName, fn);
+    } catch {
+      /* Fallback to in-process lock if Web Locks unavailable/restricted */
+    }
+  }
+  return fn();
+}
+
 /**
- * Replays pending offline edits for `userId` in FIFO order.
- * - `2xx`: removes the edit from the queue.
+ * Replays pending offline edits for `userId` in FIFO order with single-flight + cross-tab Web Locks mutual exclusion.
+ * - `2xx`: removes the edit from the queue and advances `baseVersion` on queued follow-up edits to the same entity.
+ * - `401`: aborts the replay pass while keeping remaining edits `pending` (never permanently discards on expired session).
  * - `409`: NEVER silently overwrites — preserves the edit as `status: 'conflict'` with dual-version payload!
  * - Other `4xx`: marks `status: 'failed'` and preserves error message for visibility.
- * - `5xx` or network exception: keeps `status: 'pending'` for future retry.
+ * - `5xx`, `429`, or network exception: keeps `status: 'pending'` for future retry.
  */
 export async function replayOfflineQueue(
   userId: string,
@@ -363,110 +433,192 @@ export async function replayOfflineQueue(
     };
   }
 
-  const pendingEdits = await listOfflineEdits(uid, { status: 'pending' });
-  const appliedIds: string[] = [];
-  const conflicts: OfflineTripEditRecord[] = [];
-  const failed: OfflineTripEditRecord[] = [];
-  const deferred: OfflineTripEditRecord[] = [];
-
-  for (const edit of pendingEdits) {
-    const requestBody =
-      edit.method === 'DELETE'
-        ? undefined
-        : JSON.stringify({
-            ...edit.payload,
-            baseVersion: edit.baseVersion,
-          });
-
-    let res: Response;
-    try {
-      res = await fetcher(edit.endpoint, {
-        method: edit.method,
-        headers:
-          requestBody !== undefined
-            ? { 'Content-Type': 'application/json; charset=utf-8' }
-            : undefined,
-        body: requestBody,
-      });
-    } catch (err) {
-      const updated: OfflineTripEditRecord = {
-        ...edit,
-        status: 'pending',
-        lastError: err instanceof Error ? err.message : '网络不可用，等待重新同步',
-        updatedAt: new Date().toISOString(),
-      };
-      await saveRecord(updated);
-      deferred.push(updated);
-      continue;
-    }
-
-    if (res.ok) {
-      await deleteRecordByKey(edit.storageKey);
-      appliedIds.push(edit.id);
-      continue;
-    }
-
-    let parsedBody: unknown = null;
-    try {
-      const rawText = await res.text();
-      if (rawText) {
-        parsedBody = JSON.parse(rawText);
-      }
-    } catch {
-      parsedBody = null;
-    }
-
-    if (res.status === 409) {
-      const { errorMessage, conflict } = extractConflictFromBody(edit, parsedBody);
-      const updated: OfflineTripEditRecord = {
-        ...edit,
-        status: 'conflict',
-        conflict,
-        lastError: errorMessage,
-        updatedAt: new Date().toISOString(),
-      };
-      await saveRecord(updated);
-      conflicts.push(updated);
-      continue;
-    }
-
-    const errObj =
-      parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)
-        ? (parsedBody as Record<string, unknown>)
-        : null;
-    const errText =
-      (errObj && typeof errObj.error === 'string' && errObj.error) || `同步失败 (HTTP ${res.status})`;
-
-    if (res.status >= 500 || res.status === 429) {
-      const updated: OfflineTripEditRecord = {
-        ...edit,
-        status: 'pending',
-        lastError: errText,
-        updatedAt: new Date().toISOString(),
-      };
-      await saveRecord(updated);
-      deferred.push(updated);
-    } else {
-      const updated: OfflineTripEditRecord = {
-        ...edit,
-        status: 'failed',
-        lastError: errText,
-        updatedAt: new Date().toISOString(),
-      };
-      await saveRecord(updated);
-      failed.push(updated);
-    }
+  const existingReplay = inflightReplayByUser.get(uid);
+  if (existingReplay) {
+    return existingReplay;
   }
 
-  const remaining = await listOfflineEdits(uid);
-  return {
-    applied: appliedIds.length,
-    appliedIds,
-    conflicts,
-    failed,
-    deferred,
-    remaining,
-  };
+  const run = withCrossTabLock(`lvtushouji:offline-replay:${uid}`, async () => {
+    const pendingEdits = await listOfflineEdits(uid, { status: 'pending' });
+    const appliedIds: string[] = [];
+    const conflicts: OfflineTripEditRecord[] = [];
+    const failed: OfflineTripEditRecord[] = [];
+    const deferred: OfflineTripEditRecord[] = [];
+    let authRequired = false;
+
+    for (let idx = 0; idx < pendingEdits.length; idx += 1) {
+      const edit = pendingEdits[idx]!;
+      const requestBody =
+        edit.method === 'DELETE'
+          ? undefined
+          : JSON.stringify({
+              ...edit.payload,
+              baseVersion: edit.baseVersion,
+            });
+
+      const reqHeaders: Record<string, string> = {};
+      if (requestBody !== undefined) {
+        reqHeaders['Content-Type'] = 'application/json; charset=utf-8';
+      }
+      if (edit.method === 'POST') {
+        reqHeaders['Idempotency-Key'] = edit.id;
+      }
+
+      let res: Response;
+      try {
+        res = await fetcher(edit.endpoint, {
+          method: edit.method,
+          headers: Object.keys(reqHeaders).length > 0 ? reqHeaders : undefined,
+          body: requestBody,
+        });
+      } catch (err) {
+        const updated: OfflineTripEditRecord = {
+          ...edit,
+          status: 'pending',
+          lastError: err instanceof Error ? err.message : '网络不可用，等待重新同步',
+          updatedAt: new Date().toISOString(),
+        };
+        await saveRecord(updated);
+        deferred.push(updated);
+        continue;
+      }
+
+      let parsedBody: unknown = null;
+      try {
+        const rawText = await res.text();
+        if (rawText) {
+          parsedBody = JSON.parse(rawText);
+        }
+      } catch {
+        parsedBody = null;
+      }
+
+      if (res.ok) {
+        await deleteRecordByKey(edit.storageKey);
+        appliedIds.push(edit.id);
+
+        // Advance `baseVersion` on queued subsequent edits targeting the same entity so
+        // multiple offline edits to one expense/stop don't self-conflict on replay.
+        if (edit.method === 'PATCH') {
+          const nextVersion = extractNextVersionFromResponse(parsedBody);
+          if (nextVersion !== null) {
+            for (let j = idx + 1; j < pendingEdits.length; j += 1) {
+              const followUp = pendingEdits[j]!;
+              if (
+                followUp.journeyId === edit.journeyId &&
+                followUp.entityKind === edit.entityKind &&
+                followUp.entityId === edit.entityId &&
+                followUp.baseVersion === edit.baseVersion
+              ) {
+                const rebased: OfflineTripEditRecord = {
+                  ...followUp,
+                  baseVersion: nextVersion,
+                  payload: { ...followUp.payload, baseVersion: nextVersion },
+                  updatedAt: new Date().toISOString(),
+                };
+                pendingEdits[j] = rebased;
+                await saveRecord(rebased);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      if (res.status === 401) {
+        authRequired = true;
+        const updated: OfflineTripEditRecord = {
+          ...edit,
+          status: 'pending',
+          lastError: '登录会话已过期，重新登录后可继续同步',
+          updatedAt: new Date().toISOString(),
+        };
+        await saveRecord(updated);
+        deferred.push(updated);
+        for (let j = idx + 1; j < pendingEdits.length; j += 1) {
+          deferred.push(pendingEdits[j]!);
+        }
+        break;
+      }
+
+      if (res.status === 409) {
+        const { errorMessage, conflict } = extractConflictFromBody(edit, parsedBody);
+        const updated: OfflineTripEditRecord = {
+          ...edit,
+          status: 'conflict',
+          conflict,
+          lastError: errorMessage,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveRecord(updated);
+        conflicts.push(updated);
+        continue;
+      }
+
+      const errObj =
+        parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)
+          ? (parsedBody as Record<string, unknown>)
+          : null;
+      const errText =
+        (errObj && typeof errObj.error === 'string' && errObj.error) || `同步失败 (HTTP ${res.status})`;
+
+      if (res.status >= 500 || res.status === 429) {
+        const updated: OfflineTripEditRecord = {
+          ...edit,
+          status: 'pending',
+          lastError: errText,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveRecord(updated);
+        deferred.push(updated);
+      } else {
+        const updated: OfflineTripEditRecord = {
+          ...edit,
+          status: 'failed',
+          lastError: errText,
+          updatedAt: new Date().toISOString(),
+        };
+        await saveRecord(updated);
+        failed.push(updated);
+      }
+    }
+
+    const remaining = await listOfflineEdits(uid);
+    if (pendingEdits.length > 0) {
+      logClientEvent(
+        conflicts.length > 0 || failed.length > 0 || authRequired ? 'warn' : 'info',
+        'offline',
+        `离线行程队列回放完成：成功 ${appliedIds.length}，冲突 ${conflicts.length}，失败 ${failed.length}，延后 ${deferred.length}`,
+        {
+          meta: {
+            applied: appliedIds.length,
+            conflicts: conflicts.length,
+            failed: failed.length,
+            deferred: deferred.length,
+            authRequired,
+          },
+        },
+      );
+    }
+    return {
+      applied: appliedIds.length,
+      appliedIds,
+      conflicts,
+      failed,
+      deferred,
+      remaining,
+      ...(authRequired ? { authRequired: true } : {}),
+    };
+  });
+
+  inflightReplayByUser.set(uid, run);
+  try {
+    return await run;
+  } finally {
+    if (inflightReplayByUser.get(uid) === run) {
+      inflightReplayByUser.delete(uid);
+    }
+  }
 }
 
 /**

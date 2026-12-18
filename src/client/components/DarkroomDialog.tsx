@@ -112,6 +112,8 @@ export function DarkroomDialog({
     startY: 0,
   });
   const lastTapRef = useRef<{ time: number; x: number; y: number }>({ time: 0, x: 0, y: 0 });
+  const touchTapCandidateRef = useRef<{ pointerId: number; startX: number; startY: number } | null>(null);
+  const lastTouchDoubleTapAtRef = useRef<number>(0);
   const dragRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -167,6 +169,7 @@ export function DarkroomDialog({
     pinchRef.current.active = false;
     dragRef.current.active = false;
     swipeRef.current.active = false;
+    touchTapCandidateRef.current = null;
     setDragging(false);
   }, [activeIndex, activePhoto?.id, resetTransform]);
 
@@ -320,27 +323,67 @@ export function DarkroomDialog({
       ref={dialogRef}
       {...({ closedby: 'any' } as Record<string, string>)}
       aria-label="暗房大图查看"
-      className="darkroom-dialog deep-space m-auto w-[min(94vw,1160px)] max-h-[92vh] overflow-hidden rounded-[24px] border border-hairline bg-page p-0 text-ink shadow-2xl"
+      className="darkroom-dialog deep-space m-auto w-[min(94vw,1160px)] max-h-[92dvh] overflow-hidden rounded-[24px] border border-hairline bg-page p-0 text-ink shadow-2xl"
     >
       {activePhoto && (
-        <div className="flex max-h-[92vh] flex-col">
-          {/* Top toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-3 sm:px-6">
-            <div className="flex min-w-0 items-center gap-3">
+        <div className="flex max-h-[92dvh] flex-col">
+          {/* Top toolbar: title + bookmark + close pinned on first row so close is never clipped on 375/390px screens */}
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2 border-b border-hairline px-3.5 py-2.5 sm:px-6 sm:py-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
               {photos.length > 1 && activeIndex !== null && (
                 <span className="tabular-nums-mono shrink-0 rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11.5px] text-ink-muted">
                   {activeIndex + 1} / {photos.length}
                 </span>
               )}
-              <span className="truncate text-[14.5px] font-medium text-ink">{activePhoto.title}</span>
+              <span className="truncate text-[14px] font-medium text-ink sm:text-[14.5px]">
+                {activePhoto.title}
+              </span>
               {activePhoto.takenAt && formatDay(activePhoto.takenAt) && (
-                <span className="tabular-nums-mono shrink-0 text-[12px] text-postmark">
+                <span className="tabular-nums-mono hidden shrink-0 text-[12px] text-postmark sm:inline">
                   {formatDay(activePhoto.takenAt)}
                 </span>
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            {/* Always-reachable primary actions (bookmark & close) pinned to top-right */}
+            <div className="flex shrink-0 items-center gap-1.5 sm:order-3">
+              {onToggleBookmark && (
+                <button
+                  type="button"
+                  disabled={bookmarkBusyId === activePhoto.id}
+                  onClick={() => onToggleBookmark(activePhoto)}
+                  aria-pressed={isBookmarked?.(activePhoto) ?? false}
+                  aria-label={isBookmarked?.(activePhoto) ? '取消收藏摄影作品' : '收藏摄影作品'}
+                  className={[
+                    'inline-flex h-9 items-center gap-1 rounded-full border px-2.5 text-[12.5px] font-medium transition-colors disabled:opacity-50 sm:px-3',
+                    isBookmarked?.(activePhoto)
+                      ? 'border-postmark/50 bg-postmark/15 text-postmark hover:bg-postmark/20'
+                      : 'border-hairline bg-surface text-ink hover:bg-surface-hover',
+                  ].join(' ')}
+                >
+                  <Bookmark
+                    className={`h-3.5 w-3.5 ${isBookmarked?.(activePhoto) ? 'fill-current' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span className="hidden min-[390px]:inline">
+                    {isBookmarked?.(activePhoto) ? '已收藏' : '收藏'}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={requestClose}
+                aria-label="关闭暗房灯箱"
+                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-full border border-hairline bg-surface px-3 text-[13px] font-medium text-ink transition-colors hover:bg-surface-hover"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+                <span>关闭</span>
+              </button>
+            </div>
+
+            {/* Zoom & navigation controls wrap cleanly onto second row on narrow portrait phones */}
+            <div className="flex w-full flex-wrap items-center justify-center gap-1.5 sm:order-2 sm:w-auto sm:justify-end">
               <button
                 type="button"
                 onClick={() =>
@@ -352,11 +395,11 @@ export function DarkroomDialog({
                 }
                 disabled={scale <= 1}
                 aria-label="缩小"
-                className="inline-flex h-11 w-11 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover disabled:opacity-40 sm:h-9 sm:w-9"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover disabled:opacity-40"
               >
                 <Minus className="h-4 w-4" aria-hidden="true" />
               </button>
-              <span className="tabular-nums-mono min-w-[44px] text-center text-[12px] text-ink-muted">
+              <span className="tabular-nums-mono min-w-[40px] text-center text-[12px] text-ink-muted">
                 {Math.round(scale * 100)}%
               </span>
               <button
@@ -369,7 +412,7 @@ export function DarkroomDialog({
                   })
                 }
                 aria-label="放大"
-                className="inline-flex h-11 w-11 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover sm:h-9 sm:w-9"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover"
               >
                 <Plus className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -377,7 +420,7 @@ export function DarkroomDialog({
                 type="button"
                 onClick={resetTransform}
                 aria-label="重置缩放"
-                className="inline-flex h-11 w-11 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover sm:h-9 sm:w-9"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover"
               >
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -389,7 +432,7 @@ export function DarkroomDialog({
                     onClick={goPrev}
                     disabled={zoomed}
                     aria-label="上一张"
-                    className="inline-flex h-11 w-11 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover disabled:opacity-40 sm:h-9 sm:w-9"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover disabled:opacity-40"
                   >
                     <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                   </button>
@@ -398,53 +441,25 @@ export function DarkroomDialog({
                     onClick={goNext}
                     disabled={zoomed}
                     aria-label="下一张"
-                    className="inline-flex h-11 w-11 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover disabled:opacity-40 sm:h-9 sm:w-9"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-hairline bg-surface text-ink transition-colors hover:bg-surface-hover disabled:opacity-40"
                   >
                     <ChevronRight className="h-4 w-4" aria-hidden="true" />
                   </button>
                 </>
               )}
-
-              {onToggleBookmark && (
-                <button
-                  type="button"
-                  disabled={bookmarkBusyId === activePhoto.id}
-                  onClick={() => onToggleBookmark(activePhoto)}
-                  aria-pressed={isBookmarked?.(activePhoto) ?? false}
-                  aria-label={isBookmarked?.(activePhoto) ? '取消收藏摄影作品' : '收藏摄影作品'}
-                  className={[
-                    'inline-flex h-11 items-center gap-1 rounded-full border px-3 text-[12.5px] font-medium transition-colors disabled:opacity-50 sm:h-9',
-                    isBookmarked?.(activePhoto)
-                      ? 'border-postmark/50 bg-postmark/15 text-postmark hover:bg-postmark/20'
-                      : 'border-hairline bg-surface text-ink hover:bg-surface-hover',
-                  ].join(' ')}
-                >
-                  <Bookmark
-                    className={`h-3.5 w-3.5 ${isBookmarked?.(activePhoto) ? 'fill-current' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span>{isBookmarked?.(activePhoto) ? '已收藏' : '收藏'}</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={requestClose}
-                aria-label="关闭暗房灯箱"
-                className="inline-flex h-11 items-center gap-1 rounded-full border border-hairline bg-surface px-3.5 text-[13px] font-medium text-ink transition-colors hover:bg-surface-hover sm:h-9 sm:px-3"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-                <span>关闭</span>
-              </button>
             </div>
           </div>
 
           {/* Image viewport: supports native wheel zoom, pointer-captured pan with bounds, pinch zoom, double-tap zoom & swipe */}
           <div
             ref={viewportRef}
-            className="relative flex min-h-[300px] flex-1 items-center justify-center overflow-hidden bg-page p-4 select-none sm:p-6"
+            className="relative flex min-h-[260px] flex-1 items-center justify-center overflow-hidden bg-page p-4 select-none sm:min-h-[300px] sm:p-6"
             style={{ touchAction: 'none' }}
             onDoubleClick={() => {
+              // Ignore synthetic mouse dblclick fired immediately after touch double-tap on Android browsers
+              if (Date.now() - lastTouchDoubleTapAtRef.current < 450) {
+                return;
+              }
               if (zoomed) {
                 resetTransform();
               } else {
@@ -470,8 +485,20 @@ export function DarkroomDialog({
                 pinchRef.current = { active: true, startDist: Math.max(10, dist), startScale: scale };
                 dragRef.current.active = false;
                 swipeRef.current.active = false;
+                touchTapCandidateRef.current = null;
                 setDragging(true);
                 return;
+              }
+
+              // Track single-finger touch tap independently of zoomed state so double-tap works both to zoom in and zoom out
+              if (event.pointerType === 'touch' && pointersRef.current.size === 1) {
+                touchTapCandidateRef.current = {
+                  pointerId: event.pointerId,
+                  startX: event.clientX,
+                  startY: event.clientY,
+                };
+              } else {
+                touchTapCandidateRef.current = null;
               }
 
               if (zoomed) {
@@ -529,21 +556,32 @@ export function DarkroomDialog({
                 dragRef.current.active = false;
                 setDragging(false);
               }
+              let swiped = false;
               if (swipeRef.current.active && swipeRef.current.pointerId === event.pointerId) {
                 const dx = event.clientX - swipeRef.current.startX;
                 const dy = event.clientY - swipeRef.current.startY;
                 swipeRef.current.active = false;
                 if (!zoomed && photos.length > 1 && Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                  swiped = true;
+                  touchTapCandidateRef.current = null;
                   if (dx < 0) goNext();
                   else goPrev();
-                  return;
                 }
-                // Touch double-tap zoom toggle
-                if (event.pointerType === 'touch' && Math.hypot(dx, dy) < 14) {
+              }
+              // Independent touch double-tap zoom toggle (works when zoomed or unzoomed)
+              const tapCandidate = touchTapCandidateRef.current;
+              if (!swiped && tapCandidate && tapCandidate.pointerId === event.pointerId) {
+                touchTapCandidateRef.current = null;
+                const moveDist = Math.hypot(
+                  event.clientX - tapCandidate.startX,
+                  event.clientY - tapCandidate.startY,
+                );
+                if (event.pointerType === 'touch' && moveDist < 14) {
                   const now = Date.now();
                   const prevTap = lastTapRef.current;
-                  if (now - prevTap.time < 300 && Math.hypot(event.clientX - prevTap.x, event.clientY - prevTap.y) < 36) {
+                  if (now - prevTap.time < 320 && Math.hypot(event.clientX - prevTap.x, event.clientY - prevTap.y) < 36) {
                     lastTapRef.current = { time: 0, x: 0, y: 0 };
+                    lastTouchDoubleTapAtRef.current = now;
                     if (zoomed) resetTransform();
                     else setScale(2.2);
                   } else {
@@ -557,6 +595,7 @@ export function DarkroomDialog({
               pinchRef.current.active = false;
               dragRef.current.active = false;
               swipeRef.current.active = false;
+              touchTapCandidateRef.current = null;
               setDragging(false);
             }}
           >
@@ -582,7 +621,7 @@ export function DarkroomDialog({
                 onError={() => setLoadError(true)}
                 onLoad={() => setLoadError(false)}
                 draggable={false}
-                className="max-h-[70vh] w-auto max-w-full rounded-[6px] object-contain"
+                className="max-h-[68dvh] w-auto max-w-full rounded-[6px] object-contain"
                 style={{
                   transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
                   transformOrigin: 'center center',

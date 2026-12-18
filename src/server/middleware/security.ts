@@ -10,12 +10,18 @@ import type {
   VisitorSummary,
 } from '../../shared/types';
 import { extractRequestGeo } from '../lib/request-geo';
+import {
+  resolveTrustedMirrorOrigin,
+  TRUSTED_MIRROR_ORIGIN_SET,
+} from '../lib/download-accel';
 import type { AppBindings, CloudContext } from '../types';
 
 export class CloudSecurityError extends Error {
   constructor(
     message: string,
     public status = 400,
+    public code?: string,
+    public headers?: Record<string, string>,
   ) {
     super(message);
     this.name = 'CloudSecurityError';
@@ -45,7 +51,15 @@ export const USER_SESSION_COOKIE_NAME = 'travel_user_session';
 const encoder = new TextEncoder();
 const metadata = new WeakMap<
   CloudContext,
-  { kind?: SecurityEvent['kind']; reasons: string[]; skipVisit?: boolean; finished?: boolean; pagePath?: string }
+  {
+    kind?: SecurityEvent['kind'];
+    reasons: string[];
+    skipVisit?: boolean;
+    finished?: boolean;
+    pagePath?: string;
+    addressSource?: string;
+    isSharedMirrorEgress?: boolean;
+  }
 >();
 const lastSweep = new WeakMap<D1Database, number>();
 
@@ -90,11 +104,16 @@ export async function timingSafeEqualText(left: string, right: string): Promise<
 }
 
 export function cookieValue(request: Request, name: string): string {
-  const matches = (request.headers.get('cookie') || '')
-    .split(';')
-    .map((v) => v.trim())
-    .filter((v) => v.startsWith(`${name}=`));
-  return matches.length === 1 ? matches[0].slice(name.length + 1) : '';
+  const raw = request.headers.get('cookie') || '';
+  if (!raw) return '';
+  const prefix = `${name}=`;
+  for (const part of raw.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed.startsWith(prefix)) continue;
+    const val = trimmed.slice(prefix.length).trim();
+    if (val) return val;
+  }
+  return '';
 }
 
 export const isHttpsRequest = (request: Request): boolean => {
@@ -167,21 +186,94 @@ export function parseDevice(request: Request): DeviceInfo {
   };
 }
 
-function normalizeIp(value: string): string {
+export function normalizeIp(value: string): string {
+  const trimmed = value.trim();
+  const mappedV4 = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(trimmed);
+  const candidate = mappedV4 ? mappedV4[1]! : trimmed;
   if (
-    /^(\d{1,3}\.){3}\d{1,3}$/.test(value) &&
-    value.split('.').every((v) => Number(v) <= 255 && String(Number(v)) === v)
+    /^(\d{1,3}\.){3}\d{1,3}$/.test(candidate) &&
+    candidate.split('.').every((v) => Number(v) <= 255 && String(Number(v)) === v)
   ) {
-    return value;
+    return candidate;
   }
-  if (/^[a-f\d:]+$/i.test(value) && value.includes(':')) {
+  if (/^[a-f\d:]+$/i.test(candidate) && candidate.includes(':')) {
     try {
-      return new URL(`http://[${value}]/`).hostname.slice(1, -1);
+      return new URL(`http://[${candidate}]/`).hostname.slice(1, -1);
     } catch {
       /* Not an IPv6 literal. */
     }
   }
   throw new CloudSecurityError('无效的 IP 地址');
+}
+
+function parseCloudFrontViewerIp(rawHeader: string | null): string | null {
+  if (!rawHeader) return null;
+  const trimmed = rawHeader.trim();
+  if (!trimmed || trimmed.length > 96) return null;
+  // Format: "203.0.113.10:54321" or "[2001:db8::1]:54321" or "2001:db8::1:54321"
+  let hostPart = trimmed;
+  const v4Match = /^(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?$/.exec(trimmed);
+  if (v4Match) {
+    hostPart = v4Match[1]!;
+  } else {
+    const bracketV6 = /^\[([a-f\d:]+)\](?::\d{1,5})?$/i.exec(trimmed);
+    if (bracketV6) {
+      hostPart = bracketV6[1]!;
+    } else if (trimmed.includes(':')) {
+      const lastColon = trimmed.lastIndexOf(':');
+      const maybePort = trimmed.slice(lastColon + 1);
+      if (/^\d{1,5}$/.test(maybePort) && trimmed.slice(0, lastColon).includes(':')) {
+        hostPart = trimmed.slice(0, lastColon);
+      }
+    }
+  }
+  try {
+    return normalizeIp(hostPart);
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveClientAddress(
+  request: Request,
+  env?: Pick<AppBindings, 'CLOUDFRONT_ORIGIN_VERIFY'>,
+): Promise<{
+  address: string;
+  addressSource: 'signed-proxy' | 'cloudfront-viewer' | 'cloudfront-shared-egress';
+  isSharedMirrorEgress: boolean;
+}> {
+  const cfIp = normalizeIp(request.headers.get('CF-Connecting-IP') || '127.0.0.1');
+  const isMirror = Boolean(resolveTrustedMirrorOrigin(request));
+  const viewerHeader = request.headers.get('CloudFront-Viewer-Address');
+  const verifySecret = env?.CLOUDFRONT_ORIGIN_VERIFY?.trim() || '';
+  const suppliedVerify = request.headers.get('X-CloudFront-Origin-Verify')?.trim() || '';
+
+  if (verifySecret.length >= 16 && suppliedVerify && viewerHeader) {
+    if (await timingSafeEqualText(suppliedVerify, verifySecret)) {
+      const viewerIp = parseCloudFrontViewerIp(viewerHeader);
+      if (viewerIp) {
+        return {
+          address: viewerIp,
+          addressSource: 'cloudfront-viewer',
+          isSharedMirrorEgress: false,
+        };
+      }
+    }
+  }
+
+  if (isMirror || Boolean(request.headers.get('X-Amz-Cf-Id'))) {
+    return {
+      address: cfIp,
+      addressSource: 'cloudfront-shared-egress',
+      isSharedMirrorEgress: true,
+    };
+  }
+
+  return {
+    address: cfIp,
+    addressSource: 'signed-proxy',
+    isSharedMirrorEgress: false,
+  };
 }
 
 export function clientAddress(request: Request): string {
@@ -337,7 +429,9 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     throw new CloudSecurityError('服务尚未完成安全配置', 503);
   }
   const https = isHttpsRequest(request);
-  const address = clientAddress(request);
+  const resolvedAddr = await resolveClientAddress(request, env);
+  const address = resolvedAddr.address;
+  const isSharedMirrorEgress = resolvedAddr.isSharedMirrorEgress;
 
   const [raw, signature] = cookieValue(request, 'travel_visitor').split('.');
   const validVisitor =
@@ -370,9 +464,13 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   const settingsStmt = env.DB.prepare(
     "SELECT key, value FROM security_settings WHERE key IN ('password', 'policy')",
   );
-  const blocksStmt = env.DB.prepare(
-    "SELECT id FROM security_blocks WHERE (type='visitor' AND value=?) OR (type='ip' AND value=?) LIMIT 1",
-  ).bind(visitorId, address);
+  const blocksStmt = isSharedMirrorEgress
+    ? env.DB.prepare("SELECT id FROM security_blocks WHERE type='visitor' AND value=? LIMIT 1").bind(
+        visitorId,
+      )
+    : env.DB.prepare(
+        "SELECT id FROM security_blocks WHERE (type='visitor' AND value=?) OR (type='ip' AND value=?) LIMIT 1",
+      ).bind(visitorId, address);
   const visitorLimitStmt = env.DB.prepare(
     `INSERT INTO security_limits(key,start,count) VALUES (?,?,1)
      ON CONFLICT(key) DO UPDATE SET
@@ -495,8 +593,13 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     user: null,
     userSessionId: null,
     isAdmin: false,
+    isSharedMirrorEgress,
   };
-  metadata.set(ctx, { reasons: [] });
+  metadata.set(ctx, {
+    reasons: [],
+    addressSource: resolvedAddr.addressSource,
+    isSharedMirrorEgress,
+  });
 
   if (!validVisitor) {
     ctx.cookies.push(
@@ -613,7 +716,8 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
 
       if (
         isStaticMediaOrTileRead &&
-        (mediaMissVisitorCount >= MEDIA_MISS_VISITOR_MAX || mediaMissIpCount >= MEDIA_MISS_IP_MAX)
+        (mediaMissVisitorCount >= MEDIA_MISS_VISITOR_MAX ||
+          (!isSharedMirrorEgress && mediaMissIpCount >= MEDIA_MISS_IP_MAX))
       ) {
         deny(ctx, '媒体访问异常频繁，请稍后再试', 429);
       }
@@ -624,7 +728,10 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
       const ipLimitMax = isStaticMediaOrTileRead
         ? Math.max(1200, ctx.policy.requestsPerMinute * 8)
         : ctx.policy.requestsPerMinute * 3;
-      if (Number(visitorCount) > visitorLimitMax || Number(ipCount) > ipLimitMax) {
+      if (
+        Number(visitorCount) > visitorLimitMax ||
+        (!isSharedMirrorEgress && Number(ipCount) > ipLimitMax)
+      ) {
         deny(ctx, '请求过于频繁，请稍后再试', 429);
       }
     }
@@ -675,8 +782,6 @@ const PUBLIC_MUTATION_PATHS = new Set([
   '/api/security/visit',
 ]);
 
-const TRUSTED_MIRROR_ORIGINS = new Set<string>(['https://cn.lvtushouji.dpdns.org']);
-
 export async function authorizeCloudMutation(request: Request, ctx: CloudContext): Promise<void> {
   if (['GET', 'HEAD', 'OPTIONS'].includes(request.method.toUpperCase())) return;
   let sameOrigin = false;
@@ -686,7 +791,7 @@ export async function authorizeCloudMutation(request: Request, ctx: CloudContext
     pathname = reqUrl.pathname;
     const reqOrigin = new URL(request.headers.get('origin') || '').origin.toLowerCase();
     sameOrigin =
-      reqOrigin === reqUrl.origin.toLowerCase() || TRUSTED_MIRROR_ORIGINS.has(reqOrigin);
+      reqOrigin === reqUrl.origin.toLowerCase() || TRUSTED_MIRROR_ORIGIN_SET.has(reqOrigin);
   } catch {
     /* Missing or invalid origin. */
   }
@@ -699,7 +804,10 @@ export async function authorizeCloudMutation(request: Request, ctx: CloudContext
   if (hasActiveSession && !skipCsrf) {
     const suppliedCsrf = request.headers.get('x-travel-csrf') || '';
     if (!ctx.csrfToken || !(await timingSafeEqualText(suppliedCsrf, ctx.csrfToken))) {
-      deny(ctx, '安全校验失败，请刷新后重试');
+      noteSecurityEvent(ctx, 'blocked', '安全校验失败，请刷新后重试');
+      throw new CloudSecurityError('安全校验失败，请刷新后重试', 403, 'CSRF_INVALID', {
+        'X-Travel-Csrf-Error': '1',
+      });
     }
   }
 }
@@ -1005,39 +1113,81 @@ async function securitySnapshot(
   }
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
-  const [visitors, events, filteredCountRow, sessions, blocks, counts] = await Promise.all([
-    summaries(env),
-    env.DB.prepare(
-      `SELECT data FROM security_events ${whereSql} ORDER BY at DESC, rowid DESC LIMIT ? OFFSET ?`,
-    )
-      .bind(...bindValues, eventsLimit, eventsOffset)
-      .all<{ data: string }>(),
-    env.DB.prepare(`SELECT count(*) AS total FROM security_events ${whereSql}`)
-      .bind(...bindValues)
-      .first<{ total: number }>(),
-    env.DB.prepare(
-      'SELECT * FROM security_sessions WHERE expires_at>? AND last_seen>? ORDER BY created_at DESC',
-    )
-      .bind(now, now - IDLE_MS)
-      .all<{
+  const [visitors, events, filteredCountRow, sessions, adminUserSessions, blocks, counts] =
+    await Promise.all([
+      summaries(env),
+      env.DB.prepare(
+        `SELECT data FROM security_events ${whereSql} ORDER BY at DESC, rowid DESC LIMIT ? OFFSET ?`,
+      )
+        .bind(...bindValues, eventsLimit, eventsOffset)
+        .all<{ data: string }>(),
+      env.DB.prepare(`SELECT count(*) AS total FROM security_events ${whereSql}`)
+        .bind(...bindValues)
+        .first<{ total: number }>(),
+      env.DB.prepare(
+        'SELECT * FROM security_sessions WHERE expires_at>? AND last_seen>? ORDER BY created_at DESC',
+      )
+        .bind(now, now - IDLE_MS)
+        .all<{
+          id: string;
+          created_at: number;
+          last_seen: number;
+          expires_at: number;
+          address: string;
+          device: string;
+        }>(),
+      env.DB.prepare(
+        `SELECT s.id, s.created_at, s.last_seen, s.expires_at, s.address, s.device
+         FROM user_sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE u.role = 'admin' AND u.status = 'active' AND s.expires_at > ? AND s.last_seen > ?
+         ORDER BY s.created_at DESC`,
+      )
+        .bind(now, now - USER_SESSION_IDLE_MS)
+        .all<{
+          id: string;
+          created_at: number;
+          last_seen: number;
+          expires_at: number;
+          address: string;
+          device: string;
+        }>(),
+      env.DB.prepare('SELECT * FROM security_blocks ORDER BY created_at DESC').all<{
         id: string;
+        type: 'visitor' | 'ip';
+        value: string;
+        reason: string;
         created_at: number;
-        last_seen: number;
-        expires_at: number;
-        address: string;
-        device: string;
       }>(),
-    env.DB.prepare('SELECT * FROM security_blocks ORDER BY created_at DESC').all<{
-      id: string;
-      type: 'visitor' | 'ip';
-      value: string;
-      reason: string;
-      created_at: number;
-    }>(),
-    env.DB.prepare(
-      "SELECT count(*) requests,count(DISTINCT visitor_id) visitors,coalesce(sum(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) denied,coalesce(sum(CASE WHEN kind='auth' AND status>=400 THEN 1 ELSE 0 END),0) failedLogins FROM security_events",
-    ).first<SecuritySnapshot['totals']>(),
-  ]);
+      env.DB.prepare(
+        "SELECT count(*) requests,count(DISTINCT visitor_id) visitors,coalesce(sum(CASE WHEN status>=400 THEN 1 ELSE 0 END),0) denied,coalesce(sum(CASE WHEN kind='auth' AND status>=400 THEN 1 ELSE 0 END),0) failedLogins FROM security_events",
+      ).first<SecuritySnapshot['totals']>(),
+    ]);
+
+  const mergedSessions = [
+    ...sessions.results.map((s) => ({
+      id: s.id,
+      createdAt: iso(s.created_at),
+      lastSeen: iso(s.last_seen),
+      expiresAt: iso(s.expires_at),
+      address: s.address,
+      device: JSON.parse(s.device) as DeviceInfo,
+      current: s.id === ctx.sessionId,
+      _createdMs: Number(s.created_at),
+    })),
+    ...adminUserSessions.results.map((s) => ({
+      id: s.id,
+      createdAt: iso(s.created_at),
+      lastSeen: iso(s.last_seen),
+      expiresAt: iso(s.expires_at),
+      address: s.address,
+      device: JSON.parse(s.device) as DeviceInfo,
+      current: s.id === ctx.userSessionId,
+      _createdMs: Number(s.created_at),
+    })),
+  ]
+    .sort((a, b) => b._createdMs - a._createdMs)
+    .map(({ _createdMs: _unused, ...item }) => item);
 
   return {
     auth: authStatus(ctx),
@@ -1047,15 +1197,7 @@ async function securitySnapshot(
     eventsTotal: Number(filteredCountRow?.total ?? 0),
     eventsLimit,
     eventsOffset,
-    sessions: sessions.results.map((s) => ({
-      id: s.id,
-      createdAt: iso(s.created_at),
-      lastSeen: iso(s.last_seen),
-      expiresAt: iso(s.expires_at),
-      address: s.address,
-      device: JSON.parse(s.device) as DeviceInfo,
-      current: s.id === ctx.sessionId,
-    })),
+    sessions: mergedSessions,
     blocks: blocks.results.map((b) => ({
       id: b.id,
       type: b.type,
@@ -1070,7 +1212,7 @@ async function securitySnapshot(
       setupTokenBound: Boolean(env.SETUP_TOKEN && env.SETUP_TOKEN.length >= 32),
       cfZoneConfigured: Boolean(env.CF_ZONE_ID && env.CF_API_TOKEN),
       httpsEnforced: isHttpsRequest(request),
-      activeSessions: sessions.results.length,
+      activeSessions: mergedSessions.length,
     },
   };
 }
@@ -1249,18 +1391,28 @@ export async function handleCloudSecurity(
         if (!ctx.sessionId && !hasUnifiedAdmin) {
           throw new CloudSecurityError('当前会话状态无效', 401);
         }
-        const res = ctx.sessionId
-          ? await env.DB.prepare('DELETE FROM security_sessions WHERE id!=?')
-              .bind(ctx.sessionId)
-              .run()
-          : await env.DB.prepare('DELETE FROM security_sessions').run();
+        const [legacyRes, adminUserRes] = await env.DB.batch([
+          ctx.sessionId
+            ? env.DB.prepare('DELETE FROM security_sessions WHERE id!=?').bind(ctx.sessionId)
+            : env.DB.prepare('DELETE FROM security_sessions'),
+          env.DB.prepare(
+            "DELETE FROM user_sessions WHERE user_id IN (SELECT id FROM users WHERE role = 'admin') AND id != ?",
+          ).bind(ctx.userSessionId || ''),
+        ]);
+        const revoked =
+          Number(legacyRes?.meta.changes ?? 0) + Number(adminUserRes?.meta.changes ?? 0);
         noteSecurityEvent(ctx, 'policy', '下线全部其他管理会话');
-        return Response.json({ ok: true, revoked: Number(res.meta.changes ?? 0) });
+        return Response.json({ ok: true, revoked });
       }
       if (typeof value.id !== 'string' || !/^[a-f0-9-]{36}$/.test(value.id)) {
         throw new CloudSecurityError('无效的会话标识');
       }
-      await env.DB.prepare('DELETE FROM security_sessions WHERE id=?').bind(value.id).run();
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM security_sessions WHERE id=?').bind(value.id),
+        env.DB.prepare(
+          "DELETE FROM user_sessions WHERE id=? AND user_id IN (SELECT id FROM users WHERE role = 'admin')",
+        ).bind(value.id),
+      ]);
       if (value.id === ctx.sessionId) {
         ctx.sessionId = null;
         if (!ctx.user || ctx.user.role !== 'admin') {
@@ -1271,6 +1423,18 @@ export async function handleCloudSecurity(
           ? await hmacHex(env.SESSION_SECRET, `csrf:${ctx.userSessionId}`)
           : null;
         ctx.cookies.push(formatCookie('travel_session', '', 0, isHttpsRequest(request)));
+      }
+      if (value.id === ctx.userSessionId) {
+        ctx.user = null;
+        ctx.userSessionId = null;
+        if (!ctx.sessionId) {
+          ctx.authenticated = false;
+          ctx.isAdmin = false;
+          ctx.csrfToken = null;
+        } else {
+          ctx.csrfToken = await hmacHex(env.SESSION_SECRET, `csrf:${ctx.sessionId}`);
+        }
+        ctx.cookies.push(formatCookie(USER_SESSION_COOKIE_NAME, '', 0, isHttpsRequest(request)));
       }
       noteSecurityEvent(ctx, 'policy', '撤销管理会话');
       return Response.json({ ok: true });
@@ -1375,6 +1539,7 @@ export async function finishCloudResponse(
     (methodUpper === 'GET' || methodUpper === 'HEAD') &&
     (path.startsWith('/api/files/') ||
       path.startsWith('/api/atlas/tiles/') ||
+      path.startsWith('/api/vault/download/') ||
       isGDriveDownload ||
       isGDrivePreview);
   if (
@@ -1414,13 +1579,16 @@ export async function finishCloudResponse(
       /* Omit invalid referrer. */
     }
     const geo = extractRequestGeo(request);
+    const visitorAddressSource = info?.addressSource || 'signed-proxy';
+    const eventAddressSource: SecurityEvent['addressSource'] =
+      ctx.address === '127.0.0.1' || ctx.address === '::1' ? 'loopback' : 'signed-proxy';
     const event: SecurityEvent = {
       id: crypto.randomUUID(),
       at: iso(now),
       visitorId: ctx.visitorId,
       sessionId: ctx.sessionId,
       address: ctx.address,
-      addressSource: 'signed-proxy',
+      addressSource: eventAddressSource,
       forwardedClaim: '',
       method: request.method,
       path: clean(path, 512),
@@ -1447,7 +1615,7 @@ export async function finishCloudResponse(
         now,
         now,
         ctx.address,
-        'signed-proxy',
+        visitorAddressSource,
         JSON.stringify(event.device),
         Number(ctx.authenticated),
       ),

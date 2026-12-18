@@ -1,6 +1,7 @@
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import * as maplibreNamespace from 'maplibre-gl';
+import { logClientEvent } from '../../lib/logger';
 
 let workerConfigured = false;
 
@@ -15,14 +16,22 @@ export async function loadMapLibre(): Promise<typeof import('maplibre-gl')> {
   const maplibregl = (mod.default ?? mod) as typeof import('maplibre-gl');
 
   if (!workerConfigured) {
-    workerConfigured = true;
     const rawWorkerUrl = workerUrl as unknown;
     const resolvedUrl =
       typeof rawWorkerUrl === 'string' && /\.(m?js|cjs)(\?|#|$)/.test(rawWorkerUrl)
         ? rawWorkerUrl
         : null;
     if (resolvedUrl && typeof maplibregl.setWorkerUrl === 'function') {
-      maplibregl.setWorkerUrl(resolvedUrl);
+      try {
+        maplibregl.setWorkerUrl(resolvedUrl);
+        workerConfigured = true;
+      } catch (err) {
+        logClientEvent('warn', 'atlas', 'MapLibre Worker URL 配置失败，回退默认加载', {
+          meta: { error: err instanceof Error ? err.message : String(err) },
+        });
+      }
+    } else {
+      workerConfigured = true;
     }
   }
 

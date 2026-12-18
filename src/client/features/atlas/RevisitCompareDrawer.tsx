@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Columns2, Plus, Trash2, X } from 'lucide-react';
 import type { Media } from '../../../shared/types';
 import type { MediaRevisitLinkRecord } from '../../../shared/v70-contracts';
+import { useOverlayDialogA11y } from '../../components/use-dialog-a11y';
 import { apiJson } from '../../lib/api';
 import { BeforeAfterCompare } from '../toolkit/shared/BeforeAfterCompare';
 import { resolveMediaFullUrl } from './atlas-geo';
@@ -48,6 +49,8 @@ export function RevisitCompareDrawer({
   const [noteDraft, setNoteDraft] = useState('');
   const [creating, setCreating] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  useOverlayDialogA11y(open, onClose);
 
   const imageMedia = useMemo(
     () => availableMedia.filter((m) => m.kind === 'image'),
@@ -203,7 +206,7 @@ export function RevisitCompareDrawer({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="max-h-[88vh] w-full max-w-[920px] overflow-y-auto rounded-[24px] border border-hairline-strong bg-surface p-4 shadow-2xl sm:p-6">
+      <div className="max-h-[88dvh] w-full max-w-[920px] overflow-y-auto rounded-[24px] border border-hairline-strong bg-surface p-4 shadow-2xl sm:p-6">
         <div className="flex items-center justify-between gap-3 border-b border-hairline pb-3">
           <div className="flex items-center gap-2">
             <Columns2 className="h-4 w-4 text-accent" aria-hidden="true" />

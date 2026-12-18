@@ -371,6 +371,7 @@ export default function UniversePublicPage({ slug }: UniversePublicPageProps) {
                     guestbook={payload.guestbook}
                     capsules={payload.capsules}
                     activeExhibitId={selectedExhibit?.id ?? null}
+                    allowReducedMotionOverride={renderPref === '3d'}
                     onSelectExhibit={(ex) => setSelectedExhibit(ex)}
                     onSelectCapsule={(cap) => setActiveCapsule(cap)}
                     onWebGLUnavailable={() => setWebglAvailable(false)}

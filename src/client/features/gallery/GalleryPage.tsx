@@ -24,6 +24,7 @@ import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDia
 import { apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
 import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
+import { logClientEvent } from '../../lib/logger';
 import { createCardPointerHandlers } from '../../lib/pointer-fx';
 import { useRouter } from '../../lib/router';
 import { setToolkitHandoff } from '../toolkit/color/media-handoff';
@@ -403,9 +404,15 @@ export default function GalleryPage() {
     async (photo: DarkroomPhoto) => {
       if (sendingToGrade) return;
       setSendingToGrade(true);
+      setPlanetNotice('');
       try {
         const res = await fetch(photo.previewUrl, { credentials: 'same-origin' });
-        if (!res.ok) return;
+        if (!res.ok) {
+          const msg = `送入调色工坊失败（图片读取返回 HTTP ${res.status}），请稍后重试。`;
+          setPlanetNotice(msg);
+          logClientEvent('warn', 'gallery', msg, { status: res.status, meta: { mediaId: photo.id } });
+          return;
+        }
         const blob = await res.blob();
         setToolkitHandoff({
           target: 'grade',
@@ -420,8 +427,11 @@ export default function GalleryPage() {
         });
         setDarkroomIndex(null);
         navigate('/toolkit?tool=grade');
-      } catch {
-        // Ignore network errors silently
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : '网络异常';
+        const msg = `送入调色工坊失败：${detail}，请检查网络或权限后重试。`;
+        setPlanetNotice(msg);
+        logClientEvent('warn', 'gallery', msg, { meta: { mediaId: photo.id } });
       } finally {
         setSendingToGrade(false);
       }
@@ -1073,6 +1083,11 @@ export default function GalleryPage() {
                 <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
                 <span>{sendingToGrade ? '正在送入…' : '送入调色工坊'}</span>
               </button>
+              {planetNotice && (
+                <span role="alert" className="w-full text-[11.5px] text-postmark">
+                  {planetNotice}
+                </span>
+              )}
             </>
           );
         }}

@@ -7,6 +7,7 @@ import {
   RotateCcw,
   Shield,
 } from 'lucide-react';
+import { roundedRectPath } from '../../../components/canvas-compat';
 import type { ArcadeGameProps } from '../arcade-catalog';
 import { arcadeSfx } from '../arcade-sfx';
 
@@ -367,6 +368,7 @@ function createInitialBreakoutState() {
 
 export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: ArcadeGameProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const trailAccumRef = useRef(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const onRunFinishedRef = useRef(onRunFinished);
@@ -1065,11 +1067,18 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
         }
       }
 
-      // Record sleek motion trails
+      // Record refresh-rate-independent motion trails (~60Hz sample cadence so 120Hz/240Hz matches 60Hz)
+      trailAccumRef.current += dt;
+      const sampleTrail = trailAccumRef.current >= 1 / 60;
+      if (sampleTrail) {
+        trailAccumRef.current %= 1 / 60;
+      }
       for (const ball of s.balls) {
         if (!ball.docked) {
-          ball.trail.push({ x: ball.x, y: ball.y });
-          if (ball.trail.length > 11) ball.trail.shift();
+          if (sampleTrail || ball.trail.length === 0) {
+            ball.trail.push({ x: ball.x, y: ball.y });
+            if (ball.trail.length > 11) ball.trail.shift();
+          }
         } else if (ball.trail.length > 0) {
           ball.trail.length = 0;
         }
@@ -1163,13 +1172,13 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
       // Subtle architectural bottom drop shadow
       ctx.fillStyle = 'rgba(0, 0, 0, 0.34)';
       ctx.beginPath();
-      ctx.roundRect(x + 1, y + 2.2, w, h, 4);
+      roundedRectPath(ctx, x + 1, y + 2.2, w, h, 4);
       ctx.fill();
 
       // Main prism body
       ctx.fillStyle = brick.hitFlash > 0 ? '#f2efe9' : style.fill;
       ctx.beginPath();
-      ctx.roundRect(x, y, w, h, 4);
+      roundedRectPath(ctx, x, y, w, h, 4);
       ctx.fill();
 
       // 4-edge optical directional bevels (top + left lit, bottom + right shaded)
@@ -1219,7 +1228,7 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
         // Diagonal optical glass sheen band inside clipped brick
         ctx.save();
         ctx.beginPath();
-        ctx.roundRect(x + 1, y + 1, w - 2, h - 2, 3.5);
+        roundedRectPath(ctx, x + 1, y + 1, w - 2, h - 2, 3.5);
         ctx.clip();
         ctx.fillStyle = 'rgba(255, 255, 255, 0.085)';
         ctx.beginPath();
@@ -1237,7 +1246,7 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
       ctx.strokeStyle = brick.hitFlash > 0 ? '#ffffff' : style.border;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, 4);
+      roundedRectPath(ctx, x + 0.5, y + 0.5, w - 1, h - 1, 4);
       ctx.stroke();
 
       // Corner metallic micro-rivets on 3-HP Titanium Gold bricks
@@ -1479,7 +1488,7 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
         ctx.strokeStyle = meta.border;
         ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.roundRect(cap.x, cap.y, cap.w, cap.h, 10.5);
+        roundedRectPath(ctx, cap.x, cap.y, cap.w, cap.h, 10.5);
         ctx.fill();
         ctx.stroke();
 
@@ -1496,7 +1505,7 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
       // Subtle under-paddle floor shadow
       ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
       ctx.beginPath();
-      ctx.roundRect(s.paddleX + 2, py + 4, s.paddleW - 4, PADDLE_H, 6);
+      roundedRectPath(ctx, s.paddleX + 2, py + 4, s.paddleW - 4, PADDLE_H, 6);
       ctx.fill();
 
       // Main metallic capsule body
@@ -1512,7 +1521,7 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
       }
       ctx.fillStyle = paddleGrad;
       ctx.beginPath();
-      ctx.roundRect(s.paddleX, py, s.paddleW, PADDLE_H, 6);
+      roundedRectPath(ctx, s.paddleX, py, s.paddleW, PADDLE_H, 6);
       ctx.fill();
 
       // Left & Right Magnetic Pole End-Caps with subtle glow
@@ -1520,10 +1529,10 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
       const poleColor = s.wideTimer > 0 ? '#e59a7a' : '#8ab4f8';
       ctx.fillStyle = poleColor;
       ctx.beginPath();
-      ctx.roundRect(s.paddleX, py, capW, PADDLE_H, [6, 2, 2, 6]);
+      roundedRectPath(ctx, s.paddleX, py, capW, PADDLE_H, [6, 2, 2, 6]);
       ctx.fill();
       ctx.beginPath();
-      ctx.roundRect(s.paddleX + s.paddleW - capW, py, capW, PADDLE_H, [2, 6, 6, 2]);
+      roundedRectPath(ctx, s.paddleX + s.paddleW - capW, py, capW, PADDLE_H, [2, 6, 6, 2]);
       ctx.fill();
 
       // Top chamfer optical highlight
@@ -1813,7 +1822,11 @@ export default function OrbitBreakoutGame({ onRunFinished, bestScore, muted }: A
             }}
             onPointerDown={(e) => {
               e.preventDefault();
-              e.currentTarget.setPointerCapture(e.pointerId);
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore synthetic events without active pointer
+              }
               if (stateRef.current?.status === 'playing') {
                 movePaddleToClientX(e.clientX);
                 // Mouse click launches immediately; touch aims while dragging and launches on release

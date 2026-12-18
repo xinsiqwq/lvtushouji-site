@@ -47,6 +47,16 @@ const PLANET_TEXTURES = [
   'neptune.webp',
 ];
 
+const fontsCssRes = await fetchWithRetry(`${origin}/fonts/fonts.css`);
+assert.equal(fontsCssRes.status, 200, `Expected 200 for /fonts/fonts.css, got ${fontsCssRes.status}`);
+const fontsCssText = await fontsCssRes.text();
+const hashedInterMatch = fontsCssText.match(/url\(['"]?(\/fonts\/inter-400(?:\.[a-f0-9]+)?\.woff2)['"]?\)/i);
+const hashedNotoMatch = fontsCssText.match(/url\(['"]?(\/fonts\/noto-sans-sc-400-core(?:\.[a-f0-9]+)?\.woff2)['"]?\)/i);
+assert.ok(hashedInterMatch?.[1], 'Could not locate inter-400 woff2 path in /fonts/fonts.css');
+assert.ok(hashedNotoMatch?.[1], 'Could not locate noto-sans-sc-400-core woff2 path in /fonts/fonts.css');
+const interFontRoute = hashedInterMatch[1];
+const notoFontRoute = hashedNotoMatch[1];
+
 const staticRoutes = [
   '/',
   '/atlas',
@@ -59,8 +69,8 @@ const staticRoutes = [
   '/vault',
   '/explore/uranus',
   '/admin',
-  '/fonts/inter-400.woff2',
-  '/fonts/noto-sans-sc-400-core.woff2',
+  interFontRoute,
+  notoFontRoute,
   '/stellarium/vendor/stellarium-web-engine.wasm',
   ...PLANET_TEXTURES.map((name) => `/cosmos/planets/${name}`),
 ];
@@ -81,9 +91,17 @@ for (const route of staticRoutes) {
     }
   }
 
-  if (route === '/fonts/inter-400.woff2' || route === '/cosmos/planets/earth-day.webp') {
+  if (route === interFontRoute || route === notoFontRoute) {
     const cc = res.headers.get('cache-control') || '';
+    const ct = res.headers.get('content-type') || '';
     assert.match(cc, /immutable/i, `${route} expected immutable cache-control, got ${cc}`);
+    assert.doesNotMatch(ct, /text\/html/i, `${route} must serve font binary, not HTML fallback`);
+  }
+
+  if (route === '/cosmos/planets/earth-day.webp') {
+    const cc = res.headers.get('cache-control') || '';
+    assert.match(cc, /max-age=86400/i, `${route} expected 1d cache-control, got ${cc}`);
+    assert.doesNotMatch(cc, /immutable/i, `${route} unhashed planet asset must not be immutable, got ${cc}`);
   }
 
   await res.arrayBuffer();

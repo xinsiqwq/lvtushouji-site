@@ -222,8 +222,34 @@ function ensureAudioContext(): AudioContext | null {
 function unlockAudioForTimer(): void {
   const ctx = ensureAudioContext();
   if (!ctx) return;
-  if (!currentState.isPlaying && ctx.state === 'running') {
-    void ctx.suspend().catch(() => {});
+  // iOS Safari requires resuming + playing a silent 1-frame buffer inside the user gesture
+  // so the later Pomodoro completion bell (fired from setInterval) is allowed to sound.
+  const primeSilentFrame = () => {
+    try {
+      const silentBuffer = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = silentBuffer;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch {
+      /* ignore */
+    }
+    if (!currentState.isPlaying && ctx.state === 'running') {
+      window.setTimeout(() => {
+        if (sharedAudioCtx === ctx && !currentState.isPlaying && ctx.state === 'running') {
+          void ctx.suspend().catch(() => {});
+        }
+      }, 60);
+    }
+  };
+
+  if (ctx.state === 'suspended') {
+    void ctx
+      .resume()
+      .then(primeSilentFrame)
+      .catch(() => {});
+  } else if (ctx.state === 'running') {
+    primeSilentFrame();
   }
 }
 
@@ -609,45 +635,59 @@ function syncAudioGains(state: AmbienceState): void {
 function playCompletionBell(): void {
   const ctx = ensureAudioContext();
   if (!ctx) return;
+
+  const scheduleBell = () => {
+    if (ctx.state !== 'running') return;
+    try {
+      const now = ctx.currentTime + 0.02;
+      const bellBus = ctx.createGain();
+      bellBus.gain.value = Math.max(0.08, currentState.masterVolume * 0.24);
+      bellBus.connect(ctx.destination);
+
+      const harmonics: ReadonlyArray<{ freq: number; gain: number; decay: number }> = [
+        { freq: 528, gain: 0.55, decay: 1.9 },
+        { freq: 1056, gain: 0.24, decay: 1.2 },
+        { freq: 1584, gain: 0.12, decay: 0.75 },
+      ];
+
+      for (const h of harmonics) {
+        const osc = ctx.createOscillator();
+        const env = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = h.freq;
+        env.gain.setValueAtTime(0.0001, now);
+        env.gain.linearRampToValueAtTime(h.gain, now + 0.018);
+        env.gain.exponentialRampToValueAtTime(0.0001, now + h.decay);
+        osc.connect(env);
+        env.connect(bellBus);
+        osc.start(now);
+        osc.stop(now + h.decay + 0.05);
+      }
+
+      window.setTimeout(() => {
+        try {
+          bellBus.disconnect();
+        } catch {
+          // ignore disconnect cleanup
+        }
+        if (sharedAudioCtx && !currentState.isPlaying && sharedAudioCtx.state === 'running') {
+          void sharedAudioCtx.suspend().catch(() => {});
+        }
+      }, 2300);
+    } catch {
+      // Graceful no-op if autoplay policy restricts audio
+    }
+  };
+
   try {
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
+    if (ctx.state === 'running') {
+      scheduleBell();
+    } else if (ctx.state === 'suspended') {
+      void ctx
+        .resume()
+        .then(scheduleBell)
+        .catch(() => {});
     }
-    const now = ctx.currentTime + 0.02;
-    const bellBus = ctx.createGain();
-    bellBus.gain.value = Math.max(0.08, currentState.masterVolume * 0.24);
-    bellBus.connect(ctx.destination);
-
-    const harmonics: ReadonlyArray<{ freq: number; gain: number; decay: number }> = [
-      { freq: 528, gain: 0.55, decay: 1.9 },
-      { freq: 1056, gain: 0.24, decay: 1.2 },
-      { freq: 1584, gain: 0.12, decay: 0.75 },
-    ];
-
-    for (const h of harmonics) {
-      const osc = ctx.createOscillator();
-      const env = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.value = h.freq;
-      env.gain.setValueAtTime(0.0001, now);
-      env.gain.linearRampToValueAtTime(h.gain, now + 0.018);
-      env.gain.exponentialRampToValueAtTime(0.0001, now + h.decay);
-      osc.connect(env);
-      env.connect(bellBus);
-      osc.start(now);
-      osc.stop(now + h.decay + 0.05);
-    }
-
-    window.setTimeout(() => {
-      try {
-        bellBus.disconnect();
-      } catch {
-        // ignore disconnect cleanup
-      }
-      if (sharedAudioCtx && !currentState.isPlaying && sharedAudioCtx.state === 'running') {
-        void sharedAudioCtx.suspend().catch(() => {});
-      }
-    }, 2300);
   } catch {
     // Graceful no-op if autoplay policy restricts audio
   }

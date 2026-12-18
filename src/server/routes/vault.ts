@@ -5,6 +5,7 @@ import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
 import type { VaultFileRecord, VaultShareSummary } from '../../shared/types';
 import { date, id, object, passcode, text } from '../../shared/validators';
 import { COST_LIMITS, MAX_PUT_BYTES } from '../middleware/cost-limits';
+import { writeAppLog } from '../lib/app-logger';
 import {
   countRateLimit,
   hmacHex,
@@ -554,39 +555,20 @@ vaultRoutes.post('/redeem', async (c) => {
   return c.json(buildRedeemPayload(ticketId, ticketExpiresAt, remainingDownloads));
 });
 
-vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
-  const ticketId = id(c.req.param('ticketId'));
-  const costEnv = c.get('costEnv');
+const MAX_LEGACY_HEAD_CHUNKS = 40;
+const R2_DELETE_BATCH_SIZE = 500;
 
-  const ticket = await costEnv.DB.prepare('SELECT * FROM vault_tickets WHERE id=?')
-    .bind(ticketId)
-    .first<VaultTicketRow>();
-  if (!ticket) {
-    return c.json({ error: '提取票据无效或不存在' }, 404);
-  }
-
-  const share = await costEnv.DB.prepare('SELECT * FROM vault_shares WHERE id=?')
-    .bind(ticket.share_id)
-    .first<VaultShareRow>();
-  if (!share) {
-    return c.json({ error: '分享记录不存在', code: 'share_revoked' }, 404);
-  }
-  if (share.revoked_at !== null) {
-    return c.json({ error: '该分享已被撤销', code: 'share_revoked' }, 403);
-  }
-  if (Date.parse(share.expires_at) <= Date.now() || Date.parse(ticket.expires_at) <= Date.now()) {
-    return c.json({ error: '该分享或提取票据已过期', code: 'share_expired' }, 403);
-  }
-
-  const fileRow = await costEnv.DB.prepare('SELECT * FROM vault_files WHERE id=?')
-    .bind(ticket.file_id)
-    .first<VaultFileRow>();
-  if (!fileRow) {
-    return c.json({ error: '文件不存在' }, 404);
-  }
-
-  const totalSize = Number(fileRow.size);
-  const chunkCount = Math.max(1, Number(fileRow.chunk_count));
+async function streamVaultFileResponse(
+  c: {
+    req: { method: string; query: (k: string) => string | undefined; header: (k: string) => string | undefined };
+    json: (data: unknown, status?: number) => Response;
+  },
+  costEnv: AppBindings,
+  fileRow: Pick<VaultFileRow, 'id' | 'name' | 'mime' | 'size' | 'r2_key' | 'chunk_count' | 'part_sizes_json'>,
+  cacheControl: string,
+): Promise<Response> {
+  const totalSize = Math.max(0, Number(fileRow.size) || 0);
+  const chunkCount = Math.max(1, Number(fileRow.chunk_count) || 1);
   const inlineRequested = c.req.query('inline') === '1';
   const baseMime = (fileRow.mime || '').split(';')[0]!.trim().toLowerCase();
   const allowInline = inlineRequested && SAFE_INLINE_MIMES.has(baseMime);
@@ -598,7 +580,7 @@ vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
       fileRow.name,
     ),
     'Accept-Ranges': 'bytes',
-    'Cache-Control': 'no-store',
+    'Cache-Control': cacheControl,
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'Content-Security-Policy': allowInline
@@ -642,10 +624,6 @@ vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
   }
 
   // Multi-chunk streaming assembly across vault/{fileId}/part-0..N-1
-  const reqStart = parsedRange === 'none' ? 0 : parsedRange.start;
-  const reqEnd = parsedRange === 'none' ? totalSize - 1 : parsedRange.end;
-  const responseLength = reqEnd - reqStart + 1;
-
   const partKeys = Array.from({ length: chunkCount }, (_, i) => `vault/${fileRow.id}/part-${i}`);
   let partSizes: number[] | null = null;
   if (fileRow.part_sizes_json) {
@@ -664,6 +642,52 @@ vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
     }
   }
 
+  // For full downloads without part_sizes_json (or huge legacy >40-chunk files), stream sequentially
+  // without issuing N upfront MEDIA.head() calls (avoids subrequest limit exhaustion).
+  const canResolveRangeOnLegacy = partSizes !== null || chunkCount <= MAX_LEGACY_HEAD_CHUNKS;
+  const effectiveRange = parsedRange !== 'none' && canResolveRangeOnLegacy ? parsedRange : 'none';
+
+  if (effectiveRange === 'none' && !partSizes) {
+    let idx = 0;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          while (true) {
+            if (activeReader) {
+              const { done, value } = await activeReader.read();
+              if (!done && value) {
+                controller.enqueue(value);
+                return;
+              }
+              activeReader.releaseLock();
+              activeReader = null;
+            }
+            if (idx >= partKeys.length) {
+              controller.close();
+              return;
+            }
+            const obj = await costEnv.MEDIA.get(partKeys[idx++]!);
+            if (!obj) {
+              throw new Error(`Missing vault part ${partKeys[idx - 1]}`);
+            }
+            activeReader = obj.body.getReader();
+          }
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        if (activeReader) {
+          await activeReader.cancel().catch(() => {});
+          activeReader = null;
+        }
+      },
+    });
+    headers.set('Content-Length', String(totalSize));
+    return new Response(stream, { status: 200, headers });
+  }
+
   if (!partSizes) {
     const partHeads = await Promise.all(partKeys.map((key) => costEnv.MEDIA.head(key)));
     for (let i = 0; i < partHeads.length; i += 1) {
@@ -673,6 +697,10 @@ vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
     }
     partSizes = partHeads.map((h) => h!.size);
   }
+
+  const reqStart = effectiveRange === 'none' ? 0 : effectiveRange.start;
+  const reqEnd = effectiveRange === 'none' ? totalSize - 1 : effectiveRange.end;
+  const responseLength = reqEnd - reqStart + 1;
 
   const slices: Array<{ key: string; offset: number; length: number }> = [];
   let cursor = 0;
@@ -732,14 +760,67 @@ vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
   });
 
   headers.set('Content-Length', String(responseLength));
-  if (parsedRange !== 'none') {
+  if (effectiveRange !== 'none') {
     headers.set('Content-Range', `bytes ${reqStart}-${reqEnd}/${totalSize}`);
     return new Response(stream, { status: 206, headers });
   }
   return new Response(stream, { status: 200, headers });
+}
+
+vaultRoutes.on(['GET', 'HEAD'], '/download/:ticketId', async (c) => {
+  const ticketId = id(c.req.param('ticketId'));
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  // Rate limit per visitor + IP to deter leaked-ticket R2 egress amplification while allowing
+  // normal video seeking / multi-Range downloads.
+  const visitorLimited = await countRateLimit(
+    costEnv,
+    `vault:dl:v:${ctx.visitorId}`,
+    60_000,
+    80,
+  );
+  if (visitorLimited) {
+    throw new ApiError('下载请求过于频繁，请稍后再试', 429);
+  }
+  if (!ctx.isSharedMirrorEgress) {
+    const ipLimited = await countRateLimit(costEnv, `vault:dl:ip:${ctx.address}`, 60_000, 120);
+    if (ipLimited) {
+      throw new ApiError('下载请求过于频繁，请稍后再试', 429);
+    }
+  }
+
+  const ticket = await costEnv.DB.prepare('SELECT * FROM vault_tickets WHERE id=?')
+    .bind(ticketId)
+    .first<VaultTicketRow>();
+  if (!ticket) {
+    return c.json({ error: '提取票据无效或不存在' }, 404);
+  }
+
+  const share = await costEnv.DB.prepare('SELECT * FROM vault_shares WHERE id=?')
+    .bind(ticket.share_id)
+    .first<VaultShareRow>();
+  if (!share) {
+    return c.json({ error: '分享记录不存在', code: 'share_revoked' }, 404);
+  }
+  if (share.revoked_at !== null) {
+    return c.json({ error: '该分享已被撤销', code: 'share_revoked' }, 403);
+  }
+  if (Date.parse(share.expires_at) <= Date.now() || Date.parse(ticket.expires_at) <= Date.now()) {
+    return c.json({ error: '该分享或提取票据已过期', code: 'share_expired' }, 403);
+  }
+
+  const fileRow = await costEnv.DB.prepare('SELECT * FROM vault_files WHERE id=?')
+    .bind(ticket.file_id)
+    .first<VaultFileRow>();
+  if (!fileRow) {
+    return c.json({ error: '文件不存在' }, 404);
+  }
+
+  return streamVaultFileResponse(c, costEnv, fileRow, 'no-store');
 });
 
-vaultRoutes.get('/files/:id/download', async (c) => {
+vaultRoutes.on(['GET', 'HEAD'], '/files/:id/download', async (c) => {
   requireCloudAdmin(c.get('cloudCtx'));
 
   const fileId = c.req.param('id').trim();
@@ -749,80 +830,13 @@ vaultRoutes.get('/files/:id/download', async (c) => {
     'SELECT id, name, mime, size, sha256, r2_key, chunk_count, part_sizes_json FROM vault_files WHERE id = ?',
   )
     .bind(fileId)
-    .first<{
-      id: string;
-      name: string;
-      mime: string;
-      size: number;
-      sha256: string;
-      r2_key: string;
-      chunk_count: number;
-      part_sizes_json: string | null;
-    }>();
+    .first<VaultFileRow>();
 
   if (!fileRow) {
     return c.json({ error: '密匣文件不存在' }, 404);
   }
 
-  const totalSize = Math.max(0, Number(fileRow.size) || 0);
-  const baseMime = (fileRow.mime || '').split(';')[0]!.trim().toLowerCase();
-  const wantInline = c.req.query('inline') === '1' && SAFE_INLINE_MIMES.has(baseMime);
-  const headers = new Headers();
-  headers.set('Content-Type', resolveVaultResponseContentType(fileRow.mime, wantInline));
-  headers.set(
-    'Content-Disposition',
-    buildVaultContentDisposition(wantInline ? 'inline' : 'attachment', fileRow.name),
-  );
-  headers.set('Cache-Control', 'private, no-store');
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Referrer-Policy', 'no-referrer');
-  headers.set(
-    'Content-Security-Policy',
-    wantInline ? "sandbox; default-src 'none'" : "sandbox allow-downloads; default-src 'none'",
-  );
-
-  const chunkCount = Math.max(1, Number(fileRow.chunk_count) || 1);
-  if (chunkCount === 1) {
-    const obj = await costEnv.MEDIA.get(fileRow.r2_key);
-    if (!obj) return c.json({ error: '文件内容缺失' }, 404);
-    headers.set('Content-Length', String(obj.size));
-    return new Response(obj.body, { status: 200, headers });
-  }
-
-  const partKeys = Array.from({ length: chunkCount }, (_, i) => `vault/${fileRow.id}/part-${i}`);
-  let idx = 0;
-  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        while (true) {
-          if (reader) {
-            const { done, value } = await reader.read();
-            if (!done && value) {
-              controller.enqueue(value);
-              return;
-            }
-            reader.releaseLock();
-            reader = null;
-          }
-          if (idx >= partKeys.length) {
-            controller.close();
-            return;
-          }
-          const obj = await costEnv.MEDIA.get(partKeys[idx++]!);
-          if (!obj) throw new Error('Missing vault part');
-          reader = obj.body.getReader();
-        }
-      } catch (err) {
-        controller.error(err);
-      }
-    },
-    async cancel() {
-      if (reader) await reader.cancel().catch(() => {});
-    },
-  });
-  headers.set('Content-Length', String(totalSize));
-  return new Response(stream, { status: 200, headers });
+  return streamVaultFileResponse(c, costEnv, fileRow, 'private, no-store');
 });
 
 vaultRoutes.post('/uploads/init', async (c) => {
@@ -1002,7 +1016,8 @@ vaultRoutes.put('/uploads/:uploadId/chunk', async (c) => {
 });
 
 vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
-  requireCloudAdmin(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
   const costEnv = c.get('costEnv');
   const uploadId = id(c.req.param('uploadId'));
 
@@ -1016,49 +1031,8 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
     throw new ApiError('上传会话已结束或已取消', 409);
   }
 
-  const totalChunks = Number(upload.total_chunks);
-  const chunkRowsRes = await costEnv.DB.prepare(
-    'SELECT upload_id, chunk_index, byte_size, sha256, created_at FROM vault_upload_chunks WHERE upload_id=? ORDER BY chunk_index ASC',
-  )
-    .bind(uploadId)
-    .all<VaultUploadChunkRow>();
-
-  const chunkMap = new Map<number, VaultUploadChunkRow>();
-  for (const row of chunkRowsRes.results) {
-    chunkMap.set(Number(row.chunk_index), row);
-  }
-
-  const partSizes: number[] = [];
-  let measuredTotalBytes = 0;
-  for (let i = 0; i < totalChunks; i += 1) {
-    const receipt = chunkMap.get(i);
-    if (!receipt) {
-      throw new ApiError(`缺少第 ${i + 1} 个分片，请重试上传缺失分片`, 400);
-    }
-    const byteSize = Number(receipt.byte_size);
-    if (!Number.isInteger(byteSize) || byteSize <= 0) {
-      throw new ApiError(`第 ${i + 1} 个分片大小无效`, 400);
-    }
-    partSizes.push(byteSize);
-    measuredTotalBytes += byteSize;
-  }
-
-  // B06: Server-measured total bytes MUST match declared upload.size
-  const declaredSize = Number(upload.size);
-  if (measuredTotalBytes !== declaredSize) {
-    throw new ApiError(
-      `实际上传总字节数 (${measuredTotalBytes}) 与声明文件大小 (${declaredSize}) 不一致`,
-      400,
-    );
-  }
-
-  // B06: For single-chunk uploads, server-measured chunk SHA-256 IS the full-file SHA-256
-  const singleChunkSha = totalChunks === 1 ? chunkMap.get(0)?.sha256 || '' : '';
-  if (totalChunks === 1 && singleChunkSha && singleChunkSha !== upload.sha256) {
-    throw new ApiError('文件 SHA-256 校验值与上传内容不匹配', 400);
-  }
-
-  // R01: Atomically claim exclusive transition uploading -> completing (defeats concurrent abort/complete)
+  // Atomically claim exclusive transition uploading -> completing BEFORE reading vault_upload_chunks
+  // so concurrent chunk uploads or aborts cannot mutate receipts during verification (eliminates TOCTOU).
   const now = new Date().toISOString();
   const claimRes = await costEnv.DB.prepare(
     "UPDATE vault_uploads SET state='completing', updated_at=? WHERE id=? AND state='uploading'",
@@ -1069,20 +1043,63 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
     throw new ApiError('上传会话已完成或已取消', 409);
   }
 
-  const r2Key = `vault/${upload.file_id}/part-0`;
-  const fileRecord: VaultFileRecord = {
-    id: upload.file_id,
-    name: upload.name,
-    mime: upload.mime,
-    size: measuredTotalBytes,
-    sha256: upload.sha256,
-    r2Key,
-    chunkCount: totalChunks,
-    visibility: 'private',
-    createdAt: now,
-  };
-
+  const totalChunks = Number(upload.total_chunks);
+  let fileRecord: VaultFileRecord;
   try {
+    const chunkRowsRes = await costEnv.DB.prepare(
+      'SELECT upload_id, chunk_index, byte_size, sha256, created_at FROM vault_upload_chunks WHERE upload_id=? ORDER BY chunk_index ASC',
+    )
+      .bind(uploadId)
+      .all<VaultUploadChunkRow>();
+
+    const chunkMap = new Map<number, VaultUploadChunkRow>();
+    for (const row of chunkRowsRes.results) {
+      chunkMap.set(Number(row.chunk_index), row);
+    }
+
+    const partSizes: number[] = [];
+    let measuredTotalBytes = 0;
+    for (let i = 0; i < totalChunks; i += 1) {
+      const receipt = chunkMap.get(i);
+      if (!receipt) {
+        throw new ApiError(`缺少第 ${i + 1} 个分片，请重试上传缺失分片`, 400);
+      }
+      const byteSize = Number(receipt.byte_size);
+      if (!Number.isInteger(byteSize) || byteSize <= 0) {
+        throw new ApiError(`第 ${i + 1} 个分片大小无效`, 400);
+      }
+      partSizes.push(byteSize);
+      measuredTotalBytes += byteSize;
+    }
+
+    // B06: Server-measured total bytes MUST match declared upload.size
+    const declaredSize = Number(upload.size);
+    if (measuredTotalBytes !== declaredSize) {
+      throw new ApiError(
+        `实际上传总字节数 (${measuredTotalBytes}) 与声明文件大小 (${declaredSize}) 不一致`,
+        400,
+      );
+    }
+
+    // B06: For single-chunk uploads, server-measured chunk SHA-256 IS the full-file SHA-256
+    const singleChunkSha = totalChunks === 1 ? chunkMap.get(0)?.sha256 || '' : '';
+    if (totalChunks === 1 && singleChunkSha && singleChunkSha !== upload.sha256) {
+      throw new ApiError('文件 SHA-256 校验值与上传内容不匹配', 400);
+    }
+
+    const r2Key = `vault/${upload.file_id}/part-0`;
+    fileRecord = {
+      id: upload.file_id,
+      name: upload.name,
+      mime: upload.mime,
+      size: measuredTotalBytes,
+      sha256: upload.sha256,
+      r2Key,
+      chunkCount: totalChunks,
+      visibility: 'private',
+      createdAt: now,
+    };
+
     await costEnv.DB.batch([
       costEnv.DB.prepare(
         `INSERT INTO vault_files (id, name, mime, size, sha256, r2_key, chunk_count, visibility, created_at, part_sizes_json)
@@ -1117,6 +1134,19 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
     throw err;
   }
 
+  await writeAppLog(costEnv, {
+    level: 'info',
+    source: 'server',
+    category: 'vault',
+    message: `密匣文件上传完成：${fileRecord.name}`,
+    path: `/api/vault/uploads/${uploadId}/complete`,
+    method: 'POST',
+    status: 200,
+    address: ctx.address,
+    visitorId: ctx.visitorId,
+    meta: { fileId: fileRecord.id, size: fileRecord.size, chunks: totalChunks },
+  });
+
   return c.json(
     {
       file: fileRecord,
@@ -1129,7 +1159,8 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
 });
 
 vaultRoutes.delete('/uploads/:uploadId', async (c) => {
-  requireCloudAdmin(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
   const costEnv = c.get('costEnv');
   const uploadId = id(c.req.param('uploadId'));
 
@@ -1155,7 +1186,30 @@ vaultRoutes.delete('/uploads/:uploadId', async (c) => {
     );
     if (received.length > 0) {
       const keys = received.map((idx) => `vault/${upload.file_id}/part-${idx}`);
-      await costEnv.MEDIA.delete(keys).catch(() => {});
+      for (let i = 0; i < keys.length; i += R2_DELETE_BATCH_SIZE) {
+        const batch = keys.slice(i, i + R2_DELETE_BATCH_SIZE);
+        try {
+          await costEnv.MEDIA.delete(batch);
+        } catch (err) {
+          await writeAppLog(costEnv, {
+            level: 'warn',
+            source: 'server',
+            category: 'vault',
+            message: `中止密匣上传时清理 R2 分片失败（批次 ${Math.floor(i / R2_DELETE_BATCH_SIZE) + 1}）`,
+            path: `/api/vault/uploads/${uploadId}`,
+            method: 'DELETE',
+            status: 200,
+            address: ctx.address,
+            visitorId: ctx.visitorId,
+            meta: {
+              uploadId,
+              fileId: upload.file_id,
+              batchSize: batch.length,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
+      }
     }
     await costEnv.DB.prepare('DELETE FROM vault_upload_chunks WHERE upload_id=?')
       .bind(uploadId)
@@ -1211,9 +1265,10 @@ vaultRoutes.get('/shares', async (c) => {
 });
 
 vaultRoutes.post('/shares', async (c) => {
-  requireCloudAdmin(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
   const costEnv = c.get('costEnv');
-  const body = object(await c.req.json().catch(() => null));
+  const body = object(await readBoundedJson(c.req.raw, 8192));
 
   const fileId = id(body.fileId);
   const fileRow = await costEnv.DB.prepare('SELECT * FROM vault_files WHERE id=?')
@@ -1333,11 +1388,25 @@ vaultRoutes.post('/shares', async (c) => {
     revokedAt: null,
   };
 
+  await writeAppLog(costEnv, {
+    level: 'info',
+    source: 'server',
+    category: 'vault',
+    message: `创建密匣分享：${fileRow.name}`,
+    path: '/api/vault/shares',
+    method: 'POST',
+    status: 201,
+    address: ctx.address,
+    visitorId: ctx.visitorId,
+    meta: { shareId, fileId, maxDownloads, expiresAt },
+  });
+
   return c.json({ share: summary, passcode: issuedPasscode }, 201);
 });
 
 vaultRoutes.post('/shares/:id/revoke', async (c) => {
-  requireCloudAdmin(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
   const costEnv = c.get('costEnv');
   const shareId = id(c.req.param('id'));
 
@@ -1354,6 +1423,19 @@ vaultRoutes.post('/shares/:id/revoke', async (c) => {
   )
     .bind(revokedAt, shareId)
     .run();
+
+  await writeAppLog(costEnv, {
+    level: 'info',
+    source: 'server',
+    category: 'vault',
+    message: `撤销密匣分享：${shareId}`,
+    path: `/api/vault/shares/${shareId}/revoke`,
+    method: 'POST',
+    status: 200,
+    address: ctx.address,
+    visitorId: ctx.visitorId,
+    meta: { shareId, fileId: share.file_id, revokedAt },
+  });
 
   return c.json({ ok: true, id: shareId, revokedAt });
 });

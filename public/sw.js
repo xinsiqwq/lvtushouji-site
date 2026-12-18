@@ -4,6 +4,8 @@ const PREFIX = 'lvtushouji-shell-';
 const CACHE_NAME = PREFIX + '__BUILD_HASH__';
 const SHELL = '/';
 const PAGES = new Set(['/', '/index.html', '/toolkit', '/explore/uranus', '/projects', '/arcade']);
+const NAV_FETCH_TIMEOUT_MS = 6000;
+const GATEWAY_ERROR_STATUSES = new Set([502, 503, 504]);
 
 // Only names from the public build. Never use a supplied URL, cookies, or a route
 // containing a share token to populate the navigation fallback.
@@ -23,15 +25,61 @@ function cacheable(response, type) {
     !/(?:cookie|authorization|\*)/i.test(response.headers.get('vary') || '');
 }
 
+async function matchCachedAsset(path) {
+  const current = await caches.open(CACHE_NAME);
+  const direct = await current.match(path);
+  if (direct) return direct;
+  // Also check retained previous-generation shell cache so already-open tabs switching
+  // to lazy routes mid-deployment don't blank out immediately after activation.
+  const keys = (await caches.keys()).filter((k) => k.startsWith(PREFIX) && k !== CACHE_NAME);
+  for (const key of keys) {
+    const prevCache = await caches.open(key);
+    const hit = await prevCache.match(path);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 async function asset(path, type) {
-  const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(path);
+  const cached = await matchCachedAsset(path);
   if (cached) return cached;
   const response = await fetch(path, { credentials: 'omit', redirect: 'error' });
   if (cacheable(response, type)) {
+    const cache = await caches.open(CACHE_NAME);
     try { await cache.put(path, response.clone()); } catch (err) { console.warn('静态缓存空间不足', err); }
   }
   return response;
+}
+
+async function fetchWithTimeout(request, timeoutMs) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(request);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(request, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function navigateWithOfflineFallback(request) {
+  const fallback = async () => {
+    const cache = await caches.open(CACHE_NAME);
+    const hit = await cache.match(SHELL);
+    return hit || Response.error();
+  };
+  try {
+    const res = await fetchWithTimeout(request, NAV_FETCH_TIMEOUT_MS);
+    if (GATEWAY_ERROR_STATUSES.has(res.status)) {
+      const cachedShell = await (await caches.open(CACHE_NAME)).match(SHELL);
+      if (cachedShell) return cachedShell;
+    }
+    return res;
+  } catch {
+    return fallback();
+  }
 }
 
 async function installShell() {
@@ -55,7 +103,11 @@ self.addEventListener('install', (event) => event.waitUntil(installShell()));
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter((k) => k.startsWith(PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k)));
+    // Retain at most 1 previous-generation shell cache so live tabs from the previous deploy
+    // can finish loading their hashed lazy chunks without immediate blank-screen errors.
+    const oldKeys = keys.filter((k) => k.startsWith(PREFIX) && k !== CACHE_NAME);
+    const toDelete = oldKeys.length > 1 ? oldKeys.slice(0, oldKeys.length - 1) : [];
+    await Promise.all(toDelete.map((k) => caches.delete(k)));
     await self.clients.claim();
   })());
 });
@@ -76,8 +128,7 @@ self.addEventListener('fetch', (event) => {
       url.pathname.startsWith('/__setup')) return;
   const path = url.pathname;
   if (req.mode === 'navigate' && PAGES.has(path)) {
-    event.respondWith(fetch(req).catch(async () => (await caches.open(CACHE_NAME)).match(SHELL)
-      .then((res) => res || Response.error())));
+    event.respondWith(navigateWithOfflineFallback(req));
     return;
   }
   const type = assetType(path);

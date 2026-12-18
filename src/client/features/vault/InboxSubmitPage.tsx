@@ -19,15 +19,27 @@ function SubmissionForm({ token }: InboxSubmitPageProps) {
   const [busy, setBusy] = useState(false);
   const upload = useRef<AbortController | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
     const controller = new AbortController();
     apiJson<{ invite: Invite }>(endpoint, { signal: controller.signal, cache: 'no-store' })
       .then(({ invite }) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
         if (!invite) throw new Error('邀请不存在或已过期');
         setInvite(invite);
       })
-      .catch((err) => { if (!controller.signal.aborted) setError(err.message); });
-    return () => { controller.abort(); upload.current?.abort(); };
+      .catch((err) => {
+        if (!controller.signal.aborted && mountedRef.current) {
+          setError(err instanceof Error ? err.message : '无法打开邀请');
+        }
+      });
+    return () => {
+      mountedRef.current = false;
+      controller.abort();
+      upload.current?.abort();
+      upload.current = null;
+    };
   }, [endpoint]);
 
   const total = files.reduce((sum, file) => sum + file.size, 0);
@@ -43,23 +55,30 @@ function SubmissionForm({ token }: InboxSubmitPageProps) {
     upload.current = controller;
     try {
       for (const file of files) {
+        if (controller.signal.aborted || !mountedRef.current) return;
         const data = new FormData();
         data.set('file', file);
         data.set('submitterLabel', label);
         const { submission, remainingFiles, remainingBytes } = await apiJson<Remaining & { submission: InboxSubmissionRecord }>(
           endpoint + '/upload', { method: 'POST', body: data, signal: controller.signal },
         );
+        if (controller.signal.aborted || !mountedRef.current) return;
         if (!submission?.id) throw new Error('未收到投稿回执，请联系收件人确认');
         setSubmitted((list) => [...list, file.name]);
-        setInvite({ ...invite, remainingFiles, remainingBytes });
+        setInvite((prev) => (prev ? { ...prev, remainingFiles, remainingBytes } : prev));
         setFiles((list) => list.slice(1));
       }
     } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current) return;
       setError(err instanceof Error ? err.message : '提交失败');
     } finally {
-      if (input.current) input.current.value = '';
-      setBusy(false);
-      upload.current = null;
+      if (upload.current === controller) {
+        upload.current = null;
+      }
+      if (mountedRef.current) {
+        if (input.current) input.current.value = '';
+        setBusy(false);
+      }
     }
   }
 

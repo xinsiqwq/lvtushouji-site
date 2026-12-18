@@ -22,6 +22,8 @@ import type {
   ArenaAdminSnapshotResponse,
   ArenaBotDifficulty,
   ArenaCreateRoomResponse,
+  ArenaFriendActiveRoom,
+  ArenaFriendsActiveResponse,
   ArenaGameMode,
   ArenaIceConfigResponse,
   ArenaIceServer,
@@ -30,6 +32,8 @@ import type {
   ArenaMatchRecord,
   ArenaMatchesResponse,
   ArenaPhase,
+  ArenaPingResponse,
+  ArenaQuickJoinResponse,
   ArenaRegionHint,
   ArenaRoomsListResponse,
   ArenaTeam,
@@ -41,10 +45,14 @@ import type {
 import { id, object } from '../../shared/validators';
 import {
   deleteArenaLobbyRow,
+  hashRoomPassword,
   insertArenaMatchAndPrune,
   type ArenaLobbySummaryV65,
 } from '../arena/ArenaRoomDO';
+import { writeAppLog } from '../lib/app-logger';
 import { areUsersFriends, emitUserNotification } from '../lib/authz';
+import { TRUSTED_MIRROR_ORIGIN_SET } from '../lib/download-accel';
+import { resolveWebRtcIceServers } from '../lib/turn-ice';
 import {
   countRateLimit,
   digestHex,
@@ -76,9 +84,72 @@ type ArenaLobbyRow = {
   is_ranked_standard?: number;
   preset_id?: string;
   coop_mode?: number;
+  has_password?: number;
+  locked?: number;
+  region?: string;
+  host_user_id?: string;
+  extra_json?: string;
   created_at: string;
   updated_at: string;
 };
+
+type ArenaLobbyExtraParsed = {
+  activeUserIds: string[];
+  ctSize?: number;
+  tSize?: number;
+  allVsAi?: boolean;
+  startMoney?: number;
+  halftimeSwap?: boolean;
+  tacticalTimeout?: boolean;
+};
+
+function parseLobbyExtraJson(raw: unknown): ArenaLobbyExtraParsed {
+  if (typeof raw !== 'string' || !raw) {
+    return { activeUserIds: [] };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { activeUserIds: [] };
+    }
+    const activeUserIds: string[] = [];
+    if (Array.isArray(parsed.activeUserIds)) {
+      for (const uid of parsed.activeUserIds) {
+        if (typeof uid === 'string' && uid.trim().length > 0 && !activeUserIds.includes(uid.trim())) {
+          activeUserIds.push(uid.trim());
+          if (activeUserIds.length >= MAX_ROOM_HUMANS) break;
+        }
+      }
+    }
+    const out: ArenaLobbyExtraParsed = { activeUserIds };
+    if (typeof parsed.ctSize === 'number' && Number.isInteger(parsed.ctSize) && parsed.ctSize >= 1 && parsed.ctSize <= 5) {
+      out.ctSize = parsed.ctSize;
+    }
+    if (typeof parsed.tSize === 'number' && Number.isInteger(parsed.tSize) && parsed.tSize >= 1 && parsed.tSize <= 5) {
+      out.tSize = parsed.tSize;
+    }
+    if (typeof parsed.allVsAi === 'boolean') {
+      out.allVsAi = parsed.allVsAi;
+    }
+    if (
+      typeof parsed.startMoney === 'number' &&
+      Number.isInteger(parsed.startMoney) &&
+      parsed.startMoney >= 0 &&
+      parsed.startMoney <= 16_000
+    ) {
+      out.startMoney = parsed.startMoney;
+    }
+    if (typeof parsed.halftimeSwap === 'boolean') {
+      out.halftimeSwap = parsed.halftimeSwap;
+    }
+    if (typeof parsed.tacticalTimeout === 'boolean') {
+      out.tacticalTimeout = parsed.tacticalTimeout;
+    }
+    return out;
+  } catch {
+    return { activeUserIds: [] };
+  }
+}
 
 type ArenaRoomPresetRow = {
   id: string;
@@ -115,6 +186,7 @@ type ArenaMatchRow = {
 const STALE_LOBBY_MS = 35 * 60 * 1000;
 const STALE_EMPTY_LOBBY_MS = 5 * 60 * 1000;
 const MAX_ROOM_HUMANS = 10;
+const MAX_ROUNDS_TO_WIN = 16;
 const VALID_REGION_HINTS = new Set<ArenaRegionHint>([
   'apac',
   'apac-ne',
@@ -144,7 +216,7 @@ const WS_UPGRADE_WINDOW_MS = 60_000;
 const WS_UPGRADE_MAX_PER_IP = 60;
 const WS_UPGRADE_MAX_TRACKED_IPS = 2048;
 
-const turnIceCache = new Map<string, { expiresAt: number; servers: ArenaIceServer[] }>();
+const turnIceCache = new Map<string, { createdAt: number; expiresAt: number; servers: ArenaIceServer[] }>();
 let lastLobbySweepAt = 0;
 const roomsListCache = new WeakMap<
   D1Database,
@@ -263,6 +335,11 @@ function mapLobbyRow(row: ArenaLobbyRow): ArenaLobbySummaryV65 {
     row.phase === 'match_over'
       ? row.phase
       : 'lobby';
+  const region: ArenaRegionHint =
+    typeof row.region === 'string' && VALID_REGION_HINTS.has(row.region as ArenaRegionHint)
+      ? (row.region as ArenaRegionHint)
+      : 'apac';
+  const extra = parseLobbyExtraJson(row.extra_json);
 
   return {
     code: row.code,
@@ -289,6 +366,15 @@ function mapLobbyRow(row: ArenaLobbyRow): ArenaLobbySummaryV65 {
         : Number(row.is_ranked_standard) === 1,
     presetId: typeof row.preset_id === 'string' ? row.preset_id : '',
     coopMode: Number(row.coop_mode) === 1,
+    hasPassword: Number(row.has_password) === 1,
+    locked: Number(row.locked) === 1,
+    region,
+    ...(extra.ctSize !== undefined ? { ctSize: extra.ctSize } : {}),
+    ...(extra.tSize !== undefined ? { tSize: extra.tSize } : {}),
+    ...(extra.allVsAi !== undefined ? { allVsAi: extra.allVsAi } : {}),
+    ...(extra.startMoney !== undefined ? { startMoney: extra.startMoney } : {}),
+    ...(extra.halftimeSwap !== undefined ? { halftimeSwap: extra.halftimeSwap } : {}),
+    ...(extra.tacticalTimeout !== undefined ? { tacticalTimeout: extra.tacticalTimeout } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -326,7 +412,7 @@ function parsePresetConfig(raw: unknown): ArenaRoomPresetConfig {
   const maxHumans = parseIntInRange(cfg.maxHumans, '人数上限', 2, MAX_ROOM_HUMANS, 6);
   const botCount = parseIntInRange(cfg.botCount, 'AI 数量', 0, 10, 4);
   const botDifficulty = parseDifficulty(cfg.botDifficulty, 'veteran');
-  const roundsToWin = parseIntInRange(cfg.roundsToWin, '获胜回合数', 1, 9, 5);
+  const roundsToWin = parseIntInRange(cfg.roundsToWin, '获胜回合数', 1, MAX_ROUNDS_TO_WIN, 5);
   const targetKills = parseIntInRange(cfg.targetKills, '目标击杀数', 1, 50, 25);
   let coopMode = false;
   if (cfg.coopMode !== undefined) {
@@ -433,19 +519,127 @@ async function sweepStaleLobbies(db: D1Database): Promise<void> {
     .run();
 }
 
+arenaRoutes.get('/api/arena/ping', (c) => {
+  const cfInfo = (c.req.raw as Request & { cf?: { colo?: string } }).cf;
+  const colo = typeof cfInfo?.colo === 'string' && cfInfo.colo ? cfInfo.colo : 'LOCAL';
+  c.header('Cache-Control', 'no-store');
+  const response: ArenaPingResponse = {
+    ok: true,
+    ts: Date.now(),
+    colo,
+  };
+  return c.json(response);
+});
+
+arenaRoutes.get('/api/arena/friends-active', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+
+  c.header('Cache-Control', 'no-store');
+
+  const friendRows = await costEnv.DB.prepare(
+    `SELECT u.id AS user_id, u.username, u.display_name, u.avatar_preset
+     FROM user_relationships r
+     JOIN users u ON u.id = CASE WHEN r.user_a = ? THEN r.user_b ELSE r.user_a END
+     WHERE (r.user_a = ? OR r.user_b = ?)
+       AND r.status = 'accepted'
+       AND u.status = 'active'
+     LIMIT 100`,
+  )
+    .bind(user.id, user.id, user.id)
+    .all<{
+      user_id: string;
+      username: string;
+      display_name: string;
+      avatar_preset: string;
+    }>();
+
+  if (friendRows.results.length === 0) {
+    const emptyRes: ArenaFriendsActiveResponse = { friends: [] };
+    return c.json(emptyRes);
+  }
+
+  const friendMap = new Map(friendRows.results.map((f) => [f.user_id, f]));
+  const now = Date.now();
+  const staleCutoff = new Date(now - STALE_LOBBY_MS).toISOString();
+
+  const lobbyRows = await costEnv.DB.prepare(
+    `SELECT * FROM arena_lobbies
+     WHERE updated_at > ?
+       AND human_count > 0
+     ORDER BY human_count DESC, updated_at DESC
+     LIMIT 80`,
+  )
+    .bind(staleCutoff)
+    .all<ArenaLobbyRow>();
+
+  const seen = new Set<string>();
+  const friends: ArenaFriendActiveRoom[] = [];
+  for (const row of lobbyRows.results) {
+    const room = mapLobbyRow(row);
+    const extra = parseLobbyExtraJson(row.extra_json);
+    const matchedIds: string[] = [];
+    const hostUid = typeof row.host_user_id === 'string' ? row.host_user_id.trim() : '';
+    if (hostUid && friendMap.has(hostUid)) {
+      matchedIds.push(hostUid);
+    }
+    for (const activeUid of extra.activeUserIds) {
+      if (friendMap.has(activeUid) && !matchedIds.includes(activeUid)) {
+        matchedIds.push(activeUid);
+      }
+    }
+    for (const friendUid of matchedIds) {
+      const dedupeKey = `${friendUid}:${room.code}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      const friend = friendMap.get(friendUid)!;
+      friends.push({
+        userId: friend.user_id,
+        username: friend.username,
+        displayName: friend.display_name,
+        avatarPreset: friend.avatar_preset || 'orbit',
+        roomCode: room.code,
+        roomName: room.name,
+        hostName: room.hostName,
+        isHost: Boolean(hostUid && hostUid === friend.user_id),
+        mode: room.mode,
+        mapId: room.mapId,
+        phase: room.phase,
+        humanCount: room.humanCount,
+        maxHumans: room.maxHumans,
+        hasPassword: Boolean(room.hasPassword),
+        locked: Boolean(room.locked),
+        region: room.region || 'apac',
+        isPublic: room.isPublic,
+        updatedAt: room.updatedAt,
+      });
+    }
+  }
+
+  const response: ArenaFriendsActiveResponse = { friends };
+  return c.json(response);
+});
+
 arenaRoutes.get('/api/arena/ice', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
+  c.header('Cache-Control', 'no-store');
 
-  const limits = await Promise.all([
-    countRateLimit(costEnv, `arena:ice:visitor:${ctx.visitorId}`, 15 * 60_000, 30),
-    countRateLimit(costEnv, `arena:ice:ip:${ctx.address}`, 15 * 60_000, 60),
-  ]);
-  if (limits.some(Boolean)) {
+  const visitorLimited = await countRateLimit(
+    costEnv,
+    `arena:ice:visitor:${ctx.visitorId}`,
+    15 * 60_000,
+    30,
+  );
+  const ipLimited = ctx.isSharedMirrorEgress
+    ? false
+    : await countRateLimit(costEnv, `arena:ice:ip:${ctx.address}`, 15 * 60_000, 60);
+  if (visitorLimited || ipLimited) {
     throw new ApiError('ICE 节点查询过于频繁，请稍后再试', 429);
   }
 
-  const turnKeyId = costEnv.CF_TURN_KEY_ID?.trim();
+  const turnKeyId = (costEnv.CF_TURN_KEY_ID || costEnv.CF_TURN_TOKEN_ID || '').trim();
   const turnToken = costEnv.CF_TURN_API_TOKEN?.trim();
   const roomCode = normalizeRoomCode(c.req.query('room'));
   const suppliedTurnToken = (c.req.query('token') || '').trim();
@@ -477,10 +671,12 @@ arenaRoutes.get('/api/arena/ice', async (c) => {
     const cacheKey = `${roomCode}:${suppliedTurnToken}`;
     const cached = turnIceCache.get(cacheKey);
     if (cached && now < cached.expiresAt) {
+      const elapsedSec = Math.max(0, Math.floor((now - cached.createdAt) / 1000));
+      const remainingTtl = Math.max(60, ICE_TURN_TTL_SEC - elapsedSec);
       const response: ArenaIceConfigResponse = {
         iceServers: [...DEFAULT_STUN_SERVERS, ...cached.servers],
         turnEnabled: true,
-        ttlSeconds: ICE_TURN_TTL_SEC,
+        ttlSeconds: remainingTtl,
       };
       return c.json(response);
     }
@@ -489,49 +685,33 @@ arenaRoutes.get('/api/arena/ice', async (c) => {
     }
 
     try {
-      const res = await fetch(
-        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(turnKeyId)}/credentials/generate-ice-servers`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${turnToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ ttl: ICE_TURN_TTL_SEC }),
-          signal: AbortSignal.timeout(4_000),
-        },
-      );
-      if (res.ok) {
-        const json = (await res.json().catch(() => null)) as {
-          iceServers?: ArenaIceServer | ArenaIceServer[];
-        } | null;
-        const turnServers = Array.isArray(json?.iceServers)
-          ? json.iceServers
-          : json?.iceServers
-            ? [json.iceServers]
-            : [];
-        if (turnServers.length > 0) {
-          turnIceCache.set(cacheKey, {
-            expiresAt: now + ICE_CACHE_TTL_MS,
-            servers: turnServers,
-          });
-          if (turnIceCache.size > MAX_TURN_ICE_CACHE_ENTRIES) {
-            for (const [k, entry] of turnIceCache) {
-              if (now >= entry.expiresAt) turnIceCache.delete(k);
-            }
-            while (turnIceCache.size > MAX_TURN_ICE_CACHE_ENTRIES) {
-              const oldest = turnIceCache.keys().next().value;
-              if (oldest === undefined) break;
-              turnIceCache.delete(oldest);
-            }
+      const resolved = await resolveWebRtcIceServers(costEnv, `arena:${cacheKey}`);
+      const turnServers = resolved.iceServers.filter((srv) => {
+        const urls = Array.isArray(srv.urls) ? srv.urls : [srv.urls];
+        return urls.some((u) => /^turns?:/i.test(u));
+      });
+      if (resolved.turnEnabled && turnServers.length > 0) {
+        turnIceCache.set(cacheKey, {
+          createdAt: now,
+          expiresAt: now + ICE_CACHE_TTL_MS,
+          servers: turnServers,
+        });
+        if (turnIceCache.size > MAX_TURN_ICE_CACHE_ENTRIES) {
+          for (const [k, entry] of turnIceCache) {
+            if (now >= entry.expiresAt) turnIceCache.delete(k);
           }
-          const response: ArenaIceConfigResponse = {
-            iceServers: [...DEFAULT_STUN_SERVERS, ...turnServers],
-            turnEnabled: true,
-            ttlSeconds: ICE_TURN_TTL_SEC,
-          };
-          return c.json(response);
+          while (turnIceCache.size > MAX_TURN_ICE_CACHE_ENTRIES) {
+            const oldest = turnIceCache.keys().next().value;
+            if (oldest === undefined) break;
+            turnIceCache.delete(oldest);
+          }
         }
+        const response: ArenaIceConfigResponse = {
+          iceServers: [...DEFAULT_STUN_SERVERS, ...turnServers],
+          turnEnabled: true,
+          ttlSeconds: ICE_TURN_TTL_SEC,
+        };
+        return c.json(response);
       }
     } catch {
       /* Fallback gracefully to STUN-only P2P + DO WebSocket relay */
@@ -589,6 +769,65 @@ arenaRoutes.get('/api/arena/rooms', async (c) => {
   return c.json(response);
 });
 
+arenaRoutes.get('/api/arena/rooms/quick-join', async (c) => {
+  const db = c.get('costEnv').DB;
+  c.header('Cache-Control', 'no-store');
+  const rawRegion = (c.req.query('region') || '').trim();
+  const preferredRegion = VALID_REGION_HINTS.has(rawRegion as ArenaRegionHint)
+    ? (rawRegion as ArenaRegionHint)
+    : null;
+
+  const now = Date.now();
+  const staleCutoff = new Date(now - STALE_LOBBY_MS).toISOString();
+  const emptyCutoff = new Date(now - STALE_EMPTY_LOBBY_MS).toISOString();
+
+  const selectRes = await db
+    .prepare(
+      `SELECT * FROM arena_lobbies
+       WHERE is_public = 1
+         AND updated_at > ?
+         AND NOT (human_count <= 0 AND updated_at <= ?)
+       ORDER BY human_count DESC, updated_at DESC
+       LIMIT 50`,
+    )
+    .bind(staleCutoff, emptyCutoff)
+    .all<ArenaLobbyRow>();
+
+  const candidates = selectRes.results
+    .map(mapLobbyRow)
+    .filter(
+      (room) =>
+        room.isPublic &&
+        !room.hasPassword &&
+        !room.locked &&
+        room.humanCount < room.maxHumans,
+    );
+
+  candidates.sort((a, b) => {
+    const aHasHumans = a.humanCount > 0 ? 1 : 0;
+    const bHasHumans = b.humanCount > 0 ? 1 : 0;
+    if (aHasHumans !== bHasHumans) return bHasHumans - aHasHumans;
+
+    const aLobby = a.phase === 'lobby' ? 1 : 0;
+    const bLobby = b.phase === 'lobby' ? 1 : 0;
+    if (aLobby !== bLobby) return bLobby - aLobby;
+
+    if (preferredRegion) {
+      const aReg = a.region === preferredRegion ? 1 : 0;
+      const bReg = b.region === preferredRegion ? 1 : 0;
+      if (aReg !== bReg) return bReg - aReg;
+    }
+
+    if (a.humanCount !== b.humanCount) return b.humanCount - a.humanCount;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+
+  const response: ArenaQuickJoinResponse = {
+    room: candidates[0] ?? null,
+  };
+  return c.json(response);
+});
+
 arenaRoutes.get('/api/arena/presets', async (c) => {
   const costEnv = c.get('costEnv');
   const user = requireCloudUser(c.get('cloudCtx'));
@@ -626,23 +865,28 @@ arenaRoutes.post('/api/arena/presets', async (c) => {
   const name = sanitizePresetName(body.name);
   const config = parsePresetConfig(body.config ?? body);
 
-  const countRow = await costEnv.DB.prepare(
-    'SELECT COUNT(*) AS cnt FROM arena_room_presets WHERE user_id = ?',
-  )
-    .bind(user.id)
-    .first<{ cnt: number }>();
-  if (Number(countRow?.cnt ?? 0) >= MAX_ROOM_PRESETS_PER_USER) {
-    throw new ApiError(`每个账号最多保存 ${MAX_ROOM_PRESETS_PER_USER} 个自定义房间预设`, 409);
-  }
-
   const presetId = `preset_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const nowIso = new Date().toISOString();
-  await costEnv.DB.prepare(
+  // P2-6: Atomic conditional insert enforces per-user preset cap under concurrent requests
+  const insertRes = await costEnv.DB.prepare(
     `INSERT INTO arena_room_presets (id, user_id, name, config_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+     SELECT ?, ?, ?, ?, ?, ?
+     WHERE (SELECT COUNT(*) FROM arena_room_presets WHERE user_id = ?) < ?`,
   )
-    .bind(presetId, user.id, name, JSON.stringify(config), nowIso, nowIso)
+    .bind(
+      presetId,
+      user.id,
+      name,
+      JSON.stringify(config),
+      nowIso,
+      nowIso,
+      user.id,
+      MAX_ROOM_PRESETS_PER_USER,
+    )
     .run();
+  if (Number(insertRes.meta.changes ?? 0) === 0) {
+    throw new ApiError(`每个账号最多保存 ${MAX_ROOM_PRESETS_PER_USER} 个自定义房间预设`, 409);
+  }
 
   const preset: ArenaRoomPresetRecord = {
     id: presetId,
@@ -677,10 +921,28 @@ arenaRoutes.get('/api/arena/rooms/:code/invite-status', async (c) => {
     throw new ApiError('无效的 6 位房间码', 400);
   }
   const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const visitorLimited = await countRateLimit(
+    costEnv,
+    `arena:invstat:visitor:${ctx.visitorId}`,
+    10 * 60_000,
+    40,
+  );
+  const ipLimited = ctx.isSharedMirrorEgress
+    ? false
+    : await countRateLimit(costEnv, `arena:invstat:ip:${ctx.address}`, 10 * 60_000, 80);
+  if (visitorLimited || ipLimited) {
+    throw new ApiError('查询房间状态过于频繁，请稍后再试', 429);
+  }
+
   try {
     const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
     const statusRes = await stub.fetch('https://arena.internal/status', { method: 'GET' });
     if (!statusRes.ok) {
+      if (statusRes.status === 404) {
+        await deleteArenaLobbyRow(costEnv.DB, code).catch(() => {});
+        invalidateRoomsCache(costEnv.DB);
+      }
       return c.json({
         valid: false,
         code,
@@ -690,9 +952,11 @@ arenaRoutes.get('/api/arena/rooms/:code/invite-status', async (c) => {
     }
     const payload = (await statusRes.json().catch(() => null)) as {
       room?: ArenaLobbySummaryV65 | null;
+      hostUserId?: string;
+      activeUserIds?: string[];
     } | null;
-    const room = payload?.room ?? null;
-    if (!room) {
+    const rawRoom = payload?.room ?? null;
+    if (!rawRoom) {
       return c.json({
         valid: false,
         code,
@@ -700,6 +964,15 @@ arenaRoutes.get('/api/arena/rooms/:code/invite-status', async (c) => {
         room: null,
       });
     }
+    // Redact private room title/host display name for unauthenticated callers while keeping join-status contract intact
+    const room: ArenaLobbySummaryV65 =
+      !rawRoom.isPublic && !ctx.user
+        ? {
+            ...rawRoom,
+            name: '私密好友房间',
+            hostName: '',
+          }
+        : rawRoom;
     const isFull = room.humanCount >= room.maxHumans;
     return c.json({
       valid: true,
@@ -762,14 +1035,30 @@ arenaRoutes.post('/api/arena/rooms/:code/invite', async (c) => {
   const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);
   const statusRes = await stub.fetch('https://arena.internal/status', { method: 'GET' });
   if (!statusRes.ok) {
+    if (statusRes.status === 404) {
+      await deleteArenaLobbyRow(costEnv.DB, code).catch(() => {});
+      invalidateRoomsCache(costEnv.DB);
+    }
     throw new ApiError('房间不存在或已关闭，无法发送邀请', 404);
   }
   const statusPayload = (await statusRes.json().catch(() => null)) as {
     room?: ArenaLobbySummaryV65 | null;
+    hostUserId?: string;
+    activeUserIds?: string[];
   } | null;
   const room = statusPayload?.room ?? null;
   if (!room) {
     throw new ApiError('房间不存在或已关闭，无法发送邀请', 404);
+  }
+  // P2-6: Only the room host or an active participant in the room may send invites for this room
+  const hostUserId = typeof statusPayload?.hostUserId === 'string' ? statusPayload.hostUserId : '';
+  const activeUserIds = Array.isArray(statusPayload?.activeUserIds)
+    ? statusPayload.activeUserIds
+    : [];
+  const isMemberOrHost =
+    (hostUserId !== '' && hostUserId === user.id) || activeUserIds.includes(user.id);
+  if (!isMemberOrHost) {
+    throw new ApiError('仅房主或房间内成员可发送该房间邀请', 403);
   }
 
   const customNote =
@@ -890,7 +1179,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     body.roundsToWin !== undefined ? body.roundsToWin : presetConfig?.roundsToWin,
     '获胜回合数',
     1,
-    9,
+    MAX_ROUNDS_TO_WIN,
     5,
   );
   const targetKills = parseIntInRange(
@@ -900,6 +1189,59 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     50,
     25,
   );
+
+  let rawPassword = '';
+  if (body.password !== undefined && body.password !== null && body.password !== '') {
+    if (typeof body.password !== 'string') {
+      throw new ApiError('房间密码必须为字符串', 400);
+    }
+    if (/[\u0000-\u001f\u007f]/.test(body.password) || body.password.length < 4 || body.password.length > 16) {
+      throw new ApiError('房间密码长度需为 4～16 位且不能包含控制字符', 400);
+    }
+    rawPassword = body.password;
+  }
+
+  let locked = false;
+  if (body.locked !== undefined) {
+    if (typeof body.locked !== 'boolean') {
+      throw new ApiError('房间锁定标识必须为布尔值', 400);
+    }
+    locked = body.locked;
+  }
+
+  const ctSize =
+    body.ctSize !== undefined && body.ctSize !== null
+      ? parseIntInRange(body.ctSize, 'CT 队人数上限', 1, 5)
+      : undefined;
+  const tSize =
+    body.tSize !== undefined && body.tSize !== null
+      ? parseIntInRange(body.tSize, 'T 队人数上限', 1, 5)
+      : undefined;
+  let allVsAi: boolean | undefined;
+  if (body.allVsAi !== undefined) {
+    if (typeof body.allVsAi !== 'boolean') {
+      throw new ApiError('全员合作打 AI 标识必须为布尔值', 400);
+    }
+    allVsAi = body.allVsAi;
+  }
+  const startMoney =
+    body.startMoney !== undefined && body.startMoney !== null
+      ? parseIntInRange(body.startMoney, '初始经济', 0, 16_000)
+      : undefined;
+  let halftimeSwap: boolean | undefined;
+  if (body.halftimeSwap !== undefined) {
+    if (typeof body.halftimeSwap !== 'boolean') {
+      throw new ApiError('半场换边标识必须为布尔值', 400);
+    }
+    halftimeSwap = body.halftimeSwap;
+  }
+  let tacticalTimeout: boolean | undefined;
+  if (body.tacticalTimeout !== undefined) {
+    if (typeof body.tacticalTimeout !== 'boolean') {
+      throw new ApiError('战术暂停标识必须为布尔值', 400);
+    }
+    tacticalTimeout = body.tacticalTimeout;
+  }
 
   await sweepStaleLobbies(costEnv.DB);
 
@@ -912,6 +1254,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     // through US/EU Cloudflare Free edge PoPs don't spawn DOs overseas.
     const doId = costEnv.ARENA_ROOM.idFromName(`room:${candidate}`);
     const stub = costEnv.ARENA_ROOM.get(doId, { locationHint: region });
+    const passwordHash = rawPassword ? await hashRoomPassword(candidate, rawPassword) : '';
     const initRes = await stub.fetch('https://arena.internal/init', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -934,6 +1277,15 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         isRankedStandard,
         presetId,
         coopMode,
+        region,
+        locked,
+        ...(passwordHash ? { passwordHash } : {}),
+        ...(ctSize !== undefined ? { ctSize } : {}),
+        ...(tSize !== undefined ? { tSize } : {}),
+        ...(allVsAi !== undefined ? { allVsAi } : {}),
+        ...(startMoney !== undefined ? { startMoney } : {}),
+        ...(halftimeSwap !== undefined ? { halftimeSwap } : {}),
+        ...(tacticalTimeout !== undefined ? { tacticalTimeout } : {}),
       }),
     });
 
@@ -955,6 +1307,28 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
   }
 
   invalidateRoomsCache(costEnv.DB);
+  await writeAppLog(costEnv, {
+    level: 'info',
+    source: 'server',
+    category: 'arena',
+    message: `创建联机房间 ${roomCode}（${mode} / ${mapId}）`,
+    path: '/api/arena/rooms',
+    method: 'POST',
+    status: 201,
+    address: ctx.address,
+    visitorId: ctx.visitorId,
+    meta: {
+      code: roomCode,
+      userId: user.id,
+      mode,
+      mapId,
+      isPublic,
+      coopMode,
+      region,
+      hasPassword: Boolean(rawPassword),
+      locked,
+    },
+  });
   const response: ArenaCreateRoomResponse = {
     code: roomCode,
     room: createdRoom,
@@ -964,19 +1338,47 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
 });
 
 arenaRoutes.get('/api/arena/ws', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
   const upgrade = (c.req.header('upgrade') || '').toLowerCase();
   if (upgrade !== 'websocket') {
+    await writeAppLog(costEnv, {
+      level: 'warn',
+      source: 'server',
+      category: 'arena',
+      message: 'WS 入口缺少 Upgrade: websocket 头',
+      path: '/api/arena/ws',
+      method: 'GET',
+      status: 426,
+      address: ctx.address,
+      visitorId: ctx.visitorId,
+    });
     return c.json({ error: '需要 WebSocket 升级连接' }, 426);
   }
 
   const originHeader = c.req.header('origin') || '';
-  let sameOrigin = false;
+  const reqOrigin = new URL(c.req.url).origin.toLowerCase();
+  let allowedOrigin = false;
   try {
-    sameOrigin = new URL(originHeader).origin === new URL(c.req.url).origin;
+    const parsedOrigin = new URL(originHeader).origin.toLowerCase();
+    // Allow both exact request origin AND trusted CloudFront CN mirror origins (e.g. cn.lvtushouji.dpdns.org)
+    allowedOrigin = parsedOrigin === reqOrigin || TRUSTED_MIRROR_ORIGIN_SET.has(parsedOrigin);
   } catch {
-    sameOrigin = false;
+    allowedOrigin = false;
   }
-  if (!sameOrigin) {
+  if (!allowedOrigin) {
+    await writeAppLog(costEnv, {
+      level: 'warn',
+      source: 'server',
+      category: 'arena',
+      message: 'WebSocket 请求来源校验失败',
+      path: '/api/arena/ws',
+      method: 'GET',
+      status: 403,
+      address: ctx.address,
+      visitorId: ctx.visitorId,
+      meta: { origin: originHeader.slice(0, 120), reqOrigin },
+    });
     return c.json({ error: 'WebSocket 请求来源校验失败' }, 403);
   }
 
@@ -985,10 +1387,21 @@ arenaRoutes.get('/api/arena/ws', async (c) => {
     return c.json({ error: '无效的 6 位房间码' }, 400);
   }
 
-  const costEnv = c.get('costEnv');
-  const ctx = c.get('cloudCtx');
   const user = requireCloudUser(ctx);
-  if (!checkWsUpgradeRateLimit(ctx.address)) {
+  // Key WS upgrade rate limit by authenticated user ID (avoids CloudFront shared egress IP collateral 429s)
+  if (!checkWsUpgradeRateLimit(`user:${user.id}`)) {
+    await writeAppLog(costEnv, {
+      level: 'warn',
+      source: 'server',
+      category: 'arena',
+      message: 'WebSocket 连接过于频繁被限流',
+      path: '/api/arena/ws',
+      method: 'GET',
+      status: 429,
+      address: ctx.address,
+      visitorId: ctx.visitorId,
+      meta: { room: code, userId: user.id },
+    });
     return c.json({ error: 'WebSocket 连接过于频繁，请稍后再试' }, 429);
   }
   const userState = await costEnv.DB.prepare(
@@ -1001,6 +1414,18 @@ arenaRoutes.get('/api/arena/ws', async (c) => {
     .bind(user.id)
     .first<{ status?: string; total_xp?: number | null }>();
   if (!userState || userState.status === 'banned') {
+    await writeAppLog(costEnv, {
+      level: 'warn',
+      source: 'server',
+      category: 'arena',
+      message: '已停用账号尝试连接联机房间被拦截',
+      path: '/api/arena/ws',
+      method: 'GET',
+      status: 403,
+      address: ctx.address,
+      visitorId: ctx.visitorId,
+      meta: { room: code, userId: user.id },
+    });
     return c.json({ error: '该账号已被停用，无法加入联机房间' }, 403);
   }
   const rankId = computeSandstormRank(Math.max(0, Number(userState.total_xp) || 0)).rank.id;
@@ -1012,19 +1437,63 @@ arenaRoutes.get('/api/arena/ws', async (c) => {
     if (val) forwardUrl.searchParams.set(key, val);
   }
 
-  const headers = new Headers(c.req.raw.headers);
+  // Forward only clean WebSocket handshake headers + trusted server-derived arena metadata
+  const headers = new Headers();
+  for (const h of [
+    'upgrade',
+    'connection',
+    'sec-websocket-key',
+    'sec-websocket-version',
+    'sec-websocket-protocol',
+    'sec-websocket-extensions',
+  ] as const) {
+    const val = c.req.header(h);
+    if (val) headers.set(h, val);
+  }
   headers.set('x-arena-visitor-id', ctx.visitorId);
   headers.set('x-arena-user-id', user.id);
   headers.set('x-arena-display-name', user.displayName);
   headers.set('x-arena-rank-id', rankId);
   headers.set('x-arena-avatar', user.avatarPreset);
+  headers.set('x-arena-client-ip', ctx.isSharedMirrorEgress ? `v:${ctx.visitorId}` : ctx.address);
 
-  return stub.fetch(
+  const doRes = await stub.fetch(
     new Request(forwardUrl.toString(), {
       method: 'GET',
       headers,
     }),
   );
+
+  if (doRes.status !== 101) {
+    if (doRes.status === 404) {
+      // Immediately prune stale ghost lobby row in D1 so dead rooms disappear from lobby lists
+      await deleteArenaLobbyRow(costEnv.DB, code).catch(() => {});
+      invalidateRoomsCache(costEnv.DB);
+    }
+    const errPreview = await doRes
+      .clone()
+      .json()
+      .catch(() => ({})) as { error?: string };
+    await writeAppLog(costEnv, {
+      level: 'warn',
+      source: 'server',
+      category: 'arena',
+      message: `联机房间 WS 升级被 DO 拒绝 (${doRes.status})：${errPreview.error || '未知原因'}`,
+      path: '/api/arena/ws',
+      method: 'GET',
+      status: doRes.status,
+      address: ctx.address,
+      visitorId: ctx.visitorId,
+      meta: {
+        room: code,
+        userId: user.id,
+        role: c.req.query('role') || 'player',
+        doStatus: doRes.status,
+      },
+    });
+  }
+
+  return doRes;
 });
 
 arenaRoutes.get('/api/arena/matches', async (c) => {
@@ -1128,7 +1597,8 @@ arenaRoutes.post('/api/arena/matches', async (c) => {
     const deaths = parseIntInRange(p.deaths, '阵亡数', 0, 200);
     const assists = parseIntInRange(p.assists, '助攻数', 0, 200);
     const headshots = parseIntInRange(p.headshots, '爆头数', 0, kills);
-    const damage = parseIntInRange(p.damage, '总伤害', 0, 100_000);
+    const maxPlausibleDamage = Math.min(100_000, Math.max(10_000, kills * 1_500 + assists * 500 + 10_000));
+    const damage = parseIntInRange(p.damage, '总伤害', 0, maxPlausibleDamage);
     const score = parseIntInRange(p.score, '个人积分', 0, 2_000);
     const playerId =
       typeof p.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(p.id) ? p.id : `p_${idx + 1}`;

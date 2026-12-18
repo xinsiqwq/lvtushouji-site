@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
 import type {
   ArcadeAdminScoresResponse,
@@ -10,6 +10,7 @@ import type {
   ArcadeUserBestsResponse,
 } from '../../shared/types';
 import { id, object } from '../../shared/validators';
+import { writeAppLog } from '../lib/app-logger';
 import {
   countRateLimit,
   readBoundedJson,
@@ -19,6 +20,19 @@ import {
 import type { AppBindings, AppVariables } from '../types';
 
 export const arcadeRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
 
 type ArcadeScoreRow = {
   id: string;
@@ -392,7 +406,34 @@ arcadeRoutes.get('/api/arcade/bests', async (c) => {
 
 arcadeRoutes.post('/api/arcade/bests/merge', async (c) => {
   const costEnv = c.get('costEnv');
-  const user = requireCloudUser(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
+
+  // P3-8: Enforce user-level and IP-level rate limits on arcade bests merge
+  const limits = await Promise.all([
+    countRateLimit(costEnv, `arcade:bests:merge:u:${user.id}`, 15 * 60_000, 30),
+    countRateLimit(costEnv, `arcade:bests:merge:ip:${ctx.address}`, 15 * 60_000, 60),
+  ]);
+  if (limits.some(Boolean)) {
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'warn',
+        source: 'server',
+        category: 'arcade',
+        message: 'Arcade bests merge rate limit triggered',
+        path: c.req.path,
+        method: c.req.method,
+        status: 429,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { userId: user.id },
+      },
+      getWaitUntilSafe(c),
+    );
+    throw new ApiError('街机最佳纪录同步过于频繁，请稍后再试', 429);
+  }
+
   const body = await readBoundedJson(c.req.raw, 8192);
   const rawBests = object(body.bests);
 

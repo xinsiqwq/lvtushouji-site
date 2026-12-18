@@ -670,6 +670,7 @@ const Gunsmith = (() => {
     tex.encoding = THREE.sRGBEncoding;
     tex.minFilter = THREE.LinearFilter;
     tex.magFilter = THREE.LinearFilter;
+    tex.userData = Object.assign(tex.userData || {}, { owned: true });
     const scrMat = new THREE.MeshStandardMaterial({
       map: tex,
       emissive: 0xff8020,
@@ -678,6 +679,7 @@ const Gunsmith = (() => {
       roughness: 0.16,
       metalness: 0.1,
     });
+    scrMat.userData = Object.assign(scrMat.userData || {}, { owned: true });
     const scr = new THREE.Mesh(new THREE.PlaneGeometry(0.033, 0.014), scrMat);
     scr.position.set(-0.0060, 0, 0);
     scr.rotation.y = -Math.PI * 0.5;

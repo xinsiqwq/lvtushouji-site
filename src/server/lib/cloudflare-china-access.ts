@@ -648,6 +648,7 @@ export async function queryAccessLogs(
     limit: number;
     offset: number;
     refreshGeo?: boolean;
+    thirdPartyEnabled?: boolean;
   },
 ): Promise<CloudflareAccessLogsResponse> {
   const nowMs = Date.now();
@@ -682,10 +683,11 @@ export async function queryAccessLogs(
     if (ev.address) candidateIps.push(ev.address);
   }
 
-  // Enrich visitor IPs via D1 7-day cache + dual-source precision geo (fixes CN egress misattribution).
+  // Enrich visitor IPs via D1 7-day cache + bounded live precision geo (20-min negative cache, <=3 live lookups by default).
   const preciseGeoMap = await enrichIpGeoBatch(db, candidateIps, {
-    maxLiveLookups: params.refreshGeo ? 18 : 10,
+    maxLiveLookups: params.refreshGeo ? 6 : 3,
     forceRefresh: Boolean(params.refreshGeo),
+    thirdPartyEnabled: params.thirdPartyEnabled,
   });
 
   const visitorMetaMap = new Map<

@@ -424,7 +424,8 @@ const SandstormAccount = {
     void this.fetchMe();
   },
 
-  async fetchMe() {
+  async fetchMe(opts) {
+    const force = !!(opts && opts.force);
     try {
       const res = await fetch('/api/account/me', {
         method: 'GET',
@@ -432,29 +433,41 @@ const SandstormAccount = {
         cache: 'no-store',
       });
       if (!res.ok) {
+        if (force && res.status === 401) {
+          await this.applyAuthState({ user: null }, { fromParent: false });
+        }
         this._markReady();
         return null;
       }
       const data = await res.json();
-      if (!this._receivedParentState) {
+      const hasServerUser = Boolean(data && data.user && data.user.id);
+      if (force || !this._receivedParentState || (hasServerUser && !this.isAuthenticated())) {
         await this.applyAuthState({
           user: data.user || null,
           profile: data.sandstormProfile || null,
           csrfToken: data.csrfToken || '',
         }, { fromParent: false });
-      } else if (data.csrfToken && !this.csrfToken) {
+      } else if (data && data.csrfToken) {
         this.csrfToken = String(data.csrfToken);
       }
       this._markReady();
       return data;
     } catch (e) {
+      if (typeof SandstormLog !== 'undefined') {
+        SandstormLog.warn('sandstorm', 'account fetchMe failed', { path: '/api/account/me', method: 'GET', meta: { err: e && e.message } });
+      }
       this._markReady();
       return null;
     }
   },
 
-  async ensureCsrfToken() {
-    if (this.csrfToken) return this.csrfToken;
+  async refreshCsrfToken() {
+    this.csrfToken = '';
+    return this.ensureCsrfToken(true);
+  },
+
+  async ensureCsrfToken(forceRefresh) {
+    if (!forceRefresh && this.csrfToken) return this.csrfToken;
     try {
       const res = await fetch('/api/account/me', {
         method: 'GET',
@@ -632,6 +645,9 @@ const SandstormAccount = {
           return null;
         }
         if (!res.ok) {
+          if (typeof SandstormLog !== 'undefined') {
+            SandstormLog.warn('sandstorm', 'account syncOnLogin failed', { path: '/api/sandstorm/sync', method: 'POST', status: res.status });
+          }
           this.syncStatus = 'error';
           this._emit();
           return null;
@@ -652,6 +668,9 @@ const SandstormAccount = {
         this._emit();
         return json;
       } catch (e) {
+        if (typeof SandstormLog !== 'undefined') {
+          SandstormLog.warn('sandstorm', 'account syncOnLogin network error', { path: '/api/sandstorm/sync', method: 'POST', meta: { err: e && e.message } });
+        }
         this.syncStatus = 'error';
         this._emit();
         return null;
@@ -696,7 +715,12 @@ const SandstormAccount = {
         await this.applyAuthState({ user: null });
         return null;
       }
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (typeof SandstormLog !== 'undefined') {
+          SandstormLog.warn('sandstorm', 'saveSettingsNow failed', { path: '/api/sandstorm/profile', method: 'PUT', status: res.status });
+        }
+        return null;
+      }
 
       const json = await res.json();
       const mergedProf = this._mergeProfileEnvelope(json);
@@ -838,7 +862,12 @@ const SandstormAccount = {
         await this.applyAuthState({ user: null });
         return null;
       }
-      if (!res.ok) return null;
+      if (!res.ok) {
+        if (typeof SandstormLog !== 'undefined') {
+          SandstormLog.warn('sandstorm', 'submitParkourScore failed', { path: '/api/sandstorm/parkour', method: 'POST', status: res.status, meta: { mapId, track } });
+        }
+        return null;
+      }
       const json = await res.json().catch(() => null);
       if (json && json.profile) {
         this._applyProfileToLocal(json.profile, this.user.id, false);
@@ -948,7 +977,12 @@ const SandstormAccount = {
         return null;
       }
       const json = await res.json().catch(() => null);
-      if (!res.ok) return { error: (json && json.error) || '周赛成绩校验未通过', status: res.status };
+      if (!res.ok) {
+        if (typeof SandstormLog !== 'undefined') {
+          SandstormLog.warn('sandstorm', 'submitWeeklyRun failed', { path: '/api/sandstorm/weekly/submit', method: 'POST', status: res.status, meta: { error: json && json.error } });
+        }
+        return { error: (json && json.error) || '周赛成绩校验未通过', status: res.status };
+      }
       if (json && json.rewardGranted) {
         void this.refreshProfile();
       }

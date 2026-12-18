@@ -26,7 +26,7 @@ import {
   runChinaDnsProbe,
 } from '../lib/cloudflare-china-access';
 import { COST_LIMITS, currentUsageMonth } from '../middleware/cost-limits';
-import { noteSecurityEvent, requireCloudAdmin } from '../middleware/security';
+import { noteSecurityEvent, readBoundedJson, requireCloudAdmin } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
 export const cloudflareRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
@@ -1661,6 +1661,8 @@ cloudflareRoutes.get('/access-logs', async (c) => {
   const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.min(5000, Math.floor(offsetRaw)) : 0;
 
   const refreshGeo = c.req.query('refreshGeo') === '1';
+  const thirdPartyFlag = (c.env.IP_GEO_THIRD_PARTY_ENABLED ?? '').trim().toLowerCase();
+  const thirdPartyEnabled = thirdPartyFlag === '0' || thirdPartyFlag === 'false' ? false : true;
 
   const data = await queryAccessLogs(c.env.DB, {
     range,
@@ -1671,6 +1673,7 @@ cloudflareRoutes.get('/access-logs', async (c) => {
     limit,
     offset,
     refreshGeo,
+    thirdPartyEnabled,
   });
   return c.json(data);
 });
@@ -1681,7 +1684,7 @@ cloudflareRoutes.post('/ops', async (c) => {
     throw new ApiError('尚未配置 CF_API_TOKEN，无法执行 Cloudflare 远程运维操作', 503);
   }
 
-  const body = object(await c.req.json().catch(() => null));
+  const body = object(await readBoundedJson(c.req.raw, 4096));
   const action = body.action;
   if (action !== 'purge_cache' && action !== 'security_level' && action !== 'development_mode') {
     throw new ApiError('不支持的 Cloudflare 运维操作类型', 400);

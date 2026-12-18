@@ -3106,7 +3106,11 @@ export default function StarRingCanvas({
 
     const onWheel = (event: WheelEvent) => {
       if (dive || window.scrollY > 24) return;
-      event.preventDefault();
+      const explicitZoom = event.ctrlKey || event.metaKey;
+      // Only intercept wheel in free-roam mode or explicit zoom gesture (Ctrl/Cmd+wheel or trackpad pinch).
+      // Standard vertical wheel scrolls the page normally so desktop users are never trapped at the hero fold.
+      if (!flying && !explicitZoom) return;
+
       const rawDy =
         event.deltaMode === 1
           ? event.deltaY * 32
@@ -3117,9 +3121,17 @@ export default function StarRingCanvas({
 
       const step = -Math.sign(rawDy) * Math.min(Math.abs(rawDy), 180) * 0.0014;
       if (flying) {
+        event.preventDefault();
         fly(step * 6, 0);
         return;
       }
+
+      const nextZoom = Math.max(-0.65, Math.min(1.0, zoomTarget + step));
+      // Release wheel when already clamped at zoom bounds (except browser pinch ctrlKey which would zoom the whole page)
+      if (Math.abs(nextZoom - zoomTarget) < 1e-5 && !event.ctrlKey) {
+        return;
+      }
+      event.preventDefault();
       const pos = toNdc(event.clientX, event.clientY);
       if (pos && pos.inside) {
         pointerInside = true;
@@ -3129,7 +3141,7 @@ export default function StarRingCanvas({
       if (step > 0 && hitIdx >= 0 && (zoomFocusIndex < 0 || zoomTarget < 0.25)) {
         zoomFocusIndex = hitIdx;
       }
-      zoomTarget = Math.max(-0.65, Math.min(1.0, zoomTarget + step));
+      zoomTarget = nextZoom;
       if (zoomTarget <= 0.04) {
         zoomFocusIndex = -1;
       }

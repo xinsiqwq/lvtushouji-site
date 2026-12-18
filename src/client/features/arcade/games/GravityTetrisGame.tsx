@@ -11,6 +11,7 @@ import {
   RotateCcw,
   RotateCw,
 } from 'lucide-react';
+import { roundedRectPath } from '../../../components/canvas-compat';
 import { formatArcadeScore, type ArcadeGameProps } from '../arcade-catalog';
 import { arcadeSfx } from '../arcade-sfx';
 import { createDailyRng } from '../daily-seed';
@@ -826,6 +827,10 @@ export default function GravityTetrisGame({
       softDrop: false,
       softDropMs: 0,
     };
+    if (touchRepeatRef.current !== null) {
+      window.clearInterval(touchRepeatRef.current);
+      touchRepeatRef.current = null;
+    }
   }, []);
 
   const triggerGameOver = useCallback(() => {
@@ -1449,14 +1454,14 @@ export default function GravityTetrisGame({
         ctx.shadowBlur = Math.max(6, cellSize * 0.36);
         ctx.fillStyle = palette.fill;
         ctx.beginPath();
-        ctx.roundRect(x + 1, y + 1, size - 2, size - 2, radius);
+        roundedRectPath(ctx, x + 1, y + 1, size - 2, size - 2, radius);
         ctx.fill();
         ctx.restore();
       }
 
       // Clip inside crisp rounded crystal profile
       ctx.beginPath();
-      ctx.roundRect(x, y, size, size, radius);
+      roundedRectPath(ctx, x, y, size, size, radius);
       ctx.clip();
 
       // Base mineral body
@@ -1563,7 +1568,7 @@ export default function GravityTetrisGame({
       ctx.strokeStyle = palette.stroke;
       ctx.lineWidth = 0.9;
       ctx.beginPath();
-      ctx.roundRect(x + 0.45, y + 0.45, size - 0.9, size - 0.9, radius);
+      roundedRectPath(ctx, x + 0.45, y + 0.45, size - 0.9, size - 0.9, radius);
       ctx.stroke();
       ctx.restore();
     };
@@ -1587,7 +1592,7 @@ export default function GravityTetrisGame({
       ctx.fillStyle = palette.fill;
       ctx.globalAlpha = 0.11;
       ctx.beginPath();
-      ctx.roundRect(x + 1, y + 1, size - 2, size - 2, 2);
+      roundedRectPath(ctx, x + 1, y + 1, size - 2, size - 2, 2);
       ctx.fill();
 
       // Fine dashed optical outline
@@ -1816,7 +1821,7 @@ export default function GravityTetrisGame({
 
           ctx.save();
           ctx.beginPath();
-          ctx.roundRect(x, y, size, size, Math.max(1.8, size * 0.11));
+          roundedRectPath(ctx, x, y, size, size, Math.max(1.8, size * 0.11));
           ctx.clip();
 
           const grad = ctx.createLinearGradient(
@@ -1959,7 +1964,7 @@ export default function GravityTetrisGame({
 
         ctx.fillStyle = 'rgba(11, 12, 14, 0.84)';
         ctx.beginPath();
-        ctx.roundRect(pillX, pillY, pillW, pillH, 10);
+        roundedRectPath(ctx, pillX, pillY, pillW, pillH, 10);
         ctx.fill();
 
         ctx.strokeStyle = borderColor;
@@ -2031,16 +2036,30 @@ export default function GravityTetrisGame({
         }
       }
 
-      // Critically-damped spring update for gravity-well frame bounce
+      // Substepped critically-damped spring update (stable even at <14fps where explicit Euler diverges)
       if (Math.abs(s.boardBounceY) > 0.02 || Math.abs(s.boardBounceVel) > 0.05) {
         const springK = 360;
         const damping = 26;
-        const accel = -springK * s.boardBounceY - damping * s.boardBounceVel;
-        s.boardBounceVel += accel * dtSec;
-        s.boardBounceY += s.boardBounceVel * dtSec;
-        if (Math.abs(s.boardBounceY) < 0.04 && Math.abs(s.boardBounceVel) < 0.15) {
+        const maxSubStep = 1 / 120;
+        let remaining = Math.min(0.1, Math.max(0, dtSec));
+        let steps = 0;
+        while (remaining > 1e-6 && steps < 16) {
+          const h = Math.min(maxSubStep, remaining);
+          const accel = -springK * s.boardBounceY - damping * s.boardBounceVel;
+          s.boardBounceVel += accel * h;
+          s.boardBounceY += s.boardBounceVel * h;
+          remaining -= h;
+          steps += 1;
+        }
+        if (
+          !Number.isFinite(s.boardBounceY) ||
+          !Number.isFinite(s.boardBounceVel) ||
+          (Math.abs(s.boardBounceY) < 0.04 && Math.abs(s.boardBounceVel) < 0.15)
+        ) {
           s.boardBounceY = 0;
           s.boardBounceVel = 0;
+        } else {
+          s.boardBounceY = Math.max(-28, Math.min(28, s.boardBounceY));
         }
         if (stageRef.current) {
           stageRef.current.style.transform =
@@ -2100,21 +2119,26 @@ export default function GravityTetrisGame({
     };
   }, [lockActivePiece, tryMoveHorizontal, tryStepDown]);
 
-  // Clean up touch repeat interval on unmount
-  useEffect(() => {
-    return () => {
-      if (touchRepeatRef.current !== null) {
-        window.clearInterval(touchRepeatRef.current);
-      }
-    };
-  }, []);
-
   const stopTouchRepeat = useCallback(() => {
     if (touchRepeatRef.current !== null) {
       window.clearInterval(touchRepeatRef.current);
       touchRepeatRef.current = null;
     }
   }, []);
+
+  // Clean up touch repeat interval on unmount, blur, or visibility loss
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.hidden) stopTouchRepeat();
+    };
+    window.addEventListener('blur', stopTouchRepeat);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('blur', stopTouchRepeat);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      stopTouchRepeat();
+    };
+  }, [stopTouchRepeat]);
 
   const startTouchRepeat = useCallback(
     (action: () => void, intervalMs = 65) => {
@@ -2343,7 +2367,7 @@ export default function GravityTetrisGame({
       </div>
 
       {/* Touch Control Pad (mobile-first) */}
-      <div className="grid grid-cols-4 gap-2 rounded-2xl border border-hairline bg-surface p-2.5 lg:hidden">
+      <div className="grid touch-none select-none grid-cols-4 gap-2 rounded-2xl border border-hairline bg-surface p-2.5 lg:hidden">
         <button
           type="button"
           onPointerDown={(e) => {
@@ -2353,7 +2377,7 @@ export default function GravityTetrisGame({
           onPointerUp={stopTouchRepeat}
           onPointerLeave={stopTouchRepeat}
           onPointerCancel={stopTouchRepeat}
-          className="flex h-12 flex-col items-center justify-center rounded-xl border border-hairline bg-paper text-ink active:bg-surface-hover"
+          className="flex h-12 touch-none select-none flex-col items-center justify-center rounded-xl border border-hairline bg-paper text-ink active:bg-surface-hover"
           aria-label="向左移动"
         >
           <ArrowLeft className="h-4 w-4" />
@@ -2366,7 +2390,7 @@ export default function GravityTetrisGame({
             e.preventDefault();
             tryRotate(1);
           }}
-          className="flex h-12 flex-col items-center justify-center rounded-xl border border-hairline bg-paper text-ink active:bg-surface-hover"
+          className="flex h-12 touch-none select-none flex-col items-center justify-center rounded-xl border border-hairline bg-paper text-ink active:bg-surface-hover"
           aria-label="顺时针旋转"
         >
           <RotateCw className="h-4 w-4" />
@@ -2382,7 +2406,7 @@ export default function GravityTetrisGame({
           onPointerUp={stopTouchRepeat}
           onPointerLeave={stopTouchRepeat}
           onPointerCancel={stopTouchRepeat}
-          className="flex h-12 flex-col items-center justify-center rounded-xl border border-hairline bg-paper text-ink active:bg-surface-hover"
+          className="flex h-12 touch-none select-none flex-col items-center justify-center rounded-xl border border-hairline bg-paper text-ink active:bg-surface-hover"
           aria-label="向右移动"
         >
           <ArrowRight className="h-4 w-4" />
@@ -2395,7 +2419,7 @@ export default function GravityTetrisGame({
             e.preventDefault();
             holdCurrentPiece();
           }}
-          className="flex h-12 flex-col items-center justify-center rounded-xl border border-hairline bg-paper text-ink active:bg-surface-hover"
+          className="flex h-12 touch-none select-none flex-col items-center justify-center rounded-xl border border-hairline bg-paper text-ink active:bg-surface-hover"
           aria-label="暂存当前方块"
         >
           <Repeat2 className="h-4 w-4" />
@@ -2408,7 +2432,7 @@ export default function GravityTetrisGame({
             e.preventDefault();
             tryRotate(-1);
           }}
-          className="flex h-11 items-center justify-center gap-1 rounded-xl border border-hairline bg-paper text-xs font-medium text-ink active:bg-surface-hover"
+          className="flex h-11 touch-none select-none items-center justify-center gap-1 rounded-xl border border-hairline bg-paper text-xs font-medium text-ink active:bg-surface-hover"
           aria-label="逆时针旋转"
         >
           <RotateCcw className="h-3.5 w-3.5" />
@@ -2424,7 +2448,7 @@ export default function GravityTetrisGame({
           onPointerUp={stopTouchRepeat}
           onPointerLeave={stopTouchRepeat}
           onPointerCancel={stopTouchRepeat}
-          className="flex h-11 items-center justify-center gap-1 rounded-xl border border-hairline bg-paper text-xs font-medium text-ink active:bg-surface-hover"
+          className="flex h-11 touch-none select-none items-center justify-center gap-1 rounded-xl border border-hairline bg-paper text-xs font-medium text-ink active:bg-surface-hover"
           aria-label="缓降"
         >
           <ArrowDown className="h-3.5 w-3.5" />
@@ -2437,7 +2461,7 @@ export default function GravityTetrisGame({
             e.preventDefault();
             hardDrop();
           }}
-          className="col-span-2 flex h-11 items-center justify-center gap-1.5 rounded-xl bg-cta-bg text-xs font-medium text-cta-text active:opacity-90"
+          className="col-span-2 flex h-11 touch-none select-none items-center justify-center gap-1.5 rounded-xl bg-cta-bg text-xs font-medium text-cta-text active:opacity-90"
           aria-label="瞬降锁定"
         >
           <ArrowDownToLine className="h-4 w-4" />

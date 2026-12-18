@@ -26,6 +26,7 @@ import type {
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
+import { logClientEvent } from '../../lib/logger';
 import { useRouter } from '../../lib/router';
 import { CapsuleSatelliteModal } from './CapsuleSatelliteModal';
 import { GuestbookStardustBar } from './GuestbookStardustBar';
@@ -585,7 +586,12 @@ export default function UniversePage() {
                 ) : (
                   <PlanetStageBoundary
                     resetKey={`${payload.planet.slug}:${payload.planet.layoutVersion}:${previewMode ?? 'owner'}`}
-                    onCrash={() => setWebglAvailable(false)}
+                    onCrash={() => {
+                      logClientEvent('error', 'universe', '3D 星球舞台渲染崩溃，已降级静态星图', {
+                        meta: { slug: payload.planet.slug },
+                      });
+                      setWebglAvailable(false);
+                    }}
                     fallback={
                       <PlanetFallbackView
                         planet={payload.planet}
@@ -614,6 +620,7 @@ export default function UniversePage() {
                         capsules={payload.capsules}
                         activeExhibitId={selectedExhibit?.id ?? null}
                         interactivePinMode={Boolean(pinPickingExhibitId)}
+                        allowReducedMotionOverride={renderPref === '3d'}
                         onSelectExhibit={(ex) => setSelectedExhibit(ex)}
                         onSelectCapsule={(cap) => setActiveCapsule(cap)}
                         onPlacePin={(coords) => {

@@ -29,7 +29,7 @@ import type {
   SandstormProfile,
   UserPasskeysResponse,
 } from '../../shared/types';
-import { apiJson, setCachedCsrfToken } from '../lib/api';
+import { ApiClientError, apiJson, setCachedCsrfToken } from '../lib/api';
 import { useAuth } from '../lib/auth-context';
 import { solvePowChallenge } from '../lib/pow-solver';
 import { useTheme } from '../lib/theme';
@@ -205,6 +205,8 @@ export function AuthDialog() {
   const [powAttempts, setPowAttempts] = useState(0);
   const [powSolution, setPowSolution] = useState('');
   const [challengeError, setChallengeError] = useState('');
+  const [challengeSlow, setChallengeSlow] = useState(false);
+  const [challengeRetrying, setChallengeRetrying] = useState(false);
   const [turnstileStatus, setTurnstileStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
     'idle',
   );
@@ -259,13 +261,68 @@ export function AuthDialog() {
     setPowAttempts(0);
     setPowSolution('');
     setChallengeError('');
+    setChallengeSlow(false);
+    setChallengeRetrying(false);
     setTurnstileToken('');
 
+    const slowTimer = window.setTimeout(() => {
+      if (!controller.signal.aborted) setChallengeSlow(true);
+    }, 4_000);
+
+    const fetchWithTimeout = async (timeoutMs: number): Promise<AccountRegisterChallengeResponse> => {
+      const attemptCtrl = new AbortController();
+      let timedOut = false;
+      const onOuterAbort = () => attemptCtrl.abort();
+      controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+      const timer = window.setTimeout(() => {
+        timedOut = true;
+        attemptCtrl.abort();
+      }, timeoutMs);
+      try {
+        return await apiJson<AccountRegisterChallengeResponse>('/api/account/register-challenge', {
+          cache: 'no-store',
+          signal: attemptCtrl.signal,
+        });
+      } catch (err) {
+        if (timedOut && !controller.signal.aborted) {
+          throw new DOMException('获取安全验证超时，请检查网络后点击重试', 'TimeoutError');
+        }
+        throw err;
+      } finally {
+        window.clearTimeout(timer);
+        controller.signal.removeEventListener('abort', onOuterAbort);
+      }
+    };
+
     try {
-      const res = await apiJson<AccountRegisterChallengeResponse>(
-        '/api/account/register-challenge',
-        { cache: 'no-store', signal: controller.signal },
-      );
+      let res: AccountRegisterChallengeResponse | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (controller.signal.aborted) return;
+        if (attempt > 0) {
+          setChallengeRetrying(true);
+        }
+        try {
+          res = await fetchWithTimeout(12_000);
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (controller.signal.aborted) return;
+          if (err instanceof ApiClientError && err.status >= 400 && err.status < 500) {
+            throw err;
+          }
+          if (attempt === 0) {
+            await new Promise((r) => window.setTimeout(r, 250));
+          }
+        }
+      }
+      window.clearTimeout(slowTimer);
+      setChallengeSlow(false);
+      setChallengeRetrying(false);
+
+      if (!res) {
+        throw lastErr ?? new Error('无法获取注册安全验证');
+      }
       if (controller.signal.aborted) return;
       setChallenge(res);
       if (res.mode === 'closed') {
@@ -288,10 +345,18 @@ export function AuthDialog() {
       setPowSolution(solution);
       setPowStatus('ready');
     } catch (err) {
+      window.clearTimeout(slowTimer);
+      setChallengeSlow(false);
+      setChallengeRetrying(false);
       if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
         return;
       }
-      const message = err instanceof Error ? err.message : '无法获取注册安全验证';
+      const isTimeout = err instanceof DOMException && err.name === 'TimeoutError';
+      const message = isTimeout
+        ? '获取安全验证超时，请检查网络后点击重试'
+        : err instanceof Error
+          ? err.message
+          : '无法获取注册安全验证';
       setChallengeError(message);
       setPowStatus(message.includes('暂停') ? 'closed' : 'error');
     }
@@ -1148,14 +1213,19 @@ export function AuthDialog() {
                 )}
                 <span className="truncate text-ink-muted">
                   {powStatus === 'ready' && '安全验证准备就绪'}
-                  {(powStatus === 'fetching' || powStatus === 'idle') && '正在获取安全验证…'}
+                  {(powStatus === 'fetching' || powStatus === 'idle') &&
+                    (challengeRetrying
+                      ? '网络波动，正在重试获取安全验证…'
+                      : challengeSlow
+                        ? '正在获取安全验证（当前链路较慢）…'
+                        : '正在获取安全验证…')}
                   {powStatus === 'solving' &&
                     `正在生成防刷证明…${powAttempts > 0 ? ` (${powAttempts})` : ''}`}
                   {powStatus === 'closed' && (challengeError || '当前已暂停新账号注册')}
                   {powStatus === 'error' && (challengeError || '安全验证加载失败')}
                 </span>
               </div>
-              {powStatus === 'error' && (
+              {(powStatus === 'error' || (powStatus === 'fetching' && challengeSlow)) && (
                 <button
                   type="button"
                   onClick={() => void loadRegisterChallenge()}

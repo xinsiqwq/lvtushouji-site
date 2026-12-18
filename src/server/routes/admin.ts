@@ -1,5 +1,5 @@
 import { Zip, ZipPassThrough } from 'fflate';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { normalizeRoomCode } from '../../shared/arena-utils';
 import { ApiError } from '../../shared/errors';
 import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
@@ -60,6 +60,7 @@ import {
   FULL_DDL_STATEMENTS,
 } from '../db/schema';
 import { getRegistrationPolicy, saveRegistrationPolicy } from '../lib/anti-abuse';
+import { writeAppLog } from '../lib/app-logger';
 import { mapPasskeyRow, type PasskeyRow } from '../lib/webauthn';
 import {
   COST_LIMITS,
@@ -68,6 +69,7 @@ import {
   getQuotaPoolStatus,
   MEMBER_SHARED_POOL_LIMITS,
   OWNER_RESERVED_MIN,
+  releaseMemberNetStorage,
   usageKeyUserMonthlyApi,
   usageKeyUserMonthlyUploadBytes,
   usageKeyUserNetBytes,
@@ -75,6 +77,7 @@ import {
 import {
   hashPasswordRecord,
   noteSecurityEvent,
+  readBoundedJson,
   requireCloudAdmin,
   USER_SESSION_IDLE_MS,
 } from '../middleware/security';
@@ -88,6 +91,32 @@ import {
 } from './sandstorm';
 
 export const adminRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
+
+async function readOptionalBoundedJson(
+  request: Request,
+  maxBytes = 16_384,
+): Promise<Record<string, unknown>> {
+  const ct = request.headers.get('content-type') || '';
+  const rawCl = request.headers.get('content-length');
+  const cl = rawCl === null || rawCl.trim() === '' ? 0 : Number(rawCl);
+  if (!ct && (!request.body || cl === 0)) {
+    return {};
+  }
+  return readBoundedJson(request, maxBytes);
+}
 
 type MediaRow = {
   id: string;
@@ -1339,7 +1368,7 @@ adminRoutes.get('/settings', async (c) => {
 
 adminRoutes.patch('/settings', async (c) => {
   const db = c.get('costEnv').DB;
-  const value = object(await c.req.json().catch(() => null));
+  const value = await readBoundedJson(c.req.raw, 65_536);
   const settings: SiteSettings = {
     title: text(value.title, '站点标题', 24, true),
     tagline: text(value.tagline ?? '', '站点引言', 180),
@@ -1474,7 +1503,7 @@ adminRoutes.put('/user-quotas/:userId', async (c) => {
   const db = c.get('costEnv').DB;
   const ctx = c.get('cloudCtx');
   const userId = id(c.req.param('userId'));
-  const body = object(await c.req.json().catch(() => null));
+  const body = await readBoundedJson(c.req.raw, 16_384);
 
   const targetUser = await db
     .prepare('SELECT id FROM users WHERE id = ? LIMIT 1')
@@ -1565,7 +1594,7 @@ adminRoutes.put('/user-quotas/:userId', async (c) => {
 
 adminRoutes.post('/trash', async (c) => {
   const db = c.get('costEnv').DB;
-  const value = object(await c.req.json().catch(() => null));
+  const value = await readBoundedJson(c.req.raw, 16_384);
   const kind = kindOf(value.kind);
   const recordId = id(value.id);
 
@@ -1747,8 +1776,10 @@ adminRoutes.post('/trash', async (c) => {
 });
 
 adminRoutes.post('/restore', async (c) => {
-  const db = c.get('costEnv').DB;
-  const value = object(await c.req.json().catch(() => null));
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const db = costEnv.DB;
+  const value = await readBoundedJson(c.req.raw, 16_384);
   const key = id(value.key);
   const trash = await db.prepare('SELECT * FROM admin_trash WHERE key=?').bind(key).first<TrashRow>();
   if (!trash) throw new ApiError('回收记录不存在，可能已恢复', 404);
@@ -1785,6 +1816,22 @@ adminRoutes.post('/restore', async (c) => {
         ),
       db.prepare('DELETE FROM admin_trash WHERE key=?').bind(key),
     ]);
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'info',
+        source: 'server',
+        category: 'admin',
+        message: 'Admin restored record from trash',
+        path: c.req.path,
+        method: c.req.method,
+        status: 200,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { kind, recordId: trash.record_id, trashKey: key },
+      },
+      getWaitUntilSafe(c),
+    );
     return c.json(mapVaultFileRow(stored));
   }
 
@@ -1868,13 +1915,30 @@ adminRoutes.post('/restore', async (c) => {
       .bind(`${Date.now()}-${crypto.randomUUID().slice(0, 8)}`),
   );
   await commitBatch(db, statements);
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'admin',
+      message: 'Admin restored record from trash',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: { kind, recordId: trash.record_id, trashKey: key },
+    },
+    getWaitUntilSafe(c),
+  );
   return c.json(record);
 });
 
 adminRoutes.post('/trash/purge', async (c) => {
   const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
   const db = costEnv.DB;
-  const value = object(await c.req.json().catch(() => null));
+  const value = await readBoundedJson(c.req.raw, 16_384);
   const purgeAll = value.all === true;
 
   let rows: TrashRow[];
@@ -1897,16 +1961,52 @@ adminRoutes.post('/trash/purge', async (c) => {
     return c.json({ ok: true, purged: 0, deletedR2Keys: [] });
   }
 
-  // Validate all trash records and collect R2 keys BEFORE mutating DB or R2
-  const preparedRows: Array<{ row: TrashRow; r2Keys: string[] }> = [];
+  // Validate all trash records, collect R2 keys & measure member bytes BEFORE mutating DB or R2
+  const preparedRows: Array<{
+    row: TrashRow;
+    r2Keys: string[];
+    ownerId: string;
+    releaseBytes: number;
+  }> = [];
   for (const row of rows) {
     const rowKeys: string[] = [];
+    let ownerId = '';
+    let releaseBytes = 0;
     if (row.kind === 'media') {
       const stored = JSON.parse(row.data) as MediaRow;
+      ownerId = typeof stored.owner_id === 'string' ? stored.owner_id : '';
       for (const candidate of [stored.original, stored.thumbnail, stored.preview]) {
         if (typeof candidate === 'string' && candidate) {
           rowKeys.push(validateSafeR2Key(candidate));
         }
+      }
+      if (ownerId !== '') {
+        let fallbackBytes = 0;
+        try {
+          const parsedMedia = JSON.parse(stored.data) as { size?: unknown };
+          if (
+            typeof parsedMedia.size === 'number' &&
+            Number.isSafeInteger(parsedMedia.size) &&
+            parsedMedia.size > 0
+          ) {
+            fallbackBytes = parsedMedia.size;
+          }
+        } catch {
+          fallbackBytes = 0;
+        }
+        const uniqueRowKeys = [...new Set(rowKeys)];
+        let measuredBytes = 0;
+        if (uniqueRowKeys.length > 0) {
+          const heads = await Promise.all(
+            uniqueRowKeys.map((k) => costEnv.MEDIA.head(k).catch(() => null)),
+          );
+          for (const h of heads) {
+            if (h && typeof h.size === 'number' && h.size > 0) {
+              measuredBytes += h.size;
+            }
+          }
+        }
+        releaseBytes = measuredBytes > 0 ? measuredBytes : fallbackBytes;
       }
     } else if (row.kind === 'vault_file') {
       const stored = JSON.parse(row.data) as VaultFileRow;
@@ -1922,12 +2022,13 @@ adminRoutes.post('/trash/purge', async (c) => {
         }
       }
     }
-    preparedRows.push({ row, r2Keys: rowKeys });
+    preparedRows.push({ row, r2Keys: rowKeys, ownerId, releaseBytes });
   }
 
   // R02: Atomically claim/delete admin_trash rows (guarded against concurrent restore)
   // AND cascade-delete orphaned child rows BEFORE deleting any R2 objects.
   const deletedR2KeysSet = new Set<string>();
+  const releasedBytesByOwner = new Map<string, number>();
   let purgedCount = 0;
   const PURGE_SLICE_SIZE = 20;
 
@@ -1982,18 +2083,96 @@ adminRoutes.post('/trash/purge', async (c) => {
       await costEnv.MEDIA.delete(batchKeys.slice(i, i + 500));
     }
     for (const key of batchKeys) deletedR2KeysSet.add(key);
+
+    for (const { ownerId, releaseBytes } of slice) {
+      if (ownerId !== '' && releaseBytes > 0) {
+        releasedBytesByOwner.set(ownerId, (releasedBytesByOwner.get(ownerId) ?? 0) + releaseBytes);
+      }
+    }
   }
+
+  // P1-27: Release member net-storage quota for all purged member-owned media (including derivatives)
+  let totalReleasedMemberBytes = 0;
+  for (const [ownerId, bytes] of releasedBytesByOwner) {
+    try {
+      await releaseMemberNetStorage(costEnv, ownerId, bytes);
+      totalReleasedMemberBytes += bytes;
+    } catch (releaseErr) {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'error',
+          source: 'server',
+          category: 'admin',
+          message: 'Failed to release member net storage quota during trash purge',
+          path: c.req.path,
+          method: c.req.method,
+          status: 200,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: {
+            ownerId,
+            bytes,
+            error: releaseErr instanceof Error ? releaseErr.message : String(releaseErr),
+          },
+        },
+        getWaitUntilSafe(c),
+      );
+    }
+  }
+
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'admin',
+      message: 'Admin trash purge completed',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        purgeAll,
+        purgedCount,
+        deletedR2Count: deletedR2KeysSet.size,
+        releasedOwners: releasedBytesByOwner.size,
+        releasedMemberBytes: totalReleasedMemberBytes,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
 
   return c.json({
     ok: true,
     purged: purgedCount,
     deletedR2Keys: [...deletedR2KeysSet],
+    releasedMemberBytes: totalReleasedMemberBytes,
   });
 });
 
 adminRoutes.get('/backup', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
   const mode = c.req.query('mode') === 'sql' ? 'sql' : 'zip';
-  return createCloudBackup(c.get('costEnv'), mode);
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'admin',
+      message: `Admin exported cloud backup (${mode})`,
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: { mode },
+    },
+    getWaitUntilSafe(c),
+  );
+  return createCloudBackup(costEnv, mode);
 });
 
 const ABANDONED_UPLOAD_MS = 24 * 60 * 60 * 1000;
@@ -2001,13 +2180,16 @@ const MAX_ABANDONED_UPLOADS_PER_CLEANUP = 20;
 
 adminRoutes.post('/maintenance/cleanup', async (c) => {
   const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
   const db = costEnv.DB;
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const staleCutoffIso = new Date(nowMs - ABANDONED_UPLOAD_MS).toISOString();
 
-  const [ticketsRes, clipboardsRes, staleUploadsRes] = await Promise.all([
+  const [ticketsRes, gdriveTicketsRes, clipboardsRes, staleUploadsRes] = await Promise.all([
     db.prepare('DELETE FROM vault_tickets WHERE expires_at <= ?').bind(nowIso).run(),
+    // P2-11: Also clean expired Google Drive share download tickets
+    db.prepare('DELETE FROM gdrive_tickets WHERE expires_at <= ?').bind(nowIso).run(),
     db.prepare('DELETE FROM clipboard_drops WHERE expires_at <= ?').bind(nowIso).run(),
     db
       .prepare(
@@ -2130,8 +2312,11 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
     }
   }
 
-  const result: AdminMaintenanceCleanupResult = {
-    expiredTickets: Number(ticketsRes.meta.changes ?? 0),
+  const expiredVaultTickets = Number(ticketsRes.meta.changes ?? 0);
+  const expiredGdriveTickets = Number(gdriveTicketsRes.meta.changes ?? 0);
+  const result: AdminMaintenanceCleanupResult & { expiredGdriveTickets: number } = {
+    expiredTickets: expiredVaultTickets + expiredGdriveTickets,
+    expiredGdriveTickets,
     abandonedUploads: toClean.length,
     orphanR2Objects: keysList.length,
     expiredClipboards: Number(clipboardsRes.meta.changes ?? 0),
@@ -2139,6 +2324,29 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
       Number(mediaSizeRow?.total ?? 0) + Number(vaultSizeRow?.total ?? 0) + trashBytes,
     hasMoreOrphans,
   };
+
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'admin',
+      message: 'Admin maintenance cleanup completed',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        expiredVaultTickets,
+        expiredGdriveTickets,
+        abandonedUploads: result.abandonedUploads,
+        orphanR2Objects: result.orphanR2Objects,
+        expiredClipboards: result.expiredClipboards,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
 
   return c.json(result);
 });
@@ -2510,7 +2718,7 @@ adminRoutes.get('/users', async (c) => {
 adminRoutes.patch('/users/policy', async (c) => {
   const db = c.get('costEnv').DB;
   const ctx = c.get('cloudCtx');
-  const body = object(await c.req.json().catch(() => null));
+  const body = await readBoundedJson(c.req.raw, 16_384);
   const policy = await saveRegistrationPolicy(db, body);
   noteSecurityEvent(ctx, 'policy', '更新用户注册防刷策略');
   return c.json({ policy });
@@ -2519,7 +2727,7 @@ adminRoutes.patch('/users/policy', async (c) => {
 adminRoutes.post('/users/invites', async (c) => {
   const db = c.get('costEnv').DB;
   const ctx = c.get('cloudCtx');
-  const body = object(await c.req.json().catch(() => ({})));
+  const body = await readOptionalBoundedJson(c.req.raw, 16_384);
 
   let code = '';
   const hasCustomCode = typeof body.code === 'string' && body.code.trim().length > 0;
@@ -2663,7 +2871,7 @@ adminRoutes.patch('/users/:id', async (c) => {
   const db = c.get('costEnv').DB;
   const ctx = c.get('cloudCtx');
   const userId = id(c.req.param('id'));
-  const body = object(await c.req.json().catch(() => null));
+  const body = await readBoundedJson(c.req.raw, 16_384);
 
   const target = await db
     .prepare('SELECT id, role, status, ban_reason, display_name FROM users WHERE id = ? LIMIT 1')
@@ -2762,7 +2970,7 @@ adminRoutes.post('/users/:id/reset-password', async (c) => {
   const db = costEnv.DB;
   const ctx = c.get('cloudCtx');
   const userId = id(c.req.param('id'));
-  const body = object(await c.req.json().catch(() => null));
+  const body = await readBoundedJson(c.req.raw, 16_384);
 
   const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
   if (newPassword.length < 8 || newPassword.length > 256) {
@@ -2886,7 +3094,7 @@ adminRoutes.patch('/comments/:id', async (c) => {
   const db = c.get('costEnv').DB;
   const ctx = c.get('cloudCtx');
   const commentId = id(c.req.param('id'));
-  const body = object(await c.req.json().catch(() => null));
+  const body = await readBoundedJson(c.req.raw, 16_384);
   if (body.status !== 'visible' && body.status !== 'hidden') {
     throw new ApiError('留言状态必须为 visible 或 hidden', 400);
   }
@@ -3039,7 +3247,7 @@ adminRoutes.get('/sandstorm/users', async (c) => {
 adminRoutes.post('/sandstorm/grant', async (c) => {
   const db = c.get('costEnv').DB;
   const ctx = c.get('cloudCtx');
-  const body = object(await c.req.json().catch(() => null));
+  const body = await readBoundedJson(c.req.raw, 16_384);
 
   const userId = id(body.userId);
   const action = body.action;
@@ -3261,14 +3469,10 @@ adminRoutes.post('/sandstorm/rooms/:code/close', async (c) => {
   }
 
   let reason = '管理员已强制关闭房间';
-  try {
-    const raw = (await c.req.json().catch(() => null)) as { reason?: unknown } | null;
-    if (raw && typeof raw.reason === 'string' && raw.reason.trim()) {
-      const cleaned = cleanUserText(raw.reason, 80);
-      if (cleaned) reason = cleaned;
-    }
-  } catch {
-    /* Optional body */
+  const raw = await readOptionalBoundedJson(c.req.raw, 16_384);
+  if (typeof raw.reason === 'string' && raw.reason.trim()) {
+    const cleaned = cleanUserText(raw.reason, 80);
+    if (cleaned) reason = cleaned;
   }
 
   const stub = costEnv.ARENA_ROOM.getByName(`room:${code}`);

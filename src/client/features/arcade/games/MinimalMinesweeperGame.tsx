@@ -294,22 +294,25 @@ export default function MinimalMinesweeperGame({
   const startTimeRef = useRef<number | null>(
     initialRestored ? performance.now() - initialRestored.elapsedMs : null,
   );
+  const hiddenAtRef = useRef<number | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
   const onRunFinishedRef = useRef(onRunFinished);
   const mutedRef = useRef(muted);
+  const saveSnapshotRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     onLeaderboardGameChange?.(`minesweeper-${difficulty}`);
   }, [difficulty, onLeaderboardGameChange]);
 
-  // Auto-save in-progress board to localStorage
-  useEffect(() => {
+  const persistCurrentBoard = useCallback(() => {
     if (status === 'playing' && minesPlaced) {
       try {
+        const now = hiddenAtRef.current ?? performance.now();
+        const currentElapsed =
+          startTimeRef.current !== null ? Math.max(0, now - startTimeRef.current) : elapsedMs;
         const payload: SavedMinesweeperState = {
           difficulty,
-          elapsedMs:
-            startTimeRef.current !== null ? Math.max(0, performance.now() - startTimeRef.current) : elapsedMs,
+          elapsedMs: currentElapsed,
           dailyMode,
           cells: grid.map((row) =>
             row.map((c) => ({
@@ -327,7 +330,45 @@ export default function MinimalMinesweeperGame({
     } else if (status === 'won' || status === 'lost') {
       clearSavedMinesweeper();
     }
-  }, [dailyMode, difficulty, elapsedMs, grid, minesPlaced, status]);
+    // Intentionally excludes `elapsedMs` so the 31Hz HUD timer never causes a localStorage write storm.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dailyMode, difficulty, grid, minesPlaced, status]);
+
+  useEffect(() => {
+    saveSnapshotRef.current = persistCurrentBoard;
+  }, [persistCurrentBoard]);
+
+  // Auto-save in-progress board only when board state changes (never on 31Hz elapsedMs ticks)
+  useEffect(() => {
+    persistCurrentBoard();
+  }, [persistCurrentBoard]);
+
+  // Pause timer when tab goes hidden and flush latest elapsedMs on visibilitychange / pagehide
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (status === 'playing' && hiddenAtRef.current === null) {
+          hiddenAtRef.current = performance.now();
+        }
+        saveSnapshotRef.current();
+      } else if (hiddenAtRef.current !== null) {
+        const pausedDuration = Math.max(0, performance.now() - hiddenAtRef.current);
+        if (startTimeRef.current !== null) {
+          startTimeRef.current += pausedDuration;
+        }
+        hiddenAtRef.current = null;
+      }
+    };
+    const handlePageHide = () => {
+      saveSnapshotRef.current();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [status]);
 
   useEffect(() => {
     onRunFinishedRef.current = onRunFinished;
@@ -350,7 +391,7 @@ export default function MinimalMinesweeperGame({
     let lastPaint = 0;
 
     const tick = (now: number) => {
-      if (startTimeRef.current !== null && now - lastPaint >= 32) {
+      if (!document.hidden && hiddenAtRef.current === null && startTimeRef.current !== null && now - lastPaint >= 32) {
         lastPaint = now;
         setElapsedMs(Math.max(0, performance.now() - startTimeRef.current));
       }
@@ -570,7 +611,7 @@ export default function MinimalMinesweeperGame({
         }
       }
     },
-    [finalizeVictoryOrContinue, grid, minesPlaced, playSound, preset, status, triggerLoss],
+    [dailyMode, finalizeVictoryOrContinue, grid, minesPlaced, playSound, preset, status, triggerLoss],
   );
 
   const chordAt = useCallback(
@@ -661,10 +702,10 @@ export default function MinimalMinesweeperGame({
 
   const cellSizeClass =
     difficulty === 'beginner'
-      ? 'h-8 w-8 text-sm sm:h-9 sm:w-9 sm:text-[15px]'
+      ? 'h-9 w-9 text-sm sm:h-9 sm:w-9 sm:text-[15px]'
       : difficulty === 'intermediate'
-        ? 'h-7 w-7 text-xs sm:h-[30px] sm:w-[30px] sm:text-sm'
-        : 'h-[26px] w-[26px] text-xs sm:h-[27px] sm:w-[27px] sm:text-xs';
+        ? 'h-8 w-8 text-xs sm:h-[30px] sm:w-[30px] sm:text-sm'
+        : 'h-[34px] w-[34px] text-xs sm:h-[27px] sm:w-[27px] sm:text-xs';
 
   return (
     <div className="flex w-full max-w-full flex-col gap-3">

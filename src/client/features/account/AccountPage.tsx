@@ -38,6 +38,8 @@ import {
   UserRound,
   Users,
 } from 'lucide-react';
+import { copyTextSafe } from '../../components/clipboard-safe';
+import { logClientEvent } from '../../lib/logger';
 import {
   AVATAR_PRESET_META,
   AVATAR_PRESETS,
@@ -495,10 +497,13 @@ export default function AccountPage() {
       setPasskeys((prev) => [created, ...prev]);
       setNewPasskeyName('');
       setFeedback({ kind: 'ok', text: `已绑定通行密钥「${created.name}」` });
+      logClientEvent('info', 'auth', '已绑定新的通行密钥');
     } catch (err) {
+      const errText = err instanceof Error ? err.message : '绑定通行密钥失败';
+      logClientEvent('warn', 'auth', `个人中心绑定通行密钥失败：${errText.slice(0, 120)}`);
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : '绑定通行密钥失败',
+        text: errText,
       });
     } finally {
       setAddingPasskey(false);
@@ -539,10 +544,13 @@ export default function AccountPage() {
       });
       setPasskeys((prev) => prev.filter((p) => p.id !== passkeyId));
       setFeedback({ kind: 'ok', text: '已移除通行密钥' });
+      logClientEvent('info', 'auth', '已从个人中心移除通行密钥');
     } catch (err) {
+      const errText = err instanceof Error ? err.message : '移除通行密钥失败';
+      logClientEvent('warn', 'auth', `移除通行密钥失败：${errText.slice(0, 120)}`);
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : '移除通行密钥失败',
+        text: errText,
       });
     }
   };
@@ -560,11 +568,14 @@ export default function AccountPage() {
       setOldPassword('');
       setNewPassword('');
       setFeedback({ kind: 'ok', text: '密码已更新，其他设备会话已自动下线' });
+      logClientEvent('info', 'auth', '用户已更新登录密码');
       void loadSecurity();
     } catch (err) {
+      const errText = err instanceof Error ? err.message : '修改密码失败';
+      logClientEvent('warn', 'auth', `修改密码失败：${errText.slice(0, 120)}`);
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : '修改密码失败',
+        text: errText,
       });
     } finally {
       setChangingPw(false);
@@ -1985,11 +1996,18 @@ export default function AccountPage() {
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(freshCodes.join('\n')).then(() => {
+                        onClick={async () => {
+                          const ok = await copyTextSafe(freshCodes.join('\n'));
+                          if (ok) {
                             setCodesCopied(true);
                             window.setTimeout(() => setCodesCopied(false), 2000);
-                          });
+                          } else {
+                            setFeedback({
+                              kind: 'err',
+                              text: '浏览器未授予剪贴板权限，请使用右侧「下载 .txt 备份」或手动选中复制恢复码。',
+                            });
+                            logClientEvent('warn', 'auth', '恢复码一键复制到剪贴板失败');
+                          }
                         }}
                         className="pill-cta-secondary min-h-[36px] px-3 text-[12.5px]"
                       >

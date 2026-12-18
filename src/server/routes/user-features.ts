@@ -15,9 +15,10 @@ import {
 } from '../../shared/types';
 import type { SkyObservationLogRecord } from '../../shared/v70-contracts';
 import { date, id } from '../../shared/validators';
-import { unlockUserAchievement } from '../lib/authz';
+import { canReadJourney, isSiteAdmin, unlockUserAchievement } from '../lib/authz';
 import { countRateLimit, readBoundedJson, requireCloudUser } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
+import { canCallerReferenceMedia, loadMediaAccessMap } from './exhibitions';
 
 export const userFeaturesRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
@@ -259,14 +260,22 @@ function parsePreferencesJson(raw: string | undefined): UserPreferencesPayload {
   return {};
 }
 
-async function fetchJourneyRecord(db: D1Database, journeyId: string): Promise<Journey | null> {
+const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{12,48}$/;
+
+async function fetchJourneyWithOwner(
+  db: D1Database,
+  journeyId: string,
+): Promise<{ journey: Journey; ownerId: string } | null> {
   const row = await db
-    .prepare('SELECT data FROM journeys WHERE id = ?')
+    .prepare('SELECT data, owner_id FROM journeys WHERE id = ?')
     .bind(journeyId)
-    .first<{ data: string }>();
+    .first<{ data: string; owner_id?: string }>();
   if (!row) return null;
   try {
-    return JSON.parse(row.data) as Journey;
+    return {
+      journey: JSON.parse(row.data) as Journey,
+      ownerId: row.owner_id ?? '',
+    };
   } catch {
     return null;
   }
@@ -502,10 +511,16 @@ userFeaturesRoutes.get('/api/journeys/:id/comments', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
   const journeyId = id(c.req.param('id'));
+  const rawShare = c.req.query('share')?.trim() || '';
+  const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
 
-  const journey = await fetchJourneyRecord(costEnv.DB, journeyId);
-  if (!journey || (journey.visibility !== 'public' && !ctx.isAdmin)) {
-    throw new ApiError('旅途档案不存在或未公开', 404);
+  // P3-9: Use canReadJourney so private journey owners, collaborators, and valid share-link viewers can read comments
+  const loaded = await fetchJourneyWithOwner(costEnv.DB, journeyId);
+  if (
+    !loaded ||
+    !(await canReadJourney(costEnv.DB, ctx, loaded.journey, loaded.ownerId, shareParam))
+  ) {
+    throw new ApiError('旅途档案不存在或无权查看', 404);
   }
 
   const rows = await costEnv.DB.prepare(
@@ -532,8 +547,8 @@ userFeaturesRoutes.post('/api/journeys/:id/comments', async (c) => {
   const user = requireCloudUser(ctx);
   const journeyId = id(c.req.param('id'));
 
-  const journey = await fetchJourneyRecord(costEnv.DB, journeyId);
-  if (!journey || journey.visibility !== 'public') {
+  const loaded = await fetchJourneyWithOwner(costEnv.DB, journeyId);
+  if (!loaded || loaded.journey.visibility !== 'public') {
     throw new ApiError('旅途档案不存在或未公开', 404);
   }
 
@@ -575,7 +590,9 @@ userFeaturesRoutes.post('/api/journeys/:id/comments', async (c) => {
 userFeaturesRoutes.delete('/api/journeys/:id/comments/:commentId', async (c) => {
   const costEnv = c.get('costEnv');
   const ctx = c.get('cloudCtx');
-  const user = requireCloudUser(ctx);
+  // P2-9: Allow site admins (including legacy security_sessions admins without a cloud user row) to delete comments
+  const adminActor = isSiteAdmin(ctx);
+  const user = adminActor ? ctx.user : requireCloudUser(ctx);
   const journeyId = id(c.req.param('id'));
   const commentId = id(c.req.param('commentId'));
 
@@ -588,7 +605,7 @@ userFeaturesRoutes.delete('/api/journeys/:id/comments/:commentId', async (c) => 
   if (!row) {
     throw new ApiError('留言不存在', 404);
   }
-  if (row.user_id !== user.id && !ctx.isAdmin) {
+  if (!adminActor && (!user || row.user_id !== user.id)) {
     throw new ApiError('无权删除他人留言', 403);
   }
 
@@ -624,7 +641,8 @@ userFeaturesRoutes.get('/api/user/sky-logs', async (c) => {
 
 userFeaturesRoutes.post('/api/user/sky-logs', async (c) => {
   const costEnv = c.get('costEnv');
-  const user = requireCloudUser(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
 
   if (await countRateLimit(costEnv, `skylog:user:${user.id}`, 10 * 60_000, 30)) {
     throw new ApiError('观测日志提交过于频繁，请稍后再试', 429);
@@ -696,6 +714,49 @@ userFeaturesRoutes.post('/api/user/sky-logs', async (c) => {
       if (!seen.has(mid)) {
         seen.add(mid);
         linkedMediaIds.push(mid);
+      }
+    }
+  }
+
+  // P3-7: Verify ownership / read authorization of referenced planId, skySpotId, and linkedMediaIds
+  if (planId) {
+    const planRow = await costEnv.DB.prepare(
+      'SELECT user_id FROM shoot_plans WHERE id = ? LIMIT 1',
+    )
+      .bind(planId)
+      .first<{ user_id: string }>();
+    if (!planRow) {
+      throw new ApiError('关联的外拍计划不存在', 404);
+    }
+    if (planRow.user_id !== user.id) {
+      throw new ApiError('无权关联他人的外拍计划', 403);
+    }
+  }
+
+  if (skySpotId) {
+    const spotRow = await costEnv.DB.prepare(
+      'SELECT user_id FROM user_sky_spots WHERE id = ? LIMIT 1',
+    )
+      .bind(skySpotId)
+      .first<{ user_id: string }>();
+    if (!spotRow) {
+      throw new ApiError('关联的观星点不存在', 404);
+    }
+    if (spotRow.user_id !== user.id) {
+      throw new ApiError('无权关联他人的观星点', 403);
+    }
+  }
+
+  if (linkedMediaIds.length > 0) {
+    const mediaMap = await loadMediaAccessMap(costEnv.DB, linkedMediaIds);
+    for (const mid of linkedMediaIds) {
+      const entry = mediaMap.get(mid);
+      if (!entry || !entry.exists || entry.trashed) {
+        throw new ApiError(`关联的影像不存在: ${mid}`, 404);
+      }
+      const allowed = await canCallerReferenceMedia(costEnv.DB, ctx, entry, false);
+      if (!allowed) {
+        throw new ApiError(`无权关联他人私密影像: ${mid}`, 403);
       }
     }
   }

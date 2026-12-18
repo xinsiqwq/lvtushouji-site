@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { isAchievementId } from '../../shared/achievements';
 import { ApiError } from '../../shared/errors';
 import type {
@@ -8,11 +8,13 @@ import type {
   TimeCapsuleStatus,
 } from '../../shared/v70-contracts';
 import { id } from '../../shared/validators';
+import { writeAppLog } from '../lib/app-logger';
 import {
   emitUserNotification,
   isBlockedBetween,
   type AuthzContext,
 } from '../lib/authz';
+import { queryInChunks, uniqueNonEmptyStrings } from '../lib/d1-batch';
 import { enforceMemberApiQuota } from '../middleware/cost-limits';
 import { countRateLimit, readBoundedJson, requireCloudUser } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
@@ -22,9 +24,24 @@ import {
   loadJourneyAccessMap,
   loadMediaAccessMap,
   randomUrlToken,
+  type JourneyAccessEntry,
+  type MediaAccessEntry,
 } from './exhibitions';
 
 export const capsulesRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
 
 const MAX_LINKED_REFS = 10;
 const MAX_FUTURE_MS = 20 * 365 * 86400_000;
@@ -142,53 +159,90 @@ function parseStoredLinkedRefs(raw: string): TimeCapsuleLinkedRef[] {
   }
 }
 
-async function resolveLinkedRefsPermissions(
+type PreloadedCapsuleRefMaps = {
+  journeyMap: Map<string, JourneyAccessEntry>;
+  mediaMap: Map<string, MediaAccessEntry>;
+  skyLogOwners: Map<string, string>;
+  achievementsByUser: Map<string, Set<string>>;
+};
+
+async function preloadCapsuleRefMaps(
+  db: D1Database,
+  items: ReadonlyArray<{
+    senderUserId: string;
+    recipientUserId: string;
+    refs: readonly TimeCapsuleLinkedRef[];
+  }>,
+): Promise<PreloadedCapsuleRefMaps> {
+  const journeyIds: string[] = [];
+  const mediaIds: string[] = [];
+  const skyLogIds: string[] = [];
+  const achievementUserIds: string[] = [];
+
+  for (const item of items) {
+    let hasAchievement = false;
+    for (const ref of item.refs) {
+      if (ref.kind === 'journey') journeyIds.push(ref.targetId);
+      else if (ref.kind === 'media') mediaIds.push(ref.targetId);
+      else if (ref.kind === 'sky_log') skyLogIds.push(ref.targetId);
+      else if (ref.kind === 'achievement') hasAchievement = true;
+    }
+    if (hasAchievement) {
+      achievementUserIds.push(item.senderUserId, item.recipientUserId);
+    }
+  }
+
+  const uniqueSky = uniqueNonEmptyStrings(skyLogIds);
+  const uniqueAchUsers = uniqueNonEmptyStrings(achievementUserIds);
+
+  const [journeyMap, mediaMap, skyRows, achRows] = await Promise.all([
+    loadJourneyAccessMap(db, journeyIds),
+    loadMediaAccessMap(db, mediaIds),
+    queryInChunks<{ id: string; user_id: string }>(db, uniqueSky, (chunk, ph) =>
+      db.prepare(`SELECT id, user_id FROM sky_observation_logs WHERE id IN (${ph})`).bind(...chunk),
+    ),
+    queryInChunks<{ user_id: string; achievement_id: string }>(db, uniqueAchUsers, (chunk, ph) =>
+      db
+        .prepare(`SELECT user_id, achievement_id FROM user_achievements WHERE user_id IN (${ph})`)
+        .bind(...chunk),
+    ),
+  ]);
+
+  const skyLogOwners = new Map<string, string>();
+  for (const r of skyRows) {
+    skyLogOwners.set(r.id, r.user_id);
+  }
+
+  const achievementsByUser = new Map<string, Set<string>>();
+  for (const r of achRows) {
+    let set = achievementsByUser.get(r.user_id);
+    if (!set) {
+      set = new Set<string>();
+      achievementsByUser.set(r.user_id, set);
+    }
+    set.add(r.achievement_id);
+  }
+
+  return { journeyMap, mediaMap, skyLogOwners, achievementsByUser };
+}
+
+async function resolveLinkedRefsWithPreload(
   db: D1Database,
   viewerCtx: AuthzContext,
   senderUserId: string,
   recipientUserId: string,
-  refs: TimeCapsuleLinkedRef[],
+  refs: readonly TimeCapsuleLinkedRef[],
+  preloaded: PreloadedCapsuleRefMaps,
 ): Promise<TimeCapsuleLinkedRef[]> {
   if (refs.length === 0) return [];
 
-  const journeyIds = refs.filter((r) => r.kind === 'journey').map((r) => r.targetId);
-  const mediaIds = refs.filter((r) => r.kind === 'media').map((r) => r.targetId);
-  const skyLogIds = refs.filter((r) => r.kind === 'sky_log').map((r) => r.targetId);
-  const achievementIds = refs.filter((r) => r.kind === 'achievement').map((r) => r.targetId);
-
-  const [journeyMap, mediaMap] = await Promise.all([
-    loadJourneyAccessMap(db, journeyIds),
-    loadMediaAccessMap(db, mediaIds),
-  ]);
-
-  const skyLogOwners = new Map<string, string>();
-  if (skyLogIds.length > 0) {
-    const uniqueSky = [...new Set(skyLogIds)];
-    const placeholders = uniqueSky.map(() => '?').join(',');
-    const rows = await db
-      .prepare(`SELECT id, user_id FROM sky_observation_logs WHERE id IN (${placeholders})`)
-      .bind(...uniqueSky)
-      .all<{ id: string; user_id: string }>();
-    for (const r of rows.results) {
-      skyLogOwners.set(r.id, r.user_id);
-    }
-  }
-
-  const unlockedAchievements = new Set<string>();
-  if (achievementIds.length > 0) {
-    const rows = await db
-      .prepare('SELECT achievement_id FROM user_achievements WHERE user_id IN (?, ?)')
-      .bind(senderUserId, recipientUserId)
-      .all<{ achievement_id: string }>();
-    for (const r of rows.results) {
-      unlockedAchievements.add(r.achievement_id);
-    }
-  }
+  const senderAch = preloaded.achievementsByUser.get(senderUserId);
+  const recipientAch = preloaded.achievementsByUser.get(recipientUserId);
 
   const resolved: TimeCapsuleLinkedRef[] = [];
   for (const ref of refs) {
     if (ref.kind === 'journey') {
-      const entry = journeyMap.get(ref.targetId);
+      const entry = preloaded.journeyMap.get(ref.targetId);
       const visible = await isJourneyCurrentlyVisible(db, entry, {
         viewerCtx,
         allowOwnerBypass: true,
@@ -203,7 +257,7 @@ async function resolveLinkedRefsPermissions(
     }
 
     if (ref.kind === 'media') {
-      const entry = mediaMap.get(ref.targetId);
+      const entry = preloaded.mediaMap.get(ref.targetId);
       const visible = await isMediaCurrentlyVisible(db, entry, senderUserId, {
         viewerCtx,
         allowOwnerBypass: true,
@@ -218,7 +272,7 @@ async function resolveLinkedRefsPermissions(
     }
 
     if (ref.kind === 'sky_log') {
-      const owner = skyLogOwners.get(ref.targetId);
+      const owner = preloaded.skyLogOwners.get(ref.targetId);
       const visible = Boolean(owner && (owner === senderUserId || owner === recipientUserId));
       resolved.push({
         ...ref,
@@ -229,7 +283,10 @@ async function resolveLinkedRefsPermissions(
     }
 
     if (ref.kind === 'achievement') {
-      const visible = isAchievementId(ref.targetId) && unlockedAchievements.has(ref.targetId);
+      const unlocked = Boolean(
+        senderAch?.has(ref.targetId) || recipientAch?.has(ref.targetId),
+      );
+      const visible = isAchievementId(ref.targetId) && unlocked;
       resolved.push({
         ...ref,
         available: visible,
@@ -249,59 +306,83 @@ async function resolveLinkedRefsPermissions(
   return resolved;
 }
 
-async function mapCapsuleRow(
+async function mapCapsuleRowsBatch(
   db: D1Database,
   viewerCtx: AuthzContext,
-  row: TimeCapsuleJoinedRow,
+  rows: readonly TimeCapsuleJoinedRow[],
   nowMs: number,
   resolveRefs: boolean,
-): Promise<TimeCapsuleRecord> {
-  const unlockAt = Number(row.unlock_at);
+): Promise<TimeCapsuleRecord[]> {
+  if (rows.length === 0) return [];
   const viewerUserId = viewerCtx.user?.id ?? '';
-  const isParticipant =
-    Boolean(viewerUserId) &&
-    (viewerUserId === row.sender_user_id || viewerUserId === row.recipient_user_id);
 
-  // STRICT SERVER-CLOCK INVARIANT:
-  // bodyText is ALWAYS null while sealed, revoked, before server unlock_at, or unauthorized
-  const canRevealBody = isParticipant && row.status === 'opened' && nowMs >= unlockAt;
-  const rawRefs = parseStoredLinkedRefs(row.linked_refs_json);
-  const linkedRefs =
-    canRevealBody && resolveRefs
-      ? await resolveLinkedRefsPermissions(
-          db,
-          viewerCtx,
-          row.sender_user_id,
-          row.recipient_user_id,
-          rawRefs,
-        )
-      : rawRefs.map((ref) => ({
-          kind: ref.kind,
-          targetId: ref.targetId,
-          label: ref.label,
-          href: null,
-        }));
-
-  return {
-    id: row.id,
-    senderUserId: row.sender_user_id,
-    senderName: row.sender_name || row.sender_user_id,
-    recipientUserId: row.recipient_user_id,
-    recipientName: row.recipient_name || row.recipient_user_id,
-    planetUserId: row.planet_user_id,
-    title: row.title,
-    bodyText: canRevealBody ? row.body_text : null,
-    linkedRefs,
-    unlockAt,
-    openedAt: row.opened_at !== null && row.opened_at !== undefined ? Number(row.opened_at) : null,
-    status: row.status,
-    canOpenNow:
+  const prepared = rows.map((row) => {
+    const unlockAt = Number(row.unlock_at);
+    const isParticipant =
       Boolean(viewerUserId) &&
-      viewerUserId === row.recipient_user_id &&
-      row.status === 'sealed' &&
-      nowMs >= unlockAt,
-    createdAt: row.created_at,
-  };
+      (viewerUserId === row.sender_user_id || viewerUserId === row.recipient_user_id);
+    // STRICT SERVER-CLOCK INVARIANT:
+    // bodyText AND linkedRefs are ALWAYS hidden while sealed, revoked, before server unlock_at, or unauthorized.
+    const canRevealBody = isParticipant && row.status === 'opened' && nowMs >= unlockAt;
+    const rawRefs = canRevealBody && resolveRefs ? parseStoredLinkedRefs(row.linked_refs_json) : [];
+    return { row, unlockAt, canRevealBody, rawRefs };
+  });
+
+  const revealableItems = prepared
+    .filter((entry) => entry.canRevealBody && resolveRefs && entry.rawRefs.length > 0)
+    .map((entry) => ({
+      senderUserId: entry.row.sender_user_id,
+      recipientUserId: entry.row.recipient_user_id,
+      refs: entry.rawRefs,
+    }));
+
+  const preloaded =
+    revealableItems.length > 0
+      ? await preloadCapsuleRefMaps(db, revealableItems)
+      : {
+          journeyMap: new Map<string, JourneyAccessEntry>(),
+          mediaMap: new Map<string, MediaAccessEntry>(),
+          skyLogOwners: new Map<string, string>(),
+          achievementsByUser: new Map<string, Set<string>>(),
+        };
+
+  const out: TimeCapsuleRecord[] = [];
+  for (const { row, unlockAt, canRevealBody, rawRefs } of prepared) {
+    const linkedRefs =
+      canRevealBody && resolveRefs
+        ? await resolveLinkedRefsWithPreload(
+            db,
+            viewerCtx,
+            row.sender_user_id,
+            row.recipient_user_id,
+            rawRefs,
+            preloaded,
+          )
+        : [];
+
+    out.push({
+      id: row.id,
+      senderUserId: row.sender_user_id,
+      senderName: row.sender_name || row.sender_user_id,
+      recipientUserId: row.recipient_user_id,
+      recipientName: row.recipient_name || row.recipient_user_id,
+      planetUserId: row.planet_user_id,
+      title: row.title,
+      bodyText: canRevealBody ? row.body_text : null,
+      linkedRefs,
+      unlockAt,
+      openedAt:
+        row.opened_at !== null && row.opened_at !== undefined ? Number(row.opened_at) : null,
+      status: row.status,
+      canOpenNow:
+        Boolean(viewerUserId) &&
+        viewerUserId === row.recipient_user_id &&
+        row.status === 'sealed' &&
+        nowMs >= unlockAt,
+      createdAt: row.created_at,
+    });
+  }
+  return out;
 }
 
 /**
@@ -335,11 +416,7 @@ export async function loadCapsulesForPlanet(
     .bind(planetUserId, viewerUserId, viewerUserId)
     .all<TimeCapsuleJoinedRow>();
 
-  const out: TimeCapsuleRecord[] = [];
-  for (const row of rows.results) {
-    out.push(await mapCapsuleRow(db, viewerCtx, row, nowMs, true));
-  }
-  return out;
+  return mapCapsuleRowsBatch(db, viewerCtx, rows.results, nowMs, true);
 }
 
 // ---------- Routes ----------
@@ -364,10 +441,7 @@ capsulesRoutes.get('/api/capsules', async (c) => {
     .bind(user.id, user.id)
     .all<TimeCapsuleJoinedRow>();
 
-  const capsules: TimeCapsuleRecord[] = [];
-  for (const row of rows.results) {
-    capsules.push(await mapCapsuleRow(costEnv.DB, ctx, row, nowMs, true));
-  }
+  const capsules = await mapCapsuleRowsBatch(costEnv.DB, ctx, rows.results, nowMs, true);
 
   return c.json({
     capsules,
@@ -430,6 +504,37 @@ capsulesRoutes.post('/api/capsules', async (c) => {
       ? id(body.planetUserId)
       : recipient.id;
 
+  // P2-10: Validate explicit target planetUserId exists & is active (and not blocked)
+  if (planetUserId !== recipient.id) {
+    const planetOwner = await costEnv.DB.prepare(
+      "SELECT id FROM users WHERE id = ? AND status = 'active' LIMIT 1",
+    )
+      .bind(planetUserId)
+      .first<{ id: string }>();
+    if (!planetOwner) {
+      throw new ApiError('目标星球用户不存在', 404);
+    }
+    if (planetUserId !== user.id && (await isBlockedBetween(costEnv.DB, user.id, planetUserId))) {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'warn',
+          source: 'server',
+          category: 'capsules',
+          message: 'Blocked user attempted to place time capsule on restricted planet',
+          path: c.req.path,
+          method: c.req.method,
+          status: 403,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: { senderUserId: user.id, planetUserId },
+        },
+        getWaitUntilSafe(c),
+      );
+      throw new ApiError('无法将该时光胶囊放置在目标用户的星球上', 403);
+    }
+  }
+
   const capsuleId = `cap_${randomUrlToken(10)}`;
   const createdAt = new Date(nowMs).toISOString();
 
@@ -475,12 +580,7 @@ capsulesRoutes.post('/api/capsules', async (c) => {
     planetUserId,
     title,
     bodyText: null, // ALWAYS null while sealed
-    linkedRefs: linkedRefs.map((ref) => ({
-      kind: ref.kind,
-      targetId: ref.targetId,
-      label: ref.label,
-      href: null,
-    })),
+    linkedRefs: [], // P2-10: ALWAYS hidden before unlock_at / while sealed
     unlockAt: unlockAtMs,
     openedAt: null,
     status: 'sealed',
@@ -523,6 +623,22 @@ capsulesRoutes.post('/api/capsules/:id/open', async (c) => {
     throw new ApiError('时光胶囊不存在', 404);
   }
   if (row.recipient_user_id !== user.id) {
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'warn',
+        source: 'server',
+        category: 'capsules',
+        message: 'Unauthorized attempt to open time capsule by non-recipient',
+        path: c.req.path,
+        method: c.req.method,
+        status: 403,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { capsuleId, actorUserId: user.id },
+      },
+      getWaitUntilSafe(c),
+    );
     throw new ApiError('仅收件人可开启此时光胶囊', 403);
   }
   if (row.status === 'revoked') {
@@ -569,7 +685,7 @@ capsulesRoutes.post('/api/capsules/:id/open', async (c) => {
     status: 'opened',
     opened_at: openedAt,
   };
-  const capsule = await mapCapsuleRow(costEnv.DB, ctx, openedRow, nowMs, true);
+  const [capsule] = await mapCapsuleRowsBatch(costEnv.DB, ctx, [openedRow], nowMs, true);
   return c.json({ capsule });
 });
 

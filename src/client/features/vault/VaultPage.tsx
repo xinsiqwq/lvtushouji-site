@@ -148,16 +148,6 @@ export default function VaultPage() {
   const [accelRoute, setAccelRoute] = useState<ResolvedAccelRoute | null>(null);
   const vaultTurbo = useTurboDownload();
 
-  useEffect(() => {
-    let active = true;
-    void resolveBestDownloadRoute().then((route) => {
-      if (active) setAccelRoute(route);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
   const [vaultMode, setVaultModeState] = useState<VaultMode>(() => parseVaultModeFromSearch(search));
 
   const [code, setCode] = useState('');
@@ -165,6 +155,20 @@ export default function VaultPage() {
   const [error, setError] = useState('');
   const [slip, setSlip] = useState<VaultRedeemSlip | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // On-demand route probing: consume 0 bytes until a ticket is actually redeemed,
+  // and only measure throughput when the redeemed file is >= 8 MB (and Save-Data is off).
+  useEffect(() => {
+    if (!slip) return;
+    let active = true;
+    const isLargeFile = slip.fileSize >= 8 * 1024 * 1024;
+    void resolveBestDownloadRoute({ measureThroughput: isLargeFile }).then((route) => {
+      if (active) setAccelRoute(route);
+    });
+    return () => {
+      active = false;
+    };
+  }, [slip?.ticketId, slip?.fileSize]);
 
   // Owner one-way Inbox management state
   const [inboxInvites, setInboxInvites] = useState<InboxInviteRecord[]>([]);
@@ -198,8 +202,11 @@ export default function VaultPage() {
 
   const autoRedeemedCodeRef = useRef<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const textPreviewAbortRef = useRef<AbortController | null>(null);
 
   const resetPreviewState = useCallback(() => {
+    textPreviewAbortRef.current?.abort();
+    textPreviewAbortRef.current = null;
     setImagePreviewOpen(false);
     setImagePreviewError('');
     setDarkroomOpen(false);
@@ -212,6 +219,8 @@ export default function VaultPage() {
 
   useEffect(() => {
     return () => {
+      textPreviewAbortRef.current?.abort();
+      textPreviewAbortRef.current = null;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -529,28 +538,41 @@ export default function VaultPage() {
   const handleToggleTextPreview = async () => {
     if (!slip || !canPreviewText) return;
     if (textPreviewOpen) {
+      textPreviewAbortRef.current?.abort();
+      textPreviewAbortRef.current = null;
       setTextPreviewOpen(false);
       return;
     }
     setTextPreviewOpen(true);
     if (textContent !== null || textLoading) return;
 
+    textPreviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    textPreviewAbortRef.current = controller;
     setTextLoading(true);
     setTextError('');
     try {
       const res = await fetch(inlineUrl, {
         cache: 'no-store',
         credentials: 'same-origin',
+        signal: controller.signal,
       });
       if (!res.ok) {
         throw new Error(`无法读取文本内容 (${res.status})`);
       }
       const body = await res.text();
+      if (controller.signal.aborted) return;
       setTextContent(body);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       setTextError(err instanceof Error ? err.message : '在线阅读加载失败，请直接下载原件。');
     } finally {
-      setTextLoading(false);
+      if (textPreviewAbortRef.current === controller) {
+        textPreviewAbortRef.current = null;
+        setTextLoading(false);
+      }
     }
   };
 

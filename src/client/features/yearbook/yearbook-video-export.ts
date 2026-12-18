@@ -1,3 +1,5 @@
+import { logClientEvent } from '../../lib/logger';
+
 const FPS = 24;
 export const FRAME_WIDTH = 1280;
 export const FRAME_HEIGHT = 720;
@@ -7,13 +9,42 @@ const config: VideoEncoderConfig = {
   codec: 'vp8', width: FRAME_WIDTH, height: FRAME_HEIGHT, bitrate: 3_000_000, framerate: FPS,
 };
 
+function isSafariOrIosWebKit(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isIos = /iPhone|iPad|iPod/i.test(ua);
+  const isSafari = /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|FxiOS|Edg|Android/i.test(ua);
+  return isIos || isSafari;
+}
+
+function assertNotAborted(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+}
+
 export async function videoExportSupport(): Promise<VideoExportSupport> {
-  const recorder = typeof MediaRecorder !== 'undefined' && typeof HTMLCanvasElement !== 'undefined' &&
+  const preferMp4 = isSafariOrIosWebKit();
+  const mimeCandidates = preferMp4
+    ? ['video/mp4;codecs=avc1.42E01E', 'video/mp4', 'video/webm;codecs=vp8', 'video/webm']
+    : ['video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+  const recorder =
+    typeof MediaRecorder !== 'undefined' &&
+    typeof MediaRecorder.isTypeSupported === 'function' &&
+    typeof HTMLCanvasElement !== 'undefined' &&
     typeof HTMLCanvasElement.prototype.captureStream === 'function'
-    ? ['video/webm;codecs=vp8', 'video/webm', 'video/mp4'].find((type) => MediaRecorder.isTypeSupported(type)) ?? null
-    : null;
-  const codec = typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined' &&
-    await VideoEncoder.isConfigSupported(config).then((result) => !!result.supported, () => false);
+      ? mimeCandidates.find((type) => {
+          try {
+            return MediaRecorder.isTypeSupported(type);
+          } catch {
+            return false;
+          }
+        }) ?? null
+      : null;
+  const codec =
+    typeof VideoEncoder !== 'undefined' &&
+    typeof VideoFrame !== 'undefined' &&
+    (await VideoEncoder.isConfigSupported(config).then((result) => !!result.supported, () => false));
   return { codec, recorder };
 }
 
@@ -99,11 +130,19 @@ async function record(canvas: HTMLCanvasElement, total: number, render: (i: numb
     const parts: Blob[] = [];
     let failed = false;
     recorder.ondataavailable = (event) => { if (event.data.size) parts.push(event.data); };
+    let stopTimer: ReturnType<typeof setTimeout> | null = null;
     const stopped = new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
-      recorder.onerror = () => { failed = true; resolve(); };
+      const done = () => {
+        if (stopTimer !== null) {
+          clearTimeout(stopTimer);
+          stopTimer = null;
+        }
+        resolve();
+      };
+      recorder.onstop = done;
+      recorder.onerror = () => { failed = true; done(); };
     });
-    recorder.start();
+    recorder.start(250);
     try {
       const start = performance.now();
       for (let i = 0; i < total; i++) {
@@ -113,9 +152,20 @@ async function record(canvas: HTMLCanvasElement, total: number, render: (i: numb
         await new Promise((resolve) => setTimeout(resolve, Math.max(0, wait)));
       }
     } finally {
-      if (recorder.state !== 'inactive') recorder.stop();
+      if (recorder.state !== 'inactive') {
+        stopTimer = setTimeout(() => { failed = true; }, 15_000);
+        try {
+          recorder.stop();
+        } catch {
+          failed = true;
+        }
+      }
     }
-    await stopped;
+    await Promise.race([
+      stopped,
+      new Promise<void>((resolve) => setTimeout(() => { failed = true; resolve(); }, 15_000)),
+    ]);
+    if (stopTimer !== null) clearTimeout(stopTimer);
     if (failed || !parts.length) throw new Error('未收到浏览器录制结果');
     return new Blob(parts, { type: mimeType.split(';')[0] });
   } finally {
@@ -127,7 +177,13 @@ export async function exportYearbookVideo(
   seconds: number, draw: DrawFrame, signal: AbortSignal, progress: (fraction: number) => void,
 ) {
   if (!Number.isFinite(seconds) || seconds <= 0) throw new Error('请先选择年度回忆内容');
+  const startedAt = performance.now();
   const support = await videoExportSupport();
+  const preferMp4Recorder = isSafariOrIosWebKit() && Boolean(support.recorder?.startsWith('video/mp4'));
+  logClientEvent('info', 'yearbook', '开始导出年度回忆短片', {
+    meta: { seconds, codec: support.codec, recorder: support.recorder, preferMp4Recorder },
+  });
+
   const canvas = document.createElement('canvas');
   canvas.width = FRAME_WIDTH;
   canvas.height = FRAME_HEIGHT;
@@ -135,17 +191,66 @@ export async function exportYearbookVideo(
   if (!ctx) throw new Error('无法创建短片画布');
   const total = Math.ceil(seconds * FPS);
   const render = async (i: number) => {
-    signal.throwIfAborted();
+    assertNotAborted(signal);
     await draw(ctx, i / FPS);
-    signal.throwIfAborted();
+    assertNotAborted(signal);
     if (i % 6 === 0) progress(i / total);
   };
-  if (support.codec) {
-    try { return await encode(canvas, total, render); }
-    catch (error) {
-      if (signal.aborted || !support.recorder || !(error instanceof DOMException)) throw error;
+
+  try {
+    // On Safari/iOS prefer native MP4 via MediaRecorder because iOS Photos / QuickTime cannot play VP8 WebM.
+    if (preferMp4Recorder && support.recorder) {
+      const blob = await record(canvas, total, render, support.recorder);
+      logClientEvent('info', 'yearbook', '年度回忆短片导出成功（MP4）', {
+        durationMs: Math.round(performance.now() - startedAt),
+        meta: { mime: blob.type, bytes: blob.size },
+      });
+      return blob;
     }
+
+    if (support.codec) {
+      try {
+        const blob = await encode(canvas, total, render);
+        logClientEvent('info', 'yearbook', '年度回忆短片导出成功（WebCodecs）', {
+          durationMs: Math.round(performance.now() - startedAt),
+          meta: { mime: blob.type, bytes: blob.size },
+        });
+        return blob;
+      } catch (error) {
+        const isAbort =
+          signal.aborted ||
+          (error instanceof DOMException && error.name === 'AbortError') ||
+          (error instanceof Error && error.name === 'AbortError');
+        if (isAbort || !support.recorder) throw error;
+        logClientEvent('warn', 'yearbook', 'WebCodecs 编码失败，自动回退 MediaRecorder', {
+          meta: {
+            reason: error instanceof Error ? error.message.slice(0, 160) : String(error),
+            fallbackMime: support.recorder,
+          },
+        });
+      }
+    }
+
+    if (support.recorder) {
+      const blob = await record(canvas, total, render, support.recorder);
+      logClientEvent('info', 'yearbook', '年度回忆短片导出成功（MediaRecorder）', {
+        durationMs: Math.round(performance.now() - startedAt),
+        meta: { mime: blob.type, bytes: blob.size },
+      });
+      return blob;
+    }
+
+    throw new Error('此设备暂不支持短片导出，仍可播放网页');
+  } catch (err) {
+    if (!signal.aborted) {
+      logClientEvent('error', 'yearbook', '年度回忆短片导出失败', {
+        durationMs: Math.round(performance.now() - startedAt),
+        meta: { reason: err instanceof Error ? err.message.slice(0, 200) : String(err) },
+      });
+    }
+    throw err;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  if (support.recorder) return record(canvas, total, render, support.recorder);
-  throw new Error('此设备暂不支持短片导出，仍可播放网页');
 }

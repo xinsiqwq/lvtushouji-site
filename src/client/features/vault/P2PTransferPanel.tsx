@@ -23,13 +23,34 @@ function TransferSession({ currentUserId, onSwitchToVault }: P2PTransferPanelPro
   const [incoming, setIncoming] = useState<{ meta: TransferMeta; decide: (accept: boolean) => void }>();
   const [url, setUrl] = useState('');
   const active = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const cleanupRef = useRef<(() => Promise<void>) | null>(null);
   const busy = Boolean(status);
-  useEffect(() => () => active.current?.abort(), []);
   useEffect(() => {
-    if (!result?.received) { setUrl(''); return; }
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      active.current?.abort();
+      const fn = cleanupRef.current;
+      cleanupRef.current = null;
+      if (fn) void fn().catch(() => {});
+    };
+  }, []);
+  useEffect(() => {
+    if (!result?.received) {
+      setUrl('');
+      return;
+    }
     const href = URL.createObjectURL(result.received);
     setUrl(href);
-    return () => URL.revokeObjectURL(href);
+    cleanupRef.current = result.cleanup ?? null;
+    return () => {
+      URL.revokeObjectURL(href);
+      if (result.cleanup && cleanupRef.current === result.cleanup) {
+        cleanupRef.current = null;
+        void result.cleanup().catch(() => {});
+      }
+    };
   }, [result]);
 
   function clear() {
@@ -49,28 +70,47 @@ function TransferSession({ currentUserId, onSwitchToVault }: P2PTransferPanelPro
     try {
       const done = await transferOriginal(send ? file! : code, {
         signal,
-        onStatus: (text) => { if (!signal.aborted) setStatus(text); },
-        onProgress: (sent, total) => { if (!signal.aborted) setProgress([sent, total]); },
+        onStatus: (text) => {
+          if (!signal.aborted && mountedRef.current) setStatus(text);
+        },
+        onProgress: (sent, total) => {
+          if (!signal.aborted && mountedRef.current) setProgress([sent, total]);
+        },
         onRoom: (id, until) => {
-          if (signal.aborted) return;
+          if (signal.aborted || !mountedRef.current) return;
           setCode(id);
           setExpires(new Date(until).toLocaleTimeString());
         },
-        confirmReceive: (meta) => new Promise<boolean>((resolve) => {
-          setStatus('请核对来件');
-          setIncoming({ meta, decide: resolve });
-          signal.addEventListener('abort', () => resolve(false), { once: true });
-        }),
+        confirmReceive: (meta) =>
+          new Promise<boolean>((resolve) => {
+            if (!mountedRef.current || signal.aborted) {
+              resolve(false);
+              return;
+            }
+            setStatus('请核对来件');
+            setIncoming({ meta, decide: resolve });
+            signal.addEventListener('abort', () => resolve(false), { once: true });
+          }),
       });
-      if (!signal.aborted) setResult(done);
+      if (!signal.aborted && mountedRef.current) {
+        setResult(done);
+      } else if (done.cleanup) {
+        void done.cleanup().catch(() => {});
+      }
     } catch (err) {
-      setError(signal.aborted ? '已取消直传' : err instanceof Error ? err.message : '连接失败');
+      if (mountedRef.current) {
+        setError(signal.aborted ? '已取消直传' : err instanceof Error ? err.message : '连接失败');
+      }
     } finally {
       controller.abort();
-      active.current = null;
-      setStatus('');
-      setIncoming(undefined);
-      setExpires('');
+      if (active.current === controller) {
+        active.current = null;
+      }
+      if (mountedRef.current) {
+        setStatus('');
+        setIncoming(undefined);
+        setExpires('');
+      }
     }
   }
 

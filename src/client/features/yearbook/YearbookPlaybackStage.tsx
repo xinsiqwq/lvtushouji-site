@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Pause, Play } from 'lucide-react';
 import type { Journey, Stop } from '../../../shared/types';
 import type { YearbookConfig, YearbookRecord } from '../../../shared/v70-contracts';
+import { triggerSafeBlobDownload } from '../../components/canvas-compat';
+import { useNativeDialogLightDismiss } from '../../components/use-dialog-a11y';
+import { logClientEvent } from '../../lib/logger';
 import {
   exportYearbookVideo, FRAME_HEIGHT, FRAME_WIDTH, videoExportSupport, type DrawFrame,
 } from './yearbook-video-export';
@@ -248,8 +251,11 @@ function makeRenderer(story: YearbookStory, scenes: Scene[], reduced: boolean): 
 
 export function YearbookPlaybackStage({ story }: { story: YearbookStory }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const bufferRef = useRef<HTMLCanvasElement | null>(null);
   const confirm = useRef<HTMLDialogElement>(null);
   const job = useRef<AbortController | null>(null);
+  const closeConfirm = useCallback(() => confirm.current?.close(), []);
+  useNativeDialogLightDismiss(confirm, closeConfirm);
   const [playing, setPlaying] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [progress, setProgress] = useState<number | null>(null);
@@ -263,7 +269,14 @@ export function YearbookPlaybackStage({ story }: { story: YearbookStory }) {
 
   useEffect(() => {
     void videoExportSupport().then((info) => setAvailable(!!(info.codec || info.recorder)));
-    return () => job.current?.abort();
+    return () => {
+      job.current?.abort();
+      if (bufferRef.current) {
+        bufferRef.current.width = 0;
+        bufferRef.current.height = 0;
+        bufferRef.current = null;
+      }
+    };
   }, []);
   useEffect(() => {
     setSeconds(0);
@@ -276,10 +289,19 @@ export function YearbookPlaybackStage({ story }: { story: YearbookStory }) {
     let live = true, frame = 0;
     const ctx = canvas.current?.getContext('2d');
     if (!ctx || !duration) return;
-    const buffer = document.createElement('canvas');
-    buffer.width = FRAME_WIDTH;
-    buffer.height = FRAME_HEIGHT;
-    const offscreen = buffer.getContext('2d')!;
+    if (!bufferRef.current) {
+      const reusable = document.createElement('canvas');
+      reusable.width = FRAME_WIDTH;
+      reusable.height = FRAME_HEIGHT;
+      bufferRef.current = reusable;
+    }
+    const buffer = bufferRef.current;
+    if (buffer.width !== FRAME_WIDTH || buffer.height !== FRAME_HEIGHT) {
+      buffer.width = FRAME_WIDTH;
+      buffer.height = FRAME_HEIGHT;
+    }
+    const offscreen = buffer.getContext('2d');
+    if (!offscreen) return;
     const start = performance.now();
     const from = Math.min(duration, seconds);
     const paint = async () => {
@@ -313,15 +335,16 @@ export function YearbookPlaybackStage({ story }: { story: YearbookStory }) {
     setProgress(0);
     try {
       const blob = await exportYearbookVideo(duration, makeRenderer(story, scenes, false), controller.signal, setProgress);
-      controller.signal.throwIfAborted();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = story.yearbook.title + (blob.type === 'video/mp4' ? '.mp4' : '.webm');
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    } catch {
-      if (!controller.signal.aborted) setError('短片导出失败，当前草稿已保留。可检查照片权限后重试。');
+      if (controller.signal.aborted) return;
+      const ext = blob.type.includes('mp4') ? '.mp4' : '.webm';
+      triggerSafeBlobDownload(blob, story.yearbook.title + ext, 30_000);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        logClientEvent('error', 'yearbook', '放映舞台短片导出异常', {
+          meta: { reason: err instanceof Error ? err.message.slice(0, 180) : String(err) },
+        });
+        setError('短片导出失败，当前草稿已保留。可检查照片权限后重试。');
+      }
     } finally {
       job.current = null;
       setProgress(null);
@@ -354,8 +377,12 @@ export function YearbookPlaybackStage({ story }: { story: YearbookStory }) {
       </div>
       <p className="text-sm text-ink-muted">{scenes[index]?.title}　{scenes[index]?.caption}</p>
       {error && <p role="alert">{error}</p>}
-      <dialog ref={confirm} aria-label="确认导出短片"
-        className="m-auto max-w-[min(28rem,92vw)] rounded-3xl border border-hairline bg-page p-6 text-ink backdrop:bg-black/50">
+      <dialog
+        ref={confirm}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        aria-label="确认导出短片"
+        className="m-auto max-w-[min(28rem,92vw)] rounded-3xl border border-hairline bg-page p-6 text-ink backdrop:bg-black/50"
+      >
         <h2 className="font-editorial-serif text-xl">保存到这台设备？</h2>
         <p>已下载的副本无法远程撤回。请先确认照片、路线与字幕适合保存在本地。</p>
         <div className="flex justify-end gap-3">

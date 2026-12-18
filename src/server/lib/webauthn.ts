@@ -9,6 +9,7 @@ import {
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { isoBase64URL } from '@simplewebauthn/server/helpers';
+import { resolveTrustedMirrorOrigin } from './download-accel';
 import { CloudSecurityError } from '../middleware/security';
 import type { AccountSessionUser, UserPasskeySummary } from '../../shared/types';
 import type { AppBindings, CloudContext } from '../types';
@@ -67,6 +68,15 @@ export function resolveWebAuthnConfig(
   request: Request,
   env: AppBindings,
 ): { rpID: string; rpName: string; expectedOrigin: string } {
+  const mirrorOrigin = resolveTrustedMirrorOrigin(request);
+  if (mirrorOrigin) {
+    const mirrorUrl = new URL(mirrorOrigin);
+    return {
+      rpID: mirrorUrl.hostname,
+      rpName: 'Secret',
+      expectedOrigin: mirrorUrl.origin,
+    };
+  }
   const reqUrl = new URL(request.url);
   const rpID = env.WEBAUTHN_RP_ID?.trim() || reqUrl.hostname;
   const expectedOrigin = env.WEBAUTHN_ORIGIN?.trim() || reqUrl.origin;
@@ -118,7 +128,7 @@ export async function createPasskeyRegistrationOptions(
   env: AppBindings,
   ctx: CloudContext,
   user: AccountSessionUser,
-  opts: { promotion?: boolean; name?: unknown } = {},
+  opts: { promotion?: boolean; name?: unknown; requireUserVerification?: boolean } = {},
 ): Promise<{ challengeId: string; options: PublicKeyCredentialCreationOptionsJSON }> {
   const existingRows = await env.DB.prepare(
     'SELECT id, transports_json FROM user_passkeys WHERE user_id = ? ORDER BY registered_at DESC',
@@ -131,7 +141,10 @@ export async function createPasskeyRegistrationOptions(
   }
 
   const { rpID, rpName, expectedOrigin } = resolveWebAuthnConfig(request, env);
-  const expectedUserVerification = PASSKEY_USER_VERIFICATION;
+  const expectedUserVerification: WebAuthnChallengeMeta['expectedUserVerification'] =
+    user.role === 'admin' || opts.requireUserVerification === true
+      ? 'required'
+      : PASSKEY_USER_VERIFICATION;
   const name = sanitizePasskeyName(opts.name, '通行密钥');
 
   const options = await generateRegistrationOptions({
@@ -303,9 +316,11 @@ export async function createPasskeyAuthenticationOptions(
   request: Request,
   env: AppBindings,
   ctx: CloudContext,
+  opts: { requireUserVerification?: boolean } = {},
 ): Promise<{ challengeId: string; options: PublicKeyCredentialRequestOptionsJSON }> {
   const { rpID, expectedOrigin } = resolveWebAuthnConfig(request, env);
-  const expectedUserVerification = PASSKEY_USER_VERIFICATION;
+  const expectedUserVerification: WebAuthnChallengeMeta['expectedUserVerification'] =
+    opts.requireUserVerification === true ? 'required' : PASSKEY_USER_VERIFICATION;
 
   const options = await generateAuthenticationOptions({
     rpID,
@@ -386,14 +401,13 @@ export async function verifyPasskeyAuthentication(
     .first<JoinedPasskeyUserRow>();
 
   if (!joined) {
-    throw new CloudSecurityError('未找到对应的通行密钥，可能已在服务端移除', 404);
+    // Return 404 so browsers supporting WebAuthn Signal API can invoke signalUnknownCredential
+    // to purge orphaned/deleted passkeys; ban status is never disclosed before signature verification.
+    throw new CloudSecurityError('该通行密钥不存在或已被移除', 404);
   }
-  if (joined.u_status === 'banned') {
-    throw new CloudSecurityError(
-      `该账号已被停用${joined.u_ban_reason ? `：${joined.u_ban_reason}` : ''}`,
-      403,
-    );
-  }
+
+  const mustVerifyUser =
+    resolveRequireUserVerification(meta.expectedUserVerification) || joined.u_role === 'admin';
 
   let verification: Awaited<ReturnType<typeof verifyAuthenticationResponse>>;
   try {
@@ -408,7 +422,7 @@ export async function verifyPasskeyAuthentication(
         counter: Number(joined.counter),
         transports: parseTransports(joined.transports_json),
       },
-      requireUserVerification: resolveRequireUserVerification(meta.expectedUserVerification),
+      requireUserVerification: mustVerifyUser,
     });
   } catch {
     throw new CloudSecurityError('通行密钥验证失败', 401);
@@ -418,20 +432,34 @@ export async function verifyPasskeyAuthentication(
     throw new CloudSecurityError('通行密钥验证失败', 401);
   }
 
+  // Only inspect ban status AFTER cryptographic proof of key ownership
+  if (joined.u_status === 'banned') {
+    throw new CloudSecurityError(
+      `该账号已被停用${joined.u_ban_reason ? `：${joined.u_ban_reason}` : ''}`,
+      403,
+    );
+  }
+
   const info = verification.authenticationInfo;
-  await env.DB.prepare(
+  const newCounter = Number(info.newCounter ?? joined.counter);
+  const updateRes = await env.DB.prepare(
     `UPDATE user_passkeys
      SET counter = ?, device_type = ?, backed_up = ?, last_used_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND (counter = 0 OR ? > counter)`,
   )
     .bind(
-      Number(info.newCounter ?? joined.counter),
+      newCounter,
       info.credentialDeviceType || joined.device_type,
       info.credentialBackedUp ? 1 : 0,
       now,
       joined.id,
+      newCounter,
     )
     .run();
+
+  if (!updateRes.meta.changes) {
+    throw new CloudSecurityError('通行密钥验证失败', 401);
+  }
 
   return joined;
 }

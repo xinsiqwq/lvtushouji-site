@@ -562,6 +562,15 @@ export type ArenaLobbySummary = {
   scoreRed: number;
   scoreBlue: number;
   mutators?: SandstormMutatorId[];
+  hasPassword?: boolean;
+  locked?: boolean;
+  region?: ArenaRegionHint;
+  ctSize?: number;
+  tSize?: number;
+  allVsAi?: boolean;
+  startMoney?: number;
+  halftimeSwap?: boolean;
+  tacticalTimeout?: boolean;
   createdAt: string;
   updatedAt: string;
 };
@@ -579,6 +588,14 @@ export type ArenaCreateRoomRequest = {
   roundsToWin?: number;
   targetKills?: number;
   region?: ArenaRegionHint;
+  password?: string;
+  locked?: boolean;
+  ctSize?: number;
+  tSize?: number;
+  allVsAi?: boolean;
+  startMoney?: number;
+  halftimeSwap?: boolean;
+  tacticalTimeout?: boolean;
 };
 
 export type ArenaCreateRoomResponse = {
@@ -590,6 +607,41 @@ export type ArenaCreateRoomResponse = {
 export type ArenaRoomsListResponse = {
   rooms: ArenaLobbySummary[];
   totalPublic: number;
+};
+
+export type ArenaQuickJoinResponse = {
+  room: ArenaLobbySummary | null;
+};
+
+export type ArenaPingResponse = {
+  ok: true;
+  ts: number;
+  colo: string;
+};
+
+export type ArenaFriendActiveRoom = {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarPreset: string;
+  roomCode: string;
+  roomName: string;
+  hostName: string;
+  isHost: boolean;
+  mode: ArenaGameMode;
+  mapId: ArenaMapId;
+  phase: ArenaPhase;
+  humanCount: number;
+  maxHumans: number;
+  hasPassword: boolean;
+  locked: boolean;
+  region: ArenaRegionHint;
+  isPublic: boolean;
+  updatedAt: string;
+};
+
+export type ArenaFriendsActiveResponse = {
+  friends: ArenaFriendActiveRoom[];
 };
 
 export type ArenaMatchPlayerStat = {

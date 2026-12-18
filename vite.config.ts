@@ -91,10 +91,21 @@ function sandstormBundlePlugin(): Plugin {
       if (!fs.existsSync(htmlPath)) return;
 
       const html = fs.readFileSync(htmlPath, 'utf8');
-      const scriptMatches = [...html.matchAll(/<script\s+src="([^"]+)"><\/script>/g)];
-      const libSrcs = scriptMatches.map((m) => m[1]!).filter((s) => s.startsWith('lib/'));
-      const appSrcs = scriptMatches.map((m) => m[1]!).filter((s) => s.startsWith('js/'));
-      if (!libSrcs.length || !appSrcs.length) return;
+      const scriptTagRe = /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/gi;
+      const scriptMatches = [...html.matchAll(scriptTagRe)];
+      const libMatches = scriptMatches.filter((m) => m[1]!.startsWith('lib/'));
+      const appMatches = scriptMatches.filter((m) => m[1]!.startsWith('js/'));
+      const libSrcs = libMatches.map((m) => m[1]!);
+      const appSrcs = appMatches.map((m) => m[1]!);
+
+      const requiredEntries = ['lib/three.min.js', 'js/core.js', 'js/net.js', 'js/game.js', 'js/main.js'];
+      const captured = new Set([...libSrcs, ...appSrcs]);
+      const missingEntries = requiredEntries.filter((rel) => !captured.has(rel));
+      if (!libSrcs.length || !appSrcs.length || missingEntries.length > 0) {
+        throw new Error(
+          `[sandstorm-script-bundle] Failed to match required Sandstorm scripts in index.html: ${missingEntries.join(', ') || 'empty script list'}`,
+        );
+      }
 
       const libCode = libSrcs
         .map((rel) => fs.readFileSync(path.join(sandstormDir, rel), 'utf8'))
@@ -116,17 +127,38 @@ function sandstormBundlePlugin(): Plugin {
       fs.writeFileSync(path.join(sandstormDir, libFile), libCode, 'utf8');
       fs.writeFileSync(path.join(sandstormDir, appFile), appCode, 'utf8');
 
-      // Replace sequential <script> tags with 2 content-hashed immutable bundles
-      const firstScriptIdx = html.indexOf(`<script src="${libSrcs[0]}"></script>`);
-      const lastScriptTag = `<script src="${appSrcs[appSrcs.length - 1]}"></script>`;
-      const lastScriptIdx = html.lastIndexOf(lastScriptTag);
-      if (firstScriptIdx === -1 || lastScriptIdx === -1) return;
+      // Replace matched <script> tags cleanly even if attributes/whitespace vary
+      let injected = false;
+      const nextHtml = html.replace(scriptTagRe, (full, src: string) => {
+        if (!src.startsWith('lib/') && !src.startsWith('js/')) return full;
+        if (!injected) {
+          injected = true;
+          return `<script src="${libFile}"></script>\n<script src="${appFile}"></script>`;
+        }
+        return '';
+      });
+      if (!injected) {
+        throw new Error('[sandstorm-script-bundle] Failed to inject bundled script tags into index.html');
+      }
+      fs.writeFileSync(htmlPath, nextHtml.replace(/\n{3,}/g, '\n\n'), 'utf8');
 
-      const nextHtml =
-        html.slice(0, firstScriptIdx) +
-        `<script src="${libFile}"></script>\n<script src="${appFile}"></script>` +
-        html.slice(lastScriptIdx + lastScriptTag.length);
-      fs.writeFileSync(htmlPath, nextHtml, 'utf8');
+      // Prune redundant already-bundled loose scripts from dist/client/sandstorm while keeping
+      // every script referenced by glb-preview.html and the background Worker (js/bg-pump.js).
+      const keepRel = new Set<string>(['js/bg-pump.js', 'js/glb-preview.js']);
+      const previewHtmlPath = path.join(sandstormDir, 'glb-preview.html');
+      if (fs.existsSync(previewHtmlPath)) {
+        const previewHtml = fs.readFileSync(previewHtmlPath, 'utf8');
+        for (const m of previewHtml.matchAll(scriptTagRe)) {
+          if (m[1]) keepRel.add(m[1]);
+        }
+      }
+      for (const rel of [...libSrcs, ...appSrcs]) {
+        if (keepRel.has(rel)) continue;
+        const abs = path.join(sandstormDir, rel);
+        if (fs.existsSync(abs)) {
+          fs.unlinkSync(abs);
+        }
+      }
     },
   };
 }

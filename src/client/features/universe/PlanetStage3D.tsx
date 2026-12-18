@@ -2,17 +2,35 @@ import { useEffect, useRef, useState } from 'react';
 import { Color, Mesh, Program, Renderer, Triangle, Vec2, Vec3 } from 'ogl';
 import { Mail, Pause, Play, RotateCcw } from 'lucide-react';
 import type { PlanetStage3DProps } from '../../../shared/v70-contracts';
+import { logClientEvent } from '../../lib/logger';
 import { PLANET_FRAGMENT, PLANET_VERTEX, DEG, clamp, planetPalette } from './planet-shaders';
 import { PlanetFallbackView, PlanetIndex } from './PlanetFallbackView';
 
 const motionQuery = '(prefers-reduced-motion: reduce)';
 const initialPose = () => ({ yaw: 0, pitch: .32, time: 0, radius: 1 });
 
-export function PlanetStage3D(props: PlanetStage3DProps) {
-  const { planet, exhibits, capsules, guestbook, activeExhibitId, interactivePinMode, onSelectExhibit, onSelectCapsule } = props;
-  const [reduced, setReduced] = useState(() => typeof window !== 'undefined' && window.matchMedia(motionQuery).matches);
+export type ExtendedPlanetStage3DProps = PlanetStage3DProps & {
+  allowReducedMotionOverride?: boolean;
+};
+
+export function PlanetStage3D(props: ExtendedPlanetStage3DProps) {
+  const {
+    planet,
+    exhibits,
+    capsules,
+    guestbook,
+    activeExhibitId,
+    interactivePinMode,
+    allowReducedMotionOverride = false,
+    onSelectExhibit,
+    onSelectCapsule,
+  } = props;
+  const [reduced, setReduced] = useState(
+    () => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(motionQuery).matches,
+  );
   const [failed, setFailed] = useState(false);
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(() => reduced);
+  const block3DByReducedMotion = reduced && !allowReducedMotionOverride;
   const host = useRef<HTMLDivElement>(null);
   const markers = useRef<HTMLDivElement>(null);
   const pose = useRef(initialPose());
@@ -26,22 +44,29 @@ export function PlanetStage3D(props: PlanetStage3DProps) {
   const dust = guestbook.filter((entry) => entry.status === 'visible');
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const media = window.matchMedia(motionQuery);
-    const change = () => setReduced(media.matches);
+    const change = () => {
+      setReduced(media.matches);
+      if (media.matches) setPaused(true);
+    };
     media.addEventListener('change', change);
     return () => media.removeEventListener('change', change);
   }, []);
 
   useEffect(() => {
     const root = host.current;
-    if (reduced || failed || !root) return;
+    if (block3DByReducedMotion || failed || !root) return;
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('webgl2') || canvas.getContext('webgl');
-    const fallback = () => {
+    const fallback = (reason = 'webgl_unavailable') => {
+      logClientEvent('warn', 'universe', `3D 星球降级为静态视图（${reason}）`, {
+        meta: { slug: planet.slug, reason },
+      });
       setFailed(true);
       latest.current.onWebGLUnavailable?.();
     };
-    if (!context) { fallback(); return; }
+    if (!context) { fallback('no_context'); return; }
 
     const colors = planetPalette(planet.theme);
     const angles = new Vec3(0, 0, colors.tilt);
@@ -66,7 +91,7 @@ export function PlanetStage3D(props: PlanetStage3DProps) {
       mesh = new Mesh(gl, { geometry: new Triangle(gl), program });
     } catch {
       context.getExtension('WEBGL_lose_context')?.loseContext();
-      fallback();
+      fallback('shader_init_failed');
       return;
     }
     const cos = Math.cos(colors.tilt), sin = Math.sin(colors.tilt);
@@ -107,7 +132,11 @@ export function PlanetStage3D(props: PlanetStage3DProps) {
     let drag: { id: number; x: number; y: number; yaw: number; pitch: number } | null = null;
     const down = (event: PointerEvent) => {
       if (event.button !== 0 || drag) return;
-      canvas.setPointerCapture(event.pointerId);
+      try {
+        canvas.setPointerCapture(event.pointerId);
+      } catch {
+        /* Ignore synthetic pointer events */
+      }
       drag = { id: event.pointerId, x: event.clientX, y: event.clientY, yaw: pose.current.yaw, pitch: pose.current.pitch };
     };
     const move = (event: PointerEvent) => {
@@ -120,6 +149,13 @@ export function PlanetStage3D(props: PlanetStage3DProps) {
       if (event.pointerId !== drag?.id) return;
       const clicked = Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5;
       drag = null;
+      if (canvas.hasPointerCapture?.(event.pointerId)) {
+        try {
+          canvas.releasePointerCapture(event.pointerId);
+        } catch {
+          /* Ignore */
+        }
+      }
       if (!clicked || !latest.current.interactivePinMode) return;
       const rect = canvas.getBoundingClientRect();
       const { radius, pitch, yaw } = pose.current;
@@ -132,45 +168,81 @@ export function PlanetStage3D(props: PlanetStage3DProps) {
       const lon = Math.atan2(x, z*Math.cos(pitch)-y*Math.sin(pitch)) - yaw;
       latest.current.onPlacePin?.({ planetLat: lat / DEG, planetLon: Math.atan2(Math.sin(lon), Math.cos(lon)) / DEG });
     };
+    const cancelDrag = () => { drag = null; };
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      fallback('webglcontextlost');
+    };
     canvas.style.touchAction = 'none';
     canvas.style.cursor = 'grab';
     canvas.setAttribute('aria-hidden', 'true');
     canvas.addEventListener('pointerdown', down);
     canvas.addEventListener('pointermove', move);
     canvas.addEventListener('pointerup', up);
-    canvas.onlostpointercapture = () => { drag = null; };
-    canvas.addEventListener('webglcontextlost', fallback);
+    canvas.addEventListener('pointercancel', cancelDrag);
+    canvas.onlostpointercapture = cancelDrag;
+    canvas.addEventListener('webglcontextlost', onContextLost);
     root.replaceChildren(canvas);
     redraw.current = render;
     resize();
     const observer = new ResizeObserver(resize);
     observer.observe(root);
     let frame = 0, previous = 0, inView = true;
+    const stopLoop = () => {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+    };
     const tick = (now: number) => {
+      if (document.hidden || !inView) {
+        frame = 0;
+        return;
+      }
       frame = requestAnimationFrame(tick);
       if (now - previous < 1000 / 30) return;
       const dt = Math.min(.08, (now - previous) / 1000);
       previous = now;
-      if (drag || still.current || !inView) return;
+      if (drag || still.current) return;
       pose.current.yaw += dt * .046;
       pose.current.time += dt;
       render();
     };
-    const visible = new IntersectionObserver(([entry]) => { inView = entry.isIntersecting; });
+    const startLoop = () => {
+      if (!frame && !document.hidden && inView) {
+        previous = performance.now();
+        frame = requestAnimationFrame(tick);
+      }
+    };
+    const visible = new IntersectionObserver(([entry]) => {
+      inView = entry.isIntersecting;
+      if (inView) startLoop();
+      else stopLoop();
+    });
     visible.observe(root);
-    frame = requestAnimationFrame(tick);
+    const onVisibility = () => {
+      if (document.hidden) stopLoop();
+      else startLoop();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    startLoop();
     return () => {
       redraw.current = () => {};
       observer.disconnect();
       visible.disconnect();
-      cancelAnimationFrame(frame);
-      canvas.removeEventListener('webglcontextlost', fallback);
+      document.removeEventListener('visibilitychange', onVisibility);
+      stopLoop();
+      canvas.removeEventListener('pointerdown', down);
+      canvas.removeEventListener('pointermove', move);
+      canvas.removeEventListener('pointerup', up);
+      canvas.removeEventListener('pointercancel', cancelDrag);
+      canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.remove();
       mesh.geometry.remove();
       mesh.program.remove();
       context.getExtension('WEBGL_lose_context')?.loseContext();
     };
-  }, [planet.theme, planet.seed, reduced, failed]);
+  }, [planet.slug, planet.theme, planet.seed, block3DByReducedMotion, failed]);
 
   useEffect(() => {
     const selected = exhibits.find((e) => e.available && e.id === activeExhibitId);
@@ -181,7 +253,9 @@ export function PlanetStage3D(props: PlanetStage3DProps) {
     redraw.current();
   }, [exhibits, activeExhibitId, guestbook, capsules]);
 
-  if (reduced || failed) return <PlanetFallbackView {...props} reason={reduced ? 'reduced-motion' : 'no-webgl'} />;
+  if (block3DByReducedMotion || failed) {
+    return <PlanetFallbackView {...props} reason={block3DByReducedMotion ? 'reduced-motion' : 'no-webgl'} />;
+  }
   return (
     <section data-testid="planet-stage-3d" aria-label={planet.displayName + '的星球'} className="overflow-hidden rounded-2xl border border-hairline bg-surface text-ink">
       <div className="relative isolate h-[clamp(320px,54vw,560px)] overflow-hidden bg-[#060916] text-white">

@@ -9,8 +9,10 @@ import {
 } from 'lucide-react';
 import type { ExhibitionItemSpec, ExhibitionRecord } from '../../../shared/v70-contracts';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { useOverlayDialogA11y } from '../../components/use-dialog-a11y';
 import { ApiClientError, apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
+import { logClientEvent } from '../../lib/logger';
 import { useRouter } from '../../lib/router';
 
 const LazyExhibition3DView = lazy(() => import('./Exhibition3DView'));
@@ -21,11 +23,17 @@ export interface ExhibitionPublicPageProps {
 
 function detectWebGLSupport(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  const canvas = document.createElement('canvas');
   try {
-    const canvas = document.createElement('canvas');
-    return Boolean(canvas.getContext('webgl2') || canvas.getContext('webgl'));
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
   } catch {
     return false;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 
@@ -44,11 +52,18 @@ export function ExhibitionPublicPage({ token }: ExhibitionPublicPageProps) {
   const [webglReady, setWebglReady] = useState(false);
   const [viewMode, setViewMode] = useState<'3d' | 'grid'>('grid');
   const [activePhoto, setActivePhoto] = useState<ExhibitionItemSpec | null>(null);
+  const closeActivePhoto = useCallback(() => setActivePhoto(null), []);
+  useOverlayDialogA11y(Boolean(activePhoto), closeActivePhoto);
 
   useEffect(() => {
-    const can3D = detectWebGLSupport() && !prefersReducedMotion();
+    const hasWebGL = detectWebGLSupport();
+    const reduced = prefersReducedMotion();
+    const can3D = hasWebGL && !reduced;
     setWebglReady(can3D);
     setViewMode(can3D ? '3d' : 'grid');
+    if (!hasWebGL) {
+      logClientEvent('warn', 'gallery', '3D 展馆检测到 WebGL 不可用，已降级为网格模式');
+    }
   }, []);
 
   const loadExhibition = useCallback(async () => {
@@ -259,7 +274,7 @@ export function ExhibitionPublicPage({ token }: ExhibitionPublicPageProps) {
             if (e.target === e.currentTarget) setActivePhoto(null);
           }}
         >
-          <div className="relative max-h-[92vh] max-w-[92vw]">
+          <div className="relative max-h-[92dvh] max-w-[92vw]">
             <button
               type="button"
               onClick={() => setActivePhoto(null)}
@@ -271,7 +286,7 @@ export function ExhibitionPublicPage({ token }: ExhibitionPublicPageProps) {
             <img
               src={activePhoto.previewUrl || `/api/files/${activePhoto.mediaId}?variant=preview`}
               alt={activePhoto.title || '展品原片'}
-              className="max-h-[82vh] max-w-[90vw] rounded-[12px] object-contain"
+              className="max-h-[82dvh] max-w-[90vw] rounded-[12px] object-contain"
             />
             <div className="mt-2.5 text-white">
               <div className="flex flex-wrap items-center justify-between gap-2">

@@ -834,19 +834,22 @@ reflectedLight.directDiffuse *= dirAO;`);
       g.position.set(px, py, pz);
       g.rotation.y = cp.yaw || 0;
       const isFin = !!cp.isFinish;
-      const col = isFin ? new THREE.Color(4.2, 3.1, 0.55) : new THREE.Color(0.35, 2.7, 3.8);
+      // 遵循深空红线：细霓虹亮度控制在 Bloom 阈值 1.38 以下，且立柱与横梁留出 >=0.02m 安全间隙零重叠
+      const col = isFin ? new THREE.Color(1.32, 1.05, 0.24) : new THREE.Color(0.22, 1.12, 1.32);
       const bm = trackMat(new THREE.MeshBasicMaterial({ color: col }));
       const ringM = trackMat(new THREE.MeshBasicMaterial({
         color: col, transparent: true, opacity: 0.65,
         blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
       }));
+      const pillarH = isFin ? 4.08 : 3.08;
       for (const s of [-1, 1]) {
-        const p = new THREE.Mesh(new THREE.BoxGeometry(0.14, isFin ? 4.2 : 3.2, 0.14), bm);
-        p.position.set(s * (isFin ? 2.4 : 1.7), isFin ? 2.1 : 1.6, 0);
+        const p = new THREE.Mesh(new THREE.BoxGeometry(0.14, pillarH, 0.14), bm);
+        p.position.set(s * (isFin ? 2.4 : 1.7), pillarH * 0.5, 0);
         g.add(p);
       }
       const topBar = new THREE.Mesh(new THREE.BoxGeometry(isFin ? 4.94 : 3.54, 0.14, 0.14), bm);
-      topBar.position.set(0, isFin ? 4.2 : 3.2, 0);
+      topBar.position.set(0, pillarH + 0.02 + 0.07, 0);
       g.add(topBar);
       const padRing = new THREE.Mesh(new THREE.RingGeometry(isFin ? 1.5 : 1.0, isFin ? 1.9 : 1.25, 28), ringM);
       padRing.rotation.x = -Math.PI / 2;
@@ -870,6 +873,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       const g = new THREE.Group();
       const bodyMat = trackMat(new THREE.MeshStandardMaterial({
         color: 0x243144, roughness: 0.52, metalness: 0.42, envMapIntensity: 0.65,
+        shadowSide: THREE.BackSide,
       }));
       const deck = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), bodyMat);
       deck.castShadow = true; deck.receiveShadow = true;
@@ -969,9 +973,9 @@ reflectedLight.directDiffuse *= dirAO;`);
       const dir = new THREE.Vector3(dx / len, dy / len, dz / len);
       const q = new THREE.Quaternion().setFromUnitVectors(UP, dir);
 
-      const coreMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.65, 0.52, 0.44) }));
+      const coreMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.32, 0.42, 0.36) }));
       const haloMat = trackMat(new THREE.MeshBasicMaterial({
-        color: new THREE.Color(4.2, 0.2, 0.35), transparent: true, opacity: 0.52,
+        color: new THREE.Color(1.34, 0.16, 0.28), transparent: true, opacity: 0.52,
         blending: THREE.AdditiveBlending, depthWrite: false,
       }));
       const capMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x262c36, roughness: 0.4, metalness: 0.8 }));
@@ -1106,7 +1110,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       // 隐藏式凹槽盖板（轻微沿法向偏移 + polygonOffset，彻底杜绝与地板/墙壁 Z-fighting 闪烁）
       const padMat = trackMat(new THREE.MeshStandardMaterial({
         color: 0x201c26, roughness: 0.65, metalness: 0.55,
-        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+        polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
       }));
       const pad = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), padMat);
       pad.position.set(cx + dir.x * 0.018, cy + dir.y * 0.018, cz + dir.z * 0.018);
@@ -1116,7 +1120,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       const spikeGrp = new THREE.Group();
       spikeGrp.position.set(cx + dir.x * 0.018, cy + dir.y * 0.018, cz + dir.z * 0.018);
       const spikeMat = trackMat(new THREE.MeshStandardMaterial({
-        color: 0xff2244, emissive: 0xd81032, emissiveIntensity: 1.5, roughness: 0.25, metalness: 0.45,
+        color: 0xff2244, emissive: 0xd81032, emissiveIntensity: 1.30, roughness: 0.25, metalness: 0.45,
       }));
       const qDir = new THREE.Quaternion().setFromUnitVectors(UP, dir);
       const isHoriz = Math.abs(dir.y) < 0.5;
@@ -1187,7 +1191,7 @@ reflectedLight.directDiffuse *= dirAO;`);
         const discMat = trackMat(new THREE.MeshStandardMaterial({
           color: 0xcbd5e1, emissive: 0x3b0816, emissiveIntensity: 0.4, roughness: 0.25, metalness: 0.88,
         }));
-        const rimMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.85, 0.22, 0.36) }));
+        const rimMat = trackMat(new THREE.MeshBasicMaterial({ color: new THREE.Color(1.32, 0.20, 0.32) }));
         const disc = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.84, r * 0.84, 0.09, 20), discMat);
         const hub = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.28, r * 0.28, 0.14, 12), rimMat);
         g.add(disc, hub);
@@ -1238,6 +1242,7 @@ reflectedLight.directDiffuse *= dirAO;`);
         // 幽灵假平台：外观与真平台完全一致，踩上去瞬间穿模变半透
         const paneMat = trackMat(new THREE.MeshStandardMaterial({
           color: 0x273244, roughness: 0.64, metalness: 0.28, envMapIntensity: 0.52,
+          shadowSide: THREE.BackSide,
         }));
         const g = new THREE.Group();
         g.position.set(cx, cy, cz);
@@ -1265,7 +1270,9 @@ reflectedLight.directDiffuse *= dirAO;`);
       const wireMat = trackMat(new THREE.LineBasicMaterial({
         color: 0xffc838, transparent: true, opacity: 0.92,
       }));
-      const edgeGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(sx, sy, sz));
+      const tmpEdgeBox = new THREE.BoxGeometry(sx, sy, sz);
+      const edgeGeo = new THREE.EdgesGeometry(tmpEdgeBox);
+      tmpEdgeBox.dispose();
       const wireMesh = new THREE.LineSegments(edgeGeo, wireMat);
       wireMesh.position.set(cx, cy, cz);
       wireMesh.visible = false;
@@ -1279,7 +1286,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       const g = new THREE.Group();
       g.position.set(p[0], p[1], p[2]);
       const coreMat = trackMat(new THREE.MeshStandardMaterial({
-        color: 0x22ff88, emissive: 0x0b9944, emissiveIntensity: 1.45, roughness: 0.18, metalness: 0.35,
+        color: 0x22ff88, emissive: 0x0b9944, emissiveIntensity: 1.30, roughness: 0.18, metalness: 0.35,
       }));
       const diamond = new THREE.Mesh(new THREE.OctahedronGeometry(r * 0.72, 0), coreMat);
       diamond.scale.set(0.85, 1.25, 0.85);
@@ -1405,7 +1412,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       const mat = trackMat(new THREE.ShaderMaterial({
         uniforms: { uTime: { value: 0 }, uSpeed: { value: spd * 0.45 } },
         transparent: false,
-        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2,
+        polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
         vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
         fragmentShader: `
           uniform float uTime; uniform float uSpeed; varying vec2 vUv;
@@ -1462,7 +1469,9 @@ reflectedLight.directDiffuse *= dirAO;`);
       const g = new THREE.Group();
       g.position.set(cx, cy, cz);
       const pane = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), paneMat);
-      const wire = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(sx + 0.015, sy + 0.015, sz + 0.015)), wireMat);
+      const tmpVanishBox = new THREE.BoxGeometry(sx + 0.015, sy + 0.015, sz + 0.015);
+      const wire = new THREE.LineSegments(new THREE.EdgesGeometry(tmpVanishBox), wireMat);
+      tmpVanishBox.dispose();
       g.add(pane, wire);
       extraGroup.add(g);
       return world.addVanishBlock(Object.assign({}, def, { mesh: g, paneMat, wireMat }));
@@ -1482,9 +1491,12 @@ reflectedLight.directDiffuse *= dirAO;`);
       const wireMat = trackMat(new THREE.LineBasicMaterial({
         color: 0xa855f7, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false,
       }));
+      const tmpGravBox = new THREE.BoxGeometry(sx, sy, sz);
+      const gravWire = new THREE.LineSegments(new THREE.EdgesGeometry(tmpGravBox), wireMat);
+      tmpGravBox.dispose();
       g.add(
         new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), volMat),
-        new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(sx, sy, sz)), wireMat),
+        gravWire,
       );
       extraGroup.add(g);
       return world.addGravityZone(Object.assign({}, def, { mesh: g }));

@@ -1,4 +1,5 @@
 import { detectInAppBrowser } from '../../shared/in-app-browser';
+import { createTimeoutSignal } from './api';
 import { logClientEvent } from './logger';
 import {
   createOpfsDiskWriter,
@@ -514,12 +515,42 @@ export function triggerBlobDownload(blobUrl: string, filename: string): void {
   a.remove();
 }
 
-export function parseTotalSizeFromContentRange(header: string | null): number | null {
+export interface ParsedContentRange {
+  start: number;
+  end: number;
+  total: number;
+}
+
+export function parseContentRange(header: string | null): ParsedContentRange | null {
   if (!header) return null;
-  const m = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(header.trim());
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(header.trim());
   if (!m) return null;
-  const total = Number(m[1]);
-  return Number.isSafeInteger(total) && total > 0 ? total : null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  const total = Number(m[3]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) ||
+    start < 0 ||
+    end < start ||
+    total <= 0 ||
+    end >= total
+  ) {
+    return null;
+  }
+  return { start, end, total };
+}
+
+export function parseTotalSizeFromContentRange(header: string | null): number | null {
+  return parseContentRange(header)?.total ?? null;
+}
+
+function normalizeValidatorToken(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.replace(/^W\//i, '');
 }
 
 export function pickChunkSizeBytes(
@@ -621,6 +652,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
   maxTotalBytes?: number;
   maxRetries?: number;
   retryDelaysMs?: readonly number[];
+  probeTimeoutMs?: number;
   slowFailoverBytesPerSec?: number;
   slowFailoverWindowMs?: number;
   onOriginDegraded?: (origin: string, reason: string) => void;
@@ -704,6 +736,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
   }
 
   let writerFinished = false;
+  const fallbackHealthy = opts.fallbackHealthy ?? true;
   const safeAbortWriter = async () => {
     if (writerFinished) return;
     writerFinished = true;
@@ -711,15 +744,20 @@ export async function runMultiRangeDownloadToWriter(opts: {
   };
 
   try {
-    // 1. Authoritative 1-byte Range probe (with transient retry + automatic accel-origin failover)
+    // 1. Authoritative 1-byte Range probe (with independent timeout + multi-origin stripePool failover)
+    const probeTimeoutMs = Math.max(50, opts.probeTimeoutMs ?? 9_000);
     let totalBytes: number | null = null;
-    for (let probeAttempt = 0; probeAttempt <= 2; probeAttempt += 1) {
+    let expectedEtag: string | null = null;
+    let expectedLastModified: string | null = null;
+    const maxProbeAttempts = Math.max(2, stripePool.length + 1);
+    for (let probeAttempt = 0; probeAttempt <= maxProbeAttempts; probeAttempt += 1) {
+      const probeTimeout = createTimeoutSignal(probeTimeoutMs, internalAbort.signal);
       try {
         const probeRes = await fetchFn(activeUrl, {
           method: 'GET',
           credentials: resolveFetchCredentials(activeUrl),
           headers: { Range: 'bytes=0-0' },
-          signal: internalAbort.signal,
+          signal: probeTimeout.signal,
         });
 
         if (
@@ -740,29 +778,45 @@ export async function runMultiRangeDownloadToWriter(opts: {
           throw new Error(`探测响应状态异常 (${probeRes.status})`);
         }
 
-        const parsed = parseTotalSizeFromContentRange(probeRes.headers.get('content-range'));
+        const parsedRange = parseContentRange(probeRes.headers.get('content-range'));
+        expectedEtag = normalizeValidatorToken(probeRes.headers.get('etag'));
+        expectedLastModified = normalizeValidatorToken(probeRes.headers.get('last-modified'));
         await probeRes.body?.cancel().catch(() => {});
-        if (!parsed) {
+        if (!parsedRange || parsedRange.start !== 0 || parsedRange.end !== 0) {
           throw new NonRetryableDownloadError('无法获取文件总大小，请使用普通「下载」按钮');
         }
-        totalBytes = parsed;
+        totalBytes = parsedRange.total;
         break;
       } catch (err) {
         if (
           internalAbort.signal.aborted ||
           err instanceof NonRetryableDownloadError ||
-          (err instanceof DOMException && err.name === 'AbortError')
+          (!probeTimeout.signal.aborted && err instanceof DOMException && err.name === 'AbortError')
         ) {
           throw err;
         }
-        // If an acceleration origin failed on first probe, seamlessly switch to primary fallbackUrl!
-        if (switchToFallbackUrl()) {
+        const failReason = probeTimeout.signal.aborted
+          ? `探测超时 (${Math.round(probeTimeoutMs / 1000)}s)`
+          : '节点探测失败';
+        // Prefer pruning the failed node to another healthy stripe origin before falling back to primary.
+        const liveNow = getLiveStripeUrls();
+        const hasOtherHealthyNode =
+          liveNow.length > 1 &&
+          (fallbackHealthy || liveNow.some((u) => u !== activeUrl && u !== opts.fallbackUrl));
+        if (hasOtherHealthyNode && pruneStripeUrl(activeUrl, failReason)) {
           continue;
         }
-        if (probeAttempt >= 2) {
-          throw err;
+        if ((fallbackHealthy || liveNow.length <= 1) && switchToFallbackUrl(failReason)) {
+          continue;
+        }
+        if (probeAttempt >= maxProbeAttempts) {
+          throw probeTimeout.signal.aborted
+            ? new Error(`下载节点探测超时 (${Math.round(probeTimeoutMs / 1000)} 秒)`)
+            : err;
         }
         await sleepAbortable(600 * (probeAttempt + 1), internalAbort.signal);
+      } finally {
+        probeTimeout.cleanup();
       }
     }
 
@@ -826,7 +880,6 @@ export async function runMultiRangeDownloadToWriter(opts: {
     let peakSpeedBytesPerSec = 0;
     let firstTransferByteAt: number | null = null;
     const transferStartedAt = Date.now();
-    const fallbackHealthy = opts.fallbackHealthy ?? true;
     const isCustomSlowTuning = opts.slowFailoverWindowMs !== undefined;
     // Aggregate speed threshold across all threads on an origin (64 KB/s default so normal
     // cross-border cellular fluctuations like 130-170 KB/s never cause suicidal fallbacks).
@@ -958,6 +1011,38 @@ export async function runMultiRangeDownloadToWriter(opts: {
               Math.max(50 * 1024, Math.floor(slowFailoverBytesPerSec / concurrency)),
             );
 
+      // Evaluate sustained per-origin aggregate crawl ONCE per unique origin per heartbeat tick
+      // (preventing N concurrent threads on one origin from multiplying ticks N× in a single tick).
+      const originEvaluatedCrawling = new Set<string>();
+      const originEligibleForCrawl = new Map<string, { allThreadsCrawling: boolean; aggSpeed: number }>();
+      for (const seg of activeSegments) {
+        if (seg.abortedByWatchdog || seg.firstByteAt === null) continue;
+        if (seg.url === opts.fallbackUrl) continue;
+        if (!opts.fallbackUrl || slowFailoverBytesPerSec <= 0) continue;
+        if (now - seg.firstByteAt < slowFailoverWindowMs) continue;
+        const canDrop = getLiveStripeUrls().length > 1 || fallbackHealthy;
+        if (!canDrop) continue;
+        const segSpeed = segSpeedMap.get(seg) ?? 0;
+        const aggSpeed = originAggSpeedMap.get(seg.url) ?? segSpeed;
+        const prev = originEligibleForCrawl.get(seg.url);
+        const threadSlow = aggSpeed < slowFailoverBytesPerSec && segSpeed < perThreadCrawlFloor;
+        originEligibleForCrawl.set(seg.url, {
+          allThreadsCrawling: prev ? prev.allThreadsCrawling && threadSlow : threadSlow,
+          aggSpeed,
+        });
+      }
+      for (const [originUrl, info] of originEligibleForCrawl.entries()) {
+        if (info.allThreadsCrawling) {
+          const nextTicks = (originSlowTicks.get(originUrl) ?? 0) + 1;
+          originSlowTicks.set(originUrl, nextTicks);
+          if (nextTicks >= requiredSlowTicks) {
+            originEvaluatedCrawling.add(originUrl);
+          }
+        } else {
+          originSlowTicks.set(originUrl, 0);
+        }
+      }
+
       for (const seg of activeSegments) {
         if (seg.abortedByWatchdog) continue;
 
@@ -989,25 +1074,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
         const segSpeed = segSpeedMap.get(seg) ?? 0;
         const originAggSpeed = originAggSpeedMap.get(seg.url) ?? segSpeed;
         const isStalled = now - seg.lastByteAt >= stallTimeoutMs;
-        const canDropThisOriginForSpeed =
-          seg.url !== opts.fallbackUrl && (getLiveStripeUrls().length > 1 || fallbackHealthy);
-        let isAccelCrawl = false;
-        if (
-          canDropThisOriginForSpeed &&
-          slowFailoverBytesPerSec > 0 &&
-          Boolean(opts.fallbackUrl) &&
-          now - seg.firstByteAt >= slowFailoverWindowMs
-        ) {
-          if (originAggSpeed < slowFailoverBytesPerSec && segSpeed < perThreadCrawlFloor) {
-            const nextTicks = (originSlowTicks.get(seg.url) ?? 0) + 1;
-            originSlowTicks.set(seg.url, nextTicks);
-            if (nextTicks >= requiredSlowTicks) {
-              isAccelCrawl = true;
-            }
-          } else {
-            originSlowTicks.set(seg.url, 0);
-          }
-        }
+        const isAccelCrawl = originEvaluatedCrawling.has(seg.url);
         const isTailCrawl =
           seg.canTailRescue &&
           nextIdx >= chunks.length &&
@@ -1084,7 +1151,12 @@ export async function runMultiRangeDownloadToWriter(opts: {
         }
         const remainingStart = chunk.start + writtenOffset;
         const remainingExpected = chunk.size - writtenOffset;
-        if (remainingExpected <= 0) return;
+        if (remainingExpected <= 0) {
+          // Chunk bytes were already completely flushed on a previous attempt that errored right at EOF.
+          completedChunks += 1;
+          emitProgress(false);
+          return;
+        }
 
         const chunkUrl = pickUrlForWorker(workerId, chunk.index);
         const segAbort = new AbortController();
@@ -1143,6 +1215,30 @@ export async function runMultiRangeDownloadToWriter(opts: {
           if (res.status !== 206) {
             await res.body?.cancel().catch(() => {});
             throw new Error(`分片响应状态异常 (${res.status})`);
+          }
+
+          // Strictly verify Content-Range bounds & file version validator before writing a single byte
+          const parsedRange = parseContentRange(res.headers.get('content-range'));
+          if (
+            !parsedRange ||
+            parsedRange.start !== remainingStart ||
+            parsedRange.end !== chunk.end ||
+            parsedRange.total !== totalBytes
+          ) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(
+              `分片范围响应不匹配（期望 ${remainingStart}-${chunk.end}/${totalBytes}，实际 ${res.headers.get('content-range') ?? '缺失'}）`,
+            );
+          }
+          const respEtag = normalizeValidatorToken(res.headers.get('etag'));
+          if (expectedEtag && respEtag && respEtag !== expectedEtag) {
+            await res.body?.cancel().catch(() => {});
+            throw new NonRetryableDownloadError('远端文件内容在下载过程中已变更，请重新开始下载');
+          }
+          const respLastMod = normalizeValidatorToken(res.headers.get('last-modified'));
+          if (!expectedEtag && expectedLastModified && respLastMod && respLastMod !== expectedLastModified) {
+            await res.body?.cancel().catch(() => {});
+            throw new NonRetryableDownloadError('远端文件版本已变更，请重新开始下载');
           }
 
           if (res.body && typeof res.body.getReader === 'function') {
@@ -1326,8 +1422,8 @@ export async function runMultiRangeDownloadToWriter(opts: {
       throw new Error(`下载未完整结束 (${completedChunks}/${chunks.length} 分片)`);
     }
 
-    writerFinished = true;
     await opts.writer.close();
+    writerFinished = true;
     emitProgress(true);
     return {
       status: 'completed',
@@ -1337,7 +1433,7 @@ export async function runMultiRangeDownloadToWriter(opts: {
     };
   } catch (err) {
     await safeAbortWriter();
-    if (opts.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+    if (opts.signal?.aborted) {
       return { status: 'cancelled', totalBytes: 0, elapsedMs: Date.now() - startedAt };
     }
     throw err;
@@ -1446,8 +1542,9 @@ export async function startAdaptiveTurboDownload(opts: {
   }
 
   if (plan.mode === 'opfs-auto' || plan.mode === 'opfs-manual') {
+    let opfs: Awaited<ReturnType<typeof createOpfsDiskWriter>> | null = null;
     try {
-      const opfs = await createOpfsDiskWriter(opts.sizeBytes);
+      opfs = await createOpfsDiskWriter(opts.sizeBytes);
       const res = await runMultiRangeDownloadToWriter({
         url: opts.url,
         fallbackUrl: opts.fallbackUrl,
@@ -1477,11 +1574,19 @@ export async function startAdaptiveTurboDownload(opts: {
         cleanup: opfs.cleanup,
       };
     } catch (err) {
-      if (err instanceof OpfsQuotaError) {
-        throw err;
+      if (opfs) {
+        await opfs.cleanup().catch(() => {});
       }
-      if (err instanceof OpfsUnavailableError) {
-        // Silent downgrade on Safari Private Browsing or restricted WebViews
+      const isOpfsRecoverable =
+        err instanceof OpfsUnavailableError || err instanceof OpfsQuotaError;
+      if (isOpfsRecoverable) {
+        logClientEvent(
+          'warn',
+          'download',
+          `OPFS 沙盒不可用或空间受限，尝试降级写入策略 (${err instanceof Error ? err.name : 'Error'})`,
+          { meta: { sizeBytes: opts.sizeBytes, planMode: plan.mode } },
+        );
+        // 1. Silent downgrade to RAM-bounded memory mode when file fits safely in browser RAM ceiling
         if (opts.sizeBytes > 0 && opts.sizeBytes <= plan.memoryFallbackMaxBytes) {
           const fallbackMode: TurboDownloadMode =
             plan.mode === 'opfs-manual' ? 'memory-manual' : 'memory-auto';
@@ -1507,6 +1612,26 @@ export async function startAdaptiveTurboDownload(opts: {
             throw new Error('未能组装下载文件，请改点普通「下载」按钮');
           }
           return { ...res, mode: fallbackMode, blob };
+        }
+        // 2. If browser supports File System Access API (`showSaveFilePicker`, e.g. Android Chrome), downgrade to disk streaming
+        const hints = detectRuntimeHints();
+        if (hints?.hasSavePicker) {
+          const res = await startMultiRangeDiskDownload({
+            url: opts.url,
+            fallbackUrl: opts.fallbackUrl,
+            fallbackHealthy: opts.fallbackHealthy,
+            stripeUrls: opts.stripeUrls,
+            filename: opts.filename,
+            concurrency: plan.concurrency,
+            isAndroid: plan.isAndroid,
+            signal: opts.signal,
+            onOriginDegraded: opts.onOriginDegraded,
+            onProgress: opts.onProgress,
+          });
+          return { ...res, mode: 'disk' };
+        }
+        if (err instanceof OpfsQuotaError) {
+          throw err;
         }
         const limitMb = Math.round(plan.memoryFallbackMaxBytes / (1024 * 1024));
         throw new Error(

@@ -1136,5 +1136,164 @@ describe('multi-range concurrent disk-streaming downloader', () => {
       expect(seenOrigins.every((o) => o === 'https://dl1.aws.example')).toBe(true);
       expect(mem.output).toEqual(source);
     });
+
+    it('P1-12/P1-42/P1-43/P2-34: enforces Content-Range & ETag validation, probe timeout stripe failover, EOF retry accounting, and close() failure cleanup', async () => {
+      // 1. Probe timeout fails over to next healthy stripe origin before primary
+      const source = makePatternBytes(8192);
+      const mem1 = createMemoryDiskWriter(source.byteLength);
+      const seenOrigins: string[] = [];
+      const mockTimeoutProbeFetch: typeof fetch = async (input, init) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        seenOrigins.push(new URL(urlStr).origin);
+        if (urlStr.startsWith('https://dl1.hang.example')) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Timed out', 'TimeoutError')),
+              { once: true },
+            );
+          });
+        }
+        const range = new Headers(init?.headers).get('range') || '';
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        return new Response(source.slice(start, end + 1), {
+          status: 206,
+          headers: {
+            'content-range': `bytes ${start}-${end}/${source.byteLength}`,
+            etag: '"v1-abc"',
+          },
+        });
+      };
+
+      const res1 = await runMultiRangeDownloadToWriter({
+        url: 'https://dl1.hang.example/api/gdrive/tickets/t15/download',
+        stripeUrls: [
+          'https://dl1.hang.example/api/gdrive/tickets/t15/download',
+          'https://dl2.healthy.example/api/gdrive/tickets/t15/download',
+        ],
+        fallbackUrl: 'https://lvtushouji.xyz/api/gdrive/tickets/t15/download',
+        fallbackHealthy: false,
+        writer: mem1.writer,
+        concurrency: 2,
+        chunkSizeBytes: 4096,
+        probeTimeoutMs: 60,
+        fetchImpl: mockTimeoutProbeFetch,
+      });
+      expect(res1.status).toBe('completed');
+      expect(res1.usedFallbackUrl).toBe(false);
+      expect(seenOrigins).toContain('https://dl2.healthy.example');
+      expect(seenOrigins).not.toContain('https://lvtushouji.xyz');
+      expect(mem1.output).toEqual(source);
+
+      // 2. Rejects mismatched ETag across chunk responses (fail fast without writing corrupt bytes)
+      const mem2 = createMemoryDiskWriter(source.byteLength);
+      await expect(
+        runMultiRangeDownloadToWriter({
+          url: 'https://lvtushouji.xyz/api/gdrive/tickets/t16/download',
+          writer: mem2.writer,
+          concurrency: 1,
+          chunkSizeBytes: 4096,
+          retryDelaysMs: [5],
+          fetchImpl: async (_input, init) => {
+            const range = new Headers(init?.headers).get('range') || '';
+            if (range === 'bytes=0-0') {
+              return new Response(source.slice(0, 1), {
+                status: 206,
+                headers: {
+                  'content-range': `bytes 0-0/${source.byteLength}`,
+                  etag: '"v1"',
+                },
+              });
+            }
+            const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+            const start = Number(m[1]);
+            const end = Number(m[2]);
+            return new Response(source.slice(start, end + 1), {
+              status: 206,
+              headers: {
+                'content-range': `bytes ${start}-${end}/${source.byteLength}`,
+                etag: '"v2-mutated"',
+              },
+            });
+          },
+        }),
+      ).rejects.toThrow('变更');
+      expect(mem2.getStats().aborted).toBe(true);
+
+      // 3. P1-43: Chunk exactly aligned to 512 KiB that errors right after flushing all bytes
+      // still increments completedChunks on retry entry instead of throwing incomplete chunk error.
+      const exact512k = makePatternBytes(512 * 1024);
+      const mem3 = createMemoryDiskWriter(exact512k.byteLength);
+      let chunk0Attempt = 0;
+      const res3 = await runMultiRangeDownloadToWriter({
+        url: 'https://lvtushouji.xyz/api/gdrive/tickets/t17/download',
+        writer: mem3.writer,
+        concurrency: 1,
+        chunkSizeBytes: 512 * 1024,
+        retryDelaysMs: [5],
+        fetchImpl: async (_input, init) => {
+          const range = new Headers(init?.headers).get('range') || '';
+          if (range === 'bytes=0-0') {
+            return new Response(exact512k.slice(0, 1), {
+              status: 206,
+              headers: { 'content-range': `bytes 0-0/${exact512k.byteLength}` },
+            });
+          }
+          chunk0Attempt += 1;
+          let pullStep = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              pullStep += 1;
+              if (pullStep === 1) {
+                controller.enqueue(exact512k);
+                return;
+              }
+              // Simulate a TCP reset right after the final byte flushed a full 512 KiB block
+              controller.error(new TypeError('network reset after EOF'));
+            },
+          });
+          return new Response(stream, {
+            status: 206,
+            headers: { 'content-range': `bytes 0-${exact512k.byteLength - 1}/${exact512k.byteLength}` },
+          });
+        },
+      });
+      expect(res3.status).toBe('completed');
+      expect(chunk0Attempt).toBe(1);
+      expect(mem3.output).toEqual(exact512k);
+
+      // 4. P2-34: If writer.close() throws, safeAbortWriter() MUST still execute to clean up temp storage
+      let closeThrewAborted = false;
+      const failingCloseWriter: DiskWriter = {
+        async write() {},
+        async close() {
+          throw new Error('disk flush failed');
+        },
+        async abort() {
+          closeThrewAborted = true;
+        },
+      };
+      await expect(
+        runMultiRangeDownloadToWriter({
+          url: 'https://lvtushouji.xyz/api/gdrive/tickets/t18/download',
+          writer: failingCloseWriter,
+          concurrency: 1,
+          chunkSizeBytes: 4096,
+          fetchImpl: async (_input, init) => {
+            const range = new Headers(init?.headers).get('range') || '';
+            const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+            const start = Number(m[1]);
+            const end = Number(m[2]);
+            return new Response(source.slice(start, end + 1), {
+              status: 206,
+              headers: { 'content-range': `bytes ${start}-${end}/${source.byteLength}` },
+            });
+          },
+        }),
+      ).rejects.toThrow('disk flush failed');
+      expect(closeThrewAborted).toBe(true);
+    });
   });
 });

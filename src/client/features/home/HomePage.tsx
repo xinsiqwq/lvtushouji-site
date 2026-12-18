@@ -163,25 +163,6 @@ function normalizeShowcaseFrames(raw?: HomeShowcaseFrame[]): StageFrame[] {
 }
 
 export default function HomePage() {
-  useEffect(() => {
-    if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
-    if (!document.querySelector('link[rel="manifest"]')) {
-      const link = document.createElement('link');
-      link.rel = 'manifest';
-      link.href = '/manifest.webmanifest';
-      document.head.appendChild(link);
-    }
-    if (navigator.serviceWorker.controller) return;
-    void navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
-      .then(({ active }) => {
-        const paths = performance.getEntriesByType('resource').map(({ name }) => new URL(name))
-          .filter((url) => url.origin === location.origin && !url.search &&
-            /^\/(?:assets|cosmos|fonts)\//.test(url.pathname))
-          .map((url) => url.pathname);
-        active?.postMessage({ type: 'warm-shell', paths });
-      }).catch((err) => console.warn('离线入口未启用', err));
-  }, []);
-
   const { navigate } = useRouter();
   const { resolved } = useTheme();
   const [ringPaused, setRingPaused] = useState(false);
@@ -444,7 +425,7 @@ export default function HomePage() {
         </Suspense>
         <SolarSystemLoader ready={sceneReady} />
 
-        <div className="absolute top-3.5 right-4 z-20 flex max-w-[calc(100%-2rem)] flex-wrap items-center justify-end gap-2 sm:right-7">
+        <div className="home-hero-controls absolute top-3.5 right-4 z-20 flex max-w-[calc(100%-2rem)] flex-wrap items-center justify-end gap-2 sm:right-7">
           {viewModified && (
             <button
               type="button"
@@ -496,8 +477,8 @@ export default function HomePage() {
         </div>
 
         {/* Bottom-left museum exhibit caption lockup (quiet obsidian corner, clear of Sun corona & orbits) */}
-        <div className="pointer-events-none absolute bottom-[72px] left-4 z-20 border-l border-[#e3c48e]/35 pl-3.5 sm:bottom-8 sm:left-7">
-          <div className="tabular-nums-mono mb-1 text-[10.5px] tracking-[0.14em] text-[#e8d5b2]/55 uppercase">
+        <div className="home-hero-caption pointer-events-none absolute bottom-[72px] left-4 z-20 border-l border-[#e3c48e]/35 pl-3.5 sm:bottom-8 sm:left-7">
+          <div className="home-hero-meta tabular-nums-mono mb-1 text-[10.5px] tracking-[0.14em] text-[#e8d5b2]/55 uppercase">
             SOLAR SYSTEM · J2000 · 0.39–30.1 AU
           </div>
           <h1
@@ -509,8 +490,8 @@ export default function HomePage() {
               · 太阳系
             </span>
           </h1>
-          <div className="mt-1.5 text-[11px] tracking-[0.04em] text-white/38">
-            {freeRoam && !staticSky ? '拖拽转向 · WASD 移动 · 滚轮或双指进退' : '拖拽视角 · 滚轮缩放 · 点击行星'}
+          <div className="home-hero-hint mt-1.5 text-[11px] tracking-[0.04em] text-white/38">
+            {freeRoam && !staticSky ? '拖拽转向 · WASD 移动 · 滚轮或双指进退' : '拖拽视角 · Ctrl+滚轮/双指缩放 · 点击行星'}
           </div>
         </div>
 

@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
 import type { ExifSummary, Media } from '../../shared/types';
 import type {
@@ -9,6 +9,7 @@ import type {
   SelectionPickStatus,
 } from '../../shared/v70-contracts';
 import { date, id, object, text } from '../../shared/validators';
+import { writeAppLog } from '../lib/app-logger';
 import {
   bumpLibraryVersion,
   canEditJourney,
@@ -17,6 +18,7 @@ import {
   isSiteAdmin,
   unlockUserAchievement,
 } from '../lib/authz';
+import { queryInChunks } from '../lib/d1-batch';
 import {
   countRateLimit,
   hmacHex,
@@ -28,8 +30,21 @@ import type { AppBindings, AppVariables, CloudContext } from '../types';
 
 export const selectionRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
+
 const ALBUM_TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
-const GUEST_SESSION_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const SIGNED_GUEST_SESSION_RE = /^gs_([0-9a-f]{16})_([0-9a-f]{20})$/;
 const MAX_MEDIA_PER_ALBUM = 300;
 const MAX_EXPIRES_SECONDS = 365 * 86_400;
 const DEFAULT_EXPIRES_SECONDS = 14 * 86_400;
@@ -232,14 +247,14 @@ async function verifyMediaSelectableByCaller(
   ctx: CloudContext,
   mediaIds: readonly string[],
 ): Promise<void> {
-  const placeholders = mediaIds.map(() => '?').join(',');
-  const rows = await db
-    .prepare(`SELECT id, owner_id FROM media WHERE id IN (${placeholders})`)
-    .bind(...mediaIds)
-    .all<{ id: string; owner_id: string }>();
+  const rows = await queryInChunks<{ id: string; owner_id: string }>(
+    db,
+    mediaIds,
+    (chunk, ph) => db.prepare(`SELECT id, owner_id FROM media WHERE id IN (${ph})`).bind(...chunk),
+  );
 
   const byId = new Map<string, string>();
-  for (const r of rows.results) {
+  for (const r of rows) {
     byId.set(r.id, r.owner_id ?? '');
   }
 
@@ -255,20 +270,23 @@ async function verifyMediaSelectableByCaller(
   const nonOwnedIds = mediaIds.filter((mid) => !isOwnerOrAdmin(ctx, byId.get(mid) ?? ''));
   if (nonOwnedIds.length === 0) return;
 
-  const ph2 = nonOwnedIds.map(() => '?').join(',');
-  const linked = await db
-    .prepare(
-      `SELECT jm.media_id, j.id AS journey_id, j.owner_id
-       FROM journey_media jm
-       JOIN journeys j ON j.id = jm.journey_id
-       WHERE jm.media_id IN (${ph2})`,
-    )
-    .bind(...nonOwnedIds)
-    .all<{ media_id: string; journey_id: string; owner_id: string }>();
+  const linked = await queryInChunks<{ media_id: string; journey_id: string; owner_id: string }>(
+    db,
+    nonOwnedIds,
+    (chunk, ph) =>
+      db
+        .prepare(
+          `SELECT jm.media_id, j.id AS journey_id, j.owner_id
+           FROM journey_media jm
+           JOIN journeys j ON j.id = jm.journey_id
+           WHERE jm.media_id IN (${ph})`,
+        )
+        .bind(...chunk),
+  );
 
   const journeyCache = new Map<string, boolean>();
   const editableMedia = new Set<string>();
-  for (const link of linked.results) {
+  for (const link of linked) {
     let allowed = journeyCache.get(link.journey_id);
     if (allowed === undefined) {
       allowed = await canEditJourney(db, ctx, link.owner_id ?? '', link.journey_id);
@@ -345,25 +363,90 @@ function buildPublicMediaItem(media: Media, token: string): SelectionAlbumMediaI
   };
 }
 
-function extractGuestSessionId(
+function guestIdentityBinding(ctx: CloudContext): string {
+  return ctx.user ? `u:${ctx.user.id}` : `v:${ctx.visitorId}`;
+}
+
+async function computeGuestSessionMac(
+  secret: string,
+  albumId: string,
+  ctx: CloudContext,
+  nonce: string,
+): Promise<string> {
+  const full = await hmacHex(
+    secret,
+    `selection-guest-session:${albumId}:${guestIdentityBinding(ctx)}:${nonce}`,
+  );
+  return full.slice(0, 20);
+}
+
+async function issueSignedGuestSessionId(
+  secret: string,
+  albumId: string,
+  ctx: CloudContext,
+): Promise<string> {
+  const nonce = toHex(crypto.getRandomValues(new Uint8Array(8)));
+  const mac = await computeGuestSessionMac(secret, albumId, ctx, nonce);
+  return `gs_${nonce}_${mac}`;
+}
+
+async function verifySignedGuestSessionId(
+  secret: string,
+  albumId: string,
+  ctx: CloudContext,
+  candidate: string,
+): Promise<boolean> {
+  const match = SIGNED_GUEST_SESSION_RE.exec(candidate);
+  if (!match) return false;
+  const [, nonce, providedMac] = match;
+  const expectedMac = await computeGuestSessionMac(secret, albumId, ctx, nonce!);
+  return timingSafeEqualText(providedMac!, expectedMac);
+}
+
+async function resolveVerifiedGuestSessionId(
+  c: Context<{ Bindings: AppBindings; Variables: AppVariables }>,
+  costEnv: AppBindings,
+  ctx: CloudContext,
+  albumId: string,
   headerValue: string | undefined,
   queryOrBodyValue: unknown,
   allowGenerate: boolean,
-): string {
+): Promise<string> {
   const raw =
     (typeof headerValue === 'string' && headerValue.trim()) ||
     (typeof queryOrBodyValue === 'string' && queryOrBodyValue.trim()) ||
     '';
   if (!raw) {
     if (allowGenerate) {
-      return `gs_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+      return issueSignedGuestSessionId(costEnv.SESSION_SECRET, albumId, ctx);
     }
     throw new ApiError('缺少有效的来宾会话标识 (guestSessionId)', 400);
   }
-  if (!GUEST_SESSION_RE.test(raw)) {
-    throw new ApiError('来宾会话标识格式无效', 400);
+  const valid = await verifySignedGuestSessionId(costEnv.SESSION_SECRET, albumId, ctx, raw);
+  if (valid) {
+    return raw;
   }
-  return raw;
+  if (allowGenerate) {
+    // Public GET with stale/unsigned/foreign guestSessionId receives a fresh visitor-bound signed session
+    return issueSignedGuestSessionId(costEnv.SESSION_SECRET, albumId, ctx);
+  }
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'warn',
+      source: 'server',
+      category: 'selection',
+      message: 'Rejected forged or mismatched guestSessionId on selection write',
+      path: c.req.path,
+      method: c.req.method,
+      status: 403,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: { albumId, actorBound: guestIdentityBinding(ctx) },
+    },
+    getWaitUntilSafe(c),
+  );
+  throw new ApiError('来宾会话签名无效或与当前访客身份不匹配，请刷新选片页面重试', 403);
 }
 
 function csvCell(value: string): string {
@@ -419,19 +502,24 @@ selectionRoutes.get('/api/selection/albums', async (c) => {
 
   if (albums.length > 0) {
     const ids = albums.map((a) => a.id);
-    const placeholders = ids.map(() => '?').join(',');
-    const statRows = await costEnv.DB.prepare(
-      `SELECT album_id,
-              COUNT(*) AS pick_count,
-              COUNT(DISTINCT guest_session_id) AS guest_count
-       FROM gallery_selection_picks
-       WHERE album_id IN (${placeholders})
-       GROUP BY album_id`,
-    )
-      .bind(...ids)
-      .all<{ album_id: string; pick_count: number; guest_count: number }>();
+    const statRows = await queryInChunks<{
+      album_id: string;
+      pick_count: number;
+      guest_count: number;
+    }>(costEnv.DB, ids, (chunk, ph) =>
+      costEnv.DB
+        .prepare(
+          `SELECT album_id,
+                  COUNT(*) AS pick_count,
+                  COUNT(DISTINCT guest_session_id) AS guest_count
+           FROM gallery_selection_picks
+           WHERE album_id IN (${ph})
+           GROUP BY album_id`,
+        )
+        .bind(...chunk),
+    );
 
-    for (const row of statRows.results) {
+    for (const row of statRows) {
       statsMap.set(row.album_id, {
         pickCount: Number(row.pick_count ?? 0),
         guestCount: Number(row.guest_count ?? 0),
@@ -641,13 +729,13 @@ selectionRoutes.get('/api/selection/albums/:id/export', async (c) => {
   const mediaIds = parseAlbumMediaIdsJson(row.media_ids_json);
   const mediaNameMap = new Map<string, string>();
   if (mediaIds.length > 0) {
-    const placeholders = mediaIds.map(() => '?').join(',');
-    const mediaRows = await costEnv.DB.prepare(
-      `SELECT id, data FROM media WHERE id IN (${placeholders})`,
-    )
-      .bind(...mediaIds)
-      .all<{ id: string; data: string }>();
-    for (const mr of mediaRows.results) {
+    const mediaRows = await queryInChunks<{ id: string; data: string }>(
+      costEnv.DB,
+      mediaIds,
+      (chunk, ph) =>
+        costEnv.DB.prepare(`SELECT id, data FROM media WHERE id IN (${ph})`).bind(...chunk),
+    );
+    for (const mr of mediaRows) {
       try {
         const parsed = JSON.parse(mr.data) as Media;
         mediaNameMap.set(mr.id, parsed.name || `${mr.id}.jpg`);
@@ -666,19 +754,16 @@ selectionRoutes.get('/api/selection/albums/:id/export', async (c) => {
     .all<SelectionPickRow>();
   const picks = pickRes.results;
 
+  // P3-8: Keep GET /export strictly read-only (achievement unlock moved to POST /submit)
   let achievementUnlocked = false;
-  if (picks.length > 0) {
-    const achUserId = actor.userId || row.owner_user_id;
-    if (achUserId) {
-      const ach = await unlockUserAchievement(
-        costEnv.DB,
-        achUserId,
-        'first_selection_completed',
-        albumId,
-        { notify: true },
-      );
-      achievementUnlocked = ach.unlocked;
-    }
+  const achUserId = actor.userId || row.owner_user_id;
+  if (achUserId) {
+    const existingAch = await costEnv.DB.prepare(
+      "SELECT 1 AS ok FROM user_achievements WHERE user_id = ? AND achievement_id = 'first_selection_completed' LIMIT 1",
+    )
+      .bind(achUserId)
+      .first<{ ok: number }>();
+    achievementUnlocked = Boolean(existingAch);
   }
 
   // Build guest summaries and unique picked filenames
@@ -827,22 +912,25 @@ selectionRoutes.get('/api/selection/public/:token', async (c) => {
     rejectInvalidAlbumStatus(verified);
   }
 
-  const guestSessionId = extractGuestSessionId(
+  const { row, mediaIds } = verified;
+  const guestSessionId = await resolveVerifiedGuestSessionId(
+    c,
+    costEnv,
+    ctx,
+    row.id,
     c.req.header('x-guest-session-id') ?? c.req.header('x-selection-guest-id'),
     c.req.query('guestSessionId'),
     true,
   );
 
-  const { row, mediaIds } = verified;
   const mediaById = new Map<string, Media>();
   if (mediaIds.length > 0) {
-    const placeholders = mediaIds.map(() => '?').join(',');
-    const mediaRows = await costEnv.DB.prepare(
-      `SELECT id, data, owner_id FROM media WHERE id IN (${placeholders})`,
-    )
-      .bind(...mediaIds)
-      .all<MediaSelectRow>();
-    for (const mr of mediaRows.results) {
+    const mediaRows = await queryInChunks<MediaSelectRow>(costEnv.DB, mediaIds, (chunk, ph) =>
+      costEnv.DB
+        .prepare(`SELECT id, data, owner_id FROM media WHERE id IN (${ph})`)
+        .bind(...chunk),
+    );
+    for (const mr of mediaRows) {
       try {
         mediaById.set(mr.id, JSON.parse(mr.data) as Media);
       } catch {
@@ -905,7 +993,11 @@ selectionRoutes.put('/api/selection/public/:token/picks', async (c) => {
   }
 
   const body = await readBoundedJson(c.req.raw, 32768);
-  const guestSessionId = extractGuestSessionId(
+  const guestSessionId = await resolveVerifiedGuestSessionId(
+    c,
+    costEnv,
+    ctx,
+    verified.row.id,
     c.req.header('x-guest-session-id') ?? c.req.header('x-selection-guest-id'),
     body.guestSessionId ?? body.guest_session_id,
     false,
@@ -1042,7 +1134,44 @@ selectionRoutes.put('/api/selection/public/:token/picks', async (c) => {
   }
 
   if (stmts.length > 0) {
-    await costEnv.DB.batch(stmts);
+    // P2-10: Atomic D1 batch guard aborts the transaction if concurrent picks push count over max_picks
+    if (maxPicks > 0) {
+      stmts.push(
+        costEnv.DB.prepare(
+          `SELECT CASE
+             WHEN (SELECT COUNT(*) FROM gallery_selection_picks
+                   WHERE album_id = ? AND guest_session_id = ? AND status = 'pick') <= ?
+             THEN 1
+             ELSE json('max_picks_exceeded')
+           END`,
+        ).bind(verified.row.id, guestSessionId, maxPicks),
+      );
+    }
+    try {
+      await costEnv.DB.batch(stmts);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (maxPicks > 0 && /malformed json|max_picks_exceeded/i.test(msg)) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'warn',
+            source: 'server',
+            category: 'selection',
+            message: 'Selection max_picks exceeded under concurrency; batch rolled back',
+            path: c.req.path,
+            method: c.req.method,
+            status: 400,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: { albumId: verified.row.id, maxPicks, opCount: ops.length },
+          },
+          getWaitUntilSafe(c),
+        );
+        throw new ApiError(`最多只能确认选择 ${maxPicks} 张照片`, 400);
+      }
+      throw err;
+    }
   }
 
   const updatedRows = await costEnv.DB.prepare(
@@ -1052,6 +1181,96 @@ selectionRoutes.put('/api/selection/public/:token/picks', async (c) => {
   )
     .bind(verified.row.id, guestSessionId)
     .all<SelectionPickRow>();
+
+  // P2-10: Post-write defensive verification & rollback if max_picks is still exceeded
+  if (maxPicks > 0) {
+    const persistedPicks = updatedRows.results.filter((r) => r.status === 'pick').length;
+    if (persistedPicks > maxPicks) {
+      const prevByMedia = new Map<string, SelectionPickRow>(
+        existingRows.results.map((r) => [r.media_id, r]),
+      );
+      const rollbackStmts: D1PreparedStatement[] = [];
+      if (replaceAll) {
+        rollbackStmts.push(
+          costEnv.DB.prepare(
+            'DELETE FROM gallery_selection_picks WHERE album_id = ? AND guest_session_id = ?',
+          ).bind(verified.row.id, guestSessionId),
+        );
+        for (const prev of existingRows.results) {
+          rollbackStmts.push(
+            costEnv.DB.prepare(
+              `INSERT INTO gallery_selection_picks
+                 (album_id, guest_session_id, media_id, guest_name, status, note, submitted_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            ).bind(
+              prev.album_id,
+              prev.guest_session_id,
+              prev.media_id,
+              prev.guest_name,
+              prev.status,
+              prev.note,
+              prev.submitted_at,
+              prev.updated_at,
+            ),
+          );
+        }
+      } else {
+        for (const op of ops) {
+          const prev = prevByMedia.get(op.mediaId);
+          if (prev) {
+            rollbackStmts.push(
+              costEnv.DB.prepare(
+                `INSERT INTO gallery_selection_picks
+                   (album_id, guest_session_id, media_id, guest_name, status, note, submitted_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(album_id, guest_session_id, media_id) DO UPDATE SET
+                   guest_name = excluded.guest_name,
+                   status = excluded.status,
+                   note = excluded.note,
+                   submitted_at = excluded.submitted_at,
+                   updated_at = excluded.updated_at`,
+              ).bind(
+                prev.album_id,
+                prev.guest_session_id,
+                prev.media_id,
+                prev.guest_name,
+                prev.status,
+                prev.note,
+                prev.submitted_at,
+                prev.updated_at,
+              ),
+            );
+          } else {
+            rollbackStmts.push(
+              costEnv.DB.prepare(
+                'DELETE FROM gallery_selection_picks WHERE album_id = ? AND guest_session_id = ? AND media_id = ?',
+              ).bind(verified.row.id, guestSessionId, op.mediaId),
+            );
+          }
+        }
+      }
+      if (rollbackStmts.length > 0) {
+        await costEnv.DB.batch(rollbackStmts);
+      }
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'warn',
+          source: 'server',
+          category: 'selection',
+          message: 'Selection max_picks exceeded after write; rolled back to previous snapshot',
+          path: c.req.path,
+          method: c.req.method,
+          status: 400,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: { albumId: verified.row.id, maxPicks, persistedPicks },
+        },
+        getWaitUntilSafe(c),
+      );
+      throw new ApiError(`最多只能确认选择 ${maxPicks} 张照片`, 400);
+    }
+  }
 
   return c.json({
     guestSessionId,
@@ -1078,7 +1297,11 @@ selectionRoutes.post('/api/selection/public/:token/submit', async (c) => {
   }
 
   const body = await readBoundedJson(c.req.raw, 8192);
-  const guestSessionId = extractGuestSessionId(
+  const guestSessionId = await resolveVerifiedGuestSessionId(
+    c,
+    costEnv,
+    ctx,
+    verified.row.id,
     c.req.header('x-guest-session-id') ?? c.req.header('x-selection-guest-id'),
     body.guestSessionId ?? body.guest_session_id,
     false,
@@ -1124,6 +1347,7 @@ selectionRoutes.post('/api/selection/public/:token/submit', async (c) => {
 
   const notifyUserId = await resolveNotificationTargetUserId(costEnv.DB, verified.row.owner_user_id);
   let notificationInserted = false;
+  let achievementUnlocked = false;
   if (notifyUserId) {
     const notified = await emitUserNotification(costEnv.DB, {
       userId: notifyUserId,
@@ -1137,6 +1361,16 @@ selectionRoutes.post('/api/selection/public/:token/submit', async (c) => {
       body: `${effectiveName} 提交了 ${pickCount} 张入选、${maybeCount} 张待定照片。`,
     });
     notificationInserted = notified.inserted;
+
+    // P3-8: Unlock owner achievement on explicit POST /submit write (removed from read-only GET /export)
+    const ach = await unlockUserAchievement(
+      costEnv.DB,
+      notifyUserId,
+      'first_selection_completed',
+      verified.row.id,
+      { notify: true },
+    );
+    achievementUnlocked = ach.unlocked;
   }
 
   return c.json({
@@ -1146,6 +1380,7 @@ selectionRoutes.post('/api/selection/public/:token/submit', async (c) => {
     pickCount,
     maybeCount,
     notificationInserted,
+    achievementUnlocked,
     myPicks: updatedRows.results.map(mapPickRow),
   });
 });

@@ -57,7 +57,9 @@ import type {
   ShootPlanRecord,
 } from '../../../shared/v70-contracts';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
+import { copyTextSafe } from '../../components/clipboard-safe';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
+import { logClientEvent } from '../../lib/logger';
 import { ApiClientError, apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
 import {
@@ -223,11 +225,13 @@ export function AtlasPage() {
   }, []);
 
   const requestSeqRef = useRef(0);
+  const [libraryFresh, setLibraryFresh] = useState(false);
   const authScopeKey = `${user?.id ?? ''}:${isAdmin ? '1' : '0'}`;
 
   const loadLibrary = useCallback(async () => {
     const seq = ++requestSeqRef.current;
     const cached = getCachedSnapshot<Library>(libraryUrl);
+    setLibraryFresh(false);
     if (cached) {
       setLibrary(cached);
       setLoading(false);
@@ -241,16 +245,21 @@ export function AtlasPage() {
         onRevalidated: (fresh) => {
           if (seq !== requestSeqRef.current) return;
           setLibrary(fresh as Library);
+          setLibraryFresh(true);
         },
       });
       if (seq !== requestSeqRef.current) return;
       setLibrary(data);
+      if (!cached) {
+        setLibraryFresh(true);
+      }
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (!cached) {
         setError(err instanceof Error ? err.message : '加载旅图档案失败');
       }
+      setLibraryFresh(true);
     } finally {
       if (seq === requestSeqRef.current) {
         setLoading(false);
@@ -295,7 +304,9 @@ export function AtlasPage() {
     return rec;
   }, [mediaList]);
 
-  // Synchronize initial journey/stop selection from URL search parameters without overriding manual tab switches
+  // Synchronize initial journey/stop selection from URL search parameters without overriding manual tab switches.
+  // Only lock `syncedQueryRef` once the requested journey/stop is actually found OR fresh revalidated data arrived,
+  // so stale SWR snapshots never permanently swallow newly published deep-link targets.
   const syncedQueryRef = useRef<string | null>(null);
   useEffect(() => {
     if (journeys.length === 0) {
@@ -321,16 +332,33 @@ export function AtlasPage() {
     }
 
     if (hasNewQuery) {
-      syncedQueryRef.current = querySig;
       const stopContainer = targetJourney ?? journeys[0];
-      if (stopContainer && stopParam) {
-        const idx = stopContainer.stops.findIndex((s) => s.id === stopParam);
-        if (idx >= 0) {
-          setActiveStopIndex(idx);
+      const stopIdx =
+        stopContainer && stopParam
+          ? stopContainer.stops.findIndex((s) => s.id === stopParam)
+          : -1;
+      if (stopIdx >= 0) {
+        setActiveStopIndex(stopIdx);
+      }
+
+      const journeyMatched = !journeyParam || Boolean(targetJourney);
+      const stopMatched = !stopParam || stopIdx >= 0;
+      if ((journeyMatched && stopMatched) || libraryFresh) {
+        syncedQueryRef.current = querySig;
+        if (journeyParam || stopParam) {
+          if (journeyMatched && stopMatched) {
+            logClientEvent('info', 'atlas', '旅图深链定位成功', {
+              meta: { journeyId: targetJourney?.id ?? stopContainer?.id, stopId: stopParam ?? null },
+            });
+          } else {
+            logClientEvent('warn', 'atlas', '旅图深链目标未命中，已回退默认旅程', {
+              meta: { requestedJourney: journeyParam, requestedStop: stopParam, journeyCount: journeys.length },
+            });
+          }
         }
       }
     }
-  }, [journeys, search]);
+  }, [journeys, libraryFresh, search]);
 
   const activeJourney = useMemo(
     () => journeys.find((j) => j.id === activeJourneyId) ?? journeys[0] ?? null,
@@ -828,15 +856,18 @@ export function AtlasPage() {
       params.set('journey', activeJourney.id);
       params.set('stop', stopId);
       const url = `${window.location.origin}/atlas?${params.toString()}`;
-      try {
-        await navigator.clipboard.writeText(url);
-      } catch {
-        /* Fallback ignore */
+      const ok = await copyTextSafe(url);
+      if (ok) {
+        setCopiedStopId(stopId);
+        window.setTimeout(() => {
+          setCopiedStopId((curr) => (curr === stopId ? null : curr));
+        }, 2000);
+      } else {
+        setGradeError('浏览器未授予剪贴板权限，请手动从地址栏复制当前站点链接。');
+        logClientEvent('warn', 'atlas', '旅图站点链接写入剪贴板失败', {
+          meta: { journeyId: activeJourney.id, stopId },
+        });
       }
-      setCopiedStopId(stopId);
-      window.setTimeout(() => {
-        setCopiedStopId((curr) => (curr === stopId ? null : curr));
-      }, 2000);
     },
     [activeJourney],
   );
@@ -853,6 +884,17 @@ export function AtlasPage() {
           stopIndex: index,
           media,
           previewSrc,
+        });
+        logClientEvent('info', 'atlas', '旅图明信片导出完成', {
+          meta: { journeyId: activeJourney.id, stopId: stop.id },
+        });
+      } catch (err) {
+        logClientEvent('warn', 'atlas', '旅图明信片导出失败', {
+          meta: {
+            journeyId: activeJourney.id,
+            stopId: stop.id,
+            reason: err instanceof Error ? err.message.slice(0, 140) : String(err),
+          },
         });
       } finally {
         setExportingPostcardStopId((curr) => (curr === stop.id ? null : curr));
@@ -1915,8 +1957,8 @@ export function AtlasPage() {
                     ? 'h-[164px] w-full'
                     : 'h-[280px] w-full'
                   : mapMode === 'theater'
-                    ? 'h-[calc(100vh-220px)] min-h-[520px] max-h-[760px] w-full'
-                    : 'lg:sticky lg:top-[84px] h-[calc(100vh-195px)] min-h-[480px] max-h-[720px] w-full'
+                    ? 'h-[calc(100dvh-220px)] min-h-[520px] max-h-[760px] w-full'
+                    : 'lg:sticky lg:top-[84px] h-[calc(100dvh-195px)] min-h-[480px] max-h-[720px] w-full'
               }
             >
               <Suspense fallback={<div className="h-full w-full rounded-[24px] bg-surface" />}>

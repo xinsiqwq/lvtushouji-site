@@ -313,6 +313,23 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
     });
     expect(bobDelete.status).toBe(403);
 
+    // Seed Alice's own media before linking (P3-7 validates media ownership/readability)
+    for (const mid of ['m_01', 'm_02']) {
+      await env.DB.prepare(
+        'INSERT INTO media (id, data, original, thumbnail, preview, hash, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+        .bind(
+          mid,
+          JSON.stringify({ id: mid, name: `${mid}.jpg`, mime: 'image/jpeg', kind: 'image', size: 100 }),
+          `users/u_alice/media/${mid}/original.jpg`,
+          `users/u_alice/media/${mid}/thumb-600.webp`,
+          `users/u_alice/media/${mid}/preview-1600.webp`,
+          `hash-${mid}`,
+          'u_alice',
+        )
+        .run();
+    }
+
     // Owner patches actualTakenAt, deviationNote, linkedMediaIds, visibility
     const patchRes = await callMounted(`/api/planner/plans/${created.plan.id}`, {
       method: 'PATCH',
@@ -416,14 +433,17 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
     expect(rawAlbumRow).not.toBeNull();
     expect(JSON.stringify(rawAlbumRow)).not.toContain(created.token);
 
-    // Public Guest A loads album (NO login cookie!) -> zero GPS leak, only 3 album photos
-    const guestAId = 'gs_guest_alpha_001';
-    const guestBId = 'gs_guest_beta_0002';
+    // Public Guest A loads album (NO login cookie!) -> zero GPS leak, only 3 album photos,
+    // and receives server-signed visitor-bound guestSessionId (P2-10)
+    const extractVisitorCookie = (res: Response): string => {
+      const vc = res.headers.getSetCookie().find((c) => c.startsWith('travel_visitor='));
+      return vc ? vc.split(';')[0]! : '';
+    };
 
-    const pubGetA = await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}`, {
-      headers: { 'x-guest-session-id': guestAId },
-    });
+    const pubGetA = await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}`);
     expect(pubGetA.status).toBe(200);
+    const guestACookie = extractVisitorCookie(pubGetA);
+    expect(guestACookie).toContain('travel_visitor=');
     const pubTextA = await pubGetA.text();
     expect(pubTextA).not.toContain('30.056789');
     expect(pubTextA).not.toContain('101.491234');
@@ -432,9 +452,27 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
     expect(pubTextA).not.toContain('m_outside');
 
     const pubJsonA = JSON.parse(pubTextA) as SelectionAlbumPublicResponse;
+    const guestAId = pubJsonA.guestSessionId;
+    expect(guestAId).toMatch(/^gs_[0-9a-f]{16}_[0-9a-f]{20}$/);
     expect(pubJsonA.media.map((m) => m.id)).toEqual(['m_sel1', 'm_sel2', 'm_sel3']);
     expect(pubJsonA.media[0]!.preview).toContain(`&album=${encodeURIComponent(created.token)}`);
     expect(pubJsonA.media[0]!.thumbnail).toContain(`&album=${encodeURIComponent(created.token)}`);
+
+    // Forged unsigned guestSessionId -> rejected with 403 (P2-10)
+    expect(
+      (
+        await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/picks`, {
+          method: 'PUT',
+          headers: {
+            origin: ORIGIN,
+            'content-type': 'application/json',
+            cookie: guestACookie,
+            'x-guest-session-id': 'gs_forged_unsigned_id',
+          },
+          body: JSON.stringify({ mediaId: 'm_sel1', status: 'pick' }),
+        })
+      ).status,
+    ).toBe(403);
 
     // File proxy via ?album=: preview/thumbnail succeed (and JPEG EXIF stripped!), original MUST 404, outside photo MUST 404!
     const prevRes = await SELF.fetch(
@@ -469,11 +507,18 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
     // Guest A picks m_sel1 & m_sel2; 3rd pick exceeds maxPicks=2 -> 400; non-album media -> 400; bogus token -> 404
     expect((await callMounted('/api/selection/public/invalid_token_1234567890')).status).toBe(404);
 
+    const guestAWriteHeaders = {
+      origin: ORIGIN,
+      'content-type': 'application/json',
+      cookie: guestACookie,
+      'x-guest-session-id': guestAId,
+    };
+
     expect(
       (
         await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/picks`, {
           method: 'PUT',
-          headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-guest-session-id': guestAId },
+          headers: guestAWriteHeaders,
           body: JSON.stringify({
             guestName: '模特A',
             picks: [
@@ -488,7 +533,7 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
     // Idempotent remove then re-add of m_sel2 works cleanly
     const removeRes = await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/picks`, {
       method: 'PUT',
-      headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-guest-session-id': guestAId },
+      headers: guestAWriteHeaders,
       body: JSON.stringify({ mediaId: 'm_sel2', status: 'remove' }),
     });
     expect(removeRes.status).toBe(200);
@@ -497,7 +542,7 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
       (
         await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/picks`, {
           method: 'PUT',
-          headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-guest-session-id': guestAId },
+          headers: guestAWriteHeaders,
           body: JSON.stringify({ mediaId: 'm_sel2', status: 'pick', note: '构图好' }),
         })
       ).status,
@@ -508,7 +553,7 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
       (
         await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/picks`, {
           method: 'PUT',
-          headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-guest-session-id': guestAId },
+          headers: guestAWriteHeaders,
           body: JSON.stringify({ mediaId: 'm_sel3', status: 'pick' }),
         })
       ).status,
@@ -519,40 +564,64 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
       (
         await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/picks`, {
           method: 'PUT',
-          headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-guest-session-id': guestAId },
+          headers: guestAWriteHeaders,
           body: JSON.stringify({ mediaId: 'm_outside', status: 'maybe' }),
         })
       ).status,
     ).toBe(400);
 
-    // Guest B sees ZERO of Guest A's picks and maintains independent selection
-    const pubGetB = (await (
-      await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}`, {
-        headers: { 'x-guest-session-id': guestBId },
-      })
-    ).json()) as SelectionAlbumPublicResponse;
+    // Guest B (independent visitor cookie) sees ZERO of Guest A's picks and maintains independent selection
+    const pubGetBRes = await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}`);
+    expect(pubGetBRes.status).toBe(200);
+    const guestBCookie = extractVisitorCookie(pubGetBRes);
+    const pubGetB = (await pubGetBRes.json()) as SelectionAlbumPublicResponse;
+    const guestBId = pubGetB.guestSessionId;
     expect(pubGetB.myPicks).toEqual([]);
+    expect(guestBId).not.toBe(guestAId);
+
+    // Cross-visitor replay: Guest B trying to use Guest A's guestSessionId -> 403 (P2-10)
+    expect(
+      (
+        await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/picks`, {
+          method: 'PUT',
+          headers: {
+            origin: ORIGIN,
+            'content-type': 'application/json',
+            cookie: guestBCookie,
+            'x-guest-session-id': guestAId,
+          },
+          body: JSON.stringify({ mediaId: 'm_sel3', status: 'pick' }),
+        })
+      ).status,
+    ).toBe(403);
 
     expect(
       (
         await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/picks`, {
           method: 'PUT',
-          headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-guest-session-id': guestBId },
+          headers: {
+            origin: ORIGIN,
+            'content-type': 'application/json',
+            cookie: guestBCookie,
+            'x-guest-session-id': guestBId,
+          },
           body: JSON.stringify({ mediaId: 'm_sel3', status: 'pick', guestName: '同行B' }),
         })
       ).status,
     ).toBe(200);
 
-    // Guest A submits twice -> notification is deduplicated (strictly 1 notification row)
+    // Guest A submits twice -> notification deduplicated (1 row) AND unlocks first_selection_completed on POST /submit (P3-8)
     const sub1 = await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/submit`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-guest-session-id': guestAId },
+      headers: guestAWriteHeaders,
       body: JSON.stringify({ guestName: '模特A' }),
     });
     expect(sub1.status).toBe(200);
+    const sub1Json = (await sub1.json()) as { achievementUnlocked?: boolean };
+    expect(sub1Json.achievementUnlocked).toBe(true);
     const sub2 = await callMounted(`/api/selection/public/${encodeURIComponent(created.token)}/submit`, {
       method: 'POST',
-      headers: { origin: ORIGIN, 'content-type': 'application/json', 'x-guest-session-id': guestAId },
+      headers: guestAWriteHeaders,
       body: JSON.stringify({ guestName: '模特A' }),
     });
     expect(sub2.status).toBe(200);
@@ -562,7 +631,7 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
     ).first<{ cnt: number }>();
     expect(Number(notifCount?.cnt)).toBe(1);
 
-    // Owner exports JSON, CSV, TXT -> unlocks first_selection_completed
+    // Owner exports JSON, CSV, TXT -> read-only GET reports achievementUnlocked without DB write side effects
     const expJsonRes = await callMounted(`/api/selection/albums/${created.album.id}/export?format=json`, {
       headers: { cookie: alice.cookies },
     });
@@ -1045,6 +1114,7 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
       }),
     });
     expect(exp2Res.status).toBe(201);
+    const exp2 = ((await exp2Res.json()) as { expense: JourneyExpenseRecord }).expense;
 
     // 3. Bob adds PRIVATE souvenir 99900 cents -> MUST be hidden from Alice AND excluded from AA!
     const privExpRes = await callMounted('/api/trips/j_trip_pub/expenses', {
@@ -1097,18 +1167,39 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
       ).status,
     ).toBe(404);
 
-    // Optimistic-lock conflict on expense: Alice updates v1 -> v2, Bob submits stale baseVersion=1 -> 409!
-    const alicePatchExp = await callMounted(`/api/trips/j_trip_pub/expenses/${exp1.id}`, {
+    // P1-26: Collaborator Bob CANNOT modify Alice's expense (creator/owner/admin only -> 403),
+    // and journey owner Alice CANNOT toggle isPrivate on Bob's expense (creator-only -> 403)
+    expect(
+      (
+        await callMounted(`/api/trips/j_trip_pub/expenses/${exp1.id}`, {
+          method: 'PATCH',
+          headers: authHeaders(bob),
+          body: JSON.stringify({ title: '越权篡改民宿账单', baseVersion: 1 }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await callMounted(`/api/trips/j_trip_pub/expenses/${exp2.id}`, {
+          method: 'PATCH',
+          headers: authHeaders(alice),
+          body: JSON.stringify({ isPrivate: true, baseVersion: 1 }),
+        })
+      ).status,
+    ).toBe(403);
+
+    // Optimistic-lock conflict on expense: Owner Alice updates Bob's exp2 v1 -> v2, Creator Bob submits stale baseVersion=1 -> 409!
+    const alicePatchExp = await callMounted(`/api/trips/j_trip_pub/expenses/${exp2.id}`, {
       method: 'PATCH',
       headers: authHeaders(alice),
-      body: JSON.stringify({ title: '民宿两晚（含早餐）', baseVersion: 1 }),
+      body: JSON.stringify({ title: '藏餐晚餐（含酥油茶）', baseVersion: 1 }),
     });
     expect(alicePatchExp.status).toBe(200);
 
-    const bobStaleExp = await callMounted(`/api/trips/j_trip_pub/expenses/${exp1.id}`, {
+    const bobStaleExp = await callMounted(`/api/trips/j_trip_pub/expenses/${exp2.id}`, {
       method: 'PATCH',
       headers: authHeaders(bob),
-      body: JSON.stringify({ title: '民宿两晚（含停车费）', amountCents: 62000, baseVersion: 1 }),
+      body: JSON.stringify({ title: '藏餐晚餐（含甜茶）', amountCents: 22000, splitMode: 'equal', baseVersion: 1 }),
     });
     expect(bobStaleExp.status).toBe(409);
     const expConflictPayload = (await bobStaleExp.json()) as {
@@ -1117,8 +1208,8 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
     };
     expect(expConflictPayload.currentVersion).toBe(2);
     expect(expConflictPayload.conflict.entityKind).toBe('expense');
-    expect(expConflictPayload.conflict.localPayload.title).toBe('民宿两晚（含停车费）');
-    expect(expConflictPayload.conflict.remotePayload.title).toBe('民宿两晚（含早餐）');
+    expect(expConflictPayload.conflict.localPayload.title).toBe('藏餐晚餐（含甜茶）');
+    expect(expConflictPayload.conflict.remotePayload.title).toBe('藏餐晚餐（含酥油茶）');
 
     // Optimistic-lock conflict on journey: Alice updates v1 -> v2, Bob submits stale baseVersion=1 -> 409!
     expect(

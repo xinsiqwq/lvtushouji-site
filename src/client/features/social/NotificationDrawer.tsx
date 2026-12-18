@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Bell, X } from 'lucide-react';
 import type { NotificationDrawerProps, NotificationItem } from '../../../shared/v70-contracts';
+import { useNativeDialogLightDismiss } from '../../components/use-dialog-a11y';
 import { apiJson } from '../../lib/api';
 
 const endpoint = '/api/social/notifications';
@@ -37,6 +38,7 @@ function Messages({ onClose, onUnreadCountChange, onNavigateTarget }: Omit<Notif
     element.showModal();
     return () => element.close();
   }, []);
+  useNativeDialogLightDismiss(dialog, onClose);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -69,8 +71,23 @@ function Messages({ onClose, onUnreadCountChange, onNavigateTarget }: Omit<Notif
   }
 
   return (
-    <dialog data-testid="notification-drawer" aria-label="站内消息" ref={dialog} onCancel={onClose}
-      className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-[min(100%,26rem)] max-w-full overflow-y-auto border-l border-hairline bg-page p-5 text-sm text-ink shadow-lg backdrop:bg-black/35">
+    <dialog
+      data-testid="notification-drawer"
+      aria-label="站内消息"
+      ref={dialog}
+      {...({ closedby: 'any' } as Record<string, string>)}
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+      onClose={onClose}
+      style={{
+        paddingTop: 'calc(1.25rem + env(safe-area-inset-top, 0px))',
+        paddingBottom: 'calc(1.25rem + env(safe-area-inset-bottom, 0px))',
+        paddingRight: 'calc(1.25rem + env(safe-area-inset-right, 0px))',
+      }}
+      className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-[min(100%,26rem)] max-w-full overflow-y-auto border-l border-hairline bg-page p-5 text-sm text-ink shadow-lg backdrop:bg-black/35"
+    >
       <header className="mb-4 flex items-center justify-between">
         <h2 className="flex items-center gap-2 text-lg font-medium"><Bell size={18} />站内消息</h2>
         <button type="button" aria-label="关闭消息" className="rounded-full bg-surface p-2" onClick={onClose}><X size={18} /></button>

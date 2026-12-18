@@ -19,6 +19,7 @@ import {
   type BasemapPlaceAnchor,
   type VectorBasemapStyle,
 } from '../../data/offline-world-geojson';
+import { logClientEvent } from '../../lib/logger';
 import type { ResolvedScheme } from '../../lib/theme';
 import {
   buildBezierSegments,
@@ -278,6 +279,12 @@ export default function AtlasMap({
   const overviewMarkersRef = useRef<Map<string, ManagedOverviewMarker>>(new Map());
   const anchorsRef = useRef<BasemapPlaceAnchor[]>([]);
   const tracerRafRef = useRef<number | null>(null);
+  const hudRafRef = useRef<number | null>(null);
+  const lastHudSyncRef = useRef<number>(0);
+  const tiandituErrTimestampsRef = useRef<number[]>([]);
+  const tiandituLastSuccessRef = useRef<number>(0);
+  const tiandituModeRef = useRef<TiandituMode | null>(null);
+  const tiandituDegradedModeRef = useRef<TiandituMode | null>(null);
 
   const [mapReady, setMapReady] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
@@ -288,6 +295,7 @@ export default function AtlasMap({
   const tiandituConfigured = tiandituState.configured;
   const [vectorStyle, setVectorStyle] = useState<VectorBasemapStyle>('paper');
   const [tiandituMode, setTiandituMode] = useState<TiandituMode | null>(null);
+  tiandituModeRef.current = tiandituMode;
   const [tiandituNotice, setTiandituNotice] = useState<string | null>(null);
   const [pinStyle, setPinStyle] = useState<'number' | 'photo'>('number');
   const [is3d, setIs3d] = useState(true);
@@ -367,6 +375,28 @@ export default function AtlasMap({
     }
     setProjectedLabels(accepted);
   }, []);
+
+  const scheduleLabelsAndHud = useCallback(
+    (map: MapLibreMap, immediate = false) => {
+      if (immediate) {
+        if (hudRafRef.current !== null) {
+          cancelAnimationFrame(hudRafRef.current);
+          hudRafRef.current = null;
+        }
+        lastHudSyncRef.current = performance.now();
+        recomputeLabelsAndHud(map);
+        return;
+      }
+      if (hudRafRef.current !== null) return;
+      hudRafRef.current = requestAnimationFrame((now) => {
+        hudRafRef.current = null;
+        if (now - lastHudSyncRef.current < 66) return;
+        lastHudSyncRef.current = now;
+        recomputeLabelsAndHud(map);
+      });
+    },
+    [recomputeLabelsAndHud],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -606,6 +636,26 @@ export default function AtlasMap({
           attributionControl: false,
         });
 
+        const mapCanvas = created.getCanvas();
+        const handleContextLost = (event: Event) => {
+          event.preventDefault();
+          if (disposed) return;
+          logClientEvent('error', 'atlas', 'MapLibre WebGL 上下文丢失，降级为 SVG 路线底图');
+          setWebglFailed(true);
+        };
+        mapCanvas.addEventListener('webglcontextlost', handleContextLost);
+
+        const handleOnline = () => {
+          const prevMode = tiandituDegradedModeRef.current;
+          if (!disposed && prevMode && !tiandituModeRef.current) {
+            tiandituDegradedModeRef.current = null;
+            tiandituErrTimestampsRef.current = [];
+            setTiandituMode(prevMode);
+            setTiandituNotice('网络已恢复，重新尝试加载天地图图层');
+          }
+        };
+        window.addEventListener('online', handleOnline);
+
         mapInstance = created;
         mapRef.current = created;
         if (typeof ResizeObserver !== 'undefined') {
@@ -613,7 +663,7 @@ export default function AtlasMap({
             if (!disposed) {
               try {
                 created.resize();
-                recomputeLabelsAndHud(created);
+                scheduleLabelsAndHud(created, true);
               } catch {
                 /* Ignore resize errors during teardown. */
               }
@@ -625,7 +675,7 @@ export default function AtlasMap({
         created.on('load', () => {
           if (disposed) return;
           setMapReady(true);
-          recomputeLabelsAndHud(created);
+          scheduleLabelsAndHud(created, true);
 
           void loadRichBasemapGeoJson().then((rich) => {
             if (disposed || !rich) return;
@@ -633,7 +683,7 @@ export default function AtlasMap({
             try {
               const src = created.getSource('offline-world') as { setData?: (d: unknown) => void } | undefined;
               src?.setData?.(rich);
-              recomputeLabelsAndHud(created);
+              scheduleLabelsAndHud(created, true);
             } catch {
               /* Ignore source upgrade errors if torn down. */
             }
@@ -641,30 +691,78 @@ export default function AtlasMap({
         });
 
         created.on('move', () => {
-          if (!disposed) recomputeLabelsAndHud(created);
+          if (!disposed) scheduleLabelsAndHud(created, false);
         });
         created.on('zoom', () => {
-          if (!disposed) recomputeLabelsAndHud(created);
+          if (!disposed) scheduleLabelsAndHud(created, false);
+        });
+        created.on('moveend', () => {
+          if (!disposed) scheduleLabelsAndHud(created, true);
+        });
+        created.on('zoomend', () => {
+          if (!disposed) scheduleLabelsAndHud(created, true);
         });
         created.on('dragstart', () => onManualInteractRef.current());
         created.on('wheel', () => onManualInteractRef.current());
-        created.on('error', (event: unknown) => {
-          if (getMapErrorSourceId(event).startsWith('tianditu-')) {
-            setTiandituMode((prev) => (prev ? null : prev));
-            setTiandituNotice('天地图上游访问受限，已保留本地矢量底图');
+        created.on('sourcedata', (ev: { sourceId?: string; isSourceLoaded?: boolean }) => {
+          if (ev?.sourceId?.startsWith('tianditu-') && ev.isSourceLoaded) {
+            tiandituLastSuccessRef.current = Date.now();
+            tiandituErrTimestampsRef.current = [];
           }
         });
-      } catch {
+        created.on('error', (event: unknown) => {
+          if (getMapErrorSourceId(event).startsWith('tianditu-')) {
+            const now = Date.now();
+            const recent = tiandituErrTimestampsRef.current.filter((ts) => now - ts <= 5_000);
+            recent.push(now);
+            tiandituErrTimestampsRef.current = recent;
+            // Require >=6 tile errors within 5s without recent successful loads before tearing down Tianditu overlay
+            if (recent.length >= 6 && now - tiandituLastSuccessRef.current > 4_000) {
+              const currentMode = tiandituModeRef.current;
+              if (currentMode) {
+                tiandituDegradedModeRef.current = currentMode;
+                tiandituErrTimestampsRef.current = [];
+                setTiandituMode(null);
+                setTiandituNotice('天地图上游连续异常，已切换回本地矢量底图（联网恢复后将自动重试）');
+                logClientEvent('warn', 'atlas', '天地图瓦片 5s 内连续失败 >=6 次，降级本地矢量底图', {
+                  meta: { previousMode: currentMode, errorCount: recent.length },
+                });
+              }
+            }
+          }
+        });
+
+        return () => {
+          mapCanvas.removeEventListener('webglcontextlost', handleContextLost);
+          window.removeEventListener('online', handleOnline);
+        };
+      } catch (err) {
         if (!disposed) {
+          logClientEvent('error', 'atlas', 'MapLibre 初始化失败，降级为 SVG 路线底图', {
+            meta: { reason: err instanceof Error ? err.message.slice(0, 140) : String(err) },
+          });
           setWebglFailed(true);
         }
       }
+      return undefined;
     };
 
-    void init();
+    let detachListeners: (() => void) | undefined;
+    void init().then((cleanup) => {
+      if (disposed) {
+        cleanup?.();
+      } else {
+        detachListeners = cleanup;
+      }
+    });
 
     return () => {
       disposed = true;
+      detachListeners?.();
+      if (hudRafRef.current !== null) {
+        cancelAnimationFrame(hudRafRef.current);
+        hudRafRef.current = null;
+      }
       if (tracerRafRef.current !== null) {
         cancelAnimationFrame(tracerRafRef.current);
         tracerRafRef.current = null;
@@ -679,7 +777,7 @@ export default function AtlasMap({
       mapInstance?.remove();
       mapRef.current = null;
     };
-  }, [recomputeLabelsAndHud]);
+  }, [scheduleLabelsAndHud]);
 
   // Optional Tianditu raster overlay (browser-direct when TIANDITU_BROWSER_KEY is set, otherwise proxy fallback)
   useEffect(() => {
@@ -980,52 +1078,70 @@ export default function AtlasMap({
     }
 
     let startTime: number | null = null;
+    let lastEmit = 0;
     const cycleMs = Math.max(4200, polylinePts.length * 45);
+    const TRACER_MIN_INTERVAL_MS = 33; // Cap GeoJSON Worker serialization to ~30fps on 120Hz/144Hz displays
 
-    const tick = (now: number) => {
-      if (document.hidden) {
-        tracerRafRef.current = requestAnimationFrame(tick);
-        return;
-      }
-      if (startTime === null) startTime = now;
-      const elapsed = Math.max(0, now - startTime);
-      const progress = (elapsed % cycleMs) / cycleMs;
-      const exactIdx = progress * (polylinePts.length - 1);
-      const i0 = Math.max(0, Math.min(polylinePts.length - 1, Math.floor(exactIdx)));
-      const i1 = Math.max(0, Math.min(polylinePts.length - 1, i0 + 1));
-      const t = exactIdx - i0;
-      const p0 = polylinePts[i0];
-      const p1 = polylinePts[i1];
-      if (!p0 || !p1) {
-        tracerRafRef.current = requestAnimationFrame(tick);
-        return;
-      }
-      const lng = p0[0] + (p1[0] - p0[0]) * t;
-      const lat = p0[1] + (p1[1] - p0[1]) * t;
-
-      try {
-        tracerSrc?.setData?.({
-          type: 'FeatureCollection',
-          features: [
-            {
-              type: 'Feature',
-              properties: {},
-              geometry: { type: 'Point', coordinates: [lng, lat] },
-            },
-          ],
-        });
-      } catch {
-        /* Ignore update errors on teardown */
-      }
-      tracerRafRef.current = requestAnimationFrame(tick);
-    };
-
-    tracerRafRef.current = requestAnimationFrame(tick);
-    return () => {
+    const stopTracer = () => {
       if (tracerRafRef.current !== null) {
         cancelAnimationFrame(tracerRafRef.current);
         tracerRafRef.current = null;
       }
+    };
+
+    const tick = (now: number) => {
+      if (document.hidden) {
+        tracerRafRef.current = null;
+        return;
+      }
+      if (startTime === null) startTime = now;
+      if (now - lastEmit >= TRACER_MIN_INTERVAL_MS) {
+        lastEmit = now;
+        const elapsed = Math.max(0, now - startTime);
+        const progress = (elapsed % cycleMs) / cycleMs;
+        const exactIdx = progress * (polylinePts.length - 1);
+        const i0 = Math.max(0, Math.min(polylinePts.length - 1, Math.floor(exactIdx)));
+        const i1 = Math.max(0, Math.min(polylinePts.length - 1, i0 + 1));
+        const t = exactIdx - i0;
+        const p0 = polylinePts[i0];
+        const p1 = polylinePts[i1];
+        if (p0 && p1) {
+          const lng = p0[0] + (p1[0] - p0[0]) * t;
+          const lat = p0[1] + (p1[1] - p0[1]) * t;
+          try {
+            tracerSrc?.setData?.({
+              type: 'FeatureCollection',
+              features: [
+                {
+                  type: 'Feature',
+                  properties: {},
+                  geometry: { type: 'Point', coordinates: [lng, lat] },
+                },
+              ],
+            });
+          } catch {
+            /* Ignore update errors on teardown */
+          }
+        }
+      }
+      tracerRafRef.current = requestAnimationFrame(tick);
+    };
+
+    const startTracer = () => {
+      if (tracerRafRef.current === null && !document.hidden) {
+        tracerRafRef.current = requestAnimationFrame(tick);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) stopTracer();
+      else startTracer();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    startTracer();
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      stopTracer();
       clearTracer();
     };
   }, [mapReady, overviewMode, playing, polylinePts]);

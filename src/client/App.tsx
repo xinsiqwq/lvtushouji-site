@@ -13,6 +13,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { AuthDialog } from './components/AuthDialog';
 import { TopNav } from './components/TopNav';
 import { AuthProvider } from './lib/auth-context';
+import { logClientEvent } from './lib/logger';
 import { RouterContext, type RouteState } from './lib/router';
 import HomePage from './features/home/HomePage';
 import {
@@ -578,6 +579,10 @@ export default function App() {
         }
         setRoute(nextState);
         setNavIntent(nextIntent);
+        logClientEvent('info', 'route', `路由切换 ${route.pathname} → ${nextState.pathname}`, {
+          path: `${nextState.pathname}${nextState.search}`,
+          meta: { from: route.pathname, to: nextState.pathname, replace: Boolean(opts?.replace) },
+        });
       };
 
       type ViewTransitionArg =
@@ -605,8 +610,28 @@ export default function App() {
             : doc.startViewTransition(() => {
                 flushSync(commitNavigation);
               });
-          void transition.finished.finally(settleTransition);
-        } catch {
+          void transition.finished
+            .catch((err) => {
+              const isAbort =
+                (err instanceof DOMException && err.name === 'AbortError') ||
+                (err instanceof Error && err.name === 'AbortError');
+              if (!isAbort) {
+                logClientEvent('warn', 'route', 'ViewTransition 过渡异常', {
+                  meta: {
+                    to: nextState.pathname,
+                    reason: err instanceof Error ? err.message.slice(0, 120) : String(err),
+                  },
+                });
+              }
+            })
+            .finally(settleTransition);
+        } catch (err) {
+          logClientEvent('warn', 'route', 'startViewTransition 调用异常，已回退直接切换', {
+            meta: {
+              to: nextState.pathname,
+              reason: err instanceof Error ? err.message.slice(0, 120) : String(err),
+            },
+          });
           commitNavigation();
           settleTransition();
         }
@@ -703,54 +728,56 @@ export default function App() {
       : `${route.pathname}${route.search}`;
 
   return (
-    <AuthProvider>
-      <RouterContext.Provider value={routerValue}>
-        {!isArenaRoute && (
-          <a href="#main-content" className="skip-link">
-            跳到正文
-          </a>
-        )}
-        <div
-          className={
-            isArenaRoute
-              ? 'fixed inset-0 h-dvh w-screen overflow-hidden bg-[#0b0c0e]'
-              : 'min-h-dvh flex flex-col'
-          }
-        >
-          {!isArenaRoute && <TopNav onOpenSearch={openCommandPalette} />}
-          <main
-            id="main-content"
-            tabIndex={isArenaRoute ? undefined : -1}
+    <ErrorBoundary resetKey={route.pathname}>
+      <AuthProvider>
+        <RouterContext.Provider value={routerValue}>
+          {!isArenaRoute && (
+            <a href="#main-content" className="skip-link">
+              跳到正文
+            </a>
+          )}
+          <div
             className={
-              isArenaRoute ? 'h-full w-full overflow-hidden' : 'page-transition-shell flex-1'
+              isArenaRoute
+                ? 'fixed inset-0 h-dvh w-screen overflow-hidden bg-[#0b0c0e]'
+                : 'min-h-dvh flex flex-col'
             }
           >
-            <ErrorBoundary resetKey={routeKey}>
-              <Suspense fallback={<RouteSkeleton />}>
-                <RouteFocusBoundary
-                  key={routeKey}
-                  intent={navIntent}
-                  initialHash={initialHash}
-                  disabled={isArenaRoute}
-                >
-                  {renderPage()}
-                </RouteFocusBoundary>
+            {!isArenaRoute && <TopNav onOpenSearch={openCommandPalette} />}
+            <main
+              id="main-content"
+              tabIndex={isArenaRoute ? undefined : -1}
+              className={
+                isArenaRoute ? 'h-full w-full overflow-hidden' : 'page-transition-shell flex-1'
+              }
+            >
+              <ErrorBoundary resetKey={routeKey}>
+                <Suspense fallback={<RouteSkeleton />}>
+                  <RouteFocusBoundary
+                    key={routeKey}
+                    intent={navIntent}
+                    initialHash={initialHash}
+                    disabled={isArenaRoute}
+                  >
+                    {renderPage()}
+                  </RouteFocusBoundary>
+                </Suspense>
+              </ErrorBoundary>
+            </main>
+            {!isArenaRoute && paletteEverOpened && (
+              <Suspense fallback={null}>
+                <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
               </Suspense>
-            </ErrorBoundary>
-          </main>
-          {!isArenaRoute && paletteEverOpened && (
-            <Suspense fallback={null}>
-              <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
-            </Suspense>
-          )}
-          {ambienceMounted && !isArenaRoute && (
-            <Suspense fallback={null}>
-              <AmbienceDock />
-            </Suspense>
-          )}
-          <AuthDialog />
-        </div>
-      </RouterContext.Provider>
-    </AuthProvider>
+            )}
+            {ambienceMounted && !isArenaRoute && (
+              <Suspense fallback={null}>
+                <AmbienceDock />
+              </Suspense>
+            )}
+            <AuthDialog />
+          </div>
+        </RouterContext.Provider>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }

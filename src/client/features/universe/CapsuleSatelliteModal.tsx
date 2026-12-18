@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { LockKeyhole, MailOpen, X } from 'lucide-react';
 import type { CapsuleSatelliteModalProps, TimeCapsuleRecord } from '../../../shared/v70-contracts';
+import { useNativeDialogLightDismiss } from '../../components/use-dialog-a11y';
 
 export function CapsuleSatelliteModal(props: CapsuleSatelliteModalProps) {
   if (!props.open || !props.capsule) return null;
@@ -35,10 +36,17 @@ function CapsuleDialog({ capsule, onClose, onOpenCapsule, onNavigateRef }: Capsu
     el.showModal();
     return () => el.close();
   }, []);
+  useNativeDialogLightDismiss(dialog, onClose);
   return (
-    <dialog ref={dialog} data-testid="capsule-modal" aria-labelledby={titleId}
+    <dialog
+      ref={dialog}
+      data-testid="capsule-modal"
+      aria-labelledby={titleId}
+      {...({ closedby: 'any' } as Record<string, string>)}
       onCancel={(e) => { e.preventDefault(); onClose(); }}
-      className="m-auto max-h-[85dvh] w-[min(92vw,30rem)] overflow-y-auto rounded-3xl border border-hairline bg-surface p-6 text-ink shadow-xl backdrop:bg-black/60">
+      onClose={onClose}
+      className="m-auto max-h-[85dvh] w-[min(92vw,30rem)] overflow-y-auto rounded-3xl border border-hairline bg-surface p-6 text-ink shadow-xl backdrop:bg-black/60"
+    >
       <header className="flex items-center justify-between text-xs text-ink-muted">
         <span className="flex items-center gap-2">{opened ? <MailOpen size={18} /> : <LockKeyhole size={18} />} 时光胶囊</span>
         <button type="button" aria-label="关闭" className="rounded-full p-2 hover:bg-surface-hover" onClick={onClose}><X size={18} /></button>

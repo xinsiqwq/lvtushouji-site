@@ -1,4 +1,5 @@
 import type { DiskWriter } from './multi-range-download';
+import { logClientEvent } from './logger';
 
 export const OPFS_TURBO_DIR = 'lvtushouji-turbo';
 const OPFS_ORPHAN_MAX_AGE_MS = 30 * 60_000;
@@ -32,6 +33,24 @@ export class OpfsQuotaError extends Error {
     super(message);
     this.name = 'OpfsQuotaError';
   }
+}
+
+const OPFS_UNAVAILABLE_ERROR_NAMES = new Set([
+  'NotSupportedError',
+  'SecurityError',
+  'NotAllowedError',
+  'UnknownError',
+  'InvalidStateError',
+]);
+
+export function mapOpfsWorkerFailure(name: string | undefined, error: string | undefined): Error {
+  if (name === 'QuotaExceededError') {
+    return new OpfsQuotaError('设备存储空间已满，无法继续写入沙盒缓存，请改点普通「下载」');
+  }
+  if (name && OPFS_UNAVAILABLE_ERROR_NAMES.has(name)) {
+    return new OpfsUnavailableError(error || '当前处于无痕模式或沙盒存储不可用');
+  }
+  return new Error(error || 'OPFS 写入失败');
 }
 
 export function supportsOpfsWorkerStreaming(): boolean {
@@ -117,6 +136,17 @@ export async function createOpfsDiskWriter(expectedBytes: number): Promise<OpfsW
     pending.clear();
   };
 
+  const terminateWorker = (reason?: Error) => {
+    if (terminated) return;
+    terminated = true;
+    try {
+      worker.terminate();
+    } catch {
+      /* ignore */
+    }
+    failAllPending(reason ?? new Error('OPFS 写入已终止'));
+  };
+
   worker.onmessage = (event: MessageEvent<WorkerReply>) => {
     const reply = event.data;
     const entry = pending.get(reply.id);
@@ -125,18 +155,22 @@ export async function createOpfsDiskWriter(expectedBytes: number): Promise<OpfsW
     if (reply.ok) {
       entry.resolve();
     } else {
-      const err =
-        reply.name === 'QuotaExceededError'
-          ? new OpfsQuotaError('设备存储空间已满，无法继续写入沙盒缓存，请改点普通「下载」')
-          : reply.name === 'NotSupportedError' || reply.name === 'SecurityError'
-            ? new OpfsUnavailableError(reply.error || '当前处于无痕模式或沙盒存储不可用')
-            : new Error(reply.error || 'OPFS 写入失败');
-      entry.reject(err);
+      entry.reject(mapOpfsWorkerFailure(reply.name, reply.error));
     }
   };
 
   worker.onerror = () => {
-    failAllPending(new OpfsUnavailableError('OPFS 写入工作线程异常中断'));
+    logClientEvent('warn', 'download', 'OPFS 写入工作线程异常中断，已终止并触发降级', {
+      meta: { expectedBytes },
+    });
+    terminateWorker(new OpfsUnavailableError('OPFS 写入工作线程异常中断'));
+  };
+
+  worker.onmessageerror = () => {
+    logClientEvent('warn', 'download', 'OPFS 写入线程消息反序列化失败，已终止', {
+      meta: { expectedBytes },
+    });
+    terminateWorker(new OpfsUnavailableError('OPFS 写入线程消息反序列化失败'));
   };
 
   const send = (payload: Record<string, unknown>, transfer: Transferable[] = []): Promise<void> => {
@@ -151,17 +185,6 @@ export async function createOpfsDiskWriter(expectedBytes: number): Promise<OpfsW
         reject(err instanceof Error ? err : new Error('无法向 OPFS 线程发送分片'));
       }
     });
-  };
-
-  const terminateWorker = () => {
-    if (terminated) return;
-    terminated = true;
-    try {
-      worker.terminate();
-    } catch {
-      /* ignore */
-    }
-    failAllPending(new Error('OPFS 写入已终止'));
   };
 
   const cleanup = async (): Promise<void> => {

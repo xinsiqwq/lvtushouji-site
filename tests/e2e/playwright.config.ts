@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { defineConfig } from '@playwright/test';
+import { defineConfig, devices } from '@playwright/test';
 
 /**
  * Resolve `tests/e2e` and repo root without relying on bare `__dirname` (fails under
@@ -117,6 +117,26 @@ export default defineConfig({
         isMobile: true,
         hasTouch: true,
         deviceScaleFactor: 2,
+        colorScheme: 'dark',
+      },
+    },
+    {
+      name: 'mobile-webkit',
+      use: {
+        ...devices['iPhone 14'],
+        browserName: 'webkit',
+        channel: undefined,
+        launchOptions: {},
+        colorScheme: 'light',
+      },
+    },
+    {
+      name: 'mobile-webkit-dark',
+      use: {
+        ...devices['iPhone 14'],
+        browserName: 'webkit',
+        channel: undefined,
+        launchOptions: {},
         colorScheme: 'dark',
       },
     },

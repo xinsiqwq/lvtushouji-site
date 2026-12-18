@@ -16,12 +16,18 @@ describe('chunk-recovery error detection', () => {
     const chunkErr = new Error('Loading chunk 42 failed');
     chunkErr.name = 'ChunkLoadError';
     expect(isChunkLoadError(chunkErr)).toBe(true);
-    expect(
-      isChunkLoadError(new TypeError("Cannot read properties of undefined (reading 'default')")),
-    ).toBe(true);
+    // `.default` TypeError is recognized ONLY when backed by React.lazy / __vitePreload stack context
+    const lazyDefaultErr = new TypeError("Cannot read properties of undefined (reading 'default')");
+    lazyDefaultErr.stack =
+      "TypeError: Cannot read properties of undefined (reading 'default')\n    at __vitePreload (/assets/index.js:1:2)";
+    expect(isChunkLoadError(lazyDefaultErr)).toBe(true);
   });
 
-  it('does not misclassify ordinary runtime errors as chunk load errors', () => {
+  it('does not misclassify ordinary runtime errors (including non-lazy .default reads) as chunk load errors', () => {
+    const appDefaultErr = new TypeError("Cannot read properties of undefined (reading 'default')");
+    appDefaultErr.stack =
+      "TypeError: Cannot read properties of undefined (reading 'default')\n    at renderUserProfile (/assets/AccountPage.js:42:10)";
+    expect(isChunkLoadError(appDefaultErr)).toBe(false);
     expect(isChunkLoadError(new TypeError("Cannot read properties of undefined (reading 'id')"))).toBe(
       false,
     );

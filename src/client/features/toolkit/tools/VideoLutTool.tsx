@@ -34,6 +34,8 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { isCoarsePointerDevice } from '../../../components/canvas-compat';
+import { logClientEvent } from '../../../lib/logger';
 import { useRouter } from '../../../lib/router';
 import {
   DEFAULT_GRADE_PARAMS,
@@ -196,12 +198,17 @@ function sanitizeFileSlug(name: string): string {
   return base.replace(/[\\/:*?"<>|\s]+/g, '-').replace(/-+/g, '-').slice(0, 48) || 'video-lut';
 }
 
-function pickBestExportMime(withAudio = true): ExportMimeOption | null {
+function pickBestExportMime(withAudio = true, width = 1920, height = 1080): ExportMimeOption | null {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
     return null;
   }
+  const exceeds1080p = width * height > 1920 * 1080 || Math.max(width, height) > 1920;
   const candidates = withAudio ? EXPORT_MIME_WITH_AUDIO : EXPORT_MIME_VIDEO_ONLY;
   for (const candidate of candidates) {
+    // H.264 Level 4.0 (avc1.640028 / avc1.4D4028) caps at 1080p@30fps and fails on 4K source exports.
+    if (exceeds1080p && /avc1\.(640028|4D4028)/i.test(candidate.mime)) {
+      continue;
+    }
     try {
       if (MediaRecorder.isTypeSupported(candidate.mime)) {
         return candidate;
@@ -1524,7 +1531,8 @@ export default function VideoLutTool() {
     setActionNotice('');
     setExportedBadge('');
 
-    const mimeChoice = pickBestExportMime();
+    const { width: outW, height: outH } = targetExportDims;
+    const mimeChoice = pickBestExportMime(true, outW, outH) ?? pickBestExportMime(false, outW, outH);
     if (!mimeChoice || typeof HTMLCanvasElement.prototype.captureStream !== 'function') {
       setExportError(
         '当前浏览器不支持本地 MediaRecorder 视频封装导出，建议导出下方 33³ .cube 或高清静帧。',
@@ -1532,8 +1540,11 @@ export default function VideoLutTool() {
       return;
     }
 
-    const { width: outW, height: outH } = targetExportDims;
     const videoBitsPerSecond = exportBitrate === 'high' ? 16_000_000 : 8_000_000;
+    const exportStartedAt = performance.now();
+    logClientEvent('info', 'toolkit', '开始本地调色视频导出', {
+      meta: { mode: sourceInfo.mode, width: outW, height: outH, mime: mimeChoice.mime },
+    });
 
     // Pause preview playback while exporting
     if (sourceInfo.mode === 'local' && videoElRef.current && !videoElRef.current.paused) {
@@ -1597,13 +1608,35 @@ export default function VideoLutTool() {
         preLogBalance: true,
       };
 
+      let mutedFallbackUsed = false;
+
+      // Synchronously prime AudioContext inside the click gesture before any awaits (required on iOS Safari)
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      const isMobileLike = isCoarsePointerDevice();
+      if (sourceInfo.mode === 'local' && localVideoUrl && AudioCtxCtor && sourceInfo.hasAudio && !isMobileLike) {
+        try {
+          audioCtx = new AudioCtxCtor();
+          if (audioCtx.state === 'suspended') {
+            void audioCtx.resume().catch(() => {});
+          }
+        } catch {
+          audioCtx = null;
+        }
+      }
+
       if (sourceInfo.mode === 'local' && localVideoUrl) {
         exportVideo = document.createElement('video');
         exportVideo.src = localVideoUrl;
         exportVideo.playsInline = true;
-        exportVideo.muted = false;
-        exportVideo.volume = 1;
+        // On mobile/iOS Safari, default to muted frame extraction to avoid autoplay NotAllowedError dead-loops
+        exportVideo.muted = isMobileLike || !audioCtx;
+        exportVideo.volume = exportVideo.muted ? 0 : 1;
         exportVideo.preload = 'auto';
+        if (isMobileLike && sourceInfo.hasAudio) {
+          mutedFallbackUsed = true;
+        }
 
         await new Promise<void>((resolve, reject) => {
           if (!exportVideo) return reject(new Error('导出视频节点初始化失败。'));
@@ -1639,13 +1672,9 @@ export default function VideoLutTool() {
           window.setTimeout(resolve, 300);
         });
 
-        // Attach audio track safely via AudioContext -> MediaStreamDestination
-        const AudioCtxCtor =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtxCtor && sourceInfo.hasAudio) {
+        // Attach audio track safely via pre-warmed AudioContext -> MediaStreamDestination
+        if (audioCtx && sourceInfo.hasAudio && !exportVideo.muted) {
           try {
-            audioCtx = new AudioCtxCtor();
             if (audioCtx.state === 'suspended') {
               await audioCtx.resume();
             }
@@ -1657,12 +1686,13 @@ export default function VideoLutTool() {
               attachedAudioTrack = true;
             }
           } catch {
-            // Proceed video-only if audio graph cannot attach
+            exportVideo.muted = true;
+            mutedFallbackUsed = true;
           }
         }
       }
 
-      const effectiveMimeChoice = pickBestExportMime(attachedAudioTrack) ?? mimeChoice;
+      const effectiveMimeChoice = pickBestExportMime(attachedAudioTrack, outW, outH) ?? mimeChoice;
       combinedStream = new MediaStream(tracks);
       const chunks: BlobPart[] = [];
 
@@ -1729,12 +1759,13 @@ export default function VideoLutTool() {
         try {
           await vid.play();
         } catch {
-          if (!attachedAudioTrack) {
-            vid.muted = true;
-            await vid.play();
-          } else {
-            throw new Error('浏览器拦截了视频导出播放，请再次点击「导出视频」确认。');
-          }
+          // Break autoplay NotAllowedError dead-loop by falling back to muted video capture
+          vid.muted = true;
+          mutedFallbackUsed = true;
+          logClientEvent('warn', 'toolkit', '视频导出触发自动播放限制，自动降级静音导出画面', {
+            meta: { attachedAudioTrack, width: outW, height: outH },
+          });
+          await vid.play();
         }
 
         const drawFrameNow = () => {
@@ -1844,16 +1875,37 @@ export default function VideoLutTool() {
       triggerBlobDownload(outputBlob, fileName);
       setExportedBadge(`${effectiveMimeChoice.ext.toUpperCase()} · ${outW}×${outH}`);
       setActionNotice(
-        `已完成本地还原视频导出：${fileName}（${(outputBlob.size / (1024 * 1024)).toFixed(2)} MB，格式 ${effectiveMimeChoice.label}）。`,
+        `已完成本地还原视频导出：${fileName}（${(outputBlob.size / (1024 * 1024)).toFixed(2)} MB，格式 ${effectiveMimeChoice.label}${mutedFallbackUsed ? '；受浏览器自动播放策略限制已静音导出画面' : ''}）。`,
       );
+      logClientEvent('info', 'toolkit', '本地调色视频导出完成', {
+        durationMs: Math.round(performance.now() - exportStartedAt),
+        meta: { width: outW, height: outH, mime: effectiveMimeChoice.mime, bytes: outputBlob.size, mutedFallbackUsed },
+      });
     } catch (err) {
       if (err instanceof Error && err.message === 'ABORTED') {
         setActionNotice('已取消本地视频导出。');
       } else {
-        setExportError(err instanceof Error ? err.message : '本地视频导出失败，请重试。');
+        const msg = err instanceof Error ? err.message : '本地视频导出失败，请重试。';
+        setExportError(msg);
+        logClientEvent('error', 'toolkit', `本地调色视频导出失败：${msg.slice(0, 160)}`, {
+          durationMs: Math.round(performance.now() - exportStartedAt),
+          meta: { width: outW, height: outH },
+        });
       }
     } finally {
       if (rafHandle) window.cancelAnimationFrame(rafHandle);
+      if (rvfcHandle && exportVideo) {
+        const vidWithCancel = exportVideo as HTMLVideoElement & {
+          cancelVideoFrameCallback?: (id: number) => void;
+        };
+        if (typeof vidWithCancel.cancelVideoFrameCallback === 'function') {
+          try {
+            vidWithCancel.cancelVideoFrameCallback(rvfcHandle);
+          } catch {
+            // Ignore cancel race
+          }
+        }
+      }
       if (bgTimerHandle) window.clearInterval(bgTimerHandle);
       exportAbortRef.current = null;
       if (combinedStream) {
@@ -1868,6 +1920,8 @@ export default function VideoLutTool() {
         exportVideo.load();
       }
       exportPipeline?.dispose(true);
+      exportCanvas.width = 0;
+      exportCanvas.height = 0;
       setIsExportingVideo(false);
       setExportStatusNote('');
     }

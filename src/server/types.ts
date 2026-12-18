@@ -1,6 +1,6 @@
 import type { AccountSessionUser, SecurityPolicy } from '../shared/types';
 
-export type AppBindings = Env & {
+export type AppBindings = Omit<Env, 'SETUP_TOKEN' | 'TIANDITU_KEY'> & {
   ARENA_ROOM: DurableObjectNamespace;
   SESSION_SECRET: string;
   SETUP_TOKEN?: string;
@@ -14,6 +14,7 @@ export type AppBindings = Env & {
   CF_D1_DATABASE_ID?: string;
   CF_R2_BUCKET_NAME?: string;
   CF_TURN_KEY_ID?: string;
+  CF_TURN_TOKEN_ID?: string;
   CF_TURN_API_TOKEN?: string;
   WEBAUTHN_RP_ID?: string;
   WEBAUTHN_ORIGIN?: string;
@@ -26,6 +27,8 @@ export type AppBindings = Env & {
   GDRIVE_ROOT_FOLDER_ID?: string;
   GDRIVE_EXTRA_ROOTS?: string;
   DOWNLOAD_ACCEL_ORIGINS?: string;
+  CLOUDFRONT_ORIGIN_VERIFY?: string;
+  IP_GEO_THIRD_PARTY_ENABLED?: string;
 };
 
 export type CloudContext = {
@@ -40,6 +43,7 @@ export type CloudContext = {
   user: AccountSessionUser | null;
   userSessionId: string | null;
   isAdmin: boolean;
+  isSharedMirrorEgress?: boolean;
 };
 
 export type AppVariables = {

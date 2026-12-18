@@ -26,6 +26,8 @@ import type {
   AppLogLevel,
   AppLogSource,
 } from '../../../shared/log-types';
+import { triggerSafeBlobDownload } from '../../components/canvas-compat';
+import { copyTextSafe } from '../../components/clipboard-safe';
 import { apiJson } from '../../lib/api';
 import { getLocalClientLogs, type LocalClientLogEntry } from '../../lib/logger';
 
@@ -38,27 +40,112 @@ type LevelFilter = 'all' | AppLogLevel;
 type SourceFilter = 'all' | AppLogSource;
 
 const DEFAULT_CATEGORIES = [
-  'download',
-  'route',
-  'gdrive',
-  'api',
-  'runtime',
-  'vault',
   'auth',
+  'account',
+  'passkey',
+  'sandstorm',
+  'arena',
+  'vault',
+  'gdrive',
+  'download',
+  'p2p',
+  'atlas',
+  'trips',
+  'offline',
+  'gallery',
+  'selection',
+  'exhibition',
+  'observatory',
+  'universe',
+  'capsules',
+  'yearbook',
+  'toolkit',
+  'clipboard',
+  'arcade',
+  'social',
+  'inbox',
+  'admin',
+  'api',
+  'route',
+  'pwa',
+  'runtime',
+  'client-error',
   'perf',
+  'general',
 ] as const;
 
 const CATEGORY_LABELS: Record<string, string> = {
-  download: '下载传输',
-  route: '线路测速',
-  gdrive: '谷歌云盘',
-  api: '接口请求',
-  runtime: '前端运行时',
-  vault: '文件密匣',
   auth: '认证与安全',
+  account: '账号设置',
+  passkey: '通行密钥',
+  sandstorm: '沙暴射击',
+  arena: '联机竞技场',
+  vault: '文件密匣',
+  gdrive: '谷歌云盘',
+  download: '下载加速',
+  p2p: 'P2P 直传',
+  atlas: '旅图足迹',
+  trips: '协同行程',
+  offline: '离线队列',
+  gallery: '暗房影集',
+  selection: '选片交付',
+  exhibition: '3D 展馆',
+  observatory: '观星台',
+  universe: '3D 宇宙',
+  capsules: '时光胶囊',
+  yearbook: '年度回忆',
+  toolkit: '实用工具台',
+  clipboard: '跨端闪传',
+  arcade: '游乐街机',
+  social: '社交通知',
+  inbox: '影像投稿',
+  admin: '管理运维',
+  api: '接口请求',
+  route: '路由与测速',
+  pwa: 'PWA 离线',
+  runtime: '运行异常',
+  'client-error': '渲染崩溃',
   perf: '性能诊断',
   general: '常规',
 };
+
+const CATEGORY_BADGE_TONES: Record<string, string> = {
+  auth: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
+  account: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
+  passkey: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
+  sandstorm: 'border-orange-500/40 bg-orange-500/12 text-orange-700 dark:text-orange-300',
+  arena: 'border-orange-500/40 bg-orange-500/12 text-orange-700 dark:text-orange-300',
+  vault: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300',
+  gdrive: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300',
+  download: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300',
+  p2p: 'border-cyan-500/35 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300',
+  atlas: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  trips: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  offline: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  gallery: 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300',
+  selection: 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300',
+  exhibition: 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300',
+  observatory: 'border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300',
+  universe: 'border-purple-500/35 bg-purple-500/12 text-purple-700 dark:text-purple-300',
+  capsules: 'border-purple-500/35 bg-purple-500/12 text-purple-700 dark:text-purple-300',
+  yearbook: 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300',
+  toolkit: 'border-teal-500/35 bg-teal-500/12 text-teal-700 dark:text-teal-300',
+  clipboard: 'border-teal-500/35 bg-teal-500/12 text-teal-700 dark:text-teal-300',
+  arcade: 'border-fuchsia-500/35 bg-fuchsia-500/12 text-fuchsia-700 dark:text-fuchsia-300',
+  social: 'border-pink-500/35 bg-pink-500/12 text-pink-700 dark:text-pink-300',
+  inbox: 'border-pink-500/35 bg-pink-500/12 text-pink-700 dark:text-pink-300',
+  admin: 'border-slate-500/35 bg-slate-500/12 text-slate-700 dark:text-slate-300',
+  api: 'border-blue-500/35 bg-blue-500/12 text-blue-700 dark:text-blue-300',
+  route: 'border-blue-500/35 bg-blue-500/12 text-blue-700 dark:text-blue-300',
+  pwa: 'border-cyan-500/35 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300',
+  runtime: 'border-postmark/40 bg-postmark/12 text-postmark',
+  'client-error': 'border-postmark/45 bg-postmark/15 text-postmark font-medium',
+  perf: 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300',
+};
+
+function getCategoryBadgeClass(cat: string): string {
+  return CATEGORY_BADGE_TONES[cat] ?? 'border-hairline bg-surface text-ink';
+}
 
 const LEVEL_LABELS: Record<AppLogLevel, string> = {
   error: '错误',
@@ -246,18 +333,16 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
   };
 
   const handleCopyOne = async (entry: AppLogEntry) => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard) return;
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(entry, null, 2));
+    const ok = await copyTextSafe(JSON.stringify(entry, null, 2));
+    if (ok) {
       setCopiedId(entry.id);
       window.setTimeout(() => setCopiedId((prev) => (prev === entry.id ? null : prev)), 1800);
-    } catch {
-      onError?.('无法写入剪贴板');
+    } else {
+      onError?.('无法写入剪贴板，请使用导出 JSON。');
     }
   };
 
   const handleCopyRecentIssues = async () => {
-    if (typeof navigator === 'undefined' || !navigator.clipboard) return;
     const items = data?.items ?? [];
     if (items.length === 0) {
       onError?.('当前列表没有可复制的日志');
@@ -266,16 +351,42 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
     const issues = items.filter((item) => item.level === 'error' || item.level === 'warn');
     const target = (issues.length > 0 ? issues : items).slice(0, 30);
     const text = target.map(formatEntryForCopy).join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextSafe(text);
+    if (ok) {
       setCopiedSummary(true);
       window.setTimeout(() => setCopiedSummary(false), 2000);
       onStatus?.(
         `已复制最近 ${target.length} 条${issues.length > 0 ? '异常/警告' : '诊断'}日志，可直接粘贴排错。`,
       );
-    } catch {
-      onError?.('无法写入剪贴板，请尝试导出 JSON。');
+    } else {
+      onError?.('无法写入剪贴板，请尝试导出筛选 JSON。');
     }
+  };
+
+  const handleExportFilteredJson = () => {
+    const items = data?.items ?? [];
+    if (items.length === 0) {
+      onError?.('当前筛选结果为空，暂无可导出的日志。');
+      return;
+    }
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      filters: {
+        level,
+        source,
+        category,
+        query: appliedQuery || null,
+      },
+      count: items.length,
+      summary: data?.summary ?? null,
+      items,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    triggerSafeBlobDownload(blob, `system-logs-filtered-${stamp}.json`, 15_000);
+    onStatus?.(`已导出当前筛选结果（共 ${items.length} 条日志）为 JSON 文件。`);
   };
 
   const handleClearLogs = async (olderThanDays?: number) => {
@@ -360,13 +471,22 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
               )}
               <span>{copiedSummary ? '已复制' : '复制最近异常'}</span>
             </button>
+            <button
+              type="button"
+              onClick={handleExportFilteredJson}
+              disabled={!data || data.items.length === 0}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12.5px] text-ink hover:bg-surface-hover disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>导出筛选结果 JSON</span>
+            </button>
             <a
               href="/api/admin/logs/export"
               download
               className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-hairline bg-paper px-3.5 text-[12.5px] text-ink no-underline hover:bg-surface-hover"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>导出 JSON</span>
+              <span>导出全部 JSON</span>
             </a>
           </div>
         </div>
@@ -723,7 +843,12 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
                           )}
                           <span>{item.source === 'server' ? '后端' : '前端'}</span>
                         </span>
-                        <span className="rounded-full bg-surface px-2 py-0.5 text-[11px] text-ink">
+                        <span
+                          className={[
+                            'rounded-full border px-2 py-0.5 text-[11px]',
+                            getCategoryBadgeClass(item.category),
+                          ].join(' ')}
+                        >
                           {CATEGORY_LABELS[item.category] ?? item.category}
                         </span>
                         {item.status !== null && (
@@ -785,10 +910,74 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
                   </button>
 
                   {expanded && (
-                    <div className="space-y-2.5 border-t border-hairline bg-surface/55 px-3.5 py-3 text-[12px]">
+                    <div className="space-y-3 border-t border-hairline bg-surface/55 px-3.5 py-3 text-[12px]">
+                      {/* Complete structured diagnostic metadata grid */}
+                      <dl className="m-0 grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-[10px] border border-hairline bg-paper p-2.5 text-[11.5px] sm:grid-cols-4">
+                        <div>
+                          <dt className="text-ink-muted">日志 ID</dt>
+                          <dd className="tabular-nums-mono m-0 truncate font-medium text-ink" title={item.id}>
+                            {item.id}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-ink-muted">Request ID</dt>
+                          <dd className="tabular-nums-mono m-0 truncate font-medium text-ink" title={item.requestId || '—'}>
+                            {item.requestId || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-ink-muted">状态码 / 耗时</dt>
+                          <dd className="tabular-nums-mono m-0 font-medium text-ink">
+                            {item.status !== null ? `HTTP ${item.status}` : '—'}
+                            {' · '}
+                            {item.durationMs !== null ? `${item.durationMs} ms` : '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-ink-muted">边缘节点 / 域名</dt>
+                          <dd className="tabular-nums-mono m-0 truncate font-medium text-ink" title={`${item.colo || '—'} · ${item.host || '—'}`}>
+                            {item.colo || '—'} · {item.host || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-ink-muted">模块分类</dt>
+                          <dd className="m-0 font-medium text-ink">
+                            {formatCategoryLabel(item.category)}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-ink-muted">客户端设备</dt>
+                          <dd className="m-0 truncate font-medium text-ink">
+                            {[item.device?.type, item.device?.browser, item.device?.os]
+                              .filter(Boolean)
+                              .join(' · ') || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-ink-muted">来源 IP</dt>
+                          <dd className="tabular-nums-mono m-0 truncate font-medium text-ink">
+                            {item.address || '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-ink-muted">访客标识</dt>
+                          <dd className="tabular-nums-mono m-0 truncate font-medium text-ink" title={item.visitorId || '—'}>
+                            {item.visitorId || '—'}
+                          </dd>
+                        </div>
+                      </dl>
+
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-muted">
-                          <span className="tabular-nums-mono">ID: {item.id.slice(0, 12)}</span>
+                          {item.requestId && (
+                            <button
+                              type="button"
+                              onClick={() => handleFilterByText(item.requestId)}
+                              className="rounded border border-hairline bg-paper px-2 py-0.5 text-ink hover:border-accent"
+                            >
+                              按 RequestId 筛选
+                            </button>
+                          )}
                           {item.host && (
                             <button
                               type="button"

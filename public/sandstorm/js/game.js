@@ -67,6 +67,16 @@ class Game {
     this.headBob = 0; this.camLand = 0; this.camLandV = 0; this.strafeRoll = 0; this.shotFov = 0; this.killPulse = 0;
     this.fps = 60; this.spectating = false; this.specFirstPerson = Settings.data.specFirstPerson !== false;
     this.spectatorOnly = !!this.opts.spec;
+    this.specXray = true;
+    this.specFreeCam = false;
+    this._freeCamPos = null;
+    this._freeCamYaw = 0;
+    this._freeCamPitch = -0.25;
+    this.timeoutsUsed = { CT: 0, T: 0 };
+    this.timeoutLeft = 0;
+    this.timeoutTeam = '';
+    this._timeoutPending = '';
+    this._mapVoteStarted = false;
     this.viewTarget = null; this._hiddenSpec = null; this.deathT = 0; this.deathHeader = null;
     this.over = false; this.overT = 0; this.postMatchRem = 0; this._archived = false; this._careerSaved = false;
     this.spotT = 0; this._bbT = 0; this._decoyRadarT = 0; this._radioOpenT = -9;
@@ -112,10 +122,17 @@ class Game {
       const M = modes[modeId] || ModeComp;
       this.mode = new M(this, modeId);
     }
-    this.player = this.createActor(this.opts.team || 'CT', false, this.opts.name || '你');
+    const allVsAi = !!this.opts.allVsAi;
+    const coopTeam = this.opts.team === 'T' ? 'T' : 'CT';
+    const playerTeam = allVsAi ? coopTeam : (this.opts.team || 'CT');
+    this.player = this.createActor(playerTeam, false, this.opts.name || '你');
     this.vm.setTeam(this.player.team);
     if (this.net) this.net.attach(this);
-    if (!this.client) for (const h of this.opts.humans || []) this.createActor(h.team, false, h.name, h);
+    if (!this.client) {
+      for (const h of this.opts.humans || []) {
+        this.createActor(allVsAi ? coopTeam : h.team, false, h.name, h);
+      }
+    }
     if (!this.client) this.mode.setup();
     if (this._testFireMeta && !this.client) {
       const tf = this._testFireMeta;
@@ -246,9 +263,35 @@ class Game {
     return a;
   }
   humans(team) { return this.actors.filter((a) => a.team === team && !a.isBot).length; }
+  getStartMoney() {
+    const raw = this.opts && this.opts.startMoney;
+    const n = raw != null && raw !== '' ? Number(raw) : NaN;
+    if (Number.isFinite(n) && n >= 0) return clamp(Math.round(n), 0, 16000);
+    return 800;
+  }
+  getTeamSize(team, fallbackSize) {
+    const o = this.opts || {};
+    const fb = Number.isFinite(Number(fallbackSize)) ? Number(fallbackSize) : (Number.isFinite(Number(o.size)) ? Number(o.size) : 5);
+    if (o.allVsAi) {
+      const coopTeam = (this.player && (this.player.team === 'CT' || this.player.team === 'T'))
+        ? this.player.team
+        : (o.team === 'T' ? 'T' : 'CT');
+      if (team === coopTeam) return this.humans(team);
+      const rawEnemy = team === 'T' ? (o.tSize != null ? o.tSize : o.size) : (o.ctSize != null ? o.ctSize : o.size);
+      const n = rawEnemy != null && rawEnemy !== '' ? Number(rawEnemy) : NaN;
+      return Number.isFinite(n) ? clamp(Math.round(n), 1, 8) : clamp(Math.round(fb), 1, 8);
+    }
+    const raw = team === 'CT' ? o.ctSize : o.tSize;
+    const n = raw != null && raw !== '' ? Number(raw) : NaN;
+    if (Number.isFinite(n)) return clamp(Math.round(n), 1, 8);
+    return clamp(Math.round(fb), 1, 8);
+  }
   // 房主：对局中途有人加入 / 离开
   addRemote(h) {
-    const a = this.createActor(h.team, false, h.name, h), md = this.mode;
+    const team = (this.opts && this.opts.allVsAi)
+      ? ((this.player && (this.player.team === 'CT' || this.player.team === 'T')) ? this.player.team : (this.opts.team === 'T' ? 'T' : 'CT'))
+      : h.team;
+    const a = this.createActor(team, false, h.name, h), md = this.mode;
     if (md.id === 'tdm' || md.id === 'ffa' || md.id === 'armsrace' || md.id === 'knife_arena') {
       if (md.id === 'armsrace') { a.arLevel = 0; a.arProgress = 0; a.overrideSkin = null; }
       md.loadout(a); md.spawn(a);
@@ -270,7 +313,7 @@ class Game {
       } else {
         a.alive = false;
       }
-    } else { a.money = 800; a.stripForNewGame(); a.alive = false; }   // 爆破 / 搭档 / 回防：下一回合出生
+    } else { a.money = this.getStartMoney(); a.stripForNewGame(); a.alive = false; }   // 爆破 / 搭档 / 回防：下一回合出生
     return a;
   }
   removeRemote(pid) { const a = this.actors.find((x) => x.remote && x.pid === pid); if (a) this.removeActor(a); }
@@ -2257,9 +2300,21 @@ class Game {
     if (!P.alive || this.spectatorOnly) {
       const kcActive = typeof KillcamMVP !== 'undefined' && KillcamMVP.isKillcamActive && KillcamMVP.isKillcamActive();
       if (!kcActive && (this.spectating || this.spectatorOnly)) {
-        if (I.mPressed[0]) this.nextSpectate(1);
-        if (I.mPressed[2]) this.nextSpectate(-1);
-        if (I.wasPressed('KeyV') || I.wasPressed('Space')) {
+        if (I.mPressed[0]) {
+          if (this.specFreeCam) this.specFreeCam = false;
+          this.nextSpectate(1);
+        }
+        if (I.mPressed[2]) {
+          if (this.specFreeCam) this.specFreeCam = false;
+          this.nextSpectate(-1);
+        }
+        if (I.wasPressed('KeyX')) this.toggleSpecXray();
+        if (I.wasPressed('KeyF')) this.toggleSpecFreeCam();
+        const voiceOn = typeof VoiceChat !== 'undefined' && !!VoiceChat.enabled;
+        const vForSpec = I.wasPressed('KeyV') && !voiceOn;
+        const spaceForSpec = I.wasPressed('Space') && !this.specFreeCam;
+        if (vForSpec || spaceForSpec) {
+          if (this.specFreeCam) this.specFreeCam = false;
           this.specFirstPerson = !this.specFirstPerson;
           Settings.data.specFirstPerson = this.specFirstPerson;
           Settings.save();
@@ -2279,8 +2334,12 @@ class Game {
       }
     }
 
-    c.fwd = (bDown('fwd', 'KeyW') ? 1 : 0) - (bDown('back', 'KeyS') ? 1 : 0);
-    c.side = (bDown('right', 'KeyD') ? 1 : 0) - (bDown('left', 'KeyA') ? 1 : 0);
+    const kbFwd = (bDown('fwd', 'KeyW') ? 1 : 0) - (bDown('back', 'KeyS') ? 1 : 0);
+    const kbSide = (bDown('right', 'KeyD') ? 1 : 0) - (bDown('left', 'KeyA') ? 1 : 0);
+    const tm = I.touchMove;
+    const hasTouchMove = !!(tm && (Math.abs(tm.x) > 0.05 || Math.abs(tm.y) > 0.05));
+    c.fwd = hasTouchMove ? clamp(-tm.y, -1, 1) : kbFwd;
+    c.side = hasTouchMove ? clamp(tm.x, -1, 1) : kbSide;
     const walkKey = bDown('walk', 'ShiftLeft');
     const sprintMode = S.moveMode === 'sprint';
     c.walk = sprintMode ? (I.isDown('AltLeft') || I.isDown('AltRight')) : walkKey;
@@ -2336,6 +2395,24 @@ class Game {
         else if (bPress('nadeDecoy')) c.slotReq = 'nade:decoy';
       }
 
+      if (I.touchSwitch) {
+        I.touchSwitch = false;
+        if (isKnifeArena) {
+          if (typeof FunModes !== 'undefined' && FunModes.MELEE_CYCLE) {
+            const mlist = FunModes.MELEE_CYCLE.filter((id) => WEAPONS[id]);
+            if (mlist.length) {
+              const curId = P.weapon ? P.weapon.id : (P.inv && P.inv.knife ? P.inv.knife.id : mlist[0]);
+              const nextId = mlist[(Math.max(0, mlist.indexOf(curId)) + 1) % mlist.length];
+              if (this.client && this.net) this.net.send({ t: 'kslot', id: nextId });
+              else if (this.mode && typeof this.mode.selectMelee === 'function') this.mode.selectMelee(P, nextId);
+            }
+          }
+        } else {
+          const order = ['primary', 'secondary', 'knife', 'zeus', 'nade', 'c4'].filter((s) => s === 'nade' ? GRENADE_ORDER.some((n) => P.inv.nades[n] > 0) : !!P.slotWeapon(s));
+          let i = order.indexOf(P.slot); if (i < 0) i = 0;
+          if (order.length) c.slotReq = order[(i + 1) % order.length];
+        }
+      }
       if (I.wheel) {
         if (S.wheelMode === 'jump') {
           c.jump = true; c.jumpPressed = true;
@@ -2364,10 +2441,15 @@ class Game {
   }
   applyLook(mx, my) {
     const P = this.player;
-    if (HUD.buyOpen || HUD.radioOpen) return;
+    if (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen) return;
     const S = Settings.data;
     if (!P.alive || this.spectatorOnly) {
       const k = S.sens * 0.022 * DEG;
+      if (this.spectating && this.specFreeCam) {
+        this._freeCamYaw = wrapAngle((this._freeCamYaw || 0) - mx * k);
+        this._freeCamPitch = clamp((this._freeCamPitch || 0) - my * k * (S.invertY ? -1 : 1), -88 * DEG, 88 * DEG);
+        return;
+      }
       this.deathYaw = wrapAngle((this.deathYaw || 0) - mx * k);
       this.deathPitch = clamp((this.deathPitch || 0) - my * k * (S.invertY ? -1 : 1), -1.3, 0.5);
       return;
@@ -2441,12 +2523,15 @@ class Game {
     if (this.mode && typeof this.mode.tryHeroTransform === 'function') this.mode.tryHeroTransform();
     this.updateDrops(dt);
     this.mode.tick(dt);
+    this._tickSpottingAndPings(dt);
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.recordTick) KillcamMVP.recordTick(this, dt);
     if (this.net) this.net.postTick();
     if (this.over) {
+      if (!this._mapVoteStarted) this._triggerHostMapVote();
       const hold = typeof HUD !== 'undefined' && HUD.postMatchHold;
       if (!hold) this.overT += dt;
-      const limit = 15;
+      const voteActive = !!(this.net && typeof Lobby !== 'undefined' && Lobby.mapVote && (Lobby.mapVote.active || !Lobby.mapVote.finalized));
+      const limit = voteActive ? 18 : 15;
       this.postMatchRem = Math.max(0, limit - this.overT);
       if (!hold && this.overT >= limit) this.eng.quitToMenu();
     }
@@ -2475,6 +2560,10 @@ class Game {
     this.updateGrenades(dt);
     this.updateDecoys(dt);
     this.updateDrops(dt);
+    for (let i = this.pings.length - 1; i >= 0; i--) {
+      this.pings[i].t += dt;
+      if (this.pings[i].t >= this.pings[i].ttl) this.pings.splice(i, 1);
+    }
     if (this._clientSupply && this._clientSupply.mesh) {
       this._clientSupply.pulseT = (this._clientSupply.pulseT || 0) + dt;
       const ud = this._clientSupply.mesh.userData;
@@ -2499,6 +2588,35 @@ class Game {
       if (!a.alive || a.disconnected || !a.model || a.model.ragdoll) continue;
       a.renderPos.copy(a.pos);
       this.syncHitbox(a, true);
+    }
+  }
+  // 雷达发现与标点寿命推进：放在固定步长 tick 中，避免房主切后台暂停 render 时雷达标记与标点冻结
+  _tickSpottingAndPings(dt) {
+    const P = this.player;
+    this.spotT -= dt;
+    if (this.spotT <= 0 && !this.client) {
+      this.spotT = 0.15;
+      const isFFA = this.mode && this.mode.id === 'ffa';
+      for (const e of this.actors) {
+        if (!e.alive || e.disconnected || (!isFFA && e.team === P.team && !this.net)) continue;
+        const head = this.aimPoint(e, 'head', _g1);
+        for (const t of this.actors) {
+          if (!t.alive || t.disconnected || !this.isEnemy(t, e)) continue;
+          const eye = t.eyePos(_g2);
+          if (eye.distanceTo(head) > 80) continue;
+          if (t.isPlayer || t.remote) { const f = t.forward(_g3); if (f.dot(_g4.subVectors(head, eye).normalize()) < 0.5) continue; }
+          else if (!(t.brain && t.brain.target === e && t.brain.targetVisible)) continue;
+          if (this.visible(eye, head)) {
+            e.spottedT = this.time;
+            if (!isFFA) this._recordSpot(t.team, e);
+            break;
+          }
+        }
+      }
+    }
+    for (let i = this.pings.length - 1; i >= 0; i--) {
+      this.pings[i].t += dt;
+      if (this.pings[i].t >= this.pings[i].ttl) this.pings.splice(i, 1);
     }
   }
   idleCmd() { const c = this.player.cmd; Object.assign(c, newCmd(), { duck: this.crouchToggle && c.duck }); }
@@ -2568,6 +2686,128 @@ class Game {
     let i = list.indexOf(this.viewTarget);
     i = (i + dir + list.length) % list.length;
     this.viewTarget = list[i];
+  }
+  _clampFreeCamPos(p) {
+    let minX = -60, maxX = 60, minZ = -60, maxZ = 60, minY = 0.5, maxY = 28;
+    const wb = this.world && this.world.bounds;
+    if (wb) {
+      if (typeof wb.minX === 'number') minX = wb.minX;
+      if (typeof wb.maxX === 'number') maxX = wb.maxX;
+      if (typeof wb.minZ === 'number') minZ = wb.minZ;
+      if (typeof wb.maxZ === 'number') maxZ = wb.maxZ;
+      if (typeof wb.minY === 'number') minY = wb.minY;
+      if (typeof wb.maxY === 'number') maxY = wb.maxY;
+    } else if (this.map && this.map.shadowBounds && typeof this.map.shadowBounds === 'object' && !Array.isArray(this.map.shadowBounds)) {
+      const sb = this.map.shadowBounds;
+      minX = (typeof sb.l === 'number' ? sb.l : -56) - 6;
+      maxX = (typeof sb.r === 'number' ? sb.r : 56) + 6;
+      minZ = (typeof sb.b === 'number' ? sb.b : -56) - 6;
+      maxZ = (typeof sb.t === 'number' ? sb.t : 56) + 6;
+    } else if (this.world && typeof this.world.min === 'number' && typeof this.world.n === 'number' && typeof this.world.cell === 'number') {
+      minX = this.world.min - 4;
+      maxX = this.world.min + this.world.n * this.world.cell + 4;
+      minZ = minX;
+      maxZ = maxX;
+    }
+    p.x = clamp(p.x, minX, maxX);
+    p.y = clamp(p.y, minY, maxY);
+    p.z = clamp(p.z, minZ, maxZ);
+    return p;
+  }
+  toggleSpecXray() {
+    if (!this.spectating && !this.spectatorOnly) return false;
+    this.specXray = !this.specXray;
+    if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click', { vol: 0.38 });
+    return this.specXray;
+  }
+  toggleSpecFreeCam() {
+    if (!this.spectating && !this.spectatorOnly) return false;
+    this.specFreeCam = !this.specFreeCam;
+    if (this.specFreeCam) {
+      if (!this._freeCamPos) this._freeCamPos = new THREE.Vector3();
+      if (this.camera && this.camera.position) this._freeCamPos.copy(this.camera.position);
+      this._clampFreeCamPos(this._freeCamPos);
+      this._freeCamYaw = (this.camera && this.camera.rotation) ? (this.camera.rotation.y || 0) : 0;
+      this._freeCamPitch = clamp((this.camera && this.camera.rotation) ? (this.camera.rotation.x || 0) : -0.2, -1.45, 1.45);
+      this.setSpecHidden(null);
+    }
+    if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click', { vol: 0.4 });
+    return this.specFreeCam;
+  }
+
+  // ---------------- 战术暂停（回合制模式每队每场 1 次 · 30s） ----------------
+  requestTimeout(team) {
+    if (this.over) return false;
+    if (this.opts && this.opts.tacticalTimeout === false) return false;
+    const md = this.mode;
+    const isRoundMode = md && (md.id === 'comp' || md.id === 'wingman' || md.id === 'retake');
+    if (!isRoundMode) return false;
+    const tm = (team === 'CT' || team === 'T') ? team : (this.player ? this.player.team : 'CT');
+    if (tm !== 'CT' && tm !== 'T') return false;
+    if (this.client) {
+      if (this.spectatorOnly) return false;
+      if (this.net && typeof this.net.send === 'function') {
+        this.net.send({ t: 'timeout_req' });
+        return true;
+      }
+      return false;
+    }
+    if (!this.timeoutsUsed) this.timeoutsUsed = { CT: 0, T: 0 };
+    if ((this.timeoutsUsed[tm] || 0) >= 1) return false;
+    if (this.timeoutLeft > 0 || Boolean(this._timeoutPending)) return false;
+
+    const teamLabel = tm === 'CT' ? '反恐精英 (CT)' : '恐怖分子 (T)';
+    if (md.phase === 'freeze') {
+      this.timeoutsUsed[tm] = (this.timeoutsUsed[tm] || 0) + 1;
+      this.timeoutLeft = 30;
+      this.timeoutTeam = tm;
+      this._timeoutPending = '';
+      this.frozen = true;
+      this.noFire = true;
+      this.center(['战术暂停', tm === 'CT' ? 'win-ct' : 'win-t', 3.5, `${teamLabel} 发起 30 秒战术暂停`]);
+      this.sound2d(['ui_click', 0.5]);
+      if (this.net && this.net.host && this.net.forceStateSync) this.net.forceStateSync();
+      return true;
+    }
+    this._timeoutPending = tm;
+    this.center(['已预约战术暂停', tm === 'CT' ? 'win-ct' : 'win-t', 2.8, `${teamLabel} 将在下一回合冻结期暂停 30 秒`]);
+    this.sound2d(['ui_click', 0.45]);
+    return true;
+  }
+  _activatePendingTimeout() {
+    if (!this._timeoutPending) return false;
+    const tm = this._timeoutPending;
+    this._timeoutPending = '';
+    if (this.opts && this.opts.tacticalTimeout === false) return false;
+    if (!this.timeoutsUsed) this.timeoutsUsed = { CT: 0, T: 0 };
+    if ((this.timeoutsUsed[tm] || 0) >= 1) return false;
+    this.timeoutsUsed[tm] = (this.timeoutsUsed[tm] || 0) + 1;
+    this.timeoutLeft = 30;
+    this.timeoutTeam = tm;
+    this.frozen = true;
+    this.noFire = true;
+    const teamLabel = tm === 'CT' ? '反恐精英 (CT)' : '恐怖分子 (T)';
+    this.center(['战术暂停', tm === 'CT' ? 'win-ct' : 'win-t', 3.5, `${teamLabel} 战术暂停 30 秒`]);
+    if (this.net && this.net.host && this.net.forceStateSync) this.net.forceStateSync();
+    return true;
+  }
+  cancelTimeout() {
+    if (this.client) return false;
+    if (this.timeoutLeft <= 0 && !this._timeoutPending) return false;
+    this.timeoutLeft = 0;
+    this.timeoutTeam = '';
+    this._timeoutPending = '';
+    this.center(['战术暂停已取消', '', 2.0, '房主已提前结束暂停，恢复倒计时']);
+    this.sound2d(['ui_click', 0.45]);
+    if (this.net && this.net.host && this.net.forceStateSync) this.net.forceStateSync();
+    return true;
+  }
+  _triggerHostMapVote() {
+    if (this._mapVoteStarted || !this.net || this.client) return;
+    if (typeof Lobby !== 'undefined' && Lobby.role === 'host' && typeof Lobby.startMapVote === 'function') {
+      this._mapVoteStarted = true;
+      Lobby.startMapVote();
+    }
   }
 
   updateContextPrompt() {
@@ -2655,32 +2895,6 @@ class Game {
     }
     const rGrav = -PHYS.gravity * ((this.opts && this.opts.lowGrav) ? 0.48 : 1);
     for (const r of this.ragdolls) r.update(dt, rGrav);
-    // 雷达发现（联机 / FFA 时全员互测，加入者直接用房主的结果）
-    this.spotT -= dt;
-    if (this.spotT <= 0 && !this.client) {
-      this.spotT = 0.15;
-      const isFFA = this.mode && this.mode.id === 'ffa';
-      for (const e of this.actors) {
-        if (!e.alive || e.disconnected || (!isFFA && e.team === P.team && !this.net)) continue;
-        const head = this.aimPoint(e, 'head', _g1);
-        for (const t of this.actors) {
-          if (!t.alive || t.disconnected || !this.isEnemy(t, e)) continue;
-          const eye = t.eyePos(_g2);
-          if (eye.distanceTo(head) > 80) continue;
-          if (t.isPlayer || t.remote) { const f = t.forward(_g3); if (f.dot(_g4.subVectors(head, eye).normalize()) < 0.5) continue; }
-          else if (!(t.brain && t.brain.target === e && t.brain.targetVisible)) continue;
-          if (this.visible(eye, head)) {
-            e.spottedT = this.time;
-            if (!isFFA) this._recordSpot(t.team, e);
-            break;
-          }
-        }
-      }
-    }
-    for (let i = this.pings.length - 1; i >= 0; i--) {
-      this.pings[i].t += dt;
-      if (this.pings[i].t >= this.pings[i].ttl) this.pings.splice(i, 1);
-    }
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.update) KillcamMVP.update(this, dt);
     this.updateCamera(dt);
     // 靶场 3.0 抛物线实时预览
@@ -2690,9 +2904,9 @@ class Game {
       (KillcamMVP.isKillcamActive && KillcamMVP.isKillcamActive()) ||
       (KillcamMVP.isMvpActive && KillcamMVP.isMvpActive())
     );
-    const spec1P = (!P.alive || this.spectatorOnly) && this.spectating && this.specFirstPerson && this.viewTarget && this.viewTarget.alive;
+    const spec1P = (!P.alive || this.spectatorOnly) && this.spectating && !this.specFreeCam && this.specFirstPerson && this.viewTarget && this.viewTarget.alive;
     const view = kcOrMvp ? null : ((P.alive && !this.spectatorOnly) ? P : (spec1P ? this.viewTarget : null));
-    const sunVis = this.sunVisibility(cam.position);
+    const sunVis = this.sunVisibility(cam.position, dt);
     if (view) {
       this.vm.update(dt, view, cam.quaternion, view === P ? mx : 0, view === P ? my : 0, sunVis);
       if (view !== P) P.events.length = 0;
@@ -2730,21 +2944,28 @@ class Game {
     HUD.scoreboard(scoreDown || (this.over && !mvpShow), this);
     if (!P.alive || this.spectatorOnly) {
       const t = this.viewTarget && this.viewTarget.alive ? this.viewTarget : null;
-      const pov = this.specFirstPerson ? '第一人称' : '第三人称';
+      const pov = this.specFreeCam ? '自由视角' : (this.specFirstPerson ? '第一人称' : '第三人称');
+      const xrayTxt = this.specXray ? '透视: 开' : '透视: 关';
       const mid = this.mode.id;
       const waitMsg = (mid === 'comp' || mid === 'wingman' || mid === 'retake') ? '等待下一回合…' : '等待复活…';
       const showSpec = this.spectatorOnly || this.deathT > 2.5;
-      HUD.spectate(showSpec ? (t ? `观战：${t.name} [${pov}]  ·  V / 空格切换视角 · 左/右键切视角` : waitMsg) : '');
+      const label = this.specFreeCam
+        ? `自由视角 [${xrayTxt}] · WASD 飞行 · 空格/C 升降 · Shift 加速 · F 返回跟随 · X 透视开关`
+        : (t ? `观战：${t.name} [${pov}] · [${xrayTxt}]  ·  左/右键切视角 · F 自由漫游 · X 透视` : waitMsg);
+      HUD.spectate(showSpec ? label : '');
     } else HUD.spectate('');
   }
 
-  sunVisibility(p) {
-    this._sunT = (this._sunT || 0) - 1;
-    if (this._sunT > 0) return this._sunVis;
-    this._sunT = 3;
+  sunVisibility(p, dt) {
+    const stepDt = Math.min(Math.max(Number(dt) || 0.016, 0.001), 0.1);
+    this._sunT = (this._sunT || 0) - stepDt;
+    if (this._sunT > 0 && this._sunVis != null) return this._sunVis;
+    const elapsed = 0.05 - Math.min(0, this._sunT || 0);
+    this._sunT = 0.05; // 固定 20Hz（50ms）采样，避免 240Hz 下射线频次放大 4 倍
     const s = this.eng.sunDir;
     const v = this.world.raycast(p.x, p.y, p.z, s.x, s.y, s.z, 60, {}) ? 0 : 1;
-    this._sunVis = this._sunVis == null ? v : lerp(this._sunVis, v, 0.35);
+    const alpha = 1 - Math.exp(-8.5 * elapsed);
+    this._sunVis = this._sunVis == null ? v : lerp(this._sunVis, v, alpha);
     return this._sunVis;
   }
 
@@ -2772,7 +2993,7 @@ class Game {
     if (P.alive && !this.spectatorOnly) {
       cam.layers.disable(1);
       this.setSpecHidden(null);
-      this.spectating = false; this.viewTarget = null;
+      this.spectating = false; this.specFreeCam = false; this.viewTarget = null;
       const hs = P.hspeed();
       const rx = Math.cos(P.yaw), rz = -Math.sin(P.yaw);
       const latV = (P.vel.x * rx + P.vel.z * rz) / 6.35;
@@ -2830,6 +3051,36 @@ class Game {
         if (this.deathQuat && k < 1) cam.quaternion.slerpQuaternions(this.deathQuat, _gq.copy(cam.quaternion), k);
       } else {
         this.spectating = true;
+        if (this.specFreeCam) {
+          this.setSpecHidden(null);
+          if (!this._freeCamPos) {
+            this._freeCamPos = cam.position.clone();
+            this._clampFreeCamPos(this._freeCamPos);
+            this._freeCamYaw = cam.rotation.y || 0;
+            this._freeCamPitch = clamp(cam.rotation.x || 0, -1.45, 1.45);
+          }
+          const canMove = typeof Input !== 'undefined' && (Input.locked || Input.softActive) && !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen)) && !Input.isTyping();
+          if (canMove) {
+            const fwd = (Input.isDown('KeyW') ? 1 : 0) - (Input.isDown('KeyS') ? 1 : 0);
+            const side = (Input.isDown('KeyD') ? 1 : 0) - (Input.isDown('KeyA') ? 1 : 0);
+            const up = (Input.isDown('Space') ? 1 : 0) - ((Input.isDown('ControlLeft') || Input.isDown('ControlRight') || Input.isDown('KeyC')) ? 1 : 0);
+            const boost = (Input.isDown('ShiftLeft') || Input.isDown('ShiftRight')) ? 2.2 : 1.0;
+            const spd = 11.5 * boost;
+            const yaw = this._freeCamYaw || 0;
+            const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+            const rx = Math.cos(yaw), rz = -Math.sin(yaw);
+            let vx = fx * fwd + rx * side;
+            let vz = fz * fwd + rz * side;
+            const hLen = Math.hypot(vx, vz);
+            if (hLen > 1) { vx /= hLen; vz /= hLen; }
+            this._freeCamPos.x += vx * spd * dtC;
+            this._freeCamPos.z += vz * spd * dtC;
+            this._freeCamPos.y += up * spd * 0.85 * dtC;
+            this._clampFreeCamPos(this._freeCamPos);
+          }
+          cam.position.lerp(this._freeCamPos, 1 - Math.exp(-dtC * 18));
+          cam.rotation.set(clamp(this._freeCamPitch || 0, -1.52, 1.52), this._freeCamYaw || 0, 0, 'YXZ');
+        } else {
         if (!this.viewTarget || !this.viewTarget.alive || this.viewTarget.disconnected) this.nextSpectate(1);
         const T = this.viewTarget;
         if (T && T.alive) {
@@ -2872,6 +3123,7 @@ class Game {
           }
         } else {
           this.setSpecHidden(null);
+        }
         }
       }
     }
@@ -2981,6 +3233,7 @@ class Game {
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.startMvpPodium) {
       KillcamMVP.startMvpPodium(this);
     }
+    this._triggerHostMapVote();
     // 标准竞技模式同步触发悬赏完赛进度（zombie/knife_arena 已在各自 finish 触发）
     if (md.id !== 'zombie' && md.id !== 'knife_arena' && typeof Contracts !== 'undefined' && Contracts.onModeFinish && this.player) {
       const pWon = forcedWinner ? (this.player.team === forcedWinner) : ((md.score && md.score[this.player.team] > md.score[this.player.team === 'CT' ? 'T' : 'CT']) || false);
@@ -3081,16 +3334,38 @@ class Game {
           } else {
             void SandstormAccount.refreshProfile();
           }
+        } else if (typeof SandstormLog !== 'undefined') {
+          SandstormLog.warn('sandstorm', 'arena match archive failed', {
+            path: '/api/arena/matches',
+            method: 'POST',
+            status: res.status,
+            meta: { roomCode, mode, mapId, source: this.net ? 'online' : 'solo' },
+          });
         }
-      } catch (e) { /* ignore archive network error */ }
+      } catch (e) {
+        if (typeof SandstormLog !== 'undefined') {
+          SandstormLog.warn('sandstorm', 'arena match archive error', {
+            path: '/api/arena/matches',
+            method: 'POST',
+            meta: { roomCode, mode, mapId, err: e && e.message },
+          });
+        }
+      }
     })();
   }
 
-  rematch() {
+  rematch(overrideMapId) {
     if (this.net) {
-      if (typeof Lobby !== 'undefined' && Lobby.role === 'host' && Lobby.hostStart) {
-        Lobby.hostStart();
-        return true;
+      if (typeof Lobby !== 'undefined' && Lobby.role === 'host') {
+        if (typeof Lobby.hostRematch === 'function') {
+          Lobby.hostRematch(overrideMapId);
+          return true;
+        }
+        if (typeof Lobby.hostStart === 'function') {
+          Lobby.inGame = false;
+          Lobby.hostStart();
+          return true;
+        }
       }
       return false;
     }
@@ -3307,8 +3582,9 @@ class ModeTDM {
     this.score = { CT: 0, T: 0 }; this.limit = clamp(30 + teamSize * 10, 50, 80); this.total = 600; this.t = 0; this.phase = 'live'; this.spectateAllowed = false;
   }
   setup() {
-    const g = this.g, n = g.opts.size;
+    const g = this.g;
     for (const team of ['CT', 'T']) {
+      const n = g.getTeamSize(team, g.opts.size);
       const cnt = Math.max(0, n - g.humans(team));
       for (let i = 0; i < cnt; i++) g.createActor(team, true, g.botName(team, i));
     }
@@ -3906,8 +4182,9 @@ class ModeArmsRace {
     this.score.T = t;
   }
   setup() {
-    const g = this.g, n = g.opts.size;
+    const g = this.g;
     for (const team of ['CT', 'T']) {
+      const n = g.getTeamSize(team, g.opts.size);
       const cnt = Math.max(0, n - g.humans(team));
       for (let i = 0; i < cnt; i++) g.createActor(team, true, g.botName(team, i));
     }
@@ -4062,17 +4339,23 @@ class ModeComp {
     this.g = g; this.id = 'comp'; this.title = '爆破竞技';
     this.infiniteMoney = false; this.showMoney = true; this.spectateAllowed = true;
     this.score = { CT: 0, T: 0 }; this.round = 0; this.phase = 'freeze'; this.t = 0; this.roundTime = 115; this.freezeTime = 8; this.buyWindow = 18;
-    this.toWin = 9; this.half = 8; this.lossStreak = { CT: 0, T: 0 };
+    const rawRtw = g && g.opts && g.opts.roundsToWin != null && g.opts.roundsToWin !== '' ? Number(g.opts.roundsToWin) : NaN;
+    this.toWin = Number.isFinite(rawRtw) && rawRtw >= 1 ? clamp(Math.round(rawRtw), 1, 30) : 9;
+    this.half = Math.max(1, this.toWin - 1);
+    this._halftimeDone = false;
+    this.lossStreak = { CT: 0, T: 0 };
     this.bomb = null; this.bombMesh = null; this.bombLight = null;
     this.lockedSite = null;
   }
   setup() {
-    const g = this.g, n = g.opts.size;
+    const g = this.g;
     for (const team of ['CT', 'T']) {
+      const n = g.getTeamSize(team, g.opts.size);
       const cnt = Math.max(0, n - g.humans(team));
       for (let i = 0; i < cnt; i++) g.createActor(team, true, g.botName(team, i));
     }
-    for (const a of g.actors) { a.money = 800; a.stripForNewGame(); }
+    const startMoney = g.getStartMoney();
+    for (const a of g.actors) { a.money = startMoney; a.stripForNewGame(); }
     this.startRound();
   }
   getSpawns(team) {
@@ -4089,8 +4372,9 @@ class ModeComp {
   }
   startRound() {
     const g = this.g;
+    const wantHalfSwap = (g.opts && g.opts.halftimeSwap !== undefined) ? !!g.opts.halftimeSwap : true;
+    const isHalf = wantHalfSwap && !this._halftimeDone && this.round === this.half;
     this.round++;
-    const isHalf = this.round === this.half + 1;
     if (isHalf) this.halftime();
     g.clearRoundFx();
     g.resetBlackboard();
@@ -4119,22 +4403,45 @@ class ModeComp {
     for (const a of g.actors) if (a.isBot) g.botBuy(a);
     this.assignTasks();
     HUD.hideDeath(); g.flashAmt = 0; g.deathT = 0;
-    const halfTag = isHalf ? '交换攻守 · ' : '';
-    const last = this.round === this.half ? '（上半场最后一局）' : this.score.CT === this.toWin - 1 || this.score.T === this.toWin - 1 ? '（赛点）' : '';
+    const last = (wantHalfSwap && !this._halftimeDone && this.round === this.half)
+      ? '（上半场最后一局）'
+      : (this.score.CT === this.toWin - 1 || this.score.T === this.toWin - 1 ? '（赛点）' : '');
     const siteTip = this.lockedSite ? `${this.lockedSite} 包点` : 'A 或 B 包点';
-    g.center((P) => [`${halfTag}第 ${this.round} 回合${last}`, '', 3.2, P.team === 'T' ? (P.inv.c4 ? `你携带着 C4 —— 前往 ${siteTip} 安放` : `与队友一起攻占 ${siteTip} 并安放 C4`) : `守住 ${siteTip}，阻止 C4 被安放`]);
+    if (isHalf) {
+      g.center((P) => ['半场换边', P.team === 'T' ? 'win-t' : 'win-ct', 3.0, `攻防互换 · 经济重置（第 ${this.round} 回合）`]);
+    } else {
+      g.center((P) => [`第 ${this.round} 回合${last}`, '', 3.2, P.team === 'T' ? (P.inv.c4 ? `你携带着 C4 —— 前往 ${siteTip} 安放` : `与队友一起攻占 ${siteTip} 并安放 C4`) : `守住 ${siteTip}，阻止 C4 被安放`]);
+    }
     g.openBuyAll();
+    if (typeof g._activatePendingTimeout === 'function') g._activatePendingTimeout();
   }
   halftime() {
+    if (this._halftimeDone) return;
+    this._halftimeDone = true;
     const g = this.g;
+    const startMoney = g.getStartMoney();
     for (const a of g.actors) {
       a.team = a.team === 'T' ? 'CT' : 'T';
-      a.money = 800; a.stripForNewGame(); a.alive = false;
+      a.money = startMoney;
+      a.roundPurchases = [];
+      a.lastPurchases = [];
+      a.stripForNewGame();
+      a.alive = false;
       g.resetModel(a, true);
     }
     this.score = { CT: this.score.T, T: this.score.CT };
     this.lossStreak = { CT: 0, T: 0 };
-    g.vm.setTeam(g.player.team);
+    if (g.timeoutsUsed) {
+      g.timeoutsUsed = { CT: g.timeoutsUsed.T || 0, T: g.timeoutsUsed.CT || 0 };
+    }
+    if (g._timeoutPending === 'CT') g._timeoutPending = 'T';
+    else if (g._timeoutPending === 'T') g._timeoutPending = 'CT';
+    if (g.vm && g.player) g.vm.setTeam(g.player.team);
+    g.center(['半场换边', '', 3.0, '攻防互换 · 经济重置']);
+    if (g.net && g.net.host) {
+      g.net.rosterDirty = true;
+      if (typeof g.net.forceStateSync === 'function') g.net.forceStateSync();
+    }
   }
   assignTasks() {
     const g = this.g, map = g.map;
@@ -4186,6 +4493,17 @@ class ModeComp {
   tick(dt) {
     const g = this.g;
     if (this.phase === 'freeze') {
+      if (g.timeoutLeft > 0) {
+        g.frozen = true;
+        g.noFire = true;
+        g.timeoutLeft = Math.max(0, g.timeoutLeft - dt);
+        if (g.timeoutLeft <= 0) {
+          g.timeoutTeam = '';
+          g.center(['战术暂停结束', '', 1.8, '恢复回合倒计时']);
+          if (g.net && g.net.host && g.net.forceStateSync) g.net.forceStateSync();
+        }
+        return;
+      }
       this.t -= dt;
       if (this.t <= 0) { this.phase = 'live'; this.t = this.roundTime; g.frozen = false; g.noFire = false; g.sound2d(['round_start', 0.5]); g.center(['行动！', '', 1.2]); }
       return;
@@ -4412,8 +4730,9 @@ class ModeWingman extends ModeComp {
     super(g);
     this.id = 'wingman';
     this.title = '2v2 搭档';
-    this.toWin = 9;
-    this.half = 8;
+    const rawRtw = g && g.opts && g.opts.roundsToWin != null && g.opts.roundsToWin !== '' ? Number(g.opts.roundsToWin) : NaN;
+    this.toWin = Number.isFinite(rawRtw) && rawRtw >= 1 ? clamp(Math.round(rawRtw), 1, 30) : 9;
+    this.half = Math.max(1, this.toWin - 1);
     this.roundTime = 90;
     this.freezeTime = 6;
     this.buyWindow = 16;
@@ -4421,12 +4740,15 @@ class ModeWingman extends ModeComp {
   }
   setup() {
     const g = this.g;
-    const n = 2; // 严格 2v2 搭档人数
+    const o = g.opts || {};
+    const customAsym = !!o.allVsAi || (o.ctSize != null && o.tSize != null && Number(o.ctSize) !== Number(o.tSize));
     for (const team of ['CT', 'T']) {
+      const n = customAsym ? g.getTeamSize(team, 2) : 2;
       const cnt = Math.max(0, n - g.humans(team));
       for (let i = 0; i < cnt; i++) g.createActor(team, true, g.botName(team, i));
     }
-    for (const a of g.actors) { a.money = 800; a.stripForNewGame(); }
+    const startMoney = g.getStartMoney();
+    for (const a of g.actors) { a.money = startMoney; a.stripForNewGame(); }
     this.startRound();
   }
   getSpawns(team) {
@@ -4459,6 +4781,11 @@ class ModeRetake extends ModeComp {
     this.spectateAllowed = true;
     this.toWin = 7;
     this.half = 6;
+    const rawRtw = g && g.opts && g.opts.roundsToWin != null && g.opts.roundsToWin !== '' ? Number(g.opts.roundsToWin) : NaN;
+    if (Number.isFinite(rawRtw) && rawRtw >= 1) {
+      this.toWin = clamp(Math.round(rawRtw), 1, 30);
+      this.half = Math.max(1, this.toWin - 1);
+    }
     this.freezeTime = 3;
     this.buyWindow = 0;
     this.roundTime = 45;
@@ -4568,8 +4895,9 @@ class ModeRetake extends ModeComp {
 
   startRound() {
     const g = this.g, map = g.map;
+    const wantHalfSwap = (g.opts && g.opts.halftimeSwap !== undefined) ? !!g.opts.halftimeSwap : true;
+    const isHalf = wantHalfSwap && !this._halftimeDone && this.round === this.half;
     this.round++;
-    const isHalf = this.round === this.half + 1;
     if (isHalf) this.halftime();
     g.clearRoundFx();
     g.resetBlackboard();
@@ -4652,14 +4980,20 @@ class ModeRetake extends ModeComp {
     this.phase = 'freeze'; this.t = this.freezeTime; g.frozen = true; g.noFire = true;
     this.assignRetakeTasks(site);
     HUD.hideDeath(); g.flashAmt = 0; g.deathT = 0;
-    const halfTag = isHalf ? '交换攻守 · ' : '';
-    const last = this.round === this.half ? '（换边前最后一局）' : (this.score.CT === this.toWin - 1 || this.score.T === this.toWin - 1) ? '（赛点）' : '';
-    g.center((P) => [
-      `${halfTag}残局回防 · 第 ${this.round} 回合 (${site}点)${last}`,
-      P.team === 'T' ? 'win-t' : 'win-ct',
-      3.2,
-      P.team === 'T' ? `C4 已安放在 ${site} 包点 · 守住 40 秒直至引爆` : `C4 已在 ${site} 包点启动 · 40 秒内回防拆除！`,
-    ]);
+    const last = (wantHalfSwap && !this._halftimeDone && this.round === this.half)
+      ? '（换边前最后一局）'
+      : ((this.score.CT === this.toWin - 1 || this.score.T === this.toWin - 1) ? '（赛点）' : '');
+    if (isHalf) {
+      g.center((P) => ['半场换边', P.team === 'T' ? 'win-t' : 'win-ct', 3.0, `攻防互换 · 残局回防第 ${this.round} 回合 (${site}点)`]);
+    } else {
+      g.center((P) => [
+        `残局回防 · 第 ${this.round} 回合 (${site}点)${last}`,
+        P.team === 'T' ? 'win-t' : 'win-ct',
+        3.2,
+        P.team === 'T' ? `C4 已安放在 ${site} 包点 · 守住 40 秒直至引爆` : `C4 已在 ${site} 包点启动 · 40 秒内回防拆除！`,
+      ]);
+    }
+    if (typeof g._activatePendingTimeout === 'function') g._activatePendingTimeout();
   }
 
   assignRetakeTasks(site) {
@@ -4686,6 +5020,17 @@ class ModeRetake extends ModeComp {
   tick(dt) {
     const g = this.g;
     if (this.phase === 'freeze') {
+      if (g.timeoutLeft > 0) {
+        g.frozen = true;
+        g.noFire = true;
+        g.timeoutLeft = Math.max(0, g.timeoutLeft - dt);
+        if (g.timeoutLeft <= 0) {
+          g.timeoutTeam = '';
+          g.center(['战术暂停结束', '', 1.8, '恢复回合倒计时']);
+          if (g.net && g.net.host && g.net.forceStateSync) g.net.forceStateSync();
+        }
+        return;
+      }
       this.t -= dt;
       if (this.t <= 0) {
         this.phase = 'live'; this.t = this.roundTime; g.frozen = false; g.noFire = false;

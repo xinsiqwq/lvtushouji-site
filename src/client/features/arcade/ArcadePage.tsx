@@ -54,6 +54,7 @@ import type {
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { ErrorBoundary } from '../../components/ErrorBoundary';
 import { useAuth } from '../../lib/auth-context';
+import { logClientEvent } from '../../lib/logger';
 import { useRouter } from '../../lib/router';
 import {
   ALL_ARCADE_LEADERBOARD_GAMES,
@@ -69,13 +70,17 @@ import {
 } from './arcade-catalog';
 import { getArcadeMuted, setArcadeMuted } from './arcade-sfx';
 import {
+  claimGuestArcadeBestsForUser,
+  dismissUnownedGuestArcadeBests,
   fetchArcadeUserBests,
-  filterValidLocalBestsForMerge,
   formatArcadeTimestamp,
+  hasUnownedGuestArcadeBests,
   isValidArcadeMergeScore,
   mergeArcadeUserBests,
   readLocalBests,
+  readMergeableLocalArcadeBests,
   recordLocalBest,
+  writeOwnedLocalBests,
   type ArcadeLocalBests,
 } from './arcade-store';
 import { ScoreBoardPanel } from './ScoreBoardPanel';
@@ -175,7 +180,12 @@ export default function ArcadePage() {
   const [leaderboardGameId, setLeaderboardGameId] = useState<ArcadeGameId>(() =>
     activeGameId === 'minesweeper' ? 'minesweeper-beginner' : activeGameId,
   );
-  const [localBests, setLocalBests] = useState<ArcadeLocalBests>(() => readLocalBests());
+  const [localBests, setLocalBests] = useState<ArcadeLocalBests>(() =>
+    readLocalBests(user?.id ?? null),
+  );
+  const [hasGuestBestsToClaim, setHasGuestBestsToClaim] = useState<boolean>(false);
+  const [claimingGuestBests, setClaimingGuestBests] = useState<boolean>(false);
+  const [guestClaimStatus, setGuestClaimStatus] = useState<string>('');
   const [pendingRun, setPendingRun] = useState<ArcadeRunResult | null>(null);
   const [isNewLocalBest, setIsNewLocalBest] = useState(false);
 
@@ -270,49 +280,33 @@ export default function ArcadePage() {
 
   useEffect(() => {
     if (!user?.id) {
-      setLocalBests(readLocalBests());
+      setLocalBests(readLocalBests(null));
+      setHasGuestBestsToClaim(false);
+      setGuestClaimStatus('');
       return;
     }
     let cancelled = false;
-    const local = readLocalBests();
+    const ownedLocal = readMergeableLocalArcadeBests(user.id);
+    setLocalBests(ownedLocal);
+    setHasGuestBestsToClaim(hasUnownedGuestArcadeBests());
+
     const syncBests = async () => {
       try {
         const cloudBests = await fetchArcadeUserBests();
         if (cancelled) return;
-        const combined: ArcadeLocalBests = { ...local };
-        const toMerge: ArcadeLocalBests = {};
+        const combined: ArcadeLocalBests = { ...ownedLocal };
         for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
           const gid = game.id;
-          const localScore = local[gid];
+          const localScore = ownedLocal[gid];
           const cloudScore = cloudBests[gid]?.bestScore;
           if (typeof cloudScore === 'number' && isBetterArcadeScore(gid, cloudScore, localScore ?? null)) {
             combined[gid] = cloudScore;
           }
-          if (
-            typeof localScore === 'number' &&
-            isValidArcadeMergeScore(gid, localScore) &&
-            (typeof cloudScore !== 'number' || isBetterArcadeScore(gid, localScore, cloudScore))
-          ) {
-            toMerge[gid] = localScore;
-          }
         }
+        writeOwnedLocalBests(user.id, combined);
         setLocalBests(combined);
-
-        const validToMerge = filterValidLocalBestsForMerge(toMerge);
-        if (Object.keys(validToMerge).length > 0) {
-          const merged = await mergeArcadeUserBests(validToMerge);
-          if (cancelled) return;
-          const afterMerge: ArcadeLocalBests = { ...combined };
-          for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
-            const score = merged[game.id]?.bestScore;
-            if (typeof score === 'number' && isBetterArcadeScore(game.id, score, afterMerge[game.id] ?? null)) {
-              afterMerge[game.id] = score;
-            }
-          }
-          setLocalBests(afterMerge);
-        }
       } catch {
-        /* Keep local bests on offline/error */
+        /* Keep same-owner local bests on offline/error */
       }
     };
     void syncBests();
@@ -320,6 +314,48 @@ export default function ArcadePage() {
       cancelled = true;
     };
   }, [user?.id]);
+
+  const handleClaimGuestBests = useCallback(async () => {
+    if (!user?.id || claimingGuestBests) return;
+    setClaimingGuestBests(true);
+    setGuestClaimStatus('');
+    try {
+      const claimed = claimGuestArcadeBestsForUser(user.id);
+      if (Object.keys(claimed).length === 0) {
+        setHasGuestBestsToClaim(false);
+        return;
+      }
+      const merged = await mergeArcadeUserBests(claimed);
+      const next: ArcadeLocalBests = { ...readLocalBests(user.id) };
+      for (const game of ALL_ARCADE_LEADERBOARD_GAMES) {
+        const score = merged[game.id]?.bestScore;
+        if (typeof score === 'number' && isBetterArcadeScore(game.id, score, next[game.id] ?? null)) {
+          next[game.id] = score;
+        }
+      }
+      writeOwnedLocalBests(user.id, next);
+      setLocalBests(next);
+      setHasGuestBestsToClaim(false);
+      setGuestClaimStatus('已将本机游客纪录同步到当前账号。');
+      logClientEvent('info', 'arcade', '用户手动导入本机游客街机纪录', {
+        meta: { gameCount: Object.keys(claimed).length },
+      });
+    } catch (err) {
+      logClientEvent('warn', 'arcade', '导入游客街机纪录同步云端失败', {
+        meta: { reason: err instanceof Error ? err.message.slice(0, 140) : String(err) },
+      });
+      setGuestClaimStatus('游客纪录已保留在本机，稍后联网时可再次同步。');
+      setHasGuestBestsToClaim(false);
+    } finally {
+      setClaimingGuestBests(false);
+    }
+  }, [claimingGuestBests, user?.id]);
+
+  const handleDismissGuestBests = useCallback(() => {
+    dismissUnownedGuestArcadeBests();
+    setHasGuestBestsToClaim(false);
+    setGuestClaimStatus('');
+  }, []);
 
   const handleToggleMuted = () => {
     setMuted((prev) => {
@@ -342,9 +378,10 @@ export default function ArcadePage() {
         return;
       }
       const targetBoardId = result.gameId ?? leaderboardGameId;
-      const recorded = recordLocalBest(targetBoardId, result.score);
+      const ownerId = user?.id ?? null;
+      const recorded = recordLocalBest(targetBoardId, result.score, ownerId);
       const mineRecorded = targetBoardId.startsWith('minesweeper-')
-        ? recordLocalBest('minesweeper', result.score)
+        ? recordLocalBest('minesweeper', result.score, ownerId)
         : null;
       setLocalBests((prev) => ({
         ...prev,
@@ -462,6 +499,42 @@ export default function ArcadePage() {
             </button>
           </div>
         </header>
+
+        {user?.id && hasGuestBestsToClaim && (
+          <div
+            role="region"
+            aria-label="游客纪录导入确认"
+            className="mt-4 flex flex-col gap-3 rounded-[16px] border border-accent/30 bg-paper/90 px-4 py-3 text-[13px] text-ink sm:flex-row sm:items-center sm:justify-between"
+          >
+            <p className="m-0 leading-relaxed text-ink-muted">
+              检测到本机有未归属账号的游客街机纪录。为避免多账号串号，系统不会自动合并；你可以选择将其导入当前账号或清除。
+            </p>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={claimingGuestBests}
+                onClick={() => void handleClaimGuestBests()}
+                className="pill-cta-primary min-h-[34px] px-3.5 text-[12.5px] disabled:opacity-50"
+              >
+                {claimingGuestBests ? '导入中…' : '导入到当前账号'}
+              </button>
+              <button
+                type="button"
+                disabled={claimingGuestBests}
+                onClick={handleDismissGuestBests}
+                className="pill-cta-secondary min-h-[34px] px-3.5 text-[12.5px]"
+              >
+                忽略并清除
+              </button>
+            </div>
+          </div>
+        )}
+
+        {guestClaimStatus && (
+          <p role="status" className="mt-3 mb-0 text-[12.5px] text-accent">
+            {guestClaimStatus}
+          </p>
+        )}
 
         {/* Precision 6-Game Selector Strip */}
         <nav

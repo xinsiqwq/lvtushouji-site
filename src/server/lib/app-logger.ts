@@ -8,10 +8,53 @@ import type { AppBindings } from '../types';
 
 const VALID_LEVELS = new Set<AppLogLevel>(['debug', 'info', 'warn', 'error']);
 const SENSITIVE_KEY_RE =
-  /pass(word|code)|secret|token|cookie|authorization|private[_-]?key|csrf|recovery/i;
+  /pass(word|code)|secret|token|cookie|authorization|private[_-]?key|csrf|recovery|sdp|offer_?json|answer_?json|candidate|signature|attestation|credential|raw_?key|api[_-]?key/i;
 const MAX_META_JSON_BYTES = 4096;
-const MAX_STORED_LOG_ROWS = 3000;
+const MAX_STORED_LOG_ROWS = 6000;
 const LOG_RETENTION_MS = 14 * 86_400_000;
+
+export function classifyApiLogCategory(pathname: string): string {
+  const p = (pathname || '').toLowerCase();
+  if (p.startsWith('/api/account/passkeys')) return 'passkey';
+  if (p.startsWith('/api/account/sky-spots') || p.startsWith('/api/user/sky-logs')) return 'observatory';
+  if (p.startsWith('/api/account')) return 'account';
+  if (p.startsWith('/api/security') || p === '/__setup') return 'security';
+  if (p.startsWith('/api/arena')) return 'arena';
+  if (p.startsWith('/api/sandstorm')) return 'sandstorm';
+  if (p.startsWith('/api/vault')) return 'vault';
+  if (p.startsWith('/api/gdrive')) return 'gdrive';
+  if (p.startsWith('/api/p2p')) return 'p2p';
+  if (p.startsWith('/api/trips') || p.startsWith('/api/passport')) return 'trips';
+  if (p.startsWith('/api/selection')) return 'selection';
+  if (p.startsWith('/api/exhibitions')) return 'exhibitions';
+  if (p.startsWith('/api/universe')) return 'universe';
+  if (p.startsWith('/api/capsules')) return 'capsules';
+  if (p.startsWith('/api/yearbooks')) return 'yearbook';
+  if (p.startsWith('/api/clipboard')) return 'clipboard';
+  if (p.startsWith('/api/arcade')) return 'arcade';
+  if (
+    p.startsWith('/api/social') ||
+    p.startsWith('/api/notifications') ||
+    p.startsWith('/api/achievements')
+  ) {
+    return 'social';
+  }
+  if (p.startsWith('/api/inbox')) return 'inbox';
+  if (p.startsWith('/api/planner')) return 'planner';
+  if (p.startsWith('/api/projects')) return 'projects';
+  if (p.startsWith('/api/admin/cloudflare')) return 'cloudflare';
+  if (p.startsWith('/api/admin')) return 'admin';
+  if (
+    p.startsWith('/api/atlas') ||
+    p.startsWith('/api/journeys') ||
+    p.startsWith('/api/media') ||
+    p.startsWith('/api/files') ||
+    p.startsWith('/api/library')
+  ) {
+    return 'atlas';
+  }
+  return 'api';
+}
 
 let writeCounter = 0;
 

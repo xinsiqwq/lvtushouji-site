@@ -484,7 +484,9 @@ class Actor {
       if (typeof Effects !== 'undefined' && Effects.energyPulse) {
         Effects.energyPulse(this.pos, 2.8, 9.5, 12.5, 1.35);
       }
-      if (this.isPlayer && typeof Sound !== 'undefined' && Sound.ctx && Sound.ctx.state === 'running') {
+      const audioMuted = typeof Settings !== 'undefined' && Settings.data && Settings.data.muted;
+      const audioDest = (typeof Sound !== 'undefined') ? (Sound.sfxBus || Sound.masterBus) : null;
+      if (this.isPlayer && !audioMuted && audioDest && typeof Sound !== 'undefined' && Sound.ctx && Sound.ctx.state === 'running') {
         try {
           const ctxA = Sound.ctx, t0 = ctxA.currentTime;
           const osc = ctxA.createOscillator(), gn = ctxA.createGain();
@@ -493,10 +495,10 @@ class Actor {
           osc.frequency.exponentialRampToValueAtTime(760, t0 + 0.095);
           gn.gain.setValueAtTime(0.14, t0);
           gn.gain.exponentialRampToValueAtTime(0.001, t0 + 0.11);
-          osc.connect(gn); gn.connect(ctxA.destination);
+          osc.connect(gn); gn.connect(audioDest);
           osc.start(t0); osc.stop(t0 + 0.115);
         } catch (e) { /* ignore */ }
-      } else {
+      } else if (!audioMuted) {
         this.sound('jump', 0.32, 0.52);
       }
     }
@@ -853,32 +855,56 @@ class Actor {
     let obsSpd = 0;
     let dx = 0, dz = 0;
 
+    const nextH = (f & 1) ? PHYS.duckH : PHYS.standH;
+    const W = g && g.world;
+    let correctedNow = false;
+
     if (locked) {
       // 冻结 / 安包 / 拆弹期间始终禁止水平位移与速度伪造（含出生后首包）
       vx = 0; vz = 0; vyIn = clamp(vyIn, -12, 2);
       const dyLock = clamp(clampedY - this.pos.y, -0.5, 0.05);
-      this.pos.y += dyLock;
+      const nextY = this.pos.y + dyLock;
+      if (!W || typeof W.overlapHull !== 'function' || !W.overlapHull(this.pos.x, nextY, this.pos.z, PHYS.hullHalf, nextH, 0.03)) {
+        this.pos.y = nextY;
+      }
       this._netInit = true;
-      this._netCorrected = Math.hypot(clampedX - this.pos.x, clampedZ - this.pos.z) > 0.15;
+      correctedNow = Math.hypot(clampedX - this.pos.x, clampedZ - this.pos.z) > 0.15;
     } else {
       dx = clampedX - this.pos.x;
       dz = clampedZ - this.pos.z;
       const dh = Math.hypot(dx, dz);
       const maxStepH = Math.max(0.45, maxHorizSpd * 1.8 * dtNet);
+      let targetX = clampedX;
+      let targetY = clampedY;
+      let targetZ = clampedZ;
       if (this._netInit && dh > maxStepH) {
         const scale = maxStepH / dh;
-        this.pos.set(
-          this.pos.x + dx * scale,
-          clamp(clampedY, this.pos.y - 6, this.pos.y + 4),
-          this.pos.z + dz * scale,
-        );
+        targetX = this.pos.x + dx * scale;
+        targetY = clamp(clampedY, this.pos.y - 6, this.pos.y + 4);
+        targetZ = this.pos.z + dz * scale;
         dx *= scale; dz *= scale;
-        this._netCorrected = true;
-      } else {
-        this.pos.set(clampedX, clampedY, clampedZ);
-        this._netInit = true;
-        this._netCorrected = false;
+        correctedNow = true;
       }
+      // 房主世界碰撞兜底校验：拒绝穿墙/穿地坐标并触发客机纠偏回拉（3cm 容差防贴墙合法移动误判）
+      if (
+        W && typeof W.overlapHull === 'function' &&
+        W.overlapHull(targetX, targetY, targetZ, PHYS.hullHalf, nextH, 0.03)
+      ) {
+        const curBlocked = !!W.overlapHull(this.pos.x, this.pos.y, this.pos.z, PHYS.hullHalf, nextH, 0.03);
+        if (!curBlocked) {
+          if (!W.overlapHull(targetX, targetY, this.pos.z, PHYS.hullHalf, nextH, 0.03)) {
+            targetZ = this.pos.z; dz = 0; vz = 0;
+          } else if (!W.overlapHull(this.pos.x, targetY, targetZ, PHYS.hullHalf, nextH, 0.03)) {
+            targetX = this.pos.x; dx = 0; vx = 0;
+          } else {
+            targetX = this.pos.x; targetY = this.pos.y; targetZ = this.pos.z;
+            dx = 0; dz = 0; vx = 0; vz = 0;
+          }
+          correctedNow = true;
+        }
+      }
+      this.pos.set(targetX, targetY, targetZ);
+      this._netInit = true;
       obsSpd = Math.hypot(dx, dz) / Math.max(dtNet, TICK);
       // 防止客户端冲刺/跑动时上报零速度以骗取静止精准度
       const repH = Math.hypot(vx, vz);
@@ -894,6 +920,10 @@ class Actor {
         vx = dx * inv * mag;
         vz = dz * inv * mag;
       }
+    }
+    if (correctedNow) {
+      this._netCorrected = true;
+      this._netCorrSeq = ((this._netCorrSeq || 0) + 1) & 0xff;
     }
 
     this.vel.set(clamp(vx, -28, 28), clamp(vyIn, -32, 32), clamp(vz, -28, 28));

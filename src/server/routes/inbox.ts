@@ -1,8 +1,10 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
+import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
 import type { Media } from '../../shared/types';
 import type { InboxInviteRecord, InboxSubmissionRecord } from '../../shared/v70-contracts';
 import { id } from '../../shared/validators';
+import { writeAppLog } from '../lib/app-logger';
 import {
   bumpLibraryVersion,
   emitUserNotification,
@@ -27,6 +29,64 @@ import {
 import type { AppBindings, AppVariables, CloudContext } from '../types';
 
 export const inboxRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
+
+const MAX_INBOX_MULTIPART_BYTES = CLOUD_MEDIA_LIMITS.maxBatchBytes + 256 * 1024;
+
+async function readBoundedFormData(request: Request, maxBytes: number): Promise<FormData> {
+  const rawLength = request.headers.get('content-length');
+  if (rawLength !== null && rawLength.trim() !== '') {
+    const parsedLength = Number(rawLength);
+    if (!Number.isFinite(parsedLength) || parsedLength < 0) {
+      throw new ApiError('无效的 Content-Length 请求头', 400);
+    }
+    if (parsedLength > maxBytes) {
+      throw new ApiError('上传请求体超过单次大小上限', 413);
+    }
+  }
+  if (!request.body) {
+    return request.formData();
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ApiError('上传请求体超过单次大小上限', 413);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new Response(merged, {
+    headers: { 'content-type': request.headers.get('content-type') || '' },
+  }).formData();
+}
 
 const MIB = 1024 * 1024;
 const MAX_INBOX_FILES = 20;
@@ -504,7 +564,31 @@ inboxRoutes.post('/api/inbox/submissions/:id/review', async (c) => {
       false,
     );
     if (!payer.isAdmin && payer.userId) {
-      await releaseMemberNetStorage(costEnv, payer.userId, Number(submission.byte_size));
+      try {
+        await releaseMemberNetStorage(costEnv, payer.userId, Number(submission.byte_size));
+      } catch (releaseErr) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'error',
+            source: 'server',
+            category: 'inbox',
+            message: 'Failed to release member storage quota on inbox rejection',
+            path: c.req.path,
+            method: c.req.method,
+            status: 200,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              submissionId,
+              payerUserId: payer.userId,
+              byteSize: Number(submission.byte_size),
+              error: releaseErr instanceof Error ? releaseErr.message : String(releaseErr),
+            },
+          },
+          getWaitUntilSafe(c),
+        );
+      }
     }
     return c.json({ ok: true, decision, submission: updatedSubmission });
   }
@@ -615,7 +699,69 @@ inboxRoutes.post('/api/inbox/submissions/:id/review', async (c) => {
   }
 
   // Delete staging `inbox/` object once promoted object + media row are durably stored
-  await costEnv.MEDIA.delete(submission.r2_key).catch(() => {});
+  await costEnv.MEDIA.delete(submission.r2_key).catch(async (delErr) => {
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'error',
+        source: 'server',
+        category: 'inbox',
+        message: 'Failed to delete staging R2 object after inbox acceptance',
+        path: c.req.path,
+        method: c.req.method,
+        status: 200,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: {
+          submissionId,
+          r2Key: submission.r2_key,
+          error: delErr instanceof Error ? delErr.message : String(delErr),
+        },
+      },
+      getWaitUntilSafe(c),
+    );
+  });
+
+  // P1-27: When a non-admin member's submission is accepted into an admin library,
+  // storage ownership transfers to the admin library — release the submitter's reserved net-bytes!
+  if (ownerIsAdmin && submission.submitter_user_id) {
+    try {
+      const submitterQuota = await getEffectiveMemberQuota(
+        costEnv.DB,
+        submission.submitter_user_id,
+      );
+      if (!submitterQuota.isAdmin) {
+        await releaseMemberNetStorage(
+          costEnv,
+          submission.submitter_user_id,
+          Number(submission.byte_size),
+        );
+      }
+    } catch (releaseErr) {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'error',
+          source: 'server',
+          category: 'inbox',
+          message: 'Failed to release submitter net-bytes after admin accepted inbox submission',
+          path: c.req.path,
+          method: c.req.method,
+          status: 200,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: {
+            submissionId,
+            submitterUserId: submission.submitter_user_id,
+            byteSize: Number(submission.byte_size),
+            error: releaseErr instanceof Error ? releaseErr.message : String(releaseErr),
+          },
+        },
+        getWaitUntilSafe(c),
+      );
+    }
+  }
+
   await bumpLibraryVersion(costEnv.DB);
 
   return c.json({
@@ -677,7 +823,67 @@ inboxRoutes.post('/api/inbox/public/:token/upload', async (c) => {
     throw new ApiError('投稿上传必须使用 multipart/form-data', 415);
   }
 
-  const form = await c.req.formData();
+  // P1-21: Pre-check Content-Length & enforce bounded streaming read BEFORE formData() parsing
+  let form: FormData;
+  try {
+    form = await readBoundedFormData(c.req.raw, MAX_INBOX_MULTIPART_BYTES);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 413) {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'warn',
+          source: 'server',
+          category: 'inbox',
+          message: 'Rejected oversized inbox multipart upload (413)',
+          path: c.req.path,
+          method: c.req.method,
+          status: 413,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: {
+            inviteId: invite.id,
+            contentLength: c.req.header('content-length') || null,
+            maxBytes: MAX_INBOX_MULTIPART_BYTES,
+          },
+        },
+        getWaitUntilSafe(c),
+      );
+    }
+    throw err;
+  }
+
+  // P1-21: Accumulate total uploaded File bytes across all multipart fields against maxBatchBytes
+  let cumulativeUploadBytes = 0;
+  for (const [, value] of form.entries()) {
+    if (value instanceof File) {
+      cumulativeUploadBytes += value.size;
+      if (cumulativeUploadBytes > CLOUD_MEDIA_LIMITS.maxBatchBytes) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'warn',
+            source: 'server',
+            category: 'inbox',
+            message: 'Rejected inbox upload exceeding CLOUD_MEDIA_LIMITS.maxBatchBytes (413)',
+            path: c.req.path,
+            method: c.req.method,
+            status: 413,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              inviteId: invite.id,
+              cumulativeUploadBytes,
+              maxBatchBytes: CLOUD_MEDIA_LIMITS.maxBatchBytes,
+            },
+          },
+          getWaitUntilSafe(c),
+        );
+        throw new ApiError('单次投稿总大小不能超过 16 MiB', 413);
+      }
+    }
+  }
+
   const primary = form.get('file');
   const file =
     primary instanceof File
@@ -746,7 +952,9 @@ inboxRoutes.post('/api/inbox/public/:token/upload', async (c) => {
     isSiteAdmin(ctx),
   );
 
+  const submitterUserId = ctx.user?.id ?? '';
   let memberQuotaReserved = false;
+  let r2Written = false;
   try {
     if (!payer.isAdmin && payer.userId) {
       await reserveMemberUploadQuota(costEnv, payer.userId, byteSize, 1, { isAdmin: false });
@@ -760,40 +968,120 @@ inboxRoutes.post('/api/inbox/public/:token/upload', async (c) => {
         sha256,
       },
     });
-  } catch (error) {
+    r2Written = true;
+
+    // P1-27: Keep D1 submission insert inside rollback boundary so R2 object, invite counters & quota roll back on failure
     await costEnv.DB.prepare(
-      `UPDATE inbox_invites
-       SET used_files = MAX(0, used_files - 1), used_bytes = MAX(0, used_bytes - ?)
-       WHERE id = ?`,
+      `INSERT INTO inbox_submissions
+         (id, invite_id, submitter_user_id, submitter_label, file_name, mime, byte_size,
+          sha256, r2_key, state, reviewed_at, reviewed_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, '', ?)`,
     )
-      .bind(byteSize, invite.id)
+      .bind(
+        submissionId,
+        invite.id,
+        submitterUserId,
+        submitterLabel,
+        fileName,
+        mime,
+        byteSize,
+        sha256,
+        r2Key,
+        nowIso,
+      )
       .run();
+  } catch (error) {
+    if (r2Written) {
+      try {
+        await costEnv.MEDIA.delete(r2Key);
+      } catch (r2RollbackErr) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'error',
+            source: 'server',
+            category: 'inbox',
+            message: 'Failed to rollback R2 object after inbox upload/DB failure',
+            path: c.req.path,
+            method: c.req.method,
+            status: 500,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              inviteId: invite.id,
+              submissionId,
+              r2Key,
+              error: r2RollbackErr instanceof Error ? r2RollbackErr.message : String(r2RollbackErr),
+            },
+          },
+          getWaitUntilSafe(c),
+        );
+      }
+    }
+    try {
+      await costEnv.DB.prepare(
+        `UPDATE inbox_invites
+         SET used_files = MAX(0, used_files - 1), used_bytes = MAX(0, used_bytes - ?)
+         WHERE id = ?`,
+      )
+        .bind(byteSize, invite.id)
+        .run();
+    } catch (invRollbackErr) {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'error',
+          source: 'server',
+          category: 'inbox',
+          message: 'Failed to rollback inbox_invites counters after upload failure',
+          path: c.req.path,
+          method: c.req.method,
+          status: 500,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: {
+            inviteId: invite.id,
+            submissionId,
+            byteSize,
+            error: invRollbackErr instanceof Error ? invRollbackErr.message : String(invRollbackErr),
+          },
+        },
+        getWaitUntilSafe(c),
+      );
+    }
     if (memberQuotaReserved && payer.userId) {
-      await releaseMemberNetStorage(costEnv, payer.userId, byteSize);
+      try {
+        await releaseMemberNetStorage(costEnv, payer.userId, byteSize);
+      } catch (quotaRollbackErr) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'error',
+            source: 'server',
+            category: 'inbox',
+            message: 'Failed to rollback member storage quota after inbox upload failure',
+            path: c.req.path,
+            method: c.req.method,
+            status: 500,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              inviteId: invite.id,
+              submissionId,
+              payerUserId: payer.userId,
+              byteSize,
+              error:
+                quotaRollbackErr instanceof Error
+                  ? quotaRollbackErr.message
+                  : String(quotaRollbackErr),
+            },
+          },
+          getWaitUntilSafe(c),
+        );
+      }
     }
     throw error;
   }
-
-  const submitterUserId = ctx.user?.id ?? '';
-  await costEnv.DB.prepare(
-    `INSERT INTO inbox_submissions
-       (id, invite_id, submitter_user_id, submitter_label, file_name, mime, byte_size,
-        sha256, r2_key, state, reviewed_at, reviewed_by, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, '', ?)`,
-  )
-    .bind(
-      submissionId,
-      invite.id,
-      submitterUserId,
-      submitterLabel,
-      fileName,
-      mime,
-      byteSize,
-      sha256,
-      r2Key,
-      nowIso,
-    )
-    .run();
 
   if (invite.owner_user_id) {
     await emitUserNotification(costEnv.DB, {

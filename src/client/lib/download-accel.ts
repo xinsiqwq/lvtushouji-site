@@ -1,4 +1,5 @@
 import type { PublicDownloadAccelConfig } from '../../shared/gdrive-types';
+import { createTimeoutSignal } from './api';
 import { logClientEvent } from './logger';
 
 export interface AccelProbeResult {
@@ -64,7 +65,14 @@ const MIN_WIN_SAVING_MS = 20;
 let cachedRoute: { value: ResolvedAccelRoute; expiresAt: number } | null = null;
 let inflightPingPromise: Promise<ResolvedAccelRoute> | null = null;
 let inflightThroughputPromise: Promise<ResolvedAccelRoute> | null = null;
+let routeCacheEpoch = 0;
 const badOriginCooldowns = new Map<string, number>();
+
+function isSaveDataEnabled(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  return Boolean(conn?.saveData);
+}
 
 function readPersistedBadOrigins(): Map<string, number> {
   const now = Date.now();
@@ -122,6 +130,7 @@ export function markOriginUnhealthy(origin: string, reason = '下载掉速或异
     }
   }
   cachedRoute = null;
+  routeCacheEpoch += 1;
   logClientEvent('warn', 'route', `加速节点已拉入 3 分钟冷却：${clean}（${reason}）`, {
     host: clean.replace(/^https?:\/\//, ''),
     meta: { origin: clean, reason, cooldownMin: 3 },
@@ -141,6 +150,7 @@ export function clearOriginCooldown(origin?: string): void {
     badOriginCooldowns.clear();
   }
   cachedRoute = null;
+  routeCacheEpoch += 1;
   if (typeof window !== 'undefined') {
     try {
       if (!origin || badOriginCooldowns.size === 0) {
@@ -159,6 +169,7 @@ export function clearOriginCooldown(origin?: string): void {
 }
 
 export function clearDownloadAccelClientCache(): void {
+  routeCacheEpoch += 1;
   cachedRoute = null;
   inflightPingPromise = null;
   inflightThroughputPromise = null;
@@ -435,7 +446,8 @@ export async function resolveBestDownloadRoute(options?: {
     };
   }
 
-  const wantThroughput = options?.measureThroughput ?? true;
+  const requestedThroughput = options?.measureThroughput ?? true;
+  const wantThroughput = requestedThroughput && !isSaveDataEnabled();
   const now = Date.now();
   if (
     cachedRoute &&
@@ -452,14 +464,23 @@ export async function resolveBestDownloadRoute(options?: {
   }
 
   const primaryOrigin = window.location.origin;
+  const taskEpoch = routeCacheEpoch;
 
-  const taskPromise = (async (): Promise<ResolvedAccelRoute> => {
+  let taskPromise!: Promise<ResolvedAccelRoute>;
+  taskPromise = (async (): Promise<ResolvedAccelRoute> => {
     try {
-      const cfgRes = await fetch('/api/gdrive/accel-config', {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
+      const cfgTimeout = createTimeoutSignal(4_000);
+      let cfgRes: Response;
+      try {
+        cfgRes = await fetch('/api/gdrive/accel-config', {
+          method: 'GET',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: cfgTimeout.signal,
+        });
+      } finally {
+        cfgTimeout.cleanup();
+      }
       const cfg = (await cfgRes.json().catch(() => null)) as PublicDownloadAccelConfig | null;
       const configuredOrigins =
         cfg?.enabled && Array.isArray(cfg.origins)
@@ -482,7 +503,9 @@ export async function resolveBestDownloadRoute(options?: {
           edgeChunkCacheEnabled,
           allCandidateOrigins,
         };
-        cachedRoute = { value: direct, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS };
+        if (taskEpoch === routeCacheEpoch) {
+          cachedRoute = { value: direct, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS };
+        }
         return direct;
       }
 
@@ -555,7 +578,9 @@ export async function resolveBestDownloadRoute(options?: {
           },
         );
       }
-      cachedRoute = { value: picked, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS };
+      if (taskEpoch === routeCacheEpoch) {
+        cachedRoute = { value: picked, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS };
+      }
       return picked;
     } catch {
       const fallback: ResolvedAccelRoute = {
@@ -567,12 +592,14 @@ export async function resolveBestDownloadRoute(options?: {
         primaryLatencyMs: null,
         edgeChunkCacheEnabled: true,
       };
-      cachedRoute = { value: fallback, expiresAt: Date.now() + 60_000 };
+      if (taskEpoch === routeCacheEpoch) {
+        cachedRoute = { value: fallback, expiresAt: Date.now() + 60_000 };
+      }
       return fallback;
     } finally {
-      if (wantThroughput) {
+      if (wantThroughput && inflightThroughputPromise === taskPromise) {
         inflightThroughputPromise = null;
-      } else {
+      } else if (!wantThroughput && inflightPingPromise === taskPromise) {
         inflightPingPromise = null;
       }
     }

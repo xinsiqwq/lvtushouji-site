@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
 import type { Journey, ProjectItem, ProjectLink, ProjectMetric } from '../../shared/types';
 import { id, object, text } from '../../shared/validators';
-import { requireCloudAdmin } from '../middleware/security';
+import { readBoundedJson, requireCloudAdmin } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
 
 export const projectsRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
@@ -84,7 +84,20 @@ export const SEED_PROJECTS: readonly ProjectItem[] = [
   },
 ];
 
-export async function ensureProjectsSeeded(db: D1Database): Promise<void> {
+// P3-7: Isolate-level cache avoids 2 redundant SQL seed queries on every public GET /api/projects
+let projectsSeededInIsolate = false;
+
+export function resetProjectsSeededCacheForTests(): void {
+  projectsSeededInIsolate = false;
+}
+
+export async function ensureProjectsSeeded(
+  db: D1Database,
+  options?: { forceCheck?: boolean },
+): Promise<boolean> {
+  if (projectsSeededInIsolate && !options?.forceCheck) {
+    return false;
+  }
   const [seedFlag, countRow] = await Promise.all([
     db
       .prepare("SELECT data FROM admin_settings WHERE key='projects_seeded'")
@@ -92,7 +105,8 @@ export async function ensureProjectsSeeded(db: D1Database): Promise<void> {
     db.prepare('SELECT COUNT(*) AS cnt FROM projects').first<{ cnt: number }>(),
   ]);
   if (seedFlag || Number(countRow?.cnt ?? 0) > 0) {
-    return;
+    projectsSeededInIsolate = true;
+    return false;
   }
 
   const statements: D1PreparedStatement[] = SEED_PROJECTS.map((project) =>
@@ -106,14 +120,29 @@ export async function ensureProjectsSeeded(db: D1Database): Promise<void> {
     db.prepare("INSERT OR IGNORE INTO admin_settings (key, data) VALUES ('projects_seeded', '1')"),
   );
   await db.batch(statements);
+  projectsSeededInIsolate = true;
+  return true;
 }
 
 export async function listAllProjects(db: D1Database): Promise<ProjectItem[]> {
-  await ensureProjectsSeeded(db);
+  // Fast path: 1 SQL query total when projects table is already populated
   const rows = await db
     .prepare('SELECT data FROM projects ORDER BY sort_order ASC, updated_at DESC, rowid ASC')
     .all<{ data: string }>();
-  return rows.results.map((row) => JSON.parse(row.data) as ProjectItem);
+  if (rows.results.length > 0) {
+    projectsSeededInIsolate = true;
+    return rows.results.map((row) => JSON.parse(row.data) as ProjectItem);
+  }
+
+  // Only when table is empty: check projects_seeded flag (handles first boot AND test DB resets)
+  const seeded = await ensureProjectsSeeded(db, { forceCheck: true });
+  if (!seeded) {
+    return [];
+  }
+  const seededRows = await db
+    .prepare('SELECT data FROM projects ORDER BY sort_order ASC, updated_at DESC, rowid ASC')
+    .all<{ data: string }>();
+  return seededRows.results.map((row) => JSON.parse(row.data) as ProjectItem);
 }
 
 function validateSafeHref(raw: unknown): string {
@@ -376,7 +405,8 @@ projectsRoutes.get('/api/admin/projects', async (c) => {
 projectsRoutes.post('/api/admin/projects', async (c) => {
   requireCloudAdmin(c.get('cloudCtx'));
   const db = c.get('costEnv').DB;
-  const body = object(await c.req.json().catch(() => null));
+  // P2-12: Enforce bounded JSON body reading
+  const body = await readBoundedJson(c.req.raw, 65_536);
 
   const projectId =
     body.id !== undefined && body.id !== null && body.id !== ''

@@ -484,8 +484,10 @@ function patternAt(def, idx) {
 
 class WeaponInst {
   constructor(id) {
-    this.def = WEAPONS[id];
-    this.id = id;
+    const valid = typeof id === 'string' && Object.prototype.hasOwnProperty.call(WEAPONS, id);
+    const safeId = valid ? id : (WEAPONS.knife ? 'knife' : Object.keys(WEAPONS)[0]);
+    this.def = WEAPONS[safeId] || { id: safeId || 'knife', mag: 0, reserve: 0, type: 'knife', speed: 250 * 0.0254 };
+    this.id = this.def.id || safeId || 'knife';
     this.mag = this.def.mag || 0;
     this.reserve = this.def.reserve || 0;
     this.burst = false;

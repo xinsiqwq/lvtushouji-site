@@ -660,8 +660,38 @@ type HotQuotaSnapshot = {
   monthEgress: number;
 };
 
-const HOT_QUOTA_SYNC_TTL_MS = 30_000;
-const HOT_QUOTA_SYNC_THRESHOLD_RATIO = 0.85;
+export async function recordGdriveActualEgressBytes(
+  env: Pick<AppBindings, 'DB'>,
+  deltaBytes: number,
+): Promise<void> {
+  const safeBytes =
+    Number.isFinite(deltaBytes) && deltaBytes > 0
+      ? Math.min(Math.trunc(deltaBytes), DAILY_COST_LIMITS.gdriveEgressBytes)
+      : 0;
+  if (safeBytes <= 0) return;
+
+  const day = currentUsageDay();
+  const month = currentUsageMonth();
+  const bytesKey = `gdrive-egress-bytes:day:${day}`;
+  const monthBytesKey = `gdrive-egress-bytes:month:${month}`;
+  try {
+    await env.DB.batch([
+      incrementUsageStatement(env.DB, bytesKey, safeBytes),
+      quotaGuard(env.DB, bytesKey, DAILY_COST_LIMITS.gdriveEgressBytes),
+      incrementUsageStatement(env.DB, monthBytesKey, safeBytes),
+      quotaGuard(env.DB, monthBytesKey, COST_LIMITS.gdriveMonthlyEgressBytes),
+    ]);
+  } catch (error) {
+    hotQuotaSnapshot = null;
+    if (isBatchGuardConflict(error)) {
+      throw new ApiError('云盘免费流量/分片配额已达安全上限（防超额熔断），请次日或下月自动恢复', 429);
+    }
+    throw error;
+  }
+}
+
+const HOT_QUOTA_SYNC_TTL_MS = 5_000;
+const HOT_QUOTA_SYNC_THRESHOLD_RATIO = 0.75;
 let hotQuotaSnapshot: HotQuotaSnapshot | null = null;
 
 export function clearHotQuotaSnapshotForTests(): void {
@@ -761,13 +791,19 @@ export async function meterHotGdriveRangeChunk(
     hotQuotaSnapshot.dayStreams += 1;
     hotQuotaSnapshot.dayEgress += safeBytes;
     hotQuotaSnapshot.monthEgress += safeBytes;
-    waitUntil(runCombinedBatch().catch(() => {}));
+    waitUntil(
+      runCombinedBatch().catch(() => {
+        // Invalidate snapshot immediately on any quota conflict or D1 error so next chunk blocks synchronously
+        hotQuotaSnapshot = null;
+      }),
+    );
     return;
   }
 
   try {
     await runCombinedBatch();
   } catch (error) {
+    hotQuotaSnapshot = null;
     if (isBatchGuardConflict(error)) {
       throw new ApiError('云盘免费流量/分片配额已达安全上限（防超额熔断），请次日或下月自动恢复', 429);
     }

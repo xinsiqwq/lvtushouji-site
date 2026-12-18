@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Archive, CheckCircle2, Layers, Upload, X } from 'lucide-react';
 import { zipSync } from 'fflate';
+import { decodeImageWithFallback } from '../../../components/canvas-compat';
+import { logClientEvent } from '../../../lib/logger';
 import type { GradeParams, Lut3D } from '../color/grade-types';
 import { WebGLColorPipeline } from '../color/webgl-color-pipeline';
 import { downloadBlob } from '../shared/toolkit-utils';
@@ -32,6 +34,16 @@ export function BatchGradeModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pointerDownOutsideRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const [items, setItems] = useState<BatchItem[]>([]);
   const [format, setFormat] = useState<'image/jpeg' | 'image/webp' | 'image/png'>('image/jpeg');
@@ -45,8 +57,9 @@ export function BatchGradeModal({
     if (!dialog) return;
     if (open) {
       if (!dialog.open) dialog.showModal();
-    } else if (dialog.open) {
-      dialog.close();
+    } else {
+      abortRef.current?.abort();
+      if (dialog.open) dialog.close();
     }
   }, [open]);
 
@@ -67,57 +80,84 @@ export function BatchGradeModal({
 
   const runBatchExport = async () => {
     if (items.length === 0 || running) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const startedAt = performance.now();
     setRunning(true);
     setStatusMsg('');
     setProgress({ done: 0, total: items.length });
 
-    const ext = format === 'image/png' ? 'png' : format === 'image/webp' ? 'webp' : 'jpg';
+    const fallbackExt = format === 'image/png' ? 'png' : format === 'image/webp' ? 'webp' : 'jpg';
+    const extFromBlobMime = (mime: string): string => {
+      if (mime === 'image/png') return 'png';
+      if (mime === 'image/webp') return 'webp';
+      if (mime === 'image/jpeg') return 'jpg';
+      return fallbackExt;
+    };
     const zipEntries: Record<string, Uint8Array> = {};
     const scratchCanvas = document.createElement('canvas');
     const pipeline = new WebGLColorPipeline(scratchCanvas);
     const usedNames = new Set<string>();
+    let webpFallbackCount = 0;
 
     try {
       for (let i = 0; i < items.length; i += 1) {
+        if (controller.signal.aborted || !mountedRef.current) break;
         const item = items[i]!;
         setItems((prev) =>
           prev.map((it) => (it.id === item.id ? { ...it, status: 'processing', error: undefined } : it)),
         );
         try {
-          const bitmap = await createImageBitmap(item.file);
+          const decoded = await decodeImageWithFallback(item.file);
           try {
-            const blob = await pipeline.renderImageToBlob(bitmap, {
+            if (controller.signal.aborted || !mountedRef.current) break;
+            const blob = await pipeline.renderImageToBlob(decoded.source, {
               params,
               creativeLut,
               creativeLutStrength,
               mime: format,
               quality,
             });
+            if (controller.signal.aborted || !mountedRef.current) break;
+            const actualExt = extFromBlobMime(blob.type);
+            if (format === 'image/webp' && blob.type !== 'image/webp') {
+              webpFallbackCount += 1;
+            }
             const bytes = new Uint8Array(await blob.arrayBuffer());
             const base = item.file.name.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|]+/g, '-') || `photo-${i + 1}`;
-            let outName = `${base}-graded.${ext}`;
+            let outName = `${base}-graded.${actualExt}`;
             let suffix = 2;
             while (usedNames.has(outName)) {
-              outName = `${base}-graded-${suffix++}.${ext}`;
+              outName = `${base}-graded-${suffix++}.${actualExt}`;
             }
             usedNames.add(outName);
             zipEntries[outName] = bytes;
-            setItems((prev) =>
-              prev.map((it) => (it.id === item.id ? { ...it, status: 'done' } : it)),
-            );
+            if (mountedRef.current) {
+              setItems((prev) =>
+                prev.map((it) => (it.id === item.id ? { ...it, status: 'done' } : it)),
+              );
+            }
           } finally {
-            bitmap.close();
+            decoded.close();
           }
         } catch (err) {
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === item.id
-                ? { ...it, status: 'error', error: err instanceof Error ? err.message : '渲染失败' }
-                : it,
-            ),
-          );
+          if (mountedRef.current) {
+            setItems((prev) =>
+              prev.map((it) =>
+                it.id === item.id
+                  ? { ...it, status: 'error', error: err instanceof Error ? err.message : '渲染失败' }
+                  : it,
+              ),
+            );
+          }
         }
-        setProgress({ done: i + 1, total: items.length });
+        if (mountedRef.current) {
+          setProgress({ done: i + 1, total: items.length });
+        }
+      }
+
+      if (controller.signal.aborted || !mountedRef.current) {
+        return;
       }
 
       const exportedCount = Object.keys(zipEntries).length;
@@ -127,13 +167,31 @@ export function BatchGradeModal({
         safeZipBytes.set(zipped);
         const zipBlob = new Blob([safeZipBytes], { type: 'application/zip' });
         downloadBlob(zipBlob, `graded-batch-${new Date().toISOString().slice(0, 10)}.zip`);
-        setStatusMsg(`已完成 ${exportedCount} 张照片批量套色并打包 ZIP 下载。`);
+        setStatusMsg(
+          `已完成 ${exportedCount} 张照片批量套色并打包 ZIP 下载。${
+            webpFallbackCount > 0 ? '（当前浏览器不支持 WebP 编码，已自动保存为正确扩展名的 PNG 文件）' : ''
+          }`,
+        );
+        logClientEvent('info', 'toolkit', '批量套色 ZIP 导出完成', {
+          durationMs: Math.round(performance.now() - startedAt),
+          meta: { exportedCount, total: items.length, format, webpFallbackCount },
+        });
       } else {
         setStatusMsg('未能成功导出任何图片，请检查源文件格式。');
+        logClientEvent('warn', 'toolkit', '批量套色未能成功导出任何图片', {
+          meta: { total: items.length, format },
+        });
       }
     } finally {
       pipeline.dispose(true);
-      setRunning(false);
+      scratchCanvas.width = 0;
+      scratchCanvas.height = 0;
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setRunning(false);
+      }
     }
   };
 
@@ -152,7 +210,7 @@ export function BatchGradeModal({
         }
         pointerDownOutsideRef.current = false;
       }}
-      className="m-auto max-h-[86vh] w-[min(94vw,640px)] overflow-hidden rounded-[22px] border border-hairline bg-page p-0 text-ink shadow-[0_24px_80px_rgba(0,0,0,0.3)] backdrop:bg-black/45 backdrop:backdrop-blur-[2px]"
+      className="m-auto max-h-[86dvh] w-[min(94vw,640px)] overflow-hidden rounded-[22px] border border-hairline bg-page p-0 text-ink shadow-[0_24px_80px_rgba(0,0,0,0.3)] backdrop:bg-black/45 backdrop:backdrop-blur-[2px]"
     >
       <div className="flex items-center justify-between gap-3 border-b border-hairline bg-surface px-5 py-4">
         <div>
@@ -175,7 +233,7 @@ export function BatchGradeModal({
         </button>
       </div>
 
-      <div className="max-h-[calc(86vh-74px)] space-y-4 overflow-y-auto p-5">
+      <div className="max-h-[calc(86dvh-74px)] space-y-4 overflow-y-auto p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <input
             ref={fileInputRef}

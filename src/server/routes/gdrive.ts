@@ -23,6 +23,7 @@ import {
   clearHotQuotaSnapshotForTests,
   enforceGdriveDailyLimit,
   meterHotGdriveRangeChunk,
+  recordGdriveActualEgressBytes,
 } from '../middleware/cost-limits';
 import {
   assertValidDriveId,
@@ -45,6 +46,7 @@ import {
   randomHex,
   readBoundedJson,
   requireCloudAdmin,
+  resolveClientAddress,
   timingSafeEqualText,
 } from '../middleware/security';
 import type { AppBindings, AppVariables } from '../types';
@@ -266,13 +268,52 @@ async function recordGDriveRedeemFailure(
   return exceeded.some(Boolean);
 }
 
-const TICKET_HOT_CACHE_TTL_MS = 60_000;
+const TICKET_HOT_CACHE_TTL_MS = 5_000;
+const HOT_ALLOWED_IP_TTL_MS = 15_000;
+const GDRIVE_REVOKE_EPOCH_KEY = 'gdrive_revoke_epoch';
+const WORKSPACE_EXPORT_MIN_RESERVE_BYTES = 1024 * 1024;
+const STREAM_METER_FLUSH_STEP_BYTES = 4 * 1024 * 1024;
+
 const ticketHotCache = new Map<
   string,
-  { ticket: GDriveTicketRow; share: GDriveShareRow; cachedUntilMs: number }
+  { ticket: GDriveTicketRow; share: GDriveShareRow; cachedUntilMs: number; verifiedAtMs: number }
 >();
 const hotGdriveAllowedIps = new Map<string, number>();
 const hotGdriveIpRates = new Map<string, { start: number; count: number }>();
+
+function wrapStreamWithActualEgressMetering(
+  stream: ReadableStream<Uint8Array> | null,
+  env: Pick<AppBindings, 'DB'>,
+  alreadyReservedBytes: number,
+  scheduleBg?: (p: Promise<unknown>) => void,
+): ReadableStream<Uint8Array> | null {
+  if (!stream) return null;
+  let totalSent = 0;
+  let totalAccounted = Math.max(0, Math.trunc(alreadyReservedBytes));
+
+  const transformer = new TransformStream<Uint8Array, Uint8Array>({
+    async transform(chunk, controller) {
+      totalSent += chunk.byteLength;
+      const unbilled = totalSent - totalAccounted;
+      if (unbilled >= STREAM_METER_FLUSH_STEP_BYTES) {
+        totalAccounted += unbilled;
+        await recordGdriveActualEgressBytes(env, unbilled);
+      }
+      controller.enqueue(chunk);
+    },
+    flush() {
+      const remainder = totalSent - totalAccounted;
+      if (remainder > 0) {
+        totalAccounted += remainder;
+        const p = recordGdriveActualEgressBytes(env, remainder).catch(() => {});
+        if (scheduleBg) scheduleBg(p);
+        else void p;
+      }
+    },
+  });
+
+  return stream.pipeThrough(transformer);
+}
 
 export function clearGDriveRouteCachesForTests(): void {
   ticketHotCache.clear();
@@ -423,7 +464,27 @@ async function resolveActiveTicketAndShare(
       Date.parse(cached.ticket.expires_at) > nowMs &&
       Date.parse(cached.share.expires_at) > nowMs
     ) {
-      return { ticket: cached.ticket, share: cached.share };
+      // Cross-isolate safety: re-verify share revocation point lookup after 1s
+      if (nowMs - cached.verifiedAtMs < 1_000) {
+        return { ticket: cached.ticket, share: cached.share };
+      }
+      const freshShare = await db
+        .prepare('SELECT revoked_at, expires_at FROM gdrive_shares WHERE id=? LIMIT 1')
+        .bind(cached.share.id)
+        .first<{ revoked_at: string | null; expires_at: string }>();
+      if (
+        freshShare &&
+        freshShare.revoked_at === null &&
+        Date.parse(freshShare.expires_at) > nowMs
+      ) {
+        cached.verifiedAtMs = nowMs;
+        return { ticket: cached.ticket, share: cached.share };
+      }
+      evictTicketCacheForShare(cached.share.id);
+      if (!freshShare || freshShare.revoked_at !== null) {
+        throw new ApiError('该云盘分享已被撤销', 403);
+      }
+      throw new ApiError('该云盘分享已过期', 410);
     }
     ticketHotCache.delete(cleanId);
   }
@@ -457,6 +518,7 @@ async function resolveActiveTicketAndShare(
     ticket,
     share,
     cachedUntilMs: nowMs + TICKET_HOT_CACHE_TTL_MS,
+    verifiedAtMs: nowMs,
   });
   return { ticket, share };
 }
@@ -599,12 +661,17 @@ gdriveRoutes.post('/admin/shares', async (c) => {
     throw new ApiError('有效期需为 1～720 小时', 400);
   }
 
-  // Strictly prove every target resides within GDRIVE_ROOT_FOLDER_ID before creating share
+  // Strictly prove every target resides within GDRIVE_ROOT_FOLDER_ID before creating share.
+  // Share a request-scoped ancestor cache & subrequest budget so bundles stay under CF 50-subrequest limit.
+  const ancestorCache = new Map<string, boolean>();
+  const budget = { remaining: 38 };
   const verifiedEntries: GDriveBundleEntry[] = [];
   for (let i = 0; i < rawIds.length; i += 6) {
     const chunk = rawIds.slice(i, i + 6);
     const metas = await Promise.all(
-      chunk.map((id) => verifyGDriveFileWithinRoot(creds, id, creds.rootFolderIds)),
+      chunk.map((id) =>
+        verifyGDriveFileWithinRoot(creds, id, creds.rootFolderIds, { ancestorCache, budget }),
+      ),
     );
     for (const m of metas) {
       const entryKind: GDriveShareKind = m.mimeType === GDRIVE_FOLDER_MIME ? 'folder' : 'file';
@@ -746,16 +813,37 @@ gdriveRoutes.post('/admin/shares/:shareId/revoke', async (c) => {
   }
 
   const nowIso = new Date().toISOString();
+  const revokeEpoch = `${Date.now()}:${shareId}`;
   await costEnv.DB.batch([
     costEnv.DB.prepare('UPDATE gdrive_shares SET revoked_at = COALESCE(revoked_at, ?) WHERE id=?').bind(
       nowIso,
       shareId,
     ),
     costEnv.DB.prepare('DELETE FROM gdrive_tickets WHERE share_id=?').bind(shareId),
+    costEnv.DB.prepare(
+      `INSERT INTO admin_settings (key, data) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET data = excluded.data`,
+    ).bind(GDRIVE_REVOKE_EPOCH_KEY, revokeEpoch),
   ]);
   evictTicketCacheForShare(shareId);
 
   noteSecurityEvent(ctx, 'policy', `gdrive_share_revoked:${shareId}`);
+  void writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'gdrive',
+      message: `管理员撤销云盘分享 (${shareId})`,
+      path: new URL(c.req.url).pathname,
+      method: 'POST',
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: { shareId, revokeEpoch },
+    },
+    (p) => scheduleBackground(c, p),
+  );
   return c.json({ ok: true, id: shareId, revokedAt: nowIso });
 });
 
@@ -904,8 +992,14 @@ gdriveRoutes.post('/redeem', async (c) => {
     Math.min(Date.parse(matchedShare.expires_at), nowMs + TICKET_MAX_TTL_MS),
   ).toISOString();
 
-  // Atomic single-batch ticket issuance + conditional download count increment (B02 guarantee)
+  // Atomic single-batch ticket issuance + conditional download count increment (B02 guarantee).
+  // Statement 0 clears any already-expired ticket carrying the same idempotent requestId so reuse
+  // after expiry cleanly issues a fresh ticket instead of returning the expired row as 200 OK.
   const batchRes = await costEnv.DB.batch([
+    costEnv.DB.prepare('DELETE FROM gdrive_tickets WHERE id=? AND expires_at <= ?').bind(
+      ticketId,
+      nowIso,
+    ),
     costEnv.DB.prepare(
       `INSERT OR IGNORE INTO gdrive_tickets (id, share_id, drive_file_id, kind, expires_at, visitor_id, created_at)
        SELECT ?, ?, ?, ?, ?, ?, ?
@@ -929,13 +1023,32 @@ gdriveRoutes.post('/redeem', async (c) => {
          AND (SELECT changes()) = 1`,
     ).bind(matchedShare.id, nowIso),
     costEnv.DB.prepare('SELECT downloads, max_downloads FROM gdrive_shares WHERE id=?').bind(matchedShare.id),
-    costEnv.DB.prepare('SELECT * FROM gdrive_tickets WHERE id=?').bind(ticketId),
+    costEnv.DB.prepare('SELECT * FROM gdrive_tickets WHERE id=? AND expires_at > ?').bind(
+      ticketId,
+      nowIso,
+    ),
   ]);
 
-  const issuedTicket = (batchRes[3]?.results?.[0] as GDriveTicketRow | undefined) ?? null;
-  const freshCounts = (batchRes[2]?.results?.[0] as { downloads?: number; max_downloads?: number } | undefined) ?? null;
+  const issuedTicket = (batchRes[4]?.results?.[0] as GDriveTicketRow | undefined) ?? null;
+  const freshCounts = (batchRes[3]?.results?.[0] as { downloads?: number; max_downloads?: number } | undefined) ?? null;
 
   if (!issuedTicket) {
+    void writeAppLog(
+      costEnv,
+      {
+        level: 'warn',
+        source: 'server',
+        category: 'gdrive',
+        message: `云盘分享提取次数已用尽 (${matchedShare.id})`,
+        path: new URL(c.req.url).pathname,
+        method: 'POST',
+        status: 410,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { shareId: matchedShare.id },
+      },
+      (p) => scheduleBackground(c, p),
+    );
     return c.json({ error: '该云盘分享的提取次数已用尽', code: 'downloads_exhausted' }, 410);
   }
 
@@ -943,6 +1056,22 @@ gdriveRoutes.post('/redeem', async (c) => {
     0,
     Number(freshCounts?.max_downloads ?? matchedShare.max_downloads) -
       Number(freshCounts?.downloads ?? matchedShare.downloads),
+  );
+  void writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'gdrive',
+      message: `云盘分享兑票成功 (${matchedShare.kind})`,
+      path: new URL(c.req.url).pathname,
+      method: 'POST',
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: { shareId: matchedShare.id, kind: matchedShare.kind, remainingDownloads: remaining },
+    },
+    (p) => scheduleBackground(c, p),
   );
   return c.json(buildPayload(issuedTicket.id, issuedTicket.expires_at, remaining));
 });
@@ -977,13 +1106,17 @@ gdriveRoutes.get('/tickets/:ticketId/list', async (c) => {
     const requestedFolderId = c.req.query('folderId')?.trim() || '';
     if (!requestedFolderId || requestedFolderId === 'bundle-root') {
       const baseItems = bundleEntries.map(bundleEntryToBrowseItem);
-      // Best-effort lightweight enrichment for curated bundle files so videos/images show
-      // resolution, duration, and instant Drive cover thumbnails.
+      // Best-effort lightweight enrichment for curated bundle files with shared ancestor cache & subrequest budget.
+      const ancestorCache = new Map<string, boolean>();
+      const budget = { remaining: 24 };
       const enrichedItems = await Promise.all(
         baseItems.map(async (item, idx) => {
-          if (item.kind !== 'file' || idx >= 20) return item;
+          if (item.kind !== 'file' || idx >= 12) return item;
           try {
-            const meta = await verifyGDriveFileWithinRoot(creds, item.id, creds.rootFolderIds);
+            const meta = await verifyGDriveFileWithinRoot(creds, item.id, creds.rootFolderIds, {
+              ancestorCache,
+              budget,
+            });
             return {
               ...item,
               hasThumbnail: Boolean(meta.hasThumbnail),
@@ -1110,11 +1243,11 @@ gdriveRoutes.get('/tickets/:ticketId/preview', async (c) => {
   const fileMeta = await resolveAuthorizedTicketFile(creds, ticket, c.req.query('fileId'));
 
   // Mark this caller IP as recently blocklist-verified for 15s so subsequent multi-range chunks
-  // (`start > 0`) on the same warm ticket can run through the zero-D1-blocking fast path.
+  // (`start > 0`) on the same warm ticket can run through the fast path (still checking D1 revocation & blocks).
   if (hotGdriveAllowedIps.size > 500) {
     hotGdriveAllowedIps.clear();
   }
-  hotGdriveAllowedIps.set(extractHotClientIp(c.req.raw), Date.now() + TICKET_HOT_CACHE_TTL_MS);
+  hotGdriveAllowedIps.set(extractHotClientIp(c.req.raw), Date.now() + HOT_ALLOWED_IP_TTL_MS);
   await enforceGdriveDailyLimit(costEnv, 128 * 1024);
 
   const rawSize = Number(c.req.query('size') ?? 960);
@@ -1176,21 +1309,24 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
   const fileMeta = await resolveAuthorizedTicketFile(creds, ticket, c.req.query('fileId'));
 
   // Mark this caller IP as recently blocklist-verified for 15s so subsequent multi-range chunks
-  // (`start > 0`) on the same warm ticket can run through the zero-D1-blocking fast path.
+  // (`start > 0`) on the same warm ticket can run through the fast path (still checking D1 revocation & blocks).
   if (hotGdriveAllowedIps.size > 500) {
     hotGdriveAllowedIps.clear();
   }
-  hotGdriveAllowedIps.set(extractHotClientIp(c.req.raw), Date.now() + TICKET_HOT_CACHE_TTL_MS);
+  hotGdriveAllowedIps.set(extractHotClientIp(c.req.raw), Date.now() + HOT_ALLOWED_IP_TTL_MS);
 
   const exportFormat = c.req.query('export')?.trim() || null;
   const rangeHeader = c.req.header('range') ?? null;
+  const isWorkspaceExport = isGoogleWorkspaceDoc(fileMeta.mimeType);
   const fixedRangeForQuota = parseBoundedFixedByteRange(rangeHeader, 2 * 1024 * 1024 * 1024);
   const estimatedTransferBytes =
     c.req.method === 'HEAD'
       ? 0
       : fixedRangeForQuota
         ? fixedRangeForQuota.length
-        : Math.max(0, Math.min(fileMeta.sizeBytes || 0, 2 * 1024 * 1024 * 1024));
+        : isWorkspaceExport || fileMeta.sizeBytes <= 0
+          ? WORKSPACE_EXPORT_MIN_RESERVE_BYTES
+          : Math.max(0, Math.min(fileMeta.sizeBytes || 0, 2 * 1024 * 1024 * 1024));
   await enforceGdriveDailyLimit(costEnv, estimatedTransferBytes);
 
   const buildAsciiFallbackName = (name: string): string => {
@@ -1255,7 +1391,6 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
     return headers;
   };
 
-  const isWorkspaceExport = isGoogleWorkspaceDoc(fileMeta.mimeType);
   const wantsInline = c.req.query('inline') === '1';
   const cacheableRange =
     c.req.method === 'GET' && !wantsInline && !isWorkspaceExport
@@ -1382,6 +1517,20 @@ gdriveRoutes.on(['GET', 'HEAD'], '/tickets/:ticketId/download', async (c) => {
     edgeCacheStatus,
   });
 
+  const needsRealByteMetering =
+    c.req.method === 'GET' &&
+    (isWorkspaceExport ||
+      fileMeta.sizeBytes <= 0 ||
+      (!fixedRangeForQuota && fileMeta.sizeBytes > estimatedTransferBytes));
+  if (needsRealByteMetering && responseBody) {
+    responseBody = wrapStreamWithActualEgressMetering(
+      responseBody,
+      costEnv,
+      estimatedTransferBytes,
+      (p) => scheduleBackground(c, p),
+    );
+  }
+
   return new Response(responseBody, {
     status: streamed.status,
     headers,
@@ -1411,6 +1560,47 @@ export async function handleHotGdriveRangeDownload(
 
   const warm = getWarmValidTicket(ticketId);
   if (!warm) return null;
+
+  // Cross-isolate security & revocation verification (single read-only point lookup, 0 write locks)
+  // Must run BEFORE serving Edge Cache HIT or upstream Drive stream!
+  const resolvedAddr = await resolveClientAddress(request, env).catch(() => ({
+    address: ip,
+    addressSource: 'signed-proxy' as const,
+    isSharedMirrorEgress: false,
+  }));
+  const guardRow = await env.DB.prepare(
+    `SELECT
+       (SELECT revoked_at FROM gdrive_shares WHERE id = ? LIMIT 1) AS share_revoked_at,
+       (SELECT expires_at FROM gdrive_shares WHERE id = ? LIMIT 1) AS share_expires_at,
+       (SELECT id FROM security_blocks WHERE (type = 'visitor' AND value = ?) OR (? = 0 AND type = 'ip' AND value = ?) LIMIT 1) AS block_id`,
+  )
+    .bind(
+      warm.share.id,
+      warm.share.id,
+      warm.ticket.visitor_id || '',
+      resolvedAddr.isSharedMirrorEgress ? 1 : 0,
+      resolvedAddr.address,
+    )
+    .first<{
+      share_revoked_at: string | null;
+      share_expires_at: string | null;
+      block_id: string | null;
+    }>()
+    .catch(() => null);
+
+  if (!guardRow) return null;
+  if (guardRow.block_id) {
+    hotGdriveAllowedIps.delete(ip);
+    return Response.json({ error: '此访问已被限制' }, { status: 403 });
+  }
+  if (
+    guardRow.share_revoked_at !== null ||
+    !guardRow.share_expires_at ||
+    Date.parse(guardRow.share_expires_at) <= Date.now()
+  ) {
+    evictTicketCacheForShare(warm.share.id);
+    return null;
+  }
 
   const url = new URL(request.url);
   const rangeHeader = request.headers.get('range');

@@ -14,10 +14,12 @@ import type {
   ShootTargetId,
   TerrainSectorMask,
 } from '../../shared/v70-contracts';
+import type { Journey } from '../../shared/types';
 import { coordinates, date, id, object, text } from '../../shared/validators';
-import { unlockUserAchievement } from '../lib/authz';
+import { canReadJourney, unlockUserAchievement } from '../lib/authz';
 import { countRateLimit, readBoundedJson, requireCloudUser } from '../middleware/security';
-import type { AppBindings, AppVariables } from '../types';
+import type { AppBindings, AppVariables, CloudContext } from '../types';
+import { canCallerReferenceMedia, loadMediaAccessMap } from './exhibitions';
 
 export const plannerRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
 
@@ -241,6 +243,47 @@ function evaluateRecord(plan: ShootPlanRecord): ShootPlanReport {
   });
 }
 
+// P3-7: Verify caller is authorized to reference linked journeyId and linkedMediaIds
+async function verifyPlanReferences(
+  db: D1Database,
+  ctx: CloudContext,
+  journeyId: string,
+  linkedMediaIds: readonly string[],
+): Promise<void> {
+  if (journeyId) {
+    const jRow = await db
+      .prepare('SELECT data, owner_id FROM journeys WHERE id = ? LIMIT 1')
+      .bind(journeyId)
+      .first<{ data: string; owner_id?: string }>();
+    if (!jRow) {
+      throw new ApiError('关联的旅途不存在', 404);
+    }
+    let parsed: Journey | null = null;
+    try {
+      parsed = JSON.parse(jRow.data) as Journey;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || !(await canReadJourney(db, ctx, parsed, jRow.owner_id ?? ''))) {
+      throw new ApiError('无权关联该私密旅途', 403);
+    }
+  }
+
+  if (linkedMediaIds.length > 0) {
+    const mediaMap = await loadMediaAccessMap(db, linkedMediaIds);
+    for (const mid of linkedMediaIds) {
+      const entry = mediaMap.get(mid);
+      if (!entry || !entry.exists || entry.trashed) {
+        throw new ApiError(`关联的影像不存在: ${mid}`, 404);
+      }
+      const allowed = await canCallerReferenceMedia(db, ctx, entry, false);
+      if (!allowed) {
+        throw new ApiError(`无权关联他人私密影像: ${mid}`, 403);
+      }
+    }
+  }
+}
+
 plannerRoutes.post('/api/planner/evaluate', async (c) => {
   const costEnv = c.get('costEnv');
   const user = requireCloudUser(c.get('cloudCtx'));
@@ -353,7 +396,8 @@ plannerRoutes.get('/api/planner/plans/:id', async (c) => {
 
 plannerRoutes.post('/api/planner/plans', async (c) => {
   const costEnv = c.get('costEnv');
-  const user = requireCloudUser(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
 
   if (await countRateLimit(costEnv, `planner:create:${user.id}`, 10 * 60_000, 30)) {
     throw new ApiError('外拍计划创建过于频繁，请稍后再试', 429);
@@ -393,6 +437,8 @@ plannerRoutes.post('/api/planner/plans', async (c) => {
       : '';
   const linkedMediaIds = parseLinkedMediaIds(body.linkedMediaIds);
   const visibility = parseVisibility(body.visibility);
+
+  await verifyPlanReferences(costEnv.DB, ctx, journeyId, linkedMediaIds);
 
   const planId = `sp_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const nowIso = new Date().toISOString();
@@ -467,7 +513,8 @@ plannerRoutes.post('/api/planner/plans', async (c) => {
 
 plannerRoutes.patch('/api/planner/plans/:id', async (c) => {
   const costEnv = c.get('costEnv');
-  const user = requireCloudUser(c.get('cloudCtx'));
+  const ctx = c.get('cloudCtx');
+  const user = requireCloudUser(ctx);
   const planId = id(c.req.param('id'));
 
   const row = await costEnv.DB.prepare('SELECT * FROM shoot_plans WHERE id = ?')
@@ -542,6 +589,14 @@ plannerRoutes.patch('/api/planner/plans/:id', async (c) => {
       : current.linkedMediaIds;
   const nextVisibility =
     body.visibility !== undefined ? parseVisibility(body.visibility) : current.visibility;
+
+  await verifyPlanReferences(
+    costEnv.DB,
+    ctx,
+    body.journeyId !== undefined ? nextJourneyId : '',
+    body.linkedMediaIds !== undefined ? nextLinkedMediaIds : [],
+  );
+
   const updatedAt = new Date().toISOString();
 
   const updated: ShootPlanRecord = {

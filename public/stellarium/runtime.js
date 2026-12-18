@@ -3,6 +3,23 @@ import createEngine from './vendor/stellarium-web-engine.js';
 import { stars, constellations, catalogTranslations } from './catalog.js';
 
 const session = new URLSearchParams(location.search).get('session') || '';
+
+// Clamp iframe devicePixelRatio to <= 1.5 before booting Stellarium WASM so 3x Retina
+// mobile devices do not allocate oversized WebGL backbuffers and trigger iOS Safari OOM.
+try {
+  const rawDpr = Number(window.devicePixelRatio) || 1;
+  if (rawDpr > 1.5) {
+    Object.defineProperty(window, 'devicePixelRatio', {
+      configurable: true,
+      get() {
+        return 1.5;
+      },
+    });
+  }
+} catch {
+  // Ignore if host environment disallows redefining devicePixelRatio
+}
+
 const canvas = document.getElementById('sky');
 const status = document.getElementById('status');
 const degrees = 180 / Math.PI;
@@ -253,7 +270,13 @@ canvas.addEventListener('wheel', event => {
   engine._core_on_zoom(factor, event.clientX - rectangle.left, event.clientY - rectangle.top);
 }, { passive: false });
 canvas.addEventListener('webglcontextlost', event => { event.preventDefault(); reportError('webgl_context_lost', '星图绘制上下文已中断，请重新打开星图。', true); });
-window.addEventListener('pagehide', () => {
+window.addEventListener('pagehide', event => {
+  if (event && event.persisted) {
+    // Entering browser bfcache: pause rendering cleanly instead of destroying the WASM engine.
+    hostPaused = true;
+    updatePause();
+    return;
+  }
   destroyed = true;
   wasmAbort.abort();
   updatePause();
@@ -262,7 +285,17 @@ window.addEventListener('pagehide', () => {
   const handle = engine?.GL?.currentContext?.handle;
   if (handle) engine.GL.deleteContext(handle);
   engine = undefined;
-}, { once: true });
+});
+window.addEventListener('pageshow', event => {
+  if (event && event.persisted && !destroyed) {
+    hostPaused = false;
+    updatePause();
+    if (engine) {
+      reportState(true);
+      publish('bfcache_restored');
+    }
+  }
+});
 window.addEventListener('unhandledrejection', event => {
   // Unexpected engine faults remain visible to browser diagnostics. Resource
   // bootstrap failures are caught by the controlled loader below.

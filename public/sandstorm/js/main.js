@@ -214,6 +214,7 @@ const BIND_GROUPS = [
       { k: 'quickBuy', l: '一键快购 (F1)' },
       { k: 'rebuy', l: '复购上局装备 (F2)' },
       { k: 'score', l: '计分板' },
+      { k: 'voicePtt', l: '语音按键说话 (PTT)', optional: true },
     ],
   },
   {
@@ -231,6 +232,7 @@ const BIND_GROUPS = [
 const Engine = {
   game: null, paused: false, forceRun: false, menuT: 0,
   _mapReqId: 0, _startToken: 0, _resizeTimer: null, _matchOverUnlocked: false,
+  _chatUnlockT: 0, _voicePttHeld: false,
   _lastScale: null, _lastDpr: null, _lastQuality: null,
   _rebinding: null,
   _testFireReturn: null,
@@ -250,25 +252,45 @@ const Engine = {
   async step(p, msg) { this.progress(p, msg); await new Promise((r) => setTimeout(r, 16)); },
 
   async boot() {
+    const bootStartedAt = performance.now();
     const S = Settings.data;
     this.forceRun = /[?&]test=1/.test(location.search);
     await this.step(0.02, '初始化渲染器');
     const canvas = $('game');
     const r = this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', stencil: false });
     this._contextLost = false;
+    this._contextLostTimer = null;
     if (canvas && canvas.addEventListener) {
       canvas.addEventListener('webglcontextlost', (e) => {
         e.preventDefault();
         this._contextLost = true;
-        this.showClickToPlayPill('GPU 上下文短暂中断，正在自动恢复渲染…');
+        if (typeof SandstormLog !== 'undefined') {
+          SandstormLog.error('sandstorm', 'webglcontextlost', { immediate: true, meta: { inGame: !!this.game, map: this.map && this.map.id, gpu: this.gpu } });
+        }
+        this.showClickToPlayPill('GPU 上下文中断，正在等待自动恢复渲染…');
+        if (this._contextLostTimer) clearTimeout(this._contextLostTimer);
+        this._contextLostTimer = setTimeout(() => {
+          if (this._contextLost) {
+            this.showClickToPlayPill('GPU 上下文恢复超时 · 请刷新页面恢复 3D 渲染');
+          }
+        }, 6000);
       }, false);
       canvas.addEventListener('webglcontextrestored', () => {
         this._contextLost = false;
+        if (this._contextLostTimer) { clearTimeout(this._contextLostTimer); this._contextLostTimer = null; }
+        let rebuildErr = '';
         try {
           this.buildComposer();
           if (this.map && this.map.lighting) this.applyMapLighting(this.map.lighting, this.map.weather);
-        } catch (err) { console.warn('[WebGL] context restore rebuild failed:', err); }
-        this.showClickToPlayPill('渲染已恢复 · 点击画面继续对局');
+          this.resize();
+        } catch (err) {
+          rebuildErr = err && err.message ? err.message : String(err);
+          console.warn('[WebGL] context restore rebuild failed:', err);
+        }
+        if (typeof SandstormLog !== 'undefined') {
+          SandstormLog.log(rebuildErr ? 'error' : 'info', 'sandstorm', 'webglcontextrestored', { meta: { inGame: !!this.game, rebuildErr: rebuildErr || undefined } });
+        }
+        this.showClickToPlayPill(rebuildErr ? '渲染恢复异常 · 建议刷新页面' : '渲染已恢复 · 点击画面继续对局');
       }, false);
     }
     // iframe 内部独立注册 beforeunload：玩家在 iframe 内点击即拥有粘性激活，可拦截 Edge Ctrl+W / 右键关闭手势 / 误刷新
@@ -381,11 +403,13 @@ const Engine = {
     this.warmup();
     await this.step(0.97, '合成音效');
     Sound.init();
+    this._audioWakeArmed = false;
     const wake = () => {
       const done = () => {
         Sound.startAmbience();
         if (Sound.setAmbience) Sound.setAmbience((this.map && this.map.weather) || 'dust');
         if (Sound.ctx && Sound.ctx.state === 'running') {
+          this._audioWakeArmed = false;
           window.removeEventListener('pointerdown', wake);
           window.removeEventListener('keydown', wake);
         }
@@ -394,7 +418,16 @@ const Engine = {
       if (p && typeof p.then === 'function') p.then(done);
       else done();
     };
-    window.addEventListener('pointerdown', wake); window.addEventListener('keydown', wake);
+    this.armAudioWake = () => {
+      if (this._audioWakeArmed) return;
+      this._audioWakeArmed = true;
+      window.addEventListener('pointerdown', wake);
+      window.addEventListener('keydown', wake);
+    };
+    this.armAudioWake();
+    Sound.onInterrupted = () => {
+      this.armAudioWake();
+    };
     await this.step(1, '完成');
     this.bindUI();
     // 兜底刷新 warmup 期间已就绪但可能早于首帧切换的武器/手臂缓存
@@ -420,12 +453,17 @@ const Engine = {
         this.rebuildLobbyShowcase();
       });
     }
-    this.startBgPump();
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) {
         this.last = performance.now();
         this.acc = 0;
+        // iOS Safari 切后台/来电后 AudioContext 可能进入 interrupted/suspended：回前台自动尝试 resume 并重挂手势唤醒
+        if (Sound && Sound.ctx && Sound.ctx.state !== 'running') {
+          this.armAudioWake();
+          void Sound.resume();
+        }
       }
+      this.syncBgPump();
     });
     window.addEventListener('resize', () => this.resize());
     this.camera.aspect = innerWidth / innerHeight;
@@ -483,6 +521,18 @@ const Engine = {
       this.startGame();
     }
     this.last = performance.now();
+    if (typeof SandstormLog !== 'undefined') {
+      SandstormLog.info('sandstorm', 'engine boot ready', {
+        durationMs: performance.now() - bootStartedAt,
+        meta: { quality: S.quality, isGL2: !!this.isGL2, map: this.map && this.map.id, gpu: (this.gpu || '').slice(0, 80) },
+      });
+    }
+    try {
+      if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
+        const origin = location.origin && location.origin !== 'null' ? location.origin : '*';
+        window.parent.postMessage({ type: 'sandstorm:ready' }, origin);
+      }
+    } catch (_) { /* ignore */ }
     requestAnimationFrame((t) => this.frame(t));
   },
 
@@ -1009,13 +1059,13 @@ const Engine = {
 
   // ---------------- 对局 ----------------
   // 手势同步抢占：在用户点击同步栈内先锁鼠+申请全屏（激活 650ms 过渡护盾），随后再 await 加载地图
-  startGameFromUserGesture(net) {
+  startGameFromUserGesture(net, startOpts) {
     Sound.init(); Sound.resume(); Sound.startAmbience();
     if (!this.forceRun) {
       Input.focusCanvas();
       Input.lock();
     }
-    return this.startGame(net, { prelocked: true });
+    return this.startGame(net, Object.assign({ prelocked: true }, startOpts || null));
   },
   // net：联机时由大厅传入 { opts, ctx }，ctx 为 NetHost / NetClient
   async startGame(net, startOpts) {
@@ -1037,6 +1087,8 @@ const Engine = {
         size: this.opts.mode === 'wingman' ? 2 : this.opts.size,
         mutators: (this.opts.mutators || []).slice(),
         parkourTrack: 'hardcore',
+        weeklyMode: false,
+        weeklyEvent: null,
       });
       const opts = Object.assign(
         baseOpts,
@@ -1082,7 +1134,20 @@ const Engine = {
         }
       }
       this.syncParentMatchState(true);
+      if (typeof window !== 'undefined' && window.parent === window && window.history && typeof window.history.pushState === 'function') {
+        try {
+          if (!(window.history.state && window.history.state.sandstormStandaloneGuard)) {
+            window.history.pushState({ sandstormStandaloneGuard: true }, '', window.location.href);
+          }
+        } catch (e) { /* ignore */ }
+      }
+      this.syncBgPump();
       HUD.bind(this.game);
+      if (typeof SandstormLog !== 'undefined') {
+        SandstormLog.info('sandstorm', 'match started', {
+          meta: { mode: opts.mode, map: opts.map, online: !!net, spec: !!opts.spectatorOnly, weekly: !!opts.weeklyMode },
+        });
+      }
       if (!opts.testFire && Settings.data.autoOpenBuy !== false && (this.game.mode.id === 'comp' || this.game.mode.id === 'wingman') && !this.game.spectatorOnly) {
         HUD.openBuy(this.game);
       }
@@ -1122,17 +1187,33 @@ const Engine = {
     this._starting = false;
     this._matchOverUnlocked = false;
     this._testFireReturn = null;
+    if (this.opts) {
+      delete this.opts.weeklyMode;
+      delete this.opts.weeklyEvent;
+    }
     $('loading').classList.add('hidden');
     const wasNet = !!(this.game && this.game.net);
+    const prevMode = this.game && this.game.mode ? this.game.mode.id : '';
     if (this.game) { const g = this.game; this.game = null; g.dispose(); }
+    this.syncBgPump();
     this.syncParentMatchState(false);
     Input.softActive = false;
     Input.unlock();
+    if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') TouchHud.setVisible(false);
     $('hud').classList.add('hidden'); $('pause').classList.add('hidden'); $('pause').classList.remove('under-modal');
     $('clickToPlay').classList.add('hidden');
     HUD.scoreboard(false); HUD.closeBuy();
     if (HUD.closeRadio) HUD.closeRadio(false);
+    if (HUD.closeChat) HUD.closeChat(false);
+    if (this._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
+      this._voicePttHeld = false;
+      VoiceChat.setPttActive(false);
+    }
     if (HUD.hidePostMatch) HUD.hidePostMatch();
+    if (HUD.syncTouchHud) HUD.syncTouchHud();
+    if (prevMode && typeof SandstormLog !== 'undefined') {
+      SandstormLog.info('sandstorm', 'match ended', { meta: { mode: prevMode, online: wasNet, silent: !!silent } });
+    }
     document.body.classList.remove('match-over');
     $('menu').classList.remove('hidden');
     this.renderAccountBar();
@@ -1167,13 +1248,23 @@ const Engine = {
     if (typeof HUD !== 'undefined') {
       if (HUD.buyOpen) HUD.closeBuy();
       if (HUD.radioOpen) HUD.closeRadio(false);
+      if (HUD.isChatOpen && HUD.closeChat) HUD.closeChat(false);
+    }
+    if (this._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
+      this._voicePttHeld = false;
+      VoiceChat.setPttActive(false);
     }
     this.paused = true;
     Input.softActive = false;
+    if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') TouchHud.setVisible(false);
+    if (typeof HUD !== 'undefined' && HUD.syncTouchHud) HUD.syncTouchHud();
     $('clickToPlay').classList.add('hidden');
     $('pause').classList.remove('hidden');
     $('pause').classList.remove('under-modal');
-    $('pauseHint').textContent = '';
+    const isEdgeUa = typeof navigator !== 'undefined' && /\bEdg\//.test(navigator.userAgent || '');
+    $('pauseHint').textContent = isEdgeUa
+      ? 'Edge 提示：若右键拖动仍出现浏览器蓝色手势线，请在 edge://settings/appearance/mouseGestures 关闭鼠标手势或将本站加入排除列表'
+      : '';
     if (typeof LobbyUI !== 'undefined' && LobbyUI.syncFullscreenButtons) LobbyUI.syncFullscreenButtons();
     const resumeBtn = $('btnResume');
     if (resumeBtn) resumeBtn.focus();
@@ -1185,6 +1276,7 @@ const Engine = {
     this.closeHelp(true);
     Sound.resume();
     this.paused = false;
+    if (typeof HUD !== 'undefined' && HUD.syncTouchHud) HUD.syncTouchHud();
     this.last = performance.now();
     this.acc = 0;
     Input.softActive = this.forceRun;
@@ -1209,7 +1301,9 @@ const Engine = {
     const now = performance.now();
     let dt = (now - this.last) / 1000; this.last = now;
     if (!(dt > 0)) dt = 0.001; if (dt > 0.05) dt = 0.05;
-    this.fps = this.fps ? lerp(this.fps, 1 / dt, 0.05) : 60;
+    const fpsAlpha = 1 - Math.exp(-3.0 * dt);
+    this.fps = this.fps ? lerp(this.fps, 1 / dt, fpsAlpha) : 60;
+    if (this._contextLost) return;
     if (typeof MapGen !== 'undefined' && typeof MapGen.updateWater === 'function') MapGen.updateWater(dt);
     const nowSec = now / 1000;
     if (typeof Skins !== 'undefined' && typeof Skins.update === 'function') Skins.update(dt, nowSec);
@@ -1227,9 +1321,21 @@ const Engine = {
       if (g.over && !this._matchOverUnlocked) {
         this._matchOverUnlocked = true;
         this.syncParentMatchState(false);
+        if (this._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
+          this._voicePttHeld = false;
+          VoiceChat.setPttActive(false);
+        }
+        if (typeof HUD !== 'undefined' && HUD.isChatOpen && HUD.closeChat) HUD.closeChat(false);
         if (Input.locked) Input.unlock();
         Input.softActive = false;
+        if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') TouchHud.setVisible(false);
+        if (typeof HUD !== 'undefined' && HUD.syncTouchHud) HUD.syncTouchHud();
         $('clickToPlay').classList.add('hidden');
+        if (typeof g._triggerHostMapVote === 'function') {
+          g._triggerHostMapVote();
+        } else if (g.net && typeof Lobby !== 'undefined' && Lobby.role === 'host' && typeof Lobby.startMapVote === 'function') {
+          Lobby.startMapVote();
+        }
       }
       const live = !this.paused && !g.over && (Input.locked || Input.softActive || this.forceRun);
       // 联机时暂停只是不接收本机输入，对局本身（以及给别人的同步）不能停
@@ -1246,13 +1352,13 @@ const Engine = {
         this.advance(dt, live);
         g.fps = this.fps;
         g.render(dt, this.acc / TICK, live ? mx : 0, live ? my : 0);
-        const modalUi = HUD.buyOpen || HUD.radioOpen || g.over;
+        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over;
         if (!live && !this.paused && !this.forceRun && !modalUi) this.showClickToPlayPill();
         else if (modalUi) $('clickToPlay').classList.add('hidden');
       } else {
         Input.takeMouse();
         g.render(0.0001, 1, 0, 0);
-        const modalUi = HUD.buyOpen || HUD.radioOpen || g.over;
+        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over;
         if (!this.paused && !this.forceRun && !modalUi) this.showClickToPlayPill();
         else if (modalUi) $('clickToPlay').classList.add('hidden');
       }
@@ -1656,6 +1762,7 @@ const Engine = {
     } else if (!docked) {
       $('menu').classList.add('hidden');
     }
+    if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') TouchHud.setVisible(false);
     if (armEl) armEl.classList.remove('hidden');
 
     if (opts && opts.cat) A.cat = opts.cat;
@@ -2065,28 +2172,48 @@ const Engine = {
     }
   },
 
-  // 固定步长推进对局
-  advance(dt, live) {
+  // 固定步长推进对局（maxSteps 防止主线程长卡顿雪崩，后台保活允许更大追帧上限避免房主时钟慢移）
+  advance(dt, live, maxSteps) {
     const g = this.game;
+    const cap = maxSteps || 8;
     this.acc += dt; let n = 0;
-    while (this.acc >= TICK && n < 8) { if (live) g.buildPlayerCmd(); else g.idleCmd(); g.tick(TICK); Input.endTick(); this.acc -= TICK; n++; }
-    if (n >= 8) this.acc = 0;
+    while (this.acc >= TICK && n < cap) { if (live) g.buildPlayerCmd(); else g.idleCmd(); g.tick(TICK); Input.endTick(); this.acc -= TICK; n++; }
+    if (n >= cap) this.acc = Math.min(this.acc, TICK * 2);
   },
-  // 联机时窗口切到后台/最小化：浏览器会停掉 requestAnimationFrame，改由同源 Worker 定时器继续推进（严格遵循 worker-src 'self' CSP）
-  startBgPump() {
-    try {
-      const w = new Worker('js/bg-pump.js');
-      w.onmessage = () => {
-        const g = this.game;
-        if (!g || !g.net || !document.hidden) return;
-        const now = performance.now();
-        let dt = (now - this.last) / 1000; this.last = now;
-        if (!(dt > 0)) return; if (dt > 0.1) dt = 0.1;
-        this.advance(dt, false);
-        if (g.client) g.net.update(dt); else g.syncModels();
-      };
-    } catch (e) { /* 不支持 Worker：后台时对局会暂停 */ }
+  // 联机时窗口切到后台/最小化：仅在「联机对局中且 document.hidden」按需启停 Worker，杜绝主菜单/前台 62.5Hz 空转耗电
+  syncBgPump() {
+    const needPump = !!(this.game && this.game.net && typeof document !== 'undefined' && document.hidden);
+    if (needPump) {
+      if (!this._bgWorker) {
+        try {
+          const w = new Worker('js/bg-pump.js');
+          w.onmessage = () => {
+            const g = this.game;
+            if (!g || !g.net || !document.hidden) {
+              this.syncBgPump();
+              return;
+            }
+            const now = performance.now();
+            let dt = (now - this.last) / 1000; this.last = now;
+            if (!(dt > 0)) return;
+            if (dt > 0.25) dt = 0.25;
+            this.advance(dt, false, 32);
+            if (g.client) g.net.update(dt); else g.syncModels();
+          };
+          this._bgWorker = w;
+        } catch (e) { /* 不支持 Worker：后台时对局会暂停 */ }
+      }
+      if (this._bgWorker && !this._bgPumpRunning) {
+        this._bgPumpRunning = true;
+        this.last = performance.now();
+        try { this._bgWorker.postMessage('start'); } catch (_) { /* ignore */ }
+      }
+    } else if (this._bgWorker && this._bgPumpRunning) {
+      this._bgPumpRunning = false;
+      try { this._bgWorker.postMessage('stop'); } catch (_) { /* ignore */ }
+    }
   },
+  startBgPump() { this.syncBgPump(); },
 
   // ---------------- 主菜单同步与生涯名片 ----------------
   syncMenuUI() {
@@ -2661,11 +2788,11 @@ const Engine = {
       Sound.play('ui_click');
     });
 
-    // 轻量非阻塞回战微胶囊点击：直接回锁鼠标，不触发二次全屏抖动
+    // 轻量非阻塞回战微胶囊点击：直接回锁鼠标，不触发二次全屏抖动；保持 softActive 为 forceRun，避免 Edge 尚未锁定指针时误入软视角触发右键手势
     const quickRelock = () => {
       $('clickToPlay').classList.add('hidden');
       Sound.resume();
-      Input.softActive = true;
+      Input.softActive = self.forceRun;
       Input.focusCanvas();
       Input.lock({ skipFullscreen: true });
     };
@@ -2675,7 +2802,7 @@ const Engine = {
       gameCanvas.addEventListener('pointerdown', (e) => {
         if (e.button !== 0) return;
         if (!self.game || self.paused || self.game.over || Input.locked || self.forceRun) return;
-        if (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen)) return;
+        if (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen)) return;
         if (self.armory && self.armory.open) return;
         quickRelock();
       });
@@ -2684,12 +2811,16 @@ const Engine = {
     // 全屏过渡 650ms 护盾期内偶发指针解锁：绝不弹暂停遮罩，仅呈现无干扰回战微胶囊
     Input.onFsTransitionUnlock = () => {
       if (!self.game || self.game.over || self.paused) return;
-      if (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen)) return;
+      Input.softActive = false;
+      if (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen)) return;
       self.showClickToPlayPill('点击画面即刻回战');
     };
 
     Input.onUnlock = (info) => {
       if (!self.game || self.game.over) return;
+      if ((typeof HUD !== 'undefined' && HUD.isChatOpen) || (self._chatUnlockT && performance.now() - self._chatUnlockT < 450)) {
+        return;
+      }
       if (typeof HUD !== 'undefined' && HUD.radioOpen) HUD.closeRadio(false);
       if ((typeof HUD !== 'undefined' && HUD.buyOpen) || performance.now() - Input.lastBuyEscT < 450) {
         if (typeof HUD !== 'undefined' && HUD.buyOpen) HUD.closeBuy();
@@ -2731,14 +2862,22 @@ const Engine = {
       const msg = err && err.name === 'NotAllowedError'
         ? '点击画面即刻回战'
         : '鼠标锁定冷却中 · 再点一次画面即刻回战';
-      if (!HUD.buyOpen) self.showClickToPlayPill(msg);
+      if (!HUD.buyOpen && !HUD.isChatOpen) self.showClickToPlayPill(msg);
     };
-    Input.onLockFail = () => {
+    Input.onLockFail = (err) => {
       if (!self.game || self.paused || self.game.over) return;
       Input.softActive = true;
       Input.focusCanvas();
       $('clickToPlay').classList.add('hidden');
-      $('pauseHint').textContent = '当前环境未启用鼠标锁定，已自动切换为拖拽视角与键盘瞄准模式';
+      const isEdgeUa = typeof navigator !== 'undefined' && /\bEdg\//.test(navigator.userAgent || '');
+      $('pauseHint').textContent = isEdgeUa
+        ? '当前环境未启用鼠标锁定，已切换为左键拖拽视角（Edge 请在 edge://settings/appearance/mouseGestures 关闭鼠标手势以防右键误触）'
+        : '当前环境未启用鼠标锁定，已自动切换为拖拽视角与键盘瞄准模式';
+      if (typeof SandstormLog !== 'undefined') {
+        SandstormLog.warn('sandstorm', 'pointerlock fallback to soft-look', {
+          meta: { errName: err && err.name, errMsg: err && err.message },
+        });
+      }
     };
 
     // 设置页签（标准 ARIA tablist + 方向键自动切换）
@@ -2777,12 +2916,59 @@ const Engine = {
     }
 
     window.addEventListener('beforeunload', (e) => { if (window.parent === window && self.game && !self.game.over) { e.preventDefault(); e.returnValue = ''; } });
-    document.addEventListener('visibilitychange', () => { if (document.hidden && self.game && Input.locked) Input.unlock(); });
+    window.addEventListener('popstate', () => {
+      if (window.parent === window && self.game && !self.game.over) {
+        try {
+          window.history.pushState({ sandstormStandaloneGuard: true }, '', window.location.href);
+        } catch (e) { /* ignore */ }
+        Input.focusCanvas();
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && self.game && Input.locked) Input.unlock();
+      if (document.hidden && self._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
+        self._voicePttHeld = false;
+        VoiceChat.setPttActive(false);
+      }
+    });
+    window.addEventListener('blur', () => {
+      if (self._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
+        self._voicePttHeld = false;
+        VoiceChat.setPttActive(false);
+      }
+    });
     Input.uiKeyHandler = (e, down) => {
-      if (!down) return false;
       if (self._rebinding) return false;
+      // 语音 PTT（按住 KeyV 说话，松开闭麦）
+      const pttCode = (Input.codeFor && Input.codeFor('voicePtt')) || 'KeyV';
+      if (pttCode && e.code === pttCode && typeof VoiceChat !== 'undefined' && typeof VoiceChat.setPttActive === 'function') {
+        if (!down) {
+          if (self._voicePttHeld) {
+            self._voicePttHeld = false;
+            VoiceChat.setPttActive(false);
+          }
+          return false;
+        }
+        const canPtt = !!(
+          self.game && !self.game.over && self.game.net && !self.paused && !Input.isTyping() &&
+          !(typeof HUD !== 'undefined' && HUD.isChatOpen)
+        );
+        if (canPtt && !e.repeat) {
+          self._voicePttHeld = true;
+          VoiceChat.setPttActive(true);
+        }
+        return false;
+      }
+      if (!down) return false;
       const rd = $('armResetDialog');
       if (e.code === 'Escape' && rd && rd.open) return false; // 交由原生 <dialog> 处理 Esc
+      if (typeof HUD !== 'undefined' && HUD.isChatOpen) {
+        if (e.code === 'Escape' && !e.repeat && !Input.isTyping()) {
+          if (typeof HUD.closeChat === 'function') HUD.closeChat(true);
+          return true;
+        }
+        return false;
+      }
       if (e.code === 'Escape' && self.game && self.game.isTestFire) {
         if (!e.repeat) self.exitArmoryTestFire();
         return true;
@@ -2814,6 +3000,44 @@ const Engine = {
               Input.lock({ skipFullscreen: true });
             }
           }
+          return true;
+        }
+      }
+      const noModal = !(self.armory && self.armory.open) &&
+        $('settings').classList.contains('hidden') &&
+        $('help').classList.contains('hidden') &&
+        !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen));
+      // 局内聊天：Enter / KeyY（全员）与 KeyU（队内），释放指针锁但不弹暂停菜单
+      if (self.game && !self.game.over && self.game.net && !self.paused && noModal && !Input.isTyping() &&
+        typeof HUD !== 'undefined' && typeof HUD.openChat === 'function') {
+        if (e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'KeyY' || e.code === 'KeyU') {
+          if (!e.repeat) {
+            if (self._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
+              self._voicePttHeld = false;
+              VoiceChat.setPttActive(false);
+            }
+            const scope = (e.code === 'KeyU' && !self.game.spectatorOnly) ? 'team' : 'all';
+            self._chatUnlockT = performance.now();
+            HUD.openChat(scope);
+            if (Input.locked) Input.unlock();
+          }
+          return true;
+        }
+        if (e.code === 'F5' && !self.game.spectatorOnly) {
+          if (!e.repeat && typeof self.game.requestTimeout === 'function') {
+            self.game.requestTimeout(self.game.player && self.game.player.team);
+          }
+          return true;
+        }
+      }
+      // 观战快捷键：KeyX 切换 2D 透视，KeyF 切换自由漫游视角
+      if (self.game && !self.game.over && !self.paused && noModal && !Input.isTyping() && (self.game.spectating || self.game.spectatorOnly)) {
+        if (e.code === 'KeyX' && !e.repeat && typeof self.game.toggleSpecXray === 'function') {
+          self.game.toggleSpecXray();
+          return true;
+        }
+        if (e.code === 'KeyF' && !e.repeat && typeof self.game.toggleSpecFreeCam === 'function') {
+          self.game.toggleSpecFreeCam();
           return true;
         }
       }
@@ -2889,7 +3113,7 @@ const Engine = {
     const FIXED_KEYS = new Set([
       'Mouse0', 'Mouse1', 'Mouse2',
       'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
-      'KeyV', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9',
+      'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9',
     ]);
     const OPTIONAL_BINDS = new Set();
     for (const g of BIND_GROUPS) {
@@ -3252,11 +3476,31 @@ const Engine = {
 };
 
 window.addEventListener('error', (e) => {
+  if (typeof SandstormLog !== 'undefined') {
+    SandstormLog.error('sandstorm', 'window.error: ' + (e && e.message ? e.message : String(e)), {
+      immediate: true,
+      meta: { file: e && e.filename, line: e && e.lineno, col: e && e.colno },
+    });
+  }
   const f = $('fatal');
   if (f) { f.classList.remove('hidden'); f.textContent = '运行错误：' + (e.message || e) + '\n' + (e.filename || '') + ':' + (e.lineno || ''); }
 });
+window.addEventListener('unhandledrejection', (e) => {
+  const reason = e && e.reason;
+  const msg = reason && typeof reason === 'object' && reason.message ? reason.message : String(reason || 'Unhandled promise rejection');
+  console.error('[Sandstorm] unhandledrejection:', reason);
+  if (typeof SandstormLog !== 'undefined') {
+    SandstormLog.error('sandstorm', 'unhandledrejection: ' + msg, {
+      immediate: true,
+      meta: { name: reason && reason.name, stack: reason && reason.stack ? String(reason.stack).slice(0, 220) : undefined },
+    });
+  }
+});
 Engine.boot().catch((e) => {
   console.error(e);
+  if (typeof SandstormLog !== 'undefined') {
+    SandstormLog.error('sandstorm', 'engine boot failed: ' + (e && e.message ? e.message : String(e)), { immediate: true });
+  }
   const f = $('fatal'); f.classList.remove('hidden');
   f.textContent = '启动失败：' + (e && e.message ? e.message : e) + '\n\n请确认浏览器支持 WebGL（推荐 Edge / Chrome 最新版）。';
 });

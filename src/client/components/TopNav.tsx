@@ -53,6 +53,10 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
   const accountMenuId = `account-nav-menu-${rawId}`;
   const popoverRef = useRef<HTMLUListElement>(null);
   const accountPopoverRef = useRef<HTMLDivElement>(null);
+  const navContainerRef = useRef<HTMLElement>(null);
+  const accountContainerRef = useRef<HTMLDivElement>(null);
+  const supportsNativePopover =
+    typeof HTMLElement !== 'undefined' && 'popover' in HTMLElement.prototype;
   const [menuOpen, setMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -103,6 +107,7 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       setMenuOpen(false);
       return;
     }
+    if (!supportsNativePopover) return;
     const el = popoverRef.current;
     if (!el) return;
     const onToggle = (event: Event) => {
@@ -123,7 +128,7 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       el.removeEventListener('beforetoggle', onToggle);
       el.removeEventListener('toggle', onToggle);
     };
-  }, [usePopoverNav]);
+  }, [supportsNativePopover, usePopoverNav]);
 
   useEffect(() => {
     if (!user?.id) {
@@ -153,6 +158,7 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       setAccountMenuOpen(false);
       return;
     }
+    if (!supportsNativePopover) return;
     const el = accountPopoverRef.current;
     if (!el) return;
     const onToggle = (event: Event) => {
@@ -173,7 +179,38 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       el.removeEventListener('beforetoggle', onToggle);
       el.removeEventListener('toggle', onToggle);
     };
-  }, [user]);
+  }, [supportsNativePopover, user]);
+
+  // Fallback light-dismiss & Escape handling for browsers without native Popover API (Safari < 17, Firefox < 125, legacy WebViews)
+  useEffect(() => {
+    if (supportsNativePopover || (!menuOpen && !accountMenuOpen)) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (menuOpen && navContainerRef.current && target && !navContainerRef.current.contains(target)) {
+        setMenuOpen(false);
+      }
+      if (
+        accountMenuOpen &&
+        accountContainerRef.current &&
+        target &&
+        !accountContainerRef.current.contains(target)
+      ) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuOpen(false);
+        setAccountMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [accountMenuOpen, menuOpen, supportsNativePopover]);
 
   const isCosmicFloating = isHome && overHero;
 
@@ -249,13 +286,19 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       style={
         isCosmicFloating
           ? {
-              height: 'var(--nav-height)',
+              minHeight: 'calc(var(--nav-height) + env(safe-area-inset-top, 0px))',
+              paddingTop: 'env(safe-area-inset-top, 0px)',
+              paddingLeft: 'env(safe-area-inset-left, 0px)',
+              paddingRight: 'env(safe-area-inset-right, 0px)',
               backgroundColor: 'transparent',
               backdropFilter: 'none',
               WebkitBackdropFilter: 'none',
             }
           : {
-              height: 'var(--nav-height)',
+              minHeight: 'calc(var(--nav-height) + env(safe-area-inset-top, 0px))',
+              paddingTop: 'env(safe-area-inset-top, 0px)',
+              paddingLeft: 'env(safe-area-inset-left, 0px)',
+              paddingRight: 'env(safe-area-inset-right, 0px)',
               backgroundColor: 'var(--color-nav-glass)',
               backdropFilter: 'blur(14px)',
               WebkitBackdropFilter: 'blur(14px)',
@@ -265,8 +308,8 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
       <div
         className={
           isCosmicFloating
-            ? 'flex h-full w-full items-center justify-between gap-1.5 px-2.5 min-[380px]:gap-3 min-[380px]:px-4 sm:px-7'
-            : 'mx-auto flex h-full max-w-[1280px] items-center justify-between gap-1.5 px-2.5 min-[380px]:gap-2 min-[380px]:px-3 sm:gap-3 sm:px-6'
+            ? 'flex h-[var(--nav-height)] w-full items-center justify-between gap-1.5 px-2.5 min-[380px]:gap-3 min-[380px]:px-4 sm:px-7'
+            : 'mx-auto flex h-[var(--nav-height)] max-w-[1280px] items-center justify-between gap-1.5 px-2.5 min-[380px]:gap-2 min-[380px]:px-3 sm:gap-3 sm:px-6'
         }
       >
         <a
@@ -290,11 +333,17 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
           }`}
         >
           {usePopoverNav ? (
-            <nav aria-label="主导航" className="relative flex shrink-0 items-center">
+            <nav ref={navContainerRef} aria-label="主导航" className="relative flex shrink-0 items-center">
               <button
                 type="button"
-                popoverTarget={menuId}
-                popoverTargetAction="toggle"
+                {...(supportsNativePopover
+                  ? { popoverTarget: menuId, popoverTargetAction: 'toggle' as const }
+                  : {
+                      onClick: () => {
+                        setAccountMenuOpen(false);
+                        setMenuOpen((prev) => !prev);
+                      },
+                    })}
                 aria-controls={menuId}
                 aria-expanded={menuOpen}
                 className={
@@ -319,7 +368,13 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
               <ul
                 id={menuId}
                 ref={popoverRef}
-                popover="auto"
+                {...(supportsNativePopover
+                  ? { popover: 'auto' as const }
+                  : {
+                      'data-fallback-popover': 'true',
+                      'data-open': menuOpen ? 'true' : undefined,
+                      hidden: !menuOpen,
+                    })}
                 className="home-nav-popover m-0 list-none rounded-[18px] border border-hairline-strong bg-surface/95 p-2 shadow-xl backdrop-blur-xl"
               >
                 {NAV_ITEMS.map((item) => {
@@ -436,11 +491,17 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
               <span>登录</span>
             </button>
           ) : (
-            <div className="relative flex items-center">
+            <div ref={accountContainerRef} className="relative flex items-center">
               <button
                 type="button"
-                popoverTarget={accountMenuId}
-                popoverTargetAction="toggle"
+                {...(supportsNativePopover
+                  ? { popoverTarget: accountMenuId, popoverTargetAction: 'toggle' as const }
+                  : {
+                      onClick: () => {
+                        setMenuOpen(false);
+                        setAccountMenuOpen((prev) => !prev);
+                      },
+                    })}
                 aria-controls={accountMenuId}
                 aria-expanded={accountMenuOpen}
                 aria-label={`账号菜单：${user.displayName}`}
@@ -465,7 +526,13 @@ export function TopNav({ onOpenSearch }: TopNavProps) {
               <div
                 id={accountMenuId}
                 ref={accountPopoverRef}
-                popover="auto"
+                {...(supportsNativePopover
+                  ? { popover: 'auto' as const }
+                  : {
+                      'data-fallback-popover': 'true',
+                      'data-open': accountMenuOpen ? 'true' : undefined,
+                      hidden: !accountMenuOpen,
+                    })}
                 className="account-nav-popover rounded-[18px] border border-hairline-strong bg-surface/95 p-2 shadow-xl backdrop-blur-xl"
               >
                 <div className="flex items-center gap-2.5 rounded-[12px] border border-hairline bg-paper px-3 py-2.5">

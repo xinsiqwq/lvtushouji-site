@@ -95,6 +95,13 @@ function playTones(tones: readonly ToneSpec[]): void {
   const ctx = getAudioContext();
   if (!ctx) return;
 
+  // Never queue oscillator nodes while suspended/interrupted (iOS Safari):
+  // queued nodes pile up at t=0 and blast simultaneously on the next user tap.
+  if (ctx.state !== 'running') {
+    void ctx.resume().catch(() => {});
+    return;
+  }
+
   const baseTime = ctx.currentTime + 0.004;
 
   for (const tone of tones) {

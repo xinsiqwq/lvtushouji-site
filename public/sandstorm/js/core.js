@@ -161,6 +161,7 @@ const DEFAULT_BINDS = {
   nadeMoly: '',
   nadeDecoy: '',
   scopeZoom: 'ShiftLeft',
+  voicePtt: 'KeyV',
 };
 
 const DEFAULT_SETTINGS = {
@@ -649,6 +650,7 @@ const Input = {
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
   },
   isInteractive() {
+    if (typeof HUD !== 'undefined' && HUD.isChatOpen) return false;
     return this.locked || (this.softActive && !this.isTyping());
   },
   isGameActive() {
@@ -708,6 +710,10 @@ const Input = {
         e.preventDefault();
         if (e.repeat) return;
         this._explicitEscT = performance.now();
+        if (typeof HUD !== 'undefined' && HUD.isChatOpen) {
+          if (typeof HUD.closeChat === 'function') HUD.closeChat(true);
+          return;
+        }
         if (typeof HUD !== 'undefined' && HUD.radioOpen) {
           HUD.closeRadio(false);
           return;
@@ -745,6 +751,7 @@ const Input = {
         const mx = e.movementX || 0, my = e.movementY || 0;
         // Chromium 偶发的指针锁定尖峰过滤
         if (Math.abs(mx) > 1600 || Math.abs(my) > 1600) return;
+        if (typeof HUD !== 'undefined' && HUD.isChatOpen) return;
         if (typeof HUD !== 'undefined' && HUD.radioOpen) {
           HUD.radioMove(mx, my);
           return;
@@ -790,9 +797,27 @@ const Input = {
       }
     });
 
+    const isEditableOutsideLock = (t) => !this.locked && !!(
+      t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable || (t.closest && t.closest('#fatal')))
+    );
     const isSideBackForwardBlocked = (e) =>
       (e.button === 3 || e.button === 4) &&
       (this.locked || this.softActive || !!this.keyCapture || this.isGameActive());
+    const isRightGestureBlocked = (e) => {
+      const isRight = e.button === 2 || ((e.buttons & 2) !== 0);
+      if (!isRight) return false;
+      if (isEditableOutsideLock(e.target)) return false;
+      return this.locked || this.softActive || this.isGameActive();
+    };
+
+    const blockMatchPointerGesture = (e) => {
+      if (isSideBackForwardBlocked(e) || isRightGestureBlocked(e)) {
+        e.preventDefault();
+      }
+    };
+    document.addEventListener('pointerdown', blockMatchPointerGesture, true);
+    document.addEventListener('pointermove', blockMatchPointerGesture, true);
+    document.addEventListener('pointerup', blockMatchPointerGesture, true);
 
     document.addEventListener('mousedown', (e) => {
       if (this.keyCapture) {
@@ -805,8 +830,8 @@ const Input = {
       if (isSideBackForwardBlocked(e)) {
         e.preventDefault();
       }
-      // 对局中画布上的右键按下始终拦截默认行为，降低 Edge 右键鼠标手势误触“后退/关页”风险
-      if (e.button === 2 && this.isGameActive() && e.target === this.canvas) {
+      // 对局中非输入区域的右键按下始终拦截默认行为，降低 Edge 右键鼠标手势误触“后退/关页”风险
+      if ((e.button === 2 && this.isGameActive() && !isEditableOutsideLock(e.target)) || isRightGestureBlocked(e)) {
         e.preventDefault();
       }
       if (this.locked) {
@@ -840,7 +865,7 @@ const Input = {
     });
 
     document.addEventListener('mouseup', (e) => {
-      if (isSideBackForwardBlocked(e)) {
+      if (isSideBackForwardBlocked(e) || isRightGestureBlocked(e)) {
         e.preventDefault();
       }
       if (this.softActive && !this.locked && e.button === 0 && this.dragBtn === 0) {
@@ -868,6 +893,17 @@ const Input = {
       if (isSideBackForwardBlocked(e)) {
         e.preventDefault();
         e.stopPropagation();
+        return;
+      }
+      if (isRightGestureBlocked(e)) {
+        e.preventDefault();
+      }
+    }, true);
+
+    document.addEventListener('dragstart', (e) => {
+      if (isEditableOutsideLock(e.target)) return;
+      if (this.locked || this.softActive || this.isGameActive() || e.target === this.canvas) {
+        e.preventDefault();
       }
     }, true);
 
@@ -897,15 +933,14 @@ const Input = {
       }
     }, { passive: false });
 
-    // 仅在游戏画布、指针锁定态或战内购买/轮盘面板拦截右键菜单，允许大厅输入框与报错框正常右键粘贴/复制
+    // 对局中、游戏画布、指针锁定态或战内购买/轮盘面板在捕获阶段拦截右键菜单，允许大厅输入框与报错框正常右键粘贴/复制
     document.addEventListener('contextmenu', (e) => {
       const t = e.target;
-      const inEditable = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable || (t.closest && t.closest('#fatal')));
-      if (inEditable && !this.locked) return;
-      if (this.locked || t === this.canvas || (t && t.closest && t.closest('#buymenu, #radioWheel'))) {
+      if (isEditableOutsideLock(t)) return;
+      if (this.locked || this.softActive || this.isGameActive() || t === this.canvas || (t && t.closest && t.closest('#buymenu, #radioWheel'))) {
         e.preventDefault();
       }
-    });
+    }, true);
 
     document.addEventListener('pointerlockchange', () => {
       const was = this.locked;
@@ -933,7 +968,7 @@ const Input = {
             this._fsRelockScheduled = true;
             requestAnimationFrame(() => {
               this._fsRelockScheduled = false;
-              if (!this.locked && this.isGameActive() && typeof Engine !== 'undefined' && !Engine.paused && !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen))) {
+              if (!this.locked && this.isGameActive() && typeof Engine !== 'undefined' && !Engine.paused && !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen))) {
                 this.lock({ skipFullscreen: true, silentRelock: true });
               }
             });
@@ -1072,17 +1107,26 @@ const Input = {
     const c = this.canvas;
     const silentRelock = !!(opts && opts.silentRelock);
     const skipFullscreen = !!(opts && opts.skipFullscreen);
+    const wasFsTransitioning = this.isFsTransitioning();
     const handleLockErr = (err) => {
-      if (silentRelock || (this.isFsTransitioning() && err && err.name === 'SecurityError')) {
+      if (silentRelock) {
         if (this.onFsTransitionUnlock) this.onFsTransitionUnlock(err);
         return;
       }
-      // Chromium 退出指针锁定后有 ~1.25s 冷却期会抛 SecurityError；桌面端若仅因用户手势过期抛 NotAllowedError，
-      // 同样交由 onLockCooldown 提示点击画面重新锁定，避免静默落入拖拽兜底模式
+      const errName = err && err.name;
+      if (wasFsTransitioning && (errName === 'SecurityError' || errName === 'NotAllowedError')) {
+        if (this.onFsTransitionUnlock) this.onFsTransitionUnlock(err);
+        return;
+      }
+      // 沙箱 iframe 缺少 allow-pointer-lock 或策略拦截抛 SecurityError（冷却窗口外）时直接降级到软视角（onLockFail），
+      // 打破「点击回战 -> SecurityError -> 点击回战」死循环；
+      // 桌面端刚退出锁定 1.45s 内的冷却 SecurityError 或手势过期 NotAllowedError 交由 onLockCooldown 提示重试，
+      // 防止 Edge 桌面端被误降级到未锁指针态后右键开镜触发浏览器鼠标手势
       const isFinePointer = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
         ? window.matchMedia('(pointer: fine)').matches
         : true;
-      if (err && (err.name === 'SecurityError' || (err.name === 'NotAllowedError' && isFinePointer && c && typeof c.requestPointerLock === 'function'))) {
+      const inUnlockCooldown = (performance.now() - this._lastUnlockT) < 1450;
+      if ((errName === 'NotAllowedError' || (errName === 'SecurityError' && inUnlockCooldown)) && isFinePointer && c && typeof c.requestPointerLock === 'function') {
         if (this.onLockCooldown) this.onLockCooldown(err);
         return;
       }
@@ -1168,3 +1212,231 @@ const Input = {
   takeMouse() { const r = [this.dx, this.dy]; this.dx = 0; this.dy = 0; return r; },
   endTick() { this.pressed.clear(); this.mPressed.fill(false); this.mReleased.fill(false); this.wheel = 0; },
 };
+
+// ============================================================
+// Sandstorm 轻量节流系统日志上报器（异步批上报至 /api/logs/ingest）
+// ============================================================
+const SandstormLog = (() => {
+  const INGEST_URL = '/api/logs/ingest';
+  const MAX_EVENTS_PER_MIN = 25;
+  const MAX_BATCH_ITEMS = 15;
+  const MAX_BATCH_BYTES = 12 * 1024;
+  const FLUSH_DELAY_MS = 2500;
+  const DEDUPE_MS = 1500;
+  const SENSITIVE_KEY_RE = /(token|password|passwd|secret|cookie|authorization|csrf|session|turnToken|archiveToken|reconnectToken)/i;
+  const URL_SECRET_RE = /([?&](?:token|csrf|reconnectToken|archiveToken|turnToken|password|secret)=)[^&#\s]*/gi;
+  const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+  const queue = [];
+  const localRing = [];
+  let flushTimer = null;
+  let winStart = 0;
+  let winCount = 0;
+  let lastSig = '';
+  let lastSigAt = 0;
+  let hooksBound = false;
+
+  function byteLen(str) {
+    if (encoder) return encoder.encode(str).byteLength;
+    return str.length * 2;
+  }
+
+  function scrubText(val, maxLen) {
+    return String(val == null ? '' : val).replace(URL_SECRET_RE, '$1[REDACTED]').slice(0, maxLen || 240);
+  }
+
+  function sanitizeMeta(raw, depth, seen) {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const d = depth || 0;
+    if (d > 2) return undefined;
+    const vis = seen || new WeakSet();
+    if (vis.has(raw)) return undefined;
+    vis.add(raw);
+    const out = {};
+    let count = 0;
+    for (const k of Object.keys(raw)) {
+      if (count >= 16) break;
+      const key = String(k).slice(0, 48);
+      if (SENSITIVE_KEY_RE.test(key)) {
+        out[key] = '[REDACTED]';
+        count++;
+        continue;
+      }
+      const v = raw[k];
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      if (v === null || typeof v === 'boolean') {
+        out[key] = v;
+        count++;
+      } else if (typeof v === 'number') {
+        if (Number.isFinite(v)) { out[key] = v; count++; }
+      } else if (typeof v === 'string') {
+        out[key] = scrubText(v, 220);
+        count++;
+      } else if (Array.isArray(v)) {
+        out[key] = v.slice(0, 8).map((x) => (typeof x === 'string' ? scrubText(x, 80) : (typeof x === 'number' && Number.isFinite(x) ? x : String(x).slice(0, 40))));
+        count++;
+      } else if (typeof v === 'object') {
+        const nested = sanitizeMeta(v, d + 1, vis);
+        if (nested && Object.keys(nested).length) {
+          out[key] = nested;
+          count++;
+        }
+      }
+    }
+    return count > 0 ? out : undefined;
+  }
+
+  function canUpload() {
+    if (typeof window === 'undefined' || typeof fetch !== 'function') return false;
+    const proto = typeof location !== 'undefined' && location.protocol ? location.protocol : '';
+    if (proto !== 'http:' && proto !== 'https:') return false;
+    return true;
+  }
+
+  function allowRate() {
+    const now = Date.now();
+    if (now - winStart >= 60_000) {
+      winStart = now;
+      winCount = 0;
+    }
+    if (winCount >= MAX_EVENTS_PER_MIN) return false;
+    winCount++;
+    return true;
+  }
+
+  function takeBatchJson() {
+    if (!queue.length) return '';
+    const items = [];
+    let bytes = 12;
+    while (queue.length && items.length < MAX_BATCH_ITEMS) {
+      const next = queue[0];
+      let str = '';
+      try { str = JSON.stringify(next); } catch (_) { queue.shift(); continue; }
+      let len = byteLen(str) + (items.length ? 1 : 0);
+      if (len > MAX_BATCH_BYTES - 12) {
+        const compact = { at: next.at, level: next.level, category: next.category, message: next.message.slice(0, 180), path: next.path, host: next.host };
+        try { str = JSON.stringify(compact); } catch (_) { queue.shift(); continue; }
+        len = byteLen(str) + (items.length ? 1 : 0);
+        if (len > MAX_BATCH_BYTES - 12) { queue.shift(); continue; }
+      }
+      if (items.length && bytes + len > MAX_BATCH_BYTES) break;
+      queue.shift();
+      items.push(str);
+      bytes += len;
+    }
+    return items.length ? `{"items":[${items.join(',')}]}` : '';
+  }
+
+  function scheduleFlush(immediate) {
+    if (!queue.length || !canUpload()) return;
+    if (flushTimer !== null) {
+      if (!immediate) return;
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flush(false);
+    }, immediate ? 0 : FLUSH_DELAY_MS);
+  }
+
+  function flush(useBeacon) {
+    if (!queue.length || !canUpload()) return;
+    const body = takeBatchJson();
+    if (!body) return;
+    if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      try {
+        const ok = navigator.sendBeacon(INGEST_URL, new Blob([body], { type: 'application/json' }));
+        if (ok) {
+          if (queue.length) scheduleFlush(false);
+          return;
+        }
+      } catch (_) { /* fallback to keepalive fetch */ }
+    }
+    try {
+      const p = fetch(INGEST_URL, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: true,
+      });
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) { /* ignore upload errors */ }
+    if (queue.length) scheduleFlush(false);
+  }
+
+  function bindLifecycle() {
+    if (hooksBound || typeof window === 'undefined') return;
+    hooksBound = true;
+    try {
+      window.addEventListener('pagehide', () => flush(true));
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) flush(true);
+        });
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function log(level, category, message, opts) {
+    const lvl = (level === 'error' || level === 'warn' || level === 'debug') ? level : 'info';
+    const cat = (category === 'arena' || category === 'sandstorm') ? category : 'sandstorm';
+    const msg = scrubText(message, 280).trim();
+    if (!msg) return;
+    const now = Date.now();
+    const sig = `${lvl}|${cat}|${msg}`;
+    if (sig === lastSig && now - lastSigAt < DEDUPE_MS) return;
+    lastSig = sig;
+    lastSigAt = now;
+
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const pathStr = typeof o.path === 'string'
+      ? scrubText(o.path, 200)
+      : (typeof location !== 'undefined' ? scrubText((location.pathname || '') + (location.search || ''), 200) : '/sandstorm/');
+    const hostStr = typeof o.host === 'string'
+      ? o.host.slice(0, 120)
+      : (typeof location !== 'undefined' && location.host ? String(location.host).slice(0, 120) : '');
+
+    const entry = {
+      at: now,
+      level: lvl,
+      category: cat,
+      message: msg,
+      path: pathStr,
+      host: hostStr,
+    };
+    if (typeof o.method === 'string' && o.method) entry.method = o.method.slice(0, 16);
+    if (typeof o.status === 'number' && Number.isFinite(o.status)) entry.status = Math.trunc(o.status);
+    if (typeof o.durationMs === 'number' && Number.isFinite(o.durationMs)) entry.durationMs = Math.max(0, Math.round(o.durationMs));
+    const safeMeta = sanitizeMeta(o.meta, 0);
+    if (safeMeta) entry.meta = safeMeta;
+
+    localRing.push(entry);
+    if (localRing.length > 120) localRing.shift();
+    if (!allowRate()) return;
+    bindLifecycle();
+    queue.push(entry);
+    if (queue.length > 60) queue.shift();
+    scheduleFlush(!!o.immediate || lvl === 'error');
+  }
+
+  return {
+    log,
+    info(category, message, opts) { log('info', category, message, opts); },
+    warn(category, message, opts) { log('warn', category, message, opts); },
+    error(category, message, opts) { log('error', category, message, opts); },
+    flush,
+    sanitizeMeta,
+    recent() { return localRing.slice(); },
+    _resetForTest() {
+      queue.length = 0;
+      localRing.length = 0;
+      winStart = 0;
+      winCount = 0;
+      lastSig = '';
+      lastSigAt = 0;
+      if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+    },
+  };
+})();

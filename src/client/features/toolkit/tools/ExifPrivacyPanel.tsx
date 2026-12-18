@@ -10,6 +10,8 @@ import {
   ShieldCheck,
   Upload,
 } from 'lucide-react';
+import { clampCanvasDimensions, decodeImageWithFallback } from '../../../components/canvas-compat';
+import { logClientEvent } from '../../../lib/logger';
 import { useRouter } from '../../../lib/router';
 import {
   isJpegBytes,
@@ -246,27 +248,40 @@ export function ExifPrivacyPanel() {
   const handleCanvasStripDownload = async () => {
     if (!photo || !audit) return;
     setError('');
+    const canvas = document.createElement('canvas');
     try {
-      // Decode the original file once with EXIF rotation/mirroring applied.
-      const canvas = document.createElement('canvas');
-      const bitmap = await createImageBitmap(photo, { imageOrientation: 'from-image' });
+      // Decode with EXIF orientation fallback and clamp pixel area for iOS Safari's 16.7MP 2D Canvas ceiling.
+      const decoded = await decodeImageWithFallback(photo);
+      const dims = clampCanvasDimensions(decoded.width, decoded.height);
       try {
-        canvas.width = bitmap.width;
-        canvas.height = bitmap.height;
+        canvas.width = dims.width;
+        canvas.height = dims.height;
         const ctx = canvas.getContext('2d');
         if (!ctx) throw new Error('浏览器不支持 Canvas 导出');
-        ctx.drawImage(bitmap, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(decoded.source, 0, 0, dims.width, dims.height);
       } finally {
-        bitmap.close();
+        decoded.close();
       }
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, 'image/png'),
       );
-      if (!blob) throw new Error('无损 PNG 导出失败');
+      if (!blob) throw new Error('无损 PNG 导出失败，图片像素可能超出浏览器显存上限');
       const baseName = audit.fileName.replace(/\.[^.]+$/, '') || 'photo';
       downloadBlob(blob, `${baseName}-clean.png`);
+      if (dims.downscaled) {
+        logClientEvent('info', 'toolkit', 'EXIF 重绘导出按设备画布上限安全缩放', {
+          meta: { outW: dims.width, outH: dims.height },
+        });
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '重绘剥离失败');
+      const msg = err instanceof Error ? err.message : '重绘剥离失败';
+      setError(msg);
+      logClientEvent('warn', 'toolkit', `EXIF 重绘剥离失败：${msg.slice(0, 160)}`);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
   };
 

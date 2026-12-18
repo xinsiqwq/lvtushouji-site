@@ -273,6 +273,7 @@ const COLUMN_MIGRATIONS: ReadonlyArray<{
 ];
 
 let schemaReady = false;
+let schemaInitPromise: Promise<void> | null = null;
 
 export function extractJourneyMediaIds(journey: Pick<Journey, 'coverId' | 'stops'>): string[] {
   const ids = new Set<string>();
@@ -405,32 +406,46 @@ export async function applySchema(db: D1Database): Promise<void> {
 
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) return;
-  try {
-    const versionRow = await db
-      .prepare("SELECT data FROM admin_settings WHERE key = '__schema_version__'")
-      .first<{ data: string }>();
-    if (versionRow?.data === CURRENT_SCHEMA_VERSION) {
-      schemaReady = true;
-      return;
-    }
-  } catch {
-    /* Table may not exist yet on fresh D1 */
+  if (schemaInitPromise) {
+    return schemaInitPromise;
   }
-  try {
-    const migrated = await db
-      .prepare('SELECT 1 AS applied FROM d1_migrations WHERE name = ? LIMIT 1')
-      .bind(LATEST_MIGRATION_NAME)
-      .first<{ applied: number }>();
-    if (migrated?.applied === 1) {
-      schemaReady = true;
-      return;
+  const initPromise = (async () => {
+    try {
+      const versionRow = await db
+        .prepare("SELECT data FROM admin_settings WHERE key = '__schema_version__'")
+        .first<{ data: string }>();
+      if (versionRow?.data === CURRENT_SCHEMA_VERSION) {
+        schemaReady = true;
+        return;
+      }
+    } catch {
+      /* Table may not exist yet on fresh D1 */
     }
-  } catch {
-    /* d1_migrations does not exist in unit tests or unmigrated local D1 */
+    try {
+      const migrated = await db
+        .prepare('SELECT 1 AS applied FROM d1_migrations WHERE name = ? LIMIT 1')
+        .bind(LATEST_MIGRATION_NAME)
+        .first<{ applied: number }>();
+      if (migrated?.applied === 1) {
+        schemaReady = true;
+        return;
+      }
+    } catch {
+      /* d1_migrations does not exist in unit tests or unmigrated local D1 */
+    }
+    await applySchema(db);
+  })();
+  schemaInitPromise = initPromise;
+  try {
+    await initPromise;
+  } finally {
+    if (schemaInitPromise === initPromise) {
+      schemaInitPromise = null;
+    }
   }
-  await applySchema(db);
 }
 
 export function resetSchemaReadyForTests(): void {
   schemaReady = false;
+  schemaInitPromise = null;
 }

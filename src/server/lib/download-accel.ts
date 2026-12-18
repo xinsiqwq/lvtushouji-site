@@ -5,6 +5,44 @@ const ACCEL_SETTINGS_KEY = 'download_accel_config';
 const ACCEL_CACHE_TTL_MS = 30_000;
 const MAX_ACCEL_ORIGINS = 3;
 
+export const TRUSTED_MIRROR_ORIGINS: readonly string[] = ['https://cn.lvtushouji.dpdns.org'];
+export const TRUSTED_MIRROR_ORIGIN_SET = new Set<string>(TRUSTED_MIRROR_ORIGINS);
+export const TRUSTED_MIRROR_HOSTS = new Set<string>(
+  TRUSTED_MIRROR_ORIGINS.map((o) => new URL(o).hostname.toLowerCase()),
+);
+
+/**
+ * Returns the canonical trusted full-site mirror origin (e.g. `https://cn.lvtushouji.dpdns.org`)
+ * if the incoming request targets or originates from a trusted mirror domain.
+ */
+export function resolveTrustedMirrorOrigin(request: Request): string | null {
+  try {
+    const reqUrl = new URL(request.url);
+    if (TRUSTED_MIRROR_HOSTS.has(reqUrl.hostname.toLowerCase())) {
+      return `https://${reqUrl.hostname.toLowerCase()}`;
+    }
+  } catch {
+    /* ignore malformed request url */
+  }
+  const xfh = (request.headers.get('x-forwarded-host') || '').split(',')[0]?.trim().toLowerCase() || '';
+  const xfhHost = xfh.replace(/:\d+$/, '');
+  if (xfhHost && TRUSTED_MIRROR_HOSTS.has(xfhHost)) {
+    return `https://${xfhHost}`;
+  }
+  const originHeader = request.headers.get('origin') || '';
+  if (originHeader) {
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.protocol === 'https:' && TRUSTED_MIRROR_ORIGIN_SET.has(parsed.origin.toLowerCase())) {
+        return parsed.origin.toLowerCase();
+      }
+    } catch {
+      /* ignore invalid origin */
+    }
+  }
+  return null;
+}
+
 let cachedConfig: { value: DownloadAccelConfig; expiresAt: number } | null = null;
 
 export function clearDownloadAccelCacheForTests(): void {
@@ -84,12 +122,14 @@ export async function getDownloadAccelConfig(
     updatedAt: null,
   };
 
+  let dbReadSucceeded = !db;
   if (db) {
     try {
       const row = await db
         .prepare('SELECT data FROM admin_settings WHERE key = ?')
         .bind(ACCEL_SETTINGS_KEY)
         .first<{ data?: string }>();
+      dbReadSucceeded = true;
       if (row?.data) {
         const parsed = JSON.parse(row.data) as Partial<DownloadAccelConfig>;
         const origins = Array.isArray(parsed.origins)
@@ -105,11 +145,14 @@ export async function getDownloadAccelConfig(
         };
       }
     } catch {
-      /* Table might not be initialized yet on first cold asset request */
+      /* Table might not be initialized yet on first cold asset request — do NOT cache fallback */
+      dbReadSucceeded = false;
     }
   }
 
-  cachedConfig = { value: config, expiresAt: now + ACCEL_CACHE_TTL_MS };
+  if (dbReadSucceeded) {
+    cachedConfig = { value: config, expiresAt: now + ACCEL_CACHE_TTL_MS };
+  }
   return config;
 }
 
@@ -222,7 +265,7 @@ export function isTrustedDownloadCorsOrigin(
     }
   }
 
-  if (normalizedOrigin === 'https://cn.lvtushouji.dpdns.org') {
+  if (TRUSTED_MIRROR_ORIGIN_SET.has(normalizedOrigin)) {
     return parsed.origin;
   }
 

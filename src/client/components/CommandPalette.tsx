@@ -258,6 +258,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
 
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [vvHeight, setVvHeight] = useState<number | null>(null);
   const [library, setLibrary] = useState<Library | null>(() =>
     getCachedSnapshot<Library>('/api/library'),
   );
@@ -301,6 +302,26 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     } else if (!open && dialog.open) {
       dialog.close();
     }
+  }, [open]);
+
+  // Track visualViewport height while open so mobile soft keyboards never bury results
+  useEffect(() => {
+    if (!open || typeof window === 'undefined' || !window.visualViewport) {
+      setVvHeight(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    const sync = () => {
+      const next = Math.round(vv.height);
+      setVvHeight(next > 0 ? next : null);
+    };
+    sync();
+    vv.addEventListener('resize', sync);
+    vv.addEventListener('scroll', sync);
+    return () => {
+      vv.removeEventListener('resize', sync);
+      vv.removeEventListener('scroll', sync);
+    };
   }, [open]);
 
   // Native close event + Safari fallback for closedby="any" light dismiss
@@ -446,14 +467,25 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     [navigate],
   );
 
+  const keyboardCompact =
+    vvHeight !== null && typeof window !== 'undefined' && vvHeight < window.innerHeight * 0.78;
+  const maxPanelHeight =
+    vvHeight !== null ? `${Math.max(220, Math.floor(vvHeight - (keyboardCompact ? 24 : 96)))}px` : '76dvh';
+
   return (
     <dialog
       ref={dialogRef}
       {...({ closedby: 'any' } as Record<string, string>)}
       aria-label="全局星系检索面板"
-      className="m-auto mt-[min(12vh,96px)] w-[min(92vw,600px)] max-h-[76vh] overflow-hidden rounded-[22px] border border-hairline-strong bg-surface p-0 text-ink shadow-2xl backdrop:bg-black/55 backdrop:backdrop-blur-xs"
+      style={{
+        maxHeight: maxPanelHeight,
+        marginTop: keyboardCompact
+          ? 'calc(12px + env(safe-area-inset-top, 0px))'
+          : 'min(12dvh, 96px)',
+      }}
+      className="m-auto w-[min(92vw,600px)] max-h-[76dvh] overflow-hidden rounded-[22px] border border-hairline-strong bg-surface p-0 text-ink shadow-2xl backdrop:bg-black/55 backdrop:backdrop-blur-xs"
     >
-      <div className="flex max-h-[76vh] flex-col">
+      <div className="flex flex-col" style={{ maxHeight: maxPanelHeight }}>
         {/* Search Input Header */}
         <div className="flex items-center gap-2.5 border-b border-hairline px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-ink-muted" aria-hidden="true" />

@@ -51,6 +51,7 @@ import type {
   WeeklyRunSubmitResponse,
   WeeklyScoreRow,
 } from '../../shared/v70-contracts';
+import { writeAppLog } from '../lib/app-logger';
 import { unlockUserAchievement } from '../lib/authz';
 import {
   CloudSecurityError,
@@ -1093,6 +1094,96 @@ function buildPersistSandstormProfileStatement(
     );
 }
 
+const PROFILE_CAS_MAX_RETRIES = 4;
+const MIN_PARKOUR_CLEAR_MS = 8_000;
+const WEEKLY_MAX_IDLE_OVERHEAD_MS = 120_000;
+
+function nextMonotonicIso(prevIso: string | undefined): string {
+  const nowMs = Date.now();
+  const prevMs = prevIso ? Date.parse(prevIso) : NaN;
+  if (Number.isFinite(prevMs) && prevMs >= nowMs) {
+    return new Date(prevMs + 1).toISOString();
+  }
+  return new Date(nowMs).toISOString();
+}
+
+function buildCasUpdateSandstormProfileStatement(
+  db: D1Database,
+  profile: SandstormProfile,
+  expectedUpdatedAt: string,
+  syncMeta?: CareerSyncMeta,
+  requireParticipantMatchId?: string,
+): D1PreparedStatement {
+  const careerPayload: Record<string, unknown> = { ...profile.careerTotal };
+  if (syncMeta) {
+    if (syncMeta.lastSyncedDeltaAt) careerPayload._lastSyncedDeltaAt = syncMeta.lastSyncedDeltaAt;
+    if (syncMeta.syncBudgetDay) careerPayload._syncBudgetDay = syncMeta.syncBudgetDay;
+    if (syncMeta.syncDayMatches > 0) careerPayload._syncDayMatches = syncMeta.syncDayMatches;
+    if (syncMeta.syncDayKills > 0) careerPayload._syncDayKills = syncMeta.syncDayKills;
+    if (syncMeta.syncDayXp > 0) careerPayload._syncDayXp = syncMeta.syncDayXp;
+  }
+  const careerTotalJson = JSON.stringify(careerPayload);
+  const unlockedItemsJson = JSON.stringify(normalizeUnlockedItems(profile.unlockedItems));
+  const parkourBestMs = Math.max(0, Math.round(Number(profile.parkourBestMs) || 0));
+
+  const participantGuard = requireParticipantMatchId
+    ? ' AND EXISTS (SELECT 1 FROM arena_match_participants WHERE match_id = ? AND user_id = ?)'
+    : '';
+  const sql = `UPDATE sandstorm_profiles SET
+       settings_json = ?,
+       career_total_json = ?,
+       career_online_json = ?,
+       online_matches = ?,
+       online_wins = ?,
+       online_kills = ?,
+       online_deaths = ?,
+       online_headshots = ?,
+       online_mvps = ?,
+       online_rating = ?,
+       total_matches = ?,
+       total_wins = ?,
+       total_kills = ?,
+       total_deaths = ?,
+       total_headshots = ?,
+       total_mvps = ?,
+       total_xp = ?,
+       medals_json = ?,
+       unlocked_items_json = ?,
+       parkour_best_ms = ?,
+       updated_at = ?
+     WHERE user_id = ? AND updated_at = ?${participantGuard}`;
+
+  const binds: unknown[] = [
+    JSON.stringify(profile.settings),
+    careerTotalJson,
+    JSON.stringify(profile.careerOnline),
+    profile.onlineMatches,
+    profile.onlineWins,
+    profile.onlineKills,
+    profile.onlineDeaths,
+    profile.onlineHeadshots,
+    profile.onlineMvps,
+    profile.onlineRating,
+    profile.totalMatches,
+    profile.totalWins,
+    profile.totalKills,
+    profile.totalDeaths,
+    profile.totalHeadshots,
+    profile.totalMvps,
+    profile.totalXp,
+    JSON.stringify(profile.medals),
+    unlockedItemsJson,
+    parkourBestMs,
+    profile.updatedAt,
+    profile.userId,
+    expectedUpdatedAt,
+  ];
+  if (requireParticipantMatchId) {
+    binds.push(requireParticipantMatchId, profile.userId);
+  }
+  return db.prepare(sql).bind(...binds);
+}
+
 async function persistSandstormProfile(
   db: D1Database,
   profile: SandstormProfile,
@@ -1177,152 +1268,181 @@ export async function recordSandstormMatchResults(
       mvpClaimed = true;
     }
 
-    const row = await ensureSandstormProfileRow(db, uid);
-    const syncMeta = extractCareerSyncMeta(row.career_total_json);
-    const current = mapSandstormProfileRow(row, { isAdmin });
-    const nowIso = new Date().toISOString();
-    const weaponKills = extractPlayerWeaponKills(player);
+    let settledForUser = false;
+    let finalUpdatedProfile: SandstormProfile | null = null;
+    let finalNewlyEarned: string[] = [];
 
-    const matchDelta: SandstormCareerStats = {
-      matches: 1,
-      wins: won ? 1 : 0,
-      kills: player.kills,
-      deaths: player.deaths,
-      assists: player.assists,
-      headshots: player.headshots,
-      damage: player.damage,
-      mvps: isMvp ? 1 : 0,
-      weapons: weaponKills,
-      maps: {
-        [record.mapId]: {
-          played: 1,
-          wins: won ? 1 : 0,
-        },
-      },
-      updatedAt: nowIso,
-    };
+    for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
+      const row = await ensureSandstormProfileRow(db, uid);
+      const expectedUpdatedAt = row.updated_at;
+      const syncMeta = extractCareerSyncMeta(row.career_total_json);
+      const current = mapSandstormProfileRow(row, { isAdmin });
+      const nowIso = nextMonotonicIso(expectedUpdatedAt);
+      const weaponKills = extractPlayerWeaponKills(player);
 
-    const nextCareerTotal = mergeCareerStats(current.careerTotal, matchDelta);
-    nextCareerTotal.updatedAt = nowIso;
-
-    let nextCareerOnline = current.careerOnline;
-    let nextOnlineRating = current.onlineRating;
-    if (record.source === 'online' && isRankedStandard) {
-      nextCareerOnline = mergeCareerStats(current.careerOnline, matchDelta);
-      nextCareerOnline.updatedAt = nowIso;
-      const ratingDelta = computeOnlineRatingDelta(won, isDraw, {
+      const matchDelta: SandstormCareerStats = {
+        matches: 1,
+        wins: won ? 1 : 0,
         kills: player.kills,
         deaths: player.deaths,
-        headshots: player.headshots,
-        isMvp,
-      });
-      nextOnlineRating = Math.max(100, Math.min(9999, current.onlineRating + ratingDelta));
-    }
-
-    const xpGain = computeMatchXp(
-      record.source,
-      won,
-      {
-        kills: player.kills,
         assists: player.assists,
         headshots: player.headshots,
-        deaths: player.deaths,
         damage: player.damage,
-      },
-      isMvp,
-    );
-    const nextTotalXp = Math.max(0, current.totalXp + xpGain);
-    const rangeBest = normalizeRangeBest(current.settings.rangeBest);
-    const prevMedals = new Set(current.medals);
-    const nextMedals = evaluateSandstormMedals(
-      nextCareerTotal,
-      nextCareerOnline,
-      rangeBest,
-      current.medals,
-    );
-    const newlyEarned = nextMedals.filter((m) => !prevMedals.has(m));
-    const effectiveUnlocked = computeEffectiveUnlockedItems({
-      isAdmin,
-      unlockedItems: current.unlockedItems,
-      totalXp: nextTotalXp,
-      totalKills: nextCareerTotal.kills,
-      parkourBestMs: current.parkourBestMs ?? 0,
-      weaponKills: authoritativeWeaponKillsForUnlock(nextCareerTotal.weapons),
-    });
+        mvps: isMvp ? 1 : 0,
+        weapons: weaponKills,
+        maps: {
+          [record.mapId]: {
+            played: 1,
+            wins: won ? 1 : 0,
+          },
+        },
+        updatedAt: nowIso,
+      };
 
-    const updatedProfile: SandstormProfile = {
-      userId: uid,
-      settings: current.settings,
-      careerTotal: nextCareerTotal,
-      careerOnline: nextCareerOnline,
-      onlineMatches: nextCareerOnline.matches,
-      onlineWins: nextCareerOnline.wins,
-      onlineKills: nextCareerOnline.kills,
-      onlineDeaths: nextCareerOnline.deaths,
-      onlineHeadshots: nextCareerOnline.headshots,
-      onlineMvps: nextCareerOnline.mvps,
-      onlineRating: nextOnlineRating,
-      totalMatches: nextCareerTotal.matches,
-      totalWins: nextCareerTotal.wins,
-      totalKills: nextCareerTotal.kills,
-      totalDeaths: nextCareerTotal.deaths,
-      totalHeadshots: nextCareerTotal.headshots,
-      totalMvps: nextCareerTotal.mvps,
-      totalXp: nextTotalXp,
-      rank: computeSandstormRank(nextTotalXp),
-      medals: nextMedals,
-      unlockedItems: current.unlockedItems,
-      effectiveUnlocked,
-      parkourBestMs: current.parkourBestMs ?? 0,
-      isAdmin,
-      updatedAt: nowIso,
-    };
+      const nextCareerTotal = mergeCareerStats(current.careerTotal, matchDelta);
+      nextCareerTotal.updatedAt = nowIso;
 
-    const insertParticipantStmt = db
-      .prepare(
-        `INSERT INTO arena_match_participants
-           (match_id, user_id, source, won, kills, deaths, headshots, is_mvp, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        record.id,
-        uid,
-        record.source,
-        won ? 1 : 0,
-        player.kills,
-        player.deaths,
-        player.headshots,
-        isMvp ? 1 : 0,
-        record.createdAt,
-      );
-    const persistProfileStmt = buildPersistSandstormProfileStatement(db, updatedProfile, syncMeta);
-
-    let participantInserted = false;
-    try {
-      const [insertRes] = await db.batch([insertParticipantStmt, persistProfileStmt]);
-      participantInserted = Number(insertRes?.meta.changes ?? 0) > 0;
-    } catch (err) {
-      const errMsg = String(err).toLowerCase();
-      if (
-        errMsg.includes('unique constraint') ||
-        errMsg.includes('primary key') ||
-        errMsg.includes('sqlite_constraint')
-      ) {
-        if (callerUserId && uid === callerUserId) {
-          const latestRow = await ensureSandstormProfileRow(db, uid);
-          callerProfile = mapSandstormProfileRow(latestRow, { isAdmin });
-          callerNewMedals = [];
-        }
-        continue;
+      let nextCareerOnline = current.careerOnline;
+      let nextOnlineRating = current.onlineRating;
+      if (record.source === 'online' && isRankedStandard) {
+        nextCareerOnline = mergeCareerStats(current.careerOnline, matchDelta);
+        nextCareerOnline.updatedAt = nowIso;
+        const ratingDelta = computeOnlineRatingDelta(won, isDraw, {
+          kills: player.kills,
+          deaths: player.deaths,
+          headshots: player.headshots,
+          isMvp,
+        });
+        nextOnlineRating = Math.max(100, Math.min(9999, current.onlineRating + ratingDelta));
       }
-      throw err;
+
+      const xpGain = computeMatchXp(
+        record.source,
+        won,
+        {
+          kills: player.kills,
+          assists: player.assists,
+          headshots: player.headshots,
+          deaths: player.deaths,
+          damage: player.damage,
+        },
+        isMvp,
+      );
+      const nextTotalXp = Math.max(0, current.totalXp + xpGain);
+      const rangeBest = normalizeRangeBest(current.settings.rangeBest);
+      const prevMedals = new Set(current.medals);
+      const nextMedals = evaluateSandstormMedals(
+        nextCareerTotal,
+        nextCareerOnline,
+        rangeBest,
+        current.medals,
+      );
+      const newlyEarned = nextMedals.filter((m) => !prevMedals.has(m));
+      const effectiveUnlocked = computeEffectiveUnlockedItems({
+        isAdmin,
+        unlockedItems: current.unlockedItems,
+        totalXp: nextTotalXp,
+        totalKills: nextCareerTotal.kills,
+        parkourBestMs: current.parkourBestMs ?? 0,
+        weaponKills: authoritativeWeaponKillsForUnlock(nextCareerTotal.weapons),
+      });
+
+      const updatedProfile: SandstormProfile = {
+        userId: uid,
+        settings: current.settings,
+        careerTotal: nextCareerTotal,
+        careerOnline: nextCareerOnline,
+        onlineMatches: nextCareerOnline.matches,
+        onlineWins: nextCareerOnline.wins,
+        onlineKills: nextCareerOnline.kills,
+        onlineDeaths: nextCareerOnline.deaths,
+        onlineHeadshots: nextCareerOnline.headshots,
+        onlineMvps: nextCareerOnline.mvps,
+        onlineRating: nextOnlineRating,
+        totalMatches: nextCareerTotal.matches,
+        totalWins: nextCareerTotal.wins,
+        totalKills: nextCareerTotal.kills,
+        totalDeaths: nextCareerTotal.deaths,
+        totalHeadshots: nextCareerTotal.headshots,
+        totalMvps: nextCareerTotal.mvps,
+        totalXp: nextTotalXp,
+        rank: computeSandstormRank(nextTotalXp),
+        medals: nextMedals,
+        unlockedItems: current.unlockedItems,
+        effectiveUnlocked,
+        parkourBestMs: current.parkourBestMs ?? 0,
+        isAdmin,
+        updatedAt: nowIso,
+      };
+
+      // Atomic CAS batch: both statements are gated on sandstorm_profiles.updated_at = expectedUpdatedAt
+      // so concurrent profile writes never get overwritten and match settlement never double-credits.
+      const insertParticipantStmt = db
+        .prepare(
+          `INSERT INTO arena_match_participants
+             (match_id, user_id, source, won, kills, deaths, headshots, is_mvp, created_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM sandstorm_profiles WHERE user_id = ? AND updated_at = ?)`,
+        )
+        .bind(
+          record.id,
+          uid,
+          record.source,
+          won ? 1 : 0,
+          player.kills,
+          player.deaths,
+          player.headshots,
+          isMvp ? 1 : 0,
+          record.createdAt,
+          uid,
+          expectedUpdatedAt,
+        );
+      const persistProfileStmt = buildCasUpdateSandstormProfileStatement(
+        db,
+        updatedProfile,
+        expectedUpdatedAt,
+        syncMeta,
+        record.id,
+      );
+
+      let participantInserted = false;
+      try {
+        const [insertRes, updateRes] = await db.batch([insertParticipantStmt, persistProfileStmt]);
+        participantInserted =
+          Number(insertRes?.meta.changes ?? 0) > 0 && Number(updateRes?.meta.changes ?? 0) > 0;
+      } catch (err) {
+        const errMsg = String(err).toLowerCase();
+        if (
+          errMsg.includes('unique constraint') ||
+          errMsg.includes('primary key') ||
+          errMsg.includes('sqlite_constraint')
+        ) {
+          break;
+        }
+        throw err;
+      }
+
+      if (participantInserted) {
+        settledForUser = true;
+        finalUpdatedProfile = updatedProfile;
+        finalNewlyEarned = newlyEarned;
+        break;
+      }
+
+      const dupCheck = await db
+        .prepare('SELECT 1 AS ok FROM arena_match_participants WHERE match_id = ? AND user_id = ?')
+        .bind(record.id, uid)
+        .first<{ ok: number }>();
+      if (dupCheck) {
+        break;
+      }
     }
 
-    if (participantInserted) {
+    if (settledForUser && finalUpdatedProfile) {
       settledParticipants += 1;
       if (callerUserId && uid === callerUserId) {
-        callerProfile = updatedProfile;
-        callerNewMedals = newlyEarned;
+        callerProfile = finalUpdatedProfile;
+        callerNewMedals = finalNewlyEarned;
       }
     } else if (callerUserId && uid === callerUserId) {
       const latestRow = await ensureSandstormProfileRow(db, uid);
@@ -1366,50 +1486,70 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
     throw new CloudSecurityError('缺少要保存的配置数据', 400);
   }
 
-  const row = await ensureSandstormProfileRow(costEnv.DB, user.id);
-  const prevSyncMeta = extractCareerSyncMeta(row.career_total_json);
-  const current = mapSandstormProfileRow(row, { isAdmin });
-  const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
-  const nextSettings = mergeSettingsForPut(
-    current.settings,
-    isPlainObject(body.settings) ? body.settings : {},
-    topRangeBest,
-  );
-  if (JSON.stringify(nextSettings).length > 24_576) {
-    throw new CloudSecurityError('配置数据过大', 413);
+  let savedProfile: SandstormProfile | null = null;
+  let savedUnlocked: SandstormProfileResponse['effectiveUnlocked'] | null = null;
+
+  for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
+    const row = await ensureSandstormProfileRow(costEnv.DB, user.id);
+    const expectedUpdatedAt = row.updated_at;
+    const prevSyncMeta = extractCareerSyncMeta(row.career_total_json);
+    const current = mapSandstormProfileRow(row, { isAdmin });
+    const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
+    const nextSettings = mergeSettingsForPut(
+      current.settings,
+      isPlainObject(body.settings) ? body.settings : {},
+      topRangeBest,
+    );
+    if (JSON.stringify(nextSettings).length > 24_576) {
+      throw new CloudSecurityError('配置数据过大', 413);
+    }
+
+    const nextRangeBest = normalizeRangeBest(nextSettings.rangeBest);
+    const nextMedals = evaluateSandstormMedals(
+      current.careerTotal,
+      current.careerOnline,
+      nextRangeBest,
+      current.medals,
+    );
+    const nowIso = nextMonotonicIso(expectedUpdatedAt);
+    const effectiveUnlocked = computeEffectiveUnlockedItems({
+      isAdmin,
+      unlockedItems: current.unlockedItems,
+      totalXp: current.totalXp,
+      totalKills: current.totalKills,
+      parkourBestMs: current.parkourBestMs ?? 0,
+      weaponKills: authoritativeWeaponKillsForUnlock(current.careerTotal.weapons),
+    });
+    const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked);
+
+    const updatedProfile: SandstormProfile = {
+      ...current,
+      settings: entitledSettings,
+      medals: nextMedals,
+      effectiveUnlocked,
+      isAdmin,
+      updatedAt: nowIso,
+    };
+    const casRes = await buildCasUpdateSandstormProfileStatement(
+      costEnv.DB,
+      updatedProfile,
+      expectedUpdatedAt,
+      prevSyncMeta,
+    ).run();
+    if (Number(casRes.meta.changes ?? 0) > 0) {
+      savedProfile = updatedProfile;
+      savedUnlocked = effectiveUnlocked;
+      break;
+    }
   }
 
-  const nextRangeBest = normalizeRangeBest(nextSettings.rangeBest);
-  const nextMedals = evaluateSandstormMedals(
-    current.careerTotal,
-    current.careerOnline,
-    nextRangeBest,
-    current.medals,
-  );
-  const nowIso = new Date().toISOString();
-  const effectiveUnlocked = computeEffectiveUnlockedItems({
-    isAdmin,
-    unlockedItems: current.unlockedItems,
-    totalXp: current.totalXp,
-    totalKills: current.totalKills,
-    parkourBestMs: current.parkourBestMs ?? 0,
-    weaponKills: authoritativeWeaponKillsForUnlock(current.careerTotal.weapons),
-  });
-  const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked);
-
-  const updatedProfile: SandstormProfile = {
-    ...current,
-    settings: entitledSettings,
-    medals: nextMedals,
-    effectiveUnlocked,
-    isAdmin,
-    updatedAt: nowIso,
-  };
-  await persistSandstormProfile(costEnv.DB, updatedProfile, prevSyncMeta);
+  if (!savedProfile || !savedUnlocked) {
+    throw new CloudSecurityError('配置并发更新冲突，请稍后重试', 409);
+  }
   const response: SandstormProfileResponse = {
-    profile: updatedProfile,
+    profile: savedProfile,
     isAdmin,
-    effectiveUnlocked,
+    effectiveUnlocked: savedUnlocked,
   };
   return c.json(response);
 });
@@ -1441,130 +1581,145 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
     throw new CloudSecurityError('rangeBest 必须为对象', 400);
   }
 
-  const row = await ensureSandstormProfileRow(costEnv.DB, user.id);
-  const prevSyncMeta = extractCareerSyncMeta(row.career_total_json);
-  const current = mapSandstormProfileRow(row, { isAdmin });
-  const nowIso = new Date().toISOString();
-  const todayUtc = nowIso.slice(0, 10);
+  let savedSyncResponse: SandstormSyncResponse | null = null;
+  for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
+    const row = await ensureSandstormProfileRow(costEnv.DB, user.id);
+    const expectedUpdatedAt = row.updated_at;
+    const prevSyncMeta = extractCareerSyncMeta(row.career_total_json);
+    const current = mapSandstormProfileRow(row, { isAdmin });
+    const nowIso = nextMonotonicIso(expectedUpdatedAt);
+    const todayUtc = nowIso.slice(0, 10);
 
-  const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
-  const nextSettings = mergeSettingsForSync(
-    current.settings,
-    isPlainObject(body.settings) ? body.settings : {},
-    topRangeBest,
-  );
-  if (JSON.stringify(nextSettings).length > 24_576) {
-    throw new CloudSecurityError('配置数据过大', 413);
-  }
-
-  let nextCareerTotal = current.careerTotal;
-  let nextTotalXp = current.totalXp;
-  const nextSyncMeta: CareerSyncMeta =
-    prevSyncMeta.syncBudgetDay === todayUtc
-      ? { ...prevSyncMeta }
-      : {
-          lastSyncedDeltaAt: prevSyncMeta.lastSyncedDeltaAt,
-          syncBudgetDay: todayUtc,
-          syncDayMatches: 0,
-          syncDayKills: 0,
-          syncDayXp: 0,
-        };
-
-  if (isPlainObject(body.careerDelta)) {
-    const ownedByCloudCache =
-      typeof body.careerDelta._ownerUserId === 'string' &&
-      body.careerDelta._ownerUserId.trim().length > 0;
-    const remainingDayMatches = Math.max(0, SYNC_MAX_MATCHES_PER_DAY - nextSyncMeta.syncDayMatches);
-    const remainingDayKills = Math.max(0, SYNC_MAX_KILLS_PER_DAY - nextSyncMeta.syncDayKills);
-    const remainingDayXp = Math.max(0, SYNC_MAX_XP_PER_DAY - nextSyncMeta.syncDayXp);
-    const safeDelta = tightenGuestSyncDelta(
-      body.careerDelta,
-      remainingDayMatches,
-      remainingDayKills,
+    const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
+    const nextSettings = mergeSettingsForSync(
+      current.settings,
+      isPlainObject(body.settings) ? body.settings : {},
+      topRangeBest,
     );
-    const isDuplicateSnapshot =
-      (Boolean(safeDelta.updatedAt && prevSyncMeta.lastSyncedDeltaAt) &&
-        safeDelta.updatedAt === prevSyncMeta.lastSyncedDeltaAt) ||
-      (Boolean(safeDelta.updatedAt && current.careerTotal.updatedAt) &&
-        safeDelta.updatedAt === current.careerTotal.updatedAt &&
-        safeDelta.matches === current.careerTotal.matches &&
-        safeDelta.wins === current.careerTotal.wins &&
-        safeDelta.kills === current.careerTotal.kills &&
-        safeDelta.deaths === current.careerTotal.deaths);
+    if (JSON.stringify(nextSettings).length > 24_576) {
+      throw new CloudSecurityError('配置数据过大', 413);
+    }
 
-    if (
-      !ownedByCloudCache &&
-      !isDuplicateSnapshot &&
-      (safeDelta.matches > 0 || safeDelta.kills > 0)
-    ) {
-      const xpGain = Math.min(computeDeltaXp(safeDelta), SYNC_MAX_XP_PER_CALL, remainingDayXp);
-      nextCareerTotal = mergeCareerStats(current.careerTotal, safeDelta);
-      nextCareerTotal.updatedAt = nowIso;
-      nextTotalXp = Math.max(0, current.totalXp + xpGain);
-      nextSyncMeta.lastSyncedDeltaAt = safeDelta.updatedAt || nowIso;
-      nextSyncMeta.syncBudgetDay = todayUtc;
-      nextSyncMeta.syncDayMatches += safeDelta.matches;
-      nextSyncMeta.syncDayKills += safeDelta.kills;
-      nextSyncMeta.syncDayXp += xpGain;
+    let nextCareerTotal = current.careerTotal;
+    let nextTotalXp = current.totalXp;
+    const nextSyncMeta: CareerSyncMeta =
+      prevSyncMeta.syncBudgetDay === todayUtc
+        ? { ...prevSyncMeta }
+        : {
+            lastSyncedDeltaAt: prevSyncMeta.lastSyncedDeltaAt,
+            syncBudgetDay: todayUtc,
+            syncDayMatches: 0,
+            syncDayKills: 0,
+            syncDayXp: 0,
+          };
+
+    if (isPlainObject(body.careerDelta)) {
+      const ownedByCloudCache =
+        typeof body.careerDelta._ownerUserId === 'string' &&
+        body.careerDelta._ownerUserId.trim().length > 0;
+      const remainingDayMatches = Math.max(0, SYNC_MAX_MATCHES_PER_DAY - nextSyncMeta.syncDayMatches);
+      const remainingDayKills = Math.max(0, SYNC_MAX_KILLS_PER_DAY - nextSyncMeta.syncDayKills);
+      const remainingDayXp = Math.max(0, SYNC_MAX_XP_PER_DAY - nextSyncMeta.syncDayXp);
+      const safeDelta = tightenGuestSyncDelta(
+        body.careerDelta,
+        remainingDayMatches,
+        remainingDayKills,
+      );
+      const isDuplicateSnapshot =
+        (Boolean(safeDelta.updatedAt && prevSyncMeta.lastSyncedDeltaAt) &&
+          safeDelta.updatedAt === prevSyncMeta.lastSyncedDeltaAt) ||
+        (Boolean(safeDelta.updatedAt && current.careerTotal.updatedAt) &&
+          safeDelta.updatedAt === current.careerTotal.updatedAt &&
+          safeDelta.matches === current.careerTotal.matches &&
+          safeDelta.wins === current.careerTotal.wins &&
+          safeDelta.kills === current.careerTotal.kills &&
+          safeDelta.deaths === current.careerTotal.deaths);
+
+      if (
+        !ownedByCloudCache &&
+        !isDuplicateSnapshot &&
+        (safeDelta.matches > 0 || safeDelta.kills > 0)
+      ) {
+        const xpGain = Math.min(computeDeltaXp(safeDelta), SYNC_MAX_XP_PER_CALL, remainingDayXp);
+        nextCareerTotal = mergeCareerStats(current.careerTotal, safeDelta);
+        nextCareerTotal.updatedAt = nowIso;
+        nextTotalXp = Math.max(0, current.totalXp + xpGain);
+        nextSyncMeta.lastSyncedDeltaAt = safeDelta.updatedAt || nowIso;
+        nextSyncMeta.syncBudgetDay = todayUtc;
+        nextSyncMeta.syncDayMatches += safeDelta.matches;
+        nextSyncMeta.syncDayKills += safeDelta.kills;
+        nextSyncMeta.syncDayXp += xpGain;
+      }
+    }
+
+    const nextRangeBest = normalizeRangeBest(nextSettings.rangeBest);
+    const prevMedals = new Set(current.medals);
+    const nextMedals = evaluateSandstormMedals(
+      nextCareerTotal,
+      current.careerOnline,
+      nextRangeBest,
+      current.medals,
+    );
+    const newlyEarnedMedals = nextMedals.filter((m) => !prevMedals.has(m));
+    const effectiveUnlocked = computeEffectiveUnlockedItems({
+      isAdmin,
+      unlockedItems: current.unlockedItems,
+      totalXp: nextTotalXp,
+      totalKills: nextCareerTotal.kills,
+      parkourBestMs: current.parkourBestMs ?? 0,
+      weaponKills: authoritativeWeaponKillsForUnlock(nextCareerTotal.weapons),
+    });
+    const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked);
+
+    const updatedProfile: SandstormProfile = {
+      userId: user.id,
+      settings: entitledSettings,
+      careerTotal: nextCareerTotal,
+      careerOnline: current.careerOnline,
+      onlineMatches: current.careerOnline.matches,
+      onlineWins: current.careerOnline.wins,
+      onlineKills: current.careerOnline.kills,
+      onlineDeaths: current.careerOnline.deaths,
+      onlineHeadshots: current.careerOnline.headshots,
+      onlineMvps: current.careerOnline.mvps,
+      onlineRating: current.onlineRating,
+      totalMatches: nextCareerTotal.matches,
+      totalWins: nextCareerTotal.wins,
+      totalKills: nextCareerTotal.kills,
+      totalDeaths: nextCareerTotal.deaths,
+      totalHeadshots: nextCareerTotal.headshots,
+      totalMvps: nextCareerTotal.mvps,
+      totalXp: nextTotalXp,
+      rank: computeSandstormRank(nextTotalXp),
+      medals: nextMedals,
+      unlockedItems: current.unlockedItems,
+      effectiveUnlocked,
+      parkourBestMs: current.parkourBestMs ?? 0,
+      isAdmin,
+      updatedAt: nowIso,
+    };
+
+    const casRes = await buildCasUpdateSandstormProfileStatement(
+      costEnv.DB,
+      updatedProfile,
+      expectedUpdatedAt,
+      nextSyncMeta,
+    ).run();
+    if (Number(casRes.meta.changes ?? 0) > 0) {
+      savedSyncResponse = {
+        profile: updatedProfile,
+        newlyEarnedMedals,
+        isAdmin,
+        effectiveUnlocked,
+      };
+      break;
     }
   }
 
-  const nextRangeBest = normalizeRangeBest(nextSettings.rangeBest);
-  const prevMedals = new Set(current.medals);
-  const nextMedals = evaluateSandstormMedals(
-    nextCareerTotal,
-    current.careerOnline,
-    nextRangeBest,
-    current.medals,
-  );
-  const newlyEarnedMedals = nextMedals.filter((m) => !prevMedals.has(m));
-  const effectiveUnlocked = computeEffectiveUnlockedItems({
-    isAdmin,
-    unlockedItems: current.unlockedItems,
-    totalXp: nextTotalXp,
-    totalKills: nextCareerTotal.kills,
-    parkourBestMs: current.parkourBestMs ?? 0,
-    weaponKills: authoritativeWeaponKillsForUnlock(nextCareerTotal.weapons),
-  });
-  const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked);
-
-  const updatedProfile: SandstormProfile = {
-    userId: user.id,
-    settings: entitledSettings,
-    careerTotal: nextCareerTotal,
-    careerOnline: current.careerOnline,
-    onlineMatches: current.careerOnline.matches,
-    onlineWins: current.careerOnline.wins,
-    onlineKills: current.careerOnline.kills,
-    onlineDeaths: current.careerOnline.deaths,
-    onlineHeadshots: current.careerOnline.headshots,
-    onlineMvps: current.careerOnline.mvps,
-    onlineRating: current.onlineRating,
-    totalMatches: nextCareerTotal.matches,
-    totalWins: nextCareerTotal.wins,
-    totalKills: nextCareerTotal.kills,
-    totalDeaths: nextCareerTotal.deaths,
-    totalHeadshots: nextCareerTotal.headshots,
-    totalMvps: nextCareerTotal.mvps,
-    totalXp: nextTotalXp,
-    rank: computeSandstormRank(nextTotalXp),
-    medals: nextMedals,
-    unlockedItems: current.unlockedItems,
-    effectiveUnlocked,
-    parkourBestMs: current.parkourBestMs ?? 0,
-    isAdmin,
-    updatedAt: nowIso,
-  };
-
-  await persistSandstormProfile(costEnv.DB, updatedProfile, nextSyncMeta);
-
-  const response: SandstormSyncResponse = {
-    profile: updatedProfile,
-    newlyEarnedMedals,
-    isAdmin,
-    effectiveUnlocked,
-  };
-  return c.json(response);
+  if (!savedSyncResponse) {
+    throw new CloudSecurityError('战绩同步并发冲突，请稍后重试', 409);
+  }
+  return c.json(savedSyncResponse);
 });
 
 function mapParkourScoreRow(row: ParkourScoreRow): SandstormParkourScoreEntry {
@@ -1654,8 +1809,23 @@ sandstormRoutes.post('/api/sandstorm/parkour', async (c) => {
     throw new CloudSecurityError('通关耗时 timeMs 必须为有效毫秒数', 400);
   }
   const safeTimeMs = Math.round(timeMs);
-  if (safeTimeMs < 1_000 || safeTimeMs > 3_600_000) {
-    throw new CloudSecurityError('通关耗时需在 1,000～3,600,000 毫秒之间', 400);
+  if (safeTimeMs < MIN_PARKOUR_CLEAR_MS || safeTimeMs > 3_600_000) {
+    await writeAppLog(costEnv, {
+      level: 'warn',
+      source: 'server',
+      category: 'sandstorm',
+      message: `跑酷异常通关耗时被拦截 (${safeTimeMs}ms)`,
+      path: '/api/sandstorm/parkour',
+      method: 'POST',
+      status: 400,
+      address: ctx.address,
+      visitorId: ctx.visitorId,
+      meta: { userId: user.id, mapId, track, timeMs: safeTimeMs },
+    });
+    throw new CloudSecurityError(
+      `通关耗时需在 ${MIN_PARKOUR_CLEAR_MS.toLocaleString()}～3,600,000 毫秒之间`,
+      400,
+    );
   }
 
   const rawCp = body.checkpointsUsed ?? 0;
@@ -2047,15 +2217,21 @@ async function grantWeeklyCosmeticHonorToProfile(
   rewardId: string,
 ): Promise<void> {
   if (!rewardId || !/^[a-z0-9_-]{1,32}$/i.test(rewardId)) return;
-  const row = await ensureSandstormProfileRow(db, userId);
-  const unlocked = normalizeUnlockedItems(row.unlocked_items_json ?? '{}');
   const cleanReward = rewardId.trim().toLowerCase();
-  if (unlocked.honors.includes(cleanReward)) return;
-  unlocked.honors.push(cleanReward);
-  await db
-    .prepare('UPDATE sandstorm_profiles SET unlocked_items_json = ?, updated_at = ? WHERE user_id = ?')
-    .bind(JSON.stringify(unlocked), new Date().toISOString(), userId)
-    .run();
+  for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
+    const row = await ensureSandstormProfileRow(db, userId);
+    const unlocked = normalizeUnlockedItems(row.unlocked_items_json ?? '{}');
+    if (unlocked.honors.includes(cleanReward)) return;
+    unlocked.honors.push(cleanReward);
+    const nextIso = nextMonotonicIso(row.updated_at);
+    const res = await db
+      .prepare(
+        'UPDATE sandstorm_profiles SET unlocked_items_json = ?, updated_at = ? WHERE user_id = ? AND updated_at = ?',
+      )
+      .bind(JSON.stringify(unlocked), nextIso, userId, row.updated_at)
+      .run();
+    if (Number(res.meta.changes ?? 0) > 0) return;
+  }
 }
 
 sandstormRoutes.get('/api/sandstorm/weekly/current', async (c) => {
@@ -2269,6 +2445,23 @@ sandstormRoutes.post('/api/sandstorm/weekly/submit', async (c) => {
       .prepare("UPDATE sandstorm_weekly_runs SET status = 'rejected', reported_time_ms = ? WHERE id = ?")
       .bind(safeRep, run.id)
       .run();
+    await writeAppLog(costEnv, {
+      level: 'warn',
+      source: 'server',
+      category: 'sandstorm',
+      message: `周赛反作弊拦截：${message}`,
+      path: '/api/sandstorm/weekly/submit',
+      method: 'POST',
+      status: 400,
+      address: ctx.address,
+      visitorId: ctx.visitorId,
+      meta: {
+        runId: run.id,
+        userId: user.id,
+        reportedTimeMs: safeRep,
+        serverElapsedMs: nowMs - Number(run.started_at_ms),
+      },
+    });
     throw new CloudSecurityError(message, 400);
   };
 
@@ -2286,14 +2479,20 @@ sandstormRoutes.post('/api/sandstorm/weekly/submit', async (c) => {
   if (
     typeof reportedTimeMs !== 'number' ||
     !Number.isInteger(reportedTimeMs) ||
-    reportedTimeMs < 1000 ||
+    reportedTimeMs < MIN_PARKOUR_CLEAR_MS ||
     reportedTimeMs > 3_600_000
   ) {
-    await rejectRun('周赛完赛耗时必须为 1,000～3,600,000 的整数毫秒', Number(reportedTimeMs));
+    await rejectRun(
+      `周赛完赛耗时必须为 ${MIN_PARKOUR_CLEAR_MS.toLocaleString()}～3,600,000 的整数毫秒`,
+      Number(reportedTimeMs),
+    );
   }
 
   const serverElapsedMs = nowMs - Number(run.started_at_ms);
-  if (serverElapsedMs < (reportedTimeMs as number) - WEEKLY_CLOCK_TOLERANCE_MS) {
+  if (
+    serverElapsedMs < (reportedTimeMs as number) - WEEKLY_CLOCK_TOLERANCE_MS ||
+    serverElapsedMs > (reportedTimeMs as number) + WEEKLY_MAX_IDLE_OVERHEAD_MS
+  ) {
     await rejectRun('完赛耗时与服务端实测经过时间不符，已拦截异常提交', reportedTimeMs as number);
   }
 

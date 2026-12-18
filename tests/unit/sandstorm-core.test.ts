@@ -164,6 +164,8 @@ function createSandstormVm(relScripts: string[]): vm.Context {
     URLSearchParams,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     queueMicrotask,
     performance: { now: () => Date.now() },
     innerWidth: 1366,
@@ -2699,6 +2701,654 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(hudSrc).not.toContain("setHTML('reloadBar'");
     expect(hudSrc).not.toContain("setHTML('killcamHud'");
   });
+
+  it('verifies Sandstorm multiplayer/room-join fixes, R8 prediction, Save Blaster ammo, GPU disposal, and SandstormLog', () => {
+    const simRes = vm.runInContext(
+      `(() => {
+        // WeaponInst unknown ID must never throw
+        const badW = new WeaponInst('nonexistent_weapon_xyz');
+        const badWOk = !!(badW && badW.def && typeof badW.mag === 'number');
+
+        // P1-36: NetHost kslot calls ModeKnifeArena.selectMelee
+        let selectedMelee = null;
+        const fakeConn = {
+          id: 1,
+          sent: [],
+          sendTo(to, obj, forceWs) { this.sent.push({ to, obj, forceWs: !!forceWs }); },
+          sendToFast() {},
+          isPeerP2P() { return false; },
+          broadcastGame() {},
+        };
+        const nh = new NetHost(fakeConn);
+        const guestActor = { id: 2, remote: true, pid: 22, disconnected: false, alive: true, inq: [], events: [], pos: new THREE.Vector3(), vel: new THREE.Vector3() };
+        nh.attach({
+          time: 5,
+          actors: [guestActor],
+          mode: { id: 'knife_arena', selectMelee(a, id) { selectedMelee = { pid: a.pid, id }; return true; } },
+        });
+        nh.onMessage(22, { t: 'kslot', id: 'katana' });
+
+        // P1-合并C: NetHost.emit forwards breakable_break / round_start / zombie_* via WS even when 0 remotes
+        nh.emit({ t: 'brk', id: 'glass_1' });
+        nh.emit({ t: 'clr' });
+        nh.emit({ t: 'zombie_infect', v: 2 });
+        nh.emit({ t: 'zombie_hero', a: 2 });
+        nh.emit({ t: 'zombie_supply', active: 1, p: [1, 2, 3] });
+        const emittedDoTypes = fakeConn.sent.filter((x) => x.forceWs && x.to === '*').map((x) => x.obj.t);
+
+        // P1-38: Actor.netApply rejects solid wall overlap & increments _netCorrSeq
+        const wallWorld = new World();
+        wallWorld.add(-20, -1, -20, 20, 0, 20, 'stone');
+        wallWorld.add(2, 0, -2, 4, 3, 2, 'concrete');
+        wallWorld.build();
+        const corrGame = { time: 1, world: wallWorld, frozen: false, mode: { id: 'comp' }, map: { inSite: () => null } };
+        const netA = new Actor(corrGame, { name: 'Guest', team: 'T' });
+        netA.pos.set(1.5, 0, 0);
+        netA._netInit = true;
+        netA._lastNetT = 0.95;
+        netA.netApply({ p: [2.1, 0, 0], v: [4, 0, 0], yw: 0, pt: 0, f: 4, da: 0, sa: 0, li: 0 });
+        const blockedX = netA.pos.x;
+        const flaggedCorr = !!netA._netCorrected && (netA._netCorrSeq || 0) > 0;
+
+        // P1-38: NetClient.applySelf reconciles position on host nc/cs & survives malformed packets (P1-39)
+        const nc = new NetClient({ id: 22, send() {}, sendFast() {}, transport: 'ws' }, { spec: false });
+        const localP = new Actor(corrGame, { name: 'Me', team: 'T', isPlayer: true });
+        localP.id = 2; localP.alive = true; localP.spawnSeq = 1; localP.pos.set(5, 0, 0); localP.vel.set(0, 0, 0);
+        const mockGame = {
+          time: 2, frozen: false, over: false, infiniteAmmo: false,
+          player: localP, actors: [localP], drops: [], decoyBlips: [], pings: [],
+          mode: { id: 'comp', phase: 'live', score: { CT: 0, T: 0 }, syncBomb() {} },
+          world: wallWorld,
+          vm: { setTeam() {} },
+          resetModel() {},
+          clearRoundFx() {},
+          fireBullet() {},
+          weaponFired() {},
+          playAt() {},
+          addPing() {},
+          spawnGrenade() {},
+          c4Fx() {},
+        };
+        nc.attach(mockGame);
+        nc.me = localP;
+        nc.byId.set(2, localP);
+        // Malformed packets must not throw
+        nc.onMessage(1, null);
+        nc.onMessage(1, { t: 'ctr', a: null });
+        nc.onMessage(1, { t: 's', sq: 1, ht: 2, m: null, A: null });
+        nc.onMessage(1, { t: 'ev', ev: [{ t: 'shot', a: 2, w: 'bad_wep', o: null }, { t: 'snd', n: 'step_stone', p: null, o: null }, { t: 'drop', w: 'bad_wep', p: [0,0,0] }] });
+        // Valid snapshot with host nc correction pulls localP toward (0,0,0)
+        nc.onMessage(1, {
+          t: 's', sq: 2, ht: 2.1,
+          m: { ph: 'live', sc: [1, 0], tl: 90, rd: 1, fr: 0, ov: 0, ia: 0, b: null },
+          A: [[2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 1]],
+          M: { '22': { rp: 0, ry: 0, pp: 0, py: 0, ap: 0, ay: 0, vm: 1, pt: 0, dt: 0, ri: 0, fi: 0, zt: 0, cb: 0, bt: 0, nc: 1, cs: 1 } },
+        });
+        const pulledX = localP.pos.x;
+
+        // P1-38: R8 Revolver client prediction requires 0.18s hold on LMB, instant fanFire on RMB
+        let r8TapMag = -1;
+        let r8FanMag = -1;
+        if (WEAPONS.r8) {
+          localP.weapon = new WeaponInst('r8');
+          localP.weapon.mag = 8;
+          localP.reloading = false;
+          localP.sprinting = false;
+          localP.sprintRecover = 0;
+          localP.cmd = Object.assign(newCmd(), { attack: true, attackPressed: true });
+          nc.predictWeapon(0.016); // single tap < 0.18s must NOT fire
+          r8TapMag = localP.weapon.mag;
+          localP.cmd = Object.assign(newCmd(), { attack: false, attack2: true, attack2Pressed: true });
+          nc.predictWeapon(0.016); // RMB fanFire fires immediately
+          r8FanMag = localP.weapon.mag;
+        }
+
+        // P2-25: ModeParkour I Wanna refills Save Blaster via sb.mag
+        const pkG = {
+          time: 1, over: false, opts: { map: 'iwanna', mode: 'parkour' },
+          map: { id: 'iwanna', isIwanna: true, parkourCheckpoints: [{ pos: new THREE.Vector3(0, 0, 0), yaw: 0 }, { pos: new THREE.Vector3(0, 0, -20), yaw: 0 }] },
+          world: wallWorld, scene: new THREE.Scene(),
+          player: localP, actors: [localP],
+          sound2d() {},
+        };
+        const pkMode = Parkour.createMode(pkG);
+        localP.inv.secondary = new WeaponInst('usp');
+        localP.inv.secondary.mag = 1;
+        localP.inv.secondary.reserve = 10;
+        pkMode.tick(0.016);
+        const sbRefilled = localP.inv.secondary.mag === localP.inv.secondary.def.mag;
+        if (typeof pkMode.dispose === 'function') pkMode.dispose();
+
+        // P2-26: Lobby.publicRoomsSignature reacts to server mapId/phase/scoreBlue/scoreRed
+        const sigA = Lobby.publicRoomsSignature([{ code: 'ABC123', mapId: 'dust', mode: 'elimination', humanCount: 1, maxHumans: 10, phase: 'lobby', scoreBlue: 0, scoreRed: 0 }]);
+        const sigB = Lobby.publicRoomsSignature([{ code: 'ABC123', mapId: 'mars', mode: 'elimination', humanCount: 1, maxHumans: 10, phase: 'live', scoreBlue: 3, scoreRed: 2 }]);
+
+        // SandstormLog: scrubs sensitive tokens & caps 25/min
+        SandstormLog._resetForTest();
+        const scrubbed = SandstormLog.sanitizeMeta({
+          room: 'ABC123',
+          turnToken: 'secret-turn-123',
+          archiveToken: 'secret-arch-456',
+          csrfToken: 'secret-csrf-789',
+          password: 'pw',
+          url: '/api/arena/ws?room=ABC123&token=leaked999',
+        });
+        for (let i = 0; i < 30; i++) {
+          SandstormLog.info('arena', 'rate-check-' + i);
+        }
+        const recentCount = SandstormLog.recent().length;
+        SandstormLog._resetForTest();
+
+        // P2-30: Models.disposeObject disposes owned material + StatTrak CanvasTexture
+        const stMod = Gunsmith.buildStatTrak(12, { forceShow: true });
+        let texDisposed = false, matDisposed = false;
+        const stInfo = stMod.userData.statTrak;
+        const origTexDisp = stInfo.tex.dispose.bind(stInfo.tex);
+        stInfo.tex.dispose = () => { texDisposed = true; origTexDisp(); };
+        const origMatDisp = stInfo.scrMat.dispose.bind(stInfo.scrMat);
+        stInfo.scrMat.dispose = () => { matDisposed = true; origMatDisp(); };
+        Models.disposeObject(stMod);
+
+        return {
+          badWOk, selectedMelee, emittedDoTypes, blockedX, flaggedCorr, pulledX,
+          r8TapMag, r8FanMag, sbRefilled, sigChanged: sigA !== sigB,
+          scrubbed, recentCount, texDisposed, matDisposed,
+        };
+      })()`,
+      ctx,
+    ) as {
+      badWOk: boolean;
+      selectedMelee: { pid: number; id: string } | null;
+      emittedDoTypes: string[];
+      blockedX: number;
+      flaggedCorr: boolean;
+      pulledX: number;
+      r8TapMag: number;
+      r8FanMag: number;
+      sbRefilled: boolean;
+      sigChanged: boolean;
+      scrubbed: Record<string, unknown>;
+      recentCount: number;
+      texDisposed: boolean;
+      matDisposed: boolean;
+    };
+
+    expect(simRes.badWOk).toBe(true);
+    expect(simRes.selectedMelee).toEqual({ pid: 22, id: 'katana' });
+    expect(simRes.emittedDoTypes).toEqual(['breakable_break', 'round_start', 'zombie_infect', 'zombie_hero', 'zombie_supply']);
+    expect(simRes.blockedX).toBeLessThanOrEqual(1.6);
+    expect(simRes.flaggedCorr).toBe(true);
+    expect(simRes.pulledX).toBeLessThan(4.0);
+    if (simRes.r8TapMag >= 0) {
+      expect(simRes.r8TapMag).toBe(8);
+      expect(simRes.r8FanMag).toBe(7);
+    }
+    expect(simRes.sbRefilled).toBe(true);
+    expect(simRes.sigChanged).toBe(true);
+    expect(simRes.scrubbed.turnToken).toBe('[REDACTED]');
+    expect(simRes.scrubbed.archiveToken).toBe('[REDACTED]');
+    expect(simRes.scrubbed.csrfToken).toBe('[REDACTED]');
+    expect(simRes.scrubbed.password).toBe('[REDACTED]');
+    expect(String(simRes.scrubbed.url)).toContain('[REDACTED]');
+    expect(simRes.recentCount).toBe(30);
+    expect(simRes.texDisposed).toBe(true);
+    expect(simRes.matDisposed).toBe(true);
+  });
+
+  it('V7 Net Engine: binary 0x03 input round-trip & sr JSON fallback, joinRoom transient retry, posePacket.M delta/refresh, and VoiceChat safe default-off/PTT', async () => {
+    const res = await vm.runInContext(
+      `(async () => {
+        // 1. Binary 0x03 input frame encode/decode round-trip + sr fallback + NaN guard
+        const sampleIn = {
+          t: 'in', sq: 4096, ss: 19,
+          c: [1.0, -0.5], b: 0x0015, e: 0x0003, pe: 0x0001, pe2: 0x0002,
+          yw: 1.571, pt: -0.25,
+          p: [12.5, 1.25, -8.75], v: [2.5, 0.125, -1.5],
+          rt: 34.567, rtt: 42, f: 0x0007, da: 0.5, sa: 0.25, li: 1.25,
+        };
+        const buf = encodeBinaryInputFrame(sampleIn, 9);
+        const dec = decodeBinaryInputFrame(buf);
+        const srFallback = encodeBinaryInputFrame({ ...sampleIn, sr: 'primary' }, 9);
+        const badBuf = new Uint8Array(buf.slice(0));
+        new DataView(badBuf.buffer).setFloat32(8, NaN, true);
+        const nanRejected = decodeBinaryInputFrame(badBuf);
+
+        // 2. posePacket.M delta compression & 4th-snapshot full refresh
+        const sentPayloads = [];
+        const fakeConn = {
+          id: 1,
+          isPeerP2P: () => false,
+          peerTransport: () => 'ws',
+          sendTo() {},
+          broadcastGame(payload, _fast, _pids, posePacket) {
+            if (posePacket && posePacket.t === 's') {
+              sentPayloads.push(posePacket);
+            }
+          },
+        };
+        const fakeActor = {
+          id: 2, pid: 2, remote: true, alive: true, team: 'CT',
+          pos: new THREE.Vector3(1, 0, 2), vel: new THREE.Vector3(0, 0, 0),
+          yaw: 0, pitch: 0, duckAmt: 0, slideAmt: 0, hp: 100, armor: 50, helmet: true,
+          money: 800, kills: 0, deaths: 0, assists: 0, score: 0, dmg: 0,
+          recoilP: 0, recoilY: 0, punchP: 0, punchY: 0, aimPunchP: 0, aimPunchY: 0,
+          velMod: 1, plantT: 0, defuseT: 0, recoilIdx: 0, fireInacc: 0, zoomT: 0,
+          lossPct: 0, ping: 25, transport: 'ws', spawnSeq: 1, events: [],
+          inv: { primary: null, secondary: null, knife: { id: 'knife' }, zeus: null, nades: { he: 0, flash: 0, smoke: 0, molotov: 0, decoy: 0 }, c4: false, defuser: false },
+          slot: 'knife', reloading: false, scoped: false,
+          curWeapon() { return null; },
+          skinOf() { return 'default'; },
+        };
+        const fakeHostGame = {
+          time: 10, actors: [fakeActor],
+          mode: { id: 'comp', phase: 'live', t: 90, round: 1, score: { CT: 0, T: 0 }, canBuy: () => false, buyTimeLeft: () => 0 },
+          timeoutLeft: 0, timeoutTeam: '',
+        };
+        const host = new NetHost(fakeConn);
+        host.attach(fakeHostGame);
+        host.rosterDirty = false;
+        const mSnaps = [];
+        for (let i = 0; i < 20; i++) {
+          if (mSnaps.length === 2) fakeActor.recoilP = 1.5; // mutate one field before 3rd snap
+          sentPayloads.length = 0;
+          host.postTick();
+          for (const p of sentPayloads) {
+            if (p && p.t === 's') mSnaps.push({ sq: p.sq, m: p.M ? p.M['2'] : undefined });
+          }
+        }
+
+        // 3. VoiceChat safe default-off (no getUserMedia call) + mode/scope/PTT/mute toggles
+        let gumCalls = 0;
+        const origMediaDevices = navigator.mediaDevices;
+        navigator.mediaDevices = {
+          getUserMedia: async () => { gumCalls++; throw new Error('denied'); },
+        };
+        const vcDefaultEnabled = VoiceChat.enabled;
+        VoiceChat.setMode('open');
+        const vcModeOpen = VoiceChat.mode;
+        VoiceChat.setMode('ptt');
+        VoiceChat.setScope('all');
+        const vcScopeAll = VoiceChat.scope;
+        VoiceChat.setScope('team');
+        VoiceChat.setPttActive(true);
+        const vcPttOn = VoiceChat.pttActive;
+        VoiceChat.setPttActive(false);
+        const vcPttOff = VoiceChat.pttActive;
+        VoiceChat.toggleMutePeer(7);
+        const vcMuted7 = VoiceChat.isPeerMuted(7);
+        VoiceChat.toggleMutePeer(7);
+        const vcUnmuted7 = VoiceChat.isPeerMuted(7);
+        navigator.mediaDevices = origMediaDevices;
+
+        // 4. joinRoom transient 1006 retry (succeeds on 2nd try) & NO retry on fatal wrong_password
+        const origNetConnOpen = NetConn.prototype.open;
+        const origIsAuth = SandstormAccount.isAuthenticated;
+        const origFetchMe = SandstormAccount.fetchMe;
+        const origFetchInvite = SandstormAccount.fetchRoomInviteStatus;
+        const origReqAuth = SandstormAccount.requireAuth;
+        const origAccReady = SandstormAccount.ready;
+        const origAccUser = SandstormAccount.user;
+        const origEnsureAuth = Lobby._ensureAuthReady;
+        let fetchMeCalls = 0;
+        Lobby._ensureAuthReady = async () => {};
+        SandstormAccount.ready = true;
+        SandstormAccount.user = { id: 'u1', displayName: 'Test' };
+        SandstormAccount.isAuthenticated = () => true;
+        SandstormAccount.fetchMe = async () => { fetchMeCalls++; return { user: { id: 'u1', displayName: 'Test' } }; };
+        SandstormAccount.fetchRoomInviteStatus = async () => ({ valid: true });
+        SandstormAccount.requireAuth = () => {};
+        let transientAttempts = 0;
+        NetConn.prototype.open = async function() {
+          transientAttempts++;
+          if (transientAttempts === 1) {
+            const err = new Error('ws dropped');
+            err.wsCode = 1006;
+            err.opened = false;
+            throw err;
+          }
+          this.id = 2;
+          this.role = 'guest';
+          return { t: 'welcome', id: 2, role: 'guest', code: 'ABC234', host: 'Host' };
+        };
+        Lobby.conn = null; Lobby.busy = false; Lobby.inGame = false;
+        await Lobby.joinRoom('ABC234', 'guest');
+        const retrySucceeded = Lobby.roomCode === 'ABC234' && transientAttempts === 2 && fetchMeCalls >= 1;
+        Lobby.conn = null; Lobby.roomCode = ''; Lobby.role = '';
+
+        let fatalAttempts = 0;
+        NetConn.prototype.open = async function() {
+          fatalAttempts++;
+          const err = new Error('房间密码错误');
+          err.code = 'wrong_password';
+          err.wsCode = 1008;
+          err.opened = true;
+          throw err;
+        };
+        await Lobby.joinRoom('ABC234', 'guest', { password: 'wrong' });
+        const fatalNoRetry = fatalAttempts === 1;
+
+        NetConn.prototype.open = origNetConnOpen;
+        Lobby._ensureAuthReady = origEnsureAuth;
+        SandstormAccount.isAuthenticated = origIsAuth;
+        SandstormAccount.fetchMe = origFetchMe;
+        SandstormAccount.fetchRoomInviteStatus = origFetchInvite;
+        SandstormAccount.requireAuth = origReqAuth;
+        SandstormAccount.ready = origAccReady;
+        SandstormAccount.user = origAccUser;
+
+        return {
+          bufLen: buf.byteLength,
+          dec,
+          srFallback,
+          nanRejected,
+          mSnaps,
+          gumCalls,
+          vcDefaultEnabled,
+          vcModeOpen,
+          vcScopeAll,
+          vcPttOn,
+          vcPttOff,
+          vcMuted7,
+          vcUnmuted7,
+          retrySucceeded,
+          fatalNoRetry,
+        };
+      })()`,
+      ctx,
+    ) as {
+      bufLen: number;
+      dec: { from: number; msg: { t: string; sq: number; ss: number; rtt: number; c: number[]; p: number[]; v: number[]; f: number } } | null;
+      srFallback: unknown;
+      nanRejected: unknown;
+      mSnaps: Array<{ sq: number; m?: Record<string, number> }>;
+      gumCalls: number;
+      vcDefaultEnabled: boolean;
+      vcModeOpen: string;
+      vcScopeAll: string;
+      vcPttOn: boolean;
+      vcPttOff: boolean;
+      vcMuted7: boolean;
+      vcUnmuted7: boolean;
+      retrySucceeded: boolean;
+      fatalNoRetry: boolean;
+    };
+
+    expect(res.bufLen).toBe(68);
+    expect(res.dec?.from).toBe(9);
+    expect(res.dec?.msg.t).toBe('in');
+    expect(res.dec?.msg.sq).toBe(4096);
+    expect(res.dec?.msg.ss).toBe(19);
+    expect(res.dec?.msg.rtt).toBe(42);
+    expect(res.dec?.msg.f).toBe(7);
+    expect(res.dec?.msg.c[0]).toBeCloseTo(1.0, 2);
+    expect(res.dec?.msg.c[1]).toBeCloseTo(-0.5, 2);
+    expect(res.dec?.msg.p[0]).toBeCloseTo(12.5, 2);
+    expect(res.srFallback).toBeNull();
+    expect(res.nanRejected).toBeNull();
+
+    // Snap 1 (sq=1) is full refresh (has rp, cb, etc.); Snap 2 (sq=2) unchanged -> omitted; Snap 3 (sq=3) after recoilP change -> only rp delta; Snap 5 (sq=5) full refresh again
+    expect(res.mSnaps.length).toBeGreaterThanOrEqual(5);
+    expect(Object.keys(res.mSnaps[0]?.m || {}).length).toBeGreaterThan(8);
+    expect(res.mSnaps[1]?.m).toBeUndefined();
+    expect(res.mSnaps[2]?.m).toEqual({ rp: 1.5 });
+    expect(Object.keys(res.mSnaps[4]?.m || {}).length).toBeGreaterThan(8);
+
+    expect(res.vcDefaultEnabled).toBe(false);
+    expect(res.gumCalls).toBe(0);
+    expect(res.vcModeOpen).toBe('open');
+    expect(res.vcScopeAll).toBe('all');
+    expect(res.vcPttOn).toBe(true);
+    expect(res.vcPttOff).toBe(false);
+    expect(res.vcMuted7).toBe(true);
+    expect(res.vcUnmuted7).toBe(false);
+
+    expect(res.retrySucceeded).toBe(true);
+    expect(res.fatalNoRetry).toBe(true);
+  }, 20_000);
+
+  it('V7 Lobby Governance: ready countdown, autoBalanceTeams, 3-map vote lifecycle, hostRematch, and chat team/spec filtering', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const sent = [];
+        const hudVotes = [];
+        const hudChats = [];
+        const origHudUpdateMapVote = HUD.updateMapVote;
+        const origHudAddChat = HUD.addChat;
+        const origHostStart = Lobby.hostStart;
+        HUD.updateMapVote = (p) => { hudVotes.push(p); };
+        HUD.addChat = (m) => { hudChats.push(m); };
+
+        Lobby.role = 'host';
+        Lobby.inGame = false;
+        Lobby.opts = normLobbyOpts({ mode: 'comp', map: 'dust' });
+        Lobby.conn = {
+          id: 1,
+          sendTo(to, msg) { sent.push({ to, msg }); },
+          wsSendTo(to, msg) { sent.push({ to, msg }); },
+          wsSend(msg) { sent.push({ to: 'ws', msg }); },
+        };
+        Lobby.players = [
+          { pid: 1, name: 'Host', team: 'CT', rankId: 'marshal', ready: false },
+          { pid: 2, name: 'P2', team: 'CT', rankId: 'captain', ready: true },
+          { pid: 3, name: 'P3', team: 'CT', rankId: 'corporal', ready: true },
+          { pid: 4, name: 'P4', team: 'CT', rankId: 'private', ready: true },
+        ];
+
+        // 1. Auto-balance teams evenly across CT & T
+        Lobby.autoBalanceTeams();
+        const ctCount = Lobby.players.filter((p) => p.team === 'CT').length;
+        const tCount = Lobby.players.filter((p) => p.team === 'T').length;
+
+        // 2. Ready toggle triggers 3s countdown when all >=2 humans are ready
+        Lobby.toggleReady();
+        const countdownStarted = !!Lobby._readyTimer;
+        Lobby.cancelReadyCountdown(false);
+        const countdownCancelled = !Lobby._readyTimer;
+
+        // 3. 3-Map Vote lifecycle (active: true -> cast vote -> finalize active: false & opts.map updated)
+        const mv = Lobby.startMapVote();
+        const voteActiveStart = mv && mv.active === true && mv.candidates.length === 3 && new Set(mv.candidates).size === 3;
+        const chosenMap = mv.candidates[1];
+        Lobby.castMapVote(chosenMap);
+        Lobby._tallyMapVote(true);
+        const voteFinalized = Lobby.mapVote.active === false && Lobby.mapVote.finalized === true && Lobby.mapVote.winner === chosenMap;
+        const optsUpdated = Lobby.opts.map === chosenMap;
+
+        // 4. hostRematch resets inGame & invokes hostStart({ rematch: true })
+        let rematchStarts = 0;
+        Lobby.hostStart = (arg) => { if (arg && arg.rematch) rematchStarts++; };
+        Lobby.inGame = true;
+        Lobby.hostRematch('frost');
+        const rematchOk = rematchStarts === 1 && Lobby.opts.map === 'frost' && sent.some((s) => s.msg && s.msg.t === 'rematch');
+
+        // 5. Chat send + team/spec filtering
+        Lobby.chatMessages = [];
+        Lobby.inGame = true;
+        const myTeam = Lobby.players[0].team;
+        const oppTeam = myTeam === 'CT' ? 'T' : 'CT';
+        Lobby.sendChat('hello all', 'all');
+        const chatSent = sent.some((s) => s.to === 0 && s.msg && s.msg.t === 'chat' && s.msg.text === 'hello all');
+        // Receive enemy team-only chat -> filtered out; own team chat -> delivered
+        Lobby._onChatMessage({ from: 9, name: 'Enemy', role: 'guest', scope: 'team', team: oppTeam, text: 'secret-strat', ts: Date.now() });
+        Lobby._onChatMessage({ from: 2, name: 'Mate', role: 'guest', scope: 'team', team: myTeam, text: 'rush-b', ts: Date.now() });
+
+        Lobby.hostStart = origHostStart;
+        HUD.updateMapVote = origHudUpdateMapVote;
+        HUD.addChat = origHudAddChat;
+        Lobby.conn = null;
+        Lobby.inGame = false;
+
+        return {
+          ctCount, tCount, countdownStarted, countdownCancelled,
+          voteActiveStart, voteFinalized, optsUpdated, rematchOk,
+          chatSent,
+          chatTexts: Lobby.chatMessages.map((c) => c.text),
+          hudChatTexts: hudChats.map((c) => c.text),
+        };
+      })()`,
+      ctx,
+    ) as {
+      ctCount: number;
+      tCount: number;
+      countdownStarted: boolean;
+      countdownCancelled: boolean;
+      voteActiveStart: boolean;
+      voteFinalized: boolean;
+      optsUpdated: boolean;
+      rematchOk: boolean;
+      chatSent: boolean;
+      chatTexts: string[];
+      hudChatTexts: string[];
+    };
+
+    expect(res.ctCount).toBe(2);
+    expect(res.tCount).toBe(2);
+    expect(res.countdownStarted).toBe(true);
+    expect(res.countdownCancelled).toBe(true);
+    expect(res.voteActiveStart).toBe(true);
+    expect(res.voteFinalized).toBe(true);
+    expect(res.optsUpdated).toBe(true);
+    expect(res.rematchOk).toBe(true);
+    expect(res.chatSent).toBe(true);
+    expect(res.chatTexts).toEqual(['rush-b']);
+    expect(res.hudChatTexts).toEqual(['rush-b']);
+  });
+
+  it('V7 Gameplay Rules & Spectator OB: ModeComp custom startMoney/roundsToWin/halftimeSwap, allVsAi asymmetric spawning, requestTimeout, specXray/specFreeCam, and voicePtt bind', () => {
+    const res = vm.runInContext(
+      `(() => {
+        const scene = new THREE.Scene();
+        const world = new World();
+        const map = MapGen.build(world, scene, null, 'dust');
+        Effects.init(scene, world);
+
+        const g = Object.create(Game.prototype);
+        g.scene = scene; g.world = world; g.map = map; g.time = 10; g.tickCount = 0;
+        g.nav = { nearest: () => -1, findPath: () => null, lineOK: () => true, heightAt: () => 0 };
+        g.actors = []; g.timers = []; g.grenades = []; g.fires = []; g.decoys = [];
+        g.decoyBlips = []; g.pings = []; g.drops = []; g.ragdolls = []; g.smokes = [];
+        g.mut = {}; g.over = false; g.spectatorOnly = false; g.spectating = true;
+        g.specXray = true; g.specFreeCam = false;
+        g.specFreePos = new THREE.Vector3(0, 2, 0);
+        g.camera = new THREE.PerspectiveCamera();
+        g.viewTarget = null;
+        g.timeoutsUsed = { CT: 0, T: 0 };
+        g.timeoutLeft = 0; g.timeoutTeam = ''; g._timeoutPending = '';
+        let forceSyncCalls = 0;
+        g.net = { host: true, rosterDirty: false, forceStateSync() { forceSyncCalls++; } };
+        g.client = false;
+        g.opts = {
+          mode: 'comp', map: 'dust', size: 5, diff: 'normal', team: 'CT', mutators: [],
+          allVsAi: true, ctSize: 2, tSize: 5,
+          startMoney: 2400, roundsToWin: 13, halftimeSwap: true, tacticalTimeout: true,
+        };
+        g.blackboard = { CT: g._newBlackboard(), T: g._newBlackboard() };
+        g.emit = () => {}; g.emitSnd = () => {}; g.center = () => {}; g.openBuyAll = () => {};
+        g.clearRoundFx = () => {}; g.resetBlackboard = () => {}; g.botBuy = () => {};
+        g.resetModel = () => {};
+
+        // 1. Asymmetric allVsAi spawning: 2 human CT allies, 0 CT bots, 5 T bots
+        const p1 = g.createActor('CT', false, 'Human1');
+        p1.isPlayer = true;
+        g.player = p1;
+        g.createActor('CT', false, 'Human2');
+        const mode = new ModeComp(g);
+        g.mode = mode;
+        mode.setup();
+
+        const ctHumans = g.actors.filter((a) => a.team === 'CT' && !a.isBot).length;
+        const ctBots = g.actors.filter((a) => a.team === 'CT' && a.isBot).length;
+        const tBots = g.actors.filter((a) => a.team === 'T' && a.isBot).length;
+        const initMoney = p1.money;
+        const toWin = mode.toWin;
+
+        // 2. Halftime swap: swaps scores, actor teams, resets money to startMoney, sets net.rosterDirty & forceStateSync
+        mode.score = { CT: 7, T: 5 };
+        p1.money = 9500;
+        mode.round = mode.half;
+        mode.startRound();
+        const afterHalf = {
+          done: mode._halftimeDone,
+          scoreCT: mode.score.CT,
+          scoreT: mode.score.T,
+          p1Team: p1.team,
+          p1Money: p1.money,
+          rosterDirty: g.net.rosterDirty,
+          forceSyncCalls,
+        };
+
+        // 3. Tactical Timeout: immediate 30s in freeze, cancel, 1/team limit, queued non-overwrite
+        mode.phase = 'freeze';
+        const toReq1 = g.requestTimeout('CT');
+        const toActive = g.timeoutLeft === 30 && g.timeoutTeam === 'CT' && g.timeoutsUsed.CT === 1;
+        const toDupBlocked = g.requestTimeout('CT') === false;
+        g.cancelTimeout();
+        const toCancelled = g.timeoutLeft === 0 && g.timeoutTeam === '';
+        mode.phase = 'live';
+        const toQueuedT = g.requestTimeout('T');
+        const toOverwriteBlocked = g.requestTimeout('CT') === false;
+
+        // 4. Spectator X-Ray & FreeCam toggles + DEFAULT_BINDS.voicePtt
+        const xray1 = g.toggleSpecXray();
+        const xray2 = g.toggleSpecXray();
+        const fc1 = g.toggleSpecFreeCam();
+        const fc2 = g.toggleSpecFreeCam();
+        const voiceBind = DEFAULT_BINDS.voicePtt;
+
+        MapGen.dispose(map, scene);
+        return {
+          ctHumans, ctBots, tBots, initMoney, toWin, afterHalf,
+          toReq1, toActive, toDupBlocked, toCancelled, toQueuedT, toOverwriteBlocked,
+          xray1, xray2, fc1, fc2, voiceBind,
+        };
+      })()`,
+      ctx,
+    ) as {
+      ctHumans: number;
+      ctBots: number;
+      tBots: number;
+      initMoney: number;
+      toWin: number;
+      afterHalf: { done: boolean; scoreCT: number; scoreT: number; p1Team: string; p1Money: number; rosterDirty: boolean; forceSyncCalls: number };
+      toReq1: boolean;
+      toActive: boolean;
+      toDupBlocked: boolean;
+      toCancelled: boolean;
+      toQueuedT: boolean;
+      toOverwriteBlocked: boolean;
+      xray1: boolean;
+      xray2: boolean;
+      fc1: boolean;
+      fc2: boolean;
+      voiceBind: string;
+    };
+
+    expect(res.ctHumans).toBe(2);
+    expect(res.ctBots).toBe(0);
+    expect(res.tBots).toBe(5);
+    expect(res.initMoney).toBe(2400);
+    expect(res.toWin).toBe(13);
+    expect(res.afterHalf.done).toBe(true);
+    expect(res.afterHalf.scoreCT).toBe(5);
+    expect(res.afterHalf.scoreT).toBe(7);
+    expect(res.afterHalf.p1Team).toBe('T');
+    expect(res.afterHalf.p1Money).toBe(2400);
+    expect(res.afterHalf.rosterDirty).toBe(true);
+    expect(res.afterHalf.forceSyncCalls).toBeGreaterThanOrEqual(1);
+
+    expect(res.toReq1).toBe(true);
+    expect(res.toActive).toBe(true);
+    expect(res.toDupBlocked).toBe(true);
+    expect(res.toCancelled).toBe(true);
+    expect(res.toQueuedT).toBe(true);
+    expect(res.toOverwriteBlocked).toBe(true);
+
+    expect(res.xray1).toBe(false);
+    expect(res.xray2).toBe(true);
+    expect(res.fc1).toBe(true);
+    expect(res.fc2).toBe(false);
+    expect(res.voiceBind).toBe('KeyV');
+  }, 20_000);
 });
 
 describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
@@ -3018,12 +3668,19 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     // Outside active match, side buttons are not blocked
     const idleAux = h.dispatch('canvas', 'auxclick', { button: 3 });
 
-    // Inside active match (even without pointer lock), side buttons must be prevented across mousedown/mouseup/auxclick
+    // Inside active match (even without pointer lock), side buttons and right-click gestures must be prevented
     vm.runInContext('Engine.game = { over: false }; Engine.paused = false;', h.ctx);
     const activeDown = h.dispatch('canvas', 'mousedown', { button: 3 });
     const activeUp = h.dispatch('canvas', 'mouseup', { button: 4 });
     const activeAux3 = h.dispatch('canvas', 'auxclick', { button: 3 });
     const activeAux4 = h.dispatch('canvas', 'auxclick', { button: 4 });
+    const rightPointerDown = h.dispatch('document', 'pointerdown', { button: 2, buttons: 2 });
+    const rightPointerMove = h.dispatch('document', 'pointermove', { button: -1, buttons: 2 });
+    const rightPointerUp = h.dispatch('document', 'pointerup', { button: 2, buttons: 0 });
+    const rightAux = h.dispatch('document', 'auxclick', { button: 2 });
+    const matchDrag = h.dispatch('document', 'dragstart', {});
+    const matchCtx = h.dispatch('document', 'contextmenu', {});
+    const editableCtx = h.dispatch('document', 'contextmenu', { target: { tagName: 'INPUT' } });
 
     // In softActive, right-button press acts immediately as mPressed[2]/mouse[2] and never uses right-drag look
     vm.runInContext('Input.softActive = true; Input.endTick();', h.ctx);
@@ -3051,6 +3708,13 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     expect(activeUp.defaultPrevented).toBe(true);
     expect(activeAux3.defaultPrevented).toBe(true);
     expect(activeAux4.defaultPrevented).toBe(true);
+    expect(rightPointerDown.defaultPrevented).toBe(true);
+    expect(rightPointerMove.defaultPrevented).toBe(true);
+    expect(rightPointerUp.defaultPrevented).toBe(true);
+    expect(rightAux.defaultPrevented).toBe(true);
+    expect(matchDrag.defaultPrevented).toBe(true);
+    expect(matchCtx.defaultPrevented).toBe(true);
+    expect(editableCtx.defaultPrevented).toBe(false);
     expect(rightClickState.down).toBe(true);
     expect(rightClickState.pressed).toBe(true);
     expect(rightClickState.dx).toBe(0);
@@ -3301,5 +3965,99 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     expect(pkSrc).toContain('SandstormAccount.startWeeklyRun');
     expect(pkSrc).toContain('SandstormAccount.submitWeeklyRun');
     expect(pkSrc).toContain('onCoopCheckpoint');
+  });
+
+  it('verifies SecurityError fallback, TouchHud hardening, safe-area CSS, bg-pump on-demand, map HDR redlines, and NetConn handshake safety', async () => {
+    // 1. P1-40 + Edge cooldown guard:
+    //    - Outside cooldown (sandbox iframe without allow-pointer-lock): SecurityError falls back immediately to onLockFail
+    //    - Within 1.45s post-unlock cooldown on desktop fine-pointer: SecurityError routes to onLockCooldown (prevents Edge softActive right-drag gestures)
+    //    - During fullscreen transition shield: SecurityError routes to onFsTransitionUnlock
+    const secHarness = createCoreInputHarness({ inIframe: true });
+    const secRes = await vm.runInContext(
+      `(async () => {
+        let cooldownErr = null;
+        let failErr = null;
+        let fsErr = null;
+        window.matchMedia = () => ({ matches: true });
+        Input.onLockCooldown = (e) => { cooldownErr = e && e.name; };
+        Input.onLockFail = (e) => { failErr = e && e.name; };
+        Input.onFsTransitionUnlock = (e) => { fsErr = e && e.name; };
+        __testCanvas.requestPointerLock = () => Promise.reject(Object.assign(new Error('sandbox'), { name: 'SecurityError' }));
+        Input.lock();
+        await Promise.resolve();
+        await Promise.resolve();
+        const outsideCooldown = { cooldownErr, failErr, fsErr };
+
+        cooldownErr = null;
+        failErr = null;
+        fsErr = null;
+        Input._fsTransitionUntil = 0;
+        Input._lastUnlockT = performance.now();
+        Input.lock({ skipFullscreen: true });
+        await Promise.resolve();
+        await Promise.resolve();
+        const insideCooldown = { cooldownErr, failErr, fsErr };
+
+        cooldownErr = null;
+        failErr = null;
+        fsErr = null;
+        Input._lastUnlockT = -1e9;
+        Input.markFsTransition(650);
+        Input.lock({ skipFullscreen: true });
+        await Promise.resolve();
+        await Promise.resolve();
+        const duringFs = { cooldownErr, failErr, fsErr };
+
+        return { outsideCooldown, insideCooldown, duringFs };
+      })()`,
+      secHarness.ctx,
+    ) as {
+      outsideCooldown: { cooldownErr: string | null; failErr: string | null; fsErr: string | null };
+      insideCooldown: { cooldownErr: string | null; failErr: string | null; fsErr: string | null };
+      duringFs: { cooldownErr: string | null; failErr: string | null; fsErr: string | null };
+    };
+    expect(secRes.outsideCooldown).toEqual({ cooldownErr: null, failErr: 'SecurityError', fsErr: null });
+    expect(secRes.insideCooldown).toEqual({ cooldownErr: 'SecurityError', failErr: null, fsErr: null });
+    expect(secRes.duringFs).toEqual({ cooldownErr: null, failErr: null, fsErr: 'SecurityError' });
+
+    // 2. Static redlines & hardening checks: TouchHud z-index/controls, safe-area CSS, viewport-fit, bg-pump on-demand, map HDR/BackSide, unhandledrejection, NetConn handshake safety
+    const touchSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/touch-hud.js'), 'utf8');
+    expect(touchSrc).toContain('z-index:8;');
+    expect(touchSrc).toContain("dataset.action = 'pause'");
+    expect(touchSrc).toContain("dataset.action = 'switch'");
+    expect(touchSrc).toContain("['use', '交互'");
+    expect(touchSrc).toContain('Math.max(1, rect.width * 0.3)');
+
+    const htmlSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'index.html'), 'utf8');
+    expect(htmlSrc).toContain('viewport-fit=cover');
+
+    const cssSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'css/style.css'), 'utf8');
+    expect(cssSrc).toContain('env(safe-area-inset-top');
+    expect(cssSrc).toContain('env(safe-area-inset-bottom');
+
+    const mainSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/main.js'), 'utf8');
+    expect(mainSrc).toContain("window.addEventListener('unhandledrejection'");
+    expect(mainSrc).toContain('syncBgPump()');
+    expect(mainSrc).toContain("type: 'sandstorm:ready'");
+
+    const bgPumpSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/bg-pump.js'), 'utf8');
+    expect(bgPumpSrc).toContain("cmd === 'start'");
+    expect(bgPumpSrc).toContain("cmd === 'stop'");
+
+    const netSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/net.js'), 'utf8');
+    expect(netSrc).toContain('if (!welcomed)');
+    expect(netSrc).toContain("'duplicate_user'");
+    expect(netSrc).toContain('host_reconnecting');
+    expect(netSrc).toContain('host_reconnected');
+    expect(netSrc).toContain('room_full_spectate_only');
+    // Preserve user's relaxed WS timeouts (15000ms / 10000ms)
+    expect(netSrc).toContain('this._openSocket(role, name, 15000)');
+    expect(netSrc).toContain("this._openSocket(this.role || 'guest', this.name || '火星特勤', 10000)");
+
+    const mapSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/map.js'), 'utf8');
+    expect(mapSrc).not.toContain('new THREE.Color(4.2, 3.1, 0.55)');
+    expect(mapSrc).not.toContain('new THREE.Color(4.2, 0.2, 0.35)');
+    expect(mapSrc).not.toContain('new THREE.Color(1.85, 0.22, 0.36)');
+    expect(mapSrc).not.toContain('polygonOffsetFactor: -1');
   });
 });

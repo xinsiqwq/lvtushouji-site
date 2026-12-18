@@ -2,7 +2,8 @@ import type {
   AccountLoginResponse,
   UserPasskeySummary,
 } from '../../shared/types';
-import { ApiClientError, apiJson, notifyAuthChange } from './api';
+import { ApiClientError, apiJson } from './api';
+import { logClientEvent } from './logger';
 
 type WebAuthnClientCapabilities = {
   conditionalGet?: boolean;
@@ -52,7 +53,13 @@ async function ensureWebAuthnPolyfills(): Promise<void> {
   if (!polyfillsPromise) {
     polyfillsPromise = import('webauthn-polyfills')
       .then(() => undefined)
-      .catch(() => undefined);
+      .catch((err) => {
+        // Clear cached promise on transient import failure so subsequent attempts can retry
+        polyfillsPromise = null;
+        logClientEvent('warn', 'passkey', 'WebAuthn polyfill 加载失败，将在下次操作重试', {
+          meta: { error: err instanceof Error ? err.message : String(err) },
+        });
+      });
   }
   await polyfillsPromise;
 }
@@ -288,14 +295,21 @@ export function startConditionalPasskeyLogin(
         {
           method: 'POST',
           json: { challengeId, response: assertionJson },
+          signal: controller.signal,
         },
       );
-      notifyAuthChange('login', loginRes.csrfToken ?? null);
+      if (controller.signal.aborted) return;
+      logClientEvent('info', 'passkey', '条件自动填充通行密钥登录成功');
+      // Callers (e.g. AuthDialog -> completeAuthSuccess) emit AUTH_CHANGE_EVENT once; avoid duplicate notifyAuthChange
       onSuccess(loginRes);
     } catch (err) {
+      if (controller.signal.aborted) return;
       if (err instanceof ApiClientError && err.status === 404 && publicKey.rpId) {
         await trySignalUnknownCredential(publicKey.rpId, assertionJson.id);
       }
+      logClientEvent('warn', 'passkey', '条件通行密钥登录校验失败', {
+        status: err instanceof ApiClientError ? err.status : null,
+      });
       onError?.(err instanceof Error ? err : new Error('通行密钥登录失败'));
     }
   })();
@@ -326,6 +340,9 @@ export async function loginWithPasskeyButton(): Promise<AccountLoginResponse> {
     if (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
       throw new Error('已取消通行密钥登录');
     }
+    logClientEvent('warn', 'passkey', '浏览器读取通行密钥凭据失败', {
+      meta: { errorName: err instanceof Error ? err.name : 'UnknownError' },
+    });
     throw new Error('未能从当前设备读取通行密钥，请改用账号密码登录');
   }
 
@@ -334,12 +351,16 @@ export async function loginWithPasskeyButton(): Promise<AccountLoginResponse> {
       method: 'POST',
       json: { challengeId, response: assertionJson },
     });
-    notifyAuthChange('login', loginRes.csrfToken ?? null);
+    logClientEvent('info', 'passkey', '按钮通行密钥登录成功');
+    // Caller (`completeAuthSuccess`) handles state update & `notifyAuthChange('login')` once.
     return loginRes;
   } catch (err) {
     if (err instanceof ApiClientError && err.status === 404 && publicKey.rpId) {
       await trySignalUnknownCredential(publicKey.rpId, assertionJson.id);
     }
+    logClientEvent('warn', 'passkey', '通行密钥登录验证失败', {
+      status: err instanceof ApiClientError ? err.status : null,
+    });
     throw err;
   }
 }
@@ -377,6 +398,9 @@ export async function registerDevicePasskey(
     if (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'NotAllowedError')) {
       throw new Error('已取消添加通行密钥');
     }
+    logClientEvent('warn', 'passkey', '设备创建通行密钥失败', {
+      meta: { errorName: err instanceof Error ? err.name : 'UnknownError' },
+    });
     throw new Error('创建通行密钥失败，请检查系统生物识别或安全密钥设置');
   }
 
@@ -392,11 +416,15 @@ export async function registerDevicePasskey(
         },
       },
     );
+    logClientEvent('info', 'passkey', '设备通行密钥注册绑定成功');
     return res.passkey;
   } catch (err) {
     if (err instanceof ApiClientError && (err.status === 404 || err.status === 400) && publicKey.rp?.id) {
       await trySignalUnknownCredential(publicKey.rp.id, attestationJson.id);
     }
+    logClientEvent('warn', 'passkey', '设备通行密钥注册校验失败', {
+      status: err instanceof ApiClientError ? err.status : null,
+    });
     throw err;
   }
 }

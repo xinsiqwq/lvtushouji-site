@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
 import type { Journey, Media, Stop } from '../../shared/types';
 import type {
@@ -12,6 +12,7 @@ import type {
 } from '../../shared/v70-contracts';
 import { coordinates, date, id, object, text } from '../../shared/validators';
 import { buildSyncJourneyMediaStatements, extractJourneyMediaIds } from '../db/schema';
+import { writeAppLog } from '../lib/app-logger';
 import {
   bumpLibraryVersion,
   canEditJourney,
@@ -20,10 +21,30 @@ import {
   isOwnerOrAdmin,
   isSiteAdmin,
 } from '../lib/authz';
+import { queryInChunks, uniqueNonEmptyStrings } from '../lib/d1-batch';
 import { readBoundedJson, requireCloudUser } from '../middleware/security';
 import type { AppBindings, AppVariables, CloudContext } from '../types';
 
 export const tripsRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariables }>();
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
+
+type MultiCurrencySettlementSummary = ExpenseSettlementSummary & {
+  currencies: string[];
+  multiCurrency: boolean;
+  byCurrency: Record<string, ExpenseSettlementSummary>;
+};
 
 const VALID_CATEGORIES = new Set<ExpenseCategory>([
   'transport',
@@ -233,21 +254,36 @@ async function fetchTripParticipants(
   return participants;
 }
 
+function buildAllowedTripMemberSet(
+  participants: ReadonlyArray<{ userId: string }>,
+  access: { ownerId: string; actorUserId: string; isAdmin: boolean },
+): Set<string> {
+  const allowed = new Set<string>(participants.map((p) => p.userId));
+  allowed.add(access.ownerId);
+  if (access.ownerId === '' && access.isAdmin) {
+    allowed.add(access.actorUserId);
+  }
+  return allowed;
+}
+
 async function resolveDisplayNames(
   db: D1Database,
   userIds: ReadonlySet<string>,
 ): Promise<Map<string, string>> {
   const map = new Map<string, string>();
   map.set('', '站主');
-  const nonEmpty = [...userIds].filter((uid) => uid.length > 0);
+  const nonEmpty = uniqueNonEmptyStrings(userIds);
   if (nonEmpty.length === 0) return map;
 
-  const placeholders = nonEmpty.map(() => '?').join(',');
-  const rows = await db
-    .prepare(`SELECT id, display_name, username FROM users WHERE id IN (${placeholders})`)
-    .bind(...nonEmpty)
-    .all<{ id: string; display_name: string; username: string }>();
-  for (const r of rows.results) {
+  const rows = await queryInChunks<{ id: string; display_name: string; username: string }>(
+    db,
+    nonEmpty,
+    (chunk, ph) =>
+      db
+        .prepare(`SELECT id, display_name, username FROM users WHERE id IN (${ph})`)
+        .bind(...chunk),
+  );
+  for (const r of rows) {
     map.set(r.id, r.display_name || r.username || r.id);
   }
   for (const uid of nonEmpty) {
@@ -308,8 +344,9 @@ function buildEqualSplits(amountCents: number, participantIds: readonly string[]
   return splits;
 }
 
-function computeSettlementSummary(
-  visibleExpenses: readonly JourneyExpenseRecord[],
+function computeSingleCurrencySettlement(
+  expensesInCurrency: readonly JourneyExpenseRecord[],
+  currency: string,
   actorUserId: string,
   nameMap: ReadonlyMap<string, string>,
 ): ExpenseSettlementSummary {
@@ -324,14 +361,12 @@ function computeSettlementSummary(
 
   let sharedTotalCents = 0;
   let personalTotalCents = 0;
-  let currency = 'CNY';
-  let foundSharedCurrency = false;
 
   const paidMap = new Map<string, number>();
   const owedMap = new Map<string, number>();
   const participantSet = new Set<string>();
 
-  for (const exp of visibleExpenses) {
+  for (const exp of expensesInCurrency) {
     // CRITICAL INVARIANT: private / personal items NEVER enter shared AA splits!
     if (exp.isPrivate || exp.splitMode === 'personal') {
       if (exp.createdBy === actorUserId) {
@@ -340,10 +375,6 @@ function computeSettlementSummary(
       continue;
     }
 
-    if (!foundSharedCurrency && exp.currency) {
-      currency = exp.currency;
-      foundSharedCurrency = true;
-    }
     sharedTotalCents += exp.amountCents;
     byCategory[exp.category] = (byCategory[exp.category] ?? 0) + exp.amountCents;
 
@@ -417,11 +448,61 @@ function computeSettlementSummary(
   };
 }
 
+function computeSettlementSummary(
+  visibleExpenses: readonly JourneyExpenseRecord[],
+  actorUserId: string,
+  nameMap: ReadonlyMap<string, string>,
+): MultiCurrencySettlementSummary {
+  // P1-26: Group strictly by ISO currency code so different currencies are NEVER summed together!
+  const grouped = new Map<string, JourneyExpenseRecord[]>();
+  let primarySharedCurrency: string | null = null;
+
+  for (const exp of visibleExpenses) {
+    const cur = (exp.currency || 'CNY').trim().toUpperCase() || 'CNY';
+    let list = grouped.get(cur);
+    if (!list) {
+      list = [];
+      grouped.set(cur, list);
+    }
+    list.push(exp);
+    if (!primarySharedCurrency && !exp.isPrivate && exp.splitMode !== 'personal') {
+      primarySharedCurrency = cur;
+    }
+  }
+
+  if (grouped.size === 0) {
+    const empty = computeSingleCurrencySettlement([], 'CNY', actorUserId, nameMap);
+    return {
+      ...empty,
+      currencies: ['CNY'],
+      multiCurrency: false,
+      byCurrency: { CNY: empty },
+    };
+  }
+
+  const currencies = [...grouped.keys()];
+  const byCurrency: Record<string, ExpenseSettlementSummary> = {};
+  for (const cur of currencies) {
+    byCurrency[cur] = computeSingleCurrencySettlement(grouped.get(cur)!, cur, actorUserId, nameMap);
+  }
+
+  const primaryCurrency = primarySharedCurrency ?? currencies[0] ?? 'CNY';
+  const primary = byCurrency[primaryCurrency]!;
+
+  return {
+    ...primary,
+    currencies,
+    multiCurrency: currencies.length > 1,
+    byCurrency,
+  };
+}
+
 function validateAndNormalizeExpenseInput(
   body: Record<string, unknown>,
   defaults: {
     actorUserId: string;
     defaultParticipants: readonly string[];
+    allowedMemberIds: ReadonlySet<string>;
     existing?: ExpenseRow;
   },
 ): {
@@ -523,6 +604,8 @@ function validateAndNormalizeExpenseInput(
   }
   if (isPrivate) {
     payerUserId = ex ? ex.created_by : defaults.actorUserId;
+  } else if (!defaults.allowedMemberIds.has(payerUserId)) {
+    throw new ApiError('付款人必须为当前旅程成员（所有者或协作者）', 400);
   }
 
   let spentAt: string;
@@ -553,13 +636,20 @@ function validateAndNormalizeExpenseInput(
       const keys = Object.keys(body.splits as Record<string, unknown>);
       participantIds = keys.map((k) => (k === '' ? '' : id(k)));
     } else if (ex && body.splits === undefined && body.participantIds === undefined) {
-      const existingKeys = Object.keys(parseSplitsJson(ex.splits_json));
+      const existingKeys = Object.keys(parseSplitsJson(ex.splits_json)).filter((uid) =>
+        defaults.allowedMemberIds.has(uid),
+      );
       participantIds = existingKeys.length > 0 ? existingKeys : [...defaults.defaultParticipants];
     } else {
       participantIds = [...defaults.defaultParticipants];
     }
     if (participantIds.length === 0) {
       participantIds = [payerUserId];
+    }
+    for (const uid of participantIds) {
+      if (!defaults.allowedMemberIds.has(uid)) {
+        throw new ApiError('分摊成员必须为当前旅程成员（所有者或协作者）', 400);
+      }
     }
     splits = buildEqualSplits(amountCents, participantIds);
   } else {
@@ -577,6 +667,9 @@ function validateAndNormalizeExpenseInput(
     let sum = 0;
     for (const [rawUid, rawCents] of entries) {
       const uid = rawUid === '' ? '' : id(rawUid);
+      if (!defaults.allowedMemberIds.has(uid)) {
+        throw new ApiError('分摊成员必须为当前旅程成员（所有者或协作者）', 400);
+      }
       if (typeof rawCents !== 'number' || !Number.isSafeInteger(rawCents) || rawCents < 0) {
         throw new ApiError(`成员 ${uid || '站主'} 的分摊金额必须为非负整数（分）`, 400);
       }
@@ -673,15 +766,9 @@ tripsRoutes.get('/api/trips/:journeyId/expenses', async (c) => {
     (row) => Number(row.is_private) === 0 || row.created_by === access.actorUserId,
   );
 
-  const userIds = new Set<string>(participants.map((p) => p.userId));
-  for (const row of visibleRows) {
-    userIds.add(row.payer_user_id ?? '');
-    userIds.add(row.created_by ?? '');
-    for (const uid of Object.keys(parseSplitsJson(row.splits_json))) {
-      userIds.add(uid);
-    }
-  }
-  const nameMap = await resolveDisplayNames(costEnv.DB, userIds);
+  // P1-26: Restrict display-name resolution strictly to current trip members (prevents user enumeration)
+  const allowedMemberIds = buildAllowedTripMemberSet(participants, access);
+  const nameMap = await resolveDisplayNames(costEnv.DB, allowedMemberIds);
   const expenses = visibleRows.map((row) => mapExpenseRow(row, nameMap));
   const summary = computeSettlementSummary(expenses, access.actorUserId, nameMap);
 
@@ -700,10 +787,12 @@ tripsRoutes.post('/api/trips/:journeyId/expenses', async (c) => {
   const access = await requireTripEditAccess(costEnv.DB, ctx, journeyId);
   const body = await readBoundedJson(c.req.raw, 16384);
   const participants = await fetchTripParticipants(costEnv.DB, journeyId, access.ownerId);
+  const allowedMemberIds = buildAllowedTripMemberSet(participants, access);
 
   const validated = validateAndNormalizeExpenseInput(body, {
     actorUserId: access.actorUserId,
     defaultParticipants: participants.map((p) => p.userId),
+    allowedMemberIds,
   });
 
   const expenseId = `exp_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -782,13 +871,60 @@ tripsRoutes.patch('/api/trips/:journeyId/expenses/:expenseId', async (c) => {
     throw new ApiError('账单记录不存在', 404);
   }
 
+  // P1-26: Only expense creator, journey owner, or site admin may modify an expense
+  const isCreator = existing.created_by === access.actorUserId;
+  const canModify = isCreator || canPublishOrDeleteJourney(ctx, access.ownerId);
+  if (!canModify) {
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'warn',
+        source: 'server',
+        category: 'trips',
+        message: 'Unauthorized expense modification blocked (not creator/owner/admin)',
+        path: c.req.path,
+        method: c.req.method,
+        status: 403,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { journeyId, expenseId, actorUserId: access.actorUserId },
+      },
+      getWaitUntilSafe(c),
+    );
+    throw new ApiError('仅账单创建者、旅程所有者或管理员可修改此账单', 403);
+  }
+
   const body = await readBoundedJson(c.req.raw, 16384);
   const participants = await fetchTripParticipants(costEnv.DB, journeyId, access.ownerId);
+  const allowedMemberIds = buildAllowedTripMemberSet(participants, access);
   const validated = validateAndNormalizeExpenseInput(body, {
     actorUserId: access.actorUserId,
     defaultParticipants: participants.map((p) => p.userId),
+    allowedMemberIds,
     existing,
   });
+
+  // P1-26: Only the expense creator may toggle isPrivate / personal visibility
+  const prevIsPrivate = Number(existing.is_private) === 1;
+  if (validated.isPrivate !== prevIsPrivate && !isCreator) {
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'warn',
+        source: 'server',
+        category: 'trips',
+        message: 'Unauthorized expense isPrivate toggle blocked (creator-only)',
+        path: c.req.path,
+        method: c.req.method,
+        status: 403,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { journeyId, expenseId, actorUserId: access.actorUserId },
+      },
+      getWaitUntilSafe(c),
+    );
+    throw new ApiError('仅账单创建者可切换账单私密状态', 403);
+  }
 
   const currentVersion = Number(existing.version ?? 1);
   let baseVersion: number | null = null;
@@ -803,15 +939,7 @@ tripsRoutes.patch('/api/trips/:journeyId/expenses/:expenseId', async (c) => {
     baseVersion = body.baseVersion;
   }
 
-  const nameMap = await resolveDisplayNames(
-    costEnv.DB,
-    new Set([
-      existing.payer_user_id,
-      validated.payerUserId,
-      existing.created_by,
-      ...Object.keys(validated.splits),
-    ]),
-  );
+  const nameMap = await resolveDisplayNames(costEnv.DB, allowedMemberIds);
 
   const remoteRecord = mapExpenseRow(existing, nameMap);
   const nowIso = new Date().toISOString();
@@ -841,6 +969,22 @@ tripsRoutes.patch('/api/trips/:journeyId/expenses/:expenseId', async (c) => {
       access.actorUserId,
       proposedRecord as unknown as Record<string, unknown>,
       remoteRecord as unknown as Record<string, unknown>,
+    );
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'warn',
+        source: 'server',
+        category: 'trips',
+        message: 'Trip expense optimistic-lock version conflict recorded',
+        path: c.req.path,
+        method: c.req.method,
+        status: 409,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { journeyId, expenseId, baseVersion, currentVersion, conflictId: conflict.id },
+      },
+      getWaitUntilSafe(c),
     );
     return c.json(
       {
@@ -1062,12 +1206,21 @@ tripsRoutes.post('/api/trips/:journeyId/conflicts/:conflictId/resolve', async (c
         if (Number(existingExp.is_private) === 1 && existingExp.created_by !== access.actorUserId) {
           throw new ApiError('无权修改他人私人账单', 403);
         }
+        const isCreator = existingExp.created_by === access.actorUserId;
+        if (!isCreator && !canPublishOrDeleteJourney(ctx, access.ownerId)) {
+          throw new ApiError('仅账单创建者、旅程所有者或管理员可解决此账单冲突', 403);
+        }
         const participants = await fetchTripParticipants(costEnv.DB, journeyId, access.ownerId);
+        const allowedMemberIds = buildAllowedTripMemberSet(participants, access);
         const validated = validateAndNormalizeExpenseInput(chosenPayload, {
           actorUserId: access.actorUserId,
           defaultParticipants: participants.map((p) => p.userId),
+          allowedMemberIds,
           existing: existingExp,
         });
+        if (validated.isPrivate !== (Number(existingExp.is_private) === 1) && !isCreator) {
+          throw new ApiError('仅账单创建者可切换账单私密状态', 403);
+        }
         await costEnv.DB.prepare(
           `UPDATE journey_expenses
            SET payer_user_id = ?, category = ?, title = ?, amount_cents = ?, currency = ?,
@@ -1183,11 +1336,15 @@ tripsRoutes.post('/api/trips/:journeyId/conflicts/:conflictId/resolve', async (c
       const referencedMediaIds = extractJourneyMediaIds(mergedJourney);
       if (referencedMediaIds.length > 0) {
         const existingMediaSet = new Set(extractJourneyMediaIds(currentJourney));
-        const ph = referencedMediaIds.map(() => '?').join(',');
-        const mRows = await costEnv.DB.prepare(`SELECT id, owner_id FROM media WHERE id IN (${ph})`)
-          .bind(...referencedMediaIds)
-          .all<{ id: string; owner_id?: string }>();
-        const ownerById = new Map<string, string>(mRows.results.map((r) => [r.id, r.owner_id ?? '']));
+        const mRows = await queryInChunks<{ id: string; owner_id?: string }>(
+          costEnv.DB,
+          referencedMediaIds,
+          (chunk, ph) =>
+            costEnv.DB
+              .prepare(`SELECT id, owner_id FROM media WHERE id IN (${ph})`)
+              .bind(...chunk),
+        );
+        const ownerById = new Map<string, string>(mRows.map((r) => [r.id, r.owner_id ?? '']));
         for (const mid of referencedMediaIds) {
           if (!ownerById.has(mid)) {
             throw new ApiError(`合并结果引用的影像不存在: ${mid}`, 404);
@@ -1560,14 +1717,14 @@ tripsRoutes.get('/api/passport', async (c) => {
 
   if (accessibleJourneyMap.size > 0) {
     const journeyIds = [...accessibleJourneyMap.keys()];
-    const jPh = journeyIds.map(() => '?').join(',');
-    const revRes = await costEnv.DB.prepare(
-      `SELECT * FROM media_revisit_links WHERE journey_id IN (${jPh}) ORDER BY created_at DESC`,
-    )
-      .bind(...journeyIds)
-      .all<RevisitLinkRow>();
-    revisitRows.push(...revRes.results);
-    for (const rev of revRes.results) {
+    const revRows = await queryInChunks<RevisitLinkRow>(costEnv.DB, journeyIds, (chunk, ph) =>
+      costEnv.DB
+        .prepare(`SELECT * FROM media_revisit_links WHERE journey_id IN (${ph})`)
+        .bind(...chunk),
+    );
+    revRows.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+    revisitRows.push(...revRows);
+    for (const rev of revRows) {
       uniquePhotoIds.add(rev.media_a_id);
       uniquePhotoIds.add(rev.media_b_id);
     }
@@ -1575,19 +1732,17 @@ tripsRoutes.get('/api/passport', async (c) => {
 
   if (uniquePhotoIds.size > 0) {
     const photoIds = [...uniquePhotoIds];
-    // Batch in chunks of 80 to stay safely below SQLite bind-parameter limits
-    for (let i = 0; i < photoIds.length; i += 80) {
-      const chunk = photoIds.slice(i, i + 80);
-      const ph = chunk.map(() => '?').join(',');
-      const mRes = await costEnv.DB.prepare(`SELECT id, data FROM media WHERE id IN (${ph})`)
-        .bind(...chunk)
-        .all<{ id: string; data: string }>();
-      for (const mr of mRes.results) {
-        try {
-          mediaById.set(mr.id, JSON.parse(mr.data) as Media);
-        } catch {
-          /* ignore */
-        }
+    const mRows = await queryInChunks<{ id: string; data: string }>(
+      costEnv.DB,
+      photoIds,
+      (chunk, ph) =>
+        costEnv.DB.prepare(`SELECT id, data FROM media WHERE id IN (${ph})`).bind(...chunk),
+    );
+    for (const mr of mRows) {
+      try {
+        mediaById.set(mr.id, JSON.parse(mr.data) as Media);
+      } catch {
+        /* ignore */
       }
     }
 

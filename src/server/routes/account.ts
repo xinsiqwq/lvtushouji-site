@@ -19,9 +19,11 @@ import type {
 } from '../../shared/types';
 import type { QuotaPoolStatus } from '../../shared/v70-contracts';
 import { getQuotaPoolStatus } from '../middleware/cost-limits';
+import { writeAppLog } from '../lib/app-logger';
 import {
   enforceRegistrationGuards,
   issueRegistrationChallenge,
+  refundRegistrationDailyCap,
   refundRegistrationInvite,
 } from '../lib/anti-abuse';
 import {
@@ -60,6 +62,12 @@ export const accountRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVar
 const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const RECOVERY_CODE_COUNT = 8;
 const MAX_SESSIONS_PER_USER = 20;
+const DUMMY_PASSWORD_RECORD = JSON.stringify({
+  algorithm: 'pbkdf2-sha256-v1',
+  iterations: 100000,
+  salt: '0'.repeat(64),
+  digest: '0'.repeat(64),
+});
 
 type UserRow = {
   id: string;
@@ -342,15 +350,24 @@ accountRoutes.post('/api/account/register', async (c) => {
   const avatarPreset = parseAvatarPreset(body.avatarPreset, 'orbit');
   const password = validatePassword(body.password);
 
-  const { inviteCodeUsed } = await enforceRegistrationGuards(c.req.raw, costEnv, ctx, body);
-
-  const existing = await costEnv.DB.prepare('SELECT id FROM users WHERE username_lower = ?')
-    .bind(usernameLower)
-    .first<{ id: string }>();
-  if (existing) {
-    await refundRegistrationInvite(costEnv.DB, inviteCodeUsed);
-    throw new CloudSecurityError('该用户名已被占用，请更换后再试', 409);
-  }
+  const { inviteCodeUsed, dailyCapClaimed } = await enforceRegistrationGuards(
+    c.req.raw,
+    costEnv,
+    ctx,
+    body,
+    {
+      preQuotaCheck: async () => {
+        const existing = await costEnv.DB.prepare(
+          'SELECT id FROM users WHERE username_lower = ?',
+        )
+          .bind(usernameLower)
+          .first<{ id: string }>();
+        if (existing) {
+          throw new CloudSecurityError('该用户名已被占用，请更换后再试', 409);
+        }
+      },
+    },
+  );
 
   const now = Date.now();
   const nowIso = iso(now);
@@ -408,6 +425,9 @@ accountRoutes.post('/api/account/register', async (c) => {
     ]);
   } catch (error) {
     await refundRegistrationInvite(costEnv.DB, inviteCodeUsed);
+    if (dailyCapClaimed) {
+      await refundRegistrationDailyCap(costEnv.DB, now);
+    }
     if (String(error).toLowerCase().includes('unique')) {
       throw new CloudSecurityError('该用户名已被占用，请更换后再试', 409);
     }
@@ -460,10 +480,11 @@ accountRoutes.post('/api/account/login', async (c) => {
     throw new CloudSecurityError('请输入用户名和密码', 400);
   }
 
+  const ipUserLimitKey = `acct:login:ip_user:${ctx.address}:${usernameLower}`;
   const limits = await Promise.all([
     countRateLimit(costEnv, `acct:login:visitor:${ctx.visitorId}`, 15 * 60_000, 8),
     countRateLimit(costEnv, `acct:login:ip:${ctx.address}`, 15 * 60_000, 12),
-    countRateLimit(costEnv, `acct:login:user:${usernameLower}`, 15 * 60_000, 8),
+    countRateLimit(costEnv, ipUserLimitKey, 15 * 60_000, 8),
   ]);
   if (limits.some(Boolean)) {
     noteSecurityEvent(ctx, 'blocked', '账号登录频率限制');
@@ -474,9 +495,13 @@ accountRoutes.post('/api/account/login', async (c) => {
     .bind(usernameLower)
     .first<UserRow>();
 
-  const valid = row
-    ? await verifyPasswordRecord(password, row.password_hash, costEnv.SESSION_SECRET)
-    : false;
+  // Run constant-work dummy PBKDF2 even when user is absent to prevent username timing enumeration
+  const verified = await verifyPasswordRecord(
+    password,
+    row ? row.password_hash : DUMMY_PASSWORD_RECORD,
+    costEnv.SESSION_SECRET,
+  );
+  const valid = Boolean(row) && verified;
   if (!row || !valid) {
     noteSecurityEvent(ctx, 'auth', '账号登录失败');
     throw new CloudSecurityError('用户名或密码错误', 401);
@@ -493,7 +518,7 @@ accountRoutes.post('/api/account/login', async (c) => {
   await costEnv.DB.batch([
     costEnv.DB.prepare('DELETE FROM security_limits WHERE key = ? OR key = ?').bind(
       `acct:login:visitor:${ctx.visitorId}`,
-      `acct:login:user:${usernameLower}`,
+      ipUserLimitKey,
     ),
   ]);
 
@@ -551,7 +576,7 @@ accountRoutes.post('/api/account/recover', async (c) => {
   const limits = await Promise.all([
     countRateLimit(costEnv, `acct:recover:visitor:${ctx.visitorId}`, 15 * 60_000, 5),
     countRateLimit(costEnv, `acct:recover:ip:${ctx.address}`, 15 * 60_000, 8),
-    countRateLimit(costEnv, `acct:recover:user:${usernameLower}`, 15 * 60_000, 5),
+    countRateLimit(costEnv, `acct:recover:ip_user:${ctx.address}:${usernameLower}`, 15 * 60_000, 5),
   ]);
   if (limits.some(Boolean)) {
     noteSecurityEvent(ctx, 'blocked', '恢复码尝试过于频繁');
@@ -564,12 +589,6 @@ accountRoutes.post('/api/account/recover', async (c) => {
   if (!row) {
     noteSecurityEvent(ctx, 'auth', '恢复码重置失败');
     throw new CloudSecurityError('用户名或恢复码无效', 401);
-  }
-  if (row.status === 'banned') {
-    throw new CloudSecurityError(
-      `该账号已被停用${row.ban_reason ? `：${row.ban_reason}` : ''}`,
-      403,
-    );
   }
 
   let storedHashes: string[] = [];
@@ -596,6 +615,14 @@ accountRoutes.post('/api/account/recover', async (c) => {
     throw new CloudSecurityError('用户名或恢复码无效', 401);
   }
 
+  // Only reveal ban status AFTER recovery code has been proven valid
+  if (row.status === 'banned') {
+    throw new CloudSecurityError(
+      `该账号已被停用${row.ban_reason ? `：${row.ban_reason}` : ''}`,
+      403,
+    );
+  }
+
   const nextHashes = storedHashes.filter((_, idx) => idx !== matchIdx);
   const nextPasswordHash = await hashPasswordRecord(newPassword, costEnv.SESSION_SECRET);
   const now = Date.now();
@@ -618,10 +645,29 @@ accountRoutes.post('/api/account/recover', async (c) => {
     throw new CloudSecurityError('账号状态已变更，请重试', 409);
   }
 
-  await costEnv.DB.prepare('DELETE FROM user_sessions WHERE user_id = ?').bind(row.id).run();
+  const revokeStmts: D1PreparedStatement[] = [
+    costEnv.DB.prepare('DELETE FROM user_sessions WHERE user_id = ?').bind(row.id),
+    costEnv.DB.prepare('DELETE FROM user_passkeys WHERE user_id = ?').bind(row.id),
+  ];
+  if (row.role === 'admin') {
+    revokeStmts.push(costEnv.DB.prepare('DELETE FROM security_sessions'));
+  }
+  await costEnv.DB.batch(revokeStmts);
   const user = mapUserRow(row);
   const csrfToken = await issueUserSession(c.req.raw, costEnv, ctx, user, 'recovery');
   noteSecurityEvent(ctx, 'auth', '恢复码重置密码成功');
+  await writeAppLog(costEnv, {
+    level: 'info',
+    source: 'server',
+    category: 'account',
+    message: `恢复码重置密码并撤销旧会话/通行密钥：${user.username}`,
+    path: '/api/account/recover',
+    method: 'POST',
+    status: 200,
+    address: ctx.address,
+    visitorId: ctx.visitorId,
+    meta: { userId: user.id, remainingRecoveryCodes: nextHashes.length },
+  });
 
   const response: AccountRecoverResponse = {
     user: ctx.user!,
@@ -938,6 +984,7 @@ accountRoutes.post('/api/account/passkeys/register/options', async (c) => {
   const result = await createPasskeyRegistrationOptions(c.req.raw, costEnv, ctx, user, {
     promotion: body.promotion === true,
     name: body.name,
+    requireUserVerification: body.requireUserVerification === true,
   });
   return c.json(result);
 });
@@ -963,6 +1010,18 @@ accountRoutes.post('/api/account/passkeys/register/verify', async (c) => {
     body.name,
   );
   noteSecurityEvent(ctx, 'auth', '绑定通行密钥');
+  await writeAppLog(costEnv, {
+    level: 'info',
+    source: 'server',
+    category: 'passkey',
+    message: `绑定通行密钥：${passkey.name}`,
+    path: '/api/account/passkeys/register/verify',
+    method: 'POST',
+    status: 201,
+    address: ctx.address,
+    visitorId: ctx.visitorId,
+    meta: { userId: user.id, backedUp: passkey.backedUp, deviceType: passkey.deviceType },
+  });
   return c.json({ passkey }, 201);
 });
 
@@ -978,7 +1037,10 @@ accountRoutes.post('/api/account/passkeys/login/options', async (c) => {
     throw new CloudSecurityError('通行密钥验证发起过于频繁，请稍后再试', 429);
   }
 
-  const result = await createPasskeyAuthenticationOptions(c.req.raw, costEnv, ctx);
+  const body = await readBoundedJson(c.req.raw).catch(() => ({}) as Record<string, unknown>);
+  const result = await createPasskeyAuthenticationOptions(c.req.raw, costEnv, ctx, {
+    requireUserVerification: body.requireUserVerification === true,
+  });
   return c.json(result);
 });
 
@@ -1001,7 +1063,23 @@ accountRoutes.post('/api/account/passkeys/login/verify', async (c) => {
     throw new CloudSecurityError('通行密钥验证响应无效', 400);
   }
 
-  const joined = await verifyPasskeyAuthentication(costEnv, challengeId, response);
+  let joined;
+  try {
+    joined = await verifyPasskeyAuthentication(costEnv, challengeId, response);
+  } catch (err) {
+    await writeAppLog(costEnv, {
+      level: 'warn',
+      source: 'server',
+      category: 'passkey',
+      message: `通行密钥登录校验失败：${err instanceof Error ? err.message : '验证失败'}`,
+      path: '/api/account/passkeys/login/verify',
+      method: 'POST',
+      status: err instanceof CloudSecurityError ? err.status : 401,
+      address: ctx.address,
+      visitorId: ctx.visitorId,
+    });
+    throw err;
+  }
   const user: AccountSessionUser = {
     id: joined.u_id,
     username: joined.u_username,

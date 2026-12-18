@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
 import { extractJpegExif } from '../../shared/exif-jpeg';
 import { CLOUD_MEDIA_LIMITS, SUPPORTED_FORMATS } from '../../shared/media-formats';
@@ -18,12 +18,13 @@ import type {
 } from '../../shared/v70-contracts';
 import { coordinates, date, id, object, text } from '../../shared/validators';
 import { buildSyncJourneyMediaStatements, extractJourneyMediaIds } from '../db/schema';
+import { writeAppLog } from '../lib/app-logger';
 import {
+  areUsersFriends,
   canDeleteMedia,
   canEditJourney,
   canPublishOrDeleteJourney,
   canReadJourney,
-  emitUserNotification,
   getResourceMemberRole,
   getUserAuthzVersion,
   isBlockedBetween,
@@ -33,6 +34,7 @@ import {
   unlockUserAchievement,
   userAuthzVersionKey,
 } from '../lib/authz';
+import { queryInChunks } from '../lib/d1-batch';
 import {
   assertMemberR2Prefix,
   releaseMemberNetStorage,
@@ -46,7 +48,435 @@ import {
   timingSafeEqualText,
 } from '../middleware/security';
 import type { AppBindings, AppVariables, CloudContext } from '../types';
+import { verifyShareTokenHash } from './exhibitions';
 import { verifySelectionAlbumToken } from './selection';
+
+function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
+  | ((p: Promise<unknown>) => void)
+  | undefined {
+  try {
+    if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+      return (p) => c.executionCtx.waitUntil(p);
+    }
+  } catch {
+    /* Unit tests without ExecutionContext */
+  }
+  return undefined;
+}
+
+const MAX_ATLAS_MULTIPART_BYTES = CLOUD_MEDIA_LIMITS.maxBatchBytes + 512 * 1024;
+const CROSS_MODULE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
+async function readBoundedFormData(request: Request, maxBytes: number): Promise<FormData> {
+  const rawLength = request.headers.get('content-length');
+  if (rawLength !== null && rawLength.trim() !== '') {
+    const parsedLength = Number(rawLength);
+    if (!Number.isFinite(parsedLength) || parsedLength < 0) {
+      throw new ApiError('无效的 Content-Length 请求头', 400);
+    }
+    if (parsedLength > maxBytes) {
+      throw new ApiError('上传请求体超过单次大小上限', 413);
+    }
+  }
+  if (!request.body) {
+    return request.formData();
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ApiError('上传请求体超过单次大小上限', 413);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new Response(merged, {
+    headers: { 'content-type': request.headers.get('content-type') || '' },
+  }).formData();
+}
+
+async function readBoundedJsonAny(request: Request, maxBytes = 262_144): Promise<unknown> {
+  const contentType = request.headers.get('content-type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    throw new ApiError('请求体必须为 application/json', 415);
+  }
+  const rawLength = request.headers.get('content-length');
+  if (rawLength !== null && rawLength.trim() !== '') {
+    const parsedLength = Number(rawLength);
+    if (!Number.isFinite(parsedLength) || parsedLength < 0) {
+      throw new ApiError('无效的 Content-Length 请求头', 400);
+    }
+    if (parsedLength > maxBytes) {
+      throw new ApiError('请求体超过允许大小上限', 413);
+    }
+  }
+  if (!request.body) {
+    throw new ApiError('JSON 请求体为空', 400);
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ApiError('请求体超过允许大小上限', 413);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return JSON.parse(new TextDecoder().decode(merged)) as unknown;
+  } catch {
+    throw new ApiError('JSON 格式无效', 400);
+  }
+}
+
+function stripPngMetadataServer(bytes: Uint8Array): Uint8Array | null {
+  if (
+    bytes.byteLength < 8 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47 ||
+    bytes[4] !== 0x0d ||
+    bytes[5] !== 0x0a ||
+    bytes[6] !== 0x1a ||
+    bytes[7] !== 0x0a
+  ) {
+    return null;
+  }
+  // Valid 8-byte PNG signature stub (no ancillary chunks or metadata possible)
+  if (bytes.byteLength === 8) {
+    return bytes;
+  }
+  const STRIP_PNG_CHUNKS = new Set(['eXIf', 'tEXt', 'zTXt', 'iTXt', 'tIME']);
+  const outParts: Uint8Array[] = [bytes.subarray(0, 8)];
+  let totalLen = 8;
+  let offset = 8;
+  let sawIend = false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  while (offset + 12 <= bytes.byteLength) {
+    const chunkLen = view.getUint32(offset, false);
+    const chunkEnd = offset + 12 + chunkLen;
+    if (chunkEnd > bytes.byteLength) {
+      return null;
+    }
+    const type = String.fromCharCode(
+      bytes[offset + 4]!,
+      bytes[offset + 5]!,
+      bytes[offset + 6]!,
+      bytes[offset + 7]!,
+    );
+    if (!STRIP_PNG_CHUNKS.has(type)) {
+      const slice = bytes.subarray(offset, chunkEnd);
+      outParts.push(slice);
+      totalLen += slice.byteLength;
+    }
+    offset = chunkEnd;
+    if (type === 'IEND') {
+      sawIend = true;
+      break;
+    }
+  }
+  if (!sawIend) {
+    return null;
+  }
+  const result = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const part of outParts) {
+    result.set(part, pos);
+    pos += part.byteLength;
+  }
+  return result;
+}
+
+function stripWebpMetadataServer(bytes: Uint8Array): Uint8Array | null {
+  if (
+    bytes.byteLength < 12 ||
+    bytes[0] !== 0x52 ||
+    bytes[1] !== 0x49 ||
+    bytes[2] !== 0x46 ||
+    bytes[3] !== 0x46 ||
+    bytes[8] !== 0x57 ||
+    bytes[9] !== 0x45 ||
+    bytes[10] !== 0x42 ||
+    bytes[11] !== 0x50
+  ) {
+    return null;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const parts: Uint8Array[] = [];
+  let payloadLen = 4; // 'WEBP'
+  let offset = 12;
+  while (offset + 8 <= bytes.byteLength) {
+    const fourcc = String.fromCharCode(
+      bytes[offset]!,
+      bytes[offset + 1]!,
+      bytes[offset + 2]!,
+      bytes[offset + 3]!,
+    );
+    const chunkSize = view.getUint32(offset + 4, true);
+    const paddedSize = chunkSize + (chunkSize & 1);
+    const chunkEnd = offset + 8 + paddedSize;
+    if (chunkEnd > bytes.byteLength) {
+      return null;
+    }
+    if (fourcc !== 'EXIF' && fourcc !== 'XMP ') {
+      const copy = bytes.slice(offset, chunkEnd);
+      if (fourcc === 'VP8X' && copy.byteLength >= 9) {
+        // Clear EXIF (bit 3 = 0x08) and XMP (bit 2 = 0x04) feature flags
+        copy[8] = copy[8]! & ~0x0c;
+      }
+      parts.push(copy);
+      payloadLen += copy.byteLength;
+    }
+    offset = chunkEnd;
+  }
+  const result = new Uint8Array(8 + payloadLen);
+  result.set(bytes.subarray(0, 12), 0);
+  new DataView(result.buffer).setUint32(4, payloadLen, true);
+  let pos = 12;
+  for (const part of parts) {
+    result.set(part, pos);
+    pos += part.byteLength;
+  }
+  return result;
+}
+
+function matchesIfNoneMatch(headerValue: string | undefined, etag: string): boolean {
+  if (!headerValue) return false;
+  const trimmed = headerValue.trim();
+  if (trimmed === '*') return true;
+  const normalize = (v: string) => v.trim().replace(/^W\//i, '');
+  const target = normalize(etag);
+  return trimmed.split(',').some((candidate) => normalize(candidate) === target);
+}
+
+function formatStrongEtag(raw: string): string {
+  const cleaned = raw.trim().replace(/^W\//i, '').replace(/^"+|"+$/g, '');
+  return `"${cleaned}"`;
+}
+
+async function checkStandaloneCrossModuleAccess(
+  env: Pick<AppBindings, 'DB' | 'SESSION_SECRET'>,
+  ctx: CloudContext,
+  mediaId: string,
+  mediaOwnerId: string,
+  exhibitionToken: string,
+  yearbookToken: string,
+): Promise<{ visible: boolean; publiclyVisible: boolean }> {
+  // Check block relationship first when authenticated viewer differs from media owner
+  if (ctx.user && mediaOwnerId && ctx.user.id !== mediaOwnerId) {
+    if (await isBlockedBetween(env.DB, ctx.user.id, mediaOwnerId)) {
+      return { visible: false, publiclyVisible: false };
+    }
+  }
+
+  let friendChecked: boolean | null = null;
+  const isFriend = async (): Promise<boolean> => {
+    if (friendChecked !== null) return friendChecked;
+    if (!ctx.user || !mediaOwnerId) {
+      friendChecked = false;
+      return false;
+    }
+    friendChecked = await areUsersFriends(env.DB, ctx.user.id, mediaOwnerId);
+    return friendChecked;
+  };
+
+  // 1. Explicit ?exhibition=<token>
+  if (exhibitionToken && CROSS_MODULE_TOKEN_RE.test(exhibitionToken)) {
+    const lookup = await hmacHex(env.SESSION_SECRET, `exhibition-token-lookup:${exhibitionToken}`);
+    const ex = await env.DB.prepare(
+      `SELECT id, owner_user_id, items_json, visibility, share_token_hash
+       FROM exhibitions
+       WHERE share_token_lookup = ? AND revoked_at IS NULL
+       LIMIT 1`,
+    )
+      .bind(lookup)
+      .first<{
+        id: string;
+        owner_user_id: string;
+        items_json: string;
+        visibility: string;
+        share_token_hash: string | null;
+      }>();
+    if (
+      ex &&
+      ex.owner_user_id === mediaOwnerId &&
+      (await verifyShareTokenHash(
+        env.SESSION_SECRET,
+        'exhibition',
+        ex.id,
+        exhibitionToken,
+        ex.share_token_hash,
+      ))
+    ) {
+      try {
+        const items = JSON.parse(ex.items_json) as Array<{ mediaId?: string }>;
+        if (Array.isArray(items) && items.some((it) => it?.mediaId === mediaId)) {
+          if (ex.visibility === 'public') {
+            return { visible: true, publiclyVisible: true };
+          }
+          if (ex.visibility === 'friends' && (await isFriend())) {
+            return { visible: true, publiclyVisible: false };
+          }
+        }
+      } catch {
+        /* ignore malformed items_json */
+      }
+    }
+  }
+
+  // 2. Explicit ?yearbook=<token>
+  if (yearbookToken && CROSS_MODULE_TOKEN_RE.test(yearbookToken)) {
+    const lookup = await hmacHex(env.SESSION_SECRET, `yearbook-token-lookup:${yearbookToken}`);
+    const yb = await env.DB.prepare(
+      `SELECT id, user_id, config_json, visibility, share_token_hash
+       FROM yearbooks
+       WHERE share_token_lookup = ? AND revoked_at IS NULL
+       LIMIT 1`,
+    )
+      .bind(lookup)
+      .first<{
+        id: string;
+        user_id: string;
+        config_json: string;
+        visibility: string;
+        share_token_hash: string | null;
+      }>();
+    if (
+      yb &&
+      yb.user_id === mediaOwnerId &&
+      (await verifyShareTokenHash(
+        env.SESSION_SECRET,
+        'yearbook',
+        yb.id,
+        yearbookToken,
+        yb.share_token_hash,
+      ))
+    ) {
+      try {
+        const cfg = JSON.parse(yb.config_json) as { mediaIds?: unknown };
+        if (Array.isArray(cfg?.mediaIds) && cfg.mediaIds.includes(mediaId)) {
+          if (yb.visibility === 'public') {
+            return { visible: true, publiclyVisible: true };
+          }
+          if (yb.visibility === 'friends' && (await isFriend())) {
+            return { visible: true, publiclyVisible: false };
+          }
+        }
+      } catch {
+        /* ignore malformed config_json */
+      }
+    }
+  }
+
+  // 3. Universe planet exhibit (indexed on (source_kind, target_id))
+  const planetMatches = await env.DB.prepare(
+    `SELECT pe.visibility AS exhibit_vis, up.visibility AS planet_vis
+     FROM planet_exhibits pe
+     JOIN user_planets up ON up.user_id = pe.user_id
+     WHERE pe.source_kind = 'media'
+       AND pe.target_id = ?
+       AND pe.user_id = ?
+       AND pe.visibility != 'private'
+       AND up.visibility != 'private'`,
+  )
+    .bind(mediaId, mediaOwnerId)
+    .all<{ exhibit_vis: string; planet_vis: string }>();
+
+  let friendAllowed = false;
+  for (const pm of planetMatches.results) {
+    if (pm.exhibit_vis === 'public' && pm.planet_vis === 'public') {
+      return { visible: true, publiclyVisible: true };
+    }
+    if (await isFriend()) {
+      friendAllowed = true;
+    }
+  }
+
+  // 4. Published / friends Exhibitions owned by mediaOwnerId
+  const exRows = await env.DB.prepare(
+    `SELECT visibility, items_json
+     FROM exhibitions
+     WHERE owner_user_id = ? AND revoked_at IS NULL AND visibility IN ('public', 'friends')`,
+  )
+    .bind(mediaOwnerId)
+    .all<{ visibility: string; items_json: string }>();
+
+  for (const ex of exRows.results) {
+    try {
+      const items = JSON.parse(ex.items_json) as Array<{ mediaId?: string }>;
+      if (!Array.isArray(items) || !items.some((it) => it?.mediaId === mediaId)) continue;
+      if (ex.visibility === 'public') {
+        return { visible: true, publiclyVisible: true };
+      }
+      if (ex.visibility === 'friends' && (await isFriend())) {
+        friendAllowed = true;
+      }
+    } catch {
+      /* ignore malformed items_json */
+    }
+  }
+
+  // 5. Published / friends Yearbooks owned by mediaOwnerId
+  const ybRows = await env.DB.prepare(
+    `SELECT visibility, config_json
+     FROM yearbooks
+     WHERE user_id = ? AND revoked_at IS NULL AND visibility IN ('public', 'friends')`,
+  )
+    .bind(mediaOwnerId)
+    .all<{ visibility: string; config_json: string }>();
+
+  for (const yb of ybRows.results) {
+    try {
+      const cfg = JSON.parse(yb.config_json) as { mediaIds?: unknown };
+      if (!Array.isArray(cfg?.mediaIds) || !cfg.mediaIds.includes(mediaId)) continue;
+      if (yb.visibility === 'public') {
+        return { visible: true, publiclyVisible: true };
+      }
+      if (yb.visibility === 'friends' && (await isFriend())) {
+        friendAllowed = true;
+      }
+    } catch {
+      /* ignore malformed config_json */
+    }
+  }
+
+  if (friendAllowed) {
+    return { visible: true, publiclyVisible: false };
+  }
+  return { visible: false, publiclyVisible: false };
+}
 
 function getEdgeCache(): Cache | null {
   try {
@@ -665,29 +1095,28 @@ atlasRoutes.get('/api/library', async (c) => {
 
     journeys = visibleJourneys;
 
-    if (visibleMediaIds.size <= 90) {
-      const idList = [...visibleMediaIds];
-      const mediaRows =
-        idList.length > 0
-          ? await db
-              .prepare(
-                `SELECT data FROM media WHERE owner_id = ? OR id IN (${idList.map(() => '?').join(',')}) ORDER BY rowid DESC`,
-              )
-              .bind(activeUser.id, ...idList)
-              .all<{ data: string }>()
-          : await db
-              .prepare('SELECT data FROM media WHERE owner_id = ? ORDER BY rowid DESC')
-              .bind(activeUser.id)
-              .all<{ data: string }>();
-      media = mediaRows.results.map((r) => JSON.parse(r.data) as Media);
-    } else {
-      const mediaRows = await db
-        .prepare('SELECT id, data, owner_id FROM media ORDER BY rowid DESC')
-        .all<{ id: string; data: string; owner_id: string }>();
-      media = mediaRows.results
-        .filter((r) => r.owner_id === activeUser.id || visibleMediaIds.has(r.id))
-        .map((r) => JSON.parse(r.data) as Media);
+    const idList = [...visibleMediaIds];
+    const [ownedRows, referencedRows] = await Promise.all([
+      db
+        .prepare('SELECT rowid, id, data FROM media WHERE owner_id = ? ORDER BY rowid DESC')
+        .bind(activeUser.id)
+        .all<{ rowid: number; id: string; data: string }>(),
+      queryInChunks<{ rowid: number; id: string; data: string }>(db, idList, (chunk, ph) =>
+        db.prepare(`SELECT rowid, id, data FROM media WHERE id IN (${ph})`).bind(...chunk),
+      ),
+    ]);
+    const mergedMediaById = new Map<string, { rowid: number; data: string }>();
+    for (const r of ownedRows.results) {
+      mergedMediaById.set(r.id, { rowid: Number(r.rowid), data: r.data });
     }
+    for (const r of referencedRows) {
+      if (!mergedMediaById.has(r.id)) {
+        mergedMediaById.set(r.id, { rowid: Number(r.rowid), data: r.data });
+      }
+    }
+    media = [...mergedMediaById.values()]
+      .sort((a, b) => b.rowid - a.rowid)
+      .map((r) => JSON.parse(r.data) as Media);
   } else {
     // Only fetch public journeys unless a share token was provided
     const journeyQuery = shareParam
@@ -718,21 +1147,16 @@ atlasRoutes.get('/api/library', async (c) => {
 
     if (visibleMediaIds.size === 0) {
       media = [];
-    } else if (visibleMediaIds.size <= 90) {
-      const idList = [...visibleMediaIds];
-      const placeholders = idList.map(() => '?').join(',');
-      const mediaRows = await db
-        .prepare(`SELECT data FROM media WHERE id IN (${placeholders}) ORDER BY rowid DESC`)
-        .bind(...idList)
-        .all<{ data: string }>();
-      media = mediaRows.results.map((r) => JSON.parse(r.data) as Media);
     } else {
-      const mediaRows = await db
-        .prepare('SELECT id, data FROM media ORDER BY rowid DESC')
-        .all<{ id: string; data: string }>();
-      media = mediaRows.results
-        .filter((r) => visibleMediaIds.has(r.id))
-        .map((r) => JSON.parse(r.data) as Media);
+      const idList = [...visibleMediaIds];
+      const mediaRows = await queryInChunks<{ rowid: number; data: string }>(
+        db,
+        idList,
+        (chunk, ph) =>
+          db.prepare(`SELECT rowid, data FROM media WHERE id IN (${ph})`).bind(...chunk),
+      );
+      mediaRows.sort((a, b) => Number(b.rowid) - Number(a.rowid));
+      media = mediaRows.map((r) => JSON.parse(r.data) as Media);
     }
   }
 
@@ -1098,29 +1522,41 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
     throw new ApiError('影像不存在', 404);
   }
 
+  const mediaRecord = JSON.parse(row.data) as Media & { visibility?: string };
   let publiclyVisible = false;
-  let authorizedViaAlbum = false;
+  let authorizedViaScopedGrant = false;
   if (!isMediaOwner) {
     const rawShare = c.req.query('share')?.trim() || '';
     const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
     const rawAlbum = c.req.query('album')?.trim() || '';
+    const rawExhibition = c.req.query('exhibition')?.trim() || '';
+    const rawYearbook = c.req.query('yearbook')?.trim() || '';
     const filePrefix = `/api/files/${mediaId}`;
 
-    const [indexedJourneysRes, indexPresentRes, settingsRes, projectCoverRes] = await costEnv.DB.batch([
-      costEnv.DB.prepare(
-        `SELECT j.data, j.owner_id FROM journey_media jm
-         JOIN journeys j ON j.id = jm.journey_id
-         WHERE jm.media_id = ?`,
-      ).bind(mediaId),
-      costEnv.DB.prepare('SELECT 1 AS has_idx FROM journey_media LIMIT 1'),
-      costEnv.DB.prepare("SELECT data FROM admin_settings WHERE key='site'"),
-      costEnv.DB.prepare(
-        `SELECT 1 AS matched FROM projects
-         WHERE json_extract(data, '$.status') = 'published'
-           AND (json_extract(data, '$.coverUrl') = ? OR json_extract(data, '$.coverUrl') LIKE ?)
-         LIMIT 1`,
-      ).bind(filePrefix, `${filePrefix}?%`),
-    ]);
+    const [indexedJourneysRes, indexPresentRes, settingsRes, projectCoverRes, trashRes] =
+      await costEnv.DB.batch([
+        costEnv.DB.prepare(
+          `SELECT j.data, j.owner_id FROM journey_media jm
+           JOIN journeys j ON j.id = jm.journey_id
+           WHERE jm.media_id = ?`,
+        ).bind(mediaId),
+        costEnv.DB.prepare('SELECT 1 AS has_idx FROM journey_media LIMIT 1'),
+        costEnv.DB.prepare("SELECT data FROM admin_settings WHERE key='site'"),
+        costEnv.DB.prepare(
+          `SELECT 1 AS matched FROM projects
+           WHERE json_extract(data, '$.status') = 'published'
+             AND (json_extract(data, '$.coverUrl') = ? OR json_extract(data, '$.coverUrl') LIKE ?)
+           LIMIT 1`,
+        ).bind(filePrefix, `${filePrefix}?%`),
+        costEnv.DB.prepare(
+          "SELECT 1 AS trashed FROM admin_trash WHERE kind = 'media' AND record_id = ? LIMIT 1",
+        ).bind(mediaId),
+      ]);
+
+    const isTrashed = (trashRes?.results?.length ?? 0) > 0;
+    if (isTrashed) {
+      throw new ApiError('影像不存在', 404);
+    }
 
     const settingsRow = (settingsRes?.results?.[0] as { data?: string } | undefined) ?? null;
     const settings = parseSiteSettings(settingsRow?.data);
@@ -1135,6 +1571,7 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
       publiclyVisible = true;
     }
 
+    let attachedJourneyCount = 0;
     if (!visible) {
       let candidateRows = (indexedJourneysRes?.results ?? []) as Array<{
         data: string;
@@ -1152,6 +1589,7 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
           return j.coverId === mediaId || j.stops.some((s) => s.mediaIds.includes(mediaId));
         });
       }
+      attachedJourneyCount = candidateRows.length;
 
       for (const candidateRow of candidateRows) {
         const journey = JSON.parse(candidateRow.data) as Journey;
@@ -1177,7 +1615,33 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
       );
       if (verifiedAlbum.status === 'ok' && verifiedAlbum.mediaIds.includes(mediaId)) {
         visible = true;
-        authorizedViaAlbum = true;
+        authorizedViaScopedGrant = true;
+      }
+    }
+
+    // P1-27: Standalone media (not attached to any journey, not explicitly private, not trashed)
+    // referenced by authorized Exhibitions, Yearbooks, or Universe planets (never original!)
+    if (
+      !visible &&
+      attachedJourneyCount === 0 &&
+      mediaRecord.visibility !== 'private' &&
+      (variant === 'thumbnail' || variant === 'preview')
+    ) {
+      const crossAccess = await checkStandaloneCrossModuleAccess(
+        costEnv,
+        ctx,
+        mediaId,
+        mediaOwnerId,
+        rawExhibition,
+        rawYearbook,
+      );
+      if (crossAccess.visible) {
+        visible = true;
+        if (crossAccess.publiclyVisible) {
+          publiclyVisible = true;
+        } else {
+          authorizedViaScopedGrant = true;
+        }
       }
     }
 
@@ -1186,32 +1650,64 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
     }
   }
 
-  const mediaRecord = JSON.parse(row.data) as Media;
   const key =
     variant === 'thumbnail' ? row.thumbnail : variant === 'original' ? row.original : row.preview;
   const contentType = contentTypeForKey(key, mediaRecord.mime);
 
-  // S08 / F2.7 privacy boundary: NEVER serve raw unstripped original image bytes to non-owners,
+  // S08 / F2.7 / P1-27 privacy boundary: NEVER serve raw unstripped original image bytes to non-owners,
   // even when thumbnail/preview falls back to row.original.
-  // For legacy/fallback JPEGs where thumbnail/preview still points to original.jpg, strip EXIF/GPS/XMP/IPTC/MPF/trailing
-  // payload on the fly (failing closed with 404 if stripping fails or for non-JPEG raw originals).
+  // - Legacy/fallback JPEGs: strip EXIF/GPS/XMP/IPTC/MPF/trailing payload on the fly.
+  // - Verified accepted inbox non-JPEG media (`med_*` with inviteId + submissionId R2 customMetadata):
+  //   strip ancillary metadata chunks on the fly (PNG/WebP) instead of permanently 404ing.
+  // - Legacy non-inbox non-JPEG raw originals: still fail closed with 404.
   const isImageMedia = mediaRecord.kind === 'image' || contentType.startsWith('image/');
-  const needsOnTheFlyJpegStrip =
+  const needsOnTheFlyStrip =
     !isMediaOwner && isImageMedia && key === row.original && !isSafeDerivativeKey(key);
-  if (needsOnTheFlyJpegStrip && contentType !== 'image/jpeg') {
+  const isAcceptedInboxNonJpeg =
+    needsOnTheFlyStrip && contentType !== 'image/jpeg' && mediaId.startsWith('med_');
+  if (needsOnTheFlyStrip && contentType !== 'image/jpeg' && !isAcceptedInboxNonJpeg) {
     throw new ApiError('影像不存在', 404);
   }
 
   const isPdf = contentType === 'application/pdf';
   const isPubliclyCacheable =
     publiclyVisible && !isMediaOwner && !download && !isPdf && variant !== 'original';
+  // P1-27: Short revalidate window + ETag so turning media private or deleting invalidates rapidly
+  const cacheControl = isPdf
+    ? 'no-store'
+    : isPubliclyCacheable
+      ? 'public, max-age=300, must-revalidate'
+      : authorizedViaScopedGrant
+        ? 'private, no-store'
+        : 'private, max-age=300, must-revalidate';
 
   const rangeHeader = c.req.header('range');
+  const ifNoneMatch = c.req.header('if-none-match');
+  const cacheVariantTag = needsOnTheFlyStrip
+    ? contentType === 'image/jpeg'
+      ? 'stripped-jpeg'
+      : 'stripped-inbox'
+    : 'raw';
+  const hashBasedEtag = row.hash
+    ? formatStrongEtag(`${row.hash}:${variant}:${cacheVariantTag}`)
+    : null;
+
+  // Fast conditional revalidation (304 Not Modified) when hash-based ETag matches — saves R2 read
+  if (hashBasedEtag && !rangeHeader && !download && matchesIfNoneMatch(ifNoneMatch, hashBasedEtag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: hashBasedEtag,
+        'Cache-Control': cacheControl,
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
   const edgeCache = isPubliclyCacheable && !rangeHeader && c.req.method === 'GET' ? getEdgeCache() : null;
-  const cacheVariantTag = needsOnTheFlyJpegStrip ? 'stripped-jpeg' : 'raw';
   const cacheKey = edgeCache
     ? new Request(
-        `${new URL(c.req.url).origin}/__media_cache/${cacheVariantTag}/${encodeURIComponent(key)}/${encodeURIComponent(row.hash || mediaId)}`,
+        `${new URL(c.req.url).origin}/__media_cache/v2/${cacheVariantTag}/${encodeURIComponent(key)}/${encodeURIComponent(row.hash || mediaId)}`,
         { method: 'GET' },
       )
     : null;
@@ -1219,6 +1715,17 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   if (edgeCache && cacheKey) {
     const cached = await edgeCache.match(cacheKey);
     if (cached) {
+      const cachedEtag = cached.headers.get('etag');
+      if (cachedEtag && !download && matchesIfNoneMatch(ifNoneMatch, cachedEtag)) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            ETag: cachedEtag,
+            'Cache-Control': cacheControl,
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      }
       return cached;
     }
   }
@@ -1226,61 +1733,90 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   const headers = new Headers({
     'Content-Type': contentType,
     'Accept-Ranges': 'bytes',
-    'Cache-Control': isPubliclyCacheable
-      ? 'public, max-age=31536000, immutable'
-      : authorizedViaAlbum
-        ? 'private, no-store'
-        : 'private, max-age=3600',
+    'Cache-Control': cacheControl,
     'X-Content-Type-Options': 'nosniff',
   });
+  if (hashBasedEtag) {
+    headers.set('ETag', hashBasedEtag);
+  }
   if (isPdf) {
     const safePdfName = `${mediaRecord.name.replace(/["\r\n]/g, '_')}`;
     headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safePdfName)}`);
     headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
-    headers.set('Cache-Control', 'no-store');
   } else if (download) {
     const ext = key.endsWith('.webp') ? '.webp' : '';
     const safeName = `${mediaRecord.name.replace(/["\r\n]/g, '_')}${ext && !mediaRecord.name.endsWith(ext) ? ext : ''}`;
     headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safeName)}`);
   }
 
-  if (needsOnTheFlyJpegStrip) {
+  if (needsOnTheFlyStrip) {
     const obj = await costEnv.MEDIA.get(key);
     if (!obj) {
       throw new ApiError('媒体文件不存在', 404);
     }
     const rawBytes = new Uint8Array(await obj.arrayBuffer());
-    const strippedBytes = stripJpegMetadataServer(rawBytes);
-    if (!strippedBytes) {
+    let safeBytes: Uint8Array | null = null;
+    if (contentType === 'image/jpeg') {
+      safeBytes = stripJpegMetadataServer(rawBytes);
+    } else if (
+      isAcceptedInboxNonJpeg &&
+      Boolean(obj.customMetadata?.submissionId && obj.customMetadata?.inviteId)
+    ) {
+      if (contentType === 'image/png') {
+        safeBytes = stripPngMetadataServer(rawBytes);
+      } else if (contentType === 'image/webp') {
+        safeBytes = stripWebpMetadataServer(rawBytes);
+      } else if (contentType === 'image/gif' || contentType === 'image/avif') {
+        safeBytes = rawBytes;
+      }
+    }
+    if (!safeBytes) {
       throw new ApiError('影像不存在', 404);
     }
 
-    const parsedRange = parseSingleByteRange(rangeHeader, strippedBytes.byteLength);
+    const etag =
+      hashBasedEtag ??
+      formatStrongEtag(
+        obj.httpEtag || obj.etag || `${mediaId}:${variant}:${cacheVariantTag}:${safeBytes.byteLength}`,
+      );
+    headers.set('ETag', etag);
+    if (!rangeHeader && !download && matchesIfNoneMatch(ifNoneMatch, etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+
+    const parsedRange = parseSingleByteRange(rangeHeader, safeBytes.byteLength);
     if (parsedRange === 'invalid') {
-      headers.set('Content-Range', `bytes */${strippedBytes.byteLength}`);
+      headers.set('Content-Range', `bytes */${safeBytes.byteLength}`);
       return new Response(null, { status: 416, headers });
     }
 
     if (c.req.method === 'HEAD') {
       if (parsedRange === 'none') {
-        headers.set('Content-Length', String(strippedBytes.byteLength));
+        headers.set('Content-Length', String(safeBytes.byteLength));
         return new Response(null, { status: 200, headers });
       }
       const len = parsedRange.end - parsedRange.start + 1;
       headers.set('Content-Length', String(len));
-      headers.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${strippedBytes.byteLength}`);
+      headers.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${safeBytes.byteLength}`);
       return new Response(null, { status: 206, headers });
     }
 
     if (parsedRange !== 'none') {
-      const slice = strippedBytes.slice(parsedRange.start, parsedRange.end + 1);
+      const slice = safeBytes.slice(parsedRange.start, parsedRange.end + 1);
       headers.set('Content-Length', String(slice.byteLength));
-      headers.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${strippedBytes.byteLength}`);
+      headers.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${safeBytes.byteLength}`);
       return new Response(slice, { status: 206, headers });
     }
 
-    headers.set('Content-Length', String(strippedBytes.byteLength));
-    const response = new Response(strippedBytes, { status: 200, headers });
+    headers.set('Content-Length', String(safeBytes.byteLength));
+    const response = new Response(new Uint8Array(safeBytes), { status: 200, headers });
     if (edgeCache && cacheKey) {
       scheduleBg(c, edgeCache.put(cacheKey, response.clone()));
     }
@@ -1291,6 +1827,21 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   if (c.req.method === 'GET' && !rangeHeader) {
     const obj = await costEnv.MEDIA.get(key);
     if (!obj) throw new ApiError('媒体文件不存在', 404);
+    const etag =
+      hashBasedEtag ??
+      formatStrongEtag(obj.httpEtag || obj.etag || `${mediaId}:${variant}:${obj.size}`);
+    headers.set('ETag', etag);
+    if (!download && matchesIfNoneMatch(ifNoneMatch, etag)) {
+      await obj.body.cancel().catch(() => {});
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          'Cache-Control': cacheControl,
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
     headers.set('Content-Length', String(obj.size));
     const response = new Response(obj.body, { status: 200, headers });
     if (edgeCache && cacheKey) {
@@ -1302,6 +1853,20 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   const head = await costEnv.MEDIA.head(key);
   if (!head) {
     throw new ApiError('媒体文件不存在', 404);
+  }
+  const headEtag =
+    hashBasedEtag ??
+    formatStrongEtag(head.httpEtag || head.etag || `${mediaId}:${variant}:${head.size}`);
+  headers.set('ETag', headEtag);
+  if (!rangeHeader && !download && matchesIfNoneMatch(ifNoneMatch, headEtag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: headEtag,
+        'Cache-Control': cacheControl,
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   }
 
   const parsedRange = parseSingleByteRange(rangeHeader, head.size);
@@ -1348,7 +1913,67 @@ atlasRoutes.post('/api/media', async (c) => {
     throw new ApiError('媒体上传必须使用 multipart/form-data', 415);
   }
 
-  const form = await c.req.formData();
+  // P1-21: Pre-check Content-Length & enforce bounded streaming read BEFORE formData() parsing
+  let form: FormData;
+  try {
+    form = await readBoundedFormData(c.req.raw, MAX_ATLAS_MULTIPART_BYTES);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 413) {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'warn',
+          source: 'server',
+          category: 'atlas',
+          message: 'Rejected oversized media multipart upload (413)',
+          path: c.req.path,
+          method: c.req.method,
+          status: 413,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: {
+            ownerId: actor.ownerId || 'admin',
+            contentLength: c.req.header('content-length') || null,
+            maxBytes: MAX_ATLAS_MULTIPART_BYTES,
+          },
+        },
+        getWaitUntilSafe(c),
+      );
+    }
+    throw err;
+  }
+
+  // P1-21: Accumulate cumulative uploaded File bytes across all multipart fields against maxBatchBytes
+  let cumulativeUploadBytes = 0;
+  for (const [, val] of form.entries()) {
+    if (val instanceof File) {
+      cumulativeUploadBytes += val.size;
+      if (cumulativeUploadBytes > CLOUD_MEDIA_LIMITS.maxBatchBytes) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'warn',
+            source: 'server',
+            category: 'atlas',
+            message: 'Rejected media upload batch exceeding CLOUD_MEDIA_LIMITS.maxBatchBytes (413)',
+            path: c.req.path,
+            method: c.req.method,
+            status: 413,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              ownerId: actor.ownerId || 'admin',
+              cumulativeUploadBytes,
+              maxBatchBytes: CLOUD_MEDIA_LIMITS.maxBatchBytes,
+            },
+          },
+          getWaitUntilSafe(c),
+        );
+        throw new ApiError('单次上传总大小超过 16 MiB 批量限制', 413);
+      }
+    }
+  }
+
   const entries = form.getAll('files').filter((item): item is File => item instanceof File);
   if (entries.length === 0) {
     throw new ApiError('请选择至少一个要上传的文件', 400);
@@ -1710,11 +2335,29 @@ atlasRoutes.post('/api/media', async (c) => {
     }
   } catch (err) {
     if (!actor.isAdmin && totalMemberBytes > committedMemberBytes) {
-      await releaseMemberNetStorage(
-        costEnv,
-        actor.ownerId,
-        totalMemberBytes - committedMemberBytes,
-      ).catch(() => {});
+      const refundBytes = totalMemberBytes - committedMemberBytes;
+      await releaseMemberNetStorage(costEnv, actor.ownerId, refundBytes).catch(async (refundErr) => {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'error',
+            source: 'server',
+            category: 'atlas',
+            message: 'Failed to refund member net storage bytes after media upload failure',
+            path: c.req.path,
+            method: c.req.method,
+            status: 500,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              ownerId: actor.ownerId,
+              refundBytes,
+              error: refundErr instanceof Error ? refundErr.message : String(refundErr),
+            },
+          },
+          getWaitUntilSafe(c),
+        );
+      });
     }
     throw err;
   }
@@ -1727,7 +2370,8 @@ atlasRoutes.patch('/api/media', async (c) => {
   const ctx = c.get('cloudCtx');
   requireAtlasWriter(ctx);
   const costEnv = c.get('costEnv');
-  const rawBody = await c.req.json().catch(() => null);
+  // P2-12: Bounded JSON reader supporting both object and array batch payloads (AtlasAdminPanel)
+  const rawBody = await readBoundedJsonAny(c.req.raw, 262_144);
 
   const items = Array.isArray(rawBody)
     ? rawBody
@@ -1840,17 +2484,34 @@ atlasRoutes.delete('/api/media/:id', async (c) => {
     throw new ApiError('该影像正被他人旅程引用，请先移出旅程后再删除', 409);
   }
 
-  let releaseBytes = 0;
+  let fallbackParsedBytes = 0;
   try {
     const parsed = JSON.parse(row.data) as Media;
     if (typeof parsed.size === 'number' && Number.isSafeInteger(parsed.size) && parsed.size > 0) {
-      releaseBytes = parsed.size;
+      fallbackParsedBytes = parsed.size;
     }
   } catch {
-    releaseBytes = 0;
+    fallbackParsedBytes = 0;
   }
 
   const keysToDelete = [...new Set([row.original, row.thumbnail, row.preview].filter(Boolean))];
+  // P1-27: Measure actual R2 bytes across original + all unique derivative keys BEFORE deleting
+  let releaseBytes = fallbackParsedBytes;
+  if (ownerId !== '' && keysToDelete.length > 0) {
+    const heads = await Promise.all(
+      keysToDelete.map((k) => costEnv.MEDIA.head(k).catch(() => null)),
+    );
+    let measuredBytes = 0;
+    for (const head of heads) {
+      if (head && typeof head.size === 'number' && head.size > 0) {
+        measuredBytes += head.size;
+      }
+    }
+    if (measuredBytes > 0) {
+      releaseBytes = measuredBytes;
+    }
+  }
+
   await costEnv.DB.batch([
     costEnv.DB.prepare('DELETE FROM media WHERE id = ?').bind(mediaId),
     costEnv.DB.prepare('DELETE FROM journey_media WHERE media_id = ?').bind(mediaId),
@@ -1862,10 +2523,54 @@ atlasRoutes.delete('/api/media/:id', async (c) => {
   ]);
 
   if (keysToDelete.length > 0) {
-    await costEnv.MEDIA.delete(keysToDelete).catch(() => {});
+    await costEnv.MEDIA.delete(keysToDelete).catch(async (delErr) => {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'error',
+          source: 'server',
+          category: 'atlas',
+          message: 'Failed to delete R2 objects after media record deletion',
+          path: c.req.path,
+          method: c.req.method,
+          status: 200,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: {
+            mediaId,
+            ownerId,
+            keyCount: keysToDelete.length,
+            error: delErr instanceof Error ? delErr.message : String(delErr),
+          },
+        },
+        getWaitUntilSafe(c),
+      );
+    });
   }
   if (ownerId !== '' && releaseBytes > 0) {
-    await releaseMemberNetStorage(costEnv, ownerId, releaseBytes).catch(() => {});
+    await releaseMemberNetStorage(costEnv, ownerId, releaseBytes).catch(async (releaseErr) => {
+      await writeAppLog(
+        costEnv,
+        {
+          level: 'error',
+          source: 'server',
+          category: 'atlas',
+          message: 'Failed to release member net storage bytes on media deletion',
+          path: c.req.path,
+          method: c.req.method,
+          status: 200,
+          visitorId: ctx.visitorId,
+          address: ctx.address,
+          meta: {
+            mediaId,
+            ownerId,
+            releaseBytes,
+            error: releaseErr instanceof Error ? releaseErr.message : String(releaseErr),
+          },
+        },
+        getWaitUntilSafe(c),
+      );
+    });
   }
 
   return c.json({ ok: true, id: mediaId });
@@ -1880,13 +2585,13 @@ async function verifyJourneyMediaReferences(
   if (referencedMediaIds.size === 0) return;
 
   const ids = [...referencedMediaIds];
-  const placeholders = ids.map(() => '?').join(',');
-  const existingRows = await db
-    .prepare(`SELECT id, owner_id FROM media WHERE id IN (${placeholders})`)
-    .bind(...ids)
-    .all<{ id: string; owner_id?: string }>();
+  const existingRows = await queryInChunks<{ id: string; owner_id?: string }>(
+    db,
+    ids,
+    (chunk, ph) => db.prepare(`SELECT id, owner_id FROM media WHERE id IN (${ph})`).bind(...chunk),
+  );
   const ownerMap = new Map<string, string>();
-  for (const r of existingRows.results) {
+  for (const r of existingRows) {
     ownerMap.set(r.id, r.owner_id ?? '');
   }
 
@@ -2243,13 +2948,27 @@ async function handleJourneyUpsertOrPatch(
   }
 
   if (baseVersion !== null) {
-    const updateRes = await costEnv.DB.prepare(
-      'UPDATE journeys SET data = ?, version = version + 1 WHERE id = ? AND version = ?',
-    )
-      .bind(JSON.stringify(journey), journeyId, currentVersion)
-      .run();
-
-    if (Number(updateRes.meta.changes ?? 0) === 0) {
+    // P2-11: Atomically verify optimistic-lock version, update journeys, sync journey_media, and bump library version
+    try {
+      await costEnv.DB.batch([
+        costEnv.DB.prepare(
+          `SELECT CASE
+             WHEN EXISTS(SELECT 1 FROM journeys WHERE id = ? AND version = ?)
+             THEN 1
+             ELSE json('version_conflict')
+           END`,
+        ).bind(journeyId, currentVersion),
+        costEnv.DB.prepare(
+          'UPDATE journeys SET data = ?, version = version + 1 WHERE id = ? AND version = ?',
+        ).bind(JSON.stringify(journey), journeyId, currentVersion),
+        ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, [...referencedMediaIds]),
+        buildBumpLibraryVersionStatement(costEnv.DB),
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/malformed json|version_conflict/i.test(msg)) {
+        throw err;
+      }
       const latestRow = await costEnv.DB.prepare('SELECT data, version FROM journeys WHERE id = ?')
         .bind(journeyId)
         .first<{ data: string; version?: number }>();
@@ -2273,11 +2992,6 @@ async function handleJourneyUpsertOrPatch(
         },
       };
     }
-
-    await costEnv.DB.batch([
-      ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, [...referencedMediaIds]),
-      buildBumpLibraryVersionStatement(costEnv.DB),
-    ]);
   } else {
     await costEnv.DB.batch([
       costEnv.DB.prepare('UPDATE journeys SET data = ?, version = version + 1 WHERE id = ?').bind(
@@ -2579,20 +3293,42 @@ atlasRoutes.post('/api/journeys/:id/members', async (c) => {
     .first<JoinedResourceMemberRow>();
 
   const journey = JSON.parse(journeyRow.data) as Journey;
-  await emitUserNotification(costEnv.DB, {
-    userId: targetUser.id,
-    kind: 'journey_invite',
-    dedupeKey: `journey_invite:${journeyId}:${targetUser.id}:${role}`,
-    actorUserId: actor.userId ?? '',
-    actorName: ctx.user?.displayName || ctx.user?.username || '站主',
-    targetKind: 'journey',
-    targetId: journeyId,
-    title: `受邀加入旅程「${journey.title}」`,
-    body:
-      role === 'collaborator'
-        ? '你已被设为该旅程的协作者，可补充站点、手记与自己的影像草稿。'
-        : '你已获得该私密旅程的查看权限。',
-  });
+  // P2-9: Refresh notification unread state & timestamp on journey re-invite via ON CONFLICT DO UPDATE
+  const inviteNotifId = `ntf_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const inviteDedupeKey = `journey_invite:${journeyId}:${targetUser.id}:${role}`;
+  const inviteActorName = (ctx.user?.displayName || ctx.user?.username || '站主').slice(0, 80);
+  const inviteTitle = `受邀加入旅程「${journey.title}」`.slice(0, 160);
+  const inviteBody =
+    role === 'collaborator'
+      ? '你已被设为该旅程的协作者，可补充站点、手记与自己的影像草稿。'
+      : '你已获得该私密旅程的查看权限。';
+  await costEnv.DB.prepare(
+    `INSERT INTO user_notifications
+       (id, user_id, kind, dedupe_key, actor_user_id, actor_name, target_kind, target_id,
+        title, body, read_at, muted, created_at)
+     VALUES (?, ?, 'journey_invite', ?, ?, ?, 'journey', ?, ?, ?, NULL, 0, ?)
+     ON CONFLICT(user_id, dedupe_key) DO UPDATE SET
+       actor_user_id = excluded.actor_user_id,
+       actor_name = excluded.actor_name,
+       target_kind = excluded.target_kind,
+       target_id = excluded.target_id,
+       title = excluded.title,
+       body = excluded.body,
+       read_at = NULL,
+       created_at = excluded.created_at`,
+  )
+    .bind(
+      inviteNotifId,
+      targetUser.id,
+      inviteDedupeKey,
+      actor.userId ?? '',
+      inviteActorName,
+      journeyId,
+      inviteTitle,
+      inviteBody,
+      nowIso,
+    )
+    .run();
 
   if (role === 'collaborator') {
     await unlockUserAchievement(costEnv.DB, targetUser.id, 'first_collab_trip', journeyId, {

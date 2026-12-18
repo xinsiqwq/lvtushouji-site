@@ -47,14 +47,19 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error('页面渲染异常:', error, info.componentStack);
     const isChunk = isChunkLoadError(error) || isChunkReloadInFlight();
-    logClientEvent(isChunk ? 'warn' : 'error', 'runtime', `React 渲染异常：${error?.message || String(error)}`, {
-      meta: {
-        isChunkError: isChunk,
-        componentStack: (info.componentStack || '').slice(0, 500),
-        stack: error?.stack ? error.stack.slice(0, 500) : '',
+    logClientEvent(
+      isChunk ? 'warn' : 'error',
+      'client-error',
+      `React 渲染异常：${error?.message || String(error)}`,
+      {
+        meta: {
+          isChunkError: isChunk,
+          componentStack: (info.componentStack || '').slice(0, 500),
+          stack: error?.stack ? error.stack.slice(0, 500) : '',
+        },
+        immediate: true,
       },
-      immediate: true,
-    });
+    );
     if (isChunk) {
       // Automatically reload once when a new deployment replaced old hashed JS chunks
       // or a transient network drop poisoned a lazy-loaded route module.

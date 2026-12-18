@@ -49,7 +49,7 @@
     panel = document.createElement('div');
     panel.id = 'touch-hud';
     panel.style.cssText = 'position:fixed;inset:env(safe-area-inset-top) env(safe-area-inset-right) ' +
-      'env(safe-area-inset-bottom) env(safe-area-inset-left);pointer-events:none;z-index:120;' +
+      'env(safe-area-inset-bottom) env(safe-area-inset-left);pointer-events:none;z-index:8;' +
       'user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;contain:layout style paint;' +
       '--pad:clamp(92px,min(26vw,34vh),146px);--key:clamp(42px,min(12vw,14vh),62px)';
 
@@ -102,7 +102,11 @@
         if (active === null || (event && event.pointerId !== active)) return;
         const id = active;
         active = null;
-        if (element.hasPointerCapture(id)) element.releasePointerCapture(id);
+        try {
+          if (typeof element.hasPointerCapture === 'function' && element.hasPointerCapture(id)) {
+            element.releasePointerCapture(id);
+          }
+        } catch (_) { /* ignore WebView capture release errors */ }
         element.style.background = '#10233980';
         up();
       }
@@ -110,7 +114,11 @@
       element.addEventListener('pointerdown', function (event) {
         if (active !== null || panel.hidden) return;
         event.preventDefault();
-        element.setPointerCapture(event.pointerId);
+        try {
+          if (typeof element.setPointerCapture === 'function') {
+            element.setPointerCapture(event.pointerId);
+          }
+        } catch (_) { /* ignore WebView capture errors */ }
         active = event.pointerId;
         element.style.background = '#387da0bd';
         down(event);
@@ -126,29 +134,41 @@
     }
 
     function stick(look) {
-      let x, y, radius;
+      let cx = 0, cy = 0, lastX = 0, lastY = 0, radius = 1;
       const knob = document.createElement('span');
       knob.style.cssText = 'position:absolute;left:30%;top:30%;height:40%;width:40%;border-radius:50%;' +
         'background:#cce8fd55;pointer-events:none;will-change:transform';
       function move(event) {
-        const dx = event.clientX - x, dy = event.clientY - y;
-        const limit = Math.max(radius, Math.hypot(dx, dy));
-        const nx = dx / limit, ny = dy / limit;
-        knob.style.transform = 'translate3d(' + nx * radius + 'px,' + ny * radius + 'px,0)';
+        const safeR = Math.max(1, radius || 1);
         if (look) {
+          const dx = event.clientX - lastX;
+          const dy = event.clientY - lastY;
+          lastX = event.clientX;
+          lastY = event.clientY;
+          const ox = event.clientX - cx;
+          const oy = event.clientY - cy;
+          const dist = Math.hypot(ox, oy);
+          const scale = dist > safeR ? safeR / dist : 1;
+          knob.style.transform = 'translate3d(' + (ox * scale) + 'px,' + (oy * scale) + 'px,0)';
           callbacks.onLook?.(dx, dy);
-          x = event.clientX;
-          y = event.clientY;
-        } else movement(nx, ny);
+        } else {
+          const dx = event.clientX - cx, dy = event.clientY - cy;
+          const limit = Math.max(safeR, Math.hypot(dx, dy));
+          const nx = dx / limit, ny = dy / limit;
+          knob.style.transform = 'translate3d(' + (nx * safeR) + 'px,' + (ny * safeR) + 'px,0)';
+          movement(nx, ny);
+        }
       }
       const element = control(look ? '视角' : '移动',
         (look ? 'right:calc(var(--key) + 24px);bottom:18%;' : 'left:5%;bottom:14%;') +
         'width:var(--pad);height:var(--pad);',
         function (event) {
           const rect = element.getBoundingClientRect();
-          radius = rect.width * 0.3;
-          x = look ? event.clientX : rect.left + rect.width / 2;
-          y = look ? event.clientY : rect.top + rect.height / 2;
+          radius = Math.max(1, rect.width * 0.3);
+          cx = look ? event.clientX : rect.left + rect.width / 2;
+          cy = look ? event.clientY : rect.top + rect.height / 2;
+          lastX = event.clientX;
+          lastY = event.clientY;
           if (!look) move(event);
         }, move, function () {
           knob.style.transform = 'translate3d(0,0,0)';
@@ -165,12 +185,26 @@
       ['ads', '瞄准', 'right:12px;bottom:calc(18% + 2 * var(--key) + 20px)'],
       ['reload', '换弹', 'right:calc(var(--key) + 24px);bottom:calc(18% + var(--pad) + 10px)'],
       ['crouch', '蹲下', 'left:5%;bottom:calc(14% + var(--pad) + 10px)'],
+      ['use', '交互', 'right:calc(var(--key) + 24px + var(--key) + 10px);bottom:calc(18% + var(--pad) + 10px)'],
     ];
     for (const [action, label, position] of actions) {
       const button = control(label, position, () => buttonState(action, true), null,
         () => buttonState(action, false));
       button.dataset.action = action;
     }
+    const switchBtn = control('切枪', 'left:calc(5% + var(--key) + 10px);bottom:calc(14% + var(--pad) + 10px)',
+      () => {
+        callbacks.onSwitch?.();
+        callbacks.onAction?.('switch', true);
+      }, null,
+      () => { callbacks.onAction?.('switch', false); });
+    switchBtn.dataset.action = 'switch';
+    const pauseBtn = control('暂停', 'right:12px;top:max(10px,env(safe-area-inset-top));width:40px;height:40px;font-size:12px;',
+      () => {
+        cancelAll();
+        callbacks.onPause?.();
+      }, null, () => {});
+    pauseBtn.dataset.action = 'pause';
     const host = document.getElementById('hud') || document.body;
     host.appendChild(panel);
     global.addEventListener('blur', cancelAll, options);
@@ -191,7 +225,7 @@
       } else if (event.pointerType === 'touch' && !isPointerLocked()) {
         desktopLocked = false;
         const hudHidden = !!(panel && panel.parentElement && panel.parentElement.classList && panel.parentElement.classList.contains('hidden'));
-        if (!hudHidden && panel && (matchBound || panel.parentElement?.id === 'hud')) panel.hidden = false;
+        if (!hudHidden && panel && matchBound) panel.hidden = false;
       }
     }, { signal: listeners.signal, passive: true });
     global.addEventListener('keydown', function (event) {
