@@ -352,7 +352,7 @@ class ViewModel {
   model(id, skinId = 'default', wear = 0) {
     const wq = Math.round(clamp(Number(wear) || 0, 0, 0.75) * 20) / 20;
     const key = id + ':' + (skinId || 'default') + ':' + wq.toFixed(2);
-    const keepProceduralOpticVM = id === 'aug' || id === 'sg553';
+    const keepProceduralOpticVM = typeof Optics !== 'undefined' && Optics.is3dOptic(id);
     if (!keepProceduralOpticVM && typeof GLTFWeapons !== 'undefined' && typeof GLTFWeapons.ensureLoaded === 'function') {
       GLTFWeapons.ensureLoaded(id);
     }
@@ -450,7 +450,7 @@ class ViewModel {
       ? charmId
       : (typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(id) : 'none');
     const ch = (typeof Skins !== 'undefined' && Skins.normalizeCharm) ? Skins.normalizeCharm(rawCharm) : (rawCharm || 'none');
-    const keepProceduralOpticVM = id === 'aug' || id === 'sg553';
+    const keepProceduralOpticVM = typeof Optics !== 'undefined' && Optics.is3dOptic(id);
     const wantGLB = !keepProceduralOpticVM && typeof GLTFWeapons !== 'undefined' && GLTFWeapons.isEnabled() && GLTFWeapons.isReady(id);
     if (this.curId === id && this.curSkin === sk && this.curWear === wq && this.cur && !!this.cur.isGLB === wantGLB) {
       if (typeof this.cur.attachCharm === 'function' && (this.cur.charmId || 'none') !== ch) {
@@ -820,7 +820,7 @@ class ViewModel {
       : (is3dOptic && typeof actor.adsAmount === 'number' ? clamp(actor.adsAmount, 0, 1) : 0);
     if (wantAds > 0.05 && this.inspect >= 0) this.inspect = -1;
     this.opticBlend = damp(this.opticBlend, wantAds, 16, dt);
-    const ob = easeInOut(clamp(this.opticBlend, 0, 1));
+    const ob = is3dOptic ? easeInOut(clamp(this.opticBlend, 0, 1)) : 0;
     this.adsAmount = ob;
     os.adsAmount = ob;
 
@@ -830,7 +830,10 @@ class ViewModel {
       || (def.opticType === 'sg553' ? 34 : def.opticType === 'aug' ? 36 : 54);
     const wantVmFov = lerp(S.vmFov || this._baseVmFov || 68, Math.min(S.vmFov || 68, adsVmFov), ob);
     const tgtCamFov = 2 * Math.atan(Math.tan(wantVmFov * 0.5 * DEG) * 0.75) / DEG;
-    if (Math.abs(this.camera.fov - tgtCamFov) > 0.05) {
+    // 只收短持枪相机的远裁面。物镜之前的枪口、导轨和火光不会投进通光孔。
+    const far = ob > 0.5 ? lerp(1.2, optSpec?.opticType === 'holo' ? 0.112 : 0.21, (ob - 0.5) * 2) : 20;
+    if (Math.abs(this.camera.fov - tgtCamFov) > 0.05 || Math.abs(this.camera.far - far) > 0.0005) {
+      this.camera.far = far;
       this.camera.fov = tgtCamFov;
       this.camera.updateProjectionMatrix();
     }
@@ -883,23 +886,6 @@ class ViewModel {
     this.slide = damp(this.slide, actor.sliding ? 1 : 0, 10, dt);
     rot.z += this.slide * 0.44 * this.slideDir * (1 - ob * 0.85);
     pos.y -= this.slide * 0.032 * (1 - ob); pos.x -= this.slide * 0.016 * this.slideDir * (1 - ob); rot.x += this.slide * 0.065 * (1 - ob);
-
-    // 毫米级真 3D ADS 光学中心对齐：将 adsAnchor 精确拉至相机中心 (0, 0, -eyeDist)
-    if (ob > 0.001 && m.adsAnchor) {
-      const ax = m.adsAnchor.position.x;
-      const ay = m.adsAnchor.position.y;
-      const az = m.adsAnchor.position.z;
-      const eyeD = m.opticEyeDist || 0.125;
-      const tgtX = -ax;
-      const tgtY = -ay;
-      const tgtZ = -eyeD - az;
-      pos.x = lerp(pos.x, tgtX, ob);
-      pos.y = lerp(pos.y, tgtY, ob);
-      pos.z = lerp(pos.z, tgtZ, ob);
-      rot.x = lerp(rot.x, 0, ob);
-      rot.y = lerp(rot.y, 0, ob);
-      rot.z = lerp(rot.z, 0, ob);
-    }
 
     // 连射渐进上扬 + 着地 / 后坐弹簧
     const climbTarget = def.pattern ? clamp((actor.recoilIdx || 0) * 0.0045, 0, 0.045) * (1 - 0.72 * ob) : 0;
@@ -1703,6 +1689,24 @@ class ViewModel {
     this.supportR.visible = !lh && !m.dualWield;
     this.supportL.visible = lh && !m.dualWield;
     if (this.dualFistL) this.dualFistL.visible = !!m.dualWield;
+
+    // 最后对齐，避免落地和后坐动画在相机后坐之外再次移动准心。
+    // 毫米级真 3D ADS 光学中心对齐：将 adsAnchor 精确拉至相机中心 (0, 0, -eyeDist)
+    if (ob > 0.001 && m.adsAnchor) {
+      const ax = m.adsAnchor.position.x;
+      const ay = m.adsAnchor.position.y;
+      const az = m.adsAnchor.position.z;
+      const eyeD = m.opticEyeDist || 0.125;
+      const tgtX = -ax;
+      const tgtY = -ay;
+      const tgtZ = -eyeD - az;
+      pos.x = lerp(pos.x, tgtX, ob);
+      pos.y = lerp(pos.y, tgtY, ob);
+      pos.z = lerp(pos.z, tgtZ, ob);
+      rot.x = lerp(rot.x, 0, ob);
+      rot.y = lerp(rot.y, 0, ob);
+      rot.z = lerp(rot.z, 0, ob);
+    }
 
     m.group.position.copy(pos);
     m.group.rotation.set(rot.x, rot.y, rot.z, 'YXZ');

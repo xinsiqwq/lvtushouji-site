@@ -17,7 +17,6 @@ const Optics = (() => {
   let _opticRingMat = null;
   let _fiberRedMat = null;
   let _sightGreenMat = null;
-  let _opticTime = 0;
 
   const _runtimeState = {
     adsAmount: 0,
@@ -91,7 +90,7 @@ const Optics = (() => {
       magLabels: ['1.25×'],
       zoomLabels: ['1.25×'],
       eyeDist: 0.088,
-      adsVmFov: 54,
+      adsVmFov: 45,
       color: '#ff3428',
       accent: '#ffa296',
       accentColor: '#ff3428',
@@ -115,7 +114,7 @@ const Optics = (() => {
       magLabels: ['1.25×'],
       zoomLabels: ['1.25×'],
       eyeDist: 0.086,
-      adsVmFov: 54,
+      adsVmFov: 45,
       color: '#24ecff',
       accent: '#b6faff',
       accentColor: '#24ecff',
@@ -299,8 +298,8 @@ const Optics = (() => {
           vec2 p = (vUv - 0.5) * 2.0;
           float r = length(p);
           float rim = smoothstep(0.68, 1.0, r);
-          float sheen = smoothstep(0.74, 0.99, dot(normalize(p + vec2(0.0005)), normalize(vec2(-0.55, 0.84))) * r);
-          float alpha = 0.014 + rim * 0.11 + sheen * 0.06;
+          float sheen = smoothstep(0.74, 0.99, dot(p, vec2(-0.55, 0.84)));
+          float alpha = rim * 0.045 + sheen * 0.025;
           vec3 col = uTint * (0.22 + rim * 0.52 + sheen * 0.78);
           gl_FragColor = vec4(col, alpha);
         }
@@ -361,7 +360,6 @@ const Optics = (() => {
     }
     const mat = new THREE.ShaderMaterial({
       uniforms: {
-        uTime: { value: _opticTime },
         uAds: { value: 0.0 },
         uBlur: { value: 0.0 },
         uParallax: { value: new THREE.Vector2(0, 0) },
@@ -371,20 +369,13 @@ const Optics = (() => {
       },
       vertexShader: `
         varying vec2 vUv;
-        varying vec3 vViewLocal;
         void main() {
           vUv = uv;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          vec3 nV = normalize(normalMatrix * normal);
-          vec3 vV = normalize(-mv.xyz);
-          vec3 tV = normalize(normalMatrix * vec3(1.0, 0.0, 0.0));
-          vec3 bV = normalize(normalMatrix * vec3(0.0, 1.0, 0.0));
-          vViewLocal = vec3(dot(vV, tV), dot(vV, bV), dot(vV, nV));
           gl_Position = projectionMatrix * mv;
         }
       `,
       fragmentShader: `
-        uniform float uTime;
         uniform float uAds;
         uniform float uBlur;
         uniform vec2 uParallax;
@@ -392,7 +383,6 @@ const Optics = (() => {
         uniform vec3 uColor;
         uniform vec3 uAccent;
         varying vec2 vUv;
-        varying vec3 vViewLocal;
 
         float segDist(vec2 p, vec2 a, vec2 b) {
           vec2 pa = p - a, ba = b - a;
@@ -403,6 +393,7 @@ const Optics = (() => {
         void main() {
           vec2 raw = (vUv - 0.5) * 2.0;
 
+          vec2 footprint = max(fwidth(raw), vec2(0.00001));
           // 严格硬裁剪在透镜内孔径 (r <= 0.92 圆形，或全息圆角矩形内) —— 彻底杜绝分划溢出到金属镜壁！
           float aperture = 1.0;
           if (uMode < 1.5) {
@@ -414,80 +405,43 @@ const Optics = (() => {
           }
           if (aperture <= 0.002) discard;
 
-          // 轻度真实准直视差（抵肩静止时紧锁光轴中心，甩枪时产生克制高阶漂浮感）
-          vec2 para = uParallax * mix(0.18, 0.08, uAds) + clamp(vViewLocal.xy * 0.14, vec2(-0.10), vec2(0.10));
-          vec2 p = raw - para;
+          // 分划以视窗短轴为单位。全息窗横纵比由屏幕导数校正。
+          float px = max(footprint.x, footprint.y);
+          vec2 p = (raw - uParallax * (1.0 - uAds) * 0.16) * px / footprint;
           float r = length(p);
-
-          // CS2 风格移动动态虚化：静止时极锐利纤细，跑动/腾空时平滑软化发散
           float blur = clamp(uBlur, 0.0, 1.0);
-          float aa = mix(0.0055, 0.028, blur);
-          float crispFade = mix(1.0, 0.66, blur);
-          float core = 0.0;
-          float glow = 0.0;
-
+          float aa = max(0.002, px * (0.85 + blur * 0.6));
+          float w = max(0.0022, px * 0.54);
+          float dotR = max(0.007, 1.38 * px);
+          float d = r - dotR;
           if (uMode < 0.5) {
-            // Mode 0: AUG 1.5x 施华洛世奇锐利细环 + 精密细十字 + 中心激光微点
-            float ringD = abs(r - 0.19);
-            float ringW = mix(0.0055, 0.014, blur);
-            float ringLine = 1.0 - smoothstep(ringW, ringW + aa, ringD);
-            float dotR = mix(0.013, 0.022, blur);
-            float dotC = 1.0 - smoothstep(dotR, dotR + aa, r);
-            // 外围纤细双阶准直丝（与内环断开 0.23..0.82，绝不遮挡目标头线）
-            float barW = mix(0.0038, 0.011, blur);
-            float hBar = (1.0 - smoothstep(barW, barW + aa, abs(p.y))) * smoothstep(0.22, 0.24, abs(p.x)) * (1.0 - smoothstep(0.76, 0.84, abs(p.x)));
-            float vBar = (1.0 - smoothstep(barW, barW + aa, abs(p.x))) * smoothstep(0.22, 0.24, abs(p.y)) * (1.0 - smoothstep(0.76, 0.84, abs(p.y)));
-            // 细密位副刻度
-            float tickH = (1.0 - smoothstep(0.0032, 0.0032 + aa, abs(abs(p.x) - 0.44))) * step(abs(p.y), 0.026);
-            float tickV = (1.0 - smoothstep(0.0032, 0.0032 + aa, abs(abs(p.y) - 0.44))) * step(abs(p.x), 0.026);
-            core = clamp(ringLine * 0.95 + dotC + (hBar + vBar) * 0.62 + (tickH + tickV) * 0.45, 0.0, 1.0);
-            glow = exp(-ringD * mix(28.0, 11.0, blur)) * 0.34 + exp(-r * mix(26.0, 10.0, blur)) * 0.52;
+            // AUG 采用三条断开的细短线，目标头部上方留空。
+            vec2 q = vec2(abs(p.x), p.y);
+            float arm = segDist(q, vec2(0.105, 0.0), vec2(0.28, 0.0));
+            float post = segDist(q, vec2(0.0, -0.105), vec2(0.0, -0.28));
+            d = min(d, min(arm, post) - w);
           } else if (uMode < 1.5) {
-            // Mode 1: SG 553 2.5x Trijicon ACOG 锐利红尖顶 Chevron (^) + 精密 BDC 弹道阶梯
-            float chevW = mix(0.0068, 0.016, blur);
-            float legL = segDist(p, vec2(0.0, 0.006), vec2(-0.088, -0.076));
-            float legR = segDist(p, vec2(0.0, 0.006), vec2(0.088, -0.076));
-            float chevD = min(legL, legR);
-            float chev = 1.0 - smoothstep(chevW, chevW + aa, chevD);
-            float fineW = mix(0.0036, 0.011, blur);
-            // 细锐 BDC 中轴与 200m / 300m / 400m / 500m 下坠测距横杠
-            float postD = segDist(p, vec2(0.0, -0.095), vec2(0.0, -0.68));
-            float post = (1.0 - smoothstep(fineW, fineW + aa, postD)) * 0.78;
-            float t1 = 1.0 - smoothstep(fineW, fineW + aa, segDist(p, vec2(-0.080, -0.19), vec2(0.080, -0.19)));
-            float t2 = 1.0 - smoothstep(fineW, fineW + aa, segDist(p, vec2(-0.062, -0.32), vec2(0.062, -0.32)));
-            float t3 = 1.0 - smoothstep(fineW, fineW + aa, segDist(p, vec2(-0.048, -0.46), vec2(0.048, -0.46)));
-            float t4 = 1.0 - smoothstep(fineW, fineW + aa, segDist(p, vec2(-0.036, -0.60), vec2(0.036, -0.60)));
-            // 两侧精密水平辅丝（留出中央宽阔索敌窗）
-            float wingL = (1.0 - smoothstep(fineW, fineW + aa, segDist(p, vec2(-0.22, 0.0), vec2(-0.76, 0.0)))) * 0.56;
-            float wingR = (1.0 - smoothstep(fineW, fineW + aa, segDist(p, vec2(0.22, 0.0), vec2(0.76, 0.0)))) * 0.56;
-            core = clamp(chev + post + (t1 + t2 + t3 + t4) * 0.82 + wingL + wingR, 0.0, 1.0);
-            glow = exp(-chevD * mix(26.0, 10.0, blur)) * 0.55 + exp(-postD * mix(34.0, 14.0, blur)) * 0.16;
+            // SG 553 红尖顶，尖端在光轴上，保留两条短距离参考线。
+            vec2 q = vec2(abs(p.x), p.y);
+            d = segDist(q, vec2(0.0), vec2(0.060, -0.058)) - w * 1.45;
+            d = min(d, segDist(q, vec2(0.0, -0.16), vec2(0.044, -0.16)) - w);
+            d = min(d, segDist(q, vec2(0.0, -0.25), vec2(0.027, -0.25)) - w);
           } else {
-            // Mode 2: 1.25x EOTech 极锐 65-MOA 缺口全息环 + 4 方位精微刻度 + 1-MOA 极细中心点
-            float ringD = abs(r - 0.30);
-            float ang = atan(p.y, p.x);
-            float gap = smoothstep(0.06, 0.12, abs(sin(ang * 2.0)));
-            float rW = mix(0.0068, 0.016, blur);
-            float ringLine = (1.0 - smoothstep(rW, rW + aa, ringD)) * (0.20 + 0.80 * gap);
-            float tW = mix(0.0052, 0.013, blur);
-            float tickH = (1.0 - smoothstep(tW, tW + aa, abs(p.y))) * step(0.24, abs(p.x)) * step(abs(p.x), 0.39);
-            float tickV = (1.0 - smoothstep(tW, tW + aa, abs(p.x))) * step(0.24, abs(p.y)) * step(abs(p.y), 0.39);
-            float dotR = mix(0.017, 0.028, blur);
-            float dotC = 1.0 - smoothstep(dotR, dotR + aa, r);
-            core = clamp(ringLine * 0.92 + (tickH + tickV) * 0.88 + dotC, 0.0, 1.0);
-            glow = exp(-ringD * mix(26.0, 10.0, blur)) * 0.28 + exp(-r * mix(24.0, 9.0, blur)) * 0.56;
+            // 四段开口圆环，无中心 atan(0,0) 奇点。
+            float ring = max(abs(r - 0.178) - w, 0.026 - min(abs(p.x), abs(p.y)));
+            d = min(d, ring);
           }
-
-          float pulse = 0.96 + 0.04 * sin(uTime * 10.0);
-          float vis = mix(0.58, 1.12, uAds) * pulse * aperture * crispFade;
-          vec3 col = mix(uColor, uAccent, core * 0.72) * (core * 1.85 + glow * 0.72) * vis;
-          float alpha = clamp((core * 0.96 + glow * 0.44) * vis, 0.0, 1.0);
+          float core = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+          float ink = 1.0 - smoothstep(0.0, aa * 1.65, d);
+          float alpha = ink * aperture * smoothstep(0.65, 0.92, uAds) * (1.0 - 0.18 * blur);
           if (alpha < 0.008) discard;
+          // 正常混合与深色描边，在雪地、天空和暗处都能读清，亮度低于 Bloom 阈值。
+          vec3 col = mix(vec3(0.008), mix(uColor, uAccent, 0.08) * 1.23, core);
           gl_FragColor = vec4(col, alpha);
         }
       `,
       transparent: true,
-      blending: THREE.AdditiveBlending,
+      blending: THREE.NormalBlending,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
@@ -547,22 +501,22 @@ const Optics = (() => {
     const ringMat = getOpticRingMat();
     const sightGreen = getSightGreenMat();
 
-    // 光轴抬高至 axisY=0.062，下方的提把底座最高仅到 y=0.036，严格低于管底 rInner=0.041，绝无底缘穿插！
+    // 按眼距和筒长匹配前后孔径的投影视角，减少内壁遮挡。
     const axisY = 0.062;
-    const tubeLen = 0.072; // 紧凑宽视场镜体，抵肩时前端清晰通光口径达屏幕高度 ~61%
-    const rBackIn = 0.0196, rBackOut = 0.0214;
-    const rFrontIn = 0.0252, rFrontOut = 0.0270;
+    const tubeLen = 0.072;
+    const rBackIn = 0.0190, rBackOut = 0.0202;
+    const rFrontIn = 0.0320, rFrontOut = 0.0332;
 
     // 一体化倾斜提把支柱（底部贴合上机匣 y=0，顶面严控在 y=0.036 以下）
     grp.add(makeBox(0.018, 0.034, 0.020, ringMat, 0, 0.017, 0.028, -0.22));
-    grp.add(makeBox(0.018, 0.034, 0.020, ringMat, 0, 0.017, -0.028, 0.22));
+    grp.add(makeBox(0.014, 0.031, 0.010, ringMat, 0, 0.0155, -0.024, 0.17));
     grp.add(makeBox(0.020, 0.009, 0.068, bodyMat, 0, 0.005, 0));
 
     const scopeGrp = new THREE.Group();
     scopeGrp.position.set(0, axisY, 0);
     grp.add(scopeGrp);
 
-    // 64 段超薄阳极氧化锥形主镜筒（1.8mm 纤薄管壁，零针孔感、零多边形棱角）
+    // 宽口锥形镜筒
     addHollowTube(scopeGrp, rFrontOut, rBackOut, rFrontIn, rBackIn, tubeLen, 0, bodyMat, 64);
     // 前/后超薄机加工滚花加强环（严格位于外筒壁外侧，绝不侵入内膛）
     const collarF = new THREE.Mesh(new THREE.CylinderGeometry(rFrontOut + 0.0011, rFrontOut + 0.0011, 0.010, 64, 1, true), ringMat);
@@ -574,13 +528,13 @@ const Optics = (() => {
     collarB.position.z = tubeLen * 0.5 - 0.005;
     scopeGrp.add(collarB);
 
-    // 侧面风偏调校旋钮 & 顶部俯仰旋钮（严丝合缝贴合外管壁，内端距内膛 rInnerMid>=1.3mm，零悬空且零穿膛）
+    // 侧面风偏和顶部俯仰调节旋钮
     const windage = new THREE.Mesh(new THREE.CylinderGeometry(0.0046, 0.0050, 0.007, 16), ringMat);
     windage.rotation.z = Math.PI * 0.5;
-    windage.position.set(0.0272, 0.0, 0.0);
+    windage.position.set(0.0304, 0.0, 0.0);
     scopeGrp.add(windage);
     const elev = new THREE.Mesh(new THREE.CylinderGeometry(0.0046, 0.0050, 0.006, 16), ringMat);
-    elev.position.set(0.0, 0.0270, 0.0);
+    elev.position.set(0.0, 0.0299, 0.0);
     scopeGrp.add(elev);
     // 顶部应急微机械照门/荧光准星（严格位于外筒顶部之上）
     scopeGrp.add(makeBox(0.007, 0.005, 0.006, ringMat, 0, rBackOut + 0.003, tubeLen * 0.36));
@@ -616,15 +570,14 @@ const Optics = (() => {
     const ringMat = getOpticRingMat();
     const fiberMat = getFiberRedMat();
 
-    // 底座顶面严控在 y=0.022，光轴 axisY=0.052，管底 rFrontOut 位于 y=0.025，100% 净空无遮挡
-    const axisY = 0.052;
+    const axisY = 0.060;
     const tubeLen = 0.070;
-    const rBackIn = 0.0188, rBackOut = 0.0206;
-    const rFrontIn = 0.0252, rFrontOut = 0.0270;
+    const rBackIn = 0.0188, rBackOut = 0.0200;
+    const rFrontIn = 0.0320, rFrontOut = 0.0332;
 
     // 低轮廓皮卡汀尼快拆底座 + 双侧面锁紧手拧螺母
     grp.add(makeBox(0.022, 0.018, 0.058, ringMat, 0, 0.009, 0));
-    grp.add(makeBox(0.016, 0.012, 0.044, bodyMat, 0, 0.021, 0));
+    grp.add(makeBox(0.014, 0.016, 0.016, bodyMat, 0, 0.025, 0));
     for (const tz of [-0.018, 0.018]) {
       const bolt = new THREE.Mesh(new THREE.CylinderGeometry(0.0042, 0.0042, 0.027, 12), ringMat);
       bolt.rotation.z = Math.PI * 0.5;
@@ -636,7 +589,7 @@ const Optics = (() => {
     scopeGrp.position.set(0, axisY, 0);
     grp.add(scopeGrp);
 
-    // 64 段超薄 ACOG 阳极氧化棱镜镜体（前端通光口径占屏高 ~63%，极窄 3.8% 精雕黑圈）
+    // 宽口锥形镜筒
     addHollowTube(scopeGrp, rFrontOut, rBackOut, rFrontIn, rBackIn, tubeLen, 0, bodyMat, 64);
     const bellCollar = new THREE.Mesh(new THREE.CylinderGeometry(rFrontOut + 0.0012, rFrontOut + 0.0012, 0.012, 64, 1, true), ringMat);
     bellCollar.rotation.x = Math.PI * 0.5;
@@ -651,13 +604,13 @@ const Optics = (() => {
     for (const sx of [-1, 1]) {
       scopeGrp.add(makeBox(0.0020, 0.0052, 0.042, ringMat, sx * 0.0046, rFrontOut + 0.0018, -0.006));
     }
-    // 顶部/右侧弹道风偏调校帽（严丝合缝贴合外管壁，内端距内膛 >=1.5mm，零悬空且零穿膛）
+    // 顶部与右侧调节帽
     const sideCap = new THREE.Mesh(new THREE.CylinderGeometry(0.0045, 0.0048, 0.0065, 16), ringMat);
     sideCap.rotation.z = Math.PI * 0.5;
-    sideCap.position.set(0.0268, 0.0, 0.004);
+    sideCap.position.set(0.0288, 0.0, 0.004);
     scopeGrp.add(sideCap);
     const topCap = new THREE.Mesh(new THREE.CylinderGeometry(0.0044, 0.0046, 0.006, 16), ringMat);
-    topCap.position.set(0, 0.0248, 0.020);
+    topCap.position.set(0, 0.0258, 0.020);
     scopeGrp.add(topCap);
 
     // 前置增透玻璃
@@ -688,23 +641,21 @@ const Optics = (() => {
     const hoodMat = getOpticBodyMat();
     const accentMat = getOpticRingMat();
 
-    // 宽敞通透视窗 + 极薄 2.1mm 阳极氧化弧形外罩 + 极浅 20mm 罩深（彻底根除“灰水泥电视机盒”！）
+    // 开放式浅框，减少侧壁和电池舱侵入视窗。
     const winW = opts.width || 0.038;
     const winH = opts.height || 0.030;
     const hoodLen = opts.length || 0.020;
-    const baseH = 0.0085;
-    const wallT = 0.0021;
-    // 玻璃底缘位于 y = baseH + 0.0025 = 0.0110，底座与电池舱全部严格压在 y <= 0.0108 以下，100% 零遮挡视窗！
+    const baseH = 0.0048;
+    const wallT = 0.0012;
     const winBottom = baseH + 0.0024;
     const axisY = winBottom + winH * 0.5;
 
     // 紧凑低轮廓皮卡汀尼快拆底座 + 前伸电池舱（绝不凸入玻璃视窗！）
-    grp.add(makeBox(winW + 0.004, baseH, 0.044, accentMat, 0, baseH * 0.5, -0.008));
-    grp.add(makeBox(winW * 0.88, 0.0045, 0.022, hoodMat, 0, baseH + 0.001, -0.024));
+    grp.add(makeBox(winW + 0.002, baseH, 0.012, accentMat, 0, baseH * 0.5, -0.002));
     // 左侧快拆锁扣
     grp.add(makeBox(0.0032, 0.006, 0.018, accentMat, -(winW * 0.5 + 0.003), baseH * 0.5, -0.004));
 
-    // 超薄倒角 U 型圆拱防撞外罩（使用 Shape 拉伸出真实 EOTech 拱形薄壁框架，壁厚仅 2.1mm）
+    // 圆角薄壁外罩
     const hw = winW * 0.5;
     const ow = hw + wallT;
     const rC = 0.0055;
@@ -726,8 +677,8 @@ const Optics = (() => {
     const hoodGeo = new THREE.ExtrudeGeometry(archShape, {
       depth: hoodLen,
       bevelEnabled: true,
-      bevelThickness: 0.0008,
-      bevelSize: 0.0007,
+      bevelThickness: 0.00035,
+      bevelSize: 0.0003,
       bevelSegments: 2,
       curveSegments: 12,
     });
@@ -851,11 +802,8 @@ const Optics = (() => {
     return !!(s && s.is3dAds);
   }
 
-  // 每帧由 main.js 单次统一驱动：更新所有 3D 光学分划视差、微脉冲与 CS2 移动速度动态模糊
+  // 统一更新第一人称分划。时间参数保留，兼容旧版调用。
   function updateOptics(dt, time, state) {
-    if (typeof time === 'number' && Number.isFinite(time)) _opticTime = time;
-    else _opticTime += Math.min(dt || 0.016, 0.1);
-
     const ads = state && typeof state.adsAmount === 'number' ? clamp(state.adsAmount, 0, 1) : 0;
     const px = state && typeof state.swayX === 'number' ? clamp(state.swayX * 1.35, -0.40, 0.40) : 0;
     const py = state && typeof state.swayY === 'number' ? clamp(state.swayY * 1.35, -0.40, 0.40) : 0;
@@ -874,7 +822,6 @@ const Optics = (() => {
     for (let i = 0; i < RETICLE_MATS.length; i++) {
       const m = RETICLE_MATS[i];
       if (!m || !m.uniforms) continue;
-      m.uniforms.uTime.value = _opticTime;
       m.uniforms.uAds.value = ads;
       m.uniforms.uParallax.value.set(px, py);
       if (m.uniforms.uBlur) {
@@ -898,7 +845,7 @@ const Optics = (() => {
     const mv = clamp(Number(moveFrac) || 0, 0, 1.5);
     return {
       vignette: (spec.vignette || 0.22) * k,
-      chroma: (spec.chroma || 0.0012) * k,
+      chroma: spec.chroma * k * 0.25,
       blur: spec.is3dAds ? Math.max(0, mv - 0.2) * 0.035 * k : Math.max(0, mv - 0.15) * 0.35 * k,
       dofEdge: (spec.dofEdge || 0.18) * k,
       is3dAds: !!spec.is3dAds,

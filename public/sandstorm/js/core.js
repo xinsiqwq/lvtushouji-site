@@ -56,6 +56,20 @@ const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vect
 const _q1 = new THREE.Quaternion();
 const UP = new THREE.Vector3(0, 1, 0);
 
+// 房主负责裁决。HUD 和联机插值只读取当前回合的有效引信。
+const C4Clock = Object.freeze({
+  duration: 40,
+  active(mode) {
+    const b = mode && mode.bomb;
+    return !!(b && mode.phase === 'live' && b.planted && !b.exploded && !b.defused);
+  },
+  format(seconds) {
+    if (!Number.isFinite(seconds)) return '--:--';
+    // 向上取整，避免引信还有余量就显示 0。
+    const tenths = Math.ceil(Math.max(0, seconds) * 10);
+    return tenths > 100 ? fmtTime(tenths / 10) : (tenths / 10).toFixed(1) + 's';
+  },
+});
 function fmtTime(s) { s = Math.max(0, Math.ceil(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
 function $(id) { return document.getElementById(id); }
 function escHtml(s) {

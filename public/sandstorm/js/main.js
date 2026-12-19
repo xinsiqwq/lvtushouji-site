@@ -1296,13 +1296,21 @@ const Engine = {
     el.classList.remove('hidden');
   },
 
+  sampleFrame(now) {
+    const elapsed = (now - this.last) / 1000;
+    this.last = now;
+    if (!(elapsed > 0) || !Number.isFinite(elapsed)) return 0;
+    // 使用真实帧间隔，避免视觉动画的限幅也给 FPS 设置了 20 帧的下限。
+    const weight = 1 - Math.exp(-3 * elapsed);
+    this.fps = this.fps ? lerp(this.fps, 1 / elapsed, weight) : 1 / elapsed;
+    return elapsed;
+  },
   frame() {
     requestAnimationFrame(() => this.frame());
+    if (document.hidden) return; // 后台联机由 Worker 独占推进，单机暂停
     const now = performance.now();
-    let dt = (now - this.last) / 1000; this.last = now;
-    if (!(dt > 0)) dt = 0.001; if (dt > 0.05) dt = 0.05;
-    const fpsAlpha = 1 - Math.exp(-3.0 * dt);
-    this.fps = this.fps ? lerp(this.fps, 1 / dt, fpsAlpha) : 60;
+    const elapsed = this.sampleFrame(now);
+    const dt = Math.min(elapsed, 0.05);
     if (this._contextLost) return;
     if (typeof MapGen !== 'undefined' && typeof MapGen.updateWater === 'function') MapGen.updateWater(dt);
     const nowSec = now / 1000;
@@ -1349,9 +1357,9 @@ const Engine = {
           if (Input.isDown('ArrowDown')) my += kbLook * 0.65;
           g.applyLook(mx, my);
         }
-        this.advance(dt, live);
+        const simDt = this.advance(elapsed, live);
         g.fps = this.fps;
-        g.render(dt, this.acc / TICK, live ? mx : 0, live ? my : 0);
+        g.render(dt, this.acc / TICK, live ? mx : 0, live ? my : 0, simDt);
         const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over;
         if (!live && !this.paused && !this.forceRun && !modalUi) this.showClickToPlayPill();
         else if (modalUi) $('clickToPlay').classList.add('hidden');
@@ -1363,12 +1371,13 @@ const Engine = {
         else if (modalUi) $('clickToPlay').classList.add('hidden');
       }
       const P = g.player;
-      const curDef = P && P.weapon ? P.weapon.def : (P ? P.def : null);
+      const pov = g.firstPersonActor;
+      const curDef = pov?.weapon?.def;
       const optSway = (this.vm && typeof this.vm.getOpticSway === 'function')
         ? this.vm.getOpticSway()
         : (typeof ViewModel !== 'undefined' && typeof ViewModel.getOpticSway === 'function' ? ViewModel.getOpticSway() : null);
-      const adsAmt = P && P.alive
-        ? clamp(optSway && optSway.adsAmount != null ? optSway.adsAmount : (P.adsAmount != null ? P.adsAmount : (P.scoped ? 1 : 0)), 0, 1)
+      const adsAmt = pov
+        ? clamp(optSway?.adsAmount ?? pov.adsAmount ?? (pov.scoped ? 1 : 0), 0, 1)
         : 0;
       const moveFrac = optSway && optSway.moveFrac != null
         ? optSway.moveFrac
@@ -1389,11 +1398,11 @@ const Engine = {
       fu.flash.value = g.flashAmt;
       fu.damage.value = g.dmgFlash;
       fu.lowhp.value = P.alive && P.hp <= 25 ? 0.6 + 0.4 * Math.sin(now / 300) : 0;
-      const isSniperScoped = !!(P.alive && P.scoped && curDef && (curDef.opticType === 'sniper' || (curDef.scope && curDef.scopeOverlay !== 'dot')));
-      const sniperBlur = isSniperScoped ? clamp((P.inaccuracy() - (curDef.inaccScoped || 0)) / 60, 0, 1) * 0.6 : 0;
+      const isSniperScoped = !!(pov?.scoped && curDef && (curDef.opticType === 'sniper' || (curDef.scope && curDef.scopeOverlay !== 'dot')));
+      const sniperBlur = isSniperScoped ? clamp((pov.inaccuracy() - (curDef.inaccScoped || 0)) / 60, 0, 1) * 0.35 : 0;
       fu.blur.value = Math.max(sniperBlur, optVig ? (optVig.blur || 0) : 0);
-      const baseVig = fxVig ? (P.alive && P.scoped ? 0.08 : 0.17) : 0.04;
-      fu.vignette.value = clamp(baseVig + (optVig && optVig.is3dAds ? optVig.vignette * 0.55 : 0), 0.04, 0.52);
+      const baseVig = fxVig ? (pov?.scoped ? 0.08 : 0.17) : 0.04;
+      fu.vignette.value = clamp(baseVig + (fxVig && optVig && optVig.is3dAds ? optVig.vignette * 0.25 : 0), 0.04, 0.52);
       let chromaAmt = 0;
       if (fxVig) {
         const flashEdge = g.flashAmt > 0.01 && g.flashAmt < 0.98 ? Math.sin(clamp(g.flashAmt, 0, 1) * Math.PI) * 0.0055 : 0;
@@ -2172,13 +2181,19 @@ const Engine = {
     }
   },
 
-  // 固定步长推进对局（maxSteps 防止主线程长卡顿雪崩，后台保活允许更大追帧上限避免房主时钟慢移）
-  advance(dt, live, maxSteps) {
+  // 前后台共用 250ms 追帧预算。保留不足一帧的余数，避免插值外推。
+  advance(elapsed, live) {
     const g = this.game;
-    const cap = maxSteps || 8;
-    this.acc += dt; let n = 0;
-    while (this.acc >= TICK && n < cap) { if (live) g.buildPlayerCmd(); else g.idleCmd(); g.tick(TICK); Input.endTick(); this.acc -= TICK; n++; }
-    if (n >= cap) this.acc = Math.min(this.acc, TICK * 2);
+    const dt = Math.min(elapsed, 0.25);
+    this.acc += dt;
+    const steps = Math.floor((this.acc + 1e-10) / TICK);
+    this.acc = Math.max(0, this.acc - steps * TICK);
+    for (let i = 0; i < steps; i++) {
+      if (live) g.buildPlayerCmd(); else g.idleCmd();
+      g.tick(TICK);
+      Input.endTick();
+    }
+    return dt;
   },
   // 联机时窗口切到后台/最小化：仅在「联机对局中且 document.hidden」按需启停 Worker，杜绝主菜单/前台 62.5Hz 空转耗电
   syncBgPump() {
@@ -2194,10 +2209,9 @@ const Engine = {
               return;
             }
             const now = performance.now();
-            let dt = (now - this.last) / 1000; this.last = now;
-            if (!(dt > 0)) return;
-            if (dt > 0.25) dt = 0.25;
-            this.advance(dt, false, 32);
+            const elapsed = (now - this.last) / 1000; this.last = now;
+            if (!(elapsed > 0)) return;
+            const dt = this.advance(elapsed, false);
             if (g.client) g.net.update(dt); else g.syncModels();
           };
           this._bgWorker = w;

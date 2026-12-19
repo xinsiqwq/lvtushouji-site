@@ -246,8 +246,8 @@ const Models = (() => {
     const wearVal = opts && typeof opts.wear === 'number'
       ? opts.wear
       : (typeof Skins !== 'undefined' && Skins.wearForWeapon && opts && opts.viewmodel ? Skins.wearForWeapon(id) : 0);
-    // 1P ViewModel 下的 AUG / SG 553 保留 v5.0 真 3D 透视通光光学瞄具，其余全场景（含军械库/3P/地面及 P90 开放全息）优先启用高精度 .glb
-    const keepProceduralOpticVM = !!(opts && opts.viewmodel && (id === 'aug' || id === 'sg553'));
+    // 第一人称需要带通光孔和分划的模型，第三人称与掉落物仍使用 GLB。
+    const keepProceduralOpticVM = opts.viewmodel && typeof Optics !== 'undefined' && Optics.is3dOptic(id);
     if (!(opts && opts.procedural) && !keepProceduralOpticVM && typeof GLTFWeapons !== 'undefined') {
       if (typeof GLTFWeapons.ensureLoaded === 'function') GLTFWeapons.ensureLoaded(id);
       if (typeof GLTFWeapons.instantiate === 'function') {
@@ -731,7 +731,7 @@ const Models = (() => {
       addCrown(g, 0.013, 0.006, M, 0, 0.030, -0.441);
       // 紧凑阳极氧化瞄具桥（顶部严控在 y=0.078 以下，绝不伸入全息玻璃窗！）
       part(g, rbox(0.028, 0.026, 0.068, 0.004), M.trim, 0, 0.064, -0.256);
-      mountOptic(g, r, 'holo', M, 0, 0.078, -0.256, { color: 0xff3428, accent: 0xffb2a6, eyeDist: 0.088, width: 0.038, height: 0.030, length: 0.020 });
+      mountOptic(g, r, 'holo', M, 0, 0.078, -0.256, { color: 0xff3428, accent: 0xffb2a6, eyeDist: 0.088, width: 0.042, height: 0.034, length: 0.009 });
       const mag = node(g, 0, 0.062, -0.072);
       part(mag, rbox(0.038, 0.020, 0.23, 0.006), M.mag, 0, 0, 0);
       r.mag = mag;
@@ -752,7 +752,7 @@ const Models = (() => {
         part(g, rbox(0.042, 0.085, 0.088, 0.008), M.gun, 0, -0.024, -0.165, -0.24);
       }
       addRail(g, 0.27, 0.022, M, 0, 0.072, -0.125);
-      mountOptic(g, r, 'holo', M, 0, 0.081, -0.115, { color: 0x24ecff, accent: 0xb6faff, eyeDist: 0.086, width: 0.038, height: 0.030, length: 0.020 });
+      mountOptic(g, r, 'holo', M, 0, 0.081, -0.115, { color: 0x24ecff, accent: 0xb6faff, eyeDist: 0.086, width: 0.040, height: 0.034, length: 0.009 });
       addLatheBarrel(g, [[0.012, 0.0], [0.012, -0.075], [0.0165, -0.085], [0.0165, -0.135]], M.rawMetal, 0, 0.022, -0.26, 16);
       addCrown(g, 0.0165, 0.0072, M, 0, 0.022, -0.396);
       part(g, rbox(0.036, 0.038, 0.065, 0.005), M.gun2, 0, 0.024, -0.295);

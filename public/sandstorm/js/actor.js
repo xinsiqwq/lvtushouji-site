@@ -236,7 +236,7 @@ class Actor {
     const now = this.game.time;
     this.drawEnd = now + (instant ? 0.05 : (w.def.draw || 1) * 0.85);
     this.nextFire = Math.max(this.nextFire, this.drawEnd);
-    this.recoilIdx = 0;
+    this.recoilIdx = 0; this.fireInacc = 0;
     this.events.push({ t: 'draw', id: w.id });
     if (this.model) this.model.setWeapon(w.id, this.skinOf(w.id), this.wearOf(w.id));
     if (!instant && w.def.type !== 'knife') this.sfx('deploy', 0.35);
@@ -979,7 +979,8 @@ class Actor {
         const settle = def.type === 'sniper' ? Math.max(0, 0.28 - this.zoomT) * 140 : Math.max(0, 0.14 - this.zoomT) * 20;
         base = (this.ducked && this.onGround ? Math.min(def.inaccCrouch != null ? def.inaccCrouch : scBase, scBase * 0.88) : scBase) + settle;
       } else {
-        base = this.ducked && this.onGround ? (def.inaccCrouch != null ? def.inaccCrouch : def.inaccStand) : def.inaccStand;
+        // 狙击枪的 inaccCrouch 是开镜蹲姿精度，不能用于盲狙。
+        base = def.type !== 'sniper' && this.ducked && this.onGround ? (def.inaccCrouch ?? def.inaccStand) : def.inaccStand;
       }
     } else {
       base = this.ducked && this.onGround ? def.inaccCrouch : def.inaccStand;
@@ -1001,11 +1002,7 @@ class Actor {
         total = Math.max(1.2, total * 0.16);
       }
     }
-    // 光学 ADS 平滑过渡：按 adsAmount 收束散布
-    if (def.scope && this.adsAmount > 0.01 && !this.scoped) {
-      const scBase = def.inaccScoped != null ? def.inaccScoped : (def.scopedInacc != null ? def.scopedInacc : base);
-      total = lerp(total, scBase + move * 0.75 + air, this.adsAmount);
-    }
+    // 退镜动画仅影响持枪姿态和视野，不能覆盖移动、落地和连续射击惩罚。
     return total;
   }
 

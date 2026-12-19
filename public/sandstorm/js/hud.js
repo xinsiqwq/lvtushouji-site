@@ -31,6 +31,57 @@ const HUD = (() => {
   const radarDeaths = [];
   const radioToasts = [];
   const actorAliveMap = new WeakMap();
+  const aliveStates = [];
+  let showingFFA = null;
+
+  function syncAliveRow(row, actors, team) {
+    let count = 0;
+    for (const a of actors) {
+      if (a.team !== team) continue;
+      const marker = row.children[count++] || row.appendChild(document.createElement('i'));
+      marker.classList.toggle('dead', !a.alive);
+    }
+    while (row.childElementCount > count) row.lastElementChild.remove();
+  }
+
+  // 合并雷达阵亡检测与顶部状态检查。稳定帧不创建数组、标签或 HTML 字符串。
+  function updateRoster(actors, isFFA) {
+    let dirty = showingFFA !== isFFA || aliveStates.length !== actors.length;
+    let topKills = 0;
+    for (let i = 0; i < actors.length; i++) {
+      const a = actors[i], alive = !!a.alive;
+      const wasAlive = actorAliveMap.get(a);
+      if (wasAlive !== alive) {
+        if (wasAlive) api.addRadarDeath(a.pos.x, a.pos.z, a.team);
+        actorAliveMap.set(a, alive);
+      }
+      if (isFFA) {
+        topKills = Math.max(topKills, a.kills || 0);
+      } else {
+        const state = (a.team === 'CT' ? 2 : a.team === 'T' ? 4 : 0) + Number(alive);
+        if (aliveStates[i] !== state) { aliveStates[i] = state; dirty = true; }
+      }
+    }
+    if (!dirty || !E.aliveCT || !E.aliveT) return topKills;
+    aliveStates.length = actors.length;
+    if (showingFFA !== isFFA) {
+      showingFFA = isFFA;
+      for (const row of [E.aliveCT, E.aliveT]) {
+        row.replaceChildren();
+        if (isFFA) {
+          const label = document.createElement('span');
+          label.className = 'ffa-lbl';
+          label.textContent = row === E.aliveCT ? '个人' : '榜首';
+          row.appendChild(label);
+        }
+      }
+    }
+    if (!isFFA) {
+      syncAliveRow(E.aliveCT, actors, 'CT');
+      syncAliveRow(E.aliveT, actors, 'T');
+    }
+    return topKills;
+  }
 
   let buyOpen = false, buyCat = -1, buySig = '', lastVHover = null;
   let radioOpen = false, radioSel = -1, radioOffX = 0, radioOffY = 0;
@@ -48,7 +99,7 @@ const HUD = (() => {
   const chatNodes = [];
   let mapVoteState = null;
   let netDiagLastTs = 0, netDiagSig = '', timeoutSig = '', scoreboardSig = '';
-  let scopeSwayX = 0, scopeSwayY = 0, scopeRangeM = null, scopeRangeT = 0;
+  let scopeRangeM = null, scopeRangeT = 0, scopeViewer = null;
   let scopeLastW = 0, scopeLastH = 0, scopeLastDpr = 0;
   const scopeRayHit = {};
 
@@ -314,7 +365,7 @@ const HUD = (() => {
   const api = {
     init() {
       for (const id of [
-        'hud', 'crosshair', 'scope', 'scopeCanvas', 'scopeZoom', 'adsVignette', 'hitmarker', 'dmgdir',
+        'hud', 'crosshair', 'scope', 'scopeCanvas', 'scopeZoom', 'hitmarker', 'dmgdir',
         'reloadBar', 'nadeThrowPill', 'contextPrompt', 'spawnProtBadge',
         'radar', 'radarLabel', 'money', 'buyhint', 'topbar', 'aliveCT', 'aliveT', 'scoreCT', 'scoreT',
         'timer', 'bombIcon', 'arBar', 'killfeed', 'radioFeed', 'rangePanel', 'sprayCanvas', 'rpAcc', 'rpChallenge', 'rpBadges',
@@ -606,10 +657,11 @@ const HUD = (() => {
         E.hud.classList.remove('mode-range', 'mode-ffa', 'mode-parkour', 'mode-zombie', 'mode-testfire');
       }
       if (E.topbar) E.topbar.classList.remove('range-live');
-      if (E.adsVignette) E.adsVignette.style.opacity = '0';
+      scopeViewer = null; scopeRangeT = 0;
+      showingFFA = null; aliveStates.length = 0;
       document.body.classList.remove('match-over');
       for (const id of [
-        'arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'scope', 'adsVignette',
+        'arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'scope',
         'deathinfo', 'spectate', 'progress', 'reloadBar', 'nadeThrowPill', 'contextPrompt',
         'spawnProtBadge', 'postMatchBar', 'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
         'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar', 'netDiagPill', 'timeoutBanner',
@@ -696,7 +748,7 @@ const HUD = (() => {
 
     drawCrosshair(extra, hide, offX = 0, offY = 0) {
       const S = Settings.data;
-      const key = [S.crossSize, S.crossGap, S.crossThick, S.crossColor, S.crossDot, S.crossOutline, Math.round(extra * 2), hide].join('|');
+      const key = hide ? 'hidden' : [devicePixelRatio, S.crossSize, S.crossGap, S.crossThick, S.crossColor, S.crossDot, S.crossOutline, Math.round(extra * 2), hide].join('|');
       const ox = Math.round(offX), oy = Math.round(offY);
       if (cache.cxOff !== ox || cache.cyOff !== oy) {
         cache.cxOff = ox; cache.cyOff = oy;
@@ -907,9 +959,6 @@ const HUD = (() => {
         c.style.width = W + 'px';
         c.style.height = H + 'px';
       }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, W, H);
-
       const spec = (typeof Optics !== 'undefined' && typeof Optics.getScopeSpec === 'function')
         ? Optics.getScopeSpec(def.id)
         : null;
@@ -926,27 +975,10 @@ const HUD = (() => {
         || (def.id === 'barrett' ? (zoomIdx ? '8.0×' : '4.0×') : def.id === 'scar20' ? (zoomIdx ? '6.0×' : '2.5×') : (zoomIdx ? '8.0×' : '2.5×'));
       if (E.scopeZoom) setText('scopeZoom', zLbl);
 
-      // 获取 ViewModel 惯性晃动与呼吸微抖 + 速度驱动动态模糊（CS2 同款移动虚化）
-      const optSway = (typeof ViewModel !== 'undefined' && typeof ViewModel.getOpticSway === 'function')
-        ? ViewModel.getOpticSway()
-        : (typeof Engine !== 'undefined' && Engine.vm && typeof Engine.vm.getOpticSway === 'function' ? Engine.vm.getOpticSway() : null);
-      const t = g.time || performance.now() * 0.001;
-      const speedU = a.hspeed ? (a.hspeed() / U) : 0;
-      const moveFrac = optSway && optSway.moveFrac != null ? optSway.moveFrac : clamp(speedU / 215, 0, 1.3);
-      const airPenalty = a.onGround === false ? 0.95 : 0;
-      const recoilKick = optSway ? (optSway.recoilKick || 0) : clamp((a.recoilIdx || 0) * 0.12, 0, 0.6);
-      const rawBlur = optSway && optSway.blur != null
-        ? Math.max(optSway.blur, airPenalty)
-        : clamp((speedU < 28 && !airPenalty ? 0 : (speedU - 20) / 145) + airPenalty + recoilKick * 0.45, 0, 1.25);
-      const blurAmt = clamp(rawBlur * (spec && spec.blurScale != null ? spec.blurScale : 1.0), 0, 1.35);
-
-      const rawSwX = optSway ? (optSway.swayX || 0) * 280 + (optSway.breathX || 0) * 320 : Math.sin(t * 1.45) * 1.6;
-      const rawSwY = optSway ? (optSway.swayY || 0) * 280 + (optSway.breathY || 0) * 320 - recoilKick * 12 : Math.cos(t * 0.92) * 1.3;
-      const targetSx = clamp(rawSwX, -18, 18);
-      const targetSy = clamp(rawSwY, -16, 16);
-      scopeSwayX = damp(scopeSwayX, targetSx, 14, dt || 0.016);
-      scopeSwayY = damp(scopeSwayY, targetSy, 14, dt || 0.016);
-
+      if (scopeViewer !== a) {
+        scopeViewer = a;
+        scopeRangeT = 0;
+      }
       // 实时测距仪（15Hz 节流，用于 Barrett / 开启 rangefinder 的瞄具）
       const wantRange = !!(spec && spec.rangefinder) || def.id === 'barrett';
       if (wantRange) {
@@ -976,282 +1008,77 @@ const HUD = (() => {
         }
       }
 
-      const R = Math.min(W, H) * 0.455;
-      const cx = W * 0.5 + scopeSwayX;
-      const cy = H * 0.5 + scopeSwayY;
-      const accent = (spec && spec.accentColor) || (styleKey === 'scar_bdc' ? '#ff9e2c' : styleKey === 'barrett_cf' ? '#ff2e24' : '#ff4838');
-      const lensTint = (spec && spec.lensTint) || 'rgba(42, 168, 212, 0.13)';
-
-      // 1. 镜片内部：AR 增透镀膜边缘轻染色 + 光学渐晕 + 精密分划（严格裁剪在镜圈内）
+      // 固定在相机中心。倍率、距离及分辨率不变时直接复用画布。
+      const range = wantRange ? (scopeRangeM == null ? ' — m' : '  ' + scopeRangeM.toFixed(1) + ' m') : '';
+      const key = [W, H, dpr, Settings.data.hudScale, def.id, zoomIdx, range].join('|');
+      if (cache.scopeFrame === key) return;
+      cache.scopeFrame = key;
+      ctx.setTransform(c.width / W, 0, 0, c.height / H, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      const cx = W / 2, cy = H / 2, R = Math.min(W, H) * 0.495;
       ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, cy, R, 0, Math.PI * 2);
-      ctx.clip();
+      ctx.translate(cx, cy);
+      const edge = ctx.createRadialGradient(0, 0, R * 0.90, 0, 0, R);
+      edge.addColorStop(0, 'rgba(0,0,0,0)');
+      edge.addColorStop(0.72, 'rgba(0,0,0,0.12)');
+      edge.addColorStop(1, '#020304');
+      ctx.fillStyle = edge;
+      ctx.fillRect(-cx, -cy, W, H);
 
-      // 镜片外缘 AR 光学镀膜与柔和球差暗角
-      const lensGrad = ctx.createRadialGradient(cx, cy, R * 0.62, cx, cy, R);
-      lensGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-      lensGrad.addColorStop(0.76, 'rgba(6, 12, 18, 0.08)');
-      lensGrad.addColorStop(0.90, lensTint);
-      lensGrad.addColorStop(0.96, 'rgba(4, 6, 10, 0.62)');
-      lensGrad.addColorStop(1.0, 'rgba(0, 0, 0, 0.96)');
-      ctx.fillStyle = lensGrad;
-      ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
-
-      // 左上镜片曲率微弱反光弧
-      const glareGrad = ctx.createRadialGradient(cx - R * 0.42, cy - R * 0.46, R * 0.02, cx - R * 0.35, cy - R * 0.38, R * 0.55);
-      glareGrad.addColorStop(0, 'rgba(210, 236, 255, 0.065)');
-      glareGrad.addColorStop(1, 'rgba(210, 236, 255, 0)');
-      ctx.fillStyle = glareGrad;
-      ctx.fillRect(cx - R, cy - R, R * 2, R * 2);
-
-      // 辅助：支持 CS2 速度动态模糊的多层分划描边函数
-      const strokeReticlePath = (drawFn, baseWidth, color, glowCol) => {
-        if (blurAmt > 0.04) {
-          ctx.save();
-          ctx.strokeStyle = glowCol || color;
-          ctx.globalAlpha = clamp(0.18 + blurAmt * 0.14, 0, 0.34);
-          ctx.lineWidth = baseWidth + 2.2 + blurAmt * 5.8;
-          ctx.shadowColor = glowCol || color;
-          ctx.shadowBlur = 4 + blurAmt * 11;
-          ctx.beginPath();
-          drawFn();
-          ctx.stroke();
-          ctx.restore();
-        }
-        ctx.save();
-        ctx.strokeStyle = color;
-        ctx.globalAlpha = clamp(0.96 - blurAmt * 0.34, 0.45, 0.98);
-        ctx.lineWidth = baseWidth + blurAmt * 0.75;
-        if (glowCol && blurAmt <= 0.04) {
-          ctx.shadowColor = glowCol;
-          ctx.shadowBlur = 4;
-        }
-        ctx.beginPath();
-        drawFn();
+      // 窄十字线配浅色衬线，四周加粗，中心保留清晰的瞄点。
+      const line = (x, y, u, v) => { ctx.moveTo(x, y); ctx.lineTo(u, v); };
+      const stroke = (width) => {
+        ctx.lineWidth = width + 1.2;
+        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
         ctx.stroke();
-        ctx.restore();
+        ctx.lineWidth = width;
+        ctx.strokeStyle = '#080a0b';
+        ctx.stroke();
       };
-
-      const px = (v) => Math.round(v) + 0.5;
-      const hx = px(cx), hy = px(cy);
-
-      if (styleKey === 'scar_bdc') {
-        // -------- SCAR-20 战术半自动 BDC 尖顶分划 --------
-        const postStart = R * 0.42;
-        const postW = Math.max(3.6, R * 0.012);
-        // 外侧锥形双线柱（左 / 右 / 下）
-        ctx.fillStyle = 'rgba(8, 10, 14, 0.94)';
-        ctx.beginPath();
-        ctx.moveTo(cx - R, cy - postW); ctx.lineTo(cx - postStart, cy - 1.4); ctx.lineTo(cx - postStart, cy + 1.4); ctx.lineTo(cx - R, cy + postW); ctx.closePath();
-        ctx.moveTo(cx + R, cy - postW); ctx.lineTo(cx + postStart, cy - 1.4); ctx.lineTo(cx + postStart, cy + 1.4); ctx.lineTo(cx + R, cy + postW); ctx.closePath();
-        ctx.moveTo(cx - postW * 0.85, cy + R); ctx.lineTo(cx - 1.4, cy + R * 0.56); ctx.lineTo(cx + 1.4, cy + R * 0.56); ctx.lineTo(cx + postW * 0.85, cy + R); ctx.closePath();
-        ctx.fill();
-
-        // 精细暗色标尺骨架线（水平 + 下方 BDC 纵轴）
-        strokeReticlePath(() => {
-          ctx.moveTo(cx - postStart, hy); ctx.lineTo(cx - 14, hy);
-          ctx.moveTo(cx + 14, hy); ctx.lineTo(cx + postStart, hy);
-          ctx.moveTo(hx, cy + 14); ctx.lineTo(hx, cy + R * 0.56);
-          // 水平密位刻度
-          for (let i = 1; i <= 4; i++) {
-            const dx = R * 0.08 * i;
-            const th = i % 2 === 0 ? 6 : 3.5;
-            ctx.moveTo(px(cx - dx), cy - th); ctx.lineTo(px(cx - dx), cy + th);
-            ctx.moveTo(px(cx + dx), cy - th); ctx.lineTo(px(cx + dx), cy + th);
-          }
-          // BDC 下坠横杠（200 / 400 / 600）
-          const drops = [[0.10, 15], [0.20, 11], [0.31, 8.5], [0.43, 6.5]];
-          for (const [f, hw] of drops) {
-            const yy = px(cy + R * f);
-            ctx.moveTo(cx - hw, yy); ctx.lineTo(cx + hw, yy);
-          }
-        }, 1.15, 'rgba(10, 12, 16, 0.94)');
-
-        // 中心自发光琥珀/赤红 Chevron 尖顶（先黑边后亮心，明暗环境均清晰锐利）
-        const chW = 10, chH = 9.5;
-        strokeReticlePath(() => {
-          ctx.moveTo(cx - chW, cy + chH); ctx.lineTo(cx, cy); ctx.lineTo(cx + chW, cy + chH);
-        }, 3.0, 'rgba(6, 8, 12, 0.86)');
-        strokeReticlePath(() => {
-          ctx.moveTo(cx - chW, cy + chH); ctx.lineTo(cx, cy); ctx.lineTo(cx + chW, cy + chH);
-        }, 1.55, accent, accent);
-
-        // BDC 距离微数字刻度（右侧错开）
-        ctx.save();
-        ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
-        ctx.fillStyle = 'rgba(16, 20, 28, 0.82)';
-        ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-        ctx.fillText('2', cx + 19, cy + R * 0.10);
-        ctx.fillText('4', cx + 15, cy + R * 0.20);
-        ctx.fillText('6', cx + 13, cy + R * 0.31);
-        ctx.restore();
-
-      } else if (styleKey === 'barrett_cf') {
-        // -------- Barrett M82A1 反器材 CF 战术圣诞树弹道分划 --------
-        const postStart = R * 0.44;
-        const postW = Math.max(4.4, R * 0.015);
-        // 重型四向锥形双线柱（带斜切收口）
-        ctx.fillStyle = 'rgba(6, 8, 12, 0.95)';
-        ctx.beginPath();
-        ctx.moveTo(cx - R, cy - postW); ctx.lineTo(cx - postStart, cy - 1.6); ctx.lineTo(cx - postStart, cy + 1.6); ctx.lineTo(cx - R, cy + postW); ctx.closePath();
-        ctx.moveTo(cx + R, cy - postW); ctx.lineTo(cx + postStart, cy - 1.6); ctx.lineTo(cx + postStart, cy + 1.6); ctx.lineTo(cx + R, cy + postW); ctx.closePath();
-        ctx.moveTo(cx - postW, cy - R); ctx.lineTo(cx - 1.5, cy - postStart * 0.92); ctx.lineTo(cx + 1.5, cy - postStart * 0.92); ctx.lineTo(cx + postW, cy - R); ctx.closePath();
-        ctx.moveTo(cx - postW, cy + R); ctx.lineTo(cx - 1.5, cy + R * 0.62); ctx.lineTo(cx + 1.5, cy + R * 0.62); ctx.lineTo(cx + postW, cy + R); ctx.closePath();
-        ctx.fill();
-
-        // 精细中心十字线（中心留 7px 净空以突出激光红点）+ 四向密位主刻度
-        strokeReticlePath(() => {
-          ctx.moveTo(cx - postStart, hy); ctx.lineTo(cx - 7, hy);
-          ctx.moveTo(cx + 7, hy); ctx.lineTo(cx + postStart, hy);
-          ctx.moveTo(hx, cy - postStart * 0.92); ctx.lineTo(hx, cy - 7);
-          ctx.moveTo(hx, cy + 7); ctx.lineTo(hx, cy + R * 0.62);
-          for (let i = 1; i <= 5; i++) {
-            const step = R * 0.072 * i;
-            const tk = i % 2 === 0 ? 6.5 : 3.5;
-            ctx.moveTo(px(cx - step), cy - tk); ctx.lineTo(px(cx - step), cy + tk);
-            ctx.moveTo(px(cx + step), cy - tk); ctx.lineTo(px(cx + step), cy + tk);
-            if (i <= 4) {
-              ctx.moveTo(cx - tk * 0.85, px(cy - step)); ctx.lineTo(cx + tk * 0.85, px(cy - step));
-            }
-          }
-        }, 1.05, 'rgba(8, 10, 14, 0.95)');
-
-        // 下方圣诞树风偏 + 弹道下坠点阵（3 层渐宽标校点阵 + 主下坠刻度线）
-        const treeRows = [
-          { y: R * 0.11, cols: 2, sp: R * 0.052 },
-          { y: R * 0.21, cols: 3, sp: R * 0.056 },
-          { y: R * 0.32, cols: 4, sp: R * 0.058 },
-          { y: R * 0.43, cols: 5, sp: R * 0.060 },
-        ];
-        strokeReticlePath(() => {
-          for (const row of treeRows) {
-            const yy = px(cy + row.y);
-            ctx.moveTo(cx - row.sp * 0.45, yy);
-            ctx.lineTo(cx + row.sp * 0.45, yy);
-          }
-        }, 1.05, 'rgba(8, 10, 14, 0.92)');
-        ctx.save();
-        ctx.fillStyle = 'rgba(10, 12, 16, 0.88)';
-        for (const row of treeRows) {
-          const yy = cy + row.y;
-          for (let k = 1; k <= row.cols; k++) {
-            const dx = row.sp * k;
-            const rDot = k === 1 ? 1.7 : 1.35;
-            ctx.beginPath(); ctx.arc(cx - dx, yy, rDot, 0, Math.PI * 2); ctx.fill();
-            ctx.beginPath(); ctx.arc(cx + dx, yy, rDot, 0, Math.PI * 2); ctx.fill();
-          }
-        }
-        ctx.restore();
-
-        // 45° 内框精密测角刻度弧（CF / 现代重狙战术质感）
-        ctx.save();
-        ctx.strokeStyle = 'rgba(255, 86, 68, 0.30)';
-        ctx.lineWidth = 1.4;
-        for (const baseAng of [-Math.PI * 0.75, -Math.PI * 0.25, Math.PI * 0.25, Math.PI * 0.75]) {
-          ctx.beginPath();
-          ctx.arc(cx, cy, R * 0.91, baseAng - 0.11, baseAng + 0.11);
-          ctx.stroke();
-        }
-        ctx.restore();
-
-        // 中心自发光红点（内热核 + 暗边 + 移动微光扩散）
-        ctx.save();
-        ctx.shadowColor = accent;
-        ctx.shadowBlur = 7 + blurAmt * 9;
-        ctx.fillStyle = accent;
-        ctx.beginPath();
-        ctx.arc(cx, cy, 2.3 + blurAmt * 0.8, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = '#ffd6cc';
-        ctx.beginPath();
-        ctx.arc(cx, cy, 1.0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-
-      } else {
-        // -------- AWP / SSG 08 经典 CS2 锥形双线密位镜 --------
-        const postStart = R * 0.36;
-        const postW = Math.max(4.0, R * 0.013);
-        // 外侧锥形双线柱（平滑收束成发丝十字）
-        ctx.fillStyle = 'rgba(6, 8, 12, 0.96)';
-        ctx.beginPath();
-        ctx.moveTo(cx - R, cy - postW); ctx.lineTo(cx - postStart, cy - 1.2); ctx.lineTo(cx - postStart, cy + 1.2); ctx.lineTo(cx - R, cy + postW); ctx.closePath();
-        ctx.moveTo(cx + R, cy - postW); ctx.lineTo(cx + postStart, cy - 1.2); ctx.lineTo(cx + postStart, cy + 1.2); ctx.lineTo(cx + R, cy + postW); ctx.closePath();
-        ctx.moveTo(cx - postW, cy - R); ctx.lineTo(cx - 1.2, cy - postStart); ctx.lineTo(cx + 1.2, cy - postStart); ctx.lineTo(cx + postW, cy - R); ctx.closePath();
-        ctx.moveTo(cx - postW, cy + R); ctx.lineTo(cx - 1.2, cy + postStart); ctx.lineTo(cx + 1.2, cy + postStart); ctx.lineTo(cx + postW, cy + R); ctx.closePath();
-        ctx.fill();
-
-        // 中心发丝级精密十字 + 4 轴校准密位刻度（静止锐利如刀，移动按 CS2 规则虚化）
-        strokeReticlePath(() => {
-          ctx.moveTo(cx - postStart, hy); ctx.lineTo(cx + postStart, hy);
-          ctx.moveTo(hx, cy - postStart); ctx.lineTo(hx, cy + postStart);
-          for (let i = 1; i <= 4; i++) {
-            const step = R * 0.075 * i;
-            const tk = i % 2 === 0 ? 5.2 : 3.0;
-            ctx.moveTo(px(cx - step), cy - tk); ctx.lineTo(px(cx - step), cy + tk);
-            ctx.moveTo(px(cx + step), cy - tk); ctx.lineTo(px(cx + step), cy + tk);
-            ctx.moveTo(cx - tk, px(cy - step)); ctx.lineTo(cx + tk, px(cy - step));
-            ctx.moveTo(cx - tk, px(cy + step)); ctx.lineTo(cx + tk, px(cy + step));
-          }
-        }, 0.95, 'rgba(6, 8, 12, 0.96)');
-
-        // 二阶高倍或轻狙中心微亮校准芯点
-        if (zoomIdx >= 1 || def.id === 'ssg08') {
-          ctx.save();
-          ctx.fillStyle = accent;
-          ctx.shadowColor = accent;
-          ctx.shadowBlur = 4 + blurAmt * 5;
-          ctx.globalAlpha = clamp(0.88 - blurAmt * 0.35, 0.35, 0.9);
-          ctx.beginPath();
-          ctx.arc(cx, cy, 1.45, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.restore();
-        }
+      const thin = clamp(R / 420, 1, 1.65);
+      const bdc = styleKey === 'scar_bdc' || styleKey === 'barrett_cf';
+      const gap = bdc ? 6 : 0;
+      ctx.beginPath();
+      for (const sign of [-1, 1]) {
+        line(gap * sign, 0, R * sign, 0);
+        line(0, gap * sign, 0, R * sign);
       }
-
-      // 镜圈右下弧边缘精密数字读数（远离水平十字轴，绝不遮挡视界）
-      ctx.save();
-      const tx = cx + R * 0.56;
-      const ty = cy + R * 0.62;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.font = '600 12px "JetBrains Mono", ui-monospace, monospace';
-      ctx.fillStyle = 'rgba(8, 12, 18, 0.62)';
-      const readoutText = wantRange
-        ? `${zLbl}  RNG ${scopeRangeM != null ? scopeRangeM.toFixed(1) + 'm' : '---m'}`
-        : `${zLbl}`;
-      const tw = ctx.measureText(readoutText).width;
-      const padX = 7;
+      const step = R * 0.105;
+      for (let i = 1; i <= (bdc ? 5 : 3); i++) {
+        const t = step * i, half = thin * (i % 2 ? 2 : 4);
+        for (const sign of [-1, 1]) line(t * sign, -half, t * sign, half);
+        const span = bdc ? step * (0.57 - i * 0.075) : half;
+        line(-span, t, span, t);
+      }
+      stroke(thin);
       ctx.beginPath();
-      ctx.roundRect ? ctx.roundRect(tx - tw - padX, ty - 10, tw + padX * 2, 20, 4) : ctx.rect(tx - tw - padX, ty - 10, tw + padX * 2, 20);
-      ctx.fill();
-      ctx.strokeStyle = wantRange ? 'rgba(255, 86, 68, 0.42)' : 'rgba(255, 255, 255, 0.16)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = wantRange ? '#ff9688' : 'rgba(236, 242, 248, 0.88)';
-      ctx.fillText(readoutText, tx, ty + 0.5);
-      ctx.restore();
-
-      ctx.restore(); // 结束镜片圆裁剪
-
-      // 2. 镜圈外全黑遮罩 + 机加工深黑曜石光学金属镜框倒角
-      ctx.save();
-      ctx.fillStyle = '#020305';
-      ctx.beginPath();
-      ctx.rect(0, 0, W, H);
-      ctx.arc(cx, cy, R, 0, Math.PI * 2, true);
-      ctx.fill('evenodd');
-
-      // 光学金属镜框双层倒角环
-      ctx.strokeStyle = 'rgba(18, 23, 30, 0.96)';
-      ctx.lineWidth = 7;
-      ctx.beginPath(); ctx.arc(cx, cy, R + 3.5, 0, Math.PI * 2); ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(190, 212, 235, 0.14)';
-      ctx.lineWidth = 1.25;
-      ctx.beginPath(); ctx.arc(cx, cy, R + 0.6, 0, Math.PI * 2); ctx.stroke();
+      for (const sign of [-1, 1]) {
+        line(R * 0.65 * sign, 0, R * 0.975 * sign, 0);
+        line(0, R * 0.65 * sign, 0, R * 0.975 * sign);
+      }
+      stroke(thin * 3);
+      if (bdc || def.id === 'ssg08') {
+        ctx.beginPath();
+        if (styleKey === 'scar_bdc') {
+          ctx.moveTo(-4, 4); ctx.lineTo(0, 0); ctx.lineTo(4, 4);
+        } else ctx.arc(0, 0, 1.15 * thin, 0, Math.PI * 2);
+        ctx.strokeStyle = '#080a0b';
+        ctx.lineWidth = 3.3;
+        ctx.stroke();
+        ctx.strokeStyle = spec?.accentColor || '#ff493b';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+      // 倍率和测距避开十字线，宽屏直接放在镜外。
+      // 留出右侧装备栏和底部弹药面板的空间。
+      const gutter = cx - R - 154 * (Settings.data.hudScale || 1);
+      const outside = gutter > (wantRange ? 132 : 60);
+      ctx.textAlign = outside ? 'left' : 'center';
+      ctx.font = '600 ' + clamp(R * 0.044, 10, 14) + 'px ui-monospace, monospace';
+      ctx.fillStyle = '#f5f6f7';
+      ctx.shadowColor = '#000';
+      ctx.shadowBlur = 3;
+      ctx.fillText(zLbl + range, outside ? R + 12 : R * 0.42, outside ? R * 0.30 : R * 0.64, outside ? gutter - 12 : R * 0.55);
       ctx.restore();
     },
 
@@ -1475,14 +1302,7 @@ const HUD = (() => {
       api.flushHitmarker();
       api.drawTags(g, dt);
 
-      // 自动监测角色阵亡以在雷达绘制褪色 × 标记
-      for (const act of g.actors) {
-        const wasAlive = actorAliveMap.get(act);
-        if (wasAlive === true && !act.alive) {
-          api.addRadarDeath(act.pos.x, act.pos.z, act.team);
-        }
-        actorAliveMap.set(act, !!act.alive);
-      }
+      const topK = updateRoster(g.actors, isFFA);
 
       // 中心横幅 / 命中标记 / 击杀流 / 无线电流 / 动态受击方向弧 计时与清理（零 setTimeout）
       if (centerT > 0) { centerT -= dt; if (centerT <= 0) { E.center.style.opacity = 0; E.subcenter.style.opacity = 0; } }
@@ -1608,34 +1428,24 @@ const HUD = (() => {
       }
 
       // 顶栏（靶场模式默认隐藏杂乱比分，挑战计时才显示计时胶囊）
-      const tl = md.timeLeft != null ? md.timeLeft() : null;
+      const seconds = md.timeLeft?.() ?? null;
       const rangeLive = isRange && ((md.challenge && md.challenge.active) || (md.tracking && md.tracking.active));
       if (E.topbar) E.topbar.classList.toggle('range-live', !!rangeLive);
-      setText('timer', tl == null ? '--:--' : fmtTime(tl));
-      E.timer.classList.toggle('low', tl != null && tl <= 10 && md.phase === 'live');
+      const bombActive = C4Clock.active(md);
+      const urgent = md.phase === 'live' && Number.isFinite(seconds) && seconds <= 10;
+      setText('timer', bombActive ? C4Clock.format(seconds) : seconds == null ? '--:--' : fmtTime(seconds));
+      E.timer.classList.toggle('low', urgent);
+      show('bombIcon', bombActive);
+      if (bombActive && E.bombIcon) {
+        setText('bombIcon', md.bomb.site ? 'C4 · ' + md.bomb.site : 'C4');
+        E.bombIcon.classList.toggle('urgent', urgent);
+      }
       if (isFFA) {
-        const topK = g.actors.reduce((m, x) => Math.max(m, x.kills || 0), 0);
         setText('scoreCT', String(P.kills || 0));
         setText('scoreT', String(topK));
-        setHTML('aliveCT', '<span class="ffa-lbl">个人</span>');
-        setHTML('aliveT', '<span class="ffa-lbl">榜首</span>');
       } else {
         setText('scoreCT', String(md.score ? md.score.CT : 0));
         setText('scoreT', String(md.score ? md.score.T : 0));
-        const alive = (t) => g.actors.filter((x) => x.team === t).map((x) => `<i class="${x.alive ? '' : 'dead'}"></i>`).join('');
-        setHTML('aliveCT', alive('CT')); setHTML('aliveT', alive('T'));
-      }
-
-      // C4 图标显示安放包点 + 随剩余秒数加快闪烁频率
-      const bombActive = !!(md.bomb && md.bomb.planted && !md.bomb.exploded && !md.bomb.defused);
-      show('bombIcon', bombActive);
-      if (bombActive && E.bombIcon) {
-        const siteStr = md.bomb.site ? `C4 · ${md.bomb.site}` : 'C4';
-        setText('bombIcon', siteStr);
-        const bt = md.bomb.timer != null ? md.bomb.timer : 40;
-        const dur = bt <= 5 ? '0.18s' : bt <= 10 ? '0.35s' : bt <= 20 ? '0.65s' : '1.0s';
-        if (cache.bombDur !== dur) { cache.bombDur = dur; E.bombIcon.style.animationDuration = dur; }
-        E.bombIcon.classList.toggle('urgent', bt <= 10);
       }
 
       // 军备竞赛阶位进度条
@@ -1655,33 +1465,14 @@ const HUD = (() => {
         offX = clamp(a.recoilY * vf * pyPerDeg, -140, 140);
         offY = clamp(-a.recoilP * vf * pyPerDeg, -140, 140);
       }
-      const inFirstPerson = !g.spectating || g.specFirstPerson;
-      const opticType = def ? (def.opticType || (def.scopeOverlay === 'dot' ? 'aug' : '')) : '';
-      const is3DOpticAds = !!(def && (opticType === 'aug' || opticType === 'sg553' || opticType === 'holo' || def.scopeOverlay === 'dot' || (!def.scope && def.adsFov)));
-      const isSniperScope = !!(def && (opticType === 'sniper' || (def.scope && !is3DOpticAds)));
-      const adsAmt = a.alive && inFirstPerson
-        ? clamp(a.adsAmount != null ? a.adsAmount : (a.scoped ? 1 : 0), 0, 1)
-        : 0;
-      const showSniper = !!(a.alive && a.scoped && isSniperScope && inFirstPerson);
-      const show3DOpticVig = !!(a.alive && is3DOpticAds && inFirstPerson && (adsAmt > 0.06 || a.scoped));
-      const hideX = !a.alive || !inFirstPerson || isSniperScope || (is3DOpticAds && (adsAmt > 0.32 || a.scoped));
-      api.drawCrosshair(extra, hideX, offX, offY);
+      const inFirstPerson = a === g.firstPersonActor;
+      const sniper = def?.opticType === 'sniper';
+      const showSniper = !!(inFirstPerson && sniper && a.scoped);
+      const sightReady = def?.scopeOverlay === 'dot' && g.vm.adsAmount >= 0.84;
+      api.drawCrosshair(extra, !inFirstPerson || sniper || sightReady, offX, offY);
       show('scope', showSniper);
-      if (showSniper && E.scope) {
-        api.drawSniperScope(g, a, def, dt);
-      } else {
-        scopeSwayX = damp(scopeSwayX, 0, 14, dt);
-        scopeSwayY = damp(scopeSwayY, 0, 14, dt);
-      }
-      show('adsVignette', show3DOpticVig);
-      if (show3DOpticVig && E.adsVignette) {
-        const isHighMagOptic = opticType === 'aug' || opticType === 'sg553';
-        const vigAmt = clamp(adsAmt * (opticType === 'holo' ? 0.50 : 0.78), 0, 0.85);
-        E.adsVignette.style.setProperty('--ads-vig', vigAmt.toFixed(3));
-        E.adsVignette.style.opacity = '';
-        E.adsVignette.dataset.optic = opticType || 'aug';
-        E.adsVignette.classList.toggle('optic-acog', isHighMagOptic);
-      }
+      if (showSniper) api.drawSniperScope(g, a, def, dt);
+      else scopeViewer = null;
 
       // 准星下方换弹进度条（持久化骨架 DOM 原地更新，杜绝每帧 innerHTML 抖动；霰弹枪显示逐发装填刻度）
       const showReload = !!(a.alive && a.reloading && def && def.reload && inFirstPerson);
@@ -2519,7 +2310,7 @@ const HUD = (() => {
 
       // 5. C4 图标（边界钳位永不丢失）
       const md = g.mode;
-      if (md.bomb && (md.bomb.dropped || md.bomb.planted) && (g.player.team === 'T' || md.bomb.planted)) {
+      if (md.bomb && !md.bomb.defused && !md.bomb.exploded && (md.bomb.dropped || md.bomb.planted) && (g.player.team === 'T' || md.bomb.planted)) {
         const b = md.bomb.pos;
         const [sx, sy] = clampEdge(...toS(b.x, b.z), 180);
         c.save();

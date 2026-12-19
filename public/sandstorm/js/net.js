@@ -1467,7 +1467,7 @@ class NetHost {
     const g = this.g;
     if (!g || !this.conn || !pid) return;
     this.conn.sendTo(pid, { t: 'ro', list: this.roster() }, forceWs);
-    this.conn.sendTo(pid, { t: 'st', S: g.actors.map((a) => this.encodeState(a)) }, forceWs);
+    this.conn.sendTo(pid, { t: 'st', ht: g.time, S: g.actors.map((a) => this.encodeState(a)) }, forceWs);
     if (typeof g.worldSnapshot === 'function') {
       const snap = g.worldSnapshot();
       if (snap) this.conn.sendTo(pid, { t: 'worldInit', snap }, forceWs);
@@ -1712,11 +1712,12 @@ class NetHost {
     // 2. 低频/变更状态包（武器/弹匣/金钱/KD/皮肤等）：仅变化时或每 0.5s 走可靠通道发一次
     if (this.n >= this._stateForceTick || this.n % 4 === 0) {
       const stArr = g.actors.map((a) => this.encodeState(a));
-      const stJson = JSON.stringify({ t: 'st', S: stArr });
+      // 时间戳只写入实际发出的包，避免每次检查都破坏状态去重。
+      const stJson = JSON.stringify(stArr);
       if (stJson !== this._lastStateHash || this.n >= this._stateForceTick) {
         this._lastStateHash = stJson;
         this._stateForceTick = this.n + 64; // 最慢每 0.5s 保底同步一次
-        this.conn.broadcastGame(stJson, false, remPids, null, { hasSpecs });
+        this.conn.broadcastGame(`{"t":"st","ht":${g.time},"S":${stJson}}`, false, remPids, null, { hasSpecs });
       }
     }
 
@@ -1770,7 +1771,7 @@ class NetHost {
     const baseModeMeta = {
       ph: md.phase,
       sc: [md.score.CT, md.score.T],
-      tl: md.timeLeft ? r2(md.timeLeft()) : null,
+      tl: !C4Clock.active(md) && md.timeLeft ? r2(md.timeLeft()) : null,
       rd: md.round || 0,
       fr: g.frozen ? 1 : 0,
       ov: g.over ? 1 : 0,
@@ -1896,6 +1897,8 @@ class NetHost {
         a.isBot ? 0 : (Math.round((Number(a.lossPct) || 0) * 10) / 10),
         a.isBot ? '' : (a.remote ? ((this.conn && typeof this.conn.peerTransport === 'function') ? this.conn.peerTransport(a.pid) : 'ws') : (a.transport || this.transport || 'ws')),
       ],
+      // [24] 固定的房主时间戳。冷却结束后不再携带旧枪的截止时间。
+      a.drawEnd > (this.g?.time ?? a.game?.time ?? 0) ? [a.drawEnd, Math.max(a.drawEnd, a.nextFire)] : null,
     ];
   }
 
@@ -2228,7 +2231,7 @@ class NetClient {
       if (Array.isArray(m.ev) && m.ev.length) this._ingestEvents(m.ev);
       this.applySelf(m);
     } else if (m.t === 'st') {
-      this.applyStatePacket(m.S);
+      this.applyStatePacket(m.S, m.ht);
     } else if (m.t === 'ev') {
       if (Array.isArray(m.ev) && m.ev.length) this._ingestEvents(m.ev);
       if (!this.isSpectator) {
@@ -2321,7 +2324,7 @@ class NetClient {
         continue;
       }
       if (ev.t === 'fire' && this._consumePredQueue(this._predFireEvTimes)) continue;
-      if (ev.t === 'draw' && now < this._predDrawUntil) continue;
+      if (ev.t === 'draw' && now < this._predDrawUntil && ev.id === P.weapon?.id) continue;
       if (ev.t === 'reload' && now < this._predReloadUntil) continue;
       P.events.push(ev);
     }
@@ -2379,7 +2382,7 @@ class NetClient {
   }
 
   // ---------------- 低频/变更状态包（武器/弹药/护甲/金钱/统计/皮肤/Zeus/Decoy） ----------------
-  applyStatePacket(rows) {
+  applyStatePacket(rows, hostTime) {
     if (!this.g || !Array.isArray(rows)) return;
     const g = this.g, P = g.player, md = g.mode;
     for (const st of rows) {
@@ -2450,11 +2453,11 @@ class NetClient {
         a.overrideSkin = (a.arLevel || 0) >= lastTier ? 'gold' : null;
       }
       if (isMe && a.money > moneyBefore && !md.infiniteMoney) HUD.moneyFlash();
-      this.syncInvFromState(a, st, isMe);
+      this.syncInvFromState(a, st, isMe, hostTime);
     }
   }
 
-  syncInvFromState(a, st, isMe) {
+  syncInvFromState(a, st, isMe, hostTime) {
     const g = this.g;
     if (!a || !a.inv || !Array.isArray(st) || !Array.isArray(st[9]) || st[9].length < 12) return;
     const I = a.inv, v = st[9];
@@ -2473,6 +2476,7 @@ class NetClient {
       w.reserve = safeRes;
       return w;
     };
+    const oldPrimary = I.primary, oldSecondary = I.secondary;
     I.primary = slotInst(I.primary, v[0], v[1], v[2]);
     I.secondary = slotInst(I.secondary, v[3], v[4], v[5]);
     const knifeId = this._hasWeapon(v[6]) ? v[6] : 'knife';
@@ -2488,6 +2492,18 @@ class NetClient {
     const wid = this._hasWeapon(st[7]) ? st[7] : '';
     const skinId = (typeof Skins !== 'undefined') ? Skins.byIndex(st[10] || 0) : 'default';
 
+    // 房主确认拾取/购买的新实例优先于旧切枪预测，避免背包已换、手里仍是旧枪。
+    const acquired = (slot === 'primary' && I.primary && I.primary !== oldPrimary) ||
+      (slot === 'secondary' && I.secondary && I.secondary !== oldSecondary);
+    if (isMe && acquired) {
+      this._predSlotUntil = this._predScopeUntil = this._predReloadUntil = 0;
+      this._predBurstUntil = this._predMagUntil = this._predRecoilUntil = 0;
+      this._pBurstQ = this._pBurstT = this._pRevCharge = 0;
+      this._pRevCharging = false;
+      a.scoped = a.rezoom = a.adsAmount = a.recoilIdx = a.fireInacc = 0;
+      a.reloading = false;
+      if (a.slot !== slot) a.lastSlot = a.slot;
+    }
     // 如果客户端刚刚预测了切枪，在保护期内暂不回滚 slot/weapon
     if (isMe && now < this._predSlotUntil && a.weapon && a.slot !== slot) {
       return;
@@ -2495,7 +2511,7 @@ class NetClient {
 
     const prevWid = a.weapon ? a.weapon.id : '';
     let w = a.weapon;
-    if (!w || w.id !== wid) {
+    if (!w || w.id !== wid || acquired) {
       if (!wid) w = I.knife;
       else if (slot === 'primary' && I.primary && I.primary.id === wid) w = I.primary;
       else if (slot === 'secondary' && I.secondary && I.secondary.id === wid) w = I.secondary;
@@ -2503,6 +2519,22 @@ class NetClient {
       else if (slot === 'zeus' && I.zeus) w = I.zeus;
       else w = new WeaponInst(wid);
       a.weapon = w;
+    }
+    if (isMe && acquired && w) {
+      // 本地对局和房主的时间原点不同。仅首次装备时换算，后续弹药包不重启掏枪。
+      const localTime = g?.time ?? a.game?.time ?? 0;
+      const deadlines = st[24];
+      const oneWay = clamp((this.rtt || 0) / 2000, 0, 0.25);
+      let draw = (w.def.draw || 1) * 0.85, fire = draw;
+      if (Number.isFinite(hostTime) && deadlines === null) {
+        draw = fire = 0;
+      } else if (Number.isFinite(hostTime) && Array.isArray(deadlines) && Number.isFinite(deadlines[0])) {
+        const hostNow = Math.max(hostTime, this._lastSnapHost || 0) + oneWay;
+        draw = clamp(deadlines[0] - hostNow, 0, 5);
+        fire = Number.isFinite(deadlines[1]) ? clamp(deadlines[1] - hostNow, draw, 5) : draw;
+      }
+      a.drawEnd = this._pDrawEnd = localTime + draw;
+      this._pNextFire = localTime + fire;
     }
     if (w && !(isMe && now < this._predBurstUntil)) w.burst = !!st[13];
     if (!isMe && w) {
@@ -2690,7 +2722,7 @@ class NetClient {
         P.slot = targetSlot;
         P.weapon = wNext;
         P.reloading = false;
-        P.scoped = 0;
+        P.scoped = 0; P.adsAmount = 0;
         P.planting = false;
         this._pBurstQ = 0;
         this._pBurstT = 0;
@@ -2724,9 +2756,8 @@ class NetClient {
       this._predPlantUntil = wallNow + grace;
     }
 
-    if (P.team === 'CT' && B && B.planted && !B.defused && !B.exploded && g.mode.phase === 'live') {
-      const dx = P.pos.x - B.pos.x, dz = P.pos.z - B.pos.z;
-      const inRange = c.use && P.onGround && (dx * dx + dz * dz < 1.6 * 1.6) && Math.abs(P.pos.y - B.pos.y) < 1.2;
+    if (P.team === 'CT' && C4Clock.active(g.mode)) {
+      const inRange = c.use && g.canDefuseAt(P);
       if (inRange) {
         if (!P.defusing) { P.defusing = true; this._predDefuseUntil = wallNow + grace; }
       } else if (P.defusing) {
@@ -3354,14 +3385,7 @@ class NetClient {
         break;
       }
       case 'drop': {
-        if (!ev.c4 && !this._hasWeapon(ev.w)) break;
-        const dropPos = this._safeVec3(ev.p);
-        const dropVel = this._safeVec3(ev.v) || new THREE.Vector3();
-        if (!dropPos) break;
-        const mdl = Models.thirdPerson(ev.c4 ? 'c4' : ev.w, (!ev.c4 && typeof Skins !== 'undefined' && ev.sk != null) ? Skins.byIndex(ev.sk) : 'default');
-        g.scene.add(mdl.group);
-        const d = { inst: ev.c4 ? null : new WeaponInst(ev.w), c4: !!ev.c4, mesh: mdl.group, pos: dropPos, vel: dropVel, ry: Number(ev.ry) || 0, spin: Number(ev.sp) || 0, rest: false, t: 0, owner: null, nid: ev.n };
-        g.drops.push(d); this.drops.set(ev.n, d);
+        g.restoreDrop(ev);
         break;
       }
       case 'undrop': {
@@ -3606,7 +3630,7 @@ class ModeMirror {
     return a === this.g.player && a.alive && this.cb;
   }
   buyTimeLeft() { return this.bt; }
-  timeLeft() { return this.tl; }
+  timeLeft() { return C4Clock.active(this) ? this.bomb.timer : this.tl; }
   leader() {
     let best = null;
     for (const a of this.g.actors) {
@@ -3629,23 +3653,24 @@ class ModeMirror {
         this.bombLight.material.color.setRGB(0.6, 0.02, 0.02);
       }
     }
-    if (this.bomb && this.bomb.planted && !this.bomb.exploded && !this.bomb.defused && this.bomb.timer != null) {
+    if (C4Clock.active(this) && Number.isFinite(this.bomb.timer)) {
       this.bomb.timer = Math.max(0, this.bomb.timer - dt);
     }
   }
   syncBomb(b) {
     if (!b) { this.bomb = null; this.clearMesh(); return; }
-    const B = this.bomb || (this.bomb = { pos: new THREE.Vector3(), timer: 40, site: '' });
+    if (this.bombMesh && (!b.p || b.e || this.bomb?.round !== this.round)) this.clearMesh();
+    const B = this.bomb || (this.bomb = { pos: new THREE.Vector3() });
+    B.round = this.round;
     B.dropped = !!b.d; B.planted = !!b.p; B.exploded = !!b.e; B.defused = !!b.f; vn(b.x, B.pos);
-    if (b.st) B.site = b.st;
-    if (b.tm != null) B.timer = b.tm;
-    if (B.planted && !this.bombMesh) {
+    B.site = b.st || '';
+    B.timer = Number.isFinite(b.tm) ? clamp(b.tm, 0, C4Clock.duration) : null;
+    if (B.planted && !B.exploded && !this.bombMesh) {
       const m = this.g.bombModel(B.pos, b.y);
       this.bombMesh = m.group;
       this.bombLight = m.light || null;
       this._bombLedT = 0;
     }
-    if (B.exploded && this.bombMesh) this.bombMesh.visible = false;
   }
   clearMesh() {
     if (this.bombMesh) {

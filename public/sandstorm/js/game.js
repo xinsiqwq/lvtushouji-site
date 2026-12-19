@@ -405,20 +405,7 @@ class Game {
   worldSnapshot() {
     const drops = [];
     for (const d of this.drops) {
-      const wid = d.c4 ? 'c4' : (d.inst ? d.inst.id : '');
-      if (!wid) continue;
-      const skId = (!d.c4 && d.skinId) ? d.skinId : 'default';
-      drops.push({
-        n: d.nid,
-        w: wid,
-        sk: (d.c4 || typeof Skins === 'undefined') ? 0 : Skins.indexOf(skId),
-        c4: d.c4 ? 1 : 0,
-        p: _nv(d.pos),
-        v: _nv(d.vel),
-        ry: _r3(d.ry || 0),
-        sp: _r3(d.spin || 0),
-        rest: d.rest ? 1 : 0,
-      });
+      if (d.c4 || d.inst) drops.push(this.encodeDrop(d));
     }
     const rawSmokes = (typeof Effects !== 'undefined' && ((typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes)) || [];
     const smokes = [];
@@ -450,32 +437,7 @@ class Game {
   applyWorldSnapshot(snap) {
     if (!snap || typeof snap !== 'object') return;
     if (Array.isArray(snap.drops)) {
-      for (const d of snap.drops) {
-        if (!d || !Array.isArray(d.p) || !d.w) continue;
-        if (d.n != null && this.drops.some((x) => x.nid === d.n)) continue;
-        const isC4 = !!d.c4 || d.w === 'c4';
-        if (!isC4 && !WEAPONS[d.w]) continue;
-        const skId = (!isC4 && typeof Skins !== 'undefined' && d.sk != null) ? Skins.byIndex(d.sk) : 'default';
-        const mdl = Models.thirdPerson(isC4 ? 'c4' : d.w, skId);
-        this.scene.add(mdl.group);
-        const dropObj = {
-          inst: isC4 ? null : new WeaponInst(d.w),
-          skinId: skId,
-          c4: isC4,
-          mesh: mdl.group,
-          pos: _vn(d.p, new THREE.Vector3()),
-          vel: Array.isArray(d.v) ? _vn(d.v, new THREE.Vector3()) : new THREE.Vector3(),
-          ry: Number(d.ry) || 0,
-          spin: Number(d.sp) || 0,
-          rest: !!d.rest,
-          t: 0,
-          owner: null,
-          nid: d.n,
-        };
-        dropObj.mesh.position.copy(dropObj.pos);
-        this.drops.push(dropObj);
-        if (this.net && this.net.drops instanceof Map && d.n != null) this.net.drops.set(d.n, dropObj);
-      }
+      for (const d of snap.drops) this.restoreDrop(d, true);
     }
     if (Array.isArray(snap.smokes) && typeof Effects !== 'undefined' && Effects.smoke) {
       const curSmokes = (typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes || [];
@@ -1353,6 +1315,45 @@ class Game {
   }
 
   // ---------------- 掉落物 ----------------
+  // 掉落事件与重连快照共用格式。保留空弹匣、额外备弹和连发开关。
+  encodeDrop(d) {
+    return {
+      n: d.nid, w: d.c4 ? 'c4' : d.inst.id, c4: d.c4 ? 1 : 0,
+      sk: d.c4 || typeof Skins === 'undefined' ? 0 : Skins.indexOf(d.skinId || 'default'),
+      ammo: d.c4 ? undefined : [d.inst.mag, d.inst.reserve, d.inst.burst ? 1 : 0],
+      p: _nv(d.pos), v: _nv(d.vel), ry: _r3(d.ry || 0), sp: _r3(d.spin || 0),
+      rest: d.rest ? 1 : 0, owner: d.owner?.id, age: _r3(d.t || 0),
+    };
+  }
+  restoreDrop(d, snapshot = false) {
+    if (!d || !Array.isArray(d.p) || d.p.length < 3 || !d.p.slice(0, 3).every(Number.isFinite)) return;
+    const isC4 = !!d.c4 || d.w === 'c4';
+    if (!isC4 && (typeof d.w !== 'string' || !Object.prototype.hasOwnProperty.call(WEAPONS, d.w))) return;
+    const existing = d.n != null && this.drops.find(x => x.nid === d.n);
+    if (existing && (!snapshot || existing.c4 !== isC4 || (!isC4 && existing.inst.id !== d.w))) return;
+    const inst = isC4 ? null : (existing ? existing.inst : new WeaponInst(d.w));
+    if (inst && Array.isArray(d.ammo)) {
+      const [mag, reserve, burst] = d.ammo;
+      if (Number.isSafeInteger(mag) && mag >= 0 && mag <= inst.def.mag) inst.mag = mag;
+      if (Number.isSafeInteger(reserve) && reserve >= 0 && reserve <= 65535) inst.reserve = reserve;
+      if (burst === 0 || burst === 1) inst.burst = !!burst && !!inst.def.burstMode;
+    }
+    if (existing) return;
+    const skinId = !isC4 && typeof Skins !== 'undefined' && d.sk != null ? Skins.byIndex(d.sk) : 'default';
+    const mesh = Models.thirdPerson(isC4 ? 'c4' : d.w, skinId).group;
+    const vel = new THREE.Vector3();
+    if (Array.isArray(d.v) && d.v.length >= 3 && d.v.slice(0, 3).every(Number.isFinite)) _vn(d.v, vel);
+    const drop = {
+      inst, skinId, c4: isC4, mesh, pos: _vn(d.p), vel,
+      ry: Number.isFinite(d.ry) ? d.ry : 0, spin: Number.isFinite(d.sp) ? d.sp : 0,
+      rest: !!d.rest, t: Number.isFinite(d.age) ? Math.max(0, d.age) : 0,
+      owner: this.net?.byId?.get(d.owner) || null, nid: d.n,
+    };
+    mesh.position.copy(drop.pos);
+    this.scene.add(mesh);
+    this.drops.push(drop);
+    if (d.n != null) this.net?.drops?.set(d.n, drop);
+  }
   dropWeapon(a, inst, isC4, dirOverride) {
     const skId = (!isC4 && a.skinOf) ? a.skinOf(inst.id) : 'default';
     const mdl = Models.thirdPerson(isC4 ? 'c4' : inst.id, skId);
@@ -1368,7 +1369,7 @@ class Game {
     if (this.world.pointSolid(d.pos.x, d.pos.y, d.pos.z)) d.pos.copy(a.pos).add(_g1.set(0, 0.5, 0));
     d.nid = this._dropSeq = (this._dropSeq || 0) + 1;
     this.drops.push(d);
-    this.emit({ t: 'drop', n: d.nid, w: isC4 ? 'c4' : inst.id, sk: isC4 || typeof Skins === 'undefined' ? 0 : Skins.indexOf(skId), c4: isC4 ? 1 : 0, p: _nv(d.pos), v: _nv(d.vel), ry: _r3(d.ry), sp: _r3(d.spin) });
+    this.emit({ t: 'drop', ...this.encodeDrop(d) });
     if (this.drops.length > 22) { const i = this.drops.findIndex((x) => !x.c4); if (i >= 0) this.removeDrop(i); }
     return d;
   }
@@ -1380,17 +1381,29 @@ class Game {
     else return;
     a.weapon = null; a.switchTo(a.bestSlot());
   }
+  dropInReach(a, d) {
+    if (d.owner === a && d.t < 2.5) return false;
+    const dx = d.pos.x - a.pos.x, dz = d.pos.z - a.pos.z;
+    if (dx * dx + dz * dz > 1.1 * 1.1 || Math.abs(d.pos.y - a.pos.y - 0.3) > 1.2) return false;
+    const eye = a.eyePos(_g1);
+    return this.world.clear(eye.x, eye.y, eye.z, d.pos.x, d.pos.y + 0.04, d.pos.z);
+  }
+  pickupSlot(a, d) {
+    if (!d.inst || a.isZombie || a.planting || a.defusing || a.nadeHold || a.throwAt) return null;
+    const def = d.inst.def;
+    if (def.slot === 2) return 'secondary';
+    if (def.slot !== 1 || this.mut.pistol || (this.mut.sniper && def.type !== 'sniper') ||
+        (this.mut.scout && def.id !== 'ssg08')) return null;
+    return 'primary';
+  }
   hasSwappableDropNear(a) {
-    if (!a || !a.alive) return null;
-    let best = null, bd = 1.21;
+    if (!a || !a.alive || a.canBecomeHero) return null;
+    let best = null, bd = Infinity;
     for (const d of this.drops) {
-      if (d.c4 || !d.inst) continue;
-      if (d.owner === a && d.t < 2.5) continue;
+      const slot = this.pickupSlot(a, d);
+      if (!slot || !a.inv[slot] || a.inv[slot].id === d.inst.id) continue;
       const dx = d.pos.x - a.pos.x, dz = d.pos.z - a.pos.z, d2 = dx * dx + dz * dz;
-      if (d2 > bd || Math.abs(d.pos.y - a.pos.y - 0.3) > 1.2) continue;
-      const def = d.inst.def;
-      const has = def.slot === 1 ? a.inv.primary : a.inv.secondary;
-      if (has && has.id !== def.id) { bd = d2; best = d; }
+      if (d2 <= bd && this.dropInReach(a, d)) { bd = d2; best = d; }
     }
     return best;
   }
@@ -1415,40 +1428,38 @@ class Game {
     if (this.client) return;
     for (const a of this.actors) {
       if (!a.alive || a.mirror || a.disconnected) continue;
+      if (!this.drops.length) break;
+      // E 先处理目标交互。换枪只取提示中的最近一把，避免同一按键连换多次。
+      const usingBomb = a.cmd.use && this.canDefuseAt(a);
+      const swap = !usingBomb && (a.isPlayer || a.remote) && a.cmd.usePressed && this.hasSwappableDropNear(a);
+      if (swap) {
+        this.take(a, swap, this.drops.indexOf(swap));
+        a.cmd.usePressed = false;
+        continue;
+      }
       for (let i = this.drops.length - 1; i >= 0; i--) {
         const d = this.drops[i];
-        if (d.owner === a && d.t < 2.5) continue;
-        const dx = d.pos.x - a.pos.x, dz = d.pos.z - a.pos.z;
-        if (dx * dx + dz * dz > 1.1 || Math.abs(d.pos.y - a.pos.y - 0.3) > 1.2) continue;
         if (d.c4) {
-          if (a.team === 'T' && this.mode.pickupBomb) { this.mode.pickupBomb(a); this.removeDrop(i); }
+          if (a.team === 'T' && this.mode.pickupBomb && this.dropInReach(a, d)) { this.mode.pickupBomb(a); this.removeDrop(i); }
           continue;
         }
-        const def = d.inst.def;
-        // 词条禁拾武器约束
-        if (this.mut.pistol && def.slot === 1) continue;
-        if (this.mut.sniper && def.slot === 1 && def.type !== 'sniper') continue;
-        if (this.mut.scout && def.slot === 1 && def.id !== 'ssg08') continue;
-        const has = def.slot === 1 ? a.inv.primary : a.inv.secondary;
-        if (!has) { this.take(a, d, i); continue; }
-        // 异变生化英雄觉醒 E 键优先于地上武器交换，避免靠近掉落枪械时吞掉觉醒按键
-        if (a.canBecomeHero && !a.isHero && !a.isZombie) continue;
-        if ((a.isPlayer || a.remote) && a.cmd.usePressed) {
-          const cur = def.slot === 1 ? a.inv.primary : a.inv.secondary;
-          this.dropWeapon(a, cur);
-          if (def.slot === 1) a.inv.primary = null; else a.inv.secondary = null;
-          this.take(a, d, i);
-          a.cmd.usePressed = false;
-        }
+        const slot = this.pickupSlot(a, d);
+        if (!usingBomb && slot && !a.inv[slot] && this.dropInReach(a, d)) this.take(a, d, i);
       }
     }
   }
   take(a, d, i) {
-    const def = d.inst.def;
-    if (def.slot === 1) a.inv.primary = d.inst; else a.inv.secondary = d.inst;
+    const slot = this.pickupSlot(a, d);
+    if (!slot || this.drops[i] !== d) return;
+    const old = a.inv[slot];
+    // 先移除目标再丢旧枪，避免达到 22 件上限时回收掉落物导致下标错位。
     this.removeDrop(i);
+    if (old) this.dropWeapon(a, old);
+    a.inv[slot] = d.inst;
     a.sfx('magin', 0.4);
-    if (a.slot === 'knife' || (def.slot === 1 && a.slot === 'secondary') || a.isBot) { a.switchTo(def.slot === 1 ? 'primary' : 'secondary'); }
+    // 同槽位也必须切换实例，清除旧枪的开镜、连发、换弹和后坐状态。
+    a.switchTo(slot);
+    if (this.net?.forceStateSync) this.net.forceStateSync();
   }
   removeDrop(i) {
     const d = this.drops[i];
@@ -1936,6 +1947,7 @@ class Game {
         bot.money -= WEAPONS[repl].price;
         bot.inv.primary = new WeaponInst(repl);
       }
+      if (bot.weapon === droppedInst) bot.switchTo(bot.bestSlot());
     }
     if (!droppedInst) return false;
     this.dropWeapon(bot, droppedInst, false, dir);
@@ -2026,16 +2038,16 @@ class Game {
     if (this.client) { this.net.send({ t: 'buy', id }); if (ui) Sound.play('ui_buy', { vol: 0.6 }); return true; }
     const price = st.price;
     const prevArmor = a.armor, prevHelmet = a.helmet;
-    let prevId = null;
+    let previous = null, dropId = null, purchased = null;
     if (!md.infiniteMoney) a.money -= price;
     if (WEAPONS[id]) {
       const def = WEAPONS[id];
       if (def.type !== 'grenade' && def.type !== 'zeus') {
-        const cur = def.slot === 1 ? a.inv.primary : a.inv.secondary;
-        prevId = cur ? cur.id : null;
-        if (cur && md.id !== 'range') this.dropWeapon(a, cur);
+        previous = def.slot === 1 ? a.inv.primary : a.inv.secondary;
+        if (previous && md.id !== 'range') dropId = this.dropWeapon(a, previous).nid;
       }
       a.giveWeapon(id);
+      if (def.slot === 1 || def.slot === 2) purchased = def.slot === 1 ? a.inv.primary : a.inv.secondary;
     } else if (id === 'kevlar') {
       a.armor = 100;
     } else if (id === 'helmet') {
@@ -2046,7 +2058,7 @@ class Game {
     if (ui) { Sound.play('ui_buy', { vol: 0.6 }); HUD.moneyFlash(); }
     // 按角色独立记录本回合购买栈（支持单机与联机客端冻结期退款 + F2 复购）
     if (!a.roundPurchases) a.roundPurchases = [];
-    a.roundPurchases.push({ id, price, prevId, prevArmor, prevHelmet });
+    a.roundPurchases.push({ id, price, purchased, previous, dropId, prevArmor, prevHelmet });
     if (!this._rebuying) {
       const seq = a.roundPurchases.map((x) => x.id);
       a.lastPurchases = seq.slice(-8);
@@ -2155,14 +2167,14 @@ class Game {
         if (!a.inv.zeus || a.inv.zeus.mag <= 0) return false;
         a.inv.zeus = null;
         if (a.slot === 'zeus') { a.weapon = null; a.switchTo(a.bestSlot(), true); }
-      } else if (def.slot === 1) {
-        if (!a.inv.primary || a.inv.primary.id !== id) return false;
-        a.inv.primary = entry.prevId && WEAPONS[entry.prevId] ? new WeaponInst(entry.prevId) : null;
-        if (a.slot === 'primary') { a.weapon = null; a.switchTo(a.inv.primary ? 'primary' : a.bestSlot(), true); }
-      } else if (def.slot === 2) {
-        if (!a.inv.secondary || a.inv.secondary.id !== id) return false;
-        a.inv.secondary = entry.prevId && WEAPONS[entry.prevId] ? new WeaponInst(entry.prevId) : null;
-        if (a.slot === 'secondary') { a.weapon = null; a.switchTo(a.inv.secondary ? 'secondary' : a.bestSlot(), true); }
+      } else if (def.slot === 1 || def.slot === 2) {
+        const slot = def.slot === 1 ? 'primary' : 'secondary';
+        if (!entry.purchased || a.inv[slot] !== entry.purchased) return false;
+        // 只能收回原先掉在地上的那一把，保留弹量。已被捡走或回收时不再复制。
+        const i = entry.dropId == null ? -1 : this.drops.findIndex(d => d.nid === entry.dropId && d.inst === entry.previous);
+        if (i >= 0) this.removeDrop(i);
+        a.inv[slot] = i >= 0 || md.id === 'range' ? entry.previous : null;
+        if (a.slot === slot) a.switchTo(a.inv[slot] ? slot : a.bestSlot(), true);
       } else return false;
     } else if (id === 'defuser') {
       if (!a.inv.defuser) return false;
@@ -2810,6 +2822,15 @@ class Game {
     }
   }
 
+  canDefuseAt(a) {
+    if (!C4Clock.active(this.mode) || !a || !a.alive || a.disconnected || a.team !== 'CT' || !a.onGround) return false;
+    const p = this.mode.bomb.pos;
+    const dx = a.pos.x - p.x, dz = a.pos.z - p.z;
+    if (dx * dx + dz * dz >= 1.6 * 1.6 || Math.abs(a.pos.y - p.y) >= 1.2) return false;
+    const eye = a.eyePos(_g1);
+    return this.world.clear(eye.x, eye.y, eye.z, p.x, p.y + 0.12, p.z);
+  }
+
   updateContextPrompt() {
     if (typeof HUD === 'undefined' || !HUD.setPrompt) return;
     const P = this.player, md = this.mode;
@@ -2829,17 +2850,10 @@ class Game {
         return;
       }
     }
-    const B = md && md.bomb;
-    // 1) 拆弹提示（需通过 LOS 校验）
-    if (P.team === 'CT' && B && B.planted && !B.defused && !B.exploded && !P.defusing) {
-      const dx = P.pos.x - B.pos.x, dz = P.pos.z - B.pos.z;
-      if (dx * dx + dz * dz < 1.8 * 1.8 && Math.abs(P.pos.y - B.pos.y) < 1.2) {
-        const eye = P.eyePos(_g1);
-        if (this.world.clear(eye.x, eye.y, eye.z, B.pos.x, B.pos.y + 0.12, B.pos.z)) {
-          HUD.setPrompt(`[${useKey}] 按住拆除 C4 (${P.inv.defuser ? '5s' : '10s'})`);
-          return;
-        }
-      }
+    if (P.defusing || P.planting) { HUD.setPrompt(''); return; }
+    if (this.canDefuseAt(P)) {
+      HUD.setPrompt(`[${useKey}] 按住拆除 C4 (${P.inv.defuser ? '5s' : '10s'})`);
+      return;
     }
     // 2) 安放 C4 提示
     if (P.team === 'T' && P.inv.c4 && !P.planting && md && md.canPlant && this.map) {
@@ -2858,9 +2872,9 @@ class Game {
     HUD.setPrompt('');
   }
 
-  render(dt, alpha, mx, my) {
+  render(dt, alpha, mx, my, simDt = dt) {
     const P = this.player, cam = this.camera;
-    if (this.client) this.net.update(dt);
+    if (this.client) this.net.update(simDt);
     for (const a of this.actors) {
       if (a.alive) a.renderPos.lerpVectors(a.prevPos, a.pos, alpha);
       const h = a.model;
@@ -2906,6 +2920,7 @@ class Game {
     );
     const spec1P = (!P.alive || this.spectatorOnly) && this.spectating && !this.specFreeCam && this.specFirstPerson && this.viewTarget && this.viewTarget.alive;
     const view = kcOrMvp ? null : ((P.alive && !this.spectatorOnly) ? P : (spec1P ? this.viewTarget : null));
+    this.firstPersonActor = view;
     const sunVis = this.sunVisibility(cam.position, dt);
     if (view) {
       this.vm.update(dt, view, cam.quaternion, view === P ? mx : 0, view === P ? my : 0, sunVis);
@@ -3028,7 +3043,7 @@ class Game {
         } else {
           fov = hToV(zFov) + this.shotFov * 0.35;
         }
-      } else if (P.adsAmount > 0.01 && P.def && P.def.adsFov) {
+      } else if (P.adsAmount > 0.01 && P.def?.scopeOverlay === 'dot' && P.def.adsFov) {
         fov = lerp(fov, hToV(P.def.adsFov), clamp(P.adsAmount, 0, 1)) + this.shotFov * 0.45;
       } else {
         fov += P.slideAmt * 5 + (P.sprinting ? 3.2 : 0) + this.shotFov + this.killPulse * 1.15;
@@ -4397,7 +4412,7 @@ class ModeComp {
     if (ts.length) {
       const c = pick(ts);
       c.inv.c4 = true;
-      this.bomb = { carrier: c, dropped: false, planted: false, pos: new THREE.Vector3(), timer: 40, defuseT: 0, beepT: 0, exploded: false, defused: false, _c410Played: false };
+      this.bomb = { carrier: c, dropped: false, planted: false, pos: new THREE.Vector3(), timer: C4Clock.duration, defuseT: 0, beepT: 0, exploded: false, defused: false, _c410Played: false };
     }
     this.phase = 'freeze'; this.t = this.freezeTime; g.frozen = true; g.noFire = true;
     for (const a of g.actors) if (a.isBot) g.botBuy(a);
@@ -4481,9 +4496,13 @@ class ModeComp {
     });
   }
   snap(p, fallback) { const h = this.g.nav.heightAt(p.x, p.z); if (isNaN(h)) return fallback.clone(); return new THREE.Vector3(p.x, h, p.z); }
-  canBuy(a) { return a.alive && (this.phase === 'freeze' || (this.phase === 'live' && this.roundTime - this.t < this.buyWindow - this.freezeTime)) && this.inBuyZone(a.team, a.pos); }
-  buyTimeLeft() { return this.phase === 'freeze' ? this.t + (this.buyWindow - this.freezeTime) : Math.max(0, (this.buyWindow - this.freezeTime) - (this.roundTime - this.t)); }
-  timeLeft() { if (this.phase === 'freeze') return this.t; if (this.bomb && this.bomb.planted && !this.bomb.defused && !this.bomb.exploded) return null; return this.phase === 'live' ? this.t : 0; }
+  canBuy(a) { return a.alive && this.buyTimeLeft() > 0 && this.inBuyZone(a.team, a.pos); }
+  buyTimeLeft() {
+    if (this.phase === 'freeze') return this.t + this.buyWindow - this.freezeTime;
+    if (this.phase !== 'live' || this.bomb?.planted) return 0;
+    return Math.max(0, this.buyWindow - this.freezeTime - (this.roundTime - this.t));
+  }
+  timeLeft() { if (this.phase === 'freeze') return this.t; if (C4Clock.active(this)) return this.bomb.timer; return this.phase === 'live' ? this.t : 0; }
   canPlant(a, site) {
     if (this.phase !== 'live' || !this.bomb || this.bomb.planted || a.team !== 'T') return false;
     if (this.lockedSite && site && site !== this.lockedSite) return false;
@@ -4527,28 +4546,22 @@ class ModeComp {
     this.updateBots(dt);
     if (B && B.planted && !B.exploded && !B.defused) {
       const prevTimer = B.timer;
-      B.timer -= dt;
+      B.timer = Math.max(0, prevTimer - dt);
       // 剩余 10 秒倒计时关键音效（全员 2D 播报一次）
       if (prevTimer > 10 && B.timer <= 10 && !B._c410Played) {
         B._c410Played = true;
         g.sound2d(['c4_10s', 0.65]);
       }
       B.beepT -= dt;
-      const frac = clamp(B.timer / 40, 0, 1);
+      const frac = clamp(B.timer / C4Clock.duration, 0, 1);
       if (B.beepT <= 0) {
         B.beepT = B.timer < 2 ? 0.12 : lerp(0.15, 1.0, Math.pow(frac, 1.3));
         g.playAt('beep', B.pos, { vol: 0.8, ref: 4, roll: 0.9, rev: 0.1 });
         if (this.bombLight) { this.bombLight.material.color.setRGB(8, 0.4, 0.3); setTimeout(() => this.bombLight && this.bombLight.material.color.setRGB(0.6, 0.02, 0.02), 90); }
       }
       // 拆弹：校验 world.clear 视线通视（防穿墙拆弹），并优先保留当前拆弹者进度（防止第二名 CT 抢 E 重置进度）
-      const canDefuseActor = (a) => {
-        if (!a || !a.alive || a.disconnected || a.team !== 'CT' || !a.cmd.use || !a.onGround) return false;
-        const dx = a.pos.x - B.pos.x, dz = a.pos.z - B.pos.z;
-        if (dx * dx + dz * dz >= 1.6 * 1.6 || Math.abs(a.pos.y - B.pos.y) >= 1.2) return false;
-        const eye = a.eyePos(_g1);
-        return g.world.clear(eye.x, eye.y, eye.z, B.pos.x, B.pos.y + 0.12, B.pos.z);
-      };
-      for (const a of g.actors) a.defusing = false;
+      const canDefuseActor = (a) => a.cmd.use && g.canDefuseAt(a);
+      if (B.defuser) { B.defuser.defusing = false; B.defuser.defuseT = 0; }
       let defuser = (B.defuser && canDefuseActor(B.defuser)) ? B.defuser : null;
       if (!defuser) {
         for (const a of g.actors) {
@@ -4558,11 +4571,18 @@ class ModeComp {
       if (defuser) {
         if (B.defuser !== defuser) { B.defuser = defuser; B.defuseT = 0; g.playAt('keypad', B.pos, { vol: 0.6, ref: 3 }); }
         defuser.defusing = true;
-        const prev = B.defuseT; B.defuseT += dt; defuser.defuseT = B.defuseT;
+        // 同一模拟帧内，拆除必须在爆炸前完成或恰好同时完成。
+        const prev = B.defuseT;
+        B.defuseT += Math.min(dt, prevTimer);
+        defuser.defuseT = B.defuseT;
         if (Math.floor(prev * 2) !== Math.floor(B.defuseT * 2)) g.playAt('keypad', B.pos, { vol: 0.5, ref: 3 });
         if (B.defuseT >= (defuser.inv.defuser ? 5 : 10)) { B.defused = true; defuser.defusing = false; g.playAt('defused', B.pos, { vol: 0.9, ref: 6 }); defuser.mvpFlag = true; this.endRound('CT', 'defuse'); return; }
       } else { B.defuser = null; B.defuseT = 0; }
-      if (B.timer <= 0) { this.explodeBomb(); return; }
+      if (B.timer <= 0) {
+        if (defuser) { defuser.defusing = false; defuser.defuseT = 0; }
+        B.defuser = null; B.defuseT = 0;
+        this.explodeBomb(); return;
+      }
     }
     // 胜负判定
     const alive = (t) => g.actors.some((a) => a.alive && a.team === t);
@@ -4614,6 +4634,7 @@ class ModeComp {
       for (const a of g.actors) {
         if (!a.isBot || !a.alive || !a.brain || a.team !== 'CT') continue;
         if (a.brain.task && a.brain.task.type === 'defuse') { hasDefuser = true; break; }
+        if (a.brain.task?.type === 'flee' || B.timer < (a.inv.defuser ? 5 : 10)) continue;
         const d = a.pos.distanceTo(B.pos);
         if (d < bd) { bd = d; bestCT = a; }
       }
@@ -4638,7 +4659,7 @@ class ModeComp {
   }
   plantBomb(a, site) {
     const g = this.g, B = this.bomb;
-    B.planted = true; B.dropped = false; B.carrier = null; B.drop = null; B.timer = 40; B.beepT = 0; B.site = site; B._c410Played = false;
+    B.planted = true; B.dropped = false; B.carrier = null; B.drop = null; B.timer = C4Clock.duration; B.beepT = 0; B.site = site; B._c410Played = false;
     B.pos.set(a.pos.x, a.pos.y, a.pos.z); B.yaw = a.yaw;
     const m = g.bombModel(B.pos, a.yaw);
     this.bombMesh = m.group; this.bombLight = m.light;
@@ -4646,12 +4667,12 @@ class ModeComp {
     a.money = Math.min(16000, a.money + 300);
     if (a.isPlayer) HUD.moneyFlash();
     a.mvpFlag = true;
-    g.center(['炸弹已安放', 'win-t', 3, `${site} 包点 · 40 秒后爆炸`]);
+    g.center(['炸弹已安放', 'win-t', 3, `${site} 包点 · ${C4Clock.duration} 秒后爆炸`]);
     // 机器人：CT 回防拆弹，T 守包
     const cts = g.actors.filter((x) => x.isBot && x.alive && x.team === 'CT').sort((p, q) => p.pos.distanceTo(B.pos) - q.pos.distanceTo(B.pos));
     cts.forEach((x, i) => { x.brain.task = i === 0 || Math.random() < 0.5 ? { type: 'defuse', pos: B.pos.clone(), urgent: i === 0 } : { type: 'hold', pos: B.pos.clone().add(_g1.set(rand(-4, 4), 0, rand(-4, 4))), look: B.pos.clone().add(_g1.set(0, 1, 0)) }; });
-    const holds = g.map.holds[site];
-    g.actors.filter((x) => x.isBot && x.alive && x.team === 'T').forEach((x, i) => { const h = holds[i % holds.length]; x.brain.task = { type: 'hold', pos: h.pos.clone(), look: B.pos.clone().add(_g1.set(rand(-8, 8), 1.5, rand(-8, 8))) }; });
+    const holds = g.map.holds?.[site] || [];
+    g.actors.filter((x) => x.isBot && x.alive && x.team === 'T').forEach((x, i) => { const h = holds[i % holds.length]; x.brain.task = { type: 'hold', pos: (h?.pos || x.pos).clone(), look: B.pos.clone().add(_g1.set(rand(-8, 8), 1.5, rand(-8, 8))) }; });
     g.noise(a, B.pos, 30);
   }
   explodeBomb() {
@@ -4972,7 +4993,7 @@ class ModeRetake extends ModeComp {
     // 回合开始即在目标包点安放好 C4（40s 倒计时在冻结结束后开始）
     this.bomb = {
       carrier: null, dropped: false, planted: true, pos: plantPos.clone(), yaw: 0,
-      timer: 40, defuseT: 0, beepT: 0.4, exploded: false, defused: false, site, _c410Played: false,
+      timer: C4Clock.duration, defuseT: 0, beepT: 0.4, exploded: false, defused: false, site, _c410Played: false,
     };
     const m = g.bombModel(this.bomb.pos, 0);
     this.bombMesh = m.group; this.bombLight = m.light;
@@ -5036,7 +5057,7 @@ class ModeRetake extends ModeComp {
         this.phase = 'live'; this.t = this.roundTime; g.frozen = false; g.noFire = false;
         if (this.bomb) g.playAt('armed', this.bomb.pos, { vol: 0.75, ref: 6 });
         g.sound2d(['round_start', 0.5]);
-        g.center(['回防行动！', '', 1.2, `${this.tSite} 包点 C4 倒计时 40 秒`]);
+        g.center(['回防行动！', '', 1.2, `${this.tSite} 包点 C4 倒计时 ${C4Clock.duration} 秒`]);
       }
       return;
     }

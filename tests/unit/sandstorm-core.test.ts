@@ -3349,6 +3349,318 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
     expect(res.fc2).toBe(false);
     expect(res.voiceBind).toBe('KeyV');
   }, 20_000);
+
+  it('equips the prompted gun, swaps instances in the active slot and preserves ammo at the drop limit', () => {
+    const result = vm.runInContext(`(() => {
+      const g = Object.assign(Object.create(Game.prototype), {
+        time: 2, actors: [], drops: [], mode: { id: 'comp' }, mut: {}, scene: new THREE.Scene(),
+        world: { pointSolid: () => false, clear: () => true }, emit() {},
+      });
+      const a = new Actor(g, { team: 'CT', isPlayer: true });
+      a.alive = true; a.sfx = () => {}; g.actors.push(a);
+      const drop = (id, x) => {
+        const d = { inst: new WeaponInst(id), pos: new THREE.Vector3(x, 0, 0), mesh: new THREE.Group(), rest: true, t: 3 };
+        g.drops.push(d); return d;
+      };
+      a.inv.primary = new WeaponInst('aug');
+      a.switchTo('primary', true);
+      a.scoped = 1; a.adsAmount = 1; a.reloading = true; a.burstQueue = 2;
+      const next = drop('ak47', 0.2);
+      next.inst.mag = 7;
+      for (let i = 0; i < 20; i++) drop('awp', 5);
+      const far = drop('sg553', 1.09);
+      const prompt = g.hasSwappableDropNear(a);
+      a.cmd.usePressed = true;
+      g.updateDrops(1/128);
+      const swap = [prompt === next, a.weapon === next.inst, a.inv.primary === a.weapon, a.weapon.mag,
+        a.scoped, a.adsAmount, a.reloading, a.burstQueue, a.nextFire > g.time, g.drops.length,
+        g.drops.includes(far), g.drops.some(d => d.inst.id === 'aug'), a.cmd.usePressed];
+      g.drops.length = 0;
+      const pistol = drop('deagle', 0.5);
+      g.updateDrops(1/128);
+      const auto = [a.weapon === pistol.inst, a.slot, a.lastSlot];
+      a.inv.primary = null; a.planting = true;
+      drop('awp', 0.4);
+      g.updateDrops(1/128);
+      const protectedAction = !a.inv.primary && a.planting;
+      a.planting = false; a.remote = true; a.isPlayer = false;
+      g.updateDrops(1/128);
+      const remote = [a.weapon.id, a.weapon === a.inv.primary, a.lastSlot];
+      const client = Object.assign(Object.create(NetClient.prototype), { now: () => 1, _predSlotUntil: 2 });
+      const me = new Actor(g, { team: 'CT', isPlayer: true });
+      const st = NetHost.prototype.encodeState.call({}, a);
+      client.syncInvFromState(me, st, true);
+      return { swap, auto, protectedAction, remote, client: [me.weapon.id, me.weapon === me.inv.primary] };
+    })()`, ctx);
+    expect(result.swap).toEqual([true, true, true, 7, 0, 0, false, 0, true, 22, true, true, false]);
+    expect(result.auto).toEqual([true, 'secondary', 'primary']);
+    expect(result.protectedAction).toBe(true);
+    expect(result.remote).toEqual(['awp', true, 'secondary']);
+    expect(result.client).toEqual(['awp', true]);
+  });
+
+  it('advances a 40-second fuse at measured FPS and caps long stalls without extrapolating', () => {
+    const main = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/main.js'), 'utf8');
+    const result = vm.runInContext(`(() => {
+      ${main.slice(0, main.indexOf("window.addEventListener('error'"))}
+      return [8, 15, 30, 60, 144].map(rate => {
+        let ticks = 0, exploded = 0, maxAlpha = 0;
+        const g = Engine.game = {
+          actors: [{ team: 'CT', cmd: {}, alive: true }], sound2d() {}, playAt() {},
+          buildPlayerCmd() {}, idleCmd() {}, tick(dt) { ticks++; m.tick(dt); },
+        };
+        const m = g.mode = new ModeComp(g);
+        m.phase = 'live'; m.bomb = { planted: true, timer: 40, beepT: 1 };
+        m.explodeBomb = () => { exploded = ticks; m.phase = 'over'; };
+        Engine.last = Engine.acc = 0; Engine.fps = 60;
+        for (let i = 1; i <= 40 * rate; i++) {
+          Engine.advance(Engine.sampleFrame(i * 1000 / rate), true);
+          maxAlpha = Math.max(maxAlpha, Engine.acc / TICK);
+        }
+        const before = ticks;
+        Engine.advance(3, false);
+        return [Math.round(Engine.fps), exploded, before, ticks - before, maxAlpha < 1];
+      });
+    })()`, ctx);
+    expect(result).toEqual([8, 15, 30, 60, 144].map(rate => [rate, 5120, 5120, 32, true]));
+  });
+
+  it('blocks guns, swap prompts and C4 behind a thin wall while allowing a visible alternative', () => {
+    const result = vm.runInContext(`(() => {
+      const world = new World();
+      world.add(0.4, 0, -1, 0.45, 2.5, 1, 'wood');
+      world.build();
+      let bombs = 0, traces = 0;
+      const clear = world.clear.bind(world);
+      world.clear = (...args) => { traces++; return clear(...args); };
+      const g = Object.assign(Object.create(Game.prototype), {
+        world, scene: new THREE.Scene(), actors: [], drops: [], time: 1, mut: {}, emit() {},
+        mode: { id: 'comp', pickupBomb: () => bombs++ },
+      });
+      const a = new Actor(g, { isPlayer: true, team: 'T' });
+      a.alive = true; a.sfx = () => {}; g.actors.push(a);
+      const add = (id, x) => {
+        const d = { inst: id ? new WeaponInst(id) : null, c4: !id, rest: true, mesh: new THREE.Group(),
+          pos: new THREE.Vector3(x, 0.04, 0), ry: 0, t: 3 };
+        g.drops.push(d); return d;
+      };
+      add('ak47', 3); add('ak47', 0.8); const c4 = add(null, 0.7);
+      g.updateDrops(TICK);
+      const blocked = [!a.inv.primary, bombs, traces];
+      a.inv.primary = new WeaponInst('aug'); a.switchTo('primary', true);
+      const noPrompt = g.hasSwappableDropNear(a) === null;
+      const visible = add('sg553', -1.02);
+      const prompt = g.hasSwappableDropNear(a) === visible;
+      a.cmd.usePressed = true; g.updateDrops(TICK);
+      c4.pos.x = -0.7; add('deagle', -0.8); g.updateDrops(TICK);
+      return [blocked, noPrompt, prompt, a.inv.primary.id, a.weapon.id, bombs];
+    })()`, ctx);
+    expect(result).toEqual([[true, 0, 2], true, true, 'sg553', 'deagle', 1]);
+  });
+
+  it('gates predicted pickup fire on authoritative deadlines across different clocks and RTTs', () => {
+    const result = vm.runInContext(`(() => [80, 180].map(rtt => {
+      const host = { time: 100 };
+      const actor = new Actor(host, { team: 'T', remote: true });
+      actor.sfx = () => {}; actor.alive = true; actor.giveWeapon('ak47');
+      actor.nextFire = actor.drawEnd + 0.1;
+      const packets = [];
+      const server = new NetHost({
+        sendTo() {}, isPeerP2P: () => false, ws: { bufferedAmount: 9000 },
+        broadcastGame(raw) { const packet = JSON.parse(raw); if (packet.t === 'st') packets.push(packet); },
+      });
+      server.g = host; host.actors = [actor]; host.mode = { id: 'comp' };
+      server.postTick();
+      for (let i = 0; i < 12; i++) { host.time += TICK; server.postTick(); }
+      const packet = packets[0];
+      const net = new NetClient(null);
+      const g = net.g = { time: 2, mode: { id: 'comp' }, fireBullet() {}, weaponFired() {} };
+      const p = g.player = new Actor(g, { team: 'T', isPlayer: true });
+      p.alive = true; p.cmd.attack = true; p.sfx = () => {};
+      p.giveWeapon('aug');
+      net.rtt = rtt; net.byId.set(actor.id, p); net._predSlotUntil = Infinity;
+      net._dispatchMessage(1, packet);
+      const draw = 2 + (actor.drawEnd - 100) - rtt / 2000;
+      const ready = draw + 0.1;
+      const deadlines = Math.abs(net._pDrawEnd - draw) < 1e-7 && Math.abs(net._pNextFire - ready) < 1e-7;
+      g.time = draw - 0.001; net.predictWeapon(TICK);
+      const first = p.weapon.mag;
+      net._dispatchMessage(1, packet);
+      g.time = ready - 0.001; net.predictWeapon(TICK);
+      const second = p.weapon.mag;
+      g.time = ready + 0.001; net.predictWeapon(TICK);
+      return [packets.length, packet.ht, deadlines, p.weapon.id, first, second, p.weapon.mag, net._predShotTimes.length];
+    }))()`, ctx);
+    expect(result).toEqual([80, 180].map(() => [1, 100, true, 'ak47', 30, 30, 29, 1]));
+  });
+
+  it('restores empty and partial magazines on drop and reconnect without duplicating meshes', () => {
+    const result = vm.runInContext(`(() => {
+      const events = [];
+      const game = () => Object.assign(Object.create(Game.prototype), {
+        time: 1, scene: new THREE.Scene(), world: { pointSolid: () => false },
+        drops: [], fires: [], pings: [], emit(ev) { events.push(ev); },
+      });
+      const host = game(), g = game(), net = g.net = new NetClient(null);
+      net.g = g;
+      const a = new Actor(host, { team: 'CT', isPlayer: true });
+      const w = new WeaponInst('famas'); w.mag = 0; w.reserve = 0; w.burst = true;
+      host.dropWeapon(a, w);
+      const second = new WeaponInst('ak47'); second.mag = 7; second.reserve = 120;
+      host.dropWeapon(a, second);
+      host.dropWeapon(a, null, true);
+      const snap = JSON.parse(JSON.stringify(host.worldSnapshot()));
+      const ammo = d => d.inst ? [d.inst.mag, d.inst.reserve, d.inst.burst] : 'c4';
+      net.event(JSON.parse(JSON.stringify(events[0])));
+      const before = ammo(g.drops[0]);
+      g.drops[0].inst.mag = 8;
+      g.applyWorldSnapshot(snap); g.applyWorldSnapshot(snap);
+      for (const ev of events) net.event(ev);
+      const after = g.drops.map(ammo);
+      const count = [net.drops.size, g.scene.children.length];
+      net.event({t: 'undrop', n: events[0].n});
+      net.event({ ...events[1], n: 4, ammo: undefined });
+      net.event({ ...events[1], n: 5, ammo: [-3, Infinity, 1] });
+      return { before, after, count, legacy: g.drops.slice(-2).map(ammo), size: g.drops.length };
+    })()`, ctx);
+    expect(result).toEqual({
+      before: [0, 0, true], after: [[0, 0, true], [7, 120, false], 'c4'], count: [3, 3],
+      legacy: [[30, 90, false], [30, 90, false]], size: 4,
+    });
+  });
+
+  it('reuses topbar markers over stable frames and updates deaths, sides, FFA and departures', () => {
+    const hud = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/hud.js'), 'utf8');
+    const result = vm.runInContext(`(() => {
+      let writes = 0;
+      const document = { createElement(tag) {
+        const node = { tag, classList: { toggle(_, value) { writes++; node.dead = value; } } };
+        return node;
+      }};
+      ${hud.replace('return api;', 'return { E, updateRoster };')}
+      const row = () => ({
+        children: [], replaceChildren() { this.children = []; },
+        appendChild(node) { this.children.push(node); return node; },
+        get childElementCount() { return this.children.length; },
+        get lastElementChild() { return { remove: () => this.children.pop() }; },
+      });
+      const ct = HUD.E.aliveCT = row(), t = HUD.E.aliveT = row();
+      const actors = Array.from({length: 10}, (_, i) => ({
+        team: i < 5 ? 'CT' : 'T', alive: true, kills: i, pos: { x: 0, z: 0 },
+      }));
+      const update = () => HUD.updateRoster(actors, false);
+      update();
+      const first = ct.children[0];
+      writes = 0;
+      for (let i = 0; i < 144; i++) update();
+      const stable = writes;
+      actors[0].alive = false; update();
+      const death = first.dead && first === ct.children[0];
+      actors[0].alive = true; actors[1].team = 'T'; update();
+      const changed = [first.dead, ct.childElementCount, t.childElementCount];
+      const top = HUD.updateRoster(actors, true);
+      const labels = [ct.children[0].textContent, t.children[0].textContent];
+      actors.pop(); update();
+      return [stable, death, changed, top, labels, t.childElementCount, t.children[0].tag];
+    })()`, ctx);
+    expect(result).toEqual([0, true, [false, 4, 6], 9, ['个人', '榜首'], 5, 'i']);
+  });
+
+  it('refunds only the purchased instance and never duplicates a teammate’s pickup or bot donation', () => {
+    const result = vm.runInContext(`(() => {
+      const g = Object.assign(Object.create(Game.prototype), {
+        time: 2, drops: [], mode: { id: 'comp', canBuy: () => true }, mut: {},
+        scene: new THREE.Scene(), world: { pointSolid: () => false }, emit() {},
+      });
+      const a = g.player = new Actor(g, { team: 'CT', isPlayer: true });
+      const bot = new Actor(g, { team: 'CT', isBot: true });
+      a.alive = bot.alive = true; a.sfx = bot.sfx = () => {}; a.money = 8000;
+      a.giveWeapon('famas');
+      const original = a.weapon;
+      original.mag = 6;
+      g.buy(a, 'aug'); g.refund('aug', a);
+      const restored = [g.drops.length, a.weapon === original, a.weapon.mag, a.money];
+      g.buy(a, 'aug');
+      g.take(bot, g.drops[0], 0);
+      g.refund('aug', a);
+      const claimed = [a.inv.primary, a.slot, bot.weapon === original, g.drops.length, a.money];
+      bot.money = 1850;
+      const donated = g._fulfillBotDrop(bot, a);
+      return { restored, claimed, donated, stillHeld: bot.weapon === original, dropped: g.drops[0]?.inst === original };
+    })()`, ctx);
+    expect(result.restored).toEqual([0, true, 6, 8000]);
+    expect(result.claimed).toEqual([null, 'knife', true, 0, 8000]);
+    expect(result.donated && result.dropped && !result.stillHeld).toBe(true);
+  });
+
+  it('keeps the C4 fuse on live time only, clears stale mirror meshes and respects the actual defuse deadline', () => {
+    const result = vm.runInContext(`(() => {
+      const g = Object.assign(Object.create(Game.prototype), {
+        actors: [], scene: new THREE.Scene(), world: { clear: () => true },
+        bombModel: () => ({ group: new THREE.Group() }), playAt() {}, sound2d() {},
+      });
+      const a = new Actor(g, { team: 'CT', isPlayer: true });
+      a.alive = true; a.inv.defuser = true; a.cmd.use = true; g.actors.push(a);
+      const run = (fuse, progress) => {
+        const m = g.mode = new ModeComp(g);
+        m.phase = 'live';
+        m.bomb = { pos: a.pos.clone(), planted: true, defuser: a, defuseT: progress, timer: fuse, beepT: 1 };
+        let reason = '';
+        m.endRound = (_, why) => { reason = why; };
+        m.explodeBomb = () => { reason = 'bomb'; };
+        m.tick(1/128);
+        return [reason, a.defusing];
+      };
+      const results = [run(0.003, 4.995), run(0.006, 4.995), run(1/128, 5 - 1/128)];
+      const m = new ModeMirror(g, 'retake');
+      m.phase = 'freeze'; m.tl = 2;
+      const b = { p: 1, st: 'B', tm: 40, x: [1, 0, 2], y: 0 };
+      m.syncBomb(b); m.updateLed(1);
+      const clocks = [m.timeLeft(), m.bomb.timer, C4Clock.active(m)];
+      m.phase = 'live'; m.updateLed(1);
+      clocks.push(m.timeLeft(), C4Clock.active(m));
+      m.phase = 'post'; m.updateLed(1);
+      clocks.push(m.bomb.timer, C4Clock.active(m));
+      m.round++; m.syncBomb({ ...b, p: 0, st: '' });
+      return { results, clocks, cleared: !m.bombMesh && !m.bomb.site,
+        labels: [40, 10.01, 10, 0.001, -1, NaN].map(C4Clock.format) };
+    })()`, ctx);
+    expect(result.results).toEqual([['bomb', false], ['defuse', false], ['defuse', false]]);
+    expect(result.clocks).toEqual([2, 40, false, 39, true, 39, false]);
+    expect(result.cleared).toBe(true);
+    expect(result.labels).toEqual(['0:40', '0:11', '10.0s', '0.1s', '0.0s', '--:--']);
+  });
+
+  it('keeps all eight sight axes clear and prevents crouched or just-unscoped sniper accuracy leaks', () => {
+    const result = vm.runInContext(`(() => {
+      const a = new Actor({ time: 0 }, { team: 'CT', isPlayer: true });
+      a.alive = true; a.sfx = () => {};
+      const vm = new ViewModel(), q = new THREE.Quaternion();
+      const seen = [];
+      for (const def of Object.values(WEAPONS).filter(d => d.scope)) {
+        a.inv.primary = new WeaponInst(def.id); a.switchTo('primary', true);
+        a.ducked = true; a.adsAmount = 1; a.zoomT = 1;
+        if (def.type === 'sniper' && a.inaccuracy() < def.inaccStand) throw Error(def.id + ' hip accuracy');
+        a.scoped = 1;
+        for (let i = 0; i < 80; i++) vm.update(1/60, a, q, 0, 0, 1);
+        if (def.type === 'sniper') {
+          if (vm.root.visible || a.inaccuracy() > def.inaccScoped) throw Error(def.id + ' zoom');
+        } else {
+          vm.kickRX.v = 20; vm.land.v = 2;
+          vm.update(1/60, a, q, 20, -20, 1);
+          vm.scene.updateMatrixWorld(true);
+          const center = vm.cur.adsAnchor.getWorldPosition(new THREE.Vector3());
+          if (!vm.cur.reticleMat || Math.hypot(center.x, center.y) > 0.00001) throw Error(def.id + ' center');
+          const ray = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0,0,-1), vm.camera.near, vm.camera.far);
+          const hits = ray.intersectObject(vm.cur.group, true);
+          if (hits.some(h => !h.object.material.transparent) || !hits.some(h => h.object.material === vm.cur.reticleMat)) throw Error(def.id + ' obstruction');
+        }
+        seen.push(def.id);
+      }
+      return seen.sort();
+    })()`, ctx);
+    expect(result).toEqual(['aug', 'awp', 'barrett', 'p90', 'scar20', 'sg553', 'ssg08', 'vector']);
+  });
 });
 
 describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {

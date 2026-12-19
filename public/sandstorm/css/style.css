@@ -170,19 +170,6 @@ button {
 #scope { position: absolute; inset: 0; pointer-events: none; }
 #scopeCanvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
 
-/* 真 3D ADS 光学边缘轻暗角（完全替代旧 2D 贴纸） */
-#adsVignette {
-  position: absolute; inset: 0; pointer-events: none;
-  background: radial-gradient(circle at 50% 50%, transparent 48%, rgba(4, 8, 14, 0.22) 76%, rgba(2, 4, 8, 0.54) 100%);
-  opacity: calc(var(--ads-vig, 0) * 1.15);
-  transition: opacity .08s linear;
-}
-#adsVignette.optic-acog,
-#adsVignette[data-optic="aug"],
-#adsVignette[data-optic="sg553"] {
-  background: radial-gradient(circle at 50% 50%, transparent 40%, rgba(4, 10, 18, 0.30) 70%, rgba(2, 4, 8, 0.68) 100%);
-}
-
 /* ---------------- HUD 3.0 专属模式与荣耀横幅 ---------------- */
 #testFireBanner {
   position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
@@ -617,8 +604,9 @@ button {
 /* 顶栏 */
 #topbar {
   position: absolute; top: calc(10px + env(safe-area-inset-top, 0px)); left: 50%;
-  transform: translateX(-50%) scale(var(--hud-scale));
+  transform: translate3d(-50%, 0, 0) scale(var(--hud-scale));
   transform-origin: top center;
+  contain: layout style paint;
   display: flex; align-items: stretch; gap: 0;
 }
 #hud.mode-range #topbar:not(.range-live) { display: none; }
@@ -637,17 +625,16 @@ button {
 #topbar .alive .ffa-lbl { font-size: 11.5px; color: var(--dim); letter-spacing: 0.6px; }
 #topbar .ct .alive { color: var(--ct); flex-direction: row-reverse; }
 #topbar .t .alive { color: var(--t); }
-#timerBox { min-width: 96px; padding: 4px 12px; text-align: center; background: var(--hud2); }
+#timerBox { min-width: 112px; padding: 4px 12px; text-align: center; background: var(--hud2); }
 #timer { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 24px; font-weight: 500; letter-spacing: 1px; }
 #timer.low { color: var(--red); }
 #bombIcon {
   font-family: var(--mono); font-size: 11.5px; font-weight: 500;
   color: #fff; background: #c91f1f; border-radius: 3px;
   padding: 1px 6px; margin-top: 2px;
-  animation: blink 1s infinite;
   white-space: nowrap;
 }
-#bombIcon.urgent { background: #ff2c24; box-shadow: 0 0 10px rgba(255, 50, 36, 0.7); }
+#bombIcon.urgent { background: #ffbc67; color: #301708; }
 @keyframes blink { 50% { opacity: .3; } }
 
 #arBar {
