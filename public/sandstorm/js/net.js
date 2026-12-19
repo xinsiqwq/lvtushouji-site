@@ -51,14 +51,10 @@ const NET_ALLOWED_FX = new Set([
 ]);
 
 const FALLBACK_ICE_SERVERS = [
-  {
-    urls: [
-      'stun:stun.cloudflare.com:3478',
-      'stun:stun.miwifi.com:3478',
-      'stun:stun.chat.bilibili.com:3478',
-      'stun:stun.qq.com:3478',
-    ],
-  },
+  { urls: 'stun:stun.miwifi.com:3478' },
+  { urls: 'stun:stun.chat.bilibili.com:3478' },
+  { urls: 'stun:stun.qq.com:3478' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 let _iceCache = null;
@@ -389,6 +385,8 @@ class NetConn {
     this.transport = 'ws';        // 加入者当前有效链路：'p2p' | 'turn' | 'ws'
 
     this._pingTimer = null;
+    this._rtcStatsTimer = null;
+    this._p2pRetryCount = new Map();
     this._reconnTimer = null;
     this._reconnAttempt = 0;
     this._intentionalClose = false;
@@ -739,7 +737,7 @@ class NetConn {
 
   peerTransport(pid) {
     const p = this.peers.get(pid);
-    if (!p || p.closed || (!p.fastOpen && !p.relOpen)) return 'ws';
+    if (!p || !this.isPeerP2P(pid)) return 'ws';
     return p.transport || 'p2p';
   }
 
@@ -748,7 +746,7 @@ class NetConn {
     for (const p of this.peers.values()) {
       if (p.closed) continue;
       total++;
-      if (p.fastOpen || p.relOpen) {
+      if (this.isPeerP2P(p.pid)) {
         if (p.transport === 'turn') turn++;
         else direct++;
       }
@@ -766,23 +764,86 @@ class NetConn {
     const key = pids.join(',');
     if (!force && key === this._lastP2pSetKey) return;
     this._lastP2pSetKey = key;
+    if (typeof Lobby !== 'undefined' && Lobby.ctx && Lobby.ctx._lastMByPid) {
+      Lobby.ctx._lastMByPid.clear();
+    }
     this.wsSendTo(0, { t: 'p2p_set', pids });
   }
 
   _notifyTransport() {
     if (this.role === 'guest') {
       const p = this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value;
-      this.transport = (p && !p.closed && (p.fastOpen || p.relOpen)) ? (p.transport || 'p2p') : 'ws';
+      this.transport = (p && this.isPeerP2P(p.pid)) ? (p.transport || 'p2p') : 'ws';
     }
     if (this.role === 'host') this._syncP2pSet(false);
     if (this.ontransport) this.ontransport();
+  }
+
+  _ensureRtcStatsTimer() {
+    if (this._rtcStatsTimer || this._intentionalClose) return;
+    this._rtcStatsTimer = setInterval(() => {
+      if (this._intentionalClose || !this.peers.size) {
+        this._stopRtcStatsTimer();
+        return;
+      }
+      let anyOpen = false;
+      for (const p of this.peers.values()) {
+        if (!p.closed && p.pc && (p.fastOpen || p.relOpen)) {
+          anyOpen = true;
+          this._probePeerTransport(p);
+        }
+      }
+      if (!anyOpen) this._stopRtcStatsTimer();
+    }, 2000);
+  }
+
+  _stopRtcStatsTimer() {
+    if (this._rtcStatsTimer) {
+      clearInterval(this._rtcStatsTimer);
+      this._rtcStatsTimer = null;
+    }
+  }
+
+  getRtcRttMs(pid) {
+    const p = pid != null
+      ? this.peers.get(Number(pid))
+      : (this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value);
+    if (!p || p.closed || !this.isPeerP2P(p.pid)) return null;
+    if (typeof p.rtcRttMs !== 'number' || !Number.isFinite(p.rtcRttMs)) return null;
+    if (performance.now() - (p.rtcRttAt || 0) > 6000) return null;
+    return p.rtcRttMs;
+  }
+
+  retryAllWsPeers(activePids) {
+    if (this._intentionalClose || !this.ok) return 0;
+    if (this.role === 'guest') {
+      if (this.transport === 'ws') {
+        this.wsSend({ t: 'p2p_retry' });
+        return 1;
+      }
+      return 0;
+    }
+    if (this.role !== 'host') return 0;
+    const list = Array.isArray(activePids) ? activePids : [];
+    let retried = 0;
+    for (const rawPid of list) {
+      const pid = Number(rawPid);
+      if (!pid || pid === this.id) continue;
+      if (this.isPeerP2P(pid)) continue;
+      const existing = this.peers.get(pid);
+      if (existing && existing.pc && !existing.closed && existing.pc.connectionState === 'connecting') continue;
+      this._p2pRetryCount.delete(pid);
+      this.connectPeer(pid);
+      retried++;
+    }
+    return retried;
   }
 
   async _getIceConfig() {
     try {
       const servers = await Promise.race([
         fetchIceServers(this.roomCode, this.turnToken),
-        new Promise((resolve) => setTimeout(() => resolve(FALLBACK_ICE_SERVERS), 1500)),
+        new Promise((resolve) => setTimeout(() => resolve(FALLBACK_ICE_SERVERS), 3500)),
       ]);
       return { iceServers: servers, iceCandidatePoolSize: 2 };
     } catch (e) {
@@ -943,6 +1004,7 @@ class NetConn {
       const iceSt = pc.iceConnectionState;
       if (iceSt === 'connected' || iceSt === 'completed') {
         peer.iceRestarted = false;
+        this._p2pRetryCount.delete(peer.pid);
         if (peer.discTimer) { clearTimeout(peer.discTimer); peer.discTimer = null; }
         this._probePeerTransport(peer);
       } else if (iceSt === 'disconnected') {
@@ -954,6 +1016,7 @@ class NetConn {
       const st = pc.connectionState;
       if (st === 'connected') {
         peer.iceRestarted = false;
+        this._p2pRetryCount.delete(peer.pid);
         if (peer.discTimer) { clearTimeout(peer.discTimer); peer.discTimer = null; }
         this._probePeerTransport(peer);
       } else if (st === 'disconnected') {
@@ -988,14 +1051,38 @@ class NetConn {
         }
       } else if (st === 'failed' || st === 'closed') {
         const prevTransport = peer.transport;
-        peer.fastOpen = false;
-        peer.relOpen = false;
-        peer.transport = 'ws';
+        const pid = peer.pid;
+        this._closePeerSockets(peer);
         if (prevTransport !== 'ws') {
-          _arenaLog('warn', 'webrtc p2p degraded to ws', { meta: { room: this.roomCode, peerPid: peer.pid, state: st, prevTransport } });
+          _arenaLog('warn', 'webrtc p2p degraded to ws', { meta: { room: this.roomCode, peerPid: pid, state: st, prevTransport } });
         }
         this._notifyTransport();
-        if (isHost) this.dropPeer(peer.pid);
+        if (isHost && st === 'failed' && !this._intentionalClose && this.role === 'host' && this.ok) {
+          if (this.isPeerActive && !this.isPeerActive(pid)) {
+            this.dropPeer(pid);
+          } else {
+            const attempt = (this._p2pRetryCount.get(pid) || 0) + 1;
+            const delays = [5000, 15000, 35000];
+            if (attempt <= delays.length) {
+              this._p2pRetryCount.set(pid, attempt);
+              if (peer.retryTimer) clearTimeout(peer.retryTimer);
+              peer.retryTimer = setTimeout(() => {
+                peer.retryTimer = null;
+                if (peer.closed || this._intentionalClose || this.role !== 'host' || !this.ok) return;
+                if (this.peers.get(pid) !== peer) return;
+                if (this.isPeerActive && !this.isPeerActive(pid)) {
+                  this.dropPeer(pid);
+                  return;
+                }
+                this.connectPeer(pid);
+              }, delays[attempt - 1]);
+            } else {
+              this.dropPeer(pid);
+            }
+          }
+        } else if (isHost) {
+          this.dropPeer(pid);
+        }
         this._checkGhostClose();
       }
     };
@@ -1009,7 +1096,9 @@ class NetConn {
       if (kind === 'fast') peer.fastOpen = true;
       else peer.relOpen = true;
       if (peer.transport === 'ws') peer.transport = 'p2p';
+      if (this.isPeerP2P(peer.pid)) this._p2pRetryCount.delete(peer.pid);
       this._probePeerTransport(peer);
+      this._ensureRtcStatsTimer();
       this._notifyTransport();
     };
     ch.onclose = () => {
@@ -1068,15 +1157,19 @@ class NetConn {
         }
       });
       if (chosenPair) {
+        if (typeof chosenPair.currentRoundTripTime === 'number' && chosenPair.currentRoundTripTime > 0 && chosenPair.currentRoundTripTime < 5) {
+          peer.rtcRttMs = Math.max(1, Math.round(chosenPair.currentRoundTripTime * 1000));
+          peer.rtcRttAt = performance.now();
+        }
         const lc = cands.get(chosenPair.localCandidateId);
         const rc = cands.get(chosenPair.remoteCandidateId);
         const isRelay = (lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay');
         const nextTransport = isRelay ? 'turn' : 'p2p';
         if (peer.transport !== nextTransport) {
           _arenaLog('info', 'webrtc p2p connected', { meta: { room: this.roomCode, peerPid: peer.pid, transport: nextTransport } });
+          peer.transport = nextTransport;
+          this._notifyTransport();
         }
-        peer.transport = nextTransport;
-        this._notifyTransport();
       }
     }).catch(() => { /* ignore */ });
   }
@@ -1094,6 +1187,8 @@ class NetConn {
   }
 
   resetPeers() {
+    this._stopRtcStatsTimer();
+    this._p2pRetryCount.clear();
     for (const pid of Array.from(this.peers.keys())) {
       const peer = this.peers.get(pid);
       if (!peer) continue;
@@ -1121,15 +1216,20 @@ class NetConn {
 
   // 加入者 → 房主（低延迟不可靠 UDP 优先，用于高频输入 & Ping；64Hz 输入无切枪字段时直发 0x03 二进制帧）
   sendFast(obj) {
-    const bin = (obj && obj.t === 'in' && !obj.sr && !obj.psr && !obj.psr2)
+    const isInput = !!(obj && obj.t === 'in');
+    const bin = (isInput && !obj.sr && !obj.psr && !obj.psr2)
       ? encodeBinaryInputFrame(obj, this.id || 0)
       : null;
     const payload = bin || JSON.stringify(obj);
     const p = this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value;
-    if (p && !p.closed && p.fastOpen && p.fast && p.fast.readyState === 'open' && p.fast.bufferedAmount < 32768) {
-      try { p.fast.send(payload); return; } catch (e) { /* fallback */ }
+    if (p && !p.closed && p.fastOpen && p.fast && p.fast.readyState === 'open') {
+      if (p.fast.bufferedAmount < 24576) {
+        try { p.fast.send(payload); return; } catch (e) { /* drop or fallback */ }
+      }
+      // 高频不可靠输入在 fast 通道拥塞时直接丢弃（靠 3 包边缘冗余恢复），绝不塞入 rel 有序通道阻塞开枪/击杀事件
+      if (isInput) return;
     }
-    if (p && !p.closed && p.relOpen && p.rel && p.rel.readyState === 'open' && p.rel.bufferedAmount < 32768) {
+    if (!isInput && p && !p.closed && p.relOpen && p.rel && p.rel.readyState === 'open' && p.rel.bufferedAmount < 32768) {
       try { p.rel.send(payload); return; } catch (e) { /* fallback */ }
     }
     if (this.ok) {
@@ -1286,6 +1386,7 @@ class NetHost {
   constructor(conn) {
     this.conn = conn; this.host = true; this.client = false;
     this.g = null; this.evq = []; this.n = 0; this.snapSeq = 0;
+    this.p2pSnapSeq = 0; this.wsSnapSeq = 0; this._lastPhase = '';
     this._lastScoreCT = -1; this._lastScoreT = -1;
     this._lastStateHash = ''; this._stateForceTick = 0;
     this._lastMByPid = new Map();
@@ -1293,6 +1394,10 @@ class NetHost {
   }
   attach(g) {
     this.g = g;
+    this.snapSeq = 0;
+    this.p2pSnapSeq = 0;
+    this.wsSnapSeq = 0;
+    this._lastPhase = '';
     this._lastScoreCT = -1;
     this._lastScoreT = -1;
     this._lastStateHash = '';
@@ -1395,6 +1500,12 @@ class NetHost {
       this.sendSyncTo(pid, !this.conn.isPeerP2P(pid));
       this.rosterDirty = true;
       this.forceStateSync();
+      return;
+    }
+    if (m.t === 'p2p_retry') {
+      if (this.conn && !this.conn.isPeerP2P(pid) && typeof this.conn.retryAllWsPeers === 'function') {
+        this.conn.retryAllWsPeers([pid]);
+      }
       return;
     }
     if (m.t === 'coop_cp') {
@@ -1609,57 +1720,22 @@ class NetHost {
       }
     }
 
-    // 3. 高频位姿快照：按链路独立发包频次（P2P 玩家 42.7Hz 二进制 0x01；WS 玩家 + 观战 32Hz 单帧 0x02）
+    // 3. 高频位姿快照：P2P（42.7Hz）与 WS/观战（32Hz，高延迟自适应 21.3Hz + 防缓冲积压）完全拆分独立序号与 M 差分，
+    // 彻底杜绝混合房间 33%/50% 假丢包与跨通道互相吞掉 M 差分/位置纠偏的问题
     const p2pPids = [];
     const wsPids = [];
-    for (const pid of remPids) {
-      if (this.conn.isPeerP2P(pid)) p2pPids.push(pid);
-      else wsPids.push(pid);
-    }
-    const sendP2P = p2pPids.length > 0 && (this.n % NET_SNAP_EVERY_P2P === 0);
-    const sendWS = (wsPids.length > 0 || hasSpecs) && (this.n % NET_SNAP_EVERY_WS === 0);
-    if (!sendP2P && !sendWS) return;
-
-    const B = md.bomb;
-    const nextSnapSeq = ++this.snapSeq;
-    const fullMRefresh = (nextSnapSeq % 4 === 1);
-    const M = {};
+    let anyWsHighRtt = false;
     let maxRemLoss = 0;
-    const activePidSet = fullMRefresh ? new Set() : null;
     for (const a of rem) {
-      if (activePidSet) activePidSet.add(a.pid);
       if (a.lossPct > maxRemLoss) maxRemLoss = a.lossPct;
       if (this.conn && typeof this.conn.peerTransport === 'function') {
         a.transport = this.conn.peerTransport(a.pid);
       }
-      const fullMeta = {
-        rp: r2(a.recoilP), ry: r2(a.recoilY), pp: r2(a.punchP), py: r2(a.punchY), ap: r2(a.aimPunchP), ay: r2(a.aimPunchY),
-        vm: r2(a.velMod), pt: r2(a.plantT), dt: r2(a.defuseT || 0), ri: r2(a.recoilIdx), fi: r2(a.fireInacc), zt: r2(Math.min(a.zoomT, 9)),
-        cb: md.canBuy && md.canBuy(a) ? 1 : 0, bt: md.buyTimeLeft ? Math.ceil(md.buyTimeLeft(a)) : 0,
-        cs: (a._netCorrSeq || 0) & 0xff,
-      };
-      const hadCorr = !!a._netCorrected;
-      if (hadCorr) {
-        a._netCorrected = false;
-      }
-      const prev = this._lastMByPid.get(a.pid);
-      if (fullMRefresh || !prev || hadCorr) {
-        M[a.pid] = hadCorr ? Object.assign({}, fullMeta, { nc: 1 }) : fullMeta;
+      if (this.conn.isPeerP2P(a.pid)) {
+        p2pPids.push(a.pid);
       } else {
-        let delta = null;
-        for (const k of Object.keys(fullMeta)) {
-          if (fullMeta[k] !== prev[k]) {
-            if (!delta) delta = {};
-            delta[k] = fullMeta[k];
-          }
-        }
-        if (delta) M[a.pid] = delta;
-      }
-      this._lastMByPid.set(a.pid, fullMeta);
-    }
-    if (activePidSet) {
-      for (const pid of this._lastMByPid.keys()) {
-        if (!activePidSet.has(pid)) this._lastMByPid.delete(pid);
+        wsPids.push(a.pid);
+        if (a.ping != null && a.ping > 120) anyWsHighRtt = true;
       }
     }
     this.lossPct = maxRemLoss;
@@ -1669,31 +1745,90 @@ class NetHost {
       g.player.lossPct = 0;
       g.player.transport = this.transport;
     }
-    const posePacket = {
-      t: 's',
-      sq: nextSnapSeq,
-      ht: r3(g.time),
-      m: {
-        ph: md.phase,
-        sc: [md.score.CT, md.score.T],
-        tl: md.timeLeft ? r2(md.timeLeft()) : null,
-        rd: md.round || 0,
-        fr: g.frozen ? 1 : 0,
-        ov: g.over ? 1 : 0,
-        ia: g.infiniteAmmo ? 1 : 0,
-        to: g.timeoutLeft ? r2(g.timeoutLeft) : 0,
-        tot: g.timeoutTeam || '',
-        b: B ? {
-          d: B.dropped ? 1 : 0, p: B.planted ? 1 : 0, x: nv(B.pos), y: r3(B.yaw || 0),
-          e: B.exploded ? 1 : 0, f: B.defused ? 1 : 0,
-          st: B.site || '', tm: B.timer != null ? r2(B.timer) : null,
-        } : null,
-      },
-      A: g.actors.map((a) => this.encodePose(a)),
-      M,
+    // 新回合冻结期对仍走 WS 中继的玩家后台静默重试 1 次 P2P 直连
+    if (md.phase === 'freeze' && this._lastPhase !== 'freeze' && wsPids.length > 0 && this.n > 128) {
+      if (this.conn && typeof this.conn.retryAllWsPeers === 'function') {
+        this.conn.retryAllWsPeers(wsPids);
+      }
+    }
+    this._lastPhase = md.phase || '';
+
+    const wsEvery = anyWsHighRtt ? 6 : NET_SNAP_EVERY_WS;
+    const wsBuffered = (this.conn && this.conn.ws && Number(this.conn.ws.bufferedAmount)) || 0;
+    const sendP2P = p2pPids.length > 0 && (this.n % NET_SNAP_EVERY_P2P === 0);
+    const sendWS = (wsPids.length > 0 || hasSpecs) && (this.n % wsEvery === 0) && wsBuffered <= 8192;
+    if (!sendP2P && !sendWS) return;
+
+    if (this.n % 64 === 0 && this._lastMByPid.size > rem.length) {
+      const activeSet = new Set(remPids);
+      for (const pid of this._lastMByPid.keys()) {
+        if (!activeSet.has(pid)) this._lastMByPid.delete(pid);
+      }
+    }
+
+    const B = md.bomb;
+    const baseModeMeta = {
+      ph: md.phase,
+      sc: [md.score.CT, md.score.T],
+      tl: md.timeLeft ? r2(md.timeLeft()) : null,
+      rd: md.round || 0,
+      fr: g.frozen ? 1 : 0,
+      ov: g.over ? 1 : 0,
+      ia: g.infiniteAmmo ? 1 : 0,
+      to: g.timeoutLeft ? r2(g.timeoutLeft) : 0,
+      tot: g.timeoutTeam || '',
+      b: B ? {
+        d: B.dropped ? 1 : 0, p: B.planted ? 1 : 0, x: nv(B.pos), y: r3(B.yaw || 0),
+        e: B.exploded ? 1 : 0, f: B.defused ? 1 : 0,
+        st: B.site || '', tm: B.timer != null ? r2(B.timer) : null,
+      } : null,
     };
-    if (sendP2P) this.conn.broadcastGame(null, true, p2pPids, posePacket, { p2pOnly: true });
-    if (sendWS) this.conn.broadcastGame(null, true, wsPids, posePacket, { wsOnly: true, hasSpecs });
+    const poseRows = g.actors.map((a) => this.encodePose(a));
+    const hostTime = r3(g.time);
+    const buildChannelM = (targetPids, seq) => {
+      const fullRefresh = (seq % 4 === 1);
+      const outM = {};
+      for (const pid of targetPids) {
+        const a = this.byPid(pid);
+        if (!a) continue;
+        const fullMeta = {
+          rp: r2(a.recoilP), ry: r2(a.recoilY), pp: r2(a.punchP), py: r2(a.punchY), ap: r2(a.aimPunchP), ay: r2(a.aimPunchY),
+          vm: r2(a.velMod), pt: r2(a.plantT), dt: r2(a.defuseT || 0), ri: r2(a.recoilIdx), fi: r2(a.fireInacc), zt: r2(Math.min(a.zoomT, 9)),
+          cb: md.canBuy && md.canBuy(a) ? 1 : 0, bt: md.buyTimeLeft ? Math.ceil(md.buyTimeLeft(a)) : 0,
+          cs: (a._netCorrSeq || 0) & 0xff,
+        };
+        const hadCorr = !!a._netCorrected;
+        if (hadCorr) a._netCorrected = false;
+        const prev = this._lastMByPid.get(pid);
+        if (fullRefresh || !prev || hadCorr) {
+          outM[pid] = hadCorr ? Object.assign({}, fullMeta, { nc: 1 }) : fullMeta;
+        } else {
+          let delta = null;
+          for (const k of Object.keys(fullMeta)) {
+            if (fullMeta[k] !== prev[k]) {
+              if (!delta) delta = {};
+              delta[k] = fullMeta[k];
+            }
+          }
+          if (delta) outM[pid] = delta;
+        }
+        this._lastMByPid.set(pid, fullMeta);
+      }
+      return outM;
+    };
+
+    if (sendP2P) {
+      const p2pSeq = ++this.p2pSnapSeq;
+      this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
+      const p2pPacket = { t: 's', sq: p2pSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(p2pPids, p2pSeq) };
+      this.conn.broadcastGame(null, true, p2pPids, p2pPacket, { p2pOnly: true });
+    }
+    if (sendWS) {
+      const wsSeq = ++this.wsSnapSeq;
+      this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
+      const wsPacket = { t: 's', sq: wsSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(wsPids, wsSeq) };
+      this.conn.broadcastGame(null, true, wsPids, wsPacket, { wsOnly: true, hasSpecs });
+    }
   }
 
   // 紧凑高频位姿编码（14 个数值，spawnSeq 统一 uint8 截断与二进制帧完全一致）
@@ -1883,6 +2018,9 @@ class NetClient {
     this.recoil = null;
     this._snapLossWin = [];
     this._lastMeMeta = null;
+    this._lastTransport = conn ? (conn.transport || 'ws') : 'ws';
+    this._fastPingLeft = 3;
+    this._lastSentRtt = null;
 
     // 自适应插值与抖动估计
     this._lastSnapLocal = 0;
@@ -1923,7 +2061,12 @@ class NetClient {
     this.g = g; this.byId.clear(); this.drops.clear();
     this._snapLossWin.length = 0;
     this.lossPct = 0;
+    this.lastSnapSq = 0;
     this._lastMeMeta = null;
+    this._lastTransport = this.transport;
+    this._fastPingLeft = 3;
+    this._lastSentRtt = null;
+    this.pingT = 0;
     this.resetPrediction();
     if (this.isSpectator) {
       g.spectatorOnly = true;
@@ -1957,6 +2100,8 @@ class NetClient {
       for (const [f, msg] of q) this.onMessage(f, msg);
     }
     this.conn.send({ t: 'sync' });
+    this.conn.sendFast({ t: 'pi', c: performance.now() });
+    this.pingT = 0.5;
   }
   detach() { this.g = null; }
   get myId() { return this.me ? this.me.id : -1; }
@@ -2120,7 +2265,12 @@ class NetClient {
       if (!this.isSpectator && this.g.player && this.g.player.alive) HUD.openBuy(this.g);
     } else if (m.t === 'po') {
       if (typeof m.c === 'number' && Number.isFinite(m.c)) {
-        const sample = Math.max(1, Math.round(performance.now() - m.c));
+        const rawSample = Math.max(1, Math.round(performance.now() - m.c));
+        const rtcRtt = (this.transport !== 'ws' && this.conn && typeof this.conn.getRtcRttMs === 'function')
+          ? this.conn.getRtcRttMs()
+          : null;
+        // WebRTC 直连/TURN 下优先以 ICE 底层 currentRoundTripTime 校准，消除主线程 rAF 帧间隔带来的 +10~20ms 虚高
+        const sample = rtcRtt != null ? Math.min(rawSample, Math.round(rtcRtt * 0.75 + rawSample * 0.25)) : rawSample;
         this.rtt = this.rtt == null ? sample : Math.round(this.rtt * 0.65 + sample * 0.35);
         if (typeof PerfDiag !== 'undefined' && typeof PerfDiag.recordNet === 'function') {
           try { PerfDiag.recordNet(this.rtt, this.lossPct || 0); } catch (_) { /* ignore */ }
@@ -2199,9 +2349,13 @@ class NetClient {
       }
       a.name = typeof r.name === 'string' ? r.name : (a.name || '玩家');
       a.pid = Number(r.pid) || 0;
-      a.isBot = !!r.bot; a.ping = r.ping;
-      if (r.lossPct != null) a.lossPct = Number(r.lossPct) || 0;
-      if (typeof r.transport === 'string') a.transport = r.transport;
+      a.isBot = !!r.bot;
+      const isLocalPlayer = !this.isSpectator && a === g.player;
+      if (!isLocalPlayer) {
+        a.ping = r.ping;
+        if (r.lossPct != null) a.lossPct = Number(r.lossPct) || 0;
+        if (typeof r.transport === 'string') a.transport = r.transport;
+      }
       a.userId = typeof r.userId === 'string' ? r.userId : '';
       a.rankId = typeof r.rankId === 'string' ? r.rankId : '';
       a.verified = !!r.verified;
@@ -2896,14 +3050,33 @@ class NetClient {
       if (R.ay != null) P.aimPunchY += (R.ay - P.aimPunchY) * f;
     }
 
+    const curTr = this.transport;
+    if (curTr !== this._lastTransport) {
+      // 链路在 WS 与 P2P/TURN 之间切换时，立即重置独立序号基线、丢包滑窗与慢速 RTT 历史，避免产生假丢包与延迟拖尾
+      this._lastTransport = curTr;
+      this.lastSnapSq = 0;
+      this._snapLossWin.length = 0;
+      this.lossPct = 0;
+      this.rtt = null;
+      this._lastSentRtt = null;
+      this._fastPingLeft = 3;
+      this.pingT = 0;
+    }
     this.pingT -= dt;
     if (this.pingT <= 0) {
-      this.pingT = 1.5;
+      this.pingT = this._fastPingLeft > 0 ? 0.5 : 1.5;
+      if (this._fastPingLeft > 0) this._fastPingLeft--;
       this.conn.sendFast({ t: 'pi', c: performance.now() });
+    }
+    if (curTr !== 'ws' && this.conn && typeof this.conn.getRtcRttMs === 'function') {
+      const rtcRtt = this.conn.getRtcRttMs();
+      if (rtcRtt != null && (this.rtt == null || Math.abs(this.rtt - rtcRtt) > 15)) {
+        this.rtt = this.rtt == null ? rtcRtt : Math.round(this.rtt * 0.5 + rtcRtt * 0.5);
+      }
     }
     P.ping = this.rtt;
     P.lossPct = this.lossPct;
-    P.transport = this.conn ? (this.conn.transport || 'ws') : 'ws';
+    P.transport = curTr;
     P.pid = this.conn ? (Number(this.conn.id) || 0) : 0;
   }
 
@@ -3336,7 +3509,11 @@ class NetClient {
 
     this.n++;
     const hasEdge = this._accEdge !== 0 || !!this._accSlot;
-    if (!hasEdge && (this.n % NET_INPUT_EVERY !== 0)) return;
+    const isWs = this.transport === 'ws';
+    const wsBuf = (isWs && this.conn && this.conn.ws && Number(this.conn.ws.bufferedAmount)) || 0;
+    if (isWs && !hasEdge && wsBuf > 16384) return;
+    const inEvery = (isWs && ((this.rtt != null && this.rtt > 120) || wsBuf > 4096)) ? 4 : NET_INPUT_EVERY;
+    if (!hasEdge && (this.n % inEvery !== 0)) return;
 
     const e = this._accEdge;
     const sr = this._accSlot;
@@ -3369,7 +3546,10 @@ class NetClient {
     this._edgeHist[0] = e;
     this._slotHist[1] = this._slotHist[0];
     this._slotHist[0] = sr;
-    if (this.inSeq % 64 === 0 && this.rtt != null) m.rtt = this.rtt;
+    if (this.rtt != null && (this.inSeq % 32 === 0 || this._lastSentRtt == null || Math.abs(this.rtt - this._lastSentRtt) >= 4)) {
+      m.rtt = this.rtt;
+      this._lastSentRtt = this.rtt;
+    }
     this.conn.sendFast(m);
   }
 
@@ -3989,6 +4169,12 @@ const Lobby = {
       }
       Sound.play('ui_click');
     });
+    if ($('lbRetryP2P')) {
+      $('lbRetryP2P').addEventListener('click', () => {
+        Sound.play('ui_click');
+        this.retryP2P();
+      });
+    }
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         this.stopPublicPoll();
@@ -5458,6 +5644,14 @@ const Lobby = {
   async probeRegionLatency() {
     const samples = [];
     let colo = '';
+    // 先做 1 次冷连接预热（剔除 TLS / CloudFront 首包建连开销），再测 2 次取最小基线 RTT
+    try {
+      const warm = await fetch('/api/arena/ping', { cache: 'no-store' });
+      if (warm.ok) {
+        const wData = await warm.json().catch(() => null);
+        if (wData && typeof wData.colo === 'string' && wData.colo) colo = wData.colo;
+      }
+    } catch (_) { /* ignore */ }
     for (let i = 0; i < 2; i++) {
       const t0 = performance.now();
       try {
@@ -5471,16 +5665,43 @@ const Lobby = {
       } catch (_) { /* ignore */ }
     }
     if (!samples.length) return { rttMs: null, colo: '' };
-    samples.sort((a, b) => a - b);
-    const medianMs = samples.length === 2 ? Math.round((samples[0] + samples[1]) / 2) : samples[0];
-    this.regionPingMs = medianMs;
+    const minMs = Math.min(...samples);
+    this.regionPingMs = minMs;
     this.regionColo = colo;
-    const text = colo ? `${medianMs}ms · ${colo}` : `${medianMs}ms`;
+    const text = colo ? `接入 ${minMs}ms · ${colo}` : `接入 ${minMs}ms`;
     for (const id of ['lbRegionPing', 'cloudRegionPing']) {
       const el = $(id);
       if (el) el.textContent = text;
     }
-    return { rttMs: medianMs, colo };
+    return { rttMs: minMs, colo };
+  },
+  retryP2P() {
+    if (!this.conn || !this.conn.ok || this.role === 'spec') return 0;
+    const now = Date.now();
+    if (this._lastP2pRetryAt && now - this._lastP2pRetryAt < 4000) {
+      this.status('正在尝试 P2P 直连打洞，请稍候…');
+      return 0;
+    }
+    this._lastP2pRetryAt = now;
+    if (this.role === 'host') {
+      const wsPids = this.players
+        .filter((p) => p && !p.host && !p.disconnected && p.pid && !this.conn.isPeerP2P(p.pid))
+        .map((p) => p.pid);
+      if (!wsPids.length) {
+        this.status('当前所有在线成员已处于 P2P/TURN 直连状态');
+        return 0;
+      }
+      const n = this.conn.retryAllWsPeers(wsPids);
+      this.status(`正在为 ${n} 名中继玩家重新尝试 P2P 直连…`);
+      return n;
+    }
+    if (this.conn.transport !== 'ws') {
+      this.status('当前已处于 P2P/TURN 直连通道');
+      return 0;
+    }
+    const n = this.conn.retryAllWsPeers();
+    this.status('已向房主发起 P2P 直连重试…');
+    return n;
   },
 
   onMessage(from, m) {
@@ -5832,6 +6053,12 @@ const Lobby = {
     }
     if (m.t === 'join' && p && this.inGame && !(Engine.game && Engine.game.actors.some((a) => a.remote && a.pid === from))) { this.addToGame(p); return; }
     if (m.t === 'bye') { if (this.inGame && Engine.game) Engine.game.removeRemote(from); return; }
+    if (m.t === 'p2p_retry') {
+      if (this.conn && from && !this.conn.isPeerP2P(from) && typeof this.conn.retryAllWsPeers === 'function') {
+        this.conn.retryAllWsPeers([from]);
+      }
+      return;
+    }
     if (m.t === 'coop_cp') { this._recordCoopCheckpoint(from, m); return; }
     if (this.ctx) this.ctx.onMessage(from, m);
   },
@@ -6295,6 +6522,12 @@ const Lobby = {
     if ($('lbLockWrap')) $('lbLockWrap').classList.toggle('hidden', !host);
     if ($('lbLockRoom')) $('lbLockRoom').checked = !!this.roomLocked;
     if ($('lbAutoBalance')) $('lbAutoBalance').classList.toggle('hidden', !(host && !this.inGame));
+    if ($('lbRetryP2P')) {
+      const hasWsPeer = host
+        ? this.players.some((p) => p && !p.host && !p.disconnected && p.pid && !this.conn.isPeerP2P(p.pid))
+        : (!spec && this.hostIn && this.conn.transport === 'ws');
+      $('lbRetryP2P').classList.toggle('hidden', !hasWsPeer);
+    }
     const myPid = this.conn.id;
     const meObj = this.players.find((p) => p && p.pid === myPid);
     if ($('lbReady')) {

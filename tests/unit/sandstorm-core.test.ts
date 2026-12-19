@@ -4060,4 +4060,177 @@ describe('Sandstorm Browser Compatibility & Input Handling (Core vm)', () => {
     expect(mapSrc).not.toContain('new THREE.Color(1.85, 0.22, 0.36)');
     expect(mapSrc).not.toContain('polygonOffsetFactor: -1');
   });
+
+  it('splits P2P/WS snapSeq and M-delta, fixes RTT/transport accuracy, and guards sendFast/WS bufferbloat', () => {
+    const netCtx = createSandstormVm(['lib/three.min.js', 'js/core.js', 'js/net.js']);
+    const res = vm.runInContext(
+      `(() => {
+        const makeActor = (id, pid, isRemote, isPlayer) => ({
+          id, pid, name: 'P' + id, team: isPlayer ? 'CT' : 'T',
+          alive: true, isBot: false, isPlayer: !!isPlayer, remote: !!isRemote,
+          pos: { x: id, y: 0, z: 0 }, vel: { x: 0, y: 0, z: 0 },
+          yaw: 0, pitch: 0, duckAmt: 0, slideAmt: 0, hp: 100, maxHp: 100,
+          armor: 0, money: 800, kills: 0, deaths: 0, assists: 0, mvp: 0,
+          headshots: 0, damageDealt: 0, arLevel: 0, arProgress: 0,
+          spawnSeq: 1, ping: null, lossPct: 0, transport: 'ws',
+          recoilP: 0, recoilY: 0, punchP: 0, punchY: 0, aimPunchP: 0, aimPunchY: 0,
+          velMod: 1, plantT: 0, defuseT: 0, recoilIdx: 0, fireInacc: 0, zoomT: 0,
+          _netCorrSeq: 0, _netCorrected: false,
+          inv: { primary: null, secondary: null, knife: { id: 'knife' }, nades: { he: 0, flash: 0, smoke: 0, molotov: 0, decoy: 0 }, c4: false, defuser: false, zeus: false },
+          weapon: null, slot: 'knife', events: [], hist: [],
+          skinOf: () => 'default',
+        });
+
+        const p2pSqs = [];
+        const wsSqs = [];
+        const wsCorrections = [];
+        const p2pMKeys = [];
+        const wsMKeys = [];
+        const conn = new NetConn('wss://lvtushouji.xyz/api/arena/ws?room=ABCDEF');
+        conn.id = 1;
+        conn.role = 'host';
+        const fastCh = { readyState: 'open', bufferedAmount: 0, send: () => {} };
+        const relCh = { readyState: 'open', bufferedAmount: 0, send: () => {} };
+        conn.peers.set(2, { pid: 2, pc: null, fast: fastCh, rel: relCh, fastOpen: true, relOpen: true, transport: 'p2p', closed: false });
+        // Peer 3 has ONLY rel open (not full dual-channel P2P) -> MUST report 'ws'
+        conn.peers.set(3, { pid: 3, pc: null, fast: null, rel: relCh, fastOpen: false, relOpen: true, transport: 'p2p', closed: false });
+        const singleChanTr = conn.peerTransport(3);
+        const counts = conn.p2pCounts();
+
+        conn.ws = { readyState: 1, bufferedAmount: 0, send: () => {} };
+        conn.broadcastGame = (_json, _unrel, _pids, pkt, opts) => {
+          if (!pkt || pkt.t !== 's') return;
+          if (opts && opts.p2pOnly) {
+            p2pSqs.push(pkt.sq);
+            p2pMKeys.push(Object.keys(pkt.M || {}));
+          } else if (opts && opts.wsOnly) {
+            wsSqs.push(pkt.sq);
+            wsMKeys.push(Object.keys(pkt.M || {}));
+            if (pkt.M && pkt.M[3] && pkt.M[3].nc === 1) wsCorrections.push(pkt.sq);
+          }
+        };
+
+        const hostPlayer = makeActor(1, 1, false, true);
+        const p2pRem = makeActor(2, 2, true, false);
+        const wsRem = makeActor(3, 3, true, false);
+        const game = {
+          time: 0, frozen: false, over: false, infiniteAmmo: false, timeoutLeft: 0, timeoutTeam: '',
+          player: hostPlayer,
+          actors: [hostPlayer, p2pRem, wsRem],
+          mode: { phase: 'live', score: { CT: 0, T: 0 }, round: 1, bomb: null, canBuy: () => false, buyTimeLeft: () => 0, timeLeft: () => 100 },
+        };
+        const nh = new NetHost(conn);
+        nh.hasSpectators = () => true;
+        nh.attach(game);
+        const hostInitMeta = { rtt: nh.rtt, ping: hostPlayer.ping, transport: nh.transport, counts: nh.p2pCounts() };
+
+        // Run 24 ticks: inject a WS-peer correction at tick 3 (P2P-only tick!) and verify tick 4 still delivers nc:1 to WS
+        for (let tick = 1; tick <= 24; tick++) {
+          game.time = tick * (1 / 128);
+          nh.postTick();
+          if (tick === 2) {
+            wsRem._netCorrected = true;
+            wsRem._netCorrSeq = 1;
+          }
+        }
+        const wsHadOnlySelfM = wsMKeys.every((keys) => keys.every((k) => k === '3'));
+        const p2pHadOnlySelfM = p2pMKeys.every((keys) => keys.every((k) => k === '2'));
+
+        // sendFast MUST drop congested 'in' instead of writing to ordered 'rel'
+        const gConn = new NetConn('wss://lvtushouji.xyz/api/arena/ws?room=ABCDEF');
+        gConn.id = 2; gConn.role = 'guest'; gConn.hostPid = 1;
+        let relSent = 0, fastSent = 0, wsSent = 0;
+        gConn.ws = { readyState: 1, bufferedAmount: 0, send: () => { wsSent++; } };
+        gConn.peers.set(1, {
+          pid: 1, pc: null,
+          fast: { readyState: 'open', bufferedAmount: 30000, send: () => { fastSent++; } },
+          rel: { readyState: 'open', bufferedAmount: 0, send: () => { relSent++; } },
+          fastOpen: true, relOpen: true, transport: 'p2p', closed: false,
+        });
+        gConn.sendFast({ t: 'in', sq: 1, ss: 1, rt: 0, p: [0,0,0], v: [0,0,0], yw: 0, pt: 0, f: 0, da: 0, sa: 0, li: 0, c: [0,0], b: 0, e: 0 });
+        const dropStats = { fastSent, relSent, wsSent };
+
+        // NetClient transport switch resets sq/loss/rtt and roster() never clobbers local player ping/transport
+        gConn.transport = 'ws';
+        const cPlayer = makeActor(2, 2, false, true);
+        cPlayer.ping = 33; cPlayer.transport = 'ws';
+        const nc = new NetClient(gConn, {});
+        nc.g = { player: cPlayer, actors: [cPlayer], mode: {}, time: 1 };
+        nc.me = cPlayer;
+        nc.byId.set(2, cPlayer);
+        nc.latest = { A: [] };
+        nc.snaps = [{ ht: 0, A: [] }];
+        nc.lastSnapSq = 40; nc._snapLossWin = [1, 1, 1]; nc.lossPct = 33.3; nc.rtt = 180;
+        nc.roster([{ n: 2, pid: 2, name: 'Me', team: 'CT', bot: 0, ping: 999, lossPct: 88, transport: 'p2p' }]);
+        const afterRoster = { ping: cPlayer.ping, transport: cPlayer.transport };
+        gConn.transport = 'p2p';
+        nc.update(0.016);
+        const afterSwitch = { lastSnapSq: nc.lastSnapSq, winLen: nc._snapLossWin.length, lossPct: nc.lossPct, rtt: nc.rtt };
+
+        // WS adaptive input throttling & bufferbloat drop (edge clicks still pass through)
+        const tConn = new NetConn('wss://lvtushouji.xyz/api/arena/ws?room=ABCDEF');
+        tConn.id = 2; tConn.role = 'guest'; tConn.transport = 'ws';
+        let tWsSent = 0;
+        tConn.ws = { readyState: 1, bufferedAmount: 0, send: () => { tWsSent++; } };
+        const tPlayer = makeActor(2, 2, false, true);
+        tPlayer.cmd = { attack: false, attack2: false, use: false, walk: false, duck: false, jump: false, sprint: false, attackPressed: false, fwd: 0, side: 0 };
+        const tc = new NetClient(tConn, {});
+        tc.g = { player: tPlayer, actors: [tPlayer], mode: {}, time: 1 };
+        tc.rtt = 180; // high RTT WS -> throttle non-edge to every 4 ticks
+        for (let i = 0; i < 8; i++) tc.sendInput();
+        const highRttNonEdgeSent = tWsSent;
+        tWsSent = 0;
+        tConn.ws.bufferedAmount = 20000;
+        tc.sendInput(); // non-edge dropped
+        tPlayer.cmd.attackPressed = true;
+        tc.sendInput(); // edge MUST still send
+        const bufGuard = { sentWithHighBuf: tWsSent };
+
+        return {
+          singleChanTr,
+          counts,
+          hostInitMeta,
+          p2pSqs,
+          wsSqs,
+          wsCorrections,
+          wsHadOnlySelfM,
+          p2pHadOnlySelfM,
+          dropStats,
+          afterRoster,
+          afterSwitch,
+          highRttNonEdgeSent,
+          bufGuard,
+        };
+      })()`,
+      netCtx,
+    ) as {
+      singleChanTr: string;
+      counts: { total: number; direct: number; turn: number };
+      hostInitMeta: { rtt: number; ping: number; transport: string; counts: { total: number; direct: number; turn: number } };
+      p2pSqs: number[];
+      wsSqs: number[];
+      wsCorrections: number[];
+      wsHadOnlySelfM: boolean;
+      p2pHadOnlySelfM: boolean;
+      dropStats: { fastSent: number; relSent: number; wsSent: number };
+      afterRoster: { ping: number; transport: string };
+      afterSwitch: { lastSnapSq: number; winLen: number; lossPct: number; rtt: number | null };
+      highRttNonEdgeSent: number;
+      bufGuard: { sentWithHighBuf: number };
+    };
+
+    expect(res.singleChanTr).toBe('ws');
+    expect(res.counts).toEqual({ total: 2, direct: 1, turn: 0 });
+    expect(res.hostInitMeta).toEqual({ rtt: 0, ping: 0, transport: 'p2p', counts: { total: 2, direct: 1, turn: 0 } });
+    expect(res.p2pSqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(res.wsSqs).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(res.wsCorrections).toEqual([1]);
+    expect(res.wsHadOnlySelfM).toBe(true);
+    expect(res.p2pHadOnlySelfM).toBe(true);
+    expect(res.dropStats).toEqual({ fastSent: 0, relSent: 0, wsSent: 0 });
+    expect(res.afterRoster).toEqual({ ping: 33, transport: 'ws' });
+    expect(res.afterSwitch).toEqual({ lastSnapSq: 0, winLen: 0, lossPct: 0, rtt: null });
+    expect(res.highRttNonEdgeSent).toBe(2);
+    expect(res.bufGuard.sentWithHighBuf).toBe(1);
+  });
 });

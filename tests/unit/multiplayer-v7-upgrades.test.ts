@@ -786,6 +786,7 @@ describe('Multiplayer V7 Upgrades — Backend Governance, Binary 0x03, VRTC, Dis
       'lbChatSend',
       'lbReady',
       'lbAutoBalance',
+      'lbRetryP2P',
       'lbSwitchRole',
       'lbLockRoom',
       'lbCountdown',
@@ -836,5 +837,23 @@ describe('Multiplayer V7 Upgrades — Backend Governance, Binary 0x03, VRTC, Dis
     expect(hudJsRaw).toContain('updateTimeoutBanner(');
     expect(lobbyUiJsRaw).toContain('btnCloudQuickPlay');
     expect(lobbyUiJsRaw).toContain('probeRegionLatency');
+    expect(netJsRaw).toContain('p2pSnapSeq');
+    expect(netJsRaw).toContain('wsSnapSeq');
+    expect(netJsRaw).toContain('retryAllWsPeers(');
+    expect(netJsRaw).not.toContain('stun.l.google.com');
+  });
+
+  it('returns Mainland-China-first parallel STUN servers without Google STUN on /api/arena/ice', async () => {
+    const res = await SELF.fetch(`${ORIGIN}/api/arena/ice`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const json = (await res.json()) as { iceServers: Array<{ urls: string | string[] }>; turnEnabled: boolean };
+    expect(json.turnEnabled).toBe(false);
+    expect(json.iceServers.length).toBe(4);
+    expect(json.iceServers[0]?.urls).toBe('stun:stun.miwifi.com:3478');
+    expect(json.iceServers[1]?.urls).toBe('stun:stun.chat.bilibili.com:3478');
+    expect(json.iceServers[2]?.urls).toBe('stun:stun.qq.com:3478');
+    expect(json.iceServers[3]?.urls).toBe('stun:stun.cloudflare.com:3478');
+    expect(JSON.stringify(json.iceServers)).not.toContain('stun.l.google.com');
   });
 });

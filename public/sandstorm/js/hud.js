@@ -453,6 +453,11 @@ const HUD = (() => {
             return;
           }
           const actBtn = e.target && e.target.closest && e.target.closest('[data-sb-act]');
+          if (actBtn && actBtn.dataset.sbAct === 'retry-p2p') {
+            if (typeof Lobby !== 'undefined' && typeof Lobby.retryP2P === 'function') Lobby.retryP2P();
+            if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+            return;
+          }
           if (actBtn && actBtn.dataset.sbAct === 'timeout' && game) {
             if (game.net && typeof Lobby !== 'undefined' && Lobby.role !== 'host' && typeof game.net.send === 'function') {
               game.net.send({ t: 'timeout_req' });
@@ -1805,24 +1810,41 @@ const HUD = (() => {
         E.netDiagPill._ndRefs = refs;
       }
       const n = g.net;
-      const rttVal = n.rtt != null ? Math.round(n.rtt) : (g.player && g.player.ping != null ? Math.round(g.player.ping) : null);
+      const isHost = !!n.host;
+      const rttVal = isHost ? 0 : (n.rtt != null ? Math.round(n.rtt) : (g.player && g.player.ping != null ? Math.round(g.player.ping) : null));
       const jitVal = Math.round(Number(n.jitterMs) || 0);
       const lossVal = Math.max(0, Math.min(100, Number(n.lossPct) || 0));
       let trKey = 'ws';
-      if (n.transport === 'p2p' || n.transport === 'turn' || n.transport === 'ws') trKey = n.transport;
-      else if (n.host && typeof n.p2pCounts === 'function') {
-        const c = n.p2pCounts();
-        if (c && c.direct > 0) trKey = 'p2p';
-        else if (c && c.turn > 0) trKey = 'turn';
+      let trLabel = 'WS';
+      if (isHost) {
+        const counts = typeof n.p2pCounts === 'function'
+          ? n.p2pCounts()
+          : (n.conn && typeof n.conn.p2pCounts === 'function' ? n.conn.p2pCounts() : null);
+        const remCount = typeof n.remotes === 'function' ? n.remotes().length : (counts ? counts.total : 0);
+        if (remCount <= 0) {
+          trKey = 'p2p';
+          trLabel = 'HOST';
+        } else if (counts && counts.direct > 0) {
+          trKey = 'p2p';
+          trLabel = counts.direct >= remCount ? 'P2P' : `P2P ${counts.direct}/${remCount}`;
+        } else if (counts && counts.turn > 0) {
+          trKey = 'turn';
+          trLabel = 'TURN';
+        } else {
+          trKey = 'ws';
+          trLabel = 'WS';
+        }
+      } else if (n.transport === 'p2p' || n.transport === 'turn' || n.transport === 'ws') {
+        trKey = n.transport;
+        trLabel = trKey.toUpperCase();
       }
-      const trLabel = trKey.toUpperCase();
       const anySpeaking = typeof VoiceChat !== 'undefined' && !!(VoiceChat.isSpeaking || (VoiceChat.speakingPids && VoiceChat.speakingPids.size > 0));
       const rttCls = rttVal == null ? 'nd-rtt' : (rttVal < 50 ? 'nd-rtt good' : (rttVal < 110 ? 'nd-rtt mid' : 'nd-rtt bad'));
-      const sig = `${rttVal}|${jitVal}|${lossVal.toFixed(1)}|${trKey}|${anySpeaking ? 1 : 0}`;
+      const sig = `${isHost ? 1 : 0}|${rttVal}|${jitVal}|${lossVal.toFixed(1)}|${trKey}|${trLabel}|${anySpeaking ? 1 : 0}`;
       if (sig === netDiagSig) return;
       netDiagSig = sig;
       if (refs.rtt) {
-        const rtTxt = rttVal != null ? `${rttVal}ms` : '--ms';
+        const rtTxt = isHost ? '房主 0ms' : (rttVal != null ? `${rttVal}ms` : '--ms');
         if (refs.rtt.textContent !== rtTxt) refs.rtt.textContent = rtTxt;
         if (refs.rtt.className !== rttCls) refs.rtt.className = rttCls;
       }
@@ -2682,13 +2704,15 @@ const HUD = (() => {
       const pingCell = (a) => {
         if (a.isBot) return '<td class="n sb-ping-bot">BOT</td>';
         if (!isNet) return '<td class="n">本机</td>';
-        const pv = a.ping != null ? Math.round(a.ping) : (a === P && g.net.rtt != null ? Math.round(g.net.rtt) : null);
+        const isHostSelf = a === P && !!g.net.host;
+        const pv = isHostSelf ? 0 : (a.ping != null ? Math.round(a.ping) : (a === P && g.net.rtt != null ? Math.round(g.net.rtt) : null));
         const cls = pv == null ? '' : (pv < 50 ? 'ping-good' : (pv < 110 ? 'ping-mid' : 'ping-bad'));
         const lossTitle = a.lossPct > 0 ? ` title="丢包 ${Number(a.lossPct).toFixed(1)}%"` : '';
-        const trRaw = String(a.transport || (a === P && g.net.transport ? g.net.transport : 'ws')).toLowerCase();
+        const trRaw = String(isHostSelf ? (g.net.transport || 'ws') : (a.transport || (a === P && g.net.transport ? g.net.transport : 'ws'))).toLowerCase();
         const trCls = trRaw === 'p2p' ? 'p2p' : (trRaw === 'turn' ? 'turn' : 'ws');
-        const trPill = `<span class="sb-tr ${trCls}">${trCls.toUpperCase()}</span>`;
-        const pingTxt = pv != null ? `${pv}ms` : (a === P ? '你' : '--');
+        const trTxt = isHostSelf && typeof g.net.remotes === 'function' && g.net.remotes().length === 0 ? 'HOST' : trCls.toUpperCase();
+        const trPill = `<span class="sb-tr ${trCls}">${trTxt}</span>`;
+        const pingTxt = isHostSelf ? '0ms' : (pv != null ? `${pv}ms` : (a === P ? '你' : '--'));
         return `<td class="n sb-net-cell"${lossTitle}>${trPill}<span class="${cls}">${pingTxt}</span></td>`;
       };
       const voiceBadge = (a) => {
@@ -2708,7 +2732,13 @@ const HUD = (() => {
       const gravTag = (g.opts && g.opts.lowGrav) ? ' · 火星低重力 0.48g' : '';
       const diffLbl = (typeof DIFFS !== 'undefined' && DIFFS[g.opts.diff] && DIFFS[g.opts.diff].label) || g.opts.diff || '';
       const timeoutBtn = canTimeout ? ` <button type="button" class="mini sb-timeout-btn" data-sb-act="timeout">申请战术暂停</button>` : '';
-      const header = `<div class="sb-meta"><span>${esc(md.title)} · ${esc(mapName)}${gravTag} · 难度：${esc(diffLbl)}</span>${timeoutBtn}</div>`;
+      const canRetryP2p = isNet && !g.over && !g.spectatorOnly && (
+        g.net.host
+          ? (typeof g.net.remotes === 'function' && g.net.remotes().some((r) => r && !r.disconnected && (!g.net.conn || !g.net.conn.isPeerP2P(r.pid))))
+          : g.net.transport === 'ws'
+      );
+      const retryP2pBtn = canRetryP2p ? ` <button type="button" class="mini sb-timeout-btn" data-sb-act="retry-p2p">重试直连</button>` : '';
+      const header = `<div class="sb-meta"><span>${esc(md.title)} · ${esc(mapName)}${gravTag} · 难度：${esc(diffLbl)}</span>${retryP2pBtn}${timeoutBtn}</div>`;
       if (isFFA) {
         const list = g.actors.slice().sort((x, y) => (y.kills - x.kills) || (y.damageDealt - x.damageDealt) || (x.deaths - y.deaths));
         setHTML('scoreboard', header + `<h3><span>自由混战排行</span><span>目标 ${md.limit || 30} 击杀</span></h3><table><thead><tr><th scope="col">玩家</th><th scope="col" class="n">击杀</th><th scope="col" class="n">助攻</th><th scope="col" class="n">死亡</th><th scope="col" class="n">伤害</th><th scope="col" class="n">爆头</th><th scope="col" class="n">MVP</th><th scope="col" class="n"></th><th scope="col" class="n sb-col-net">链路/延迟</th></tr></thead><tbody>${list.map(row).join('')}</tbody></table>`);

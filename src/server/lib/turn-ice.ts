@@ -2,15 +2,10 @@ import type { ArenaIceServer } from '../../shared/types';
 import type { AppBindings } from '../types';
 
 export const DEFAULT_STUN_SERVERS: ArenaIceServer[] = [
-  {
-    urls: [
-      'stun:stun.cloudflare.com:3478',
-      'stun:stun.l.google.com:19302',
-      'stun:stun.miwifi.com:3478',
-      'stun:stun.chat.bilibili.com:3478',
-      'stun:stun.qq.com:3478',
-    ],
-  },
+  { urls: 'stun:stun.miwifi.com:3478' },
+  { urls: 'stun:stun.chat.bilibili.com:3478' },
+  { urls: 'stun:stun.qq.com:3478' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 const ICE_TURN_TTL_SEC = 900;
