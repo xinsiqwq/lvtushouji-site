@@ -20,14 +20,14 @@ export default defineConfig({
         test: {
           name: 'workers',
           include: ['tests/unit/**/*.test.ts'],
-          exclude: ['tests/unit/fonts.test.ts', 'tests/unit/sandstorm-core.test.ts', 'tests/unit/sandstorm-v8-feel.test.ts'],
+          exclude: ['tests/unit/fonts.test.ts', 'tests/unit/sandstorm-core.test.ts', 'tests/unit/sandstorm-v8-feel.test.ts', 'tests/unit/sandstorm-v8-rules.test.ts'],
         },
       },
       {
         test: {
           name: 'assets',
           environment: 'node',
-          include: ['tests/unit/fonts.test.ts', 'tests/unit/sandstorm-core.test.ts', 'tests/unit/sandstorm-v8-feel.test.ts'],
+          include: ['tests/unit/fonts.test.ts', 'tests/unit/sandstorm-core.test.ts', 'tests/unit/sandstorm-v8-feel.test.ts', 'tests/unit/sandstorm-v8-rules.test.ts'],
         },
       },
     ],

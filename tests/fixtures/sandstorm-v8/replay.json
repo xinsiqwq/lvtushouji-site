@@ -1,0 +1,156 @@
+[
+  {
+    "name": "normal",
+    "targets": [
+      {
+        "kind": "gun",
+        "dropId": 8,
+        "wid": "famas",
+        "mag": 0,
+        "reserve": 24,
+        "ammoKnown": true
+      },
+      {
+        "kind": "defuse",
+        "fuseSec": 5.6,
+        "requiredSec": 5,
+        "progressSec": 0
+      }
+    ],
+    "kills": [
+      {
+        "matchId": "M",
+        "round": 3,
+        "eventId": 17,
+        "killerId": 1,
+        "victimId": 2,
+        "wid": "famas",
+        "flags": [
+          "headshot",
+          "wallbang",
+          "lastRound"
+        ]
+      }
+    ],
+    "kit": {
+      "rule": "sameLoadout",
+      "enabled": true,
+      "buyLocked": true,
+      "round": 3,
+      "kitId": "rifle01",
+      "kitVersion": 1
+    },
+    "scene": {
+      "hitMaterial": "metal",
+      "wallDistanceM": 0.32,
+      "breakableId": "dust_glass_b_window",
+      "broken": true
+    },
+    "expected": 1
+  },
+  {
+    "name": "legacy",
+    "targets": [
+      {
+        "kind": "gun",
+        "dropId": 8,
+        "wid": "famas",
+        "ammoKnown": false
+      }
+    ],
+    "kills": [
+      {
+        "wid": "famas",
+        "flags": [
+          "headshot"
+        ]
+      }
+    ],
+    "expected": 0
+  },
+  {
+    "name": "duplicate",
+    "kills": [
+      {
+        "matchId": "M",
+        "round": 3,
+        "eventId": 17,
+        "killerId": 1,
+        "victimId": 2,
+        "wid": "famas",
+        "flags": [
+          "headshot",
+          "wallbang",
+          "lastRound"
+        ]
+      },
+      {
+        "matchId": "M",
+        "round": 3,
+        "eventId": 17,
+        "killerId": 1,
+        "victimId": 2,
+        "wid": "famas",
+        "flags": [
+          "headshot",
+          "wallbang",
+          "lastRound"
+        ]
+      },
+      {
+        "matchId": "M",
+        "round": 3,
+        "eventId": 18,
+        "killerId": 1,
+        "victimId": 3,
+        "wid": "famas",
+        "flags": [
+          "headshot",
+          "wallbang",
+          "lastRound"
+        ]
+      }
+    ],
+    "expected": 2
+  },
+  {
+    "name": "nextRound",
+    "kills": [
+      {
+        "matchId": "M",
+        "round": 3,
+        "eventId": 17,
+        "killerId": 1,
+        "victimId": 2,
+        "wid": "famas",
+        "flags": [
+          "headshot",
+          "wallbang",
+          "lastRound"
+        ]
+      },
+      {
+        "matchId": "M",
+        "round": 4,
+        "eventId": 17,
+        "killerId": 1,
+        "victimId": 2,
+        "wid": "famas",
+        "flags": [
+          "headshot",
+          "wallbang",
+          "lastRound"
+        ]
+      }
+    ],
+    "kit": {
+      "rule": "sameLoadout",
+      "enabled": true,
+      "buyLocked": true,
+      "round": 4,
+      "kitId": "light01",
+      "kitVersion": 1
+    },
+    "expected": 1
+  }
+]
