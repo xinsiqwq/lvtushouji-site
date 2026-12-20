@@ -102,6 +102,119 @@ const HUD = (() => {
   let scopeRangeM = null, scopeRangeT = 0, scopeViewer = null;
   let scopeLastW = 0, scopeLastH = 0, scopeLastDpr = 0;
   const scopeRayHit = {};
+  // G07 动态击杀铭牌与成就（单次击杀 1 张，同屏最多 5 张，事件去重，回放期间禁用）
+  const V8_DOGTAG_MAX = 5;
+  const v8Dogtags = [];
+  const v8DogtagNodes = [];
+  const v8SeenKills = new Set();
+  const v8SeenAchs = new Set();
+  let v8DogtagTray = null, v8AchToast = null, v8AchTimer = 0;
+  let v8DefuseWasActive = false, v8DefuseLastFuse = null, v8DefuseLastRound = -1;
+  const V8_SVG_EMBLEMS = {
+    normal: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 4h12l2 2v12l-2 2H6l-2-2V6l2-2zm6 4-4 5h3v3l5-5h-3V8z"/></svg>',
+    headshot: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4" stroke="currentColor" stroke-width="1.6"/><path fill="currentColor" d="M12 6.8c-2.6 0-4.6 1.9-4.6 4.4 0 1.4.6 2.5 1.5 3.3V16h1.6v-1.1h1v1.1h1v-1.1h1V16h1.6v-1.5c.9-.8 1.5-1.9 1.5-3.3 0-2.5-2-4.4-4.6-4.4zm-1.8 5.2a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm3.6 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2z"/></svg>',
+    wallbang: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="4" width="3" height="16" rx="0.6" fill="currentColor" opacity="0.72"/><rect x="14" y="4" width="3" height="16" rx="0.6" fill="currentColor" opacity="0.72"/><path d="M2 12h16m0 0-3-3m3 3-3 3" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>',
+    smoke: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" opacity="0.6" d="M6.5 17a3.5 3.5 0 0 1-.4-6.98A4.8 4.8 0 0 1 15.2 8a3.8 3.8 0 0 1 3.3 3.7A3.2 3.2 0 0 1 18 17H6.5z"/><circle cx="12" cy="12" r="2.6" fill="none" stroke="#fff" stroke-width="1.6"/></svg>',
+    noscope: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2.5"/><path d="M5 5l14 14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+    lastRound: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2c2 2.4 3.2 5.4 3.2 8.2V18H8.8v-7.8C8.8 7.4 10 4.4 12 2zm-3.6 17.5h7.2V22H8.4v-2.5z"/><circle cx="12" cy="11" r="1.7" fill="#181b22"/></svg>',
+  };
+  function isKillcamPlaying() {
+    try {
+      return !!(typeof KillcamMVP !== 'undefined' && KillcamMVP.isPlaying && KillcamMVP.isPlaying());
+    } catch (_) { return false; }
+  }
+  function ensureV8DogtagDom() {
+    if (v8DogtagTray && v8AchToast) return;
+    if (typeof document === 'undefined' || !document.createElement) return;
+    const host = E.hud || document.getElementById('hud') || document.body;
+    if (!host || !host.appendChild) return;
+    if (!v8DogtagTray) {
+      v8DogtagTray = document.createElement('div');
+      v8DogtagTray.id = 'v8DogtagTray';
+      v8DogtagTray.setAttribute('aria-live', 'polite');
+      v8DogtagTray.className = 'hidden';
+      for (let i = 0; i < V8_DOGTAG_MAX; i++) {
+        const card = document.createElement('div');
+        card.className = 'v8-dogtag hidden';
+        const icon = document.createElement('span');
+        icon.className = 'v8-dt-ico';
+        const body = document.createElement('span');
+        body.className = 'v8-dt-body';
+        const title = document.createElement('strong');
+        title.className = 'v8-dt-title';
+        const sub = document.createElement('span');
+        sub.className = 'v8-dt-sub';
+        body.appendChild(title);
+        body.appendChild(sub);
+        const tag = document.createElement('span');
+        tag.className = 'v8-dt-badge';
+        card.appendChild(icon);
+        card.appendChild(body);
+        card.appendChild(tag);
+        v8DogtagTray.appendChild(card);
+        v8DogtagNodes.push({ card, icon, title, sub, tag });
+      }
+      host.appendChild(v8DogtagTray);
+    }
+    if (!v8AchToast) {
+      v8AchToast = document.createElement('div');
+      v8AchToast.id = 'v8AchToast';
+      v8AchToast.className = 'hidden';
+      v8AchToast.setAttribute('role', 'status');
+      const aIco = document.createElement('span');
+      aIco.className = 'v8-ach-ico';
+      const aTxt = document.createElement('div');
+      aTxt.className = 'v8-ach-txt';
+      const aTitle = document.createElement('strong');
+      const aDesc = document.createElement('span');
+      aTxt.appendChild(aTitle);
+      aTxt.appendChild(aDesc);
+      v8AchToast.appendChild(aIco);
+      v8AchToast.appendChild(aTxt);
+      v8AchToast._refs = { aIco, aTitle, aDesc };
+      host.appendChild(v8AchToast);
+    }
+  }
+  function renderV8Dogtags() {
+    if (!v8DogtagTray) return;
+    if (!v8Dogtags.length || (typeof Settings !== 'undefined' && Settings.data && Settings.data.v8Dogtags === false) || isKillcamPlaying()) {
+      v8DogtagTray.classList.add('hidden');
+      return;
+    }
+    v8DogtagTray.classList.remove('hidden');
+    for (let i = 0; i < V8_DOGTAG_MAX; i++) {
+      const n = v8DogtagNodes[i];
+      const item = v8Dogtags[i];
+      if (!item) {
+        n.card.className = 'v8-dogtag hidden';
+        continue;
+      }
+      const cls = `v8-dogtag kind-${item.primaryKind}${item.t < 0.45 ? ' fading' : ''}`;
+      if (n.card.className !== cls) n.card.className = cls;
+      if (n.card._dtId !== item.uid) {
+        n.card._dtId = item.uid;
+        n.icon.innerHTML = V8_SVG_EMBLEMS[item.primaryKind] || V8_SVG_EMBLEMS.normal;
+        n.title.textContent = item.label;
+        n.sub.textContent = item.sub;
+        n.tag.textContent = item.badge;
+        n.tag.className = item.badge ? 'v8-dt-badge' : 'v8-dt-badge hidden';
+      }
+    }
+  }
+  function pruneBoundedSet(set, max = 96) {
+    while (set.size > max) {
+      const first = set.values().next();
+      if (first.done) break;
+      set.delete(first.value);
+    }
+  }
+  let v8DtSeq = 0;
+  function clearV8Dogtags() {
+    v8Dogtags.length = 0;
+    v8AchTimer = 0;
+    if (v8DogtagTray) v8DogtagTray.classList.add('hidden');
+    if (v8AchToast) v8AchToast.classList.add('hidden');
+  }
 
   function esc(s) {
     if (typeof escHtml === 'function') return escHtml(s);
@@ -923,7 +1036,115 @@ const HUD = (() => {
         const dropped = feed.pop();
         if (dropped && dropped.el) dropped.el.remove();
       }
+      // G07 独立本地桥接：当本人完成击杀且不在击杀回放中时同步弹出动态铭牌
+      if (isMyKill && !isKillcamPlaying() && !(typeof Settings !== 'undefined' && Settings.data && Settings.data.v8Dogtags === false)) {
+        const flags = [];
+        if (data.hs) flags.push('headshot');
+        if (data.wallbang || data.wall) flags.push('wallbang');
+        if (data.smoke) flags.push('smoke');
+        if (data.noscope) flags.push('noscope');
+        if (data.lastRound) flags.push('lastRound');
+        else if (myP && myP.weapon && myP.weapon.def && myP.weapon.def.type !== 'knife' && myP.weapon.def.type !== 'grenade' && myP.weapon.def.type !== 'zeus' && myP.weapon.mag === 0) {
+          flags.push('lastRound');
+        }
+        const rd = game && game.mode && Number.isFinite(game.mode.round) ? game.mode.round : 0;
+        const mId = (game && (game.matchId || (game.net && game.net.roomCode))) || 'local';
+        const vName = v ? (typeof v === 'string' ? v : (v.name || '')) : '';
+        const evId = data.eventId || `kf_${mId}_${rd}_${vName}_${data.weapon || ''}_${Math.floor((game ? game.time : 0) * 2)}`;
+        api.onKillConfirm({
+          matchId: mId,
+          round: rd,
+          eventId: evId,
+          killerId: myP ? (myP.pid || 'local') : 'local',
+          victimId: v && typeof v === 'object' ? (v.pid || v.name || '') : vName,
+          victimName: vName,
+          wid: data.wid || data.weapon || '',
+          flags,
+        });
+      }
     },
+
+    onKillConfirm(ev) {
+      if (!ev || ev.isReplay || isKillcamPlaying()) return false;
+      if (typeof Settings !== 'undefined' && Settings.data && Settings.data.v8Dogtags === false) return false;
+      const mId = ev.matchId || 'local';
+      const rd = ev.round != null ? ev.round : 0;
+      const sig = ev.eventId ? `${mId}:${rd}:${ev.eventId}` : `${mId}:${rd}:${ev.killerId || ''}:${ev.victimId || ev.victimName || ''}:${ev.wid || ''}:${(ev.flags || []).join(',')}`;
+      if (v8SeenKills.has(sig)) return false;
+      v8SeenKills.add(sig);
+      pruneBoundedSet(v8SeenKills, 128);
+
+      const flags = Array.isArray(ev.flags) ? ev.flags.map((f) => String(f).toLowerCase()) : [];
+      const has = (k) => flags.includes(k);
+      let primaryKind = 'normal';
+      let label = '击杀确认';
+      let badge = '';
+      if (has('headshot') || has('hs')) { primaryKind = 'headshot'; label = '爆头击杀'; badge = 'HS'; }
+      else if (has('wallbang') || has('penetration')) { primaryKind = 'wallbang'; label = '穿透击杀'; badge = 'WB'; }
+      else if (has('smoke')) { primaryKind = 'smoke'; label = '穿烟击杀'; badge = 'SMK'; }
+      else if (has('noscope')) { primaryKind = 'noscope'; label = '盲狙击杀'; badge = 'NS'; }
+      else if (has('lastround') || has('last_round') || has('last_bullet')) { primaryKind = 'lastRound'; label = '最后一发'; badge = 'LAST'; }
+      if (has('lastround') || has('last_round') || has('last_bullet')) {
+        api.onAchievement({
+          matchId: mId,
+          round: rd,
+          type: 'last_bullet',
+          title: '最后一发',
+          desc: '弹匣最后一发子弹完成击杀',
+          eventId: `ach_last_${sig}`,
+        });
+      }
+      const wepLabel = (ev.wid && typeof WEAPONS !== 'undefined' && WEAPONS[ev.wid] && WEAPONS[ev.wid].name) || ev.wid || '';
+      const vNm = ev.victimName || '';
+      const sub = [vNm, wepLabel].filter(Boolean).join(' · ') || '目标消灭';
+      ensureV8DogtagDom();
+      v8Dogtags.unshift({
+        uid: ++v8DtSeq,
+        primaryKind,
+        label,
+        sub,
+        badge: (primaryKind !== 'lastRound' && (has('lastround') || has('last_bullet'))) ? 'LAST' : badge,
+        t: 3.4,
+      });
+      while (v8Dogtags.length > V8_DOGTAG_MAX) v8Dogtags.pop();
+      renderV8Dogtags();
+      return true;
+    },
+
+    onAchievement(ev) {
+      if (!ev || ev.isReplay || isKillcamPlaying()) return false;
+      if (typeof Settings !== 'undefined' && Settings.data && Settings.data.v8Dogtags === false) return false;
+      const mId = ev.matchId || 'local';
+      const rd = ev.round != null ? ev.round : 0;
+      const rawType = String(ev.type || ev.id || 'ach').toLowerCase();
+      const normType = (rawType === 'lastround' || rawType === 'last_round' || rawType === 'last_bullet')
+        ? 'last_bullet'
+        : (rawType === 'clutchdefuse' || rawType === 'extremedefuse' || rawType === 'clutch_defuse')
+          ? 'clutch_defuse'
+          : rawType;
+      const key = ev.eventId ? `${mId}:${rd}:${ev.eventId}` : `${mId}:${rd}:${normType}`;
+      if (v8SeenAchs.has(key)) return false;
+      v8SeenAchs.add(key);
+      pruneBoundedSet(v8SeenAchs, 64);
+
+      const title = ev.title || (normType === 'last_bullet' ? '最后一发' : normType === 'clutch_defuse' ? '极限拆除' : '成就达成');
+      const desc = ev.desc || (normType === 'last_bullet' ? '弹匣最后一发子弹完成击杀' : normType === 'clutch_defuse' ? '引爆前临界时刻完成拆弹' : '');
+      ensureV8DogtagDom();
+      if (v8AchToast && v8AchToast._refs) {
+        v8AchToast._refs.aIco.innerHTML = normType === 'last_bullet' ? V8_SVG_EMBLEMS.lastRound : V8_SVG_EMBLEMS.headshot;
+        v8AchToast._refs.aTitle.textContent = title;
+        v8AchToast._refs.aDesc.textContent = desc;
+        v8AchToast.className = `show type-${normType}`;
+        v8AchTimer = 3.8;
+      }
+      if (typeof Sound !== 'undefined' && Sound.has && Sound.has('medal_chime')) {
+        Sound.play('medal_chime', { vol: 0.45, bus: 'ui' });
+      }
+      return true;
+    },
+
+    clearV8Dogtags,
+    getV8DogtagCount() { return v8Dogtags.length; },
 
     addRadarDeath(x, z, team) {
       radarDeaths.push({ x, z, team: team || '', t: 6.0, maxT: 6.0 });
@@ -1313,6 +1534,46 @@ const HUD = (() => {
         item.t -= dt;
         if (!item.fading && item.t <= 0.5) { item.fading = true; item.el.style.opacity = 0; }
         if (item.t <= 0) { item.el.remove(); feed.splice(i, 1); }
+      }
+      if (v8Dogtags.length) {
+        let dtDirty = false;
+        for (let i = v8Dogtags.length - 1; i >= 0; i--) {
+          v8Dogtags[i].t -= dt;
+          if (v8Dogtags[i].t <= 0.45) dtDirty = true;
+          if (v8Dogtags[i].t <= 0) { v8Dogtags.splice(i, 1); dtDirty = true; }
+        }
+        if (dtDirty || isKillcamPlaying()) renderV8Dogtags();
+      }
+      if (v8AchTimer > 0) {
+        v8AchTimer -= dt;
+        if (v8AchTimer <= 0 || isKillcamPlaying()) {
+          v8AchTimer = 0;
+          if (v8AchToast) v8AchToast.classList.add('hidden');
+        }
+      }
+      // G07 极限拆除本地桥接检测（仅非回放且确实于倒计时 < 1.0s 内完成拆弹）
+      if (md && md.bomb) {
+        const rdNow = Number.isFinite(md.round) ? md.round : 0;
+        if (md.bomb.defuser === P && P.defusing) {
+          v8DefuseWasActive = true;
+          v8DefuseLastFuse = md.bomb.timer;
+          v8DefuseLastRound = rdNow;
+        } else if (v8DefuseWasActive) {
+          const defusedNow = !md.bomb.planted && md.winReason === 'defuse';
+          if (defusedNow && v8DefuseLastFuse != null && v8DefuseLastFuse < 1.0 && !isKillcamPlaying()) {
+            api.onAchievement({
+              matchId: (g && (g.matchId || (g.net && g.net.roomCode))) || 'local',
+              round: v8DefuseLastRound,
+              type: 'clutch_defuse',
+              title: '极限拆除',
+              desc: `剩余 ${Math.max(0, v8DefuseLastFuse).toFixed(2)}s 完成极限拆弹`,
+            });
+          }
+          v8DefuseWasActive = false;
+          v8DefuseLastFuse = null;
+        }
+      } else {
+        v8DefuseWasActive = false;
       }
       for (let i = radioToasts.length - 1; i >= 0; i--) {
         const rt = radioToasts[i];
