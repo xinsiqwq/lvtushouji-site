@@ -288,6 +288,23 @@ class ViewModel {
     return 'rifle';
   }
 
+  _worldCamPos(actor, out) {
+    const camPos = (typeof Engine !== 'undefined' && Engine.camera && Engine.camera.position)
+      || (typeof window !== 'undefined' && window.__engine && window.__engine.camera && window.__engine.camera.position)
+      || null;
+    if (camPos && Number.isFinite(camPos.x) && Number.isFinite(camPos.y) && Number.isFinite(camPos.z)) {
+      return out.copy(camPos);
+    }
+    if (actor && typeof actor.eyePos === 'function') {
+      actor.eyePos(out);
+      if (Number.isFinite(out.x) && Number.isFinite(out.y) && Number.isFinite(out.z)) return out;
+    }
+    if (actor && actor.pos && Number.isFinite(actor.pos.x) && Number.isFinite(actor.pos.y) && Number.isFinite(actor.pos.z)) {
+      return out.set(actor.pos.x, actor.pos.y + 1.6, actor.pos.z);
+    }
+    return out.set(0, 0, 0);
+  }
+
   _spawnDroppedMag(m, cls, lh, dualSideOffset = 0) {
     if (typeof Effects === 'undefined' || !Effects.dropMag) return;
     const srcPos = new THREE.Vector3();
@@ -303,6 +320,8 @@ class ViewModel {
     } else {
       srcPos.set(0, -0.08, -0.25).applyMatrix4(m.group.matrix).applyMatrix4(this.camera.matrixWorld);
     }
+    srcPos.add(this._worldCamPos(this._lastActor, _vmT2));
+    if (!Number.isFinite(srcPos.x) || !Number.isFinite(srcPos.y) || !Number.isFinite(srcPos.z)) return;
     const q = new THREE.Quaternion();
     this.camera.getWorldQuaternion(q);
     const sx = lh ? -1 : 1;
@@ -976,7 +995,10 @@ class ViewModel {
     const lhLight = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
     if (this.rimLight) this.rimLight.position.x = lhLight ? 1.6 : -1.6;
     if (this.fillLight) this.fillLight.position.x = lhLight ? -1.45 : 1.45;
-    this.camera.quaternion.copy(camQuat);
+    const qIn = (camQuat && camQuat.quaternion) ? camQuat.quaternion : camQuat;
+    if (qIn && Number.isFinite(qIn.x) && Number.isFinite(qIn.y) && Number.isFinite(qIn.z) && Number.isFinite(qIn.w)) {
+      this.camera.quaternion.copy(qIn);
+    }
     this.camera.updateMatrixWorld(true);
     if (this.sunDir) { this.sun.position.copy(this.sunDir).multiplyScalar(10); }
     const sv = sunVis != null ? sunVis : 1;
@@ -1089,7 +1111,7 @@ class ViewModel {
       os.adsAmount = this.adsAmount;
       if (!actor.alive && this.pendingShells.length) this.clearPendingShells();
       else if (actor.alive && this.pendingShells.length && typeof Effects !== 'undefined' && Effects.shell) {
-        this._tickPendingShells(dt, actor, cam);
+        this._tickPendingShells(dt, actor, this.camera.quaternion);
       }
       // 狙击镜开镜态持续推进后坐弹簧，确保开火震动反馈至 Canvas 狙击镜
       this.kickZ.update(dt); this.kickY.update(dt);
@@ -1097,7 +1119,7 @@ class ViewModel {
       return;
     }
     if (this.pendingShells.length && typeof Effects !== 'undefined' && Effects.shell) {
-      this._tickPendingShells(dt, actor, cam);
+      this._tickPendingShells(dt, actor, this.camera.quaternion);
     }
 
     const S = Settings.data;
@@ -1164,7 +1186,7 @@ class ViewModel {
       if (this.heatEmitAcc >= 1) {
         this.heatEmitAcc -= 1;
         const mw = new THREE.Vector3();
-        this.muzzleWorld(mw);
+        this.muzzleWorld(mw).add(this._worldCamPos(actor, _vmT2));
         Effects.muzzleWisp(mw, this.barrelHeat, { scoped: ob > 0.4 || (actor.zoom || 0) > 0 });
       }
     } else {
@@ -1362,6 +1384,7 @@ class ViewModel {
             if (typeof Effects !== 'undefined' && Effects.shell) {
               const p0 = new THREE.Vector3();
               m.cylinder.getWorldPosition(p0);
+              p0.add(this._worldCamPos(actor, _vmT2));
               for (let k = 0; k < 4; k++) {
                 Effects.shell(p0, new THREE.Vector3((Math.random() - 0.5) * 0.9, -0.4 + Math.random() * 0.3, (Math.random() - 0.5) * 0.9), false, { fromBolt: true, kind: 'pistol', wid: 'revolver' });
               }
@@ -2290,9 +2313,11 @@ class ViewModel {
     if (this.cur && this.cur.dualWield) return this.dualSide === 1 ? -1 : 1;
     return (typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand) ? -1 : 1;
   }
-  _tickPendingShells(dt, actor, cam) {
+  _tickPendingShells(dt, actor, camQuat) {
     if (!this.pendingShells.length) return;
     const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+    const q = (camQuat && camQuat.quaternion) ? camQuat.quaternion : (camQuat || this.camera.quaternion);
+    const wPos = this._worldCamPos(actor, _vmT2);
     for (let i = this.pendingShells.length - 1; i >= 0; i--) {
       const p = this.pendingShells[i];
       if (!actor || !actor.alive || p.gen !== this.shellGen || p.wid !== this.curId) {
@@ -2306,23 +2331,18 @@ class ViewModel {
         const lh = !!S.leftHand;
         const sx = lh ? -1 : 1;
         const origin = new THREE.Vector3();
-        if (this.hidden && cam && cam.position) {
-          origin.copy(cam.position);
-          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
-          const right = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion);
-          const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+        if (this.hidden) {
+          origin.copy(wPos);
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+          const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+          const up = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
           origin.addScaledVector(fwd, 0.34).addScaledVector(right, 0.14 * sx).addScaledVector(up, -0.10);
         } else {
-          this.ejectWorld(origin);
+          this.ejectWorld(origin).add(wPos);
         }
-        const rightV = new THREE.Vector3(1, 0, 0);
-        const upV = new THREE.Vector3(0, 1, 0);
-        const fwdV = new THREE.Vector3(0, 0, -1);
-        if (cam && cam.quaternion) {
-          rightV.applyQuaternion(cam.quaternion);
-          upV.applyQuaternion(cam.quaternion);
-          fwdV.applyQuaternion(cam.quaternion);
-        }
+        const rightV = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+        const upV = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+        const fwdV = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
         const vel = new THREE.Vector3()
           .addScaledVector(rightV, prof.spdR * sx * (0.9 + Math.random() * 0.25))
           .addScaledVector(upV, prof.spdU * (0.85 + Math.random() * 0.30))
@@ -2353,7 +2373,7 @@ class ViewModel {
       gen: this.shellGen,
       lh,
       dualSide: this.dualSide,
-      pos: out.clone(),
+      pos: out.clone().add(this._worldCamPos(this._lastActor, _vmT2)),
       time: typeof performance !== 'undefined' ? performance.now() : Date.now(),
     };
     return out;

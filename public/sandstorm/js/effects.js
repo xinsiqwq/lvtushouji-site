@@ -761,6 +761,7 @@ const Effects = (() => {
     dropMag(pos, quat, vel, style = 'rifle') {
       const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
       if (S.v8FeelFx === false || !magGroup || !magPool.length) return null;
+      if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return null;
       const cap = S.quality === 'low' ? 8 : MAG_POOL_MAX;
       let slot = null, oldest = null, maxLife = -1;
       for (let i = 0; i < cap; i++) {
@@ -792,6 +793,7 @@ const Effects = (() => {
     },
 
     shell(pos, vel, big, opts) {
+      if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return;
       const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
       const feelOn = S.v8FeelFx !== false;
       const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -799,7 +801,7 @@ const Effects = (() => {
       const vUse = vel ? vel.clone() : new THREE.Vector3(1.2, 0.9, 0);
       if (feelOn && !(opts && opts.fromBolt) && typeof ViewModel !== 'undefined' && ViewModel.getLastEjectMeta && ViewModel.getShellProfile) {
         const meta = ViewModel.getLastEjectMeta();
-        if (meta && (nowMs - meta.time) < 48 && pos && meta.pos && pos.distanceToSquared(meta.pos) < 0.09) {
+        if (meta && (nowMs - meta.time) < 48 && pos && meta.pos && pos.distanceToSquared(meta.pos) < 0.25) {
           const prof = ViewModel.getShellProfile(meta.wid);
           if (prof.mode === 'none') return;
           if (prof.mode === 'bolt') {
@@ -1347,7 +1349,12 @@ const Effects = (() => {
           s.v.y -= 9.8 * dt;
           s.p.addScaledVector(s.v, dt);
           s.r.x += s.w.x * dt; s.r.y += s.w.y * dt; s.r.z += s.w.z * dt;
-          if (curWorld) {
+          if (!Number.isFinite(s.p.x) || !Number.isFinite(s.p.y) || !Number.isFinite(s.p.z)) {
+            const last = --shellCount;
+            if (i !== last) { shellPool[i] = shellPool[last]; shellPool[last] = s; }
+            continue;
+          }
+          if (curWorld && curWorld.grid) {
             const top = curWorld.surfaceTop(s.p.x, s.p.z, s.p.y + 0.3);
             if (s.p.y < top + 0.006) {
               s.p.y = top + 0.006;
@@ -1407,7 +1414,12 @@ const Effects = (() => {
           dm.v.y -= 9.8 * dt;
           dm.p.addScaledVector(dm.v, dt);
           dm.r.x += dm.w.x * dt; dm.r.y += dm.w.y * dt; dm.r.z += dm.w.z * dt;
-          if (curWorld) {
+          if (!Number.isFinite(dm.p.x) || !Number.isFinite(dm.p.y) || !Number.isFinite(dm.p.z)) {
+            dm.active = false;
+            dm.mesh.visible = false;
+            continue;
+          }
+          if (curWorld && curWorld.grid) {
             const halfH = dm.style === 'pistol' ? 0.018 : dm.style === 'drum' ? 0.068 : 0.032;
             const top = curWorld.surfaceTop(dm.p.x, dm.p.z, dm.p.y + 0.35);
             if (dm.p.y < top + halfH) {

@@ -1968,9 +1968,11 @@ const HUD = (() => {
       const slState = v8KitRevealState || (md && md.sameLoadout) || (g && g.sameLoadout) || null;
       const slLocked = !!(slState && slState.enabled && slState.buyLocked !== false);
       const canBuyNow = !!(md.canBuy && md.canBuy(P)) && !buyOpen;
-      show('buyhint', canBuyNow || (slLocked && P.alive && md.phase === 'freeze'));
+      const buyHintTxt = '同装对决 · 本回合禁止购买';
+      const showHint = (slLocked && P.alive && md.phase === 'freeze') || canBuyNow;
+      show('buyhint', showHint);
       if (slLocked && P.alive && md.phase === 'freeze') {
-        setHTML('buyhint', '<b>同装对决</b> · 本回合禁止购买');
+        setHTML('buyhint', `<b>${buyHintTxt}</b>`);
       } else if (canBuyNow) {
         const bk = formatKeyCode(Input.codeFor('buy') || 'KeyB');
         setHTML('buyhint', `按 <b>${esc(bk)}</b> 购买`);
