@@ -20,9 +20,13 @@ const Sound = (() => {
   // 高频并发战斗音效的最小触发间隔（秒），防止霰弹 8 弹丸/密集弹壳同帧相干叠加爆音
   const SOUND_COOLDOWN = {
     shell_clink: 0.055,
+    shell_clink_metal: 0.045,
+    shell_clink_hard: 0.045,
+    shell_clink_wood: 0.050,
+    shell_clink_sand: 0.060,
     bounce: 0.045,
     ricochet: 0.055,
-    whiz: 0.045,
+    whiz: 0.080,
     fire_crackle: 0.18,
   };
   function cooldownFor(name) {
@@ -31,7 +35,7 @@ const Sound = (() => {
     return 0;
   }
   function isLowPriority3D(name) {
-    return name === 'shell_clink' || name === 'bounce' || name === 'ricochet' || name === 'whiz'
+    return name === 'shell_clink' || name.startsWith('shell_clink_') || name === 'bounce' || name === 'ricochet' || name === 'whiz'
       || name.startsWith('imp_') || name.startsWith('step_');
   }
 
@@ -297,6 +301,35 @@ const Sound = (() => {
       mix(o, ring(0.09, [[f0, 0.55, 0.014], [f0 * 1.62, 0.32, 0.010], [f0 * 2.35, 0.16, 0.007]]), 0, 0.9);
       mix(o, click(4600 + rand(-500, 500), 3.5, 0.002, 0.018), 0, 0.55);
       return norm(o, 0.38);
+    });
+    // G01 材质化弹壳落地声：金属 / 硬质(石/混凝土/瓷砖/沥青/冰) / 木材 / 沙土
+    reg('shell_clink_metal', 3, () => {
+      const o = new Float32Array(len(0.14));
+      const f0 = 4600 + rand(-400, 500);
+      mix(o, click(f0 * 1.15, 5.2, 0.0022), 0, 0.9);
+      mix(o, ring(0.12, [[f0, 0.72, 0.024], [f0 * 1.48, 0.48, 0.017], [f0 * 1.92, 0.26, 0.012]]), 0, 1.0);
+      mix(o, ring(0.07, [[f0 * 1.08, 0.42, 0.016], [f0 * 1.72, 0.24, 0.010]]), 0.036 + rand(0, 0.018), 0.55);
+      return norm(o, 0.32);
+    });
+    reg('shell_clink_hard', 3, () => {
+      const o = new Float32Array(len(0.11));
+      const f0 = 3150 + rand(-320, 420);
+      mix(o, click(f0 * 1.1, 4.0, 0.0024), 0, 0.85);
+      mix(o, ring(0.09, [[f0, 0.62, 0.013], [f0 * 1.64, 0.34, 0.009], [f0 * 2.28, 0.16, 0.006]]), 0, 0.95);
+      return norm(o, 0.28);
+    });
+    reg('shell_clink_wood', 3, () => {
+      const o = new Float32Array(len(0.105));
+      const f0 = 1150 + rand(-180, 220);
+      mix(o, tone(0.045, 290 + rand(-40, 40), 140, 0.010), 0, 0.65, env(0.0005, 0.016));
+      mix(o, ring(0.07, [[f0, 0.50, 0.011], [f0 * 2.6, 0.24, 0.008]]), 0, 0.8);
+      return norm(o, 0.24);
+    });
+    reg('shell_clink_sand', 3, () => {
+      const o = new Float32Array(len(0.085));
+      mix(o, filt(white(len(0.05)), 'bp', 980 + rand(-180, 220), 1.4), 0, 0.95, env(0.001, 0.014));
+      mix(o, ring(0.04, [[2200 + rand(-250, 250), 0.22, 0.005]]), 0, 0.38);
+      return norm(o, 0.15);
     });
     reg('knife_deploy', 2, () => {
       const o = new Float32Array(len(0.26));

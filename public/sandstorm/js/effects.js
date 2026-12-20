@@ -253,6 +253,29 @@ const Effects = (() => {
   const shockRings = [];
   const smokes = [], fires = [];
   const tmpHit = {};
+  const _shellHit = {};
+  let _lastShellSndMs = 0;
+  function shellSurfaceGroup(matName) {
+    const k = String(matName || '').toLowerCase();
+    if (k === 'metal' || k === 'ship_deck' || k === 'ship_floor' || k === 'cyber_panel' || k === 'orbital_deck' || k === 'darkmetal' || k === 'paint') return 'metal';
+    if (k === 'wood' || k === 'crate' || k === 'door' || k === 'beam' || k === 'rubber' || k === 'cloth') return 'wood';
+    if (k === 'sand' || k === 'mars_sand' || k === 'snow' || k === 'sack') return 'sand';
+    return 'hard';
+  }
+  const SHELL_COLORS = {
+    pistol: [0.88, 0.72, 0.36],
+    rifle: [0.85, 0.66, 0.30],
+    sniper: [0.92, 0.76, 0.34],
+    shotgun: [0.76, 0.16, 0.14],
+  };
+  const SHELL_SCALES = {
+    pistol: [0.78, 0.90, 0.90],
+    rifle: [1.05, 1.0, 1.0],
+    sniper: [1.38, 1.18, 1.18],
+    shotgun: [1.22, 1.38, 1.38],
+  };
+  const _shellCol = new THREE.Color();
+  const _shellUp = new THREE.Vector3(), _shellRight = new THREE.Vector3(), _shellFwd = new THREE.Vector3();
   const WHITE_RGB = [1, 1, 1];
   const BLOOD_POOL_RGB = [0.76, 0.76, 0.76];
   const SCORCH_FIRE_RGB = [0.78, 0.70, 0.64];
@@ -330,17 +353,18 @@ const Effects = (() => {
         scene.add(m);
         tracers.push({ mesh: m, start: new THREE.Vector3(), dir: new THREE.Vector3(), len: 0, head: 0, active: false, speed: 380 });
       }
-      // 弹壳池（预分配对象，零运行时 GC）
+      // 弹壳池（预分配对象，零运行时 GC，支持 instanceColor 区分铜壳/红色霰弹壳）
       const sg = new THREE.CylinderGeometry(0.0055, 0.0055, 0.039, 8); sg.rotateZ(Math.PI / 2);
-      shellMesh = new THREE.InstancedMesh(sg, new THREE.MeshStandardMaterial({ color: 0xd8aa52, roughness: 0.28, metalness: 1 }), SHELL_MAX);
+      shellMesh = new THREE.InstancedMesh(sg, new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.28, metalness: 0.85 }), SHELL_MAX);
       shellMesh.count = 0; shellMesh.frustumCulled = false; shellMesh.castShadow = false;
+      shellMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(SHELL_MAX * 3).fill(1), 3);
       scene.add(shellMesh);
       shellPool.length = 0;
       for (let i = 0; i < SHELL_MAX; i++) {
         shellPool.push({
           p: new THREE.Vector3(), v: new THREE.Vector3(),
           r: new THREE.Euler(), w: new THREE.Vector3(),
-          life: 0, bounces: 0, rest: false, big: false,
+          life: 0, bounces: 0, rest: false, big: false, kind: 'rifle',
         });
       }
       shellCount = 0; prevShellCount = 0;
@@ -682,21 +706,63 @@ const Effects = (() => {
       t.mesh.visible = true;
     },
 
-    shell(pos, vel, big) {
+    shellSurfaceGroup,
+
+    shell(pos, vel, big, opts) {
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const feelOn = S.v8FeelFx !== false;
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      let kind = (opts && opts.kind) || (big ? 'sniper' : 'rifle');
+      const vUse = vel ? vel.clone() : new THREE.Vector3(1.2, 0.9, 0);
+      if (feelOn && !(opts && opts.fromBolt) && typeof ViewModel !== 'undefined' && ViewModel.getLastEjectMeta && ViewModel.getShellProfile) {
+        const meta = ViewModel.getLastEjectMeta();
+        if (meta && (nowMs - meta.time) < 48 && pos && meta.pos && pos.distanceToSquared(meta.pos) < 0.09) {
+          const prof = ViewModel.getShellProfile(meta.wid);
+          if (prof.mode === 'none') return;
+          if (prof.mode === 'bolt') {
+            ViewModel.queueBoltShell(meta.wid, meta.gen, prof.delay, prof.kind);
+            return;
+          }
+          kind = prof.kind || kind;
+          const cam = (typeof ViewModel !== 'undefined' && ViewModel._activeInstance && ViewModel._activeInstance.camera) || null;
+          const vCam = (typeof window !== 'undefined' && window.__engine && window.__engine.camera) || cam;
+          if (vCam && vCam.quaternion) {
+            _shellRight.set(1, 0, 0).applyQuaternion(vCam.quaternion);
+            _shellUp.set(0, 1, 0).applyQuaternion(vCam.quaternion);
+            _shellFwd.set(0, 0, -1).applyQuaternion(vCam.quaternion);
+            const sx = prof.mode === 'dual'
+              ? (meta.dualSide === 1 ? -1 : 1)
+              : (meta.lh ? -1 : 1);
+            if (prof.mode === 'bottom') {
+              vUse.set(0, 0, 0)
+                .addScaledVector(_shellRight, rand(-0.22, 0.22) + prof.spdR * sx)
+                .addScaledVector(_shellUp, prof.spdU * rand(0.9, 1.15))
+                .addScaledVector(_shellFwd, prof.spdB * rand(0.8, 1.2));
+            } else {
+              vUse.set(0, 0, 0)
+                .addScaledVector(_shellRight, prof.spdR * sx * rand(0.88, 1.18))
+                .addScaledVector(_shellUp, prof.spdU * rand(0.85, 1.2))
+                .addScaledVector(_shellFwd, prof.spdB * rand(0.75, 1.25));
+            }
+          }
+        }
+      }
+      const cap = S.quality === 'low' ? Math.min(48, SHELL_MAX) : SHELL_MAX;
       let s;
-      if (shellCount < SHELL_MAX) {
+      if (shellCount < cap) {
         s = shellPool[shellCount++];
       } else {
         let oldest = 0, maxLife = -1;
-        for (let i = 0; i < SHELL_MAX; i++) {
+        const limit = Math.min(shellCount, cap);
+        for (let i = 0; i < limit; i++) {
           if (shellPool[i].life > maxLife) { maxLife = shellPool[i].life; oldest = i; }
         }
         s = shellPool[oldest];
       }
-      s.p.copy(pos); s.v.copy(vel);
+      s.p.copy(pos); s.v.copy(vUse);
       s.r.set(rand(0, 6), rand(0, 6), rand(0, 6));
       s.w.set(rand(-25, 25), rand(-25, 25), rand(-25, 25));
-      s.life = 0; s.bounces = 0; s.rest = false; s.big = !!big;
+      s.life = 0; s.bounces = 0; s.rest = false; s.big = !!big; s.kind = kind;
     },
 
     muzzle(pos, scale = 1) {
@@ -1172,8 +1238,22 @@ const Effects = (() => {
               if (Math.abs(s.v.y) < 0.6 || s.bounces > 3) { s.rest = true; s.r.x = 0; s.r.z = 0; }
               else {
                 s.v.y = -s.v.y * 0.32; s.v.x *= 0.55; s.v.z *= 0.55; s.w.multiplyScalar(0.5); s.bounces++;
-                if (s.bounces <= 2 && Math.random() < 0.7 && cam && cam.position && s.p.distanceToSquared(cam.position) < 81) {
-                  Sound.play('shell_clink', { pos: s.p, vol: 0.14, rate: s.big ? 0.92 : 1.18, ref: 1.4, rev: 0.05 });
+                if (s.bounces <= 2 && cam && cam.position) {
+                  const d2 = s.p.distanceToSquared(cam.position);
+                  if (d2 < 81) {
+                    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                    const throttleMs = d2 < 9 ? 45 : 95;
+                    if (nowMs - _lastShellSndMs >= throttleMs) {
+                      _lastShellSndMs = nowMs;
+                      const hit = curWorld.raycast ? curWorld.raycast(s.p.x, s.p.y + 0.14, s.p.z, 0, -1, 0, 0.42, _shellHit, true) : null;
+                      const surf = shellSurfaceGroup(hit && hit.box ? hit.box.mat : '');
+                      const sndName = (typeof Sound !== 'undefined' && Sound.has && Sound.has('shell_clink_' + surf))
+                        ? ('shell_clink_' + surf)
+                        : 'shell_clink';
+                      const atten = clamp(1 - Math.sqrt(d2) / 9.5, 0.2, 1);
+                      Sound.play(sndName, { pos: s.p, vol: 0.16 * atten, rate: s.kind === 'shotgun' ? 0.85 : s.kind === 'sniper' ? 0.92 : s.kind === 'pistol' ? 1.18 : 1.04, ref: 1.4, rev: surf === 'metal' ? 0.08 : 0.04 });
+                    }
+                  }
                 }
               }
             }
@@ -1181,13 +1261,17 @@ const Effects = (() => {
           }
         }
         q.setFromEuler(s.r);
-        m4.compose(s.p, q, _shellS.set(s.big ? 1.25 : 1, 1, 1));
+        const sc = SHELL_SCALES[s.kind] || SHELL_SCALES.rifle;
+        m4.compose(s.p, q, _shellS.set(sc[0], sc[1], sc[2]));
         shellMesh.setMatrixAt(i, m4);
+        const rgb = SHELL_COLORS[s.kind] || SHELL_COLORS.rifle;
+        shellMesh.setColorAt(i, _shellCol.setRGB(rgb[0], rgb[1], rgb[2]));
         i++;
       }
       if (shellCount > 0 || prevShellCount > 0) {
         shellMesh.count = shellCount;
         shellMesh.instanceMatrix.needsUpdate = true;
+        if (shellMesh.instanceColor) shellMesh.instanceColor.needsUpdate = true;
       }
       prevShellCount = shellCount;
       // 枪口焰（平滑衰减避免硬闪消失）

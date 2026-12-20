@@ -73,6 +73,9 @@ class ViewModel {
     this.sprint = 0; this.slide = 0; this.slideDir = 1; this.hidden = false;
     this.flashT = 1; this.flashRoll = 0; this.zeusFlash = 0;
     this.slideBack = 0;
+    this.shellGen = 0;
+    this.pendingShells = [];
+    this.lastEjectMeta = null;
     this._lastActor = null;
     this._seenEv = new WeakSet();
     this._opticSway = {
@@ -95,6 +98,51 @@ class ViewModel {
   static getOpticSway() {
     const inst = ViewModel._activeInstance;
     return inst ? inst._opticSway : _vmZeroSway;
+  }
+
+  static getShellProfile(wid) {
+    switch (wid) {
+      case 'p90': return { mode: 'bottom', spdR: 0.22, spdU: -1.45, spdB: -0.35, kind: 'pistol' };
+      case 'revolver': return { mode: 'none', kind: 'pistol' };
+      case 'awp': return { mode: 'bolt', delay: 0.24, spdR: 1.55, spdU: 1.05, spdB: -0.55, kind: 'sniper' };
+      case 'ssg08': return { mode: 'bolt', delay: 0.20, spdR: 1.45, spdU: 1.0, spdB: -0.50, kind: 'sniper' };
+      case 'nova': return { mode: 'bolt', delay: 0.19, spdR: 1.60, spdU: 0.95, spdB: -0.45, kind: 'shotgun' };
+      case 'xm1014':
+      case 'aa12': return { mode: 'instant', spdR: 1.75, spdU: 1.05, spdB: -0.45, kind: 'shotgun' };
+      case 'scar20':
+      case 'barrett': return { mode: 'instant', spdR: 1.65, spdU: 1.02, spdB: -0.48, kind: 'sniper' };
+      case 'elite': return { mode: 'dual', spdR: 1.35, spdU: 0.95, spdB: -0.25, kind: 'pistol' };
+      case 'deagle':
+      case 'usp':
+      case 'glock':
+      case 'p250': return { mode: 'instant', spdR: 1.30, spdU: 0.92, spdB: -0.22, kind: 'pistol' };
+      case 'mp9':
+      case 'vector': return { mode: 'instant', spdR: 1.42, spdU: 0.96, spdB: -0.30, kind: 'pistol' };
+      case 'm249':
+      case 'negev': return { mode: 'instant', spdR: 1.72, spdU: 0.88, spdB: -0.38, kind: 'rifle' };
+      case 'zeus': return { mode: 'none', kind: 'pistol' };
+      default: return { mode: 'instant', spdR: 1.55, spdU: 0.98, spdB: -0.36, kind: 'rifle' };
+    }
+  }
+
+  static getLastEjectMeta() {
+    const inst = ViewModel._activeInstance;
+    return inst ? inst.lastEjectMeta : null;
+  }
+
+  static queueBoltShell(wid, gen, delay, kind) {
+    const inst = ViewModel._activeInstance;
+    if (!inst) return false;
+    if (gen !== inst.shellGen || wid !== inst.curId) return false;
+    if (inst.pendingShells.length >= 6) inst.pendingShells.shift();
+    inst.pendingShells.push({ wid, gen, t: Math.max(0.05, delay || 0.2), kind: kind || 'sniper' });
+    return true;
+  }
+
+  clearPendingShells() {
+    this.shellGen++;
+    this.pendingShells.length = 0;
+    this.lastEjectMeta = null;
   }
 
   setTeam(team) {
@@ -470,6 +518,7 @@ class ViewModel {
     this.root.add(this.cur.group);
     this.resetParts(this.cur);
     this.cur.group.visible = true;
+    this.clearPendingShells();
   }
   invalidateWeapon(id) {
     const prefix = id ? id + ':' : '';
@@ -527,6 +576,7 @@ class ViewModel {
         }
         this.drawDur = Math.max(0.35, ((WEAPONS[ev.id] && WEAPONS[ev.id].draw) || 1) * 0.6);
         this.reload = null; this.inspect = -1; this.knife = null; this.nade = null; this.plant = -1;
+        this.clearPendingShells();
         this.katanaInspect = -1; this.tomahawkInspect = -1;
         this.bolt = -1; this.pump = -1; this.shellTilt = 0; this.shellReloadBlend = 0;
         this.slideBack = 0; this.slideBackR = 0; this.slideBackL = 0; this.boltKick = 0;
@@ -805,10 +855,17 @@ class ViewModel {
       this.mflight.intensity = 0;
       this.adsAmount = actor.alive && actor.scoped ? 1 : 0;
       os.adsAmount = this.adsAmount;
+      if (!actor.alive && this.pendingShells.length) this.clearPendingShells();
+      else if (actor.alive && this.pendingShells.length && typeof Effects !== 'undefined' && Effects.shell) {
+        this._tickPendingShells(dt, actor, cam);
+      }
       // 狙击镜开镜态持续推进后坐弹簧，确保开火震动反馈至 Canvas 狙击镜
       this.kickZ.update(dt); this.kickY.update(dt);
       this.kickRX.update(dt); this.kickRY.update(dt); this.kickRZ.update(dt);
       return;
+    }
+    if (this.pendingShells.length && typeof Effects !== 'undefined' && Effects.shell) {
+      this._tickPendingShells(dt, actor, cam);
     }
 
     const S = Settings.data;
@@ -1804,21 +1861,73 @@ class ViewModel {
     if (this.cur && this.cur.dualWield) return this.dualSide === 1 ? -1 : 1;
     return (typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand) ? -1 : 1;
   }
+  _tickPendingShells(dt, actor, cam) {
+    if (!this.pendingShells.length) return;
+    const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+    for (let i = this.pendingShells.length - 1; i >= 0; i--) {
+      const p = this.pendingShells[i];
+      if (!actor || !actor.alive || p.gen !== this.shellGen || p.wid !== this.curId) {
+        this.pendingShells.splice(i, 1);
+        continue;
+      }
+      p.t -= dt;
+      if (p.t <= 0) {
+        this.pendingShells.splice(i, 1);
+        const prof = ViewModel.getShellProfile(p.wid);
+        const lh = !!S.leftHand;
+        const sx = lh ? -1 : 1;
+        const origin = new THREE.Vector3();
+        if (this.hidden && cam && cam.position) {
+          origin.copy(cam.position);
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
+          const right = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion);
+          const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+          origin.addScaledVector(fwd, 0.34).addScaledVector(right, 0.14 * sx).addScaledVector(up, -0.10);
+        } else {
+          this.ejectWorld(origin);
+        }
+        const rightV = new THREE.Vector3(1, 0, 0);
+        const upV = new THREE.Vector3(0, 1, 0);
+        const fwdV = new THREE.Vector3(0, 0, -1);
+        if (cam && cam.quaternion) {
+          rightV.applyQuaternion(cam.quaternion);
+          upV.applyQuaternion(cam.quaternion);
+          fwdV.applyQuaternion(cam.quaternion);
+        }
+        const vel = new THREE.Vector3()
+          .addScaledVector(rightV, prof.spdR * sx * (0.9 + Math.random() * 0.25))
+          .addScaledVector(upV, prof.spdU * (0.85 + Math.random() * 0.30))
+          .addScaledVector(fwdV, prof.spdB * (0.8 + Math.random() * 0.40));
+        Effects.shell(origin, vel, p.kind !== 'pistol', { fromBolt: true, kind: p.kind, wid: p.wid });
+      }
+    }
+  }
   ejectWorld(out) {
     if (!this.cur || !this.cur.eject) return out.set(0, 0, 0);
     const m = this.cur;
+    const lh = (typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand) ? true : false;
     if (m.dualWield && m.ejectL && m.ejectR) {
       const ep = this.dualSide === 1
         ? _vmA.copy(m.ejectL.position).add(m.leftGun.position)
         : _vmA.copy(m.ejectR.position).add(m.rightGun.position);
       ep.applyMatrix4(m.group.matrix);
-      return out.copy(ep).applyMatrix4(this.camera.matrixWorld);
+      out.copy(ep).applyMatrix4(this.camera.matrixWorld);
+    } else {
+      const sx = this.ejectSign();
+      const ep = _vmA.copy(m.eject.position);
+      ep.x *= sx;
+      ep.applyMatrix4(m.group.matrix);
+      out.copy(ep).applyMatrix4(this.camera.matrixWorld);
     }
-    const sx = this.ejectSign();
-    const ep = _vmA.copy(m.eject.position);
-    ep.x *= sx;
-    ep.applyMatrix4(m.group.matrix);
-    return out.copy(ep).applyMatrix4(this.camera.matrixWorld);
+    this.lastEjectMeta = {
+      wid: this.curId,
+      gen: this.shellGen,
+      lh,
+      dualSide: this.dualSide,
+      pos: out.clone(),
+      time: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    };
+    return out;
   }
   muzzleWorld(out) {
     if (!this.cur) return out.set(0, 0, 0);
