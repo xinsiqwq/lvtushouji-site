@@ -65,6 +65,9 @@ class Game {
     this.time = 0; this.tickCount = 0;
     this.actors = []; this.timers = []; this.grenades = []; this.fires = []; this.decoys = []; this.decoyBlips = [];
     this.pings = []; this.drops = []; this.ragdolls = [];
+    this._dropSeq = 0; this._dropVer = 0; this._dropRound = 0;
+    this._dropFullVer = -1; this._dropFullSeq = 0; this._dropFullHasSeq = false;
+    this._dropEventVer = -1; this._removedDrops = new Map();
     this.frozen = false; this.noFire = false; this.infiniteAmmo = false;
     this.isTestFire = !!this.opts.testFire;
     this._testFireMeta = this.opts.testFire ? Object.assign({}, this.opts.testFire) : null;
@@ -412,8 +415,17 @@ class Game {
   // 中途加入 / 断线重连世界状态快照（掉落物、烟雾、火焰、标点、回合与包点）
   worldSnapshot() {
     const drops = [];
+    const dropIds = [];
+    let maxDropId = Number.isSafeInteger(this._dropSeq) && this._dropSeq >= 0 ? this._dropSeq : 0;
     for (const d of this.drops) {
-      if (d.c4 || d.inst) drops.push(this.encodeDrop(d));
+      if (d.c4 || d.inst) {
+        const enc = this.encodeDrop(d);
+        drops.push(enc);
+        if (Number.isSafeInteger(enc.n) && enc.n >= 0) {
+          dropIds.push(enc.n);
+          if (enc.n > maxDropId) maxDropId = enc.n;
+        }
+      }
     }
     const rawSmokes = (typeof Effects !== 'undefined' && ((typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes)) || [];
     const smokes = [];
@@ -432,28 +444,239 @@ class Game {
       pings.push({ p: _nv(p.pos), tm: p.team === 'T' ? 1 : 0, l: p.label || '', dg: p.danger ? 1 : 0, by: p.by || '', t: _r2(p.t || 0), ttl: _r2(p.ttl || 5.5) });
     }
     const md = this.mode;
+    const round = (md && Number.isSafeInteger(md.round) && md.round >= 0) ? md.round : 0;
+    const dropVer = Number.isSafeInteger(this._dropVer) && this._dropVer >= 0 ? this._dropVer : 0;
     return {
       drops,
+      dropIds,
+      fullDrops: true,
+      dropVer,
+      dropSeq: maxDropId,
       smokes,
       fires,
       pings,
       broken: (this.world && typeof this.world.getBrokenBreakableIds === 'function') ? this.world.getBrokenBreakableIds() : [],
       matchId: this.matchId, combatSeq: this.combatSeq,
-      round: (md && md.round) || 0,
+      round,
       site: (md && md.bomb && md.bomb.site) || '',
     };
   }
+  _ensureDropSyncState() {
+    if (!Number.isSafeInteger(this._dropRound) || this._dropRound < 0) {
+      this._dropRound = (this.mode && Number.isSafeInteger(this.mode.round) && this.mode.round >= 0) ? this.mode.round : 0;
+    }
+    if (!Number.isSafeInteger(this._dropFullVer)) this._dropFullVer = -1;
+    if (!Number.isSafeInteger(this._dropFullSeq) || this._dropFullSeq < 0) this._dropFullSeq = 0;
+    if (typeof this._dropFullHasSeq !== 'boolean') this._dropFullHasSeq = false;
+    if (!Number.isSafeInteger(this._dropEventVer)) this._dropEventVer = -1;
+    if (!(this._removedDrops instanceof Map)) this._removedDrops = new Map();
+  }
+  _clearDropContextTarget(dropId) {
+    if (!this.contextTarget || this.contextTarget.kind !== 'gun') return;
+    if (dropId != null && this.contextTarget.dropId !== dropId) return;
+    this.contextTarget = null;
+    if (typeof HUD !== 'undefined') {
+      if (typeof HUD.setContextTarget === 'function') HUD.setContextTarget(null);
+      else if (typeof HUD.setPrompt === 'function') HUD.setPrompt('');
+    }
+  }
+  _recordRemovedDrop(nid, round, dropVer) {
+    if (!Number.isSafeInteger(nid)) return;
+    this._ensureDropSyncState();
+    const prev = this._removedDrops.get(nid);
+    const r = Number.isSafeInteger(round) && round >= 0 ? round : this._dropRound;
+    const v = Number.isSafeInteger(dropVer) && dropVer >= 0 ? dropVer : (dropVer === Infinity ? Infinity : null);
+    if (
+      !prev ||
+      r > prev.round ||
+      (r === prev.round && (v === Infinity || (v != null && (prev.dropVer == null || v > prev.dropVer))))
+    ) {
+      this._removedDrops.set(nid, { round: r, dropVer: v });
+    }
+    if (this._removedDrops.size > 512) {
+      const oldestKey = this._removedDrops.keys().next().value;
+      if (oldestKey !== undefined) this._removedDrops.delete(oldestKey);
+    }
+  }
+  _removeLocalDropEntry(d, idx, removedRound, removedVer) {
+    if (!d) return false;
+    if (d.mesh) {
+      if (this.scene && typeof this.scene.remove === 'function') this.scene.remove(d.mesh);
+      disposeObj(d.mesh);
+    }
+    const dropIdx = (idx != null && this.drops[idx] === d) ? idx : this.drops.indexOf(d);
+    if (dropIdx >= 0) this.drops.splice(dropIdx, 1);
+    if (d.nid != null) {
+      if (this.net?.drops?.has?.(d.nid)) this.net.drops.delete(d.nid);
+      this._recordRemovedDrop(d.nid, removedRound, removedVer);
+      this._clearDropContextTarget(d.nid);
+    }
+    if (d.c4 && this.mode?.bomb && this.mode.bomb.drop === d) {
+      this.mode.bomb.drop = null;
+    }
+    return true;
+  }
+  _purgeLocalDropsForRound(prevRound, maxDropVer = null) {
+    this._ensureDropSyncState();
+    const recordRound = Number.isSafeInteger(prevRound) && prevRound >= 0 ? prevRound : this._dropRound;
+    for (let i = this.drops.length - 1; i >= 0; i--) {
+      const d = this.drops[i];
+      if (!d) { this.drops.splice(i, 1); continue; }
+      if (maxDropVer != null && Number.isSafeInteger(d.dropVer) && d.dropVer > maxDropVer) continue;
+      this._removeLocalDropEntry(d, i, Number.isSafeInteger(d.round) ? d.round : recordRound, Infinity);
+    }
+    if (this.net?.drops) {
+      for (const [nid, d] of Array.from(this.net.drops.entries())) {
+        if (maxDropVer != null && d && Number.isSafeInteger(d.dropVer) && d.dropVer > maxDropVer) continue;
+        if (d && d.mesh) {
+          if (this.scene && typeof this.scene.remove === 'function') this.scene.remove(d.mesh);
+          disposeObj(d.mesh);
+        }
+        this.net.drops.delete(nid);
+        this._recordRemovedDrop(nid, (d && Number.isSafeInteger(d.round)) ? d.round : recordRound, Infinity);
+      }
+    }
+    if (maxDropVer == null) this._clearDropContextTarget(null);
+  }
+  beginDropRound(round) {
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0) return false;
+    this._ensureDropSyncState();
+    const curDropRound = this._dropRound;
+    const modeRound = (this.mode && Number.isSafeInteger(this.mode.round) && this.mode.round >= 0) ? this.mode.round : 0;
+    const minValidRound = Math.max(curDropRound, modeRound);
+    if (round < minValidRound) return false;
+    if (round > curDropRound) {
+      this._purgeLocalDropsForRound(curDropRound);
+      this._dropRound = round;
+      this._dropFullVer = -1;
+      this._dropFullHasSeq = false;
+      this._dropFullSeq = 0;
+      this._dropEventVer = -1;
+    }
+    if (this.mode && round > modeRound) this.mode.round = round;
+    return true;
+  }
+  handleUndrop(ev) {
+    if (!ev || typeof ev !== 'object' || !Number.isSafeInteger(ev.n)) return false;
+    this._ensureDropSyncState();
+    const evRound = Number.isSafeInteger(ev.round) && ev.round >= 0 ? ev.round : null;
+    if (evRound != null) {
+      if (!this.beginDropRound(evRound)) return false;
+    }
+    const evVer = Number.isSafeInteger(ev.dropVer) && ev.dropVer >= 0 ? ev.dropVer : null;
+    if (evVer != null && evVer > this._dropEventVer) this._dropEventVer = evVer;
+    const effectiveRound = evRound != null ? evRound : this._dropRound;
+    this._recordRemovedDrop(ev.n, effectiveRound, evVer);
+    const byMap = this.net?.drops?.get?.(ev.n) || null;
+    const idx = this.drops.findIndex((x) => x && x.nid === ev.n);
+    const d = (idx >= 0 ? this.drops[idx] : null) || byMap;
+    if (d) {
+      this._removeLocalDropEntry(d, idx >= 0 ? idx : null, effectiveRound, evVer);
+      return true;
+    }
+    if (this.net?.drops?.has?.(ev.n)) this.net.drops.delete(ev.n);
+    this._clearDropContextTarget(ev.n);
+    return false;
+  }
   applyWorldSnapshot(snap) {
-    if (!snap || typeof snap !== 'object') return;
-    if (snap.round != null && (snap.round < (this.mode?.round || 0) || this.world?.beginBreakableRound?.(snap.round) === false)) return;
+    if (!snap || typeof snap !== 'object') return false;
+    this._ensureDropSyncState();
+    const rawRound = snap.round !== undefined ? snap.round : (snap.roundSeq !== undefined ? snap.roundSeq : snap.roundId);
+    const hasRound = rawRound != null;
+    if (hasRound && (!Number.isSafeInteger(rawRound) || rawRound < 0)) return false;
+    if (hasRound && (rawRound < (this.mode?.round || 0) || rawRound < this._dropRound || this.world?.beginBreakableRound?.(rawRound) === false)) return false;
+    if (snap.matchId && this.matchId && snap.matchId !== this.matchId) return false;
     if (snap.matchId && Number.isSafeInteger(snap.combatSeq)) {
-      if (this.matchId && snap.matchId !== this.matchId) return;
       this.matchId = snap.matchId;
       this.combatFloor = Math.max(this.combatFloor || 0, snap.combatSeq);
       if (this.combatSeen) for (const id of this.combatSeen) if (id <= this.combatFloor) this.combatSeen.delete(id);
     }
-    if (Array.isArray(snap.drops)) {
-      for (const d of snap.drops) this.restoreDrop(d, true);
+
+    const rawVer = snap.dropVer !== undefined ? snap.dropVer : snap.worldVer;
+    const hasValidVer = Number.isSafeInteger(rawVer) && rawVer >= 0;
+    const hasValidDropIds = Array.isArray(snap.dropIds) && snap.dropIds.every((id) => Number.isSafeInteger(id) && id >= 0);
+    const hasDropsArray = Array.isArray(snap.drops);
+    const isDelta = snap.delta === true || snap.incremental === true || snap.fullDrops === false;
+    const isFullDropSnap = snap.fullDrops === true && !isDelta && hasValidVer && (hasValidDropIds || (snap.dropIds === undefined && hasDropsArray));
+
+    // Reject stale out-of-order full snapshots within the same round before mutating state
+    const isAdvancingRound = hasRound && rawRound > this._dropRound;
+    if (isFullDropSnap && !isAdvancingRound && rawVer < this._dropFullVer) return false;
+
+    if (hasRound) {
+      if (!this.beginDropRound(rawRound)) return false;
+    }
+    const snapRound = hasRound ? rawRound : this._dropRound;
+
+    if (isFullDropSnap) {
+      const hasDropSeq = Number.isSafeInteger(snap.dropSeq) && snap.dropSeq >= 0;
+      const authIds = new Set();
+      let maxAuthId = 0;
+      if (hasValidDropIds) {
+        for (const id of snap.dropIds) {
+          authIds.add(id);
+          if (id > maxAuthId) maxAuthId = id;
+        }
+      } else if (hasDropsArray) {
+        for (const d of snap.drops) {
+          if (d && Number.isSafeInteger(d.n) && d.n >= 0) {
+            authIds.add(d.n);
+            if (d.n > maxAuthId) maxAuthId = d.n;
+          }
+        }
+      }
+      const effectiveSeq = hasDropSeq ? Math.max(snap.dropSeq, maxAuthId) : null;
+      const isDuplicateVer = rawVer === this._dropFullVer;
+
+      if (!isDuplicateVer) {
+        for (let i = this.drops.length - 1; i >= 0; i--) {
+          const d = this.drops[i];
+          if (!d) { this.drops.splice(i, 1); continue; }
+          const hasNid = Number.isSafeInteger(d.nid);
+          if (hasNid && authIds.has(d.nid)) continue;
+          const newerBySeq = effectiveSeq != null && hasNid && d.nid > effectiveSeq;
+          const newerByVer = Number.isSafeInteger(d.dropVer) && d.dropVer > rawVer;
+          const uncertainNewer = effectiveSeq == null && !Number.isSafeInteger(d.dropVer) && rawVer < this._dropEventVer;
+          if (newerBySeq || newerByVer || uncertainNewer) continue;
+          this._removeLocalDropEntry(d, i, snapRound, rawVer);
+        }
+        if (this.net?.drops) {
+          for (const [nid, d] of Array.from(this.net.drops.entries())) {
+            if (authIds.has(nid)) continue;
+            const newerBySeq = effectiveSeq != null && nid > effectiveSeq;
+            const newerByVer = d && Number.isSafeInteger(d.dropVer) && d.dropVer > rawVer;
+            const uncertainNewer = effectiveSeq == null && !(d && Number.isSafeInteger(d.dropVer)) && rawVer < this._dropEventVer;
+            if (newerBySeq || newerByVer || uncertainNewer) continue;
+            if (d && d.mesh) {
+              if (this.scene && typeof this.scene.remove === 'function') this.scene.remove(d.mesh);
+              disposeObj(d.mesh);
+            }
+            this.net.drops.delete(nid);
+            this._recordRemovedDrop(nid, snapRound, rawVer);
+            this._clearDropContextTarget(nid);
+          }
+        }
+        this._dropFullVer = rawVer;
+        if (effectiveSeq != null) {
+          this._dropFullSeq = Math.max(this._dropFullSeq, effectiveSeq);
+          this._dropFullHasSeq = true;
+        } else if (maxAuthId > this._dropFullSeq) {
+          this._dropFullSeq = maxAuthId;
+        }
+        if (rawVer > this._dropEventVer) this._dropEventVer = rawVer;
+      }
+
+      if (hasDropsArray) {
+        const meta = { round: snapRound, dropVer: rawVer };
+        for (const d of snap.drops) {
+          if (hasValidDropIds && d && Number.isSafeInteger(d.n) && !authIds.has(d.n)) continue;
+          this.restoreDrop(d, true, meta);
+        }
+      }
+    } else if (hasDropsArray) {
+      const meta = { round: snapRound, ...(hasValidVer ? { dropVer: rawVer } : {}) };
+      for (const d of snap.drops) this.restoreDrop(d, true, meta);
     }
     if (Array.isArray(snap.smokes) && typeof Effects !== 'undefined' && Effects.smoke) {
       const curSmokes = (typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes || [];
@@ -489,12 +712,13 @@ class Game {
       }
     }
     if (this.mode) {
-      if (snap.round != null && Number.isFinite(Number(snap.round))) this.mode.round = Number(snap.round);
+      if (hasRound) this.mode.round = rawRound;
       if (snap.site && this.mode.bomb) this.mode.bomb.site = snap.site;
     }
     if (Array.isArray(snap.broken)) {
-      this.world?.mergeBrokenBreakables?.(snap.broken, snap.round);
+      this.world?.mergeBrokenBreakables?.(snap.broken, hasRound ? rawRound : snap.round);
     }
+    return true;
   }
 
   resetModel(a, force) {
@@ -1338,21 +1562,76 @@ class Game {
   // ---------------- 掉落物 ----------------
   // 掉落事件与重连快照共用格式。保留空弹匣、额外备弹和连发开关。
   encodeDrop(d) {
-    return {
+    const round = Number.isSafeInteger(d.round) && d.round >= 0 ? d.round : (this.mode?.round || 0);
+    const out = {
       n: d.nid, w: d.c4 ? 'c4' : d.inst.id, c4: d.c4 ? 1 : 0,
       sk: d.c4 || typeof Skins === 'undefined' ? 0 : Skins.indexOf(d.skinId || 'default'),
       ammo: d.c4 ? undefined : [d.inst.mag, d.inst.reserve, d.inst.burst ? 1 : 0],
       p: _nv(d.pos), v: _nv(d.vel), ry: _r3(d.ry || 0), sp: _r3(d.spin || 0),
       rest: d.rest ? 1 : 0, owner: d.owner?.id, age: _r3(d.t || 0),
+      round,
     };
+    if (Number.isSafeInteger(d.dropVer) && d.dropVer >= 0) out.dropVer = d.dropVer;
+    return out;
   }
-  restoreDrop(d, snapshot = false) {
-    if (!d || !Array.isArray(d.p) || d.p.length < 3 || !d.p.slice(0, 3).every(Number.isFinite)) return;
+  restoreDrop(d, snapshot = false, snapMeta = null) {
+    if (!d || !Array.isArray(d.p) || d.p.length < 3 || !d.p.slice(0, 3).every(Number.isFinite)) return false;
     const isC4 = !!d.c4 || d.w === 'c4';
-    if (!isC4 && (typeof d.w !== 'string' || !Object.prototype.hasOwnProperty.call(WEAPONS, d.w))) return;
-    const existing = d.n != null && this.drops.find(x => x.nid === d.n);
-    if (existing && (!snapshot || existing.c4 !== isC4 || (!isC4 && existing.inst.id !== d.w))) return;
-    const inst = isC4 ? null : (existing ? existing.inst : new WeaponInst(d.w));
+    if (!isC4 && (typeof d.w !== 'string' || !Object.prototype.hasOwnProperty.call(WEAPONS, d.w))) return false;
+    this._ensureDropSyncState();
+    const hasId = Number.isSafeInteger(d.n);
+    const rawRound = d.round !== undefined ? d.round : (snapMeta && snapMeta.round !== undefined ? snapMeta.round : null);
+    const dRound = Number.isSafeInteger(rawRound) && rawRound >= 0 ? rawRound : null;
+    const dVer = Number.isSafeInteger(d.dropVer) && d.dropVer >= 0 ? d.dropVer : null;
+    if (dRound != null) {
+      if (!this.beginDropRound(dRound)) return false;
+    }
+    const existing = hasId ? (this.drops.find((x) => x && x.nid === d.n) || null) : null;
+    if (existing) {
+      if (!snapshot || existing.c4 !== isC4 || (!isC4 && existing.inst.id !== d.w)) return false;
+      const inst = existing.inst;
+      let ammoKnown = false;
+      if (inst && Array.isArray(d.ammo)) {
+        const [mag, reserve, burst] = d.ammo;
+        if (Number.isSafeInteger(mag) && mag >= 0 && mag <= inst.def.mag) inst.mag = mag;
+        if (Number.isSafeInteger(reserve) && reserve >= 0 && reserve <= 65535) inst.reserve = reserve;
+        ammoKnown = Number.isSafeInteger(mag) && mag === inst.mag && mag >= 0 && mag <= inst.def.mag &&
+          Number.isSafeInteger(reserve) && reserve === inst.reserve && reserve >= 0 && reserve <= 65535;
+        if (burst === 0 || burst === 1) inst.burst = !!burst && !!inst.def.burstMode;
+      }
+      existing.ammoKnown = ammoKnown;
+      if (!existing.rest && d.rest) {
+        _vn(d.p, existing.pos);
+        if (existing.vel && typeof existing.vel.set === 'function') existing.vel.set(0, 0, 0);
+        existing.rest = true;
+        if (existing.mesh && existing.mesh.position && typeof existing.mesh.position.copy === 'function') {
+          existing.mesh.position.copy(existing.pos);
+        }
+      }
+      if (dRound != null) existing.round = dRound;
+      if (dVer != null && (!Number.isSafeInteger(existing.dropVer) || dVer > existing.dropVer)) existing.dropVer = dVer;
+      if (hasId) this.net?.drops?.set?.(d.n, existing);
+      return true;
+    }
+
+    const effRound = dRound != null ? dRound : this._dropRound;
+    if (hasId && this._removedDrops.has(d.n)) {
+      const rec = this._removedDrops.get(d.n);
+      if (dRound == null || dRound <= rec.round) {
+        if (!snapshot) return false;
+        const snapVer = snapMeta && Number.isSafeInteger(snapMeta.dropVer) ? snapMeta.dropVer : null;
+        if (rec.dropVer === Infinity || rec.dropVer == null || snapVer == null || rec.dropVer >= snapVer) {
+          return false;
+        }
+      }
+    }
+    if (!snapshot) {
+      if (hasId && this._dropFullSeq > 0 && d.n <= this._dropFullSeq) return false;
+      if (!this._dropFullHasSeq && this._dropFullVer >= 0 && dVer != null && dVer <= this._dropFullVer) return false;
+    }
+
+    if (!snapshot && dVer != null && dVer > this._dropEventVer) this._dropEventVer = dVer;
+    const inst = isC4 ? null : new WeaponInst(d.w);
     let ammoKnown = false;
     if (inst && Array.isArray(d.ammo)) {
       const [mag, reserve, burst] = d.ammo;
@@ -1362,7 +1641,6 @@ class Game {
         Number.isSafeInteger(reserve) && reserve === inst.reserve && reserve >= 0 && reserve <= 65535;
       if (burst === 0 || burst === 1) inst.burst = !!burst && !!inst.def.burstMode;
     }
-    if (existing) { existing.ammoKnown = ammoKnown; return; }
     const skinId = !isC4 && typeof Skins !== 'undefined' && d.sk != null ? Skins.byIndex(d.sk) : 'default';
     const mesh = Models.thirdPerson(isC4 ? 'c4' : d.w, skinId).group;
     const vel = new THREE.Vector3();
@@ -1372,11 +1650,14 @@ class Game {
       ry: Number.isFinite(d.ry) ? d.ry : 0, spin: Number.isFinite(d.sp) ? d.sp : 0,
       rest: !!d.rest, t: Number.isFinite(d.age) ? Math.max(0, d.age) : 0,
       owner: this.net?.byId?.get(d.owner) || null, nid: d.n,
+      round: effRound,
+      ...(dVer != null ? { dropVer: dVer } : {}),
     };
     mesh.position.copy(drop.pos);
-    this.scene.add(mesh);
+    if (this.scene && typeof this.scene.add === 'function') this.scene.add(mesh);
     this.drops.push(drop);
-    if (d.n != null) this.net?.drops?.set(d.n, drop);
+    if (hasId) this.net?.drops?.set?.(d.n, drop);
+    return true;
   }
   dropWeapon(a, inst, isC4, dirOverride) {
     const skId = (!isC4 && a.skinOf) ? a.skinOf(inst.id) : 'default';
@@ -1392,6 +1673,9 @@ class Game {
     };
     if (this.world.pointSolid(d.pos.x, d.pos.y, d.pos.z)) d.pos.copy(a.pos).add(_g1.set(0, 0.5, 0));
     d.nid = this._dropSeq = (this._dropSeq || 0) + 1;
+    d.round = (this.mode && Number.isSafeInteger(this.mode.round) && this.mode.round >= 0) ? this.mode.round : 0;
+    d.dropVer = this._dropVer = (this._dropVer || 0) + 1;
+    this._dropRound = Math.max(Number.isSafeInteger(this._dropRound) ? this._dropRound : 0, d.round);
     this.drops.push(d);
     this.emit({ t: 'drop', ...this.encodeDrop(d) });
     if (this.drops.length > 22) { const i = this.drops.findIndex((x) => !x.c4); if (i >= 0) this.removeDrop(i); }
@@ -1495,10 +1779,16 @@ class Game {
   removeDrop(i) {
     const d = this.drops[i];
     if (!d) return;
-    this.emit({ t: 'undrop', n: d.nid });
-    this.scene.remove(d.mesh);
+    const round = (this.mode && Number.isSafeInteger(this.mode.round) && this.mode.round >= 0) ? this.mode.round : 0;
+    this._dropVer = (this._dropVer || 0) + 1;
+    this.emit({ t: 'undrop', n: d.nid, round, dropVer: this._dropVer });
+    if (d.mesh && this.scene && typeof this.scene.remove === 'function') this.scene.remove(d.mesh);
     disposeObj(d.mesh);
     this.drops.splice(i, 1);
+    if (d.nid != null) {
+      this.net?.drops?.delete?.(d.nid);
+      this._clearDropContextTarget(d.nid);
+    }
   }
 
   // ---------------- 投掷物 / 火焰 / 诱饵弹 / 战术标点 / 无线电 ----------------
@@ -2665,8 +2955,8 @@ class Game {
   idleCmd() { const c = this.player.cmd; Object.assign(c, newCmd(), { duck: this.crouchToggle && c.duck }); }
 
   // ---------------- 回合清场 / C4（房主与加入者共用） ----------------
-  clearRoundFx(remoteRound) {
-    Effects.clearRound();
+  clearRoundFx(remoteRound, clearDropVer) {
+    if (typeof Effects !== 'undefined' && Effects.clearRound) Effects.clearRound();
     if (remoteRound != null) this.world?.beginBreakableRound?.(remoteRound);
     else this.world?.resetBreakables?.();
     if (this.world && typeof this.world.resetDynamic === 'function') this.world.resetDynamic();
@@ -2675,14 +2965,35 @@ class Game {
       this._clientSupply = null;
     }
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.onRoundStart) KillcamMVP.onRoundStart();
-    for (const d of this.drops) { this.scene.remove(d.mesh); disposeObj(d.mesh); } this.drops.length = 0;
+    this._ensureDropSyncState();
+    const hasRemoteRound = Number.isSafeInteger(remoteRound) && remoteRound >= 0;
+    const validClearVer = Number.isSafeInteger(clearDropVer) && clearDropVer >= 0 ? clearDropVer : null;
+    if (!this.client) {
+      this._dropVer = (this._dropVer || 0) + 1;
+      const nextRound = hasRemoteRound ? remoteRound : ((this.mode && Number.isSafeInteger(this.mode.round) && this.mode.round >= 0) ? this.mode.round : this._dropRound);
+      this._purgeLocalDropsForRound(this._dropRound);
+      this._dropRound = Math.max(this._dropRound, nextRound);
+    } else {
+      const prevRound = this._dropRound;
+      if (hasRemoteRound && remoteRound > prevRound) {
+        this._purgeLocalDropsForRound(prevRound);
+        this._dropRound = remoteRound;
+        this._dropFullVer = -1;
+        this._dropFullHasSeq = false;
+        this._dropFullSeq = 0;
+        this._dropEventVer = -1;
+        if (this.mode && remoteRound > (this.mode.round || 0)) this.mode.round = remoteRound;
+      } else {
+        this._purgeLocalDropsForRound(prevRound, validClearVer);
+      }
+    }
     for (const gr of this.grenades) { if (gr.mesh) { this.scene.remove(gr.mesh); disposeObj(gr.mesh); } } this.grenades.length = 0;
     for (const dc of this.decoys) { if (dc.mesh) { this.scene.remove(dc.mesh); disposeObj(dc.mesh); } } this.decoys.length = 0;
     this.decoyBlips.length = 0;
     this.fires.length = 0;
     this.pings.length = 0;
     for (const r of this.ragdolls) r.dispose(); this.ragdolls.length = 0;
-    if (this.mode.clearBomb) this.mode.clearBomb(); else if (this.mode.clearMesh) this.mode.clearMesh();
+    if (this.mode) { if (this.mode.clearBomb) this.mode.clearBomb(); else if (this.mode.clearMesh) this.mode.clearMesh(); }
     this.timers.length = 0;
     this._timerGen = (this._timerGen || 0) + 1;
     this.emit({ t: 'clr' });
@@ -3605,6 +3916,8 @@ class Game {
     }
     for (const d of this.drops) { this.scene.remove(d.mesh); disposeObj(d.mesh); }
     this.drops.length = 0;
+    this.contextTarget = null;
+    if (this._removedDrops) this._removedDrops.clear();
     for (const g of this.grenades) { if (g.mesh) { this.scene.remove(g.mesh); disposeObj(g.mesh); } }
     this.grenades.length = 0;
     for (const dc of this.decoys) { if (dc.mesh) { this.scene.remove(dc.mesh); disposeObj(dc.mesh); } }

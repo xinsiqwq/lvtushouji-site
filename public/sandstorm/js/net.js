@@ -1437,13 +1437,15 @@ class NetHost {
     if (!this.g || !ev) return;
     ev.ht = r3(this.g.time);
     if (ev.t === 'brk' || ev.t === 'clr') ev.round = this.g.mode?.round || 0;
+    if ((ev.t === 'drop' || ev.t === 'undrop') && ev.round == null) ev.round = this.g.mode?.round || 0;
+    if (ev.t === 'clr' && Number.isSafeInteger(this.g._dropVer)) ev.dropVer = this.g._dropVer;
     this.evq.push(ev);
     // 同步关键可破坏物 / 回合重置 / 生化状态帧经 WS 上报 DO，保证全员 P2P 或空房时 DO SQLite/welcome 权威一致
     if (!this.conn) return;
     if (ev.t === 'brk' && typeof ev.id === 'string' && ev.id) {
       this.conn.sendTo('*', { t: 'breakable_break', id: ev.id, round: ev.round, p: ev.p, n: ev.n }, true);
     } else if (ev.t === 'clr') {
-      this.conn.sendTo('*', { t: 'round_start', round: ev.round }, true);
+      this.conn.sendTo('*', { t: 'round_start', round: ev.round, ...(ev.dropVer != null ? { dropVer: ev.dropVer } : {}) }, true);
     } else if (ev.t === 'zombie_infect') {
       const a = this.g.actors.find((x) => x.id === ev.v);
       const pid = a ? (a.remote ? a.pid : (a.isPlayer ? this.conn.id : a.id)) : ev.v;
@@ -2254,7 +2256,11 @@ class NetClient {
       if (Array.isArray(m.list)) this.roster(m.list);
     } else if (m.t === 'worldInit') {
       if (m.snap && typeof this.g.applyWorldSnapshot === 'function') {
-        this.g.applyWorldSnapshot(m.snap);
+        const applied = this.g.applyWorldSnapshot(m.snap);
+        const snapRound = m.snap.round !== undefined ? m.snap.round : (m.snap.roundSeq !== undefined ? m.snap.roundSeq : m.snap.roundId);
+        if (applied !== false && Number.isSafeInteger(snapRound) && snapRound >= 0) {
+          this._clearedRound = Math.max(this._clearedRound ?? -1, snapRound);
+        }
       }
     } else if (m.t === 'breakable_break') {
       this._breakEvent(m);
@@ -2262,7 +2268,10 @@ class NetClient {
       this.g.world?.mergeBrokenBreakables?.(m.broken, m.round);
     } else if (m.t === 'breakable_reset' || m.t === 'round_start') {
       if (m.round == null) this.g.world?.resetBreakables?.();
-      else this.g.world?.beginBreakableRound?.(m.round);
+      else {
+        this.g.world?.beginBreakableRound?.(m.round);
+        if (m.t === 'round_start') this.g.beginDropRound?.(m.round);
+      }
     } else if (m.t === 'ctr') {
       if (Array.isArray(m.a) && m.a.length > 0 && typeof HUD !== 'undefined' && HUD.center) {
         HUD.center(...m.a);
@@ -2316,7 +2325,8 @@ class NetClient {
         ev.a === myId || ev.v === myId || ev.k === myId || ev.s === myId ||
         (ev.t === 'zeus' && ev.id === myId) ||
         ev.t === 'clr' || ev.t === 'ping' || ev.t === 'fire' || ev.t === 'ext' || ev.t === 'radio' ||
-        ev.t === 'brk' || ev.t === 'zombie_infect' || ev.t === 'zombie_supply' || ev.t === 'zombie_hero' || ev.t === 'zombie_rage'
+        ev.t === 'brk' || ev.t === 'drop' || ev.t === 'undrop' ||
+        ev.t === 'zombie_infect' || ev.t === 'zombie_supply' || ev.t === 'zombie_hero' || ev.t === 'zombie_rage'
       ) {
         try { this.event(ev); } catch (err) { console.warn('[NetClient] malformed event ignored:', ev.t, err); }
       } else {
@@ -2602,7 +2612,11 @@ class NetClient {
         md.score.T = Number(M.sc[1]) || 0;
       }
       md.tl = M.tl;
-      if (M.rd != null && Number.isFinite(Number(M.rd))) md.round = Number(M.rd);
+      if (M.rd != null && Number.isFinite(Number(M.rd))) {
+        const nextRd = Number(M.rd);
+        g.beginDropRound?.(nextRd);
+        md.round = nextRd;
+      }
       g.world?.beginBreakableRound?.(M.rd);
       md.cb = !this.isSpectator && !!(me && me.cb);
       md.bt = !this.isSpectator && me ? (Number(me.bt) || 0) : 0;
@@ -3425,15 +3439,21 @@ class NetClient {
         break;
       }
       case 'drop': {
-        g.restoreDrop(ev);
+        if (typeof g.restoreDrop === 'function') g.restoreDrop(ev);
         break;
       }
       case 'undrop': {
-        const d = this.drops.get(ev.n);
-        if (d) {
-          this.drops.delete(ev.n); g.scene.remove(d.mesh);
-          if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(d.mesh);
-          const i = g.drops.indexOf(d); if (i >= 0) g.drops.splice(i, 1);
+        if (typeof g.handleUndrop === 'function') {
+          g.handleUndrop(ev);
+        } else {
+          const d = this.drops.get(ev.n);
+          if (d) {
+            this.drops.delete(ev.n);
+            if (d.mesh && g.scene) g.scene.remove(d.mesh);
+            if (d.mesh && typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(d.mesh);
+            const i = Array.isArray(g.drops) ? g.drops.indexOf(d) : -1;
+            if (i >= 0) g.drops.splice(i, 1);
+          }
         }
         break;
       }
@@ -3477,7 +3497,11 @@ class NetClient {
           if (ev.round <= (this._clearedRound ?? -1) || g.world?.beginBreakableRound?.(ev.round) === false) break;
           this._clearedRound = ev.round;
         }
-        g.clearRoundFx(ev.round); this.drops.clear();
+        g.clearRoundFx(ev.round, ev.dropVer);
+        for (const [nid, d] of Array.from(this.drops.entries())) {
+          if (Number.isSafeInteger(ev.dropVer) && d && Number.isSafeInteger(d.dropVer) && d.dropVer > ev.dropVer) continue;
+          this.drops.delete(nid);
+        }
         for (const a of g.actors) { a.roundKills = 0; if (a.dmgTo) a.dmgTo.clear(); if (a.dmgFrom) a.dmgFrom.clear(); }
         break;
       case 'c4x': {
