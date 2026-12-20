@@ -1047,7 +1047,7 @@ const FunModes = (() => {
       actor.bigheadStreak = 0;
       applyBigheadVisual(game, actor);
     }
-    if (mut.randomgun && !actor.isZombie && !actor.isHero && game.mode && game.mode.id !== 'knife_arena' && game.mode.id !== 'parkour' && game.mode.id !== 'armsrace') {
+    if (mut.randomgun && !game.opts?.sameLoadout && !actor.isZombie && !actor.isHero && game.mode && game.mode.id !== 'knife_arena' && game.mode.id !== 'parkour' && game.mode.id !== 'armsrace') {
       randomizeLoadout(game, actor, true);
     }
   }
@@ -1088,7 +1088,7 @@ const FunModes = (() => {
       killer.bigheadStreak = Math.min(10, (killer.bigheadStreak || 0) + 1);
       applyBigheadVisual(game, killer);
     }
-    if (mut.randomgun && !killer.isZombie && !killer.isHero && game.mode && game.mode.id !== 'knife_arena' && game.mode.id !== 'parkour' && game.mode.id !== 'armsrace') {
+    if (mut.randomgun && !game.opts?.sameLoadout && !killer.isZombie && !killer.isHero && game.mode && game.mode.id !== 'knife_arena' && game.mode.id !== 'parkour' && game.mode.id !== 'armsrace') {
       randomizeLoadout(game, killer, false);
       if (killer.isPlayer && killer.weapon && typeof HUD !== 'undefined' && HUD.setPrompt) {
         HUD.setPrompt(`军火盲盒刷新：${killer.weapon.def.name}`);

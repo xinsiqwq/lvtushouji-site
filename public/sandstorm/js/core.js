@@ -143,6 +143,48 @@ const VALID_CHARMS = ['none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm
 const VALID_PARKOUR_TRACKS = ['hardcore'];
 const VALID_DIFFS = ['easy', 'normal', 'hard', 'cosmic'];
 const VALID_COLORBLIND = ['default', 'protanopia', 'deuteranopia', 'tritanopia'];
+// Classic script mirror of sandstorm-catalog.ts (covered by the A04 parity test).
+const SameLoadout = (() => {
+  const kits = {
+    pistol01: { primary: null, secondary: 'deagle', secondaryReserve: 35, helmet: false, nades: ['flash'] },
+    rifle01: { primary: 'ak47', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['smoke', 'flash'] },
+    smg01: { primary: 'p90', secondary: 'usp', secondaryReserve: 24, helmet: true, nades: ['flash', 'flash'] },
+    shotgun01: { primary: 'xm1014', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['smoke', 'he'] },
+    sniper01: { primary: 'awp', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['flash'] },
+    light01: { primary: 'famas', secondary: 'glock', secondaryReserve: 40, helmet: false, nades: ['flash', 'smoke'] },
+  };
+  const ids = Object.keys(kits);
+  for (const kit of Object.values(kits)) { Object.freeze(kit.nades); Object.freeze(kit); }
+  return Object.freeze({
+    version: 1, kits: Object.freeze(kits),
+    allowed(mode, muts) {
+      return ['comp', 'wingman', 'retake'].includes(mode) &&
+        !['randomgun', 'pistol', 'sniper', 'scout'].some(k => Array.isArray(muts) ? muts.includes(k) : muts && muts[k]);
+    },
+    draw(md) {
+      const old = md.sameLoadout;
+      if (old && old.round === md.round) return old;
+      const pool = ids.filter(id => !old || id !== old.kitId);
+      return this.state(md.round, pick(pool));
+    },
+    state(round, kitId) {
+      return { enabled: true, rule: 'sameLoadout', round, kitId, kitVersion: this.version, buyLocked: true };
+    },
+    equip(a, state) {
+      const k = kits[state.kitId];
+      a.inv.primary = k.primary ? new WeaponInst(k.primary) : null;
+      a.inv.secondary = new WeaponInst(k.secondary);
+      a.inv.secondary.reserve = k.secondaryReserve;
+      a.inv.zeus = null;
+      a.inv.nades = emptyNades();
+      for (const name of k.nades) a.inv.nades[name]++;
+      a.armor = 100;
+      a.helmet = k.helmet;
+      a.lastPurchases = [];
+    },
+  });
+})();
+
 const VALID_MUTATORS = ['pistol', 'sniper', 'scout', 'hsonly', 'nadefest', 'vampire', 'bighead', 'randomgun'];
 const KB_LOCK_KEYS = [
   'Escape', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyR', 'KeyT', 'KeyF', 'KeyG', 'KeyC', 'KeyE', 'KeyB',
@@ -196,7 +238,7 @@ const DEFAULT_SETTINGS = {
   // 自定义键位
   binds: Object.assign({}, DEFAULT_BINDS),
   // 主菜单选项持久化
-  lastMode: 'comp', lastTeam: 'CT', lastDiff: 'normal', lastSize: 5, mutators: [],
+  lastMode: 'comp', lastTeam: 'CT', lastDiff: 'normal', lastSize: 5, mutators: [], sameLoadout: false,
   // v5.0 皮肤工坊 / 挂件 / 磨损 / 跑酷 / 悬赏与解锁
   wear: 0.08,
   charm: 'none',
@@ -333,6 +375,7 @@ const Settings = {
         this.data.stattrak = normStatTrak(parsed && parsed.stattrak);
         this.data.rangeBest = normRangeBest(parsed && parsed.rangeBest);
         this.data.binds = normBinds(parsed && parsed.binds);
+        this.data.sameLoadout = !!parsed && parsed.sameLoadout === true;
         this.data.mutators = normMutators(parsed && parsed.mutators);
         this.data.weaponCharms = normWeaponCharms(parsed && parsed.weaponCharms);
         this.data.weaponWear = normWeaponWear(parsed && parsed.weaponWear);

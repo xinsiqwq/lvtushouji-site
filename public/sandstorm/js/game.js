@@ -54,6 +54,11 @@ class Game {
     } else if (rawMuts && typeof rawMuts === 'object') {
       for (const k of Object.keys(this.mut)) if (rawMuts[k]) this.mut[k] = true;
     }
+    if (this.opts.sameLoadout && this.opts.kitVersion != null && this.opts.kitVersion !== SameLoadout.version) {
+      throw new Error('同装对决套装版本不兼容，请更新客户端');
+    }
+    this.opts.sameLoadout = this.opts.sameLoadout === true && !this.opts.weeklyMode && !this.opts.testFire &&
+      SameLoadout.allowed(this.opts.mode, this.mut);
     if (this.mut.scout) this.opts.lowGrav = true;
 
     this.scene = eng.scene; this.world = eng.world; this.map = eng.map; this.nav = eng.nav; this.camera = eng.camera; this.vm = eng.vm;
@@ -396,6 +401,7 @@ class Game {
     for (const a of this.actors) if (a.isPlayer || a.remote) { const r = f(a); if (r) a.sfx(r[0], r[1]); }
   }
   openBuyAll() {
+    if (this.mode.sameLoadout) return;
     if ((typeof Settings === 'undefined' || !Settings.data || Settings.data.autoOpenBuy !== false) && !this.spectatorOnly) {
       HUD.openBuy(this);
     }
@@ -4409,6 +4415,7 @@ class ModeComp {
     const isHalf = wantHalfSwap && !this._halftimeDone && this.round === this.half;
     this.round++;
     if (isHalf) this.halftime();
+    if (g.opts?.sameLoadout && !g.client) this.sameLoadout = SameLoadout.draw(this);
     g.clearRoundFx();
     g.resetBlackboard();
     g.roundPurchases = [];
@@ -4417,8 +4424,11 @@ class ModeComp {
       a.roundPurchases = [];
       if (!a.alive) { a.inv.primary = null; a.inv.secondary = null; a.inv.zeus = null; a.inv.nades = emptyNades(); a.armor = 0; a.helmet = false; a.inv.defuser = false; }
       a.inv.c4 = false;
-      this.defaultPistol(a);
-      for (const s of ['primary', 'secondary']) if (a.inv[s]) { const w = a.inv[s]; w.mag = w.def.mag; w.reserve = w.def.reserve; }
+      if (this.sameLoadout) {
+        SameLoadout.equip(a, this.sameLoadout);
+        a.inv.defuser = a.team === 'CT';
+      } else this.defaultPistol(a);
+      if (!this.sameLoadout) for (const s of ['primary', 'secondary']) if (a.inv[s]) { const w = a.inv[s]; w.mag = w.def.mag; w.reserve = w.def.reserve; }
       a.reloading = false;
       const sp = pts[a.team].pop() || this.getSpawns(a.team)[0];
       a.spawnAt(sp, a.team === 'T' ? 0 : Math.PI);
@@ -4433,7 +4443,7 @@ class ModeComp {
       this.bomb = { carrier: c, dropped: false, planted: false, pos: new THREE.Vector3(), timer: C4Clock.duration, defuseT: 0, beepT: 0, exploded: false, defused: false, _c410Played: false };
     }
     this.phase = 'freeze'; this.t = this.freezeTime; g.frozen = true; g.noFire = true;
-    for (const a of g.actors) if (a.isBot) g.botBuy(a);
+    if (!this.sameLoadout) for (const a of g.actors) if (a.isBot) g.botBuy(a);
     this.assignTasks();
     HUD.hideDeath(); g.flashAmt = 0; g.deathT = 0;
     const last = (wantHalfSwap && !this._halftimeDone && this.round === this.half)
@@ -4514,8 +4524,9 @@ class ModeComp {
     });
   }
   snap(p, fallback) { const h = this.g.nav.heightAt(p.x, p.z); if (isNaN(h)) return fallback.clone(); return new THREE.Vector3(p.x, h, p.z); }
-  canBuy(a) { return a.alive && this.buyTimeLeft() > 0 && this.inBuyZone(a.team, a.pos); }
+  canBuy(a) { return !this.sameLoadout && a.alive && this.buyTimeLeft() > 0 && this.inBuyZone(a.team, a.pos); }
   buyTimeLeft() {
+    if (this.sameLoadout) return 0;
     if (this.phase === 'freeze') return this.t + this.buyWindow - this.freezeTime;
     if (this.phase !== 'live' || this.bomb?.planted) return 0;
     return Math.max(0, this.buyWindow - this.freezeTime - (this.roundTime - this.t));
@@ -4890,6 +4901,11 @@ class ModeRetake extends ModeComp {
     const g = this.g;
     const hr = ((this.round - 1) % this.half) + 1;
     a.stripForNewGame();
+    if (this.sameLoadout) {
+      SameLoadout.equip(a, this.sameLoadout);
+      a.inv.defuser = a.team === 'CT' && (hr !== 1 || a.isPlayer || idx % 2 === 0);
+      return;
+    }
     a.inv.nades = emptyNades();
     a.inv.c4 = false;
     const nadePool = WEAPONS.molotov ? ['smoke', 'flash', 'he', 'molotov'] : ['smoke', 'flash', 'he'];
@@ -4938,6 +4954,7 @@ class ModeRetake extends ModeComp {
     const isHalf = wantHalfSwap && !this._halftimeDone && this.round === this.half;
     this.round++;
     if (isHalf) this.halftime();
+    if (g.opts?.sameLoadout && !g.client) this.sameLoadout = SameLoadout.draw(this);
     g.clearRoundFx();
     g.resetBlackboard();
     g.roundPurchases = [];

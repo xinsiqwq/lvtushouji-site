@@ -16,6 +16,8 @@ import {
   SANDSTORM_MAP_IDS,
   SANDSTORM_ONLINE_MODE_IDS,
   sanitizeSandstormMutators,
+  sameLoadoutError,
+  SANDSTORM_KIT_VERSION,
 } from '../../shared/sandstorm-catalog';
 import { computeSandstormRank } from '../../shared/sandstorm-ranks';
 import type {
@@ -97,6 +99,8 @@ type ArenaLobbyExtraParsed = {
   activeUserIds: string[];
   ctSize?: number;
   tSize?: number;
+  sameLoadout?: boolean;
+  kitVersion?: number;
   allVsAi?: boolean;
   startMoney?: number;
   halftimeSwap?: boolean;
@@ -127,6 +131,10 @@ function parseLobbyExtraJson(raw: unknown): ArenaLobbyExtraParsed {
     }
     if (typeof parsed.tSize === 'number' && Number.isInteger(parsed.tSize) && parsed.tSize >= 1 && parsed.tSize <= 5) {
       out.tSize = parsed.tSize;
+    }
+    if (parsed.sameLoadout === true && typeof parsed.kitVersion === 'number') {
+      out.sameLoadout = true;
+      out.kitVersion = parsed.kitVersion;
     }
     if (typeof parsed.allVsAi === 'boolean') {
       out.allVsAi = parsed.allVsAi;
@@ -367,6 +375,7 @@ function mapLobbyRow(row: ArenaLobbyRow): ArenaLobbySummaryV65 {
     region,
     ...(extra.ctSize !== undefined ? { ctSize: extra.ctSize } : {}),
     ...(extra.tSize !== undefined ? { tSize: extra.tSize } : {}),
+    ...(extra.sameLoadout ? { sameLoadout: true, kitVersion: extra.kitVersion } : {}),
     ...(extra.allVsAi !== undefined ? { allVsAi: extra.allVsAi } : {}),
     ...(extra.startMoney !== undefined ? { startMoney: extra.startMoney } : {}),
     ...(extra.halftimeSwap !== undefined ? { halftimeSwap: extra.halftimeSwap } : {}),
@@ -1143,7 +1152,9 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     }
     coopMode = body.coopMode;
   }
-  const isRankedStandard = !presetId && mutators.length === 0 && !coopMode;
+  const kitError = sameLoadoutError(body.sameLoadout, body.kitVersion, mode, body.mutators ?? mutators);
+  if (kitError) throw new ApiError(kitError, 400);
+  const isRankedStandard = !body.sameLoadout && !presetId && mutators.length === 0 && !coopMode;
 
   const region = parseRegionHint(body.region);
   let isPublic = true;
@@ -1264,6 +1275,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         mode,
         mapId,
         mutators,
+        ...(body.sameLoadout ? { sameLoadout: true, kitVersion: SANDSTORM_KIT_VERSION } : {}),
         isPublic,
         maxHumans,
         botCount,

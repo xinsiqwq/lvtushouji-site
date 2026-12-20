@@ -5,7 +5,7 @@ describe('A01 offline replay', () => {
   it.each(replay)('$name', ({ kills, kit, expected }) => {
     const seen = new Set<string>();
     for (const e of kills) {
-      if (e.eventId && e.round === (kit?.round ?? 3)) seen.add([e.matchId, e.round, e.eventId].join('/'));
+      if ('eventId' in e && e.eventId && e.round === (kit?.round ?? 3)) seen.add([e.matchId, e.round, e.eventId].join('/'));
     }
     expect(seen.size).toBe(expected);
   });
@@ -54,5 +54,44 @@ describe('A02 interactions', () => {
     expect(run('g.contextTarget.marginSec')).toBeCloseTo(.02);
     expect(run('B.defuser={};g.updateContextPrompt();g.contextTarget.progressSec')).toBe(0);
     expect(run('g.spectatorOnly=true;g.updateContextPrompt();g.contextTarget')).toBeNull();
+  });
+});
+
+import { SANDSTORM_KITS, sameLoadoutError } from '../../src/shared/sandstorm-catalog';
+describe('A04 same loadout', () => {
+  it('validates both the server catalog and the local rule', () => {
+    const run = rulesVM(['js/weapons']);
+    expect(run('SameLoadout.kits')).toEqual(SANDSTORM_KITS);
+    expect(Object.keys(SANDSTORM_KITS)).toHaveLength(6);
+    for (const mut of ['pistol', 'sniper', 'scout', 'randomgun']) {
+      expect(sameLoadoutError(true, 1, 'elimination', [mut])).toBeTruthy();
+      expect(run(`SameLoadout.allowed('comp', ['${mut}'])`)).toBe(false);
+    }
+    expect(sameLoadoutError(true, 1, 'deathmatch', [])).toBeTruthy();
+    expect(sameLoadoutError(true, 2, 'retake', [])).toBeTruthy();
+    expect(sameLoadoutError(undefined, undefined, 'deathmatch', ['randomgun'])).toBe('');
+    expect(sameLoadoutError(true, 1, 'wingman', [])).toBe('');
+  });
+
+  it('draws once, resets survivors and preserves inventory across reconnects', () => {
+    const run = rulesVM(['js/weapons', 'js/actor']);
+    run(`HUD.hideDeath=()=>{};
+      const make=(team,isBot)=>({team,isBot,remote:!isBot,pid:7,alive:true,vel:new THREE.Vector3(),
+        inv:{primary:new WeaponInst('awp'),zeus:{}},spawnAt(){this.weapon=this.inv.primary||this.inv.secondary}});
+      const g=Object.assign(Object.create(Game.prototype),{opts:{sameLoadout:true,halftimeSwap:false},
+        actors:[make('T',false),make('CT',true)],mut:{},center(){},clearRoundFx(){},resetBlackboard(){}});
+      const md=g.mode=new ModeComp(g);md.assignTasks=()=>{};
+      const [a,b]=g.actors;md.startRound();const first=md.sameLoadout;
+    `);
+    expect(run('a.weapon.id===b.weapon.id && a.inv.c4 && !b.inv.c4 && !a.inv.zeus')).toBe(true);
+    expect(run('g.buy(a,"deagle",false)||g.refund("deagle",a)||md.canBuy(a)')).toBeFalsy();
+    expect(run('a.weapon.mag=2;g.setRemoteDisconnected(7,true);g.setRemoteDisconnected(7,false);a.weapon.mag')).toBe(2);
+    expect(run('md.startRound();md.sameLoadout.kitId!==first.kitId')).toBe(true);
+    expect(run(`Object.keys(SameLoadout.kits).every(kitId=>{
+      SameLoadout.equip(a,{kitId});const k=SameLoadout.kits[kitId];
+      return (a.inv.primary?.id||null)===k.primary && a.inv.secondary.id===k.secondary &&
+        a.inv.secondary.reserve===k.secondaryReserve && a.helmet===k.helmet &&
+        Object.values(a.inv.nades).reduce((a,b)=>a+b,0)===k.nades.length;
+    })`)).toBe(true);
   });
 });

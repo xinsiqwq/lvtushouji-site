@@ -41,6 +41,27 @@ export type SandstormOnlineModeId =
 
 export type SandstormModeGroup = 'tactical' | 'arcade' | 'training';
 
+// Classic scripts mirror this catalog in core.js. A04 compares the two at runtime.
+export const SANDSTORM_KITS = {
+  pistol01: { primary: null, secondary: 'deagle', secondaryReserve: 35, helmet: false, nades: ['flash'] },
+  rifle01: { primary: 'ak47', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['smoke', 'flash'] },
+  smg01: { primary: 'p90', secondary: 'usp', secondaryReserve: 24, helmet: true, nades: ['flash', 'flash'] },
+  shotgun01: { primary: 'xm1014', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['smoke', 'he'] },
+  sniper01: { primary: 'awp', secondary: 'p250', secondaryReserve: 26, helmet: true, nades: ['flash'] },
+  light01: { primary: 'famas', secondary: 'glock', secondaryReserve: 40, helmet: false, nades: ['flash', 'smoke'] },
+} as const;
+export const SANDSTORM_KIT_VERSION = 1;
+
+export function sameLoadoutError(enabled: unknown, version: unknown, mode: unknown, mutators: unknown): string {
+  if (enabled === undefined || enabled === false) return '';
+  if (enabled !== true || version !== SANDSTORM_KIT_VERSION) return '同装对决套装版本不兼容，请更新客户端';
+  if (mode !== 'elimination' && mode !== 'wingman' && mode !== 'retake') return '同装对决仅限回合制自定义房间';
+  if (Array.isArray(mutators) && mutators.some(m => ['randomgun', 'pistol', 'sniper', 'scout'].includes(String(m).trim().toLowerCase()))) {
+    return '同装对决与强制武器词条互斥';
+  }
+  return '';
+}
+
 export type SandstormMutatorId =
   | 'pistol'
   | 'sniper'

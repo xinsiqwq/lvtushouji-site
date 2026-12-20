@@ -30,6 +30,8 @@ import {
   mapSandstormWireMode,
   normalizeSandstormMapId,
   sanitizeSandstormMutators,
+  sameLoadoutError,
+  SANDSTORM_KIT_VERSION,
   type SandstormMutatorId,
 } from '../../shared/sandstorm-catalog';
 import {
@@ -313,6 +315,8 @@ type InitRoomPayload = {
   hostAvatar?: string;
   mode: ArenaGameMode;
   mapId?: ArenaMapId;
+  sameLoadout?: boolean;
+  kitVersion?: number;
   mutators?: SandstormMutatorId[];
   isPublic: boolean;
   maxHumans: number;
@@ -1605,7 +1609,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       const mutators = sanitizeSandstormMutators(payload.mutators);
       const presetId = typeof payload.presetId === 'string' ? payload.presetId.trim().slice(0, 64) : '';
       const coopMode = Boolean(payload.coopMode);
-      const computedStandard = !presetId && !coopMode && mutators.length === 0;
+      const kitError = sameLoadoutError(payload.sameLoadout, payload.kitVersion, payload.mode, payload.mutators);
+      if (kitError) return Response.json({ error: kitError }, { status: 400 });
+      const computedStandard = !payload.sameLoadout && !presetId && !coopMode && mutators.length === 0;
       const isRankedStandard = payload.isRankedStandard === false ? false : computedStandard;
       const normalizedCode = payload.code.toUpperCase();
       let passwordHash =
@@ -2668,6 +2674,12 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.pruneExpiredReconnectSlots(nowMs);
       let peers = this.getOpenSandstormSockets();
 
+      if (this.meta.rules.sameLoadout && (parsed.kitVersion !== SANDSTORM_KIT_VERSION ||
+          parsed.kitVersion !== this.meta.rules.kitVersion)) {
+        this.sendSandstormSys(ws, { t: 'error', code: 'kit_version', msg: '同装对决套装版本不兼容，请更新客户端' });
+        ws.close(1008, 'kit_version');
+        return;
+      }
       if (parsed.role === 'spec') {
         if (!passwordMatches) {
           this.logArenaEvent('warn', '观战握手房间密码错误', { userId: att.userId });
@@ -3267,6 +3279,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             opts?: {
               mode?: string;
               map?: string;
+              sameLoadout?: unknown;
+              kitVersion?: unknown;
               mutators?: unknown;
               coopMode?: unknown;
               roundsToWin?: unknown;
@@ -3434,6 +3448,17 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               ? sanitizeSandstormMutators(ctrl.opts?.mutators)
               : null;
 
+            if (ctrl.opts) {
+              const wasEnabled = !!this.meta.rules.sameLoadout;
+              const enabled = ctrl.opts.sameLoadout === undefined ? wasEnabled : ctrl.opts.sameLoadout;
+              const error = sameLoadoutError(enabled, ctrl.opts.kitVersion ?? this.meta.rules.kitVersion,
+                nextMode ?? this.meta.mode, ctrl.opts.mutators ?? this.meta.mutators);
+              this.ensureSocketCache();
+              if (error || (enabled !== wasEnabled && (ctrl.t !== 'lobby' || ctrl.ing || this.guestsByPid.size))) {
+                this.sendSandstormSys(ws, { t: 'error', code: 'kit_rules', msg: error || '仅空房候场时可切换同装对决' });
+                return;
+              }
+            }
             let nextScoreRed: number | null = null;
             let nextScoreBlue: number | null = null;
             let stateDirty = false;
@@ -3520,6 +3545,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               const patchedRules = sanitizeRoomExtendedRules(ctrl.opts);
               if (Object.keys(patchedRules).length > 0) {
                 const mergedRules: RoomExtendedRules = { ...this.meta.rules, ...patchedRules };
+                if (!mergedRules.sameLoadout) delete mergedRules.kitVersion;
                 if (JSON.stringify(mergedRules) !== JSON.stringify(this.meta.rules)) {
                   this.meta.rules = mergedRules;
                   metaDirty = true;
@@ -3528,7 +3554,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               }
             }
             const nextStandard =
-              !this.meta.presetId && !this.meta.coopMode && this.meta.mutators.length === 0;
+              !this.meta.rules.sameLoadout && !this.meta.presetId && !this.meta.coopMode && this.meta.mutators.length === 0;
             if (nextStandard !== this.meta.isRankedStandard) {
               this.meta.isRankedStandard = nextStandard;
               metaDirty = true;

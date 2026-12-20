@@ -473,7 +473,7 @@ class NetConn {
 
       ws.onopen = () => {
         opened = true;
-        const hello = { t: 'hello', role, name };
+        const hello = { t: 'hello', role, name, kitVersion: SameLoadout.version };
         if (this.reconnectToken && role === 'guest') hello.reconnectToken = this.reconnectToken;
         if (this.password) hello.password = this.password;
         _arenaLog('info', 'ws open -> hello sent', {
@@ -559,6 +559,11 @@ class NetConn {
         try { m = JSON.parse(s.slice(i + 1)); } catch (err) { return; }
         if (!welcomed) {
           if (from === 0 && m && m.t === 'welcome' && m.id != null) {
+            if (m.sameLoadout && m.kitVersion !== SameLoadout.version) {
+              fail('同装对决套装版本不兼容，请更新客户端', 'kit_version', 1008);
+              ws.close(1000, 'kit_version');
+              return;
+            }
             welcomed = true;
             settled = true;
             clearTimers();
@@ -1773,6 +1778,8 @@ class NetHost {
       sc: [md.score.CT, md.score.T],
       tl: !C4Clock.active(md) && md.timeLeft ? r2(md.timeLeft()) : null,
       rd: md.round || 0,
+      ...(md.sameLoadout ? { sl: md.sameLoadout.kitId } : {}),
+      ...(md.lockedSite ? { siteLock: md.lockedSite } : {}),
       fr: g.frozen ? 1 : 0,
       ov: g.over ? 1 : 0,
       ia: g.infiniteAmmo ? 1 : 0,
@@ -2184,6 +2191,7 @@ class NetClient {
   _dispatchMessage(from, m) {
     if (m.t === 's') {
       if (!m.m || typeof m.m !== 'object' || !Array.isArray(m.A) || !Number.isFinite(Number(m.ht))) return;
+      if (m.m.rd < (this.g.mode?.round || 0)) return;
       // UDP 丢弃乱序旧快照 + 真实丢包率统计（64 帧滑动窗口）
       if (typeof m.sq === 'number' && Number.isFinite(m.sq)) {
         if (m.sq <= this.lastSnapSq) return;
@@ -2385,6 +2393,10 @@ class NetClient {
   applyStatePacket(rows, hostTime) {
     if (!this.g || !Array.isArray(rows)) return;
     const g = this.g, P = g.player, md = g.mode;
+    if (g.opts?.sameLoadout && Number.isFinite(hostTime)) {
+      if (hostTime < this._lastInventoryTime) return;
+      this._lastInventoryTime = hostTime;
+    }
     for (const st of rows) {
       if (!Array.isArray(st) || st.length < 10) continue;
       const a = this.byId.get(st[0]);
@@ -2553,6 +2565,13 @@ class NetClient {
   applySelf(m) {
     if (!this.g || !m || !m.m || typeof m.m !== 'object' || !Array.isArray(m.A)) return;
     const g = this.g, P = g.player, M = m.m;
+    if (M.rd < (g.mode?.round || 0)) return;
+    if (g.mode && g.opts?.sameLoadout && M.sl && Number.isSafeInteger(M.rd)) {
+      const current = g.mode.sameLoadout;
+      if (current?.round === M.rd && current.kitId !== M.sl) return;
+      if (!current || M.rd > current.round) g.mode.sameLoadout = SameLoadout.state(M.rd, M.sl);
+    }
+    if (g.mode && M.siteLock) g.mode.lockedSite = M.siteLock;
     const rawMe = (!this.isSpectator && (m.me || (m.M && typeof m.M === 'object' && m.M[this.conn.id]))) || null;
     if (rawMe && typeof rawMe === 'object') {
       if (!this._lastMeMeta) this._lastMeMeta = {};
@@ -3741,6 +3760,8 @@ function normLobbyOpts(raw, fallback) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const mode = VALID_LOBBY_MODES.includes(src.mode) ? src.mode : (VALID_LOBBY_MODES.includes(base.mode) ? base.mode : 'comp');
   const mutators = normLobbyMutators(src.mutators !== undefined ? src.mutators : base.mutators);
+  const requested = src.sameLoadout ?? base.sameLoadout;
+  const sameLoadout = requested === true && SameLoadout.allowed(mode, mutators);
   const rawSize = Number(src.size !== undefined ? src.size : base.size);
   const size = mode === 'wingman' ? 2 : clamp(Number.isFinite(rawSize) ? Math.round(rawSize) : 5, 1, 5);
   const lowGrav = mutators.includes('scout') ? true : !!(src.lowGrav !== undefined ? src.lowGrav : base.lowGrav);
@@ -3770,6 +3791,8 @@ function normLobbyOpts(raw, fallback) {
     ff: !!(src.ff !== undefined ? src.ff : base.ff),
     lowGrav,
     mutators,
+    sameLoadout,
+    kitVersion: sameLoadout ? (src.kitVersion ?? base.kitVersion ?? SameLoadout.version) : undefined,
     coopMode,
     presetId,
     allVsAi,
@@ -4103,7 +4126,23 @@ const Lobby = {
     const applyLobbyOptBtn = (b) => {
       if (!b || this.role !== 'host') return;
       const k = b.dataset.k, v = b.dataset.v;
-      if (k === 'mut') {
+      if (this.opts.sameLoadout && ((k === 'mode' && !SameLoadout.allowed(v, [])) ||
+          (k === 'mut' && !SameLoadout.allowed(this.opts.mode, [v])))) {
+        this.status('同装对决仅支持回合制，不能启用强制武器词条', true);
+        return;
+      }
+      if (k === 'sameLoadout') {
+        if (this.inGame || this.players.length > 1 || this.spectators.length) {
+          this.status('仅空房候场时可切换同装对决', true);
+          return;
+        }
+        if (v === '1' && !SameLoadout.allowed(this.opts.mode, this.opts.mutators)) {
+          this.status('请先取消强制武器词条', true);
+          return;
+        }
+        this.opts.sameLoadout = v === '1';
+        this.opts.kitVersion = SameLoadout.version;
+      } else if (k === 'mut') {
         const cur = new Set(normLobbyMutators(this.opts.mutators));
         if (v === 'hsonly' || v === 'nadefest' || v === 'vampire' || v === 'bighead' || v === 'randomgun') {
           if (cur.has(v)) cur.delete(v); else cur.add(v);
@@ -4301,6 +4340,7 @@ const Lobby = {
       if (Engine.opts.diff) this.opts.diff = Engine.opts.diff;
       if (Engine.opts.size != null) this.opts.size = Number(Engine.opts.size) || 5;
       if (Engine.opts.lowGrav != null) this.opts.lowGrav = !!Engine.opts.lowGrav;
+      this.opts.sameLoadout = Engine.opts.sameLoadout === true;
       if (Engine.opts.mutators != null) this.opts.mutators = normLobbyMutators(Engine.opts.mutators);
       this.opts = normLobbyOpts(this.opts);
     }
@@ -4635,6 +4675,7 @@ const Lobby = {
         mode,
         mapId,
         mutators: this.opts.mutators || [],
+        ...(this.opts.sameLoadout ? { sameLoadout: true, kitVersion: this.opts.kitVersion } : {}),
         coopMode: !!this.opts.coopMode,
         ...(this.opts.presetId ? { presetId: this.opts.presetId } : {}),
         ...(password ? { password } : {}),
@@ -4758,7 +4799,7 @@ const Lobby = {
       const myUserId = (hostWelcome && hostWelcome.userId) ||
         (typeof SandstormAccount !== 'undefined' ? SandstormAccount.getUserId() : '');
       this.conn = conn; this.role = 'host'; this.roomCode = code; this.name = verifiedName; this.hostIn = true; this.hostGame = false;
-      this.isRankedStandard = hostWelcome && hostWelcome.isRankedStandard === false ? false : (!this.opts.presetId && !this.opts.coopMode && !this.opts.allVsAi && (!this.opts.mutators || this.opts.mutators.length === 0));
+      this.isRankedStandard = hostWelcome && hostWelcome.isRankedStandard === false ? false : (!this.opts.sameLoadout && !this.opts.presetId && !this.opts.coopMode && !this.opts.allVsAi && (!this.opts.mutators || this.opts.mutators.length === 0));
       this.coopCheckpoints = Array.isArray(hostWelcome && hostWelcome.coopCheckpoints) ? hostWelcome.coopCheckpoints.slice() : [];
       this.spectators = [];
       this.stopPublicPoll();
@@ -4972,7 +5013,7 @@ const Lobby = {
       const verifiedName = (welcome && welcome.name) || name;
       this.conn = conn; this.role = joinRole; this.roomCode = code; this.name = verifiedName; this.hostGame = false;
       this.isRankedStandard = welcome && welcome.isRankedStandard === false ? false : true;
-      const welcomeRulePatch = {};
+      const welcomeRulePatch = { sameLoadout: !!welcome?.sameLoadout, kitVersion: welcome?.kitVersion };
       if (welcome && typeof welcome.coopMode === 'boolean') welcomeRulePatch.coopMode = welcome.coopMode;
       if (welcome && typeof welcome.presetId === 'string') welcomeRulePatch.presetId = welcome.presetId;
       if (welcome && typeof welcome.allVsAi === 'boolean') welcomeRulePatch.allVsAi = welcome.allVsAi;
@@ -6466,6 +6507,11 @@ const Lobby = {
       return;
     }
     if (m.t === 'start') {
+      if (m.opts?.sameLoadout && (m.opts.kitVersion !== SameLoadout.version ||
+          !SameLoadout.allowed(m.opts.mode, m.opts.mutators))) {
+        this.status('同装对决配置或套装版本不兼容，请更新客户端', true);
+        return;
+      }
       if (this.inGame && this.ctx) {
         if (m.rematch || (typeof Engine !== 'undefined' && Engine.game && Engine.game.over)) {
           if (typeof Engine !== 'undefined') Engine.quitToMenu(true);
@@ -6579,6 +6625,7 @@ const Lobby = {
       mode: '模式',
       map: '战术地图',
       mut: '玩法词条',
+      sameLoadout: '同装对决',
       diff: '机器人难度',
       size: '每队人数（空位补 AI）',
       allVsAi: '联机协作对抗',
@@ -6622,6 +6669,7 @@ const Lobby = {
         seg('allVsAi', [[0, '标准对抗'], [1, '全员人机协作']]) +
         sizeHtml +
         roundRulesHtml +
+        (isRoundMode ? seg('sameLoadout', [[0, '关'], [1, '统一配装 · 禁购']]) : '') +
         seg('ff', [[0, '关'], [1, '开']]) +
         seg('lowGrav', [[0, '标准'], [1, '火星 0.48g']]) +
         seg('coopMode', [[0, '竞技'], [1, '好友协作 (非排位)']]);
@@ -6689,7 +6737,7 @@ const Lobby = {
     const lockTag = this.roomLocked ? ' · 房间已锁定' : '';
     const customTag = O.coopMode
       ? ' · 好友协作（检查点同步 / 不计标准天梯）'
-      : (O.allVsAi || O.presetId || (O.mutators && O.mutators.length > 0) || this.isRankedStandard === false)
+      : (O.sameLoadout || O.allVsAi || O.presetId || (O.mutators && O.mutators.length > 0) || this.isRankedStandard === false)
         ? ' · 自定义规则（不计标准天梯）'
         : '';
     if ($('lbRole')) {

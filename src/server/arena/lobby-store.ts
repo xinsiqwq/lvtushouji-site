@@ -27,6 +27,8 @@ export type ArenaLobbySummaryV65 = ArenaLobbySummary & {
   region?: ArenaRegionHint;
   ctSize?: number;
   tSize?: number;
+  sameLoadout?: boolean;
+  kitVersion?: number;
   allVsAi?: boolean;
   startMoney?: number;
   halftimeSwap?: boolean;
@@ -36,6 +38,8 @@ export type ArenaLobbySummaryV65 = ArenaLobbySummary & {
 export type RoomExtendedRules = {
   ctSize?: number;
   tSize?: number;
+  sameLoadout?: boolean;
+  kitVersion?: number;
   allVsAi?: boolean;
   startMoney?: number;
   halftimeSwap?: boolean;
@@ -53,6 +57,10 @@ export function sanitizeRoomExtendedRules(raw: unknown): RoomExtendedRules {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
   const out: RoomExtendedRules = {};
+  if (typeof obj.sameLoadout === 'boolean') {
+    out.sameLoadout = obj.sameLoadout;
+    if (obj.sameLoadout && typeof obj.kitVersion === 'number') out.kitVersion = obj.kitVersion;
+  }
   if (typeof obj.ctSize === 'number' && Number.isInteger(obj.ctSize) && obj.ctSize >= 1 && obj.ctSize <= 5) {
     out.ctSize = obj.ctSize;
   }
