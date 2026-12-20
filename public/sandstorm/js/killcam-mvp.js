@@ -364,6 +364,49 @@ const KillcamMVP = (() => {
   }
 
   return {
+    isPlaying() { return kc.active; },
+    clutchDefuse(seconds) { return Number.isFinite(seconds) && seconds >= 0 && seconds < 1; },
+
+    // Event IDs are shared by kills and medals. A reconnect snapshot closes the
+    // prefix; retain holes above it because interpolated remote kills arrive later.
+    acceptCombat(game, ev) {
+      if (ev.isReplay) return false;
+      if (ev.eventId == null) return true; // v7 killfeed
+      if (!Number.isSafeInteger(ev.eventId) || ev.eventId <= (game.combatFloor || 0) ||
+          typeof ev.matchId !== 'string' || !ev.matchId ||
+          (game.matchId && ev.matchId !== game.matchId) ||
+          ev.round !== (game.mode.round || 0)) return false;
+      game.matchId = ev.matchId;
+      const seen = game.combatSeen || (game.combatSeen = new Set());
+      if (seen.has(ev.eventId)) return false;
+      seen.add(ev.eventId);
+      return true;
+    },
+
+    // Submit the authoritative flags first. Neon uses the same key in killfeed,
+    // so its compatibility fallback cannot infer a medal from the current gun.
+    confirmKill(game, data) {
+      if (kc.active || !data.killer || data.killer !== game.player || !HUD.onKillConfirm) return;
+      const flags = [];
+      if (data.hs) flags.push('headshot');
+      if (data.wallbang) flags.push('wallbang');
+      if (data.smoke) flags.push('smoke');
+      if (data.noscope) flags.push('noscope');
+      if (data.lastRound) flags.push('lastRound');
+      HUD.onKillConfirm({
+        matchId: game.matchId || game.net?.roomCode || 'local', round: game.mode.round || 0,
+        eventId: data.eventId, killerId: data.killer.id, victimId: data.victim.id,
+        victimName: data.victim.name, wid: data.wid || data.weapon, flags,
+      });
+    },
+
+    confirmDefuse(ev) {
+      if (kc.active || ev.isReplay || !this.clutchDefuse(ev.remaining)) return;
+      const desc = '距引爆剩余 ' + ev.remaining.toFixed(3) + ' 秒';
+      if (HUD.onAchievement) HUD.onAchievement({ ...ev, type: 'clutch_defuse', desc });
+      else emitMedal('clutch_defuse', '极限拆除', desc, '#22d3ee', 2);
+    },
+
     reset(game) {
       buffers.clear();
       sampleAcc = 0;

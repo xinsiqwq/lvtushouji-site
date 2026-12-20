@@ -95,3 +95,71 @@ describe('A04 same loadout', () => {
     })`)).toBe(true);
   });
 });
+
+describe('A03 authoritative combat confirmations', () => {
+  async function medals() {
+    const fs = await import('node:fs');
+    const vm = await import('node:vm');
+    const confirmations: any[] = [];
+    const HUD = { onKillConfirm: (event: any) => confirmations.push(event) };
+    const source = fs.readFileSync('public/sandstorm/js/killcam-mvp.js', 'utf8');
+    const api = vm.runInNewContext(source + '\nKillcamMVP', { THREE: { Vector3: class {} }, HUD });
+    return { api, confirmations };
+  }
+
+  it.each([[0, true], [0.999999, true], [1, false], [-0.01, false], [NaN, false]] as const)(
+    'uses the actual remaining fuse %s', async (sec, expected) => {
+      const { api } = await medals();
+      expect(api.clutchDefuse(sec)).toBe(expected);
+    },
+  );
+
+  it('deduplicates per victim event and rejects stale, replayed and pre-resync kills', async () => {
+    const { api } = await medals();
+    const game = { mode: { round: 3 }, matchId: 'M', combatFloor: 8 };
+    const e = { matchId: 'M', round: 3, eventId: 9 };
+    expect(api.acceptCombat(game, e)).toBe(true);
+    expect(api.acceptCombat(game, e)).toBe(false);
+    expect(api.acceptCombat(game, { ...e, eventId: 10 })).toBe(true);
+    expect(api.acceptCombat(game, { ...e, eventId: 8 })).toBe(false);
+    expect(api.acceptCombat(game, { ...e, eventId: 11, isReplay: true })).toBe(false);
+    expect(api.acceptCombat(game, { ...e, eventId: 11, matchId: 'old' })).toBe(false);
+    expect(api.acceptCombat(game, { ...e, eventId: 11, round: 2 })).toBe(false);
+    expect(api.acceptCombat(game, { t: 'kill', ht: 4 })).toBe(true);
+  });
+
+  it('feeds the confirmed flags before HUD can guess from a switched or empty weapon', async () => {
+    const { api, confirmations } = await medals();
+    const game = { player: { weapon: { mag: 0 } }, mode: { round: 3 }, matchId: 'M' };
+    const feed = { killer: game.player, victim: { id: 8 }, wid: 'nova', hs: true, eventId: 1 };
+    api.confirmKill(game, feed);
+    api.confirmKill(game, { ...feed, eventId: 2, lastRound: true, wallbang: true });
+    expect(confirmations.map(e => e.flags)).toEqual([['headshot'], ['headshot', 'wallbang', 'lastRound']]);
+  });
+
+  it('captures the pre-shot magazine once for all pellets and consumes only one shell', async () => {
+    const fs = await import('node:fs');
+    const vm = await import('node:vm');
+    const source = fs.readFileSync('public/sandstorm/js/actor.js', 'utf8');
+    const Actor = vm.runInNewContext(source + '\nActor', {
+      THREE: { Vector3: class {} }, DEG: 0, rand: () => 0, dirFromAngles: () => ({}), patternAt: () => [0, 0],
+    });
+    const marks: boolean[] = [];
+    const actor = Object.assign(Object.create(Actor.prototype), {
+      game: {
+        weaponFired() {},
+        fireBullet(_a: unknown, _e: unknown, _d: unknown, _w: unknown, opts: { lastRound: boolean }) {
+          marks.push(opts.lastRound);
+        },
+      },
+      _t: { a: { copy() { return this; }, normalize() {}, clone() { return {}; } } },
+      events: [], eyePos() { return {}; }, inaccuracy() { return 0; },
+    });
+    const weapon = { mag: 2, def: { id: 'nova', pellets: 8, viewKick: [0, 0] } };
+    Object.defineProperty(actor, 'weapon', { value: weapon });
+    actor.fire(1, false);
+    actor.fire(2, false);
+    expect(marks).toEqual([...Array(8).fill(false), ...Array(8).fill(true)]);
+    expect(weapon.mag).toBe(0);
+  });
+});

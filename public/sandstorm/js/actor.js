@@ -1212,6 +1212,7 @@ class Actor {
     const isFan = !!(fireOpts && fireOpts.fan);
     const isCharged = !!(fireOpts && fireOpts.charged);
     this.spawnProtect = 0;
+    const lastRound = w.mag === 1;
     w.mag--;
     this.nextFire = now + (isFan && def.fanCycle ? def.fanCycle : def.cycle);
     this.lastShot = now;
@@ -1262,7 +1263,7 @@ class Actor {
         ? { t: 'shot', a: this.id, o: _anv(eye), ds: dirs.map(_anv), w: def.id }
         : { t: 'shot', a: this.id, o: _anv(eye), d: _anv(dirs[0]), w: def.id });
     }
-    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, pelletIdx: i, fan: isFan }); };
+    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, lastRound, pelletIdx: i, fan: isFan }); };
     if (this.remote && g.net) g.net.rewind(this, shootAll);
     else shootAll();
     if (this.isPlayer && typeof HUD !== 'undefined' && HUD.flushHitmarker) HUD.flushHitmarker();

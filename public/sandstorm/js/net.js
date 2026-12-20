@@ -3357,14 +3357,25 @@ class NetClient {
         }
         break;
       }
+      case 'medal': {
+        if (!this.isSpectator && ev.a === this.myId && ev.type === 'clutch_defuse' &&
+            KillcamMVP.acceptCombat(g, ev)) KillcamMVP.confirmDefuse(ev);
+        break;
+      }
       case 'kill': {
         const v = A(ev.v), k = A(ev.k);
         if (!v) break;
         const assister = ev.as != null
           ? (typeof ev.as === 'number' ? A(ev.as) : ev.as)
           : (ev.assister != null ? (typeof ev.assister === 'number' ? A(ev.assister) : ev.assister) : null);
-        HUD.killfeed({
-          killer: k && k !== v ? k : null,
+        if (!KillcamMVP.acceptCombat(g, ev)) break;
+        // Ignore a delayed death from a prior life without discarding a newer spawn.
+        if (ev.victimSeq != null && v.spawnSeq != null && ((v.spawnSeq - ev.victimSeq) & 255) > 0 &&
+            ((v.spawnSeq - ev.victimSeq) & 255) < 128) break;
+        const feed = {
+          eventId: ev.eventId || ('legacy_' + ev.ht + '_' + ev.v),
+          wid: ev.wid, lastRound: !!(ev.eventId && ev.lastRound),
+          killer: k && k !== v ? (this.isSpectator ? { name: k.name, team: k.team } : k) : null,
           victim: v,
           weapon: ev.w,
           hs: !!ev.hs,
@@ -3376,7 +3387,9 @@ class NetClient {
           assister,
           flashAssist: !!ev.fa || !!ev.flashAssist,
           mine: !this.isSpectator && (ev.k === this.myId || ev.v === this.myId || (assister && assister.id === this.myId)),
-        });
+        };
+        if (!this.isSpectator) KillcamMVP.confirmKill(g, feed);
+        HUD.killfeed(feed);
         const isFFA = g.mode && g.mode.id === 'ffa';
         const isEnemyKill = !!(k && k !== v && (isFFA || k.team !== v.team));
         if (isEnemyKill) k.roundKills = (k.roundKills || 0) + 1;

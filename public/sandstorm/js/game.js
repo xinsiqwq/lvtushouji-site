@@ -113,6 +113,8 @@ class Game {
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.reset) KillcamMVP.reset(this);
     // 联机：net = NetHost（房主，权威对局）或 NetClient（加入者，照快照显示）
     this.net = this.opts.net || null; this.client = !!(this.net && this.net.client);
+    this.matchId = this.client ? null : Date.now().toString(36);
+    this.combatSeq = 0;
     const modeId = this.opts.mode || 'comp';
     if (this.client) {
       this.mode = new ModeMirror(this, modeId);
@@ -436,12 +438,19 @@ class Game {
       fires,
       pings,
       broken: (this.world && typeof this.world.getBrokenBreakableIds === 'function') ? this.world.getBrokenBreakableIds() : [],
+      matchId: this.matchId, combatSeq: this.combatSeq,
       round: (md && md.round) || 0,
       site: (md && md.bomb && md.bomb.site) || '',
     };
   }
   applyWorldSnapshot(snap) {
     if (!snap || typeof snap !== 'object') return;
+    if (snap.matchId && Number.isSafeInteger(snap.combatSeq)) {
+      if (this.matchId && snap.matchId !== this.matchId) return;
+      this.matchId = snap.matchId;
+      this.combatFloor = Math.max(this.combatFloor || 0, snap.combatSeq);
+      if (this.combatSeen) for (const id of this.combatSeen) if (id <= this.combatFloor) this.combatSeen.delete(id);
+    }
     if (Array.isArray(snap.drops)) {
       for (const d of snap.drops) this.restoreDrop(d, true);
     }
@@ -668,7 +677,7 @@ class Game {
             const thruSmoke = !!(typeof Effects !== 'undefined' && Effects.smokeBlocks && Effects.smokeBlocks(o, pt));
             this.applyDamage(v, sh, damage, ah.group, def, d, pt, wall, false, {
               wall, smoke: thruSmoke, noscope: shNoscope, air: shAir, blind: shBlind,
-              wasScoped: !!wasScoped,
+              wasScoped: !!wasScoped, lastRound: !!opts?.lastRound,
             });
           }
         }
@@ -1188,7 +1197,10 @@ class Game {
     const kfAir = !!f.air;
     const kfBlind = !!f.blind;
 
-    HUD.killfeed({
+    const stamp = { matchId: this.matchId, round: md.round || 0, eventId: ++this.combatSeq };
+    const lastRound = enemyKill && !!f.lastRound && !isMelee && md.id !== 'range' && !this.isTestFire;
+    const feed = {
+      ...stamp, lastRound, wid: def && def.id,
       killer: att && att !== v ? att : null,
       victim: v,
       weapon: def ? def.name : '坠落',
@@ -1202,7 +1214,9 @@ class Game {
       assister,
       flashAssist,
       mine: (att && att.isPlayer) || v.isPlayer || (assister && assister.isPlayer),
-    });
+    };
+    KillcamMVP.confirmKill(this, feed);
+    HUD.killfeed(feed);
     if (att && att.isPlayer && enemyKill) {
       const streakRate = 1 + Math.min(4, Math.max(0, (att.roundKills || 1) - 1)) * 0.075;
       Sound.play(hs ? 'kill_hs' : 'kill_confirm', { vol: hs ? 0.64 : 0.56, rate: streakRate });
@@ -1254,7 +1268,7 @@ class Game {
     // 先广播：加入者要在武器掉落之前用同一个姿态生成布娃娃
     if (this.net) {
       this.emit({
-        t: 'kill', v: v.id, k: att ? att.id : 0, w: def ? def.name : '坠落', wid: def && def.id ? def.id : '',
+        ...stamp, lastRound, t: 'kill', victimSeq: v.spawnSeq & 255, v: v.id, k: att ? att.id : 0, w: def ? def.name : '坠落', wid: def && def.id ? def.id : '',
         hs: hs ? 1 : 0, wb: wb ? 1 : 0, smk: kfSmoke ? 1 : 0, ns: kfNoscope ? 1 : 0, air: kfAir ? 1 : 0, bld: kfBlind ? 1 : 0,
         as: assister ? assister.id : 0, fa: flashAssist ? 1 : 0,
         dir: dir ? _nv(dir) : null, g: group,
@@ -4605,7 +4619,17 @@ class ModeComp {
         B.defuseT += Math.min(dt, prevTimer);
         defuser.defuseT = B.defuseT;
         if (Math.floor(prev * 2) !== Math.floor(B.defuseT * 2)) g.playAt('keypad', B.pos, { vol: 0.5, ref: 3 });
-        if (B.defuseT >= (defuser.inv.defuser ? 5 : 10)) { B.defused = true; defuser.defusing = false; g.playAt('defused', B.pos, { vol: 0.9, ref: 6 }); defuser.mvpFlag = true; this.endRound('CT', 'defuse'); return; }
+        const required = defuser.inv.defuser ? 5 : 10;
+        if (B.defuseT >= required) {
+          B.defused = true;
+          // Resolve at the completion instant, even if the step overshoots it.
+          B.remainingAtDefuse = Math.max(0, prevTimer - (required - prev));
+          defuser.defusing = false;
+          g.playAt('defused', B.pos, { vol: 0.9, ref: 6 });
+          defuser.mvpFlag = true;
+          this.endRound('CT', 'defuse');
+          return;
+        }
       } else { B.defuser = null; B.defuseT = 0; }
       if (B.timer <= 0) {
         if (defuser) { defuser.defusing = false; defuser.defuseT = 0; }
@@ -4725,6 +4749,14 @@ class ModeComp {
     const g = this.g;
     if (this.phase !== 'live') return;
     this.phase = 'post'; this.t = 5.5;
+    if (reason === 'defuse' && this.bomb?.defused && this.bomb.defuser &&
+        KillcamMVP.clutchDefuse(this.bomb.remainingAtDefuse)) {
+      const actor = this.bomb.defuser;
+      const medal = { t: 'medal', a: actor.id, type: 'clutch_defuse', remaining: this.bomb.remainingAtDefuse,
+        matchId: g.matchId, round: this.round, eventId: ++g.combatSeq };
+      if (actor === g.player) KillcamMVP.confirmDefuse(medal);
+      if (actor.remote) g.emit(medal);
+    }
     this.score[winner]++;
     const loser = winner === 'CT' ? 'T' : 'CT';
     const bonus = reason === 'bomb' || reason === 'defuse' ? 3500 : 3250;
