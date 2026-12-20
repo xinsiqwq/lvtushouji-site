@@ -957,11 +957,127 @@ const HUD = (() => {
     },
     damageFromWorld(worldYaw) { api.damageFrom(worldYaw, true); },
 
+    formatContextPrompt(target, opts = {}) {
+      if (!target || typeof target !== 'object') return { text: '', kind: '', emptyMag: false, state: '', parts: null };
+      const isTouch = !!opts.isTouch;
+      const keyTxt = isTouch ? '点击 [交互]' : `[${opts.useKeyLabel || 'E'}]`;
+      if (target.kind === 'gun') {
+        const name = (target.wid && typeof WEAPONS !== 'undefined' && WEAPONS[target.wid] && WEAPONS[target.wid].name)
+          || target.name || target.wid || '武器';
+        const hasMag = target.ammoKnown !== false && Number.isFinite(Number(target.mag));
+        const hasRes = target.ammoKnown !== false && Number.isFinite(Number(target.reserve));
+        if (!hasMag) {
+          return {
+            kind: 'gun', emptyMag: false, state: 'unknown',
+            text: `${keyTxt} 交换 ${name}`,
+            parts: { key: keyTxt, verb: ` 交换 ${name}`, empty: false, ammo: '', eta: '', etaCls: '' },
+          };
+        }
+        const mag = Math.max(0, Math.floor(Number(target.mag)));
+        const res = hasRes ? Math.max(0, Math.floor(Number(target.reserve))) : null;
+        if (mag === 0) {
+          const tail = res != null ? ` / ${res}` : '';
+          return {
+            kind: 'gun', emptyMag: true, state: 'empty',
+            text: `${keyTxt} 交换 ${name} · 空匣${tail}`,
+            parts: { key: keyTxt, verb: ` 交换 ${name} · `, empty: true, ammo: tail, eta: '', etaCls: '' },
+          };
+        }
+        const ammoStr = res != null ? ` · ${mag} / ${res}` : ` · ${mag}`;
+        return {
+          kind: 'gun', emptyMag: false, state: 'ok',
+          text: `${keyTxt} 交换 ${name}${ammoStr}`,
+          parts: { key: keyTxt, verb: ` 交换 ${name}`, empty: false, ammo: ammoStr, eta: '', etaCls: '' },
+        };
+      }
+      if (target.kind === 'defuse') {
+        const fuse = Number(target.fuseSec);
+        const req = Number(target.requiredSec);
+        const prog = Math.max(0, Number(target.progressSec) || 0);
+        const valid = Number.isFinite(fuse) && Number.isFinite(req);
+        const verb = target.holding ? ' 正在拆除 C4' : ' 拆除 C4';
+        if (!valid) {
+          return {
+            kind: 'defuse', emptyMag: false, state: 'safe',
+            text: `${keyTxt}${verb}`,
+            parts: { key: target.holding ? '' : keyTxt, verb, empty: false, ammo: '', eta: '', etaCls: '' },
+          };
+        }
+        const remReq = Math.max(0, req - prog);
+        const margin = fuse - remReq;
+        // 严格使用未舍入值决定正负与临界状态，接近 0 标为“临界”
+        let state = 'safe';
+        let eta = '';
+        if (Math.abs(margin) < 0.20) {
+          state = 'critical';
+          eta = `临界 (${margin >= 0 ? '+' : '-'}${Math.abs(margin).toFixed(1)}s)`;
+        } else if (margin >= 0.20) {
+          state = 'safe';
+          eta = `可拆 · 预计余 ${margin.toFixed(1)}s`;
+        } else {
+          state = 'fail';
+          eta = `时间不足 · 差 ${Math.abs(margin).toFixed(1)}s`;
+        }
+        return {
+          kind: 'defuse', emptyMag: false, state, margin,
+          text: `${target.holding ? '' : keyTxt}${verb} · ${eta}`.trim(),
+          parts: { key: target.holding ? '' : keyTxt, verb, empty: false, ammo: '', eta, etaCls: state },
+        };
+      }
+      return { text: '', kind: '', emptyMag: false, state: '', parts: null };
+    },
+
+    setContextTarget(target, opts) {
+      const info = api.formatContextPrompt(target, opts);
+      const el = E.contextPrompt;
+      if (!info.text) {
+        if (typeof TouchHud !== 'undefined' && TouchHud.setUseContext) TouchHud.setUseContext(null);
+        api.setPrompt('');
+        return;
+      }
+      if (typeof TouchHud !== 'undefined' && TouchHud.setUseContext) {
+        TouchHud.setUseContext(info);
+      }
+      if (!el || typeof document === 'undefined' || !el.appendChild) {
+        api.setPrompt(info.text);
+        return;
+      }
+      if (lastPrompt === info.text) return;
+      lastPrompt = info.text;
+      let refs = el._ctxRefs;
+      if (!refs) {
+        el.textContent = '';
+        const k = document.createElement('span'); k.className = 'ctx-key';
+        const v = document.createElement('span'); v.className = 'ctx-verb';
+        const em = document.createElement('span'); em.className = 'ctx-empty hidden'; em.textContent = '空匣';
+        const am = document.createElement('span'); am.className = 'ctx-ammo';
+        const et = document.createElement('span'); et.className = 'ctx-eta hidden';
+        el.appendChild(k); el.appendChild(v); el.appendChild(em); el.appendChild(am); el.appendChild(et);
+        refs = el._ctxRefs = { k, v, em, am, et };
+      }
+      const p = info.parts;
+      if (refs.k.textContent !== p.key) refs.k.textContent = p.key;
+      if (refs.v.textContent !== p.verb) refs.v.textContent = p.verb;
+      refs.em.className = p.empty ? 'ctx-empty' : 'ctx-empty hidden';
+      if (refs.am.textContent !== p.ammo) refs.am.textContent = p.ammo;
+      if (p.eta) {
+        if (refs.et.textContent !== p.eta) refs.et.textContent = p.eta;
+        refs.et.className = `ctx-eta ${p.etaCls}`;
+      } else {
+        refs.et.className = 'ctx-eta hidden';
+      }
+      show('contextPrompt', true);
+    },
+
     setPrompt(text) {
       const s = text ? String(text) : '';
       if (s === lastPrompt) return;
       lastPrompt = s;
+      if (E.contextPrompt && E.contextPrompt._ctxRefs) {
+        E.contextPrompt._ctxRefs = null;
+      }
       if (!s) {
+        if (typeof TouchHud !== 'undefined' && TouchHud.setUseContext) TouchHud.setUseContext(null);
         show('contextPrompt', false);
       } else {
         setText('contextPrompt', s);
@@ -1798,6 +1914,49 @@ const HUD = (() => {
         E.nadeThrowPill.classList.toggle('active', hold > 0);
       }
       if (!P.alive && lastPrompt) api.setPrompt('');
+      // G08 上下文交互提示：优先读取 Astra A02 contextTarget，否则从实时掉落物 / C4 推导
+      if (P.alive && inFirstPerson) {
+        const useKeyLbl = (typeof Keybinds !== 'undefined' && Keybinds.label)
+          ? Keybinds.label('use')
+          : 'E';
+        const isTouch = !!(typeof TouchHud !== 'undefined' && TouchHud.isTouchDevice && TouchHud.isTouchDevice());
+        let ctxTarget = g.contextTarget || null;
+        if (!ctxTarget && md && md.bomb && md.bomb.planted && P.team === 'CT') {
+          const nearDefuse = P.defusing || (typeof g.canDefuseAt === 'function' && g.canDefuseAt(P));
+          if (nearDefuse) {
+            const req = P.inv && P.inv.defuser ? 5.0 : 10.0;
+            const fuse = typeof C4Clock !== 'undefined' && C4Clock.active && C4Clock.active(md)
+              ? Number(md.bomb.timer)
+              : Number(md.bomb.timer);
+            ctxTarget = {
+              kind: 'defuse',
+              fuseSec: fuse,
+              requiredSec: req,
+              progressSec: P.defusing ? (Number(P.defuseT) || 0) : 0,
+              holding: !!P.defusing,
+            };
+          }
+        }
+        if (!ctxTarget && typeof g.hasSwappableDropNear === 'function') {
+          const nd = g.hasSwappableDropNear(P);
+          if (nd && nd.inst) {
+            const known = nd.ammoKnown !== false && Number.isFinite(nd.inst.mag);
+            ctxTarget = {
+              kind: 'gun',
+              wid: nd.inst.id,
+              name: nd.inst.def ? nd.inst.def.name : nd.inst.id,
+              mag: known ? nd.inst.mag : undefined,
+              reserve: known ? nd.inst.reserve : undefined,
+              ammoKnown: known,
+            };
+          }
+        }
+        if (ctxTarget) {
+          api.setContextTarget(ctxTarget, { isTouch, useKeyLabel: useKeyLbl });
+        } else if (lastPrompt && E.contextPrompt && E.contextPrompt._ctxRefs) {
+          api.setContextTarget(null);
+        }
+      }
 
       // 进度条（安放/拆除）
       let prog = null;

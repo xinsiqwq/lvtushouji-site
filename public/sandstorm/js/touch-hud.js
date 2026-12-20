@@ -3,6 +3,7 @@
   let panel, listeners;
   let desktopLocked = false;
   let matchBound = false;
+  let useBtn = null, lastUseSig = '';
   const releases = new Set();
 
   function cancelAll() {
@@ -14,7 +15,8 @@
     releases.clear();
     if (listeners) listeners.abort();
     if (panel) panel.remove();
-    listeners = panel = null;
+    listeners = panel = useBtn = null;
+    lastUseSig = '';
     desktopLocked = false;
     matchBound = false;
   }
@@ -191,6 +193,12 @@
       const button = control(label, position, () => buttonState(action, true), null,
         () => buttonState(action, false));
       button.dataset.action = action;
+      if (action === 'use') {
+        button.id = 'tbUse';
+        button.style.minWidth = '48px';
+        button.style.minHeight = '48px';
+        useBtn = button;
+      }
     }
     const switchBtn = control('切枪', 'left:calc(5% + var(--key) + 10px);bottom:calc(14% + var(--pad) + 10px)',
       () => {
@@ -239,5 +247,30 @@
     setVisible(isTouchDevice());
   }
 
-  global.TouchHud = { init, setVisible, isTouchDevice, dispose };
+  function setUseContext(info) {
+    if (!useBtn) return;
+    let label = '交互';
+    let tone = '';
+    if (info && info.kind === 'gun') {
+      label = info.emptyMag ? '空匣' : '换枪';
+      tone = info.emptyMag ? 'warn' : 'gun';
+    } else if (info && info.kind === 'defuse') {
+      label = info.state === 'fail' ? '不足' : info.state === 'critical' ? '临界' : '拆弹';
+      tone = info.state || 'safe';
+    }
+    const sig = `${label}|${tone}`;
+    if (sig === lastUseSig) return;
+    lastUseSig = sig;
+    useBtn.textContent = label;
+    useBtn.setAttribute('aria-label', label);
+    useBtn.style.borderColor = tone === 'warn' || tone === 'fail'
+      ? 'rgba(255,110,96,0.85)'
+      : tone === 'critical'
+        ? 'rgba(251,191,36,0.85)'
+        : tone === 'safe'
+          ? 'rgba(74,222,128,0.85)'
+          : '#ffffff61';
+  }
+
+  global.TouchHud = { init, setVisible, isTouchDevice, setUseContext, dispose };
 })(typeof window !== 'undefined' ? window : globalThis);
