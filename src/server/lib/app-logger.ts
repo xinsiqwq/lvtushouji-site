@@ -56,7 +56,7 @@ export function classifyApiLogCategory(pathname: string): string {
   return 'api';
 }
 
-let writeCounter = 0;
+
 
 export function normalizeLogLevel(raw: unknown): AppLogLevel {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -213,27 +213,25 @@ function buildInsertStatement(db: D1Database, item: WriteAppLogInput): D1Prepare
     );
 }
 
-async function persistLogsWithPrune(
+async function persistLogs(
   db: D1Database,
   items: readonly WriteAppLogInput[],
 ): Promise<void> {
   if (items.length === 0) return;
   const stmts = items.map((item) => buildInsertStatement(db, item));
-  writeCounter += items.length;
-  // Rolling retention & row-count cap (runs roughly every 25 inserts to keep D1 lean & free)
-  if (writeCounter >= 25) {
-    writeCounter = 0;
-    const cutoff = Date.now() - LOG_RETENTION_MS;
-    stmts.push(
+  await db.batch(stmts);
+}
+
+export async function sweepAppLogs(db: D1Database, now: number) {
+  const cutoff = now - LOG_RETENTION_MS;
+  await db.batch([
       db.prepare('DELETE FROM app_logs WHERE at < ?').bind(cutoff),
       db
         .prepare(
           'DELETE FROM app_logs WHERE id NOT IN (SELECT id FROM app_logs ORDER BY at DESC LIMIT ?)',
         )
         .bind(MAX_STORED_LOG_ROWS),
-    );
-  }
-  await db.batch(stmts);
+  ]);
 }
 
 export function writeAppLogsBatch(
@@ -242,7 +240,7 @@ export function writeAppLogsBatch(
   waitUntil?: (promise: Promise<unknown>) => void,
 ): Promise<void> {
   if (!env.DB || items.length === 0) return Promise.resolve();
-  const task = persistLogsWithPrune(env.DB, items).catch(() => {
+  const task = persistLogs(env.DB, items).catch(() => {
     /* Never allow diagnostic logging failures to affect user requests */
   });
   if (waitUntil) {

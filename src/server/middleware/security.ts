@@ -11,7 +11,7 @@ import type {
 } from '../../shared/types';
 import { extractRequestGeo } from '../lib/request-geo';
 import {
-  resolveTrustedMirrorOrigin,
+  hasVerifiedMirrorProxy,
   TRUSTED_MIRROR_ORIGIN_SET,
 } from '../lib/download-accel';
 import type { AppBindings, CloudContext } from '../types';
@@ -28,9 +28,8 @@ export class CloudSecurityError extends Error {
   }
 }
 
-type SubtleWithTimingSafe = SubtleCrypto & {
-  timingSafeEqual(a: BufferSource, b: BufferSource): boolean;
-};
+import { timingSafeEqualText } from '../lib/constant-time';
+export { timingSafeEqualText };
 
 const DEFAULT_POLICY: SecurityPolicy = {
   recordingEnabled: true,
@@ -61,7 +60,7 @@ const metadata = new WeakMap<
     isSharedMirrorEgress?: boolean;
   }
 >();
-const lastSweep = new WeakMap<D1Database, number>();
+
 
 const clean = (value: unknown, max = 200): string =>
   typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, max) : '';
@@ -85,22 +84,6 @@ export async function hmacHex(secret: string, value: string): Promise<string> {
     ['sign'],
   );
   return hex(await crypto.subtle.sign('HMAC', key, encoder.encode(value)));
-}
-
-export async function timingSafeEqualText(left: string, right: string): Promise<boolean> {
-  const [leftDigest, rightDigest] = await Promise.all([
-    crypto.subtle.digest('SHA-256', encoder.encode(left)),
-    crypto.subtle.digest('SHA-256', encoder.encode(right)),
-  ]);
-  const subtle = crypto.subtle as SubtleWithTimingSafe;
-  if (typeof subtle.timingSafeEqual === 'function') {
-    return subtle.timingSafeEqual(leftDigest, rightDigest);
-  }
-  const a = new Uint8Array(leftDigest);
-  const b = new Uint8Array(rightDigest);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
 }
 
 export function cookieValue(request: Request, name: string): string {
@@ -243,32 +226,13 @@ export async function resolveClientAddress(
   isSharedMirrorEgress: boolean;
 }> {
   const cfIp = normalizeIp(request.headers.get('CF-Connecting-IP') || '127.0.0.1');
-  const isMirror = Boolean(resolveTrustedMirrorOrigin(request));
-  const viewerHeader = request.headers.get('CloudFront-Viewer-Address');
-  const verifySecret = env?.CLOUDFRONT_ORIGIN_VERIFY?.trim() || '';
-  const suppliedVerify = request.headers.get('X-CloudFront-Origin-Verify')?.trim() || '';
-
-  if (verifySecret.length >= 16 && suppliedVerify && viewerHeader) {
-    if (await timingSafeEqualText(suppliedVerify, verifySecret)) {
-      const viewerIp = parseCloudFrontViewerIp(viewerHeader);
-      if (viewerIp) {
-        return {
-          address: viewerIp,
-          addressSource: 'cloudfront-viewer',
-          isSharedMirrorEgress: false,
-        };
-      }
+  if (await hasVerifiedMirrorProxy(request, env)) {
+    const viewerIp = parseCloudFrontViewerIp(request.headers.get('CloudFront-Viewer-Address') || '');
+    if (viewerIp) {
+      return { address: viewerIp, addressSource: 'cloudfront-viewer', isSharedMirrorEgress: false };
     }
+    return { address: cfIp, addressSource: 'cloudfront-shared-egress', isSharedMirrorEgress: true };
   }
-
-  if (isMirror || Boolean(request.headers.get('X-Amz-Cf-Id'))) {
-    return {
-      address: cfIp,
-      addressSource: 'cloudfront-shared-egress',
-      isSharedMirrorEgress: true,
-    };
-  }
-
   return {
     address: cfIp,
     addressSource: 'signed-proxy',
@@ -782,6 +746,18 @@ const PUBLIC_MUTATION_PATHS = new Set([
   '/api/security/visit',
 ]);
 
+export async function verifySetupGrant(request: Request, env: AppBindings, ctx: CloudContext) {
+  const suppliedToken = request.headers.get('x-travel-setup-token');
+  const cookie = cookieValue(request, 'travel_setup');
+  const [expiry, signature] = cookie.split('.');
+  const ttl = Number(expiry) - Date.now();
+  const expected = env.SETUP_TOKEN || '';
+  return expected.length >= 32 && (suppliedToken
+    ? await timingSafeEqualText(suppliedToken, expected)
+    : /^\d{13}\.[a-f0-9]{64}$/.test(cookie) && ttl > 0 && ttl <= 600_000 &&
+      await timingSafeEqualText(signature, await hmacHex(expected, `setup-cookie:${ctx.visitorId}:${expiry}`)));
+}
+
 export async function authorizeCloudMutation(request: Request, ctx: CloudContext): Promise<void> {
   if (['GET', 'HEAD', 'OPTIONS'].includes(request.method.toUpperCase())) return;
   let sameOrigin = false;
@@ -931,13 +907,8 @@ async function handleAuthAction(
 
   if (action === 'setup') {
     if (ctx.configured) throw new CloudSecurityError('管理口令已经设置', 409);
-    const suppliedToken =
-      request.headers.get('x-travel-setup-token') || cookieValue(request, 'travel_setup');
-    if (
-      !env.SETUP_TOKEN ||
-      env.SETUP_TOKEN.length < 32 ||
-      !(await timingSafeEqualText(suppliedToken, env.SETUP_TOKEN))
-    ) {
+    const valid = await verifySetupGrant(request, env, ctx);
+    if (!valid) {
       throw new CloudSecurityError('初始化入口无效，请使用部署时生成的安全链接', 403);
     }
   } else if (!ctx.configured) {
@@ -1625,10 +1596,31 @@ export async function finishCloudResponse(
     );
   }
 
-  const shouldSweep = now - (lastSweep.get(env.DB) || 0) > 60_000 || info?.kind === 'policy';
-  const sweepStatements: D1PreparedStatement[] = [];
-  if (shouldSweep) {
-    sweepStatements.push(
+  if (waitUntil && kind === 'access') {
+    if (auditStatements.length) {
+      waitUntil(env.DB.batch(auditStatements).catch(() => { /* Best-effort audit */ }));
+    }
+    return result;
+  }
+
+  if (auditStatements.length) {
+    try {
+      await env.DB.batch(auditStatements);
+    } catch {
+      if (!isWebSocketUpgrade) {
+        result.headers.set('x-travel-audit', 'unavailable');
+      }
+    }
+  }
+
+  return result;
+}
+
+export async function sweepSecurity(env: Pick<AppBindings, 'DB'>, now: number) {
+  const raw = await getSetting(env, 'policy');
+  const days = raw ? JSON.parse(raw).retentionDays ?? DEFAULT_POLICY.retentionDays : DEFAULT_POLICY.retentionDays;
+  if (![7, 30, 90].includes(days)) throw new Error('Invalid retention period');
+  await env.DB.batch([
       env.DB.prepare('DELETE FROM security_sessions WHERE expires_at<=? OR last_seen<=?').bind(
         now,
         now - IDLE_MS,
@@ -1639,14 +1631,14 @@ export async function finishCloudResponse(
       ),
       env.DB.prepare('DELETE FROM auth_challenges WHERE expires_at<=?').bind(now),
       env.DB.prepare('DELETE FROM security_events WHERE at<?').bind(
-        now - ctx.policy.retentionDays * 86400_000,
+        now - days * 86400_000,
       ),
       env.DB.prepare(
         'DELETE FROM security_events WHERE rowid NOT IN (SELECT rowid FROM security_events ORDER BY at DESC,rowid DESC LIMIT 5000)',
       ),
       env.DB.prepare(
         'DELETE FROM security_visitors WHERE last_seen<? AND id NOT IN (SELECT visitor_id FROM security_events) AND id NOT IN (SELECT visitor_id FROM security_sessions)',
-      ).bind(now - ctx.policy.retentionDays * 86400_000),
+      ).bind(now - days * 86400_000),
       env.DB.prepare(
         'DELETE FROM security_visitors WHERE id NOT IN (SELECT visitor_id FROM security_events) AND id NOT IN (SELECT visitor_id FROM security_sessions) AND rowid NOT IN (SELECT rowid FROM security_visitors ORDER BY last_seen DESC LIMIT 5000)',
       ),
@@ -1654,44 +1646,5 @@ export async function finishCloudResponse(
       env.DB.prepare(
         "DELETE FROM security_limits WHERE (key LIKE 'request:%' OR key LIKE 'media:%') AND rowid NOT IN (SELECT rowid FROM security_limits WHERE key LIKE 'request:%' OR key LIKE 'media:%' ORDER BY start DESC,rowid DESC LIMIT 20000)",
       ),
-    );
-  }
-
-  // When ExecutionContext.waitUntil is available, offload routine access audit & 7-table sweeps
-  // off the response critical path while keeping auth/policy/blocked/visit writes synchronous.
-  if (waitUntil && kind === 'access') {
-    const bgStatements = [...auditStatements, ...sweepStatements];
-    if (bgStatements.length) {
-      if (shouldSweep) lastSweep.set(env.DB, now);
-      waitUntil(
-        env.DB.batch(bgStatements).catch(() => {
-          /* Best-effort background audit & sweep */
-        }),
-      );
-    }
-    return result;
-  }
-
-  if (waitUntil && sweepStatements.length) {
-    lastSweep.set(env.DB, now);
-    waitUntil(
-      env.DB.batch(sweepStatements).catch(() => {
-        /* Best-effort background cleanup sweep */
-      }),
-    );
-  }
-
-  const syncStatements = waitUntil ? auditStatements : [...auditStatements, ...sweepStatements];
-  if (syncStatements.length) {
-    try {
-      await env.DB.batch(syncStatements);
-      if (!waitUntil && shouldSweep) lastSweep.set(env.DB, now);
-    } catch {
-      if (!isWebSocketUpgrade) {
-        result.headers.set('x-travel-audit', 'unavailable');
-      }
-    }
-  }
-
-  return result;
+    ]);
 }

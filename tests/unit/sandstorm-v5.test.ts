@@ -1,3 +1,4 @@
+import { digestHex } from '../../src/server/middleware/security';
 import { env, SELF } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetTestDatabase } from './test-db';
@@ -157,6 +158,25 @@ async function setupAdmin() {
     .join('; ');
   const json = (await res.json()) as { csrfToken: string };
   return { cookies, csrfToken: json.csrfToken };
+}
+
+async function regularScore(
+  auth: { cookies: string; csrfToken: string },
+  score: { mapId: string; track: string; timeMs: number; checkpointsUsed: number; peakSpeed: number },
+  advance = true,
+) {
+  const { mapId, track, timeMs } = score;
+  const start = await SELF.fetch(`${ORIGIN}/api/sandstorm/parkour/start`, {
+    method: 'POST', headers: authHeaders(auth), body: JSON.stringify({ mapId, track }),
+  });
+  expect(start.status).toBe(201);
+  const { runToken } = await start.json() as { runToken: string };
+  if (advance) {
+    await env.DB.prepare("UPDATE sandstorm_weekly_runs SET started_at_ms = ? WHERE week_id = 'regular-v1' AND token_hash = ?")
+      .bind(Date.now() - timeMs, await digestHex(runToken)).run();
+  }
+  const count = mapId === 'iwanna' ? 14 : 15;
+  return { ...score, runToken, splitsMs: Array.from({ length: count }, (_, i) => Math.round((i + 1) * timeMs / count)) };
 }
 
 function authHeaders(auth: { cookies: string; csrfToken: string }, withJson = true) {
@@ -545,19 +565,24 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
       ).status,
     ).toBe(400);
 
-    // 3. Runner A posts initial hardcore run -> 201, improved=true, rank=1, updates profile.parkourBestMs
-    const sub1Res = await SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
-      method: 'POST',
-      headers: authHeaders(runnerA),
-      body: JSON.stringify({
-        mapId: 'orbital',
-        track: 'hardcore',
-        timeMs: 54_320,
-        checkpointsUsed: 2,
-        peakSpeed: 742.5,
-      }),
+    const sample = { mapId: 'orbital', track: 'hardcore', timeMs: 54_320, checkpointsUsed: 2, peakSpeed: 742.5 };
+    const post = (body: unknown, auth = runnerA) => SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
+      method: 'POST', headers: authHeaders(auth), body: JSON.stringify(body),
     });
+    expect((await post(sample)).status).toBe(403);
+    const early = await regularScore(runnerA, sample, false);
+    expect((await post(early)).status).toBe(409);
+    const timed = await regularScore(runnerA, sample);
+    expect((await post({ ...timed, splitsMs: [1, 2] })).status).toBe(400);
+    expect((await post({ ...timed, splitsMs: timed.splitsMs.map(() => timed.timeMs) })).status).toBe(400);
+    expect((await post(timed, runnerB)).status).toBe(409);
+    expect((await post({ ...timed, track: 'autobhop' })).status).toBe(409);
+    expect((await post({ ...timed, runToken: 'wrun_1234567890.' + 'a'.repeat(64) })).status).toBe(403);
+
+    // 3. Runner A posts initial hardcore run -> 201, improved=true, rank=1, updates profile.parkourBestMs
+    const sub1Res = await post(timed);
     expect(sub1Res.status).toBe(201);
+    expect((await post(timed)).status).toBe(409);
     const sub1 = (await sub1Res.json()) as SandstormParkourSubmitResponse;
     expect(sub1.improved).toBe(true);
     expect(sub1.personalBestMs).toBe(54_320);
@@ -569,13 +594,13 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
     const subSlowerRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
       method: 'POST',
       headers: authHeaders(runnerA),
-      body: JSON.stringify({
+      body: JSON.stringify(await regularScore(runnerA, {
         mapId: 'orbital',
         track: 'hardcore',
         timeMs: 61_000,
         checkpointsUsed: 5,
         peakSpeed: 650,
-      }),
+      })),
     });
     expect(subSlowerRes.status).toBe(201);
     const subSlower = (await subSlowerRes.json()) as SandstormParkourSubmitResponse;
@@ -586,13 +611,13 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
     const subBRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
       method: 'POST',
       headers: authHeaders(runnerB),
-      body: JSON.stringify({
+      body: JSON.stringify(await regularScore(runnerB, {
         mapId: 'orbital',
         track: 'hardcore',
         timeMs: 41_850,
         checkpointsUsed: 0,
         peakSpeed: 912.3,
-      }),
+      })),
     });
     expect(subBRes.status).toBe(201);
     const subB = (await subBRes.json()) as SandstormParkourSubmitResponse;
@@ -602,13 +627,13 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
     const subAutoRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
       method: 'POST',
       headers: authHeaders(runnerA),
-      body: JSON.stringify({
+      body: JSON.stringify(await regularScore(runnerA, {
         mapId: 'orbital',
         track: 'autobhop',
         timeMs: 36_400,
         checkpointsUsed: 0,
         peakSpeed: 1088.4,
-      }),
+      })),
     });
     expect(subAutoRes.status).toBe(201);
     const subAuto = (await subAutoRes.json()) as SandstormParkourSubmitResponse;
@@ -801,13 +826,13 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
     const pkSubRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
       method: 'POST',
       headers: authHeaders(player),
-      body: JSON.stringify({
+      body: JSON.stringify(await regularScore(player, {
         mapId: 'orbital',
         track: 'hardcore',
         timeMs: 39_500,
         checkpointsUsed: 1,
         peakSpeed: 880,
-      }),
+      })),
     });
     expect(pkSubRes.status).toBe(201);
     const pkSubmitted = (await pkSubRes.json()) as SandstormParkourSubmitResponse;
@@ -1181,24 +1206,24 @@ describe('SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & Aren
       SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
         method: 'POST',
         headers: authHeaders(runner),
-        body: JSON.stringify({
+        body: JSON.stringify(await regularScore(runner, {
           mapId: 'iwanna',
           track: 'hardcore',
           timeMs: 67_000,
           checkpointsUsed: 3,
           peakSpeed: 720,
-        }),
+        })),
       }),
       SELF.fetch(`${ORIGIN}/api/sandstorm/parkour`, {
         method: 'POST',
         headers: authHeaders(runner),
-        body: JSON.stringify({
+        body: JSON.stringify(await regularScore(runner, {
           mapId: 'iwanna',
           track: 'hardcore',
           timeMs: 65_000,
           checkpointsUsed: 1,
           peakSpeed: 840,
-        }),
+        })),
       }),
     ]);
     expect(res67.status).toBe(201);

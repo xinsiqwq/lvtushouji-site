@@ -1,3 +1,4 @@
+import orphanCounts from '../../scripts/check-orphans.sql?raw';
 import { Hono } from 'hono';
 import { ApiError } from '../shared/errors';
 import { ensureSchema } from './db/schema';
@@ -50,6 +51,8 @@ import { universeRoutes } from './routes/universe';
 import { userFeaturesRoutes } from './routes/user-features';
 import { vaultRoutes } from './routes/vault';
 import { yearbookRoutes } from './routes/yearbook';
+import { sweepSecurity } from './middleware/security';
+import { sweepAppLogs } from './lib/app-logger';
 import type { AppBindings, AppVariables } from './types';
 
 export { ArenaRoomDO } from './arena/ArenaRoomDO';
@@ -248,17 +251,15 @@ app.use('*', async (c, next) => {
   let corsAllowedOrigin: string | null = null;
 
   // Only read download-accel config on accel CORS paths or non-API HTML routes (never pre-schema on unrelated API calls)
-  if (isAccelCors || !isApiOrSetup) {
+  if (isAccelCors) {
     const accelCfg = await getDownloadAccelConfig(c.env.DB, c.env);
     activeAccelOrigins = accelCfg.enabled ? accelCfg.origins : [];
-    if (isAccelCors) {
-      corsAllowedOrigin = isTrustedDownloadCorsOrigin(
-        c.req.header('origin'),
-        c.req.url,
-        c.env,
-        accelCfg.origins,
-      );
-    }
+    corsAllowedOrigin = isTrustedDownloadCorsOrigin(
+      c.req.header('origin'),
+      c.req.url,
+      c.env,
+      accelCfg.origins,
+    );
   }
 
   // Fast-path CORS preflight & edge latency ping for download acceleration nodes (zero D1 reads)
@@ -391,10 +392,14 @@ app.use('*', async (c, next) => {
   if (!isApiOrSetup) {
     if (c.env.ASSETS) {
       const assetRes = await c.env.ASSETS.fetch(c.req.raw);
+      if (assetRes.headers.get('content-type')?.toLowerCase().includes('text/html')) {
+        const config = await getDownloadAccelConfig(c.env.DB, c.env);
+        activeAccelOrigins = config.enabled ? config.origins : [];
+      }
       const res = applySecurityHeaders(assetRes, c.req.raw, c.env, activeAccelOrigins);
       const isAccelOrMirrorHost =
         activeAccelOrigins.includes(url.origin.toLowerCase()) ||
-        Boolean(resolveTrustedMirrorOrigin(c.req.raw));
+        Boolean(await resolveTrustedMirrorOrigin(c.req.raw, c.env));
       if (isAccelOrMirrorHost) {
         const noindexHeaders = new Headers(res.headers);
         noindexHeaders.set('X-Robots-Tag', 'noindex, nofollow');
@@ -668,4 +673,16 @@ app.onError(async (error, c) => {
   );
 });
 
-export default app;
+
+export default Object.assign(app, {
+  async scheduled(_event: ScheduledController, env: AppBindings) {
+    await ensureSchema(env.DB);
+    const now = Date.now();
+    await sweepSecurity(env, now);
+    await sweepAppLogs(env.DB, now);
+    const counts = await env.DB.prepare(orphanCounts).first<Record<string, number>>();
+    if (counts && Object.values(counts).some(count => count > 0)) {
+      console.warn('Orphaned records detected', counts);
+    }
+  },
+});

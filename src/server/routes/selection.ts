@@ -649,13 +649,18 @@ selectionRoutes.patch('/api/selection/albums/:id', async (c) => {
       : row.expires_at;
   const updatedAt = new Date().toISOString();
 
-  await costEnv.DB.prepare(
-    `UPDATE gallery_selection_albums
-     SET title = ?, note = ?, media_ids_json = ?, max_picks = ?, expires_at = ?, updated_at = ?
-     WHERE id = ?`,
-  )
-    .bind(nextTitle, nextNote, JSON.stringify(nextMediaIds), nextMaxPicks, nextExpiresAt, updatedAt, albumId)
-    .run();
+  const mediaJson = JSON.stringify(nextMediaIds);
+  await costEnv.DB.batch([
+    costEnv.DB.prepare(
+      `UPDATE gallery_selection_albums
+       SET title = ?, note = ?, media_ids_json = ?, max_picks = ?, expires_at = ?, updated_at = ?
+       WHERE id = ?`,
+    ).bind(nextTitle, nextNote, mediaJson, nextMaxPicks, nextExpiresAt, updatedAt, albumId),
+    costEnv.DB.prepare(
+      `DELETE FROM gallery_selection_picks WHERE album_id = ?
+       AND media_id NOT IN (SELECT value FROM json_each(?))`,
+    ).bind(albumId, mediaJson),
+  ]);
 
   const updatedRow: SelectionAlbumRow = {
     ...row,
@@ -1134,6 +1139,20 @@ selectionRoutes.put('/api/selection/public/:token/picks', async (c) => {
   }
 
   if (stmts.length > 0) {
+    // Revalidate the album snapshot in the same transaction as the picks.
+    stmts.unshift(
+      costEnv.DB.prepare(
+        `SELECT CASE WHEN EXISTS (
+           SELECT 1 FROM gallery_selection_albums WHERE id=? AND media_ids_json=? AND max_picks=?
+         ) THEN 1 ELSE json('changed_album') END`,
+      ).bind(verified.row.id, verified.row.media_ids_json, maxPicks),
+    );
+    // Any edit opens a new draft for the entire guest selection.
+    stmts.push(
+      costEnv.DB.prepare(
+        'UPDATE gallery_selection_picks SET submitted_at=NULL WHERE album_id=? AND guest_session_id=? AND submitted_at IS NOT NULL',
+      ).bind(verified.row.id, guestSessionId),
+    );
     // P2-10: Atomic D1 batch guard aborts the transaction if concurrent picks push count over max_picks
     if (maxPicks > 0) {
       stmts.push(
@@ -1151,6 +1170,12 @@ selectionRoutes.put('/api/selection/public/:token/picks', async (c) => {
       await costEnv.DB.batch(stmts);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (/malformed json|changed_album/i.test(msg)) {
+        const current = await costEnv.DB.prepare(
+          'SELECT 1 AS ok FROM gallery_selection_albums WHERE id=? AND media_ids_json=? AND max_picks=?',
+        ).bind(verified.row.id, verified.row.media_ids_json, maxPicks).first();
+        if (!current) throw new ApiError('相册已更新，请刷新后重试', 409);
+      }
       if (maxPicks > 0 && /malformed json|max_picks_exceeded/i.test(msg)) {
         await writeAppLog(
           costEnv,
@@ -1181,96 +1206,6 @@ selectionRoutes.put('/api/selection/public/:token/picks', async (c) => {
   )
     .bind(verified.row.id, guestSessionId)
     .all<SelectionPickRow>();
-
-  // P2-10: Post-write defensive verification & rollback if max_picks is still exceeded
-  if (maxPicks > 0) {
-    const persistedPicks = updatedRows.results.filter((r) => r.status === 'pick').length;
-    if (persistedPicks > maxPicks) {
-      const prevByMedia = new Map<string, SelectionPickRow>(
-        existingRows.results.map((r) => [r.media_id, r]),
-      );
-      const rollbackStmts: D1PreparedStatement[] = [];
-      if (replaceAll) {
-        rollbackStmts.push(
-          costEnv.DB.prepare(
-            'DELETE FROM gallery_selection_picks WHERE album_id = ? AND guest_session_id = ?',
-          ).bind(verified.row.id, guestSessionId),
-        );
-        for (const prev of existingRows.results) {
-          rollbackStmts.push(
-            costEnv.DB.prepare(
-              `INSERT INTO gallery_selection_picks
-                 (album_id, guest_session_id, media_id, guest_name, status, note, submitted_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            ).bind(
-              prev.album_id,
-              prev.guest_session_id,
-              prev.media_id,
-              prev.guest_name,
-              prev.status,
-              prev.note,
-              prev.submitted_at,
-              prev.updated_at,
-            ),
-          );
-        }
-      } else {
-        for (const op of ops) {
-          const prev = prevByMedia.get(op.mediaId);
-          if (prev) {
-            rollbackStmts.push(
-              costEnv.DB.prepare(
-                `INSERT INTO gallery_selection_picks
-                   (album_id, guest_session_id, media_id, guest_name, status, note, submitted_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(album_id, guest_session_id, media_id) DO UPDATE SET
-                   guest_name = excluded.guest_name,
-                   status = excluded.status,
-                   note = excluded.note,
-                   submitted_at = excluded.submitted_at,
-                   updated_at = excluded.updated_at`,
-              ).bind(
-                prev.album_id,
-                prev.guest_session_id,
-                prev.media_id,
-                prev.guest_name,
-                prev.status,
-                prev.note,
-                prev.submitted_at,
-                prev.updated_at,
-              ),
-            );
-          } else {
-            rollbackStmts.push(
-              costEnv.DB.prepare(
-                'DELETE FROM gallery_selection_picks WHERE album_id = ? AND guest_session_id = ? AND media_id = ?',
-              ).bind(verified.row.id, guestSessionId, op.mediaId),
-            );
-          }
-        }
-      }
-      if (rollbackStmts.length > 0) {
-        await costEnv.DB.batch(rollbackStmts);
-      }
-      await writeAppLog(
-        costEnv,
-        {
-          level: 'warn',
-          source: 'server',
-          category: 'selection',
-          message: 'Selection max_picks exceeded after write; rolled back to previous snapshot',
-          path: c.req.path,
-          method: c.req.method,
-          status: 400,
-          visitorId: ctx.visitorId,
-          address: ctx.address,
-          meta: { albumId: verified.row.id, maxPicks, persistedPicks },
-        },
-        getWaitUntilSafe(c),
-      );
-      throw new ApiError(`最多只能确认选择 ${maxPicks} 张照片`, 400);
-    }
-  }
 
   return c.json({
     guestSessionId,
@@ -1321,56 +1256,57 @@ selectionRoutes.post('/api/selection/public/:token/submit', async (c) => {
     throw new ApiError('请至少先选择一张照片后再提交选片', 400);
   }
 
-  const submittedAt = new Date().toISOString();
-  await costEnv.DB.prepare(
-    `UPDATE gallery_selection_picks
-     SET submitted_at = ?,
-         guest_name = CASE WHEN ? != '' THEN ? ELSE guest_name END,
-         updated_at = ?
-     WHERE album_id = ? AND guest_session_id = ?`,
-  )
-    .bind(submittedAt, guestName, guestName, submittedAt, verified.row.id, guestSessionId)
-    .run();
-
-  const updatedRows = await costEnv.DB.prepare(
-    `SELECT * FROM gallery_selection_picks
-     WHERE album_id = ? AND guest_session_id = ?
-     ORDER BY updated_at ASC`,
-  )
-    .bind(verified.row.id, guestSessionId)
-    .all<SelectionPickRow>();
+  const now = new Date().toISOString();
+  const [, updatedRows] = await costEnv.DB.batch<SelectionPickRow>([
+    costEnv.DB.prepare(
+      `UPDATE gallery_selection_picks
+       SET submitted_at = ?, guest_name = CASE WHEN ? != '' THEN ? ELSE guest_name END, updated_at = ?
+       WHERE album_id = ? AND guest_session_id = ? AND submitted_at IS NULL`,
+    ).bind(now, guestName, guestName, now, verified.row.id, guestSessionId),
+    costEnv.DB.prepare(
+      `SELECT * FROM gallery_selection_picks
+       WHERE album_id = ? AND guest_session_id = ? ORDER BY updated_at ASC`,
+    ).bind(verified.row.id, guestSessionId),
+  ]);
+  const submittedAt = updatedRows.results[0]?.submitted_at;
+  if (!submittedAt) throw new ApiError('选片已变化，请刷新后重新提交', 409);
 
   const effectiveName =
     guestName || updatedRows.results.find((r) => r.guest_name)?.guest_name || '匿名来宾';
   const pickCount = updatedRows.results.filter((r) => r.status === 'pick').length;
   const maybeCount = updatedRows.results.filter((r) => r.status === 'maybe').length;
 
-  const notifyUserId = await resolveNotificationTargetUserId(costEnv.DB, verified.row.owner_user_id);
+  // Submission is already committed. A subsequent retry uses the same submittedAt.
   let notificationInserted = false;
   let achievementUnlocked = false;
-  if (notifyUserId) {
-    const notified = await emitUserNotification(costEnv.DB, {
-      userId: notifyUserId,
-      kind: 'selection_submitted',
-      dedupeKey: `selection_submitted:${verified.row.id}:${guestSessionId}`,
-      actorUserId: ctx.user?.id ?? '',
-      actorName: effectiveName,
-      targetKind: 'selection_album',
-      targetId: verified.row.id,
-      title: `选片相册「${verified.row.title}」收到新选片`,
-      body: `${effectiveName} 提交了 ${pickCount} 张入选、${maybeCount} 张待定照片。`,
-    });
-    notificationInserted = notified.inserted;
+  try {
+    const notifyUserId = await resolveNotificationTargetUserId(costEnv.DB, verified.row.owner_user_id);
+    if (notifyUserId) {
+      const notified = await emitUserNotification(costEnv.DB, {
+        userId: notifyUserId,
+        kind: 'selection_submitted',
+        dedupeKey: `selection_submitted:${verified.row.id}:${guestSessionId}:${submittedAt}`,
+        actorUserId: ctx.user?.id ?? '',
+        actorName: effectiveName,
+        targetKind: 'selection_album',
+        targetId: verified.row.id,
+        title: `选片相册「${verified.row.title}」收到新选片`,
+        body: `${effectiveName} 提交了 ${pickCount} 张入选、${maybeCount} 张待定照片。`,
+      });
+      notificationInserted = notified.inserted;
 
-    // P3-8: Unlock owner achievement on explicit POST /submit write (removed from read-only GET /export)
-    const ach = await unlockUserAchievement(
-      costEnv.DB,
-      notifyUserId,
-      'first_selection_completed',
-      verified.row.id,
-      { notify: true },
-    );
-    achievementUnlocked = ach.unlocked;
+      // P3-8: Unlock owner achievement on explicit POST /submit write (removed from read-only GET /export)
+      const ach = await unlockUserAchievement(
+        costEnv.DB,
+        notifyUserId,
+        'first_selection_completed',
+        verified.row.id,
+        { notify: true },
+      );
+      achievementUnlocked = ach.unlocked;
+    }
+  } catch {
+    console.warn('Selection saved, notification or achievement could not be recorded');
   }
 
   return c.json({

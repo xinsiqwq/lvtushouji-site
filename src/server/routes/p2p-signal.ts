@@ -1,3 +1,4 @@
+import { background } from '../lib/background';
 import { Hono } from 'hono';
 import { ApiError } from '../../shared/errors';
 import type { ArenaIceServer } from '../../shared/types';
@@ -207,7 +208,7 @@ p2pSignalRoutes.post('/api/p2p/sessions', async (c) => {
     costEnv,
     `p2p:${createdCode}`,
   );
-  void writeAppLog(costEnv, {
+  await writeAppLog(costEnv, {
     level: 'info',
     source: 'server',
     category: 'p2p',
@@ -218,7 +219,7 @@ p2pSignalRoutes.post('/api/p2p/sessions', async (c) => {
     visitorId: ctx.visitorId,
     address: ctx.address,
     meta: { userId: user.id, turnEnabled },
-  });
+  }, background(c));
 
   const state: P2PSignalRoomState & { iceServers: ArenaIceServer[] } = {
     code: createdCode,
@@ -279,7 +280,7 @@ p2pSignalRoutes.post('/api/p2p/sessions/:code/join', async (c) => {
   }
 
   const { iceServers, turnEnabled } = await resolveWebRtcIceServers(costEnv, `p2p:${code}`);
-  void writeAppLog(costEnv, {
+  await writeAppLog(costEnv, {
     level: 'info',
     source: 'server',
     category: 'p2p',
@@ -290,7 +291,7 @@ p2pSignalRoutes.post('/api/p2p/sessions/:code/join', async (c) => {
     visitorId: ctx.visitorId,
     address: ctx.address,
     meta: { userId: userId || null, turnEnabled },
-  });
+  }, background(c));
 
   const updatedRow: P2PSignalRoomRow = {
     ...row,

@@ -15,7 +15,9 @@ export interface LocalClientLogEntry {
 
 const LOCAL_RING_MAX = 300;
 const FLUSH_INTERVAL_MS = 3_000;
-const MAX_BATCH_SIZE = 20;
+const MAX_BATCH_SIZE = 8;
+let backoffUntil = 0;
+let lastRouteSent = 0;
 const MAX_BATCH_BYTES = 14 * 1024;
 const MAX_EVENTS_PER_MIN = 80;
 const REMOTE_INFO_CATEGORIES = new Set([
@@ -146,11 +148,12 @@ function scheduleFlush(): void {
   flushTimer = setTimeout(() => {
     flushTimer = null;
     void flushClientLogs(false);
-  }, FLUSH_INTERVAL_MS);
+  }, Math.max(FLUSH_INTERVAL_MS, backoffUntil - Date.now()));
 }
 
 export async function flushClientLogs(useBeacon = false): Promise<void> {
   if (typeof window === 'undefined' || pendingQueue.length === 0) return;
+  if (Date.now() < backoffUntil) return scheduleFlush();
   const payload = takeSizedBatch();
   if (!payload) return;
 
@@ -170,13 +173,16 @@ export async function flushClientLogs(useBeacon = false): Promise<void> {
   }
 
   try {
-    await fetch('/api/logs/ingest', {
+    const response = await fetch('/api/logs/ingest', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: payload,
       keepalive: true,
     });
+    if (response.status === 429 || response.status === 503) {
+      backoffUntil = Date.now() + 60_000;
+    }
   } catch {
     /* Never throw or loop on diagnostic log upload failure */
   }
@@ -246,6 +252,10 @@ export function logClientEvent(
   }
 
   if (typeof window === 'undefined') return;
+  if (category === 'route' && level === 'info') {
+    if (now - lastRouteSent < 30_000) return;
+    lastRouteSent = now;
+  }
   if (!shouldSendRemotely(level, category) || !allowRemoteRate()) return;
 
   pendingQueue.push({

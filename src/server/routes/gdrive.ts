@@ -1140,6 +1140,7 @@ gdriveRoutes.get('/tickets/:ticketId/list', async (c) => {
     }
 
     const validSubId = assertValidDriveId(requestedFolderId, '子目录 ID');
+    const scope = { budget: { remaining: 32 }, metadata: new Map<string, GDriveFileMeta>() };
     const allowedFolders = bundleEntries.filter((e) => e.kind === 'folder');
     let matchedAnchorId: string | null = null;
     for (const folderEntry of allowedFolders) {
@@ -1148,17 +1149,17 @@ gdriveRoutes.get('/tickets/:ticketId/list', async (c) => {
         break;
       }
       try {
-        await verifyGDriveFileWithinRoot(creds, validSubId, folderEntry.id);
+        await verifyGDriveFileWithinRoot(creds, validSubId, folderEntry.id, scope);
         matchedAnchorId = folderEntry.id;
         break;
       } catch {
-        /* Try next allowed folder in bundle */
+        if (scope.budget.remaining <= 0) throw new ApiError('目录校验预算已耗尽，请缩小分享范围', 429);
       }
     }
     if (!matchedAnchorId) {
       throw new ApiError('该目录不在本次授权分享的精选范围内', 403);
     }
-    await verifyGDriveFileWithinRoot(creds, matchedAnchorId, creds.rootFolderIds);
+    await verifyGDriveFileWithinRoot(creds, matchedAnchorId, creds.rootFolderIds, scope);
     const listing = await listGDriveFolderChildren(creds, validSubId, matchedAnchorId, pageToken);
     return c.json({ ...listing, isRoot: false });
   }
@@ -1197,13 +1198,15 @@ async function resolveAuthorizedTicketFile(
     if (directFile) {
       return verifyGDriveFileWithinRoot(creds, targetFileId, creds.rootFolderIds);
     }
+    const scope = { budget: { remaining: 32 }, metadata: new Map<string, GDriveFileMeta>() };
     const allowedFolders = bundleEntries.filter((e) => e.kind === 'folder');
     for (const folderEntry of allowedFolders) {
       try {
-        await verifyGDriveFileWithinRoot(creds, folderEntry.id, creds.rootFolderIds);
-        return await verifyGDriveFileWithinRoot(creds, targetFileId, folderEntry.id);
+        const file = await verifyGDriveFileWithinRoot(creds, targetFileId, folderEntry.id, scope);
+        await verifyGDriveFileWithinRoot(creds, folderEntry.id, creds.rootFolderIds, scope);
+        return file;
       } catch {
-        /* Try next selected folder in bundle */
+        if (scope.budget.remaining <= 0) throw new ApiError('目录校验预算已耗尽，请缩小分享范围', 429);
       }
     }
     throw new ApiError('该文件不在本次授权分享的精选列表中', 403);
@@ -1264,7 +1267,10 @@ gdriveRoutes.get('/tickets/:ticketId/preview', async (c) => {
       'Cache-Control': 'private, max-age=1800',
     });
     if (thumb.contentLength) headers.set('Content-Length', thumb.contentLength);
-    return new Response(thumb.body, { status: 200, headers });
+    return new Response(
+      wrapStreamWithActualEgressMetering(thumb.body, costEnv, 128 * 1024, (p) => scheduleBackground(c, p)),
+      { status: 200, headers },
+    );
   }
 
   // Fallback for small raster images when Google Drive hasn't generated a thumbnailLink yet
@@ -1280,7 +1286,10 @@ gdriveRoutes.get('/tickets/:ticketId/preview', async (c) => {
       'Cache-Control': 'private, max-age=1800',
     });
     if (streamed.contentLength) headers.set('Content-Length', streamed.contentLength);
-    return new Response(streamed.body, { status: 200, headers });
+    return new Response(
+      wrapStreamWithActualEgressMetering(streamed.body, costEnv, 128 * 1024, (p) => scheduleBackground(c, p)),
+      { status: 200, headers },
+    );
   }
 
   throw new ApiError('该文件暂无可用预览封面', 404);

@@ -273,8 +273,8 @@ describe('V5.1 Hardening: Migrations 0010, Vault (B01/B02/S07/B06/B07/B11/R01), 
     expect(indexNames.has('idx_security_visitors_last_seen')).toBe(true);
     expect(indexNames.has('idx_vault_uploads_state_updated')).toBe(true);
 
-    // 5. Verify 0010 migration stamped '10' while schema.ts progressed cleanly to v18 & d1_migrations short-circuit works safely
-    expect(CURRENT_SCHEMA_VERSION).toBe('18');
+    // 5. Verify 0010 migration stamped '10' while schema.ts progressed cleanly to v20 & d1_migrations short-circuit works safely
+    expect(CURRENT_SCHEMA_VERSION).toBe('21');
     const ver = await env.DB.prepare(
       "SELECT data FROM admin_settings WHERE key='__schema_version__'",
     ).first<{ data: string }>();
@@ -690,6 +690,15 @@ describe('V5.1 Hardening: Migrations 0010, Vault (B01/B02/S07/B06/B07/B11/R01), 
       { chunk_index: 2, byte_size: 5 },
     ]);
 
+    // An in-flight replacement holds a reservation. Neither a competing
+    // replacement nor completion may pass until the writer records its bytes.
+    await env.DB.prepare('UPDATE vault_upload_chunks SET byte_size=0 WHERE upload_id=? AND chunk_index=0').bind(multiId).run();
+    expect((await putChunk(0, p1)).status).toBe(409);
+    expect((await SELF.fetch(`${ORIGIN}/api/vault/uploads/${multiId}/complete`, {
+      method: 'POST', headers: adminHeaders(auth), body: '{}',
+    })).status).toBe(409);
+    await env.DB.prepare('UPDATE vault_upload_chunks SET byte_size=4 WHERE upload_id=? AND chunk_index=0').bind(multiId).run();
+
     // Complete even if client lies about partSizes — server MUST store true measured [4, 3, 5]!
     const multiDone = await SELF.fetch(`${ORIGIN}/api/vault/uploads/${multiId}/complete`, {
       method: 'POST',
@@ -705,6 +714,9 @@ describe('V5.1 Hardening: Migrations 0010, Vault (B01/B02/S07/B06/B07/B11/R01), 
       .bind(multiFileId)
       .first<{ part_sizes_json: string }>();
     expect(JSON.parse(storedRow!.part_sizes_json)).toEqual([4, 3, 5]);
+
+    expect((await putChunk(0, p1)).status).toBe(409);
+    expect(new Uint8Array(await (await env.MEDIA.get(`vault/${multiFileId}/part-0`))!.arrayBuffer())).toEqual(p0);
 
     // R01: Aborting an ALREADY completed upload MUST return 409 and MUST NOT delete R2 parts!
     const lateAbort = await SELF.fetch(`${ORIGIN}/api/vault/uploads/${multiId}`, {

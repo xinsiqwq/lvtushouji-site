@@ -1,3 +1,4 @@
+import { resetClipboardSweepForTests } from '../../src/server/routes/clipboard';
 import { env, SELF } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resetTestDatabase } from './test-db';
@@ -7,6 +8,7 @@ import type { ClipboardClaimResponse, ClipboardCreateResponse } from '../../src/
 const ORIGIN = 'http://127.0.0.1:5173';
 
 async function clearClipboard() {
+  resetClipboardSweepForTests();
   await resetTestDatabase(env.DB);
   await env.DB.prepare('DELETE FROM clipboard_drops').run();
 }

@@ -1,3 +1,4 @@
+import { useCopyTimer } from '../../lib/use-async-guards';
 import { useEffect, useMemo, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
   ArrowDown,
@@ -27,16 +28,33 @@ import {
   X,
 } from 'lucide-react';
 import { localDay } from '../../../shared/dates';
-import type { AdminSnapshot, ExifSummary, Journey, Media, Stop } from '../../../shared/types';
+import type { AdminSnapshot, Journey, Media, Stop } from '../../../shared/types';
 import { DarkroomDialog, type DarkroomPhoto } from '../../components/DarkroomDialog';
 import { apiJson } from '../../lib/api';
-import { processAtlasImage } from '../../lib/exif-webp';
 import { computeJourneyDistanceKm, isValidCoord } from '../atlas/atlas-geo';
 import { AdminMapPicker } from './AdminMapPicker';
 import { clusterMediaIntoStops, mergeAdjacentStops } from './exif-cluster';
 import { JourneyImportWizard } from './JourneyImportWizard';
 import { MediaPickerDialog } from './MediaPickerDialog';
 import { inferMissingCoordsFromNeighbors, parseRouteFile } from './route-import';
+import {
+  type MediaPatchItem,
+  type UploadedPhotoOutcome,
+  UPLOAD_CONCURRENCY,
+  isImageFile,
+  isRouteFile,
+  isPlaceholderStopName,
+  formatExifSummary,
+  formatTakenAtShort,
+  generateShareToken,
+  copyText,
+  createBlankJourney,
+  runWithConcurrency,
+  uploadSingleProcessedImage,
+  patchMediaBatch,
+  syncJourneyDateRange,
+  sameJourneyValue,
+} from './atlas-editor-model';
 
 type AtlasAdminPanelProps = {
   snapshot: AdminSnapshot;
@@ -66,211 +84,6 @@ type MapPickerTarget =
       lat: number;
       lng: number;
     };
-
-type MediaPatchItem = {
-  id: string;
-  lat?: number | null;
-  lng?: number | null;
-  confirmed?: boolean;
-  caption?: string;
-};
-
-type UploadedPhotoOutcome = {
-  media: Media;
-  inheritedStopCoords: boolean;
-};
-
-const UPLOAD_CONCURRENCY = 3;
-const PATCH_BATCH_LIMIT = 100;
-
-function isImageFile(file: File): boolean {
-  return file.type.startsWith('image/') || /\.(jpe?g|png|webp|avif|heic|heif)$/i.test(file.name);
-}
-
-function isRouteFile(file: File): boolean {
-  return /\.(gpx|geojson|kml|json)$/i.test(file.name);
-}
-
-function isPlaceholderStopName(name: string): boolean {
-  const trimmed = name.trim();
-  return (
-    !trimmed ||
-    trimmed === '新站点' ||
-    trimmed === '未命名站点' ||
-    /^归集站点\s*\d+$/.test(trimmed) ||
-    /^轨迹站点\s*\d+$/.test(trimmed)
-  );
-}
-
-function formatExifSummary(exif?: ExifSummary): string {
-  if (!exif) return '';
-  return [
-    exif.model,
-    exif.focalLength,
-    exif.aperture,
-    exif.shutter,
-    exif.iso ? `ISO ${exif.iso}` : undefined,
-  ]
-    .filter(Boolean)
-    .join(' · ');
-}
-
-function formatTakenAtShort(takenAt: string | null): string {
-  if (!takenAt) return '';
-  const trimmed = takenAt.trim();
-  if (trimmed.length >= 16 && trimmed.includes('T')) {
-    return `${trimmed.slice(0, 10)} ${trimmed.slice(11, 16)}`;
-  }
-  return trimmed.slice(0, 10);
-}
-
-function generateShareToken(length = 20): string {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
-  const bytes = new Uint8Array(length);
-  crypto.getRandomValues(bytes);
-  let out = '';
-  for (let i = 0; i < length; i += 1) {
-    out += alphabet.charAt(bytes[i]! % alphabet.length);
-  }
-  return out;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    /* Fall through to textarea fallback */
-  }
-  try {
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.style.position = 'fixed';
-    area.style.opacity = '0';
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand('copy');
-    area.remove();
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-function createBlankJourney(sortOrder: number): Journey {
-  const today = new Date().toISOString().slice(0, 10);
-  return {
-    id: `journey_${Date.now().toString(36)}`,
-    title: '',
-    subtitle: '',
-    startDate: today,
-    endDate: today,
-    visibility: 'private',
-    coverId: null,
-    stops: [],
-    createdAt: new Date().toISOString(),
-    sortOrder,
-    shareToken: null,
-  };
-}
-
-async function runWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<Array<PromiseSettledResult<R>>> {
-  const results = new Array<PromiseSettledResult<R>>(items.length);
-  let cursor = 0;
-
-  const workerCount = Math.max(1, Math.min(limit, items.length));
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const current = cursor;
-        cursor += 1;
-        if (current >= items.length) break;
-        try {
-          const value = await worker(items[current]!, current);
-          results[current] = { status: 'fulfilled', value };
-        } catch (reason) {
-          results[current] = { status: 'rejected', reason };
-        }
-      }
-    }),
-  );
-
-  return results;
-}
-
-async function uploadSingleProcessedImage(
-  file: File,
-  fallbackCoords?: { lat: number; lng: number },
-): Promise<UploadedPhotoOutcome> {
-  const processed = await processAtlasImage(file);
-  const form = new FormData();
-  form.append('files', processed.file, processed.file.name);
-  form.append('thumbnail', processed.thumbnail, 'thumb-600.webp');
-  form.append('preview', processed.preview, 'preview-1600.webp');
-  form.append('width', String(processed.width));
-  form.append('height', String(processed.height));
-  if (processed.takenAt) form.append('takenAt', processed.takenAt);
-
-  let inheritedStopCoords = false;
-  if (processed.lat !== null && processed.lng !== null) {
-    form.append('lat', String(processed.lat));
-    form.append('lng', String(processed.lng));
-    form.append('confirmed', String(processed.confirmed));
-  } else if (fallbackCoords && isValidCoord(fallbackCoords.lat, fallbackCoords.lng)) {
-    form.append('lat', String(fallbackCoords.lat));
-    form.append('lng', String(fallbackCoords.lng));
-    form.append('confirmed', 'true');
-    inheritedStopCoords = true;
-  }
-
-  if (processed.exif) form.append('exif', JSON.stringify(processed.exif));
-
-  const res = await apiJson<{ media: Media[] }>('/api/media', {
-    method: 'POST',
-    body: form,
-  });
-  const created = res.media[0];
-  if (!created) {
-    throw new Error(`上传「${file.name}」未返回有效影像记录`);
-  }
-  return { media: created, inheritedStopCoords };
-}
-
-async function patchMediaBatch(updates: readonly MediaPatchItem[]): Promise<void> {
-  for (let i = 0; i < updates.length; i += PATCH_BATCH_LIMIT) {
-    const chunk = updates.slice(i, i + PATCH_BATCH_LIMIT);
-    await apiJson<{ media: Media[] }>('/api/media', {
-      method: 'PATCH',
-      json: chunk,
-    });
-  }
-}
-
-function syncJourneyDateRange(prev: Journey, nextStops: Stop[]): { startDate: string; endDate: string } {
-  const allDates = nextStops
-    .map((s) => localDay(s.date))
-    .filter((d) => d.length === 10)
-    .sort();
-  if (allDates.length === 0) {
-    return { startDate: prev.startDate, endDate: prev.endDate };
-  }
-  const firstDate = allDates[0]!;
-  const lastDate = allDates[allDates.length - 1]!;
-  const nextStart =
-    prev.stops.length === 0 || firstDate < prev.startDate.slice(0, 10) ? firstDate : prev.startDate;
-  const nextEnd =
-    prev.stops.length === 0 || lastDate > prev.endDate.slice(0, 10) ? lastDate : prev.endDate;
-  return {
-    startDate: nextStart,
-    endDate: nextEnd < nextStart ? nextStart : nextEnd,
-  };
-}
 
 export function AtlasAdminPanel({
   snapshot,
@@ -317,6 +130,7 @@ export function AtlasAdminPanel({
       : createBlankJourney(0),
   );
   const [savingJourney, setSavingJourney] = useState(false);
+  const copiedShareLinkTimer = useCopyTimer();
   const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [showAllCoverCandidates, setShowAllCoverCandidates] = useState(false);
 
@@ -330,7 +144,7 @@ export function AtlasAdminPanel({
     if (!saved) {
       return Boolean(editingJourney.title.trim() || editingJourney.stops.length > 0);
     }
-    return JSON.stringify(saved) !== JSON.stringify(editingJourney);
+    return !sameJourneyValue(saved, editingJourney);
   }, [editingJourney, snapshot.library.journeys]);
 
   useEffect(() => {
@@ -1082,7 +896,7 @@ export function AtlasAdminPanel({
     if (ok) {
       setCopiedShareLink(true);
       onStatus('已复制同行私密分享链接。');
-      window.setTimeout(() => setCopiedShareLink(false), 2500);
+      copiedShareLinkTimer(() => setCopiedShareLink(false), 2500);
     } else {
       onError('剪贴板复制失败，请手动选中链接复制。');
     }

@@ -7,6 +7,7 @@ type CacheEntry<T> = {
 
 const store = new Map<string, CacheEntry<unknown>>();
 const inflight = new Map<string, Promise<unknown>>();
+const invalidated = new WeakSet<AbortController>();
 const inflightControllers = new Map<string, AbortController>();
 
 const DEFAULT_TTL_MS = 45_000;
@@ -83,6 +84,7 @@ export function invalidateCache(
   }
   for (const [key, controller] of inflightControllers.entries()) {
     if (key === prefix || key.startsWith(prefix)) {
+      invalidated.add(controller);
       if (shouldAbort) {
         controller.abort();
       }
@@ -140,6 +142,8 @@ export async function fetchCachedJson<T>(
       }
     }
 
+    const previous = inflightControllers.get(url);
+    if (previous) invalidated.add(previous);
     const fetchEpoch = cacheEpoch;
     const controller = new AbortController();
     const timeout = createTimeoutSignal(FETCH_TIMEOUT_MS, controller.signal);
@@ -156,7 +160,7 @@ export async function fetchCachedJson<T>(
           throw new Error(`HTTP ${res.status}`);
         }
         const data = (await res.json()) as T;
-        if (fetchEpoch === cacheEpoch && !controller.signal.aborted) {
+        if (fetchEpoch === cacheEpoch && !controller.signal.aborted && !invalidated.has(controller)) {
           touchCacheEntry(url, { data, fetchedAt: Date.now() });
         }
         return data;
@@ -179,7 +183,7 @@ export async function fetchCachedJson<T>(
     const { promise, fetchEpoch, controller } = runFetch();
     void promise
       .then((fresh) => {
-        if (fetchEpoch === cacheEpoch && !controller.signal.aborted) {
+        if (fetchEpoch === cacheEpoch && !controller.signal.aborted && !invalidated.has(controller)) {
           options.onRevalidated?.(fresh);
         }
       })

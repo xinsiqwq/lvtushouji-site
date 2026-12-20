@@ -70,7 +70,7 @@ import {
 import {
   listOfflinePlans,
   removeOfflinePlan,
-  saveOfflinePlan,
+  saveOfflinePlanWithStatus,
   type OfflineShootPlanRecord,
 } from '../../lib/offline-plans-db';
 import { useRouter } from '../../lib/router';
@@ -1003,9 +1003,11 @@ export function AtlasPage() {
         await removeOfflinePlan(user.id, plan.id);
         setPlansNotice(`已从本机离线缓存移除「${plan.title}」。`);
       } else {
-        const saved = await saveOfflinePlan(user.id, { ...plan, optInOffline: true });
+        const saved = await saveOfflinePlanWithStatus(user.id, { ...plan, optInOffline: true });
         setPlansNotice(
-          saved
+          saved === 'memory'
+            ? '仅暂存在此页面，刷新或关闭后将丢失。请保持页面打开并重试保存。'
+            : saved === 'stored'
             ? `已将「${plan.title}」手动缓存到本机离线库（登出时将自动清除）。`
             : '未能写入本机离线缓存。',
         );
@@ -1767,7 +1769,7 @@ export function AtlasPage() {
                                 {isCached && (
                                   <span className="inline-flex items-center gap-1 rounded-full border border-accent/40 bg-accent/10 px-2 py-0.5 text-[10.5px] text-accent">
                                     <Check className="h-2.5 w-2.5" aria-hidden="true" />
-                                    <span>已缓存离线</span>
+                                    <span>{offlineMap.get(plan.id)?.memoryOnly ? '仅当前页面，刷新后丢失' : '已缓存离线'}</span>
                                   </span>
                                 )}
                               </div>
@@ -1779,11 +1781,11 @@ export function AtlasPage() {
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => void handleToggleOfflinePlan(plan, isCached)}
+                                onClick={() => void handleToggleOfflinePlan(plan, isCached && !offlineMap.get(plan.id)?.memoryOnly)}
                                 className="inline-flex min-h-[28px] items-center gap-1 rounded-full border border-hairline bg-surface px-2.5 text-[11.5px] text-ink-muted hover:text-ink"
                               >
                                 <CloudOff className="h-3 w-3" aria-hidden="true" />
-                                <span>{isCached ? '移除离线缓存' : '缓存到本地离线'}</span>
+                                <span>{offlineMap.get(plan.id)?.memoryOnly ? '重试保存' : isCached ? '移除离线缓存' : '缓存到本地离线'}</span>
                               </button>
                             </div>
                           </li>
@@ -1902,6 +1904,7 @@ export function AtlasPage() {
           {/* Shared Trip AA & Personal Expense Ledger */}
           {activeToolPanel === 'ledger' && activeJourney && isRealJourney && (user || isAdmin) && (
             <TripExpenseLedger
+              key={JSON.stringify([activeJourney.id, user?.id, isAdmin])}
               journeyId={activeJourney.id}
               journeyTitle={activeJourney.title}
               currentUserId={user?.id ?? null}

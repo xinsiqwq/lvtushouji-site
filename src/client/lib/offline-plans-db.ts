@@ -138,12 +138,16 @@ export async function saveOfflinePlan(
   userId: string,
   plan: OfflineShootPlanInput,
 ): Promise<boolean> {
+  return (await saveOfflinePlanWithStatus(userId, plan)) !== 'rejected';
+}
+
+export async function saveOfflinePlanWithStatus(
+  userId: string,
+  plan: OfflineShootPlanInput,
+): Promise<'stored' | 'memory' | 'rejected'> {
   const uid = normalizeUserId(userId);
   const pid = normalizePlanId(plan?.id);
-  if (!uid || !pid) return false;
-  if (plan.optInOffline !== true) {
-    return false;
-  }
+  if (!uid || !pid || plan.optInOffline !== true) return 'rejected';
 
   const storageKey = buildOfflinePlanKey(uid, pid);
   const entry: StoredPlanEntry = cloneEntry({
@@ -153,6 +157,7 @@ export async function saveOfflinePlan(
     storageKey,
     optInOffline: true,
     cachedAt: new Date().toISOString(),
+    memoryOnly: false,
   });
 
   let persistedToIdb = false;
@@ -166,15 +171,9 @@ export async function saveOfflinePlan(
   }
 
   lastPlanPersistenceMemoryOnly = !persistedToIdb;
-  if (persistedToIdb) {
-    entry.memoryOnly = false;
-    memoryStore.set(storageKey, entry);
-    return true;
-  }
-
-  entry.memoryOnly = true;
+  entry.memoryOnly = !persistedToIdb;
   memoryStore.set(storageKey, entry);
-  return true;
+  return persistedToIdb ? 'stored' : 'memory';
 }
 
 /**
@@ -206,10 +205,7 @@ export async function listOfflinePlans(userId: string): Promise<OfflineShootPlan
     }
   }
   for (const [key, item] of memoryStore.entries()) {
-    const existing = merged.get(key);
-    if (!existing || item.memoryOnly || item.cachedAt > existing.cachedAt) {
-      merged.set(key, item);
-    }
+    if (idbEntries === null || item.memoryOnly) merged.set(key, item);
   }
 
   return [...merged.values()]

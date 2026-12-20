@@ -286,7 +286,8 @@ async function openAtlasAndFocusJourney(
       const selectEl = page.locator('#main-content select').first();
       if ((await selectEl.count()) > 0) {
         const optionValue = await selectEl.evaluate((node, title) => {
-          const opt = Array.from((node as HTMLSelectElement).options).find((o) =>
+          if (!(node instanceof HTMLSelectElement)) return null;
+          const opt = Array.from(node.options).find((o) =>
             o.text.includes(title),
           );
           return opt?.value ?? null;

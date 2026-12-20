@@ -1,3 +1,4 @@
+import { useCopyTimer, useLatestRequest } from '../../lib/use-async-guards';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Ban,
@@ -23,203 +24,38 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import {
-  AVATAR_PRESET_META,
-  computeSandstormRank,
-  type AvatarPresetId,
-} from '../../../shared/sandstorm-ranks';
+import { computeSandstormRank } from '../../../shared/sandstorm-ranks';
 import type {
   AccountRole,
   AccountStatus,
   AdminUserDetailResponse,
   AdminUserSummary,
-  AdminUsersListResponse,
-  JourneyCommentItem,
   RegistrationInvite,
   RegistrationMode,
   RegistrationPolicy,
 } from '../../../shared/types';
-import type { QuotaPoolStatus, UserQuotaOverride } from '../../../shared/v70-contracts';
+import type { QuotaPoolStatus } from '../../../shared/v70-contracts';
 import { apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
 import { useRouter } from '../../lib/router';
+import { GeometricAvatar } from './GeometricAvatar';
+import {
+  type AdminCommentItem,
+  type AdminUsersApiResponse,
+  type AdminUserQuotaRow,
+  type AdminUserQuotasResponse,
+  MIB,
+  formatQuotaBytes,
+  calcUsagePct,
+  DEFAULT_POLICY,
+  formatDateTimeShort,
+  getInviteState,
+} from './user-governance';
 
 type UsersAdminPanelProps = {
   onStatus: (msg: string) => void;
   onError: (msg: string) => void;
 };
-
-type AdminCommentItem = JourneyCommentItem & {
-  journeyTitle: string;
-};
-
-type AdminUsersApiResponse = AdminUsersListResponse & {
-  turnstileConfigured?: boolean;
-};
-
-type AdminUserQuotaRow = {
-  userId: string;
-  username: string;
-  displayName: string;
-  role: AccountRole;
-  status: AccountStatus;
-  hasOverride: boolean;
-  maxNetBytes: number;
-  maxMonthlyUploadBytes: number;
-  maxMonthlyApi: number;
-  netStorageUsed: number;
-  monthlyUploadUsed: number;
-  monthlyApiUsed: number;
-  overrideUpdatedAt: string | null;
-};
-
-type AdminUserQuotasResponse = {
-  defaults: {
-    maxNetBytes: number;
-    maxMonthlyUploadBytes: number;
-    maxMonthlyApi: number;
-  };
-  memberSharedPoolLimits: {
-    uploadBytes: number;
-    classA: number;
-    classB: number;
-    api: number;
-  };
-  ownerReservedMin: {
-    uploadBytes: number;
-    classA: number;
-    classB: number;
-    api: number;
-  };
-  overrides: UserQuotaOverride[];
-  users: AdminUserQuotaRow[];
-};
-
-const MIB = 1024 * 1024;
-
-function formatQuotaBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
-  if (bytes < MIB) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * MIB) return `${(bytes / MIB).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * MIB)).toFixed(2)} GiB`;
-}
-
-function calcUsagePct(used: number, limit: number): number {
-  if (!Number.isFinite(limit) || limit <= 0) return 0;
-  return Math.max(0, Math.min(100, Math.round((used / limit) * 100)));
-}
-
-const DEFAULT_POLICY: RegistrationPolicy = {
-  mode: 'open',
-  dailyCap: 50,
-  powBits: 17,
-  maxPerIp24h: 3,
-  maxPerSubnet24h: 6,
-  maxPerVisitor24h: 2,
-  minFormMs: 1500,
-};
-
-function formatDateTimeShort(isoStr: string | null | undefined): string {
-  if (!isoStr) return '—';
-  return isoStr.slice(0, 16).replace('T', ' ');
-}
-
-function getInviteState(invite: RegistrationInvite): {
-  label: string;
-  toneClass: string;
-  active: boolean;
-} {
-  if (invite.revokedAt) {
-    return { label: '已吊销', toneClass: 'text-ink-muted', active: false };
-  }
-  if (invite.expiresAt && Date.parse(invite.expiresAt) <= Date.now()) {
-    return { label: '已过期', toneClass: 'text-postmark', active: false };
-  }
-  if (invite.uses >= invite.maxUses) {
-    return { label: '已用尽', toneClass: 'text-ink-muted', active: false };
-  }
-  return { label: '有效', toneClass: 'text-accent', active: true };
-}
-
-function GeometricAvatar({
-  preset,
-  size = 36,
-}: {
-  preset: AvatarPresetId;
-  size?: number;
-}) {
-  const meta = AVATAR_PRESET_META[preset] ?? AVATAR_PRESET_META.orbit;
-  const color = meta.accent;
-
-  return (
-    <span
-      aria-hidden="true"
-      className="inline-flex shrink-0 items-center justify-center rounded-full border border-hairline bg-surface"
-      style={{ width: size, height: size, color }}
-    >
-      <svg
-        width={Math.round(size * 0.62)}
-        height={Math.round(size * 0.62)}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      >
-        {preset === 'mars' && (
-          <>
-            <circle cx="12" cy="12" r="7" />
-            <path d="M7.5 10.5c2.5 1.2 6.5 1.2 9 0" />
-            <circle cx="15" cy="9" r="1" fill="currentColor" />
-          </>
-        )}
-        {preset === 'crosshair' && (
-          <>
-            <circle cx="12" cy="12" r="7" />
-            <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
-            <circle cx="12" cy="12" r="1.5" fill="currentColor" />
-          </>
-        )}
-        {preset === 'nebula' && (
-          <>
-            <path d="M12 3l2.2 5.4L20 10l-5.2 2.4L13 18l-2.6-5.2L5 11l5.2-2.4z" />
-            <circle cx="18" cy="5" r="1" fill="currentColor" />
-          </>
-        )}
-        {preset === 'saturn' && (
-          <>
-            <circle cx="12" cy="12" r="4.5" />
-            <ellipse cx="12" cy="12" rx="10" ry="3.5" transform="rotate(-24 12 12)" />
-          </>
-        )}
-        {preset === 'falcon' && (
-          <>
-            <path d="M3 14l9-9 9 9-4-1-5 6-5-6z" />
-          </>
-        )}
-        {preset === 'prism' && (
-          <>
-            <polygon points="12 3 21 19 3 19" />
-            <line x1="12" y1="3" x2="12" y2="19" />
-          </>
-        )}
-        {preset === 'nova' && (
-          <>
-            <circle cx="12" cy="12" r="3" fill="currentColor" />
-            <path d="M12 2v5M12 17v5M2 12h5M17 12h5M5 5l3.5 3.5M15.5 15.5L19 19M19 5l-3.5 3.5M8.5 15.5L5 19" />
-          </>
-        )}
-        {(preset === 'orbit' || !AVATAR_PRESET_META[preset]) && (
-          <>
-            <circle cx="12" cy="12" r="3.2" fill="currentColor" />
-            <circle cx="12" cy="12" r="8.5" strokeDasharray="3 2.5" />
-          </>
-        )}
-      </svg>
-    </span>
-  );
-}
 
 export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
   const { user: currentUser } = useAuth();
@@ -241,6 +77,7 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
   const [inviteExpiresDays, setInviteExpiresDays] = useState('');
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [revokingCode, setRevokingCode] = useState<string | null>(null);
+  const copiedCodeTimer = useCopyTimer();
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   // Users list state
@@ -289,6 +126,7 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
   const [actingCommentId, setActingCommentId] = useState<string | null>(null);
   const [confirmDeleteCommentId, setConfirmDeleteCommentId] = useState<string | null>(null);
 
+  const loadUsersAndGovernanceGuard = useLatestRequest();
   const loadUsersAndGovernance = useCallback(
     async (opts?: {
       q?: string;
@@ -297,6 +135,7 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
       offset?: number;
       silent?: boolean;
     }) => {
+      const isCurrent = loadUsersAndGovernanceGuard();
       const q = opts?.q ?? appliedQuery;
       const role = opts?.role ?? roleFilter;
       const status = opts?.status ?? statusFilter;
@@ -317,23 +156,29 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
         const res = await apiJson<AdminUsersApiResponse>(`/api/admin/users?${params.toString()}`, {
           cache: 'no-store',
         });
+        if (!isCurrent()) return;
         setUsers(Array.isArray(res.users) ? res.users : []);
         setUsersTotal(Number(res.total ?? 0));
         if (res.policy) setPolicy(res.policy);
         setInvites(Array.isArray(res.invites) ? res.invites : []);
         setTurnstileConfigured(Boolean(res.turnstileConfigured));
       } catch (err) {
+        if (!isCurrent()) return;
         onError(err instanceof Error ? err.message : '加载用户治理数据失败');
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (isCurrent()) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [appliedQuery, onError, roleFilter, statusFilter, usersOffset],
   );
 
+  const loadCommentsGuard = useLatestRequest();
   const loadComments = useCallback(
     async (nextStatus?: 'all' | 'visible' | 'hidden') => {
+      const isCurrent = loadCommentsGuard();
       const target = nextStatus ?? commentFilter;
       setLoadingComments(true);
       try {
@@ -344,11 +189,15 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
           `/api/admin/comments?${params.toString()}`,
           { cache: 'no-store' },
         );
+        if (!isCurrent()) return;
         setComments(Array.isArray(res.comments) ? res.comments : []);
       } catch (err) {
+        if (!isCurrent()) return;
         onError(err instanceof Error ? err.message : '加载旅程留言列表失败');
       } finally {
-        setLoadingComments(false);
+        if (isCurrent()) {
+          setLoadingComments(false);
+        }
       }
     },
     [commentFilter, onError],
@@ -401,7 +250,9 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
     }
   }, [detailUserId]);
 
+  const openUserDetailGuard = useLatestRequest();
   const openUserDetail = useCallback(async (userId: string) => {
+    const isCurrent = openUserDetailGuard();
     setDetailUserId(userId);
     setDetailData(null);
     setDetailError('');
@@ -411,11 +262,15 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
         `/api/admin/users/${encodeURIComponent(userId)}`,
         { cache: 'no-store' },
       );
+      if (!isCurrent()) return;
       setDetailData(detail);
     } catch (err) {
+      if (!isCurrent()) return;
       setDetailError(err instanceof Error ? err.message : '加载账号详情失败');
     } finally {
-      setLoadingDetail(false);
+      if (isCurrent()) {
+        setLoadingDetail(false);
+      }
     }
   }, []);
 
@@ -423,6 +278,7 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
     if (detailDialogRef.current) {
       detailDialogRef.current.returnValue = '';
     }
+    openUserDetailGuard();
     setDetailUserId(null);
     setDetailData(null);
     setDetailError('');
@@ -491,7 +347,7 @@ export function UsersAdminPanel({ onStatus, onError }: UsersAdminPanelProps) {
     try {
       await navigator.clipboard.writeText(code);
       setCopiedCode(code);
-      window.setTimeout(() => {
+      copiedCodeTimer(() => {
         setCopiedCode((prev) => (prev === code ? null : prev));
       }, 2000);
       onStatus(`已复制邀请码 ${code}。`);

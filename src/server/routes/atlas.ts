@@ -1,7 +1,15 @@
+import {
+  stripPngMetadataServer,
+  stripWebpMetadataServer,
+  parseExifInput,
+  stripJpegMetadataServer,
+} from './atlas-image-metadata';
+import { journeyDependents, mediaDependents } from '../db/permanent-delete';
+import { INLINE_IMAGES, parseImageDimensions, sniffImageKind } from '../lib/media-kind';
 import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
 import { extractJpegExif } from '../../shared/exif-jpeg';
-import { CLOUD_MEDIA_LIMITS, SUPPORTED_FORMATS } from '../../shared/media-formats';
+import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
 import {
   DEFAULT_SITE_SETTINGS,
   type ExifSummary,
@@ -159,119 +167,6 @@ async function readBoundedJsonAny(request: Request, maxBytes = 262_144): Promise
   }
 }
 
-function stripPngMetadataServer(bytes: Uint8Array): Uint8Array | null {
-  if (
-    bytes.byteLength < 8 ||
-    bytes[0] !== 0x89 ||
-    bytes[1] !== 0x50 ||
-    bytes[2] !== 0x4e ||
-    bytes[3] !== 0x47 ||
-    bytes[4] !== 0x0d ||
-    bytes[5] !== 0x0a ||
-    bytes[6] !== 0x1a ||
-    bytes[7] !== 0x0a
-  ) {
-    return null;
-  }
-  // Valid 8-byte PNG signature stub (no ancillary chunks or metadata possible)
-  if (bytes.byteLength === 8) {
-    return bytes;
-  }
-  const STRIP_PNG_CHUNKS = new Set(['eXIf', 'tEXt', 'zTXt', 'iTXt', 'tIME']);
-  const outParts: Uint8Array[] = [bytes.subarray(0, 8)];
-  let totalLen = 8;
-  let offset = 8;
-  let sawIend = false;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-
-  while (offset + 12 <= bytes.byteLength) {
-    const chunkLen = view.getUint32(offset, false);
-    const chunkEnd = offset + 12 + chunkLen;
-    if (chunkEnd > bytes.byteLength) {
-      return null;
-    }
-    const type = String.fromCharCode(
-      bytes[offset + 4]!,
-      bytes[offset + 5]!,
-      bytes[offset + 6]!,
-      bytes[offset + 7]!,
-    );
-    if (!STRIP_PNG_CHUNKS.has(type)) {
-      const slice = bytes.subarray(offset, chunkEnd);
-      outParts.push(slice);
-      totalLen += slice.byteLength;
-    }
-    offset = chunkEnd;
-    if (type === 'IEND') {
-      sawIend = true;
-      break;
-    }
-  }
-  if (!sawIend) {
-    return null;
-  }
-  const result = new Uint8Array(totalLen);
-  let pos = 0;
-  for (const part of outParts) {
-    result.set(part, pos);
-    pos += part.byteLength;
-  }
-  return result;
-}
-
-function stripWebpMetadataServer(bytes: Uint8Array): Uint8Array | null {
-  if (
-    bytes.byteLength < 12 ||
-    bytes[0] !== 0x52 ||
-    bytes[1] !== 0x49 ||
-    bytes[2] !== 0x46 ||
-    bytes[3] !== 0x46 ||
-    bytes[8] !== 0x57 ||
-    bytes[9] !== 0x45 ||
-    bytes[10] !== 0x42 ||
-    bytes[11] !== 0x50
-  ) {
-    return null;
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const parts: Uint8Array[] = [];
-  let payloadLen = 4; // 'WEBP'
-  let offset = 12;
-  while (offset + 8 <= bytes.byteLength) {
-    const fourcc = String.fromCharCode(
-      bytes[offset]!,
-      bytes[offset + 1]!,
-      bytes[offset + 2]!,
-      bytes[offset + 3]!,
-    );
-    const chunkSize = view.getUint32(offset + 4, true);
-    const paddedSize = chunkSize + (chunkSize & 1);
-    const chunkEnd = offset + 8 + paddedSize;
-    if (chunkEnd > bytes.byteLength) {
-      return null;
-    }
-    if (fourcc !== 'EXIF' && fourcc !== 'XMP ') {
-      const copy = bytes.slice(offset, chunkEnd);
-      if (fourcc === 'VP8X' && copy.byteLength >= 9) {
-        // Clear EXIF (bit 3 = 0x08) and XMP (bit 2 = 0x04) feature flags
-        copy[8] = copy[8]! & ~0x0c;
-      }
-      parts.push(copy);
-      payloadLen += copy.byteLength;
-    }
-    offset = chunkEnd;
-  }
-  const result = new Uint8Array(8 + payloadLen);
-  result.set(bytes.subarray(0, 12), 0);
-  new DataView(result.buffer).setUint32(4, payloadLen, true);
-  let pos = 12;
-  for (const part of parts) {
-    result.set(part, pos);
-    pos += part.byteLength;
-  }
-  return result;
-}
-
 function matchesIfNoneMatch(headerValue: string | undefined, etag: string): boolean {
   if (!headerValue) return false;
   const trimmed = headerValue.trim();
@@ -424,52 +319,23 @@ async function checkStandaloneCrossModuleAccess(
     }
   }
 
-  // 4. Published / friends Exhibitions owned by mediaOwnerId
-  const exRows = await env.DB.prepare(
-    `SELECT visibility, items_json
-     FROM exhibitions
-     WHERE owner_user_id = ? AND revoked_at IS NULL AND visibility IN ('public', 'friends')`,
-  )
-    .bind(mediaOwnerId)
-    .all<{ visibility: string; items_json: string }>();
-
-  for (const ex of exRows.results) {
-    try {
-      const items = JSON.parse(ex.items_json) as Array<{ mediaId?: string }>;
-      if (!Array.isArray(items) || !items.some((it) => it?.mediaId === mediaId)) continue;
-      if (ex.visibility === 'public') {
-        return { visible: true, publiclyVisible: true };
-      }
-      if (ex.visibility === 'friends' && (await isFriend())) {
-        friendAllowed = true;
-      }
-    } catch {
-      /* ignore malformed items_json */
-    }
+  // Only indexed matches reach the live owner, visibility and revocation checks.
+  const grants = await env.DB.prepare(
+    `SELECT ex.visibility FROM publication_media AS m
+     JOIN exhibitions AS ex ON ex.id=m.publication_id
+     WHERE m.media_id=? AND m.source='exhibitions' AND ex.owner_user_id=?
+       AND ex.revoked_at IS NULL AND ex.visibility IN ('public','friends')
+     UNION
+     SELECT yb.visibility FROM publication_media AS m
+     JOIN yearbooks AS yb ON yb.id=m.publication_id
+     WHERE m.media_id=? AND m.source='yearbooks' AND yb.user_id=?
+       AND yb.revoked_at IS NULL AND yb.visibility IN ('public','friends')`,
+  ).bind(mediaId, mediaOwnerId, mediaId, mediaOwnerId).all<{ visibility: string }>();
+  if (grants.results.some((r) => r.visibility === 'public')) {
+    return { visible: true, publiclyVisible: true };
   }
-
-  // 5. Published / friends Yearbooks owned by mediaOwnerId
-  const ybRows = await env.DB.prepare(
-    `SELECT visibility, config_json
-     FROM yearbooks
-     WHERE user_id = ? AND revoked_at IS NULL AND visibility IN ('public', 'friends')`,
-  )
-    .bind(mediaOwnerId)
-    .all<{ visibility: string; config_json: string }>();
-
-  for (const yb of ybRows.results) {
-    try {
-      const cfg = JSON.parse(yb.config_json) as { mediaIds?: unknown };
-      if (!Array.isArray(cfg?.mediaIds) || !cfg.mediaIds.includes(mediaId)) continue;
-      if (yb.visibility === 'public') {
-        return { visible: true, publiclyVisible: true };
-      }
-      if (yb.visibility === 'friends' && (await isFriend())) {
-        friendAllowed = true;
-      }
-    } catch {
-      /* ignore malformed config_json */
-    }
+  if (grants.results.some((r) => r.visibility === 'friends') && await isFriend()) {
+    friendAllowed = true;
   }
 
   if (friendAllowed) {
@@ -624,165 +490,9 @@ function isMediaInHomeShowcase(settings: SiteSettings, mediaId: string): boolean
   );
 }
 
-function sniffImageKind(bytes: Uint8Array, ext: string): { mime: string; kind: Media['kind']; ext: string } | null {
-  if (bytes.length < 4) return null;
-
-  // JPEG: FF D8 FF
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return { mime: 'image/jpeg', kind: 'image', ext: 'jpg' };
-  }
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47
-  ) {
-    return { mime: 'image/png', kind: 'image', ext: 'png' };
-  }
-  // GIF: GIF87a / GIF89a
-  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
-    return { mime: 'image/gif', kind: 'image', ext: 'gif' };
-  }
-  // WebP: RIFF....WEBP
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return { mime: 'image/webp', kind: 'image', ext: 'webp' };
-  }
-  // ISO BMFF (AVIF / HEIC / MP4 / MOV)
-  if (
-    bytes.length >= 12 &&
-    bytes[4] === 0x66 &&
-    bytes[5] === 0x74 &&
-    bytes[6] === 0x79 &&
-    bytes[7] === 0x70
-  ) {
-    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
-    if (brand === 'avif' || brand === 'avis') return { mime: 'image/avif', kind: 'image', ext: 'avif' };
-    if (['heic', 'heix', 'hevc', 'mif1'].includes(brand)) {
-      return { mime: 'image/heic', kind: 'image', ext: 'heic' };
-    }
-    if (['qt  '].includes(brand) || ext === 'mov') {
-      return { mime: 'video/quicktime', kind: 'video', ext: 'mov' };
-    }
-    return { mime: 'video/mp4', kind: 'video', ext: 'mp4' };
-  }
-  // WebM: 1A 45 DF A3
-  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
-    return { mime: 'video/webm', kind: 'video', ext: 'webm' };
-  }
-  // Text formats only when extension explicitly matches
-  const matched = SUPPORTED_FORMATS.find((f) => (f.ext as readonly string[]).includes(ext));
-  if (matched && (matched.kind === 'document' || matched.kind === 'file')) {
-    if (ext === 'pdf' && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) {
-      return { mime: matched.mime, kind: 'file', ext };
-    }
-    if (ext === 'zip' && bytes[0] === 0x50 && bytes[1] === 0x4b) {
-      return { mime: matched.mime, kind: 'file', ext };
-    }
-  }
-  return null;
-}
-
-function parseImageDimensions(bytes: Uint8Array, mime: string): { width: number; height: number } {
-  if (mime === 'image/png' && bytes.length >= 24) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return { width: view.getUint32(16), height: view.getUint32(20) };
-  }
-  if (mime === 'image/gif' && bytes.length >= 10) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    return { width: view.getUint16(6, true), height: view.getUint16(8, true) };
-  }
-  if (mime === 'image/jpeg') {
-    let offset = 2;
-    while (offset + 9 < bytes.length) {
-      if (bytes[offset] !== 0xff) {
-        offset += 1;
-        continue;
-      }
-      const marker = bytes[offset + 1];
-      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
-        offset += 2;
-        continue;
-      }
-      const len = (bytes[offset + 2] << 8) | bytes[offset + 3];
-      if (len < 2 || offset + 2 + len > bytes.length) break;
-      if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7)) {
-        const h = (bytes[offset + 5] << 8) | bytes[offset + 6];
-        const w = (bytes[offset + 7] << 8) | bytes[offset + 8];
-        if (w > 0 && h > 0) return { width: w, height: h };
-      }
-      offset += 2 + len;
-    }
-  }
-  if (mime === 'image/webp' && bytes.length >= 30) {
-    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
-    if (chunk === 'VP8X') {
-      const w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
-      const h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
-      return { width: w, height: h };
-    }
-    if (chunk === 'VP8 ' && bytes.length >= 30) {
-      const w = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
-      const h = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
-      if (w > 0 && h > 0) return { width: w, height: h };
-    }
-    if (chunk === 'VP8L' && bytes.length >= 25) {
-      const bits = bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24);
-      const w = (bits & 0x3fff) + 1;
-      const h = ((bits >> 14) & 0x3fff) + 1;
-      return { width: w, height: h };
-    }
-  }
-  return { width: 1200, height: 800 };
-}
-
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function parseExifInput(raw: unknown): ExifSummary | undefined {
-  if (!raw) return undefined;
-  const obj =
-    typeof raw === 'string'
-      ? (() => {
-          try {
-            return JSON.parse(raw) as unknown;
-          } catch {
-            return null;
-          }
-        })()
-      : raw;
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return undefined;
-  const src = obj as Record<string, unknown>;
-  const out: ExifSummary = {};
-  if (typeof src.make === 'string' && src.make.trim()) out.make = src.make.trim().slice(0, 80);
-  if (typeof src.model === 'string' && src.model.trim()) out.model = src.model.trim().slice(0, 80);
-  if (typeof src.lens === 'string' && src.lens.trim()) out.lens = src.lens.trim().slice(0, 120);
-  if (typeof src.focalLength === 'string' && src.focalLength.trim()) {
-    out.focalLength = src.focalLength.trim().slice(0, 30);
-  }
-  if (typeof src.aperture === 'string' && src.aperture.trim()) {
-    out.aperture = src.aperture.trim().slice(0, 30);
-  }
-  if (typeof src.shutter === 'string' && src.shutter.trim()) {
-    out.shutter = src.shutter.trim().slice(0, 30);
-  }
-  if (typeof src.iso === 'number' && Number.isFinite(src.iso) && src.iso > 0) {
-    out.iso = Math.round(src.iso);
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function parseSingleByteRange(
@@ -814,131 +524,6 @@ function parseSingleByteRange(
 
 function isSafeDerivativeKey(key: string): boolean {
   return /(?:^|\/)(?:thumb|preview|stripped)[^/]*\.(?:webp|jpg|jpeg|png)$/i.test(key);
-}
-
-/**
- * Lossless server-side JPEG privacy stripper for fallback derivatives when a JPEG
- * is uploaded without client-rendered WebP derivatives.
- * Removes APP1 (EXIF/GPS/XMP), APP13 (IPTC), COM comments, non-ICC APP2 (MPF),
- * and any trailing payload appended after the primary image EOI (Gain Map / Live Photo).
- */
-function stripJpegMetadataServer(bytes: Uint8Array): Uint8Array<ArrayBuffer> | null {
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
-    return null;
-  }
-  const chunks: Uint8Array[] = [bytes.subarray(0, 2)];
-  let offset = 2;
-  let foundSosAndEoi = false;
-
-  while (offset < bytes.length) {
-    if (bytes[offset] !== 0xff) {
-      return null;
-    }
-    while (offset < bytes.length && bytes[offset] === 0xff) {
-      offset += 1;
-    }
-    if (offset >= bytes.length) return null;
-    const marker = bytes[offset]!;
-    offset += 1;
-
-    // Premature EOI before SOS
-    if (marker === 0xd9) {
-      return null;
-    }
-    // Standalone markers (TEM, RST0..RST7)
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      chunks.push(new Uint8Array([0xff, marker]));
-      continue;
-    }
-    // Start of Scan: scan entropy stream cleanly until primary EOI and truncate anything after
-    if (marker === 0xda) {
-      if (offset + 2 > bytes.length) return null;
-      const sosLen = (bytes[offset]! << 8) | bytes[offset + 1]!;
-      if (sosLen < 2 || offset + sosLen > bytes.length) return null;
-
-      let scan = offset + sosLen;
-      let eoiEnd = -1;
-      while (scan < bytes.length - 1) {
-        if (bytes[scan] !== 0xff) {
-          scan += 1;
-          continue;
-        }
-        let mIdx = scan + 1;
-        while (mIdx < bytes.length && bytes[mIdx] === 0xff) {
-          mIdx += 1;
-        }
-        if (mIdx >= bytes.length) break;
-        const m = bytes[mIdx]!;
-        if (m === 0x00 || (m >= 0xd0 && m <= 0xd7)) {
-          scan = mIdx + 1;
-          continue;
-        }
-        if (m === 0xd9) {
-          eoiEnd = mIdx + 1;
-          break;
-        }
-        if (m === 0x01) {
-          scan = mIdx + 1;
-          continue;
-        }
-        if (mIdx + 2 >= bytes.length) break;
-        const nextLen = (bytes[mIdx + 1]! << 8) | bytes[mIdx + 2]!;
-        if (nextLen < 2 || mIdx + 1 + nextLen > bytes.length) break;
-        scan = mIdx + 1 + nextLen;
-      }
-      if (eoiEnd < 0) return null;
-      chunks.push(new Uint8Array([0xff, 0xda]));
-      chunks.push(bytes.subarray(offset, eoiEnd));
-      foundSosAndEoi = true;
-      break;
-    }
-
-    // Variable-length pre-SOS marker segment
-    if (offset + 2 > bytes.length) return null;
-    const segLen = (bytes[offset]! << 8) | bytes[offset + 1]!;
-    if (segLen < 2 || offset + segLen > bytes.length) return null;
-
-    let keep = true;
-    if (marker === 0xe1 || marker === 0xfe) {
-      // Strip APP1 (EXIF/GPS/XMP) and COM (comments)
-      keep = false;
-    } else if (marker === 0xe2) {
-      // APP2: keep ONLY ICC_PROFILE\0 color profiles; strip MPF and other APP2 segments
-      const payloadStart = offset + 2;
-      const iccSig = 'ICC_PROFILE\0';
-      let isIcc = segLen - 2 >= iccSig.length;
-      if (isIcc) {
-        for (let i = 0; i < iccSig.length; i += 1) {
-          if (bytes[payloadStart + i] !== iccSig.charCodeAt(i)) {
-            isIcc = false;
-            break;
-          }
-        }
-      }
-      keep = isIcc;
-    } else if (marker >= 0xe3 && marker <= 0xef && marker !== 0xee) {
-      // Strip APP3..APP15 (incl. APP13 IPTC/Photoshop), keeping APP14 (Adobe color transform)
-      keep = false;
-    }
-
-    if (keep) {
-      chunks.push(new Uint8Array([0xff, marker]));
-      chunks.push(bytes.subarray(offset, offset + segLen));
-    }
-    offset += segLen;
-  }
-
-  if (!foundSosAndEoi) return null;
-  let total = 0;
-  for (const chunk of chunks) total += chunk.byteLength;
-  if (total < 20) return null;
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, pos);
-    pos += chunk.byteLength;
-  }
-  return out;
 }
 
 function buildBumpLibraryVersionStatement(db: D1Database): D1PreparedStatement {
@@ -1669,11 +1254,11 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
     throw new ApiError('影像不存在', 404);
   }
 
-  const isPdf = contentType === 'application/pdf';
+  const forceAttachment = !INLINE_IMAGES.has(contentType);
   const isPubliclyCacheable =
-    publiclyVisible && !isMediaOwner && !download && !isPdf && variant !== 'original';
+    publiclyVisible && !isMediaOwner && !download && !forceAttachment && variant !== 'original';
   // P1-27: Short revalidate window + ETag so turning media private or deleting invalidates rapidly
-  const cacheControl = isPdf
+  const cacheControl = forceAttachment
     ? 'no-store'
     : isPubliclyCacheable
       ? 'public, max-age=300, must-revalidate'
@@ -1739,9 +1324,9 @@ atlasRoutes.on(['GET', 'HEAD'], '/api/files/:mediaId', async (c) => {
   if (hashBasedEtag) {
     headers.set('ETag', hashBasedEtag);
   }
-  if (isPdf) {
-    const safePdfName = `${mediaRecord.name.replace(/["\r\n]/g, '_')}`;
-    headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(safePdfName)}`);
+  if (forceAttachment) {
+    const attachmentName = `${mediaRecord.name.replace(/["\r\n]/g, '_')}`;
+    headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(attachmentName)}`);
     headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
   } else if (download) {
     const ext = key.endsWith('.webp') ? '.webp' : '';
@@ -2514,11 +2099,7 @@ atlasRoutes.delete('/api/media/:id', async (c) => {
 
   await costEnv.DB.batch([
     costEnv.DB.prepare('DELETE FROM media WHERE id = ?').bind(mediaId),
-    costEnv.DB.prepare('DELETE FROM journey_media WHERE media_id = ?').bind(mediaId),
-    costEnv.DB.prepare('DELETE FROM media_revisit_links WHERE media_a_id = ? OR media_b_id = ?').bind(
-      mediaId,
-      mediaId,
-    ),
+    ...mediaDependents(costEnv.DB, mediaId),
     buildBumpLibraryVersionStatement(costEnv.DB),
   ]);
 
@@ -2691,7 +2272,7 @@ async function recordJourneyConflict(
   baseVersion: number,
   localUserId: string,
   localJourney: Journey,
-  remoteJourney: Journey,
+  remoteJourney: Journey & { version: number },
 ): Promise<JourneyEditConflictRecord> {
   const conflictId = `conf_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const createdAt = new Date().toISOString();
@@ -2935,7 +2516,7 @@ async function handleJourneyUpsertOrPatch(
       baseVersion,
       actor.ownerId,
       journey,
-      existingJourney!,
+      { ...existingJourney!, version: currentVersion },
     );
     return {
       status: 409,
@@ -2981,7 +2562,7 @@ async function handleJourneyUpsertOrPatch(
         baseVersion,
         actor.ownerId,
         journey,
-        latestJourney,
+        { ...latestJourney, version: latestVersion },
       );
       return {
         status: 409,
@@ -3093,13 +2674,7 @@ atlasRoutes.delete('/api/journeys/:id', async (c) => {
 
   await costEnv.DB.batch([
     costEnv.DB.prepare('DELETE FROM journeys WHERE id = ?').bind(journeyId),
-    costEnv.DB.prepare('DELETE FROM journey_media WHERE journey_id = ?').bind(journeyId),
-    costEnv.DB.prepare(
-      "DELETE FROM resource_members WHERE resource_kind = 'journey' AND resource_id = ?",
-    ).bind(journeyId),
-    costEnv.DB.prepare('DELETE FROM journey_expenses WHERE journey_id = ?').bind(journeyId),
-    costEnv.DB.prepare('DELETE FROM journey_edit_conflicts WHERE journey_id = ?').bind(journeyId),
-    costEnv.DB.prepare('DELETE FROM media_revisit_links WHERE journey_id = ?').bind(journeyId),
+    ...journeyDependents(costEnv.DB, journeyId),
     buildBumpLibraryVersionStatement(costEnv.DB),
   ]);
 

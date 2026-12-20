@@ -26,6 +26,21 @@ function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVari
   return undefined;
 }
 
+let lastSweep = new WeakMap<D1Database, number>();
+export function resetClipboardSweepForTests() {
+  lastSweep = new WeakMap();
+}
+async function sweepExpiredDrops(db: D1Database, nowIso: string) {
+  const now = Date.parse(nowIso);
+  if (now - (lastSweep.get(db) ?? 0) < 60_000) return;
+  lastSweep.set(db, now);
+  try {
+    await db.prepare('DELETE FROM clipboard_drops WHERE expires_at <= ?').bind(nowIso).run();
+  } catch {
+    lastSweep.delete(db);
+  }
+}
+
 type ClipboardDropRow = {
   code: string;
   content: string;
@@ -158,7 +173,7 @@ clipboardRoutes.post('/', async (c) => {
   const expiresAt = new Date(nowMs + expiresInSeconds * 1000).toISOString();
 
   // Opportunistic sweep of expired rows
-  await costEnv.DB.prepare('DELETE FROM clipboard_drops WHERE expires_at <= ?').bind(createdAt).run();
+  await sweepExpiredDrops(costEnv.DB, createdAt);
 
   const destroyToken = randomHex(24);
   const destroyHash = await sha256Hex(destroyToken);
@@ -210,7 +225,7 @@ clipboardRoutes.get('/mine', async (c) => {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
 
-  await costEnv.DB.prepare('DELETE FROM clipboard_drops WHERE expires_at <= ?').bind(nowIso).run();
+  await sweepExpiredDrops(costEnv.DB, nowIso);
 
   const rows = await costEnv.DB.prepare(
     `SELECT code, content, burn_after_read, views, max_views, expires_at, created_at

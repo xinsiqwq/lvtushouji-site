@@ -122,11 +122,10 @@ function isLoopbackHost(hostname: string): boolean {
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
 }
 
-function extractRootDomain(hostname: string): string {
-  const clean = hostname.trim().toLowerCase().replace(/\.+$/, '');
-  const parts = clean.split('.').filter(Boolean);
-  if (parts.length <= 2) return clean;
-  return parts.slice(-2).join('.');
+// Ask the provider for the most specific configured zone, including delegated subdomains.
+function zoneCandidates(hostname: string): string[] {
+  const labels = hostname.toLowerCase().replace(/\.+$/, '').split('.');
+  return labels.slice(0, -1).slice(0, 8).map((_, i) => labels.slice(i).join('.'));
 }
 
 function formatTimeBucketLabel(isoOrDate: string, isDaily: boolean): string {
@@ -686,8 +685,8 @@ async function resolveCloudflareScope(
   let zonePaused = false;
 
   const hostWithoutPort = requestHost.split(':')[0].toLowerCase();
-  const preferredZoneName =
-    zoneName || (!isLoopbackHost(hostWithoutPort) ? extractRootDomain(hostWithoutPort) : null);
+  const candidates = zoneName ? [zoneName] : isLoopbackHost(hostWithoutPort) ? [] : zoneCandidates(hostWithoutPort);
+  let preferredZoneName = candidates[0];
 
   type ZoneRecord = {
     id: string;
@@ -723,6 +722,11 @@ async function resolveCloudflareScope(
         ? `/zones?name=${encodeURIComponent(preferredZoneName)}&per_page=5`
         : '/zones?status=active&per_page=5';
       let listRes = await cfRestFetch<ZoneRecord[]>(token, queryPath);
+      for (const name of candidates.slice(1)) {
+        if (!listRes.ok || listRes.result?.length) break;
+        preferredZoneName = name;
+        listRes = await cfRestFetch<ZoneRecord[]>(token, `/zones?name=${encodeURIComponent(name)}&per_page=5`);
+      }
       if (!strict && listRes.ok && (!listRes.result || listRes.result.length === 0) && preferredZoneName) {
         listRes = await cfRestFetch<ZoneRecord[]>(token, '/zones?status=active&per_page=5');
       }

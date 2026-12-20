@@ -3,6 +3,7 @@
   "name": "lvtushouji-site-local",
   "compatibility_date": "2026-11-20",
   "compatibility_flags": ["nodejs_compat"],
+  "triggers": { "crons": ["17 */6 * * *"] },
   "main": "./src/server/index.ts",
   "workers_dev": false,
   "preview_urls": false,

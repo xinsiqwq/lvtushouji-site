@@ -1,0 +1,11 @@
+CREATE TABLE gallery_selection_picks_v21 (album_id TEXT NOT NULL REFERENCES gallery_selection_albums(id) ON DELETE CASCADE, guest_session_id TEXT NOT NULL, media_id TEXT NOT NULL, guest_name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pick' CHECK(status IN ('pick', 'maybe')), note TEXT NOT NULL DEFAULT '', submitted_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (album_id, guest_session_id, media_id));
+INSERT INTO gallery_selection_picks_v21 SELECT * FROM gallery_selection_picks;
+DROP TABLE gallery_selection_picks;
+ALTER TABLE gallery_selection_picks_v21 RENAME TO gallery_selection_picks;
+CREATE INDEX IF NOT EXISTS idx_gallery_selection_picks_album ON gallery_selection_picks(album_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gallery_selection_picks_media ON gallery_selection_picks(media_id);
+CREATE TABLE vault_upload_chunks_v21 (upload_id TEXT NOT NULL REFERENCES vault_uploads(id) ON DELETE CASCADE, chunk_index INTEGER NOT NULL, byte_size INTEGER NOT NULL, sha256 TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (upload_id, chunk_index));
+INSERT INTO vault_upload_chunks_v21 SELECT * FROM vault_upload_chunks;
+DROP TABLE vault_upload_chunks;
+ALTER TABLE vault_upload_chunks_v21 RENAME TO vault_upload_chunks;
+INSERT INTO admin_settings (key, data) VALUES ('__schema_version__', '21') ON CONFLICT(key) DO UPDATE SET data = excluded.data;

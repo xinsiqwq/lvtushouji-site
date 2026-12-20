@@ -158,6 +158,15 @@ async function main() {
 
   // 2. Restore D1
   if (!opts.skipD1 && sqlEntry) {
+    const query = "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1";
+    const result = JSON.parse(runWrangler(
+      ['d1', 'execute', dbName, '--config', configPath, modeFlag, '--json', '--command', query],
+      { capture: true },
+    ));
+    if (result.length !== 1 || !result[0]?.success || !Array.isArray(result[0].results)) {
+      throw new Error('无法确认目标 D1 是否为空，已停止恢复');
+    }
+    if (result[0].results.length) throw new Error('目标 D1 非空，请先创建空数据库再恢复');
     const sqlPath = path.resolve(fromDir, sqlEntry.path);
     console.log('\n[2/3] 正在导入 D1 数据库...');
     runWrangler(['d1', 'execute', dbName, '--config', configPath, modeFlag, '--file', sqlPath]);

@@ -57,36 +57,13 @@ try {
   $protectedValues = Import-Clixml -LiteralPath $credentialPath
   $plaintextJson = ConvertFrom-DpapiSecureString -SecureValue $protectedValues
 
-  $tmpDir = Split-Path -Parent $credentialPath
-  New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-  $tmpPath = Join-Path $projectRoot '.local-console\.tmp-secrets-upload.json'
-  $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-  $bytes = $utf8NoBom.GetBytes($plaintextJson)
-  $plaintextJson = $null
-
   try {
-    [System.IO.File]::WriteAllBytes($tmpPath, $bytes)
-    [Array]::Clear($bytes, 0, $bytes.Length)
-
-    & node $wranglerPath secret bulk $tmpPath -c $configPath
-    $bulkExit = $LASTEXITCODE
-    if ($bulkExit -ne 0) {
-      throw "Cloudflare secret bulk failed with exit code $bulkExit."
+    $plaintextJson | & node $wranglerPath secret bulk -c $configPath
+    if ($LASTEXITCODE -ne 0) {
+      throw "Cloudflare secret bulk failed with exit code $LASTEXITCODE."
     }
   } finally {
     $plaintextJson = $null
-    if ($bytes) { [Array]::Clear($bytes, 0, $bytes.Length) }
-    if (Test-Path -LiteralPath $tmpPath) {
-      try {
-        [System.IO.File]::WriteAllBytes($tmpPath, (New-Object byte[] 256))
-      } catch {
-        # ignore overwrite failure before delete
-      }
-      Remove-Item -LiteralPath $tmpPath -Force
-    }
-    if (Test-Path -LiteralPath $tmpPath) {
-      throw "Failed to delete temporary secrets file: $tmpPath"
-    }
   }
 
   $verifyOutput = & node $wranglerPath secret list -c $configPath --format json

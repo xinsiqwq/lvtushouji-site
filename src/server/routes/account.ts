@@ -1,3 +1,4 @@
+import { background } from '../lib/background';
 import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
@@ -37,7 +38,7 @@ import {
 } from '../lib/webauthn';
 import {
   CloudSecurityError,
-  cookieValue,
+  verifySetupGrant,
   countRateLimit,
   digestHex,
   formatCookie,
@@ -667,7 +668,7 @@ accountRoutes.post('/api/account/recover', async (c) => {
     address: ctx.address,
     visitorId: ctx.visitorId,
     meta: { userId: user.id, remainingRecoveryCodes: nextHashes.length },
-  });
+  }, background(c));
 
   const response: AccountRecoverResponse = {
     user: ctx.user!,
@@ -752,6 +753,7 @@ accountRoutes.post('/api/account/password', async (c) => {
       user.id,
       ctx.userSessionId || '',
     ),
+    ...(user.role === 'admin' ? [costEnv.DB.prepare('DELETE FROM security_sessions')] : []),
   ]);
   noteSecurityEvent(ctx, 'auth', '修改账号密码');
   return c.json({ ok: true });
@@ -1021,7 +1023,7 @@ accountRoutes.post('/api/account/passkeys/register/verify', async (c) => {
     address: ctx.address,
     visitorId: ctx.visitorId,
     meta: { userId: user.id, backedUp: passkey.backedUp, deviceType: passkey.deviceType },
-  });
+  }, background(c));
   return c.json({ passkey }, 201);
 });
 
@@ -1077,7 +1079,7 @@ accountRoutes.post('/api/account/passkeys/login/verify', async (c) => {
       status: err instanceof CloudSecurityError ? err.status : 401,
       address: ctx.address,
       visitorId: ctx.visitorId,
-    });
+    }, background(c));
     throw err;
   }
   const user: AccountSessionUser = {
@@ -1121,13 +1123,7 @@ accountRoutes.post('/api/account/bootstrap-admin', async (c) => {
     }
   }
 
-  const suppliedSetupToken =
-    cookieValue(c.req.raw, 'travel_setup') ||
-    c.req.raw.headers.get('x-travel-setup-token') ||
-    '';
-  const hasValidSetupToken =
-    Boolean(costEnv.SETUP_TOKEN && costEnv.SETUP_TOKEN.length >= 32) &&
-    (await timingSafeEqualText(suppliedSetupToken, costEnv.SETUP_TOKEN!));
+  const hasValidSetupToken = await verifySetupGrant(c.req.raw, costEnv, ctx);
 
   if (!ctx.isAdmin && !hasValidSetupToken) {
     throw new CloudSecurityError('缺少管理员权限或有效初始化凭证', 403);

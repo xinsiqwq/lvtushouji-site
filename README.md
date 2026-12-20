@@ -57,7 +57,7 @@
 │   ├── cosmos/              # 行星视觉纹理
 │   ├── demo/                # 开发期 WebP 示例影像（严禁写入生产库）
 │   └── _headers             # 静态资源缓存与安全响应头规则（含 HSTS）
-├── migrations/              # D1 增量迁移脚本（0001 至 0009，V5.1 合流后含 0010）
+├── migrations/              # D1 增量迁移脚本（从 0001 开始按文件编号执行）
 ├── scripts/                 # 字体与底图构建、密钥配置、D1/R2 备份恢复与线上核验脚本
 ├── tests/
 │   ├── unit/                # Vitest + Cloudflare Workers pool 单元测试
@@ -91,9 +91,9 @@ npm run d1:migrate:local
 npm run dev
 ```
 
-迁移按编号执行。 `0009_sandstorm_v5.sql` 引入 v5.0 数据结构，`0010_v51_hardening.sql` 由 Track A 在 V5.1 合流时提供，包含密匣上传分片记录等变更。
+迁移按编号执行，V7.3 包含 `0018_v73_app_logs.sql`、`0019_v73_indexes.sql`、`0020_v73_publication_media.sql` 和 `0021_v73_child_integrity.sql`，后续请执行 migrations 下全部待应用的迁移。 `0009_sandstorm_v5.sql` 引入 v5.0 数据结构，`0010_v51_hardening.sql` 由 Track A 在 V5.1 合流时提供，包含密匣上传分片记录等变更。
 
-默认监听 `http://127.0.0.1:5173`，Vite 通过 `@cloudflare/vite-plugin` 在本地自动模拟 D1、R2 与 Durable Objects。首次启动后可使用 `.dev.vars` 中的 `SETUP_TOKEN` 访问 `/__setup?token=...` 完成本地管理员初始化。
+默认监听 `http://127.0.0.1:5173`，Vite 通过 `@cloudflare/vite-plugin` 在本地自动模拟 D1、R2 与 Durable Objects。首次启动后可使用 `.dev.vars` 中的 `SETUP_TOKEN` 访问 `/__setup`，通过表单提交令牌 完成本地管理员初始化。
 
 ### 2.5 一键启动本地生产预览与上线前审核
 
@@ -141,10 +141,10 @@ npm run build
 
 1. 复制 `wrangler.production.example.jsonc` 为 `wrangler.production.jsonc`（已加入 `.gitignore`，不会提交到仓库），填入你自己的 Cloudflare Account ID、D1 Database ID 与自定义域名。
 2. 创建 D1 / R2 资源并配置生产密钥（至少设置 `SESSION_SECRET` 与首次初始化用 `SETUP_TOKEN`）。
-3. 按顺序执行远程 D1 迁移、显式生产构建与部署：
+3. 执行 `scripts/check-orphans.sql` 检查关联计数。0021 为选片和上传分片加外键，存在孤立记录时先核对来源，避免迁移中断。旅程和媒体允许进入回收站，因此仅永久删除时清理关联。按顺序执行远程 D1 迁移、显式生产构建与部署。
 
 ```bash
-# 应用远程 D1 迁移（0001 至 0016）
+# 应用远程 D1 迁移（0001 至 0021）
 npx wrangler d1 migrations apply lvtushouji-db --config wrangler.production.jsonc --remote
 
 # 使用生产配置构建产物（生成 .wrangler/deploy/config.json 指向 dist/lvtushouji_site）

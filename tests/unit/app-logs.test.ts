@@ -141,7 +141,8 @@ describe('Site-wide diagnostic logging (app_logs)', () => {
 
     const downloadEntry = listData.items.find((item) => item.category === 'download');
     expect(downloadEntry).toBeDefined();
-    expect(downloadEntry?.host).toBe('dl1.lvtushouji.dpdns.org');
+    expect(downloadEntry?.host).toBe(new URL(ORIGIN).host);
+    expect(downloadEntry?.meta.reportedHost).toBe('dl1.lvtushouji.dpdns.org');
     expect(downloadEntry?.meta.passcode).toBe('[redacted]');
     expect(downloadEntry?.meta.colo).toBe('HKG');
     expect(downloadEntry?.durationMs).toBe(4200);
@@ -156,8 +157,8 @@ describe('Site-wide diagnostic logging (app_logs)', () => {
     expect(searchData.items.length).toBe(1);
     expect(searchData.items[0]?.category).toBe('download');
 
-    // Rate limit enforcement after 30 batches/min
-    for (let i = 0; i < 29; i += 1) {
+    // Rate limit enforcement after 10 anonymous batches/min
+    for (let i = 0; i < 9; i += 1) {
       const okRes = await SELF.fetch(`${ORIGIN}/api/logs/ingest`, {
         method: 'POST',
         headers: { origin: ORIGIN, 'content-type': 'application/json' },

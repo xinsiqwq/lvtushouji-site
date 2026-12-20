@@ -41,6 +41,8 @@ type OpsAdminPanelProps = {
 type PurgeResult = {
   ok: boolean;
   purged?: number;
+  nextBefore?: number;
+  skippedKeys?: string[];
   deletedR2Keys?: number | string[];
 };
 
@@ -286,27 +288,29 @@ export function OpsAdminPanel({
   const purgeTrash = async (payload: { key: string } | { all: true }) => {
     setPurging(true);
     onError('');
+    let purgedCount = 0;
+    let deletedCount = 0;
+    const skipped: string[] = [];
     try {
-      const res = await apiJson<PurgeResult>('/api/admin/trash/purge', {
-        method: 'POST',
-        json: payload,
-      });
+      let before: number | undefined;
+      do {
+        const res: PurgeResult = await apiJson<PurgeResult>('/api/admin/trash/purge', {
+          method: 'POST',
+          json: { ...payload, before },
+        });
+        purgedCount += res.purged ?? 1;
+        deletedCount += Array.isArray(res.deletedR2Keys) ? res.deletedR2Keys.length : res.deletedR2Keys ?? 0;
+        skipped.push(...(res.skippedKeys ?? []));
+        before = res.nextBefore;
+      } while (before);
       setConfirmPurgeKey(null);
       setConfirmPurgeAll(false);
       await Promise.all([onRefresh(), loadUsage()]);
-      const deletedCount = Array.isArray(res.deletedR2Keys)
-        ? res.deletedR2Keys.length
-        : typeof res.deletedR2Keys === 'number'
-          ? res.deletedR2Keys
-          : 0;
-      const purgedCount = res.purged ?? 1;
-      onStatus(
-        'all' in payload
-          ? `已清空回收站（销毁 ${purgedCount} 项记录，清理 ${deletedCount} 个 R2 对象）。`
-          : `已彻底销毁该项记录并清理 ${deletedCount} 个关联 R2 对象。`,
-      );
+      onStatus(`已销毁 ${purgedCount} 项记录，清理 ${deletedCount} 个 R2 对象。`);
+      if (skipped.length) onError(`保留了 ${skipped.length} 项异常记录，需修复后再处理（${skipped.join('、')}）。`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : '彻底销毁失败');
+      await Promise.allSettled([onRefresh(), loadUsage()]);
+      onError(`已确认销毁 ${purgedCount} 项，后续处理失败。 ${err instanceof Error ? err.message : '请刷新后重试'}`);
     } finally {
       setPurging(false);
     }

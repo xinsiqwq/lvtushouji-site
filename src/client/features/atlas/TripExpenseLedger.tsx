@@ -22,6 +22,7 @@ import {
   enqueueOfflineEdit,
   listOfflineEdits,
   replayOfflineQueue,
+  removeOfflineEdit,
   type OfflineTripEditRecord,
 } from '../../lib/offline-trip-queue';
 
@@ -50,9 +51,13 @@ type ParticipantItem = {
   displayName: string;
 };
 
+type LedgerSummary = ExpenseSettlementSummary & {
+  byCurrency?: Record<string, ExpenseSettlementSummary>;
+};
+
 type ExpensesResponse = {
   expenses: JourneyExpenseRecord[];
-  summary: ExpenseSettlementSummary;
+  summary: LedgerSummary;
   participants: ParticipantItem[];
 };
 
@@ -89,7 +94,7 @@ export function TripExpenseLedger({
   onClose,
 }: TripExpenseLedgerProps) {
   const [expenses, setExpenses] = useState<JourneyExpenseRecord[]>([]);
-  const [summary, setSummary] = useState<ExpenseSettlementSummary | null>(null);
+  const [summary, setSummary] = useState<LedgerSummary | null>(null);
   const [participants, setParticipants] = useState<ParticipantItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -109,7 +114,8 @@ export function TripExpenseLedger({
   const [submitting, setSubmitting] = useState(false);
 
   // Inline edit state (carries baseVersion for optimistic locking)
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editing, setEditing] = useState<JourneyExpenseRecord | null>(null);
+  const [editSplits, setEditSplits] = useState<Record<string, string>>({});
   const [editTitle, setEditTitle] = useState('');
   const [editAmountYuan, setEditAmountYuan] = useState('');
   const [editNote, setEditNote] = useState('');
@@ -186,7 +192,7 @@ export function TripExpenseLedger({
       setError('请填写消费项目标题。');
       return;
     }
-    if (!Number.isFinite(numericYuan) || numericYuan < 0) {
+    if (!amountYuan.trim() || !Number.isFinite(numericYuan) || numericYuan < 0) {
       setError('请输入有效的消费金额。');
       return;
     }
@@ -252,7 +258,9 @@ export function TripExpenseLedger({
   };
 
   const beginEdit = (exp: JourneyExpenseRecord) => {
-    setEditingId(exp.id);
+    setEditing(exp);
+    setEditSplits(Object.fromEntries(Object.entries(exp.splits ?? {}).map(([id, cents]) =>
+      [id, (cents / 100).toFixed(2)])));
     setEditTitle(exp.title);
     setEditAmountYuan((exp.amountCents / 100).toFixed(2));
     setEditNote(exp.note);
@@ -264,7 +272,7 @@ export function TripExpenseLedger({
     if (editSaving) return;
     const trimmedTitle = editTitle.trim();
     const numericYuan = Number(editAmountYuan);
-    if (!trimmedTitle || !Number.isFinite(numericYuan) || numericYuan < 0) {
+    if (!trimmedTitle || !editAmountYuan.trim() || !Number.isFinite(numericYuan) || numericYuan < 0) {
       setError('请填写有效的标题和金额。');
       return;
     }
@@ -275,6 +283,24 @@ export function TripExpenseLedger({
       baseVersion: exp.version,
     };
 
+    if (exp.splitMode === 'custom') {
+      const splits: Record<string, number> = {};
+      let total = 0;
+      for (const [id, value] of Object.entries(editSplits)) {
+        const cents = Math.round(Number(value) * 100);
+        if (!value.trim() || !Number.isSafeInteger(cents) || cents < 0) {
+          setError('请填写有效的分摊金额。');
+          return;
+        }
+        total += cents;
+        splits[id] = cents;
+      }
+      if (total !== payload.amountCents) {
+        setError('分摊合计必须等于账单总额。');
+        return;
+      }
+      payload.splits = splits;
+    }
     setEditSaving(true);
     setError('');
     setNotice('');
@@ -286,18 +312,18 @@ export function TripExpenseLedger({
           json: payload,
         },
       );
-      setEditingId(null);
+      setEditing(null);
       setNotice('账单已更新。');
       await loadLedger();
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 409) {
-        setEditingId(null);
+        setEditing(null);
         setError('该账单已被同伴更新，系统已保留双版本冲突记录，请打开「冲突合并」核对。');
         onConflictCreated?.();
         await loadLedger();
       } else if (!(err instanceof ApiClientError) && actorKey) {
         // Offline / transient network error -> preserve edit in per-user offline queue with baseVersion
-        await enqueueOfflineEdit(actorKey, {
+        const saved = await enqueueOfflineEdit(actorKey, {
           journeyId,
           entityKind: 'expense',
           entityId: exp.id,
@@ -305,8 +331,8 @@ export function TripExpenseLedger({
           method: 'PATCH',
           payload,
         });
-        setEditingId(null);
-        setNotice('当前网络不可用，修改已暂存至你的离线编辑队列，恢复联网后可一键同步。');
+        setEditing(null);
+        setNotice(saved.memoryOnly ? '修改仅保留在本页，请保持页面打开并尽快同步。' : '修改已离线保存，恢复联网后可同步。');
         await loadOfflineQueue();
       } else {
         setError(err instanceof Error ? err.message : '更新账单失败');
@@ -316,23 +342,20 @@ export function TripExpenseLedger({
     }
   };
 
-  const handleReplayQueue = async () => {
+  const handleReplayQueue = async (retryId?: string) => {
     if (!actorKey || replaying) return;
     setReplaying(true);
     setError('');
     setNotice('');
     try {
-      const result = await replayOfflineQueue(actorKey);
+      const result = await replayOfflineQueue(actorKey, undefined, { journeyId, entityKind: 'expense', retryId });
       await loadOfflineQueue();
       await loadLedger();
-      if (result.conflicts.length > 0) {
-        setError(`同步完成：成功 ${result.applied} 条，发现 ${result.conflicts.length} 条版本冲突，请在「冲突合并」中处理。`);
-        onConflictCreated?.();
-      } else if (result.applied > 0) {
-        setNotice(`已同步 ${result.applied} 条离线账单修改。`);
-      } else if (result.deferred.length > 0) {
-        setNotice('网络仍不稳定，待同步修改已安全保留在本地队列中。');
-      }
+      setNotice(`同步成功 ${result.applied} 条，失败 ${result.failed.length} 条，冲突 ${result.conflicts.length} 条，延后 ${result.deferred.length} 条。`);
+      if (result.authRequired) setError('请重新登录后同步。');
+      if (result.conflicts.length && !result.failed.length && !result.deferred.length) onConflictCreated?.();
+    } catch {
+      setError('同步未完成，请检查网络和本地存储。');
     } finally {
       setReplaying(false);
     }
@@ -357,7 +380,7 @@ export function TripExpenseLedger({
     }
   };
 
-  const effectiveCurrency = summary?.currency || currency;
+  const settlements = summary ? Object.values(summary.byCurrency ?? { [summary.currency]: summary }) : [];
 
   return (
     <section
@@ -426,9 +449,25 @@ export function TripExpenseLedger({
           {notice}
         </p>
       )}
+      {queuedEdits.some((item) => item.memoryOnly) && (
+        <p role="alert">部分修改仅暂存在此页面，刷新或关闭会丢失，请尽快同步。</p>
+      )}
+      {queuedEdits.filter((item) => item.status === 'failed').map((item) => (
+        <div key={item.id} className="mt-2 rounded-lg border border-postmark/40 p-3 text-sm">
+          <p>同步失败 · {String(item.payload.title ?? item.entityId)} · {item.lastError}</p>
+          <textarea readOnly aria-label="可复制的失败草稿" value={JSON.stringify(item.payload, null, 2)} className="w-full" />
+          <button type="button" disabled={replaying} onClick={() => void handleReplayQueue(item.id)}>重试此条</button>
+          <button type="button" disabled={replaying} className="ml-4" onClick={async () => {
+            if (!window.confirm('确定放弃这条离线草稿？')) return;
+            await removeOfflineEdit(actorKey, item.id);
+            await loadOfflineQueue();
+          }}>放弃草稿</button>
+        </div>
+      ))}
       {conflictQueueCount > 0 && (
         <p role="status" className="mt-2 mb-0 text-[12px] text-postmark">
           离线队列中有 {conflictQueueCount} 条存在版本冲突（409），已保留双版本，未做静默覆盖。
+          <button type="button" onClick={onConflictCreated}>处理冲突</button>
         </p>
       )}
 
@@ -602,12 +641,14 @@ export function TripExpenseLedger({
         <p className="mt-4 mb-0 text-[13px] text-ink-muted">正在加载共享行程账本……</p>
       ) : summary ? (
         <div className="mt-4 space-y-4">
-          {/* Summary KPI Row */}
+          {settlements.map((settlement) => (
+            <section key={settlement.currency} className="space-y-2">
+              <h4>{settlement.currency} 结算</h4>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <div className="rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
               <div className="text-[11.5px] text-ink-muted">共享 AA 总支出</div>
               <div className="tabular-nums-mono mt-1 text-[18px] font-semibold text-ink">
-                {formatMoney(summary.sharedTotalCents, effectiveCurrency)}
+                {formatMoney(settlement.sharedTotalCents, settlement.currency)}
               </div>
             </div>
             <div className="rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
@@ -616,7 +657,7 @@ export function TripExpenseLedger({
                 <span>我的私人支出（不入 AA）</span>
               </div>
               <div className="tabular-nums-mono mt-1 text-[18px] font-semibold text-ink">
-                {formatMoney(summary.personalTotalCents, effectiveCurrency)}
+                {formatMoney(settlement.personalTotalCents, settlement.currency)}
               </div>
             </div>
             <div className="rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
@@ -631,11 +672,11 @@ export function TripExpenseLedger({
           </div>
 
           {/* Settlement Transfers */}
-          {summary.transfers.length > 0 && (
+          {settlement.transfers.length > 0 && (
             <div className="rounded-[14px] border border-hairline bg-paper p-3">
               <div className="mb-2 text-[12px] font-medium text-ink">最少转账结算建议</div>
               <div className="flex flex-wrap gap-2">
-                {summary.transfers.map((t, idx) => (
+                {settlement.transfers.map((t, idx) => (
                   <div
                     key={`${t.fromUserId}-${t.toUserId}-${idx}`}
                     className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface px-3 py-1 text-[12px] text-ink"
@@ -644,13 +685,16 @@ export function TripExpenseLedger({
                     <ArrowRight className="h-3 w-3 text-accent" aria-hidden="true" />
                     <span className="font-medium">{t.toName}</span>
                     <span className="tabular-nums-mono font-semibold text-postmark">
-                      {formatMoney(t.amountCents, effectiveCurrency)}
+                      {formatMoney(t.amountCents, settlement.currency)}
                     </span>
                   </div>
                 ))}
               </div>
             </div>
           )}
+
+            </section>
+          ))}
 
           {/* Expense List */}
           {expenses.length === 0 ? (
@@ -660,7 +704,7 @@ export function TripExpenseLedger({
           ) : (
             <ul className="m-0 list-none space-y-2 p-0">
               {expenses.map((exp) => {
-                const isEditing = editingId === exp.id;
+                const isEditing = editing && editing.id === exp.id;
                 const canDelete = Boolean(
                   isAdmin || (currentUserId && exp.createdBy === currentUserId),
                 );
@@ -697,12 +741,20 @@ export function TripExpenseLedger({
                             className="rounded-[8px] border border-hairline bg-surface px-2.5 py-1 text-[12.5px] text-ink outline-none focus:border-accent"
                           />
                         </div>
+                        {editing.splitMode === 'custom' && Object.entries(editSplits).map(([id, value]) => (
+                          <label key={id} className="flex items-center gap-2 text-sm">
+                            {participants.find((p) => p.userId === id)?.displayName ?? (id || '站主')} 分摊
+                            <input type="number" min="0" step="0.01" value={value}
+                              onChange={(e) => setEditSplits({ ...editSplits, [id]: e.target.value })} />
+                          </label>
+                        ))}
                         <div className="flex items-center justify-between gap-2 text-[11.5px] text-ink-muted">
-                          <span className="tabular-nums-mono">乐观锁基线版本 v{exp.version}</span>
+                          <span className="tabular-nums-mono">编辑基线 v{editing.version} · {editing.currency}
+                            {editing.version !== exp.version && ' · 云端已更新，保存将检查冲突'}</span>
                           <div className="flex gap-1.5">
                             <button
                               type="button"
-                              onClick={() => setEditingId(null)}
+                              onClick={() => setEditing(null)}
                               className="rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11.5px] text-ink-muted hover:text-ink"
                             >
                               取消
@@ -710,7 +762,7 @@ export function TripExpenseLedger({
                             <button
                               type="button"
                               disabled={editSaving}
-                              onClick={() => void handleSaveEdit(exp)}
+                              onClick={() => void handleSaveEdit(editing)}
                               className="rounded-full bg-cta-bg px-3 py-0.5 text-[11.5px] font-medium text-cta-text disabled:opacity-50"
                             >
                               {editSaving ? '保存中…' : '保存修改'}

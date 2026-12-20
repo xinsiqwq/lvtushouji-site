@@ -4,6 +4,7 @@
   "account_id": "<YOUR_CLOUDFLARE_ACCOUNT_ID>",
   "compatibility_date": "2026-11-20",
   "compatibility_flags": ["nodejs_compat"],
+  "triggers": { "crons": ["17 */6 * * *"] },
   "main": "./src/server/index.ts",
   "placement": {
     "mode": "smart"

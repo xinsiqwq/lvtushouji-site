@@ -1,3 +1,4 @@
+import { useCopyTimer } from '../lib/use-async-guards';
 import {
   useCallback,
   useEffect,
@@ -216,6 +217,7 @@ export function AuthDialog() {
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [registeredUsername, setRegisteredUsername] = useState('');
   const [recoverySavedConfirmed, setRecoverySavedConfirmed] = useState(false);
+  const recoveryCopiedTimer = useCopyTimer();
   const [recoveryCopied, setRecoveryCopied] = useState(false);
   const mustConfirmRecovery = postStep === 'recovery_codes' || recoveryCodes.length > 0;
   const mustConfirmRecoveryRef = useRef(false);
@@ -841,7 +843,7 @@ export function AuthDialog() {
     try {
       await navigator.clipboard.writeText(recoveryCodes.join('\n'));
       setRecoveryCopied(true);
-      window.setTimeout(() => setRecoveryCopied(false), 2400);
+      recoveryCopiedTimer(() => setRecoveryCopied(false), 2400);
     } catch {
       setErrorMsg('无法自动复制到剪贴板，请手动记录或下载 .txt 备份');
     }

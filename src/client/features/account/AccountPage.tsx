@@ -1,3 +1,4 @@
+import { useCopyTimer, useLatestRequest } from '../../lib/use-async-guards';
 import {
   useCallback,
   useEffect,
@@ -49,18 +50,10 @@ import {
 import type {
   AccountMeResponse,
   AccountRecoveryCodesResponse,
-  ArcadeGameId,
-  ArcadeUserBestEntry,
-  ArcadeUserBestsResponse,
-  Library,
-  UserBookmarkItem,
-  UserBookmarksResponse,
   UserPasskeySummary,
   UserPasskeysResponse,
   UserSessionSummary,
   UserSessionsResponse,
-  UserSkySpot,
-  UserSkySpotsResponse,
 } from '../../../shared/types';
 import type {
   QuotaPoolStatus,
@@ -70,7 +63,6 @@ import { AvatarBadge } from '../../components/AvatarBadge';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { apiJson } from '../../lib/api';
 import { useAuth } from '../../lib/auth-context';
-import { fetchCachedJson, getCachedSnapshot } from '../../lib/data-cache';
 import { useRouter } from '../../lib/router';
 import {
   getPasskeyCapabilities,
@@ -85,6 +77,17 @@ import {
 } from '../arcade/arcade-catalog';
 import { AchievementsGrid } from '../social/AchievementsGrid';
 import { FriendsPanel } from '../social/FriendsPanel';
+import {
+  formatDateTime,
+  formatKd,
+  formatWinRate,
+  formatBytes,
+  formatStorageBytes,
+  quotaPercent,
+  authMethodLabel,
+  medalTierMeta,
+} from './account-presentation';
+import { useAccountCollections } from './use-account-collections';
 
 type AccountTab = 'profile' | 'social' | 'collections' | 'security';
 const VALID_TABS: readonly AccountTab[] = ['profile', 'social', 'collections', 'security'];
@@ -94,89 +97,9 @@ type AccountMeExtended = AccountMeResponse & {
   planetSlug?: string | null;
 };
 
-type ClipboardMineDrop = {
-  code: string;
-  byteSize: number;
-  burnAfterRead: boolean;
-  views: number;
-  maxViews: number;
-  expiresAt: string;
-  createdAt: string;
-};
-
 function parseTabFromSearch(search: string): AccountTab {
   const raw = new URLSearchParams(search).get('tab')?.trim();
   return raw && (VALID_TABS as readonly string[]).includes(raw) ? (raw as AccountTab) : 'profile';
-}
-
-function formatDateTime(isoStr: string | null | undefined): string {
-  if (!isoStr) return '—';
-  const ms = Date.parse(isoStr);
-  if (!Number.isFinite(ms)) return '—';
-  return new Date(ms).toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function formatKd(kills: number, deaths: number): string {
-  if (deaths <= 0) return kills > 0 ? `${kills}.00` : '0.00';
-  return (kills / deaths).toFixed(2);
-}
-
-function formatWinRate(wins: number, matches: number): string {
-  if (matches <= 0) return '0%';
-  return `${Math.round((wins / matches) * 100)}%`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KiB`;
-}
-
-function formatStorageBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
-}
-
-function quotaPercent(used: number, limit: number): number {
-  if (!Number.isFinite(limit) || limit <= 0) return 0;
-  return Math.max(0, Math.min(100, Math.round((used / limit) * 100)));
-}
-
-function authMethodLabel(method: string): string {
-  switch (method) {
-    case 'passkey':
-      return '通行密钥';
-    case 'register':
-      return '注册登录';
-    case 'recovery':
-      return '恢复码重设';
-    case 'bootstrap':
-      return '管理员初始化';
-    default:
-      return '账号密码';
-  }
-}
-
-function medalTierMeta(tier: 'bronze' | 'silver' | 'gold' | 'mythic'): {
-  label: string;
-  color: string;
-} {
-  switch (tier) {
-    case 'mythic':
-      return { label: '神话', color: '#e11d48' };
-    case 'gold':
-      return { label: '黄金', color: '#f59e0b' };
-    case 'silver':
-      return { label: '白银', color: '#38bdf8' };
-    default:
-      return { label: '青铜', color: '#d97706' };
-  }
 }
 
 function downloadCodesTxt(username: string, codes: readonly string[]): void {
@@ -221,17 +144,20 @@ export default function AccountPage() {
   const [unlockedAchievements, setUnlockedAchievements] = useState<UserAchievementItem[]>([]);
   const [achievementsLoading, setAchievementsLoading] = useState(false);
 
-  // Collections state
-  const [collectionsLoading, setCollectionsLoading] = useState(false);
-  const [arcadeBests, setArcadeBests] = useState<Partial<Record<ArcadeGameId, ArcadeUserBestEntry>>>(
-    {},
-  );
-  const [bookmarks, setBookmarks] = useState<UserBookmarkItem[]>([]);
-  const [skySpots, setSkySpots] = useState<UserSkySpot[]>([]);
-  const [clipboardDrops, setClipboardDrops] = useState<ClipboardMineDrop[]>([]);
-  const [library, setLibrary] = useState<Library | null>(() =>
-    getCachedSnapshot<Library>('/api/library'),
-  );
+  const {
+    collectionsLoading,
+    arcadeBests,
+    bookmarks,
+    skySpots,
+    clipboardDrops,
+    library,
+    loadCollections,
+    handleToggleBookmark,
+    handleDeleteSkySpot,
+    handleDestroyClipboard,
+  } = useAccountCollections(user, setFeedback);
+
+  const copiedDropKeyTimer = useCopyTimer();
   const [copiedDropKey, setCopiedDropKey] = useState<string | null>(null);
 
   // Security state
@@ -255,6 +181,7 @@ export default function AccountPage() {
   const [regenPassword, setRegenPassword] = useState('');
   const [regeneratingCodes, setRegeneratingCodes] = useState(false);
   const [freshCodes, setFreshCodes] = useState<string[] | null>(null);
+  const codesCopiedTimer = useCopyTimer();
   const [codesCopied, setCodesCopied] = useState(false);
 
   useEffect(() => {
@@ -278,39 +205,9 @@ export default function AccountPage() {
     [activeTab, navigate],
   );
 
-  const loadCollections = useCallback(async () => {
-    if (!user) return;
-    setCollectionsLoading(true);
-    try {
-      const [bestsRes, bookmarksRes, spotsRes, clipRes, libRes] = await Promise.allSettled([
-        apiJson<ArcadeUserBestsResponse>('/api/arcade/bests'),
-        apiJson<UserBookmarksResponse>('/api/account/bookmarks'),
-        apiJson<UserSkySpotsResponse>('/api/account/sky-spots'),
-        apiJson<{ drops: ClipboardMineDrop[] }>('/api/clipboard/mine'),
-        fetchCachedJson<Library>('/api/library'),
-      ]);
-
-      if (bestsRes.status === 'fulfilled' && bestsRes.value?.bests) {
-        setArcadeBests(bestsRes.value.bests);
-      }
-      if (bookmarksRes.status === 'fulfilled' && Array.isArray(bookmarksRes.value?.bookmarks)) {
-        setBookmarks(bookmarksRes.value.bookmarks);
-      }
-      if (spotsRes.status === 'fulfilled' && Array.isArray(spotsRes.value?.spots)) {
-        setSkySpots(spotsRes.value.spots);
-      }
-      if (clipRes.status === 'fulfilled' && Array.isArray(clipRes.value?.drops)) {
-        setClipboardDrops(clipRes.value.drops);
-      }
-      if (libRes.status === 'fulfilled' && libRes.value) {
-        setLibrary(libRes.value);
-      }
-    } finally {
-      setCollectionsLoading(false);
-    }
-  }, [user]);
-
+  const loadSecurityGuard = useLatestRequest(user?.id);
   const loadSecurity = useCallback(async () => {
+    const isCurrent = loadSecurityGuard();
     if (!user) return;
     setSecurityLoading(true);
     try {
@@ -320,6 +217,7 @@ export default function AccountPage() {
         apiJson<UserSessionsResponse>('/api/account/sessions'),
       ]);
 
+      if (!isCurrent()) return;
       if (capsRes.status === 'fulfilled') {
         setPasskeyCaps(capsRes.value);
       }
@@ -330,11 +228,15 @@ export default function AccountPage() {
         setSessions(sessRes.value.sessions);
       }
     } finally {
-      setSecurityLoading(false);
+      if (isCurrent()) {
+        setSecurityLoading(false);
+      }
     }
   }, [user]);
 
+  const loadAccountOverviewExtrasGuard = useLatestRequest(user?.id);
   const loadAccountOverviewExtras = useCallback(async () => {
+    const isCurrent = loadAccountOverviewExtrasGuard();
     if (!user) {
       setQuotaSummary(null);
       setPlanetSlug(null);
@@ -349,6 +251,7 @@ export default function AccountPage() {
           cache: 'no-store',
         }),
       ]);
+      if (!isCurrent()) return;
       if (meRes.status === 'fulfilled' && meRes.value) {
         setQuotaSummary(meRes.value.quotaSummary ?? null);
         setPlanetSlug(typeof meRes.value.planetSlug === 'string' ? meRes.value.planetSlug : null);
@@ -357,7 +260,9 @@ export default function AccountPage() {
         setUnlockedAchievements(achRes.value.unlocked);
       }
     } finally {
-      setAchievementsLoading(false);
+      if (isCurrent()) {
+        setAchievementsLoading(false);
+      }
     }
   }, [user]);
 
@@ -428,61 +333,11 @@ export default function AccountPage() {
     }
   };
 
-  const handleToggleBookmark = async (item: UserBookmarkItem) => {
-    setFeedback(null);
-    try {
-      const res = await apiJson<{ bookmarked: boolean; bookmarks: UserBookmarkItem[] }>(
-        '/api/account/bookmarks/toggle',
-        {
-          method: 'POST',
-          json: { kind: item.kind, targetId: item.targetId },
-        },
-      );
-      setBookmarks(Array.isArray(res.bookmarks) ? res.bookmarks : []);
-    } catch (err) {
-      setFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : '更新收藏状态失败',
-      });
-    }
-  };
-
-  const handleDeleteSkySpot = async (spotId: string) => {
-    setFeedback(null);
-    try {
-      await apiJson(`/api/account/sky-spots/${encodeURIComponent(spotId)}`, {
-        method: 'DELETE',
-      });
-      setSkySpots((prev) => prev.filter((s) => s.id !== spotId));
-    } catch (err) {
-      setFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : '删除观星点失败',
-      });
-    }
-  };
-
-  const handleDestroyClipboard = async (code: string) => {
-    setFeedback(null);
-    try {
-      await apiJson(`/api/clipboard/${encodeURIComponent(code)}`, {
-        method: 'DELETE',
-      });
-      setClipboardDrops((prev) => prev.filter((d) => d.code !== code));
-      setFeedback({ kind: 'ok', text: `闪传口令 ${code} 已销毁` });
-    } catch (err) {
-      setFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : '销毁闪传记录失败',
-      });
-    }
-  };
-
   const handleCopyText = async (key: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedDropKey(key);
-      window.setTimeout(() => setCopiedDropKey(null), 2000);
+      copiedDropKeyTimer(() => setCopiedDropKey(null), 2000);
     } catch {
       setFeedback({ kind: 'err', text: '无法写入剪贴板，请手动复制' });
     }
@@ -2000,7 +1855,7 @@ export default function AccountPage() {
                           const ok = await copyTextSafe(freshCodes.join('\n'));
                           if (ok) {
                             setCodesCopied(true);
-                            window.setTimeout(() => setCodesCopied(false), 2000);
+                            codesCopiedTimer(() => setCodesCopied(false), 2000);
                           } else {
                             setFeedback({
                               kind: 'err',

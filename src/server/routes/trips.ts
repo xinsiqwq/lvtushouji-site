@@ -1028,7 +1028,8 @@ tripsRoutes.patch('/api/trips/:journeyId/expenses/:expenseId', async (c) => {
       )
         .bind(expenseId, journeyId)
         .first<ExpenseRow>();
-      const latestRecord = latest ? mapExpenseRow(latest, nameMap) : remoteRecord;
+      if (!latest) throw new ApiError('账单记录不存在', 404);
+      const latestRecord = mapExpenseRow(latest, nameMap);
       const conflict = await recordExpenseConflict(
         costEnv.DB,
         journeyId,
@@ -1195,14 +1196,24 @@ tripsRoutes.post('/api/trips/:journeyId/conflicts/:conflictId/resolve', async (c
 
   const nowIso = new Date().toISOString();
 
-  if (resolution !== 'remote') {
-    if (conflict.entityKind === 'expense') {
+  // D1 batches roll back on a failed statement. Reject a lost claim or stale
+  // business update before any related media references can be changed.
+  const requireOneChange = () => costEnv.DB.prepare(
+    "SELECT CASE WHEN changes()=1 THEN 1 ELSE json('stale_conflict') END",
+  );
+  const writes = [
+    costEnv.DB.prepare(
+      'UPDATE journey_edit_conflicts SET resolved_at=? WHERE id=? AND journey_id=? AND resolved_at IS NULL',
+    ).bind(nowIso, conflictId, journeyId),
+    requireOneChange(),
+  ];
+  if (conflict.entityKind === 'expense') {
       const existingExp = await costEnv.DB.prepare(
         'SELECT * FROM journey_expenses WHERE id = ? AND journey_id = ?',
       )
         .bind(conflict.entityId, journeyId)
         .first<ExpenseRow>();
-      if (existingExp) {
+      if (!existingExp) throw new ApiError('账单记录不存在', 404);
         if (Number(existingExp.is_private) === 1 && existingExp.created_by !== access.actorUserId) {
           throw new ApiError('无权修改他人私人账单', 403);
         }
@@ -1210,6 +1221,7 @@ tripsRoutes.post('/api/trips/:journeyId/conflicts/:conflictId/resolve', async (c
         if (!isCreator && !canPublishOrDeleteJourney(ctx, access.ownerId)) {
           throw new ApiError('仅账单创建者、旅程所有者或管理员可解决此账单冲突', 403);
         }
+      if (resolution !== 'remote') {
         const participants = await fetchTripParticipants(costEnv.DB, journeyId, access.ownerId);
         const allowedMemberIds = buildAllowedTripMemberSet(participants, access);
         const validated = validateAndNormalizeExpenseInput(chosenPayload, {
@@ -1221,12 +1233,12 @@ tripsRoutes.post('/api/trips/:journeyId/conflicts/:conflictId/resolve', async (c
         if (validated.isPrivate !== (Number(existingExp.is_private) === 1) && !isCreator) {
           throw new ApiError('仅账单创建者可切换账单私密状态', 403);
         }
-        await costEnv.DB.prepare(
+        writes.push(costEnv.DB.prepare(
           `UPDATE journey_expenses
            SET payer_user_id = ?, category = ?, title = ?, amount_cents = ?, currency = ?,
                split_mode = ?, splits_json = ?, is_private = ?, spent_at = ?, note = ?,
                version = version + 1, updated_at = ?
-           WHERE id = ? AND journey_id = ?`,
+           WHERE id = ? AND journey_id = ? AND version = ?`,
         )
           .bind(
             validated.payerUserId,
@@ -1242,10 +1254,10 @@ tripsRoutes.post('/api/trips/:journeyId/conflicts/:conflictId/resolve', async (c
             nowIso,
             conflict.entityId,
             journeyId,
-          )
-          .run();
+            conflict.remotePayload.version ?? existingExp.version,
+          ), requireOneChange());
       }
-    } else {
+  } else if (resolution !== 'remote') {
       // entity_kind === 'stop' (journey document merge)
       const currentJourneyRow = await costEnv.DB.prepare(
         'SELECT id, data, owner_id, version FROM journeys WHERE id = ?',
@@ -1359,20 +1371,28 @@ tripsRoutes.post('/api/trips/:journeyId/conflicts/:conflictId/resolve', async (c
         }
       }
 
-      await costEnv.DB.batch([
-        costEnv.DB.prepare('UPDATE journeys SET data = ?, version = version + 1 WHERE id = ?').bind(
+      writes.push(
+        costEnv.DB.prepare('UPDATE journeys SET data = ?, version = version + 1 WHERE id = ? AND version = ?').bind(
           JSON.stringify(mergedJourney),
           journeyId,
+          conflict.remotePayload.version ?? currentJourneyRow.version,
         ),
+        requireOneChange(),
         ...buildSyncJourneyMediaStatements(costEnv.DB, journeyId, referencedMediaIds),
-      ]);
-      await bumpLibraryVersion(costEnv.DB);
-    }
+      );
   }
 
-  await costEnv.DB.prepare('UPDATE journey_edit_conflicts SET resolved_at = ? WHERE id = ?')
-    .bind(nowIso, conflictId)
-    .run();
+  try {
+    await costEnv.DB.batch(writes);
+  } catch (err) {
+    if (/malformed JSON|stale_conflict/i.test(String(err))) {
+      throw new ApiError('冲突已解决或云端版本已变化，请刷新后重试', 409);
+    }
+    throw err;
+  }
+  if (conflict.entityKind === 'stop' && resolution !== 'remote') {
+    await bumpLibraryVersion(costEnv.DB);
+  }
 
   return c.json({
     ok: true,

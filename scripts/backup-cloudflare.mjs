@@ -8,7 +8,7 @@
  *   node scripts/backup-cloudflare.mjs [--config wrangler.jsonc] [--out backups/my-backup] [--remote|--local] [--skip-r2]
  */
 
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -114,6 +114,7 @@ export function runWrangler(args, { capture = false } = {}, spawn = spawnSync) {
     const detail = (result.stderr || result.stdout || '').trim();
     throw new Error('wrangler ' + args.slice(0, 3).join(' ') + ' 执行失败 (exit ' + result.status + ') ' + detail);
   }
+  return result.stdout;
 }
 
 export function isSafeR2Key(key) {
@@ -131,13 +132,31 @@ export function sha256File(filePath) {
 
 // Wrangler emits SQL literals (including escaped quotes, newlines and semicolons).
 // Only accept dump statements. Never pass a restored file to an unrestricted exec().
+// SQLite stores trigger bodies with internal semicolons and strips IF NOT EXISTS.
+// Accept only the exact project definitions, never arbitrary trigger bodies.
+function publicationTriggers() {
+  const migration = fs.readFileSync(new URL('../migrations/0020_v73_publication_media.sql', import.meta.url), 'utf8');
+  return migration.split(/\r?\n/).filter(line => line.startsWith('CREATE TRIGGER '))
+    .flatMap(line => [line, line.replace(' IF NOT EXISTS', '')]);
+}
+
 export function* snapshotStatements(sql) {
   if (sql.includes('\0')) throw new Error('SQL 快照包含 NUL');
   const tokens = /'(?:''|[^'])*'|"(?:""|[^"])*"|\x60[^\x60]*\x60|\[[^\]]*\]|--[^\n]*|\/\*[\s\S]*?\*\/|;/g;
   let start = 0;
+  let triggers;
   for (const token of sql.matchAll(tokens)) {
-    if (token[0] !== ';') continue;
+    if (token[0] !== ';' || token.index < start) continue;
     const stmt = sql.slice(start, token.index + 1).trim();
+    if (/^CREATE TRIGGER /i.test(stmt)) {
+      triggers ??= publicationTriggers();
+      const offset = token.index + 1 - stmt.length;
+      const trigger = triggers.find(line => sql.startsWith(line, offset));
+      if (!trigger) throw new Error('D1 快照含未知触发器');
+      start = offset + trigger.length;
+      yield trigger;
+      continue;
+    }
     start = token.index + 1;
     if (/^PRAGMA\s+(?:defer_)?foreign_keys\s*=\s*(?:TRUE|FALSE|ON|OFF|0|1);$/i.test(stmt)) continue;
     if (!/^(?:CREATE\s+(?:TABLE|(?:UNIQUE\s+)?INDEX)\s|INSERT\s+INTO\s|DELETE\s+FROM\s+sqlite_sequence;|ANALYZE\s+sqlite_schema;)/i.test(stmt)) {
@@ -149,7 +168,11 @@ export function* snapshotStatements(sql) {
 }
 
 export async function snapshotKeys(sqlFile) {
-  const { DatabaseSync } = await import('node:sqlite');
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 5)) throw new Error('备份校验需要 Node.js 22.5+，推荐 22.13+');
+  const { DatabaseSync } = await import('node:sqlite').catch(() => {
+    throw new Error('当前 Node 未启用 node:sqlite，请升级至 22.13+ 或使用 --experimental-sqlite');
+  });
   const db = new DatabaseSync(':memory:', { enableForeignKeyConstraints: false });
   try {
     for (const stmt of snapshotStatements(fs.readFileSync(sqlFile, 'utf8'))) {
@@ -230,8 +253,11 @@ export async function collectR2Keys(query) {
     if (!Array.isArray(received)) throw new Error('received_chunks 格式错误');
     for (const index of received) addPart(row.file_id, index, row.total_chunks);
   }
-  for (const row of await rows('vault_upload_chunks', 'upload_id, chunk_index')) {
+  for (const row of await rows('vault_upload_chunks')) {
     const upload = uploads.get(row.upload_id);
+    if (upload && isPending(upload) && row.byte_size === 0) {
+      throw new Error('快照包含尚未写完的密匣分片，请等待上传完成或取消后重新备份');
+    }
     if (!upload) throw new Error('分片缺少对应的上传记录');
     if (isPending(upload)) addPart(upload.file_id, row.chunk_index, upload.total_chunks);
   }
@@ -288,25 +314,42 @@ async function main() {
   if (!opts.skipR2 && keys.length > 0) {
     console.log(`[3/3] 正在逐一拉取 R2 对象到 ${r2Dir}...`);
     let done = 0;
-    for (const key of keys) {
-      const target = path.join(r2Dir, ...key.split('/'));
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      runWrangler(
-        ['r2', 'object', 'get', `${bucketName}/${key}`, '--config', configPath, modeFlag, '--file', target],
-        { capture: true },
-      );
-      const meta = sha256File(target);
-      entries.push({
-        path: `r2/${key}`,
-        kind: 'r2-object',
-        r2Key: key,
-        size: meta.size,
-        sha256: meta.sha256,
-      });
-      done += 1;
-      if (done % 10 === 0 || done === keys.length) {
-        console.log(`      进度: ${done}/${keys.length}`);
+    const queue = keys.values();
+    let failure;
+    async function download() {
+      for (const key of queue) {
+        if (failure) return;
+        try {
+          const target = path.join(r2Dir, ...key.split('/'));
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          await new Promise((resolve, reject) => {
+            execFile(process.execPath, [
+              path.resolve('node_modules/wrangler/bin/wrangler.js'), 'r2', 'object', 'get',
+              `${bucketName}/${key}`, '--config', configPath, modeFlag, '--file', target,
+            ], { windowsHide: true }, (err) => err ? reject(err) : resolve());
+          });
+          entries.push({ path: `r2/${key}`, kind: 'r2-object', r2Key: key, ...sha256File(target) });
+          done += 1;
+          if (done % 10 === 0 || done === keys.length) console.log(`      进度: ${done}/${keys.length}`);
+        } catch (error) {
+          failure = error;
+        }
       }
+    }
+    // Bound remote concurrency; local Wrangler processes share a persisted store.
+    await Promise.all(Array.from({ length: opts.remote ? 3 : 1 }, download));
+    if (failure) throw failure;
+    entries.sort((a, b) => a.path.localeCompare(b.path));
+    // D1/R2 have no common snapshot. Reject inventory drift before publishing a manifest.
+    const checkFile = path.join(outDir, 'inventory-check.sql');
+    try {
+      runWrangler(['d1', 'export', dbName, '--config', configPath, modeFlag, '--output', checkFile]);
+      const after = await snapshotKeys(checkFile);
+      if (after.length !== keys.length || after.some((key, index) => key !== keys[index])) {
+        throw new Error('备份期间 R2 引用清单已变化，请暂停写入后重新备份');
+      }
+    } finally {
+      if (fs.existsSync(checkFile)) fs.unlinkSync(checkFile);
     }
   } else if (opts.skipR2) {
     console.log('[3/3] 已跳过 R2 下载 (--skip-r2)，仅保存对象清单。');
@@ -328,6 +371,7 @@ async function main() {
   console.log(`\n✅ ${opts.skipR2 ? '纯 SQL 备份完成（不含 R2 文件）' : '全量备份完成'}！校验清单已写入: ${manifestPath}`);
   console.log(`   文件条目: ${entries.length} (含 backup.sql 与 ${entries.length - 1} 个 R2 对象)`);
   console.log('\n⚠️ 重要提醒：以下 Worker Secrets 不会包含在备份包中，请务必在密码管理器独立保存：');
+  console.log('   - GDRIVE_SERVICE_ACCOUNT_JSON、GDRIVE_ROOT_FOLDER_ID、TURNSTILE_SECRET_KEY');
   console.log('   - SESSION_SECRET (丢失将导致管理密码哈希与密匣取件口令校验全部失效)');
   console.log('   - TIANDITU_KEY / CF_API_TOKEN / CF_TURN_API_TOKEN (如已配置)');
 }

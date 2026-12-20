@@ -55,4 +55,5 @@ export interface AdminLogsResponse {
   summary: AdminLogsSummary;
   hasMore: boolean;
   nextBefore: number | null;
+  nextBeforeId?: string | null;
 }

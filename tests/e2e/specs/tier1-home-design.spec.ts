@@ -1107,7 +1107,8 @@ test('[F1.7] T1-F1.7-05 JetBrains Mono enforces tabular-nums equal digit width a
     span8.className = 'tabular-nums-mono';
     span8.textContent = '888888';
 
-    wrapper.append(span1, span8);
+    wrapper.appendChild(span1);
+    wrapper.appendChild(span8);
     document.body.appendChild(wrapper);
 
     const cs = getComputedStyle(existing ?? span1);

@@ -661,6 +661,35 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
     expect(txtText).toContain('DSC001.jpg');
     expect(txtText).toContain('DSC003.jpg');
 
+    const edited = await callMounted(`/api/selection/public/${created.token}/picks`, {
+      method: 'PUT', headers: guestAWriteHeaders,
+      body: JSON.stringify({ mediaId: 'm_sel1', status: 'maybe' }),
+    });
+    expect(edited.status).toBe(200);
+    const draft = await edited.json() as { myPicks: Array<{ submittedAt: string | null }> };
+    expect(draft.myPicks.every((pick) => pick.submittedAt === null)).toBe(true);
+    await env.DB.prepare(`CREATE TRIGGER fail_selection_notice BEFORE INSERT ON user_notifications
+      WHEN NEW.kind='selection_submitted' BEGIN SELECT RAISE(ABORT, 'test notification failure'); END`).run();
+    try {
+      const committed = await callMounted(`/api/selection/public/${created.token}/submit`, {
+        method: 'POST', headers: guestAWriteHeaders, body: '{}',
+      });
+      expect(committed.status).toBe(200);
+      expect(await committed.json()).toMatchObject({ ok: true, notificationInserted: false });
+    } finally {
+      await env.DB.prepare('DROP TRIGGER fail_selection_notice').run();
+    }
+    const revised = await callMounted(`/api/selection/public/${created.token}/submit`, {
+      method: 'POST', headers: guestAWriteHeaders, body: '{}',
+    });
+    expect(revised.status).toBe(200);
+    expect(await env.DB.prepare("SELECT COUNT(*) FROM user_notifications WHERE kind='selection_submitted'").first('COUNT(*)')).toBe(2);
+    const reduced = await callMounted(`/api/selection/albums/${created.album.id}`, {
+      method: 'PATCH', headers: authHeaders(alice), body: JSON.stringify({ mediaIds: ['m_sel1', 'm_sel3'] }),
+    });
+    expect(reduced.status).toBe(200);
+    expect(await env.DB.prepare("SELECT 1 FROM gallery_selection_picks WHERE media_id='m_sel2'").first()).toBeNull();
+
     // Revoke album -> public endpoints immediately return 410 and /api/files returns 404!
     const revokeRes = await callMounted(`/api/selection/albums/${created.album.id}/revoke`, {
       method: 'POST',
@@ -1236,6 +1265,19 @@ describe('V5.2–V7.0 Stage 2A Worker A2: Planner, Selection, Collab Atlas, Shar
       await callMounted('/api/trips/j_trip_pub/conflicts', { headers: { cookie: alice.cookies } })
     ).json()) as { conflicts: JourneyEditConflictRecord[] };
     expect(confList.conflicts).toHaveLength(2);
+
+    const staleOwnerEdit = await callMounted(`/api/trips/j_trip_pub/expenses/${exp1.id}`, {
+      method: 'PATCH', headers: authHeaders(alice), body: JSON.stringify({ baseVersion: 0, title: '旧标题' }),
+    });
+    expect(staleOwnerEdit.status).toBe(409);
+    const ownerConflict = (await staleOwnerEdit.json() as { conflict: JourneyEditConflictRecord }).conflict;
+    const closeOwnerEdit = (headers: HeadersInit) => callMounted(
+      `/api/trips/j_trip_pub/conflicts/${ownerConflict.id}/resolve`,
+      { method: 'POST', headers, body: JSON.stringify({ resolution: 'remote' }) },
+    );
+    expect((await closeOwnerEdit(authHeaders(bob))).status).toBe(403);
+    const closes = await Promise.all([closeOwnerEdit(authHeaders(alice)), closeOwnerEdit(authHeaders(alice))]);
+    expect(closes.map((r) => r.status).sort()).toEqual([200, 409]);
 
     // Resolve expense conflict with 'merged', journey conflict with 'local'
     const resolveExp = await callMounted(

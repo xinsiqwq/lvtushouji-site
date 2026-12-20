@@ -288,7 +288,7 @@ async function listReceivedChunkIndices(
   legacyReceivedJson?: string,
 ): Promise<number[]> {
   const rows = await db
-    .prepare('SELECT chunk_index FROM vault_upload_chunks WHERE upload_id=? ORDER BY chunk_index ASC')
+    .prepare('SELECT chunk_index FROM vault_upload_chunks WHERE upload_id=? AND byte_size>0 ORDER BY chunk_index ASC')
     .bind(uploadId)
     .all<{ chunk_index: number }>();
   const set = new Set<number>(rows.results.map((r) => Number(r.chunk_index)));
@@ -971,37 +971,42 @@ vaultRoutes.put('/uploads/:uploadId/chunk', async (c) => {
 
   const partKey = `vault/${upload.file_id}/part-${chunkIndex}`;
 
-  await costEnv.MEDIA.put(partKey, bytes, {
-    httpMetadata: { contentType: 'application/octet-stream' },
-  });
+  // Empty parts are invalid, so size zero reserves this slot until R2 acknowledges
+  // the write. The reservation and the completion claim serialize through D1.
+  const reservation = crypto.randomUUID();
+  const claim = await costEnv.DB.prepare(
+    `INSERT INTO vault_upload_chunks (upload_id, chunk_index, byte_size, sha256, created_at)
+     SELECT ?, ?, 0, ?, ?
+     WHERE EXISTS (SELECT 1 FROM vault_uploads WHERE id=? AND state='uploading')
+     ON CONFLICT(upload_id, chunk_index) DO UPDATE SET
+       byte_size=0, sha256=excluded.sha256, created_at=excluded.created_at
+     WHERE vault_upload_chunks.byte_size>0`,
+  ).bind(uploadId, chunkIndex, reservation, Date.now(), uploadId).run();
+  if (!claim.meta.changes) throw new ApiError('分片正在写入或上传会话已结束', 409);
 
-  // B06 / B07 / R01: Record server-measured chunk size & sha256 in vault_upload_chunks
-  // (composite PK eliminates concurrent JSON lost updates) gated on state='uploading'.
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const [touchRes] = await costEnv.DB.batch([
-    costEnv.DB.prepare(
-      "UPDATE vault_uploads SET updated_at=? WHERE id=? AND state='uploading'",
-    ).bind(nowIso, uploadId),
-    costEnv.DB.prepare(
-      `INSERT INTO vault_upload_chunks (upload_id, chunk_index, byte_size, sha256, created_at)
-       SELECT ?, ?, ?, ?, ?
-       WHERE EXISTS (SELECT 1 FROM vault_uploads WHERE id=? AND state='uploading')
-       ON CONFLICT(upload_id, chunk_index) DO UPDATE SET
-         byte_size = excluded.byte_size,
-         sha256 = excluded.sha256,
-         created_at = excluded.created_at`,
-    ).bind(uploadId, chunkIndex, bytes.byteLength, chunkSha256, nowMs, uploadId),
-  ]);
-
-  if ((touchRes?.meta?.changes ?? 0) === 0) {
-    const latest = await costEnv.DB.prepare('SELECT state FROM vault_uploads WHERE id=?')
-      .bind(uploadId)
-      .first<{ state: string }>();
-    if (latest?.state === 'aborted') {
+  try {
+    await costEnv.MEDIA.put(partKey, bytes, {
+      httpMetadata: { contentType: 'application/octet-stream' },
+    });
+    const [receipt] = await costEnv.DB.batch([
+      costEnv.DB.prepare(
+        `UPDATE vault_upload_chunks SET byte_size=?, sha256=?, created_at=?
+         WHERE upload_id=? AND chunk_index=? AND byte_size=0 AND sha256=?
+           AND EXISTS (SELECT 1 FROM vault_uploads WHERE id=? AND state='uploading')`,
+      ).bind(bytes.byteLength, chunkSha256, Date.now(), uploadId, chunkIndex, reservation, uploadId),
+      costEnv.DB.prepare(
+        "UPDATE vault_uploads SET updated_at=? WHERE id=? AND state='uploading'",
+      ).bind(new Date().toISOString(), uploadId),
+    ]);
+    if (!receipt.meta.changes) {
       await costEnv.MEDIA.delete(partKey).catch(() => {});
+      throw new ApiError('上传会话已结束或已取消', 409);
     }
-    throw new ApiError('上传会话已结束或已取消', 409);
+  } catch (error) {
+    await costEnv.DB.prepare(
+      'DELETE FROM vault_upload_chunks WHERE upload_id=? AND chunk_index=? AND byte_size=0 AND sha256=?',
+    ).bind(uploadId, chunkIndex, reservation).run();
+    throw error;
   }
 
   const receivedChunks = await listReceivedChunkIndices(costEnv.DB, uploadId);
@@ -1035,7 +1040,8 @@ vaultRoutes.post('/uploads/:uploadId/complete', async (c) => {
   // so concurrent chunk uploads or aborts cannot mutate receipts during verification (eliminates TOCTOU).
   const now = new Date().toISOString();
   const claimRes = await costEnv.DB.prepare(
-    "UPDATE vault_uploads SET state='completing', updated_at=? WHERE id=? AND state='uploading'",
+    `UPDATE vault_uploads SET state='completing', updated_at=? WHERE id=? AND state='uploading'
+       AND NOT EXISTS (SELECT 1 FROM vault_upload_chunks WHERE upload_id=vault_uploads.id AND byte_size=0)`,
   )
     .bind(now, uploadId)
     .run();

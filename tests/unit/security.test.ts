@@ -6,6 +6,7 @@ import {
   beginCloudRequest,
   finishCloudResponse,
   handleCloudSecurity,
+  hmacHex,
   requireCloudAdmin,
   timingSafeEqualText,
 } from '../../src/server/middleware/security';
@@ -111,10 +112,14 @@ describe('security middleware & auth routes', () => {
     ).toBe(403);
 
     f.jar.set('travel_setup', f.env.SETUP_TOKEN!);
+    expect((await f.call('/api/security/auth', 'POST', {
+      action: 'setup', password: PASSWORD,
+    })).response.status).toBe(403);
+    f.jar.delete('travel_setup');
     const created = await f.call('/api/security/auth', 'POST', {
       action: 'setup',
       password: PASSWORD,
-    });
+    }, { 'x-travel-setup-token': f.env.SETUP_TOKEN! });
     expect(created.response.status).toBe(200);
     expect(created.body.authenticated).toBe(true);
     expect(created.body.csrfToken).toBeTruthy();
@@ -320,22 +325,63 @@ describe('security middleware & auth routes', () => {
     expect(res.headers.get('x-travel-audit')).toBe('unavailable');
   });
 
-  it('runs full /__setup redirect and auth cookie lifecycle through SELF.fetch Worker', async () => {
-    const badSetup = await SELF.fetch('http://127.0.0.1:5173/__setup?token=wrong');
-    expect(badSetup.status).toBe(403);
+  it('accepts signed setup codes only within the short form window', async () => {
+    const url = 'http://127.0.0.1:5173/__setup';
+    const form = await SELF.fetch(url);
+    expect(form.status).toBe(200);
+    expect(await form.text()).toContain('method="post"');
+    for (const delta of [-1000, 120_000]) {
+      const expires = Date.now() + delta;
+      const mac = await hmacHex((env as unknown as AppBindings).SETUP_TOKEN!, `setup-code:${expires}`);
+      const response = await SELF.fetch(url, {
+        method: 'POST', redirect: 'manual',
+        headers: { origin: 'http://127.0.0.1:5173', 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: `${expires}.${mac}` }).toString(),
+      });
+      expect(response.status).toBe(delta < 0 ? 403 : 303);
+    }
+  });
 
-    const setupRedirect = await SELF.fetch(
-      `http://127.0.0.1:5173/__setup?token=${(env as unknown as AppBindings).SETUP_TOKEN}`,
-      { redirect: 'manual' },
-    );
+  it('accepts the signed setup cookie for account bootstrap', async () => {
+    const setupRedirect = await SELF.fetch('http://127.0.0.1:5173/__setup', {
+      method: 'POST', redirect: 'manual',
+      headers: { origin: 'http://127.0.0.1:5173', 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: (env as unknown as AppBindings).SETUP_TOKEN! }).toString(),
+    });
     expect(setupRedirect.status).toBe(303);
     expect(setupRedirect.headers.get('location')).toBe('/admin');
     expect(setupRedirect.headers.get('referrer-policy')).toBe('no-referrer');
 
-    const setupCookie = setupRedirect.headers
-      .getSetCookie()
-      .find((c: string) => c.startsWith('travel_setup='))!
-      .split(';')[0];
+    const setupCookie = setupRedirect.headers.getSetCookie().map((line) => line.split(';')[0]).join('; ');
+    expect(setupCookie).toContain('travel_visitor=');
+    expect(setupCookie).toContain('travel_setup=');
+    expect(setupCookie).not.toContain((env as unknown as AppBindings).SETUP_TOKEN!);
+
+    const result = await SELF.fetch('http://127.0.0.1:5173/api/account/bootstrap-admin', {
+      method: 'POST',
+      headers: { origin: 'http://127.0.0.1:5173', 'content-type': 'application/json', cookie: setupCookie },
+      body: JSON.stringify({ username: 'first_admin', password: PASSWORD }),
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('runs full /__setup redirect and auth cookie lifecycle through SELF.fetch Worker', async () => {
+    const badSetup = await SELF.fetch('http://127.0.0.1:5173/__setup?token=wrong');
+    expect(badSetup.status).toBe(403);
+
+    const setupRedirect = await SELF.fetch('http://127.0.0.1:5173/__setup', {
+      method: 'POST', redirect: 'manual',
+      headers: { origin: 'http://127.0.0.1:5173', 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: (env as unknown as AppBindings).SETUP_TOKEN! }).toString(),
+    });
+    expect(setupRedirect.status).toBe(303);
+    expect(setupRedirect.headers.get('location')).toBe('/admin');
+    expect(setupRedirect.headers.get('referrer-policy')).toBe('no-referrer');
+
+    const setupCookie = setupRedirect.headers.getSetCookie().map((line) => line.split(';')[0]).join('; ');
+    expect(setupCookie).toContain('travel_visitor=');
+    expect(setupCookie).toContain('travel_setup=');
+    expect(setupCookie).not.toContain((env as unknown as AppBindings).SETUP_TOKEN!);
 
     const completed = await SELF.fetch('http://127.0.0.1:5173/api/security/auth', {
       method: 'POST',
@@ -383,8 +429,10 @@ describe('security middleware & auth routes', () => {
     expect(throttled.headers.getSetCookie().some((c) => c.startsWith('travel_setup='))).toBe(false);
 
     const otherIp = await app.fetch(
-      new Request(`http://127.0.0.1:5173/__setup?token=${setupToken}`, {
-        headers: { 'CF-Connecting-IP': '203.0.113.10' },
+      new Request('http://127.0.0.1:5173/__setup', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '203.0.113.10', origin: 'http://127.0.0.1:5173', 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: setupToken }).toString(),
       }),
       env as unknown as AppBindings,
     );

@@ -823,6 +823,25 @@ const SandstormAccount = {
     }
   },
 
+  async startParkourRun(mapId, track) {
+    if (!this.isAuthenticated()) return null;
+    try {
+      const csrf = await this.ensureCsrfToken();
+      const res = await fetch('/api/sandstorm/parkour/start', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': 'application/json',
+          ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
+        },
+        body: JSON.stringify({ mapId, track }),
+      });
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null;
+    }
+  },
+
   async submitParkourScore(payload) {
     if (!payload || typeof payload !== 'object') return null;
     const timeMs = Math.max(100, Math.round(Number(payload.timeMs || payload.time_ms) || 0));
@@ -840,7 +859,7 @@ const SandstormAccount = {
       }
     }
 
-    if (!this.isAuthenticated()) return { localOnly: true, timeMs, mapId, track };
+    if (!this.isAuthenticated() || !payload.runToken) return { localOnly: true, timeMs, mapId, track };
     try {
       const csrf = await this.ensureCsrfToken();
       const res = await fetch('/api/sandstorm/parkour', {
@@ -854,6 +873,8 @@ const SandstormAccount = {
           mapId,
           track,
           timeMs,
+          runToken: payload.runToken,
+          splitsMs: payload.splitsMs,
           checkpointsUsed,
           peakSpeed,
         }),

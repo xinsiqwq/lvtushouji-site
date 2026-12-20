@@ -23,7 +23,7 @@ export const logsRoutes = new Hono<{ Bindings: AppBindings; Variables: AppVariab
 const INGEST_WINDOW_MS = 60_000;
 const INGEST_MAX_BATCHES_PER_MIN = 30;
 const INGEST_MAX_ITEMS_PER_BATCH_AUTH = 20;
-const INGEST_MAX_ITEMS_PER_BATCH_ANON = 15;
+const INGEST_MAX_ITEMS_PER_BATCH_ANON = 8;
 const ingestRateMap = new Map<string, { start: number; count: number }>();
 
 export function clearLogIngestRatesForTests(): void {
@@ -40,6 +40,7 @@ function buildLogFilterWhere(params: {
   category: string;
   q: string;
   before: number | null;
+  beforeId?: string;
 }): { whereSql: string; binds: unknown[] } {
   const where: string[] = [];
   const binds: unknown[] = [];
@@ -62,8 +63,13 @@ function buildLogFilterWhere(params: {
     binds.push(params.category);
   }
   if (params.before !== null) {
-    where.push('at < ?');
-    binds.push(params.before);
+    if (params.beforeId) {
+      where.push('(at, id) < (?, ?)');
+      binds.push(params.before, params.beforeId);
+    } else {
+      where.push('at < ?');
+      binds.push(params.before);
+    }
   }
   if (params.q) {
     const pattern = `%${escapeSqlLikePattern(params.q)}%`;
@@ -123,7 +129,7 @@ logsRoutes.post('/api/logs/ingest', async (c) => {
     costEnv,
     rateKey,
     INGEST_WINDOW_MS,
-    INGEST_MAX_BATCHES_PER_MIN,
+    ctx.user || ctx.isAdmin ? INGEST_MAX_BATCHES_PER_MIN : 10,
   );
   if (d1Limited || isIngestRateLimited(ctx.user ? `u:${ctx.user.id}` : ctx.address)) {
     return c.json({ ok: false, accepted: 0, rateLimited: true }, 429);
@@ -168,14 +174,17 @@ logsRoutes.post('/api/logs/ingest', async (c) => {
       visitorId: ctx.visitorId,
       address: ctx.address,
       colo,
-      host: typeof raw.host === 'string' && raw.host.trim() ? raw.host.trim() : reqHost,
+      host: reqHost,
       device: {
         browser: device.browser,
         os: device.os,
         type: device.type,
         userAgent: device.userAgent,
       },
-      meta: sanitizeLogMeta(raw.meta),
+      meta: sanitizeLogMeta({
+        ...sanitizeLogMeta(raw.meta),
+        ...(typeof raw.host === 'string' && raw.host !== reqHost ? { reportedHost: raw.host.slice(0, 200) } : {}),
+      }),
     });
   }
 
@@ -198,12 +207,12 @@ logsRoutes.get('/api/admin/logs', async (c) => {
   const rawBefore = Number(c.req.query('before') ?? 0);
   const before = Number.isFinite(rawBefore) && rawBefore > 0 ? Math.trunc(rawBefore) : null;
 
-  const { whereSql, binds } = buildLogFilterWhere({ level, source, category, q, before });
+  const { whereSql, binds } = buildLogFilterWhere({ level, source, category, q, before, beforeId: c.req.query('beforeId')?.slice(0, 128) });
   const since24h = Date.now() - 86_400_000;
 
   const [rowsRes, summaryRes, catsRes] = await db.batch([
     db
-      .prepare(`SELECT * FROM app_logs ${whereSql} ORDER BY at DESC LIMIT ?`)
+      .prepare(`SELECT * FROM app_logs ${whereSql} ORDER BY at DESC, id DESC LIMIT ?`)
       .bind(...binds, limit + 1),
     db
       .prepare(
@@ -242,6 +251,7 @@ logsRoutes.get('/api/admin/logs', async (c) => {
     },
     hasMore,
     nextBefore,
+    nextBeforeId: hasMore ? items.at(-1)?.id ?? null : null,
   };
   return c.json(payload);
 });
@@ -256,7 +266,7 @@ logsRoutes.get('/api/admin/logs/export', async (c) => {
   const { whereSql, binds } = buildLogFilterWhere({ level, source, category, q, before: null });
   const rows = (
     await db
-      .prepare(`SELECT * FROM app_logs ${whereSql} ORDER BY at DESC LIMIT 1000`)
+      .prepare(`SELECT * FROM app_logs ${whereSql} ORDER BY at DESC, id DESC LIMIT 1000`)
       .bind(...binds)
       .all<AppLogRow>()
   ).results;

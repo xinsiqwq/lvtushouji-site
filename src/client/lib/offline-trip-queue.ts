@@ -298,10 +298,7 @@ export async function listOfflineEdits(
     }
   }
   for (const [key, item] of memoryQueue.entries()) {
-    const existing = merged.get(key);
-    if (!existing || item.memoryOnly || item.updatedAt > existing.updatedAt) {
-      merged.set(key, item);
-    }
+    if (idbEntries === null || item.memoryOnly) merged.set(key, item);
   }
 
   return [...merged.values()]
@@ -400,9 +397,14 @@ async function withCrossTabLock<T>(lockName: string, fn: () => Promise<T>): Prom
         })
       : null;
   if (nav?.locks && typeof nav.locks.request === 'function') {
+    let started = false;
     try {
-      return await nav.locks.request(lockName, fn);
-    } catch {
+      return await nav.locks.request(lockName, () => {
+        started = true;
+        return fn();
+      });
+    } catch (error) {
+      if (started) throw error;
       /* Fallback to in-process lock if Web Locks unavailable/restricted */
     }
   }
@@ -420,6 +422,7 @@ async function withCrossTabLock<T>(lockName: string, fn: () => Promise<T>): Prom
 export async function replayOfflineQueue(
   userId: string,
   fetcher: OfflineQueueFetcher = (url, init) => apiFetch(url, init),
+  scope: { journeyId: string; entityKind: OfflineTripEditEntityKind; retryId?: string } | undefined = undefined,
 ): Promise<OfflineQueueReplayResult> {
   const uid = normalizeText(userId);
   if (!uid) {
@@ -433,13 +436,24 @@ export async function replayOfflineQueue(
     };
   }
 
-  const existingReplay = inflightReplayByUser.get(uid);
+  const replayKey = JSON.stringify([uid, scope?.journeyId, scope?.entityKind, scope?.retryId]);
+  const existingReplay = inflightReplayByUser.get(replayKey);
   if (existingReplay) {
     return existingReplay;
   }
 
   const run = withCrossTabLock(`lvtushouji:offline-replay:${uid}`, async () => {
-    const pendingEdits = await listOfflineEdits(uid, { status: 'pending' });
+    const listScope = async () =>
+      (await listOfflineEdits(uid, { journeyId: scope?.journeyId }))
+        .filter((item) => !scope || item.entityKind === scope.entityKind);
+    const entries = await listScope();
+    const blocked = new Set<string>();
+    const keyFor = (item: OfflineTripEditRecord) =>
+      JSON.stringify([item.journeyId, item.entityKind, item.entityId]);
+    const pendingEdits = entries.filter((item) =>
+      item.status === 'pending' || (item.status === 'failed' && item.id === scope?.retryId));
+    const unresolved = new Set(entries.filter((item) =>
+      item.status !== 'pending' && item.id !== scope?.retryId).map(keyFor));
     const appliedIds: string[] = [];
     const conflicts: OfflineTripEditRecord[] = [];
     const failed: OfflineTripEditRecord[] = [];
@@ -448,6 +462,14 @@ export async function replayOfflineQueue(
 
     for (let idx = 0; idx < pendingEdits.length; idx += 1) {
       const edit = pendingEdits[idx]!;
+      const key = keyFor(edit);
+      if (scope?.retryId && scope.retryId !== edit.id) continue;
+      if (blocked.has(key) || unresolved.has(key)) {
+        deferred.push(edit);
+        continue;
+      }
+      // Only a successful write unblocks the next edit for this entity.
+      blocked.add(key);
       const requestBody =
         edit.method === 'DELETE'
           ? undefined
@@ -496,6 +518,7 @@ export async function replayOfflineQueue(
       if (res.ok) {
         await deleteRecordByKey(edit.storageKey);
         appliedIds.push(edit.id);
+        blocked.delete(key);
 
         // Advance `baseVersion` on queued subsequent edits targeting the same entity so
         // multiple offline edits to one expense/stop don't self-conflict on replay.
@@ -583,7 +606,7 @@ export async function replayOfflineQueue(
       }
     }
 
-    const remaining = await listOfflineEdits(uid);
+    const remaining = await listScope();
     if (pendingEdits.length > 0) {
       logClientEvent(
         conflicts.length > 0 || failed.length > 0 || authRequired ? 'warn' : 'info',
@@ -611,12 +634,12 @@ export async function replayOfflineQueue(
     };
   });
 
-  inflightReplayByUser.set(uid, run);
+  inflightReplayByUser.set(replayKey, run);
   try {
     return await run;
   } finally {
-    if (inflightReplayByUser.get(uid) === run) {
-      inflightReplayByUser.delete(uid);
+    if (inflightReplayByUser.get(replayKey) === run) {
+      inflightReplayByUser.delete(replayKey);
     }
   }
 }

@@ -35,6 +35,9 @@ describe('Cloudflare snapshot CLI', () => {
       'atlas/m/o.jpg', 'atlas/m/t.jpg', 'vault/f/part-0', 'vault/f/part-1',
       'vault/new/part-0', 'vault/new/part-2', 'vault/old/data', 'vault/pending/part-0',
     ]);
+    await db.prepare('ALTER TABLE vault_upload_chunks ADD COLUMN byte_size INTEGER DEFAULT 1').run();
+    await db.prepare("UPDATE vault_upload_chunks SET byte_size=0 WHERE upload_id='u'").run();
+    await expect(collectR2Keys(query)).rejects.toThrow(/尚未写完/);
     expect(() => [...snapshotStatements(sql + "ATTACH DATABASE 'external' AS x;")]).toThrow();
     expect(() => [...snapshotStatements(sql.slice(0, -1))]).toThrow();
   });

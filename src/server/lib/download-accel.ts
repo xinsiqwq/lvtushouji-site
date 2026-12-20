@@ -1,6 +1,17 @@
 import type { DownloadAccelConfig, PublicDownloadAccelConfig } from '../../shared/gdrive-types';
 import type { AppBindings } from '../types';
 
+import { timingSafeEqualText } from './constant-time';
+
+export async function hasVerifiedMirrorProxy(
+  request: Request,
+  env?: Pick<AppBindings, 'CLOUDFRONT_ORIGIN_VERIFY'>,
+): Promise<boolean> {
+  const secret = env?.CLOUDFRONT_ORIGIN_VERIFY?.trim() || '';
+  const supplied = request.headers.get('X-CloudFront-Origin-Verify')?.trim();
+  return secret.length >= 16 && !!supplied && timingSafeEqualText(supplied, secret);
+}
+
 const ACCEL_SETTINGS_KEY = 'download_accel_config';
 const ACCEL_CACHE_TTL_MS = 30_000;
 const MAX_ACCEL_ORIGINS = 3;
@@ -15,7 +26,8 @@ export const TRUSTED_MIRROR_HOSTS = new Set<string>(
  * Returns the canonical trusted full-site mirror origin (e.g. `https://cn.lvtushouji.dpdns.org`)
  * if the incoming request targets or originates from a trusted mirror domain.
  */
-export function resolveTrustedMirrorOrigin(request: Request): string | null {
+export async function resolveTrustedMirrorOrigin(request: Request, env: AppBindings): Promise<string | null> {
+  if (!(await hasVerifiedMirrorProxy(request, env))) return null;
   try {
     const reqUrl = new URL(request.url);
     if (TRUSTED_MIRROR_HOSTS.has(reqUrl.hostname.toLowerCase())) {

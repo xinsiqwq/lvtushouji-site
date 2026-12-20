@@ -418,6 +418,16 @@ const Parkour = (() => {
       return false;
     }
 
+    _beginTimedRun() {
+      this.state = 'running';
+      this.elapsedMs = 0;
+      this.splits = [0];
+      this.regularRun = !this.weeklyMode && typeof SandstormAccount !== 'undefined'
+        && typeof SandstormAccount.startParkourRun === 'function'
+        ? SandstormAccount.startParkourRun(this.mapId, this.track)
+        : null;
+    }
+
     restartRun(silent) {
       const g = this.g, P = g.player;
       const cp0 = this.checkpoints[0];
@@ -712,12 +722,10 @@ const Parkour = (() => {
             this.manualSave = null;
           }
           if (this.state === 'ready') {
-            this.state = 'running';
-            this.elapsedMs = 0;
-            this.splits = [0];
+            this._beginTimedRun();
           }
           if (this.state === 'running') {
-            this.splits[idx] = Math.round(this.elapsedMs);
+            if (!this.splits[idx]) this.splits[idx] = Math.max(1, Math.round(this.elapsedMs));
             const refSplits = this._getReferenceSplits();
             if (refSplits && refSplits[idx] > 0) {
               this.splitDeltaMs = this.splits[idx] - refSplits[idx];
@@ -842,13 +850,19 @@ const Parkour = (() => {
           this.weeklyStatus = '未登录或无有效周赛令牌 · 仅本地成绩';
         }
       } else {
-        void submitCloudParkour({
+        const splitsMs = this.splits.slice(1, this.isIwanna ? this.total - 2 : this.total - 1);
+        splitsMs.push(timeMs);
+        const payload = {
+          splitsMs,
           mapId: this.mapId,
           track: this.track,
           timeMs,
           checkpointsUsed: this.checkpointsUsed,
           peakSpeed: this.peakSpeedU,
-        });
+        };
+        void Promise.resolve(this.regularRun).then((run) =>
+          submitCloudParkour({ ...payload, runToken: run && run.runToken }));
+        this.regularRun = null;
       }
     }
 
@@ -1012,10 +1026,8 @@ const Parkour = (() => {
         const leftStart = !pointInBox(P.pos, cp0.box);
         const startedMoving = this.speedU > 80 && P.pos.distanceTo(cp0.pos) > 1.4;
         if (leftStart || startedMoving) {
-          this.state = 'running';
-          this.elapsedMs = 0;
+          this._beginTimedRun();
           this.peakSpeedU = this.speedU;
-          this.splits = [0];
         }
       }
 
@@ -1030,6 +1042,7 @@ const Parkour = (() => {
             const rcp = this.checkpoints[nextReach];
             if (pointInBox(P.pos, rcp.box) || (rcp.progressBox && pointInBox(P.pos, rcp.progressBox))) {
               this._maxReachedCp = nextReach;
+              this.splits[nextReach] = Math.round(this.elapsedMs);
             }
           }
           // 抵达最终黄金王座直接通关（不因未射击前置可选水晶而卡关）

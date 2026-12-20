@@ -525,6 +525,8 @@ export async function getGDriveFileMeta(
 }
 
 export interface VerifyGDriveRootOptions {
+  // Share metadata only within one request. An ancestry verdict is root-specific.
+  metadata?: Map<string, GDriveFileMeta>;
   ancestorCache?: Map<string, boolean>;
   budget?: { remaining: number };
 }
@@ -560,8 +562,15 @@ export async function verifyGDriveFileWithinRoot(
 
   const allowedSet = new Set<string>(safeRoots);
   const ancestorCache = options?.ancestorCache;
-  consumeBudget();
-  const targetMeta = await getGDriveFileMeta(creds, safeTarget);
+  async function readMeta(id: string) {
+    const hit = options?.metadata?.get(id);
+    if (hit) return hit;
+    consumeBudget();
+    const meta = await getGDriveFileMeta(creds, id);
+    options?.metadata?.set(id, meta);
+    return meta;
+  }
+  const targetMeta = await readMeta(safeTarget);
   if (targetMeta.trashed) {
     throw new ApiError('该云盘文件已被移入回收站', 404);
   }
@@ -591,10 +600,9 @@ export async function verifyGDriveFileWithinRoot(
       if (visited.has(parentId)) continue;
       if (ancestorCache?.get(parentId) === false) continue;
       visited.add(parentId);
-      consumeBudget();
       let parentMeta: GDriveFileMeta;
       try {
-        parentMeta = await getGDriveFileMeta(creds, parentId);
+        parentMeta = await readMeta(parentId);
       } catch {
         continue;
       }

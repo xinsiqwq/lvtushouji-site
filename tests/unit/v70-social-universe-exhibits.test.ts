@@ -469,9 +469,18 @@ describe('V5.3–V7.0 Stage 2A A3: Social, Inbox, P2P, Universe, Capsules, Yearb
     expect(pubJson1.submissions).toBeUndefined();
     expect((pubJson1.invite as { remainingFiles: number }).remainingFiles).toBe(2);
 
+    for (const type of ['text/html', 'image/svg+xml', 'image/jpeg']) {
+      const unsupported = new FormData();
+      unsupported.append('file', new File(['not a photo'], 'invalid.jpg', { type }));
+      const res = await appFetch(`/api/inbox/public/${created.token}/upload`, {
+        method: 'POST', headers: { origin: ORIGIN }, body: unsupported,
+      });
+      expect(res.status).toBe(415);
+    }
+
     // Submitter 1 (anonymous) uploads 600 bytes
     const form1 = new FormData();
-    form1.append('file', new File([new Uint8Array(600).fill(0x41)], 'shot1.jpg', { type: 'image/jpeg' }));
+    form1.append('file', new File([new Uint8Array([0xff, 0xd8, 0xff, ...new Uint8Array(600 - 3).fill(0x41)])], 'shot1.jpg', { type: 'image/jpeg' }));
     form1.append('submitterLabel', '匿名旅友');
     const up1 = await appFetch(`/api/inbox/public/${created.token}/upload`, {
       method: 'POST',
@@ -505,7 +514,7 @@ describe('V5.3–V7.0 Stage 2A A3: Social, Inbox, P2P, Universe, Capsules, Yearb
 
     // Submitter 2 uploads 700 bytes (total 1300 / 2000, 2 / 2 files)
     const form2 = new FormData();
-    form2.append('file', new File([new Uint8Array(700).fill(0x42)], 'shot2.jpg', { type: 'image/jpeg' }));
+    form2.append('file', new File([new Uint8Array([0xff, 0xd8, 0xff, ...new Uint8Array(700 - 3).fill(0x42)])], 'shot2.jpg', { type: 'image/jpeg' }));
     const up2 = await appFetch(`/api/inbox/public/${created.token}/upload`, {
       method: 'POST',
       headers: authHeaders(bob, false),
@@ -516,7 +525,7 @@ describe('V5.3–V7.0 Stage 2A A3: Social, Inbox, P2P, Universe, Capsules, Yearb
 
     // 3rd file hits max_files cap -> 409
     const form3 = new FormData();
-    form3.append('file', new File([new Uint8Array(100).fill(0x43)], 'shot3.jpg', { type: 'image/jpeg' }));
+    form3.append('file', new File([new Uint8Array([0xff, 0xd8, 0xff, ...new Uint8Array(100 - 3).fill(0x43)])], 'shot3.jpg', { type: 'image/jpeg' }));
     const up3 = await appFetch(`/api/inbox/public/${created.token}/upload`, {
       method: 'POST',
       headers: { origin: ORIGIN },
@@ -540,7 +549,7 @@ describe('V5.3–V7.0 Stage 2A A3: Social, Inbox, P2P, Universe, Capsules, Yearb
     const inv2 = (await inv2Res.json()) as { invite: InboxInviteRecord; token: string };
 
     const overQuotaForm = new FormData();
-    overQuotaForm.append('file', new File([new Uint8Array(400).fill(0x44)], 'big.jpg', { type: 'image/jpeg' }));
+    overQuotaForm.append('file', new File([new Uint8Array([0xff, 0xd8, 0xff, ...new Uint8Array(400 - 3).fill(0x44)])], 'big.jpg', { type: 'image/jpeg' }));
     const overQuotaRes = await appFetch(`/api/inbox/public/${inv2.token}/upload`, {
       method: 'POST',
       headers: { origin: ORIGIN },
@@ -569,7 +578,7 @@ describe('V5.3–V7.0 Stage 2A A3: Social, Inbox, P2P, Universe, Capsules, Yearb
 
     // After releasing 600 net bytes (1300 -> 700), uploading 400 bytes to inv2 now succeeds!
     const retryForm = new FormData();
-    retryForm.append('file', new File([new Uint8Array(400).fill(0x45)], 'ok.jpg', { type: 'image/jpeg' }));
+    retryForm.append('file', new File([new Uint8Array([0xff, 0xd8, 0xff, ...new Uint8Array(400 - 3).fill(0x45)])], 'ok.jpg', { type: 'image/jpeg' }));
     expect(
       (
         await appFetch(`/api/inbox/public/${inv2.token}/upload`, {
@@ -726,7 +735,7 @@ describe('V5.3–V7.0 Stage 2A A3: Social, Inbox, P2P, Universe, Capsules, Yearb
 
     // 3. Missing staging R2 object blocks acceptance with 404 and leaves state = 'pending'
     const missingForm = new FormData();
-    missingForm.append('file', new File([new Uint8Array([1, 2, 3, 4])], 'vanished.jpg', { type: 'image/jpeg' }));
+    missingForm.append('file', new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'vanished.jpg', { type: 'image/jpeg' }));
     const missingUp = await appFetch(`/api/inbox/public/${memInvite.token}/upload`, {
       method: 'POST',
       headers: { origin: ORIGIN },

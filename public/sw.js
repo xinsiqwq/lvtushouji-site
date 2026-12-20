@@ -29,6 +29,7 @@ async function matchCachedAsset(path) {
   const current = await caches.open(CACHE_NAME);
   const direct = await current.match(path);
   if (direct) return direct;
+  if (!path.startsWith('/assets/') && !path.endsWith('.woff2')) return undefined;
   // Also check retained previous-generation shell cache so already-open tabs switching
   // to lazy routes mid-deployment don't blank out immediately after activation.
   const keys = (await caches.keys()).filter((k) => k.startsWith(PREFIX) && k !== CACHE_NAME);
@@ -92,8 +93,13 @@ async function installShell() {
     if (assetType(path)) paths.add(path);
   }
   await Promise.all([...paths].map(async (path) => {
-    const res = await asset(path, assetType(path));
+    const hashed = path.startsWith('/assets/') || path.endsWith('.woff2');
+    const res = hashed
+      ? await asset(path, assetType(path))
+      : await fetch(path, { credentials: 'omit', cache: 'no-cache', redirect: 'error' });
     if (!cacheable(res, assetType(path))) throw new Error('静态资源无效 ' + path);
+    // Every installation must own a complete shell, even when reusing a hashed asset.
+    await (await caches.open(CACHE_NAME)).put(path, res);
   }));
   await (await caches.open(CACHE_NAME)).put(SHELL, response);
   await self.skipWaiting();

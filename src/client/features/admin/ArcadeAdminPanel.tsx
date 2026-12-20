@@ -1,3 +1,4 @@
+import { useLatestRequest } from '../../lib/use-async-guards';
 import { Fragment, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Award,
@@ -21,8 +22,6 @@ import {
   SANDSTORM_SKINS,
   formatSandstormMapName,
   formatSandstormModeName,
-  type SandstormParkourTrack,
-  type SandstormUnlockType,
 } from '../../../shared/sandstorm-catalog';
 import type {
   AdminSandstormGrantRequest,
@@ -33,23 +32,14 @@ import type {
   ArenaLobbySummary,
   ArenaMapId,
   ArenaMatchRecord,
-  ArenaPhase,
-  SandstormParkourScoreEntry,
 } from '../../../shared/types';
 import {
   apiJson,
   closeAdminSandstormRoom,
-  deleteAdminSandstormParkourScore,
-  fetchAdminSandstormParkour,
   fetchAdminSandstormUsers,
   grantAdminSandstormItems,
 } from '../../lib/api';
-import {
-  ARCADE_GAMES,
-  formatArcadeDuration,
-  formatArcadeScore,
-  getArcadeGameMeta,
-} from '../arcade/arcade-catalog';
+import { ARCADE_GAMES, formatArcadeDuration, getArcadeGameMeta } from '../arcade/arcade-catalog';
 import {
   deleteAdminArcadeScore,
   fetchAdminArcadeScores,
@@ -57,6 +47,16 @@ import {
   formatArcadeTimestamp,
   resetAdminArcadeScores,
 } from '../arcade/arcade-store';
+import {
+  createEmptyCounts,
+  formatScoreWithUnit,
+  formatParkourTime,
+  getUnlockTierMeta,
+  formatArenaPhase,
+  formatArenaWinner,
+  EMPTY_ARENA_COUNTS,
+} from './arcade-admin-presentation';
+import { useParkourModeration } from './use-parkour-moderation';
 
 type ArcadeAdminPanelProps = {
   onStatus: (msg: string) => void;
@@ -65,91 +65,6 @@ type ArcadeAdminPanelProps = {
 
 type GameFilter = 'all' | ArcadeGameId;
 type ResetConfirmScope = null | 'current' | 'all';
-
-function createEmptyCounts(): Record<ArcadeGameId, number> {
-  return {
-    dino: 0,
-    snake: 0,
-    tetris: 0,
-    '2048': 0,
-    minesweeper: 0,
-    'minesweeper-beginner': 0,
-    'minesweeper-intermediate': 0,
-    'minesweeper-expert': 0,
-    breakout: 0,
-  };
-}
-
-function formatScoreWithUnit(gameId: ArcadeGameId, score: number): string {
-  const formatted = formatArcadeScore(gameId, score);
-  const meta = getArcadeGameMeta(gameId);
-  return meta.sortDirection === 'asc' ? formatted : `${formatted} ${meta.scoreUnit}`;
-}
-
-function formatParkourTime(ms: number | undefined | null): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '—';
-  const totalSec = ms / 1000;
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins > 0) {
-    return `${String(mins).padStart(2, '0')}:${secs.toFixed(3).padStart(6, '0')}`;
-  }
-  return `${secs.toFixed(3)}s`;
-}
-
-function getUnlockTierMeta(unlockType: SandstormUnlockType): {
-  label: string;
-  badgeClass: string;
-  selectedBorder: string;
-} {
-  if (unlockType === 'admin') {
-    return {
-      label: '管理限定',
-      badgeClass: 'border-rose-500/45 bg-rose-500/12 text-rose-600 dark:text-rose-300',
-      selectedBorder: 'border-rose-500 bg-rose-500/12',
-    };
-  }
-  if (unlockType === 'honor') {
-    return {
-      label: '荣耀解锁',
-      badgeClass: 'border-amber-500/45 bg-amber-500/12 text-amber-700 dark:text-amber-300',
-      selectedBorder: 'border-amber-500 bg-amber-500/12',
-    };
-  }
-  return {
-    label: '免费开放',
-    badgeClass: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
-    selectedBorder: 'border-emerald-500 bg-emerald-500/12',
-  };
-}
-
-function formatArenaPhase(phase: ArenaPhase): string {
-  switch (phase) {
-    case 'lobby':
-      return '大厅集结';
-    case 'freeze':
-      return '开局准备';
-    case 'live':
-      return '交战中';
-    case 'round_over':
-      return '回合结算';
-    case 'match_over':
-      return '已完局';
-  }
-}
-
-function formatArenaWinner(winner: ArenaMatchRecord['winnerTeam']): string {
-  if (winner === 'red') return 'T 方（红）胜';
-  if (winner === 'blue') return 'CT 方（蓝）胜';
-  return '平局';
-}
-
-const EMPTY_ARENA_COUNTS: ArenaAdminSnapshotResponse['counts'] = {
-  activeLobbies: 0,
-  publicLobbies: 0,
-  activeHumans: 0,
-  archivedMatches: 0,
-};
 
 export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
   const [entries, setEntries] = useState<ArcadeScoreEntry[]>([]);
@@ -194,15 +109,20 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
   const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
   const [grantFeedback, setGrantFeedback] = useState('');
 
-  // SANDSTORM v5.0: Cloud Parkour Leaderboard Moderation State
-  const [parkourMapFilter, setParkourMapFilter] = useState<ArenaMapId | 'all'>('all');
-  const [parkourTrackFilter, setParkourTrackFilter] = useState<SandstormParkourTrack | 'all'>('all');
-  const [parkourEntries, setParkourEntries] = useState<SandstormParkourScoreEntry[]>([]);
-  const [parkourTotal, setParkourTotal] = useState(0);
-  const [parkourLoading, setParkourLoading] = useState(true);
-  const [parkourRefreshing, setParkourRefreshing] = useState(false);
-  const [parkourDeletingId, setParkourDeletingId] = useState<string | null>(null);
-  const [parkourNotice, setParkourNotice] = useState('');
+  const {
+    parkourMapFilter,
+    setParkourMapFilter,
+    parkourTrackFilter,
+    setParkourTrackFilter,
+    parkourEntries,
+    parkourTotal,
+    parkourLoading,
+    parkourRefreshing,
+    parkourDeletingId,
+    parkourNotice,
+    loadParkourScores,
+    handleDeleteParkourEntry,
+  } = useParkourModeration({ onStatus, onError });
 
   const loadScores = useCallback(
     async (silent = false) => {
@@ -374,7 +294,9 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
   };
 
   // Load Sandstorm users for Armory Skins/Charms/Honors governance
+  const loadSandstormUsersGuard = useLatestRequest();
   const loadSandstormUsers = useCallback(async (query: string, silent = false) => {
+    const isCurrent = loadSandstormUsersGuard();
     if (silent) {
       setSandstormUsersRefreshing(true);
     } else {
@@ -383,6 +305,7 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
     setSandstormUsersNotice('');
     try {
       const res = await fetchAdminSandstormUsers({ q: query, limit: 30 });
+      if (!isCurrent()) return;
       const list = Array.isArray(res.users) ? res.users : [];
       setSandstormUsers(list);
       setSandstormUsersTotal(typeof res.total === 'number' ? res.total : list.length);
@@ -391,12 +314,15 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
         return list[0]?.userId ?? null;
       });
     } catch (err) {
+      if (!isCurrent()) return;
       setSandstormUsersNotice(
         err instanceof Error ? err.message : '加载沙暴行动玩家授权列表失败',
       );
     } finally {
-      setSandstormUsersLoading(false);
-      setSandstormUsersRefreshing(false);
+      if (isCurrent()) {
+        setSandstormUsersLoading(false);
+        setSandstormUsersRefreshing(false);
+      }
     }
   }, []);
 
@@ -490,56 +416,6 @@ export function ArcadeAdminPanel({ onStatus, onError }: ArcadeAdminPanelProps) {
       onError(err instanceof Error ? err.message : '更新玩家沙暴皮肤/荣耀授权失败');
     } finally {
       setGrantBusyAction(null);
-    }
-  };
-
-  // Load Parkour Cloud Leaderboard for Moderation
-  const loadParkourScores = useCallback(
-    async (silent = false) => {
-      if (silent) {
-        setParkourRefreshing(true);
-      } else {
-        setParkourLoading(true);
-      }
-      setParkourNotice('');
-      try {
-        const res = await fetchAdminSandstormParkour({
-          map: parkourMapFilter,
-          track: parkourTrackFilter,
-          limit: 60,
-        });
-        const list = Array.isArray(res.entries) ? res.entries : [];
-        setParkourEntries(list);
-        setParkourTotal(typeof res.total === 'number' ? res.total : list.length);
-      } catch (err) {
-        setParkourNotice(err instanceof Error ? err.message : '加载跑酷云端竞速榜失败');
-      } finally {
-        setParkourLoading(false);
-        setParkourRefreshing(false);
-      }
-    },
-    [parkourMapFilter, parkourTrackFilter],
-  );
-
-  useEffect(() => {
-    void loadParkourScores(false);
-  }, [loadParkourScores]);
-
-  const handleDeleteParkourEntry = async (entry: SandstormParkourScoreEntry) => {
-    if (parkourDeletingId) return;
-    setParkourDeletingId(entry.id);
-    onError('');
-    try {
-      await deleteAdminSandstormParkourScore(entry.id);
-      setParkourEntries((prev) => prev.filter((item) => item.id !== entry.id));
-      setParkourTotal((prev) => Math.max(0, prev - 1));
-      onStatus(
-        `已删除玩家「${entry.displayName || entry.username}」的跑酷竞速成绩（${formatParkourTime(entry.timeMs)}）。`,
-      );
-    } catch (err) {
-      onError(err instanceof Error ? err.message : '删除跑酷竞速成绩失败');
-    } finally {
-      setParkourDeletingId(null);
     }
   };
 

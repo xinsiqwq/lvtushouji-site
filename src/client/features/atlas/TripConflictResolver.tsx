@@ -41,10 +41,10 @@ const FIELD_LABELS: Record<string, string> = {
   stops: '站点列表',
 };
 
-function formatFieldValue(key: string, value: unknown): string {
+function formatFieldValue(key: string, value: unknown, currency: unknown): string {
   if (value === undefined || value === null || value === '') return '（空）';
   if (key === 'amountCents' && typeof value === 'number') {
-    return `${(value / 100).toFixed(2)} 元`;
+    return `${(value / 100).toFixed(2)} ${String(currency ?? "CNY")}`;
   }
   if (key === 'stops' && Array.isArray(value)) {
     const names = value
@@ -135,10 +135,7 @@ export function TripConflictResolver({
       if (!currentUserId) return;
       const queued = await listOfflineEdits(currentUserId, { journeyId, status: 'conflict' });
       for (const item of queued) {
-        if (
-          item.conflict?.id === conflict.id ||
-          (item.entityKind === conflict.entityKind && item.entityId === conflict.entityId)
-        ) {
+        if (item.conflict?.id === conflict.id) {
           await removeOfflineEdit(currentUserId, item.id);
         }
       }
@@ -204,7 +201,7 @@ export function TripConflictResolver({
     const base = { ...conflict.remotePayload };
     if (conflict.entityKind === 'expense') {
       const cents = Math.round(Number(mergedAmountYuan) * 100);
-      if (!mergedTitle.trim() || !Number.isFinite(cents) || cents < 0) {
+      if (!mergedTitle.trim() || !mergedAmountYuan.trim() || !Number.isFinite(cents) || cents < 0) {
         setError('合并后的账单标题与金额必须有效。');
         return;
       }
@@ -318,8 +315,8 @@ export function TripConflictResolver({
                     </div>
                     <dl className="m-0 space-y-1.5 text-[12px]">
                       {diffKeys.map((key) => {
-                        const localVal = formatFieldValue(key, conflict.localPayload[key]);
-                        const remoteVal = formatFieldValue(key, conflict.remotePayload[key]);
+                        const localVal = formatFieldValue(key, conflict.localPayload[key], conflict.localPayload.currency);
+                        const remoteVal = formatFieldValue(key, conflict.remotePayload[key], conflict.remotePayload.currency);
                         const changed = localVal !== remoteVal;
                         return (
                           <div key={key} className="flex justify-between gap-2">
@@ -341,8 +338,8 @@ export function TripConflictResolver({
                     </div>
                     <dl className="m-0 space-y-1.5 text-[12px]">
                       {diffKeys.map((key) => {
-                        const localVal = formatFieldValue(key, conflict.localPayload[key]);
-                        const remoteVal = formatFieldValue(key, conflict.remotePayload[key]);
+                        const localVal = formatFieldValue(key, conflict.localPayload[key], conflict.localPayload.currency);
+                        const remoteVal = formatFieldValue(key, conflict.remotePayload[key], conflict.remotePayload.currency);
                         const changed = localVal !== remoteVal;
                         return (
                           <div key={key} className="flex justify-between gap-2">
@@ -374,7 +371,7 @@ export function TripConflictResolver({
                       </label>
                       {conflict.entityKind === 'expense' && (
                         <label className="text-[11.5px] text-ink-muted">
-                          金额（元）
+                          金额（{String(conflict.remotePayload.currency ?? 'CNY')}）
                           <input
                             type="number"
                             min="0"

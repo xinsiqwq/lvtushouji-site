@@ -64,11 +64,11 @@ export type JoinedPasskeyUserRow = PasskeyRow & {
   u_updated_at: number;
 };
 
-export function resolveWebAuthnConfig(
+export async function resolveWebAuthnConfig(
   request: Request,
   env: AppBindings,
-): { rpID: string; rpName: string; expectedOrigin: string } {
-  const mirrorOrigin = resolveTrustedMirrorOrigin(request);
+): Promise<{ rpID: string; rpName: string; expectedOrigin: string }> {
+  const mirrorOrigin = await resolveTrustedMirrorOrigin(request, env);
   if (mirrorOrigin) {
     const mirrorUrl = new URL(mirrorOrigin);
     return {
@@ -140,7 +140,7 @@ export async function createPasskeyRegistrationOptions(
     throw new CloudSecurityError(`每个账号最多绑定 ${MAX_PASSKEYS_PER_USER} 个通行密钥`, 400);
   }
 
-  const { rpID, rpName, expectedOrigin } = resolveWebAuthnConfig(request, env);
+  const { rpID, rpName, expectedOrigin } = await resolveWebAuthnConfig(request, env);
   const expectedUserVerification: WebAuthnChallengeMeta['expectedUserVerification'] =
     user.role === 'admin' || opts.requireUserVerification === true
       ? 'required'
@@ -318,7 +318,7 @@ export async function createPasskeyAuthenticationOptions(
   ctx: CloudContext,
   opts: { requireUserVerification?: boolean } = {},
 ): Promise<{ challengeId: string; options: PublicKeyCredentialRequestOptionsJSON }> {
-  const { rpID, expectedOrigin } = resolveWebAuthnConfig(request, env);
+  const { rpID, expectedOrigin } = await resolveWebAuthnConfig(request, env);
   const expectedUserVerification: WebAuthnChallengeMeta['expectedUserVerification'] =
     opts.requireUserVerification === true ? 'required' : PASSKEY_USER_VERIFICATION;
 

@@ -1,3 +1,4 @@
+import { parseImageDimensions, requireInboxImage } from '../lib/media-kind';
 import { Hono, type Context } from 'hono';
 import { ApiError } from '../../shared/errors';
 import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
@@ -287,38 +288,6 @@ async function resolveInboxQuotaPayer(
   return { userId: '', isAdmin: true };
 }
 
-const MIME_EXT_MAP: Record<string, string> = {
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'image/avif': 'avif',
-  'image/heic': 'heic',
-  'image/heif': 'heif',
-  'video/mp4': 'mp4',
-  'video/quicktime': 'mov',
-  'video/webm': 'webm',
-  'application/pdf': 'pdf',
-};
-
-function inferSafeExt(fileName: string, mime: string): string {
-  const dotIdx = fileName.lastIndexOf('.');
-  if (dotIdx > 0 && dotIdx < fileName.length - 1) {
-    const rawExt = fileName.slice(dotIdx + 1).toLowerCase();
-    if (/^[a-z0-9]{1,8}$/.test(rawExt)) {
-      return rawExt;
-    }
-  }
-  const baseMime = mime.split(';')[0]?.trim().toLowerCase() ?? '';
-  return MIME_EXT_MAP[baseMime] ?? 'bin';
-}
-
-function inferMediaKind(mime: string): Media['kind'] {
-  if (mime.startsWith('image/')) return 'image';
-  if (mime.startsWith('video/')) return 'video';
-  return 'file';
-}
-
 // ---------- Owner / Admin Management ----------
 
 inboxRoutes.get('/api/inbox/invites', async (c) => {
@@ -606,7 +575,7 @@ inboxRoutes.post('/api/inbox/submissions/:id/review', async (c) => {
       : (await getEffectiveMemberQuota(costEnv.DB, invite.owner_user_id)).isAdmin;
 
   const mediaId = `med_${randomTokenHex(10)}`;
-  const ext = inferSafeExt(submission.file_name, submission.mime);
+  const { ext } = requireInboxImage(stagedBytes, submission.mime);
   const promotedKey = ownerIsAdmin
     ? `atlas/${mediaId}/original.${ext}`
     : assertMemberR2Prefix(
@@ -641,9 +610,8 @@ inboxRoutes.post('/api/inbox/submissions/:id/review', async (c) => {
     url: `/api/files/${mediaId}?variant=original`,
     thumbnail: `/api/files/${mediaId}?variant=thumbnail`,
     preview: `/api/files/${mediaId}?variant=preview`,
-    width: 1200,
-    height: 800,
-    kind: inferMediaKind(submission.mime),
+    ...parseImageDimensions(stagedBytes, submission.mime),
+    kind: 'image',
     mime: submission.mime,
     size: Number(submission.byte_size),
     takenAt: null,
@@ -659,7 +627,7 @@ inboxRoutes.post('/api/inbox/submissions/:id/review', async (c) => {
   try {
     await costEnv.MEDIA.put(promotedKey, stagedBytes, {
       httpMetadata: {
-        contentType: stagedObject.httpMetadata?.contentType || submission.mime,
+        contentType: submission.mime,
       },
       customMetadata: {
         inviteId: invite.id,
@@ -924,7 +892,8 @@ inboxRoutes.post('/api/inbox/public/:token/upload', async (c) => {
     invite.id,
   );
   const fileName = sanitizeFileName(file.name);
-  const mime = sanitizeMime(file.type);
+  const mime = sanitizeMime(file.type).toLowerCase();
+  requireInboxImage(bytes, mime);
   const sha256 = await sha256BytesHex(bytes);
   const nowIso = new Date().toISOString();
 
@@ -1094,7 +1063,7 @@ inboxRoutes.post('/api/inbox/public/:token/upload', async (c) => {
       targetId: invite.id,
       title: `收件箱「${invite.title}」收到新文件`,
       body: `${fileName}（${byteSize} 字节）待审核`,
-    });
+    }).catch(() => console.warn("Inbox notification deferred: delivery failed"));
   }
 
   const latestInvite = await costEnv.DB.prepare(

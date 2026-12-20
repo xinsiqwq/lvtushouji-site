@@ -367,16 +367,17 @@ describe('Net-Backend Full Fix Regression Suite', () => {
     const mirrorAddr = await resolveClientAddress(unverifiedMirrorReq, {
       CLOUDFRONT_ORIGIN_VERIFY: secret,
     });
-    expect(mirrorAddr.isSharedMirrorEgress).toBe(true);
-    expect(mirrorAddr.addressSource).toBe('cloudfront-shared-egress');
-
-    // WebAuthn config adapts rpID & expectedOrigin for CloudFront mirror
-    const mirrorWebAuthn = resolveWebAuthnConfig(
-      new Request(`${ORIGIN}/api/account/passkeys/login/options`, {
-        headers: { origin: MIRROR_ORIGIN },
-      }),
-      env as unknown as AppBindings,
-    );
+    expect(mirrorAddr).toMatchObject({address: '13.32.10.20', isSharedMirrorEgress: false, addressSource: 'signed-proxy'});
+    const binding = { ...env, CLOUDFRONT_ORIGIN_VERIFY: secret } as unknown as AppBindings;
+    for (const header of ['X-Forwarded-Host', 'X-Amz-Cf-Id']) {
+      const direct = new Request(unverifiedMirrorReq);
+      direct.headers.set(header, new URL(MIRROR_ORIGIN).hostname);
+      expect((await resolveClientAddress(direct, binding)).isSharedMirrorEgress).toBe(false);
+      expect((await resolveWebAuthnConfig(direct, binding)).expectedOrigin).not.toBe(MIRROR_ORIGIN);
+    }
+    const verified = new Request(unverifiedMirrorReq);
+    verified.headers.set('X-CloudFront-Origin-Verify', secret);
+    const mirrorWebAuthn = await resolveWebAuthnConfig(verified, binding);
     expect(mirrorWebAuthn.rpID).toBe('cn.lvtushouji.dpdns.org');
     expect(mirrorWebAuthn.expectedOrigin).toBe(MIRROR_ORIGIN);
   });

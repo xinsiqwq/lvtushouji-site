@@ -1,7 +1,20 @@
 import type { Journey } from '../../shared/types';
 
-export const CURRENT_SCHEMA_VERSION = '18';
-export const LATEST_MIGRATION_NAME = '0018_v73_app_logs.sql';
+export const CURRENT_SCHEMA_VERSION = '21';
+export const LATEST_MIGRATION_NAME = '0021_v73_child_integrity.sql';
+
+// Each trigger stays on one line in the SQL backup. Restoring the parent
+// rows automatically rebuilds this derived index, including INSERT OR REPLACE.
+const PUBLICATION_MEDIA_DDL = [
+  `CREATE TABLE IF NOT EXISTS publication_media (source TEXT NOT NULL, publication_id TEXT NOT NULL, media_id TEXT NOT NULL, PRIMARY KEY(source, publication_id, media_id))`,
+  `CREATE INDEX IF NOT EXISTS idx_publication_media_lookup ON publication_media(media_id, source, publication_id)`,
+  `CREATE TRIGGER IF NOT EXISTS exhibitions_media_insert AFTER INSERT ON exhibitions BEGIN DELETE FROM publication_media WHERE source='exhibitions' AND publication_id=NEW.id; INSERT OR IGNORE INTO publication_media (source, publication_id, media_id) SELECT DISTINCT 'exhibitions', NEW.id, CASE WHEN item.type='object' THEN json_extract(item.value,'$.mediaId') END FROM json_each(CASE WHEN json_valid(NEW.items_json) THEN NEW.items_json ELSE '[]' END) AS item WHERE typeof(item.key)='integer' AND CASE WHEN item.type='object' THEN json_type(item.value,'$.mediaId') END='text'; END`,
+  `CREATE TRIGGER IF NOT EXISTS exhibitions_media_update AFTER UPDATE OF id, items_json ON exhibitions BEGIN DELETE FROM publication_media WHERE source='exhibitions' AND publication_id=OLD.id; DELETE FROM publication_media WHERE source='exhibitions' AND publication_id=NEW.id; INSERT OR IGNORE INTO publication_media (source, publication_id, media_id) SELECT DISTINCT 'exhibitions', NEW.id, CASE WHEN item.type='object' THEN json_extract(item.value,'$.mediaId') END FROM json_each(CASE WHEN json_valid(NEW.items_json) THEN NEW.items_json ELSE '[]' END) AS item WHERE typeof(item.key)='integer' AND CASE WHEN item.type='object' THEN json_type(item.value,'$.mediaId') END='text'; END`,
+  `CREATE TRIGGER IF NOT EXISTS exhibitions_media_delete AFTER DELETE ON exhibitions BEGIN DELETE FROM publication_media WHERE source='exhibitions' AND publication_id=OLD.id; END`,
+  `CREATE TRIGGER IF NOT EXISTS yearbooks_media_insert AFTER INSERT ON yearbooks BEGIN DELETE FROM publication_media WHERE source='yearbooks' AND publication_id=NEW.id; INSERT OR IGNORE INTO publication_media (source, publication_id, media_id) SELECT DISTINCT 'yearbooks', NEW.id, item.value FROM json_each(CASE WHEN json_valid(NEW.config_json) THEN NEW.config_json ELSE '[]' END, '$.mediaIds') AS item WHERE typeof(item.key)='integer' AND item.type='text'; END`,
+  `CREATE TRIGGER IF NOT EXISTS yearbooks_media_update AFTER UPDATE OF id, config_json ON yearbooks BEGIN DELETE FROM publication_media WHERE source='yearbooks' AND publication_id=OLD.id; DELETE FROM publication_media WHERE source='yearbooks' AND publication_id=NEW.id; INSERT OR IGNORE INTO publication_media (source, publication_id, media_id) SELECT DISTINCT 'yearbooks', NEW.id, item.value FROM json_each(CASE WHEN json_valid(NEW.config_json) THEN NEW.config_json ELSE '[]' END, '$.mediaIds') AS item WHERE typeof(item.key)='integer' AND item.type='text'; END`,
+  `CREATE TRIGGER IF NOT EXISTS yearbooks_media_delete AFTER DELETE ON yearbooks BEGIN DELETE FROM publication_media WHERE source='yearbooks' AND publication_id=OLD.id; END`,
+];
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS journeys (id TEXT PRIMARY KEY, data TEXT NOT NULL, owner_id TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1)",
@@ -14,10 +27,8 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS vault_files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, r2_key TEXT NOT NULL, chunk_count INTEGER NOT NULL DEFAULT 1, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared')), created_at TEXT NOT NULL, part_sizes_json TEXT NOT NULL DEFAULT '[]')",
   "CREATE TABLE IF NOT EXISTS vault_uploads (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, total_chunks INTEGER NOT NULL, received_chunks TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'uploading', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS idx_vault_uploads_state_updated ON vault_uploads(state, updated_at)',
-  "CREATE TABLE IF NOT EXISTS vault_upload_chunks (upload_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, byte_size INTEGER NOT NULL, sha256 TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (upload_id, chunk_index))",
-  'CREATE INDEX IF NOT EXISTS idx_vault_upload_chunks_upload ON vault_upload_chunks(upload_id)',
+  "CREATE TABLE IF NOT EXISTS vault_upload_chunks (upload_id TEXT NOT NULL REFERENCES vault_uploads(id) ON DELETE CASCADE, chunk_index INTEGER NOT NULL, byte_size INTEGER NOT NULL, sha256 TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (upload_id, chunk_index))",
   "CREATE TABLE IF NOT EXISTS vault_shares (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, passcode_hash TEXT NOT NULL, passcode_salt TEXT NOT NULL, passcode_lookup TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', max_downloads INTEGER NOT NULL, downloads INTEGER NOT NULL DEFAULT 0, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT, prior_expires_at TEXT)",
-  'CREATE INDEX IF NOT EXISTS vault_shares_lookup ON vault_shares(passcode_lookup)',
   'CREATE INDEX IF NOT EXISTS vault_shares_file ON vault_shares(file_id)',
   "CREATE TABLE IF NOT EXISTS vault_tickets (id TEXT PRIMARY KEY, share_id TEXT NOT NULL, file_id TEXT NOT NULL, expires_at TEXT NOT NULL, visitor_id TEXT NOT NULL DEFAULT '')",
   'CREATE INDEX IF NOT EXISTS vault_tickets_share ON vault_tickets(share_id)',
@@ -60,7 +71,6 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS sandstorm_profiles_total ON sandstorm_profiles(total_xp DESC, total_kills DESC)',
   "CREATE TABLE IF NOT EXISTS sandstorm_parkour_scores (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT NOT NULL, map_id TEXT NOT NULL DEFAULT 'orbital', track TEXT NOT NULL DEFAULT 'hardcore' CHECK(track IN ('hardcore', 'autobhop')), time_ms INTEGER NOT NULL CHECK(time_ms > 0), checkpoints_used INTEGER NOT NULL DEFAULT 0, peak_speed REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS sandstorm_parkour_scores_board ON sandstorm_parkour_scores(map_id, track, time_ms ASC, created_at ASC)',
-  'CREATE INDEX IF NOT EXISTS sandstorm_parkour_scores_user ON sandstorm_parkour_scores(user_id, map_id, track)',
   'CREATE TABLE IF NOT EXISTS arena_match_participants (match_id TEXT NOT NULL, user_id TEXT NOT NULL, source TEXT NOT NULL, won INTEGER NOT NULL DEFAULT 0, kills INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, headshots INTEGER NOT NULL DEFAULT 0, is_mvp INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, PRIMARY KEY (match_id, user_id))',
   'CREATE INDEX IF NOT EXISTS arena_match_participants_user ON arena_match_participants(user_id, created_at DESC)',
   'CREATE TABLE IF NOT EXISTS arcade_user_bests (user_id TEXT NOT NULL, game_id TEXT NOT NULL, best_score INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (user_id, game_id))',
@@ -79,10 +89,9 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_sky_observation_logs_user ON sky_observation_logs(user_id, observed_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_sky_observation_logs_plan ON sky_observation_logs(plan_id)',
   "CREATE TABLE IF NOT EXISTS gallery_selection_albums (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL, token_salt TEXT NOT NULL DEFAULT '', token_lookup TEXT UNIQUE NOT NULL, media_ids_json TEXT NOT NULL DEFAULT '[]', max_picks INTEGER NOT NULL DEFAULT 30 CHECK(max_picks >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
-  'CREATE UNIQUE INDEX IF NOT EXISTS idx_gallery_selection_albums_token_lookup ON gallery_selection_albums(token_lookup)',
   'CREATE INDEX IF NOT EXISTS idx_gallery_selection_albums_owner ON gallery_selection_albums(owner_user_id, created_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_gallery_selection_albums_expires ON gallery_selection_albums(expires_at)',
-  "CREATE TABLE IF NOT EXISTS gallery_selection_picks (album_id TEXT NOT NULL, guest_session_id TEXT NOT NULL, media_id TEXT NOT NULL, guest_name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pick' CHECK(status IN ('pick', 'maybe')), note TEXT NOT NULL DEFAULT '', submitted_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (album_id, guest_session_id, media_id))",
+  "CREATE TABLE IF NOT EXISTS gallery_selection_picks (album_id TEXT NOT NULL REFERENCES gallery_selection_albums(id) ON DELETE CASCADE, guest_session_id TEXT NOT NULL, media_id TEXT NOT NULL, guest_name TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pick' CHECK(status IN ('pick', 'maybe')), note TEXT NOT NULL DEFAULT '', submitted_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (album_id, guest_session_id, media_id))",
   'CREATE INDEX IF NOT EXISTS idx_gallery_selection_picks_album ON gallery_selection_picks(album_id, updated_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_gallery_selection_picks_media ON gallery_selection_picks(media_id)',
   // V5.3 Multi-User Collaboration, Social Graph, Notifications, Achievements, Quotas, Inbox & WebRTC P2P
@@ -99,7 +108,6 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_user_achievements_user ON user_achievements(user_id, unlocked_at DESC)',
   'CREATE TABLE IF NOT EXISTS user_quota_overrides (user_id TEXT PRIMARY KEY, max_net_bytes INTEGER NOT NULL CHECK(max_net_bytes >= 0), max_monthly_upload_bytes INTEGER NOT NULL CHECK(max_monthly_upload_bytes >= 0), max_monthly_api INTEGER NOT NULL CHECK(max_monthly_api >= 0), updated_at TEXT NOT NULL)',
   "CREATE TABLE IF NOT EXISTS inbox_invites (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', target_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, token_hash TEXT NOT NULL, token_salt TEXT NOT NULL DEFAULT '', token_lookup TEXT UNIQUE NOT NULL, max_files INTEGER NOT NULL DEFAULT 20 CHECK(max_files >= 1), max_bytes INTEGER NOT NULL DEFAULT 104857600 CHECK(max_bytes >= 1), used_files INTEGER NOT NULL DEFAULT 0 CHECK(used_files >= 0), used_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_bytes >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL)",
-  'CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_invites_token_lookup ON inbox_invites(token_lookup)',
   'CREATE INDEX IF NOT EXISTS idx_inbox_invites_owner ON inbox_invites(owner_user_id, created_at DESC)',
   "CREATE TABLE IF NOT EXISTS inbox_submissions (id TEXT PRIMARY KEY, invite_id TEXT NOT NULL, submitter_user_id TEXT NOT NULL DEFAULT '', submitter_label TEXT NOT NULL DEFAULT '', file_name TEXT NOT NULL, mime TEXT NOT NULL, byte_size INTEGER NOT NULL CHECK(byte_size >= 0), sha256 TEXT NOT NULL DEFAULT '', r2_key TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending', 'accepted', 'rejected')), reviewed_at TEXT, reviewed_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS idx_inbox_submissions_invite ON inbox_submissions(invite_id, created_at DESC)',
@@ -108,7 +116,6 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_p2p_signal_rooms_expires ON p2p_signal_rooms(expires_at)',
   // V6.0 My Universe & Time Capsules
   "CREATE TABLE IF NOT EXISTS user_planets (user_id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, seed INTEGER NOT NULL DEFAULT 1, theme_json TEXT NOT NULL DEFAULT '{}', layout_version INTEGER NOT NULL DEFAULT 1, bio TEXT NOT NULL DEFAULT '', bgm_preset TEXT NOT NULL DEFAULT 'silent', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), anniversary_unlocked_year INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
-  'CREATE UNIQUE INDEX IF NOT EXISTS idx_user_planets_slug ON user_planets(slug)',
   'CREATE INDEX IF NOT EXISTS idx_user_planets_visibility ON user_planets(visibility, updated_at DESC)',
   "CREATE TABLE IF NOT EXISTS planet_exhibits (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, source_kind TEXT NOT NULL CHECK(source_kind IN ('journey', 'media', 'sky_log', 'arcade_honor', 'achievement')), target_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', planet_lat REAL NOT NULL DEFAULT 0, planet_lon REAL NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), created_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS idx_planet_exhibits_user ON planet_exhibits(user_id, sort_order ASC, created_at DESC)',
@@ -143,26 +150,39 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_media_revisit_links_journey ON media_revisit_links(journey_id, stop_id)',
   'CREATE INDEX IF NOT EXISTS idx_media_revisit_links_media ON media_revisit_links(media_a_id, media_b_id)',
   "CREATE TABLE IF NOT EXISTS yearbooks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, year_start TEXT NOT NULL, year_end TEXT NOT NULL, config_json TEXT NOT NULL DEFAULT '{}', soundtrack_preset TEXT NOT NULL DEFAULT 'silent', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), share_token_hash TEXT, share_token_lookup TEXT UNIQUE, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
-  'CREATE UNIQUE INDEX IF NOT EXISTS idx_yearbooks_share_token_lookup ON yearbooks(share_token_lookup)',
   'CREATE INDEX IF NOT EXISTS idx_yearbooks_user ON yearbooks(user_id, updated_at DESC)',
   "CREATE TABLE IF NOT EXISTS exhibitions (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, subtitle TEXT NOT NULL DEFAULT '', theme_preset TEXT NOT NULL DEFAULT 'darkroom' CHECK(theme_preset IN ('darkroom', 'gallery-warm', 'cosmos')), items_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'friends', 'public')), share_token_hash TEXT, share_token_lookup TEXT UNIQUE, revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
-  'CREATE UNIQUE INDEX IF NOT EXISTS idx_exhibitions_share_token_lookup ON exhibitions(share_token_lookup)',
   'CREATE INDEX IF NOT EXISTS idx_exhibitions_owner ON exhibitions(owner_user_id, updated_at DESC)',
   // V7.1 Google Drive Controlled Share Proxy
   "CREATE TABLE IF NOT EXISTS gdrive_shares (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')), drive_file_id TEXT NOT NULL, name TEXT NOT NULL, mime_type TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL DEFAULT 0 CHECK(size_bytes >= 0), passcode_hash TEXT NOT NULL, passcode_salt TEXT NOT NULL, passcode_lookup TEXT UNIQUE NOT NULL, note TEXT NOT NULL DEFAULT '', max_downloads INTEGER NOT NULL DEFAULT 20 CHECK(max_downloads >= 1), downloads INTEGER NOT NULL DEFAULT 0 CHECK(downloads >= 0), expires_at TEXT NOT NULL, revoked_at TEXT, created_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
-  'CREATE UNIQUE INDEX IF NOT EXISTS idx_gdrive_shares_passcode_lookup ON gdrive_shares(passcode_lookup)',
   'CREATE INDEX IF NOT EXISTS idx_gdrive_shares_active ON gdrive_shares(revoked_at, expires_at)',
   "CREATE TABLE IF NOT EXISTS gdrive_tickets (id TEXT PRIMARY KEY, share_id TEXT NOT NULL, drive_file_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('file', 'folder')), expires_at TEXT NOT NULL, visitor_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
   'CREATE INDEX IF NOT EXISTS idx_gdrive_tickets_share ON gdrive_tickets(share_id)',
   'CREATE INDEX IF NOT EXISTS idx_gdrive_tickets_expires ON gdrive_tickets(expires_at)',
   // V7.3 Site-wide diagnostic logging (client + server)
   "CREATE TABLE IF NOT EXISTS app_logs (id TEXT PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL CHECK(level IN ('debug', 'info', 'warn', 'error')), source TEXT NOT NULL CHECK(source IN ('client', 'server')), category TEXT NOT NULL, message TEXT NOT NULL, path TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', status INTEGER, duration_ms INTEGER, request_id TEXT NOT NULL DEFAULT '', visitor_id TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', colo TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '', device_json TEXT NOT NULL DEFAULT '{}', meta_json TEXT NOT NULL DEFAULT '{}')",
-  'CREATE INDEX IF NOT EXISTS idx_app_logs_at ON app_logs(at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_app_logs_level_at ON app_logs(level, at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_app_logs_category_at ON app_logs(category, at DESC)',
+  ...PUBLICATION_MEDIA_DDL,
 ];
 
 export const POST_MIGRATION_STATEMENTS: readonly string[] = [
+  "CREATE INDEX IF NOT EXISTS idx_ip_geo_updated ON ip_geo_cache(updated_at)",
+  "CREATE INDEX IF NOT EXISTS idx_gdrive_ticket_share_visitor ON gdrive_tickets(share_id, visitor_id, expires_at)",
+  "CREATE INDEX IF NOT EXISTS idx_journeys_visibility ON journeys(json_extract(data, '$.visibility'))",
+  "CREATE INDEX IF NOT EXISTS idx_app_logs_visitor_at ON app_logs(visitor_id, at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_app_logs_source_at ON app_logs(source, at DESC, id DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_app_logs_at_id ON app_logs(at DESC, id DESC)",
+  "DROP INDEX IF EXISTS idx_vault_upload_chunks_upload",
+  "DROP INDEX IF EXISTS vault_shares_lookup",
+  "DROP INDEX IF EXISTS sandstorm_parkour_scores_user",
+  "DROP INDEX IF EXISTS idx_gallery_selection_albums_token_lookup",
+  "DROP INDEX IF EXISTS idx_inbox_invites_token_lookup",
+  "DROP INDEX IF EXISTS idx_user_planets_slug",
+  "DROP INDEX IF EXISTS idx_yearbooks_share_token_lookup",
+  "DROP INDEX IF EXISTS idx_exhibitions_share_token_lookup",
+  "DROP INDEX IF EXISTS idx_gdrive_shares_passcode_lookup",
+  "DROP INDEX IF EXISTS idx_app_logs_at",
   'CREATE INDEX IF NOT EXISTS arena_matches_user ON arena_matches(user_id)',
   'CREATE INDEX IF NOT EXISTS clipboard_drops_user ON clipboard_drops(user_id)',
   'CREATE INDEX IF NOT EXISTS idx_journeys_owner ON journeys(owner_id)',
@@ -177,7 +197,7 @@ export const UNIQUE_HARDENING_INDEX_STATEMENTS: readonly string[] = [
 
 export const FULL_DDL_STATEMENTS: readonly string[] = [
   ...SCHEMA_STATEMENTS,
-  ...POST_MIGRATION_STATEMENTS,
+  ...POST_MIGRATION_STATEMENTS.filter((statement) => !statement.startsWith('DROP INDEX ')),
   ...UNIQUE_HARDENING_INDEX_STATEMENTS,
 ];
 
@@ -307,6 +327,21 @@ export function buildSyncJourneyMediaStatements(
 export async function applySchema(db: D1Database): Promise<void> {
   await db.batch(SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
 
+  // Fresh schemas already have both constraints. Upgrade only legacy child tables.
+  for (const table of ['gallery_selection_picks', 'vault_upload_chunks']) {
+    const fk = await db.prepare(`PRAGMA foreign_key_list(${table})`).first();
+    if (fk) continue;
+    const definition = SCHEMA_STATEMENTS.find(sql => sql.startsWith('CREATE TABLE IF NOT EXISTS ' + table + ' '))!;
+    const indexes = SCHEMA_STATEMENTS.filter(sql => sql.includes(' ON ' + table + '('));
+    await db.batch([
+      db.prepare(definition.replace('IF NOT EXISTS ' + table, table + '_v21')),
+      db.prepare(`INSERT INTO ${table}_v21 SELECT * FROM ${table}`),
+      db.prepare(`DROP TABLE ${table}`),
+      db.prepare(`ALTER TABLE ${table}_v21 RENAME TO ${table}`),
+      ...indexes.map(sql => db.prepare(sql)),
+    ]);
+  }
+
   // Safely upgrade existing local/prod D1 tables created prior to newer schema revisions
   const pragmaResults = await db.batch(
     COLUMN_MIGRATIONS.map((m) => db.prepare(`PRAGMA table_info(${m.table})`)),
@@ -368,6 +403,8 @@ export async function applySchema(db: D1Database): Promise<void> {
            )
        )`,
     ),
+    db.prepare(`INSERT OR IGNORE INTO publication_media (source, publication_id, media_id) SELECT DISTINCT 'exhibitions', doc.id, CASE WHEN item.type='object' THEN json_extract(item.value,'$.mediaId') END FROM exhibitions AS doc, json_each(CASE WHEN json_valid(doc.items_json) THEN doc.items_json ELSE '[]' END) AS item WHERE typeof(item.key)='integer' AND CASE WHEN item.type='object' THEN json_type(item.value,'$.mediaId') END='text'`),
+    db.prepare(`INSERT OR IGNORE INTO publication_media (source, publication_id, media_id) SELECT DISTINCT 'yearbooks', doc.id, item.value FROM yearbooks AS doc, json_each(CASE WHEN json_valid(doc.config_json) THEN doc.config_json ELSE '[]' END, '$.mediaIds') AS item WHERE typeof(item.key)='integer' AND item.type='text'`),
     ...POST_MIGRATION_STATEMENTS.map((sql) => db.prepare(sql)),
     ...UNIQUE_HARDENING_INDEX_STATEMENTS.map((sql) => db.prepare(sql)),
     db.prepare(

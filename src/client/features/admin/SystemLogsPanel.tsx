@@ -275,6 +275,7 @@ export default function SystemLogsPanel({ onStatus, onError }: Props) {
     onError?.('');
     try {
       const params = buildQueryParams({ before: data.nextBefore });
+      if (data.nextBeforeId) params.set('beforeId', data.nextBeforeId);
       const res = await apiJson<AdminLogsResponse>(`/api/admin/logs?${params.toString()}`, {
         cache: 'no-store',
       });
