@@ -1406,6 +1406,44 @@ const Engine = {
       }
       const P = g.player;
       const pov = g.firstPersonActor;
+      // G05 近墙枪械距离探测（优先读取 Astra A05 wallDistanceM，否则本地 3 射线平稳探测）
+      if (this.vm && typeof this.vm.setWallDistance === 'function') {
+        let wd = null;
+        if (pov && Number.isFinite(pov.wallDistanceM)) wd = pov.wallDistanceM;
+        else if (Number.isFinite(g.wallDistanceM)) wd = g.wallDistanceM;
+        else if (pov && pov.alive && g.world && g.world.raycast && this.camera && !pov.scoped && (pov.zoom || 0) === 0) {
+          const camP = this.camera.position;
+          const q = this.camera.quaternion;
+          if (!this._v8Fwd) {
+            this._v8Fwd = new THREE.Vector3();
+            this._v8Right = new THREE.Vector3();
+            this._v8Hit = {};
+          }
+          this._v8Fwd.set(0, 0, -1).applyQuaternion(q);
+          this._v8Right.set(1, 0, 0).applyQuaternion(q);
+          let best = 1.25;
+          for (const lat of [0, -0.07, 0.07]) {
+            const ox = camP.x + this._v8Right.x * lat;
+            const oy = camP.y + this._v8Right.y * lat;
+            const oz = camP.z + this._v8Right.z * lat;
+            const h = g.world.raycast(ox, oy, oz, this._v8Fwd.x, this._v8Fwd.y, this._v8Fwd.z, 1.15, this._v8Hit, true);
+            if (h && h.t < best) best = h.t;
+          }
+          wd = best < 1.15 ? best : null;
+        }
+        this.vm.setWallDistance(wd);
+      }
+      // G06 同步战斗音频生命周期上下文（死亡/拆弹/暂停/回放/结束时即时衰减或停止心跳）
+      if (typeof Sound !== 'undefined' && Sound.setCombatContext) {
+        const killcamOn = !!(typeof KillcamMVP !== 'undefined' && KillcamMVP.isPlaying && KillcamMVP.isPlaying());
+        Sound.setCombatContext({
+          alive: !!(P && P.alive),
+          defusing: !!(P && P.defusing),
+          killcam: killcamOn,
+          matchEnded: !!g.over,
+          paused: !!this.paused,
+        });
+      }
       const curDef = pov?.weapon?.def;
       const optSway = (this.vm && typeof this.vm.getOpticSway === 'function')
         ? this.vm.getOpticSway()
@@ -1431,7 +1469,9 @@ const Engine = {
         : null;
       fu.flash.value = g.flashAmt;
       fu.damage.value = g.dmgFlash;
-      fu.lowhp.value = P.alive && P.hp <= 25 ? 0.6 + 0.4 * Math.sin(now / 300) : 0;
+      fu.lowhp.value = (P.alive && P.hp <= 25 && !(typeof KillcamMVP !== 'undefined' && KillcamMVP.isPlaying && KillcamMVP.isPlaying()) && !document.body.classList.contains('v8-reduced-motion'))
+        ? (0.52 + 0.28 * Math.sin(now / 360))
+        : (P.alive && P.hp <= 25 ? 0.35 : 0);
       const isSniperScoped = !!(pov?.scoped && curDef && (curDef.opticType === 'sniper' || (curDef.scope && curDef.scopeOverlay !== 'dot')));
       const sniperBlur = isSniperScoped ? clamp((pov.inaccuracy() - (curDef.inaccScoped || 0)) / 60, 0, 1) * 0.35 : 0;
       fu.blur.value = Math.max(sniperBlur, optVig ? (optVig.blur || 0) : 0);

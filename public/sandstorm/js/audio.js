@@ -11,6 +11,23 @@ const Sound = (() => {
   let ambKind = 'dust', activeAmbKind = null, ambStarted = false;
   const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16, rain: 0.16, lab: 0.15, space: 0.14, arena: 0.15 };
   let tinnitusOsc = null, tinnitusGain = null, tinnitusTimer = null;
+  // G06 低血量心跳音频生命周期节点追踪与战斗上下文门控
+  let heartSrc = null, heartGain = null;
+  let combatCtx = { alive: true, defusing: false, killcam: false, matchEnded: false, paused: false };
+  function stopHeartbeatNow() {
+    const hs = heartSrc, hg = heartGain;
+    heartSrc = null; heartGain = null;
+    if (!hs && !hg) return;
+    try {
+      if (hs) { hs.onended = null; hs.stop(); hs.disconnect(); }
+    } catch (_) { /* noop */ }
+    try { if (hg) hg.disconnect(); } catch (_) { /* noop */ }
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopHeartbeatNow();
+    });
+  }
   let muffle = null;       // 闪光/爆炸后的低通
   let muffleEndT = 0;      // 当前闷响预期恢复时间，防止弱次级闪光提前打断强闪光闷响
   const listenerPos = { x: 0, y: 0, z: 0 };
@@ -558,14 +575,23 @@ const Sound = (() => {
     reg('hurt', 2, () => { const o = new Float32Array(len(0.35)); mix(o, tone(0.3, 85, 42, 0.05), 0, 1, env(0.002, 0.11)); mix(o, filt(white(len(0.3)), 'lp', 320), 0, 2, env(0.002, 0.09)); return norm(o, 0.8); });
     reg('armor_break', 2, () => {
       const o = new Float32Array(len(0.42));
-      mix(o, filt(white(len(0.035)), 'hp', 3100), 0, 1.7, env(0.0002, 0.008));
-      mix(o, ring(0.36, [[1480, 0.8, 0.07], [2420, 0.7, 0.06], [3960, 0.55, 0.045], [5600, 0.35, 0.03]]), 0, 0.95);
-      mix(o, tone(0.14, 195, 58, 0.025), 0, 1.1, env(0.0006, 0.045));
-      mix(o, filt(white(len(0.16)), 'bp', 1420, 1.3), 0.005, 1.45, env(0.002, 0.042));
-      for (let k = 0; k < 4; k++) mix(o, click(rand(2800, 5600), 3.0, 0.003, 0.025), 0.015 + k * 0.024, 0.55);
-      return norm(o, 0.9);
+      mix(o, filt(white(len(0.032)), 'hp', 3400), 0, 1.85, env(0.0002, 0.007));
+      mix(o, ring(0.36, [[1620, 0.85, 0.075], [2580, 0.72, 0.06], [4200, 0.58, 0.042], [5850, 0.38, 0.028]]), 0, 1.0);
+      mix(o, tone(0.14, 210, 54, 0.024), 0, 1.15, env(0.0006, 0.042));
+      mix(o, filt(white(len(0.18)), 'bp', 1480, 1.4), 0.005, 1.5, env(0.002, 0.045));
+      for (let k = 0; k < 5; k++) mix(o, click(rand(2900, 6200), 3.4, 0.0026, 0.024), 0.012 + k * 0.021, 0.6);
+      return norm(o, 0.90);
     });
-    reg('whiz', 3, () => { const n = len(0.22); const s = sweepBP(n, rand(2600, 3400), rand(900, 1300), 3); for (let i = 0; i < n; i++) { const t = i / n; s[i] *= Math.pow(Math.sin(Math.PI * Math.pow(t, 0.7)), 2); } return norm(s, 0.6); });
+    reg('whiz', 3, () => {
+      const n = len(0.20);
+      const o = new Float32Array(n);
+      const crack = filt(white(len(0.028)), 'bp', rand(2800, 4200), 2.1);
+      mix(o, crack, 0.012, 1.35, env(0.0004, 0.009));
+      const s = sweepBP(n, rand(3200, 4200), rand(820, 1220), 2.8);
+      for (let i = 0; i < n; i++) { const t = i / n; s[i] *= Math.pow(Math.sin(Math.PI * Math.pow(t, 0.65)), 2); }
+      mix(o, s, 0, 1.0);
+      return norm(o, 0.62);
+    });
     reg('ricochet', 2, () => { const n = len(0.4); const o = new Float32Array(n); let ph = 0; for (let i = 0; i < n; i++) { const t = i / SR; const f = 1300 + 1300 * Math.exp(-t / 0.12) + 60 * Math.sin(t * 90); ph += 2 * Math.PI * f / SR; o[i] = Math.sin(ph) * Math.exp(-t / 0.13) * (1 - Math.exp(-t / 0.004)); } mix(o, click(3000, 2, 0.003), 0, 0.8); return norm(o, 0.45); });
 
     // 投掷物 / 炸弹
@@ -595,7 +621,13 @@ const Sound = (() => {
     reg('round_start', 1, () => chord([660, 880], 0.14, 0.15));
     reg('round_win', 1, () => chord([523, 659, 784, 1046], 0.12, 0.5));
     reg('round_lose', 1, () => chord([440, 392, 330], 0.2, 0.5));
-    reg('heart', 1, () => { const o = new Float32Array(len(0.5)); mix(o, tone(0.15, 70, 42, 0.03), 0, 1, env(0.003, 0.05)); mix(o, tone(0.15, 62, 40, 0.03), 0.2, 0.7, env(0.003, 0.05)); return norm(o, 0.7); });
+    reg('heart', 1, () => {
+      // G06 柔和低通双搏心跳（不掩盖脚步与拆弹高频信号）
+      const o = new Float32Array(len(0.50));
+      mix(o, tone(0.14, 66, 38, 0.028), 0, 0.95, env(0.006, 0.048));
+      mix(o, tone(0.14, 58, 36, 0.028), 0.21, 0.65, env(0.006, 0.045));
+      return norm(filt(o, 'lp', 180, 0.7), 0.56);
+    });
 
     // v3.0 武器/燃烧弹/标点/模式音效
     reg('burst_toggle', 2, () => {
@@ -800,6 +832,15 @@ const Sound = (() => {
       mix(o, sweepBP(len(0.75), 320, 1950, 2.0), 0.04, 1.4, env(0.05, 0.32));
       mix(o, ring(0.6, [[220, 0.7, 0.22], [311.1, 0.55, 0.20]]), 0.05, 0.85);
       return norm(o, 0.86);
+    });
+    // G10 灯具碎裂（灯泡爆裂 + 短促灯丝电火花）
+    reg('lamp_break', 2, () => {
+      const o = new Float32Array(len(0.52));
+      mix(o, filt(white(len(0.04)), 'hp', 3800), 0, 1.8, env(0.0002, 0.012));
+      mix(o, ring(0.24, [[5200, 0.65, 0.028], [6900, 0.45, 0.022], [3200, 0.38, 0.03]]), 0, 0.95);
+      mix(o, filt(white(len(0.16)), 'bp', 2400, 2.2), 0.02, 0.7, env(0.002, 0.055));
+      for (let k = 0; k < 4; k++) mix(o, click(rand(3600, 7400), 4.2, 0.002, 0.02), 0.04 + k * 0.045, 0.45);
+      return norm(o, 0.78);
     });
     // 钢化战术玻璃迸裂飞溅
     reg('glass_shatter', 3, () => {
@@ -1094,9 +1135,39 @@ const Sound = (() => {
       return false;
     },
 
+    stopHeartbeat: stopHeartbeatNow,
+    setCombatContext(next) {
+      if (!next || typeof next !== 'object') return;
+      combatCtx.alive = next.alive !== false;
+      combatCtx.defusing = !!next.defusing;
+      combatCtx.killcam = !!next.killcam;
+      combatCtx.matchEnded = !!next.matchEnded;
+      combatCtx.paused = !!next.paused;
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      if (!combatCtx.alive || combatCtx.killcam || combatCtx.matchEnded || combatCtx.paused || S.v8Heartbeat === 'off' || S.muted || (typeof document !== 'undefined' && document.hidden)) {
+        stopHeartbeatNow();
+      }
+    },
+
     // o: {pos, vol, rate, delay, lp, ref, roll, rev, noPitch, bus, dist}
     play(name, o = {}) {
       if (!ctx || ctx.state !== 'running') return null;
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      if (name === 'heart') {
+        const hidden = typeof document !== 'undefined' && !!document.hidden;
+        if (hidden || S.muted || S.v8Heartbeat === 'off' || !combatCtx.alive || combatCtx.killcam || combatCtx.matchEnded || combatCtx.paused) {
+          stopHeartbeatNow();
+          return null;
+        }
+        stopHeartbeatNow();
+        o = Object.assign({}, o);
+        let mul = S.v8Heartbeat === 'soft' ? 0.48 : 0.85;
+        if (combatCtx.defusing) mul *= 0.35;
+        if (S.v8LowStimAudio) mul *= 0.55;
+        o.vol = (o.vol == null ? 0.45 : Number(o.vol)) * mul;
+      } else if (S.v8LowStimAudio && (name === 'whiz' || name === 'armor_break' || name === 'hurt')) {
+        o = Object.assign({}, o, { vol: (o.vol == null ? 1 : Number(o.vol)) * 0.58 });
+      }
       if (!B[name]) {
         if (name === 'wind') ensureAmb('dust');
         else if (typeof name === 'string' && name.startsWith('amb_') && AMB_GEN[name.slice(4)]) ensureAmb(name.slice(4));
@@ -1163,7 +1234,9 @@ const Sound = (() => {
       }
       src.start(nowT);
       voices++;
+      if (name === 'heart') { heartSrc = src; heartGain = g; }
       src.onended = () => {
+        if (heartSrc === src) { heartSrc = null; heartGain = null; }
         voices = Math.max(0, voices - 1);
         try { src.disconnect(); } catch (e) { /* noop */ }
         if (lpFilter) try { lpFilter.disconnect(); } catch (e) { /* noop */ }
@@ -1279,6 +1352,7 @@ const Sound = (() => {
       }
     },
     stopAll() {
+      stopHeartbeatNow();
       if (!ctx) return;
       const t = ctx.currentTime;
       muffleEndT = 0;

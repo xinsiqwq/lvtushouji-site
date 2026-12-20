@@ -110,6 +110,7 @@ const HUD = (() => {
   const v8SeenAchs = new Set();
   let v8DogtagTray = null, v8AchToast = null, v8AchTimer = 0;
   let v8DefuseWasActive = false, v8DefuseLastFuse = null, v8DefuseLastRound = -1;
+  let v8PrevArmor = null, v8ArmorBreakFlash = 0;
   const V8_SVG_EMBLEMS = {
     normal: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 4h12l2 2v12l-2 2H6l-2-2V6l2-2zm6 4-4 5h3v3l5-5h-3V8z"/></svg>',
     headshot: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4" stroke="currentColor" stroke-width="1.6"/><path fill="currentColor" d="M12 6.8c-2.6 0-4.6 1.9-4.6 4.4 0 1.4.6 2.5 1.5 3.3V16h1.6v-1.1h1v1.1h1v-1.1h1V16h1.6v-1.5c.9-.8 1.5-1.9 1.5-3.3 0-2.5-2-4.4-4.6-4.4zm-1.8 5.2a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm3.6 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2z"/></svg>',
@@ -945,12 +946,13 @@ const HUD = (() => {
         worldYaw = wrapAngle(curYaw - (Number(angleRad) || 0));
       }
       const d = document.createElement('div');
-      d.className = 'arc';
+      const isBreak = !!(angleRad && typeof angleRad === 'object' && angleRad.armorBreak);
+      d.className = isBreak ? 'arc armor-break' : 'arc';
       const rel = -wrapAngle(worldYaw - curYaw);
       d.style.transform = `rotate(${rel.toFixed(4)}rad)`;
       E.dmgdir.appendChild(d);
       dmgArcs.push({ el: d, worldYaw, t: 1.0, maxT: 1.0 });
-      while (dmgArcs.length > 8) {
+      while (dmgArcs.length > 6) {
         const old = dmgArcs.shift();
         if (old && old.el) old.el.remove();
       }
@@ -1698,14 +1700,29 @@ const HUD = (() => {
         if (rt.t <= 0) { rt.el.remove(); radioToasts.splice(i, 1); }
       }
       const curYaw = view ? (view.yaw || 0) : 0;
+      const clearArcs = !P.alive || isKillcamPlaying();
       for (let i = dmgArcs.length - 1; i >= 0; i--) {
         const arc = dmgArcs[i];
         arc.t -= dt;
-        if (arc.t <= 0) { arc.el.remove(); dmgArcs.splice(i, 1); continue; }
+        if (clearArcs || arc.t <= 0) { arc.el.remove(); dmgArcs.splice(i, 1); continue; }
         const rel = -wrapAngle(arc.worldYaw - curYaw);
         arc.el.style.transform = `rotate(${rel.toFixed(4)}rad)`;
         arc.el.style.opacity = arc.t < 0.35 ? clamp(arc.t / 0.35, 0, 1).toFixed(3) : '1';
       }
+      // G06 破甲视觉脉冲提示
+      if (P.alive) {
+        const apNow = Number(P.armor) || 0;
+        if (v8PrevArmor != null && v8PrevArmor > 0 && apNow <= 0) {
+          v8ArmorBreakFlash = 0.85;
+          if (dmgArcs.length) dmgArcs[dmgArcs.length - 1].el.classList.add('armor-break');
+        }
+        v8PrevArmor = apNow;
+      } else {
+        v8PrevArmor = null;
+        v8ArmorBreakFlash = 0;
+      }
+      if (v8ArmorBreakFlash > 0) v8ArmorBreakFlash = Math.max(0, v8ArmorBreakFlash - dt);
+      if (E.hpbox) E.hpbox.classList.toggle('armor-break-flash', v8ArmorBreakFlash > 0);
       for (let i = radarDeaths.length - 1; i >= 0; i--) {
         radarDeaths[i].t -= dt;
         if (radarDeaths[i].t <= 0) radarDeaths.splice(i, 1);
