@@ -163,3 +163,81 @@ describe('A03 authoritative combat confirmations', () => {
     expect(weapon.mag).toBe(0);
   });
 });
+
+describe('A05 authoritative world', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { runInNewContext } = await import('node:vm');
+  const World = runInNewContext(readFileSync('public/sandstorm/js/world.js', 'utf8') + '\nWorld', {
+    clamp: (x: number, lo: number, hi: number) => Math.max(lo, Math.min(x, hi)),
+  });
+  const glass = { id: 'dust_glass_b_window', min: [0.32, 0, -1], max: [0.42, 2, 1], hp: 35 };
+  it('validates map ids before allocating collision boxes', () => {
+    const w = new World();
+    w.addBreakable(glass);
+    for (const id of [glass.id, ' ', 88, 'wrong/id']) expect(w.addBreakable({ ...glass, id })).toBeNull();
+    expect(w.boxes).toHaveLength(1);
+  });
+
+  it('commits once, merges deltas, restores late joins and rejects old rounds', () => {
+    const w = new World();
+    const a = glass.id, b = 'dust_lamp_mid';
+    w.addBreakable(glass);
+    w.addBreakable({ ...glass, id: b });
+    let count = 0;
+    w.onBreakableShatter = () => count++;
+    w.damageBreakable(a, 35);
+    w.damageBreakable(a, 35);
+    expect(count).toBe(1);
+    w.resetBreakables();
+    w.mergeBrokenBreakables([a], 3);
+    w.mergeBrokenBreakables([b, 'unknown'], 3, true);
+    w.mergeBrokenBreakables([b], 3, true);
+    w.mergeBrokenBreakables([a], 3);
+    expect(w.getBrokenBreakableIds()).toEqual([a, b]);
+    expect(count).toBe(2);
+    w.mergeBrokenBreakables([], 4);
+    w.mergeBrokenBreakables([a], 3, true);
+    expect(w.getBrokenBreakableIds()).toEqual([]);
+    w.mergeBrokenBreakables([b], 4);
+    w.mergeBrokenBreakables([], 4);
+    expect(w.getBrokenBreakableIds()).toEqual([b]);
+    expect(count).toBe(2);
+  });
+
+  it.each([false, true])('deduplicates WS and brk for spectator=%s', (isSpectator) => {
+    const net = readFileSync('public/sandstorm/js/net.js', 'utf8');
+    const Client = runInNewContext(net.slice(net.indexOf('class NetClient {'), net.indexOf('class ModeMirror {')) + '\nNetClient');
+    const world = new World();
+    world.addBreakable(glass);
+    let fx = 0;
+    world.onBreakableShatter = () => fx++;
+    const client = Object.assign(Object.create(Client.prototype), { isSpectator, conn: { id: 1 }, g: { world } });
+    const ws = { t: 'breakable_break', round: 1, id: glass.id };
+    const p2p = { t: 'ev', ev: [{ ...ws, t: 'brk' }] };
+    for (const m of isSpectator ? [ws, p2p] : [p2p, ws]) client._dispatchMessage(2, m);
+    expect(fx).toBe(1);
+    client._dispatchMessage(2, { t: 'round_start', round: 2 });
+    client._dispatchMessage(2, ws);
+    client._dispatchMessage(2, p2p);
+    expect(world.getBrokenBreakableIds()).toEqual([]);
+    expect(fx).toBe(1);
+    client._dispatchMessage(2, { ...ws, round: 2 });
+    expect(fx).toBe(2);
+  });
+
+  it('keeps the three local G05 probes isolated from the authoritative ray', () => {
+    const w = new World();
+    w.addBreakable(glass);
+    w.add(1, 0, -1, 2, 2, 1, 'ship_deck');
+    w.build();
+    const shot = w.raycast(0, 1, 0, 1, 0, 0, 220);
+    expect(shot.hitMaterial).toBe('glass');
+    for (const offset of [0, -0.07, 0.07]) {
+      expect(w.raycast(0, 1, offset, 1, 0, 0, 1.15, {}, true).t).toBeCloseTo(0.32);
+    }
+    expect(shot.breakableId).toBe(glass.id);
+    expect(shot.t).toBeCloseTo(0.32);
+    w.damageBreakable(glass.id, 50);
+    expect(w.raycast(0, 1, 0, 1, 0, 0, 220).hitMaterial).toBe('metal');
+  });
+});

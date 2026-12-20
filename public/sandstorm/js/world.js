@@ -629,7 +629,9 @@ class World {
   // ---------------- Breakable: 可击碎钢化玻璃 / 通风口百叶栅栏 ----------------
   addBreakable(def) {
     if (!def) return null;
-    const id = def.id || ('brk_' + this.breakables.length);
+    const id = def.id === undefined ? 'brk_' + this.breakables.length : def.id;
+    // 与 ArenaRoomDO.BREAKABLE_ID_RE 保持一致，拒绝重复注册以免留下无主碰撞盒。
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,48}$/.test(id) || this.breakableById.has(id)) return null;
     const mn = _W5_MATH.toArr3(def.min);
     const mx = _W5_MATH.toArr3(def.max);
     const minX = Math.min(mn[0], mx[0]), maxX = Math.max(mn[0], mx[0]);
@@ -716,7 +718,8 @@ class World {
     return shattered;
   }
 
-  resetBreakables() {
+  resetBreakables(round = 0) {
+    this.breakableRound = round;
     this._padCooldowns.clear();
     for (let i = 0; i < this.breakables.length; i++) {
       const br = this.breakables[i];
@@ -736,7 +739,20 @@ class World {
     return out;
   }
 
-  syncBrokenBreakables(brokenIds, emitFx = false) {
+  // 同回合破损单调累加。WS、P2P 和晚到快照都不能修复已破损物体。
+  beginBreakableRound(round) {
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0 || round < (this.breakableRound || 0)) return false;
+    if (round > (this.breakableRound || 0)) this.resetBreakables(round);
+    return true;
+  }
+
+  mergeBrokenBreakables(ids, round, emitFx = false) {
+    if (!Array.isArray(ids) || !this.beginBreakableRound(round)) return;
+    this.syncBrokenBreakables(ids, emitFx, true);
+  }
+
+  syncBrokenBreakables(brokenIds, emitFx = false, additive = false) {
     const set = brokenIds instanceof Set ? brokenIds : new Set(Array.isArray(brokenIds) ? brokenIds : []);
     for (let i = 0; i < this.breakables.length; i++) {
       const br = this.breakables[i];
@@ -750,7 +766,7 @@ class World {
         if (emitFx && typeof this.onBreakableShatter === 'function') {
           try { this.onBreakableShatter(br, br.center, { x: 0, y: 1, z: 0 }); } catch (e) { /* ignore */ }
         }
-      } else if (!shouldBreak && br.broken) {
+      } else if (!additive && !shouldBreak && br.broken) {
         br.hp = br.maxHp;
         br.broken = false;
         br.box.disabled = false;
@@ -1986,7 +2002,7 @@ class World {
   // 射线：返回最近命中 {t,nx,ny,nz,box,breakableId,isSurf}；skipRamp 用于烘焙/贴花
   raycast(ox, oy, oz, dx, dy, dz, maxDist, out, skipRamp) {
     const r = out || this.rh;
-    r.box = null; r.breakableId = null; r.isSurf = false;
+    r.box = null; r.hitMaterial = null; r.breakableId = null; r.isSurf = false;
     const cell = this.cell, n = this.n, min = this.min;
     const st = ++this.stamp, mk = this.marks;
     let cx = this.ci(ox), cz = this.ci(oz);
@@ -2041,6 +2057,7 @@ class World {
     } else {
       r.nx = ba === 0 ? bs : 0; r.ny = ba === 1 ? bs : 0; r.nz = ba === 2 ? bs : 0;
     }
+    r.hitMaterial = bb.mat === 'glass' ? 'glass' : (MATS[bb.mat]?.fx || 'stone');
     r.breakableId = bb.breakableId || null;
     r.isSurf = !!bb.isSurf;
     return r;

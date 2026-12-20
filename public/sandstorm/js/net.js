@@ -1436,13 +1436,14 @@ class NetHost {
   emit(ev) {
     if (!this.g || !ev) return;
     ev.ht = r3(this.g.time);
+    if (ev.t === 'brk' || ev.t === 'clr') ev.round = this.g.mode?.round || 0;
     this.evq.push(ev);
     // 同步关键可破坏物 / 回合重置 / 生化状态帧经 WS 上报 DO，保证全员 P2P 或空房时 DO SQLite/welcome 权威一致
     if (!this.conn) return;
     if (ev.t === 'brk' && typeof ev.id === 'string' && ev.id) {
-      this.conn.sendTo('*', { t: 'breakable_break', id: ev.id }, true);
+      this.conn.sendTo('*', { t: 'breakable_break', id: ev.id, round: ev.round, p: ev.p, n: ev.n }, true);
     } else if (ev.t === 'clr') {
-      this.conn.sendTo('*', { t: 'round_start' }, true);
+      this.conn.sendTo('*', { t: 'round_start', round: ev.round }, true);
     } else if (ev.t === 'zombie_infect') {
       const a = this.g.actors.find((x) => x.id === ev.v);
       const pid = a ? (a.remote ? a.pid : (a.isPlayer ? this.conn.id : a.id)) : ev.v;
@@ -2068,7 +2069,7 @@ class NetClient {
   }
 
   attach(g) {
-    this.g = g; this.byId.clear(); this.drops.clear();
+    this.g = g; this._clearedRound = -1; this.byId.clear(); this.drops.clear();
     this._snapLossWin.length = 0;
     this.lossPct = 0;
     this.lastSnapSq = 0;
@@ -2253,17 +2254,12 @@ class NetClient {
         this.g.applyWorldSnapshot(m.snap);
       }
     } else if (m.t === 'breakable_break') {
-      if (typeof m.id === 'string' && m.id && this.g.world && typeof this.g.world.syncBrokenBreakables === 'function') {
-        this.g.world.syncBrokenBreakables([m.id], false);
-      }
+      this._breakEvent(m);
     } else if (m.t === 'breakable_sync') {
-      if (Array.isArray(m.broken) && this.g.world && typeof this.g.world.syncBrokenBreakables === 'function') {
-        this.g.world.syncBrokenBreakables(m.broken.filter((x) => typeof x === 'string' && x), true);
-      }
+      this.g.world?.mergeBrokenBreakables?.(m.broken, m.round);
     } else if (m.t === 'breakable_reset' || m.t === 'round_start') {
-      if (this.g.world && typeof this.g.world.resetBreakables === 'function') {
-        this.g.world.resetBreakables();
-      }
+      if (m.round == null) this.g.world?.resetBreakables?.();
+      else this.g.world?.beginBreakableRound?.(m.round);
     } else if (m.t === 'ctr') {
       if (Array.isArray(m.a) && m.a.length > 0 && typeof HUD !== 'undefined' && HUD.center) {
         HUD.center(...m.a);
@@ -2298,6 +2294,14 @@ class NetClient {
         });
       }
     }
+  }
+
+  _breakEvent(ev) {
+    const world = this.g.world;
+    const br = world?.getBreakable(ev.id);
+    if (!br || !world.beginBreakableRound(ev.round) || br.broken) return;
+    world.mergeBrokenBreakables([ev.id], ev.round);
+    world.onBreakableShatter?.(br, this._safeVec3(ev.p) || br.center, this._safeVec3(ev.n));
   }
 
   _ingestEvents(list) {
@@ -2596,6 +2600,7 @@ class NetClient {
       }
       md.tl = M.tl;
       if (M.rd != null && Number.isFinite(Number(M.rd))) md.round = Number(M.rd);
+      g.world?.beginBreakableRound?.(M.rd);
       md.cb = !this.isSpectator && !!(me && me.cb);
       md.bt = !this.isSpectator && me ? (Number(me.bt) || 0) : 0;
       if (typeof md.syncBomb === 'function') md.syncBomb(M.b);
@@ -3465,7 +3470,11 @@ class NetClient {
         break;
       }
       case 'clr':
-        g.clearRoundFx(); this.drops.clear();
+        if (ev.round != null) {
+          if (ev.round <= (this._clearedRound ?? -1) || g.world?.beginBreakableRound?.(ev.round) === false) break;
+          this._clearedRound = ev.round;
+        }
+        g.clearRoundFx(ev.round); this.drops.clear();
         for (const a of g.actors) { a.roundKills = 0; if (a.dmgTo) a.dmgTo.clear(); if (a.dmgFrom) a.dmgFrom.clear(); }
         break;
       case 'c4x': {
@@ -3474,16 +3483,7 @@ class NetClient {
         break;
       }
       case 'brk': {
-        if (ev.id && g.world && typeof g.world.syncBrokenBreakables === 'function') {
-          g.world.syncBrokenBreakables([ev.id], false);
-        }
-        const pt = Array.isArray(ev.p) ? vn(ev.p, new THREE.Vector3()) : null;
-        const nn = Array.isArray(ev.n) ? vn(ev.n, new THREE.Vector3()) : new THREE.Vector3(0, 1, 0);
-        if (pt && typeof Effects !== 'undefined' && Effects.shatter) Effects.shatter(pt, ev.k || 'glass', nn);
-        if (pt) {
-          const sName = ev.k === 'vent' ? 'imp_metal' : (Sound && Sound.has && Sound.has('glass_break') ? 'glass_break' : 'imp_ice');
-          g.playAt(sName, pt, { vol: 1.0, ref: 5, maxDist: 40, net: false });
-        }
+        this._breakEvent(ev);
         break;
       }
       case 'zombie_infect': {
@@ -5872,9 +5872,7 @@ const Lobby = {
   _applyWelcomeWorldState(g, ctx) {
     if (!g) return;
     if (Array.isArray(this.pendingBrokenDestructibles) && this.pendingBrokenDestructibles.length) {
-      if (g.world && typeof g.world.syncBrokenBreakables === 'function') {
-        g.world.syncBrokenBreakables(this.pendingBrokenDestructibles, false);
-      }
+      g.world?.mergeBrokenBreakables?.(this.pendingBrokenDestructibles);
       this.pendingBrokenDestructibles = [];
     }
     const zs = this.pendingZombieState;
@@ -6212,9 +6210,9 @@ const Lobby = {
         if (snap) {
           this.conn.sendTo('*', { t: 'worldInit', snap }, true);
           if (Array.isArray(snap.broken) && snap.broken.length) {
-            this.conn.sendTo('*', { t: 'breakable_sync', broken: snap.broken }, true);
+            this.conn.sendTo('*', { t: 'breakable_sync', broken: snap.broken, round: snap.round }, true);
           } else {
-            this.conn.sendTo('*', { t: 'breakable_reset' }, true);
+            this.conn.sendTo('*', { t: 'breakable_reset', round: snap.round }, true);
           }
         }
       }

@@ -100,7 +100,7 @@ class Game {
         if (this.net && this.net.host) {
           this.emit({ t: 'brk', id: br.id, k: br.kind, p: _nv(pt), n: _nv(nn) });
         }
-        if (typeof Contracts !== 'undefined' && Contracts.onBreakableShatter) Contracts.onBreakableShatter({ kind: br.kind, mapId: this.map && this.map.id });
+        if (!this.client && typeof Contracts !== 'undefined' && Contracts.onBreakableShatter) Contracts.onBreakableShatter({ kind: br.kind, mapId: this.map && this.map.id });
       };
       this.world.onCrumbleBreak = (tile) => {
         if (!tile || !tile.center) return;
@@ -445,6 +445,7 @@ class Game {
   }
   applyWorldSnapshot(snap) {
     if (!snap || typeof snap !== 'object') return;
+    if (snap.round != null && (snap.round < (this.mode?.round || 0) || this.world?.beginBreakableRound?.(snap.round) === false)) return;
     if (snap.matchId && Number.isSafeInteger(snap.combatSeq)) {
       if (this.matchId && snap.matchId !== this.matchId) return;
       this.matchId = snap.matchId;
@@ -491,8 +492,8 @@ class Game {
       if (snap.round != null && Number.isFinite(Number(snap.round))) this.mode.round = Number(snap.round);
       if (snap.site && this.mode.bomb) this.mode.bomb.site = snap.site;
     }
-    if (Array.isArray(snap.broken) && this.world && typeof this.world.syncBrokenBreakables === 'function') {
-      this.world.syncBrokenBreakables(snap.broken, false);
+    if (Array.isArray(snap.broken)) {
+      this.world?.mergeBrokenBreakables?.(snap.broken, snap.round);
     }
   }
 
@@ -2664,9 +2665,10 @@ class Game {
   idleCmd() { const c = this.player.cmd; Object.assign(c, newCmd(), { duck: this.crouchToggle && c.duck }); }
 
   // ---------------- 回合清场 / C4（房主与加入者共用） ----------------
-  clearRoundFx() {
+  clearRoundFx(remoteRound) {
     Effects.clearRound();
-    if (this.world && typeof this.world.resetBreakables === 'function') this.world.resetBreakables();
+    if (remoteRound != null) this.world?.beginBreakableRound?.(remoteRound);
+    else this.world?.resetBreakables?.();
     if (this.world && typeof this.world.resetDynamic === 'function') this.world.resetDynamic();
     if (this._clientSupply) {
       if (this._clientSupply.mesh) { this.scene.remove(this._clientSupply.mesh); disposeObj(this._clientSupply.mesh); }
