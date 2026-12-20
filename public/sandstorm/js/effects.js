@@ -276,6 +276,20 @@ const Effects = (() => {
   };
   const _shellCol = new THREE.Color();
   const _shellUp = new THREE.Vector3(), _shellRight = new THREE.Vector3(), _shellFwd = new THREE.Vector3();
+  // G03 丢弃空弹匣池（预分配小池，零碰撞，回合切换清空，绝不累积）
+  const MAG_POOL_MAX = 16;
+  const magPool = [];
+  let magMeshMap = null;
+  let magGroup = null;
+  const MAG_SPECS = {
+    rifle: [0.032, 0.145, 0.068],
+    pistol: [0.024, 0.095, 0.040],
+    sniper: [0.038, 0.132, 0.096],
+    drum: [0.056, 0.138, 0.138],
+    box: [0.092, 0.132, 0.118],
+  };
+  const _magHit = {};
+  const _magCol = new THREE.Color();
   const WHITE_RGB = [1, 1, 1];
   const BLOOD_POOL_RGB = [0.76, 0.76, 0.76];
   const SCORCH_FIRE_RGB = [0.78, 0.70, 0.64];
@@ -368,6 +382,33 @@ const Effects = (() => {
         });
       }
       shellCount = 0; prevShellCount = 0;
+      // G03 丢弃空弹匣池（零碰撞，低画质自动减半）
+      if (magGroup) scene.remove(magGroup);
+      magGroup = new THREE.Group();
+      scene.add(magGroup);
+      magPool.length = 0;
+      magMeshMap = {
+        rifle: new THREE.BoxGeometry(MAG_SPECS.rifle[0], MAG_SPECS.rifle[1], MAG_SPECS.rifle[2]),
+        pistol: new THREE.BoxGeometry(MAG_SPECS.pistol[0], MAG_SPECS.pistol[1], MAG_SPECS.pistol[2]),
+        sniper: new THREE.BoxGeometry(MAG_SPECS.sniper[0], MAG_SPECS.sniper[1], MAG_SPECS.sniper[2]),
+        drum: new THREE.CylinderGeometry(MAG_SPECS.drum[1] * 0.5, MAG_SPECS.drum[1] * 0.5, MAG_SPECS.drum[0], 12),
+        box: new THREE.BoxGeometry(MAG_SPECS.box[0], MAG_SPECS.box[1], MAG_SPECS.box[2]),
+      };
+      magMeshMap.drum.rotateZ(Math.PI / 2);
+      for (let i = 0; i < MAG_POOL_MAX; i++) {
+        const mm = new THREE.Mesh(
+          magMeshMap.rifle,
+          new THREE.MeshStandardMaterial({ color: 0x2a2e36, roughness: 0.58, metalness: 0.55, transparent: true, opacity: 1 }),
+        );
+        mm.visible = false; mm.castShadow = false; mm.receiveShadow = true;
+        magGroup.add(mm);
+        magPool.push({
+          mesh: mm, active: false, rest: false, style: 'rifle',
+          p: new THREE.Vector3(), v: new THREE.Vector3(),
+          r: new THREE.Euler(), w: new THREE.Vector3(),
+          life: 0, bounces: 0,
+        });
+      }
       // 第三人称枪口焰
       for (let i = 0; i < 10; i++) {
         const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: S.flash, color: new THREE.Color(8.5, 6.0, 2.8), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
@@ -707,6 +748,39 @@ const Effects = (() => {
     },
 
     shellSurfaceGroup,
+
+    dropMag(pos, quat, vel, style = 'rifle') {
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      if (S.v8FeelFx === false || !magGroup || !magPool.length) return null;
+      const cap = S.quality === 'low' ? 8 : MAG_POOL_MAX;
+      let slot = null, oldest = null, maxLife = -1;
+      for (let i = 0; i < cap; i++) {
+        const it = magPool[i];
+        if (!it.active) { slot = it; break; }
+        if (it.life > maxLife) { maxLife = it.life; oldest = it; }
+      }
+      if (!slot) slot = oldest || magPool[0];
+      const st = MAG_SPECS[style] ? style : 'rifle';
+      slot.active = true; slot.rest = false; slot.style = st;
+      slot.life = 0; slot.bounces = 0;
+      if (magMeshMap && magMeshMap[st]) slot.mesh.geometry = magMeshMap[st];
+      slot.p.copy(pos);
+      if (vel) slot.v.copy(vel); else slot.v.set(rand(-0.35, 0.35), 0.35, rand(-0.35, 0.35));
+      if (quat) slot.r.setFromQuaternion(quat); else slot.r.set(rand(0, 1), rand(0, 3), rand(-0.5, 0.5));
+      slot.w.set(rand(-6, 6), rand(-4, 4), rand(-7, 7));
+      slot.mesh.material.color.copy(_magCol.setHex(st === 'box' ? 0x4b5340 : st === 'drum' ? 0x1e222a : 0x2a2e36));
+      slot.mesh.material.opacity = 1;
+      slot.mesh.position.copy(slot.p);
+      slot.mesh.rotation.copy(slot.r);
+      slot.mesh.visible = true;
+      return slot;
+    },
+
+    activeDroppedMagCount() {
+      let c = 0;
+      for (let i = 0; i < magPool.length; i++) if (magPool[i].active) c++;
+      return c;
+    },
 
     shell(pos, vel, big, opts) {
       const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
@@ -1274,6 +1348,50 @@ const Effects = (() => {
         if (shellMesh.instanceColor) shellMesh.instanceColor.needsUpdate = true;
       }
       prevShellCount = shellCount;
+      // G03 丢弃空弹匣池物理与淡出（零碰撞，绝不影响子弹/玩家）
+      for (let i = 0; i < magPool.length; i++) {
+        const dm = magPool[i];
+        if (!dm.active) continue;
+        dm.life += dt;
+        if (dm.life >= 8.2) {
+          dm.active = false;
+          dm.mesh.visible = false;
+          continue;
+        }
+        if (dm.life > 6.6) {
+          dm.mesh.material.opacity = clamp((8.2 - dm.life) / 1.6, 0, 1);
+        }
+        if (!dm.rest) {
+          dm.v.y -= 9.8 * dt;
+          dm.p.addScaledVector(dm.v, dt);
+          dm.r.x += dm.w.x * dt; dm.r.y += dm.w.y * dt; dm.r.z += dm.w.z * dt;
+          if (curWorld) {
+            const halfH = dm.style === 'pistol' ? 0.018 : dm.style === 'drum' ? 0.068 : 0.032;
+            const top = curWorld.surfaceTop(dm.p.x, dm.p.z, dm.p.y + 0.35);
+            if (dm.p.y < top + halfH) {
+              dm.p.y = top + halfH;
+              if (Math.abs(dm.v.y) < 0.7 || dm.bounces >= 2) {
+                dm.rest = true;
+                dm.r.x = Math.PI * 0.5;
+                dm.r.z = 0;
+              } else {
+                dm.v.y = -dm.v.y * 0.28;
+                dm.v.x *= 0.45; dm.v.z *= 0.45;
+                dm.w.multiplyScalar(0.35);
+                dm.bounces++;
+                if (dm.bounces === 1 && cam && cam.position && dm.p.distanceToSquared(cam.position) < 81) {
+                  const hit = curWorld.raycast ? curWorld.raycast(dm.p.x, dm.p.y + 0.15, dm.p.z, 0, -1, 0, 0.45, _magHit, true) : null;
+                  const surf = shellSurfaceGroup(hit && hit.box ? hit.box.mat : '');
+                  const snd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('shell_clink_' + surf)) ? ('shell_clink_' + surf) : 'shell_clink';
+                  Sound.play(snd, { pos: dm.p, vol: 0.24, rate: surf === 'metal' ? 0.42 : 0.34, ref: 2.0, rev: 0.08 });
+                }
+              }
+            }
+          }
+          dm.mesh.position.copy(dm.p);
+          dm.mesh.rotation.copy(dm.r);
+        }
+      }
       // 枪口焰（平滑衰减避免硬闪消失）
       for (let i = 0; i < flashes.length; i++) {
         const f = flashes[i];
@@ -1434,6 +1552,15 @@ const Effects = (() => {
       if (PA) PA.clear();
       shellCount = 0; prevShellCount = 0;
       if (shellMesh) shellMesh.count = 0;
+      for (let i = 0; i < magPool.length; i++) {
+        magPool[i].active = false;
+        magPool[i].rest = false;
+        magPool[i].life = 0;
+        if (magPool[i].mesh) {
+          magPool[i].mesh.visible = false;
+          magPool[i].mesh.material.opacity = 1;
+        }
+      }
       fires.length = 0;
       if (fireLight) fireLight.intensity = 0;
       for (let i = 0; i < lights.length; i++) { lights[i].t = lights[i].dur; lights[i].l.intensity = 0; }

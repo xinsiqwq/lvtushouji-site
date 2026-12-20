@@ -125,6 +125,64 @@ class ViewModel {
     }
   }
 
+  static classifyReload(wid) {
+    if (wid === 'elite') return 'dual';
+    if (wid === 'revolver') return 'revolver';
+    if (wid === 'deagle' || wid === 'usp' || wid === 'glock' || wid === 'p250') return 'pistol';
+    if (wid === 'awp' || wid === 'ssg08') return 'bolt_sniper';
+    if (wid === 'scar20' || wid === 'barrett') return 'semi_sniper';
+    if (wid === 'nova' || wid === 'xm1014') return 'shell_shotgun';
+    if (wid === 'aa12') return 'drum_shotgun';
+    if (wid === 'p90') return 'smg_top';
+    if (wid === 'mp9' || wid === 'vector') return 'smg';
+    if (wid === 'm249' || wid === 'negev') return 'lmg';
+    return 'rifle';
+  }
+
+  _magDropStyle(cls) {
+    if (cls === 'pistol' || cls === 'dual') return 'pistol';
+    if (cls === 'drum_shotgun') return 'drum';
+    if (cls === 'lmg') return 'box';
+    if (cls === 'bolt_sniper' || cls === 'semi_sniper') return 'sniper';
+    return 'rifle';
+  }
+
+  _spawnDroppedMag(m, cls, lh, dualSideOffset = 0) {
+    if (typeof Effects === 'undefined' || !Effects.dropMag) return;
+    const srcPos = new THREE.Vector3();
+    if (m.dualWield && dualSideOffset !== 0) {
+      const gun = dualSideOffset < 0 ? m.leftGun : m.rightGun;
+      const mg = dualSideOffset < 0 ? m.magL : m.magR;
+      if (mg) mg.getWorldPosition(srcPos);
+      else if (gun) gun.getWorldPosition(srcPos);
+    } else if (m.mag && !m.isGLB) {
+      m.mag.getWorldPosition(srcPos);
+    } else if (m.magWell) {
+      srcPos.copy(m.magWell).applyMatrix4(m.group.matrix).applyMatrix4(this.camera.matrixWorld);
+    } else {
+      srcPos.set(0, -0.08, -0.25).applyMatrix4(m.group.matrix).applyMatrix4(this.camera.matrixWorld);
+    }
+    const q = new THREE.Quaternion();
+    this.camera.getWorldQuaternion(q);
+    const sx = lh ? -1 : 1;
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    const sideDir = dualSideOffset !== 0 ? dualSideOffset : (-0.32 * sx);
+    const vel = new THREE.Vector3()
+      .addScaledVector(right, sideDir + (Math.random() - 0.5) * 0.22)
+      .addScaledVector(up, 0.35 + Math.random() * 0.20)
+      .addScaledVector(fwd, -0.18 + (Math.random() - 0.5) * 0.16);
+    Effects.dropMag(srcPos, q, vel, this._magDropStyle(cls));
+  }
+
+  _cancelReload() {
+    if (this.reload) {
+      this.reload = null;
+      if (this.cur) this.resetParts(this.cur);
+    }
+  }
+
   static getLastEjectMeta() {
     const inst = ViewModel._activeInstance;
     return inst ? inst.lastEjectMeta : null;
@@ -419,7 +477,9 @@ class ViewModel {
       const kills = typeof StatTrak !== 'undefined' && StatTrak.get ? StatTrak.get(id) : 0;
       const m = Models.weapon(id, skinId, { viewmodel: true, wear: wq, charm: charmId, kills });
       m.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.frustumCulled = false; } });
-      if (m.mag) m.magBase = m.mag.position.clone();
+      if (m.mag) { m.magBase = m.mag.position.clone(); m.magRotBase = m.mag.rotation.clone(); }
+      if (m.magR) { m.magRBase = m.magR.position.clone(); m.magRRotBase = m.magR.rotation.clone(); }
+      if (m.magL) { m.magLBase = m.magL.position.clone(); m.magLRotBase = m.magL.rotation.clone(); }
       if (m.slide) m.slideBase = m.slide.position.clone();
       if (m.slideR) m.slideRBase = m.slideR.position.clone();
       if (m.slideL) m.slideLBase = m.slideL.position.clone();
@@ -454,7 +514,22 @@ class ViewModel {
   }
   resetParts(m) {
     if (!m) return;
-    if (m.mag && m.magBase) { m.mag.position.copy(m.magBase); m.mag.visible = true; }
+    if (m.mag && m.magBase) {
+      m.mag.position.copy(m.magBase);
+      if (m.magRotBase) m.mag.rotation.copy(m.magRotBase);
+      m.mag.visible = true;
+    }
+    if (m.magR && m.magRBase) {
+      m.magR.position.copy(m.magRBase);
+      if (m.magRRotBase) m.magR.rotation.copy(m.magRRotBase);
+      m.magR.visible = true;
+    }
+    if (m.magL && m.magLBase) {
+      m.magL.position.copy(m.magLBase);
+      if (m.magLRotBase) m.magL.rotation.copy(m.magLRotBase);
+      m.magL.visible = true;
+    }
+    if (m.cylinder) { m.cylinder.position.x = 0; }
     if (m.slide && m.slideBase) m.slide.position.copy(m.slideBase);
     if (m.slideR && m.slideRBase) m.slideR.position.copy(m.slideRBase);
     if (m.slideL && m.slideLBase) m.slideL.position.copy(m.slideLBase);
@@ -653,7 +728,8 @@ class ViewModel {
         if (this.cur && this.cur.bolt && (def.type !== 'sniper' || def.autoSniper || def.heavySniper)) this.boltKick = 1;
         if (def.type === 'sniper' && !def.autoSniper && !def.heavySniper) { this.bolt = -0.32; this.boltSnd = false; }
         if (def.type === 'shotgun' && this.cur && this.cur.pump) { this.pump = -0.18; this.pumpSnd = false; }
-        this.reload = null; this.inspect = -1;
+        if (this.reload) this._cancelReload();
+        this.inspect = -1;
         break;
       }
       case 'charge':
@@ -1016,30 +1092,41 @@ class ViewModel {
       pos.z += (1 - u) * 0.085;
     }
 
-    // 换弹
+    // 换弹（G03：战术保留收匣 vs 空仓抛匣上膛 + 安全取消零重复音效/零重复掉落 + 无独立部件/GLB 兜底）
     this.shellTilt = Math.max(0, this.shellTilt - dt * 3.8);
     const inShellReload = !!(this.reload && this.reload.shell);
     this.shellReloadBlend = damp(this.shellReloadBlend, inShellReload ? 1 : 0, 14, dt);
+    const feelOn = S.v8FeelFx !== false;
+    let magRotZ = 0, magRotX = 0, magX = 0;
     if (this.reload) {
       const r = this.reload; r.t += dt / Math.max(0.05, r.dur); const T = r.t;
+      const cls = ViewModel.classifyReload(r.id || id);
+      const isEmpty = !!r.empty;
+      const hasMagPart = !!(m.mag && m.magBase && !m.isGLB);
       const snd = (key, at, name, vol = 0.55) => { if (!r.s[key] && T >= at) { r.s[key] = 1; Sound.play(name, { vol }); } };
       if (r.shell) {
-        if (T >= 1 && !actor.reloading) this.reload = null;
+        if (T >= 1 && !actor.reloading) this._cancelReload();
         else if (T > 1) r.t = 1;
       } else if (m.dualWield) {
-        // 双持贝瑞塔低头换弹翻腕演出
+        // 双持贝瑞塔低头换弹翻腕演出（空仓抛双匣，战术收匣）
         const dip = smoothstep(0, 0.18, T) * (1 - smoothstep(0.78, 0.96, T));
         pos.y -= dip * 0.26;
         rot.x -= dip * 0.85;
-        snd('o', 0.18, 'magout'); snd('i', 0.58, 'magin'); snd('b', 0.82, 'slideback');
-        if (T >= 1) this.reload = null;
-      } else {
+        if (feelOn && isEmpty && T >= 0.20 && !r.s.droppedMag) {
+          r.s.droppedMag = 1;
+          this._spawnDroppedMag(m, 'dual', lh, -0.45);
+          this._spawnDroppedMag(m, 'dual', lh, 0.45);
+        }
+        snd('o', 0.18, 'magout'); snd('i', 0.58, 'magin');
+        if (isEmpty || !feelOn) snd('b', 0.82, 'slideback');
+        if (T >= 1) this._cancelReload();
+      } else if (!feelOn) {
+        // V8 手感开关关闭 -> 原版基线换弹路径
         const tilt = smoothstep(0, 0.14, T) * (1 - smoothstep(0.82, 0.97, T));
         const pistol = type === 'pistol';
         rot.z += tilt * (pistol ? 0.3 : 0.5); rot.x += tilt * 0.14; pos.x -= tilt * 0.025; pos.y -= tilt * 0.012; rot.y -= tilt * 0.12;
         if (T < 0.45) { magOff = T < 0.2 ? 0 : -Math.pow((T - 0.2) / 0.25, 2) * 0.4; magVis = T < 0.42; }
         else if (T < 0.64) { const k = easeOut(seg(T, 0.45, 0.64)); magOff = -(1 - k) * 0.22; magZ = (1 - k) * 0.04; }
-        // 左轮换弹时弹巢向左摆出并快速旋转上弹
         if (id === 'revolver' && m.cylinder) {
           const swing = smoothstep(0.10, 0.22, T) * (1 - smoothstep(0.76, 0.88, T));
           m.cylinder.position.x = -swing * 0.036;
@@ -1059,10 +1146,111 @@ class ViewModel {
         snd('o', 0.18, 'magout'); snd('i', 0.6, 'magin');
         if (r.empty) snd('b', 0.8, pistol ? 'slideback' : (type === 'sniper' ? 'awpbolt' : 'bolt'));
         if (r.empty && T > 0.8) this.slideBack = 0;
-        if (T >= 1) {
-          this.reload = null;
-          if (id === 'revolver' && m.cylinder) m.cylinder.position.x = 0;
+        if (T >= 1) this._cancelReload();
+      } else {
+        const sx = lh ? -1 : 1;
+        const pistol = cls === 'pistol' || cls === 'revolver';
+        const heavy = cls === 'lmg' || cls === 'semi_sniper' || cls === 'drum_shotgun';
+        const topMag = cls === 'smg_top';
+        const tilt = smoothstep(0, 0.14, T) * (1 - smoothstep(isEmpty ? 0.86 : 0.78, 0.97, T));
+        const tiltAmt = pistol ? 0.30 : heavy ? 0.56 : topMag ? 0.38 : 0.48;
+        rot.z += tilt * tiltAmt;
+        rot.x += tilt * (heavy ? 0.18 : 0.13);
+        pos.x -= tilt * (heavy ? 0.032 : 0.024);
+        pos.y -= tilt * (heavy ? 0.018 : 0.012);
+        rot.y -= tilt * 0.11;
+
+        if (cls === 'revolver' && m.cylinder) {
+          const swing = smoothstep(0.10, 0.22, T) * (1 - smoothstep(0.76, 0.88, T));
+          m.cylinder.position.x = -swing * 0.036 * sx;
+          this.revCylTarget += swing * dt * 10;
+          if (isEmpty && T >= 0.22 && !r.s.dumpedBrass) {
+            r.s.dumpedBrass = 1;
+            if (typeof Effects !== 'undefined' && Effects.shell) {
+              const p0 = new THREE.Vector3();
+              m.cylinder.getWorldPosition(p0);
+              for (let k = 0; k < 4; k++) {
+                Effects.shell(p0, new THREE.Vector3((Math.random() - 0.5) * 0.9, -0.4 + Math.random() * 0.3, (Math.random() - 0.5) * 0.9), false, { fromBolt: true, kind: 'pistol', wid: 'revolver' });
+              }
+            }
+          }
+        } else if (!isEmpty) {
+          // 战术换弹：左手卸下未打空弹匣收入胸挂/腰包（不落地、不拉枪机）
+          if (T < 0.38) {
+            const k = smoothstep(0.16, 0.38, T);
+            magOff = -k * (topMag ? -0.14 : 0.24);
+            magX = -k * 0.08 * sx;
+            magRotZ = k * 0.28 * sx;
+            magVis = hasMagPart && T < 0.36;
+          } else if (T < 0.62) {
+            const k = easeOut(seg(T, 0.42, 0.62));
+            magOff = -(1 - k) * (topMag ? -0.13 : 0.22);
+            magZ = (1 - k) * 0.04;
+            magRotZ = (1 - k) * 0.14 * sx;
+            magVis = hasMagPart;
+          }
+        } else {
+          // 空仓换弹：抛弃空弹匣到地面（严格通过 r.s.droppedMag 锁存只掉落 1 个）+ 插入新弹匣 + 拉栓/复进
+          if (T >= 0.19 && !r.s.droppedMag) {
+            r.s.droppedMag = 1;
+            this._spawnDroppedMag(m, cls, lh, 0);
+          }
+          if (T < 0.42) {
+            const k = smoothstep(0.17, 0.34, T);
+            magOff = topMag ? k * 0.12 : -k * 0.38;
+            magRotX = k * 0.22;
+            magVis = hasMagPart && T < 0.22;
+          } else if (T < 0.60) {
+            const k = easeOut(seg(T, 0.42, 0.60));
+            magOff = topMag ? (1 - k) * 0.12 : -(1 - k) * 0.24;
+            magZ = (1 - k) * 0.045;
+            magVis = hasMagPart;
+          }
         }
+
+        // 左手 IK 路径（无独立弹匣模型 / GLB 自动安全兜底不穿掌）
+        const mw = m.magWell || m.guard;
+        const mwX = hasMagPart ? mw.x : (m.guard.x * 0.6);
+        const mwY = hasMagPart ? mw.y : (m.guard.y - 0.05);
+        const mwZ = hasMagPart ? mw.z : (m.guard.z + 0.08);
+        if (T < 0.16) {
+          L.lerpVectors(m.guard, _vmT.set(mwX, mwY - 0.06, mwZ), seg(T, 0.05, 0.16));
+        } else if (T < 0.42) {
+          const stowX = isEmpty ? 0 : -0.10 * sx;
+          L.set(mwX + stowX * smoothstep(0.18, 0.40, T), mwY - 0.06 + (topMag ? 0.06 : clamp(magOff, -0.22, 0.14)), mwZ);
+        } else if (T < 0.60) {
+          L.set(mwX, mwY - 0.06 + (topMag ? 0.05 : clamp(magOff, -0.22, 0.14)), mwZ + magZ);
+        } else if (T < 0.70) {
+          L.set(mwX, mwY - 0.055, mwZ);
+          rot.x += Math.sin(seg(T, 0.60, 0.70) * Math.PI) * (heavy ? 0.042 : 0.028);
+        } else if (isEmpty && !pistol && m.bolt && !m.isGLB) {
+          const k = seg(T, 0.72, 0.88);
+          L.lerpVectors(_vmT.set(mwX, mwY - 0.055, mwZ), _vmT2.copy(m.boltBase || m.bolt.position).add(_vmT3.set(0.028, 0.0, 0.02)), smoothstep(0, 0.35, k));
+          if (k > 0.35 && k < 0.85) {
+            const pull = Math.sin(seg(k, 0.35, 0.85) * Math.PI);
+            L.z += pull * 0.055;
+            if (m.boltBase) {
+              m.bolt.position.z = m.boltBase.z + pull * 0.052;
+              if (cls === 'bolt_sniper') m.bolt.rotation.z = (m.boltRot ? m.boltRot.z : 0) + pull * 0.82;
+            }
+          } else if (T >= 0.88 && m.boltBase) {
+            m.bolt.position.copy(m.boltBase);
+            if (m.boltRot) m.bolt.rotation.copy(m.boltRot);
+          }
+          if (T > 0.88) L.lerpVectors(_vmT.copy(m.boltBase || m.bolt.position).add(_vmT2.set(0.028, 0, 0.02)), m.guard, seg(T, 0.88, 0.97));
+        } else if (isEmpty && pistol && m.slide && m.slideBase && !m.isGLB) {
+          const k = seg(T, 0.72, 0.86);
+          const pull = k < 0.55 ? k / 0.55 : (1 - (k - 0.55) / 0.45);
+          m.slide.position.z = m.slideBase.z + Math.max(0, pull) * 0.036;
+          L.lerpVectors(_vmT.set(mwX, mwY - 0.055, mwZ), m.guard, seg(T, 0.72, 0.92));
+        } else {
+          L.lerpVectors(_vmT.set(mwX, mwY - 0.055, mwZ), m.guard, seg(T, 0.70, 0.90));
+        }
+        snd('o', 0.17, 'magout');
+        snd('i', 0.58, 'magin');
+        if (isEmpty) snd('b', 0.78, pistol ? 'slideback' : (cls === 'bolt_sniper' ? 'awpbolt' : 'bolt'));
+        if (isEmpty && T > 0.82) this.slideBack = 0;
+        if (T >= 1) this._cancelReload();
       }
     } else if (id === 'revolver' && m.cylinder) {
       m.cylinder.position.x = damp(m.cylinder.position.x, 0, 18, dt);
@@ -1079,7 +1267,16 @@ class ViewModel {
       const mw = m.magWell || m.guard;
       L.lerpVectors(m.guard, _vmT.copy(mw).add(_vmT2.set(0.02, -0.045 + pulse * 0.042, 0.02 - pulse * 0.018)), clamp(srb + pulse * 0.25, 0, 1));
     }
-    if (m.mag && m.magBase && !m.dualWield) { m.mag.position.copy(m.magBase); m.mag.position.y += magOff; m.mag.position.z += magZ; m.mag.visible = magVis; }
+    if (m.mag && m.magBase && !m.dualWield) {
+      m.mag.position.copy(m.magBase);
+      m.mag.position.x += magX;
+      m.mag.position.y += magOff;
+      m.mag.position.z += magZ;
+      if (m.magRotBase) {
+        m.mag.rotation.set(m.magRotBase.x + magRotX, m.magRotBase.y, m.magRotBase.z + magRotZ);
+      }
+      m.mag.visible = magVis;
+    }
 
     // 双持贝瑞塔独立左右枪体弹簧后坐与套筒动画
     if (m.dualWield && m.rightGun && m.leftGun) {
