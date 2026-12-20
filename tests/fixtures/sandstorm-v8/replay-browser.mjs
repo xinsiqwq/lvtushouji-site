@@ -7,7 +7,8 @@ const browser = await chromium.launch({
 });
 try {
   const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
-  page.on('pageerror', (e) => console.error('PAGEERROR', e.message));
+  const pageErrors = [];
+  page.on('pageerror', (e) => pageErrors.push(e.message));
   page.on('console', (m) => {
     if (m.text().includes('NetClient')) console.log(m.text());
   });
@@ -89,19 +90,23 @@ try {
     server.sendSyncTo(2, true);
     packets.push(flush());
     h.push(status(g, a));
-    const victim = g.actors.find((v) => v.team === 'T');
+    // Killing a random T before planting can leave a dropped C4 that tick() tracks instead.
+    const victim = md.bomb.carrier;
+    victim.pos.copy(g.map.sites.A.center);
+    md.plantBomb(victim, 'A');
+    victim.inv.c4 = false;
     a.weapon.mag = 0;
     g.kill(victim, a, a.weapon.def, true, new THREE.Vector3(1, 0, 0), true, 'head', false, {
       lastRound: true,
     });
-    md.bomb.planted = true;
+    a.pos.copy(md.bomb.pos);
     md.bomb.timer = 0.2;
-    md.bomb.pos.copy(a.pos);
     md.bomb.defuser = a;
     md.bomb.defuseT = 5 - TICK;
     a.cmd.use = true;
     a.onGround = true;
     a.inv.defuser = true;
+    if (!g.canDefuseAt(a) || md.bomb.dropped) throw Error('invalid planted C4 state');
     md.tick(TICK);
     if (!md.bomb.defused) throw Error('defuse');
     packets.push(flush());
@@ -138,6 +143,7 @@ try {
     return { h, clients, counts: packets.map((p) => p.map((x) => x.t)) };
   });
   console.log(JSON.stringify(result));
+  if (pageErrors.length) throw Error(pageErrors.join('\n'));
   for (const c of result.clients)
     if (JSON.stringify(c.out) !== JSON.stringify(result.h)) throw Error('mirror mismatch');
   if (result.clients[0].events.join(',') !== 'last_bullet,clutch_defuse' || result.clients[1].events.length)

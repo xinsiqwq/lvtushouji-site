@@ -2546,19 +2546,27 @@ body.v8-reduced-motion #v8AchToast { transform: translate3d(-50%, 0, 0); }
 }
 
 /* ---------------- G11/G12 触屏横屏安全区布局（零摇杆/按钮/禁购/武器栏重叠） ---------------- */
+/* The HUD and touch controls share the same usable rectangle. Keep the
+   user's scale where space permits, and reserve the two bottom corners. */
+body.touch-hud-active {
+  --touch-width: calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  --touch-radar: clamp(64px, min(11vw, 21vh), 88px);
+  --touch-corner-scale: min(var(--hud-scale), 1.04);
+}
 body.touch-hud-active #topleft {
   left: calc(10px + env(safe-area-inset-left, 0px));
   top: calc(8px + env(safe-area-inset-top, 0px));
   display: grid;
-  grid-template-columns: 88px auto;
+  grid-template-columns: var(--touch-radar) auto;
+  transform: scale(min(var(--hud-scale), 1));
   column-gap: 6px;
   row-gap: 3px;
   align-items: start;
 }
 body.touch-hud-active #radarWrap,
 body.touch-hud-active #radar {
-  width: 88px;
-  height: 88px;
+  width: var(--touch-radar);
+  height: var(--touch-radar);
 }
 body.touch-hud-active #radarWrap {
   grid-column: 1;
@@ -2601,6 +2609,9 @@ body.touch-hud-active #buyhint {
   white-space: nowrap;
 }
 
+body.touch-hud-active :is(#hpbox, #ammobox) {
+  transform: scale(var(--touch-corner-scale));
+}
 body.touch-hud-active #hpbox {
   left: calc(10px + env(safe-area-inset-left, 0px));
   bottom: calc(8px + env(safe-area-inset-bottom, 0px));
@@ -2633,35 +2644,40 @@ body.touch-hud-active #ammobox {
   right: calc(10px + env(safe-area-inset-right, 0px));
   bottom: calc(8px + env(safe-area-inset-bottom, 0px));
   min-width: 108px;
-  padding: 4px 10px 6px;
+  max-width: 112px;
+  padding: 3px 6px 4px;
 }
-body.touch-hud-active #wname { font-size: 10.5px; }
+body.touch-hud-active #wname {
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 body.touch-hud-active #mag { font-size: 22px; line-height: 1.05; }
 body.touch-hud-active #reserve { font-size: 12.5px; }
 
 body.touch-hud-active #weaponbar {
-  left: calc(206px + env(safe-area-inset-left, 0px));
-  right: calc(124px + env(safe-area-inset-right, 0px));
+  left: calc(16px + 190px * var(--touch-corner-scale) + env(safe-area-inset-left, 0px));
+  right: calc(16px + 112px * var(--touch-corner-scale) + env(safe-area-inset-right, 0px));
   bottom: calc(8px + env(safe-area-inset-bottom, 0px));
   transform: none;
   flex-direction: row;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  overflow-x: auto;
-  scrollbar-width: none;
+  gap: 2px;
 }
-body.touch-hud-active #weaponbar::-webkit-scrollbar { display: none; }
 body.touch-hud-active #weaponbar .ws {
   font-size: 10px;
-  padding: 3px 6px;
+  line-height: 13px;
+  padding: 2px 4px;
   white-space: nowrap;
   border-right: none;
   border-bottom: 2px solid transparent;
   border-radius: 4px;
   flex-shrink: 0;
 }
+body.touch-hud-active #weaponbar .ws .ng { padding: 0 2px; }
 body.touch-hud-active #weaponbar .ws.on {
   border-bottom-color: var(--acc);
   background: linear-gradient(0deg, rgba(255, 180, 58, .24), rgba(8, 10, 14, .68));
@@ -2691,13 +2707,15 @@ body.touch-hud-active #v8AchToast {
   padding: 4px 10px;
 }
 body.touch-hud-active #v8KitReveal {
-  top: calc(218px + env(safe-area-inset-top, 0px));
-  min-width: 220px;
-  max-width: min(310px, calc(100vw - 380px));
+  /* Anchor below the actual sight line, including on taller phones. */
+  top: calc(50% + 18px);
+  min-width: 0;
+  width: max-content;
+  max-width: min(310px, var(--touch-width) - 346px);
   padding: 5px 10px;
 }
 body.touch-hud-active #contextPrompt {
-  bottom: calc(38px + env(safe-area-inset-bottom, 0px)) !important;
+  bottom: calc(52px + env(safe-area-inset-bottom, 0px)) !important;
   top: auto !important;
   font-size: 11px;
   padding: 3px 10px;
@@ -2705,4 +2723,57 @@ body.touch-hud-active #contextPrompt {
 body.touch-hud-active #bottomCenterStack {
   bottom: calc(40px + env(safe-area-inset-bottom, 0px));
   max-width: calc(100vw - 360px);
+}
+
+/* Keep the round introduction clear of immediate interactions. The loadout
+   remains visible in the weapon strip and the buy lock stays by the radar. */
+body.touch-hud-active #hud > :is(#scope, #reloadBar, #progress, #nadeThrowPill, #contextPrompt):not(.hidden) ~ #v8KitReveal {
+  display: none;
+}
+body.touch-hud-active #progress {
+  width: min(300px, var(--touch-width) - 340px);
+  top: calc(50% + 18px);
+}
+body.touch-hud-active #contextPrompt {
+  max-width: calc(var(--touch-width) - 340px);
+  white-space: normal;
+  text-align: center;
+}
+
+/* Keep 5v5 scores legible without expanding into the radar or pause key. */
+body.touch-hud-active #topbar {
+  transform: translate3d(-50%, 0, 0) scale(min(var(--hud-scale), 1));
+}
+@media (max-width: 1150px) {
+  body.touch-hud-active #topbar .alive i {
+    width: 8px;
+    min-width: 8px;
+    height: 14px;
+    min-height: 14px;
+    padding: 0;
+  }
+  body.touch-hud-active #topbar .alive i.v8-tm span { display: none; }
+  body.touch-hud-active #topbar .score { min-width: 22px; font-size: 18px; }
+  body.touch-hud-active #topbar .side { padding: 0 5px; gap: 4px; }
+  body.touch-hud-active #timerBox { min-width: 72px; padding: 3px 5px; }
+  body.touch-hud-active #timer { font-size: 18px; }
+}
+@media (max-width: 700px), (max-height: 350px) {
+  body.touch-hud-active #topleft { column-gap: 4px; }
+  body.touch-hud-active :is(#contextPrompt, #progress, #nadeThrowPill) {
+    left: calc(50% - 24px);
+    max-width: calc(var(--touch-width) - 292px);
+  }
+  body.touch-hud-active #netgraph { font-size: 8px; padding: 1px 3px; }
+  body.touch-hud-active #weaponbar .ws { gap: 2px; padding: 1px 3px; }
+  body.touch-hud-active #weaponbar .ws b { display: none; }
+  body.touch-hud-active #v8KitReveal {
+    /* The look stick sits one key farther in than the move stick. */
+    left: calc(50% - 24px);
+    max-width: min(290px, var(--touch-width) - 292px);
+    padding: 4px 7px;
+  }
+  body.touch-hud-active .v8-kr-head { gap: 4px; }
+  body.touch-hud-active .v8-kr-title { font-size: 11px; }
+  body.touch-hud-active .v8-kr-body { font-size: 10.5px; }
 }
