@@ -2069,6 +2069,7 @@ class NetClient {
   }
 
   attach(g) {
+    this._lastInventoryTime = -Infinity;
     this.g = g; this._clearedRound = -1; this.byId.clear(); this.drops.clear();
     this._snapLossWin.length = 0;
     this.lossPct = 0;
@@ -2232,6 +2233,8 @@ class NetClient {
         this.off = lerp(this.off, o, alpha);
       }
 
+      // A new round can swap teams. Never pair its inventory with previous-round poses.
+      if (Number.isSafeInteger(m.m.rd) && m.m.rd > this.latest?.m?.rd) this.snaps.length = 0;
       this.latest = m;
       this.snaps.push(m);
       while (this.snaps.length > 48) this.snaps.shift();

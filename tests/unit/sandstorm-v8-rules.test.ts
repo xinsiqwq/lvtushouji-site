@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { SANDSTORM_KITS, sameLoadoutError } from '../../src/shared/sandstorm-catalog';
 import { describe, expect, it } from 'vitest';
 import replay from '../fixtures/sandstorm-v8/replay.json';
 
@@ -11,11 +14,8 @@ describe('A01 offline replay', () => {
   });
 });
 
-import fs from 'node:fs';
-import vm from 'node:vm';
-
 function rulesVM(extra: string[] = []) {
-  const ctx = vm.createContext({ console, HUD: { setPrompt() {}, setContextTarget() {} } });
+  const ctx = vm.createContext({ console, performance, HUD: { setPrompt() {}, setContextTarget() {} } });
   ctx.window = ctx;
   for (const file of ['lib/three.min', 'js/core', 'js/game', ...extra]) {
     vm.runInContext(fs.readFileSync('public/sandstorm/' + file + '.js', 'utf8'), ctx, { filename: file });
@@ -57,7 +57,6 @@ describe('A02 interactions', () => {
   });
 });
 
-import { SANDSTORM_KITS, sameLoadoutError } from '../../src/shared/sandstorm-catalog';
 describe('A04 same loadout', () => {
   it('validates both the server catalog and the local rule', () => {
     const run = rulesVM(['js/weapons']);
@@ -240,4 +239,83 @@ describe('A05 authoritative world', async () => {
     w.damageBreakable(glass.id, 50);
     expect(w.raycast(0, 1, 0, 1, 0, 0, 220).hitMaterial).toBe('metal');
   });
+});
+
+describe('A06 live rule regression', () => {
+  it.each([15, 30, 60, 144])('%i FPS respects the fixed fuse and tie priority', fps => {
+    const run = rulesVM(['js/weapons', 'js/actor']);
+    const result = run(`(() => {
+      const g=Object.assign(Object.create(Game.prototype),{world:{clear:()=>true},playAt(){},sound2d(){},center(){}});
+      const a=new Actor(g,{team:'CT'}), b=new Actor(g,{team:'CT'});
+      g.actors=[a,b]; a.alive=b.alive=true; a.onGround=b.onGround=true;
+      const m=g.mode=new ModeComp(g);
+      const reset=(fuse)=>{
+        m.phase='freeze';m.t=2;
+        m.bomb={pos:a.pos.clone(),planted:true,timer:fuse,beepT:1};
+        m.tick(TICK); if(m.bomb.timer!==fuse)throw Error('freeze');
+        m.phase='live';
+      };
+      m.updateBots=()=>{};
+      let reason;
+      m.endRound=(_,r)=>reason=r;m.explodeBomb=()=>reason='bomb';
+      const trial=(fuse,use,kit)=>{
+        reset(fuse);reason='';a.cmd.use=use;a.inv.defuser=kit;
+        let steps=0,acc=0;
+        for(let f=0;!reason&&f<42*${fps};f++){
+          acc+=128;while(acc>=${fps}&&!reason){m.tick(TICK);steps++;acc-=${fps};}
+        }
+        return [reason,steps];
+      };
+      const out=[trial(40,false,false),trial(10,true,false),trial(5,true,true)];
+      reset(40);a.cmd.use=true;m.tick(TICK);m.tick(TICK);
+      a.cmd.use=false;b.cmd.use=true;m.tick(TICK);out.push([a.defuseT,b.defuseT]);
+      g.world.clear=()=>false;m.tick(TICK);out.push([b.defuseT,m.bomb.defuser]);
+      return out;
+    })()`);
+    expect(result).toEqual([['bomb',5120],['defuse',1280],['defuse',640],[0,1/128],[0,null]]);
+  });
+
+  it.each([80,180])('RTT %i ms: no extra round after a duplicate, late packet or rejoin', rtt => {
+    const run = rulesVM(['js/weapons','js/actor','js/net']);
+    const result = run(`(() => {
+      const host={time:100,mode:{id:'comp'},opts:{sameLoadout:true},fireBullet(){},weaponFired(){}};
+      const a=new Actor(host,{team:'T',remote:true});a.sfx=()=>{};a.alive=true;
+      a.giveWeapon('ak47');a.nextFire=a.drawEnd+.1;
+      const server=new NetHost({});server.g=host;
+      const packet=()=>({t:'st',ht:host.time,S:[server.encodeState(a)]});
+      const first=packet();
+      const client=new NetClient(null);client.rtt=${rtt};
+      const g=client.g={time:2,mode:{id:'comp',round:3},opts:{sameLoadout:true},fireBullet(){},weaponFired(){}};
+      const p=g.player=new Actor(g,{team:'T',isPlayer:true});p.sfx=()=>{};p.alive=true;
+      client.byId.set(a.id,p);p.cmd.attack=true;
+      client._dispatchMessage(1,first);client._dispatchMessage(1,first);
+      const ready=client._pNextFire;
+      g.time=ready-.001;client.predictWeapon(TICK);const before=p.weapon.mag;
+      g.time=ready+.001;client.predictWeapon(TICK);
+      host.time=a.nextFire+.001;a.cmd.attack=true;a.updateWeapon(TICK);
+      const after=packet();client._dispatchMessage(1,after);client._dispatchMessage(1,first);
+      client._dispatchMessage(1,{t:'s',sq:999,ht:101,A:[],m:{rd:2,sl:'light01'}});
+      const restored=new NetClient(null);restored.g=g;
+      g.player=new Actor(g,{team:'T',isPlayer:true});restored.byId.set(a.id,g.player);
+      restored._dispatchMessage(1,after);
+      return [before,a.weapon.mag,p.weapon.mag,g.player.weapon.mag,g.mode.round,
+        Math.round((host.time-100)*1000),Math.round((ready+.001-2)*1000)];
+    })()`);
+    expect(result.slice(0,5)).toEqual([30,29,29,29,3]);
+    expect(result[5]-result[6]).toBe(rtt/2);
+    console.info('RTT, magazines, round, host/client first fire (ms)',rtt,result);
+  });
+});
+
+it('A06 drops pre-swap interpolation samples before rendering the next kit', () => {
+  const run = rulesVM(['js/net']);
+  expect(run(`(() => {
+    const net = new NetClient({id:3}, {spec:true});
+    net.g={mode:{round:1},opts:{sameLoadout:true},player:{},actors:[]};
+    HUD.hideDeath=()=>{};
+    const pose=(rd,sq)=>net._dispatchMessage(1,{t:'s',ht:1+sq/32,sq,A:[],
+      m:{rd,ph:'freeze',sl:rd===1?'smg01':'light01'}});
+    pose(1,1);pose(1,2);pose(2,3);pose(1,4);
+    return [net.snaps.map(s=>s.m.rd),net.g.mode.sameLoadout.kitId];
+  })()`)).toEqual([[2],'light01']);
 });
