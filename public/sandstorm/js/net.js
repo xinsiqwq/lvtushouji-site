@@ -106,7 +106,9 @@ const _binDec = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
 // magic (0x01 unicast/P2P/all, 0x02 host->DO non-P2P+spectators) + 2B targetPid + 0x53 'S' + 2B metaLen + 1B actorCount + metaJson + N * 40B pose
 function encodeBinaryPoseFrame(targetPid, packet, magic = 0x01) {
   if (!_binEnc || !packet || packet.t !== 's' || !Array.isArray(packet.A)) return null;
-  const metaJson = JSON.stringify({ sq: packet.sq, ht: packet.ht, m: packet.m, M: packet.M });
+  const metaObj = { sq: packet.sq, ht: packet.ht, m: packet.m, M: packet.M };
+  if (packet.mg != null) metaObj.mg = packet.mg;
+  const metaJson = JSON.stringify(metaObj);
   const metaBytes = _binEnc.encode(metaJson);
   if (metaBytes.byteLength > NET_BINARY_META_MAX) return null;
   const count = Math.min(255, packet.A.length);
@@ -189,7 +191,18 @@ function decodeBinaryPoseFrame(buf) {
     ];
     off += 40;
   }
-  return { from: fromPid, msg: { t: 's', sq: meta.sq, ht: meta.ht, m: meta.m, A, M: meta.M } };
+  return {
+    from: fromPid,
+    msg: {
+      t: 's',
+      ...(meta.mg != null ? { mg: meta.mg } : {}),
+      sq: meta.sq,
+      ht: meta.ht,
+      m: meta.m,
+      A,
+      M: meta.M,
+    },
+  };
 }
 
 // Binary guest input codec (0x03):
@@ -1388,20 +1401,27 @@ class NetConn {
 const NET_RADIO_IDS = new Set(['follow', 'hold', 'goA', 'goB', 'backup', 'drop']);
 
 class NetHost {
-  constructor(conn) {
+  constructor(conn, opts) {
     this.conn = conn; this.host = true; this.client = false;
-    this.g = null; this.evq = []; this.n = 0; this.snapSeq = 0;
-    this.p2pSnapSeq = 0; this.wsSnapSeq = 0; this._lastPhase = '';
+    this.matchGen = (opts && Number.isSafeInteger(opts.matchGen) && opts.matchGen > 0) ? opts.matchGen : 0;
+    this.g = null; this.evq = []; this.n = 0;
+    this.p2pSnapSeq = (conn && Number.isSafeInteger(conn._p2pSnapSeq) && conn._p2pSnapSeq > 0) ? conn._p2pSnapSeq : 0;
+    this.wsSnapSeq = (conn && Number.isSafeInteger(conn._wsSnapSeq) && conn._wsSnapSeq > 0) ? conn._wsSnapSeq : 0;
+    this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
+    this._lastPhase = '';
     this._lastScoreCT = -1; this._lastScoreT = -1;
     this._lastStateHash = ''; this._stateForceTick = 0;
     this._lastMByPid = new Map();
     this.rtt = 0; this.jitterMs = 0; this.lossPct = 0;
+    this._lastRxAt = 0;
   }
   attach(g) {
     this.g = g;
-    this.snapSeq = 0;
-    this.p2pSnapSeq = 0;
-    this.wsSnapSeq = 0;
+    if (this.conn) {
+      if (Number.isSafeInteger(this.conn._p2pSnapSeq) && this.conn._p2pSnapSeq > this.p2pSnapSeq) this.p2pSnapSeq = this.conn._p2pSnapSeq;
+      if (Number.isSafeInteger(this.conn._wsSnapSeq) && this.conn._wsSnapSeq > this.wsSnapSeq) this.wsSnapSeq = this.conn._wsSnapSeq;
+    }
+    this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
     this._lastPhase = '';
     this._lastScoreCT = -1;
     this._lastScoreT = -1;
@@ -1409,6 +1429,7 @@ class NetHost {
     this._stateForceTick = 0;
     this._lastMByPid.clear();
     this.lossPct = 0;
+    this._lastRxAt = 0;
     if (g && g.player) {
       g.player.pid = this.conn ? (Number(this.conn.id) || 0) : 0;
       g.player.ping = 0;
@@ -1431,6 +1452,41 @@ class NetHost {
     if (c.direct > 0) return 'p2p';
     if (c.turn > 0) return 'turn';
     return 'ws';
+  }
+  // 只读实时网络诊断状态（供 E07 问题反馈上报读取真实房主联机指标，零副作用）
+  getDebugState() {
+    const conn = this.conn || null;
+    const rem = this.remotes();
+    const specCnt = (typeof Lobby !== 'undefined' && Array.isArray(Lobby.spectators)) ? Lobby.spectators.length : 0;
+    const p2p = this.p2pCounts();
+    let avgRtt = null;
+    let rttSum = 0;
+    let rttCnt = 0;
+    for (let i = 0; i < rem.length; i++) {
+      if (rem[i] && Number.isFinite(rem[i].ping)) {
+        rttSum += rem[i].ping;
+        rttCnt++;
+      }
+    }
+    if (rttCnt > 0) avgRtt = Math.round(rttSum / rttCnt);
+    else if (Number.isFinite(this.rtt)) avgRtt = Math.round(this.rtt);
+    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const lastRxAgeMs = this._lastRxAt > 0 ? Math.max(0, Math.round(nowMs - this._lastRxAt)) : null;
+    return {
+      connected: !!(conn && conn.ok),
+      isHost: true,
+      isSpectator: false,
+      transport: this.transport,
+      rtt: avgRtt,
+      jitter: Number.isFinite(this.jitterMs) ? Math.round(this.jitterMs) : 0,
+      loss: Number.isFinite(this.lossPct) ? Math.round(this.lossPct * 10) / 10 : 0,
+      snapSeq: Number.isSafeInteger(this.snapSeq) ? this.snapSeq : 0,
+      peerCount: rem.length,
+      spectatorCount: specCnt,
+      p2pDirect: p2p.direct || 0,
+      p2pTurn: p2p.turn || 0,
+      lastRxAgeMs,
+    };
   }
 
   emit(ev) {
@@ -1474,11 +1530,12 @@ class NetHost {
   sendSyncTo(pid, forceWs) {
     const g = this.g;
     if (!g || !this.conn || !pid) return;
-    this.conn.sendTo(pid, { t: 'ro', list: this.roster() }, forceWs);
-    this.conn.sendTo(pid, { t: 'st', ht: g.time, S: g.actors.map((a) => this.encodeState(a)) }, forceWs);
+    const mg = this.matchGen ? { mg: this.matchGen } : null;
+    this.conn.sendTo(pid, Object.assign({ t: 'ro', list: this.roster() }, mg), forceWs);
+    this.conn.sendTo(pid, Object.assign({ t: 'st', ht: g.time, S: g.actors.map((a) => this.encodeState(a)) }, mg), forceWs);
     if (typeof g.worldSnapshot === 'function') {
       const snap = g.worldSnapshot();
-      if (snap) this.conn.sendTo(pid, { t: 'worldInit', snap }, forceWs);
+      if (snap) this.conn.sendTo(pid, Object.assign({ t: 'worldInit', snap }, mg), forceWs);
     }
   }
 
@@ -1497,6 +1554,7 @@ class NetHost {
   onMessage(pid, m) {
     const g = this.g;
     if (!g || !m || typeof m !== 'object') return;
+    this._lastRxAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     // pi / sync 必须在角色校验前放行，确保只读观战席也能测 RTT 并触发初始世界快照同步
     if (m.t === 'pi') {
       if (typeof m.c === 'number' && Number.isFinite(m.c)) {
@@ -1505,6 +1563,14 @@ class NetHost {
       return;
     }
     if (m.t === 'sync') {
+      if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
+      const syncActor = this.byPid(pid);
+      if (syncActor) {
+        // 新局或重连主动同步时清空输入序号水位，防止上一局在途高序号包毒化本局 _lastInSq 导致永久丢弃移动输入
+        syncActor._lastInSq = null;
+        if (Array.isArray(syncActor._inLossWin)) syncActor._inLossWin.length = 0;
+        if (Array.isArray(syncActor.inq)) syncActor.inq.length = 0;
+      }
       this.sendSyncTo(pid, !this.conn.isPeerP2P(pid));
       this.rosterDirty = true;
       this.forceStateSync();
@@ -1533,12 +1599,15 @@ class NetHost {
     if (!a || a.disconnected) return;
 
     if (m.t === 'in') {
+      if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
       if (
         !Array.isArray(m.c) || m.c.length < 2 ||
         !Array.isArray(m.p) || m.p.length < 3 ||
         !Array.isArray(m.v) || m.v.length < 3 ||
         !Number.isFinite(Number(m.c[0])) || !Number.isFinite(Number(m.c[1]))
       ) return;
+      // 尚未建立本局输入水位前，若 spawnSeq 与当前角色不符（如上一局在途二进制输入帧），直接丢弃，绝不污染 _lastInSq
+      if (a._lastInSq == null && m.ss != null && ((m.ss & 0xff) !== (a.spawnSeq & 0xff))) return;
       // UDP 乱序去重 + 3 包滚动边缘冗余恢复（连丢 2 个 UDP 包也不吞开枪/跳跃/切枪/换弹）+ 真实丢包率统计
       if (typeof m.sq === 'number' && Number.isFinite(m.sq)) {
         if (a._lastInSq != null && m.sq <= a._lastInSq) return;
@@ -1711,7 +1780,7 @@ class NetHost {
       }
     }
     if (this.evq.length || hasPerPlayerEv) {
-      const evPacket = { t: 'ev', ht: r3(g.time), ev: this.evq };
+      const evPacket = { t: 'ev', ...(this.matchGen ? { mg: this.matchGen } : {}), ht: r3(g.time), ev: this.evq };
       if (hasPerPlayerEv) evPacket.pe = pe;
       this.conn.broadcastGame(JSON.stringify(evPacket), false, remPids, null, { hasSpecs });
       this.evq = [];
@@ -1725,7 +1794,8 @@ class NetHost {
       if (stJson !== this._lastStateHash || this.n >= this._stateForceTick) {
         this._lastStateHash = stJson;
         this._stateForceTick = this.n + 64; // 最慢每 0.5s 保底同步一次
-        this.conn.broadcastGame(`{"t":"st","ht":${g.time},"S":${stJson}}`, false, remPids, null, { hasSpecs });
+        const mgPart = this.matchGen ? `"mg":${this.matchGen},` : '';
+        this.conn.broadcastGame(`{"t":"st",${mgPart}"ht":${g.time},"S":${stJson}}`, false, remPids, null, { hasSpecs });
       }
     }
 
@@ -1830,14 +1900,16 @@ class NetHost {
 
     if (sendP2P) {
       const p2pSeq = ++this.p2pSnapSeq;
+      if (this.conn) this.conn._p2pSnapSeq = p2pSeq;
       this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
-      const p2pPacket = { t: 's', sq: p2pSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(p2pPids, p2pSeq) };
+      const p2pPacket = { t: 's', ...(this.matchGen ? { mg: this.matchGen } : {}), sq: p2pSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(p2pPids, p2pSeq) };
       this.conn.broadcastGame(null, true, p2pPids, p2pPacket, { p2pOnly: true });
     }
     if (sendWS) {
       const wsSeq = ++this.wsSnapSeq;
+      if (this.conn) this.conn._wsSnapSeq = wsSeq;
       this.snapSeq = Math.max(this.p2pSnapSeq, this.wsSnapSeq);
-      const wsPacket = { t: 's', sq: wsSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(wsPids, wsSeq) };
+      const wsPacket = { t: 's', ...(this.matchGen ? { mg: this.matchGen } : {}), sq: wsSeq, ht: hostTime, m: baseModeMeta, A: poseRows, M: buildChannelM(wsPids, wsSeq) };
       this.conn.broadcastGame(null, true, wsPids, wsPacket, { wsOnly: true, hasSpecs });
     }
   }
@@ -1930,7 +2002,7 @@ class NetHost {
     const remPids = this.remotes().map((a) => a.pid);
     const hasSpecs = this.hasSpectators();
     if (!remPids.length && !hasSpecs) return;
-    this.conn.broadcastGame(JSON.stringify({ t: 'ro', list: this.roster() }), false, remPids, null, { hasSpecs });
+    this.conn.broadcastGame(JSON.stringify({ t: 'ro', ...(this.matchGen ? { mg: this.matchGen } : {}), list: this.roster() }), false, remPids, null, { hasSpecs });
   }
 
   // ---------------- 全姿态 RTT 限幅延迟补偿（同步 pos/yaw/pitch/duckAmt/slideAmt + syncHitbox） ----------------
@@ -2024,16 +2096,20 @@ class NetClient {
   constructor(conn, opts) {
     this.conn = conn; this.host = false; this.client = true;
     this.isSpectator = !!(opts && opts.spec);
+    this.matchGen = (opts && Number.isSafeInteger(opts.matchGen) && opts.matchGen > 0) ? opts.matchGen : 0;
     this.g = null; this.snaps = []; this.evq = []; this.pending = []; this.latest = null;
     this.off = null; this.rtt = null; this.jitterMs = 0; this.lossPct = 0; this.pingT = 0;
     this.byId = new Map(); this.me = null; this.drops = new Map();
-    this.n = 0; this.inSeq = 0; this.lastSnapSq = 0; this.lastPh = null;
+    this.n = 0;
+    this.inSeq = (conn && Number.isSafeInteger(conn._inSeq) && conn._inSeq > 0) ? conn._inSeq : 0;
+    this.lastSnapSq = 0; this.lastPh = null;
     this.recoil = null;
     this._snapLossWin = [];
     this._lastMeMeta = null;
     this._lastTransport = conn ? (conn.transport || 'ws') : 'ws';
     this._fastPingLeft = 3;
     this._lastSentRtt = null;
+    this._lastRxAt = 0;
 
     // 自适应插值与抖动估计
     this._lastSnapLocal = 0;
@@ -2080,6 +2156,7 @@ class NetClient {
     this._lastTransport = this.transport;
     this._fastPingLeft = 3;
     this._lastSentRtt = null;
+    this._lastRxAt = 0;
     this.pingT = 0;
     this.resetPrediction();
     if (this.isSpectator) {
@@ -2113,7 +2190,7 @@ class NetClient {
       const q = this.pending.splice(0);
       for (const [f, msg] of q) this.onMessage(f, msg);
     }
-    this.conn.send({ t: 'sync' });
+    this.conn.send({ t: 'sync', ...(this.matchGen ? { mg: this.matchGen } : {}) });
     this.conn.sendFast({ t: 'pi', c: performance.now() });
     this.pingT = 0.5;
   }
@@ -2121,6 +2198,32 @@ class NetClient {
   get myId() { return this.me ? this.me.id : -1; }
   get transport() { return this.conn ? (this.conn.transport || 'ws') : 'ws'; }
   now() { return performance.now() / 1000; }
+  // 只读实时网络诊断状态（供 E07 问题反馈上报读取真实客户端联机指标，零副作用）
+  getDebugState() {
+    const conn = this.conn || null;
+    const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    let lastRxAgeMs = null;
+    if (this._lastRxAt > 0) {
+      lastRxAgeMs = Math.max(0, Math.round(nowMs - this._lastRxAt));
+    } else if (this._lastSnapLocal > 0) {
+      lastRxAgeMs = Math.max(0, Math.round((this.now() - this._lastSnapLocal) * 1000));
+    }
+    const peerCount = (conn && conn.peers && typeof conn.peers.size === 'number')
+      ? conn.peers.size
+      : (conn && conn.ok ? 1 : 0);
+    return {
+      connected: !!(conn && conn.ok),
+      isHost: false,
+      isSpectator: !!this.isSpectator,
+      transport: this.transport,
+      rtt: Number.isFinite(this.rtt) ? Math.round(this.rtt) : null,
+      jitter: Number.isFinite(this.jitterMs) ? Math.round(this.jitterMs) : 0,
+      loss: Number.isFinite(this.lossPct) ? Math.round(this.lossPct * 10) / 10 : 0,
+      snapSeq: Number.isSafeInteger(this.lastSnapSq) ? this.lastSnapSq : 0,
+      peerCount,
+      lastRxAgeMs,
+    };
+  }
 
   interpDelay() {
     return clamp(this._snapInterval * 1.45 + this._jitter * 2.2, NET_INTERP_MIN, NET_INTERP_MAX);
@@ -2184,6 +2287,7 @@ class NetClient {
 
   onMessage(from, m) {
     if (!m || typeof m !== 'object') return;
+    this._lastRxAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     if (!this.g) { if (this.pending.length < 240) this.pending.push([from, m]); return; }
     try {
       this._dispatchMessage(from, m);
@@ -2193,6 +2297,8 @@ class NetClient {
   }
 
   _dispatchMessage(from, m) {
+    // 按对局代次 (mg) 过滤上一局迟到的快照/状态/事件，避免高序号或 ov=1/旧回合污染新局；旧端未携带 mg 时保持兼容放行
+    if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
     if (m.t === 's') {
       if (!m.m || typeof m.m !== 'object' || !Array.isArray(m.A) || !Number.isFinite(Number(m.ht))) return;
       if (m.m.rd < (this.g.mode?.round || 0)) return;
@@ -2260,6 +2366,14 @@ class NetClient {
         const snapRound = m.snap.round !== undefined ? m.snap.round : (m.snap.roundSeq !== undefined ? m.snap.roundSeq : m.snap.roundId);
         if (applied !== false && Number.isSafeInteger(snapRound) && snapRound >= 0) {
           this._clearedRound = Math.max(this._clearedRound ?? -1, snapRound);
+        }
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordEvent === 'function') {
+          FeedbackReporter.recordEvent('world_snapshot', {
+            applied: applied !== false,
+            round: snapRound != null ? snapRound : null,
+            dropVer: m.snap.dropVer != null ? m.snap.dropVer : null,
+            drops: Array.isArray(m.snap.drops) ? m.snap.drops.length : 0,
+          });
         }
       }
     } else if (m.t === 'breakable_break') {
@@ -3578,7 +3692,7 @@ class NetClient {
 
   // ---------------- 64Hz 发送本机输入（按下沿立即发包 + 3 包滚动边缘冗余抗连续丢包） ----------------
   sendInput() {
-    if (this.isSpectator) return;
+    if (this.isSpectator || !this.g || this.g.over) return;
     const g = this.g, P = g.player, c = P.cmd;
     const holdScopeBit = (typeof Settings !== 'undefined' && Settings.data && Settings.data.scopeMode === 'hold') ? 128 : 0;
     const noAutoReloadBit = (typeof Settings !== 'undefined' && Settings.data && Settings.data.autoReload === false) ? 256 : 0;
@@ -3603,9 +3717,12 @@ class NetClient {
     this._accEdge = 0;
     this._accSlot = null;
 
+    const sq = ++this.inSeq;
+    if (this.conn) this.conn._inSeq = sq;
     const m = {
       t: 'in',
-      sq: ++this.inSeq,
+      ...(this.matchGen ? { mg: this.matchGen } : {}),
+      sq,
       ss: (P.spawnSeq || 0) & 0xff,
       rt: r3(this.renderT()),
       p: nv(P.pos),
@@ -3908,7 +4025,7 @@ const Lobby = {
   roomPresets: [],
   friendsList: [],
   inGame: false, hostIn: false, hostGame: false,
-  ctx: null, busy: false,
+  ctx: null, busy: false, _matchGen: 0,
 
   rememberTeams() {
     for (const p of this.players) {
@@ -5135,7 +5252,7 @@ const Lobby = {
     this.players = []; this.spectators = [];
     this.chatMessages = []; this.roomLocked = false; this.hasPassword = false;
     this.pendingBrokenDestructibles = []; this.pendingZombieState = null;
-    this.inGame = false; this.hostIn = false; this.hostGame = false; this.ctx = null; this.lastTeams = {};
+    this.inGame = false; this.hostIn = false; this.hostGame = false; this.ctx = null; this.lastTeams = {}; this._matchGen = 0;
     if (!silent) this.notifyParentRoom(null);
     this.status('');
     this.render();
@@ -5158,7 +5275,7 @@ const Lobby = {
     this.players = []; this.spectators = [];
     this.chatMessages = []; this.roomLocked = false; this.hasPassword = false;
     this.pendingBrokenDestructibles = []; this.pendingZombieState = null;
-    this.inGame = false; this.hostIn = false; this.hostGame = false; this.ctx = null; this.lastTeams = {};
+    this.inGame = false; this.hostIn = false; this.hostGame = false; this.ctx = null; this.lastTeams = {}; this._matchGen = 0;
     this.notifyParentRoom(null);
     if (wasGame) { Engine.quitToMenu(true); this.open(); }
     this.status(msg, true); this.render();
@@ -5642,13 +5759,15 @@ const Lobby = {
     for (const p of this.players) {
       if (p) p.ready = false;
     }
-    this.conn.sendTo('*', { t: 'rematch', map: this.opts.map, opts: this.opts }, true);
+    const nextGen = (this._matchGen || 0) + 1;
+    this._matchGen = nextGen;
+    this.conn.sendTo('*', { t: 'rematch', mg: nextGen, map: this.opts.map, opts: this.opts }, true);
     if (typeof Engine !== 'undefined' && (this.inGame || Engine._starting || Engine.game)) {
       Engine.quitToMenu(true);
     }
     this.inGame = false;
     this.ctx = null;
-    this.hostStart({ rematch: true });
+    this.hostStart({ rematch: true, matchGen: nextGen });
     return true;
   },
   async quickPlay() {
@@ -6097,7 +6216,7 @@ const Lobby = {
         if (this.inGame && Engine.game && this.ctx && this.conn) {
           const teams = {};
           for (const pl of this.players) teams[pl.pid] = pl.team;
-          this.conn.sendTo(m.id, { t: 'start', opts: this.opts, teams, spec: true }, true);
+          this.conn.sendTo(m.id, { t: 'start', ...(this._matchGen ? { mg: this._matchGen } : {}), opts: this.opts, teams, spec: true }, true);
           this.ctx.sendSyncTo(m.id, true);
         }
         this.broadcast(); this.render();
@@ -6191,8 +6310,12 @@ const Lobby = {
     const me = this.players[0];
     if (!me) return;
     const isRematch = !!(startOpts && startOpts.rematch);
+    const matchGen = (startOpts && Number.isSafeInteger(startOpts.matchGen) && startOpts.matchGen > 0)
+      ? startOpts.matchGen
+      : ((this._matchGen || 0) + 1);
+    this._matchGen = matchGen;
     const runConn = this.conn;
-    const ctx = this.ctx = new NetHost(runConn);
+    const ctx = this.ctx = new NetHost(runConn, { matchGen });
     const humans = this.players.slice(1).map((p) => ({
       pid: p.pid,
       name: p.name,
@@ -6222,7 +6345,7 @@ const Lobby = {
       }
       const teams = {};
       for (const p of this.players) teams[p.pid] = p.team;
-      const startMsg = { t: 'start', opts: this.opts, teams, ...(isRematch ? { rematch: true } : {}) };
+      const startMsg = { t: 'start', mg: matchGen, opts: this.opts, teams, ...(isRematch ? { rematch: true } : {}) };
       // 经 WS 发给 DO 以更新公开大厅状态并通知 WS 玩家与全部观战者，同时经 P2P 可靠通道极速通知直连玩家
       this.conn.sendTo('*', startMsg, true);
       for (const p of this.players.slice(1)) {
@@ -6271,7 +6394,7 @@ const Lobby = {
     const teams = {};
     for (const pl of this.players) teams[pl.pid] = pl.team;
     const forceWs = !this.conn.isPeerP2P(p.pid);
-    this.conn.sendTo(p.pid, { t: 'start', opts: this.opts, team: p.team, teams }, forceWs);
+    this.conn.sendTo(p.pid, { t: 'start', ...(this._matchGen ? { mg: this._matchGen } : {}), opts: this.opts, team: p.team, teams }, forceWs);
     this.ctx.sendSyncTo(p.pid, forceWs);
     this.ctx.rosterDirty = true;
     this.ctx.forceStateSync();
@@ -6528,6 +6651,9 @@ const Lobby = {
       return;
     }
     if (m.t === 'rematch') {
+      // P2P 通道的 start 可能先于 WS 通道的 rematch 到达：若本局或更新代次已启动，忽略迟到的 rematch 避免误杀新局
+      const reqGen = Number.isSafeInteger(m.mg) && m.mg > 0 ? m.mg : 0;
+      if (reqGen > 0 && reqGen <= (this._matchGen || 0)) return;
       this._clearMapVote(true);
       this.cancelReadyCountdown(false);
       if (m.opts && typeof m.opts === 'object') {
@@ -6550,8 +6676,13 @@ const Lobby = {
         this.status('同装对决配置或套装版本不兼容，请更新客户端', true);
         return;
       }
+      const startGen = Number.isSafeInteger(m.mg) && m.mg > 0 ? m.mg : 0;
       if (this.inGame && this.ctx) {
-        if (m.rematch || (typeof Engine !== 'undefined' && Engine.game && Engine.game.over)) {
+        // 同一代次 P2P 与 WS 双路投递的重复 start 必须去重，避免 rematch=true 触发二次拆局重进
+        if (startGen > 0 && startGen <= (this._matchGen || 0)) {
+          return;
+        }
+        if ((startGen > 0 && startGen > (this._matchGen || 0)) || m.rematch || (typeof Engine !== 'undefined' && Engine.game && Engine.game.over)) {
           if (typeof Engine !== 'undefined') Engine.quitToMenu(true);
           this.inGame = false;
           this.ctx = null;
@@ -6559,6 +6690,7 @@ const Lobby = {
           return;
         }
       }
+      this._matchGen = startGen > 0 ? startGen : ((this._matchGen || 0) + 1);
       this._clearMapVote(true);
       this.cancelReadyCountdown(false);
       const isSpec = this.role === 'spec' || !!m.spec;
@@ -6570,7 +6702,7 @@ const Lobby = {
       }
       this.opts = normLobbyOpts(Object.assign({}, this.opts, m.opts || {}), this.opts);
       const runConn = this.conn;
-      const ctx = this.ctx = new NetClient(runConn, { spec: isSpec });
+      const ctx = this.ctx = new NetClient(runConn, { spec: isSpec, matchGen: startGen });
       this.inGame = true;
       Engine.startGame({
         opts: Object.assign({}, this.opts, m.opts || {}, {

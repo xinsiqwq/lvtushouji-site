@@ -79,4 +79,5 @@ export async function resetTestDatabase(db: D1Database): Promise<void> {
   resetSchemaReadyForTests();
   await applySchema(db);
   await db.batch(TABLES.map((table) => db.prepare(`DELETE FROM ${table}`)));
+  await db.prepare('DELETE FROM sandstorm_feedback_reports').run().catch(() => {});
 }

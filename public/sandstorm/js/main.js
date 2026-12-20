@@ -232,7 +232,7 @@ const BIND_GROUPS = [
 const Engine = {
   game: null, paused: false, forceRun: false, menuT: 0,
   _mapReqId: 0, _startToken: 0, _resizeTimer: null, _matchOverUnlocked: false,
-  _chatUnlockT: 0, _voicePttHeld: false,
+  _chatUnlockT: 0, _feedbackUnlockT: 0, _voicePttHeld: false, _onPostRenderCapture: null,
   _lastScale: null, _lastDpr: null, _lastQuality: null,
   _rebinding: null,
   _testFireReturn: null,
@@ -269,6 +269,9 @@ const Engine = {
         if (typeof SandstormLog !== 'undefined') {
           SandstormLog.error('sandstorm', 'webglcontextlost', { immediate: true, meta: { inGame: !!this.game, map: this.map && this.map.id, gpu: this.gpu } });
         }
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordError === 'function') {
+          FeedbackReporter.recordError('webgl', 'webglcontextlost', { inGame: !!this.game, map: this.map && this.map.id });
+        }
         this.showClickToPlayPill('GPU 上下文中断，正在等待自动恢复渲染…');
         if (this._contextLostTimer) clearTimeout(this._contextLostTimer);
         this._contextLostTimer = setTimeout(() => {
@@ -291,6 +294,13 @@ const Engine = {
         }
         if (typeof SandstormLog !== 'undefined') {
           SandstormLog.log(rebuildErr ? 'error' : 'info', 'sandstorm', 'webglcontextrestored', { meta: { inGame: !!this.game, rebuildErr: rebuildErr || undefined } });
+        }
+        if (typeof FeedbackReporter !== 'undefined') {
+          if (rebuildErr && typeof FeedbackReporter.recordError === 'function') {
+            FeedbackReporter.recordError('webgl', 'webglcontextrestored rebuild failed', { err: rebuildErr });
+          } else if (typeof FeedbackReporter.recordEvent === 'function') {
+            FeedbackReporter.recordEvent('webglcontextrestored', { inGame: !!this.game });
+          }
         }
         this.showClickToPlayPill(rebuildErr ? '渲染恢复异常 · 建议刷新页面' : '渲染已恢复 · 点击画面继续对局');
       }, false);
@@ -443,6 +453,9 @@ const Engine = {
     if (this.vm && this.vm.refreshArms) this.vm.refreshArms();
     Lobby.init();
     if (typeof LobbyUI !== 'undefined' && LobbyUI.init) LobbyUI.init();
+    if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.init === 'function') {
+      FeedbackReporter.init();
+    }
     if (typeof SandstormAccount !== 'undefined') {
       SandstormAccount.onChange(() => {
         const cloudGlb = Settings.data.glbModels !== false;
@@ -1183,6 +1196,14 @@ const Engine = {
           meta: { mode: opts.mode, map: opts.map, online: !!net, spec: !!opts.spectatorOnly, weekly: !!opts.weeklyMode },
         });
       }
+      if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordEvent === 'function') {
+        FeedbackReporter.recordEvent('match_started', {
+          mode: opts.mode,
+          map: opts.map,
+          online: !!net,
+          spec: !!opts.spectatorOnly,
+        });
+      }
       if (!opts.testFire && Settings.data.autoOpenBuy !== false && (this.game.mode.id === 'comp' || this.game.mode.id === 'wingman') && !this.game.spectatorOnly) {
         HUD.openBuy(this.game);
       }
@@ -1195,6 +1216,7 @@ const Engine = {
       this.vm.setFov(Settings.data.vmFov, innerWidth / innerHeight);
       this.last = performance.now();
       this.acc = 0;
+      if (typeof Input.resetState === 'function') Input.resetState();
       Input.softActive = this.forceRun;
       Input.focusCanvas();
       // 地图加载耗时可能消耗掉初始过渡护盾，进入战局前续期护盾避免 Edge 全屏动画末尾假掉锁
@@ -1248,6 +1270,9 @@ const Engine = {
     if (HUD.syncTouchHud) HUD.syncTouchHud();
     if (prevMode && typeof SandstormLog !== 'undefined') {
       SandstormLog.info('sandstorm', 'match ended', { meta: { mode: prevMode, online: wasNet, silent: !!silent } });
+    }
+    if (prevMode && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordEvent === 'function') {
+      FeedbackReporter.recordEvent('match_ended', { mode: prevMode, online: wasNet, silent: !!silent });
     }
     document.body.classList.remove('match-over');
     $('menu').classList.remove('hidden');
@@ -1309,6 +1334,9 @@ const Engine = {
     $('pause').classList.remove('under-modal');
     this.closeSettings(true);
     this.closeHelp(true);
+    if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) {
+      FeedbackReporter.close({ skipRelockHint: true, skipFocusReturn: true });
+    }
     Sound.resume();
     this.paused = false;
     if (typeof HUD !== 'undefined' && HUD.syncTouchHud) HUD.syncTouchHud();
@@ -1345,6 +1373,9 @@ const Engine = {
     if (document.hidden) return; // 后台联机由 Worker 独占推进，单机暂停
     const now = performance.now();
     const elapsed = this.sampleFrame(now);
+    if (elapsed > 0 && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordFrame === 'function') {
+      FeedbackReporter.recordFrame(elapsed * 1000);
+    }
     const dt = Math.min(elapsed, 0.05);
     if (this._contextLost) return;
     if (typeof MapGen !== 'undefined' && typeof MapGen.updateWater === 'function') MapGen.updateWater(dt);
@@ -1395,13 +1426,15 @@ const Engine = {
         const simDt = this.advance(elapsed, live);
         g.fps = this.fps;
         g.render(dt, this.acc / TICK, live ? mx : 0, live ? my : 0, simDt);
-        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over;
+        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over ||
+          (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen());
         if (!live && !this.paused && !this.forceRun && !modalUi) this.showClickToPlayPill();
         else if (modalUi) $('clickToPlay').classList.add('hidden');
       } else {
         Input.takeMouse();
         g.render(0.0001, 1, 0, 0);
-        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over;
+        const modalUi = HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || g.over ||
+          (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen());
         if (!this.paused && !this.forceRun && !modalUi) this.showClickToPlayPill();
         else if (modalUi) $('clickToPlay').classList.add('hidden');
       }
@@ -1537,6 +1570,11 @@ const Engine = {
     this.composer.readBuffer = this.composer.renderTarget1;
     this.composer.writeBuffer = this.composer.renderTarget2;
     this.composer.render(dt);
+    if (typeof this._onPostRenderCapture === 'function') {
+      const cb = this._onPostRenderCapture;
+      this._onPostRenderCapture = null;
+      try { cb(this.renderer && this.renderer.domElement); } catch (_) { /* ignore */ }
+    }
   },
 
   // ---------------- 实时 3D 终端大厅干员展台 ----------------
@@ -2854,6 +2892,13 @@ const Engine = {
     $('btnSettings').addEventListener('click', () => self.openSettings());
     $('btnHelp').addEventListener('click', () => self.openHelp());
     $('btnHelpClose').addEventListener('click', () => self.closeHelp());
+    if ($('btnFeedback')) {
+      $('btnFeedback').addEventListener('click', () => {
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.open === 'function') {
+          FeedbackReporter.open();
+        }
+      });
+    }
     $('btnReturnArcade').addEventListener('click', () => self.navigateToArcade());
     if ($('btnTouchArcade')) $('btnTouchArcade').addEventListener('click', () => self.navigateToArcade());
     if ($('btnTouchDismiss')) $('btnTouchDismiss').addEventListener('click', () => $('touchNotice').classList.add('hidden'));
@@ -2866,6 +2911,13 @@ const Engine = {
     $('btnResume').addEventListener('click', () => self.resume());
     $('btnPauseSettings').addEventListener('click', () => self.openSettings());
     $('btnPauseHelp').addEventListener('click', () => self.openHelp());
+    if ($('btnPauseFeedback')) {
+      $('btnPauseFeedback').addEventListener('click', () => {
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.open === 'function') {
+          FeedbackReporter.open();
+        }
+      });
+    }
     $('btnQuit').addEventListener('click', () => self.quitToMenu());
     $('btnPauseReturnArcade').addEventListener('click', () => self.navigateToArcade());
     $('btnSetClose').addEventListener('click', () => self.closeSettings());
@@ -2892,6 +2944,7 @@ const Engine = {
         if (e.button !== 0) return;
         if (!self.game || self.paused || self.game.over || Input.locked || self.forceRun) return;
         if (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen)) return;
+        if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) return;
         if (self.armory && self.armory.open) return;
         quickRelock();
       });
@@ -2902,12 +2955,17 @@ const Engine = {
       if (!self.game || self.game.over || self.paused) return;
       Input.softActive = false;
       if (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen)) return;
+      if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) return;
       self.showClickToPlayPill('点击画面即刻回战');
     };
 
     Input.onUnlock = (info) => {
       if (!self.game || self.game.over) return;
       if ((typeof HUD !== 'undefined' && HUD.isChatOpen) || (self._chatUnlockT && performance.now() - self._chatUnlockT < 450)) {
+        return;
+      }
+      if ((typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) ||
+        (self._feedbackUnlockT && performance.now() - self._feedbackUnlockT < 450)) {
         return;
       }
       if (typeof HUD !== 'undefined' && HUD.radioOpen) HUD.closeRadio(false);
@@ -3049,6 +3107,14 @@ const Engine = {
         return false;
       }
       if (!down) return false;
+      if (e.code === 'F8' && !e.repeat && !Input.isTyping() && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.toggle === 'function') {
+        FeedbackReporter.toggle();
+        return true;
+      }
+      if (e.code === 'Escape' && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) {
+        if (!e.repeat) FeedbackReporter.close();
+        return true;
+      }
       const rd = $('armResetDialog');
       if (e.code === 'Escape' && rd && rd.open) return false; // 交由原生 <dialog> 处理 Esc
       if (typeof HUD !== 'undefined' && HUD.isChatOpen) {
@@ -3076,7 +3142,15 @@ const Engine = {
       }
       if (typeof HUD !== 'undefined' && HUD.buyOpen) {
         if (e.code === 'Escape') {
-          if (!e.repeat) { Input.lastBuyEscT = performance.now(); HUD.closeBuy(); Sound.play('ui_click', { vol: 0.35 }); }
+          if (!e.repeat) {
+            Input.lastBuyEscT = performance.now();
+            HUD.closeBuy();
+            Sound.play('ui_click', { vol: 0.35 });
+            if (!Input.locked && !Input.softActive && !self.paused && !self.forceRun && self.game && !self.game.over) {
+              Input.focusCanvas();
+              Input.lock({ skipFullscreen: true });
+            }
+          }
           return true;
         }
         const buyCode = Input.codeFor('buy') || 'KeyB';
@@ -3095,6 +3169,7 @@ const Engine = {
       const noModal = !(self.armory && self.armory.open) &&
         $('settings').classList.contains('hidden') &&
         $('help').classList.contains('hidden') &&
+        !(typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) &&
         !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen));
       // 局内聊天：Enter / KeyY（全员）与 KeyU（队内），释放指针锁但不弹暂停菜单
       if (self.game && !self.game.over && self.game.net && !self.paused && noModal && !Input.isTyping() &&
@@ -3597,6 +3672,9 @@ Engine.boot().catch((e) => {
   console.error(e);
   if (typeof SandstormLog !== 'undefined') {
     SandstormLog.error('sandstorm', 'engine boot failed: ' + (e && e.message ? e.message : String(e)), { immediate: true });
+  }
+  if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordError === 'function') {
+    FeedbackReporter.recordError('engine.boot', e && e.message ? e.message : String(e));
   }
   const f = $('fatal'); f.classList.remove('hidden');
   f.textContent = '启动失败：' + (e && e.message ? e.message : e) + '\n\n请确认浏览器支持 WebGL（推荐 Edge / Chrome 最新版）。';

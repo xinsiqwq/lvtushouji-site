@@ -461,6 +461,171 @@ class Game {
       site: (md && md.bomb && md.bomb.site) || '',
     };
   }
+  // 只读实时诊断快照（供 E07 问题反馈上报与排障面板读取真实局内状态，零副作用）
+  getDebugState() {
+    const md = this.mode || null;
+    const p = this.player || null;
+    const actors = Array.isArray(this.actors) ? this.actors : [];
+    let botCount = 0;
+    let aliveCT = 0;
+    let aliveT = 0;
+    for (let i = 0; i < actors.length; i++) {
+      const a = actors[i];
+      if (!a) continue;
+      if (a.isBot) botCount++;
+      if (a.alive) {
+        if (a.team === 'CT') aliveCT++;
+        else if (a.team === 'T') aliveT++;
+      }
+    }
+    const bomb = md && md.bomb ? md.bomb : null;
+    let bombState = 'none';
+    if (bomb) {
+      if (bomb.exploded) bombState = 'exploded';
+      else if (bomb.defused) bombState = 'defused';
+      else if (bomb.planted) bombState = 'planted';
+      else if (bomb.dropped) bombState = 'dropped';
+      else if (bomb.carrier) bombState = 'carried';
+    }
+    const bombPos = (bomb && bomb.pos && Number.isFinite(bomb.pos.x) && Number.isFinite(bomb.pos.y) && Number.isFinite(bomb.pos.z))
+      ? [_r2(bomb.pos.x), _r2(bomb.pos.y), _r2(bomb.pos.z)]
+      : null;
+    let timeLeft = null;
+    if (md && typeof md.timeLeft === 'function') {
+      const rawT = md.timeLeft();
+      if (Number.isFinite(rawT)) timeLeft = _r2(rawT);
+    }
+    const isOnline = !!this.net;
+    const role = this.spectatorOnly
+      ? 'spectator'
+      : (this.net ? (this.net.host ? 'host' : (this.net.isSpectator ? 'spectator' : 'guest')) : 'solo');
+
+    const mutators = [];
+    if (this.mut && typeof this.mut === 'object') {
+      for (const k of Object.keys(this.mut)) {
+        if (this.mut[k]) mutators.push(k);
+      }
+    } else if (this.opts && Array.isArray(this.opts.mutators)) {
+      for (const m of this.opts.mutators) if (m) mutators.push(String(m));
+    }
+
+    const sl = md && md.sameLoadout && typeof md.sameLoadout === 'object' ? md.sameLoadout : null;
+    const sameLoadoutActive = !!sl || !!(this.opts && this.opts.sameLoadout);
+    const kitId = (sl && typeof sl.kitId === 'string' && sl.kitId) ? sl.kitId : null;
+    const kitVersion = (sl && Number.isFinite(sl.kitVersion))
+      ? sl.kitVersion
+      : (this.opts && Number.isFinite(this.opts.kitVersion)
+        ? this.opts.kitVersion
+        : (sameLoadoutActive && typeof SameLoadout !== 'undefined' && Number.isFinite(SameLoadout.version) ? SameLoadout.version : null));
+
+    let brokenCount = 0;
+    if (this.world && typeof this.world.getBrokenBreakableIds === 'function') {
+      const brokenIds = this.world.getBrokenBreakableIds();
+      if (Array.isArray(brokenIds)) brokenCount = brokenIds.length;
+    }
+
+    const drops = Array.isArray(this.drops) ? this.drops : [];
+    const ct = this.contextTarget || null;
+    const contextTarget = ct ? {
+      kind: ct.kind || null,
+      dropId: ct.dropId != null ? ct.dropId : null,
+      wid: ct.wid || null,
+      label: ct.label || null,
+    } : null;
+
+    let playerState = null;
+    if (p) {
+      const inv = p.inv || {};
+      const nades = inv.nades || {};
+      const w = p.weapon || null;
+      const nowT = Number.isFinite(this.time) ? this.time : 0;
+      playerState = {
+        id: p.id != null ? p.id : null,
+        pid: p.pid != null ? p.pid : null,
+        name: p.name || null,
+        team: p.team || null,
+        alive: !!p.alive,
+        hp: Number.isFinite(p.hp) ? Math.round(p.hp) : null,
+        armor: Number.isFinite(p.armor) ? Math.round(p.armor) : null,
+        helmet: !!p.helmet,
+        money: Number.isFinite(p.money) ? Math.round(p.money) : null,
+        pos: (p.pos && Number.isFinite(p.pos.x) && Number.isFinite(p.pos.y) && Number.isFinite(p.pos.z))
+          ? [_r2(p.pos.x), _r2(p.pos.y), _r2(p.pos.z)]
+          : null,
+        vel: (p.vel && Number.isFinite(p.vel.x) && Number.isFinite(p.vel.y) && Number.isFinite(p.vel.z))
+          ? [_r2(p.vel.x), _r2(p.vel.y), _r2(p.vel.z)]
+          : null,
+        yaw: Number.isFinite(p.yaw) ? _r2(p.yaw) : null,
+        pitch: Number.isFinite(p.pitch) ? _r2(p.pitch) : null,
+        onGround: !!p.onGround,
+        ducked: !!p.ducked,
+        sliding: !!p.sliding,
+        scoped: Number.isFinite(p.scoped) ? p.scoped : (p.scoped ? 1 : 0),
+        slot: p.slot || null,
+        weaponId: w ? (w.id || null) : null,
+        mag: (w && Number.isFinite(w.mag)) ? w.mag : null,
+        reserve: (w && Number.isFinite(w.reserve)) ? w.reserve : null,
+        reloading: !!p.reloading,
+        switching: !!(Number.isFinite(p.drawEnd) && p.drawEnd > nowT),
+        planting: !!p.planting,
+        defusing: !!p.defusing,
+        inv: {
+          primary: inv.primary ? inv.primary.id : null,
+          secondary: inv.secondary ? inv.secondary.id : null,
+          knife: inv.knife ? inv.knife.id : null,
+          zeus: !!inv.zeus,
+          c4: !!inv.c4,
+          defuser: !!inv.defuser,
+          nades: {
+            he: Number(nades.he) || 0,
+            flash: Number(nades.flash) || 0,
+            smoke: Number(nades.smoke) || 0,
+            molotov: Number(nades.molotov) || 0,
+            decoy: Number(nades.decoy) || 0,
+          },
+        },
+      };
+    }
+
+    return {
+      match: {
+        inMatch: true,
+        mode: (md && md.id) || (this.opts && this.opts.mode) || null,
+        map: (this.map && this.map.id) || (this.opts && this.opts.map) || null,
+        round: (md && Number.isSafeInteger(md.round)) ? md.round : 0,
+        phase: (md && md.phase) || null,
+        scoreCT: (md && md.score && Number.isFinite(md.score.CT)) ? md.score.CT : 0,
+        scoreT: (md && md.score && Number.isFinite(md.score.T)) ? md.score.T : 0,
+        timeLeft,
+        isOnline,
+        role,
+        over: !!this.over,
+        frozen: !!this.frozen,
+        sameLoadout: sameLoadoutActive,
+        kitId,
+        kitVersion,
+        mutators,
+        lowGrav: !!(this.opts && this.opts.lowGrav),
+      },
+      player: playerState,
+      worldSync: {
+        dropVer: Number.isSafeInteger(this._dropVer) ? this._dropVer : 0,
+        dropSeq: Number.isSafeInteger(this._dropSeq) ? this._dropSeq : 0,
+        dropFullVer: Number.isSafeInteger(this._dropFullVer) ? this._dropFullVer : -1,
+        dropsCount: drops.length,
+        breakablesBrokenCount: brokenCount,
+        botCount,
+        actorCount: actors.length,
+        aliveCT,
+        aliveT,
+        bombState,
+        bombSite: (bomb && bomb.site) || null,
+        bombTimer: (bomb && bomb.planted && Number.isFinite(bomb.timer)) ? _r2(bomb.timer) : null,
+        bombPos,
+        contextTarget,
+      },
+    };
+  }
   _ensureDropSyncState() {
     if (!Number.isSafeInteger(this._dropRound) || this._dropRound < 0) {
       this._dropRound = (this.mode && Number.isSafeInteger(this.mode.round) && this.mode.round >= 0) ? this.mode.round : 0;
@@ -2907,8 +3072,8 @@ class Game {
       }
     }
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.recordTick) KillcamMVP.recordTick(this, dt);
-    if (!this.spectatorOnly && this.net && this.net.predictWeapon) this.net.predictWeapon(dt);
-    if (!this.spectatorOnly && this.net && this.net.sendInput) this.net.sendInput();
+    if (!this.spectatorOnly && !this.over && this.net && this.net.predictWeapon) this.net.predictWeapon(dt);
+    if (!this.spectatorOnly && !this.over && this.net && this.net.sendInput) this.net.sendInput();
     if (this.over) {
       const hold = typeof HUD !== 'undefined' && HUD.postMatchHold;
       if (!hold) this.overT += dt;

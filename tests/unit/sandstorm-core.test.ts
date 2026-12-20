@@ -1120,6 +1120,7 @@ describe('Sandstorm v5.0 Core Engine Invariants (Weapons, Ballistics, Maps, NavG
       'js/lobby-ui.js',
       'js/net.js',
       'js/game.js',
+      'js/feedback.js',
       'js/main.js',
     ]);
 

@@ -913,7 +913,7 @@ const HUD = (() => {
       for (const id of [
         'arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'scope',
         'deathinfo', 'spectate', 'progress', 'reloadBar', 'nadeThrowPill', 'contextPrompt',
-        'spawnProtBadge', 'postMatchBar', 'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
+        'spawnProtBadge', 'postMatchBar', 'scoreboard', 'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
         'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar', 'netDiagPill', 'timeoutBanner',
       ]) {
         show(id, false);

@@ -167,6 +167,7 @@
       <button type="button" id="btnGlbPreview" class="tool-btn" title="打开全量 3D GLB 模型与 AI PBR 贴图预览工坊">3D 工坊</button>
       <button type="button" id="btnSettings" class="tool-btn">设置</button>
       <button type="button" id="btnHelp" class="tool-btn">说明</button>
+      <button type="button" id="btnFeedback" class="tool-btn" title="反馈问题并自动附带实时诊断状态 (F8)">问题反馈</button>
       <button type="button" id="btnReturnArcade" class="tool-btn arcade-btn">返回游乐场</button>
       <!-- 兼容 net.js Lobby.init() 与旧版测试选择器的隐藏触发器 -->
       <button type="button" id="btnNet" class="hidden" aria-hidden="true" tabindex="-1">云端联机</button>
@@ -445,6 +446,7 @@
     <button type="button" id="btnPauseArmory">军械工坊 3.0</button>
     <button type="button" id="btnPauseSettings">设置</button>
     <button type="button" id="btnPauseHelp">操作说明</button>
+    <button type="button" id="btnPauseFeedback">问题反馈 (F8)</button>
     <button type="button" id="btnQuit">退出到主菜单</button>
     <button type="button" id="btnPauseReturnArcade">返回火星游乐场</button>
     <div class="hint" id="pauseHint" aria-live="polite"></div>
@@ -572,6 +574,113 @@
   </div>
 </div>
 
+<!-- ============ E07 问题反馈与实时状态诊断上报弹窗 (F8) ============ -->
+<div id="feedbackModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="fbTitle">
+  <div class="panel wide fb-panel">
+    <div class="fb-head">
+      <div>
+        <h2 id="fbTitle" class="ptitle">问题反馈 · 实时状态采集</h2>
+        <div class="fb-sub">自动抓取当前局内/联机/渲染真实状态（已做敏感信息脱敏），支持一键上报或离线导出</div>
+      </div>
+      <button type="button" id="btnFbClose" class="fb-close-btn" aria-label="关闭问题反馈窗口">✕</button>
+    </div>
+
+    <div id="fbSuccess" class="fb-success hidden" role="status" aria-live="polite">
+      <div class="fb-success-main">
+        <span class="fb-success-tag">上报成功</span>
+        <span>反馈编号：<code id="fbReportId"></code></span>
+        <button type="button" id="btnFbCopyId" class="fb-mini-btn">复制编号</button>
+      </div>
+      <div id="fbSuccessMeta" class="fb-success-meta"></div>
+    </div>
+
+    <form id="fbForm" class="fb-form" novalidate>
+      <div class="fb-grid-2">
+        <label class="fb-field" for="fbCategory">
+          <span>问题分类 *</span>
+          <select id="fbCategory" name="category" required>
+            <option value="render_flicker">画面闪烁 / 渲染异常</option>
+            <option value="net_sync">联机同步 / 掉线延迟</option>
+            <option value="gameplay_bug" selected>玩法逻辑 / 武器异常</option>
+            <option value="controls_stuck">按键卡死 / 视角锁定</option>
+            <option value="audio_ui">音频 / HUD 界面</option>
+            <option value="performance">帧率卡顿 / 性能</option>
+            <option value="other">其他问题</option>
+          </select>
+        </label>
+        <label class="fb-field" for="fbSeverity">
+          <span>严重程度 *</span>
+          <select id="fbSeverity" name="severity" required>
+            <option value="low">低（轻微体验）</option>
+            <option value="medium" selected>中（影响对局）</option>
+            <option value="high">高（严重故障）</option>
+            <option value="critical">紧急（崩溃 / 无法游玩）</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="fb-field" for="fbSummary">
+        <span>问题摘要（2～120 字）*</span>
+        <input id="fbSummary" name="summary" type="text" maxlength="120" required autocomplete="off" placeholder="例如：重连后地面出现已拾取的残留 AK-47 / 某地图地板偶发闪烁">
+      </label>
+
+      <div class="fb-grid-2">
+        <label class="fb-field" for="fbDescription">
+          <span>详细描述（选填，最多 2000 字）</span>
+          <textarea id="fbDescription" name="description" rows="3" maxlength="2000" placeholder="描述发生时的表现、频率或预期行为…"></textarea>
+        </label>
+        <label class="fb-field" for="fbRepro">
+          <span>复现步骤（选填，最多 1500 字）</span>
+          <textarea id="fbRepro" name="reproSteps" rows="3" maxlength="1500" placeholder="1. 进入…&#10;2. 操作…&#10;3. 触发异常…"></textarea>
+        </label>
+      </div>
+
+      <div class="fb-diag-box">
+        <div class="fb-diag-top">
+          <div class="fb-diag-title">实时运行状态快照</div>
+          <div class="fb-diag-tools">
+            <label class="fb-shot-toggle" for="fbIncludeShot">
+              <input id="fbIncludeShot" type="checkbox" checked>
+              <span>附带压缩画面截图</span>
+            </label>
+            <button type="button" id="btnFbRefresh" class="fb-mini-btn">刷新状态</button>
+            <button type="button" id="btnFbTogglePreview" class="fb-mini-btn" aria-expanded="false" aria-controls="fbPreviewBody">展开实时 JSON</button>
+          </div>
+        </div>
+        <div id="fbStateChips" class="fb-chips"></div>
+        <div class="fb-diag-meta-row">
+          <span id="fbStateSize" class="fb-meta-txt"></span>
+          <span id="fbShotMeta" class="fb-meta-txt"></span>
+        </div>
+        <div id="fbShotPreviewWrap" class="fb-shot-wrap hidden">
+          <img id="fbShotImg" alt="当前游戏画布压缩预览">
+        </div>
+        <div id="fbPreviewBody" class="fb-preview-body hidden">
+          <pre id="fbStatePreview" class="fb-json-pre"></pre>
+        </div>
+      </div>
+
+      <div id="fbStatus" class="fb-status" role="status" aria-live="polite"></div>
+
+      <div class="fb-actions">
+        <div class="fb-actions-left">
+          <button type="button" id="btnFbCopyJson">复制诊断 JSON</button>
+          <button type="button" id="btnFbDownloadJson">下载诊断文件</button>
+        </div>
+        <div class="fb-actions-right">
+          <button type="button" id="btnFbCancel">取消</button>
+          <button type="submit" id="btnFbSubmit" class="primary">上传反馈</button>
+        </div>
+      </div>
+    </form>
+
+    <div id="fbHistoryWrap" class="fb-history hidden">
+      <div class="fb-hist-title">本机最近提交记录</div>
+      <div id="fbHistoryList" class="fb-hist-list"></div>
+    </div>
+  </div>
+</div>
+
 <!-- ============ 载入 ============ -->
 <div id="loading">
   <div class="logo">沙暴行动</div>
@@ -623,6 +732,7 @@
 <script src="js/lobby-ui.js"></script>
 <script src="js/net.js"></script>
 <script src="js/game.js"></script>
+<script src="js/feedback.js"></script>
 <script src="js/main.js"></script>
 </body>
 </html>

@@ -759,6 +759,25 @@ const Input = {
           if (ctrlDanger || altNav || e.code === 'Backspace' || e.code === 'AltLeft' || e.code === 'AltRight' || e.code === 'F1' || e.code === 'F2') {
             e.preventDefault();
           }
+          // 联机自动重赛/开局时非房主端无鼠标手势会导致指针未自动锁定；玩家首次按移动/跳跃/蹲伏键时利用合法键盘用户激活自动回锁并立即响应
+          const isMoveResumeKey =
+            !composing && !e.ctrlKey && !e.metaKey && !e.altKey &&
+            (e.code === this.codeFor('fwd') || e.code === this.codeFor('back') ||
+              e.code === this.codeFor('left') || e.code === this.codeFor('right') ||
+              e.code === this.codeFor('jump') || e.code === this.codeFor('duck') ||
+              e.code === 'KeyW' || e.code === 'KeyA' || e.code === 'KeyS' || e.code === 'KeyD');
+          const uiBlocking =
+            (typeof Engine !== 'undefined' && (Engine.paused || (Engine.armory && Engine.armory.open))) ||
+            (typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen)) ||
+            (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen());
+          if (isMoveResumeKey && !uiBlocking) {
+            this.focusCanvas();
+            this.lock({ skipFullscreen: true });
+            if (!e.repeat && !this.down.has(e.code)) this.pressed.add(e.code);
+            this.down.add(e.code);
+            e.preventDefault();
+            return;
+          }
         }
         return;
       }
@@ -1267,6 +1286,17 @@ const Input = {
   isDown(code) { return this.down.has(code); },
   wasPressed(code) { return this.pressed.has(code); },
   takeMouse() { const r = [this.dx, this.dy]; this.dx = 0; this.dy = 0; return r; },
+  resetState() {
+    this._clearSoftFire();
+    this.down.clear();
+    this.pressed.clear();
+    this.mouse.fill(false);
+    this.mPressed.fill(false);
+    this.mReleased.fill(false);
+    this.dx = 0; this.dy = 0; this.wheel = 0; this.wheelAcc = 0;
+    this.dragging = false; this.dragBtn = -1;
+    this.touchMove = null; this.touchSwitch = false;
+  },
   endTick() { this.pressed.clear(); this.mPressed.fill(false); this.mReleased.fill(false); this.wheel = 0; },
 };
 
