@@ -846,6 +846,24 @@ const Effects = (() => {
       f.sp.visible = true; f.t = 0;
     },
 
+    // G02 枪管余热上升细烟（仅写入视觉粒子池 P，绝不污染 Effects.smokes 与战术遮挡 smokeBlocks）
+    muzzleWisp(pos, heat = 0.5, opts = {}) {
+      if (!P || !pos) return;
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      if (S.v8FeelFx === false) return;
+      const h = clamp(Number(heat) || 0, 0, 1);
+      if (h < 0.25) return;
+      const scoped = !!(opts && opts.scoped);
+      const op = clamp((0.05 + h * 0.11) * (scoped ? 0.35 : 1), 0.02, 0.16);
+      P.spawnRaw(
+        pos.x + rand(-0.012, 0.012), pos.y + 0.02 + (scoped ? 0.04 : 0), pos.z + rand(-0.012, 0.012),
+        rand(-0.08, 0.08), rand(0.28, 0.52), rand(-0.08, 0.08),
+        rand(0.55, 0.95), 0.022, rand(0.085, 0.14),
+        -1, rand(-0.8, 0.8), op,
+        0.78, 0.80, 0.84, 1.6, -0.35, 1, 0,
+      );
+    },
+
     slideDust(pos, vel) {
       const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? SEA_DUST_RGB : DUST.sand;
       for (let i = 0; i < 2; i++) {

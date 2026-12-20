@@ -76,6 +76,10 @@ class ViewModel {
     this.shellGen = 0;
     this.pendingShells = [];
     this.lastEjectMeta = null;
+    this.barrelHeat = 0;
+    this.heatEmitAcc = 0;
+    this.wallDistanceM = null;
+    this.wallPull = 0;
     this._lastActor = null;
     this._seenEv = new WeakSet();
     this._opticSway = {
@@ -89,6 +93,142 @@ class ViewModel {
     this.buildArms();
     this.buildFlash();
     this.buildSlashArc();
+    this.buildHeatShimmer();
+  }
+
+  buildHeatShimmer() {
+    // G02 局部枪口轻热浪面片（绝非全屏后处理；零不安全 pow()；低画质与开镜严格隐藏）
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uHeat: { value: 0 },
+      },
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      blending: THREE.NormalBlending,
+      side: THREE.DoubleSide,
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        uniform float uTime;
+        uniform float uHeat;
+        varying vec2 vUv;
+        void main() {
+          float dx = (vUv.x - 0.5) * 2.0;
+          float wave = sin(vUv.y * 16.0 - uTime * 9.5) * 0.20 * vUv.y;
+          float core = exp(-(dx + wave) * (dx + wave) * 4.2);
+          float vert = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.28, vUv.y);
+          float shimmer = 0.55 + 0.45 * sin(vUv.y * 24.0 - uTime * 13.0 + dx * 4.0);
+          float a = core * vert * shimmer * clamp((uHeat - 0.35) * 0.55, 0.0, 0.22);
+          if (a < 0.008) discard;
+          gl_FragColor = vec4(0.86, 0.88, 0.90, a);
+        }`,
+    });
+    this.heatShimmerMat = mat;
+    this.heatShimmerMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.11, 0.16), mat);
+    this.heatShimmerMesh.visible = false;
+    this.heatShimmerMesh.frustumCulled = false;
+    this.heatShimmerMesh.renderOrder = 5;
+    this.root.add(this.heatShimmerMesh);
+  }
+
+  static heatGainFor(def) {
+    if (!def || def.type === 'knife' || def.type === 'grenade' || def.type === 'c4' || def.type === 'zeus') return 0;
+    if (def.type === 'lmg') return 0.075;
+    if (def.type === 'smg') return 0.068;
+    if (def.type === 'shotgun') return 0.18;
+    if (def.type === 'sniper') return def.autoSniper ? 0.16 : 0.22;
+    if (def.type === 'pistol') return def.id === 'deagle' || def.id === 'revolver' ? 0.16 : 0.08;
+    return 0.095;
+  }
+
+  setWallDistance(d) {
+    this.wallDistanceM = (d != null && Number.isFinite(Number(d))) ? Math.max(0, Number(d)) : null;
+  }
+
+  static wallThresholdFor(id, type) {
+    if (type === 'knife' || type === 'grenade' || type === 'c4' || type === 'zeus') return 0;
+    if (type === 'sniper' || type === 'lmg') return id === 'barrett' ? 1.02 : 0.90;
+    if (type === 'rifle' || type === 'shotgun') return 0.78;
+    if (type === 'smg') return id === 'p90' ? 0.60 : 0.66;
+    if (type === 'pistol') return 0.48;
+    return 0;
+  }
+
+  static computeFirearmInspect(id, type, T, lh) {
+    const sx = lh ? -1 : 1;
+    const isBullpup = id === 'aug' || id === 'sg553' || id === 'famas' || id === 'p90';
+    const isDual = id === 'elite';
+    const isRev = id === 'revolver';
+    const isPistol = type === 'pistol';
+    const isSniper = type === 'sniper';
+    const isHeavy = type === 'lmg' || type === 'shotgun' || isSniper;
+    const a = smoothstep(0.0, 0.22, T) * (1 - smoothstep(0.42, 0.58, T));
+    const b = smoothstep(0.50, 0.68, T) * (1 - smoothstep(0.84, 1.0, T));
+    let px = 0, py = 0, pz = 0, rx = 0, ry = 0, rz = 0, charmPulse = 0, revSpin = 0;
+    if (isDual) {
+      const flourish = Math.sin(T * Math.PI);
+      py = flourish * 0.032;
+      pz = flourish * 0.04;
+      rx = flourish * 0.16;
+      rz = (a - b) * 0.46 * sx;
+      ry = (a - b) * 0.34 * sx;
+      charmPulse = (a - b) * 0.6;
+    } else if (isPistol) {
+      ry = (a * 0.78 - b * 0.52) * sx;
+      rz = (a * 0.48 - b * 0.66) * sx;
+      rx = a * 0.18 + b * 0.14;
+      px = -(a * 0.045 + b * 0.025) * sx;
+      py = a * 0.026;
+      pz = a * 0.045;
+      charmPulse = (a - b) * 0.85;
+      if (isRev) revSpin = smoothstep(0.24, 0.62, T);
+    } else if (isSniper) {
+      ry = (a * 0.66 - b * 0.42) * sx;
+      rz = (a * 0.42 - b * 0.52) * sx;
+      rx = a * 0.14 + b * 0.18;
+      px = -(a * 0.05 + b * 0.02) * sx;
+      py = -a * 0.014;
+      pz = a * 0.055;
+      charmPulse = (a - b) * 0.65;
+    } else if (isHeavy) {
+      ry = (a * 0.62 - b * 0.38) * sx;
+      rz = (a * 0.46 - b * 0.56) * sx;
+      rx = a * 0.16 + b * 0.18;
+      px = -(a * 0.055 + b * 0.025) * sx;
+      pz = a * 0.05;
+      charmPulse = (a - b) * 0.75;
+    } else if (isBullpup) {
+      ry = (a * 0.74 - b * 0.48) * sx;
+      rz = (a * 0.52 - b * 0.68) * sx;
+      rx = a * 0.18 + b * 0.16;
+      px = -(a * 0.048 + b * 0.024) * sx;
+      pz = a * 0.048;
+      charmPulse = (a - b) * 0.82;
+    } else {
+      // 标准步枪 / 冲锋枪
+      ry = (a * 0.82 - b * 0.46) * sx;
+      rz = (a * 0.56 - b * 0.70) * sx;
+      rx = a * 0.20 + b * 0.20;
+      px = -(a * 0.058 + b * 0.028) * sx;
+      pz = a * 0.052;
+      charmPulse = (a - b) * 0.90;
+    }
+    // 严格钳制手腕旋转角度，避免过度扭腕穿帮
+    return {
+      px, py, pz,
+      rx: clamp(rx, -0.52, 0.52),
+      ry: clamp(ry, -0.88, 0.88),
+      rz: clamp(rz, -0.75, 0.75),
+      charmPulse,
+      revSpin,
+      dur: isSniper || isHeavy ? 3.4 : isPistol ? 2.8 : 3.2,
+    };
   }
 
   getOpticSway() {
@@ -594,6 +734,10 @@ class ViewModel {
     this.resetParts(this.cur);
     this.cur.group.visible = true;
     this.clearPendingShells();
+    this.barrelHeat = 0;
+    this.heatEmitAcc = 0;
+    this.wallPull = 0;
+    if (this.heatShimmerMesh) this.heatShimmerMesh.visible = false;
   }
   invalidateWeapon(id) {
     const prefix = id ? id + ':' : '';
@@ -712,6 +856,8 @@ class ViewModel {
         if (def.type === 'lmg') this.beltShake = 1.0;
         // 巴雷特短后坐枪管复进
         if (def.id === 'barrett') this.barrettKick = 1.0;
+        // G02 枪管积热
+        this.barrelHeat = clamp((this.barrelHeat || 0) + ViewModel.heatGainFor(def), 0, 1);
 
         if (def.type === 'zeus') {
           this.zeusFlash = 1.0;
@@ -925,9 +1071,18 @@ class ViewModel {
 
     this.hidden = (!!actor.scoped && !is3dOptic) || !actor.alive;
     this.root.visible = !this.hidden;
+    // G02 枪管散热衰减 & 隐藏/开镜/低画质状态热浪清理
+    if (this.barrelHeat > 0) {
+      this.barrelHeat = Math.max(0, this.barrelHeat - dt * (0.14 + 0.22 * this.barrelHeat));
+    }
+    if (!actor.alive) {
+      this.barrelHeat = 0;
+      this.wallPull = 0;
+    }
     if (this.hidden) {
       this.flash.visible = false;
       if (this.slashArc) this.slashArc.visible = false;
+      if (this.heatShimmerMesh) this.heatShimmerMesh.visible = false;
       this.mflight.intensity = 0;
       this.adsAmount = actor.alive && actor.scoped ? 1 : 0;
       os.adsAmount = this.adsAmount;
@@ -977,6 +1132,61 @@ class ViewModel {
     pos.x += (S.vmX - 1) * 0.008 * (1 - ob);
     pos.z -= (S.vmY - 1) * 0.01 * (1 - ob);
     pos.y += (S.vmZ + 1) * 0.008 * (1 - ob);
+
+    // G05 近墙枪械柔顺回收（仅视觉，开镜/狙击/关闭开关自动归零，绝不改弹道与视角）
+    const wThresh = ViewModel.wallThresholdFor(id, type);
+    const wdRaw = (actor && Number.isFinite(actor.wallDistanceM)) ? actor.wallDistanceM : this.wallDistanceM;
+    const wallOn = S.v8FeelFx !== false && S.v8WallPullback !== false && wThresh > 0 && !actor.scoped && (actor.zoom || 0) === 0;
+    let targetPull = 0;
+    if (wallOn && wdRaw != null && Number.isFinite(wdRaw)) {
+      const dead = 0.02;
+      if (wdRaw < wThresh - (this.wallPull > 0.01 ? -dead : dead)) {
+        targetPull = clamp((wThresh - wdRaw) / Math.max(0.28, wThresh - 0.16), 0, 1);
+      }
+    }
+    this.wallPull = damp(this.wallPull || 0, targetPull, targetPull > (this.wallPull || 0) ? 14 : 10, dt);
+    const pullEff = this.wallPull * (1 - clamp(ob * 1.4, 0, 1));
+    if (pullEff > 0.002) {
+      const sx = lh ? -1 : 1;
+      pos.z += pullEff * 0.135;
+      pos.y -= pullEff * 0.045;
+      pos.x -= pullEff * 0.032 * sx;
+      rot.x += pullEff * 0.42;
+      rot.y -= pullEff * 0.14 * sx;
+      rot.z += pullEff * 0.16 * sx;
+    }
+
+    // G02 枪口上升细烟与可选局部轻热浪（低画质/开镜/关闭开关自动禁用热浪）
+    if (this.barrelHeat > 0.28 && S.v8FeelFx !== false && !this.hidden && typeof Effects !== 'undefined' && Effects.muzzleWisp) {
+      const rate = S.quality === 'low' ? 2.8 : 6.0;
+      this.heatEmitAcc += dt * rate * this.barrelHeat;
+      if (this.heatEmitAcc >= 1) {
+        this.heatEmitAcc -= 1;
+        const mw = new THREE.Vector3();
+        this.muzzleWorld(mw);
+        Effects.muzzleWisp(mw, this.barrelHeat, { scoped: ob > 0.4 || (actor.zoom || 0) > 0 });
+      }
+    } else {
+      this.heatEmitAcc = 0;
+    }
+    if (this.heatShimmerMesh && this.heatShimmerMat) {
+      const showShim = this.barrelHeat > 0.40
+        && S.v8FeelFx !== false
+        && S.v8HeatShimmer !== false
+        && S.quality !== 'low'
+        && !this.hidden
+        && ob < 0.35
+        && (actor.zoom || 0) === 0
+        && m.muzzle;
+      this.heatShimmerMesh.visible = !!showShim;
+      if (showShim) {
+        this.heatShimmerMat.uniforms.uTime.value = this.t;
+        this.heatShimmerMat.uniforms.uHeat.value = this.barrelHeat;
+        _vmA.copy(m.muzzle.position).applyMatrix4(m.group.matrix);
+        this.heatShimmerMesh.position.set(_vmA.x, _vmA.y + 0.055, _vmA.z);
+        this.heatShimmerMesh.lookAt(0, 0, 0);
+      }
+    }
 
     // 走动摆动、武器重量惯性与横移微倾
     const bobAmt = (S.vmBob ? frac * (actor.onGround ? 1 : 0.2) * (1 - actor.slideAmt) : 0) * adsDamp;
@@ -1374,15 +1584,37 @@ class ViewModel {
       m.slide.position.z = m.slideBase.z + (this.slideBack ? 0.035 : 0);
     }
 
-    // 通用检视 + 赤霄唐刀纳鞘检视 + 战术战斧单手旋斧检视
+    // G04 开镜立即打断检视，防止镜内遮挡
+    if (this.inspect >= 0 && (actor.scoped || ob > 0.05 || (actor.zoom || 0) > 0)) {
+      this.inspect = -1;
+    }
+    // G04 分枪类自然检视编排（保留冷兵器专属检视不变）
     if (this.inspect >= 0) {
-      this.inspect += dt / 2.8;
-      const T = this.inspect;
-      const a = smoothstep(0, 0.2, T) * (1 - smoothstep(0.45, 0.6, T));
-      const b = smoothstep(0.5, 0.65, T) * (1 - smoothstep(0.85, 1, T));
-      rot.y += a * 0.9 - b * 0.5; rot.z += a * 0.6 - b * 0.9; rot.x += a * 0.2 + b * 0.25;
-      pos.x -= a * 0.06 + b * 0.03; pos.z += a * 0.05;
-      if (T >= 1) this.inspect = -1;
+      const feelOn = S.v8FeelFx !== false;
+      if (!feelOn) {
+        this.inspect += dt / 2.8;
+        const T = this.inspect;
+        const a = smoothstep(0, 0.2, T) * (1 - smoothstep(0.45, 0.6, T));
+        const b = smoothstep(0.5, 0.65, T) * (1 - smoothstep(0.85, 1, T));
+        rot.y += a * 0.9 - b * 0.5; rot.z += a * 0.6 - b * 0.9; rot.x += a * 0.2 + b * 0.25;
+        pos.x -= a * 0.06 + b * 0.03; pos.z += a * 0.05;
+        if (T >= 1) this.inspect = -1;
+      } else {
+        const preview = ViewModel.computeFirearmInspect(id, type, clamp(this.inspect, 0, 1), lh);
+        this.inspect += dt / preview.dur;
+        const T = clamp(this.inspect, 0, 1);
+        const ins = ViewModel.computeFirearmInspect(id, type, T, lh);
+        pos.x += ins.px; pos.y += ins.py; pos.z += ins.pz;
+        rot.x += ins.rx; rot.y += ins.ry; rot.z += ins.rz;
+        if (ins.revSpin > 0 && m.cylinder) {
+          this.revCylTarget += dt * 4.5 * ins.revSpin;
+        }
+        if (Math.abs(ins.charmPulse) > 0.01) {
+          this.charmVelX = (this.charmVelX || 0) + ins.charmPulse * dt * 2.2;
+          this.charmVelZ = (this.charmVelZ || 0) + ins.charmPulse * dt * 1.4;
+        }
+        if (T >= 1) this.inspect = -1;
+      }
     }
     if (this.katanaInspect >= 0 && id === 'katana') {
       this.katanaInspect += dt / 3.1;
