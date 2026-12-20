@@ -166,6 +166,25 @@ const MapGen = (() => {
   for (const m of MAPS) Object.defineProperty(MAPS, m.id, { value: m, enumerable: false, configurable: true });
   const CUSTOM_BUILDERS = Object.create(null);
 
+  const PILOT_BREAKABLES = {
+    dust: {
+      glass: [
+        { id: 'dust_glass_b_window', min: [-16.85, 1.04, -27.85], max: [-16.75, 2.72, -24.15], hp: 35, kind: 'glass' },
+        { id: 'dust_glass_a_short', min: [14.95, 1.04, -15.85], max: [15.05, 2.44, -13.75], hp: 35, kind: 'glass' },
+        { id: 'dust_glass_a_long', min: [28.15, 1.14, 21.15], max: [28.25, 2.54, 24.85], hp: 35, kind: 'glass' },
+        { id: 'dust_glass_b_plat', min: [-32.16, 0.94, -35.85], max: [-32.06, 2.34, -34.15], hp: 35, kind: 'glass' },
+      ],
+      lamps: [
+        { id: 'dust_lamp_mid', x: 0.0, y: 2.58, z: -21.5, hp: 15 },
+        { id: 'dust_lamp_along', x: 37.0, y: 2.78, z: 17.0, hp: 15 },
+        { id: 'dust_lamp_btun_n', x: -33.0, y: 2.75, z: -5.6, hp: 15 },
+        { id: 'dust_lamp_btun_m', x: -33.0, y: 2.75, z: 5.2, hp: 15 },
+        { id: 'dust_lamp_btun_s', x: -33.0, y: 2.75, z: 16.0, hp: 15 },
+        { id: 'dust_lamp_ltun', x: -18.2, y: 2.75, z: 6.0, hp: 15 },
+      ],
+    },
+  };
+
   function registerMap(meta, builderFn) {
     if (!meta || !meta.id || typeof builderFn !== 'function') return;
     const idx = MAPS.findIndex((m) => m.id === meta.id);
@@ -748,8 +767,10 @@ reflectedLight.directDiffuse *= dirAO;`);
     };
 
     const breakable = (def) => {
-      const br = world.addBreakable(def);
+      const isLamp = def && def.visualKind === 'lamp';
+      const br = world.addBreakable(isLamp ? Object.assign({}, def, { kind: 'glass' }) : def);
       if (!br) return null;
+      if (isLamp) br.visualKind = 'lamp';
       const sx = Math.max(0.06, br.maxX - br.minX);
       const sy = Math.max(0.06, br.maxY - br.minY);
       const sz = Math.max(0.06, br.maxZ - br.minZ);
@@ -761,7 +782,30 @@ reflectedLight.directDiffuse *= dirAO;`);
       broken.position.set(br.center.x, br.center.y, br.center.z);
       broken.visible = false;
 
-      if (br.kind === 'glass') {
+      if (isLamp) {
+        // G10 可击灭悬吊灯具（亮度低于 Bloom 阈值 1.38，仅局部装饰光晕，零全局变暗）
+        const cordM = trackMat(new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.85 }));
+        const shadeM = trackMat(new THREE.MeshStandardMaterial({ color: 0x2a313c, roughness: 0.45, metalness: 0.65, side: THREE.DoubleSide }));
+        const bulbM = trackMat(new THREE.MeshStandardMaterial({ color: 0xfff3d0, emissive: 0xffd27a, emissiveIntensity: 1.26, roughness: 0.2 }));
+        const deadSocketM = trackMat(new THREE.MeshStandardMaterial({ color: 0x12151a, roughness: 0.9 }));
+        const haloM = trackMat(new THREE.MeshBasicMaterial({
+          color: new THREE.Color(1.05, 0.84, 0.48), transparent: true, opacity: 0.14,
+          blending: THREE.AdditiveBlending, depthWrite: false,
+        }));
+        const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.30, 5), cordM);
+        cord.position.y = 0.24;
+        const shade = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.13, 12, 1, true), shadeM);
+        shade.position.y = 0.07;
+        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.068, 10, 8), bulbM);
+        const halo = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 8), haloM);
+        intact.add(cord, shade, bulb, halo);
+        const bCord = cord.clone();
+        const bShade = shade.clone();
+        bShade.rotation.z = 0.28;
+        const bSock = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.025, 0.055, 8), deadSocketM);
+        bSock.position.y = 0.01;
+        broken.add(bCord, bShade, bSock);
+      } else if (br.kind === 'glass') {
         const glassMat = trackMat(new THREE.MeshStandardMaterial({
           color: 0x8be4ff, emissive: 0x124864, emissiveIntensity: 0.55,
           transparent: true, opacity: 0.36, roughness: 0.06, metalness: 0.25,
@@ -2612,11 +2656,14 @@ reflectedLight.directDiffuse *= dirAO;`);
       solid(-18.07, 0, -40, -17.93, 2.6, -37.4, 'door', { phys: 'wood' });
       props.signs.push({ tex: SP.siteB, x: -41.98, y: 2.8, z: -30, ry: Math.PI / 2, s: 2.2 });
       props.signs.push({ tex: SP.siteB, x: -30.02, y: 2.0, z: -14.5, ry: -Math.PI / 2, s: 1.3 });
+      // G10 试点地图（dust）：跳过与可击灭灯具重叠的静态灯具，改由 breakable(visualKind:'lamp') 创建
+      const pilotDust = PILOT_BREAKABLES.dust;
+      const nearPilotLamp = (lx, ly, lz) => pilotDust.lamps.some((pl) => Math.hypot(pl.x - lx, pl.y - ly, pl.z - lz) < 1.85);
       // B 洞 / 下水道
       solid(-36, 3.2, -12, -30, 3.6, 26, 'beam', { tint: [1, 1, 1] });
-      for (let z = -11; z < 26; z += 3.6) { decor(-36, 2.95, z, -30, 3.2, z + 0.24, 'beam', { tint: [0.85, 0.85, 0.85] }); if (z + 1.8 < 25.5) lamp(-33, 2.75, z + 1.8); }
+      for (let z = -11; z < 26; z += 3.6) { decor(-36, 2.95, z, -30, 3.2, z + 0.24, 'beam', { tint: [0.85, 0.85, 0.85] }); if (z + 1.8 < 25.5 && !nearPilotLamp(-33, 2.75, z + 1.8)) lamp(-33, 2.75, z + 1.8); }
       solid(-30, 3.2, 4, -9, 3.6, 8, 'beam', { tint: [1, 1, 1] });
-      for (let x = -29; x < -9; x += 3.6) { decor(x, 2.95, 4, x + 0.24, 3.2, 8, 'beam', { tint: [0.85, 0.85, 0.85] }); if (x + 1.8 < -9.5) lamp(x + 1.8, 2.75, 6); }
+      for (let x = -29; x < -9; x += 3.6) { decor(x, 2.95, 4, x + 0.24, 3.2, 8, 'beam', { tint: [0.85, 0.85, 0.85] }); if (x + 1.8 < -9.5 && !nearPilotLamp(x + 1.8, 2.75, 6)) lamp(x + 1.8, 2.75, 6); }
       solid(-36, 3.4, 29.5, -25, 3.8, 38, 'beam', { tint: [1, 1, 1] });
       crate(-34.8, 2.8); crate(-21.2, 35.8); barrel(-35.4, 31.4); barrel(-34.6, 31.4, 0, [0.6, 0.45, 0.15]);
       // T 出生点
@@ -2633,7 +2680,19 @@ reflectedLight.directDiffuse *= dirAO;`);
       wire(V(14, 4.4, 26), V(14, 4.4, 32), 0.5);
       wire(V(-18, 4.4, 33), V(-6, 4.4, 28), 0.75);
       wire(V(-12, 4.5, -44), V(12, 4.5, -44), 1.1);
-      lamp(0, 2.58, -21.5); lamp(37, 2.78, 17);
+      for (const gDef of pilotDust.glass) {
+        breakable({ id: gDef.id, min: gDef.min, max: gDef.max, hp: gDef.hp, kind: gDef.kind });
+      }
+      for (const lDef of pilotDust.lamps) {
+        breakable({
+          id: lDef.id,
+          min: [lDef.x - 0.22, lDef.y - 0.14, lDef.z - 0.22],
+          max: [lDef.x + 0.22, lDef.y + 0.20, lDef.z + 0.22],
+          hp: lDef.hp,
+          kind: 'glass',
+          visualKind: 'lamp',
+        });
+      }
 
       for (let x = -13; x <= 11; x += 3) for (let z = 33; z <= 42; z += 3) spawns.T.push(V(x, 0, z));
       for (let x = -10; x <= 10; x += 2.5) for (let z = -42.5; z <= -34; z += 2.6) spawns.CT.push(V(x, 0, z));
@@ -3537,5 +3596,5 @@ reflectedLight.directDiffuse *= dirAO;`);
     }
   }
 
-  return { MAPS, MAP_BY_ID, registerMap, build, dispose, injectAO, updateWater, update: updateWater };
+  return { MAPS, MAP_BY_ID, PILOT_BREAKABLES, registerMap, build, dispose, injectAO, updateWater, update: updateWater };
 })();

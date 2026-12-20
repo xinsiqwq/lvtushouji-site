@@ -519,24 +519,29 @@ const Effects = (() => {
     },
 
     impact(point, normal, matKey, dir, noDecal) {
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const lowQ = S.quality === 'low';
       const fx = (MATS[matKey] || MATS.stone).fx;
       const nx = normal.x, ny = normal.y, nz = normal.z;
       const dust = DUST[fx] || DUST.stone;
       const d0 = dust[0], d1 = dust[1], d2 = dust[2];
       const isDusty = fx === 'sand' || fx === 'mars';
+      const isGlass = matKey === 'glass' || fx === 'glass' || fx === 'ice';
       const px = point.x, py = point.y, pz = point.z;
-      // 碎屑
-      const nChips = fx === 'metal' ? 2 : isDusty ? 7 : 6;
+      // 碎屑（低画质自动减半，5 类材质明显区分：金属火花/石屑尘/木片/沙雾/玻璃晶屑）
+      const qMul = lowQ ? 0.5 : 1.0;
+      const nChips = Math.max(1, Math.round((fx === 'metal' ? 2 : isGlass ? 8 : isDusty ? 7 : 6) * qMul));
       for (let i = 0; i < nChips; i++) {
         const s = 2 + Math.random() * 4;
-        const sz = rand(0.012, 0.03);
+        const sz = isGlass ? rand(0.018, 0.042) : rand(0.012, 0.03);
+        const c0 = isGlass ? 0.72 : d0 * 0.8, c1 = isGlass ? 0.92 : d1 * 0.8, c2 = isGlass ? 1.0 : d2 * 0.8;
         P.spawnRaw(px + nx * 0.02, py + ny * 0.02, pz + nz * 0.02,
           (nx + rand(-0.7, 0.7)) * s, (ny + rand(-0.2, 1.0)) * s, (nz + rand(-0.7, 0.7)) * s,
-          rand(0.4, 0.8), sz, sz, -1, rand(-12, 12), 1, d0 * 0.8, d1 * 0.8, d2 * 0.8, 0.5, 9.8, 3, 0);
+          rand(0.4, 0.8), sz, sz, -1, rand(-12, 12), isGlass ? 0.88 : 1, c0, c1, c2, 0.5, 9.8, 3, 0);
       }
       // 尘雾
-      const puffs = fx === 'metal' ? 1 : isDusty ? 4 : 3;
-      const puffA = isDusty ? 0.55 : 0.42;
+      const puffs = Math.max(1, Math.round((fx === 'metal' ? 1 : isGlass ? 1 : isDusty ? 4 : 3) * qMul));
+      const puffA = isDusty ? 0.55 : isGlass ? 0.28 : 0.42;
       for (let i = 0; i < puffs; i++) {
         const s = rand(0.4, 1.3);
         P.spawnRaw(px + nx * 0.05, py + ny * 0.05, pz + nz * 0.05,
@@ -545,7 +550,7 @@ const Effects = (() => {
       }
       if (fx === 'metal' || (fx === 'stone' && Math.random() < 0.42)) {
         const isMetal = fx === 'metal';
-        const n = isMetal ? 12 : 4;
+        const n = Math.max(2, Math.round((isMetal ? 12 : 4) * qMul));
         // 融合入射反射方向与表面法线，令金属跳弹火花呈现 CS2 真实飞溅扇面
         let rx = nx, ry = ny, rz = nz;
         if (dir) {
@@ -575,7 +580,11 @@ const Effects = (() => {
             rand(0.5, 1.0), sz, sz, -1, rand(-20, 20), 1, 0.55, 0.4, 0.24, 0.4, 9.8, 3, 0);
         }
       }
-      if (!noDecal) holes.add(point, normal, fx === 'metal' ? rand(0.05, 0.065) : rand(0.06, 0.09), HOLE_TINT[fx] || HOLE_TINT.stone);
+      if (!noDecal) {
+        const decalSz = fx === 'metal' ? rand(0.048, 0.062) : isGlass ? rand(0.09, 0.13) : fx === 'wood' ? rand(0.065, 0.095) : isDusty ? rand(0.075, 0.105) : rand(0.06, 0.09);
+        const decalTint = isGlass ? [0.76, 0.94, 1.0] : (HOLE_TINT[fx] || HOLE_TINT.stone);
+        holes.add(point, normal, decalSz, decalTint);
+      }
     },
 
     knifeImpact(point, normal, matKey, dir, heavy, slashAngle, noDecal) {
@@ -926,32 +935,47 @@ const Effects = (() => {
     // v5.0：可破坏钢化玻璃 / 通风口碎裂特效
     shatter(pos, kind = 'glass', normal) {
       if (!pos) return;
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const qMul = S.quality === 'low' ? 0.5 : 1.0;
       const px = pos.x, py = pos.y, pz = pos.z;
       const nx = normal ? (normal.x || 0) : 0;
       const ny = normal ? (normal.y || 0.2) : 0.2;
       const nz = normal ? (normal.z || 0) : 0;
+      let isLamp = kind === 'lamp';
+      if (!isLamp && curWorld && Array.isArray(curWorld.breakables)) {
+        for (let i = 0; i < curWorld.breakables.length; i++) {
+          const br = curWorld.breakables[i];
+          if (br && br.visualKind === 'lamp' && br.broken && br.center) {
+            const dx = br.center.x - px, dy = br.center.y - py, dz = br.center.z - pz;
+            if (dx * dx + dy * dy + dz * dz < 0.64) { isLamp = true; break; }
+          }
+        }
+      }
+      if (isLamp && typeof Sound !== 'undefined' && Sound.has && Sound.has('lamp_break')) {
+        Sound.play('lamp_break', { pos, vol: 0.72, ref: 3.5, rev: 0.16 });
+      }
       const isGlass = kind !== 'vent';
-      const count = isGlass ? 28 : 18;
+      const count = Math.max(6, Math.round((isLamp ? 18 : isGlass ? 28 : 18) * qMul));
       for (let i = 0; i < count; i++) {
-        const s = rand(2.2, 8.2);
-        const sz = isGlass ? rand(0.035, 0.11) : rand(0.04, 0.12);
+        const s = rand(2.2, isLamp ? 6.2 : 8.2);
+        const sz = isLamp ? rand(0.022, 0.065) : isGlass ? rand(0.035, 0.11) : rand(0.04, 0.12);
         const vx = (nx * 0.6 + rand(-0.9, 0.9)) * s;
-        const vy = (ny * 0.5 + rand(0.15, 1.15)) * s;
+        const vy = (ny * 0.5 + rand(isLamp ? -0.45 : 0.15, isLamp ? 0.65 : 1.15)) * s;
         const vz = (nz * 0.6 + rand(-0.9, 0.9)) * s;
         if (isGlass) {
           P.spawnRaw(px + rand(-0.35, 0.35), py + rand(-0.35, 0.35), pz + rand(-0.35, 0.35),
-            vx, vy, vz, rand(0.7, 1.45), sz, sz * 0.85, -1, rand(-16, 16), 0.9, 0.72, 0.92, 1.0, 0.45, 9.8, 3, 0);
+            vx, vy, vz, rand(0.7, 1.45), sz, sz * 0.85, -1, rand(-16, 16), 0.9, isLamp ? 1.0 : 0.72, isLamp ? 0.92 : 0.92, isLamp ? 0.76 : 1.0, 0.45, 9.8, 3, 0);
         } else {
           P.spawnRaw(px + rand(-0.3, 0.3), py + rand(-0.3, 0.3), pz + rand(-0.3, 0.3),
             vx, vy, vz, rand(0.65, 1.3), sz, sz * 0.9, -1, rand(-14, 14), 1.0, 0.42, 0.46, 0.50, 0.5, 9.8, 3, 0);
         }
       }
-      const spN = isGlass ? 10 : 16;
+      const spN = Math.max(4, Math.round((isLamp ? 20 : isGlass ? 10 : 16) * qMul));
       for (let i = 0; i < spN; i++) {
-        const s = rand(3.0, 9.0);
-        PA.spawnRaw(px, py, pz, (nx + rand(-0.85, 0.85)) * s, rand(0.2, 1.0) * s, (nz + rand(-0.85, 0.85)) * s,
+        const s = rand(3.0, isLamp ? 7.5 : 9.0);
+        PA.spawnRaw(px, py, pz, (nx + rand(-0.85, 0.85)) * s, rand(isLamp ? -0.4 : 0.2, 1.0) * s, (nz + rand(-0.85, 0.85)) * s,
           rand(0.14, 0.36), 0.03, 0.008, -1, 0, 0.95,
-          isGlass ? 4.5 : 11.0, isGlass ? 9.5 : 6.2, isGlass ? 13.0 : 2.0, 1.2, 9.8, 2, 0);
+          isLamp ? 12.5 : isGlass ? 4.5 : 11.0, isLamp ? 10.2 : isGlass ? 9.5 : 6.2, isLamp ? 4.8 : isGlass ? 13.0 : 2.0, 1.2, 9.8, 2, 0);
       }
     },
     // v5.0：弹跳板高能气流喷射特效
