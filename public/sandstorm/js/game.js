@@ -8,10 +8,12 @@ const GROUP_MULT = { head: 4, chest: 1, stomach: 1.25, arm: 1, leg: 0.75 };
 const RADIO_LABELS = {
   follow: '跟我走',
   hold: '守住此点',
+  retake: '集结回防',
   goA: '进攻 A 点',
   goB: '进攻 B 点',
   backup: '需要支援',
   drop: '请求发枪',
+  drop_gun: '请求发枪',
 };
 const _ginv = new THREE.Matrix4(), _glo = new THREE.Vector3(), _gld = new THREE.Vector3();
 const _g1 = new THREE.Vector3(), _g2 = new THREE.Vector3(), _g3 = new THREE.Vector3(), _g4 = new THREE.Vector3();
@@ -68,6 +70,10 @@ class Game {
     this._dropSeq = 0; this._dropVer = 0; this._dropRound = 0;
     this._dropFullVer = -1; this._dropFullSeq = 0; this._dropFullHasSeq = false;
     this._dropEventVer = -1; this._removedDrops = new Map();
+    this._pickupConfirmSeq = 0;
+    this._pickupDeduper = (typeof QolTactics !== 'undefined' && QolTactics.PickupToast) ? QolTactics.PickupToast.createDeduper(128) : null;
+    this.lastPickupConfirm = null;
+    this._botRadioTracker = (typeof QolTactics !== 'undefined' && QolTactics.BotRadio) ? QolTactics.BotRadio.createTracker() : null;
     this.frozen = false; this.noFire = false; this.infiniteAmmo = false;
     this.isTestFire = !!this.opts.testFire;
     this._testFireMeta = this.opts.testFire ? Object.assign({}, this.opts.testFire) : null;
@@ -255,6 +261,9 @@ class Game {
       a.verified = Boolean(remote.verified || remote.userId);
       if (remote.charms && typeof remote.charms === 'object') a.remoteCharms = Object.assign({}, remote.charms);
       if (remote.wear && typeof remote.wear === 'object') a.remoteWear = Object.assign({}, remote.wear);
+      if (typeof remote.pickupEquipMode === 'string') {
+        a.prefPickupMode = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(remote.pickupEquipMode) : remote.pickupEquipMode;
+      }
     } else if (!isBot && !remote && typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated()) {
       a.userId = SandstormAccount.getUserId();
       a.rankId = SandstormAccount.getMyRankProgress().rank.id;
@@ -348,6 +357,25 @@ class Game {
     if (this.net && this.net.host && this.net.forceStateSync) this.net.forceStateSync();
     return true;
   }
+  // 房主：加入者局内更换路过拾取偏好（Q01 独立偏好，重连保留）
+  updateRemotePickupPref(pid, mode) {
+    const a = this.actors.find((x) => x.remote && x.pid === pid);
+    if (!a) return false;
+    a.prefPickupMode = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(mode) : (mode || 'always_equip');
+    return true;
+  }
+  getActorPickupMode(a) {
+    if (!a) return 'always_equip';
+    if (a.isPlayer) {
+      return typeof QolTactics !== 'undefined'
+        ? QolTactics.getLocalPickupMode()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.pickupEquipMode) || 'always_equip');
+    }
+    if (a.remote && typeof a.prefPickupMode === 'string') {
+      return typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(a.prefPickupMode) : a.prefPickupMode;
+    }
+    return 'always_equip';
+  }
   // 房主：加入者局内更换默认近战刀同步
   updateRemoteKnife(pid, knifeId) {
     const a = this.actors.find((x) => x.remote && x.pid === pid);
@@ -413,7 +441,7 @@ class Game {
     if (this.net && this.net.host) for (const a of this.actors) if (a.remote) this.net.tell(a, { t: 'ob' });
   }
   // 中途加入 / 断线重连世界状态快照（掉落物、烟雾、火焰、标点、回合与包点）
-  worldSnapshot() {
+  worldSnapshot(forTeam) {
     const drops = [];
     const dropIds = [];
     let maxDropId = Number.isSafeInteger(this._dropSeq) && this._dropSeq >= 0 ? this._dropSeq : 0;
@@ -441,7 +469,29 @@ class Game {
     const pings = [];
     for (const p of this.pings) {
       if (!p || !p.pos || p.t >= (p.ttl || 5.5)) continue;
-      pings.push({ p: _nv(p.pos), tm: p.team === 'T' ? 1 : 0, l: p.label || '', dg: p.danger ? 1 : 0, by: p.by || '', t: _r2(p.t || 0), ttl: _r2(p.ttl || 5.5) });
+      // Q03: 队内地面枪械标点严格按目标阵营隔离，绝不发给敌方或未指定阵营的广播/敌方观战
+      if (p.kind === 'weapon') {
+        if (!forTeam || p.team !== forTeam) continue;
+        pings.push({
+          k: 'w',
+          p: _nv(p.pos),
+          tm: p.team === 'T' ? 1 : 0,
+          l: p.label || '',
+          dg: 0,
+          by: p.by || '',
+          byPid: p.byPid || 0,
+          did: p.dropId,
+          w: p.wid || '',
+          wn: p.weaponName || '',
+          ak: p.ammoKnown ? 1 : 0,
+          mg: p.ammoKnown ? p.mag : null,
+          rs: p.ammoKnown ? p.reserve : null,
+          t: _r2(p.t || 0),
+          ttl: _r2(p.ttl || 10.0),
+        });
+      } else {
+        pings.push({ p: _nv(p.pos), tm: p.team === 'T' ? 1 : 0, l: p.label || '', dg: p.danger ? 1 : 0, by: p.by || '', t: _r2(p.t || 0), ttl: _r2(p.ttl || 5.5) });
+      }
     }
     const md = this.mode;
     const round = (md && Number.isSafeInteger(md.round) && md.round >= 0) ? md.round : 0;
@@ -675,6 +725,7 @@ class Game {
       if (this.net?.drops?.has?.(d.nid)) this.net.drops.delete(d.nid);
       this._recordRemovedDrop(d.nid, removedRound, removedVer);
       this._clearDropContextTarget(d.nid);
+      this._removeWeaponPingsForDrop(d.nid);
     }
     if (d.c4 && this.mode?.bomb && this.mode.bomb.drop === d) {
       this.mode.bomb.drop = null;
@@ -742,6 +793,7 @@ class Game {
     }
     if (this.net?.drops?.has?.(ev.n)) this.net.drops.delete(ev.n);
     this._clearDropContextTarget(ev.n);
+    this._removeWeaponPingsForDrop(ev.n);
     return false;
   }
   applyWorldSnapshot(snap) {
@@ -868,11 +920,27 @@ class Game {
       }
     }
     if (Array.isArray(snap.pings)) {
+      const myTeam = this.player ? this.player.team : null;
+      const specTeam = this.viewTarget ? this.viewTarget.team : null;
       for (const p of snap.pings) {
         if (!p || !Array.isArray(p.p)) continue;
         const pos = _vn(p.p, new THREE.Vector3());
         const team = p.tm ? 'T' : 'CT';
-        if (this.pings.some((x) => x.team === team && x.pos && x.pos.distanceTo(pos) < 0.5)) continue;
+        if (p.k === 'w') {
+          if (typeof QolTactics !== 'undefined' && !QolTactics.canViewerSeeWeaponPing({ kind: 'weapon', team }, myTeam, !!this.spectatorOnly, specTeam)) continue;
+          if (this.pings.some((x) => x.kind === 'weapon' && x.dropId != null && x.dropId === p.did && x.team === team)) continue;
+          const wp = typeof QolTactics !== 'undefined'
+            ? QolTactics.buildWeaponPingData({
+              dropId: p.did, wid: p.w, weaponName: p.wn, ammoKnown: !!p.ak,
+              mag: p.ak ? p.mg : null, reserve: p.ak ? p.rs : null,
+              pos, team, label: p.l || '', by: p.by || '', byPid: p.byPid || 0,
+              t: Number(p.t) || 0, ttl: Number(p.ttl) || 10.0,
+            })
+            : { kind: 'weapon', dropId: p.did, wid: p.w, pos, team, label: p.l || '', danger: false, by: p.by || '', t: Number(p.t) || 0, ttl: Number(p.ttl) || 10.0 };
+          this.pings.push(wp);
+          continue;
+        }
+        if (this.pings.some((x) => x.kind !== 'weapon' && x.team === team && x.pos && x.pos.distanceTo(pos) < 0.5)) continue;
         this.pings.push({ pos, team, label: p.l || '', danger: !!p.dg, by: p.by || '', t: Number(p.t) || 0, ttl: Number(p.ttl) || 5.5 });
       }
     }
@@ -1137,7 +1205,7 @@ class Game {
       ox = px + d.x * 0.01; oy = py + d.y * 0.01; oz = pz + d.z * 0.01;
     }
     if (!tracerEnd) tracerEnd = new THREE.Vector3(o.x + d.x * 100, o.y + d.y * 100, o.z + d.z * 100);
-    // 靶场 3.0：记录弹道相对准星偏移 & 3D 弹着标记
+    // 靶场 3.0：记录弹道相对准星偏移 & 3D 弹着标记 + T02 急停十枪训练采样
     if (sh === this.player && this.mode && this.mode.id === 'range') {
       const F = dirFromAngles(sh.yaw, sh.pitch, _g2);
       const R = _g3.set(Math.cos(sh.yaw), 0, -Math.sin(sh.yaw));
@@ -1147,6 +1215,21 @@ class Game {
       const dyDeg = Math.atan2(d.dot(Up), df) / DEG;
       if (this.mode.recordShot) this.mode.recordShot(dxDeg, dyDeg, hitSomeone, hitHead, sh.lastShot, sh.recoilIdx, def);
       if (this.mode.showImpacts && Effects.impactMarker) Effects.impactMarker(tracerEnd, hitSomeone);
+      if (pelletIdx === 0 && typeof window !== 'undefined' && window.CounterStrafeDrill && typeof window.CounterStrafeDrill.onShot === 'function') {
+        const spreadDeg = Math.hypot(dxDeg, dyDeg);
+        const nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : (this.time * 1000);
+        window.CounterStrafeDrill.onShot({
+          weapon: def,
+          speed: typeof sh.hspeed === 'function' ? sh.hspeed() : Math.hypot(sh.vel?.x || 0, sh.vel?.z || 0),
+          grounded: !!sh.onGround,
+          crouching: !!sh.ducked,
+          spread: spreadDeg,
+          hit: hitSomeone,
+          headshot: hitHead,
+          timestampMs: nowMs,
+          modeId: this.mode.id,
+        });
+      }
     }
     // 曳光
     if (def.tracer) {
@@ -1230,6 +1313,10 @@ class Game {
               : def.type === 'rifle' ? 0.058
                 : 0.036;
       this.shake = Math.max(this.shake, microShake);
+      if (this.vm && typeof this.vm.onWeaponFireFeel === 'function') {
+        const reducedMotion = !!(typeof Settings !== 'undefined' && Settings.data && (Settings.data.reducedMotion || Settings.data.v8ReducedMotion));
+        this.vm.onWeaponFireFeel(def, { scoped: a.scoped || 0, reducedMotion });
+      }
       const m = this.vm.muzzleWorld(_g1).add(cam.position);
       if (!def.suppressed && def.type !== 'zeus') Effects.light(m, 2.4, 0.06);
       if (def.type !== 'zeus') {
@@ -1494,7 +1581,13 @@ class Game {
         if (HUD.damageFromWorld) HUD.damageFromWorld(wy);
         else HUD.damageFrom(-wrapAngle(wy - v.yaw));
       }
-      if (group === 'head') Sound.play(v.helmet && armored ? 'hs_helmet' : 'hs_flesh', { vol: 0.4 });
+      if (group === 'head') {
+        Sound.play(v.helmet && armored ? 'hs_helmet' : 'hs_flesh', { vol: 0.4 });
+        if (typeof Sound !== 'undefined' && typeof Sound.playHeadshotHit === 'function') {
+          const reducedMotion = !!(typeof Settings !== 'undefined' && Settings.data && (Settings.data.reducedMotion || Settings.data.v8ReducedMotion));
+          Sound.playHeadshotHit({ isVictim: true, helmet: !!(v.helmet && armored), reducedMotion, vol: 0.55 });
+        }
+      }
     }
     if (att && att.isPlayer && enemyHit) {
       const isHs = group === 'head', isKill = v.hp <= 0;
@@ -1502,6 +1595,10 @@ class Game {
         if (isHs) {
           Sound.play(armored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 });
           Sound.play('hs_dink', { vol: 0.56 });
+          if (typeof Sound !== 'undefined' && typeof Sound.playHeadshotHit === 'function') {
+            const reducedMotion = !!(typeof Settings !== 'undefined' && Settings.data && (Settings.data.reducedMotion || Settings.data.v8ReducedMotion));
+            Sound.playHeadshotHit({ isVictim: false, helmet: !!armored, reducedMotion, vol: 0.72 });
+          }
         } else Sound.play('hit_body', { vol: 0.62 });
       };
       if (HUD.batchHitmarker) HUD.batchHitmarker(isHs, isKill, playHitSnd);
@@ -1670,7 +1767,10 @@ class Game {
     if (drop && md.id !== 'range' && md.id !== 'armsrace') { this.dropWeapon(v, drop); if (drop === v.inv.primary) v.inv.primary = null; else v.inv.secondary = null; }
     if (v.inv.c4) { v.inv.c4 = false; md.dropBomb && md.dropBomb(v); }
     this.makeRagdoll(v, dir, group, hs);
-    if (v.brain) v.brain.reset();
+    if (v.brain) {
+      if (typeof v.brain.onKilled === 'function') v.brain.onKilled();
+      v.brain.reset();
+    }
     if (v.isPlayer) this.playerDied(att && att !== v ? att : null, def ? def.name : '', hs, wb, def ? def.id : '');
     md.onKill(v, att, hs, isMelee);
   }
@@ -1887,6 +1987,18 @@ class Game {
     }
     return best;
   }
+  hasAnyPickupDropNear(a) {
+    if (!a || !a.alive || a.canBecomeHero || this.plantSiteAt(a)) return null;
+    let best = null, bd = Infinity;
+    for (const d of this.drops) {
+      const slot = this.pickupSlot(a, d);
+      if (!slot) continue;
+      if (a.inv[slot] && a.inv[slot].id === d.inst.id) continue;
+      const dx = d.pos.x - a.pos.x, dz = d.pos.z - a.pos.z, d2 = dx * dx + dz * dz;
+      if (d2 <= bd && this.dropInReach(a, d)) { bd = d2; best = d; }
+    }
+    return best;
+  }
   updateDrops(dt) {
     const gMul = (this.opts && this.opts.lowGrav) ? 0.48 : 1;
     for (let i = this.drops.length - 1; i >= 0; i--) {
@@ -1909,37 +2021,144 @@ class Game {
     for (const a of this.actors) {
       if (!a.alive || a.mirror || a.disconnected) continue;
       if (!this.drops.length) break;
-      // E 先处理目标交互。换枪只取提示中的最近一把，避免同一按键连换多次。
-      const usingBomb = (a.cmd.use || a.cmd.usePressed) && (this.canDefuseAt(a) || this.plantSiteAt(a));
-      const swap = !usingBomb && (a.isPlayer || a.remote) && a.cmd.usePressed && this.hasSwappableDropNear(a);
-      if (swap) {
-        this.take(a, swap, this.drops.indexOf(swap));
+      // 安包/拆弹进行中或按住交互 C4 时，绝不触发地面武器自动/手动拾取以免打断安拆包
+      const usingBomb = a.planting || a.defusing || ((a.cmd.use || a.cmd.usePressed) && (this.canDefuseAt(a) || this.plantSiteAt(a)));
+      // E 先处理目标交互（主动按 E 无论路过偏好为何，一律立即装备！）
+      const manualDrop = !usingBomb && (a.isPlayer || a.remote) && a.cmd.usePressed && this.hasAnyPickupDropNear(a);
+      if (manualDrop) {
+        this.take(a, manualDrop, this.drops.indexOf(manualDrop), { manual: true });
         a.cmd.usePressed = false;
         continue;
       }
       for (let i = this.drops.length - 1; i >= 0; i--) {
         const d = this.drops[i];
         if (d.c4) {
-          if (a.team === 'T' && this.mode.pickupBomb && this.dropInReach(a, d)) { this.mode.pickupBomb(a); this.removeDrop(i); }
+          if (!a.planting && !a.defusing && a.team === 'T' && this.mode.pickupBomb && this.dropInReach(a, d)) { this.mode.pickupBomb(a); this.removeDrop(i); }
           continue;
         }
         const slot = this.pickupSlot(a, d);
-        if (!usingBomb && slot && !a.inv[slot] && this.dropInReach(a, d)) this.take(a, d, i);
+        if (!usingBomb && slot && !a.inv[slot] && this.dropInReach(a, d)) this.take(a, d, i, { manual: false });
       }
     }
   }
-  take(a, d, i) {
+  _emitPickupConfirm(a, info) {
+    if (!a || !info) return null;
+    const built = (typeof QolTactics !== 'undefined' && QolTactics.PickupToast)
+      ? QolTactics.PickupToast.build(info)
+      : info;
+    if (a.isPlayer) {
+      if (this._pickupDeduper && built.eventId > 0 && !this._pickupDeduper.accept(built.eventId)) return null;
+      this.lastPickupConfirm = built;
+      if (typeof HUD !== 'undefined' && typeof HUD.showPickupToast === 'function') {
+        HUD.showPickupToast(built);
+      }
+    } else if (a.remote) {
+      const skIdx = typeof Skins !== 'undefined' && Skins.indexOf ? Skins.indexOf(built.skinId) : 0;
+      a.events.push({
+        t: 'pickup_ok',
+        eid: built.eventId,
+        did: built.dropId,
+        wid: built.wid,
+        sk: built.skinId,
+        ski: skIdx,
+        slot: built.slot,
+        sw: built.swappedFrom || '',
+        mag: built.ammoKnown ? built.mag : null,
+        res: built.ammoKnown ? built.reserve : null,
+        ak: built.ammoKnown ? 1 : 0,
+        eq: built.equipped ? 1 : 0,
+      });
+    }
+    return built;
+  }
+  handleRemotePickupConfirm(ev) {
+    if (!ev || !this.player) return null;
+    const eid = Number.isSafeInteger(ev.eid) ? ev.eid : 0;
+    if (this._pickupDeduper && eid > 0 && !this._pickupDeduper.accept(eid)) return null;
+    const rawSkin = typeof ev.sk === 'string' && ev.sk
+      ? ev.sk
+      : (typeof Skins !== 'undefined' && ev.ski != null ? Skins.byIndex(ev.ski) : 'default');
+    const built = (typeof QolTactics !== 'undefined' && QolTactics.PickupToast)
+      ? QolTactics.PickupToast.build({
+        eventId: eid,
+        dropId: Number.isSafeInteger(ev.did) ? ev.did : null,
+        wid: ev.wid || '',
+        skinId: rawSkin,
+        slot: ev.slot === 'secondary' ? 'secondary' : 'primary',
+        swappedFrom: ev.sw || null,
+        ammoKnown: ev.ak !== 0 && Number.isSafeInteger(ev.mag) && Number.isSafeInteger(ev.res),
+        mag: ev.mag,
+        reserve: ev.res,
+        equipped: ev.eq !== 0,
+        t: this.time,
+      })
+      : {
+        eventId: eid,
+        dropId: ev.did,
+        wid: ev.wid || '',
+        name: (WEAPONS[ev.wid] && WEAPONS[ev.wid].name) || ev.wid || '',
+        skinId: rawSkin,
+        skinName: '原厂战术',
+        slot: ev.slot === 'secondary' ? 'secondary' : 'primary',
+        swappedFrom: ev.sw || null,
+        ammoKnown: ev.ak !== 0,
+        mag: ev.mag,
+        reserve: ev.res,
+        equipped: ev.eq !== 0,
+        t: this.time,
+      };
+    this.lastPickupConfirm = built;
+    if (typeof HUD !== 'undefined' && typeof HUD.showPickupToast === 'function') {
+      HUD.showPickupToast(built);
+    }
+    return built;
+  }
+  take(a, d, i, opts) {
     const slot = this.pickupSlot(a, d);
-    if (!slot || this.drops[i] !== d) return;
+    if (!slot || this.drops[i] !== d) return false;
+    const manual = !!(opts && opts.manual);
     const old = a.inv[slot];
+    const hadPrimary = !!a.inv.primary;
+    const dropId = d.nid;
+    const dropSkinId = d.skinId || 'default';
+    const inst = d.inst;
+    const ammoKnown = d.ammoKnown !== false && Number.isSafeInteger(inst.mag) && Number.isSafeInteger(inst.reserve);
     // 先移除目标再丢旧枪，避免达到 22 件上限时回收掉落物导致下标错位。
     this.removeDrop(i);
     if (old) this.dropWeapon(a, old);
-    a.inv[slot] = d.inst;
+    a.inv[slot] = inst;
     a.sfx('magin', 0.4);
-    // 同槽位也必须切换实例，清除旧枪的开镜、连发、换弹和后坐状态。
-    a.switchTo(slot);
+
+    // Q01: 路过拾取按各玩家独立偏好决定是否自动切出；主动按 E (manual) 或同槽替换当前手持枪时必须切换实例
+    const prefMode = this.getActorPickupMode(a);
+    const replacingActiveSlot = !!(old && a.slot === slot);
+    const shouldEquip = manual || replacingActiveSlot || (typeof QolTactics !== 'undefined'
+      ? QolTactics.shouldAutoEquip({ mode: prefMode, slot, hadPrimary, manual, def: inst.def })
+      : true);
+    if (shouldEquip) {
+      // 同槽位也必须切换实例，清除旧枪的开镜、连发、换弹和后坐状态。
+      a.switchTo(slot);
+    }
+
+    // Q05: 仅在拾取确认成功后触发一次拾取确认 Toast（绝不在地面候选悬停或重连快照重复触发）
+    const eventId = ++this._pickupConfirmSeq;
+    this._emitPickupConfirm(a, {
+      eventId,
+      dropId,
+      wid: inst.id,
+      name: inst.def ? inst.def.name : inst.id,
+      skinId: dropSkinId,
+      slot,
+      swappedFrom: old ? old.id : null,
+      ammoKnown,
+      mag: ammoKnown ? inst.mag : null,
+      reserve: ammoKnown ? inst.reserve : null,
+      equipped: shouldEquip,
+      t: this.time,
+    });
+
     if (this.net?.forceStateSync) this.net.forceStateSync();
+    return true;
   }
   removeDrop(i) {
     const d = this.drops[i];
@@ -1953,6 +2172,7 @@ class Game {
     if (d.nid != null) {
       this.net?.drops?.delete?.(d.nid);
       this._clearDropContextTarget(d.nid);
+      this._removeWeaponPingsForDrop(d.nid);
     }
   }
 
@@ -2100,7 +2320,12 @@ class Game {
       }
       const dc = this.camera.position.distanceTo(p);
       this.shake = Math.max(this.shake, clamp(1.85 - dc / 12, 0, 1.45));
-      if (dc < 9) Sound.deafen(clamp(1 - dc / 9, 0.22, 0.78), 1.35);
+      if (dc < 9) {
+        Sound.deafen(clamp(1 - dc / 9, 0.22, 0.78), 1.35);
+      }
+      if (dc < 16 && typeof Sound !== 'undefined' && typeof Sound.triggerExplosionTinnitus === 'function') {
+        Sound.triggerExplosionTinnitus(dc, clamp(1 - dc / 16, 0.2, 1.0));
+      }
       this.noise(g.owner, p, 48);
     } else if (g.id === 'flash') {
       if (g.mesh) g.mesh.visible = false;
@@ -2314,19 +2539,162 @@ class Game {
       }
     }
   }
+  _removeWeaponPingsForDrop(dropId) {
+    if (dropId == null) return 0;
+    if (typeof QolTactics !== 'undefined' && QolTactics.removeWeaponPingsByDropId) {
+      return QolTactics.removeWeaponPingsByDropId(this.pings, dropId);
+    }
+    let n = 0;
+    for (let i = this.pings.length - 1; i >= 0; i--) {
+      if (this.pings[i] && this.pings[i].kind === 'weapon' && this.pings[i].dropId === dropId) {
+        this.pings.splice(i, 1);
+        n++;
+      }
+    }
+    return n;
+  }
+  _findVisibleGroundWeaponForPing(a, eye, dir, maxDist = 42, preferredDropId = null) {
+    if (!a || !eye || !dir || !Array.isArray(this.drops) || !this.drops.length) return null;
+    const world = this.world;
+    const canSeeDrop = (d) => {
+      if (!d || d.c4 || !d.inst || !d.pos) return false;
+      const dist = eye.distanceTo(d.pos);
+      if (dist > maxDist) return false;
+      if (world && typeof world.clear === 'function') {
+        if (!world.clear(eye.x, eye.y, eye.z, d.pos.x, d.pos.y + 0.08, d.pos.z)) return false;
+      }
+      return true;
+    };
+    if (preferredDropId != null) {
+      const pref = this.drops.find((d) => d && d.nid === preferredDropId);
+      if (pref && canSeeDrop(pref)) return pref;
+    }
+    let best = null, bestScore = Infinity;
+    for (let i = 0; i < this.drops.length; i++) {
+      const d = this.drops[i];
+      if (!d || d.c4 || !d.inst || !d.pos) continue;
+      const dx = d.pos.x - eye.x, dy = (d.pos.y + 0.08) - eye.y, dz = d.pos.z - eye.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist < 0.05 || dist > maxDist) continue;
+      const dot = (dx * dir.x + dy * dir.y + dz * dir.z) / dist;
+      const minCos = dist < 4.5 ? 0.90 : 0.965;
+      if (dot < minCos) continue;
+      if (!canSeeDrop(d)) continue;
+      const angErr = Math.acos(clamp(dot, -1, 1));
+      const score = angErr * (1 + dist * 0.05);
+      if (score < bestScore) { bestScore = score; best = d; }
+    }
+    return best;
+  }
+  pingGroundWeapon(a = this.player, opts = {}) {
+    if (!a || !a.alive || a.disconnected) return null;
+    if (this.mode && this.mode.id === 'ffa') return null;
+    const realEye = a.eyePos(new THREE.Vector3());
+    const eyeOpt = opts && opts.eye ? opts.eye : null;
+    const dirOpt = opts && opts.dir ? opts.dir : null;
+    const eye = (eyeOpt && eyeOpt.distanceTo(realEye) <= 1.2) ? eyeOpt.clone() : realEye;
+    const dir = (dirOpt && dirOpt.lengthSq() > 1e-6) ? dirOpt.clone().normalize() : a.forward(new THREE.Vector3());
+    const prefDropId = (opts && Number.isSafeInteger(opts.dropId))
+      ? opts.dropId
+      : ((a === this.player && this.contextTarget && this.contextTarget.kind === 'gun' && Number.isSafeInteger(this.contextTarget.dropId))
+        ? this.contextTarget.dropId
+        : null);
+    if (this.client && a === this.player) {
+      const targetDrop = this._findVisibleGroundWeaponForPing(a, eye, dir, 42, prefDropId);
+      if (!targetDrop) return null;
+      if (this.time - (a._lastPingT != null ? a._lastPingT : -9) < 0.6) return null;
+      a._lastPingT = this.time;
+      this.net.send({ t: 'ping', o: _nv(eye), d: _nv(dir), did: targetDrop.nid });
+      return targetDrop;
+    }
+    const drop = this._findVisibleGroundWeaponForPing(a, eye, dir, 42, prefDropId);
+    if (!drop || !drop.inst) return null;
+    const dist = Math.max(0, Math.round(eye.distanceTo(drop.pos)));
+    const ammoKnown = drop.ammoKnown !== false && Number.isSafeInteger(drop.inst.mag) && Number.isSafeInteger(drop.inst.reserve);
+    const wid = drop.inst.id;
+    const weaponName = (drop.inst.def && drop.inst.def.name) || wid;
+    const ping = this.addWeaponPing({
+      dropId: drop.nid,
+      wid,
+      weaponName,
+      ammoKnown,
+      mag: ammoKnown ? drop.inst.mag : null,
+      reserve: ammoKnown ? drop.inst.reserve : null,
+      distanceM: dist,
+      pos: drop.pos.clone(),
+      team: a.team,
+      by: a.name,
+      byPid: a.pid || 0,
+    });
+    if (this.net && this.net.host && ping) {
+      const payload = {
+        t: 'wping',
+        did: ping.dropId,
+        w: ping.wid,
+        wn: ping.weaponName,
+        ak: ping.ammoKnown ? 1 : 0,
+        mg: ping.ammoKnown ? ping.mag : null,
+        rs: ping.ammoKnown ? ping.reserve : null,
+        dist: ping.distanceM,
+        p: _nv(ping.pos),
+        tm: a.team === 'T' ? 1 : 0,
+        l: ping.label,
+        by: ping.by,
+        byPid: ping.byPid || 0,
+      };
+      // Q03: 仅向同队远端玩家单播地面枪械标点，绝不广播给敌方或敌方观战者
+      for (const o of this.actors) {
+        if (o && o.remote && !o.disconnected && o.team === a.team) {
+          this.net.tell(o, payload);
+        }
+      }
+    }
+    return ping;
+  }
+  addWeaponPing(opts) {
+    if (!opts || !opts.pos) return null;
+    const team = opts.team === 'T' ? 'T' : 'CT';
+    const myTeam = this.player ? this.player.team : null;
+    const specTeam = this.viewTarget ? this.viewTarget.team : null;
+    // 客户端二次防线：绝不将敌方枪械标点写入本地 pings
+    if (this.client && typeof QolTactics !== 'undefined' && !QolTactics.canViewerSeeWeaponPing({ kind: 'weapon', team }, myTeam, !!this.spectatorOnly, specTeam)) {
+      return null;
+    }
+    // 同队同一把掉落枪只保留最新标点（避免重复叠加）
+    if (opts.dropId != null) {
+      for (let i = this.pings.length - 1; i >= 0; i--) {
+        if (this.pings[i] && this.pings[i].kind === 'weapon' && this.pings[i].dropId === opts.dropId && this.pings[i].team === team) {
+          this.pings.splice(i, 1);
+        }
+      }
+    }
+    const p = typeof QolTactics !== 'undefined'
+      ? QolTactics.buildWeaponPingData(opts)
+      : Object.assign({ kind: 'weapon', danger: false, t: 0, ttl: 10.0 }, opts, { pos: opts.pos.clone() });
+    this.pings.push(p);
+    const viewTeam = (this.viewTarget || this.player)?.team;
+    if (team === viewTeam && typeof Sound !== 'undefined' && Sound.play) Sound.play('ping', { vol: 0.52 });
+    return p;
+  }
   requestPing() {
     const P = this.player;
     if (!P.alive) return;
+    const prefDropId = (this.contextTarget && this.contextTarget.kind === 'gun' && Number.isSafeInteger(this.contextTarget.dropId))
+      ? this.contextTarget.dropId
+      : null;
     if (this.client) {
       if (this.time - (P._lastPingT != null ? P._lastPingT : -9) < 0.6) return;
       P._lastPingT = this.time;
       const eye = P.eyePos(_g1), dir = P.forward(_g2);
-      this.net.send({ t: 'ping', o: _nv(eye), d: _nv(dir) });
+      const visDrop = this._findVisibleGroundWeaponForPing(P, eye, dir, 42, prefDropId);
+      const msg = { t: 'ping', o: _nv(eye), d: _nv(dir) };
+      if (visDrop && Number.isSafeInteger(visDrop.nid)) msg.did = visDrop.nid;
+      this.net.send(msg);
       return;
     }
-    this.placePing(P);
+    this.placePing(P, null, null, prefDropId);
   }
-  placePing(a, eyeOpt, dirOpt) {
+  placePing(a, eyeOpt, dirOpt, preferredDropId = null) {
     if (!a || !a.alive || a.disconnected) return null;
     if (this.time - (a._lastPingT != null ? a._lastPingT : -9) < 0.6) return null;
     a._lastPingT = this.time;
@@ -2334,6 +2702,11 @@ class Game {
     // 校验远端标点起点：偏离真实眼位 > 1.2m 时强制回退真实眼位（防穿墙标点）
     const eye = (eyeOpt && eyeOpt.distanceTo(realEye) <= 1.2) ? eyeOpt.clone() : realEye;
     const dir = (dirOpt && dirOpt.lengthSq() > 1e-6) ? dirOpt.clone().normalize() : a.forward(new THREE.Vector3());
+    // Q03: 优先检测视线内可见的地面枪械（复用 A02 world.clear LOS 校验，隔墙绝不创建）
+    if (!(this.mode && this.mode.id === 'ffa')) {
+      const gunPing = this.pingGroundWeapon(a, { eye, dir, dropId: preferredDropId });
+      if (gunPing) return gunPing;
+    }
     const maxD = 120;
     const wh = this.world.raycast(eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, maxD, {});
     const lim = wh ? wh.t : maxD;
@@ -2372,7 +2745,61 @@ class Game {
     return p;
   }
 
-  // ---------------- Phase 5B 战术无线电 ----------------
+  // ---------------- Phase 5B + Q04 战术无线电 & 机器人指令状态回报 ----------------
+  reportBotRadioStatus(bot, cmd, status, reason = '', detail = '', requesterName = '') {
+    if (!bot || !cmd) return null;
+    const entry = this._botRadioTracker
+      ? this._botRadioTracker.recordStatus({
+        cmd,
+        status,
+        reason,
+        detail,
+        botId: bot.id,
+        botName: bot.name,
+        team: bot.team,
+        requesterName,
+        t: this.time,
+      })
+      : {
+        cmd,
+        status,
+        reason,
+        detail,
+        botId: bot.id,
+        botName: bot.name,
+        team: bot.team,
+        requesterName,
+        text: `[${cmd}] ${status}${reason ? ':' + reason : ''}`,
+        t: this.time,
+      };
+    if (!entry) return null;
+    const viewTeam = (this.viewTarget || this.player)?.team;
+    if ((this.mode && this.mode.id !== 'ffa') && bot.team === viewTeam && typeof HUD !== 'undefined') {
+      if (typeof HUD.radioStatus === 'function') HUD.radioStatus(entry);
+      else if (typeof HUD.radioToast === 'function') HUD.radioToast(entry.botName, entry.team, entry.text);
+    }
+    if (this.net && this.net.host) {
+      const payload = {
+        t: 'bot_radio_st',
+        id: entry.id,
+        cmd: entry.cmd,
+        st: entry.status,
+        rsn: entry.reason || '',
+        dtl: entry.detail || '',
+        bid: entry.botId,
+        bn: entry.botName,
+        tm: entry.team,
+        req: entry.requesterName || '',
+        txt: entry.text,
+      };
+      for (const o of this.actors) {
+        if (o && o.remote && !o.disconnected && o.team === bot.team) {
+          this.net.tell(o, payload);
+        }
+      }
+    }
+    return entry;
+  }
   sendRadio(cmdId, a = this.player) {
     if (!a || !a.alive || !Object.prototype.hasOwnProperty.call(RADIO_LABELS, cmdId)) return false;
     if (this.time - (a._lastRadioT != null ? a._lastRadioT : -9) < 1.2) return false;
@@ -2381,6 +2808,11 @@ class Game {
       this.net.send({ t: 'radio', cmd: cmdId });
       return true;
     }
+    // Q04: 多名真人玩家同队同时下达同类指令时去重限流，避免机器人重复刷屏
+    const dispatch = this._botRadioTracker
+      ? this._botRadioTracker.shouldDispatchTeamCommand(a.team, cmdId, this.time, a.id)
+      : { allowed: true, cmd: cmdId, deduplicated: false };
+    const normCmd = dispatch.cmd || cmdId;
     const label = RADIO_LABELS[cmdId];
     const siteHint = cmdId === 'goA' ? 'A' : cmdId === 'goB' ? 'B' : this._inferSite(a.pos);
     const viewTeam = (this.viewTarget || this.player).team;
@@ -2388,25 +2820,31 @@ class Game {
       if (typeof HUD !== 'undefined' && HUD.radioToast) HUD.radioToast(a.name, a.team, label);
       Sound.play('radio', { vol: 0.55, bus: 'ui' });
     }
+    this.emit({ t: 'radio', from: a.id, name: a.name, team: a.team, cmd: cmdId, p: _nv(a.pos) });
+    if (!dispatch.allowed) return true;
+
     if (this.blackboard && this.blackboard[a.team]) {
       const cmds = this.blackboard[a.team].radioCmds;
-      cmds.push({ cmd: cmdId, fromPos: a.pos.clone(), site: siteHint, fromId: a.id, sender: a, t: this.time });
+      cmds.push({ cmd: normCmd, fromPos: a.pos.clone(), site: siteHint, fromId: a.id, sender: a, t: this.time });
       if (cmds.length > 10) cmds.shift();
     }
+    const isDrop = normCmd === 'drop_gun' || cmdId === 'drop';
     let dropFulfilled = false;
     for (const o of this.actors) {
       if (o === a || !o.alive || !o.brain || o.team !== a.team) continue;
-      if (cmdId === 'drop' && dropFulfilled) continue;
-      const accepted = o.brain.onRadio && o.brain.onRadio(cmdId, a.pos.clone(), siteHint, a);
-      if (cmdId === 'drop' && accepted) {
+      if (isDrop && dropFulfilled) continue;
+      const accepted = o.brain.onRadio && o.brain.onRadio(normCmd, a.pos.clone(), siteHint, a);
+      if (isDrop && accepted) {
         dropFulfilled = this._fulfillBotDrop(o, a);
       }
     }
-    this.emit({ t: 'radio', from: a.id, name: a.name, team: a.team, cmd: cmdId, p: _nv(a.pos) });
     return true;
   }
   _fulfillBotDrop(bot, req) {
-    if (!bot || !req || !bot.alive || !req.alive || this.mut.scout) return false;
+    if (!bot || !req || !bot.alive || !req.alive || this.mut.scout) {
+      if (bot) this.reportBotRadioStatus(bot, 'drop_gun', 'failed', this.mut.scout ? 'no_weapon' : 'bot_killed', '', req ? req.name : '');
+      return false;
+    }
     const md = this.mode;
     const canBuy = !!(md && md.canBuy && md.canBuy(bot));
     const dir = _g1.subVectors(req.pos, bot.pos);
@@ -2419,7 +2857,10 @@ class Game {
     else if (this.mut.sniper) dropId = bot.money >= 5200 ? 'awp' : 'ssg08';
     else dropId = bot.team === 'T' ? (bot.money >= 2700 ? 'ak47' : 'galil') : (bot.money >= 3100 ? 'm4a4' : bot.money >= 2900 ? 'm4a1s' : 'famas');
     const def = WEAPONS[dropId];
-    if (!def) return false;
+    if (!def) {
+      this.reportBotRadioStatus(bot, 'drop_gun', 'failed', 'no_weapon', '', req.name);
+      return false;
+    }
 
     let droppedInst = null;
     if (canBuy && (md.infiniteMoney || bot.money >= def.price)) {
@@ -2435,16 +2876,16 @@ class Game {
       }
       if (bot.weapon === droppedInst) bot.switchTo(bot.bestSlot());
     }
-    if (!droppedInst) return false;
+    if (!droppedInst) {
+      this.reportBotRadioStatus(bot, 'drop_gun', 'failed', canBuy ? 'insufficient_funds' : 'cannot_buy', `$${Math.round(bot.money || 0)}`, req.name);
+      return false;
+    }
     this.dropWeapon(bot, droppedInst, false, dir);
     if (bot.brain && bot.brain.dropRequest) {
       bot.brain.dropRequest.fulfilled = true;
       bot.brain.dropRequest.active = false;
     }
-    const viewTeam = (this.viewTarget || this.player).team;
-    if (bot.team === viewTeam && typeof HUD !== 'undefined' && HUD.radioToast) {
-      HUD.radioToast(bot.name, bot.team, `已为你发枪：${droppedInst.def.name}`);
-    }
+    this.reportBotRadioStatus(bot, 'drop_gun', 'done', '', droppedInst.def ? droppedInst.def.name : droppedInst.id, req.name);
     return true;
   }
 
@@ -2955,7 +3396,10 @@ class Game {
     let sens = S.sens * 0.022 * DEG;
     if (P.scoped && P.def.zoom && P.def.zoom.length) {
       const zFov = P.def.zoom[Math.min(P.scoped - 1, P.def.zoom.length - 1)] || 45;
-      sens *= S.zoomSens * zFov / 90;
+      const opticSens = (typeof Optics !== 'undefined' && typeof Optics.getSensitivity === 'function')
+        ? Optics.getSensitivity(P.weapon || P.def, P.scoped)
+        : S.zoomSens;
+      sens *= (Number.isFinite(opticSens) ? opticSens : S.zoomSens) * zFov / 90;
     }
     P.yaw = wrapAngle(P.yaw - mx * sens);
     P.pitch = clamp(P.pitch - my * sens * (S.invertY ? -1 : 1), -89 * DEG, 89 * DEG);
@@ -3157,6 +3601,8 @@ class Game {
     this.decoyBlips.length = 0;
     this.fires.length = 0;
     this.pings.length = 0;
+    if (this._botRadioTracker && typeof this._botRadioTracker.reset === 'function') this._botRadioTracker.reset();
+    if (typeof Sound !== 'undefined' && typeof Sound.clearTinnitus === 'function') Sound.clearTinnitus();
     for (const r of this.ragdolls) r.dispose(); this.ragdolls.length = 0;
     if (this.mode) { if (this.mode.clearBomb) this.mode.clearBomb(); else if (this.mode.clearMesh) this.mode.clearMesh(); }
     this.timers.length = 0;
@@ -3177,7 +3623,14 @@ class Game {
     Effects.light(pos.clone().add(_g1.set(0, 2, 0)), 90, 0.8, 0xffa040, 45);
     const dc = this.camera.position.distanceTo(pos);
     this.shake = clamp(2 - dc / 30, 0.3, 2);
-    if (dc < 25) { this.flashAmt = Math.max(this.flashAmt, clamp(1 - dc / 25, 0, 0.8)); this.flashHold = 0.1; Sound.deafen(clamp(1 - dc / 30, 0.2, 0.9), 2.5); }
+    if (dc < 25) {
+      this.flashAmt = Math.max(this.flashAmt, clamp(1 - dc / 25, 0, 0.8));
+      this.flashHold = 0.1;
+      Sound.deafen(clamp(1 - dc / 30, 0.2, 0.9), 2.5);
+    }
+    if (dc < 30 && typeof Sound !== 'undefined' && typeof Sound.triggerExplosionTinnitus === 'function') {
+      Sound.triggerExplosionTinnitus(dc, clamp(1 - dc / 30, 0.25, 1.0));
+    }
     this.emit({ t: 'c4x', p: _nv(pos) });
   }
 
@@ -4090,6 +4543,8 @@ class Game {
     this.decoyBlips.length = 0;
     this.fires.length = 0;
     this.pings.length = 0;
+    if (this._botRadioTracker && typeof this._botRadioTracker.reset === 'function') this._botRadioTracker.reset();
+    if (typeof Sound !== 'undefined' && typeof Sound.clearTinnitus === 'function') Sound.clearTinnitus();
     if (this.mode.dispose) this.mode.dispose();
     if (this.net) this.net.detach();
     Effects.clearAll();
@@ -5238,14 +5693,29 @@ class ModeComp {
       if (actor.remote) g.emit(medal);
     }
     this.score[winner]++;
-    const loser = winner === 'CT' ? 'T' : 'CT';
-    const bonus = reason === 'bomb' || reason === 'defuse' ? 3500 : 3250;
-    const lossPay = Math.min(3400, 1400 + 500 * this.lossStreak[loser]);
-    this.lossStreak[winner] = Math.max(0, this.lossStreak[winner] - 1); this.lossStreak[loser] = Math.min(4, this.lossStreak[loser] + 1);
-    for (const a of g.actors) {
-      if (a.team === winner) a.money += bonus;
-      else a.money += (reason === 'time' && a.alive) ? 0 : lossPay + (a.team === 'T' && this.bomb && this.bomb.planted ? 800 : 0);
-      a.money = Math.min(16000, a.money);
+    const bombPlanted = !!(this.bomb && this.bomb.planted);
+    if (typeof QolTactics !== 'undefined' && typeof QolTactics.settleRoundEconomy === 'function') {
+      const econ = QolTactics.settleRoundEconomy({
+        winner,
+        reason,
+        bombPlanted,
+        lossStreak: this.lossStreak,
+        moneyCap: 16000,
+      });
+      this.lossStreak = { CT: econ.nextLossStreak.CT, T: econ.nextLossStreak.T };
+      for (const a of g.actors) {
+        a.money = econ.nextMoneyFor(a.money, a.team, a.alive);
+      }
+    } else {
+      const loser = winner === 'CT' ? 'T' : 'CT';
+      const bonus = reason === 'bomb' || reason === 'defuse' ? 3500 : 3250;
+      const lossPay = Math.min(3400, 1400 + 500 * this.lossStreak[loser]);
+      this.lossStreak[winner] = Math.max(0, this.lossStreak[winner] - 1); this.lossStreak[loser] = Math.min(4, this.lossStreak[loser] + 1);
+      for (const a of g.actors) {
+        if (a.team === winner) a.money += bonus;
+        else a.money += (reason === 'time' && a.alive) ? 0 : lossPay + (a.team === 'T' && bombPlanted ? 800 : 0);
+        a.money = Math.min(16000, a.money);
+      }
     }
     // 严格比较器：保证安包/拆弹 mvpFlag 不受遍历顺序覆盖，平手按回合击杀与总伤害决出
     let mvp = null;

@@ -486,7 +486,10 @@ class NetConn {
 
       ws.onopen = () => {
         opened = true;
-        const hello = { t: 'hello', role, name, kitVersion: SameLoadout.version };
+        const pickupPref = (typeof Settings !== 'undefined' && Settings.data && Settings.data.pickupEquipMode)
+          ? Settings.data.pickupEquipMode
+          : 'always_equip';
+        const hello = { t: 'hello', role, name, kitVersion: SameLoadout.version, pickupEquipMode: pickupPref };
         if (this.reconnectToken && role === 'guest') hello.reconnectToken = this.reconnectToken;
         if (this.password) hello.password = this.password;
         _arenaLog('info', 'ws open -> hello sent', {
@@ -1223,6 +1226,13 @@ class NetConn {
 
   // ---------------- 统一发送接口（自动选路：P2P 优先，WS 兜底） ----------------
   // 加入者 → 房主（可靠）
+  sendPref(patch) {
+    if (this.isSpectator || !patch || typeof patch !== 'object') return false;
+    const msg = Object.assign({ t: 'pref' }, patch);
+    this.conn.send(msg);
+    return true;
+  }
+
   send(obj) {
     const json = JSON.stringify(obj);
     const p = this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value;
@@ -1398,7 +1408,7 @@ class NetConn {
 // ======================================================================
 //  房主端：权威模拟 + 动静分离压缩快照 + 独立可靠事件流 + RTT 自适应全姿态延迟补偿
 // ======================================================================
-const NET_RADIO_IDS = new Set(['follow', 'hold', 'goA', 'goB', 'backup', 'drop']);
+const NET_RADIO_IDS = new Set(['follow', 'hold', 'retake', 'goA', 'goB', 'backup', 'drop', 'drop_gun']);
 
 class NetHost {
   constructor(conn, opts) {
@@ -1534,7 +1544,8 @@ class NetHost {
     this.conn.sendTo(pid, Object.assign({ t: 'ro', list: this.roster() }, mg), forceWs);
     this.conn.sendTo(pid, Object.assign({ t: 'st', ht: g.time, S: g.actors.map((a) => this.encodeState(a)) }, mg), forceWs);
     if (typeof g.worldSnapshot === 'function') {
-      const snap = g.worldSnapshot();
+      const targetActor = this.byPid(pid);
+      const snap = g.worldSnapshot(targetActor ? targetActor.team : null);
       if (snap) this.conn.sendTo(pid, Object.assign({ t: 'worldInit', snap }, mg), forceWs);
     }
   }
@@ -1674,6 +1685,14 @@ class NetHost {
         g.mode.selectMelee(a, m.id);
         this.forceStateSync();
       }
+    } else if (m.t === 'pref') {
+      if (typeof m.pickupEquipMode === 'string' && typeof g.updateRemotePickupPref === 'function') {
+        g.updateRemotePickupPref(pid, m.pickupEquipMode);
+        if (typeof Lobby !== 'undefined' && Array.isArray(Lobby.players)) {
+          const lp = Lobby.players.find((x) => x && x.pid === pid);
+          if (lp) lp.pickupEquipMode = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(m.pickupEquipMode) : m.pickupEquipMode;
+        }
+      }
     } else if (
       m.t === 'ping' &&
       Array.isArray(m.o) && m.o.length === 3 &&
@@ -1682,7 +1701,8 @@ class NetHost {
       m.d.every((n) => Number.isFinite(Number(n))) &&
       g.placePing
     ) {
-      g.placePing(a, vn(m.o.map(Number), new THREE.Vector3()), vn(m.d.map(Number), new THREE.Vector3()));
+      const prefDropId = Number.isSafeInteger(m.did) ? m.did : null;
+      g.placePing(a, vn(m.o.map(Number), new THREE.Vector3()), vn(m.d.map(Number), new THREE.Vector3()), prefDropId);
     }
   }
 
@@ -1849,6 +1869,9 @@ class NetHost {
     const baseModeMeta = {
       ph: md.phase,
       sc: [md.score.CT, md.score.T],
+      ls: md.lossStreak ? [md.lossStreak.CT || 0, md.lossStreak.T || 0] : [0, 0],
+      htd: md._halftimeDone ? 1 : 0,
+      hlf: md.half || 8,
       tl: !C4Clock.active(md) && md.timeLeft ? r2(md.timeLeft()) : null,
       rd: md.round || 0,
       ...(md.sameLoadout ? { sl: md.sameLoadout.kitId } : {}),
@@ -2086,10 +2109,12 @@ class NetHost {
 const NET_RADIO_LABELS = {
   follow: '跟我走',
   hold: '守住此点',
+  retake: '集结回防',
   goA: '进攻 A 点',
   goB: '进攻 B 点',
   backup: '需要支援',
   drop: '请求发枪',
+  drop_gun: '请求发枪',
 };
 
 class NetClient {
@@ -2409,6 +2434,49 @@ class NetClient {
           try { PerfDiag.recordNet(this.rtt, this.lossPct || 0); } catch (_) { /* ignore */ }
         }
       }
+    } else if (m.t === 'wping') {
+      const pos = this._safeVec3(m.p);
+      if (pos && typeof this.g.addWeaponPing === 'function') {
+        const team = m.tm ? 'T' : 'CT';
+        this.g.addWeaponPing({
+          dropId: Number.isSafeInteger(m.did) ? m.did : null,
+          wid: typeof m.w === 'string' ? m.w : '',
+          weaponName: typeof m.wn === 'string' ? m.wn : '',
+          ammoKnown: !!m.ak,
+          mag: m.ak ? m.mg : null,
+          reserve: m.ak ? m.rs : null,
+          distanceM: Number.isFinite(Number(m.dist)) ? Number(m.dist) : null,
+          pos,
+          team,
+          label: typeof m.l === 'string' ? m.l : '',
+          by: typeof m.by === 'string' ? m.by : '队友',
+          byPid: Number(m.byPid) || 0,
+        });
+      }
+    } else if (m.t === 'bot_radio_st') {
+      const viewTeam = (this.g.viewTarget || this.g.player)?.team;
+      const tm = m.tm === 'T' ? 'T' : 'CT';
+      if (!this.isSpectator && viewTeam && tm !== viewTeam) return;
+      const entry = {
+        id: m.id || 0,
+        cmd: m.cmd || '',
+        cmdLabel: (typeof QolTactics !== 'undefined' && QolTactics.BotRadio && QolTactics.BotRadio.CMD_LABELS[m.cmd]) || m.cmd || '',
+        status: m.st || 'ack',
+        statusLabel: (typeof QolTactics !== 'undefined' && QolTactics.BotRadio && QolTactics.BotRadio.STATUS_LABELS[m.st]) || m.st || '',
+        reason: m.rsn || '',
+        reasonLabel: (typeof QolTactics !== 'undefined' && QolTactics.BotRadio && QolTactics.BotRadio.FAIL_REASONS[m.rsn]) || m.rsn || '',
+        botId: m.bid || 0,
+        botName: m.bn || 'BOT',
+        team: tm,
+        requesterName: m.req || '',
+        detail: m.dtl || '',
+        text: m.txt || '',
+        t: this.g.time,
+      };
+      if (typeof HUD !== 'undefined') {
+        if (typeof HUD.radioStatus === 'function') HUD.radioStatus(entry);
+        else if (typeof HUD.radioToast === 'function') HUD.radioToast(entry.botName, entry.team, entry.text);
+      }
     } else if (m.t === 'coop_cp') {
       if (typeof Parkour !== 'undefined' && typeof Parkour.onCoopCheckpoint === 'function') {
         Parkour.onCoopCheckpoint({
@@ -2460,6 +2528,12 @@ class NetClient {
         if (ev.n === 'deploy' && now < this._predDrawUntil) continue;
         if (ev.n === 'burst_toggle' && now < this._predBurstUntil) continue;
         Sound.play(ev.n, { vol: ev.v, rate: ev.r || 1 });
+        continue;
+      }
+      if (ev.t === 'pickup_ok') {
+        if (this.g && typeof this.g.handleRemotePickupConfirm === 'function') {
+          this.g.handleRemotePickupConfirm(ev);
+        }
         continue;
       }
       if (ev.t === 'fire' && this._consumePredQueue(this._predFireEvTimes)) continue;
@@ -2725,6 +2799,13 @@ class NetClient {
         md.score.CT = Number(M.sc[0]) || 0;
         md.score.T = Number(M.sc[1]) || 0;
       }
+      if (Array.isArray(M.ls) && M.ls.length >= 2) {
+        if (!md.lossStreak) md.lossStreak = { CT: 0, T: 0 };
+        md.lossStreak.CT = Math.max(0, Math.min(4, Number(M.ls[0]) || 0));
+        md.lossStreak.T = Math.max(0, Math.min(4, Number(M.ls[1]) || 0));
+      }
+      if (M.htd != null) md._halftimeDone = !!M.htd;
+      if (Number.isFinite(Number(M.hlf)) && Number(M.hlf) >= 1) md.half = Math.round(Number(M.hlf));
       md.tl = M.tl;
       if (M.rd != null && Number.isFinite(Number(M.rd))) {
         const nextRd = Number(M.rd);
@@ -3468,7 +3549,13 @@ class NetClient {
               P.dmgFrom.set(k, tf);
             }
           }
-          if (ev.g === 'head') Sound.play(P.helmet && ev.ar ? 'hs_helmet' : 'hs_flesh', { vol: 0.4 });
+          if (ev.g === 'head') {
+            Sound.play(P.helmet && ev.ar ? 'hs_helmet' : 'hs_flesh', { vol: 0.4 });
+            if (typeof Sound !== 'undefined' && typeof Sound.playHeadshotHit === 'function') {
+              const reducedMotion = !!(typeof Settings !== 'undefined' && Settings.data && (Settings.data.reducedMotion || Settings.data.v8ReducedMotion));
+              Sound.playHeadshotHit({ isVictim: true, helmet: !!(P.helmet && ev.ar), reducedMotion, vol: 0.55 });
+            }
+          }
         }
         if (!this.isSpectator && ev.k === this.myId && ev.v !== this.myId && ev.e) {
           if (v && v !== P && (v.team !== P.team || (g.mode && g.mode.id === 'ffa'))) {
@@ -3480,13 +3567,19 @@ class NetClient {
           const isHs = ev.g === 'head';
           const isKill = !!ev.kl;
           const isArmored = !!ev.ar;
+          const playClientHsFeel = () => {
+            if (typeof Sound !== 'undefined' && typeof Sound.playHeadshotHit === 'function') {
+              const reducedMotion = !!(typeof Settings !== 'undefined' && Settings.data && (Settings.data.reducedMotion || Settings.data.v8ReducedMotion));
+              Sound.playHeadshotHit({ isVictim: false, helmet: isArmored, reducedMotion, vol: 0.72 });
+            }
+          };
           if (HUD.batchHitmarker) {
             HUD.batchHitmarker(isHs, isKill, (hs) => {
-              if (hs) { Sound.play(isArmored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); }
+              if (hs) { Sound.play(isArmored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); playClientHsFeel(); }
               else Sound.play('hit_body', { vol: 0.62 });
             });
           } else {
-            if (isHs) { Sound.play(isArmored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); }
+            if (isHs) { Sound.play(isArmored ? 'hs_helmet' : 'hs_flesh', { vol: 0.84 }); Sound.play('hs_dink', { vol: 0.56 }); playClientHsFeel(); }
             else Sound.play('hit_body', { vol: 0.62 });
             HUD.hitmarker(isKill, isHs);
           }
@@ -3753,6 +3846,13 @@ class NetClient {
     this.conn.sendFast(m);
   }
 
+  sendPref(patch) {
+    if (this.isSpectator || !patch || typeof patch !== 'object') return false;
+    const msg = Object.assign({ t: 'pref' }, patch);
+    this.conn.send(msg);
+    return true;
+  }
+
   send(obj) {
     if (this.isSpectator) {
       if (!obj || (obj.t !== 'pi' && obj.t !== 'sync' && obj.t !== 'chat')) return;
@@ -3793,7 +3893,8 @@ class ModeMirror {
       ? ARMS_RACE_LADDER
       : ['mp9', 'p90', 'nova', 'galil', 'famas', 'm4a1s', 'm4a4', 'ak47', 'ssg08', 'awp', 'deagle', 'karambit'];
     this.killsPerLevel = 2;
-    this.score = { CT: 0, T: 0 }; this.phase = 'live'; this.bomb = null; this.tl = null; this.cb = false; this.bt = 0;
+    this.score = { CT: 0, T: 0 }; this.lossStreak = { CT: 0, T: 0 }; this.half = 8; this._halftimeDone = false;
+    this.phase = 'live'; this.bomb = null; this.tl = null; this.cb = false; this.bt = 0;
     this.bombMesh = null;
     this.bombLight = null;
     this._bombLedT = 0;
@@ -5203,6 +5304,7 @@ const Lobby = {
           skins: Settings.data.skins,
           charms: Settings.data.weaponCharms || {},
           wear: Settings.data.weaponWear || {},
+          pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip',
         });
         this.status(
           welcome && welcome.rejoined
@@ -5438,6 +5540,7 @@ const Lobby = {
         skins: Settings.data.skins,
         charms: Settings.data.weaponCharms || {},
         wear: Settings.data.weaponWear || {},
+        pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip',
       });
     }
     if (wasActive) {
@@ -5600,6 +5703,7 @@ const Lobby = {
           skins: Settings.data.skins,
           charms: Settings.data.weaponCharms || {},
           wear: Settings.data.weaponWear || {},
+          pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip',
         });
       }
     }
@@ -5962,7 +6066,7 @@ const Lobby = {
         // 先销毁过期半开 WebRTC 通道，强制经 WS 发送 sync/info 避免黑洞丢包
         this.conn.resetPeers();
         const rejoined = !!(w && w.rejoined);
-        const infoMsg = { t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} };
+        const infoMsg = { t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {}, pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip' };
         if (this.inGame) {
           if (rejoined) {
             // 宽限期内无感重连成功：保持对局并经 WS 立即请求权威快照 + 同步外观
@@ -6172,6 +6276,7 @@ const Lobby = {
               skins: player.skins,
               charms: player.charms,
               wear: player.wear,
+              pickupEquipMode: player.pickupEquipMode || 'always_equip',
               userId: player.userId || '',
               rankId: player.rankId || '',
               verified: !!player.verified,
@@ -6232,9 +6337,15 @@ const Lobby = {
       p.skins = (m.skins && typeof m.skins === 'object') ? m.skins : {};
       p.charms = (m.charms && typeof m.charms === 'object') ? m.charms : {};
       p.wear = (m.wear && typeof m.wear === 'object') ? m.wear : {};
+      if (typeof m.pickupEquipMode === 'string') {
+        p.pickupEquipMode = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(m.pickupEquipMode) : m.pickupEquipMode;
+      }
       if (this.inGame && Engine.game) {
         if (typeof Engine.game.updateRemoteKnife === 'function') {
           Engine.game.updateRemoteKnife(from, p.knife);
+        }
+        if (typeof p.pickupEquipMode === 'string' && typeof Engine.game.updateRemotePickupPref === 'function') {
+          Engine.game.updateRemotePickupPref(from, p.pickupEquipMode);
         }
         const ra = Engine.game.actors.find((x) => x.remote && x.pid === from);
         if (ra) {
@@ -6324,6 +6435,7 @@ const Lobby = {
       skins: p.skins,
       charms: p.charms,
       wear: p.wear,
+      pickupEquipMode: p.pickupEquipMode || 'always_equip',
       userId: p.userId || '',
       rankId: p.rankId || '',
       verified: Boolean(p.verified || p.userId),
@@ -6387,6 +6499,7 @@ const Lobby = {
       skins: p.skins,
       charms: p.charms,
       wear: p.wear,
+      pickupEquipMode: p.pickupEquipMode || 'always_equip',
       userId: p.userId || '',
       rankId: p.rankId || '',
       verified: Boolean(p.verified || p.userId),
@@ -6398,6 +6511,28 @@ const Lobby = {
     this.ctx.sendSyncTo(p.pid, forceWs);
     this.ctx.rosterDirty = true;
     this.ctx.forceStateSync();
+  },
+  syncPickupPref(mode) {
+    const clean = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(mode) : (mode || 'always_equip');
+    if (this.role === 'host') {
+      if (this.players && this.players[0]) this.players[0].pickupEquipMode = clean;
+      return true;
+    }
+    if (this.role === 'guest' && this.conn) {
+      if (this.inGame && this.ctx && typeof this.ctx.sendPref === 'function') {
+        this.ctx.sendPref({ pickupEquipMode: clean });
+      }
+      this.conn.send({
+        t: 'info',
+        knife: Settings.data.knife,
+        skins: Settings.data.skins,
+        charms: Settings.data.weaponCharms || {},
+        wear: Settings.data.weaponWear || {},
+        pickupEquipMode: clean,
+      });
+      return true;
+    }
+    return false;
   },
   // 对局结束 / 房主退出：通知所有人回大厅
   gameEnded() {
@@ -6435,7 +6570,7 @@ const Lobby = {
         if (this.conn) this.conn.resetPeers();
         if (this.role === 'guest' && this.conn) {
           if (this.inGame) this.conn.wsSend({ t: 'sync' });
-          this.conn.wsSend({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
+          this.conn.wsSend({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {}, pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip' });
         } else if (this.role === 'spec' && this.conn && this.inGame) {
           this.conn.wsSend({ t: 'sync' });
         }
@@ -6563,7 +6698,7 @@ const Lobby = {
         }
         // 房主迁移后，加入者自动重发刀型与涂装信息，让新房主恢复所有客端外观
         if (this.role === 'guest' && this.conn) {
-          this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {} });
+          this.conn.send({ t: 'info', knife: Settings.data.knife, skins: Settings.data.skins, charms: Settings.data.weaponCharms || {}, wear: Settings.data.weaponWear || {}, pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip' });
         }
         if (typeof VoiceChat !== 'undefined' && VoiceChat.enabled) VoiceChat.syncPeers();
         this.status(m.name ? `房主已移交给 ${m.name}，正在同步大厅并重建 P2P…` : '房主已上线，等待同步大厅状态…');

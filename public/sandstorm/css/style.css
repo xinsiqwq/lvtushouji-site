@@ -3138,3 +3138,282 @@ body.touch-hud-active #topbar {
   .fb-shot-wrap img { max-width: 104px; max-height: 58px; }
   .fb-json-pre { max-height: 110px; }
 }
+
+/* ============ Post-V8 Batch 2 HUD & Settings UI (Q02-Q06, T02, T03) ============ */
+
+/* Q06 C4 环形进度与临界提示 */
+#timerBox {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+#bombRingWrap {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  margin-bottom: 2px;
+  contain: layout style paint;
+}
+.bomb-ring-svg {
+  width: 34px;
+  height: 34px;
+  transform: rotate(-90deg);
+  display: block;
+}
+.bomb-ring-bg {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.16);
+  stroke-width: 3.4;
+}
+.bomb-ring-fg {
+  fill: none;
+  stroke: #ff6b4a;
+  stroke-width: 3.6;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 80ms linear, stroke 120ms ease;
+}
+#bombRingWrap.urgent .bomb-ring-fg { stroke: #ffb83d; }
+#bombRingWrap.critical .bomb-ring-fg { stroke: #ff3b30; }
+.bomb-ring-crit {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate3d(-50%, -50%, 0);
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  color: #ffe2dc;
+  white-space: nowrap;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+/* Q05 拾取确认提示（位于右上/中上安全区，与准星下方 #contextPrompt 彻底分离） */
+#pickupToast {
+  position: absolute;
+  right: calc(18px + env(safe-area-inset-right, 0px));
+  bottom: calc(122px + env(safe-area-inset-bottom, 0px));
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 7px;
+  background: rgba(12, 18, 28, 0.88);
+  border: 1px solid rgba(98, 227, 154, 0.55);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  color: #f4efe6;
+  font-size: 12.5px;
+  pointer-events: none;
+  contain: layout style paint;
+  transform: translate3d(0, 0, 0);
+  transition: opacity 220ms ease;
+  z-index: 26;
+}
+#pickupToast.stowed {
+  border-color: rgba(138, 184, 255, 0.52);
+}
+#pickupToast.fading { opacity: 0; }
+#pickupToast .pt-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(98, 227, 154, 0.18);
+  color: #7ef29d;
+}
+#pickupToast.stowed .pt-badge {
+  background: rgba(138, 184, 255, 0.18);
+  color: #8ab8ff;
+}
+#pickupToast .pt-name {
+  font-weight: 600;
+  color: #fff;
+}
+#pickupToast .pt-skin {
+  color: #ffd080;
+  font-size: 11.5px;
+}
+
+/* Q02 购买菜单经济预测条 */
+.bm-econ {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(12, 16, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 11.5px;
+  contain: layout style paint;
+}
+.bm-econ:empty { display: none; }
+.be-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #d7d0c4;
+  font-family: var(--mono);
+}
+.be-pill.ok { color: #8af5a8; background: rgba(74, 212, 118, 0.12); }
+.be-pill.warn { color: #ffd070; background: rgba(245, 178, 52, 0.14); }
+.be-pill.bad { color: #ff8c84; background: rgba(255, 76, 66, 0.14); }
+
+/* Q04 机器人无线电状态胶囊 */
+.rf-pill {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+  margin-right: 4px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #eae4d8;
+}
+.rf-pill.st-ack { background: rgba(138, 184, 255, 0.22); color: #9ec5ff; }
+.rf-pill.st-executing { background: rgba(255, 200, 77, 0.22); color: #ffd46a; }
+.rf-pill.st-done { background: rgba(98, 227, 154, 0.22); color: #7ef29d; }
+.rf-pill.st-failed { background: rgba(255, 86, 74, 0.24); color: #ff9a92; }
+
+/* T02 靶场急停十枪训练面板 */
+.rp-cs {
+  margin-top: 8px;
+  padding: 7px 8px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  contain: layout style paint;
+}
+.rp-cs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.rp-cs-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #f4efe6;
+}
+.rp-cs-btns { display: inline-flex; gap: 4px; }
+.rp-cs-btns .mini { padding: 2px 6px; font-size: 10.5px; min-height: 22px; }
+.rp-cs-btns .mini.on { border-color: rgba(110, 235, 140, 0.55); color: #9bf7b2; }
+.rp-cs-stats {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #d7d0c4;
+  margin-bottom: 4px;
+}
+.rp-cs-log {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 118px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+.cs-row {
+  display: grid;
+  grid-template-columns: 24px 1fr 1fr auto;
+  gap: 4px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.cs-row.ok b { color: #7ef29d; }
+.cs-row.bad b { color: #ff8e84; }
+.cs-row.neu b { color: #ffd479; }
+
+/* T03 分倍率瞄具校准面板 */
+.optic-calib-panel {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 8px;
+  background: rgba(12, 16, 24, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.oc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.oc-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #f4efe6;
+}
+.oc-slots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.oc-slot-btn.on {
+  background: rgba(245, 178, 52, 0.22);
+  border-color: rgba(245, 178, 52, 0.62);
+  color: #ffe09a;
+}
+.oc-preview-wrap {
+  margin-top: 10px;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(6, 9, 14, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.oc-pv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.oc-dist-btns { display: inline-flex; gap: 4px; }
+.oc-dist-btns .mini.on {
+  border-color: rgba(138, 184, 255, 0.65);
+  color: #a9ceff;
+}
+#opticCalibCanvas {
+  width: 280px;
+  height: 148px;
+  max-width: 100%;
+  display: block;
+  margin: 0 auto;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+/* 844x390 手机横屏触屏 HUD 防重叠规则 */
+body.touch-hud-active #pickupToast {
+  right: auto;
+  left: 50%;
+  bottom: auto;
+  top: calc(54px + env(safe-area-inset-top, 0px));
+  transform: translate3d(-50%, 0, 0);
+  padding: 4px 10px;
+  font-size: 11px;
+  max-width: calc(var(--touch-width, 100vw) - 320px);
+}
+body.touch-hud-active #bombRingWrap {
+  width: 26px;
+  height: 26px;
+}
+body.touch-hud-active .bomb-ring-svg {
+  width: 26px;
+  height: 26px;
+}
+body.v8-reduced-motion #pickupToast,
+body.v8-reduced-motion .bomb-ring-fg {
+  transition: none !important;
+}

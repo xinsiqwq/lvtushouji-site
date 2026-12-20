@@ -555,7 +555,7 @@ const Engine = {
     const S = Settings.data;
     document.documentElement.dataset.cb = S.colorblind || 'default';
     document.documentElement.style.setProperty('--hud-scale', String(S.hudScale || 1));
-    const reduced = !!S.v8ReducedMotion || (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const reduced = !!(S.reducedMotion || S.v8ReducedMotion) || (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     document.body.classList.toggle('low-quality', S.quality === 'low');
     document.body.classList.toggle('v8-reduced-motion', reduced);
     document.body.classList.toggle('v8-feel-off', S.v8FeelFx === false);
@@ -572,6 +572,10 @@ const Engine = {
       v8Heartbeat: 'normal',
       v8LowStimAudio: false,
       v8ReducedMotion: false,
+      pickupEquipMode: 'always_equip',
+      bombRingHud: true,
+      tinnitus: S.tinnitusOff ? false : true,
+      reducedMotion: !!S.v8ReducedMotion,
     };
     let dirty = false;
     for (const k of Object.keys(defs)) {
@@ -1501,6 +1505,30 @@ const Engine = {
       const optVig = (curDef && typeof Optics !== 'undefined' && typeof Optics.getVignetteParams === 'function')
         ? Optics.getVignetteParams(curDef.id, adsAmt, moveFrac)
         : null;
+      // F01 枪型独立屏幕冲击（尊重 reducedMotion，且开镜狙击下保持镜心完全稳定）
+      const reducedMot = !!(S.reducedMotion || S.v8ReducedMotion) || document.body.classList.contains('v8-reduced-motion');
+      const spRaw = (this.vm && typeof this.vm.getLastScreenPunch === 'function')
+        ? this.vm.getLastScreenPunch()
+        : (typeof ViewModel !== 'undefined' && typeof ViewModel.getLastScreenPunch === 'function' ? ViewModel.getLastScreenPunch() : null);
+      let spFov = 0, spPitch = 0, spRoll = 0;
+      if (spRaw && !reducedMot && S.fxShake !== false && S.v8FeelFx !== false && pov && pov.alive) {
+        const isScoped = !!(pov.scoped || (adsAmt > 0.85));
+        const atten = isScoped ? 0 : 1.0;
+        spFov = clamp(Number(spRaw.fov) || 0, -2.5, 2.5) * atten;
+        spPitch = clamp(Number(spRaw.pitch) || 0, -0.025, 0.025) * atten;
+        spRoll = clamp(Number(spRaw.roll) || 0, -0.02, 0.02) * atten;
+      }
+      if (this.camera && (Math.abs(spPitch) > 1e-5 || Math.abs(spRoll) > 1e-5)) {
+        this.camera.rotation.x += spPitch;
+        this.camera.rotation.z += spRoll;
+      }
+      if (this.camera && Math.abs(spFov) > 1e-4 && !(pov && pov.scoped)) {
+        const nextFov = clamp((this.camera.fov || (S.fov || 92)) + spFov, 45, 118);
+        if (Math.abs(nextFov - this.camera.fov) > 0.01) {
+          this.camera.fov = nextFov;
+          this.camera.updateProjectionMatrix();
+        }
+      }
       fu.flash.value = g.flashAmt;
       fu.damage.value = g.dmgFlash;
       fu.lowhp.value = (P.alive && P.hp <= 25 && !(typeof KillcamMVP !== 'undefined' && KillcamMVP.isPlaying && KillcamMVP.isPlaying()) && !document.body.classList.contains('v8-reduced-motion'))
@@ -3194,6 +3222,28 @@ const Engine = {
           return true;
         }
       }
+      // 靶场 T02 急停十枪训练快捷键（KeyU：开始/停止；Shift+U：重置；单机靶场不与联机队内聊天冲突）
+      if (self.game && !self.game.over && !self.game.net && self.game.mode && self.game.mode.id === 'range' &&
+        !self.paused && noModal && !Input.isTyping() && typeof CounterStrafeDrill !== 'undefined') {
+        if (e.code === 'KeyU' && !e.repeat) {
+          if (e.shiftKey) {
+            if (typeof CounterStrafeDrill.reset === 'function') CounterStrafeDrill.reset();
+            if (typeof HUD !== 'undefined' && typeof HUD.center === 'function') HUD.center('急停十枪训练已重置', '', 1.2);
+          } else if (typeof CounterStrafeDrill.isActive === 'function' && CounterStrafeDrill.isActive()) {
+            if (typeof CounterStrafeDrill.stop === 'function') CounterStrafeDrill.stop();
+            if (typeof HUD !== 'undefined' && typeof HUD.center === 'function') HUD.center('急停训练已暂停', '', 1.2);
+          } else if (typeof CounterStrafeDrill.start === 'function') {
+            CounterStrafeDrill.start({
+              modeId: 'range',
+              weapon: self.game.player && self.game.player.weapon && self.game.player.weapon.def,
+              nowMs: performance.now(),
+            });
+            if (typeof HUD !== 'undefined' && typeof HUD.center === 'function') HUD.center('急停十枪训练开始', '', 1.4, '急停松键/反向后首发 · 10 枪采样');
+          }
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          return true;
+        }
+      }
       // 观战快捷键：KeyX 切换 2D 透视，KeyF 切换自由漫游视角
       if (self.game && !self.game.over && !self.paused && noModal && !Input.isTyping() && (self.game.spectating || self.game.spectatorOnly)) {
         if (e.code === 'KeyX' && !e.repeat && typeof self.game.toggleSpecXray === 'function') {
@@ -3346,6 +3396,7 @@ const Engine = {
       { k: 'scopeMode', l: '狙击开镜方式', t: 'select', o: [['toggle', '点击切换（1× / 2×）'], ['hold', '按住右键开镜（Shift 切倍率）']] },
       { k: 'wheelMode', l: '鼠标滚轮功能', t: 'select', o: [['weapon', '切换武器'], ['jump', '跳跃（辅助连跳）']] },
       { k: 'autoReload', l: '打空自动换弹', t: 'bool' },
+      { k: 'pickupEquipMode', l: '路过自动拾取装备偏好 (Q01)', t: 'select', o: [['always_equip', '总是立即装备（默认）'], ['primary_only', '仅切主武器（副武器保持手持）'], ['keep_current', '保持当前手持（不自动切枪）']], d: '仅影响路过自动拾取；主动按 E 拾取始终立即装备，安拆包不会被拾取打断' },
       { k: 'rawInput', l: '原始鼠标输入', t: 'bool', d: '绕过系统鼠标加速（等同 m_rawinput 1）' },
       { k: 'invertY', l: '反转 Y 轴', t: 'bool' },
       { k: 'moveMode', l: 'Shift 键行为', t: 'select', o: [['walk', '静步（Alt 无效）'], ['sprint', '冲刺（Alt 静步）']] },
@@ -3399,17 +3450,18 @@ const Engine = {
       { k: 'volSfx', l: '战斗音效音量', t: 'range', min: 0, max: 1, step: 0.01 },
       { k: 'volAmb', l: '地图环境音量', t: 'range', min: 0, max: 1, step: 0.01 },
       { k: 'volUi', l: '界面与提示音量', t: 'range', min: 0, max: 1, step: 0.01 },
-      { k: 'tinnitusOff', l: '关闭闪光弹高频耳鸣声', t: 'bool', d: '听觉保护：被闪光弹致盲时屏蔽 3700Hz 尖锐耳鸣，保留低沉闷响' },
+      { k: 'tinnitus', l: '爆炸与闪光耳鸣音效 (F01)', t: 'bool', d: '听觉保护：关闭后屏蔽闪光与近距爆炸高频耳鸣声，保留低沉闷响（自动同步旧版开关）' },
       { k: 'v8Heartbeat', l: '低血量心跳音效 (V8)', t: 'select', o: [['normal', '标准'], ['soft', '柔和（不掩盖脚步与拆弹）'], ['off', '关闭']] },
       { k: 'v8LowStimAudio', l: '低刺激受击/掠耳音效 (V8)', t: 'bool', d: '柔和化破甲、近距掠耳音与心跳冲击，降低听觉疲劳' },
       { k: 'v8Dogtags', l: '动态击杀铭牌与成就 (V8)', t: 'bool', d: '单次击杀弹出 1 张金属铭牌，最多同屏 5 张，回放期间自动隐藏' },
       { k: 'v8TopbarGear', l: '顶栏队友装备徽章 (V8)', t: 'bool', d: '仅向存活队友展示关键装备简标，绝不泄露敌方或观战额外情报' },
-      { k: 'v8ReducedMotion', l: '减少界面动态效果 (V8)', t: 'bool', d: '简化铭牌、受击弧与提示动画（自动兼容系统偏好）' },
+      { k: 'reducedMotion', l: '低动态效果 / 减少晃动 (F01)', t: 'bool', d: '减弱开火屏幕冲击、铭牌与受击弧动画（自动兼容系统偏好与 V8 开关）' },
       { k: 'darkFlash', l: '暗色防刺眼闪光弹', t: 'bool', d: '视觉无障碍：将纯白致盲屏替换为柔和深炭灰遮罩，护眼且同等遮挡' },
       { k: 'colorblind', l: '色弱友好配色方案', t: 'select', o: [['default', '默认战术配色'], ['protanopia', '红色弱适配（蓝 / 亮黄）'], ['deuteranopia', '绿色弱适配（青蓝 / 琥珀）'], ['tritanopia', '蓝黄色弱适配（青 / 品红）']] },
       { k: 'hudScale', l: 'HUD 界面缩放', t: 'range', min: 0.75, max: 1.35, step: 0.05 },
       { k: 'radarZoom', l: '雷达缩放倍率', t: 'range', min: 0.65, max: 1.6, step: 0.05 },
       { k: 'radarNorthLock', l: '雷达正北锁定', t: 'bool', d: '开启后雷达地图保持正向朝北，仅玩家视角箭头旋转' },
+      { k: 'bombRingHud', l: 'C4 环形倒计时进度与临界提示 (Q06)', t: 'bool', d: '与顶部 C4 数字倒计时同源，冻结期不扣秒，低于 10s/5s 显示临界提示' },
       { k: 'autoOpenBuy', l: '回合开始自动打开购买菜单', t: 'bool' },
     ],
   },
@@ -3539,7 +3591,14 @@ const Engine = {
         input = document.createElement('input');
         input.type = 'checkbox'; input.id = cid; input.checked = !!v;
         if (did) input.setAttribute('aria-describedby', did);
-        input.addEventListener('change', () => { S[r.k] = input.checked; this.applySettings(); });
+        input.addEventListener('change', () => {
+          S[r.k] = input.checked;
+          if (r.k === 'tinnitus') S.tinnitusOff = !input.checked;
+          else if (r.k === 'tinnitusOff') S.tinnitus = !input.checked;
+          else if (r.k === 'reducedMotion') S.v8ReducedMotion = input.checked;
+          else if (r.k === 'v8ReducedMotion') S.reducedMotion = input.checked;
+          this.applySettings();
+        });
       } else if (r.t === 'select') {
         input = document.createElement('select');
         input.id = cid;
@@ -3576,7 +3635,219 @@ const Engine = {
       pv.innerHTML = '<span>实时预览</span><div class="crossPreview"><canvas id="crossPv"></canvas></div><div></div>';
       body.appendChild(pv);
       this.drawCrossPreview();
+      this.renderOpticCalibrationUI(body);
     }
+  },
+
+  renderOpticCalibrationUI(body) {
+    if (!body || typeof Settings === 'undefined') return;
+    const SLOTS = [
+      { id: 'reddot', label: '红点' },
+      { id: 'holo', label: '全息' },
+      { id: 'sniper1', label: '狙击一档' },
+      { id: 'sniper2', label: '狙击二档' },
+    ];
+    if (!this._opticSlot || !SLOTS.some((s) => s.id === this._opticSlot)) this._opticSlot = 'reddot';
+    if (this._opticDist !== 'far') this._opticDist = 'near';
+
+    const getProf = (slot) => {
+      if (typeof Settings.getOpticProfile === 'function') return Settings.getOpticProfile(slot);
+      if (typeof Optics !== 'undefined' && typeof Optics.getProfile === 'function') return Optics.getProfile(slot);
+      const map = (Settings.data && Settings.data.opticProfiles) || {};
+      return Object.assign({ color: '#ff3b30', centerDot: true, lineWidth: 1.5, sens: 1.0 }, map[slot] || {});
+    };
+    const setProf = (slot, patch) => {
+      if (typeof Settings.setOpticProfile === 'function') {
+        Settings.setOpticProfile(slot, patch);
+      } else {
+        if (!Settings.data.opticProfiles) Settings.data.opticProfiles = {};
+        Settings.data.opticProfiles[slot] = Object.assign(getProf(slot), patch);
+      }
+      this.applySettings();
+      this.drawOpticCalibrationPreview();
+    };
+
+    const wrap = document.createElement('div');
+    wrap.id = 'opticCalibPanel';
+    wrap.className = 'optic-calib-panel';
+
+    const head = document.createElement('div');
+    head.className = 'oc-head';
+    const title = document.createElement('h3');
+    title.className = 'oc-title';
+    title.textContent = '分倍率瞄具校准 (T03)';
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.id = 'btnOpticReset';
+    resetBtn.className = 'mini';
+    resetBtn.textContent = '恢复瞄具默认';
+    resetBtn.addEventListener('click', () => {
+      if (typeof Settings.resetOpticProfiles === 'function') Settings.resetOpticProfiles();
+      this.applySettings();
+      this.renderSettings();
+      if (typeof Sound !== 'undefined') Sound.play('ui_click');
+    });
+    head.appendChild(title);
+    head.appendChild(resetBtn);
+    wrap.appendChild(head);
+
+    const slotBar = document.createElement('div');
+    slotBar.className = 'oc-slots';
+    slotBar.setAttribute('role', 'group');
+    slotBar.setAttribute('aria-label', '选择校准瞄具档位');
+    for (const sl of SLOTS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'mini oc-slot-btn' + (this._opticSlot === sl.id ? ' on' : '');
+      b.dataset.opticSlot = sl.id;
+      b.textContent = sl.label;
+      b.setAttribute('aria-pressed', this._opticSlot === sl.id ? 'true' : 'false');
+      b.addEventListener('click', () => {
+        this._opticSlot = sl.id;
+        this.renderSettings();
+        if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.35 });
+      });
+      slotBar.appendChild(b);
+    }
+    wrap.appendChild(slotBar);
+
+    const prof = getProf(this._opticSlot);
+
+    // 颜色
+    const rowColor = document.createElement('div');
+    rowColor.className = 'srow oc-row';
+    const lblC = document.createElement('label');
+    lblC.setAttribute('for', 'oc_color');
+    lblC.textContent = '分划颜色';
+    const inpC = document.createElement('input');
+    inpC.type = 'color'; inpC.id = 'oc_color'; inpC.value = prof.color || '#ff3b30';
+    const valC = document.createElement('div');
+    valC.className = 'val'; valC.textContent = String(inpC.value).toUpperCase();
+    inpC.addEventListener('input', () => {
+      valC.textContent = inpC.value.toUpperCase();
+      setProf(this._opticSlot, { color: inpC.value });
+    });
+    rowColor.appendChild(lblC); rowColor.appendChild(inpC); rowColor.appendChild(valC);
+    wrap.appendChild(rowColor);
+
+    // 中心点
+    const rowDot = document.createElement('div');
+    rowDot.className = 'srow oc-row';
+    const lblD = document.createElement('label');
+    lblD.setAttribute('for', 'oc_dot');
+    lblD.textContent = '中心瞄点';
+    const inpD = document.createElement('input');
+    inpD.type = 'checkbox'; inpD.id = 'oc_dot'; inpD.checked = prof.centerDot !== false;
+    const valD = document.createElement('div'); valD.className = 'val';
+    inpD.addEventListener('change', () => setProf(this._opticSlot, { centerDot: inpD.checked }));
+    rowDot.appendChild(lblD); rowDot.appendChild(inpD); rowDot.appendChild(valD);
+    wrap.appendChild(rowDot);
+
+    // 线宽
+    const rowLw = document.createElement('div');
+    rowLw.className = 'srow oc-row';
+    const lblL = document.createElement('label');
+    lblL.setAttribute('for', 'oc_lw');
+    lblL.textContent = '分划线宽';
+    const inpL = document.createElement('input');
+    inpL.type = 'range'; inpL.id = 'oc_lw'; inpL.min = 0.5; inpL.max = 3.0; inpL.step = 0.1;
+    inpL.value = Number(prof.lineWidth || 1.5);
+    this._syncRangeCss(inpL);
+    const valL = document.createElement('div'); valL.className = 'val';
+    const numL = document.createElement('input');
+    numL.type = 'number'; numL.className = 'snum'; numL.min = 0.5; numL.max = 3.0; numL.step = 0.1;
+    numL.value = Number(prof.lineWidth || 1.5).toFixed(1);
+    const commitLw = (raw) => {
+      const cl = clamp(parseFloat(raw) || 1.5, 0.5, 3.0);
+      inpL.value = cl; this._syncRangeCss(inpL); numL.value = cl.toFixed(1);
+      setProf(this._opticSlot, { lineWidth: cl });
+    };
+    inpL.addEventListener('input', () => commitLw(inpL.value));
+    numL.addEventListener('change', () => commitLw(numL.value));
+    valL.appendChild(numL);
+    rowLw.appendChild(lblL); rowLw.appendChild(inpL); rowLw.appendChild(valL);
+    wrap.appendChild(rowLw);
+
+    // 灵敏度
+    const rowSens = document.createElement('div');
+    rowSens.className = 'srow oc-row';
+    const lblS = document.createElement('label');
+    lblS.setAttribute('for', 'oc_sens');
+    lblS.textContent = '档位灵敏度倍率';
+    const inpS = document.createElement('input');
+    inpS.type = 'range'; inpS.id = 'oc_sens'; inpS.min = 0.2; inpS.max = 2.5; inpS.step = 0.05;
+    inpS.value = Number(prof.sens || 1.0);
+    this._syncRangeCss(inpS);
+    const valS = document.createElement('div'); valS.className = 'val';
+    const numS = document.createElement('input');
+    numS.type = 'number'; numS.className = 'snum'; numS.min = 0.2; numS.max = 2.5; numS.step = 0.05;
+    numS.value = Number(prof.sens || 1.0).toFixed(2);
+    const commitSens = (raw) => {
+      const cl = clamp(parseFloat(raw) || 1.0, 0.2, 2.5);
+      inpS.value = cl; this._syncRangeCss(inpS); numS.value = cl.toFixed(2);
+      setProf(this._opticSlot, { sens: cl });
+    };
+    inpS.addEventListener('input', () => commitSens(inpS.value));
+    numS.addEventListener('change', () => commitSens(numS.value));
+    valS.appendChild(numS);
+    rowSens.appendChild(lblS); rowSens.appendChild(inpS); rowSens.appendChild(valS);
+    wrap.appendChild(rowSens);
+
+    // 远近目标对照实时预览
+    const pvWrap = document.createElement('div');
+    pvWrap.className = 'oc-preview-wrap';
+    const pvHead = document.createElement('div');
+    pvHead.className = 'oc-pv-head';
+    const pvLbl = document.createElement('span');
+    pvLbl.textContent = '远近目标即时对照（不改变弹着点）';
+    const distBar = document.createElement('div');
+    distBar.className = 'oc-dist-btns';
+    for (const [dm, dl] of [['near', '近距靶'], ['far', '远距靶']]) {
+      const db = document.createElement('button');
+      db.type = 'button';
+      db.className = 'mini' + (this._opticDist === dm ? ' on' : '');
+      db.dataset.opticDist = dm;
+      db.textContent = dl;
+      db.addEventListener('click', () => {
+        this._opticDist = dm;
+        distBar.querySelectorAll('[data-optic-dist]').forEach((el) => el.classList.toggle('on', el.dataset.opticDist === dm));
+        this.drawOpticCalibrationPreview();
+      });
+      distBar.appendChild(db);
+    }
+    pvHead.appendChild(pvLbl);
+    pvHead.appendChild(distBar);
+    const pvCanvas = document.createElement('canvas');
+    pvCanvas.id = 'opticCalibCanvas';
+    pvCanvas.width = 280;
+    pvCanvas.height = 148;
+    pvWrap.appendChild(pvHead);
+    pvWrap.appendChild(pvCanvas);
+    wrap.appendChild(pvWrap);
+
+    body.appendChild(wrap);
+    this.drawOpticCalibrationPreview();
+  },
+
+  drawOpticCalibrationPreview() {
+    const c = $('opticCalibCanvas');
+    if (!c) return;
+    const slot = this._opticSlot || 'reddot';
+    const dist = this._opticDist === 'far' ? 'far' : 'near';
+    const leftHand = !!(Settings && Settings.data && Settings.data.leftHand);
+    if (typeof Optics !== 'undefined' && typeof Optics.renderCalibrationPreview === 'function') {
+      Optics.renderCalibrationPreview(c, slot, dist, leftHand);
+      return;
+    }
+    const ctx = c.getContext && c.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.fillStyle = '#11161f';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.strokeStyle = '#ff3b30';
+    ctx.beginPath();
+    ctx.arc(c.width / 2, c.height / 2, 16, 0, Math.PI * 2);
+    ctx.stroke();
   },
 
   drawCrossPreview() {
@@ -3628,6 +3899,12 @@ const Engine = {
     if (this.game) {
       this.game.specFirstPerson = S.specFirstPerson !== false;
       if (!this.game.net && this.game.opts) this.game.opts.lowGrav = !!S.lowGrav;
+      if (this.game.net && typeof this.game.net.sendPref === 'function') {
+        try { this.game.net.sendPref({ pickupEquipMode: S.pickupEquipMode || 'always_equip' }); } catch (_) { /* ignore */ }
+      }
+    }
+    if (typeof Lobby !== 'undefined' && typeof Lobby.syncPickupPref === 'function') {
+      try { Lobby.syncPickupPref(S.pickupEquipMode || 'always_equip'); } catch (_) { /* ignore */ }
     }
     if (typeof Sound !== 'undefined') {
       if (Sound.setVolume) Sound.setVolume(S.muted ? 0 : S.volume);
@@ -3644,6 +3921,7 @@ const Engine = {
       this.buildComposer();
     }
     this.drawCrossPreview();
+    this.drawOpticCalibrationPreview();
   },
 };
 

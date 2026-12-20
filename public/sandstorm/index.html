@@ -22,10 +22,15 @@
   <div id="testFireBanner" class="hidden" role="status"></div>
   <div id="medalBanner" class="hidden" aria-live="polite"></div>
 
-  <!-- 准星下方换弹进度条 / 投掷力度胶囊 / 场景交互提示 -->
+  <!-- 准星下方换弹进度条 / 投掷力度胶囊 / 场景交互提示 / 拾取确认提示 -->
   <div id="reloadBar" class="hidden"></div>
   <div id="nadeThrowPill" class="hidden"></div>
   <div id="contextPrompt" class="hidden" aria-live="polite"></div>
+  <div id="pickupToast" class="hidden" role="status" aria-live="polite">
+    <span class="pt-badge" data-r="badge">已装备</span>
+    <strong class="pt-name" data-r="name"></strong>
+    <span class="pt-skin hidden" data-r="skin"></span>
+  </div>
 
   <!-- 左上：雷达 2.0 + 经济 + 网络图（流式堆叠零碰撞） -->
   <div id="topleft">
@@ -47,7 +52,17 @@
   <!-- 顶部比分与计时 -->
   <div id="topbar">
     <div class="side ct"><div class="alive" id="aliveCT"></div><div class="score" id="scoreCT">0</div></div>
-    <div id="timerBox"><div id="timer">1:55</div><div id="bombIcon" class="hidden">C4</div></div>
+    <div id="timerBox">
+      <div id="bombRingWrap" class="hidden" aria-hidden="true">
+        <svg class="bomb-ring-svg" viewBox="0 0 44 44">
+          <circle class="bomb-ring-bg" cx="22" cy="22" r="18"></circle>
+          <circle class="bomb-ring-fg" id="bombRingArc" cx="22" cy="22" r="18" stroke-dasharray="113.097" stroke-dashoffset="0"></circle>
+        </svg>
+        <span class="bomb-ring-crit hidden" id="bombRingCrit">临界</span>
+      </div>
+      <div id="timer">1:55</div>
+      <div id="bombIcon" class="hidden">C4</div>
+    </div>
     <div class="side t"><div class="score" id="scoreT">0</div><div class="alive" id="aliveT"></div></div>
   </div>
   <div id="timeoutBanner" class="hidden" role="status" aria-live="polite">
@@ -77,7 +92,18 @@
       </div>
       <div class="rp-challenge" id="rpChallenge"></div>
       <div class="rp-badges" id="rpBadges"></div>
-      <div class="rp-keys">T 30s挑战 · M 跟枪训练 · H 抛物线 · N 复投上颗雷 · J 动/静靶 · K 弹着 · L 清屏</div>
+      <div class="rp-cs" id="rpCounterStrafe">
+        <div class="rp-cs-head">
+          <span class="rp-cs-title">急停十枪训练</span>
+          <div class="rp-cs-btns">
+            <button type="button" class="mini" data-cs-act="toggle" id="btnCsToggle">开始 (U)</button>
+            <button type="button" class="mini" data-cs-act="reset" id="btnCsReset">重置</button>
+          </div>
+        </div>
+        <div class="rp-cs-stats" id="rpCsStats">按 U 开始 10 枪急停采样</div>
+        <div class="rp-cs-log" id="rpCsLog"></div>
+      </div>
+      <div class="rp-keys">T 30s挑战 · M 跟枪 · U 急停十枪 · H 抛物线 · N 复投 · J 动/静靶 · K 弹着 · L 清屏</div>
     </div>
     <div id="radioFeed" aria-live="polite"></div>
   </div>
@@ -725,6 +751,8 @@
 <script src="js/skins.js"></script>
 <script src="js/gunsmith.js"></script>
 <script src="js/optics.js"></script>
+<script src="js/qol-tactics.js"></script>
+<script src="js/training-counterstrafe.js"></script>
 <script src="js/world.js"></script>
 <script src="js/map.js"></script>
 <script src="js/maps-v5.js"></script>

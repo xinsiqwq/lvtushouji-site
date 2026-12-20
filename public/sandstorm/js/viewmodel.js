@@ -43,6 +43,13 @@ class ViewModel {
     this.moveLagX = 0; this.moveLagZ = 0; this.airDip = 0; this.sprayClimb = 0;
     this.kickZ = new Spring(230, 22); this.kickY = new Spring(210, 20); this.kickRX = new Spring(195, 20); this.kickRY = new Spring(185, 19); this.kickRZ = new Spring(190, 20);
     this.land = new Spring(135, 15);
+    // F01 武器分级枪感：独立震动衰减与屏幕冲击状态（仅视觉，不改弹道/镜心）
+    this.fireVib = 0;
+    this.fireVibFreq = 36;
+    this.fireVibPhase = 0;
+    this._lastFeelObj = null;
+    this._lastFeelT = -1;
+    this._lastScreenPunch = { pitch: 0, roll: 0, fov: 0, t: 0, weaponClass: 'rifle' };
     this.drawT = 1; this.drawDur = 0.6;
     this.reload = null; this.inspect = -1; this.knife = null; this.nade = null; this.plant = -1;
     this.bolt = -1; this.boltSnd = false; this.boltKick = 0;
@@ -239,6 +246,174 @@ class ViewModel {
   static getOpticSway() {
     const inst = ViewModel._activeInstance;
     return inst ? inst._opticSway : _vmZeroSway;
+  }
+
+  static getWeaponFeelProfile(weapon) {
+    const def = typeof weapon === 'string'
+      ? ((typeof WEAPONS !== 'undefined' && WEAPONS[weapon]) || { id: weapon, type: 'rifle' })
+      : (weapon && weapon.def ? weapon.def : (weapon || { id: '', type: 'rifle' }));
+    const id = def.id || '';
+    const typ = def.type || 'rifle';
+    const baseProfiles = {
+      rifle: {
+        weaponClass: 'rifle',
+        kickZ: 1.0, kickY: 1.0, kickRX: 1.0, kickRY: 1.0, kickRZ: 1.0,
+        springK: 230, springC: 22,
+        vibAmp: 0.0024, vibFreq: 42,
+        screenPunch: { pitch: 0.011, roll: 0.0045, fov: 0.55 },
+      },
+      sniper: {
+        weaponClass: 'sniper',
+        kickZ: 1.48, kickY: 1.32, kickRX: 1.52, kickRY: 0.72, kickRZ: 0.95,
+        springK: 155, springC: 16,
+        vibAmp: 0.0042, vibFreq: 24,
+        screenPunch: { pitch: 0.024, roll: 0.0085, fov: 1.35 },
+      },
+      pistol: {
+        weaponClass: 'pistol',
+        kickZ: 0.78, kickY: 0.88, kickRX: 1.12, kickRY: 0.78, kickRZ: 0.82,
+        springK: 295, springC: 26,
+        vibAmp: 0.0017, vibFreq: 54,
+        screenPunch: { pitch: 0.0075, roll: 0.0032, fov: 0.36 },
+      },
+      lmg: {
+        weaponClass: 'lmg',
+        kickZ: 1.18, kickY: 1.14, kickRX: 1.08, kickRY: 1.38, kickRZ: 1.32,
+        springK: 182, springC: 18,
+        vibAmp: 0.0036, vibFreq: 34,
+        screenPunch: { pitch: 0.014, roll: 0.0072, fov: 0.78 },
+      },
+      shotgun: {
+        weaponClass: 'shotgun',
+        kickZ: 1.38, kickY: 1.25, kickRX: 1.42, kickRY: 0.92, kickRZ: 1.12,
+        springK: 170, springC: 17,
+        vibAmp: 0.0038, vibFreq: 28,
+        screenPunch: { pitch: 0.020, roll: 0.0075, fov: 1.15 },
+      },
+      smg: {
+        weaponClass: 'smg',
+        kickZ: 0.72, kickY: 0.76, kickRX: 0.82, kickRY: 0.95, kickRZ: 0.92,
+        springK: 280, springC: 25,
+        vibAmp: 0.0018, vibFreq: 58,
+        screenPunch: { pitch: 0.0062, roll: 0.0028, fov: 0.30 },
+      },
+    };
+    const key = baseProfiles[typ] ? typ : 'rifle';
+    const base = baseProfiles[key];
+    const scale = id === 'barrett' ? 1.32
+      : (id === 'deagle' || id === 'revolver') ? 1.45
+        : def.suppressed ? 0.84
+          : 1.0;
+    return {
+      weaponClass: base.weaponClass,
+      kickZ: Math.round(base.kickZ * scale * 1000) / 1000,
+      kickY: Math.round(base.kickY * scale * 1000) / 1000,
+      kickRX: Math.round(base.kickRX * scale * 1000) / 1000,
+      kickRY: Math.round(base.kickRY * scale * 1000) / 1000,
+      kickRZ: Math.round(base.kickRZ * scale * 1000) / 1000,
+      springK: base.springK,
+      springC: base.springC,
+      vibAmp: Math.round(base.vibAmp * scale * 100000) / 100000,
+      vibFreq: base.vibFreq,
+      screenPunch: {
+        pitch: Math.round(base.screenPunch.pitch * scale * 10000) / 10000,
+        roll: Math.round(base.screenPunch.roll * scale * 10000) / 10000,
+        fov: Math.round(base.screenPunch.fov * scale * 1000) / 1000,
+      },
+    };
+  }
+
+  onWeaponFireFeel(weapon, opts = {}) {
+    const prof = ViewModel.getWeaponFeelProfile(weapon);
+    const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+    const reduced = opts.reducedMotion !== undefined
+      ? !!opts.reducedMotion
+      : !!(S.reducedMotion || S.v8ReducedMotion || S.fxShake === false);
+    const scoped = !!opts.scoped;
+    const motionMul = reduced ? 0.35 : 1.0;
+    // 开镜时大幅收敛屏幕冲击，绝不偏移镜心或弹着点
+    const scopePunchMul = scoped ? 0.38 : 1.0;
+    const rollSign = opts.rollSign != null ? (opts.rollSign < 0 ? -1 : 1) : ((Math.random() < 0.5) ? -1 : 1);
+
+    // 动态调整回复弹簧刚度与阻尼以区分枪型手感（步枪利落、狙击沉重、手枪清脆、机枪持续震荡）
+    if (this.kickZ) { this.kickZ.k = prof.springK; this.kickZ.c = prof.springC; }
+    if (this.kickY) { this.kickY.k = Math.round(prof.springK * 0.92); this.kickY.c = Math.round(prof.springC * 0.92); }
+    if (this.kickRX) { this.kickRX.k = Math.round(prof.springK * 0.86); this.kickRX.c = Math.round(prof.springC * 0.90); }
+    if (this.kickRY) { this.kickRY.k = Math.round(prof.springK * 0.82); this.kickRY.c = Math.round(prof.springC * 0.86); }
+    if (this.kickRZ) { this.kickRZ.k = Math.round(prof.springK * 0.84); this.kickRZ.c = Math.round(prof.springC * 0.90); }
+
+    const vibAdd = prof.vibAmp * motionMul * (scoped ? 0.32 : 1.0);
+    this.fireVib = clamp((this.fireVib || 0) + vibAdd, 0, prof.vibAmp * 2.2);
+    this.fireVibFreq = prof.vibFreq;
+    this.fireVibPhase = (this.fireVibPhase || 0) + 1.1;
+
+    const punch = {
+      pitch: Math.round(prof.screenPunch.pitch * motionMul * scopePunchMul * 10000) / 10000,
+      roll: Math.round(prof.screenPunch.roll * motionMul * scopePunchMul * rollSign * 10000) / 10000,
+      fov: Math.round(prof.screenPunch.fov * motionMul * scopePunchMul * 1000) / 1000,
+      weaponClass: prof.weaponClass,
+      t: this.t || 0,
+    };
+    this._lastScreenPunch = punch;
+
+    if (opts.applyImpulse && this.kickZ && this.kickY && this.kickRX && this.kickRY && this.kickRZ) {
+      const impMul = motionMul * (scoped ? 0.48 : 1.0);
+      this.kickZ.v += 1.65 * prof.kickZ * impMul;
+      this.kickY.v += 0.44 * prof.kickY * impMul;
+      this.kickRX.v += 5.2 * prof.kickRX * impMul;
+      this.kickRY.v += rollSign * 0.9 * prof.kickRY * impMul;
+      this.kickRZ.v += rollSign * 1.1 * prof.kickRZ * impMul;
+    }
+
+    const result = {
+      weaponClass: prof.weaponClass,
+      kickZ: prof.kickZ * motionMul,
+      kickY: prof.kickY * motionMul,
+      kickRX: prof.kickRX * motionMul,
+      kickRY: prof.kickRY * motionMul,
+      kickRZ: prof.kickRZ * motionMul,
+      springK: prof.springK,
+      springC: prof.springC,
+      vibAmp: vibAdd,
+      screenPunch: punch,
+      reducedMotion: reduced,
+      ballisticsUnchanged: true,
+    };
+    this._lastFeelObj = result;
+    this._lastFeelT = this.t || 0;
+    return result;
+  }
+
+  _decayScreenPunch(dt) {
+    const sp = this._lastScreenPunch;
+    if (!sp) return;
+    const d = Math.exp(-18 * Math.max(0, dt || 0));
+    sp.pitch *= d;
+    sp.roll *= d;
+    sp.fov *= d;
+    if (Math.abs(sp.pitch) < 1e-5) sp.pitch = 0;
+    if (Math.abs(sp.roll) < 1e-5) sp.roll = 0;
+    if (Math.abs(sp.fov) < 1e-5) sp.fov = 0;
+  }
+
+  _resetScreenPunch() {
+    this.fireVib = 0;
+    this._lastFeelObj = null;
+    this._lastFeelT = -1;
+    if (this._lastScreenPunch) {
+      this._lastScreenPunch.pitch = 0;
+      this._lastScreenPunch.roll = 0;
+      this._lastScreenPunch.fov = 0;
+    }
+  }
+
+  getLastScreenPunch() {
+    return this._lastScreenPunch;
+  }
+
+  static getLastScreenPunch() {
+    const inst = ViewModel._activeInstance;
+    return inst ? inst._lastScreenPunch : { pitch: 0, roll: 0, fov: 0, t: 0, weaponClass: 'rifle' };
   }
 
   static getShellProfile(wid) {
@@ -757,6 +932,7 @@ class ViewModel {
     this.barrelHeat = 0;
     this.heatEmitAcc = 0;
     this.wallPull = 0;
+    this._resetScreenPunch();
     if (this.heatShimmerMesh) this.heatShimmerMesh.visible = false;
   }
   invalidateWeapon(id) {
@@ -849,11 +1025,13 @@ class ViewModel {
         const adsMul = 1 - 0.52 * clamp(this.opticBlend || 0, 0, 1);
         const negevTight = (def.negevRamp && actor && actor.recoilIdx >= (def.negevRampShots || 10)) ? 0.42 : 1;
         const kMul = supMul * scMul * adsMul * negevTight;
-        this.kickZ.v += (1.75 * heavy + rand(0, 0.35)) * supMul * scMul;
-        this.kickY.v += (0.48 * heavy + rand(0, 0.16)) * kMul;
-        this.kickRX.v += (5.8 * heavy + rand(0, 1.8)) * kMul;
-        this.kickRY.v += rand(-1.9, 1.9) * Math.sqrt(heavy) * scMul * adsMul * negevTight;
-        this.kickRZ.v += (rand(-1.8, 2.4) + 0.55) * Math.sqrt(heavy) * scMul * adsMul * negevTight;
+        const reuseFeel = this._lastFeelObj && Math.abs((this.t || 0) - (this._lastFeelT || -1)) <= 0.020;
+        const feel = reuseFeel ? this._lastFeelObj : this.onWeaponFireFeel(def, { scoped: !!(actor && actor.scoped) });
+        this.kickZ.v += (1.75 * heavy + rand(0, 0.35)) * supMul * scMul * feel.kickZ;
+        this.kickY.v += (0.48 * heavy + rand(0, 0.16)) * kMul * feel.kickY;
+        this.kickRX.v += (5.8 * heavy + rand(0, 1.8)) * kMul * feel.kickRX;
+        this.kickRY.v += rand(-1.9, 1.9) * Math.sqrt(heavy) * scMul * adsMul * negevTight * feel.kickRY;
+        this.kickRZ.v += (rand(-1.8, 2.4) + 0.55) * Math.sqrt(heavy) * scMul * adsMul * negevTight * feel.kickRZ;
 
         // 双持贝瑞塔左右交替后坐与套筒动作
         if (def.dualWield && this.cur && this.cur.dualWield) {
@@ -991,6 +1169,7 @@ class ViewModel {
   update(dt, actor, camQuat, mdx, mdy, sunVis) {
     ViewModel._activeInstance = this;
     this.t += dt;
+    this._decayScreenPunch(dt);
 
     const lhLight = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
     if (this.rimLight) this.rimLight.position.x = lhLight ? 1.6 : -1.6;
@@ -1194,6 +1373,14 @@ class ViewModel {
     }
 
     // 走动摆动、武器重量惯性与横移微倾
+    if (this.fireVib > 0.00005) {
+      this.fireVib = Math.max(0, this.fireVib * Math.exp(-18 * dt));
+      const vib = this.fireVib * (1 - clamp(ob * 0.85, 0, 0.85));
+      const ph = this.t * (this.fireVibFreq || 36) + (this.fireVibPhase || 0);
+      pos.x += Math.sin(ph) * vib * 0.65;
+      pos.y += Math.cos(ph * 1.35) * vib * 0.85;
+      rot.z += Math.sin(ph * 0.9) * vib * 4.2;
+    }
     const bobAmt = (S.vmBob ? frac * (actor.onGround ? 1 : 0.2) * (1 - actor.slideAmt) : 0) * adsDamp;
     this.bob += hs * dt * 1.62 * (actor.onGround ? 1 : 0.2);
     const sb = Math.sin(this.bob), cb = Math.cos(this.bob * 2);

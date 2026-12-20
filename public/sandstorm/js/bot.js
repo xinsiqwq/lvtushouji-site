@@ -39,6 +39,7 @@ class BotBrain {
     this._defNadeT = -99; this._defuseSmokeDone = false;
     this._rotPending = null; this._escortSite = null; this._escortLastPos = new THREE.Vector3();
     this.radioCmd = null; this._lastRadioT = -1; this.dropRequest = null;
+    this._radioPathFails = 0;
     this._blindSide = 0; this._wasBlind = false;
     this._unscopeCD = 0; this._scopeCD = 0;
     this._breakTarget = null; this._activeLadder = null; this._ladderClimbT = 0; this._jumpPadAirT = 0;
@@ -54,6 +55,7 @@ class BotBrain {
     this._defNadeT = -99; this._defuseSmokeDone = false;
     this._rotPending = null; this._escortSite = null;
     this.radioCmd = null; this.dropRequest = null;
+    this._radioPathFails = 0;
     this._blindSide = 0; this._wasBlind = false;
     this._unscopeCD = 0; this._scopeCD = 0;
     this._breakTarget = null; this._activeLadder = null; this._ladderClimbT = 0; this._jumpPadAirT = 0;
@@ -256,63 +258,213 @@ class BotBrain {
     if (!this.targetVisible) { this.lastKnown.copy(attacker.pos); this.lastSeenT = this.g.time - 1; }
   }
 
-  // ---------------- Phase 5B：战术无线电指令响应 ----------------
+  // ---------------- Phase 5B + Q04：战术无线电指令响应与生命周期状态回报 ----------------
+  _emitRadioStatus(cmd, status, reason = '', detail = '', requesterName = '') {
+    const g = this.g, a = this.a;
+    if (!g || !a || !cmd) return null;
+    const normCmd = (typeof QolTactics !== 'undefined' && QolTactics.BotRadio && QolTactics.BotRadio.normCmd)
+      ? (QolTactics.BotRadio.normCmd(cmd) || cmd)
+      : (cmd === 'drop' ? 'drop_gun' : cmd);
+    const reqName = requesterName || (this.radioCmd && this.radioCmd.requesterName) || '';
+    if (typeof g.reportBotRadioStatus === 'function') {
+      return g.reportBotRadioStatus(a, normCmd, status, reason, detail, reqName);
+    }
+    return null;
+  }
+
+  onKilled() {
+    if (this.radioCmd && this.radioCmd.active) {
+      const prevCmd = this.radioCmd.cmd;
+      const reqName = this.radioCmd.requesterName || '';
+      this.radioCmd.active = false;
+      this.radioCmd.status = 'failed';
+      this._emitRadioStatus(prevCmd, 'failed', 'bot_killed', '', reqName);
+    }
+  }
+
+  _hasPathTo(dest) {
+    const g = this.g, a = this.a;
+    if (!dest) return false;
+    if (!g || !g.nav || typeof g.nav.findPath !== 'function') return true;
+    const dist = a.pos.distanceTo(dest);
+    if (dist <= 1.8) return true;
+    const p = g.nav.findPath(a.pos, dest, this.getFireHazards());
+    return Array.isArray(p) && p.length > 0;
+  }
+
+  _beginRadioCmd(normCmd, fromPos, site, sender, expires, destPos) {
+    const g = this.g;
+    if (this.radioCmd && this.radioCmd.active) {
+      this._emitRadioStatus(this.radioCmd.cmd, 'failed', 'overwritten', '', this.radioCmd.requesterName || '');
+      this.radioCmd.active = false;
+    }
+    const reqName = (sender && sender.name) || '';
+    this._radioPathFails = 0;
+    this.radioCmd = {
+      cmd: normCmd,
+      fromPos,
+      site: site || null,
+      requesterName: reqName,
+      at: g.time,
+      expires,
+      destPos: destPos ? destPos.clone() : null,
+      status: 'ack',
+      active: true,
+    };
+    this._emitRadioStatus(normCmd, 'ack', '', site ? `${site}点` : '', reqName);
+  }
+
+  _setRadioExecuting() {
+    if (!this.radioCmd || !this.radioCmd.active || this.radioCmd.status !== 'ack') return;
+    this.radioCmd.status = 'executing';
+    this._emitRadioStatus(this.radioCmd.cmd, 'executing', '', this.radioCmd.site ? `${this.radioCmd.site}点` : '', this.radioCmd.requesterName || '');
+  }
+
+  _completeRadioCmd(detail = '') {
+    if (!this.radioCmd || !this.radioCmd.active) return;
+    const cmd = this.radioCmd.cmd;
+    const reqName = this.radioCmd.requesterName || '';
+    this.radioCmd.status = 'done';
+    this.radioCmd.active = false;
+    this._emitRadioStatus(cmd, 'done', '', detail, reqName);
+  }
+
+  _failRadioCmd(reason, detail = '') {
+    if (!this.radioCmd || !this.radioCmd.active) return;
+    const cmd = this.radioCmd.cmd;
+    const reqName = this.radioCmd.requesterName || '';
+    this.radioCmd.status = 'failed';
+    this.radioCmd.active = false;
+    this._emitRadioStatus(cmd, 'failed', reason, detail, reqName);
+  }
+
   onRadio(cmd, fromPos, site, sender) {
     const a = this.a, g = this.g;
     if (!a.alive || this.passive || this.isFFA() || !cmd) return false;
     if (sender && sender.team && sender.team !== a.team) return false;
-    if (a.defusing || a.planting) return false;
+    const normCmd = (typeof QolTactics !== 'undefined' && QolTactics.BotRadio && QolTactics.BotRadio.normCmd)
+      ? (QolTactics.BotRadio.normCmd(cmd) || cmd)
+      : (cmd === 'drop' ? 'drop_gun' : cmd);
+    const reqName = (sender && sender.name) || '';
+    if (a.defusing || a.planting) {
+      this._emitRadioStatus(normCmd, 'failed', 'busy', a.defusing ? '拆弹中' : '安包中', reqName);
+      return false;
+    }
     const fp = fromPos
       ? new THREE.Vector3(fromPos.x || 0, fromPos.y || 0, fromPos.z || 0)
       : (sender && sender.pos ? sender.pos.clone() : a.pos.clone());
     this._lastRadioT = g.time;
 
-    if (cmd === 'drop') {
+    if (normCmd === 'drop_gun') {
       const canBuy = !!(g.mode && g.mode.canBuy && g.mode.canBuy(a));
-      const hasSpareMoney = canBuy && a.money >= 2700;
-      const hasSparePrimary = !!(a.inv.primary && (canBuy ? a.money >= 1800 : false));
+      const infMoney = !!(g.mode && g.mode.infiniteMoney);
+      const minBuyPrice = g.mut && g.mut.pistol ? 700 : (g.mut && g.mut.sniper ? 1700 : 1800);
+      if (g.mut && g.mut.scout) {
+        this._emitRadioStatus('drop_gun', 'failed', 'no_weapon', '', reqName);
+        return false;
+      }
+      if (!canBuy) {
+        this._emitRadioStatus('drop_gun', 'failed', 'cannot_buy', '', reqName);
+        return false;
+      }
+      const hasSpareMoney = infMoney || a.money >= 2700 || (g.mut && g.mut.pistol && a.money >= 700) || (g.mut && g.mut.sniper && a.money >= 1700);
+      const hasSparePrimary = !!(a.inv.primary && (infMoney || a.money >= minBuyPrice));
       if (hasSpareMoney || hasSparePrimary) {
         this.dropRequest = {
           active: true,
           fromPos: fp,
           sender: sender || (g.player && g.player.team === a.team ? g.player : null),
+          requesterName: reqName,
           at: g.time,
           fulfilled: false,
         };
+        this._emitRadioStatus('drop_gun', 'ack', '', '', reqName);
+        this._emitRadioStatus('drop_gun', 'executing', '', '', reqName);
         return true;
       }
+      this._emitRadioStatus('drop_gun', 'failed', 'insufficient_funds', `$${Math.round(a.money || 0)}`, reqName);
       return false;
     }
 
     const map = g.map;
-    if (cmd === 'follow') {
+    if (normCmd === 'follow') {
       const leader = sender || (g.player && g.player.team === a.team ? g.player : null);
-      this.radioCmd = { cmd, fromPos: fp, site: null, at: g.time, expires: g.time + 24 };
-      this.task = { type: 'follow', target: leader, pos: fp, radio: true, expires: g.time + 24 };
+      const destPos = (leader && leader.pos) ? leader.pos.clone() : fp;
+      if (!this._hasPathTo(destPos)) {
+        this._emitRadioStatus('follow', 'failed', 'unreachable_path', '', reqName);
+        return false;
+      }
+      this._beginRadioCmd('follow', fp, null, sender, g.time + 24, destPos);
+      this.task = { type: 'follow', target: leader, pos: fp, radio: true, radioCmd: 'follow', expires: g.time + 24 };
       this.repathT = 0;
+      this._setRadioExecuting();
       return true;
     }
-    if (cmd === 'hold') {
+    if (normCmd === 'hold') {
       const guardPos = a.pos.distanceTo(fp) <= 12 ? fp : a.pos.clone();
+      if (!this._hasPathTo(guardPos)) {
+        this._emitRadioStatus('hold', 'failed', 'unreachable_path', '', reqName);
+        return false;
+      }
       const lookPt = (map && map.points && map.points.mid)
         ? map.points.mid.clone().add(this._vA.set(0, 1.4, 0))
         : guardPos.clone().add(this._vA.set(-Math.sin(a.yaw) * 8, 1.4, -Math.cos(a.yaw) * 8));
-      this.radioCmd = { cmd, fromPos: fp, site: null, at: g.time, expires: g.time + 30 };
-      this.task = { type: 'hold', pos: guardPos, look: lookPt, radio: true, expires: g.time + 30 };
+      this._beginRadioCmd('hold', fp, null, sender, g.time + 30, guardPos);
+      this.task = { type: 'hold', pos: guardPos, look: lookPt, radio: true, radioCmd: 'hold', expires: g.time + 30 };
       this.repathT = 0;
+      if (a.pos.distanceTo(guardPos) <= 2.2) {
+        this._setRadioExecuting();
+        this._completeRadioCmd();
+      } else {
+        this._setRadioExecuting();
+      }
       return true;
     }
-    if (cmd === 'goA' || cmd === 'goB') {
-      const sKey = cmd === 'goA' ? 'A' : 'B';
+    if (normCmd === 'retake') {
+      const B = g.mode && g.mode.bomb;
+      const bombSite = (B && B.planted && B.site) ? B.site : (site && map && map.sites && map.sites[site] ? site : ((map && map.sites && map.sites.A) ? 'A' : (map && map.sites && map.sites.B ? 'B' : null)));
+      const st = bombSite && map && map.sites && map.sites[bombSite];
+      const destPos = (B && B.planted && B.pos) ? B.pos.clone() : (st && st.center ? st.center.clone() : null);
+      if (!destPos) {
+        this._emitRadioStatus('retake', 'failed', 'no_target', '', reqName);
+        return false;
+      }
+      if (!this._hasPathTo(destPos)) {
+        this._emitRadioStatus('retake', 'failed', 'unreachable_path', bombSite ? `${bombSite}点` : '', reqName);
+        return false;
+      }
+      this._beginRadioCmd('retake', fp, bombSite, sender, g.time + 28, destPos);
+      if (a.team === 'CT' && B && B.planted && !B.defused && !B.exploded) {
+        this.task = { type: 'defuse', pos: destPos, urgent: true, grp: bombSite, radio: true, radioCmd: 'retake', expires: g.time + 28 };
+      } else {
+        const holds = map && map.holds && bombSite && map.holds[bombSite];
+        const h = holds && holds.length ? holds[a.id % holds.length] : null;
+        const holdDest = h && h.pos ? h.pos.clone() : destPos;
+        const lookPt = h && h.look ? h.look.clone() : destPos.clone().add(this._vA.set(0, 1.4, 0));
+        this.task = { type: 'hold', pos: holdDest, look: lookPt, urgent: true, grp: bombSite, radio: true, radioCmd: 'retake', expires: g.time + 28 };
+      }
+      this.repathT = 0;
+      this._setRadioExecuting();
+      return true;
+    }
+    if (normCmd === 'goA' || normCmd === 'goB') {
+      const sKey = normCmd === 'goA' ? 'A' : 'B';
       const targetSite = (map && map.sites && map.sites[sKey]) ? sKey : (site && map && map.sites && map.sites[site] ? site : 'A');
       const st = map && map.sites && map.sites[targetSite];
-      if (!st) return false;
-      this.radioCmd = { cmd, fromPos: fp, site: targetSite, at: g.time, expires: g.time + 26 };
+      if (!st) {
+        this._emitRadioStatus(normCmd, 'failed', 'no_target', '', reqName);
+        return false;
+      }
       const holds = map.holds && map.holds[targetSite];
       const h = holds && holds.length ? holds[a.id % holds.length] : null;
       const destPos = (a.inv.c4 && a.team === 'T')
         ? st.center.clone()
         : (h ? h.pos.clone() : st.center.clone());
+      if (!this._hasPathTo(destPos)) {
+        this._emitRadioStatus(normCmd, 'failed', 'unreachable_path', `${targetSite}点`, reqName);
+        return false;
+      }
+      this._beginRadioCmd(normCmd, fp, targetSite, sender, g.time + 26, destPos);
       const lookPt = h && h.look ? h.look.clone() : st.center.clone().add(this._vA.set(0, 1.4, 0));
       if (a.team === 'T' && map.routes && map.routes[targetSite] && map.routes[targetSite].length && a.pos.distanceTo(st.center) > 24) {
         const rawRoute = pick(map.routes[targetSite]);
@@ -320,26 +472,33 @@ class BotBrain {
         for (const k of rawRoute) if (map.points && map.points[k]) pts.push(map.points[k].clone());
         if (pts.length) {
           const then = a.inv.c4
-            ? { type: 'plant', pos: st.center.clone(), urgent: true, radio: true }
-            : { type: 'hold', pos: destPos, look: lookPt, grp: targetSite, radio: true };
-          this.task = { type: 'route', pts, i: 0, then, grp: targetSite, radio: true };
+            ? { type: 'plant', pos: st.center.clone(), urgent: true, radio: true, radioCmd: normCmd }
+            : { type: 'hold', pos: destPos, look: lookPt, grp: targetSite, radio: true, radioCmd: normCmd };
+          this.task = { type: 'route', pts, i: 0, then, grp: targetSite, radio: true, radioCmd: normCmd };
           this.repathT = 0;
+          this._setRadioExecuting();
           return true;
         }
       }
       if (a.inv.c4 && a.team === 'T' && !(g.mode && g.mode.bomb && g.mode.bomb.planted)) {
-        this.task = { type: 'plant', pos: st.center.clone(), urgent: true, grp: targetSite, radio: true };
+        this.task = { type: 'plant', pos: st.center.clone(), urgent: true, grp: targetSite, radio: true, radioCmd: normCmd };
       } else {
-        this.task = { type: 'hold', pos: destPos, look: lookPt, grp: targetSite, radio: true, expires: g.time + 26 };
+        this.task = { type: 'hold', pos: destPos, look: lookPt, grp: targetSite, radio: true, radioCmd: normCmd, expires: g.time + 26 };
       }
       this.repathT = 0;
+      this._setRadioExecuting();
       return true;
     }
-    if (cmd === 'backup') {
-      this.radioCmd = { cmd, fromPos: fp, site: site || null, at: g.time, expires: g.time + 16 };
-      this.task = { type: 'backup', pos: fp, look: fp.clone().add(this._vA.set(0, 1.4, 0)), urgent: true, radio: true, expires: g.time + 16 };
+    if (normCmd === 'backup') {
+      if (!this._hasPathTo(fp)) {
+        this._emitRadioStatus('backup', 'failed', 'unreachable_path', '', reqName);
+        return false;
+      }
+      this._beginRadioCmd('backup', fp, site || null, sender, g.time + 16, fp);
+      this.task = { type: 'backup', pos: fp, look: fp.clone().add(this._vA.set(0, 1.4, 0)), urgent: true, radio: true, radioCmd: 'backup', expires: g.time + 16 };
       this.hearPos.copy(fp); this.hearT = g.time + 2;
       this.repathT = 0;
+      this._setRadioExecuting();
       return true;
     }
     return false;
@@ -403,8 +562,37 @@ class BotBrain {
       }
     }
 
-    // 清理过期的无线电任务
+    // 清理过期的无线电任务 + Q04 执行进度/完成状态回报
+    if (this.radioCmd && this.radioCmd.active) {
+      const rc = this.radioCmd;
+      const t = this.task;
+      if (rc.cmd === 'follow' && t && t.type === 'follow') {
+        const tgt = t.target;
+        if (tgt && !tgt.alive) {
+          this._failRadioCmd('no_target', '目标已阵亡');
+          t.radio = false;
+        } else if (tgt && a.pos.distanceTo(tgt.pos) <= 3.5) {
+          this._completeRadioCmd();
+        }
+      } else if (rc.cmd === 'hold' && t && t.type === 'hold' && t.pos) {
+        if (a.pos.distanceTo(t.pos) <= 2.4) {
+          this._completeRadioCmd();
+        }
+      } else if (rc.cmd === 'retake' && t && t.pos) {
+        const B = g.mode && g.mode.bomb;
+        if (B && B.defused) {
+          this._completeRadioCmd('已拆弹');
+        } else if (a.pos.distanceTo(t.pos) <= 2.8) {
+          this._completeRadioCmd(rc.site ? `${rc.site}点` : '');
+        }
+      } else if ((rc.cmd === 'goA' || rc.cmd === 'goB' || rc.cmd === 'backup') && t && t.pos) {
+        if (a.pos.distanceTo(t.pos) <= 3.2) {
+          this._completeRadioCmd(rc.site ? `${rc.site}点` : '');
+        }
+      }
+    }
     if (this.task && this.task.radio && this.task.expires && g.time >= this.task.expires) {
+      if (this.radioCmd && this.radioCmd.active) this._completeRadioCmd();
       if (this.task.type === 'follow' || this.task.type === 'backup') {
         this.task = { type: 'hold', pos: a.pos.clone(), look: a.pos.clone().add(this._vA.set(-Math.sin(a.yaw) * 8, 1.4, -Math.cos(a.yaw) * 8)) };
       } else {
@@ -862,6 +1050,17 @@ class BotBrain {
       this.path = g.nav.findPath(a.pos, goal, this.getFireHazards());
       this.pathIdx = this.path && this.path.length > 1 ? 1 : 0;
       this.repathT = repathInterval != null ? repathInterval : (4 + Math.random() * 2);
+      if (this.radioCmd && this.radioCmd.active && this.task && this.task.radio) {
+        if ((!this.path || this.path.length === 0) && a.pos.distanceTo(goal) > 2.2) {
+          this._radioPathFails = (this._radioPathFails || 0) + 1;
+          if (this._radioPathFails >= 2) {
+            this._failRadioCmd('unreachable_path');
+            this.task.radio = false;
+          }
+        } else {
+          this._radioPathFails = 0;
+        }
+      }
     }
   }
 

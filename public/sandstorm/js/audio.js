@@ -11,6 +11,8 @@ const Sound = (() => {
   let ambKind = 'dust', activeAmbKind = null, ambStarted = false;
   const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16, rain: 0.16, lab: 0.15, space: 0.14, arena: 0.15 };
   let tinnitusOsc = null, tinnitusGain = null, tinnitusTimer = null;
+  let tinnitusActive = false;
+  let ambDuckTimer = null, ambDuckActive = false;
   // G06 低血量心跳音频生命周期节点追踪与战斗上下文门控
   let heartSrc = null, heartGain = null;
   let combatCtx = { alive: true, defusing: false, killcam: false, matchEnded: false, paused: false };
@@ -23,9 +25,32 @@ const Sound = (() => {
     } catch (_) { /* noop */ }
     try { if (hg) hg.disconnect(); } catch (_) { /* noop */ }
   }
+  function isTinnitusEnabled(d) {
+    const src = d || (typeof Settings !== 'undefined' && Settings.data) || {};
+    if (src.muted) return false;
+    if (src.tinnitus === false) return false;
+    if (src.tinnitusOff === true) return false;
+    return true;
+  }
+  function restoreAmbDuckNow() {
+    if (ambDuckTimer) { clearTimeout(ambDuckTimer); ambDuckTimer = null; }
+    ambDuckActive = false;
+    if (!ctx || !ambBus) return;
+    const vols = readVols(typeof Settings !== 'undefined' ? Settings.data : null);
+    const t = ctx.currentTime;
+    try {
+      if (ambBus.gain.cancelAndHoldAtTime) ambBus.gain.cancelAndHoldAtTime(t);
+      else { ambBus.gain.cancelScheduledValues(t); ambBus.gain.setValueAtTime(clamp(ambBus.gain.value || vols.amb, 0, 1.5), t); }
+      ambBus.gain.linearRampToValueAtTime(vols.amb, t + 0.04);
+    } catch (_) { /* noop */ }
+  }
   if (typeof document !== 'undefined' && document.addEventListener) {
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) stopHeartbeatNow();
+      if (document.hidden) {
+        stopHeartbeatNow();
+        stopTinnitusNow();
+        restoreAmbDuckNow();
+      }
     });
   }
   let muffle = null;       // 闪光/爆炸后的低通
@@ -90,6 +115,7 @@ const Sound = (() => {
 
   function stopTinnitusNow() {
     if (tinnitusTimer) { clearTimeout(tinnitusTimer); tinnitusTimer = null; }
+    tinnitusActive = false;
     const osc = tinnitusOsc, gain = tinnitusGain;
     tinnitusOsc = null; tinnitusGain = null;
     if (!osc && !gain) return;
@@ -557,6 +583,21 @@ const Sound = (() => {
       mix(o, click(4600, 3.2, 0.0025), 0, 1.05);
       mix(o, tone(0.08, 240, 95, 0.018), 0, 0.65, env(0.0004, 0.026));
       return norm(o, 0.85);
+    });
+    // F01 短促清脆爆头受击/命中反馈（~130ms，瞬态干脆、零拖尾残音）
+    reg('hs_hit_short', 2, () => {
+      const o = new Float32Array(len(0.13));
+      mix(o, click(4950, 3.8, 0.0022, 0.025), 0, 1.2);
+      mix(o, ring(0.12, [[3680, 0.95, 0.042], [5420, 0.62, 0.030]]), 0, 0.95);
+      mix(o, tone(0.055, 260, 105, 0.014), 0, 0.68, env(0.0003, 0.018));
+      return norm(o, 0.84);
+    });
+    reg('hs_victim_short', 2, () => {
+      const o = new Float32Array(len(0.16));
+      mix(o, tone(0.09, 155, 52, 0.022), 0, 1.15, env(0.0004, 0.032));
+      mix(o, click(3150, 2.8, 0.0032, 0.03), 0, 1.1);
+      mix(o, ring(0.14, [[2240, 0.72, 0.045], [3380, 0.42, 0.032]]), 0, 0.82);
+      return norm(o, 0.86);
     });
     reg('kill_confirm', 1, () => {
       const o = new Float32Array(len(0.22));
@@ -1126,7 +1167,10 @@ const Sound = (() => {
       if (sfxBus) sfxBus.gain.setTargetAtTime(vols.sfx, t, 0.05);
       if (ambBus) ambBus.gain.setTargetAtTime(vols.amb, t, 0.05);
       if (uiBus) uiBus.gain.setTargetAtTime(vols.ui, t, 0.05);
-      if (d && d.tinnitusOff) stopTinnitusNow();
+      if (d && (d.tinnitusOff || d.tinnitus === false || d.muted)) {
+        stopTinnitusNow();
+        if (d.muted) restoreAmbDuckNow();
+      }
     },
     has(name) {
       if (B[name]) return true;
@@ -1316,13 +1360,137 @@ const Sound = (() => {
       api.setAmbience(ambKind);
     },
 
-    // 闪光弹耳鸣 & 听觉闷响（15ms 顺滑低通斜坡 + 尊重 tinnitusOff + 结束自动停振）
+    // F01 短促清脆爆头受击/命中反馈（严格尊重静音、低动态/低刺激设置）
+    playHeadshotHit(opts = {}) {
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      if (!ctx || ctx.state !== 'running' || S.muted) return null;
+      if (typeof document !== 'undefined' && document.hidden) return null;
+      const isVictim = !!(opts && opts.isVictim);
+      const reduced = opts && opts.reducedMotion !== undefined
+        ? !!opts.reducedMotion
+        : !!(S.reducedMotion || S.v8ReducedMotion || S.v8LowStimAudio);
+      const name = isVictim ? 'hs_victim_short' : 'hs_hit_short';
+      const baseVol = opts && Number.isFinite(Number(opts.vol))
+        ? clamp(Number(opts.vol), 0, 1.5)
+        : (isVictim ? 0.82 : 0.78);
+      const vol = baseVol * (reduced ? 0.62 : 1.0);
+      return api.play(name, {
+        vol,
+        bus: isVictim ? 'sfx' : 'ui',
+        rev: 0,
+        noPitch: true,
+      });
+    },
+
+    // F01 爆炸近距可选耳鸣 + 环境低通/音量压低（严格尊重 tinnitus === false / tinnitusOff / reducedMotion / muted）
+    triggerExplosionTinnitus(distanceM = 0, intensity = 1) {
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      const hidden = typeof document !== 'undefined' && !!document.hidden;
+      if (!ctx || ctx.state !== 'running' || S.muted || hidden) {
+        stopTinnitusNow();
+        restoreAmbDuckNow();
+        return { triggered: false, ringActive: false, ducked: false, strength: 0, duration: 0 };
+      }
+      const dist = Math.max(0, Number.isFinite(Number(distanceM)) ? Number(distanceM) : 0);
+      const inten = clamp(Number.isFinite(Number(intensity)) ? Number(intensity) : 1, 0, 1.5);
+      // 14m 以外不再触发爆炸耳鸣与环境压低
+      const falloff = clamp(1 - dist / 14, 0, 1);
+      const reduced = !!(S.reducedMotion || S.v8ReducedMotion || S.v8LowStimAudio);
+      const strength = clamp(falloff * inten * (reduced ? 0.55 : 1.0), 0, 1);
+      if (strength <= 0.05) {
+        return { triggered: false, ringActive: false, ducked: false, strength: 0, duration: 0 };
+      }
+      const duration = Math.round(lerp(0.65, 2.4, strength) * 100) / 100;
+      const t = ctx.currentTime;
+      const allowRing = isTinnitusEnabled(S);
+
+      // 1. 可选高频耳鸣（tinnitus === false 或 tinnitusOff === true 时绝对不发声）
+      if (!allowRing) {
+        stopTinnitusNow();
+      } else {
+        if (!tinnitusOsc) {
+          tinnitusOsc = ctx.createOscillator();
+          tinnitusOsc.type = 'sine';
+          tinnitusOsc.frequency.value = 3850;
+          tinnitusGain = ctx.createGain();
+          tinnitusGain.gain.value = 0.0001;
+          tinnitusOsc.connect(tinnitusGain);
+          tinnitusGain.connect(master);
+          tinnitusOsc.start(t);
+        }
+        tinnitusActive = true;
+        const peakGain = (reduced ? 0.032 : 0.068) * strength;
+        const curG = Math.max(tinnitusGain.gain.value || 0.0001, 0.0001);
+        if (tinnitusGain.gain.cancelAndHoldAtTime) tinnitusGain.gain.cancelAndHoldAtTime(t);
+        else { tinnitusGain.gain.cancelScheduledValues(t); tinnitusGain.gain.setValueAtTime(curG, t); }
+        tinnitusGain.gain.linearRampToValueAtTime(Math.max(curG, peakGain), t + 0.04);
+        tinnitusGain.gain.setTargetAtTime(0.0001, t + duration * 0.45, Math.max(0.05, duration * 0.22));
+        if (tinnitusTimer) clearTimeout(tinnitusTimer);
+        const stopDelayMs = Math.round((duration * 0.45 + Math.max(0.05, duration * 0.22) * 6.0 + 0.12) * 1000);
+        tinnitusTimer = setTimeout(() => { stopTinnitusNow(); }, stopDelayMs);
+      }
+
+      // 2. 临时环境低通 + 环境总线压低（静音/关闭耳鸣时仍可轻度低通或当 tinnitus 关闭时不产生耳鸣尖啸）
+      if (muffle) {
+        const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
+        const targetFreq = Math.min(curFreq, lerp(20000, allowRing ? 820 : 1650, strength));
+        const newEnd = Math.max(muffleEndT, t + duration);
+        muffleEndT = newEnd;
+        const effD = Math.max(duration, newEnd - t);
+        if (muffle.frequency.cancelAndHoldAtTime) muffle.frequency.cancelAndHoldAtTime(t);
+        else { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(curFreq, t); }
+        muffle.frequency.linearRampToValueAtTime(targetFreq, t + 0.018);
+        muffle.frequency.setTargetAtTime(20000, t + effD * 0.4, Math.max(0.05, effD * 0.28));
+      }
+      if (ambBus) {
+        const vols = readVols(S);
+        const duckVol = vols.amb * lerp(1.0, 0.22, strength);
+        ambDuckActive = true;
+        if (ambBus.gain.cancelAndHoldAtTime) ambBus.gain.cancelAndHoldAtTime(t);
+        else { ambBus.gain.cancelScheduledValues(t); ambBus.gain.setValueAtTime(clamp(ambBus.gain.value || vols.amb, 0, 1.5), t); }
+        ambBus.gain.linearRampToValueAtTime(duckVol, t + 0.025);
+        ambBus.gain.setTargetAtTime(vols.amb, t + duration * 0.45, Math.max(0.06, duration * 0.26));
+        if (ambDuckTimer) clearTimeout(ambDuckTimer);
+        ambDuckTimer = setTimeout(() => { restoreAmbDuckNow(); }, Math.round((duration + 0.25) * 1000));
+      }
+
+      return {
+        triggered: true,
+        ringActive: allowRing,
+        ducked: !!ambBus,
+        strength: Math.round(strength * 1000) / 1000,
+        duration,
+      };
+    },
+
+    clearTinnitus() {
+      stopTinnitusNow();
+      restoreAmbDuckNow();
+      if (ctx && muffle) {
+        const t = ctx.currentTime;
+        muffleEndT = 0;
+        const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
+        if (muffle.frequency.cancelAndHoldAtTime) muffle.frequency.cancelAndHoldAtTime(t);
+        else { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(curFreq, t); }
+        muffle.frequency.linearRampToValueAtTime(20000, t + 0.015);
+      }
+    },
+
+    getTinnitusState() {
+      return {
+        ringActive: !!(tinnitusActive && tinnitusOsc),
+        ambDuckActive: !!ambDuckActive,
+        muffleFreq: muffle ? muffle.frequency.value : 20000,
+      };
+    },
+
+    // 闪光弹耳鸣 & 听觉闷响（15ms 顺滑低通斜坡 + 尊重 tinnitus/tinnitusOff + 结束自动停振）
     deafen(amount, dur) {
       if (!ctx || ctx.state !== 'running') return;
       const amt = clamp(Number(amount) || 0, 0, 1);
       const d = Math.max(0.15, Number(dur) || 1);
       const t = ctx.currentTime;
-      if (Settings.data && Settings.data.tinnitusOff) {
+      if (!isTinnitusEnabled(Settings.data)) {
         stopTinnitusNow();
       } else if (amt > 0.01) {
         if (!tinnitusOsc) {
@@ -1330,6 +1498,7 @@ const Sound = (() => {
           tinnitusGain = ctx.createGain(); tinnitusGain.gain.value = 0.0001;
           tinnitusOsc.connect(tinnitusGain); tinnitusGain.connect(master); tinnitusOsc.start(t);
         }
+        tinnitusActive = true;
         const curG = Math.max(tinnitusGain.gain.value || 0.0001, 0.0001);
         if (tinnitusGain.gain.cancelAndHoldAtTime) tinnitusGain.gain.cancelAndHoldAtTime(t);
         else { tinnitusGain.gain.cancelScheduledValues(t); tinnitusGain.gain.setValueAtTime(curG, t); }
@@ -1357,6 +1526,7 @@ const Sound = (() => {
       const t = ctx.currentTime;
       muffleEndT = 0;
       stopTinnitusNow();
+      restoreAmbDuckNow();
       if (muffle) {
         const curFreq = clamp(muffle.frequency.value || 20000, 200, 20000);
         if (muffle.frequency.cancelAndHoldAtTime) muffle.frequency.cancelAndHoldAtTime(t);

@@ -143,6 +143,14 @@ const VALID_CHARMS = ['none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm
 const VALID_PARKOUR_TRACKS = ['hardcore'];
 const VALID_DIFFS = ['easy', 'normal', 'hard', 'cosmic'];
 const VALID_COLORBLIND = ['default', 'protanopia', 'deuteranopia', 'tritanopia'];
+const VALID_PICKUP_EQUIP_MODES = ['always_equip', 'primary_only', 'keep_current'];
+const OPTIC_SLOT_KEYS = ['reddot', 'holo', 'sniper1', 'sniper2'];
+const DEFAULT_OPTIC_PROFILES = Object.freeze({
+  reddot: Object.freeze({ color: '#4cff8a', centerDot: true, lineWidth: 1.0, sens: 1.0 }),
+  holo: Object.freeze({ color: '#ff3428', centerDot: true, lineWidth: 1.0, sens: 1.0 }),
+  sniper1: Object.freeze({ color: '#d8f4ff', centerDot: true, lineWidth: 1.0, sens: 1.0 }),
+  sniper2: Object.freeze({ color: '#ff4838', centerDot: true, lineWidth: 1.0, sens: 1.0 }),
+});
 // Classic script mirror of sandstorm-catalog.ts (covered by the A04 parity test).
 const SameLoadout = (() => {
   const kits = {
@@ -229,12 +237,21 @@ const DEFAULT_SETTINGS = {
   hitmarker: true,
   vmFov: 68, vmX: 1, vmY: 1, vmZ: -1, vmBob: true, camBob: 1.0, leftHand: false,
   // 音频分轨与无障碍
-  volume: 0.7, volSfx: 1.0, volAmb: 0.75, volUi: 0.85, muted: false, tinnitusOff: false,
+  volume: 0.7, volSfx: 1.0, volAmb: 0.75, volUi: 0.85, muted: false, tinnitus: true, tinnitusOff: false,
   // 画面与分拆特效
   quality: 'high', glbModels: true, renderScale: 1.0, fov: 92, sharpness: 0.35, showFps: true, motionFx: true,
   fxShake: true, fxGrain: true, fxVignette: true, fxWeather: true,
+  reducedMotion: false, v8ReducedMotion: false,
   // 无障碍与 HUD 偏好
   darkFlash: false, hudScale: 1.0, radarZoom: 1.0, radarNorthLock: false, autoOpenBuy: true, colorblind: 'default',
+  pickupEquipMode: 'always_equip',
+  bombRingHud: true,
+  opticProfiles: {
+    reddot: { color: '#4cff8a', centerDot: true, lineWidth: 1.0, sens: 1.0 },
+    holo: { color: '#ff3428', centerDot: true, lineWidth: 1.0, sens: 1.0 },
+    sniper1: { color: '#d8f4ff', centerDot: true, lineWidth: 1.0, sens: 1.0 },
+    sniper2: { color: '#ff4838', centerDot: true, lineWidth: 1.0, sens: 1.0 },
+  },
   // 自定义键位
   binds: Object.assign({}, DEFAULT_BINDS),
   // 主菜单选项持久化
@@ -348,11 +365,52 @@ function normMutators(m) {
   return out;
 }
 
+function normHexColor(val, fallback) {
+  if (typeof val !== 'string') return fallback;
+  const s = val.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    return ('#' + s[1] + s[1] + s[2] + s[2] + s[3] + s[3]).toLowerCase();
+  }
+  return fallback;
+}
+function normOpticSlot(slot, raw, fallbackSens) {
+  const def = DEFAULT_OPTIC_PROFILES[slot] || DEFAULT_OPTIC_PROFILES.reddot;
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const lwRaw = Number(src.lineWidth);
+  const sensBase = Number.isFinite(Number(fallbackSens)) ? clamp(Number(fallbackSens), 0.2, 2.5) : def.sens;
+  const sensRaw = src.sens !== undefined ? Number(src.sens) : sensBase;
+  return {
+    color: normHexColor(src.color, def.color),
+    centerDot: src.centerDot !== undefined ? !!src.centerDot : def.centerDot,
+    lineWidth: Math.round(clamp(Number.isFinite(lwRaw) ? lwRaw : def.lineWidth, 0.5, 3.0) * 100) / 100,
+    sens: Math.round(clamp(Number.isFinite(sensRaw) ? sensRaw : sensBase, 0.2, 2.5) * 100) / 100,
+  };
+}
+function normOpticProfiles(raw, fallbackSens) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  for (let i = 0; i < OPTIC_SLOT_KEYS.length; i++) {
+    const slot = OPTIC_SLOT_KEYS[i];
+    out[slot] = normOpticSlot(slot, src[slot], fallbackSens);
+  }
+  return out;
+}
+function normPickupEquipMode(val) {
+  return VALID_PICKUP_EQUIP_MODES.includes(val) ? val : DEFAULT_SETTINGS.pickupEquipMode;
+}
+
 const Settings = {
   defaults: DEFAULT_SETTINGS,
   defaultBinds: DEFAULT_BINDS,
+  defaultOpticProfiles: DEFAULT_OPTIC_PROFILES,
+  _prevTinnitus: DEFAULT_SETTINGS.tinnitus,
+  _prevTinnitusOff: DEFAULT_SETTINGS.tinnitusOff,
+  _prevReducedMotion: DEFAULT_SETTINGS.reducedMotion,
+  _prevV8ReducedMotion: DEFAULT_SETTINGS.v8ReducedMotion,
   data: Object.assign({}, DEFAULT_SETTINGS, {
     binds: Object.assign({}, DEFAULT_BINDS),
+    opticProfiles: normOpticProfiles(DEFAULT_OPTIC_PROFILES),
     mutators: [],
     skins: {},
     stattrak: {},
@@ -434,7 +492,39 @@ const Settings = {
       this.data.fxWeather = this.data.fxWeather !== false;
       this.data.darkFlash = !!this.data.darkFlash;
       this.data.muted = !!this.data.muted;
-      this.data.tinnitusOff = !!this.data.tinnitusOff;
+      this.data.pickupEquipMode = normPickupEquipMode(this.data.pickupEquipMode);
+      this.data.bombRingHud = this.data.bombRingHud !== false;
+      // T03 迁移：旧档未含 opticProfiles 时，以旧全局 zoomSens 作为四档灵敏度初始回退值
+      const legacyZoomSens = (parsed && parsed.opticProfiles === undefined && parsed.zoomSens !== undefined && Number.isFinite(Number(parsed.zoomSens)))
+        ? clamp(Number(parsed.zoomSens), 0.2, 2.5)
+        : undefined;
+      this.data.opticProfiles = normOpticProfiles(parsed ? parsed.opticProfiles : this.data.opticProfiles, legacyZoomSens);
+      // F01 迁移：双向兼容 tinnitus 与旧键 tinnitusOff
+      if (parsed && parsed.tinnitus !== undefined) {
+        this.data.tinnitus = !!parsed.tinnitus;
+        this.data.tinnitusOff = !this.data.tinnitus;
+      } else if (parsed && parsed.tinnitusOff !== undefined) {
+        this.data.tinnitusOff = !!parsed.tinnitusOff;
+        this.data.tinnitus = !this.data.tinnitusOff;
+      } else {
+        this.data.tinnitus = this.data.tinnitus !== false && !this.data.tinnitusOff;
+        this.data.tinnitusOff = !this.data.tinnitus;
+      }
+      // F01 迁移：双向兼容 reducedMotion 与旧键 v8ReducedMotion
+      if (parsed && parsed.reducedMotion !== undefined) {
+        this.data.reducedMotion = !!parsed.reducedMotion;
+        this.data.v8ReducedMotion = this.data.reducedMotion;
+      } else if (parsed && parsed.v8ReducedMotion !== undefined) {
+        this.data.v8ReducedMotion = !!parsed.v8ReducedMotion;
+        this.data.reducedMotion = this.data.v8ReducedMotion;
+      } else {
+        this.data.reducedMotion = !!(this.data.reducedMotion || this.data.v8ReducedMotion);
+        this.data.v8ReducedMotion = this.data.reducedMotion;
+      }
+      this._prevTinnitus = this.data.tinnitus;
+      this._prevTinnitusOff = this.data.tinnitusOff;
+      this._prevReducedMotion = this.data.reducedMotion;
+      this._prevV8ReducedMotion = this.data.v8ReducedMotion;
       this.data.radarNorthLock = !!this.data.radarNorthLock;
       this.data.autoOpenBuy = this.data.autoOpenBuy !== false;
       this.data.motionFx = !!(this.data.fxShake || this.data.fxGrain || this.data.fxVignette || this.data.fxWeather);
@@ -492,8 +582,57 @@ const Settings = {
     this.save();
     return cid;
   },
+  getOpticProfile(slot) {
+    const key = OPTIC_SLOT_KEYS.includes(slot) ? slot : 'reddot';
+    if (!this.data.opticProfiles || typeof this.data.opticProfiles !== 'object') {
+      this.data.opticProfiles = normOpticProfiles(DEFAULT_OPTIC_PROFILES);
+    }
+    this.data.opticProfiles[key] = normOpticSlot(key, this.data.opticProfiles[key]);
+    return Object.assign({}, this.data.opticProfiles[key]);
+  },
+  setOpticProfile(slot, patch) {
+    const key = OPTIC_SLOT_KEYS.includes(slot) ? slot : 'reddot';
+    const cur = this.getOpticProfile(key);
+    const next = normOpticSlot(key, Object.assign({}, cur, patch && typeof patch === 'object' ? patch : {}));
+    this.data.opticProfiles[key] = next;
+    this.save();
+    return Object.assign({}, next);
+  },
+  resetOpticProfiles(slot) {
+    if (slot && OPTIC_SLOT_KEYS.includes(slot)) {
+      if (!this.data.opticProfiles || typeof this.data.opticProfiles !== 'object') {
+        this.data.opticProfiles = normOpticProfiles(DEFAULT_OPTIC_PROFILES);
+      }
+      this.data.opticProfiles[slot] = normOpticSlot(slot, DEFAULT_OPTIC_PROFILES[slot]);
+    } else {
+      this.data.opticProfiles = normOpticProfiles(DEFAULT_OPTIC_PROFILES);
+    }
+    this.save();
+    return this.data.opticProfiles;
+  },
   save() {
     this.data.motionFx = !!(this.data.fxShake || this.data.fxGrain || this.data.fxVignette || this.data.fxWeather);
+    this.data.pickupEquipMode = normPickupEquipMode(this.data.pickupEquipMode);
+    this.data.bombRingHud = this.data.bombRingHud !== false;
+    this.data.opticProfiles = normOpticProfiles(this.data.opticProfiles);
+    if (this.data.tinnitus !== this._prevTinnitus) {
+      this.data.tinnitus = !!this.data.tinnitus;
+      this.data.tinnitusOff = !this.data.tinnitus;
+    } else if (this.data.tinnitusOff !== this._prevTinnitusOff) {
+      this.data.tinnitusOff = !!this.data.tinnitusOff;
+      this.data.tinnitus = !this.data.tinnitusOff;
+    }
+    this._prevTinnitus = this.data.tinnitus;
+    this._prevTinnitusOff = this.data.tinnitusOff;
+    if (this.data.reducedMotion !== this._prevReducedMotion) {
+      this.data.reducedMotion = !!this.data.reducedMotion;
+      this.data.v8ReducedMotion = this.data.reducedMotion;
+    } else if (this.data.v8ReducedMotion !== this._prevV8ReducedMotion) {
+      this.data.v8ReducedMotion = !!this.data.v8ReducedMotion;
+      this.data.reducedMotion = this.data.v8ReducedMotion;
+    }
+    this._prevReducedMotion = this.data.reducedMotion;
+    this._prevV8ReducedMotion = this.data.v8ReducedMotion;
     try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.data)); } catch (e) { /* ignore */ }
     for (const f of this.listeners) f(this.data);
     if (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.scheduleSettingsSave === 'function') {
@@ -558,8 +697,41 @@ const Settings = {
       merged.parkourBestMs = lPb > 0 && cPb > 0 ? Math.min(lPb, cPb) : Math.max(lPb, cPb);
       if (this.data.qualityChosen) merged.qualityChosen = true;
       merged.glbModels = merged.glbModels !== false;
+      merged.pickupEquipMode = normPickupEquipMode(merged.pickupEquipMode);
+      merged.bombRingHud = merged.bombRingHud !== false;
+      const cloudZoomFallback = (cloud.opticProfiles === undefined && !this.data.opticProfiles && cloud.zoomSens !== undefined && Number.isFinite(Number(cloud.zoomSens)))
+        ? clamp(Number(cloud.zoomSens), 0.2, 2.5)
+        : undefined;
+      merged.opticProfiles = normOpticProfiles(
+        cloud.opticProfiles !== undefined ? cloud.opticProfiles : this.data.opticProfiles,
+        cloudZoomFallback
+      );
+      if (cloud.tinnitus !== undefined) {
+        merged.tinnitus = !!cloud.tinnitus;
+        merged.tinnitusOff = !merged.tinnitus;
+      } else if (cloud.tinnitusOff !== undefined) {
+        merged.tinnitusOff = !!cloud.tinnitusOff;
+        merged.tinnitus = !merged.tinnitusOff;
+      } else {
+        merged.tinnitus = merged.tinnitus !== false && !merged.tinnitusOff;
+        merged.tinnitusOff = !merged.tinnitus;
+      }
+      if (cloud.reducedMotion !== undefined) {
+        merged.reducedMotion = !!cloud.reducedMotion;
+        merged.v8ReducedMotion = merged.reducedMotion;
+      } else if (cloud.v8ReducedMotion !== undefined) {
+        merged.v8ReducedMotion = !!cloud.v8ReducedMotion;
+        merged.reducedMotion = merged.v8ReducedMotion;
+      } else {
+        merged.reducedMotion = !!(merged.reducedMotion || merged.v8ReducedMotion);
+        merged.v8ReducedMotion = merged.reducedMotion;
+      }
       merged.motionFx = !!(merged.fxShake || merged.fxGrain || merged.fxVignette || merged.fxWeather);
       this.data = merged;
+      this._prevTinnitus = this.data.tinnitus;
+      this._prevTinnitusOff = this.data.tinnitusOff;
+      this._prevReducedMotion = this.data.reducedMotion;
+      this._prevV8ReducedMotion = this.data.v8ReducedMotion;
       try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.data)); } catch (e) { /* ignore */ }
       for (const f of this.listeners) f(this.data);
     } finally {
@@ -583,6 +755,7 @@ const Settings = {
     const keepParkourBest = Math.max(0, Math.round(Number(this.data && this.data.parkourBestMs) || 0));
     this.data = Object.assign({}, DEFAULT_SETTINGS, {
       binds: Object.assign({}, DEFAULT_BINDS),
+      opticProfiles: normOpticProfiles(DEFAULT_OPTIC_PROFILES),
       mutators: [],
       skins: keepSkins,
       knife: keepKnife,
@@ -598,6 +771,10 @@ const Settings = {
       contracts: keepContracts,
       parkourBestMs: keepParkourBest,
     });
+    this._prevTinnitus = this.data.tinnitus;
+    this._prevTinnitusOff = this.data.tinnitusOff;
+    this._prevReducedMotion = this.data.reducedMotion;
+    this._prevV8ReducedMotion = this.data.v8ReducedMotion;
     this.save();
   },
   resetBinds() {
@@ -773,7 +950,12 @@ const Input = {
           if (isMoveResumeKey && !uiBlocking) {
             this.focusCanvas();
             this.lock({ skipFullscreen: true });
-            if (!e.repeat && !this.down.has(e.code)) this.pressed.add(e.code);
+            if (!e.repeat && !this.down.has(e.code)) {
+              this.pressed.add(e.code);
+              if (typeof CounterStrafeDrill !== 'undefined' && CounterStrafeDrill.isActive && CounterStrafeDrill.isActive()) {
+                CounterStrafeDrill.onKeyEvent(e.code, true, performance.now(), Settings.data && Settings.data.binds);
+              }
+            }
             this.down.add(e.code);
             e.preventDefault();
             return;
@@ -808,11 +990,22 @@ const Input = {
         return;
       }
       if (this.isBoundKey(e.code) || (this.isInteractive() && (e.ctrlKey || e.altKey || e.metaKey))) e.preventDefault();
-      if (!e.repeat) { this.down.add(e.code); this.pressed.add(e.code); }
+      if (!e.repeat) {
+        this.down.add(e.code);
+        this.pressed.add(e.code);
+        if (typeof CounterStrafeDrill !== 'undefined' && CounterStrafeDrill.isActive && CounterStrafeDrill.isActive()) {
+          CounterStrafeDrill.onKeyEvent(e.code, true, performance.now(), Settings.data && Settings.data.binds);
+        }
+      }
     }, true);
 
     window.addEventListener('keyup', (e) => {
-      if (e.code) this.down.delete(e.code);
+      if (e.code) {
+        this.down.delete(e.code);
+        if (typeof CounterStrafeDrill !== 'undefined' && CounterStrafeDrill.isActive && CounterStrafeDrill.isActive()) {
+          CounterStrafeDrill.onKeyEvent(e.code, false, performance.now(), Settings.data && Settings.data.binds);
+        }
+      }
       if (this.keyCapture) return;
       if (!e.isComposing && e.keyCode !== 229 && this.uiKeyHandler && this.uiKeyHandler(e, false)) { e.preventDefault(); }
       const isAltKey = e.code === 'AltLeft' || e.code === 'AltRight' || e.altKey;
