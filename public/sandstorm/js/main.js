@@ -253,6 +253,7 @@ const Engine = {
 
   async boot() {
     const bootStartedAt = performance.now();
+    this.initV8Settings();
     const S = Settings.data;
     this.forceRun = /[?&]test=1/.test(location.search);
     await this.step(0.02, '初始化渲染器');
@@ -540,6 +541,39 @@ const Engine = {
     const S = Settings.data;
     document.documentElement.dataset.cb = S.colorblind || 'default';
     document.documentElement.style.setProperty('--hud-scale', String(S.hudScale || 1));
+    const reduced = !!S.v8ReducedMotion || (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    document.body.classList.toggle('low-quality', S.quality === 'low');
+    document.body.classList.toggle('v8-reduced-motion', reduced);
+    document.body.classList.toggle('v8-feel-off', S.v8FeelFx === false);
+  },
+
+  initV8Settings() {
+    const S = Settings.data;
+    const defs = {
+      v8FeelFx: true,
+      v8HeatShimmer: true,
+      v8WallPullback: true,
+      v8Dogtags: true,
+      v8TopbarGear: true,
+      v8Heartbeat: 'normal',
+      v8LowStimAudio: false,
+      v8ReducedMotion: false,
+    };
+    let dirty = false;
+    for (const k of Object.keys(defs)) {
+      if (S[k] === undefined) { S[k] = defs[k]; dirty = true; }
+    }
+    if (dirty && typeof Settings.save === 'function') {
+      try { Settings.save(); } catch (_) { /* ignore storage errors */ }
+    }
+    if (typeof window !== 'undefined' && window.matchMedia && !this._v8MqBound) {
+      this._v8MqBound = true;
+      try {
+        const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+        if (mq && mq.addEventListener) mq.addEventListener('change', () => this.applyAccessibilityUI());
+      } catch (_) { /* ignore */ }
+    }
+    this.applyAccessibilityUI();
   },
 
   syncSunShadowBias(mapSize) {
@@ -3227,9 +3261,12 @@ const Engine = {
       { k: 'vmBob', l: '持枪走动晃动', t: 'bool' },
       { k: 'camBob', l: '行走视角晃动强度', t: 'range', min: 0, max: 1.5, step: 0.05, d: '第一人称移动时的脚步起伏与镜头律动（0 为关闭，开镜时自动大幅减弱）' },
       { k: 'leftHand', l: '左手持枪视角', t: 'bool' },
+      { k: 'v8WallPullback', l: '近墙枪械柔顺回收 (V8)', t: 'bool', d: '贴墙时柔顺回收枪模避免穿墙，开镜自动禁用且不影响弹道' },
     ],
     gfx: [
       { k: 'quality', l: '画质预设', t: 'select', o: [['low', '低（低端集显）'], ['medium', '中（2K 阴影 + Bloom + FXAA）'], ['high', '高（4× MSAA + 4K 阴影）'], ['ultra', '极致（高分屏原生分辨率）']], d: '纹理分辨率在下次刷新页面时生效' },
+      { k: 'v8FeelFx', l: 'V8 射击手感增强总开关', t: 'bool', d: '关闭后回退基线弹壳/换弹/热烟/近墙回收/检视表现' },
+      { k: 'v8HeatShimmer', l: '枪管热浪扭曲 (V8)', t: 'bool', d: '持续射击后在枪口上方渲染局部轻热浪，低画质与开镜下自动隐藏' },
       { k: 'glbModels', l: '高精度 3D 模型（GLB + Flow 贴图）', t: 'bool', d: '开启后使用全量 27 款武器、CT/T 12 骨平滑蒙皮人物与 1P 战术手臂高精度 .glb 及 Flow PBR 贴图；关闭即切回程序化极速模式' },
       { k: 'renderScale', l: '渲染比例', t: 'range', min: 0.5, max: 1, step: 0.05 },
       { k: 'fov', l: '水平视野 FOV', t: 'range', min: 80, max: 106, step: 1 },
@@ -3247,6 +3284,11 @@ const Engine = {
       { k: 'volAmb', l: '地图环境音量', t: 'range', min: 0, max: 1, step: 0.01 },
       { k: 'volUi', l: '界面与提示音量', t: 'range', min: 0, max: 1, step: 0.01 },
       { k: 'tinnitusOff', l: '关闭闪光弹高频耳鸣声', t: 'bool', d: '听觉保护：被闪光弹致盲时屏蔽 3700Hz 尖锐耳鸣，保留低沉闷响' },
+      { k: 'v8Heartbeat', l: '低血量心跳音效 (V8)', t: 'select', o: [['normal', '标准'], ['soft', '柔和（不掩盖脚步与拆弹）'], ['off', '关闭']] },
+      { k: 'v8LowStimAudio', l: '低刺激受击/掠耳音效 (V8)', t: 'bool', d: '柔和化破甲、近距掠耳音与心跳冲击，降低听觉疲劳' },
+      { k: 'v8Dogtags', l: '动态击杀铭牌与成就 (V8)', t: 'bool', d: '单次击杀弹出 1 张金属铭牌，最多同屏 5 张，回放期间自动隐藏' },
+      { k: 'v8TopbarGear', l: '顶栏队友装备徽章 (V8)', t: 'bool', d: '仅向存活队友展示关键装备简标，绝不泄露敌方或观战额外情报' },
+      { k: 'v8ReducedMotion', l: '减少界面动态效果 (V8)', t: 'bool', d: '简化铭牌、受击弧与提示动画（自动兼容系统偏好）' },
       { k: 'darkFlash', l: '暗色防刺眼闪光弹', t: 'bool', d: '视觉无障碍：将纯白致盲屏替换为柔和深炭灰遮罩，护眼且同等遮挡' },
       { k: 'colorblind', l: '色弱友好配色方案', t: 'select', o: [['default', '默认战术配色'], ['protanopia', '红色弱适配（蓝 / 亮黄）'], ['deuteranopia', '绿色弱适配（青蓝 / 琥珀）'], ['tritanopia', '蓝黄色弱适配（青 / 品红）']] },
       { k: 'hudScale', l: 'HUD 界面缩放', t: 'range', min: 0.75, max: 1.35, step: 0.05 },
