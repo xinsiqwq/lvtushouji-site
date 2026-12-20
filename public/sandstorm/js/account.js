@@ -125,6 +125,18 @@ const SandstormAccount = {
   isItemUnlocked(type, rawId) {
     const id = typeof rawId === 'string' ? rawId.trim().toLowerCase() : '';
     if (!id) return false;
+    const rawType = typeof type === 'string' ? type.trim().toLowerCase() : '';
+    if (
+      (rawType === 'dogtag' || rawType === 'dogtagstyle' || rawType === 'dogtag_style' || rawType === 'music' || rawType === 'mvpmusickit' || rawType === 'mvp_music' || rawType === 'mvp_music_kit' || rawType === 'mvp') &&
+      typeof window !== 'undefined' &&
+      window.AchievementsV9 &&
+      typeof window.AchievementsV9.isCosmeticUnlocked === 'function'
+    ) {
+      return window.AchievementsV9.isCosmeticUnlocked(rawType, id, {
+        isAdmin: this.isAdmin(),
+        profile: this.profile,
+      });
+    }
     const normKind = type === 'skins' || type === 'skin'
       ? 'skin'
       : (type === 'charms' || type === 'charm')
@@ -307,6 +319,9 @@ const SandstormAccount = {
 
   recordGuestDelta(matchDelta) {
     if (this.isAuthenticated() || !matchDelta) return;
+    if (typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats()) {
+      return;
+    }
     try {
       const cur = this.getGuestDelta() || {
         matches: 0,
@@ -502,6 +517,23 @@ const SandstormAccount = {
       this.writeCareerCache(profile.careerTotal, userId);
     }
     if (
+      typeof window !== 'undefined' &&
+      window.AchievementsV9 &&
+      typeof window.AchievementsV9.mergeCloudState === 'function' &&
+      profile.settings &&
+      typeof profile.settings === 'object'
+    ) {
+      const cloudAch = profile.settings.achievementsV9 || {
+        dogtagStyle: profile.settings.dogtagStyle,
+        mvpMusicKit: profile.settings.mvpMusicKit,
+        mvpMusicMute: profile.settings.mvpMusicMute,
+      };
+      window.AchievementsV9.mergeCloudState(cloudAch, {
+        ownerUserId: userId || '',
+        preferCloudCosmetics: applySettings !== false,
+      });
+    }
+    if (
       applySettings !== false &&
       typeof Settings !== 'undefined' &&
       typeof Settings.applyCloud === 'function'
@@ -553,6 +585,9 @@ const SandstormAccount = {
       if (wasAuth || meta.ownerUserId || (cachedCareer && cachedCareer._ownerUserId)) {
         try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
         this.setSyncMeta({ ownerUserId: '', legacyMigrated: true });
+        if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.resetForLogout === 'function') {
+          window.AchievementsV9.resetForLogout();
+        }
       }
       this.user = null;
       this.profile = null;
@@ -620,10 +655,19 @@ const SandstormAccount = {
         const guestDelta = this.getGuestDelta();
         const legacyCareer = !meta.legacyMigrated ? this.readCareerCache() : null;
         const rawDelta = guestDelta || (legacyCareer && !legacyCareer._ownerUserId ? legacyCareer : null);
-        const settingsData = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+        const settingsData = typeof Settings !== 'undefined' && Settings.data ? Object.assign({}, Settings.data) : {};
         const rangeBest = settingsData && settingsData.rangeBest ? settingsData.rangeBest : undefined;
+        let achExport = null;
+        if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.exportSyncState === 'function') {
+          achExport = window.AchievementsV9.exportSyncState();
+          settingsData.achievementsV9 = achExport;
+          settingsData.dogtagStyle = achExport.dogtagStyle;
+          settingsData.mvpMusicKit = achExport.mvpMusicKit;
+          settingsData.mvpMusicMute = achExport.mvpMusicMute;
+        }
 
         const payload = { settings: settingsData };
+        if (achExport) payload.achievementsV9 = achExport;
         if (rangeBest) payload.rangeBest = rangeBest;
         if (settingsData && settingsData.unlockedItems) payload.unlockedItems = settingsData.unlockedItems;
         if (settingsData && settingsData.parkourBestMs > 0) payload.parkourBestMs = settingsData.parkourBestMs;
@@ -695,8 +739,17 @@ const SandstormAccount = {
     if (!this.isAuthenticated()) return null;
     try {
       const csrf = await this.ensureCsrfToken();
-      const settingsData = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const settingsData = typeof Settings !== 'undefined' && Settings.data ? Object.assign({}, Settings.data) : {};
+      let achExport = null;
+      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.exportSyncState === 'function') {
+        achExport = window.AchievementsV9.exportSyncState();
+        settingsData.achievementsV9 = achExport;
+        settingsData.dogtagStyle = achExport.dogtagStyle;
+        settingsData.mvpMusicKit = achExport.mvpMusicKit;
+        settingsData.mvpMusicMute = achExport.mvpMusicMute;
+      }
       const payload = { settings: settingsData };
+      if (achExport) payload.achievementsV9 = achExport;
       if (settingsData.rangeBest) payload.rangeBest = settingsData.rangeBest;
       if (settingsData.unlockedItems) payload.unlockedItems = settingsData.unlockedItems;
       if (settingsData.parkourBestMs > 0) payload.parkourBestMs = settingsData.parkourBestMs;

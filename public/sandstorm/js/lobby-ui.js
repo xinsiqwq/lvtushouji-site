@@ -355,10 +355,41 @@ const LobbyUI = (() => {
     const isParkour = O.mode === 'parkour';
     const isWingman = O.mode === 'wingman';
     const isZombie = O.mode === 'zombie';
+    const isRetake = O.mode === 'retake';
     if ($('optDiffRow')) $('optDiffRow').classList.toggle('hidden', isRange || isParkour);
     if ($('optSizeRow')) $('optSizeRow').classList.toggle('hidden', isRange || isParkour || isWingman);
     if ($('optTeamRow')) $('optTeamRow').classList.toggle('hidden', isParkour || isZombie);
     if ($('optMutRow')) $('optMutRow').classList.toggle('hidden', isRange || isParkour);
+    // T01 回防训练编辑器入口条（选中残局回防模式时显示）
+    let rtRow = $('optRetakeEditorRow');
+    const mutRowRef = $('optMutRow');
+    if (!rtRow && mutRowRef && mutRowRef.parentNode) {
+      rtRow = document.createElement('div');
+      rtRow.id = 'optRetakeEditorRow';
+      rtRow.className = 'v8-same-loadout-row retake-ed-row';
+      rtRow.innerHTML =
+        `<span class="rte-row-lbl" id="optRetakeSummary">回防训练编辑器 (T01)：可自定义 A/B 点、1v2/1v3、剩余时间、拆弹器与复现种子</span>` +
+        `<button type="button" class="mini primary" id="btnDeployRetakeEditor">打开回防编辑器</button>`;
+      mutRowRef.parentNode.insertBefore(rtRow, mutRowRef.nextSibling);
+      const btn = $('btnDeployRetakeEditor');
+      if (btn) {
+        btn.addEventListener('click', () => {
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          if (typeof Engine !== 'undefined' && typeof Engine.openRetakeEditor === 'function') {
+            Engine.openRetakeEditor();
+          }
+        });
+      }
+    }
+    if (rtRow) {
+      rtRow.classList.toggle('hidden', !isRetake);
+      const sumEl = $('optRetakeSummary');
+      if (sumEl && typeof RetakeEditor !== 'undefined' && RetakeEditor.getConfig) {
+        const rc = RetakeEditor.getConfig();
+        const activeTag = (RetakeEditor.isActive && RetakeEditor.isActive()) ? '已启用' : '未启用';
+        sumEl.textContent = `回防训练 (T01 · ${activeTag})：${rc.site || 'A'}点 · ${rc.playerSide || 'CT'} ${rc.scenario || '1v2'} · ${rc.timeLeftSec || 28}s · 种子 #${rc.seed || 202601}`;
+      }
+    }
     ensureDeploySameLoadoutRow();
     const slRow = $('optSameLoadoutRow');
     const slChk = $('optSameLoadoutChk');
@@ -765,6 +796,95 @@ const LobbyUI = (() => {
         `</div>`;
     }).join('');
 
+    // R05 持久军牌与 V9 特殊成就收藏（区分「单局五杀 (5K)」与「全员灭队 (敌方全歼)」，游客与登录均可查看）
+    const v9Col = (typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.getCareerCollection === 'function')
+      ? AchievementsV9.getCareerCollection()
+      : null;
+    const v9Catalog = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.CATALOG)
+      ? (Array.isArray(AchievementsV9.CATALOG) ? AchievementsV9.CATALOG : Object.values(AchievementsV9.CATALOG))
+      : [
+          { id: 'one_vs_three', name: '一夫当关', desc: '1v3 及以上残局获胜' },
+          { id: 'clutch_win', name: '绝境翻盘', desc: '作为最后生还者赢下回合' },
+          { id: 'deadeye_triple', name: '弹无虚发', desc: '单回合三杀且满足命中门槛' },
+          { id: 'lightning_first_blood', name: '闪电突袭', desc: '开局限时内拿下首杀' },
+          { id: 'afterlife_util', name: '同归于尽', desc: '阵亡后以投掷物完成击杀' },
+          { id: 'art_of_death', name: '死亡艺术', desc: '单局达成三次爆头击杀' },
+          { id: 'last_bullet', name: '最后一发', desc: '弹匣最后一发子弹完成击杀' },
+          { id: 'clutch_defuse', name: '极限拆除', desc: '引爆前不足 1 秒完成拆弹' },
+          { id: 'pentakill_5k', name: '单局五杀 (5K)', desc: '单回合内个人击杀 5 名敌方目标' },
+          { id: 'team_wipe', name: '全员灭队 (敌方全歼)', desc: '单回合内独力全歼敌方全部存活成员' },
+        ];
+    const achMap = {};
+    if (v9Col && Array.isArray(v9Col.achievements)) {
+      for (const rec of v9Col.achievements) {
+        if (rec && rec.id) achMap[rec.id] = rec;
+      }
+    } else if (v9Col && v9Col.achievements && typeof v9Col.achievements === 'object') {
+      Object.assign(achMap, v9Col.achievements);
+    }
+    const countsMap = (v9Col && v9Col.counts && typeof v9Col.counts === 'object') ? v9Col.counts : {};
+    let v9UnlockedCount = 0;
+    const v9AchHtml = v9Catalog.map((a) => {
+      const rec = achMap[a.id] || null;
+      const cnt = Number((rec && rec.count) != null ? rec.count : (countsMap[a.id] || 0));
+      const unlocked = !!(rec ? (rec.unlocked || cnt > 0) : cnt > 0);
+      if (unlocked) v9UnlockedCount++;
+      const statusTxt = unlocked ? `已解锁 ×${Math.max(1, cnt)}` : '未解锁';
+      return `<div class="v9-ach-tile${unlocked ? ' earned' : ''}" title="${esc(a.desc || '')}">` +
+        `<div class="v9-ach-top"><strong>${esc(a.name || a.id)}</strong><span class="v9-ach-cnt">${esc(statusTxt)}</span></div>` +
+        `<div class="v9-ach-desc">${esc(a.desc || '')}</div>` +
+        `</div>`;
+    }).join('');
+
+    // C04 军牌样式选择器
+    const dtStyles = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.DOGTAG_STYLES)
+      ? (Array.isArray(AchievementsV9.DOGTAG_STYLES) ? AchievementsV9.DOGTAG_STYLES : Object.values(AchievementsV9.DOGTAG_STYLES))
+      : [
+          { id: 'tactical_steel', name: '战术精钢', desc: '默认拉丝军牌外观', accent: '#94a3b8' },
+          { id: 'obsidian_gold', name: '黑曜鎏金', desc: '暗金边框与浮雕铭文', accent: '#f59e0b' },
+          { id: 'crimson_carbon', name: '绯红碳纤', desc: '碳纤维纹路与赤红高光', accent: '#ef4444' },
+          { id: 'arctic_titanium', name: '极地钛银', desc: '冷冽冰蓝与钛合金光泽', accent: '#38bdf8' },
+          { id: 'neon_pulse', name: '霓虹脉冲', desc: '赛博紫青渐变流光', accent: '#a855f7' },
+        ];
+    const eqDtStyle = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.getEquippedDogtagStyle)
+      ? AchievementsV9.getEquippedDogtagStyle()
+      : ((Settings.data && Settings.data.dogtagStyle) || 'tactical_steel');
+    const dtStylesHtml = dtStyles.map((st) => {
+      const on = eqDtStyle === st.id;
+      const unlocked = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.isCosmeticUnlocked)
+        ? AchievementsV9.isCosmeticUnlocked('dogtag', st.id)
+        : true;
+      return `<button type="button" class="c04-pill${on ? ' on' : ''}${unlocked ? '' : ' locked'}" data-equip-dt="${esc(st.id)}" style="--c04-acc:${esc(st.accent || '#f59e0b')}" ${unlocked ? '' : 'disabled'} title="${esc(st.desc || '')}">` +
+        `<b>${esc(st.name || st.id)}</b><span>${on ? '已装备' : (unlocked ? '点击装备' : '未解锁')}</span>` +
+        `</button>`;
+    }).join('');
+
+    // C04 原创 MVP 音乐盒选择器 + 试听 + 个人静音开关
+    const mvpKits = (typeof Sound !== 'undefined' && Array.isArray(Sound.MVP_MUSIC_KITS))
+      ? Sound.MVP_MUSIC_KITS
+      : ((typeof AchievementsV9 !== 'undefined' && AchievementsV9.MVP_MUSIC_KITS)
+        ? (Array.isArray(AchievementsV9.MVP_MUSIC_KITS) ? AchievementsV9.MVP_MUSIC_KITS : Object.values(AchievementsV9.MVP_MUSIC_KITS))
+        : []);
+    const eqKit = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.getEquippedMvpMusicKit)
+      ? AchievementsV9.getEquippedMvpMusicKit()
+      : ((Settings.data && Settings.data.mvpMusicKit) || 'default_sandstorm');
+    const mvpMuted = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.isMvpMusicMuted)
+      ? AchievementsV9.isMvpMusicMuted()
+      : !!(Settings.data && Settings.data.mvpMusicMute);
+    const kitsHtml = mvpKits.map((k) => {
+      const on = eqKit === k.id;
+      const unlocked = (typeof AchievementsV9 !== 'undefined' && AchievementsV9.isCosmeticUnlocked)
+        ? AchievementsV9.isCosmeticUnlocked('music', k.id)
+        : true;
+      const canPreview = k.id !== 'silent_kit';
+      return `<div class="c04-kit-row${on ? ' on' : ''}${unlocked ? '' : ' locked'}" style="--c04-acc:${esc(k.accent || '#f59e0b')}">` +
+        `<div class="c04-kit-info"><strong>${esc(k.name || k.id)}</strong><span>${esc(k.desc || '')}</span></div>` +
+        `<div class="c04-kit-acts">` +
+        (canPreview ? `<button type="button" class="mini" data-preview-kit="${esc(k.id)}">试听</button>` : '') +
+        `<button type="button" class="mini${on ? ' primary' : ''}" data-equip-kit="${esc(k.id)}" ${unlocked ? '' : 'disabled'}>${on ? '已装备' : (unlocked ? '装备' : '未解锁')}</button>` +
+        `</div></div>`;
+    }).join('');
+
     // Leaderboard rows
     let lbRowsHtml = '';
     if (hallLoading && !hallEntries.length) {
@@ -833,6 +953,10 @@ const LobbyUI = (() => {
       `</div></div>${parkourTrackPills}<div class="lb-table">${lbRowsHtml}</div></section>` +
       `</div>` +
       `<section class="hall-card hall-medals"><div class="hc-head"><h3>战术荣誉勋章墙</h3><span>已点亮 ${earnedSet.size} / ${MEDALS_16.length}</span></div><div class="medal-grid">${medalsHtml}</div></section>` +
+      `<section class="hall-card hall-v9-ach"><div class="hc-head"><h3>生涯军牌与特殊成就收藏 (R05)</h3><span>${isAuth ? '云端同步' : '游客本地持久'} · 已解锁 ${v9UnlockedCount} / ${v9Catalog.length}</span></div><div class="v9-ach-grid">${v9AchHtml}</div></section>` +
+      `<section class="hall-card hall-c04"><div class="hc-head"><h3>军牌样式与 MVP 音乐盒 (C04)</h3><label class="lbchk" for="chkHallMvpMute"><input type="checkbox" id="chkHallMvpMute" ${mvpMuted ? 'checked' : ''}><span>屏蔽 MVP 音乐</span></label></div>` +
+      `<div class="c04-sec-lbl">军牌样式收藏</div><div class="c04-dt-grid">${dtStylesHtml}</div>` +
+      `<div class="c04-sec-lbl">原创程序化 MVP 音乐盒（100% WebAudio 合成）<button type="button" class="mini" data-stop-kit="1" style="margin-left:8px">停止试听</button></div><div class="c04-kit-list">${kitsHtml}</div></section>` +
       `<section class="hall-card hall-history"><div class="hc-head"><h3>近期战报复盘</h3></div><div class="hist-list">${histHtml}</div></section>`;
   }
 
@@ -1245,7 +1369,60 @@ const LobbyUI = (() => {
     // Tab 5: Hall of Fame events
     const hallBody = $('tabHallBody');
     if (hallBody) {
+      hallBody.addEventListener('change', (e) => {
+        if (e.target && e.target.id === 'chkHallMvpMute') {
+          const muted = !!e.target.checked;
+          if (typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.setMvpMusicMuted === 'function') {
+            AchievementsV9.setMvpMusicMuted(muted);
+          } else if (typeof Settings !== 'undefined' && Settings.data) {
+            Settings.data.mvpMusicMute = muted;
+            Settings.save();
+          }
+          if (muted && typeof Sound !== 'undefined' && typeof Sound.skipMvpMusic === 'function') Sound.skipMvpMusic();
+        }
+      });
       hallBody.addEventListener('click', (e) => {
+        const dtBtn = e.target && e.target.closest && e.target.closest('[data-equip-dt]');
+        if (dtBtn) {
+          const sid = dtBtn.dataset.equipDt;
+          if (typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.setEquippedDogtagStyle === 'function') {
+            AchievementsV9.setEquippedDogtagStyle(sid);
+          } else if (typeof Settings !== 'undefined' && Settings.data) {
+            Settings.data.dogtagStyle = sid;
+            Settings.save();
+          }
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          renderHallTab();
+          return;
+        }
+        const pvKit = e.target && e.target.closest && e.target.closest('[data-preview-kit]');
+        if (pvKit) {
+          const kid = pvKit.dataset.previewKit;
+          if (typeof Sound !== 'undefined' && typeof Sound.playMvpMusic === 'function') {
+            Sound.init();
+            Sound.resume();
+            Sound.playMvpMusic(kid, { preview: true });
+          }
+          return;
+        }
+        const stopKit = e.target && e.target.closest && e.target.closest('[data-stop-kit]');
+        if (stopKit) {
+          if (typeof Sound !== 'undefined' && typeof Sound.skipMvpMusic === 'function') Sound.skipMvpMusic();
+          return;
+        }
+        const eqKitBtn = e.target && e.target.closest && e.target.closest('[data-equip-kit]');
+        if (eqKitBtn) {
+          const kid = eqKitBtn.dataset.equipKit;
+          if (typeof AchievementsV9 !== 'undefined' && typeof AchievementsV9.setEquippedMvpMusicKit === 'function') {
+            AchievementsV9.setEquippedMvpMusicKit(kid);
+          } else if (typeof Settings !== 'undefined' && Settings.data) {
+            Settings.data.mvpMusicKit = kid;
+            Settings.save();
+          }
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          renderHallTab();
+          return;
+        }
         const hb = e.target && e.target.closest && e.target.closest('[data-hboard]');
         if (hb) {
           hallBoard = hb.dataset.hboard;

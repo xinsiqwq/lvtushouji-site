@@ -764,9 +764,9 @@ describe('Multiplayer V7 Upgrades — Backend Governance, Binary 0x03, VRTC, Dis
     expect(publicHeadersRaw).not.toContain('microphone=()');
     expect(arenaPageRaw).toContain('microphone');
 
-    // 2. index.html preserves exact 33 js scripts (including E07 js/feedback.js, Q01-Q05 js/qol-tactics.js, T02 js/training-counterstrafe.js) and has zero duplicate IDs
+    // 2. index.html preserves exact 37 js scripts (including Batch 3 replay-timeline.js, achievements-v9.js, training-retake.js, training-nades.js) and has zero duplicate IDs
     const scriptMatches = [...sandstormHtmlRaw.matchAll(/<script\s+src="js\/[^"]+"/g)];
-    expect(scriptMatches).toHaveLength(33);
+    expect(scriptMatches).toHaveLength(37);
     const idMatches = [...sandstormHtmlRaw.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!);
     expect(new Set(idMatches).size).toBe(idMatches.length);
 

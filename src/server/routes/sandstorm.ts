@@ -289,9 +289,246 @@ function computeDeltaXp(delta: SandstormCareerStats): number {
   return xp;
 }
 
+const VALID_V9_ACHIEVEMENTS = new Set([
+  'one_vs_three',
+  'clutch_win',
+  'deadeye_triple',
+  'lightning_first_blood',
+  'afterlife_util',
+  'art_of_death',
+  'last_bullet',
+  'clutch_defuse',
+  'pentakill_5k',
+  'team_wipe',
+]);
+
+const VALID_V9_DOGTAGS = new Set([
+  'headshot',
+  'noscope',
+  'wallbang',
+  'jumpShot',
+  'throughSmoke',
+  'flashedKill',
+  'knifeKill',
+  'grenadeKill',
+  'last_bullet',
+]);
+
+const VALID_V9_DOGTAG_STYLES = new Set([
+  'tactical_steel',
+  'obsidian_gold',
+  'crimson_carbon',
+  'arctic_titanium',
+  'neon_pulse',
+]);
+
+const VALID_V9_MVP_KITS = new Set([
+  'default_sandstorm',
+  'synth_overdrive',
+  'desert_brass',
+  'cyber_pulse',
+  'orchestral_valor',
+  'silent_kit',
+]);
+
+type SandstormV9CareerExt = {
+  v: 1;
+  counts: Record<string, number>;
+  unlockedAt: Record<string, string>;
+  dogtagCounts: Record<string, number>;
+  dogtagStyle: string;
+  mvpMusicKit: string;
+  mvpMusicMute: boolean;
+  updatedAt?: string;
+};
+
+function sanitizeV9CareerObject(raw: unknown): SandstormV9CareerExt | null {
+  if (!isPlainObject(raw)) return null;
+  const counts: Record<string, number> = {};
+  if (isPlainObject(raw.counts)) {
+    for (const [k, v] of Object.entries(raw.counts)) {
+      if (!VALID_V9_ACHIEVEMENTS.has(k)) continue;
+      const n = Math.floor(Number(v) || 0);
+      if (n > 0) counts[k] = Math.min(999_999, n);
+    }
+  }
+  const unlockedAt: Record<string, string> = {};
+  if (isPlainObject(raw.unlockedAt)) {
+    for (const [k, v] of Object.entries(raw.unlockedAt)) {
+      if (!VALID_V9_ACHIEVEMENTS.has(k) || typeof v !== 'string') continue;
+      const trimmed = v.trim();
+      if (trimmed.length >= 8 && trimmed.length <= 40 && Number.isFinite(Date.parse(trimmed))) {
+        unlockedAt[k] = trimmed;
+      }
+    }
+  }
+  const dogtagCounts: Record<string, number> = {};
+  if (isPlainObject(raw.dogtagCounts)) {
+    for (const [k, v] of Object.entries(raw.dogtagCounts)) {
+      if (!VALID_V9_DOGTAGS.has(k)) continue;
+      const n = Math.floor(Number(v) || 0);
+      if (n > 0) dogtagCounts[k] = Math.min(999_999, n);
+    }
+  }
+  const dogtagStyle =
+    typeof raw.dogtagStyle === 'string' && VALID_V9_DOGTAG_STYLES.has(raw.dogtagStyle)
+      ? raw.dogtagStyle
+      : 'tactical_steel';
+  const mvpMusicKit =
+    typeof raw.mvpMusicKit === 'string' && VALID_V9_MVP_KITS.has(raw.mvpMusicKit)
+      ? raw.mvpMusicKit
+      : 'default_sandstorm';
+  const mvpMusicMute = Boolean(raw.mvpMusicMute);
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && Number.isFinite(Date.parse(raw.updatedAt))
+      ? raw.updatedAt.slice(0, 40)
+      : undefined;
+
+  return {
+    v: 1,
+    counts,
+    unlockedAt,
+    dogtagCounts,
+    dogtagStyle,
+    mvpMusicKit,
+    mvpMusicMute,
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function extractV9CareerFields(
+  rawSettings: Record<string, unknown>,
+  topLevelAchievements?: unknown,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const srcAch = isPlainObject(topLevelAchievements)
+    ? topLevelAchievements
+    : isPlainObject(rawSettings.achievementsV9)
+      ? rawSettings.achievementsV9
+      : null;
+  const cleanAch = srcAch ? sanitizeV9CareerObject(srcAch) : null;
+  if (cleanAch) {
+    out.achievementsV9 = cleanAch;
+  }
+
+  const rawStyle =
+    typeof rawSettings.dogtagStyle === 'string'
+      ? rawSettings.dogtagStyle
+      : cleanAch?.dogtagStyle;
+  if (typeof rawStyle === 'string' && VALID_V9_DOGTAG_STYLES.has(rawStyle)) {
+    out.dogtagStyle = rawStyle;
+  }
+
+  const rawKit =
+    typeof rawSettings.mvpMusicKit === 'string'
+      ? rawSettings.mvpMusicKit
+      : cleanAch?.mvpMusicKit;
+  if (typeof rawKit === 'string' && VALID_V9_MVP_KITS.has(rawKit)) {
+    out.mvpMusicKit = rawKit;
+  }
+
+  if (typeof rawSettings.mvpMusicMute === 'boolean') {
+    out.mvpMusicMute = rawSettings.mvpMusicMute;
+  } else if (cleanAch && rawSettings.achievementsV9) {
+    out.mvpMusicMute = cleanAch.mvpMusicMute;
+  }
+
+  return out;
+}
+
+function mergeV9CareerFields(
+  existingSettings: Record<string, unknown>,
+  incomingSettings: Record<string, unknown>,
+  incomingTopLevelAch: unknown,
+  preferIncomingCosmetics: boolean,
+): Record<string, unknown> {
+  const ex = extractV9CareerFields(existingSettings);
+  const inc = extractV9CareerFields(incomingSettings, incomingTopLevelAch);
+  const exAch = isPlainObject(ex.achievementsV9) ? sanitizeV9CareerObject(ex.achievementsV9) : null;
+  const incAch = isPlainObject(inc.achievementsV9) ? sanitizeV9CareerObject(inc.achievementsV9) : null;
+
+  const out: Record<string, unknown> = {};
+
+  const pickStyle = preferIncomingCosmetics
+    ? (inc.dogtagStyle ?? ex.dogtagStyle)
+    : (ex.dogtagStyle ?? inc.dogtagStyle);
+  if (typeof pickStyle === 'string' && VALID_V9_DOGTAG_STYLES.has(pickStyle)) {
+    out.dogtagStyle = pickStyle;
+  }
+
+  const pickKit = preferIncomingCosmetics
+    ? (inc.mvpMusicKit ?? ex.mvpMusicKit)
+    : (ex.mvpMusicKit ?? inc.mvpMusicKit);
+  if (typeof pickKit === 'string' && VALID_V9_MVP_KITS.has(pickKit)) {
+    out.mvpMusicKit = pickKit;
+  }
+
+  const pickMute = preferIncomingCosmetics
+    ? (inc.mvpMusicMute !== undefined ? inc.mvpMusicMute : ex.mvpMusicMute)
+    : (ex.mvpMusicMute !== undefined ? ex.mvpMusicMute : inc.mvpMusicMute);
+  if (typeof pickMute === 'boolean') {
+    out.mvpMusicMute = pickMute;
+  }
+
+  if (exAch || incAch) {
+    const counts: Record<string, number> = { ...(exAch?.counts ?? {}) };
+    for (const [k, v] of Object.entries(incAch?.counts ?? {})) {
+      counts[k] = Math.max(counts[k] ?? 0, v);
+    }
+    const unlockedAt: Record<string, string> = { ...(exAch?.unlockedAt ?? {}) };
+    for (const [k, ts] of Object.entries(incAch?.unlockedAt ?? {})) {
+      if (!unlockedAt[k] || ts < unlockedAt[k]) unlockedAt[k] = ts;
+    }
+    const dogtagCounts: Record<string, number> = { ...(exAch?.dogtagCounts ?? {}) };
+    for (const [k, v] of Object.entries(incAch?.dogtagCounts ?? {})) {
+      dogtagCounts[k] = Math.max(dogtagCounts[k] ?? 0, v);
+    }
+    out.achievementsV9 = {
+      v: 1,
+      counts,
+      unlockedAt,
+      dogtagCounts,
+      dogtagStyle: typeof out.dogtagStyle === 'string' ? out.dogtagStyle : 'tactical_steel',
+      mvpMusicKit: typeof out.mvpMusicKit === 'string' ? out.mvpMusicKit : 'default_sandstorm',
+      mvpMusicMute: Boolean(out.mvpMusicMute),
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  return out;
+}
+
+function isV9CosmeticEntitled(
+  kind: 'dogtag' | 'music',
+  id: string,
+  ctx: {
+    isAdmin: boolean;
+    totalKills: number;
+    totalMvps: number;
+    counts: Record<string, number>;
+  },
+): boolean {
+  if (ctx.isAdmin) return true;
+  const unlockedCount = Object.values(ctx.counts).filter((n) => n > 0).length;
+  if (kind === 'dogtag') {
+    if (id === 'tactical_steel') return true;
+    if (id === 'obsidian_gold') return unlockedCount >= 3 || ctx.totalKills >= 100;
+    if (id === 'crimson_carbon') return (ctx.counts.art_of_death ?? 0) > 0 || unlockedCount >= 5;
+    if (id === 'arctic_titanium') return (ctx.counts.clutch_win ?? 0) > 0 || (ctx.counts.clutch_defuse ?? 0) > 0;
+    if (id === 'neon_pulse') return (ctx.counts.pentakill_5k ?? 0) > 0 || (ctx.counts.team_wipe ?? 0) > 0 || unlockedCount >= 7;
+    return false;
+  }
+  if (id === 'default_sandstorm' || id === 'synth_overdrive' || id === 'silent_kit') return true;
+  if (id === 'desert_brass') return ctx.totalMvps >= 1 || unlockedCount >= 2;
+  if (id === 'cyber_pulse') return unlockedCount >= 3 || ctx.totalKills >= 100;
+  if (id === 'orchestral_valor') return ctx.totalMvps >= 5 || unlockedCount >= 5;
+  return false;
+}
+
 function enforceCosmeticEntitlements(
   settings: Record<string, unknown>,
   effectiveUnlocked: { skins: readonly string[]; charms: readonly string[] },
+  v9Ctx?: { isAdmin: boolean; totalKills: number; totalMvps: number },
 ): Record<string, unknown> {
   const allowedSkins = new Set(effectiveUnlocked.skins);
   const allowedCharms = new Set(effectiveUnlocked.charms);
@@ -329,6 +566,37 @@ function enforceCosmeticEntitlements(
     }
   }
 
+  if (v9Ctx) {
+    const cleanAch = isPlainObject(out.achievementsV9) ? sanitizeV9CareerObject(out.achievementsV9) : null;
+    const counts = cleanAch?.counts ?? {};
+    const entCtx = {
+      isAdmin: v9Ctx.isAdmin,
+      totalKills: v9Ctx.totalKills,
+      totalMvps: v9Ctx.totalMvps,
+      counts,
+    };
+    if (
+      typeof out.dogtagStyle === 'string' &&
+      (!VALID_V9_DOGTAG_STYLES.has(out.dogtagStyle) || !isV9CosmeticEntitled('dogtag', out.dogtagStyle, entCtx))
+    ) {
+      out.dogtagStyle = 'tactical_steel';
+    }
+    if (
+      typeof out.mvpMusicKit === 'string' &&
+      (!VALID_V9_MVP_KITS.has(out.mvpMusicKit) || !isV9CosmeticEntitled('music', out.mvpMusicKit, entCtx))
+    ) {
+      out.mvpMusicKit = 'default_sandstorm';
+    }
+    if (cleanAch) {
+      out.achievementsV9 = {
+        ...cleanAch,
+        dogtagStyle: typeof out.dogtagStyle === 'string' ? out.dogtagStyle : 'tactical_steel',
+        mvpMusicKit: typeof out.mvpMusicKit === 'string' ? out.mvpMusicKit : 'default_sandstorm',
+        mvpMusicMute: typeof out.mvpMusicMute === 'boolean' ? out.mvpMusicMute : cleanAch.mvpMusicMute,
+      };
+    }
+  }
+
   return out;
 }
 
@@ -342,7 +610,11 @@ export function mapSandstormProfileRow(
   row: SandstormProfileRow,
   opts?: { isAdmin?: boolean },
 ): SandstormProfile {
-  const settings = sanitizeSandstormSettings(parseJsonObject(row.settings_json));
+  const rawSettingsObj = parseJsonObject(row.settings_json);
+  const settings: Record<string, unknown> = {
+    ...sanitizeSandstormSettings(rawSettingsObj),
+    ...extractV9CareerFields(rawSettingsObj),
+  };
   let careerTotal: SandstormCareerStats = { ...EMPTY_CAREER, weapons: {}, maps: {} };
   try {
     careerTotal = normalizeCareerStats(JSON.parse(row.career_total_json));
@@ -390,7 +662,11 @@ export function mapSandstormProfileRow(
     parkourBestMs,
     weaponKills: authoritativeWeaponKillsForUnlock(careerTotal.weapons),
   });
-  const entitledSettings = enforceCosmeticEntitlements(settings, effectiveUnlocked);
+  const entitledSettings = enforceCosmeticEntitlements(settings, effectiveUnlocked, {
+    isAdmin,
+    totalKills: Number(row.total_kills),
+    totalMvps: Number(row.total_mvps),
+  });
 
   return {
     userId: row.user_id,
@@ -941,7 +1217,10 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
   if (body.rangeBest !== undefined && !isPlainObject(body.rangeBest)) {
     throw new CloudSecurityError('rangeBest 必须为对象', 400);
   }
-  if (body.settings === undefined && body.rangeBest === undefined) {
+  if (body.achievementsV9 !== undefined && !isPlainObject(body.achievementsV9)) {
+    throw new CloudSecurityError('achievementsV9 必须为对象', 400);
+  }
+  if (body.settings === undefined && body.rangeBest === undefined && body.achievementsV9 === undefined) {
     throw new CloudSecurityError('缺少要保存的配置数据', 400);
   }
 
@@ -954,11 +1233,15 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
     const prevSyncMeta = extractCareerSyncMeta(row.career_total_json);
     const current = mapSandstormProfileRow(row, { isAdmin });
     const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
-    const nextSettings = mergeSettingsForPut(
-      current.settings,
-      isPlainObject(body.settings) ? body.settings : {},
-      topRangeBest,
-    );
+    const incomingSettingsObj = isPlainObject(body.settings) ? body.settings : {};
+    const nextSettings: Record<string, unknown> = {
+      ...mergeSettingsForPut(
+        current.settings,
+        incomingSettingsObj,
+        topRangeBest,
+      ),
+      ...mergeV9CareerFields(current.settings, incomingSettingsObj, body.achievementsV9, true),
+    };
     if (JSON.stringify(nextSettings).length > 24_576) {
       throw new CloudSecurityError('配置数据过大', 413);
     }
@@ -979,7 +1262,11 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
       parkourBestMs: current.parkourBestMs ?? 0,
       weaponKills: authoritativeWeaponKillsForUnlock(current.careerTotal.weapons),
     });
-    const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked);
+    const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked, {
+      isAdmin,
+      totalKills: current.totalKills,
+      totalMvps: current.totalMvps,
+    });
 
     const updatedProfile: SandstormProfile = {
       ...current,
@@ -1050,11 +1337,15 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
     const todayUtc = nowIso.slice(0, 10);
 
     const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
-    const nextSettings = mergeSettingsForSync(
-      current.settings,
-      isPlainObject(body.settings) ? body.settings : {},
-      topRangeBest,
-    );
+    const incomingSettingsObj = isPlainObject(body.settings) ? body.settings : {};
+    const nextSettings: Record<string, unknown> = {
+      ...mergeSettingsForSync(
+        current.settings,
+        incomingSettingsObj,
+        topRangeBest,
+      ),
+      ...mergeV9CareerFields(current.settings, incomingSettingsObj, body.achievementsV9, false),
+    };
     if (JSON.stringify(nextSettings).length > 24_576) {
       throw new CloudSecurityError('配置数据过大', 413);
     }
@@ -1128,7 +1419,11 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
       parkourBestMs: current.parkourBestMs ?? 0,
       weaponKills: authoritativeWeaponKillsForUnlock(nextCareerTotal.weapons),
     });
-    const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked);
+    const entitledSettings = enforceCosmeticEntitlements(nextSettings, effectiveUnlocked, {
+      isAdmin,
+      totalKills: nextCareerTotal.kills,
+      totalMvps: nextCareerTotal.mvps,
+    });
 
     const updatedProfile: SandstormProfile = {
       userId: user.id,

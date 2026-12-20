@@ -16,6 +16,47 @@ const Sound = (() => {
   // G06 低血量心跳音频生命周期节点追踪与战斗上下文门控
   let heartSrc = null, heartGain = null;
   let combatCtx = { alive: true, defusing: false, killcam: false, matchEnded: false, paused: false };
+  // C04 原创程序化 MVP 音乐盒状态（去重/防重叠/支持跳过与静音）
+  let mvpMusicSrc = null, mvpMusicGain = null, mvpMusicKit = null, mvpMusicPreview = false;
+  const mvpPlayedMatchIds = new Set();
+  const MVP_MUSIC_KITS = Object.freeze([
+    Object.freeze({ id: 'default_sandstorm', name: '沙暴凯旋', en: 'Sandstorm Anthem', desc: '原创沙漠战术鼓点与胜利号角', accent: '#f59e0b' }),
+    Object.freeze({ id: 'synth_overdrive',   name: '霓虹超频', en: 'Synth Overdrive',  desc: '原创合成波脉冲与霓虹琶音',   accent: '#ec4899' }),
+    Object.freeze({ id: 'desert_brass',      name: '炽沙号角', en: 'Desert Brass',     desc: '原创荒漠铜管齐鸣与定音鼓',   accent: '#f97316' }),
+    Object.freeze({ id: 'cyber_pulse',       name: '量子脉冲', en: 'Cyber Pulse',      desc: '原创赛博电音节拍与晶铃旋律', accent: '#38bdf8' }),
+    Object.freeze({ id: 'orchestral_valor',  name: '荣耀战歌', en: 'Orchestral Valor', desc: '原创史诗管弦和弦与金钟终章', accent: '#a855f7' }),
+    Object.freeze({ id: 'silent_kit',        name: '静默无声', en: 'Silent Kit',       desc: '不播放 MVP 音乐（保持安静）', accent: '#64748b' }),
+  ]);
+  const MVP_MUSIC_KIT_MAP = Object.freeze(Object.fromEntries(MVP_MUSIC_KITS.map((k) => [k.id, k])));
+
+  function stopMvpMusicNow() {
+    const src = mvpMusicSrc, g = mvpMusicGain;
+    mvpMusicSrc = null; mvpMusicGain = null; mvpMusicKit = null; mvpMusicPreview = false;
+    if (!src && !g) return false;
+    try {
+      if (g && ctx && ctx.state === 'running') {
+        const t = ctx.currentTime;
+        const cur = clamp(g.gain.value || 0, 0, 2);
+        if (g.gain.cancelAndHoldAtTime) g.gain.cancelAndHoldAtTime(t);
+        else { g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(cur, t); }
+        g.gain.linearRampToValueAtTime(0.0001, t + 0.045);
+        if (src) {
+          src.onended = () => {
+            try { src.disconnect(); } catch (_) { /* noop */ }
+            try { g.disconnect(); } catch (_) { /* noop */ }
+          };
+          src.stop(t + 0.055);
+          return true;
+        }
+      } else if (src) {
+        src.onended = null;
+        src.stop();
+      }
+    } catch (_) { /* noop */ }
+    try { if (src) src.disconnect(); } catch (_) { /* noop */ }
+    try { if (g) g.disconnect(); } catch (_) { /* noop */ }
+    return true;
+  }
   function stopHeartbeatNow() {
     const hs = heartSrc, hg = heartGain;
     heartSrc = null; heartGain = null;
@@ -50,6 +91,7 @@ const Sound = (() => {
         stopHeartbeatNow();
         stopTinnitusNow();
         restoreAmbDuckNow();
+        stopMvpMusicNow();
       }
     });
   }
@@ -1088,6 +1130,161 @@ const Sound = (() => {
     return B[bk];
   }
 
+  // C04 原创程序化 MVP 音乐盒合成器（100% WebAudio 算法生成，零外部音频）
+  function synthWaveVoice(sec, freq, type, detune = 0.003) {
+    const n = len(sec);
+    const o = new Float32Array(n);
+    const f1 = freq * (1 - detune);
+    const f2 = freq * (1 + detune);
+    for (let i = 0; i < n; i++) {
+      const t = i / SR;
+      let s = 0;
+      if (type === 'saw') {
+        const p1 = (f1 * t) % 1;
+        const p2 = (f2 * t) % 1;
+        s = ((2 * p1 - 1) + (2 * p2 - 1)) * 0.5;
+      } else if (type === 'brass') {
+        const p = 2 * Math.PI * freq * t;
+        s = Math.sin(p) * 0.55 + Math.sin(p * 2) * 0.30 + Math.sin(p * 3) * 0.16 + Math.sin(p * 4) * 0.08 + Math.sin(p * 5) * 0.04;
+      } else if (type === 'bell') {
+        const p = 2 * Math.PI * freq * t;
+        const mod = Math.sin(p * 2.0) * 1.4 * Math.exp(-t / 0.25);
+        s = Math.sin(p + mod) * 0.75 + Math.sin(p * 3.0) * 0.18 * Math.exp(-t / 0.14);
+      } else {
+        const p1 = 2 * Math.PI * f1 * t;
+        const p2 = 2 * Math.PI * f2 * t;
+        s = (Math.sin(p1) + Math.sin(p2) + 0.35 * Math.sin(p1 * 2) + 0.15 * Math.sin(p2 * 3)) * 0.42;
+      }
+      o[i] = s;
+    }
+    return o;
+  }
+
+  const MVP_KIT_GEN = {
+    default_sandstorm() {
+      const dur = 3.9, o = new Float32Array(len(dur));
+      // 沙漠低鼓节奏
+      const kicks = [0, 0.32, 0.64, 0.96, 1.28, 1.60, 1.92, 2.24, 2.56];
+      for (const at of kicks) {
+        mix(o, tone(0.18, 118, 42, 0.045), at, 0.72, env(0.002, 0.095));
+      }
+      for (const at of [0.32, 0.96, 1.60, 2.24, 2.56]) {
+        mix(o, filt(white(len(0.12)), 'bp', 1800, 1.1), at, 0.45, env(0.001, 0.045));
+      }
+      // 英雄主旋律（D4 -> F4 -> A4 -> G4 -> A4 -> D5）
+      const melody = [
+        [0.00, 293.66, 0.30], [0.32, 349.23, 0.30], [0.64, 440.00, 0.46],
+        [1.12, 392.00, 0.22], [1.36, 440.00, 0.28], [1.68, 523.25, 0.34],
+        [2.04, 587.33, 1.35],
+      ];
+      for (const [at, f, d] of melody) {
+        mix(o, filt(synthWaveVoice(d, f, 'brass'), 'lp', 2800, 0.8), at, 0.52, env(0.014, d * 0.55));
+        mix(o, ring(d * 0.9, [[f * 2, 0.24, 0.18]]), at, 0.32, env(0.008, d * 0.5));
+      }
+      // 尾音大三和弦收束
+      for (const f of [146.83, 293.66, 369.99, 440.0, 587.33]) {
+        mix(o, filt(synthWaveVoice(1.5, f, 'pad'), 'lp', 2400, 0.7), 2.04, 0.28, env(0.04, 0.65));
+      }
+      return norm(o, 0.78);
+    },
+    synth_overdrive() {
+      const dur = 3.8, o = new Float32Array(len(dur));
+      // 合成波四拍强底鼓 + 门限军鼓
+      for (let k = 0; k < 10; k++) {
+        const at = k * 0.34;
+        mix(o, tone(0.16, 138, 38, 0.036), at, 0.78, env(0.001, 0.08));
+        if (k % 2 === 1) {
+          mix(o, filt(white(len(0.16)), 'hp', 1400), at, 0.52, env(0.001, 0.06));
+        }
+      }
+      // 16 分音符电音贝斯与霓虹琶音
+      const arp = [220, 261.63, 329.63, 440, 329.63, 261.63, 293.66, 349.23, 440, 523.25, 587.33, 659.25, 880, 659.25, 587.33, 880];
+      for (let i = 0; i < arp.length; i++) {
+        const at = i * 0.17;
+        const v = filt(synthWaveVoice(0.22, arp[i], 'saw', 0.005), 'lp', 3400, 1.1);
+        mix(o, v, at, 0.34, env(0.005, 0.11));
+        if (i % 2 === 0) {
+          const bass = filt(synthWaveVoice(0.24, arp[i] * 0.25, 'saw', 0.002), 'lp', 620, 0.9);
+          mix(o, bass, at, 0.44, env(0.004, 0.13));
+        }
+      }
+      for (const f of [220, 329.63, 440, 659.25, 880]) {
+        mix(o, filt(synthWaveVoice(1.2, f, 'saw', 0.006), 'lp', 2600, 0.8), 2.45, 0.24, env(0.03, 0.55));
+      }
+      return norm(o, 0.78);
+    },
+    desert_brass() {
+      const dur = 4.0, o = new Float32Array(len(dur));
+      // 荒漠号角（弗里吉亚调式：E -> F -> G# -> A -> B -> E5）
+      const notes = [
+        [0.00, 164.81, 0.45], [0.46, 174.61, 0.34], [0.82, 207.65, 0.44],
+        [1.28, 220.00, 0.34], [1.64, 246.94, 0.44], [2.10, 329.63, 1.55],
+      ];
+      for (const [at, f, d] of notes) {
+        mix(o, filt(synthWaveVoice(d, f, 'brass'), 'lp', 2200, 0.9), at, 0.58, env(0.025, d * 0.6));
+        mix(o, filt(synthWaveVoice(d, f * 2, 'brass'), 'lp', 3000, 0.8), at, 0.28, env(0.03, d * 0.55));
+      }
+      for (const at of [0.0, 0.82, 1.64, 2.10]) {
+        mix(o, tone(0.32, 92, 46, 0.09), at, 0.85, env(0.004, 0.18));
+      }
+      for (const f of [164.81, 246.94, 329.63, 415.30]) {
+        mix(o, filt(synthWaveVoice(1.6, f, 'brass'), 'lp', 2100, 0.7), 2.10, 0.26, env(0.05, 0.72));
+      }
+      return norm(o, 0.78);
+    },
+    cyber_pulse() {
+      const dur = 3.7, o = new Float32Array(len(dur));
+      // 子弹节拍 + FM 晶铃主音
+      for (let i = 0; i < 16; i++) {
+        const at = i * 0.18;
+        if (i % 4 === 0) mix(o, tone(0.16, 125, 36, 0.04), at, 0.82, env(0.001, 0.09));
+        if (i % 4 === 2) mix(o, click(3600, 2.2, 0.015, 0.06), at, 0.55);
+        mix(o, filt(white(len(0.03)), 'hp', 6200), at, i % 2 === 0 ? 0.22 : 0.14, env(0.0005, 0.012));
+      }
+      const bells = [
+        [0.00, 523.25], [0.18, 659.25], [0.36, 783.99], [0.72, 1046.5],
+        [1.08, 987.77], [1.26, 783.99], [1.44, 880.00], [1.80, 1046.5],
+        [2.16, 1318.5], [2.52, 1567.98],
+      ];
+      for (const [at, f] of bells) {
+        mix(o, synthWaveVoice(0.65, f, 'bell'), at, 0.42, env(0.003, 0.26));
+      }
+      for (const f of [130.81, 261.63, 392.0, 523.25]) {
+        mix(o, filt(synthWaveVoice(1.3, f, 'pad'), 'lp', 1800, 0.8), 2.16, 0.30, env(0.03, 0.58));
+      }
+      return norm(o, 0.78);
+    },
+    orchestral_valor() {
+      const dur = 4.2, o = new Float32Array(len(dur));
+      // 管弦进行：C大调史诗四和弦进行 -> 终章高音齐鸣
+      const chords = [
+        [0.00, 0.78, [130.81, 261.63, 329.63, 392.00]],
+        [0.78, 0.78, [196.00, 246.94, 293.66, 392.00]],
+        [1.56, 0.78, [174.61, 220.00, 261.63, 349.23]],
+        [2.34, 1.70, [130.81, 261.63, 329.63, 392.00, 523.25, 659.25]],
+      ];
+      for (const [at, d, freqs] of chords) {
+        mix(o, tone(0.28, 86, 44, 0.08), at, 0.72, env(0.006, 0.16));
+        for (const f of freqs) {
+          mix(o, filt(synthWaveVoice(d, f, 'pad', 0.004), 'lp', 2600, 0.7), at, 0.22, env(0.045, d * 0.62));
+          mix(o, filt(synthWaveVoice(d * 0.9, f * 2, 'brass'), 'lp', 3100, 0.8), at + 0.02, 0.10, env(0.05, d * 0.45));
+        }
+      }
+      // 终章金钟点睛
+      mix(o, ring(1.3, [[1046.5, 0.8, 0.42], [1567.98, 0.45, 0.32], [2093.0, 0.3, 0.24]]), 2.36, 0.44, env(0.004, 0.65));
+      return norm(o, 0.78);
+    },
+  };
+
+  function ensureMvpKitBuffer(kitId) {
+    const id = MVP_KIT_GEN[kitId] ? kitId : 'default_sandstorm';
+    const bk = 'mvp_kit_' + id;
+    if (!B[bk] && ctx) {
+      reg(bk, 1, MVP_KIT_GEN[id]);
+    }
+    return B[bk];
+  }
+
   function makeIR(sec, decay) {
     const n = len(sec); const ir = ctx.createBuffer(2, n, SR);
     for (let c = 0; c < 2; c++) {
@@ -1170,6 +1367,9 @@ const Sound = (() => {
       if (d && (d.tinnitusOff || d.tinnitus === false || d.muted)) {
         stopTinnitusNow();
         if (d.muted) restoreAmbDuckNow();
+      }
+      if (d && (d.muted || (d.mvpMusicMute && !mvpMusicPreview))) {
+        stopMvpMusicNow();
       }
     },
     has(name) {
@@ -1522,6 +1722,7 @@ const Sound = (() => {
     },
     stopAll() {
       stopHeartbeatNow();
+      stopMvpMusicNow();
       if (!ctx) return;
       const t = ctx.currentTime;
       muffleEndT = 0;
@@ -1533,6 +1734,94 @@ const Sound = (() => {
         else { muffle.frequency.cancelScheduledValues(t); muffle.frequency.setValueAtTime(curFreq, t); }
         muffle.frequency.linearRampToValueAtTime(20000, t + 0.015);
       }
+    },
+
+    // C04 原创程序化 MVP 音乐盒 API
+    MVP_MUSIC_KITS,
+    MVP_MUSIC_KIT_MAP,
+    getMvpKitMeta(kitId) {
+      return MVP_MUSIC_KIT_MAP[kitId] || MVP_MUSIC_KIT_MAP.default_sandstorm;
+    },
+    playMvpMusic(kitId, opts = {}) {
+      const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+      const id = MVP_MUSIC_KIT_MAP[kitId] ? kitId : 'default_sandstorm';
+      const preview = !!(opts && opts.preview);
+      const matchId = opts && opts.matchId != null ? String(opts.matchId) : '';
+      if (id === 'silent_kit') {
+        stopMvpMusicNow();
+        return { played: false, kitId: id, reason: 'silent_kit' };
+      }
+      if (S.muted) {
+        stopMvpMusicNow();
+        return { played: false, kitId: id, reason: 'muted' };
+      }
+      if (!preview && S.mvpMusicMute) {
+        stopMvpMusicNow();
+        return { played: false, kitId: id, reason: 'mvp_muted' };
+      }
+      if (!preview && matchId) {
+        if (mvpPlayedMatchIds.has(matchId)) {
+          return { played: false, kitId: id, reason: 'duplicate_match' };
+        }
+        mvpPlayedMatchIds.add(matchId);
+        if (mvpPlayedMatchIds.size > 32) {
+          const first = mvpPlayedMatchIds.values().next();
+          if (!first.done) mvpPlayedMatchIds.delete(first.value);
+        }
+      }
+      if (!ctx) api.init();
+      if (!ctx) return { played: false, kitId: id, reason: 'no_audio_ctx' };
+      if (ctx.state === 'suspended') {
+        try { api.resume(); } catch (_) { /* noop */ }
+      }
+      const list = ensureMvpKitBuffer(id);
+      if (!list || !list[0]) return { played: false, kitId: id, reason: 'no_buffer' };
+      stopMvpMusicNow();
+      try {
+        const src = ctx.createBufferSource();
+        src.buffer = list[0];
+        const g = ctx.createGain();
+        const baseVol = opts && Number.isFinite(Number(opts.vol)) ? clamp(Number(opts.vol), 0, 1.5) : 0.72;
+        g.gain.value = baseVol;
+        src.connect(g);
+        g.connect(uiBus || master || ctx.destination);
+        mvpMusicSrc = src;
+        mvpMusicGain = g;
+        mvpMusicKit = id;
+        mvpMusicPreview = preview;
+        src.onended = () => {
+          if (mvpMusicSrc === src) {
+            mvpMusicSrc = null;
+            mvpMusicGain = null;
+            mvpMusicKit = null;
+            mvpMusicPreview = false;
+          }
+          try { src.disconnect(); } catch (_) { /* noop */ }
+          try { g.disconnect(); } catch (_) { /* noop */ }
+        };
+        src.start(ctx.currentTime);
+        return { played: true, kitId: id, preview, matchId };
+      } catch (_) {
+        stopMvpMusicNow();
+        return { played: false, kitId: id, reason: 'start_failed' };
+      }
+    },
+    skipMvpMusic() {
+      return stopMvpMusicNow();
+    },
+    isMvpMusicPlaying() {
+      return !!mvpMusicSrc;
+    },
+    getMvpMusicState() {
+      return {
+        playing: !!mvpMusicSrc,
+        kitId: mvpMusicKit,
+        preview: !!mvpMusicPreview,
+        muted: !!((typeof Settings !== 'undefined' && Settings.data && (Settings.data.muted || Settings.data.mvpMusicMute))),
+      };
+    },
+    resetMvpMusicHistory() {
+      mvpPlayedMatchIds.clear();
     },
   };
   Settings.onChange((d) => api.applySettings(d));

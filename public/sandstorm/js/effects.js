@@ -246,6 +246,58 @@ const Effects = (() => {
   const TRAJ_MAX = 96;
   let trajLine = null, trajGeo = null, trajPos = null, trajCol = null, trajPosAttr = null, trajColAttr = null;
   let trajRing = null, trajPulseT = 0;
+  // T05: 练习投掷实时轨迹、反弹点标记与落点光环（仅练习模式启用，预分配池零 GC）
+  const NADE_TRACK_MAX = 192;
+  const BOUNCE_MARKER_MAX = 12;
+  let nadePracticeEnabled = false;
+  let nadeTrackLine = null, nadeTrackGeo = null, nadeTrackPos = null, nadeTrackCol = null, nadeTrackPosAttr = null, nadeTrackColAttr = null;
+  const bounceMarkers = [];
+  let nadeLandRing = null;
+  const _bounceUp = new THREE.Vector3(0, 1, 0);
+  const _bounceN = new THREE.Vector3();
+  const nadePracticeTrack = {
+    active: false,
+    throwId: '',
+    nadeType: 'smoke',
+    points: [],
+    bounces: [],
+    curPos: null,
+    curVel: null,
+    landPos: null,
+    landT: 0,
+  };
+  function _copyPt(p) {
+    if (!p) return null;
+    if (Array.isArray(p)) return { x: Number(p[0]) || 0, y: Number(p[1]) || 0, z: Number(p[2]) || 0 };
+    return { x: Number(p.x) || 0, y: Number(p.y) || 0, z: Number(p.z) || 0 };
+  }
+  function _syncNadeTrackLine() {
+    if (!nadeTrackLine || !nadeTrackGeo || !nadeTrackPos || !nadeTrackCol) return;
+    const pts = nadePracticeTrack.points;
+    const n = Math.min(pts.length, NADE_TRACK_MAX);
+    if (n < 2) {
+      nadeTrackLine.visible = false;
+      nadeTrackGeo.setDrawRange(0, 0);
+      return;
+    }
+    const denom = Math.max(1, n - 1);
+    for (let i = 0; i < n; i++) {
+      const pt = pts[i];
+      const k = i * 3;
+      nadeTrackPos[k] = pt.x;
+      nadeTrackPos[k + 1] = pt.y;
+      nadeTrackPos[k + 2] = pt.z;
+      const f = i / denom;
+      // 柔和不爆闪色域（严格低于 1.38 Bloom 阈值）
+      nadeTrackCol[k] = lerp(0.28, 1.28, f);
+      nadeTrackCol[k + 1] = lerp(1.18, 0.92, f);
+      nadeTrackCol[k + 2] = lerp(1.26, 0.28, f);
+    }
+    nadeTrackGeo.setDrawRange(0, n);
+    nadeTrackPosAttr.needsUpdate = true;
+    nadeTrackColAttr.needsUpdate = true;
+    nadeTrackLine.visible = true;
+  }
   // Phase 5E: Zeus x27 高压电击弧池
   const ZEUS_POOL = 4, ZEUS_VERTS = 15;
   const zeusArcs = [];
@@ -462,6 +514,49 @@ const Effects = (() => {
       trajRing.add(innerMesh);
       trajRing.visible = false; trajRing.frustumCulled = false; trajRing.renderOrder = 14;
       scene.add(trajRing);
+
+      // T05：练习投掷实飞轨迹线 + 反弹点标记池 + 最终落点环（预分配 + polygonOffset 防 Z-fighting）
+      nadeTrackPos = new Float32Array(NADE_TRACK_MAX * 3);
+      nadeTrackCol = new Float32Array(NADE_TRACK_MAX * 3);
+      nadeTrackGeo = new THREE.BufferGeometry();
+      nadeTrackPosAttr = new THREE.BufferAttribute(nadeTrackPos, 3).setUsage(THREE.DynamicDrawUsage);
+      nadeTrackColAttr = new THREE.BufferAttribute(nadeTrackCol, 3).setUsage(THREE.DynamicDrawUsage);
+      nadeTrackGeo.setAttribute('position', nadeTrackPosAttr);
+      nadeTrackGeo.setAttribute('color', nadeTrackColAttr);
+      nadeTrackGeo.setDrawRange(0, 0);
+      nadeTrackLine = new THREE.Line(nadeTrackGeo, new THREE.LineBasicMaterial({
+        vertexColors: true, transparent: true, opacity: 0.9,
+        depthWrite: false,
+      }));
+      nadeTrackLine.visible = false; nadeTrackLine.frustumCulled = false; nadeTrackLine.renderOrder = 14;
+      scene.add(nadeTrackLine);
+
+      bounceMarkers.length = 0;
+      const bRingGeo = new THREE.RingGeometry(0.11, 0.21, 20);
+      bRingGeo.rotateX(-Math.PI / 2);
+      for (let i = 0; i < BOUNCE_MARKER_MAX; i++) {
+        const bMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(1.26, 0.86, 0.24),
+          transparent: true, opacity: 0.88,
+          side: THREE.DoubleSide, depthWrite: false,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        });
+        const bm = new THREE.Mesh(bRingGeo, bMat);
+        bm.visible = false; bm.frustumCulled = false; bm.renderOrder = 14;
+        scene.add(bm);
+        bounceMarkers.push(bm);
+      }
+
+      const landGeo = new THREE.RingGeometry(0.28, 0.42, 28);
+      landGeo.rotateX(-Math.PI / 2);
+      nadeLandRing = new THREE.Mesh(landGeo, new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.24, 1.26, 0.78),
+        transparent: true, opacity: 0.9,
+        side: THREE.DoubleSide, depthWrite: false,
+        polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+      }));
+      nadeLandRing.visible = false; nadeLandRing.frustumCulled = false; nadeLandRing.renderOrder = 14;
+      scene.add(nadeLandRing);
 
       // Phase 5E：Zeus x27 高压电弧池（预分配 4 组 × 3 条折线）
       zeusArcs.length = 0;
@@ -1176,6 +1271,126 @@ const Effects = (() => {
       if (trajRing) trajRing.visible = false;
     },
 
+    // T05：练习投掷物实飞轨迹、反弹点、实时位置/速度与落点追踪（仅练习模式启用）
+    setNadePracticeTracking(enabled) {
+      nadePracticeEnabled = !!enabled;
+      if (!nadePracticeEnabled) api.clearNadePracticeMarkers();
+      return nadePracticeEnabled;
+    },
+    isNadePracticeTracking() {
+      return !!nadePracticeEnabled;
+    },
+    beginNadePracticeTrack(meta) {
+      if (!nadePracticeEnabled) {
+        api.clearNadePracticeMarkers();
+        return false;
+      }
+      api.clearNadePracticeMarkers();
+      const m = meta && typeof meta === 'object' ? meta : {};
+      const sp = _copyPt(m.startPos || m.pos);
+      const sv = _copyPt(m.startVel || m.vel);
+      nadePracticeTrack.active = true;
+      nadePracticeTrack.throwId = String(m.throwId || '');
+      nadePracticeTrack.nadeType = String(m.nadeType || 'smoke');
+      nadePracticeTrack.points = sp ? [{ x: sp.x, y: sp.y, z: sp.z, t: 0 }] : [];
+      nadePracticeTrack.bounces = [];
+      nadePracticeTrack.curPos = sp;
+      nadePracticeTrack.curVel = sv;
+      nadePracticeTrack.landPos = null;
+      nadePracticeTrack.landT = 0;
+      _syncNadeTrackLine();
+      return true;
+    },
+    recordNadePracticePoint(pos, vel, t) {
+      if (!nadePracticeEnabled || !nadePracticeTrack.active) return false;
+      const p = _copyPt(pos);
+      if (!p) return false;
+      const v = _copyPt(vel);
+      const ts = Number.isFinite(Number(t)) ? Number(t) : 0;
+      nadePracticeTrack.curPos = p;
+      if (v) nadePracticeTrack.curVel = v;
+      if (nadePracticeTrack.points.length < NADE_TRACK_MAX) {
+        nadePracticeTrack.points.push({ x: p.x, y: p.y, z: p.z, t: ts });
+      }
+      _syncNadeTrackLine();
+      return true;
+    },
+    recordNadePracticeBounce(pos, normal, t) {
+      if (!nadePracticeEnabled || !nadePracticeTrack.active) return false;
+      const p = _copyPt(pos);
+      if (!p) return false;
+      const n = _copyPt(normal) || { x: 0, y: 1, z: 0 };
+      const ts = Number.isFinite(Number(t)) ? Number(t) : 0;
+      const idx = nadePracticeTrack.bounces.length;
+      nadePracticeTrack.bounces.push({ pos: p, normal: n, t: ts });
+      if (idx < bounceMarkers.length) {
+        const bm = bounceMarkers[idx];
+        _bounceN.set(n.x, n.y, n.z);
+        if (_bounceN.lengthSq() < 1e-6) _bounceN.set(0, 1, 0);
+        else _bounceN.normalize();
+        // 沿法线抬离 >= 0.028m 杜绝与地板/墙体共面 Z-fighting
+        bm.position.set(p.x + _bounceN.x * 0.028, p.y + _bounceN.y * 0.028, p.z + _bounceN.z * 0.028);
+        bm.quaternion.setFromUnitVectors(_bounceUp, _bounceN);
+        bm.visible = true;
+      }
+      return true;
+    },
+    recordNadePracticeLanding(pos, t) {
+      if (!nadePracticeEnabled || !nadePracticeTrack.active) return false;
+      const p = _copyPt(pos);
+      if (!p) return false;
+      const ts = Number.isFinite(Number(t)) ? Number(t) : 0;
+      nadePracticeTrack.landPos = p;
+      nadePracticeTrack.landT = ts;
+      nadePracticeTrack.curPos = p;
+      nadePracticeTrack.curVel = { x: 0, y: 0, z: 0 };
+      if (nadePracticeTrack.points.length < NADE_TRACK_MAX) {
+        nadePracticeTrack.points.push({ x: p.x, y: p.y, z: p.z, t: ts });
+      }
+      _syncNadeTrackLine();
+      if (nadeLandRing) {
+        nadeLandRing.position.set(p.x, p.y + 0.032, p.z);
+        nadeLandRing.visible = true;
+      }
+      return true;
+    },
+    getNadePracticeTrack() {
+      return {
+        enabled: !!nadePracticeEnabled,
+        active: !!nadePracticeTrack.active,
+        throwId: nadePracticeTrack.throwId,
+        nadeType: nadePracticeTrack.nadeType,
+        points: nadePracticeTrack.points.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z, t: pt.t })),
+        bounces: nadePracticeTrack.bounces.map((b) => ({
+          pos: { x: b.pos.x, y: b.pos.y, z: b.pos.z },
+          normal: { x: b.normal.x, y: b.normal.y, z: b.normal.z },
+          t: b.t,
+        })),
+        curPos: nadePracticeTrack.curPos ? Object.assign({}, nadePracticeTrack.curPos) : null,
+        curVel: nadePracticeTrack.curVel ? Object.assign({}, nadePracticeTrack.curVel) : null,
+        landPos: nadePracticeTrack.landPos ? Object.assign({}, nadePracticeTrack.landPos) : null,
+        landT: nadePracticeTrack.landT,
+      };
+    },
+    clearNadePracticeMarkers() {
+      nadePracticeTrack.active = false;
+      nadePracticeTrack.throwId = '';
+      nadePracticeTrack.points = [];
+      nadePracticeTrack.bounces = [];
+      nadePracticeTrack.curPos = null;
+      nadePracticeTrack.curVel = null;
+      nadePracticeTrack.landPos = null;
+      nadePracticeTrack.landT = 0;
+      if (nadeTrackLine && nadeTrackGeo) {
+        nadeTrackLine.visible = false;
+        nadeTrackGeo.setDrawRange(0, 0);
+      }
+      for (let i = 0; i < bounceMarkers.length; i++) {
+        bounceMarkers[i].visible = false;
+      }
+      if (nadeLandRing) nadeLandRing.visible = false;
+    },
+
     // Phase 5E：Zeus x27 高压电击弧 VFX
     zeusArc(from, to) {
       if (!from || !to) return;
@@ -1632,6 +1847,7 @@ const Effects = (() => {
       wAcc1 = 0; wAcc2 = 0;
       api.clearImpactMarkers();
       api.clearTraj();
+      api.clearNadePracticeMarkers();
     },
     clearAll() {
       api.clearRound();

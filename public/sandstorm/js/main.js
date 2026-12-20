@@ -1266,6 +1266,9 @@ const Engine = {
     HUD.scoreboard(false); HUD.closeBuy();
     if (HUD.closeRadio) HUD.closeRadio(false);
     if (HUD.closeChat) HUD.closeChat(false);
+    if (HUD.closeReplayTimeline) HUD.closeReplayTimeline();
+    if (typeof this.closeRetakeEditor === 'function') this.closeRetakeEditor();
+    if (typeof NadeTrainer !== 'undefined' && typeof NadeTrainer.clearSession === 'function') NadeTrainer.clearSession();
     if (this._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
       this._voicePttHeld = false;
       VoiceChat.setPttActive(false);
@@ -1598,11 +1601,60 @@ const Engine = {
     this.composer.readBuffer = this.composer.renderTarget1;
     this.composer.writeBuffer = this.composer.renderTarget2;
     this.composer.render(dt);
+    // T05 投掷跟随小窗 PiP 二次渲染通道（严格仅在练习/靶场允许时执行，绝不在正式比赛获取额外视野）
+    this.renderNadeFollowPip();
     if (typeof this._onPostRenderCapture === 'function') {
       const cb = this._onPostRenderCapture;
       this._onPostRenderCapture = null;
       try { cb(this.renderer && this.renderer.domElement); } catch (_) { /* ignore */ }
     }
+  },
+
+  renderNadeFollowPip() {
+    const g = this.game;
+    if (!g || g.over || !this.renderer || !this.scene) return;
+    if (typeof NadeTrainer === 'undefined' || typeof NadeTrainer.isPracticeAllowed !== 'function' || !NadeTrainer.isPracticeAllowed(g)) {
+      return;
+    }
+    const st = typeof NadeTrainer.getFollowCamState === 'function' ? NadeTrainer.getFollowCamState() : null;
+    if (!st || !st.active || !st.allowed || !st.camPos || !st.lookAt) return;
+    const vpEl = $('nadePipViewport');
+    if (!vpEl || vpEl.classList.contains('hidden')) return;
+    const r = vpEl.getBoundingClientRect();
+    if (r.width < 16 || r.height < 16) return;
+    if (!this._nadePipCam) {
+      this._nadePipCam = new THREE.PerspectiveCamera(58, r.width / r.height, 0.08, 420);
+    }
+    const pipCam = this._nadePipCam;
+    const aspect = r.width / r.height;
+    if (Math.abs(pipCam.aspect - aspect) > 0.01) {
+      pipCam.aspect = aspect;
+      pipCam.updateProjectionMatrix();
+    }
+    pipCam.position.set(st.camPos.x, st.camPos.y, st.camPos.z);
+    pipCam.lookAt(st.lookAt.x, st.lookAt.y, st.lookAt.z);
+
+    const renderer = this.renderer;
+    const fullW = Math.max(1, innerWidth);
+    const fullH = Math.max(1, innerHeight);
+    const x = Math.max(0, Math.round(r.left));
+    const y = Math.max(0, Math.round(fullH - r.bottom));
+    const w = Math.max(1, Math.round(r.width));
+    const h = Math.max(1, Math.round(r.height));
+
+    const prevAutoClear = renderer.autoClear;
+    renderer.autoClear = false;
+    renderer.setRenderTarget(null);
+    renderer.setScissorTest(true);
+    renderer.setScissor(x, y, w, h);
+    renderer.setViewport(x, y, w, h);
+    renderer.clearDepth();
+    try {
+      renderer.render(this.scene, pipCam);
+    } catch (_) { /* ignore */ }
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, fullW, fullH);
+    renderer.autoClear = prevAutoClear;
   },
 
   // ---------------- 实时 3D 终端大厅干员展台 ----------------
@@ -3162,6 +3214,14 @@ const Engine = {
       }
       if (e.code === 'Escape' && !$('settings').classList.contains('hidden')) { if (!e.repeat) self.closeSettings(); return true; }
       if (e.code === 'Escape' && !$('help').classList.contains('hidden')) { if (!e.repeat) self.closeHelp(); return true; }
+      if (e.code === 'Escape' && $('retakeEditorModal') && !$('retakeEditorModal').classList.contains('hidden')) {
+        if (!e.repeat) self.closeRetakeEditor();
+        return true;
+      }
+      if (e.code === 'Escape' && typeof HUD !== 'undefined' && HUD.isReplayTimelineOpen) {
+        if (!e.repeat) HUD.closeReplayTimeline();
+        return true;
+      }
       if (typeof HUD !== 'undefined' && HUD.radioOpen) {
         if (e.code === 'Escape') {
           if (!e.repeat) HUD.closeRadio(false);
@@ -3197,8 +3257,9 @@ const Engine = {
       const noModal = !(self.armory && self.armory.open) &&
         $('settings').classList.contains('hidden') &&
         $('help').classList.contains('hidden') &&
+        !($('retakeEditorModal') && !$('retakeEditorModal').classList.contains('hidden')) &&
         !(typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) &&
-        !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen));
+        !(typeof HUD !== 'undefined' && (HUD.buyOpen || HUD.radioOpen || HUD.isChatOpen || HUD.isReplayTimelineOpen));
       // 局内聊天：Enter / KeyY（全员）与 KeyU（队内），释放指针锁但不弹暂停菜单
       if (self.game && !self.game.over && self.game.net && !self.paused && noModal && !Input.isTyping() &&
         typeof HUD !== 'undefined' && typeof HUD.openChat === 'function') {
@@ -3271,6 +3332,112 @@ const Engine = {
       return false;
     };
     this.setTab = 'mouse';
+    this.initRetakeEditorUI();
+  },
+
+  initRetakeEditorUI() {
+    const modal = $('retakeEditorModal');
+    if (!modal || this._retakeEdWired) return;
+    this._retakeEdWired = true;
+    const syncUi = () => {
+      const cfg = (typeof RetakeEditor !== 'undefined' && RetakeEditor.getConfig) ? RetakeEditor.getConfig() : {};
+      const syncSeg = (id, val) => {
+        const el = $(id);
+        if (!el) return;
+        el.querySelectorAll('[data-v]').forEach((b) => b.classList.toggle('on', b.dataset.v === String(val)));
+      };
+      syncSeg('rteSite', cfg.site || 'A');
+      syncSeg('rteSide', cfg.playerSide || 'CT');
+      syncSeg('rteScenario', cfg.scenario || '1v2');
+      if ($('rteTimeLeft')) $('rteTimeLeft').value = String(cfg.timeLeftSec || 28);
+      if ($('rteTimeVal')) $('rteTimeVal').textContent = `${cfg.timeLeftSec || 28}s`;
+      if ($('rteDefuseKit')) $('rteDefuseKit').checked = cfg.hasDefuseKit !== false;
+      if ($('rteLoadout')) $('rteLoadout').value = cfg.loadout || 'rifle';
+      if ($('rteSpawnPreset')) $('rteSpawnPreset').value = cfg.spawnPreset || 'auto';
+      if ($('rteSeed')) $('rteSeed').value = String(cfg.seed || 202601);
+    };
+    this._syncRetakeEditorUI = syncUi;
+
+    const readDraft = () => {
+      const pickSeg = (id, fallback) => {
+        const on = $(id) && $(id).querySelector('.on');
+        return (on && on.dataset && on.dataset.v) || fallback;
+      };
+      return {
+        mapId: (this.game && this.game.map && this.game.map.id) || (this.opts && this.opts.map) || 'dust',
+        site: pickSeg('rteSite', 'A'),
+        playerSide: pickSeg('rteSide', 'CT'),
+        scenario: pickSeg('rteScenario', '1v2'),
+        timeLeftSec: clamp(Number(($('rteTimeLeft') && $('rteTimeLeft').value) || 28), 10, 40),
+        hasDefuseKit: !!($('rteDefuseKit') && $('rteDefuseKit').checked),
+        loadout: ($('rteLoadout') && $('rteLoadout').value) || 'rifle',
+        spawnPreset: ($('rteSpawnPreset') && $('rteSpawnPreset').value) || 'auto',
+        seed: Math.max(1, Math.floor(Number(($('rteSeed') && $('rteSeed').value) || 202601)) >>> 0),
+      };
+    };
+
+    modal.addEventListener('click', (e) => {
+      const segBtn = e.target && e.target.closest && e.target.closest('[data-rte]');
+      if (segBtn && segBtn.parentNode) {
+        segBtn.parentNode.querySelectorAll('[data-rte]').forEach((b) => b.classList.toggle('on', b === segBtn));
+        if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.35 });
+      }
+    });
+    if ($('rteTimeLeft')) {
+      $('rteTimeLeft').addEventListener('input', () => {
+        if ($('rteTimeVal')) $('rteTimeVal').textContent = `${$('rteTimeLeft').value}s`;
+      });
+    }
+    if ($('btnRteRandSeed')) {
+      $('btnRteRandSeed').addEventListener('click', () => {
+        const s = (Math.floor(Math.random() * 900000) + 100000) >>> 0;
+        if ($('rteSeed')) $('rteSeed').value = String(s);
+        if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.35 });
+      });
+    }
+    if ($('btnRteClose')) $('btnRteClose').addEventListener('click', () => this.closeRetakeEditor());
+    if ($('btnRteApplyOnly')) {
+      $('btnRteApplyOnly').addEventListener('click', () => {
+        const cfg = readDraft();
+        if (typeof RetakeEditor !== 'undefined' && typeof RetakeEditor.setActive === 'function') {
+          RetakeEditor.setActive(true, cfg);
+        }
+        if (typeof LobbyUI !== 'undefined' && LobbyUI.renderDeployTab) LobbyUI.renderDeployTab();
+        this.closeRetakeEditor();
+        if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+      });
+    }
+    if ($('btnRteStart')) {
+      $('btnRteStart').addEventListener('click', () => {
+        const cfg = readDraft();
+        if (typeof RetakeEditor !== 'undefined' && typeof RetakeEditor.setActive === 'function') {
+          RetakeEditor.setActive(true, cfg);
+        }
+        this.closeRetakeEditor();
+        if (this.game && !this.game.net && this.game.mode && this.game.mode.id === 'retake') {
+          if (typeof this.game.retryRetakeSame === 'function') this.game.retryRetakeSame();
+          else if (typeof RetakeEditor !== 'undefined' && RetakeEditor.retrySame) RetakeEditor.retrySame(this.game);
+        } else {
+          this.opts.mode = 'retake';
+          this.opts.team = cfg.playerSide;
+          if (typeof LobbyUI !== 'undefined' && LobbyUI.renderDeployTab) LobbyUI.renderDeployTab();
+          this.startGameFromUserGesture(null, { overrideOpts: { mode: 'retake', team: cfg.playerSide, map: cfg.mapId } });
+        }
+      });
+    }
+  },
+
+  openRetakeEditor() {
+    const modal = $('retakeEditorModal');
+    if (!modal) return;
+    if (this._syncRetakeEditorUI) this._syncRetakeEditorUI();
+    modal.classList.remove('hidden');
+    if (typeof Input !== 'undefined' && Input.locked) Input.unlock();
+  },
+
+  closeRetakeEditor() {
+    const modal = $('retakeEditorModal');
+    if (modal) modal.classList.add('hidden');
   },
 
   openSettings() {
@@ -3450,6 +3617,7 @@ const Engine = {
       { k: 'volSfx', l: '战斗音效音量', t: 'range', min: 0, max: 1, step: 0.01 },
       { k: 'volAmb', l: '地图环境音量', t: 'range', min: 0, max: 1, step: 0.01 },
       { k: 'volUi', l: '界面与提示音量', t: 'range', min: 0, max: 1, step: 0.01 },
+      { k: 'mvpMusicMute', l: '屏蔽赛后 MVP 音乐盒 (C04)', t: 'bool', d: '开启后赛后结算不再自动播放 MVP 音乐盒，仍可在战绩殿堂手动试听' },
       { k: 'tinnitus', l: '爆炸与闪光耳鸣音效 (F01)', t: 'bool', d: '听觉保护：关闭后屏蔽闪光与近距爆炸高频耳鸣声，保留低沉闷响（自动同步旧版开关）' },
       { k: 'v8Heartbeat', l: '低血量心跳音效 (V8)', t: 'select', o: [['normal', '标准'], ['soft', '柔和（不掩盖脚步与拆弹）'], ['off', '关闭']] },
       { k: 'v8LowStimAudio', l: '低刺激受击/掠耳音效 (V8)', t: 'bool', d: '柔和化破甲、近距掠耳音与心跳冲击，降低听觉疲劳' },

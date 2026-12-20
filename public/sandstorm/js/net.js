@@ -1543,11 +1543,29 @@ class NetHost {
     const mg = this.matchGen ? { mg: this.matchGen } : null;
     this.conn.sendTo(pid, Object.assign({ t: 'ro', list: this.roster() }, mg), forceWs);
     this.conn.sendTo(pid, Object.assign({ t: 'st', ht: g.time, S: g.actors.map((a) => this.encodeState(a)) }, mg), forceWs);
+    if (typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility) {
+      this.conn.sendTo(pid, Object.assign({ t: 'util_sync', payload: window.RoundReplay.Utility.exportSyncPayload() }, mg), forceWs);
+    }
+    if (g.matchSummary) {
+      this.conn.sendTo(pid, Object.assign({ t: 'match_summary', summary: g.matchSummary }, mg), forceWs);
+    }
     if (typeof g.worldSnapshot === 'function') {
       const targetActor = this.byPid(pid);
       const snap = g.worldSnapshot(targetActor ? targetActor.team : null);
       if (snap) this.conn.sendTo(pid, Object.assign({ t: 'worldInit', snap }, mg), forceWs);
     }
+  }
+
+  broadcastUtilityStats(payload) {
+    if (!this.conn || !payload) return;
+    const mg = this.matchGen ? { mg: this.matchGen } : null;
+    this.conn.sendTo('*', Object.assign({ t: 'util_sync', payload }, mg), true);
+  }
+
+  broadcastMatchSummary(summary) {
+    if (!this.conn || !summary) return;
+    const mg = this.matchGen ? { mg: this.matchGen } : null;
+    this.conn.sendTo('*', Object.assign({ t: 'match_summary', summary }, mg), true);
   }
 
   hostNetLabel() {
@@ -2017,6 +2035,8 @@ class NetHost {
       userId: a.userId || '',
       rankId: a.rankId || '',
       verified: a.verified ? 1 : 0,
+      dogtagStyle: a.dogtagStyle || 'tactical_steel',
+      mvpMusicKit: a.mvpMusicKit || 'default_sandstorm',
     }));
   }
   sendRoster() {
@@ -2477,6 +2497,17 @@ class NetClient {
         if (typeof HUD.radioStatus === 'function') HUD.radioStatus(entry);
         else if (typeof HUD.radioToast === 'function') HUD.radioToast(entry.botName, entry.team, entry.text);
       }
+    } else if (m.t === 'util_sync') {
+      if (m.payload && typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility && typeof window.RoundReplay.Utility.applySyncPayload === 'function') {
+        window.RoundReplay.Utility.applySyncPayload(m.payload);
+      }
+    } else if (m.t === 'match_summary') {
+      if (m.summary && typeof m.summary === 'object' && this.g) {
+        this.g.matchSummary = m.summary;
+        if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.setMatchOver === 'function') {
+          window.RoundReplay.setMatchOver(true);
+        }
+      }
     } else if (m.t === 'coop_cp') {
       if (typeof Parkour !== 'undefined' && typeof Parkour.onCoopCheckpoint === 'function') {
         Parkour.onCoopCheckpoint({
@@ -2575,6 +2606,8 @@ class NetClient {
       a.userId = typeof r.userId === 'string' ? r.userId : '';
       a.rankId = typeof r.rankId === 'string' ? r.rankId : '';
       a.verified = !!r.verified;
+      if (typeof r.dogtagStyle === 'string') a.dogtagStyle = r.dogtagStyle;
+      if (typeof r.mvpMusicKit === 'string') a.mvpMusicKit = r.mvpMusicKit;
       // 首次名单落地时，把 DO welcome.zombieState 立即应用到对应角色（防首帧 st 尚未到达前模型错态）
       if (zs) {
         const keyPid = Number(r.pid) || Number(r.n);
@@ -2808,9 +2841,20 @@ class NetClient {
       if (Number.isFinite(Number(M.hlf)) && Number(M.hlf) >= 1) md.half = Math.round(Number(M.hlf));
       md.tl = M.tl;
       if (M.rd != null && Number.isFinite(Number(M.rd))) {
+        const prevRd = md.round || 0;
         const nextRd = Number(M.rd);
         g.beginDropRound?.(nextRd);
         md.round = nextRd;
+        if (nextRd > prevRd && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.beginRound === 'function') {
+          window.RoundReplay.beginRound({
+            matchGen: this.matchGen || g.matchGen || 1,
+            round: nextRd,
+            half: md._halftimeDone ? 2 : 1,
+            mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust',
+            startTime: g.time || 0,
+            actors: g.actors,
+          });
+        }
       }
       g.world?.beginBreakableRound?.(M.rd);
       md.cb = !this.isSpectator && !!(me && me.cb);
@@ -2820,6 +2864,10 @@ class NetClient {
 
     // 终局翻转为 over 时，非观战加入端立即持久化个人生涯统计到 sandstorm_career_v1 并启动赛后 3D MVP 特写
     if (!wasOver && g.over) {
+      if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.setMatchOver === 'function') {
+        window.RoundReplay.setMatchOver(true);
+      }
+      if (!g.matchSummary && typeof g.buildMatchSummary === 'function') g.buildMatchSummary();
       if (!this.isSpectator && typeof g.recordCareerLocal === 'function') g.recordCareerLocal();
       if (typeof KillcamMVP !== 'undefined' && KillcamMVP.startMvpPodium) KillcamMVP.startMvpPodium(g);
     }
@@ -5305,6 +5353,8 @@ const Lobby = {
           charms: Settings.data.weaponCharms || {},
           wear: Settings.data.weaponWear || {},
           pickupEquipMode: Settings.data.pickupEquipMode || 'always_equip',
+          dogtagStyle: (typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedDogtagStyle) ? window.AchievementsV9.getEquippedDogtagStyle() : (Settings.data.dogtagStyle || 'tactical_steel'),
+          mvpMusicKit: (typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedMvpMusicKit) ? window.AchievementsV9.getEquippedMvpMusicKit() : (Settings.data.mvpMusicKit || 'default_sandstorm'),
         });
         this.status(
           welcome && welcome.rejoined
@@ -6340,6 +6390,8 @@ const Lobby = {
       if (typeof m.pickupEquipMode === 'string') {
         p.pickupEquipMode = typeof QolTactics !== 'undefined' ? QolTactics.normPickupMode(m.pickupEquipMode) : m.pickupEquipMode;
       }
+      if (typeof m.dogtagStyle === 'string') p.dogtagStyle = m.dogtagStyle;
+      if (typeof m.mvpMusicKit === 'string') p.mvpMusicKit = m.mvpMusicKit;
       if (this.inGame && Engine.game) {
         if (typeof Engine.game.updateRemoteKnife === 'function') {
           Engine.game.updateRemoteKnife(from, p.knife);
@@ -6349,6 +6401,8 @@ const Lobby = {
         }
         const ra = Engine.game.actors.find((x) => x.remote && x.pid === from);
         if (ra) {
+          if (typeof p.dogtagStyle === 'string') ra.dogtagStyle = p.dogtagStyle;
+          if (typeof p.mvpMusicKit === 'string') ra.mvpMusicKit = p.mvpMusicKit;
           if (typeof Engine.game.updateRemoteKnife !== 'function' && ra.inv && typeof WeaponInst === 'function') {
             const wasKnife = ra.slot === 'knife';
             ra.inv.knife = new WeaponInst(p.knife);

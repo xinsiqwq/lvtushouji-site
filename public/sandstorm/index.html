@@ -103,9 +103,41 @@
         <div class="rp-cs-stats" id="rpCsStats">按 U 开始 10 枪急停采样</div>
         <div class="rp-cs-log" id="rpCsLog"></div>
       </div>
+      <div class="rp-nb" id="rpNadeBookmarks">
+        <div class="rp-cs-head">
+          <span class="rp-cs-title">投掷书签 (T04)</span>
+          <button type="button" class="mini" data-nb-act="save" id="btnNbSave">保存点位</button>
+        </div>
+        <div class="rp-nb-list" id="rpNadeBmList"></div>
+      </div>
       <div class="rp-keys">T 30s挑战 · M 跟枪 · U 急停十枪 · H 抛物线 · N 复投 · J 动/静靶 · K 弹着 · L 清屏</div>
     </div>
     <div id="radioFeed" aria-live="polite"></div>
+  </div>
+
+  <!-- T01 回防训练局内快捷栏（同局重试 / 重新随机 / 结算提前或超时秒数） -->
+  <div id="retakeTrainBar" class="hidden" role="region" aria-label="回防训练控制栏">
+    <div class="rtb-meta" id="rtbMeta"></div>
+    <div class="rtb-outcome hidden" id="rtbOutcome"></div>
+    <div class="rtb-actions">
+      <button type="button" class="mini primary" data-rt-act="retry" id="btnRtRetry">同局重试</button>
+      <button type="button" class="mini" data-rt-act="rerand" id="btnRtRerand">重新随机</button>
+      <button type="button" class="mini" data-rt-act="editor" id="btnRtOpenEditor">回防配置</button>
+    </div>
+  </div>
+
+  <!-- T05 投掷跟随小窗 PiP（严格仅在练习/靶场启用） -->
+  <div id="nadePipWrap" class="hidden" role="region" aria-label="投掷跟随小窗">
+    <div class="np-head">
+      <span class="np-title" id="nadePipTitle">投掷跟随 · 练习专属</span>
+      <span class="np-bounces" id="nadePipBounces">反弹 0</span>
+      <button type="button" class="mini np-close" data-np-act="close" id="btnNpClose" aria-label="关闭投掷小窗">✕</button>
+    </div>
+    <div class="np-viewport" id="nadePipViewport"></div>
+    <div class="np-foot">
+      <span class="np-delta" id="nadePipDelta">等待落点…</span>
+      <button type="button" class="mini" data-np-act="replay" id="btnNpReplay">落点回放</button>
+    </div>
   </div>
 
   <div id="center"></div>
@@ -169,6 +201,111 @@
 <div id="postMatchBar" class="hidden" role="region" aria-label="赛后结算操作"></div>
 <div id="buymenu" class="hidden"></div>
 <div id="vcursor" class="hidden"></div>
+
+<!-- ============ R01 回合雷达时间轴复盘抽屉 ============ -->
+<div id="replayTimelineModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="rtlTitle">
+  <div class="panel wide rtl-panel">
+    <div class="rtl-head">
+      <div class="rtl-head-left">
+        <h2 id="rtlTitle" class="ptitle" style="margin:0">回合雷达时间轴</h2>
+        <span id="rtVisBadge" class="rtl-vis-badge fog">本人合法视野（局内）</span>
+      </div>
+      <div class="rtl-head-right">
+        <label for="rtRoundSelect" class="visually-hidden">选择回合</label>
+        <select id="rtRoundSelect" class="sselect rtl-round-sel"></select>
+        <button type="button" id="btnRtClose" class="mini">关闭</button>
+      </div>
+    </div>
+    <div class="rtl-body">
+      <div class="rtl-canvas-col">
+        <canvas id="rtRadarCanvas" width="420" height="420"></canvas>
+        <div class="rtl-controls">
+          <button type="button" class="mini" id="btnRtPrevKf" data-rtl-act="prev">⏮ 关键帧</button>
+          <button type="button" class="mini primary" id="btnRtPlay" data-rtl-act="play">▶ 播放</button>
+          <button type="button" class="mini" id="btnRtNextKf" data-rtl-act="next">关键帧 ⏭</button>
+          <input type="range" id="rtScrub" min="0" max="100" step="0.1" value="0" aria-label="时间轴进度">
+          <span id="rtTimeLabel" class="rtl-time">0.0s / 0.0s</span>
+        </div>
+      </div>
+      <div class="rtl-side-col">
+        <div class="rtl-sec-title">关键事件节点</div>
+        <div id="rtEventList" class="rtl-event-list"></div>
+        <div class="rtl-sec-title">道具贡献统计 (R02)</div>
+        <div id="rtUtilSummary" class="rtl-util-summary"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ T01 回防训练编辑器弹窗 ============ -->
+<div id="retakeEditorModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="retakeEdTitle">
+  <div class="panel wide rte-panel">
+    <div class="rtl-head">
+      <h2 id="retakeEdTitle" class="ptitle" style="margin:0">回防训练编辑器 (T01)</h2>
+      <button type="button" id="btnRteClose" class="mini">关闭</button>
+    </div>
+    <div class="rte-grid" id="rteFormBody">
+      <div class="rte-field">
+        <span>包点 Site</span>
+        <div class="seg" id="rteSite">
+          <button type="button" data-rte="site" data-v="A" class="on">A 点</button>
+          <button type="button" data-rte="site" data-v="B">B 点</button>
+        </div>
+      </div>
+      <div class="rte-field">
+        <span>攻守阵营</span>
+        <div class="seg" id="rteSide">
+          <button type="button" data-rte="playerSide" data-v="CT" class="on">回防 CT</button>
+          <button type="button" data-rte="playerSide" data-v="T">守包 T</button>
+        </div>
+      </div>
+      <div class="rte-field">
+        <span>残局人数</span>
+        <div class="seg" id="rteScenario">
+          <button type="button" data-rte="scenario" data-v="1v2" class="on">1v2</button>
+          <button type="button" data-rte="scenario" data-v="1v3">1v3</button>
+        </div>
+      </div>
+      <div class="rte-field">
+        <label for="rteTimeLeft">C4 剩余时间 (<b id="rteTimeVal">28s</b>)</label>
+        <input type="range" id="rteTimeLeft" min="10" max="40" step="1" value="28">
+      </div>
+      <div class="rte-field">
+        <label class="lbchk" for="rteDefuseKit"><input type="checkbox" id="rteDefuseKit" checked><span>携带拆弹器 (5s 拆除)</span></label>
+      </div>
+      <div class="rte-field">
+        <label for="rteLoadout">装备配置</label>
+        <select id="rteLoadout" class="sselect">
+          <option value="rifle">步枪标配 (AK/M4)</option>
+          <option value="awp">狙击配置 (AWP)</option>
+          <option value="force">强起配置 (冲锋/半甲)</option>
+          <option value="eco">手枪局 (沙鹰/P250)</option>
+        </select>
+      </div>
+      <div class="rte-field">
+        <label for="rteSpawnPreset">出生点预设</label>
+        <select id="rteSpawnPreset" class="sselect">
+          <option value="auto">自动推荐</option>
+          <option value="entry_1">主通道突破 (Entry 1)</option>
+          <option value="entry_2">副通道协防 (Entry 2)</option>
+          <option value="flank">绕后夹击 (Flank)</option>
+        </select>
+      </div>
+      <div class="rte-field">
+        <label for="rteSeed">复现种子 Seed</label>
+        <div class="rte-seed-row">
+          <input type="number" id="rteSeed" min="1" max="4294967295" value="202601">
+          <button type="button" class="mini" id="btnRteRandSeed">随机种子</button>
+        </div>
+      </div>
+    </div>
+    <div class="rte-note">训练模式独立于正式战绩、天梯分与生涯成就。</div>
+    <div class="row-actions">
+      <button type="button" id="btnRteApplyOnly" class="mini">仅保存配置</button>
+      <button type="button" id="btnRteStart" class="primary">应用并开始回防训练</button>
+    </div>
+  </div>
+</div>
 
 <!-- ============ 现代化 5 页签 3D 终端大厅（SANDSTORM v5.0） ============ -->
 <div id="menu" class="hidden">
@@ -768,6 +905,10 @@
 <script src="js/contracts.js"></script>
 <script src="js/parkour.js"></script>
 <script src="js/modes-fun.js"></script>
+<script src="js/replay-timeline.js"></script>
+<script src="js/achievements-v9.js"></script>
+<script src="js/training-retake.js"></script>
+<script src="js/training-nades.js"></script>
 <script src="js/killcam-mvp.js"></script>
 <script src="js/perf-diag.js"></script>
 <script src="js/touch-hud.js"></script>
