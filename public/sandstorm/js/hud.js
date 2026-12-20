@@ -34,31 +34,84 @@ const HUD = (() => {
   const aliveStates = [];
   let showingFFA = null;
 
-  function syncAliveRow(row, actors, team) {
+  const V8_SHORT_WEP = {
+    ak47: 'AK', m4a4: 'M4', m4a1s: 'M1S', aug: 'AUG', sg553: 'SG', galil: 'GAL', famas: 'FAM',
+    awp: 'AWP', ssg08: 'SSG', scar20: 'SCR', barrett: 'M82', p90: 'P90', mp9: 'MP9', vector: 'VEC',
+    m249: '249', negev: 'NGV', nova: 'NOV', xm1014: 'XM', aa12: 'A12',
+    deagle: 'DG', usp: 'USP', p250: '250', glock: 'GLK', elite: 'DU', revolver: 'R8', zeus: 'Z',
+  };
+  function v8GearTag(a) {
+    const out = [];
+    const pri = a && a.inv && a.inv.primary ? (V8_SHORT_WEP[a.inv.primary.id] || a.inv.primary.id.slice(0, 3).toUpperCase()) : '';
+    if (pri) out.push(pri);
+    if (a && a.inv && a.inv.c4) out.push('C4');
+    if (a && a.inv && a.inv.defuser) out.push('拆');
+    if (a && a.armor > 0) out.push('甲');
+    if (a && a.inv && a.inv.nades && Object.values(a.inv.nades).some((c) => c > 0)) out.push('雷');
+    return out.join('·');
+  }
+  function v8AvatarTag(a) {
+    const nm = String((a && a.name) || '?').trim();
+    return nm ? nm.slice(0, 2).toUpperCase() : '?';
+  }
+  function canShowTeammateGear(a, isFFA, opts) {
+    if (!a || !a.alive || isFFA || !opts || !opts.enhanced) return false;
+    if (typeof Settings !== 'undefined' && Settings.data && Settings.data.v8TopbarGear === false) return false;
+    if (opts.compact || opts.isKillcam || opts.isFreeCam || opts.spectating) return false;
+    return !!(opts.viewerTeam && a.team === opts.viewerTeam);
+  }
+  function syncAliveRow(row, actors, team, isFFA, opts) {
     let count = 0;
     for (const a of actors) {
       if (a.team !== team) continue;
       const marker = row.children[count++] || row.appendChild(document.createElement('i'));
       marker.classList.toggle('dead', !a.alive);
+      if (typeof marker.appendChild === 'function' && opts && opts.enhanced) {
+        const showGear = canShowTeammateGear(a, isFFA, opts);
+        const av = v8AvatarTag(a);
+        const meta = showGear ? v8GearTag(a) : '';
+        const sig = `${showGear ? 1 : 0}|${a.alive ? 1 : 0}|${av}|${meta}`;
+        if (marker._v8Sig !== sig) {
+          marker._v8Sig = sig;
+          marker.classList.toggle('v8-tm', showGear);
+          if (!marker._v8Refs && typeof document !== 'undefined') {
+            const avEl = document.createElement('span');
+            avEl.className = 'tm-av';
+            const mtEl = document.createElement('span');
+            mtEl.className = 'tm-meta';
+            marker.appendChild(avEl);
+            marker.appendChild(mtEl);
+            marker._v8Refs = { avEl, mtEl };
+          }
+          if (marker._v8Refs) {
+            marker._v8Refs.avEl.textContent = showGear ? av : '';
+            marker._v8Refs.mtEl.textContent = meta;
+          }
+        }
+      }
     }
     while (row.childElementCount > count) row.lastElementChild.remove();
   }
 
   // 合并雷达阵亡检测与顶部状态检查。稳定帧不创建数组、标签或 HTML 字符串。
-  function updateRoster(actors, isFFA) {
+  function updateRoster(actors, isFFA, opts) {
+    const enh = !!(opts && opts.enhanced);
     let dirty = showingFFA !== isFFA || aliveStates.length !== actors.length;
     let topKills = 0;
     for (let i = 0; i < actors.length; i++) {
       const a = actors[i], alive = !!a.alive;
       const wasAlive = actorAliveMap.get(a);
       if (wasAlive !== alive) {
-        if (wasAlive) api.addRadarDeath(a.pos.x, a.pos.z, a.team);
+        if (wasAlive && a.pos) api.addRadarDeath(a.pos.x, a.pos.z, a.team);
         actorAliveMap.set(a, alive);
       }
       if (isFFA) {
         topKills = Math.max(topKills, a.kills || 0);
       } else {
-        const state = (a.team === 'CT' ? 2 : a.team === 'T' ? 4 : 0) + Number(alive);
+        let state = (a.team === 'CT' ? 2 : a.team === 'T' ? 4 : 0) + Number(alive);
+        if (enh && canShowTeammateGear(a, isFFA, opts)) {
+          state = `${state}|${v8AvatarTag(a)}|${v8GearTag(a)}`;
+        }
         if (aliveStates[i] !== state) { aliveStates[i] = state; dirty = true; }
       }
     }
@@ -77,8 +130,8 @@ const HUD = (() => {
       }
     }
     if (!isFFA) {
-      syncAliveRow(E.aliveCT, actors, 'CT');
-      syncAliveRow(E.aliveT, actors, 'T');
+      syncAliveRow(E.aliveCT, actors, 'CT', isFFA, opts);
+      syncAliveRow(E.aliveT, actors, 'T', isFFA, opts);
     }
     return topKills;
   }
@@ -1641,7 +1694,15 @@ const HUD = (() => {
       api.flushHitmarker();
       api.drawTags(g, dt);
 
-      const topK = updateRoster(g.actors, isFFA);
+      const compactBar = typeof window !== 'undefined' && (window.innerWidth <= 960 || window.innerHeight <= 540);
+      const topK = updateRoster(g.actors, isFFA, {
+        enhanced: true,
+        compact: compactBar,
+        viewerTeam: P ? P.team : null,
+        spectating: !!(g.spectating || g.spectatorOnly),
+        isFreeCam: !!g.specFreeCam,
+        isKillcam: isKillcamPlaying(),
+      });
 
       // 中心横幅 / 命中标记 / 击杀流 / 无线电流 / 动态受击方向弧 计时与清理（零 setTimeout）
       if (centerT > 0) { centerT -= dt; if (centerT <= 0) { E.center.style.opacity = 0; E.subcenter.style.opacity = 0; } }
