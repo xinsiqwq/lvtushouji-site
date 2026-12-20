@@ -161,7 +161,8 @@ class ViewModel {
   }
 
   static computeFirearmInspect(id, type, T, lh) {
-    const sx = lh ? -1 : 1;
+    // 非双持枪械由 viewmodel.js:2167 统一执行单次左手镜像，此处保持标准右手空间避免双重取反
+    const sx = (id === 'elite' && lh) ? -1 : 1;
     const isBullpup = id === 'aug' || id === 'sg553' || id === 'famas' || id === 'p90';
     const isDual = id === 'elite';
     const isRev = id === 'revolver';
@@ -1147,16 +1148,16 @@ class ViewModel {
     this.wallPull = damp(this.wallPull || 0, targetPull, targetPull > (this.wallPull || 0) ? 14 : 10, dt);
     const pullEff = this.wallPull * (1 - clamp(ob * 1.4, 0, 1));
     if (pullEff > 0.002) {
-      const sx = lh ? -1 : 1;
+      // 标准右手空间计算；左手持枪由下方 2167 统一单次镜像，避免双重取反
       pos.z += pullEff * 0.135;
       pos.y -= pullEff * 0.045;
-      pos.x -= pullEff * 0.032 * sx;
+      pos.x -= pullEff * 0.032;
       rot.x += pullEff * 0.42;
-      rot.y -= pullEff * 0.14 * sx;
-      rot.z += pullEff * 0.16 * sx;
+      rot.y -= pullEff * 0.14;
+      rot.z += pullEff * 0.16;
     }
 
-    // G02 枪口上升细烟与可选局部轻热浪（低画质/开镜/关闭开关自动禁用热浪）
+    // G02 枪口上升细烟（低画质降频，热浪面片延后至 m.group.updateMatrix() 后零滞后定位）
     if (this.barrelHeat > 0.28 && S.v8FeelFx !== false && !this.hidden && typeof Effects !== 'undefined' && Effects.muzzleWisp) {
       const rate = S.quality === 'low' ? 2.8 : 6.0;
       this.heatEmitAcc += dt * rate * this.barrelHeat;
@@ -1168,24 +1169,6 @@ class ViewModel {
       }
     } else {
       this.heatEmitAcc = 0;
-    }
-    if (this.heatShimmerMesh && this.heatShimmerMat) {
-      const showShim = this.barrelHeat > 0.40
-        && S.v8FeelFx !== false
-        && S.v8HeatShimmer !== false
-        && S.quality !== 'low'
-        && !this.hidden
-        && ob < 0.35
-        && (actor.zoom || 0) === 0
-        && m.muzzle;
-      this.heatShimmerMesh.visible = !!showShim;
-      if (showShim) {
-        this.heatShimmerMat.uniforms.uTime.value = this.t;
-        this.heatShimmerMat.uniforms.uHeat.value = this.barrelHeat;
-        _vmA.copy(m.muzzle.position).applyMatrix4(m.group.matrix);
-        this.heatShimmerMesh.position.set(_vmA.x, _vmA.y + 0.055, _vmA.z);
-        this.heatShimmerMesh.lookAt(0, 0, 0);
-      }
     }
 
     // 走动摆动、武器重量惯性与横移微倾
@@ -1589,6 +1572,7 @@ class ViewModel {
       this.inspect = -1;
     }
     // G04 分枪类自然检视编排（保留冷兵器专属检视不变）
+    let inspectCharmImpulse = 0;
     if (this.inspect >= 0) {
       const feelOn = S.v8FeelFx !== false;
       if (!feelOn) {
@@ -1609,10 +1593,7 @@ class ViewModel {
         if (ins.revSpin > 0 && m.cylinder) {
           this.revCylTarget += dt * 4.5 * ins.revSpin;
         }
-        if (Math.abs(ins.charmPulse) > 0.01) {
-          this.charmVelX = (this.charmVelX || 0) + ins.charmPulse * dt * 2.2;
-          this.charmVelZ = (this.charmVelZ || 0) + ins.charmPulse * dt * 1.4;
-        }
+        inspectCharmImpulse = ins.charmPulse || 0;
         if (T >= 1) this.inspect = -1;
       }
     }
@@ -2150,15 +2131,15 @@ class ViewModel {
       m.karambit.rotation.x = ang;
     }
 
-    // 2 自由度弹簧挂件物理更新（响应平移/前后加速/跳跃/甩枪角速度/开火后坐）
+    // 2 自由度弹簧挂件物理更新（响应平移/前后加速/跳跃/甩枪角速度/开火后坐 + G04 检视摆动脉冲）
     if (m.charmPivot && typeof Gunsmith !== 'undefined' && Gunsmith.updateCharmPhysics) {
       Gunsmith.updateCharmPhysics(
         m.charmPivot,
         dt,
-        latV * 2.4 + this.swayX * 6.0,
+        latV * 2.4 + this.swayX * 6.0 + inspectCharmImpulse * 4.5,
         actor.vel.y * 0.4 + ky * 2.2,
         fwdV * 2.0 + kz * 5.0,
-        -sxIn * 0.055 + kry * 1.4,
+        -sxIn * 0.055 + kry * 1.4 + inspectCharmImpulse * 2.5,
         -syIn * 0.055 + krx * 1.6,
       );
     }
@@ -2198,6 +2179,25 @@ class ViewModel {
     m.group.rotation.set(rot.x, rot.y, rot.z, 'YXZ');
     m.group.updateMatrix();
     m.group.matrixWorldNeedsUpdate = true;
+    // G02 局部热浪面片在当帧矩阵更新后精准贴附枪口上方（零 1 帧滞后）
+    if (this.heatShimmerMesh && this.heatShimmerMat) {
+      const showShim = this.barrelHeat > 0.40
+        && S.v8FeelFx !== false
+        && S.v8HeatShimmer !== false
+        && S.quality !== 'low'
+        && !this.hidden
+        && ob < 0.35
+        && (actor.zoom || 0) === 0
+        && m.muzzle;
+      this.heatShimmerMesh.visible = !!showShim;
+      if (showShim) {
+        this.heatShimmerMat.uniforms.uTime.value = this.t;
+        this.heatShimmerMat.uniforms.uHeat.value = this.barrelHeat;
+        _vmA.copy(m.muzzle.position).applyMatrix4(m.group.matrix);
+        this.heatShimmerMesh.position.set(_vmA.x, _vmA.y + 0.055, _vmA.z);
+        this.heatShimmerMesh.lookAt(0, 0, 0);
+      }
+    }
 
     // 手臂装配（生化利爪直接使用异变手爪，隐藏人类战术手套袖管）
     if (m.isClaws) {

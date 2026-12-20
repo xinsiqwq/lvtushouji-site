@@ -164,6 +164,76 @@ const HUD = (() => {
   let v8DogtagTray = null, v8AchToast = null, v8AchTimer = 0;
   let v8DefuseWasActive = false, v8DefuseLastFuse = null, v8DefuseLastRound = -1;
   let v8PrevArmor = null, v8ArmorBreakFlash = 0;
+  // G11 同装对决（6 套标准配装，kitVersion: 1；客户端绝不抽签，只展示权威状态）
+  const V8_KIT_VERSION = 1;
+  const V8_KITS = Object.freeze({
+    pistol01: Object.freeze({ id: 'pistol01', version: 1, name: '沙鹰快攻', primary: null, secondary: 'deagle', armor: 100, helmet: false, nades: Object.freeze(['flash']) }),
+    rifle01: Object.freeze({ id: 'rifle01', version: 1, name: '步枪标配', primary: 'ak47', secondary: 'p250', armor: 100, helmet: true, nades: Object.freeze(['smoke', 'flash']) }),
+    smg01: Object.freeze({ id: 'smg01', version: 1, name: '冲锋突击', primary: 'p90', secondary: 'usp', armor: 100, helmet: true, nades: Object.freeze(['flash', 'flash']) }),
+    shotgun01: Object.freeze({ id: 'shotgun01', version: 1, name: '近战破点', primary: 'xm1014', secondary: 'p250', armor: 100, helmet: true, nades: Object.freeze(['smoke', 'he']) }),
+    sniper01: Object.freeze({ id: 'sniper01', version: 1, name: '狙击对决', primary: 'awp', secondary: 'p250', armor: 100, helmet: true, nades: Object.freeze(['flash']) }),
+    light01: Object.freeze({ id: 'light01', version: 1, name: '轻装战术', primary: 'famas', secondary: 'glock', armor: 100, helmet: false, nades: Object.freeze(['flash', 'smoke']) }),
+  });
+  let v8KitRevealEl = null, v8KitRevealState = null, v8KitRevealSig = '', v8KitLiveT = 0;
+  function ensureV8KitRevealDom() {
+    if (v8KitRevealEl) return;
+    if (typeof document === 'undefined' || !document.createElement) return;
+    const host = E.hud || document.getElementById('hud') || document.body;
+    if (!host || !host.appendChild) return;
+    v8KitRevealEl = document.createElement('div');
+    v8KitRevealEl.id = 'v8KitReveal';
+    v8KitRevealEl.className = 'hidden';
+    const head = document.createElement('div'); head.className = 'v8-kr-head';
+    const title = document.createElement('span'); title.className = 'v8-kr-title';
+    const ver = document.createElement('span'); ver.className = 'v8-kr-ver';
+    head.appendChild(title); head.appendChild(ver);
+    const body = document.createElement('div'); body.className = 'v8-kr-body';
+    const lock = document.createElement('div'); lock.className = 'v8-kr-lock';
+    v8KitRevealEl.appendChild(head); v8KitRevealEl.appendChild(body); v8KitRevealEl.appendChild(lock);
+    v8KitRevealEl._refs = { title, ver, body, lock };
+    host.appendChild(v8KitRevealEl);
+  }
+  function renderV8KitReveal(md, dt) {
+    const st = v8KitRevealState || (md && md.sameLoadout) || (game && game.sameLoadout) || null;
+    if (!st || !st.enabled || isKillcamPlaying()) {
+      v8KitLiveT = 0;
+      if (v8KitRevealEl) v8KitRevealEl.classList.add('hidden');
+      return;
+    }
+    const phase = md ? md.phase : 'freeze';
+    if (phase === 'live') v8KitLiveT += (Number(dt) || 0);
+    else v8KitLiveT = 0;
+    const showCard = phase === 'freeze' || (phase === 'live' && v8KitLiveT < 2.5);
+    if (!showCard) {
+      if (v8KitRevealEl) v8KitRevealEl.classList.add('hidden');
+      return;
+    }
+    ensureV8KitRevealDom();
+    if (!v8KitRevealEl || !v8KitRevealEl._refs) return;
+    const kitVer = Number(st.kitVersion != null ? st.kitVersion : V8_KIT_VERSION);
+    const kit = V8_KITS[st.kitId];
+    const mismatch = kitVer !== V8_KIT_VERSION || !kit;
+    const sig = `${st.kitId || ''}|${kitVer}|${st.round || 0}|${st.buyLocked !== false ? 1 : 0}|${mismatch ? 1 : 0}`;
+    if (sig !== v8KitRevealSig) {
+      v8KitRevealSig = sig;
+      const r = v8KitRevealEl._refs;
+      v8KitRevealEl.classList.toggle('warn', mismatch);
+      if (mismatch) {
+        r.title.textContent = '同装对决 · 配置版本不兼容';
+        r.ver.textContent = `v${kitVer}`;
+        r.body.textContent = `收到未知装备包 ${st.kitId || '?'}（当前客户端支持 v${V8_KIT_VERSION}），请联系房主更新或重进房间。`;
+        r.lock.textContent = '同装对决 · 本回合禁止购买';
+      } else {
+        const nmOf = (id) => (id && typeof WEAPONS !== 'undefined' && WEAPONS[id] && WEAPONS[id].name) || id || '';
+        const gear = [kit.primary ? nmOf(kit.primary) : null, kit.secondary ? nmOf(kit.secondary) : null, kit.helmet ? '头盔+防弹衣' : '防弹衣', kit.nades.join('/')].filter(Boolean).join(' · ');
+        r.title.textContent = `同装对决 · 第 ${(st.round || (md && md.round) || 1)} 回合 · ${kit.name}`;
+        r.ver.textContent = `${kit.id} v${kit.version}`;
+        r.body.textContent = gear;
+        r.lock.textContent = st.buyLocked !== false ? '同装对决 · 本回合禁止购买' : '同装对决已就绪';
+      }
+    }
+    v8KitRevealEl.classList.remove('hidden');
+  }
   const V8_SVG_EMBLEMS = {
     normal: '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 4h12l2 2v12l-2 2H6l-2-2V6l2-2zm6 4-4 5h3v3l5-5h-3V8z"/></svg>',
     headshot: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4" stroke="currentColor" stroke-width="1.6"/><path fill="currentColor" d="M12 6.8c-2.6 0-4.6 1.9-4.6 4.4 0 1.4.6 2.5 1.5 3.3V16h1.6v-1.1h1v1.1h1v-1.1h1V16h1.6v-1.5c.9-.8 1.5-1.9 1.5-3.3 0-2.5-2-4.4-4.6-4.4zm-1.8 5.2a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm3.6 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2z"/></svg>',
@@ -806,6 +876,19 @@ const HUD = (() => {
       batchHit = false; batchHs = false; batchKill = false; batchSnd = null; batchQueued = false;
       postMatchShown = false; postMatchHold = false; postMatchSig = '';
       lastPrompt = '';
+      clearV8Dogtags();
+      v8SeenKills.clear();
+      v8SeenAchs.clear();
+      v8KitRevealState = null;
+      v8KitRevealSig = '';
+      v8KitLiveT = 0;
+      v8PrevArmor = null;
+      v8ArmorBreakFlash = 0;
+      v8DefuseWasActive = false;
+      v8DefuseLastFuse = null;
+      if (v8KitRevealEl) v8KitRevealEl.classList.add('hidden');
+      if (E.contextPrompt) E.contextPrompt._ctxRefs = null;
+      if (E.hpbox) E.hpbox.classList.remove('armor-break-flash');
       if (E.killfeed) E.killfeed.innerHTML = '';
       if (E.dmgdir) E.dmgdir.innerHTML = '';
       if (E.radioFeed) E.radioFeed.innerHTML = '';
@@ -1316,6 +1399,13 @@ const HUD = (() => {
 
     clearV8Dogtags,
     getV8DogtagCount() { return v8Dogtags.length; },
+    V8_KITS,
+    V8_KIT_VERSION,
+    setSameLoadoutState(state) {
+      v8KitRevealState = state || null;
+      v8KitRevealSig = '';
+      renderV8KitReveal(game ? game.mode : null, 0);
+    },
 
     addRadarDeath(x, z, team) {
       radarDeaths.push({ x, z, team: team || '', t: 6.0, maxT: 6.0 });
@@ -1875,12 +1965,17 @@ const HUD = (() => {
 
       // 金钱/购买提示（同步自定义购买键位）
       setText('money', md.infiniteMoney ? '$ ∞' : '$' + P.money);
+      const slState = v8KitRevealState || (md && md.sameLoadout) || (g && g.sameLoadout) || null;
+      const slLocked = !!(slState && slState.enabled && slState.buyLocked !== false);
       const canBuyNow = !!(md.canBuy && md.canBuy(P)) && !buyOpen;
-      show('buyhint', canBuyNow);
-      if (canBuyNow) {
+      show('buyhint', canBuyNow || (slLocked && P.alive && md.phase === 'freeze'));
+      if (slLocked && P.alive && md.phase === 'freeze') {
+        setHTML('buyhint', '<b>同装对决</b> · 本回合禁止购买');
+      } else if (canBuyNow) {
         const bk = formatKeyCode(Input.codeFor('buy') || 'KeyB');
         setHTML('buyhint', `按 <b>${esc(bk)}</b> 购买`);
       }
+      renderV8KitReveal(md, dt);
 
       // 顶栏（靶场模式默认隐藏杂乱比分，挑战计时才显示计时胶囊）
       const seconds = md.timeLeft?.() ?? null;
@@ -1994,8 +2089,8 @@ const HUD = (() => {
       if (!P.alive && lastPrompt) api.setPrompt('');
       // G08 上下文交互提示：优先读取 Astra A02 contextTarget，否则从实时掉落物 / C4 推导
       if (P.alive && inFirstPerson) {
-        const useKeyLbl = (typeof Keybinds !== 'undefined' && Keybinds.label)
-          ? Keybinds.label('use')
+        const useKeyLbl = (typeof Input !== 'undefined' && Input.codeFor && typeof formatKeyCode === 'function')
+          ? formatKeyCode(Input.codeFor('use') || 'KeyE')
           : 'E';
         const isTouch = !!(typeof TouchHud !== 'undefined' && TouchHud.isTouchDevice && TouchHud.isTouchDevice());
         let ctxTarget = g.contextTarget || null;

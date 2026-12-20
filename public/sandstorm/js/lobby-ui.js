@@ -226,6 +226,74 @@ const LobbyUI = (() => {
   }
 
   // ---------------- Tab 1: 作战部署 ----------------
+  // G11 同装对决（Same-Loadout Duel）规则与互斥工具（客户端绝不抽签，只配置房间规则并由权威端发装）
+  const V8_SL_MODES = new Set(['comp', 'wingman', 'retake']);
+  const V8_SL_EXCL_MUTS = new Set(['randomgun', 'pistol', 'sniper', 'scout']);
+  function ensureDeploySameLoadoutRow() {
+    const mutRow = $('optMutRow');
+    if (!mutRow || !mutRow.parentNode || $('optSameLoadoutRow')) return;
+    const row = document.createElement('div');
+    row.id = 'optSameLoadoutRow';
+    row.className = 'v8-same-loadout-row';
+    const lbl = document.createElement('label');
+    lbl.className = 'lbchk';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.id = 'optSameLoadoutChk';
+    const txt = document.createElement('span');
+    txt.textContent = '同装对决（每回合双方统一发装，禁止购买）';
+    lbl.appendChild(chk); lbl.appendChild(txt);
+    const note = document.createElement('span');
+    note.id = 'optSameLoadoutNote';
+    note.className = 'v8-sl-note';
+    row.appendChild(lbl); row.appendChild(note);
+    mutRow.parentNode.insertBefore(row, mutRow.nextSibling);
+    chk.addEventListener('change', () => {
+      if (typeof Engine === 'undefined') return;
+      if (!V8_SL_MODES.has(Engine.opts.mode)) { chk.checked = false; return; }
+      Engine.opts.sameLoadout = !!chk.checked;
+      if (Engine.opts.sameLoadout) {
+        const cur = new Set(Engine.opts.mutators || []);
+        for (const ex of V8_SL_EXCL_MUTS) cur.delete(ex);
+        Engine.opts.mutators = normMutators(Array.from(cur));
+        Settings.data.mutators = Engine.opts.mutators.slice();
+      }
+      Settings.data.sameLoadout = !!Engine.opts.sameLoadout;
+      Settings.save();
+      renderDeployTab();
+      if (typeof Sound !== 'undefined' && Sound.play) { Sound.init(); Sound.play('ui_click'); }
+    });
+  }
+  function ensureCloudSameLoadoutRow() {
+    const mutBox = $('cloudCreateMuts');
+    if (!mutBox || !mutBox.parentNode || $('cloudSameLoadoutRow')) return;
+    const row = document.createElement('div');
+    row.id = 'cloudSameLoadoutRow';
+    row.className = 'v8-same-loadout-row';
+    const lbl = document.createElement('label');
+    lbl.className = 'lbchk';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.id = 'cloudSameLoadoutChk';
+    const txt = document.createElement('span');
+    txt.textContent = '同装对决（回合制自定义）';
+    lbl.appendChild(chk); lbl.appendChild(txt);
+    const note = document.createElement('span');
+    note.id = 'cloudSameLoadoutNote';
+    note.className = 'v8-sl-note';
+    row.appendChild(lbl); row.appendChild(note);
+    mutBox.parentNode.appendChild(row);
+    chk.addEventListener('change', () => {
+      if (!V8_SL_MODES.has(cloudDraft.mode)) { chk.checked = false; return; }
+      cloudDraft.sameLoadout = !!chk.checked;
+      if (cloudDraft.sameLoadout) {
+        cloudDraft.mutators = normMutators((cloudDraft.mutators || []).filter((x) => !V8_SL_EXCL_MUTS.has(x)));
+      }
+      renderCloudTab();
+      if (typeof Sound !== 'undefined') Sound.play('ui_click');
+    });
+  }
+
   function renderDeployTab() {
     if (typeof Engine === 'undefined') return;
     const O = Engine.opts;
@@ -291,6 +359,25 @@ const LobbyUI = (() => {
     if ($('optSizeRow')) $('optSizeRow').classList.toggle('hidden', isRange || isParkour || isWingman);
     if ($('optTeamRow')) $('optTeamRow').classList.toggle('hidden', isParkour || isZombie);
     if ($('optMutRow')) $('optMutRow').classList.toggle('hidden', isRange || isParkour);
+    ensureDeploySameLoadoutRow();
+    const slRow = $('optSameLoadoutRow');
+    const slChk = $('optSameLoadoutChk');
+    const slNote = $('optSameLoadoutNote');
+    if (slRow && slChk && slNote) {
+      const allowed = V8_SL_MODES.has(O.mode);
+      if (!allowed && O.sameLoadout) O.sameLoadout = false;
+      slRow.classList.toggle('hidden', isRange || isParkour);
+      slChk.disabled = !allowed;
+      slChk.checked = !!(allowed && O.sameLoadout);
+      const hasExcl = (O.mutators || []).some((x) => V8_SL_EXCL_MUTS.has(x));
+      slNote.textContent = !allowed
+        ? '仅回合制模式（竞技/搭档/回防）支持同装对决'
+        : slChk.checked
+          ? '已启用：自动禁用随机枪/手枪/狙击/鸟狙修改器，本回合禁购'
+          : hasExcl
+            ? '提示：开启后将自动取消互斥的武器修改器'
+            : '可选：每回合双方统一发装（6 套标准配装）';
+    }
 
     const syncSeg = (id, val) => {
       const el = $(id);
@@ -400,6 +487,20 @@ const LobbyUI = (() => {
     if (pubChk) pubChk.checked = !!cloudDraft.isPublic;
     const coopChk = $('cloudCoopChk');
     if (coopChk) coopChk.checked = !!cloudDraft.coopMode;
+    ensureCloudSameLoadoutRow();
+    const cSlChk = $('cloudSameLoadoutChk');
+    const cSlNote = $('cloudSameLoadoutNote');
+    if (cSlChk && cSlNote) {
+      const allowed = V8_SL_MODES.has(cloudDraft.mode);
+      if (!allowed && cloudDraft.sameLoadout) cloudDraft.sameLoadout = false;
+      cSlChk.disabled = !allowed;
+      cSlChk.checked = !!(allowed && cloudDraft.sameLoadout);
+      cSlNote.textContent = !allowed
+        ? '仅回合制（竞技/搭档/回防）可用'
+        : cSlChk.checked
+          ? '已互斥清理武器修改器，由房主/权威端每回合发装'
+          : '每回合双方同装对决，禁购';
+    }
     renderCloudPresets();
     renderCloudRoomList();
   }
@@ -881,6 +982,10 @@ const LobbyUI = (() => {
         } else {
           if (cur.has(v)) cur.delete(v); else cur.add(v);
         }
+        if (V8_SL_EXCL_MUTS.has(v) && cur.has(v) && Engine.opts.sameLoadout) {
+          Engine.opts.sameLoadout = false;
+          Settings.data.sameLoadout = false;
+        }
         Engine.opts.mutators = normMutators(Array.from(cur));
         Settings.data.mutators = Engine.opts.mutators.slice();
         if (Engine.opts.mutators.includes('scout')) {
@@ -954,6 +1059,9 @@ const LobbyUI = (() => {
             if (v) cur.add(v);
           } else {
             if (cur.has(v)) cur.delete(v); else cur.add(v);
+          }
+          if (V8_SL_EXCL_MUTS.has(v) && cur.has(v) && cloudDraft.sameLoadout) {
+            cloudDraft.sameLoadout = false;
           }
           cloudDraft.mutators = normMutators(Array.from(cur));
           renderCloudTab();
@@ -1053,6 +1161,7 @@ const LobbyUI = (() => {
             mode: cloudDraft.mode,
             map: cloudDraft.map,
             mutators: cloudDraft.mutators.slice(),
+            sameLoadout: !!(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout),
             coopMode: !!cloudDraft.coopMode,
             presetId: cloudDraft.presetId || '',
             size: cloudDraft.mode === 'wingman' ? 2 : (Engine.opts.size || 5),

@@ -244,6 +244,7 @@ const Engine = {
     map: Settings.data.map || 'dust',
     lowGrav: !!Settings.data.lowGrav,
     mutators: Array.isArray(Settings.data.mutators) ? Settings.data.mutators.slice() : [],
+    sameLoadout: !!Settings.data.sameLoadout,
     parkourTrack: 'hardcore',
     ff: false,
   },
