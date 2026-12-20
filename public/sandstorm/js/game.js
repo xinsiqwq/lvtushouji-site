@@ -1332,19 +1332,22 @@ class Game {
     const existing = d.n != null && this.drops.find(x => x.nid === d.n);
     if (existing && (!snapshot || existing.c4 !== isC4 || (!isC4 && existing.inst.id !== d.w))) return;
     const inst = isC4 ? null : (existing ? existing.inst : new WeaponInst(d.w));
+    let ammoKnown = false;
     if (inst && Array.isArray(d.ammo)) {
       const [mag, reserve, burst] = d.ammo;
       if (Number.isSafeInteger(mag) && mag >= 0 && mag <= inst.def.mag) inst.mag = mag;
       if (Number.isSafeInteger(reserve) && reserve >= 0 && reserve <= 65535) inst.reserve = reserve;
+      ammoKnown = Number.isSafeInteger(mag) && mag === inst.mag && mag >= 0 && mag <= inst.def.mag &&
+        Number.isSafeInteger(reserve) && reserve === inst.reserve && reserve >= 0 && reserve <= 65535;
       if (burst === 0 || burst === 1) inst.burst = !!burst && !!inst.def.burstMode;
     }
-    if (existing) return;
+    if (existing) { existing.ammoKnown = ammoKnown; return; }
     const skinId = !isC4 && typeof Skins !== 'undefined' && d.sk != null ? Skins.byIndex(d.sk) : 'default';
     const mesh = Models.thirdPerson(isC4 ? 'c4' : d.w, skinId).group;
     const vel = new THREE.Vector3();
     if (Array.isArray(d.v) && d.v.length >= 3 && d.v.slice(0, 3).every(Number.isFinite)) _vn(d.v, vel);
     const drop = {
-      inst, skinId, c4: isC4, mesh, pos: _vn(d.p), vel,
+      inst, ammoKnown, skinId, c4: isC4, mesh, pos: _vn(d.p), vel,
       ry: Number.isFinite(d.ry) ? d.ry : 0, spin: Number.isFinite(d.sp) ? d.sp : 0,
       rest: !!d.rest, t: Number.isFinite(d.age) ? Math.max(0, d.age) : 0,
       owner: this.net?.byId?.get(d.owner) || null, nid: d.n,
@@ -1396,8 +1399,15 @@ class Game {
         (this.mut.scout && def.id !== 'ssg08')) return null;
     return 'primary';
   }
+  plantSiteAt(a) {
+    const md = this.mode;
+    if (!a.onGround || a.team !== 'T' || !a.inv.c4 || !this.map || !md || md.id === 'retake') return null;
+    const site = this.map.inSite(a.pos);
+    return site && (md.canPlant ? md.canPlant(a, site) :
+      md.phase === 'live' && md.bomb && !md.bomb.planted && (!md.lockedSite || site === md.lockedSite)) ? site : null;
+  }
   hasSwappableDropNear(a) {
-    if (!a || !a.alive || a.canBecomeHero) return null;
+    if (!a || !a.alive || a.canBecomeHero || this.plantSiteAt(a)) return null;
     let best = null, bd = Infinity;
     for (const d of this.drops) {
       const slot = this.pickupSlot(a, d);
@@ -1430,7 +1440,7 @@ class Game {
       if (!a.alive || a.mirror || a.disconnected) continue;
       if (!this.drops.length) break;
       // E 先处理目标交互。换枪只取提示中的最近一把，避免同一按键连换多次。
-      const usingBomb = a.cmd.use && this.canDefuseAt(a);
+      const usingBomb = (a.cmd.use || a.cmd.usePressed) && (this.canDefuseAt(a) || this.plantSiteAt(a));
       const swap = !usingBomb && (a.isPlayer || a.remote) && a.cmd.usePressed && this.hasSwappableDropNear(a);
       if (swap) {
         this.take(a, swap, this.drops.indexOf(swap));
@@ -2832,6 +2842,7 @@ class Game {
   }
 
   updateContextPrompt() {
+    this.contextTarget = null;
     if (typeof HUD === 'undefined' || !HUD.setPrompt) return;
     const P = this.player, md = this.mode;
     if (!P || !P.alive || this.spectatorOnly || this.over || HUD.buyOpen || HUD.radioOpen) {
@@ -2850,23 +2861,30 @@ class Game {
         return;
       }
     }
-    if (P.defusing || P.planting) { HUD.setPrompt(''); return; }
     if (this.canDefuseAt(P)) {
-      HUD.setPrompt(`[${useKey}] 按住拆除 C4 (${P.inv.defuser ? '5s' : '10s'})`);
+      const B = md.bomb, requiredSec = P.inv.defuser ? 5 : 10;
+      const holding = !!P.defusing && (this.client || B.defuser === P);
+      const progressSec = holding ? Math.min(requiredSec, Math.max(0, P.defuseT || 0)) : 0;
+      this.contextTarget = { kind: 'defuse', fuseSec: B.timer, requiredSec, progressSec, holding,
+        marginSec: B.timer - (requiredSec - progressSec), estimated: !!this.client };
+      if (!HUD.setContextTarget) HUD.setPrompt(`[${useKey}] 按住拆除 C4 (${requiredSec}s)`);
       return;
     }
     // 2) 安放 C4 提示
-    if (P.team === 'T' && P.inv.c4 && !P.planting && md && md.canPlant && this.map) {
-      const site = this.map.inSite(P.pos);
-      if (site && md.canPlant(P, site)) {
-        HUD.setPrompt(`[${useKey}] 按住安放 C4 (${site} 点)`);
-        return;
-      }
+    if (P.defusing || P.planting) { HUD.setPrompt(''); return; }
+    const site = this.plantSiteAt(P);
+    if (site) {
+      HUD.setPrompt(`[${useKey}] 按住安放 C4 (${site} 点)`);
+      return;
     }
     // 3) 地上武器交换提示
     const nearDrop = this.hasSwappableDropNear(P);
     if (nearDrop && nearDrop.inst) {
-      HUD.setPrompt(`[${useKey}] 交换 ${nearDrop.inst.def.name}`);
+      const { id: wid, mag, reserve } = nearDrop.inst;
+      const ammoKnown = nearDrop.ammoKnown !== false && Number.isSafeInteger(mag) && Number.isSafeInteger(reserve);
+      this.contextTarget = { kind: 'gun', dropId: nearDrop.nid, wid, ammoKnown,
+        ...(ammoKnown ? { mag, reserve } : {}) };
+      if (!HUD.setContextTarget) HUD.setPrompt(`[${useKey}] 交换 ${nearDrop.inst.def.name}`);
       return;
     }
     HUD.setPrompt('');

@@ -2759,7 +2759,7 @@ class NetClient {
     if (P.team === 'CT' && C4Clock.active(g.mode)) {
       const inRange = c.use && g.canDefuseAt(P);
       if (inRange) {
-        if (!P.defusing) { P.defusing = true; this._predDefuseUntil = wallNow + grace; }
+        if (!P.defusing) { P.defuseT = 0; P.defusing = true; this._predDefuseUntil = wallNow + grace; }
       } else if (P.defusing) {
         P.defusing = false;
         this._predDefuseUntil = wallNow + grace;
