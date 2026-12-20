@@ -27,7 +27,7 @@ export const FEEDBACK_LIMITS = Object.freeze({
   clientVersionMaxLen: 64,
   adminNoteMaxLen: 1000,
   stateMaxBytes: 64 * 1024,
-  screenshotMaxChars: 64 * 1024,
+  screenshotMaxChars: 360 * 1024,
   maxDepth: 10,
   maxStringLeafChars: 2000,
   maxArrayLength: 100,
@@ -331,7 +331,7 @@ export function validateAndSanitizeFeedbackPayload(
     }
     const trimmedShot = body.screenshot.trim();
     if (trimmedShot.length > FEEDBACK_LIMITS.screenshotMaxChars) {
-      return { ok: false, error: '截图体积超过 64KB 限制' };
+      return { ok: false, error: '截图体积超过 360KB 限制' };
     }
     if (!SCREENSHOT_DATA_URL_RE.test(trimmedShot)) {
       return {

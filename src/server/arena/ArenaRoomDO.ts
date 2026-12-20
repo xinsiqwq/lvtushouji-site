@@ -44,7 +44,8 @@ import {
 import { writeAppLog } from '../lib/app-logger';
 import type { AppBindings } from '../types';
 
-const ROOM_MAX_TTL_MS = 30 * 60 * 1000; // 30-minute hard lifetime ceiling
+const ROOM_MAX_TTL_MS = 30 * 60 * 1000; // 30-minute rolling active window
+const ROOM_HARD_MAX_TTL_MS = 6 * 60 * 60 * 1000; // 6-hour hard lifetime ceiling from createdAt
 const EMPTY_ROOM_IDLE_MS = 90 * 1000; // 90s idle reclaim after last human leaves
 const MAX_ROOM_SPECTATORS = 4; // Read-only spectator seats even when room is full
 const RECONNECT_GRACE_MS = 8_000; // 8s short-disconnect reconnect grace preserving pid
@@ -407,6 +408,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
   private hostGraceUntil = 0;
   private hostGraceWasLive = false;
   private deferredLobbySyncAt = 0;
+  private idleReclaimAt = 0;
   private stateFlushDueAt = 0;
   private lastHotStateWriteAt = 0;
   private socketAttachments = new Map<WebSocket, SandstormSocketAttachment>();
@@ -667,6 +669,15 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         'ALTER TABLE sandstorm_state ADD COLUMN deferred_lobby_sync_at INTEGER NOT NULL DEFAULT 0',
       );
     }
+    if (!cols.has('idle_reclaim_at')) {
+      try {
+        this.ctx.storage.sql.exec(
+          'ALTER TABLE sandstorm_state ADD COLUMN idle_reclaim_at INTEGER NOT NULL DEFAULT 0',
+        );
+      } catch {
+        /* Column already exists on upgraded DB */
+      }
+    }
 
     this.loadStateFromSqlite();
   }
@@ -772,8 +783,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     const current = rows[0] ? Math.max(1, Number(rows[0].next_pid)) : 1;
     this.ctx.storage.sql.exec(
       `INSERT INTO sandstorm_state (
-         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json, zombie_state_json, host_grace_until, host_grace_was_live, deferred_lobby_sync_at
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json, zombie_state_json, host_grace_until, host_grace_was_live, deferred_lobby_sync_at, idle_reclaim_at
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET next_pid = excluded.next_pid`,
       current + 1,
       this.sandstormPhase,
@@ -789,6 +800,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.hostGraceUntil,
       this.hostGraceWasLive ? 1 : 0,
       this.deferredLobbySyncAt,
+      this.idleReclaimAt,
     );
     return current;
   }
@@ -1115,8 +1127,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         host_grace_until?: number;
         host_grace_was_live?: number;
         deferred_lobby_sync_at?: number;
+        idle_reclaim_at?: number;
       }>(
-        'SELECT phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json, zombie_state_json, host_grace_until, host_grace_was_live, deferred_lobby_sync_at FROM sandstorm_state WHERE id = 1',
+        'SELECT phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json, zombie_state_json, host_grace_until, host_grace_was_live, deferred_lobby_sync_at, idle_reclaim_at FROM sandstorm_state WHERE id = 1',
       )
       .toArray();
     const state = stateRows[0];
@@ -1137,6 +1150,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.hostGraceUntil = Math.max(0, Math.trunc(Number(state.host_grace_until) || 0));
       this.hostGraceWasLive = Number(state.host_grace_was_live) === 1;
       this.deferredLobbySyncAt = Math.max(0, Math.trunc(Number(state.deferred_lobby_sync_at) || 0));
+      this.idleReclaimAt = Math.max(0, Math.trunc(Number(state.idle_reclaim_at) || 0));
       this.pendingLobbyD1Sync = this.deferredLobbySyncAt > 0;
     } else {
       this.sandstormPhase = 'lobby';
@@ -1152,6 +1166,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.hostGraceUntil = 0;
       this.hostGraceWasLive = false;
       this.deferredLobbySyncAt = 0;
+      this.idleReclaimAt = 0;
       this.pendingLobbyD1Sync = false;
     }
   }
@@ -1195,8 +1210,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.lastHotStateWriteAt = Date.now();
     this.ctx.storage.sql.exec(
       `INSERT INTO sandstorm_state (
-         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json, zombie_state_json, host_grace_until, host_grace_was_live, deferred_lobby_sync_at
-       ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json, zombie_state_json, host_grace_until, host_grace_was_live, deferred_lobby_sync_at, idle_reclaim_at
+       ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          phase = excluded.phase,
          archive_token = excluded.archive_token,
@@ -1210,7 +1225,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
          zombie_state_json = excluded.zombie_state_json,
          host_grace_until = excluded.host_grace_until,
          host_grace_was_live = excluded.host_grace_was_live,
-         deferred_lobby_sync_at = excluded.deferred_lobby_sync_at`,
+         deferred_lobby_sync_at = excluded.deferred_lobby_sync_at,
+         idle_reclaim_at = excluded.idle_reclaim_at`,
       this.sandstormPhase,
       this.archiveToken,
       this.turnToken,
@@ -1224,6 +1240,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.hostGraceUntil,
       this.hostGraceWasLive ? 1 : 0,
       this.deferredLobbySyncAt,
+      this.idleReclaimAt,
     );
   }
 
@@ -1367,6 +1384,40 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.pendingLobbyD1Sync = false;
   }
 
+  private extendActiveRoomTtl(now = Date.now()): boolean {
+    if (!this.meta) return false;
+    const parsedCreated = Date.parse(this.meta.createdAt);
+    const createdAtMs = Number.isFinite(parsedCreated) ? parsedCreated : now;
+    const hardCeiling = createdAtMs + ROOM_HARD_MAX_TTL_MS;
+    if (now >= hardCeiling) return false;
+    const nextExpires = Math.min(hardCeiling, now + ROOM_MAX_TTL_MS);
+    if (nextExpires <= this.meta.expiresAt) return false;
+    this.meta.expiresAt = nextExpires;
+    this.saveMetaToSqlite();
+    return true;
+  }
+
+  private clearIdleReclaim(): boolean {
+    if (this.idleReclaimAt === 0) return false;
+    this.idleReclaimAt = 0;
+    return true;
+  }
+
+  private armIdleReclaim(now = Date.now()): number {
+    const target = this.meta
+      ? Math.min(this.meta.expiresAt, now + EMPTY_ROOM_IDLE_MS)
+      : now + EMPTY_ROOM_IDLE_MS;
+    this.idleReclaimAt = target;
+    return target;
+  }
+
+  private getActiveHumanSockets(): WebSocket[] {
+    return this.getOpenSandstormSockets().filter((ws) => {
+      const att = this.readAttachment(ws);
+      return Boolean(att && (att.role === 'host' || att.role === 'guest'));
+    });
+  }
+
   private async scheduleNextAlarm(overrideMinMs?: number): Promise<void> {
     if (!this.meta) return;
     const now = Date.now();
@@ -1376,6 +1427,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     }
     if (this.deferredLobbySyncAt > 0 && this.deferredLobbySyncAt < nextAlarm) {
       nextAlarm = this.deferredLobbySyncAt;
+    }
+    if (this.idleReclaimAt > 0 && this.idleReclaimAt < nextAlarm) {
+      nextAlarm = this.idleReclaimAt;
     }
     if (this.stateFlushDueAt > 0 && this.stateFlushDueAt < nextAlarm) {
       nextAlarm = this.stateFlushDueAt;
@@ -1492,6 +1546,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.hostGraceUntil = 0;
     this.hostGraceWasLive = false;
     this.deferredLobbySyncAt = 0;
+    this.idleReclaimAt = 0;
     this.stateFlushDueAt = 0;
     if (code) {
       this.logArenaEvent('info', `房间关闭并回收：${reason}`, { code, reason });
@@ -1543,9 +1598,23 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     if (this.stateFlushDueAt > 0) {
       this.saveSandstormStateToSqlite();
     }
-    if (!this.meta || now >= this.meta.expiresAt) {
+    if (!this.meta) {
       await this.destroyRoom('房间超时自动回收', 1000);
       return;
+    }
+
+    let activeHumans = this.getActiveHumanSockets();
+    if (now >= this.meta.expiresAt) {
+      // Rolling TTL: active rooms renew up to the 6-hour hard ceiling instead of hard-kicking players at 30m
+      if (activeHumans.length > 0 && this.extendActiveRoomTtl(now)) {
+        if (this.clearIdleReclaim()) {
+          this.saveSandstormStateToSqlite();
+        }
+        await this.syncSandstormLobbyToD1();
+      } else {
+        await this.destroyRoom('房间超时自动回收', 1000);
+        return;
+      }
     }
 
     let justExpiredHostGrace = false;
@@ -1563,15 +1632,24 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       await this.syncSandstormLobbyToD1();
     }
 
-    const sockets = this.getOpenSandstormSockets();
-    const activeHumans = sockets.filter((ws) => {
-      const att = this.readAttachment(ws);
-      return att && (att.role === 'host' || att.role === 'guest');
-    });
+    activeHumans = this.getActiveHumanSockets();
     const hostGraceActive = this.hostGraceUntil > now;
-    if (activeHumans.length === 0 && !hostGraceActive) {
-      if (justExpiredHostGrace) {
-        await this.scheduleNextAlarm(Math.min(this.meta.expiresAt, now + EMPTY_ROOM_IDLE_MS));
+    if (activeHumans.length > 0) {
+      if (this.clearIdleReclaim()) {
+        this.saveSandstormStateToSqlite();
+      }
+      await this.scheduleNextAlarm();
+      return;
+    }
+    if (!hostGraceActive) {
+      if (justExpiredHostGrace || this.idleReclaimAt === 0) {
+        this.armIdleReclaim(now);
+        this.saveSandstormStateToSqlite();
+        await this.scheduleNextAlarm();
+        return;
+      }
+      if (now < this.idleReclaimAt) {
+        await this.scheduleNextAlarm();
         return;
       }
       await this.destroyRoom('房间超时自动回收', 1000);
@@ -1678,18 +1756,20 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.hostGraceUntil = 0;
       this.hostGraceWasLive = false;
       this.deferredLobbySyncAt = 0;
+      this.idleReclaimAt = Math.min(expiresAt, now + EMPTY_ROOM_IDLE_MS);
       this.stateFlushDueAt = 0;
 
       this.saveMetaToSqlite();
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO sandstorm_state (id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json, zombie_state_json, host_grace_until, host_grace_was_live, deferred_lobby_sync_at) VALUES (1, 1, 'lobby', '', ?, 0, '', 0, 0, '[]', '{}', '{}', 0, 0, 0)",
+        "INSERT OR REPLACE INTO sandstorm_state (id, next_pid, phase, archive_token, turn_token, last_archive_at, last_archive_match_id, score_red, score_blue, broken_destructibles_json, coop_cp_json, zombie_state_json, host_grace_until, host_grace_was_live, deferred_lobby_sync_at, idle_reclaim_at) VALUES (1, 1, 'lobby', '', ?, 0, '', 0, 0, '[]', '{}', '{}', 0, 0, 0, ?)",
         this.turnToken,
+        this.idleReclaimAt,
       );
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_reconnect');
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_participants');
       this.ctx.storage.sql.exec('DELETE FROM sandstorm_bans');
-      // Idle reclaim if creator never joins within 90s; refreshed on WS connect
-      await this.ctx.storage.setAlarm(Math.min(expiresAt, now + EMPTY_ROOM_IDLE_MS));
+      // Idle reclaim if creator never joins within 90s; cleared on WS connect
+      await this.scheduleNextAlarm();
       await this.syncSandstormLobbyToD1();
 
       const summary = this.buildSandstormLobbySummary()!;
@@ -1700,7 +1780,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       if (!this.meta) {
         this.loadStateFromSqlite();
       }
-      if (!this.meta || Date.now() >= this.meta.expiresAt) {
+      const statusNow = Date.now();
+      if (this.meta && statusNow >= this.meta.expiresAt && this.getActiveHumanSockets().length > 0) {
+        this.extendActiveRoomTtl(statusNow);
+      }
+      if (!this.meta || statusNow >= this.meta.expiresAt) {
         return Response.json({ error: '房间不存在或已过期' }, { status: 404 });
       }
       const activeUserIds: string[] = [];
@@ -2384,7 +2468,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         });
       }
       if (currentHumans === 0 && !(this.hostGraceUntil > Date.now())) {
-        await this.scheduleNextAlarm(Math.min(this.meta.expiresAt, Date.now() + EMPTY_ROOM_IDLE_MS));
+        this.armIdleReclaim(Date.now());
+        this.saveSandstormStateToSqlite();
+        await this.scheduleNextAlarm();
       }
       await this.syncSandstormLobbyToD1();
       return;
@@ -2445,6 +2531,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         verified: Boolean(att.userId),
       });
     }
+    this.extendActiveRoomTtl(Date.now());
+    if (this.clearIdleReclaim()) {
+      this.saveSandstormStateToSqlite();
+    }
     await this.scheduleNextAlarm();
     await this.syncSandstormLobbyToD1();
   }
@@ -2458,7 +2548,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     if (!this.meta) {
       this.loadStateFromSqlite();
     }
-    if (!this.meta || Date.now() >= this.meta.expiresAt) {
+    const msgNow = Date.now();
+    if (this.meta && msgNow >= this.meta.expiresAt && this.getActiveHumanSockets().length > 0) {
+      this.extendActiveRoomTtl(msgNow);
+    }
+    if (!this.meta || msgNow >= this.meta.expiresAt) {
       this.sendSandstormSys(ws, { t: 'error', msg: '房间已关闭或过期' });
       try {
         ws.close(1000, 'room_closed');
@@ -2964,10 +3058,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.meta.hostUserId = att.userId;
         this.meta.hostRankId = att.rankId;
         this.meta.hostAvatar = att.avatarPreset;
+        this.extendActiveRoomTtl(nowMs);
         this.saveMetaToSqlite();
         this.recordSandstormParticipant(att.pid, att.userId, name, att.rankId);
 
-        let tokensDirty = wasReconnectingGrace;
+        let tokensDirty = wasReconnectingGrace || this.clearIdleReclaim();
         if (!this.archiveToken) {
           this.archiveToken = crypto.randomUUID().replace(/-/g, '');
           tokensDirty = true;
@@ -3184,6 +3279,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           ...(loadoutPreview ? { loadout: loadoutPreview } : {}),
         });
       }
+      this.extendActiveRoomTtl(nowMs);
+      if (this.clearIdleReclaim()) {
+        this.saveSandstormStateToSqlite();
+      }
       await this.scheduleNextAlarm();
       await this.syncSandstormLobbyToD1();
       return;
@@ -3259,6 +3358,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         (to === '*' || to === '~') &&
         (bodyJson.includes('"t":"lobby"') ||
           bodyJson.includes('"t":"start"') ||
+          bodyJson.includes('"t":"rematch"') ||
           bodyJson.includes('"t":"end"') ||
           bodyJson.includes('"t":"score"') ||
           bodyJson.includes('"t":"round_start"') ||
@@ -3421,6 +3521,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             ctrl.t === 'zombie_supply'
           ) {
             applyGameEvent(ctrl as Record<string, unknown>);
+          } else if (ctrl.t === 'rematch') {
+            if (this.extendActiveRoomTtl(Date.now())) {
+              this.scheduleDeferredLobbySync(250);
+            }
           } else if (
             ctrl.t === 'lobby' ||
             ctrl.t === 'start' ||
@@ -3495,6 +3599,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               phaseChanged = true;
               stateDirty = true;
               dirty = true;
+            }
+            if (ctrl.t === 'start' || ctrl.t === 'end' || phaseChanged) {
+              if (this.extendActiveRoomTtl(Date.now())) {
+                dirty = true;
+              }
             }
             if (
               nextScoreRed !== null &&
@@ -4120,7 +4229,9 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         this.zombieState = createEmptyZombieState();
         stateDirty = true;
       }
-      await this.scheduleNextAlarm(Math.min(this.meta.expiresAt, Date.now() + EMPTY_ROOM_IDLE_MS));
+      this.armIdleReclaim(Date.now());
+      stateDirty = true;
+      await this.scheduleNextAlarm();
     }
 
     if (stateDirty) {

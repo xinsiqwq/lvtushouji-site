@@ -34,6 +34,7 @@ interface FakeEl {
   removed: boolean;
   width?: number;
   height?: number;
+  files?: unknown[];
   listeners: Record<string, Array<(ev: unknown) => void>>;
   addEventListener: (type: string, fn: (ev: unknown) => void) => void;
   dispatchEvent: (type: string, ev?: unknown) => void;
@@ -122,17 +123,20 @@ function makeFakeEl(id: string, tag = 'DIV', initialClasses: string[] = []): Fak
 }
 
 function createE07Vm(opts?: {
-  canvasMode?: 'ok' | 'tainted' | 'missing';
+  canvasMode?: 'ok' | 'tainted' | 'missing' | 'ladder';
   nowMs?: () => number;
+  decodeImage?: (src: string) => { width: number; height: number } | 'error';
 }) {
   let clockMs = 5000;
   const nowFn = opts?.nowMs || (() => clockMs);
   const windowListeners: Record<string, Array<(ev: unknown) => void>> = {};
+  const documentListeners: Record<string, Array<(ev: unknown) => void>> = {};
   const storage = new Map<string, string>();
   const createdDownloads: Array<{ filename: string; blobText?: string }> = [];
   const copiedTexts: string[] = [];
   const touchVisibilityCalls: boolean[] = [];
   const clickToPlayCalls: string[] = [];
+  const encodeAttempts: Array<{ width: number; height: number; mime: string; quality: number }> = [];
   let pointerUnlockCalls = 0;
 
   const elements = new Map<string, FakeEl>();
@@ -157,6 +161,14 @@ function createE07Vm(opts?: {
   shotChk.checked = true;
   register('fbStateChips', 'DIV');
   register('fbStateSize', 'SPAN');
+  register('fbShotDropzone', 'DIV');
+  const fileEl = register('fbShotFile', 'INPUT');
+  fileEl.files = [];
+  register('btnFbCaptureCanvas', 'BUTTON');
+  register('btnFbUploadShot', 'BUTTON');
+  const clearBtn = register('btnFbClearShot', 'BUTTON');
+  clearBtn.disabled = true;
+  register('fbShotSource', 'SPAN', ['hidden']);
   register('fbShotMeta', 'SPAN');
   register('fbShotPreviewWrap', 'DIV', ['hidden']);
   register('fbShotImg', 'IMG');
@@ -189,6 +201,10 @@ function createE07Vm(opts?: {
     activeElement: null as FakeEl | null,
     body: fakeBody,
     documentElement: fakeBody,
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      if (!documentListeners[type]) documentListeners[type] = [];
+      documentListeners[type]!.push(fn);
+    },
     getElementById(id: string) {
       return elements.get(id) || null;
     },
@@ -199,6 +215,7 @@ function createE07Vm(opts?: {
         el.getContext = (kind: string) => {
           if (kind !== '2d') return null;
           return {
+            clearRect() {},
             drawImage() {
               if (opts?.canvasMode === 'tainted') {
                 throw new Error('SecurityError: tainted canvas');
@@ -206,11 +223,25 @@ function createE07Vm(opts?: {
             },
           };
         };
-        el.toDataURL = (mime?: string) => {
+        el.toDataURL = (mime?: string, q?: number) => {
           if (opts?.canvasMode === 'tainted') {
             throw new Error('SecurityError: tainted canvas');
           }
           const fmt = mime === 'image/webp' ? 'webp' : 'jpeg';
+          const quality = typeof q === 'number' ? q : 0.8;
+          const w = Number(el.width) || 0;
+          const h = Number(el.height) || 0;
+          encodeAttempts.push({ width: w, height: h, mime: mime || 'image/jpeg', quality });
+          if (opts?.canvasMode === 'ladder') {
+            // Simulate a detailed 4K/2K UI screenshot:
+            // At full 1280px width & high quality > 0.65, payload exceeds 340 KiB (380 KiB);
+            // Stepping down quality (e.g. 0.60) or scale produces a crisp ~220 KiB dataURL (>64 KiB, <=340 KiB).
+            const prefix = `data:image/${fmt};base64,`;
+            if (w >= 1200 && quality >= 0.70) {
+              return prefix + 'A'.repeat(380 * 1024);
+            }
+            return prefix + 'B'.repeat(220 * 1024);
+          }
           return `data:image/${fmt};base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=`;
         };
       }
@@ -226,6 +257,49 @@ function createE07Vm(opts?: {
       return true;
     },
   };
+
+  class FakeFileReader {
+    result: string | null = null;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    readAsDataURL(file: { type?: string; _dataUrl?: string; _readError?: boolean }) {
+      queueMicrotask(() => {
+        if (file && file._readError) {
+          if (this.onerror) this.onerror();
+          return;
+        }
+        this.result =
+          (file && file._dataUrl) ||
+          `data:${(file && file.type) || 'image/png'};base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB`;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+
+  class FakeImage {
+    naturalWidth = 0;
+    naturalHeight = 0;
+    width = 0;
+    height = 0;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    set src(val: string) {
+      queueMicrotask(() => {
+        if (val.includes('CORRUPT')) {
+          if (this.onerror) this.onerror();
+          return;
+        }
+        const res = opts?.decodeImage ? opts.decodeImage(val) : { width: 2560, height: 1440 };
+        if (res === 'error') {
+          if (this.onerror) this.onerror();
+          return;
+        }
+        this.naturalWidth = this.width = res.width;
+        this.naturalHeight = this.height = res.height;
+        if (this.onload) this.onload();
+      });
+    }
+  }
 
   class FakeVec3 {
     x: number;
@@ -273,6 +347,8 @@ function createE07Vm(opts?: {
     TextEncoder,
     TextDecoder,
     Blob,
+    FileReader: FakeFileReader,
+    Image: FakeImage,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -414,12 +490,16 @@ function createE07Vm(opts?: {
     copiedTexts,
     touchVisibilityCalls,
     clickToPlayCalls,
+    encodeAttempts,
     getPointerUnlockCalls: () => pointerUnlockCalls,
     advanceClock(ms: number) {
       clockMs += ms;
     },
     emitWindow(type: string, ev: unknown) {
       for (const fn of windowListeners[type] || []) fn(ev);
+    },
+    emitDocument(type: string, ev: unknown) {
+      for (const fn of documentListeners[type] || []) fn(ev);
     },
     FeedbackReporter: (sandbox as { FeedbackReporter: Record<string, (...args: unknown[]) => unknown> }).FeedbackReporter,
   };
@@ -811,7 +891,7 @@ describe('E07 Frontend — Issue Feedback UI & Real Live Player State Capture/Up
     const okEnv = createE07Vm({ canvasMode: 'ok' });
     const shot = (await okEnv.FeedbackReporter.captureScreenshot!({ immediate: true })) as string | null;
     expect(shot).toMatch(/^data:image\/(webp|jpeg|png);base64,/);
-    expect((shot || '').length).toBeLessThanOrEqual(56 * 1024);
+    expect((shot || '').length).toBeLessThanOrEqual(340 * 1024);
 
     const taintedEnv = createE07Vm({ canvasMode: 'tainted' });
     const taintedShot = await taintedEnv.FeedbackReporter.captureScreenshot!({ immediate: true });
@@ -820,6 +900,184 @@ describe('E07 Frontend — Issue Feedback UI & Real Live Player State Capture/Up
     const missingEnv = createE07Vm({ canvasMode: 'missing' });
     const missingShot = await missingEnv.FeedbackReporter.captureScreenshot!({ immediate: true });
     expect(missingShot).toBeNull();
+  });
+
+  it('supports local file upload, Ctrl+V paste, drag-drop, iterative compression <=340 KiB, and backend 360 KiB parity', async () => {
+    const env = createE07Vm({
+      canvasMode: 'ladder',
+      decodeImage: () => ({ width: 2560, height: 1440 }),
+    });
+    const FB = env.FeedbackReporter;
+    FB.resetState!();
+    FB.init!();
+    FB.open!({ immediateShot: true });
+
+    // 1. Local file upload scales 2560x1440 -> 1280x720 and steps down quality until <= 340 KiB (~220 KiB)
+    const localPng = { name: 'lobby-error.png', type: 'image/png', size: 1_200_000 };
+    const uploadRes = (await FB.attachImageFile!(localPng, 'file')) as {
+      ok: boolean;
+      dataUrl: string;
+      meta: { source: string; sourceLabel: string; width: number; height: number; chars: number };
+    };
+    expect(uploadRes.ok).toBe(true);
+    expect(uploadRes.meta).toMatchObject({
+      source: 'file',
+      sourceLabel: '本地上传',
+      width: 1280,
+      height: 720,
+    });
+    // Must have tried high quality first (>340 KiB) and stepped down cleanly to ~220 KiB (>64 KiB, <=340 KiB)
+    expect(env.encodeAttempts.some((a) => a.quality >= 0.8)).toBe(true);
+    expect(uploadRes.dataUrl.length).toBeGreaterThan(64 * 1024);
+    expect(uploadRes.dataUrl.length).toBeLessThanOrEqual(340 * 1024);
+    expect(env.elements.get('fbShotSource')!.textContent).toBe('本地上传');
+    expect(env.elements.get('fbShotMeta')!.textContent).toContain('1280×720');
+    expect(env.elements.get('btnFbClearShot')!.disabled).toBe(false);
+
+    // 2. Submitting large (~220 KiB) UI screenshot passes real backend validateAndSanitizeFeedbackPayload (360 KiB cap)
+    env.elements.get('fbSummary')!.value = '大厅错误提示窗清晰截图上报测试';
+    let sentBody: unknown = null;
+    const submitRes = (await FB.submit!({
+      fetch: async (_url: string, init: RequestInit) => {
+        sentBody = JSON.parse(String(init.body));
+        return {
+          ok: true,
+          status: 201,
+          async json() {
+            return {
+              ok: true,
+              reportId: 'FB-20261220-SHOT01',
+              reporterToken: '00112233445566778899aabbccddeeff',
+              createdAt: '2026-12-20T12:00:00.000Z',
+              errorCount: 0,
+            };
+          },
+        };
+      },
+    })) as { ok: boolean };
+    expect(submitRes.ok).toBe(true);
+    const parity = validateAndSanitizeFeedbackPayload(sentBody);
+    expect(parity.ok).toBe(true);
+    if (parity.ok) {
+      expect(parity.value.screenshotDataUrl).toBe(uploadRes.dataUrl);
+      expect((parity.value.screenshotDataUrl || '').length).toBeGreaterThan(64 * 1024);
+      expect((parity.value.screenshotDataUrl || '').length).toBeLessThanOrEqual(360 * 1024);
+    }
+
+    // 3. Refreshing state preserves manual uploaded screenshot instead of clobbering with canvas
+    await FB.refreshState!({ immediateShot: true });
+    expect((FB.getScreenshotMeta!() as { source: string }).source).toBe('file');
+
+    // 4. Ctrl+V paste with plain text only MUST NOT call preventDefault or overwrite existing screenshot
+    let textPrevented = false;
+    env.emitDocument('paste', {
+      preventDefault() {
+        textPrevented = true;
+      },
+      clipboardData: {
+        items: [{ kind: 'string', type: 'text/plain' }],
+      },
+    });
+    expect(textPrevented).toBe(false);
+    expect((FB.getScreenshotMeta!() as { source: string }).source).toBe('file');
+
+    // 5. Ctrl+V paste with image item intercepts event and tags source as 'paste'
+    let imgPrevented = false;
+    const pastedWebp = { name: 'clip.webp', type: 'image/webp', size: 420_000 };
+    env.emitDocument('paste', {
+      preventDefault() {
+        imgPrevented = true;
+      },
+      clipboardData: {
+        items: [
+          { kind: 'string', type: 'text/plain' },
+          { kind: 'file', type: 'image/webp', getAsFile: () => pastedWebp },
+        ],
+      },
+    });
+    expect(imgPrevented).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(FB.getScreenshotMeta!()).toMatchObject({ source: 'paste', sourceLabel: '剪贴板粘贴' });
+    expect(env.elements.get('fbShotSource')!.textContent).toBe('剪贴板粘贴');
+
+    // 6. Drag & drop updates dragover visual state and attaches with source 'drop'
+    const dropzone = env.elements.get('fbShotDropzone')!;
+    dropzone.dispatchEvent('dragenter', { preventDefault() {} });
+    expect(dropzone.classList.contains('is-dragover')).toBe(true);
+    dropzone.dispatchEvent('drop', {
+      preventDefault() {},
+      dataTransfer: {
+        files: [{ name: 'hud-glitch.jpg', type: 'image/jpeg', size: 650_000 }],
+      },
+    });
+    expect(dropzone.classList.contains('is-dragover')).toBe(false);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(FB.getScreenshotMeta!()).toMatchObject({ source: 'drop', sourceLabel: '拖拽上传' });
+    expect(env.elements.get('fbShotSource')!.textContent).toBe('拖拽上传');
+
+    // 7. Clearing screenshot resets state and clicking capture switches back to auto canvas
+    FB.clearScreenshot!();
+    expect(FB.getScreenshotMeta!()).toMatchObject({ hasScreenshot: false, source: null });
+    expect(env.elements.get('fbIncludeShot')!.checked).toBe(false);
+    expect(env.elements.get('btnFbClearShot')!.disabled).toBe(true);
+    expect(env.elements.get('fbShotPreviewWrap')!.classList.contains('hidden')).toBe(true);
+
+    const capRes = (await FB.captureCanvasToPreview!({ immediate: true, announce: true })) as {
+      ok: boolean;
+      meta: { source: string; sourceLabel: string };
+    };
+    expect(capRes.ok).toBe(true);
+    expect(capRes.meta).toMatchObject({ source: 'canvas', sourceLabel: '自动游戏画布' });
+    expect(env.elements.get('fbIncludeShot')!.checked).toBe(true);
+    expect(env.elements.get('fbShotSource')!.textContent).toBe('自动游戏画布');
+  });
+
+  it('rejects SVG, non-image MIME files, and unreadable images without wiping form draft or existing screenshot', async () => {
+    const env = createE07Vm({ canvasMode: 'ok' });
+    const FB = env.FeedbackReporter;
+    FB.resetState!();
+    FB.init!();
+    FB.open!({ immediateShot: true });
+
+    env.elements.get('fbSummary')!.value = '保留草稿测试摘要';
+    const validRes = (await FB.attachImageFile!({ name: 'ok.png', type: 'image/png', size: 12_000 }, 'file')) as { ok: boolean };
+    expect(validRes.ok).toBe(true);
+
+    // Reject SVG by MIME
+    const svgRes = (await FB.attachImageFile!({ name: 'evil.svg', type: 'image/svg+xml', size: 2048 }, 'file')) as {
+      ok: boolean;
+      error: string;
+    };
+    expect(svgRes.ok).toBe(false);
+    expect(svgRes.error).toContain('SVG');
+
+    // Reject SVG by extension even with empty MIME
+    const svgExtRes = (await FB.attachImageFile!({ name: 'disguised.svgz', type: '', size: 1024 }, 'drop')) as {
+      ok: boolean;
+      error: string;
+    };
+    expect(svgExtRes.ok).toBe(false);
+    expect(svgExtRes.error).toContain('SVG');
+
+    // Reject non-image MIME
+    const txtRes = (await FB.attachImageFile!({ name: 'notes.txt', type: 'text/plain', size: 128 }, 'drop')) as {
+      ok: boolean;
+      error: string;
+    };
+    expect(txtRes.ok).toBe(false);
+    expect(txtRes.error).toContain('PNG');
+
+    // Reject corrupted/unreadable image
+    const badRes = (await FB.attachImageFile!(
+      { name: 'broken.png', type: 'image/png', size: 4096, _dataUrl: 'data:image/png;base64,CORRUPT' },
+      'file',
+    )) as { ok: boolean; error: string };
+    expect(badRes.ok).toBe(false);
+    expect(badRes.error).toContain('读取失败');
+
+    // Existing form draft and previously attached valid screenshot remain completely intact
+    expect(env.elements.get('fbSummary')!.value).toBe('保留草稿测试摘要');
+    expect(FB.getScreenshotMeta!()).toMatchObject({ hasScreenshot: true, source: 'file' });
   });
 
   it('uploads valid backend-compatible payload with CSRF token, displays reportId, persists history, and handles offline fallback cleanly', async () => {
@@ -960,6 +1218,12 @@ describe('E07 Frontend — Issue Feedback UI & Real Live Player State Capture/Up
       'fbDescription',
       'fbRepro',
       'fbIncludeShot',
+      'fbShotDropzone',
+      'fbShotFile',
+      'btnFbCaptureCanvas',
+      'btnFbUploadShot',
+      'btnFbClearShot',
+      'fbShotSource',
       'fbStatePreview',
       'btnFbRefresh',
       'btnFbCopyJson',
@@ -991,9 +1255,11 @@ describe('E07 Frontend — Issue Feedback UI & Real Live Player State Capture/Up
     expect(mainJs).toContain('FeedbackReporter.recordFrame');
     expect(mainJs).toContain('_onPostRenderCapture');
 
-    // style.css defines #feedbackModal with safe-area insets, z-index above pause/settings/touch, and 844x390 compact media query
+    // style.css defines #feedbackModal with safe-area insets, z-index above pause/settings/touch, dragover state, and 844x390 compact media query
     expect(css).toContain('#feedbackModal');
     expect(css).toMatch(/#feedbackModal\s*\{[\s\S]*z-index:\s*35;/);
+    expect(css).toContain('.fb-shot-dropzone.is-dragover');
+    expect(css).toContain('.visually-hidden');
     expect(css).toContain('env(safe-area-inset-top');
     expect(css).toMatch(/@media\s*\(max-height:\s*440px\)[\s\S]*#feedbackModal/);
   });

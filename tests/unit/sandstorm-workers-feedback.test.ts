@@ -360,13 +360,26 @@ describe('Post-V8 E07 SANDSTORM Issue Feedback Backend', () => {
     });
     expect(svgShot.ok).toBe(false);
 
-    // Oversized screenshot > 64KB rejected
+    // Valid ~250 KiB screenshot accepted under upgraded 360 KiB cap
+    const valid250kShot = validateAndSanitizeFeedbackPayload({
+      category: 'render_flicker',
+      severity: 'medium',
+      summary: 'High-res 250KB screenshot',
+      state: buildSampleRuntimeState(),
+      screenshot: 'data:image/webp;base64,' + 'A'.repeat(250 * 1024),
+    });
+    expect(valid250kShot.ok).toBe(true);
+    if (valid250kShot.ok) {
+      expect(valid250kShot.value.screenshotDataUrl?.length).toBeGreaterThan(250 * 1024);
+    }
+
+    // Oversized screenshot > 360KB rejected
     const hugeShot = validateAndSanitizeFeedbackPayload({
       category: 'audio_ui',
       severity: 'low',
       summary: 'Oversized screenshot',
       state: buildSampleRuntimeState(),
-      screenshot: 'data:image/png;base64,' + 'A'.repeat(70 * 1024),
+      screenshot: 'data:image/png;base64,' + 'A'.repeat(361 * 1024),
     });
     expect(hugeShot.ok).toBe(false);
   });
@@ -639,6 +652,72 @@ describe('Post-V8 E07 SANDSTORM Issue Feedback Backend', () => {
       { headers: { cookie: admin.cookies } },
     );
     expect(missingDetailRes.status).toBe(404);
+  });
+
+  it('accepts ~250 KiB screenshot via POST/GET and rejects >360 KiB screenshot (400) and >512 KiB body (413)', async () => {
+    const shot250k = 'data:image/webp;base64,' + 'A'.repeat(250 * 1024);
+    const okRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        category: 'render_flicker',
+        severity: 'high',
+        summary: '250KB 实拍截图上传验收',
+        state: buildSampleRuntimeState(),
+        screenshot: shot250k,
+      }),
+    });
+    expect(okRes.status).toBe(201);
+    const created = (await okRes.json()) as FeedbackSubmitResponse;
+    expect(created.ok).toBe(true);
+
+    const detailRes = await SELF.fetch(
+      `${ORIGIN}/api/sandstorm/feedback/${created.reportId}`,
+      { headers: { 'x-feedback-token': created.reporterToken } },
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      ok: boolean;
+      report: FeedbackDetailRecord;
+    };
+    expect(detail.report.screenshotDataUrl).toBe(shot250k);
+
+    // > 360 KiB screenshot (but < 512 KiB total body) -> 400 validation error
+    const overShotRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        category: 'render_flicker',
+        severity: 'high',
+        summary: '超过 360KB 的截图应被拒绝',
+        state: buildSampleRuntimeState(),
+        screenshot: 'data:image/png;base64,' + 'B'.repeat(370 * 1024),
+      }),
+    });
+    expect(overShotRes.status).toBe(400);
+
+    // > 512 KiB raw request body -> 413 payload too large
+    const overBodyRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        category: 'render_flicker',
+        severity: 'high',
+        summary: '超过 512KB 请求体应返回 413',
+        state: buildSampleRuntimeState(),
+        screenshot: 'data:image/png;base64,' + 'C'.repeat(530 * 1024),
+      }),
+    });
+    expect(overBodyRes.status).toBe(413);
   });
 
   it('enforces per-IP rate limit of 10 reports per 10 minutes via D1 count', async () => {

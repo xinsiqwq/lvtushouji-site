@@ -12,9 +12,10 @@
   const MAX_HISTORY = 20;
   const HISTORY_KEY = 'sandstorm_feedback_history_v1';
   const STATE_SAFE_MAX_BYTES = 60 * 1024;
-  const SCREENSHOT_MAX_CHARS = 56 * 1024;
-  const SCREENSHOT_MAX_W = 640;
-  const SCREENSHOT_MAX_H = 360;
+  const SCREENSHOT_MAX_CHARS = 340 * 1024;
+  const SCREENSHOT_MAX_W = 1280;
+  const SCREENSHOT_MAX_H = 720;
+  const MAX_UPLOAD_IMAGE_BYTES = 20 * 1024 * 1024;
   const MAX_DEPTH = 10;
   const MAX_ARRAY_LEN = 100;
   const MAX_OBJECT_KEYS = 80;
@@ -47,7 +48,17 @@
     playerNameMax: 32,
     clientVersionMax: 64,
     stateMaxBytes: 64 * 1024,
-    screenshotMaxChars: 64 * 1024,
+    screenshotMaxChars: 360 * 1024,
+  });
+
+  const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+  const ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
+  const SVG_EXT_RE = /\.svgz?$/i;
+  const SHOT_SOURCE_LABELS = Object.freeze({
+    canvas: '自动游戏画布',
+    file: '本地上传',
+    paste: '剪贴板粘贴',
+    drop: '拖拽上传',
   });
 
   const SENSITIVE_KEY_RE =
@@ -69,14 +80,17 @@
 
   let initialized = false;
   let listenersBound = false;
+  let pasteListenerBound = false;
   let modalOpen = false;
   let openedFromPause = false;
   let returnFocusEl = null;
   let lastCapturedState = null;
   let lastScreenshot = null;
+  let lastScreenshotMeta = null;
   let submitting = false;
   let lastSubmittedReportId = '';
   let previewExpanded = false;
+  let dragDepth = 0;
 
   // ---------- 辅助函数（全部私有，零全局泄漏） ----------
   function byId(id) {
@@ -612,20 +626,27 @@
     return limited.state;
   }
 
-  // ---------- 可选压缩画布截图（支持 Post-Render 钩子与安全降级） ----------
-  function encodeCanvasToDataUrl(srcCanvas) {
-    if (!srcCanvas || !global.document || typeof global.document.createElement !== 'function') return null;
-    const sw = Number(srcCanvas.width) || 0;
-    const sh = Number(srcCanvas.height) || 0;
+  // ---------- 可选压缩截图（1280×720 阶梯压缩 + Post-Render 画布钩子 + 上传/粘贴/拖拽） ----------
+  function encodeImageSourceToDataUrl(src, srcW, srcH) {
+    if (!src || !global.document || typeof global.document.createElement !== 'function') return null;
+    const sw = Number(srcW) || Number(src.naturalWidth) || Number(src.width) || 0;
+    const sh = Number(srcH) || Number(src.naturalHeight) || Number(src.height) || 0;
     if (sw <= 0 || sh <= 0) return null;
 
-    const scale = Math.min(1, SCREENSHOT_MAX_W / sw, SCREENSHOT_MAX_H / sh);
-    const tw = Math.max(1, Math.round(sw * scale));
-    const th = Math.max(1, Math.round(sh * scale));
+    const baseScale = Math.min(1, SCREENSHOT_MAX_W / sw, SCREENSHOT_MAX_H / sh);
+    const scaleSteps = [1, 0.85, 0.7, 0.55];
+    const attempts = [
+      ['image/webp', 0.86],
+      ['image/webp', 0.74],
+      ['image/webp', 0.60],
+      ['image/webp', 0.46],
+      ['image/jpeg', 0.84],
+      ['image/jpeg', 0.70],
+      ['image/jpeg', 0.56],
+      ['image/jpeg', 0.42],
+    ];
 
     const off = global.document.createElement('canvas');
-    off.width = tw;
-    off.height = th;
     let ctx = null;
     try {
       ctx = typeof off.getContext === 'function' ? off.getContext('2d') : null;
@@ -633,12 +654,16 @@
       ctx = null;
     }
     if (!ctx || typeof ctx.drawImage !== 'function' || typeof off.toDataURL !== 'function') {
-      // 某些无 2D 上下文环境尝试直接从原画布导出
+      // 无 2D 上下文环境时，对 canvas 源尝试直接导出
       try {
-        if (typeof srcCanvas.toDataURL === 'function') {
-          const direct = srcCanvas.toDataURL('image/jpeg', 0.55);
-          if (typeof direct === 'string' && direct.length <= SCREENSHOT_MAX_CHARS && SCREENSHOT_DATA_URL_RE.test(direct)) {
-            return direct;
+        if (typeof src.toDataURL === 'function') {
+          const direct = src.toDataURL('image/jpeg', 0.65);
+          if (
+            typeof direct === 'string' &&
+            direct.length <= SCREENSHOT_MAX_CHARS &&
+            SCREENSHOT_DATA_URL_RE.test(direct)
+          ) {
+            return { dataUrl: direct, width: sw, height: sh, chars: direct.length };
           }
         }
       } catch (_) {
@@ -647,40 +672,43 @@
       return null;
     }
 
-    try {
-      ctx.drawImage(srcCanvas, 0, 0, tw, th);
-    } catch (_) {
-      return null;
-    }
-
-    const attempts = [
-      ['image/webp', 0.72],
-      ['image/webp', 0.54],
-      ['image/webp', 0.38],
-      ['image/jpeg', 0.68],
-      ['image/jpeg', 0.50],
-      ['image/jpeg', 0.34],
-      ['image/jpeg', 0.22],
-    ];
-    for (let i = 0; i < attempts.length; i++) {
+    for (let si = 0; si < scaleSteps.length; si++) {
+      const s = Math.min(1, baseScale * scaleSteps[si]);
+      const tw = Math.max(1, Math.round(sw * s));
+      const th = Math.max(1, Math.round(sh * s));
+      off.width = tw;
+      off.height = th;
       try {
-        const dataUrl = off.toDataURL(attempts[i][0], attempts[i][1]);
-        if (
-          typeof dataUrl === 'string' &&
-          dataUrl.length <= SCREENSHOT_MAX_CHARS &&
-          SCREENSHOT_DATA_URL_RE.test(dataUrl)
-        ) {
-          return dataUrl;
-        }
+        if (typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, tw, th);
+        ctx.drawImage(src, 0, 0, tw, th);
       } catch (_) {
-        // SecurityError (tainted canvas) 或不支持编码格式，安全降级返回 null
         return null;
+      }
+      for (let i = 0; i < attempts.length; i++) {
+        try {
+          const dataUrl = off.toDataURL(attempts[i][0], attempts[i][1]);
+          if (
+            typeof dataUrl === 'string' &&
+            dataUrl.length <= SCREENSHOT_MAX_CHARS &&
+            SCREENSHOT_DATA_URL_RE.test(dataUrl)
+          ) {
+            return { dataUrl, width: tw, height: th, chars: dataUrl.length };
+          }
+        } catch (_) {
+          // SecurityError (tainted canvas) 或不支持编码格式，安全降级返回 null
+          return null;
+        }
       }
     }
     return null;
   }
 
-  function captureScreenshot(opts) {
+  function encodeCanvasToDataUrl(srcCanvas) {
+    const res = encodeImageSourceToDataUrl(srcCanvas, srcCanvas && srcCanvas.width, srcCanvas && srcCanvas.height);
+    return res ? res.dataUrl : null;
+  }
+
+  function captureScreenshotResult(opts) {
     const immediate = !!(opts && opts.immediate);
     const eng = getEngineRef();
     const srcCanvas = (eng && eng.renderer && eng.renderer.domElement) || byId('game');
@@ -688,7 +716,7 @@
     if (eng && eng._contextLost) return Promise.resolve(null);
 
     if (immediate || !eng || typeof global.requestAnimationFrame !== 'function') {
-      return Promise.resolve(encodeCanvasToDataUrl(srcCanvas));
+      return Promise.resolve(encodeImageSourceToDataUrl(srcCanvas, srcCanvas.width, srcCanvas.height));
     }
 
     // WebGL 默认 preserveDrawingBuffer=false：挂接下一帧 composer.render() 后的同步捕获回调，并设 120ms 超时兜底
@@ -698,7 +726,8 @@
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(encodeCanvasToDataUrl(canvasEl || srcCanvas));
+        const target = canvasEl || srcCanvas;
+        resolve(encodeImageSourceToDataUrl(target, target && target.width, target && target.height));
       };
       const timer = setTimeout(() => {
         if (eng._onPostRenderCapture === hook) eng._onPostRenderCapture = null;
@@ -706,6 +735,290 @@
       }, 120);
       const hook = (renderedCanvas) => finish(renderedCanvas || srcCanvas);
       eng._onPostRenderCapture = hook;
+    });
+  }
+
+  function captureScreenshot(opts) {
+    return captureScreenshotResult(opts).then((res) => (res ? res.dataUrl : null));
+  }
+
+  function validateImageFile(file) {
+    if (!file || typeof file !== 'object') {
+      return { ok: false, error: '未检测到有效图片文件。' };
+    }
+    const type = typeof file.type === 'string' ? file.type.trim().toLowerCase() : '';
+    const name = typeof file.name === 'string' ? file.name.trim() : '';
+    if (type === 'image/svg+xml' || (name && SVG_EXT_RE.test(name))) {
+      return { ok: false, error: '出于安全限制不支持 SVG 图片，请上传 PNG、JPG 或 WebP 截图。' };
+    }
+    if (type) {
+      if (!ALLOWED_IMAGE_MIMES.has(type)) {
+        return { ok: false, error: '仅支持 PNG、JPG、WebP 格式图片，请重新选择或粘贴截图。' };
+      }
+    } else if (!name || !ALLOWED_IMAGE_EXT_RE.test(name)) {
+      return { ok: false, error: '无法识别该文件格式，请上传 PNG、JPG 或 WebP 截图。' };
+    }
+    if (typeof file.size === 'number' && Number.isFinite(file.size) && file.size > MAX_UPLOAD_IMAGE_BYTES) {
+      return { ok: false, error: '原始图片超过 20 MB，请裁剪后重试。' };
+    }
+    return { ok: true };
+  }
+
+  function loadImageFromFile(file) {
+    return new Promise((resolve, reject) => {
+      if (typeof global.Image !== 'function') {
+        reject(new Error('Image decoder unavailable'));
+        return;
+      }
+      let settled = false;
+      let objectUrl = '';
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (objectUrl && global.URL && typeof global.URL.revokeObjectURL === 'function') {
+          try { global.URL.revokeObjectURL(objectUrl); } catch (_) { /* ignore */ }
+        }
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err || 'decode failed')));
+      };
+      const done = (img) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const w = Number(img.naturalWidth) || Number(img.width) || 0;
+        const h = Number(img.naturalHeight) || Number(img.height) || 0;
+        if (w <= 0 || h <= 0) {
+          reject(new Error('Invalid image dimensions'));
+          return;
+        }
+        resolve({ img, width: w, height: h });
+      };
+      const timer = setTimeout(() => fail(new Error('Image load timeout')), 5000);
+
+      const decodeSrc = (srcUrl) => {
+        if (!srcUrl || typeof srcUrl !== 'string') {
+          fail(new Error('Empty image source'));
+          return;
+        }
+        if (/^data:image\/svg\+xml/i.test(srcUrl)) {
+          fail(new Error('SVG not allowed'));
+          return;
+        }
+        const img = new global.Image();
+        img.onload = () => done(img);
+        img.onerror = () => fail(new Error('Image decode error'));
+        img.src = srcUrl;
+      };
+
+      if (typeof global.FileReader === 'function') {
+        try {
+          const reader = new global.FileReader();
+          reader.onload = () => decodeSrc(typeof reader.result === 'string' ? reader.result : '');
+          reader.onerror = () => fail(new Error('FileReader error'));
+          reader.readAsDataURL(file);
+          return;
+        } catch (err) {
+          fail(err);
+          return;
+        }
+      }
+      if (global.URL && typeof global.URL.createObjectURL === 'function') {
+        try {
+          objectUrl = global.URL.createObjectURL(file);
+          decodeSrc(objectUrl);
+          return;
+        } catch (err) {
+          fail(err);
+          return;
+        }
+      }
+      fail(new Error('No FileReader or URL.createObjectURL available'));
+    });
+  }
+
+  function getScreenshotMeta() {
+    if (!lastScreenshot || !lastScreenshotMeta) {
+      return {
+        hasScreenshot: false,
+        source: null,
+        sourceLabel: '',
+        width: 0,
+        height: 0,
+        chars: 0,
+      };
+    }
+    const src = lastScreenshotMeta.source || 'file';
+    return {
+      hasScreenshot: true,
+      source: src,
+      sourceLabel: SHOT_SOURCE_LABELS[src] || '本地上传',
+      width: lastScreenshotMeta.width || 0,
+      height: lastScreenshotMeta.height || 0,
+      chars: lastScreenshot.length,
+    };
+  }
+
+  async function attachImageFile(file, source) {
+    const check = validateImageFile(file);
+    if (!check.ok) {
+      setStatusMessage(check.error, 'warn');
+      return { ok: false, error: check.error };
+    }
+    let decoded;
+    try {
+      decoded = await loadImageFromFile(file);
+    } catch (_) {
+      const msg = '图片读取失败，请确认文件未损坏且为有效的 PNG / JPG / WebP 图片。';
+      setStatusMessage(msg, 'err');
+      return { ok: false, error: msg };
+    }
+
+    const encoded = encodeImageSourceToDataUrl(decoded.img, decoded.width, decoded.height);
+    if (!encoded || !encoded.dataUrl) {
+      const msg = '图片体积过大或无法压缩至 340 KB 以内，请适当裁剪后重试。';
+      setStatusMessage(msg, 'warn');
+      return { ok: false, error: msg };
+    }
+
+    const normSource = Object.prototype.hasOwnProperty.call(SHOT_SOURCE_LABELS, source) ? source : 'file';
+    lastScreenshot = encoded.dataUrl;
+    lastScreenshotMeta = {
+      source: normSource,
+      width: encoded.width,
+      height: encoded.height,
+      chars: encoded.chars,
+    };
+    const shotChk = byId('fbIncludeShot');
+    if (shotChk) shotChk.checked = true;
+    renderScreenshotPreview(lastScreenshot, lastScreenshotMeta);
+    const kbText = (encoded.chars / 1024).toFixed(1);
+    setStatusMessage(
+      '已附带截图（' + SHOT_SOURCE_LABELS[normSource] + ' · ' + encoded.width + '×' + encoded.height + ' · ' + kbText + ' KB）。',
+      'ok',
+    );
+    recordEvent('feedback_screenshot_attached', {
+      source: normSource,
+      width: encoded.width,
+      height: encoded.height,
+      kb: Number(kbText),
+    });
+    return { ok: true, dataUrl: encoded.dataUrl, meta: getScreenshotMeta() };
+  }
+
+  async function captureCanvasToPreview(opts) {
+    const res = await captureScreenshotResult(opts);
+    if (res && res.dataUrl) {
+      lastScreenshot = res.dataUrl;
+      lastScreenshotMeta = {
+        source: 'canvas',
+        width: res.width,
+        height: res.height,
+        chars: res.chars,
+      };
+      const shotChk = byId('fbIncludeShot');
+      if (shotChk) shotChk.checked = true;
+      renderScreenshotPreview(lastScreenshot, lastScreenshotMeta);
+      if (opts && opts.announce) {
+        setStatusMessage(
+          '已抓取当前游戏画面（' + res.width + '×' + res.height + ' · ' + (res.chars / 1024).toFixed(1) + ' KB）。',
+          'ok',
+        );
+      }
+      return { ok: true, dataUrl: res.dataUrl, meta: getScreenshotMeta() };
+    }
+    if (opts && opts.announce) {
+      setStatusMessage('当前游戏画布暂不可抓取，可改用「选择本地图片」或 Ctrl+V 粘贴截图。', 'warn');
+    } else if (!lastScreenshotMeta || lastScreenshotMeta.source === 'canvas') {
+      lastScreenshot = null;
+      lastScreenshotMeta = null;
+      renderScreenshotPreview(null, null);
+    }
+    return { ok: false, dataUrl: null, meta: getScreenshotMeta() };
+  }
+
+  function clearScreenshot(opts) {
+    lastScreenshot = null;
+    lastScreenshotMeta = null;
+    const fileInput = byId('fbShotFile');
+    if (fileInput) {
+      try { fileInput.value = ''; } catch (_) { /* ignore */ }
+    }
+    const shotChk = byId('fbIncludeShot');
+    if (shotChk) shotChk.checked = false;
+    renderScreenshotPreview(null, null);
+    if (!(opts && opts.silent)) {
+      setStatusMessage('已清除截图，可点击「抓取游戏画面」、上传、Ctrl+V 粘贴或拖拽新截图。', 'info');
+    }
+    return true;
+  }
+
+  function extractImageFileFromTransfer(transfer) {
+    if (!transfer) return null;
+    if (transfer.items && transfer.items.length) {
+      let fallbackFile = null;
+      for (let i = 0; i < transfer.items.length; i++) {
+        const item = transfer.items[i];
+        if (!item || item.kind !== 'file') continue;
+        const f = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+        if (!f) continue;
+        const t = String(f.type || item.type || '').trim().toLowerCase();
+        if (t.startsWith('image/') || (f.name && (ALLOWED_IMAGE_EXT_RE.test(f.name) || SVG_EXT_RE.test(f.name)))) {
+          return f;
+        }
+        if (!fallbackFile) fallbackFile = f;
+      }
+      if (fallbackFile) return fallbackFile;
+    }
+    if (transfer.files && transfer.files.length) {
+      return transfer.files[0] || null;
+    }
+    return null;
+  }
+
+  function handlePasteEvent(ev) {
+    if (!isOpen() || !ev || !ev.clipboardData) return false;
+    const cd = ev.clipboardData;
+    let file = null;
+    if (cd.items && cd.items.length) {
+      for (let i = 0; i < cd.items.length; i++) {
+        const item = cd.items[i];
+        if (!item || item.kind !== 'file') continue;
+        const f = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+        if (!f) continue;
+        const t = String(f.type || item.type || '').trim().toLowerCase();
+        if (t.startsWith('image/') || (f.name && (ALLOWED_IMAGE_EXT_RE.test(f.name) || SVG_EXT_RE.test(f.name)))) {
+          file = f;
+          break;
+        }
+      }
+    } else if (cd.files && cd.files.length) {
+      const f = cd.files[0];
+      if (f) {
+        const t = String(f.type || '').trim().toLowerCase();
+        if (t.startsWith('image/') || (f.name && (ALLOWED_IMAGE_EXT_RE.test(f.name) || SVG_EXT_RE.test(f.name)))) {
+          file = f;
+        }
+      }
+    }
+    // 剪贴板仅为纯文本时绝不拦截，保证摘要/描述/步骤输入框原生 Ctrl+V 正常粘贴
+    if (!file) return false;
+    if (typeof ev.preventDefault === 'function') ev.preventDefault();
+    void attachImageFile(file, 'paste');
+    return true;
+  }
+
+  function bindPasteListener() {
+    if (pasteListenerBound) return;
+    const target = (global.document && typeof global.document.addEventListener === 'function')
+      ? global.document
+      : (typeof global.addEventListener === 'function' ? global : null);
+    if (!target) return;
+    pasteListenerBound = true;
+    target.addEventListener('paste', (ev) => {
+      handlePasteEvent(ev);
     });
   }
 
@@ -920,8 +1233,12 @@
       } else if (lastScreenshot) {
         screenshot = lastScreenshot;
       } else {
-        screenshot = await captureScreenshot({ immediate: true });
-        lastScreenshot = screenshot;
+        const cap = await captureScreenshotResult({ immediate: true });
+        if (cap && cap.dataUrl) {
+          screenshot = cap.dataUrl;
+          lastScreenshot = cap.dataUrl;
+          lastScreenshotMeta = { source: 'canvas', width: cap.width, height: cap.height, chars: cap.chars };
+        }
       }
       if (screenshot && (screenshot.length > LIMITS.screenshotMaxChars || !SCREENSHOT_DATA_URL_RE.test(screenshot))) {
         screenshot = null;
@@ -1086,19 +1403,37 @@
     }
   }
 
-  function renderScreenshotPreview(dataUrl) {
+  function renderScreenshotPreview(dataUrl, meta) {
     const wrap = byId('fbShotPreviewWrap');
     const img = byId('fbShotImg');
     const note = byId('fbShotMeta');
-    if (!wrap || !img) return;
+    const badge = byId('fbShotSource');
+    const clearBtn = byId('btnFbClearShot');
     if (dataUrl && SCREENSHOT_DATA_URL_RE.test(dataUrl)) {
-      img.src = dataUrl;
-      wrap.classList.remove('hidden');
-      if (note) note.textContent = '已压缩截图（约 ' + Math.round(dataUrl.length / 1024) + ' KB）';
+      if (img) img.src = dataUrl;
+      if (wrap) wrap.classList.remove('hidden');
+      const m = meta || lastScreenshotMeta || {};
+      const srcKey = m.source && Object.prototype.hasOwnProperty.call(SHOT_SOURCE_LABELS, m.source) ? m.source : 'file';
+      const srcLabel = SHOT_SOURCE_LABELS[srcKey];
+      if (badge) {
+        badge.textContent = srcLabel;
+        badge.dataset.source = srcKey;
+        badge.classList.remove('hidden');
+      }
+      if (clearBtn) clearBtn.disabled = false;
+      if (note) {
+        const dims = (m.width > 0 && m.height > 0) ? (m.width + '×' + m.height + ' · ') : '';
+        note.textContent = dims + (dataUrl.length / 1024).toFixed(1) + ' KB（支持 Ctrl+V 粘贴或拖拽图片替换）';
+      }
     } else {
-      img.removeAttribute('src');
-      wrap.classList.add('hidden');
-      if (note) note.textContent = '当前画布暂不可截图，仍会完整附带实时运行状态';
+      if (img) img.removeAttribute('src');
+      if (wrap) wrap.classList.add('hidden');
+      if (badge) {
+        badge.textContent = '';
+        badge.classList.add('hidden');
+      }
+      if (clearBtn) clearBtn.disabled = true;
+      if (note) note.textContent = '未附带截图 · 可点击「抓取游戏画面」「选择本地图片」，或直接 Ctrl+V 粘贴 / 拖拽 PNG、JPG、WebP';
     }
   }
 
@@ -1147,15 +1482,20 @@
     const wantShot = (opts && opts.includeScreenshot !== undefined)
       ? !!opts.includeScreenshot
       : (shotEl ? !!shotEl.checked : true);
+    const forceCanvas = !!(opts && opts.forceCanvas);
+    const isManualShot = !!(lastScreenshot && lastScreenshotMeta && lastScreenshotMeta.source !== 'canvas');
     if (wantShot) {
-      const shot = await captureScreenshot({ immediate: !!(opts && opts.immediateShot) });
-      lastScreenshot = shot;
-      renderScreenshotPreview(shot);
+      if (isManualShot && !forceCanvas) {
+        renderScreenshotPreview(lastScreenshot, lastScreenshotMeta);
+      } else {
+        await captureCanvasToPreview({ immediate: !!(opts && opts.immediateShot) });
+      }
     } else {
       lastScreenshot = null;
-      renderScreenshotPreview(null);
+      lastScreenshotMeta = null;
+      renderScreenshotPreview(null, null);
     }
-    return { state, screenshot: lastScreenshot };
+    return { state, screenshot: lastScreenshot, screenshotMeta: getScreenshotMeta() };
   }
 
   function open(opts) {
@@ -1286,8 +1626,12 @@
     const btnRefresh = byId('btnFbRefresh');
     if (btnRefresh) {
       btnRefresh.addEventListener('click', () => {
+        const hadManual = !!(lastScreenshot && lastScreenshotMeta && lastScreenshotMeta.source !== 'canvas');
         void refreshState().then(() => {
-          setStatusMessage('已刷新实时运行状态与画布预览。', 'info');
+          setStatusMessage(
+            hadManual ? '已刷新实时运行状态（已保留当前手动上传截图）。' : '已刷新实时运行状态与画布预览。',
+            'info',
+          );
         });
       });
     }
@@ -1307,13 +1651,77 @@
     if (shotChk) {
       shotChk.addEventListener('change', () => {
         if (shotChk.checked) {
-          void captureScreenshot().then((shot) => {
-            lastScreenshot = shot;
-            renderScreenshotPreview(shot);
-          });
+          if (lastScreenshot && lastScreenshotMeta) {
+            renderScreenshotPreview(lastScreenshot, lastScreenshotMeta);
+          } else {
+            void captureCanvasToPreview();
+          }
         } else {
           lastScreenshot = null;
-          renderScreenshotPreview(null);
+          lastScreenshotMeta = null;
+          renderScreenshotPreview(null, null);
+        }
+      });
+    }
+
+    const btnCapCanvas = byId('btnFbCaptureCanvas');
+    if (btnCapCanvas) {
+      btnCapCanvas.addEventListener('click', () => {
+        void captureCanvasToPreview({ announce: true });
+      });
+    }
+
+    const fileInput = byId('fbShotFile');
+    const btnUpload = byId('btnFbUploadShot');
+    if (btnUpload && fileInput) {
+      btnUpload.addEventListener('click', () => {
+        if (typeof fileInput.click === 'function') fileInput.click();
+      });
+    }
+    if (fileInput) {
+      fileInput.addEventListener('change', () => {
+        const files = fileInput.files;
+        const picked = files && files.length ? files[0] : null;
+        try { fileInput.value = ''; } catch (_) { /* ignore */ }
+        if (picked) void attachImageFile(picked, 'file');
+      });
+    }
+
+    const btnClearShot = byId('btnFbClearShot');
+    if (btnClearShot) {
+      btnClearShot.addEventListener('click', () => {
+        clearScreenshot();
+      });
+    }
+
+    const dropzone = byId('fbShotDropzone');
+    if (dropzone) {
+      dropzone.addEventListener('dragenter', (e) => {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+        dragDepth++;
+        dropzone.classList.add('is-dragover');
+      });
+      dropzone.addEventListener('dragover', (e) => {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+        if (e && e.dataTransfer) {
+          try { e.dataTransfer.dropEffect = 'copy'; } catch (_) { /* ignore */ }
+        }
+        dropzone.classList.add('is-dragover');
+      });
+      dropzone.addEventListener('dragleave', (e) => {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) dropzone.classList.remove('is-dragover');
+      });
+      dropzone.addEventListener('drop', (e) => {
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+        dragDepth = 0;
+        dropzone.classList.remove('is-dragover');
+        const dropped = extractImageFileFromTransfer(e && e.dataTransfer);
+        if (dropped) {
+          void attachImageFile(dropped, 'drop');
+        } else {
+          setStatusMessage('未检测到图片文件，请拖拽 PNG、JPG 或 WebP 截图。', 'warn');
         }
       });
     }
@@ -1345,6 +1753,7 @@
 
   function init() {
     bindGlobalErrorListeners();
+    bindPasteListener();
     bindModalDom();
     initialized = true;
   }
@@ -1356,6 +1765,7 @@
     CATEGORIES,
     SEVERITIES,
     LIMITS,
+    SHOT_SOURCE_LABELS,
     init,
     open,
     close,
@@ -1364,6 +1774,12 @@
     refreshState,
     captureState,
     captureScreenshot,
+    captureCanvasToPreview,
+    attachImageFile,
+    clearScreenshot,
+    getScreenshotMeta,
+    handlePasteEvent,
+    validateImageFile,
     submit,
     copyDiagnostics,
     downloadDiagnostics,
@@ -1386,11 +1802,13 @@
       frameSum = 0;
       lastCapturedState = null;
       lastScreenshot = null;
+      lastScreenshotMeta = null;
       lastSubmittedReportId = '';
       modalOpen = false;
       openedFromPause = false;
       returnFocusEl = null;
       submitting = false;
+      dragDepth = 0;
     },
   };
 

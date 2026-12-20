@@ -2960,14 +2960,81 @@ body.touch-hud-active #topbar {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: none;
 }
 .fb-shot-wrap img {
-  max-width: 180px;
-  max-height: 102px;
+  max-width: 176px;
+  max-height: 99px;
   border-radius: 5px;
   border: 1px solid rgba(255, 255, 255, 0.16);
   object-fit: contain;
   background: #05070a;
+}
+.visually-hidden {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+.fb-shot-dropzone {
+  border: 1px dashed rgba(255, 255, 255, 0.18);
+  border-radius: 7px;
+  background: rgba(12, 16, 24, 0.62);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.fb-shot-dropzone.is-dragover {
+  border-color: var(--acc);
+  background: rgba(245, 158, 11, 0.14);
+}
+.fb-shot-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.fb-shot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.fb-shot-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+}
+.fb-shot-badge[data-source="canvas"] {
+  color: #bfdbfe;
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(59, 130, 246, 0.42);
+}
+.fb-shot-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.fb-shot-body .fb-meta-txt {
+  flex: 1 1 200px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--dim);
 }
 .fb-preview-body {
   border-top: 1px solid rgba(255, 255, 255, 0.08);
@@ -3066,6 +3133,8 @@ body.touch-hud-active #topbar {
   .fb-form { gap: 6px; }
   .fb-field textarea { min-height: 44px; }
   .fb-diag-box { padding: 7px 9px; gap: 5px; }
-  .fb-shot-wrap img { max-width: 120px; max-height: 68px; }
+  .fb-shot-dropzone { padding: 5px 8px; gap: 4px; }
+  .fb-shot-actions .fb-mini-btn { padding: 3px 7px !important; font-size: 11px !important; min-height: 24px !important; }
+  .fb-shot-wrap img { max-width: 104px; max-height: 58px; }
   .fb-json-pre { max-height: 110px; }
 }

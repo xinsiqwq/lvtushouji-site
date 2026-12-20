@@ -641,7 +641,7 @@
           <div class="fb-diag-tools">
             <label class="fb-shot-toggle" for="fbIncludeShot">
               <input id="fbIncludeShot" type="checkbox" checked>
-              <span>附带压缩画面截图</span>
+              <span>附带截图</span>
             </label>
             <button type="button" id="btnFbRefresh" class="fb-mini-btn">刷新状态</button>
             <button type="button" id="btnFbTogglePreview" class="fb-mini-btn" aria-expanded="false" aria-controls="fbPreviewBody">展开实时 JSON</button>
@@ -650,11 +650,26 @@
         <div id="fbStateChips" class="fb-chips"></div>
         <div class="fb-diag-meta-row">
           <span id="fbStateSize" class="fb-meta-txt"></span>
-          <span id="fbShotMeta" class="fb-meta-txt"></span>
         </div>
-        <div id="fbShotPreviewWrap" class="fb-shot-wrap hidden">
-          <img id="fbShotImg" alt="当前游戏画布压缩预览">
+
+        <div id="fbShotDropzone" class="fb-shot-dropzone" aria-label="问题截图上传区，支持选择本地图片、Ctrl+V 粘贴或拖拽上传">
+          <input type="file" id="fbShotFile" accept="image/png,image/jpeg,image/webp" class="visually-hidden">
+          <div class="fb-shot-bar">
+            <div class="fb-shot-actions">
+              <button type="button" id="btnFbCaptureCanvas" class="fb-mini-btn">抓取游戏画面</button>
+              <button type="button" id="btnFbUploadShot" class="fb-mini-btn">选择本地图片</button>
+              <button type="button" id="btnFbClearShot" class="fb-mini-btn" disabled>清除截图</button>
+            </div>
+            <span id="fbShotSource" class="fb-shot-badge hidden"></span>
+          </div>
+          <div class="fb-shot-body">
+            <div id="fbShotPreviewWrap" class="fb-shot-wrap hidden">
+              <img id="fbShotImg" alt="当前反馈截图压缩预览">
+            </div>
+            <span id="fbShotMeta" class="fb-meta-txt">未附带截图 · 可点击「抓取游戏画面」「选择本地图片」，或直接 Ctrl+V 粘贴 / 拖拽 PNG、JPG、WebP</span>
+          </div>
         </div>
+
         <div id="fbPreviewBody" class="fb-preview-body hidden">
           <pre id="fbStatePreview" class="fb-json-pre"></pre>
         </div>
