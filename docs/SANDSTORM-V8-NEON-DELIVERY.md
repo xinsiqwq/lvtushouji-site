@@ -123,3 +123,27 @@
 2. **真实双机与网络弱网未测**：单机、房主/加入者/旁观跨机 80/180ms RTT、丢包/乱序/重连与 15/30/60/144 FPS 40s 引信 5120 步一致性需由 Astra 与双方集成（A06）补测。
 3. **跨界配置同步**：合入时请 Astra 一并确认 `vitest.config.ts` 的 2 行 `assets` 项目注册修改。
 4. **Workers 并发超时**：全量 `npm run test:unit` 中 3 项后端 Workers 测试在高并发下触发 5000ms 超时，非本次渲染改动引起；建议单独复跑验证或由后端评估超时阈值。
+
+---
+
+## 7. 返工记录：G11 / G12 手机横屏触控 HUD 遮挡修复（基于 `codex/sandstorm-v8-rules` / `cb23bea`）
+
+- **问题来源**：Astra A06 在 `844×390` 触屏模拟下报告左侧移动摇杆遮挡 `#buyhint`（`同装对决 · 本回合禁止购买`），右侧触控按钮与 `#weaponbar` 重叠（复现截图 `.cache/astra-844.png`、`.cache/astra-844-awp.png`）。
+- **变更文件（仅 Neon 独占文件）**：
+  - `public/sandstorm/js/touch-hud.js`：新增 `syncBodyTouchClass(show)` 在 `setVisible` / `dispose` / `pointerlockchange` / `pointerdown` / `keydown` 同步 `body.touch-hud-active`；将摇杆与按钮收敛到 `--pad: clamp(88px, min(22vw, 26vh), 124px)`、`--key: clamp(44px, min(11vw, 11.5vh), 54px)`、`--hud-bot: clamp(56px, 15.5vh, 78px)`、`--edge-x: 12px` 安全区（全员保持 `>= 44×44px` 触控热区，`暂停` 提升为 `44×44px`），保留全部既有单测静态红线字面量。
+  - `public/sandstorm/css/style.css`：在 `@media (max-width: 960px), (max-height: 540px)` 下压缩 `#topbar` 5v5 队友标记与计分字号保计时器优先；新增 `body.touch-hud-active` 专属安全区布局——`#topleft` 改为 2 列网格（`88×88` 雷达在左、`$800`/帧率在右、`#buyhint` 独立置于第 4 行远离左侧摇杆），底部 `#hpbox` / `#ammobox` 压缩至保留带下方，`#weaponbar` 改为底部居中单行横向条（锚定 `left: calc(206px + env(safe-area-inset-left, 0px))` 至 `right: calc(124px + env(safe-area-inset-right, 0px))`）彻底避让右侧触控按钮，并同步调整 `#toprightStack`、`#v8DogtagTray`（`max-width: calc(100vw - 416px)`）、`#v8AchToast`、`#v8KitReveal`、`#contextPrompt` 安全间距。桌面端（`1366×768` / `1920×1080`）布局零变化。
+  - `tests/unit/sandstorm-v8-feel.test.ts`：新增第 10 项回归测试，校验 `TouchHud.setVisible(true/false)` 与 `dispose()` 正确切换 `body.touch-hud-active` 及 CSS 安全区规则存在。
+- **最新构建产物**：`dist/client/sandstorm/bundle-app.4029b6fc.js`（`node --check` 退出码 `0`，重启 `:4173` 预览服务验证 `200 text/javascript; charset=utf-8`）。
+- **实测验证结果**：
+  - `node tests/fixtures/sandstorm-v8/check-optics.mjs`：退出码 `0`（`1366×768`、`1920×1080`、`844×390` 共 36 档瞄具/倍率状态全部 `glError: 0`）。
+  - 全量触控重叠审计 `verify-touch-844.mjs`（`isMobile: true, hasTouch: true`，逐对检测全部 10 个 `#touch-hud > button` 与全部可见 HUD 面板）：
+    - `844×390`（`wingman` clean、`comp` 5v5 满元素、`awp` z2 二档开镜）：全部 `overlaps: []`、`badTouchSize: []`、`outOfBounds: []`、`buyhint.clipped: false`、`glErr: 0`、`Total errors: 0`
+    - `740×360`（`comp` 5v5 满元素）：微调 `#weaponbar` 与 `#v8DogtagTray` 后 `overlaps: []`、`badTouchSize: []`、`outOfBounds: []`、`buyhint.clipped: false`、`glErr: 0`
+    - `932×430`（`comp` 5v5 满元素）：`overlaps: []`、`badTouchSize: []`、`outOfBounds: []`、`buyhint.clipped: false`、`glErr: 0`
+  - 截图：`C:/Users/asus/Desktop/html/.cache/astra-844.png`、`C:/Users/asus/Desktop/html/.cache/astra-844-awp.png`、`C:/Users/asus/.gemini/antigravity/brain/5cc6a1ec-6401-4d1c-82a4-398306f68ab4/scratch/v8-screens/13-touch-844x390-comp5v5.png`、`14-touch-740x360-small.png`。
+- **空闲 CPU 最终全量门禁**：
+  - `npm run typecheck`：退出码 `0`
+  - `npx vitest run --project assets`：退出码 `0`（**4/4 文件 / 83/83 用例通过**：`fonts.test.ts` 3/3、`sandstorm-v8-rules.test.ts` 28/28、`sandstorm-v8-feel.test.ts` 10/10、`sandstorm-core.test.ts` 42/42，耗时 57.84s）
+  - `npm run test:unit`：退出码 `0`（**50/50 文件 / 359/359 用例全部通过**，耗时 83.53s）
+  - `node --check dist/client/sandstorm/bundle-app.4029b6fc.js`：退出码 `0`
+- **仍待验收项（保持未签署完整发布验收）**：真实双机公网联机（NAT/蜂窝/RTT 抖动）、实体手机触控手势与完整击杀回放逐声道音效仍未在物理设备上验证。

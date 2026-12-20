@@ -2515,7 +2515,19 @@ body.v8-reduced-motion #v8AchToast { transform: translate3d(-50%, 0, 0); }
   .v8-dt-ico svg { width: 15px; height: 15px; }
 }
 @media (max-width: 960px), (max-height: 540px) {
-  #topbar .alive i.v8-tm .tm-meta { display: none; }
+  #topbar .alive i.v8-tm {
+    min-width: 12px;
+    width: 12px;
+    height: 16px;
+    min-height: 16px;
+    padding: 0;
+    justify-content: center;
+  }
+  #topbar .alive i.v8-tm .tm-meta,
+  #topbar .alive i.v8-tm .tm-av { display: none; }
+  #topbar .score { font-size: 20px; min-width: 24px; }
+  #timerBox { min-width: 84px; padding: 3px 8px; }
+  #timer { font-size: 19px; }
   #v8DogtagTray {
     bottom: auto;
     top: calc(52px + env(safe-area-inset-top, 0px));
@@ -2531,4 +2543,166 @@ body.v8-reduced-motion #v8AchToast { transform: translate3d(-50%, 0, 0); }
   .v8-kr-body { font-size: 11px; line-height: 1.3; }
   .v8-kr-lock { margin-top: 2px; font-size: 10.5px; }
   #contextPrompt { bottom: calc(18px + env(safe-area-inset-bottom, 0px)) !important; top: auto !important; }
+}
+
+/* ---------------- G11/G12 触屏横屏安全区布局（零摇杆/按钮/禁购/武器栏重叠） ---------------- */
+body.touch-hud-active #topleft {
+  left: calc(10px + env(safe-area-inset-left, 0px));
+  top: calc(8px + env(safe-area-inset-top, 0px));
+  display: grid;
+  grid-template-columns: 88px auto;
+  column-gap: 6px;
+  row-gap: 3px;
+  align-items: start;
+}
+body.touch-hud-active #radarWrap,
+body.touch-hud-active #radar {
+  width: 88px;
+  height: 88px;
+}
+body.touch-hud-active #radarWrap {
+  grid-column: 1;
+  grid-row: 1 / span 3;
+}
+body.touch-hud-active #radarLabel {
+  left: 4px;
+  bottom: 4px;
+  font-size: 9.5px;
+  padding: 1px 4px;
+}
+body.touch-hud-active #money,
+body.touch-hud-active #netgraph,
+body.touch-hud-active #netDiagPill {
+  grid-column: 2;
+  margin-top: 0;
+  justify-self: start;
+}
+body.touch-hud-active #money {
+  font-size: 15px;
+  padding: 1px 6px;
+}
+body.touch-hud-active #netgraph {
+  font-size: 9.5px;
+  line-height: 1.25;
+  padding: 1px 5px;
+}
+body.touch-hud-active #netDiagPill {
+  font-size: 9.5px;
+  min-width: 0;
+  padding: 2px 6px;
+}
+body.touch-hud-active #buyhint {
+  grid-column: 1 / -1;
+  grid-row: 4;
+  margin-top: 2px;
+  justify-self: start;
+  font-size: 10.5px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+
+body.touch-hud-active #hpbox {
+  left: calc(10px + env(safe-area-inset-left, 0px));
+  bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+  gap: 3px;
+}
+body.touch-hud-active #hpbox .hp-row { gap: 6px; }
+body.touch-hud-active #hpbox .stat {
+  min-width: 88px;
+  padding: 4px 8px 8px;
+  gap: 5px;
+}
+body.touch-hud-active #hpbox #hp,
+body.touch-hud-active #hpbox #armor {
+  font-size: 20px;
+  min-width: 34px;
+  line-height: 1.05;
+}
+body.touch-hud-active #hpbox .ico {
+  font-size: 10px;
+  min-width: 22px;
+}
+body.touch-hud-active #hpbox .bar {
+  left: 8px;
+  right: 8px;
+  bottom: 3px;
+  height: 3px;
+}
+
+body.touch-hud-active #ammobox {
+  right: calc(10px + env(safe-area-inset-right, 0px));
+  bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+  min-width: 108px;
+  padding: 4px 10px 6px;
+}
+body.touch-hud-active #wname { font-size: 10.5px; }
+body.touch-hud-active #mag { font-size: 22px; line-height: 1.05; }
+body.touch-hud-active #reserve { font-size: 12.5px; }
+
+body.touch-hud-active #weaponbar {
+  left: calc(206px + env(safe-area-inset-left, 0px));
+  right: calc(124px + env(safe-area-inset-right, 0px));
+  bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+  transform: none;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+body.touch-hud-active #weaponbar::-webkit-scrollbar { display: none; }
+body.touch-hud-active #weaponbar .ws {
+  font-size: 10px;
+  padding: 3px 6px;
+  white-space: nowrap;
+  border-right: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+body.touch-hud-active #weaponbar .ws.on {
+  border-bottom-color: var(--acc);
+  background: linear-gradient(0deg, rgba(255, 180, 58, .24), rgba(8, 10, 14, .68));
+}
+body.touch-hud-active #weaponbar .ws b {
+  font-size: 9.5px;
+  margin-right: 2px;
+}
+
+body.touch-hud-active #toprightStack {
+  right: calc(60px + env(safe-area-inset-right, 0px));
+  top: calc(8px + env(safe-area-inset-top, 0px));
+  max-width: min(220px, 30vw);
+}
+body.touch-hud-active #v8DogtagTray {
+  top: calc(44px + env(safe-area-inset-top, 0px));
+  max-width: calc(100vw - 416px);
+  gap: 3px;
+}
+body.touch-hud-active .v8-dogtag {
+  min-width: 58px;
+  max-width: 82px;
+  padding: 2px 4px;
+}
+body.touch-hud-active #v8AchToast {
+  top: calc(78px + env(safe-area-inset-top, 0px));
+  padding: 4px 10px;
+}
+body.touch-hud-active #v8KitReveal {
+  top: calc(218px + env(safe-area-inset-top, 0px));
+  min-width: 220px;
+  max-width: min(310px, calc(100vw - 380px));
+  padding: 5px 10px;
+}
+body.touch-hud-active #contextPrompt {
+  bottom: calc(38px + env(safe-area-inset-bottom, 0px)) !important;
+  top: auto !important;
+  font-size: 11px;
+  padding: 3px 10px;
+}
+body.touch-hud-active #bottomCenterStack {
+  bottom: calc(40px + env(safe-area-inset-bottom, 0px));
+  max-width: calc(100vw - 360px);
 }

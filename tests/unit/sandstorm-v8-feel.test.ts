@@ -589,4 +589,47 @@ describe('SANDSTORM V8.0 Feel & Presentation Suite (G01–G12)', () => {
     expect(res.magNearWorld).toBe(true);
     expect(res.afterClear).toBe(0);
   });
+
+  it('G11/G12 regression: TouchHud toggles body.touch-hud-active across visibility/dispose and CSS defines touch safe zones', () => {
+    const touchSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/touch-hud.js'), 'utf8');
+    const cssSrc = fs.readFileSync(path.join(SANDSTORM_DIR, 'css/style.css'), 'utf8');
+    const body = makeNode('body');
+    const hud = makeNode('hud');
+    hud.id = 'hud';
+    const doc = {
+      body,
+      pointerLockElement: null,
+      getElementById: (id: string) => (id === 'hud' ? hud : null),
+      createElement: (tag: string) => {
+        const el = makeNode(tag);
+        el.addEventListener = () => {};
+        return el;
+      },
+      addEventListener: () => {},
+    };
+    const win: any = {
+      document: doc,
+      AbortController,
+      innerWidth: 844,
+      innerHeight: 390,
+      navigator: { maxTouchPoints: 5 },
+      matchMedia: (q: string) => ({ matches: q.includes('coarse') }),
+      addEventListener: () => {},
+    };
+    win.window = win;
+    vm.runInNewContext(touchSrc, win, { filename: 'touch-hud.js' });
+    win.TouchHud.init({});
+    expect(body.classList.contains('touch-hud-active')).toBe(true);
+    win.TouchHud.setVisible(false);
+    expect(body.classList.contains('touch-hud-active')).toBe(false);
+    win.TouchHud.setVisible(true);
+    expect(body.classList.contains('touch-hud-active')).toBe(true);
+    win.TouchHud.dispose();
+    expect(body.classList.contains('touch-hud-active')).toBe(false);
+
+    expect(cssSrc).toContain('body.touch-hud-active #topleft');
+    expect(cssSrc).toContain('body.touch-hud-active #buyhint');
+    expect(cssSrc).toContain('body.touch-hud-active #weaponbar');
+    expect(cssSrc).toContain('flex-direction: row;');
+  });
 });

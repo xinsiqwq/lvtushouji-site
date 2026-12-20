@@ -10,6 +10,12 @@
     for (const release of releases) release();
   }
 
+  function syncBodyTouchClass(show) {
+    if (global.document && global.document.body && global.document.body.classList) {
+      global.document.body.classList.toggle('touch-hud-active', !!show);
+    }
+  }
+
   function dispose() {
     cancelAll();
     releases.clear();
@@ -19,6 +25,7 @@
     lastUseSig = '';
     desktopLocked = false;
     matchBound = false;
+    syncBodyTouchClass(false);
   }
 
   function isPointerLocked() {
@@ -30,6 +37,7 @@
     const show = !!visible && !desktopLocked && !isPointerLocked();
     if (!show) cancelAll();
     if (panel) panel.hidden = !show;
+    syncBodyTouchClass(show);
   }
 
   function isTouchDevice() {
@@ -53,7 +61,8 @@
     panel.style.cssText = 'position:fixed;inset:env(safe-area-inset-top) env(safe-area-inset-right) ' +
       'env(safe-area-inset-bottom) env(safe-area-inset-left);pointer-events:none;z-index:8;' +
       'user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;contain:layout style paint;' +
-      '--pad:clamp(92px,min(26vw,34vh),146px);--key:clamp(42px,min(12vw,14vh),62px)';
+      '--pad:clamp(88px,min(22vw,26vh),124px);--key:clamp(44px,min(11vw,11.5vh),54px);' +
+      '--hud-bot:clamp(56px,15.5vh,78px);--edge-x:12px';
 
     // The classic client consumes bind states. Track only keys this pad pressed
     // so that releasing a pointer does not cancel a held physical key.
@@ -162,7 +171,7 @@
         }
       }
       const element = control(look ? '视角' : '移动',
-        (look ? 'right:calc(var(--key) + 24px);bottom:18%;' : 'left:5%;bottom:14%;') +
+        (look ? 'right:calc(var(--edge-x) + var(--key) + 12px);bottom:var(--hud-bot);' : 'left:var(--edge-x);bottom:var(--hud-bot);') +
         'width:var(--pad);height:var(--pad);',
         function (event) {
           const rect = element.getBoundingClientRect();
@@ -176,18 +185,19 @@
           knob.style.transform = 'translate3d(0,0,0)';
           if (!look) movement(0, 0);
         });
+      element.dataset.stick = look ? 'look' : 'move';
       element.appendChild(knob);
     }
 
     stick(false);
     stick(true);
     const actions = [
-      ['fire', '开火', 'right:12px;bottom:calc(18% + var(--key) + 10px)'],
-      ['jump', '跳跃', 'right:12px;bottom:18%'],
-      ['ads', '瞄准', 'right:12px;bottom:calc(18% + 2 * var(--key) + 20px)'],
-      ['reload', '换弹', 'right:calc(var(--key) + 24px);bottom:calc(18% + var(--pad) + 10px)'],
-      ['crouch', '蹲下', 'left:5%;bottom:calc(14% + var(--pad) + 10px)'],
-      ['use', '交互', 'right:calc(var(--key) + 24px + var(--key) + 10px);bottom:calc(18% + var(--pad) + 10px)'],
+      ['fire', '开火', 'right:var(--edge-x);bottom:calc(var(--hud-bot) + var(--key) + 8px)'],
+      ['jump', '跳跃', 'right:var(--edge-x);bottom:var(--hud-bot)'],
+      ['ads', '瞄准', 'right:var(--edge-x);bottom:calc(var(--hud-bot) + 2 * var(--key) + 16px)'],
+      ['reload', '换弹', 'right:calc(var(--edge-x) + var(--key) + 12px);bottom:calc(var(--hud-bot) + var(--pad) + 8px)'],
+      ['crouch', '蹲下', 'left:var(--edge-x);bottom:calc(var(--hud-bot) + var(--pad) + 8px)'],
+      ['use', '交互', 'right:calc(var(--edge-x) + 2 * var(--key) + 22px);bottom:calc(var(--hud-bot) + var(--pad) + 8px)'],
     ];
     for (const [action, label, position] of actions) {
       const button = control(label, position, () => buttonState(action, true), null,
@@ -200,14 +210,14 @@
         useBtn = button;
       }
     }
-    const switchBtn = control('切枪', 'left:calc(5% + var(--key) + 10px);bottom:calc(14% + var(--pad) + 10px)',
+    const switchBtn = control('切枪', 'left:calc(var(--edge-x) + var(--key) + 10px);bottom:calc(var(--hud-bot) + var(--pad) + 8px)',
       () => {
         callbacks.onSwitch?.();
         callbacks.onAction?.('switch', true);
       }, null,
       () => { callbacks.onAction?.('switch', false); });
     switchBtn.dataset.action = 'switch';
-    const pauseBtn = control('暂停', 'right:12px;top:max(10px,env(safe-area-inset-top));width:40px;height:40px;font-size:12px;',
+    const pauseBtn = control('暂停', 'right:10px;top:max(8px,env(safe-area-inset-top));width:44px;height:44px;font-size:12px;',
       () => {
         cancelAll();
         callbacks.onPause?.();
@@ -223,6 +233,7 @@
         desktopLocked = true;
         cancelAll();
         if (panel) panel.hidden = true;
+        syncBodyTouchClass(false);
       }
     }, options);
     global.addEventListener('pointerdown', function (event) {
@@ -230,10 +241,14 @@
         desktopLocked = true;
         cancelAll();
         if (panel) panel.hidden = true;
+        syncBodyTouchClass(false);
       } else if (event.pointerType === 'touch' && !isPointerLocked()) {
         desktopLocked = false;
         const hudHidden = !!(panel && panel.parentElement && panel.parentElement.classList && panel.parentElement.classList.contains('hidden'));
-        if (!hudHidden && panel && matchBound) panel.hidden = false;
+        if (!hudHidden && panel && matchBound) {
+          panel.hidden = false;
+          syncBodyTouchClass(true);
+        }
       }
     }, { signal: listeners.signal, passive: true });
     global.addEventListener('keydown', function (event) {
@@ -242,6 +257,7 @@
         desktopLocked = true;
         cancelAll();
         if (panel) panel.hidden = true;
+        syncBodyTouchClass(false);
       }
     }, { signal: listeners.signal, passive: true });
     setVisible(isTouchDevice());
