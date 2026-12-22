@@ -152,15 +152,16 @@ class Game {
         }
       };
       // F03 动态门开关音效与房主同步
-      this.world.onDoorToggle = (door) => {
+      this.world.onDoorToggle = (door, _actorPos, opts) => {
         if (!door || !door.center) return;
         const pt = new THREE.Vector3(door.center.x || 0, door.center.y || 1.1, door.center.z || 0);
         const sndName = door.isOpen
           ? (Sound && Sound.has && Sound.has('door_open') ? 'door_open' : 'imp_wood')
           : (Sound && Sound.has && Sound.has('door_close') ? 'door_close' : 'imp_wood');
         this.playAt(sndName, pt, { vol: 0.78, ref: 4.5, maxDist: 28, rev: 0.14, net: false });
-        if (this.net && this.net.host) {
-          this.emit({ t: 'door', id: door.id, o: door.isOpen ? 1 : 0, d: door.openDir || 1, r: door.rev || 0 });
+        if (!(opts && opts.fromNet) && this.net && this.net.host) {
+          const rd = this._currentRound();
+          this.emit({ t: 'door', id: door.id, o: door.isOpen ? 1 : 0, d: door.openDir || 1, r: door.rev || 0, rd, round: rd });
         }
       };
       this.world.onCrumbleBreak = (tile) => {
@@ -629,7 +630,11 @@ class Game {
           w: p.wid || '',
           wn: p.weaponName || '',
           ak: p.ammoKnown ? 1 : 0,
-          mg: p.ammoKnown ? p.mag : null,
+          ammoKnown: !!p.ammoKnown,
+          am: p.ammoKnown ? p.mag : null,
+          ammoMag: p.ammoKnown ? p.mag : null,
+          ar: p.ammoKnown ? p.reserve : null,
+          ammoRes: p.ammoKnown ? p.reserve : null,
           rs: p.ammoKnown ? p.reserve : null,
           t: _r2(p.t || 0),
           ttl: _r2(p.ttl || 10.0),
@@ -1062,14 +1067,16 @@ class Game {
       for (const d of snap.drops) this.restoreDrop(d, true, meta);
     }
     const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+    const roundOpt = hasRound ? { round: rawRound, rd: rawRound } : undefined;
     if (Array.isArray(snap.smokes) && typeof Effects !== 'undefined' && Effects.smoke) {
       if (VU && typeof VU.importSmokeSnapshots === 'function') {
-        const addedSmokes = VU.importSmokeSnapshots(snap.smokes, this.world, this.time);
+        const addedSmokes = VU.importSmokeSnapshots(snap.smokes, this.world, this.time, roundOpt);
         const curSmokes = (typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes || [];
         for (const vol of addedSmokes) {
           const pos = new THREE.Vector3(vol.pos.x, vol.pos.y, vol.pos.z);
           if (curSmokes.some((x) => x && ((x.id && x.id === vol.id) || (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
           const elapsed = Math.max(0, this.time - vol.createdAt);
+          if (elapsed >= vol.life) continue;
           const sm = Effects.smoke(pos, { id: vol.id, vol, createdAt: vol.createdAt, life: vol.life, maxR: vol.maxR, elapsed });
           if (sm) { sm.life = vol.life; sm.t = elapsed; }
         }
@@ -1079,30 +1086,39 @@ class Game {
           if (!s || !Array.isArray(s.p)) continue;
           const pos = _vn(s.p, new THREE.Vector3());
           if (curSmokes.some((x) => x && x.pos && x.pos.distanceTo(pos) < 0.7)) continue;
-          const rem = Math.max(0.5, (Number(s.life) || 18) - (Number(s.t) || 0));
-          const sm = Effects.smoke(pos);
-          if (sm) { sm.life = rem; sm.t = 0; }
+          const fullLife = Math.max(1, Number(s.life) || 18);
+          const elapsed = Math.max(0, Number.isFinite(Number(s.age)) ? Number(s.age) : (Number(s.t) || 0));
+          if (elapsed >= fullLife) continue;
+          const sm = Effects.smoke(pos, { id: s.id, life: fullLife, maxR: Number(s.maxR) || 3.6, elapsed, createdAt: this.time - elapsed });
+          if (sm) { sm.life = fullLife; sm.t = elapsed; }
         }
       }
     }
     if (Array.isArray(snap.fires)) {
       const importedPatches = (VU && typeof VU.importFireSnapshots === 'function')
-        ? VU.importFireSnapshots(snap.fires, this.world, this.time)
+        ? VU.importFireSnapshots(snap.fires, this.world, this.time, roundOpt)
         : [];
       const patchById = new Map(importedPatches.map((pt) => [pt.id, pt]));
       for (const f of snap.fires) {
         if (!f || !Array.isArray(f.p)) continue;
         const pos = _vn(f.p, new THREE.Vector3());
         if (this.fires.some((x) => x && ((f.id && x.id === f.id) || (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
-        const life = Number(f.life) || 7.5;
-        const elapsed = Number(f.t) || 0;
-        const rem = Math.max(0.4, life - elapsed);
-        const rad = Number(f.r) || 3.3;
+        const life = Math.max(0.5, Number(f.life) || 7.5);
         const patch = (f.id && patchById.get(f.id)) || null;
+        const elapsed = patch
+          ? Math.max(0, this.time - patch.createdAt)
+          : Math.max(0, Number.isFinite(Number(f.age)) ? Number(f.age) : (Number(f.t) || 0));
+        if (elapsed >= life) continue;
+        const rad = Number(f.r) || 3.3;
+        // F07 统一约定：life = fullLife, t = elapsed，避免重复扣除已燃时长导致重连首帧火焰消失
         const fx = (typeof Effects !== 'undefined' && Effects.fire)
-          ? Effects.fire(pos, rem, rad, { id: f.id, patch, cells: f.cells, elapsed, world: this.world })
+          ? Effects.fire(pos, life, rad, { id: f.id, patch, cells: f.cells, elapsed, createdAt: this.time - elapsed, world: this.world })
           : null;
-        this.fires.push({ id: f.id || ('fire_snap_' + this.fires.length), pos, owner: null, t: elapsed, life, r: rad, fx, patch, tick: 0, sfxT: 0 });
+        this.fires.push({
+          id: f.id || ('fire_snap_' + this.fires.length),
+          utilId: f.utilId || f.id || ('fire_snap_' + this.fires.length),
+          pos, owner: null, t: elapsed, life, r: rad, fx, patch, tickT: 0, crackleT: 0.4,
+        });
       }
     }
     if (Array.isArray(snap.pings)) {
@@ -1115,10 +1131,13 @@ class Game {
         if (p.k === 'w') {
           if (typeof QolTactics !== 'undefined' && !QolTactics.canViewerSeeWeaponPing({ kind: 'weapon', team }, myTeam, !!this.spectatorOnly, specTeam)) continue;
           if (this.pings.some((x) => x.kind === 'weapon' && x.dropId != null && x.dropId === p.did && x.team === team)) continue;
+          const ammoKnown = p.ammoKnown != null ? !!p.ammoKnown : !!p.ak;
+          const rawMag = p.ammoMag !== undefined ? p.ammoMag : (p.am !== undefined ? p.am : p.mg);
+          const rawRes = p.ammoRes !== undefined ? p.ammoRes : (p.ar !== undefined ? p.ar : p.rs);
           const wp = typeof QolTactics !== 'undefined'
             ? QolTactics.buildWeaponPingData({
-              dropId: p.did, wid: p.w, weaponName: p.wn, ammoKnown: !!p.ak,
-              mag: p.ak ? p.mg : null, reserve: p.ak ? p.rs : null,
+              dropId: p.did, wid: p.w, weaponName: p.wn, ammoKnown,
+              mag: ammoKnown ? rawMag : null, reserve: ammoKnown ? rawRes : null,
               pos, team, label: p.l || '', by: p.by || '', byPid: p.byPid || 0,
               t: Number(p.t) || 0, ttl: Number(p.ttl) || 10.0,
             })
@@ -1136,16 +1155,23 @@ class Game {
     }
     if (Array.isArray(snap.breakableStages) && snap.breakableStages.length && this.world?.mergeBreakableStages) {
       this.world.mergeBreakableStages(snap.breakableStages, hasRound ? rawRound : snap.round, false);
+      if (Array.isArray(snap.broken) && snap.broken.length) {
+        const stagedIds = new Set(snap.breakableStages.map((x) => x && x.id).filter(Boolean));
+        const extraBroken = snap.broken.filter((id) => typeof id === 'string' && !stagedIds.has(id));
+        if (extraBroken.length) this.world?.mergeBrokenBreakables?.(extraBroken, hasRound ? rawRound : snap.round);
+      }
     } else if (Array.isArray(snap.broken)) {
       this.world?.mergeBrokenBreakables?.(snap.broken, hasRound ? rawRound : snap.round);
     }
     if (Array.isArray(snap.doors) && this.world) {
-      if (typeof this.world.applyDoorStates === 'function') this.world.applyDoorStates(snap.doors, { immediate: true });
-      else if (typeof this.world.syncDoorStates === 'function') this.world.syncDoorStates(snap.doors, { immediate: true });
+      const dOpts = hasRound ? { immediate: true, instant: true, round: rawRound, rd: rawRound } : { immediate: true, instant: true };
+      if (typeof this.world.applyDoorStates === 'function') this.world.applyDoorStates(snap.doors, dOpts);
+      else if (typeof this.world.syncDoorStates === 'function') this.world.syncDoorStates(snap.doors, dOpts);
     }
     if (Array.isArray(snap.props) && this.world) {
-      if (typeof this.world.applyPropStates === 'function') this.world.applyPropStates(snap.props);
-      else if (typeof this.world.syncCoverPropStates === 'function') this.world.syncCoverPropStates(snap.props);
+      const pOpts = hasRound ? { round: rawRound, rd: rawRound } : undefined;
+      if (typeof this.world.applyPropStates === 'function') this.world.applyPropStates(snap.props, pOpts);
+      else if (typeof this.world.syncCoverPropStates === 'function') this.world.syncCoverPropStates(snap.props, pOpts);
     }
     if (typeof snap.weatherPreset === 'string' && this.opts) {
       this.opts.weatherPreset = snap.weatherPreset;
@@ -1387,13 +1413,24 @@ class Game {
       }
       Effects.impact(hp, n, whBox.mat, d, whBox.noDecal);
       if (!tracerEnd) tracerEnd = hp.clone();
-      // F05 子弹命中微小物/轻型路障施加物理冲量
+      // F05 子弹命中微小物/轻型路障施加物理冲量（客端/纯表现不重复推动房主同步的 cover 掩体）
       if (this.world) {
+        const hitIsCoverProp = !!(whBox && whBox.propId);
+        const propMaxDist = hitIsCoverProp ? (whT + 0.08) : (whT + 0.02);
+        const propImpulse = Math.max(2, dmg * 0.15);
         const propHit = typeof this.world.onBulletHitProp === 'function'
-          ? this.world.onBulletHitProp({ origin: _g1.set(ox, oy, oz), dir: d, maxDist: whT + 0.15, hitPoint: hp, impulse: Math.max(2, dmg * 0.08) })
+          ? this.world.onBulletHitProp({
+            origin: _g1.set(ox, oy, oz),
+            dir: d,
+            maxDist: propMaxDist,
+            hitPoint: hp,
+            impulse: propImpulse,
+            decorOnly: !!(this.client || visualOnly),
+          })
           : null;
-        if (propHit && propHit.kind === 'cover' && this.net && this.net.host && typeof this.world.exportPropStates === 'function') {
-          this.emit({ t: 'props', list: this.world.exportPropStates() });
+        if (!this.client && !visualOnly && propHit && propHit.kind === 'cover' && this.net && this.net.host && typeof this.world.exportPropStates === 'function') {
+          const rd = this._currentRound();
+          this.emit({ t: 'props', list: this.world.exportPropStates(), rd, round: rd });
         }
       }
       const surfType = (this.world && typeof this.world.getSurfaceType === 'function') ? this.world.getSurfaceType(hp.x, hp.y, hp.z) : null;
@@ -2853,10 +2890,11 @@ class Game {
         this.world.impulseChandeliersInRadius(p, 8.5, 9.0);
       }
       if (this.world && typeof this.world.onExplosionProps === 'function') {
-        const movedProps = this.world.onExplosionProps(p, 8.5, 11.0);
+        const movedProps = this.world.onExplosionProps(p, 8.5, 11.0, { decorOnly: !!this.client });
         if (movedProps && !this.client && this.net && this.net.host && typeof this.world.exportPropStates === 'function') {
           const st = this.world.exportPropStates();
-          if (st && st.length) this.emit({ t: 'props', list: st });
+          const rd = this._currentRound();
+          if (st && st.length) this.emit({ t: 'props', list: st, rd, round: rd });
         }
       }
       // F06 HE 爆轰按统一时钟确定性驱散烟雾再回填（房主/加入端/Bot 100% 一致）
@@ -2869,6 +2907,7 @@ class Game {
           peakDur: 1.45,
           refillDur: 1.25,
         });
+        const rd = this._currentRound();
         for (let di = 0; di < disList.length; di++) {
           const dd = disList[di];
           if (typeof Effects !== 'undefined' && Effects.smokeDisrupt) Effects.smokeDisrupt(dd);
@@ -2879,8 +2918,11 @@ class Game {
               p: dd.p,
               r: dd.r,
               openAt: dd.openAt,
+              openOffsetSec: dd.openOffsetSec != null ? dd.openOffsetSec : 0,
               peakDur: dd.peakDur,
               refillDur: dd.refillDur,
+              rd,
+              round: rd,
             });
           }
         }
@@ -3123,7 +3165,8 @@ class Game {
         if (maskRes.remaining === 0) {
           if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
           this.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
-          this.emit({ t: 'ext', p: _nv(pos), f: 1 });
+          const rd = this._currentRound();
+          this.emit({ t: 'ext', p: _nv(pos), f: 1, rd, round: rd });
           return;
         }
         if (maskRes.extinguished > 0 && Effects.steamPuff) {
@@ -3135,7 +3178,8 @@ class Game {
       if (Effects.fire) Effects.fire(firePos, 7.5, 3.3, { id: fireId, utilId: utilId || fireId, patch, createdAt: this.time, world: this.world });
       this.fires.push({ id: fireId, utilId: utilId || fireId, pos: firePos, r: 3.3, t: 0, life: 7.5, tickT: 0, crackleT: 0.4, owner, patch });
       const activeCells = patch ? patch.cells.filter((c) => c.active).map((c) => [_r2(c.x), _r2(c.y), _r2(c.z)]) : null;
-      this.emit({ t: 'fire', id: fireId, p: _nv(firePos), ...(activeCells ? { cells: activeCells } : {}) });
+      const rd = this._currentRound();
+      this.emit({ t: 'fire', id: fireId, p: _nv(firePos), ...(activeCells ? { cells: activeCells } : {}), rd, round: rd });
       this.noise(owner || this.player, firePos, 32);
       return;
     }
@@ -3143,13 +3187,15 @@ class Game {
     if (Effects.smokes && Effects.smokes.some((s) => s.r > 1.5 && Math.hypot(s.pos.x - pos.x, s.pos.z - pos.z) < s.r + 0.6 && Math.abs(s.pos.y - pos.y) < 2.5)) {
       if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
       this.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
-      this.emit({ t: 'ext', p: _nv(pos), f: 1 });
+      const rd = this._currentRound();
+      this.emit({ t: 'ext', p: _nv(pos), f: 1, rd, round: rd });
       return;
     }
     this.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
     if (Effects.fire) Effects.fire(pos, 7.5, 3.3);
     this.fires.push({ id: fireId, utilId: utilId || fireId, pos, r: 3.3, t: 0, life: 7.5, tickT: 0, crackleT: 0.4, owner });
-    this.emit({ t: 'fire', id: fireId, p: _nv(pos) });
+    const rd = this._currentRound();
+    this.emit({ t: 'fire', id: fireId, p: _nv(pos), rd, round: rd });
     this.noise(owner || this.player, pos, 32);
   }
   extinguishFiresAt(p, radius = 4.4, extOwner = null, smokeUtilId = null, smokeVol = null) {
@@ -3185,11 +3231,14 @@ class Game {
       if (res.totalExtinguishedCells > 0) {
         if (Effects.extinguishFireCells) Effects.extinguishFireCells(res.extinguishedCells);
         this.playAt('fire_extinguish', p, { vol: 1.15, ref: 6, roll: 0.9, rev: 0.25, net: false });
+        const rd = this._currentRound();
         this.emit({
           t: 'ext',
           p: _nv(p),
           r: _r2(radius),
           cells: res.extinguishedCells.slice(0, 36).map((c) => [_r2(c.x), _r2(c.y), _r2(c.z)]),
+          rd,
+          round: rd,
         });
       }
       return res.totalExtinguishedCells;
@@ -3215,7 +3264,8 @@ class Game {
     const fxExt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(p, radius) : 0;
     if (ext > 0 || fxExt > 0) {
       this.playAt('fire_extinguish', p, { vol: 1.15, ref: 6, roll: 0.9, rev: 0.25, net: false });
-      this.emit({ t: 'ext', p: _nv(p) });
+      const rd = this._currentRound();
+      this.emit({ t: 'ext', p: _nv(p), rd, round: rd });
     }
     return ext + fxExt;
   }
@@ -3353,13 +3403,18 @@ class Game {
       byPid: a.pid || 0,
     });
     if (this.net && this.net.host && ping) {
+      // Q03: 严禁把弹量写入 mg（mg 专用于 matchGen 对局代次校验），弹量独立走 ammoMag/am & ammoRes/ar & ammoKnown/ak
       const payload = {
         t: 'wping',
         did: ping.dropId,
         w: ping.wid,
         wn: ping.weaponName,
         ak: ping.ammoKnown ? 1 : 0,
-        mg: ping.ammoKnown ? ping.mag : null,
+        ammoKnown: !!ping.ammoKnown,
+        am: ping.ammoKnown ? ping.mag : null,
+        ammoMag: ping.ammoKnown ? ping.mag : null,
+        ar: ping.ammoKnown ? ping.reserve : null,
+        ammoRes: ping.ammoKnown ? ping.reserve : null,
         rs: ping.ammoKnown ? ping.reserve : null,
         dist: ping.distanceM,
         p: _nv(ping.pos),
@@ -4339,14 +4394,24 @@ class Game {
   }
   idleCmd() { const c = this.player.cmd; Object.assign(c, newCmd(), { duck: this.crouchToggle && c.duck }); }
 
+  _currentRound() {
+    if (this.mode && Number.isSafeInteger(this.mode.round) && this.mode.round >= 0) return this.mode.round;
+    if (Number.isSafeInteger(this._dropRound) && this._dropRound >= 0) return this._dropRound;
+    return 0;
+  }
+
   // ---------------- 回合清场 / C4（房主与加入者共用） ----------------
   clearRoundFx(remoteRound, clearDropVer) {
+    const targetRound = (Number.isSafeInteger(remoteRound) && remoteRound >= 0) ? remoteRound : this._currentRound();
     if (typeof Effects !== 'undefined' && Effects.clearRound) Effects.clearRound();
+    if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.beginRound === 'function') {
+      window.VolumetricUtil.beginRound(targetRound);
+    }
     if (remoteRound != null) this.world?.beginBreakableRound?.(remoteRound);
-    else this.world?.resetBreakables?.();
+    else this.world?.resetBreakables?.(targetRound);
     if (this.world && typeof this.world.resetDynamic === 'function') this.world.resetDynamic();
-    if (this.world && typeof this.world.resetDoors === 'function') this.world.resetDoors();
-    if (this.world && typeof this.world.resetMicroProps === 'function') this.world.resetMicroProps();
+    if (this.world && typeof this.world.resetDoors === 'function') this.world.resetDoors(targetRound);
+    if (this.world && typeof this.world.resetMicroProps === 'function') this.world.resetMicroProps(targetRound);
     if (this._clientSupply) {
       if (this._clientSupply.mesh) { this.scene.remove(this._clientSupply.mesh); disposeObj(this._clientSupply.mesh); }
       this._clientSupply = null;
@@ -5010,6 +5075,10 @@ class Game {
     }
   }
 
+  resolveInteractableDrop(a) {
+    return typeof this.hasAnyPickupDropNear === 'function' ? this.hasAnyPickupDropNear(a) : null;
+  }
+
   findNearbyDoorForActor(a) {
     if (!a || !a.alive || a.disconnected || !this.world) return null;
     const finder = this.world.findInteractableDoor || this.world.findNearbyDoor;
@@ -5017,6 +5086,33 @@ class Game {
     const eye = a.eyePos ? a.eyePos(_g1) : a.pos;
     const fwd = a.forward ? a.forward(_g2) : _g2.set(-Math.sin(a.yaw || 0), 0, -Math.cos(a.yaw || 0));
     return finder.call(this.world, eye, fwd, 2.8);
+  }
+
+  // F03 房主权威门交互复核：严格重查 2.8m/视线/同 doorId 及安拆包/捡枪更高优先级
+  handleDoorInteractRequest(actor, doorId) {
+    const id = typeof doorId === 'string' ? doorId.trim().slice(0, 48) : '';
+    if (!actor || !actor.alive || actor.disconnected || !id || !this.world) {
+      return { ok: false, changed: false, rejected: true, reason: 'invalid_actor_or_door', doorId: id };
+    }
+    const usingBomb = !!(actor.planting || actor.defusing || this.canDefuseAt(actor) || this.plantSiteAt(actor));
+    if (usingBomb) {
+      return { ok: false, changed: false, rejected: true, reason: 'priority_bomb', doorId: id };
+    }
+    const dropNear = this.resolveInteractableDrop(actor);
+    if (dropNear) {
+      return { ok: false, changed: false, rejected: true, reason: 'priority_pickup', doorId: id };
+    }
+    const nearDoor = this.findNearbyDoorForActor(actor);
+    if (!nearDoor || !nearDoor.doorId || nearDoor.doorId !== id) {
+      return {
+        ok: false,
+        changed: false,
+        rejected: true,
+        reason: nearDoor ? 'door_mismatch' : 'no_door_in_range',
+        doorId: id,
+      };
+    }
+    return this.toggleDoor(id, actor) || { ok: false, changed: false, rejected: true, reason: 'toggle_failed', doorId: id };
   }
 
   toggleDoor(doorId, actor) {

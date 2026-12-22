@@ -262,10 +262,12 @@ class World {
     this.chandelierById = new Map();
     this.doors = [];
     this.doorById = new Map();
+    this.doorRound = 0;
     this.onDoorToggle = null;
     this.surfaceZones = [];
     this.microProps = [];
     this.microPropById = new Map();
+    this.propRound = 0;
     this._envLastVisualTick = -1;
     this.movingPlatforms = [];
     this.movingPlatformById = new Map();
@@ -800,7 +802,7 @@ class World {
     const out = [];
     for (let i = 0; i < this.breakables.length; i++) {
       const br = this.breakables[i];
-      if ((br.stage || 0) > 0) out.push({ id: br.id, stage: br.stage });
+      if ((br.stage || 0) > 0) out.push({ id: br.id, stage: br.stage, st: br.stage });
     }
     return out;
   }
@@ -834,7 +836,10 @@ class World {
       } else if (item && typeof item === 'object' && typeof item.id === 'string') {
         const br = this.breakableById.get(item.id);
         const maxS = br && br.maxStage != null ? br.maxStage : 2;
-        const st = item.stage != null ? clamp(Math.round(Number(item.stage) || 0), 0, maxS) : maxS;
+        const rawSt = item.stage != null ? item.stage : item.st;
+        const st = (rawSt != null && Number.isFinite(Number(rawSt)))
+          ? clamp(Math.round(Number(rawSt)), 0, maxS)
+          : maxS;
         stageMap.set(item.id, Math.max(stageMap.get(item.id) || 0, st));
       }
     }
@@ -968,9 +973,21 @@ class World {
     return this.applyDoorStates(list, opts);
   }
 
-  resetDoors() {
+  beginDoorRound(round) {
+    if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.beginDoorRound === 'function') {
+      return EnvInteract.beginDoorRound(this, round);
+    }
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0 || round < (this.doorRound || 0)) return false;
+    if (round > (this.doorRound || 0)) this.resetDoors(round);
+    return true;
+  }
+
+  resetDoors(round) {
     if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.resetDoors === 'function') {
-      EnvInteract.resetDoors(this);
+      EnvInteract.resetDoors(this, round);
+    } else if (round != null && Number.isSafeInteger(round) && round >= 0) {
+      this.doorRound = round;
     }
   }
 
@@ -1054,15 +1071,15 @@ class World {
     return null;
   }
 
-  onExplosionProps(center, radius, power) {
+  onExplosionProps(center, radius, power, opts) {
     if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.onExplosionProps === 'function') {
-      return EnvInteract.MicroProps.onExplosionProps(this, center, radius, power);
+      return EnvInteract.MicroProps.onExplosionProps(this, center, radius, power, opts);
     }
     return [];
   }
 
-  impulsePropsInRadius(center, radius, power) {
-    return this.onExplosionProps(center, radius, power);
+  impulsePropsInRadius(center, radius, power, opts) {
+    return this.onExplosionProps(center, radius, power, opts);
   }
 
   exportPropStates() {
@@ -1076,20 +1093,32 @@ class World {
     return this.exportPropStates();
   }
 
-  applyPropStates(list) {
+  applyPropStates(list, opts) {
     if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.applyPropStates === 'function') {
-      return EnvInteract.MicroProps.applyPropStates(this, list);
+      return EnvInteract.MicroProps.applyPropStates(this, list, opts);
     }
     return 0;
   }
 
-  syncCoverPropStates(list) {
-    return this.applyPropStates(list);
+  syncCoverPropStates(list, opts) {
+    return this.applyPropStates(list, opts);
   }
 
-  resetMicroProps() {
+  beginPropRound(round) {
+    if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.beginPropRound === 'function') {
+      return EnvInteract.MicroProps.beginPropRound(this, round);
+    }
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0 || round < (this.propRound || 0)) return false;
+    if (round > (this.propRound || 0)) this.resetMicroProps(round);
+    return true;
+  }
+
+  resetMicroProps(round) {
     if (typeof EnvInteract !== 'undefined' && EnvInteract.MicroProps && typeof EnvInteract.MicroProps.reset === 'function') {
-      EnvInteract.MicroProps.reset(this);
+      EnvInteract.MicroProps.reset(this, round);
+    } else if (round != null && Number.isSafeInteger(round) && round >= 0) {
+      this.propRound = round;
     }
   }
 

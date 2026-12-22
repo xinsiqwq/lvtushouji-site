@@ -2262,7 +2262,8 @@ const ModesV9 = (() => {
     }
 
     getSpectatorFilter(viewer) {
-      const isHiderTeammate = !!(viewer && viewer.isProp && !viewer.isSpectator && viewer.role !== 'spec');
+      const isSpec = !viewer || !!viewer.isSpectator || viewer.role === 'spec' || viewer.role === 'spectator';
+      const isHiderTeammate = !isSpec && !!(viewer.isProp || viewer.team === 'T');
       if (isHiderTeammate) {
         return {
           hideHiders: false,
@@ -2281,6 +2282,37 @@ const ModesV9 = (() => {
         hideRadarDots: true,
         redactHiderPositions: true,
       };
+    }
+
+    // 严格判定某位观察者（猎手 / 躲藏队友 / 观战席）在当前时刻是否合法可见目标躲藏者
+    isHiderVisibleTo(viewer, target, worldOverride) {
+      if (!target) return false;
+      const targetIsHider = !!(target.isProp || target.team === 'T');
+      if (!targetIsHider) return true;
+      if (this.phase === 'post' || this.phase === 'over') return true;
+      if (!target.alive) return true;
+      if (!viewer) return false;
+      if (viewer === target) return true;
+      if (viewer.isSpectator || viewer.role === 'spec' || viewer.role === 'spectator') return false;
+      if (viewer.isProp || viewer.team === 'T') return true;
+      // 躲藏准备阶段：猎手绝对不可收到任何存活躲藏者的位置或伪装状态
+      if (this.phase === 'hide') return false;
+      if (target._propRevealedUntil && this.g && this.g.time <= target._propRevealedUntil) return true;
+      const world = worldOverride || (this.g && this.g.world) || null;
+      if (!world || typeof world.clear !== 'function' || !viewer.pos || !target.pos) return false;
+      const eye = (typeof viewer.eyePos === 'function')
+        ? viewer.eyePos()
+        : { x: viewer.pos.x, y: viewer.pos.y + 1.55, z: viewer.pos.z };
+      const propH = (target.propDims && Number.isFinite(target.propDims.h))
+        ? Math.max(0.35, target.propDims.h)
+        : 0.9;
+      const tx = target.pos.x;
+      const ty = target.pos.y;
+      const tz = target.pos.z;
+      return Boolean(
+        world.clear(eye.x, eye.y, eye.z, tx, ty + propH * 0.5, tz) ||
+        world.clear(eye.x, eye.y, eye.z, tx, ty + propH * 0.85, tz)
+      );
     }
 
     canBuy() { return false; }
@@ -2382,7 +2414,11 @@ const ModesV9 = (() => {
     }
 
     getSnapshot(viewerRole = 'spec') {
-      const redact = viewerRole === 'spec' || viewerRole === 'hunter';
+      // 严格白名单脱敏：仅 host 与 hider 允许看到存活躲藏者列表；
+      // 'public' / 'hunter' / 'spec' / 'spectator' / 任意未知角色一律完整脱敏。
+      const normRole = typeof viewerRole === 'string' ? viewerRole.trim().toLowerCase() : 'spec';
+      const canSeeHiders = normRole === 'host' || normRole === 'hider';
+      const redact = !canSeeHiders;
       const actors = (this.g && this.g.actors) || [];
       let hidersAlive = 0;
       let huntersAlive = 0;
@@ -2468,6 +2504,8 @@ const ModesV9 = (() => {
   // ==================================================================
   const KIT_VERSION_V8 = 1;
   const KIT_VERSION_V9 = 2;
+  const KIT_VERSION_MAX = KIT_VERSION_V9;
+  const SUPPORTED_KIT_VERSIONS = Object.freeze([KIT_VERSION_V8, KIT_VERSION_V9]);
   const MAX_ACTIVE_NADES = 12;
   const NADE_THROW_COOLDOWN_SEC = 1.2;
   const NADE_REFILL_DELAY_SEC = 1.6;
@@ -2678,6 +2716,8 @@ const ModesV9 = (() => {
     INFINITE_NADES_RULE,
     KIT_VERSION_V8,
     KIT_VERSION_V9,
+    KIT_VERSION_MAX,
+    SUPPORTED_KIT_VERSIONS,
     MAX_ACTIVE_NADES,
     NADE_THROW_COOLDOWN_SEC,
     NADE_REFILL_DELAY_SEC,

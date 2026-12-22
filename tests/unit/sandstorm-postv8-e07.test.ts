@@ -47,6 +47,7 @@ interface FakeEl {
   click: () => void;
   getContext?: (kind: string) => unknown;
   toDataURL?: (mime?: string, q?: number) => string;
+  toBlob?: (cb: (blob: unknown) => void, mime?: string, q?: number) => void;
 }
 
 function makeFakeEl(id: string, tag = 'DIV', initialClasses: string[] = []): FakeEl {
@@ -123,7 +124,8 @@ function makeFakeEl(id: string, tag = 'DIV', initialClasses: string[] = []): Fak
 }
 
 function createE07Vm(opts?: {
-  canvasMode?: 'ok' | 'tainted' | 'missing' | 'ladder';
+  canvasMode?: 'ok' | 'tainted' | 'missing' | 'ladder' | 'oversized-all';
+  toBlobMode?: 'unavailable' | 'async' | 'null-fallback' | 'webp-unsupported';
   nowMs?: () => number;
   decodeImage?: (src: string) => { width: number; height: number } | 'error';
 }) {
@@ -136,8 +138,10 @@ function createE07Vm(opts?: {
   const copiedTexts: string[] = [];
   const touchVisibilityCalls: boolean[] = [];
   const clickToPlayCalls: string[] = [];
-  const encodeAttempts: Array<{ width: number; height: number; mime: string; quality: number }> = [];
+  const keyboardLockCalls: boolean[] = [];
+  const encodeAttempts: Array<{ width: number; height: number; mime: string; quality: number; via: 'toBlob' | 'toDataURL' }> = [];
   let pointerUnlockCalls = 0;
+  let fullscreenActive = false;
 
   const elements = new Map<string, FakeEl>();
   const register = (id: string, tag = 'DIV', cls: string[] = []) => {
@@ -223,27 +227,62 @@ function createE07Vm(opts?: {
             },
           };
         };
-        el.toDataURL = (mime?: string, q?: number) => {
+        const buildEncodedDataUrl = (mime: string | undefined, q: number | undefined, via: 'toBlob' | 'toDataURL') => {
           if (opts?.canvasMode === 'tainted') {
             throw new Error('SecurityError: tainted canvas');
           }
-          const fmt = mime === 'image/webp' ? 'webp' : 'jpeg';
+          const actualMime =
+            opts?.toBlobMode === 'webp-unsupported' && mime === 'image/webp'
+              ? 'image/png'
+              : (mime || 'image/jpeg');
+          const fmt = actualMime === 'image/webp' ? 'webp' : actualMime === 'image/png' ? 'png' : 'jpeg';
           const quality = typeof q === 'number' ? q : 0.8;
           const w = Number(el.width) || 0;
           const h = Number(el.height) || 0;
-          encodeAttempts.push({ width: w, height: h, mime: mime || 'image/jpeg', quality });
-          if (opts?.canvasMode === 'ladder') {
-            // Simulate a detailed 4K/2K UI screenshot:
-            // At full 1280px width & high quality > 0.65, payload exceeds 340 KiB (380 KiB);
-            // Stepping down quality (e.g. 0.60) or scale produces a crisp ~220 KiB dataURL (>64 KiB, <=340 KiB).
-            const prefix = `data:image/${fmt};base64,`;
-            if (w >= 1200 && quality >= 0.70) {
-              return prefix + 'A'.repeat(380 * 1024);
-            }
-            return prefix + 'B'.repeat(220 * 1024);
+          encodeAttempts.push({ width: w, height: h, mime: mime || 'image/jpeg', quality, via });
+          const prefix = `data:image/${fmt};base64,`;
+          if (opts?.canvasMode === 'oversized-all') {
+            return { dataUrl: prefix + 'Z'.repeat(390 * 1024), type: actualMime, decodedBytes: Math.floor((390 * 1024 * 3) / 4) };
           }
-          return `data:image/${fmt};base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=`;
+          if (opts?.canvasMode === 'ladder') {
+            // Simulate a detailed 1920x1080 / 2560x1440 UI screenshot (>360 KiB original):
+            // At full 1280px width & high quality >= 0.70, Data URL exceeds 340 KiB (380 KiB);
+            // Stepping down quality (e.g. 0.60) produces a crisp ~220 KiB Data URL (~165 KiB decoded, <=340 KiB).
+            if (w >= 1200 && quality >= 0.70) {
+              return { dataUrl: prefix + 'A'.repeat(380 * 1024), type: actualMime, decodedBytes: Math.floor((380 * 1024 * 3) / 4) };
+            }
+            return { dataUrl: prefix + 'B'.repeat(220 * 1024), type: actualMime, decodedBytes: Math.floor((220 * 1024 * 3) / 4) };
+          }
+          const tiny = `${prefix}UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=`;
+          return { dataUrl: tiny, type: actualMime, decodedBytes: 38 };
         };
+        el.toDataURL = (mime?: string, q?: number) => buildEncodedDataUrl(mime, q, 'toDataURL').dataUrl;
+        if (opts?.toBlobMode && opts.toBlobMode !== 'unavailable') {
+          el.toBlob = (cb: (blob: unknown) => void, mime?: string, q?: number) => {
+            if (opts.canvasMode === 'tainted') {
+              throw new Error('SecurityError: tainted canvas');
+            }
+            if (opts.toBlobMode === 'null-fallback') {
+              encodeAttempts.push({
+                width: Number(el.width) || 0,
+                height: Number(el.height) || 0,
+                mime: mime || 'image/jpeg',
+                quality: typeof q === 'number' ? q : 0.8,
+                via: 'toBlob',
+              });
+              setTimeout(() => cb(null), 0);
+              return;
+            }
+            const res = buildEncodedDataUrl(mime, q, 'toBlob');
+            setTimeout(() => {
+              cb({
+                type: res.type,
+                size: res.decodedBytes,
+                _dataUrl: res.dataUrl,
+              });
+            }, 0);
+          };
+        }
       }
       if (upper === 'A') {
         el.click = () => {
@@ -417,6 +456,10 @@ function createE07Vm(opts?: {
         pointerUnlockCalls++;
         (sandbox.Input as { locked: boolean }).locked = false;
       },
+      isFullscreen: () => fullscreenActive,
+      syncKeyboardLock(on: boolean) {
+        keyboardLockCalls.push(!!on);
+      },
       isTyping: () => false,
     },
     TouchHud: {
@@ -490,7 +533,11 @@ function createE07Vm(opts?: {
     copiedTexts,
     touchVisibilityCalls,
     clickToPlayCalls,
+    keyboardLockCalls,
     encodeAttempts,
+    setFullscreen(on: boolean) {
+      fullscreenActive = !!on;
+    },
     getPointerUnlockCalls: () => pointerUnlockCalls,
     advanceClock(ms: number) {
       clockMs += ms;
@@ -932,6 +979,11 @@ describe('E07 Frontend — Issue Feedback UI & Real Live Player State Capture/Up
     expect(uploadRes.dataUrl.length).toBeLessThanOrEqual(340 * 1024);
     expect(env.elements.get('fbShotSource')!.textContent).toBe('本地上传');
     expect(env.elements.get('fbShotMeta')!.textContent).toContain('1280×720');
+    expect(env.elements.get('fbShotMeta')!.textContent).toContain('图像');
+    expect(env.elements.get('fbShotMeta')!.textContent).toContain('编码');
+    expect(uploadRes.meta).toHaveProperty('dataUrlChars', uploadRes.dataUrl.length);
+    expect((uploadRes.meta as unknown as { decodedBytes: number }).decodedBytes).toBeGreaterThan(0);
+    expect((uploadRes.meta as unknown as { decodedBytes: number }).decodedBytes).toBeLessThanOrEqual(255 * 1024);
     expect(env.elements.get('btnFbClearShot')!.disabled).toBe(false);
 
     // 2. Submitting large (~220 KiB) UI screenshot passes real backend validateAndSanitizeFeedbackPayload (360 KiB cap)
@@ -1255,12 +1307,225 @@ describe('E07 Frontend — Issue Feedback UI & Real Live Player State Capture/Up
     expect(mainJs).toContain('FeedbackReporter.recordFrame');
     expect(mainJs).toContain('_onPostRenderCapture');
 
-    // style.css defines #feedbackModal with safe-area insets, z-index above pause/settings/touch, dragover state, and 844x390 compact media query
+    // style.css defines #feedbackModal with safe-area insets, z-index above pause/settings/touch, solid 02af9438 backdrop (no blur), panel paint containment, dragover state, and 844x390 compact media query
+    expect(html).toContain('id="fbShotHint"');
+    expect(html).toContain('360 KiB');
+    expect(html).toContain('368,640');
+    expect(html).toContain('270 KiB');
+    expect(mainJs).toContain('if (Input.locked) Input.unlock();');
     expect(css).toContain('#feedbackModal');
     expect(css).toMatch(/#feedbackModal\s*\{[\s\S]*z-index:\s*35;/);
+    expect(css).toMatch(/#feedbackModal\s*\{[\s\S]*background:\s*rgba\(4,\s*6,\s*10,\s*0\.84\);/);
+    expect(css).not.toMatch(/#feedbackModal\s*\{[^}]*backdrop-filter:/);
+    expect(css).toMatch(/#feedbackModal\s+\.fb-panel\s*\{[\s\S]*contain:\s*layout style paint;/);
     expect(css).toContain('.fb-shot-dropzone.is-dragover');
     expect(css).toContain('.visually-hidden');
     expect(css).toContain('env(safe-area-inset-top');
     expect(css).toMatch(/@media\s*\(max-height:\s*440px\)[\s\S]*#feedbackModal/);
+  });
+
+  it('Finding #42: proves 3-entrypoint (file/paste/drop) auto-compression of >360 KiB 1920x1080 images, exact 368,640 vs 368,641 char boundary, and decoded byte reporting', async () => {
+    const env = createE07Vm({
+      canvasMode: 'ladder',
+      toBlobMode: 'async',
+      decodeImage: () => ({ width: 1920, height: 1080 }),
+    });
+    const FB = env.FeedbackReporter;
+    FB.resetState!();
+    FB.init!();
+    FB.open!({ immediateShot: true });
+
+    // All three entrypoints receive >360 KiB original 1920x1080 images and compress to <=340 KiB Data URL (<=255 KiB decoded) with width >= 640px
+    const entryCases: Array<{
+      entry: 'file' | 'paste' | 'drop';
+      label: string;
+      file: { name: string; type: string; size: number };
+    }> = [
+      { entry: 'file', label: '本地上传', file: { name: 'orig-1080p.png', type: 'image/png', size: 1_850_000 } },
+      { entry: 'paste', label: '剪贴板粘贴', file: { name: 'clip-1080p.jpeg', type: 'image/jpeg', size: 620_000 } },
+      { entry: 'drop', label: '拖拽上传', file: { name: 'drop-1080p.webp', type: 'image/webp', size: 540_000 } },
+    ];
+
+    const waitForSource = async (expectedSource: string, timeoutMs = 1500) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const cur = FB.getScreenshotMeta!() as { hasScreenshot: boolean; source: string | null };
+        if (cur.hasScreenshot && cur.source === expectedSource) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    for (const tc of entryCases) {
+      if (tc.entry === 'file') {
+        const fileEl = env.elements.get('fbShotFile')!;
+        fileEl.files = [tc.file];
+        fileEl.dispatchEvent('change');
+      } else if (tc.entry === 'paste') {
+        env.emitDocument('paste', {
+          preventDefault() {},
+          clipboardData: {
+            items: [{ kind: 'file', type: tc.file.type, getAsFile: () => tc.file }],
+          },
+        });
+      } else {
+        const dropzone = env.elements.get('fbShotDropzone')!;
+        dropzone.dispatchEvent('drop', {
+          preventDefault() {},
+          dataTransfer: { files: [tc.file] },
+        });
+      }
+      await waitForSource(tc.entry);
+
+      const meta = FB.getScreenshotMeta!() as {
+        hasScreenshot: boolean;
+        source: string;
+        sourceLabel: string;
+        width: number;
+        height: number;
+        chars: number;
+        dataUrlChars: number;
+        decodedBytes: number;
+      };
+      expect(meta.hasScreenshot, `entrypoint=${tc.entry}`).toBe(true);
+      expect(meta.source).toBe(tc.entry);
+      expect(meta.sourceLabel).toBe(tc.label);
+      expect(meta.width).toBeGreaterThanOrEqual(640);
+      expect(meta.width).toBeLessThanOrEqual(1280);
+      expect(meta.dataUrlChars).toBe(meta.chars);
+      expect(meta.dataUrlChars).toBeLessThanOrEqual(340 * 1024);
+      expect(meta.decodedBytes).toBeLessThanOrEqual(255 * 1024);
+      expect(meta.decodedBytes).toBeGreaterThan(100 * 1024);
+      expect(env.elements.get('fbShotMeta')!.textContent).toMatch(/1280×720 · 图像 \d+(\.\d+)? KiB \(编码 \d+(\.\d+)? KiB\)/);
+    }
+
+    // Reject >20 MiB original file cleanly across entrypoints with consistent 20 MiB hint
+    const over20MiB = (await FB.attachImageFile!(
+      { name: 'raw-4k.png', type: 'image/png', size: 20 * 1024 * 1024 + 1 },
+      'file',
+    )) as { ok: boolean; error: string };
+    expect(over20MiB.ok).toBe(false);
+    expect(over20MiB.error).toContain('20 MiB');
+
+    // Reject image that remains >340 KiB after full compression ladder with clear contract hint
+    const impossibleEnv = createE07Vm({
+      canvasMode: 'oversized-all',
+      toBlobMode: 'async',
+      decodeImage: () => ({ width: 1920, height: 1080 }),
+    });
+    const impossibleRes = (await impossibleEnv.FeedbackReporter.attachImageFile!(
+      { name: 'noise.png', type: 'image/png', size: 2_000_000 },
+      'drop',
+    )) as { ok: boolean; error: string };
+    expect(impossibleRes.ok).toBe(false);
+    expect(impossibleRes.error).toContain('340 KiB');
+    expect(impossibleRes.error).toContain('360 KiB');
+
+    // Exact 368,640 char Data URL PASS vs 368,641 char REJECT with both Data URL & decoded byte accounting
+    const prefix = 'data:image/webp;base64,';
+    const exactLimitShot = prefix + 'A'.repeat(368_640 - prefix.length);
+    const overByOneShot = prefix + 'A'.repeat(368_641 - prefix.length);
+    const baseState = { match: { inMatch: false, mode: 'comp', map: 'dust', isOnline: false }, client: { fps: 60 } };
+
+    const passBoundary = validateAndSanitizeFeedbackPayload({
+      category: 'render_flicker',
+      severity: 'medium',
+      summary: '临界 368,640 字符 Data URL 验收',
+      state: baseState,
+      screenshot: exactLimitShot,
+    });
+    expect(passBoundary.ok).toBe(true);
+    if (passBoundary.ok) {
+      expect(passBoundary.value.screenshotMeta?.dataUrlChars).toBe(368_640);
+      expect(passBoundary.value.screenshotMeta?.decodedBytes).toBe(Math.floor((368_640 - prefix.length) * 3 / 4));
+    }
+
+    const rejectBoundary = validateAndSanitizeFeedbackPayload({
+      category: 'render_flicker',
+      severity: 'medium',
+      summary: '超出 1 字符 368,641 字符 Data URL 拦截',
+      state: baseState,
+      screenshot: overByOneShot,
+    });
+    expect(rejectBoundary.ok).toBe(false);
+    if (!rejectBoundary.ok) {
+      expect(rejectBoundary.error).toContain('360 KiB');
+      expect(rejectBoundary.error).toContain('368640');
+      expect(rejectBoundary.error).toContain('270 KiB');
+    }
+  });
+
+  it('Finding #26 (02af9438 parity): async toBlob encoding, null/unavailable toBlob fallback, WebP early-stop, and pause/fullscreen open-close input recovery', async () => {
+    // 1. Async toBlob encoding path
+    const asyncEnv = createE07Vm({ canvasMode: 'ok', toBlobMode: 'async' });
+    const asyncShot = (await asyncEnv.FeedbackReporter.captureScreenshot!({ immediate: true })) as string | null;
+    expect(asyncShot).toMatch(/^data:image\/webp;base64,/);
+    expect(asyncEnv.encodeAttempts.some((a) => a.via === 'toBlob')).toBe(true);
+    expect(asyncEnv.encodeAttempts.some((a) => a.via === 'toDataURL')).toBe(false);
+
+    // 2. Fallback to toDataURL when toBlob returns null
+    const nullFallbackEnv = createE07Vm({ canvasMode: 'ok', toBlobMode: 'null-fallback' });
+    const nullFallbackShot = (await nullFallbackEnv.FeedbackReporter.captureScreenshot!({ immediate: true })) as string | null;
+    expect(nullFallbackShot).toMatch(/^data:image\/webp;base64,/);
+    expect(nullFallbackEnv.encodeAttempts.some((a) => a.via === 'toBlob')).toBe(true);
+    expect(nullFallbackEnv.encodeAttempts.some((a) => a.via === 'toDataURL')).toBe(true);
+
+    // 3. Fallback when toBlob is unavailable
+    const noBlobEnv = createE07Vm({ canvasMode: 'ok', toBlobMode: 'unavailable' });
+    const noBlobShot = (await noBlobEnv.FeedbackReporter.captureScreenshot!({ immediate: true })) as string | null;
+    expect(noBlobShot).toMatch(/^data:image\/webp;base64,/);
+    expect(noBlobEnv.encodeAttempts.every((a) => a.via === 'toDataURL')).toBe(true);
+
+    // 4. WebP unsupported browser early-stops WebP attempts and falls back cleanly to JPEG
+    const noWebpEnv = createE07Vm({ canvasMode: 'ok', toBlobMode: 'webp-unsupported' });
+    const jpegShot = (await noWebpEnv.FeedbackReporter.captureScreenshot!({ immediate: true })) as string | null;
+    expect(jpegShot).toMatch(/^data:image\/jpeg;base64,/);
+    const webpCalls = noWebpEnv.encodeAttempts.filter((a) => a.mime === 'image/webp');
+    expect(webpCalls.length).toBe(1);
+
+    // 5. Pause menu open/close: keeps pause underlying state, unlocks pointer & keyboardLock, restores pause focus on close without clickToPlay pill
+    const pauseEnv = createE07Vm({ canvasMode: 'ok', toBlobMode: 'async' });
+    const FB = pauseEnv.FeedbackReporter;
+    FB.resetState!();
+    FB.init!();
+    pauseEnv.setFullscreen(true);
+    (pauseEnv.sandbox as Record<string, any>).__engine.game = {
+      over: false,
+      getDebugState: () => ({ match: { inMatch: true }, player: null, worldSync: {} }),
+    };
+    (pauseEnv.sandbox as Record<string, any>).__engine.paused = true;
+    (pauseEnv.sandbox as Record<string, any>).Input.locked = true;
+    const pauseEl = pauseEnv.elements.get('pause')!;
+    pauseEl.classList.remove('hidden');
+    const triggerBtn = makeFakeEl('btnPauseFeedback', 'BUTTON');
+    (pauseEnv.sandbox.document as { activeElement: unknown }).activeElement = triggerBtn;
+
+    expect(FB.open!()).toBe(true);
+    expect(pauseEl.classList.contains('under-modal')).toBe(true);
+    expect(pauseEnv.getPointerUnlockCalls()).toBe(1);
+    expect(pauseEnv.keyboardLockCalls).toEqual([false]);
+    // Lazy JSON preview: stays empty while collapsed, renders when expanded
+    expect(pauseEnv.elements.get('fbStatePreview')!.textContent).toBe('');
+    pauseEnv.elements.get('btnFbTogglePreview')!.dispatchEvent('click');
+    expect(pauseEnv.elements.get('fbStatePreview')!.textContent).toContain('"inMatch": true');
+
+    expect(FB.close!()).toBe(true);
+    expect(pauseEl.classList.contains('under-modal')).toBe(false);
+    expect(triggerBtn.focused).toBe(true);
+    expect(pauseEnv.clickToPlayCalls).toHaveLength(0);
+    // Closing back to pause must NOT re-enable fullscreen keyboard lock yet
+    expect(pauseEnv.keyboardLockCalls).toEqual([false]);
+
+    // 6. Mid-match fullscreen open/close: defers capture, cancels pending hook on immediate close, and restores keyboardLock + clickToPlay pill
+    (pauseEnv.sandbox as Record<string, any>).__engine.paused = false;
+    pauseEl.classList.add('hidden');
+    (pauseEnv.sandbox as Record<string, any>).Input.locked = true;
+    (pauseEnv.sandbox as Record<string, any>).requestAnimationFrame = () => 1;
+    expect(FB.open!()).toBe(true);
+    expect(pauseEnv.keyboardLockCalls).toEqual([false, false]);
+    // Close immediately before deferred capture fires
+    expect(FB.close!()).toBe(true);
+    expect((pauseEnv.sandbox as Record<string, any>).__engine._onPostRenderCapture ?? null).toBeNull();
+    expect(pauseEnv.keyboardLockCalls).toEqual([false, false, true]);
+    expect(pauseEnv.clickToPlayCalls).toHaveLength(1);
   });
 });

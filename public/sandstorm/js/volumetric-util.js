@@ -32,6 +32,26 @@
   const smokes = [];
   const fires = [];
   let seqId = 0;
+  let currentRound = 0;
+
+  function extractRoundOpt(opts) {
+    if (!opts || typeof opts !== 'object') return null;
+    const raw = opts.round !== undefined ? opts.round : opts.rd;
+    if (raw == null) return null;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n >= 0 ? n : -1;
+  }
+
+  function beginRound(round) {
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0 || round < currentRound) return false;
+    if (round > currentRound) {
+      smokes.length = 0;
+      fires.length = 0;
+      currentRound = round;
+    }
+    return true;
+  }
 
   function clamp01(v) {
     return v <= 0 ? 0 : (v >= 1 ? 1 : v);
@@ -434,11 +454,26 @@
 
   function applyExplosionDisruption(opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
+    const evRound = extractRoundOpt(o);
+    if (evRound === -1 || (evRound != null && !beginRound(evRound))) return [];
     const pos = readVec(o.pos || o.p);
     if (!pos) return [];
     const radius = Math.max(1.2, Number(o.radius != null ? o.radius : o.r) || 4.6);
     const now = Number.isFinite(Number(o.now)) ? Number(o.now) : 0;
-    const openAt = Number.isFinite(Number(o.openAt)) ? Number(o.openAt) : now;
+    let openAt = now;
+    if (o.openOffsetSec != null && Number.isFinite(Number(o.openOffsetSec))) {
+      openAt = now + Number(o.openOffsetSec);
+    } else if (o.openAt != null && Number.isFinite(Number(o.openAt))) {
+      const rawOpen = Number(o.openAt);
+      if (o.hostNow != null && Number.isFinite(Number(o.hostNow))) {
+        openAt = now + (rawOpen - Number(o.hostNow));
+      } else if (o.now != null && Math.abs(rawOpen - now) > 2.5) {
+        // 不同时钟原点下直接送达的实时驱散事件，以本地当前时钟作为开窗起点
+        openAt = now;
+      } else {
+        openAt = rawOpen;
+      }
+    }
     const peakDur = Math.max(0.1, Number(o.peakDur) || HE_PEAK_DUR);
     const refillDur = Math.max(0.1, Number(o.refillDur) || HE_REFILL_DUR);
     const targetId = typeof o.smokeId === 'string' && o.smokeId ? o.smokeId : null;
@@ -482,6 +517,7 @@
         p: [r3(pos.x), r3(pos.y), r3(pos.z)],
         r: r2(radius),
         openAt: r3(openAt),
+        openOffsetSec: r3(openAt - now),
         peakDur: r2(peakDur),
         refillDur: r2(refillDur),
       });
@@ -548,17 +584,21 @@
       const s = smokes[i];
       const elapsed = ts - s.createdAt;
       if (elapsed >= s.life) continue;
+      const age = Math.max(0, elapsed);
       out.push({
         id: s.id,
         p: [r3(s.pos.x), r3(s.pos.y), r3(s.pos.z)],
         createdAt: r3(s.createdAt),
-        t: r2(Math.max(0, elapsed)),
+        snapshotNow: r3(ts),
+        age: r3(age),
+        t: r2(age),
         life: r2(s.life),
         maxR: r2(s.maxR),
         disruptions: s.disruptions.map((d) => ({
           p: [r3(d.x), r3(d.y), r3(d.z)],
           r: r2(d.radius),
           openAt: r3(d.openAt),
+          openOffsetSec: r3(d.openAt - ts),
           peakDur: r2(d.peakDur),
           refillDur: r2(d.refillDur),
         })),
@@ -567,38 +607,75 @@
     return out;
   }
 
-  function importSmokeSnapshots(list, world, now) {
+  function importSmokeSnapshots(list, world, now, opts) {
     if (!Array.isArray(list)) return [];
+    const evRound = extractRoundOpt(opts);
+    if (evRound === -1 || (evRound != null && !beginRound(evRound))) return [];
     const ts = Number.isFinite(Number(now)) ? Number(now) : 0;
     const added = [];
+    const remapDisruptions = (rawList, srcSnap, localCreatedAt) => {
+      if (!Array.isArray(rawList)) return [];
+      const out = [];
+      const srcSnapNow = (srcSnap && srcSnap.snapshotNow != null && Number.isFinite(Number(srcSnap.snapshotNow)))
+        ? Number(srcSnap.snapshotNow)
+        : null;
+      const srcCreatedAt = (srcSnap && srcSnap.createdAt != null && Number.isFinite(Number(srcSnap.createdAt)))
+        ? Number(srcSnap.createdAt)
+        : null;
+      for (let j = 0; j < rawList.length; j++) {
+        const d = rawList[j];
+        const dp = readVec(d && (d.p || d));
+        if (!dp) continue;
+        let localOpenAt = ts;
+        if (d.openOffsetSec != null && Number.isFinite(Number(d.openOffsetSec))) {
+          localOpenAt = ts + Number(d.openOffsetSec);
+        } else if (srcSnapNow != null && d.openAt != null && Number.isFinite(Number(d.openAt))) {
+          localOpenAt = ts + (Number(d.openAt) - srcSnapNow);
+        } else if (srcCreatedAt != null && d.openAt != null && Number.isFinite(Number(d.openAt))) {
+          localOpenAt = localCreatedAt + (Number(d.openAt) - srcCreatedAt);
+        } else if (d.openAt != null && Number.isFinite(Number(d.openAt))) {
+          localOpenAt = Number(d.openAt);
+        }
+        out.push({
+          x: dp.x,
+          y: dp.y,
+          z: dp.z,
+          radius: d.r || d.radius || 4.6,
+          openAt: r3(localOpenAt),
+          peakDur: d.peakDur,
+          refillDur: d.refillDur,
+        });
+      }
+      return out;
+    };
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
       const pos = readVec(s && (s.p || s.pos));
       if (!pos) continue;
       const life = Math.max(1, Number(s.life) || 18);
-      const createdAt = Number.isFinite(Number(s.createdAt))
-        ? Number(s.createdAt)
-        : (ts - (Number(s.t) || 0));
-      if (ts - createdAt >= life) continue;
+      let age;
+      if (s.age != null && Number.isFinite(Number(s.age))) age = Math.max(0, Number(s.age));
+      else if (s.t != null && Number.isFinite(Number(s.t))) age = Math.max(0, Number(s.t));
+      else if (s.createdAt != null && Number.isFinite(Number(s.createdAt))) age = Math.max(0, ts - Number(s.createdAt));
+      else age = 0;
+      if (age >= life) continue;
+      const createdAt = r3(ts - age);
+      const mappedDisruptions = remapDisruptions(s.disruptions, s, createdAt);
       const existing = smokes.find((x) =>
         (s.id && x.id === s.id) || Math.hypot(x.pos.x - pos.x, x.pos.y - pos.y, x.pos.z - pos.z) < 0.7
       );
       if (existing) {
-        if (Array.isArray(s.disruptions)) {
-          for (let j = 0; j < s.disruptions.length; j++) {
-            const d = s.disruptions[j];
-            const dp = readVec(d && (d.p || d));
-            if (!dp) continue;
-            applyExplosionDisruption({
-              smokeId: existing.id,
-              pos: dp,
-              radius: d.r || d.radius || 4.6,
-              now: ts,
-              openAt: d.openAt,
-              peakDur: d.peakDur,
-              refillDur: d.refillDur,
-            });
-          }
+        for (let j = 0; j < mappedDisruptions.length; j++) {
+          const d = mappedDisruptions[j];
+          applyExplosionDisruption({
+            smokeId: existing.id,
+            pos: { x: d.x, y: d.y, z: d.z },
+            radius: d.radius,
+            now: ts,
+            openAt: d.openAt,
+            peakDur: d.peakDur,
+            refillDur: d.refillDur,
+          });
         }
         continue;
       }
@@ -609,7 +686,7 @@
         life,
         maxR: s.maxR || SMOKE_RADIUS,
         world,
-        disruptions: s.disruptions,
+        disruptions: mappedDisruptions,
       });
       if (created) added.push(created);
     }
@@ -693,6 +770,8 @@
 
   function createFirePatch(opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
+    const evRound = extractRoundOpt(o);
+    if (evRound === -1 || (evRound != null && !beginRound(evRound))) return null;
     const pos = readVec(o.pos || o.p);
     if (!pos) return null;
     const id = typeof o.id === 'string' && o.id ? o.id : ('fire_' + (++seqId));
@@ -783,7 +862,11 @@
   }
 
   // 局部灭火：仅熄灭与烟雾体积相交的燃烧单元格，未相交单元格继续燃烧
-  function extinguishFireBySmoke(smokeOrPos, radius, world) {
+  function extinguishFireBySmoke(smokeOrPos, radius, world, opts) {
+    const evRound = extractRoundOpt(opts);
+    if (evRound === -1 || (evRound != null && !beginRound(evRound))) {
+      return { extinguishedPatches: [], partialPatches: [], extinguishedCells: [], totalExtinguishedCells: 0 };
+    }
     const rad = Math.max(0.5, Number(radius) || 4.2);
     const extinguishedPatches = [];
     const partialPatches = [];
@@ -874,12 +957,15 @@
         if (cell.active) activeCells.push([r3(cell.x), r3(cell.y), r3(cell.z)]);
       }
       if (!activeCells.length) continue;
+      const age = Math.max(0, elapsed);
       out.push({
         id: f.id,
         utilId: f.utilId,
         p: [r3(f.pos.x), r3(f.pos.y), r3(f.pos.z)],
         createdAt: r3(f.createdAt),
-        t: r2(Math.max(0, elapsed)),
+        snapshotNow: r3(ts),
+        age: r3(age),
+        t: r2(age),
         life: r2(f.life),
         r: r2(f.maxR),
         cells: activeCells,
@@ -888,8 +974,10 @@
     return out;
   }
 
-  function importFireSnapshots(list, world, now) {
+  function importFireSnapshots(list, world, now, opts) {
     if (!Array.isArray(list)) return [];
+    const evRound = extractRoundOpt(opts);
+    if (evRound === -1 || (evRound != null && !beginRound(evRound))) return [];
     const ts = Number.isFinite(Number(now)) ? Number(now) : 0;
     const added = [];
     for (let i = 0; i < list.length; i++) {
@@ -897,10 +985,13 @@
       const pos = readVec(f && (f.p || f.pos));
       if (!pos) continue;
       const life = Math.max(0.5, Number(f.life) || 7.5);
-      const createdAt = Number.isFinite(Number(f.createdAt))
-        ? Number(f.createdAt)
-        : (ts - (Number(f.t) || 0));
-      if (ts - createdAt >= life) continue;
+      let age;
+      if (f.age != null && Number.isFinite(Number(f.age))) age = Math.max(0, Number(f.age));
+      else if (f.t != null && Number.isFinite(Number(f.t))) age = Math.max(0, Number(f.t));
+      else if (f.createdAt != null && Number.isFinite(Number(f.createdAt))) age = Math.max(0, ts - Number(f.createdAt));
+      else age = 0;
+      if (age >= life) continue;
+      const createdAt = r3(ts - age);
       const existing = fires.find((x) =>
         (f.id && x.id === f.id) || Math.hypot(x.pos.x - pos.x, x.pos.y - pos.y, x.pos.z - pos.z) < 0.7
       );
@@ -940,9 +1031,14 @@
     fires.length = 0;
   }
 
-  function clearAll() {
+  function clearAll(opts) {
     smokes.length = 0;
     fires.length = 0;
+    if (Number.isSafeInteger(opts) && opts >= 0) {
+      currentRound = opts;
+    } else if (!(opts && opts.keepEpoch)) {
+      currentRound = 0;
+    }
   }
 
   const api = {
@@ -956,6 +1052,8 @@
     BULLET_DISTURB_DUR,
     HE_PEAK_DUR,
     HE_REFILL_DUR,
+    beginRound,
+    getCurrentRound() { return currentRound; },
     createSmokeVolume,
     removeSmoke,
     clearSmokes,

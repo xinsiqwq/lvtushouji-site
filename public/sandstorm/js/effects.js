@@ -116,11 +116,23 @@ class ParticleSys {
     const F = (k) => new Float32Array(max * k);
     this.p = F(3); this.v = F(3); this.life = F(1); this.maxLife = F(1); this.s0 = F(1); this.s1 = F(1);
     this.rot = F(1); this.rv = F(1); this.a0 = F(1); this.col = F(3); this.drag = F(1); this.grav = F(1); this.atlas = F(1); this.fin = F(1);
+    this.ownerId = new Array(max).fill(null);
+    this.isCore = new Uint8Array(max);
+    this.visMod = new Float32Array(max).fill(1);
+    this.disp = F(3);
   }
   spawnRaw(x, y, z, vx, vy, vz, life, s0, s1, rot, rv, a, r, g, b, drag, grav, atlas, fin) {
     let i;
     if (this.n < this.max) i = this.n++;
-    else i = (Math.random() * this.max) | 0;
+    else {
+      i = (Math.random() * this.max) | 0;
+      if (this.isCore[i]) {
+        for (let tries = 0; tries < 12; tries++) {
+          const cand = (Math.random() * this.max) | 0;
+          if (!this.isCore[cand]) { i = cand; break; }
+        }
+      }
+    }
     const k = i * 3;
     this.p[k] = x; this.p[k + 1] = y; this.p[k + 2] = z;
     this.v[k] = vx; this.v[k + 1] = vy; this.v[k + 2] = vz;
@@ -130,6 +142,19 @@ class ParticleSys {
     this.a0[i] = a;
     this.col[k] = r; this.col[k + 1] = g; this.col[k + 2] = b;
     this.drag[i] = drag; this.grav[i] = grav; this.atlas[i] = atlas; this.fin[i] = fin;
+    this.ownerId[i] = null;
+    this.isCore[i] = 0;
+    this.visMod[i] = 1;
+    this.disp[k] = 0; this.disp[k + 1] = 0; this.disp[k + 2] = 0;
+    return i;
+  }
+  spawnTagged(ownerId, isCore, initialLife, x, y, z, vx, vy, vz, life, s0, s1, rot, rv, a, r, g, b, drag, grav, atlas, fin) {
+    const i = this.spawnRaw(x, y, z, vx, vy, vz, life, s0, s1, rot, rv, a, r, g, b, drag, grav, atlas, fin);
+    this.ownerId[i] = ownerId || null;
+    this.isCore[i] = isCore ? 1 : 0;
+    const ml = this.maxLife[i];
+    if (initialLife > 0) this.life[i] = Math.min(initialLife, Math.max(0.01, ml - 0.05));
+    return i;
   }
   spawn(x, y, z, vx, vy, vz, o) {
     const s0 = o.s0 == null ? 0.2 : o.s0;
@@ -165,13 +190,17 @@ class ParticleSys {
     this.n = n;
     if (n > 0) {
       const aPos = this.aPos, aCol = this.aCol, aSR = this.aSR;
+      const visMod = this.visMod, disp = this.disp;
       for (let i = 0; i < n; i++) {
         const t = life[i] / maxLife[i];
         const k = i * 3, k4 = i * 4;
-        aPos[k] = p[k]; aPos[k + 1] = p[k + 1]; aPos[k + 2] = p[k + 2];
+        const vis = visMod[i];
+        aPos[k] = p[k] + disp[k]; aPos[k + 1] = p[k + 1] + disp[k + 1]; aPos[k + 2] = p[k + 2] + disp[k + 2];
         const fade = fin[i] > 0 ? Math.min(1, t / fin[i]) * (1 - smoothstep(0.78, 1, t)) : (1 - t) * (1 - t * 0.3);
-        aCol[k4] = col[k]; aCol[k4 + 1] = col[k + 1]; aCol[k4 + 2] = col[k + 2]; aCol[k4 + 3] = a0[i] * fade;
-        aSR[k] = s0[i] + (s1[i] - s0[i]) * Math.sqrt(t); aSR[k + 1] = rot[i]; aSR[k + 2] = atlas[i];
+        aCol[k4] = col[k]; aCol[k4 + 1] = col[k + 1]; aCol[k4 + 2] = col[k + 2]; aCol[k4 + 3] = a0[i] * fade * vis;
+        const baseSz = s0[i] + (s1[i] - s0[i]) * Math.sqrt(t);
+        aSR[k] = vis <= 0.005 ? 0 : baseSz * (0.2 + 0.8 * vis);
+        aSR[k + 1] = rot[i]; aSR[k + 2] = atlas[i];
       }
       this.bPos.needsUpdate = true; this.bCol.needsUpdate = true; this.bSR.needsUpdate = true;
     }
@@ -183,11 +212,13 @@ class ParticleSys {
     this.p[b3] = this.p[a3]; this.p[b3 + 1] = this.p[a3 + 1]; this.p[b3 + 2] = this.p[a3 + 2];
     this.v[b3] = this.v[a3]; this.v[b3 + 1] = this.v[a3 + 1]; this.v[b3 + 2] = this.v[a3 + 2];
     this.col[b3] = this.col[a3]; this.col[b3 + 1] = this.col[a3 + 1]; this.col[b3 + 2] = this.col[a3 + 2];
+    this.disp[b3] = this.disp[a3]; this.disp[b3 + 1] = this.disp[a3 + 1]; this.disp[b3 + 2] = this.disp[a3 + 2];
     this.life[b] = this.life[a]; this.maxLife[b] = this.maxLife[a];
     this.s0[b] = this.s0[a]; this.s1[b] = this.s1[a];
     this.rot[b] = this.rot[a]; this.rv[b] = this.rv[a];
     this.a0[b] = this.a0[a]; this.drag[b] = this.drag[a];
     this.grav[b] = this.grav[a]; this.atlas[b] = this.atlas[a]; this.fin[b] = this.fin[a];
+    this.ownerId[b] = this.ownerId[a]; this.isCore[b] = this.isCore[a]; this.visMod[b] = this.visMod[a];
   }
   setLighting(sunDir, sunColor, hemiSky, hemiGround) {
     if (this.additive || !this.mat || !this.mat.uniforms) return;
@@ -197,7 +228,10 @@ class ParticleSys {
     if (hemiSky != null && u.skyCol) u.skyCol.value.setHex(hemiSky);
     if (hemiGround != null && u.gndCol) u.gndCol.value.setHex(hemiGround);
   }
-  clear() { this.n = 0; this.prevN = 0; this.geo.instanceCount = 0; }
+  clear() {
+    this.n = 0; this.prevN = 0; this.geo.instanceCount = 0;
+    this.ownerId.fill(null); this.isCore.fill(0); this.visMod.fill(1); this.disp.fill(0);
+  }
 }
 
 class DecalSet {
@@ -314,6 +348,98 @@ const Effects = (() => {
       if (Number.isFinite(s)) return clamp(s, 0.15, 1.0);
     }
     return 1.0;
+  }
+
+  // F06 核心不透明战术烟团生成（绝不受 AdaptiveGfx/decorScale 削弱，重连/迟加入立即预填充）
+  function spawnSmokeCorePuff(s, cellIdx, initialAge) {
+    if (!smokeSys || !s) return;
+    const volCells = s.vol && Array.isArray(s.vol.cells) && s.vol.cells.length ? s.vol.cells : null;
+    const age = Math.max(0, Number(initialAge) || 0);
+    const totalLife = Math.max(1.2, (s.life || 18) + rand(-0.35, 0.65));
+    const initLife = age > 0 ? Math.min(age, Math.max(0.15, totalLife - 0.35)) : 0;
+    if (volCells) {
+      const cell = volCells[cellIdx % volCells.length];
+      const hFrac = clamp((cell.y - s.pos.y) / Math.max(1, s.maxR * 0.9), 0, 1);
+      const g = 0.64 + hFrac * 0.22 + Math.random() * 0.08;
+      // 重连/已扩散烟团直接定位于单元格内，零漂移；实时投放带轻微膨胀初速
+      const vx = age > 0.3 ? rand(-0.08, 0.08) : rand(-0.26, 0.26);
+      const vy = age > 0.3 ? rand(0.01, 0.07) : rand(0.04, 0.24);
+      const vz = age > 0.3 ? rand(-0.08, 0.08) : rand(-0.26, 0.26);
+      smokeSys.spawnTagged(
+        s.id, true, initLife,
+        cell.x + rand(-0.22, 0.22), cell.y + rand(-0.18, 0.22), cell.z + rand(-0.22, 0.22),
+        vx, vy, vz,
+        totalLife, 1.45, rand(2.65, 3.55), -1, rand(-0.14, 0.14),
+        0.92, g, g * 0.995, g * 0.975, 1.55, 0, 1, 0.06,
+      );
+    } else {
+      const a = (cellIdx * 2.399963) + rand(-0.18, 0.18);
+      const rr = Math.sqrt(((cellIdx % 24) + 0.5) / 24) * s.maxR * 0.92;
+      const yy = Math.pow(Math.random(), 0.7) * s.maxR * 0.92;
+      const hFrac = clamp(yy / Math.max(1, s.maxR * 0.95), 0, 1);
+      const g = 0.64 + hFrac * 0.22 + Math.random() * 0.08;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const px = age > 0.3 ? s.pos.x + ca * rr : s.pos.x + ca * rr * 0.2;
+      const py = age > 0.3 ? s.pos.y + 0.4 + yy : s.pos.y + 0.4;
+      const pz = age > 0.3 ? s.pos.z + sa * rr : s.pos.z + sa * rr * 0.2;
+      const vx = age > 0.3 ? rand(-0.08, 0.08) : ca * rr * 1.1;
+      const vy = age > 0.3 ? rand(0.01, 0.08) : yy * 1.25;
+      const vz = age > 0.3 ? rand(-0.08, 0.08) : sa * rr * 1.1;
+      smokeSys.spawnTagged(
+        s.id, true, initLife,
+        px, py, pz,
+        vx, vy, vz,
+        totalLife, 1.35, rand(2.8, 3.85), -1, rand(-0.15, 0.15),
+        0.90, g, g * 0.995, g * 0.975, 1.35, 0, 1, 0.06,
+      );
+    }
+  }
+
+  // F06 统一时钟 HE 爆轰驱散视觉同步：与 VolumetricUtil.isLineBlockedBySmoke 逐帧对应清除与回填
+  function applySmokeDisruptionsToParticles(s, clockNow) {
+    if (!smokeSys || !s) return;
+    const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+    const disruptions = (s.vol && Array.isArray(s.vol.disruptions) && s.vol.disruptions.length) ? s.vol.disruptions : null;
+    const n = smokeSys.n;
+    const ownerId = smokeSys.ownerId;
+    const p = smokeSys.p;
+    const visMod = smokeSys.visMod;
+    const disp = smokeSys.disp;
+    for (let i = 0; i < n; i++) {
+      if (ownerId[i] !== s.id) continue;
+      const k = i * 3;
+      let vis = 1.0;
+      let offX = 0, offY = 0, offZ = 0;
+      if (VU && disruptions) {
+        const px = p[k], py = p[k + 1], pz = p[k + 2];
+        for (let di = 0; di < disruptions.length; di++) {
+          const d = disruptions[di];
+          const fac = VU.getDisruptionFactor(d, clockNow);
+          if (fac <= 0.001) continue;
+          const dx = px - d.x;
+          const dy = (py - d.y) * 0.85;
+          const dz = pz - d.z;
+          const dist = Math.hypot(dx, dy, dz);
+          const effR = (Number(d.radius) || 4.2) * (0.45 + 0.55 * fac);
+          if (dist <= effR) {
+            // fac >= 0.45 与 VolumetricUtil.isPointDisrupted 完全一致：窗口开启期间核心烟团完全清除，回填期平滑再生
+            const clearAmt = fac >= 0.45 ? 1.0 : smoothstep(0.04, 0.45, fac);
+            const nextVis = 1.0 - clearAmt;
+            if (nextVis < vis) vis = nextVis;
+            if (dist > 1e-4 && clearAmt > 0.01) {
+              const push = clearAmt * Math.min(1.4, (effR - dist) * 0.52);
+              offX += (dx / dist) * push;
+              offY += ((py - d.y) / dist) * push * 0.35;
+              offZ += (dz / dist) * push;
+            }
+          }
+        }
+      }
+      visMod[i] = vis;
+      disp[k] = offX;
+      disp[k + 1] = offY;
+      disp[k + 2] = offZ;
+    }
   }
 
   function resolveSurfaceType(pos, matKey) {
@@ -1323,8 +1449,10 @@ const Effects = (() => {
     smoke(pos, opts) {
       const o = opts && typeof opts === 'object' ? opts : {};
       const maxR = Number(o.maxR) || 3.6;
-      const life = Number(o.life) || 18;
-      const createdAt = Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : lastSimTime;
+      const life = Math.max(1, Number(o.life) || 18);
+      const elapsed = Math.max(0, Number(o.elapsed) || 0);
+      if (elapsed >= life) return null;
+      const createdAt = Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : (lastSimTime - elapsed);
       let vol = o.vol || null;
       if (!vol && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.createSmokeVolume === 'function') {
         vol = window.VolumetricUtil.createSmokeVolume({
@@ -1337,20 +1465,37 @@ const Effects = (() => {
           disruptions: o.disruptions,
         });
       }
+      const volCells = vol && Array.isArray(vol.cells) && vol.cells.length ? vol.cells : null;
+      const coreTarget = volCells ? Math.min(168, Math.max(96, volCells.length * 3)) : 120;
       const s = {
         id: (vol && vol.id) || o.id || ('smk_fx_' + smokes.length),
         pos: pos.clone ? pos.clone() : new THREE.Vector3(pos.x || 0, pos.y || 0, pos.z || 0),
-        r: 0,
+        r: maxR * smoothstep(0, 2.2, elapsed) * (elapsed > life - 2 ? smoothstep(life + 1, life - 2, elapsed) : 1),
         maxR,
-        t: Number(o.elapsed) || 0,
+        t: elapsed,
         life,
         createdAt,
         emitAcc: 0,
         decorAcc: 0,
+        coreTarget,
+        coreSpawned: 0,
+        cellCursor: 0,
         vol,
         parts: [],
       };
       smokes.push(s);
+      // F06 重连/迟加入即时补全核心不透明烟团（绝不因 elapsed > 2.4s 跳过生成，且 T0/T2/T3 一致 100% 密度）
+      if (smokeSys && elapsed > 0) {
+        const fillFrac = clamp(elapsed / 2.4, 0, 1);
+        const preCount = Math.min(coreTarget, Math.max(1, Math.round(coreTarget * fillFrac)));
+        const initAge = Math.max(0.55, elapsed);
+        for (let k = 0; k < preCount; k++) {
+          spawnSmokeCorePuff(s, s.cellCursor++, initAge);
+        }
+        s.coreSpawned = preCount;
+        applySmokeDisruptionsToParticles(s, createdAt + elapsed);
+        smokeSys.update(0);
+      }
       return s;
     },
     // F06 子弹穿烟短促局部涡旋扰动（仅纯视觉微涡，绝不破坏核心遮蔽）
@@ -1400,25 +1545,30 @@ const Effects = (() => {
     fire(pos, dur = 7.5, radius = 3.3, opts) {
       if (!pos) return null;
       const o = opts && typeof opts === 'object' ? opts : {};
+      const fullLife = Math.max(0.5, Number(dur) || 7.5);
+      const elapsed = Math.max(0, Number(o.elapsed) || 0);
+      if (elapsed >= fullLife) return null;
       let patch = o.patch || null;
       if (!patch && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.createFirePatch === 'function') {
         patch = window.VolumetricUtil.createFirePatch({
           id: o.id,
           utilId: o.utilId,
           pos,
-          createdAt: Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : lastSimTime,
-          life: dur,
+          createdAt: Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : (lastSimTime - elapsed),
+          life: fullLife,
           maxR: radius,
           cells: o.cells,
           world: o.world || curWorld,
         });
       }
+      const activeCells = (patch && Array.isArray(patch.cells)) ? patch.cells.filter((c) => c && c.active) : null;
+      if (activeCells && !activeCells.length) return null;
       const f = {
         id: (patch && patch.id) || o.id || ('fire_fx_' + fires.length),
         pos: pos.clone ? pos.clone() : new THREE.Vector3(pos.x || 0, pos.y || 0, pos.z || 0),
         r: radius,
-        t: Number(o.elapsed) || 0,
-        life: dur,
+        t: elapsed,
+        life: fullLife,
         active: true,
         flameAcc: 0,
         sparkAcc: 0,
@@ -1430,19 +1580,37 @@ const Effects = (() => {
       const gy = (patch && patch.pos && Number.isFinite(patch.pos.y)) ? patch.pos.y : (h ? pos.y + 0.4 - h.t : pos.y + 0.01);
       scorch.add(_v2.set(pos.x, gy, pos.z), _v3.set(0, 1, 0), rand(radius * 0.9, radius * 1.15), SCORCH_FIRE_RGB);
       for (let i = 0; i < 18; i++) {
-        const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * radius * 0.65;
-        PA.spawnRaw(pos.x + Math.cos(a) * rr * 0.3, gy + 0.15, pos.z + Math.sin(a) * rr * 0.3,
+        let fx = pos.x, fy = gy + 0.15, fz = pos.z;
+        if (activeCells && activeCells.length) {
+          const c = activeCells[i % activeCells.length];
+          fx = c.x + rand(-0.28, 0.28); fy = c.y + 0.15; fz = c.z + rand(-0.28, 0.28);
+        } else {
+          const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * radius * 0.65;
+          fx = pos.x + Math.cos(a) * rr * 0.3; fz = pos.z + Math.sin(a) * rr * 0.3;
+        }
+        const a = Math.random() * 6.28;
+        PA.spawnRaw(fx, fy, fz,
           Math.cos(a) * rand(1.4, 3.6), rand(1.0, 2.8), Math.sin(a) * rand(1.4, 3.6),
           rand(0.3, 0.65), rand(0.35, 0.65), rand(0.9, 1.6), -1, rand(-2, 2), 1, 8.5, 3.6, 0.7, 3.2, -1.6, 1, 0);
       }
-      for (let i = 0; i < 14; i++) {
-        const d = _v1.set(rand(-1, 1), rand(0.3, 1.5), rand(-1, 1)).normalize(); const s = rand(3.5, 9.5);
-        PA.spawnRaw(pos.x, gy + 0.25, pos.z, d.x * s, d.y * s, d.z * s,
-          rand(0.3, 0.75), 0.035, 0.008, -1, 0, 1, 10, 5.5, 1.8, 1.0, 9.8, 2, 0);
+      if (elapsed <= 0.15) {
+        for (let i = 0; i < 14; i++) {
+          const d = _v1.set(rand(-1, 1), rand(0.3, 1.5), rand(-1, 1)).normalize(); const s = rand(3.5, 9.5);
+          PA.spawnRaw(pos.x, gy + 0.25, pos.z, d.x * s, d.y * s, d.z * s,
+            rand(0.3, 0.75), 0.035, 0.008, -1, 0, 1, 10, 5.5, 1.8, 1.0, 9.8, 2, 0);
+        }
       }
       for (let i = 0; i < 6; i++) {
-        const a = Math.random() * 6.28, rr = rand(0, radius * 0.45);
-        P.spawnRaw(pos.x + Math.cos(a) * rr, gy + 0.3, pos.z + Math.sin(a) * rr,
+        let sx = pos.x, sy = gy + 0.3, sz = pos.z;
+        if (activeCells && activeCells.length) {
+          const c = activeCells[i % activeCells.length];
+          sx = c.x + rand(-0.25, 0.25); sy = c.y + 0.3; sz = c.z + rand(-0.25, 0.25);
+        } else {
+          const a = Math.random() * 6.28, rr = rand(0, radius * 0.45);
+          sx = pos.x + Math.cos(a) * rr; sz = pos.z + Math.sin(a) * rr;
+        }
+        const a = Math.random() * 6.28;
+        P.spawnRaw(sx, sy, sz,
           Math.cos(a) * 0.8, rand(1.0, 2.2), Math.sin(a) * 0.8,
           rand(1.2, 2.0), 0.55, rand(1.5, 2.3), -1, rand(-0.6, 0.6), 0.48, 0.15, 0.13, 0.12, 1.6, -0.45, 1, 0);
       }
@@ -1887,6 +2055,62 @@ const Effects = (() => {
           }
         }
       }
+      // F06 空间贴合体积烟雾：先于 smokeSys.update 执行，确保重连补齐与 HE 驱散/回填同帧 0 延迟生效
+      const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+      const hasSimTime = simTime != null && Number.isFinite(Number(simTime));
+      for (let i = smokes.length - 1; i >= 0; i--) {
+        const s = smokes[i];
+        if (hasSimTime && Number.isFinite(s.createdAt)) {
+          const unifiedT = Number(simTime) - s.createdAt;
+          s.t = unifiedT >= -0.05 ? Math.max(0, unifiedT) : (s.t + dt);
+        } else {
+          s.t += dt;
+        }
+        s.r = s.maxR * smoothstep(0, 2.2, s.t) * (s.t > s.life - 2 ? smoothstep(s.life + 1, s.life - 2, s.t) : 1);
+        const volCells = s.vol && Array.isArray(s.vol.cells) && s.vol.cells.length ? s.vol.cells : null;
+        const coreTarget = s.coreTarget || (volCells ? Math.min(168, Math.max(96, volCells.length * 3)) : 120);
+        // 核心不透明烟团：始终 100% 密度（T0 == T2 == T3），永不受 AdaptiveGfx/decorScale 削弱
+        if (s.t < s.life - 1.5 && (s.coreSpawned || 0) < coreTarget) {
+          const fillFrac = clamp(Math.max(s.t, 0.05) / 2.4, 0, 1);
+          const desired = Math.min(coreTarget, Math.ceil(coreTarget * fillFrac));
+          let need = desired - (s.coreSpawned || 0);
+          if (need > 24) need = 24;
+          for (let k = 0; k < need; k++) {
+            spawnSmokeCorePuff(s, s.cellCursor++, s.t > 2.4 ? s.t : 0);
+            s.coreSpawned = (s.coreSpawned || 0) + 1;
+          }
+        }
+        // 装饰性边缘轻缓翻涌（仅此处受 AdaptiveGfx.getDecorScale 缩放，不影响核心战术遮蔽）
+        if (s.t >= 2.4 && s.t < s.life - 1.5 && volCells && decorScale > 0.1) {
+          s.decorAcc = (s.decorAcc || 0) + dtC * 8 * decorScale;
+          let dn = s.decorAcc | 0; s.decorAcc -= dn; if (dn > 2) dn = 2;
+          const clockNow = hasSimTime ? Number(simTime) : (s.createdAt + s.t);
+          for (let k = 0; k < dn; k++) {
+            const cell = volCells[(Math.random() * volCells.length) | 0];
+            if (VU && s.vol && s.vol.disruptions && s.vol.disruptions.length) {
+              let openHere = false;
+              for (let di = 0; di < s.vol.disruptions.length; di++) {
+                const d = s.vol.disruptions[di];
+                const fac = VU.getDisruptionFactor(d, clockNow);
+                if (fac >= 0.45 && Math.hypot(cell.x - d.x, (cell.y - d.y) * 0.85, cell.z - d.z) <= d.radius * (0.45 + 0.55 * fac)) {
+                  openHere = true; break;
+                }
+              }
+              if (openHere) continue;
+            }
+            smokeSys.spawnTagged(
+              s.id, false, 0,
+              cell.x + rand(-0.3, 0.3), cell.y + rand(-0.2, 0.25), cell.z + rand(-0.3, 0.3),
+              rand(-0.18, 0.18), rand(0.05, 0.18), rand(-0.18, 0.18),
+              rand(1.2, 2.1), 1.35, 2.35, -1, rand(-0.15, 0.15),
+              0.42, 0.72, 0.72, 0.71, 1.8, 0, 1, 0.18,
+            );
+          }
+        }
+        const clockNow = hasSimTime ? Number(simTime) : (s.createdAt + s.t);
+        applySmokeDisruptionsToParticles(s, clockNow);
+        if (s.t > s.life + 1) smokes.splice(i, 1);
+      }
       P.update(dt); PA.update(dt); smokeSys.update(dt);
       // 曳光（归一化前测量真实相机距离，近距锐利纤细、远距清晰可读）
       for (let i = 0; i < tracers.length; i++) {
@@ -2087,75 +2311,6 @@ const Effects = (() => {
         trajPulseT += dt;
         trajRing.scale.setScalar(1 + Math.sin(trajPulseT * 6) * 0.07);
       }
-      // F06 空间贴合体积烟雾（核心遮蔽团永不受低画质/AdaptiveGfx 削弱；仅次级装饰涡丝可降量）
-      const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
-      for (let i = smokes.length - 1; i >= 0; i--) {
-        const s = smokes[i];
-        const prevT = s.t;
-        s.t += dt;
-        s.r = s.maxR * smoothstep(0, 2.2, s.t) * (s.t > s.life - 2 ? smoothstep(s.life + 1, s.life - 2, s.t) : 1);
-        const volCells = s.vol && Array.isArray(s.vol.cells) && s.vol.cells.length ? s.vol.cells : null;
-        if (prevT < 2.4) {
-          const activeDt = Math.min(Math.min(s.t, 2.4) - prevT, 0.1);
-          s.emitAcc = (s.emitAcc || 0) + activeDt * 90;
-          let count = s.emitAcc | 0;
-          s.emitAcc -= count;
-          if (count > 16) count = 16;
-          for (let k = 0; k < count; k++) {
-            if (volCells) {
-              const cell = volCells[(Math.random() * volCells.length) | 0];
-              const hFrac = clamp((cell.y - s.pos.y) / Math.max(1, s.maxR * 0.9), 0, 1);
-              const g = 0.64 + hFrac * 0.22 + Math.random() * 0.08;
-              // 核心不透明烟团严格在合法 BFS 单元格内生成，绝不穿墙且低画质下不降不透明度
-              smokeSys.spawnRaw(
-                cell.x + rand(-0.22, 0.22), cell.y + rand(-0.18, 0.22), cell.z + rand(-0.22, 0.22),
-                rand(-0.28, 0.28), rand(0.04, 0.26), rand(-0.28, 0.28),
-                Math.max(1.2, s.life - s.t + rand(-0.6, 1.0)), 1.45, rand(2.65, 3.55), -1, rand(-0.14, 0.14),
-                0.92, g, g * 0.995, g * 0.975, 1.55, 0, 1, 0.06,
-              );
-            } else {
-              const a = Math.random() * 6.2831853;
-              const rr = Math.sqrt(Math.random()) * s.maxR * 0.95;
-              const yy = Math.pow(Math.random(), 0.7) * s.maxR * 0.95;
-              const hFrac = clamp(yy / (s.maxR * 0.95), 0, 1);
-              const g = 0.64 + hFrac * 0.22 + Math.random() * 0.08;
-              const ca = Math.cos(a), sa = Math.sin(a);
-              smokeSys.spawnRaw(
-                s.pos.x + ca * rr * 0.2, s.pos.y + 0.4, s.pos.z + sa * rr * 0.2,
-                ca * rr * 1.1, yy * 1.25, sa * rr * 1.1,
-                s.life - s.t + rand(-1, 1.5), 1.35, rand(2.8, 3.85), -1, rand(-0.15, 0.15),
-                0.90, g, g * 0.995, g * 0.975, 1.35, 0, 1, 0.06,
-              );
-            }
-          }
-        } else if (s.t < s.life - 1.5 && volCells && decorScale > 0.25) {
-          // 装饰性边缘轻缓翻涌（可由低画质/AdaptiveGfx 减量，不影响核心不透明遮蔽）
-          s.decorAcc = (s.decorAcc || 0) + dtC * 8 * decorScale;
-          let dn = s.decorAcc | 0; s.decorAcc -= dn; if (dn > 2) dn = 2;
-          for (let k = 0; k < dn; k++) {
-            const cell = volCells[(Math.random() * volCells.length) | 0];
-            if (VU && s.vol && s.vol.disruptions && s.vol.disruptions.length) {
-              const clock = s.createdAt + s.t;
-              let openHere = false;
-              for (let di = 0; di < s.vol.disruptions.length; di++) {
-                const d = s.vol.disruptions[di];
-                const fac = VU.getDisruptionFactor(d, clock);
-                if (fac >= 0.45 && Math.hypot(cell.x - d.x, cell.y - d.y, cell.z - d.z) <= d.radius * (0.45 + 0.55 * fac)) {
-                  openHere = true; break;
-                }
-              }
-              if (openHere) continue;
-            }
-            smokeSys.spawnRaw(
-              cell.x + rand(-0.3, 0.3), cell.y + rand(-0.2, 0.25), cell.z + rand(-0.3, 0.3),
-              rand(-0.18, 0.18), rand(0.05, 0.18), rand(-0.18, 0.18),
-              rand(1.2, 2.1), 1.35, 2.35, -1, rand(-0.15, 0.15),
-              0.42, 0.72, 0.72, 0.71, 1.8, 0, 1, 0.18,
-            );
-          }
-        }
-        if (s.t > s.life + 1) smokes.splice(i, 1);
-      }
       // F07 地形感知燃烧弹火焰体积（仅在未熄灭单元格按真实地表高度渲染）
       let nearFire = null, nearD2 = Infinity, nearK = 0;
       for (let i = fires.length - 1; i >= 0; i--) {
@@ -2250,10 +2405,62 @@ const Effects = (() => {
       if (P) P.setLighting(sunDir, sc, sk, gn);
       if (smokeSys) smokeSys.setLighting(sunDir, sc, sk, gn);
     },
+    getSmokes() { return smokes; },
+    getFires() { return fires; },
+    getSmokeVisualStats(smokeId, probe) {
+      const out = {
+        totalPuffs: 0,
+        corePuffs: 0,
+        visibleCorePuffs: 0,
+        clearedCorePuffs: 0,
+        decorPuffs: 0,
+        avgCoreAlpha: 0,
+        visibleCoreInside: 0,
+        clearedCoreInside: 0,
+        visibleCoreOutside: 0,
+      };
+      if (!smokeSys) return out;
+      const n = smokeSys.n;
+      let alphaSum = 0;
+      const hasProbe = probe && Number.isFinite(Number(probe.x)) && Number.isFinite(Number(probe.radius));
+      const prx = hasProbe ? Number(probe.x) : 0;
+      const pry = hasProbe ? (Number(probe.y) || 0) : 0;
+      const prz = hasProbe ? (Number(probe.z) || 0) : 0;
+      const prr = hasProbe ? Number(probe.radius) : 0;
+      for (let i = 0; i < n; i++) {
+        if (smokeId && smokeSys.ownerId[i] !== smokeId) continue;
+        out.totalPuffs++;
+        if (smokeSys.isCore[i]) {
+          out.corePuffs++;
+          const vis = smokeSys.visMod[i];
+          const alpha = smokeSys.aCol[i * 4 + 3];
+          const cleared = vis <= 0.05 || alpha <= 0.02 || smokeSys.aSR[i * 3] <= 0.01;
+          if (cleared) out.clearedCorePuffs++;
+          else {
+            out.visibleCorePuffs++;
+            alphaSum += alpha;
+          }
+          if (hasProbe) {
+            const k = i * 3;
+            const d = Math.hypot(smokeSys.p[k] - prx, (smokeSys.p[k + 1] - pry) * 0.85, smokeSys.p[k + 2] - prz);
+            if (d <= prr) {
+              if (cleared) out.clearedCoreInside++;
+              else out.visibleCoreInside++;
+            } else if (!cleared) {
+              out.visibleCoreOutside++;
+            }
+          }
+        } else {
+          out.decorPuffs++;
+        }
+      }
+      if (out.visibleCorePuffs > 0) out.avgCoreAlpha = alphaSum / out.visibleCorePuffs;
+      return out;
+    },
     clearRound() {
       smokes.length = 0;
       if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.clearAll === 'function') {
-        window.VolumetricUtil.clearAll();
+        window.VolumetricUtil.clearAll({ keepEpoch: true });
       }
       if (smokeSys) smokeSys.clear();
       if (P) P.clear();

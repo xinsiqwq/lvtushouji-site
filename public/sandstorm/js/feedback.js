@@ -15,6 +15,8 @@
   const SCREENSHOT_MAX_CHARS = 340 * 1024;
   const SCREENSHOT_MAX_W = 1280;
   const SCREENSHOT_MAX_H = 720;
+  const AUTO_SHOT_MAX_W = 960;
+  const AUTO_SHOT_MAX_H = 540;
   const MAX_UPLOAD_IMAGE_BYTES = 20 * 1024 * 1024;
   const MAX_DEPTH = 10;
   const MAX_ARRAY_LEN = 100;
@@ -49,6 +51,10 @@
     clientVersionMax: 64,
     stateMaxBytes: 64 * 1024,
     screenshotMaxChars: 360 * 1024,
+    screenshotTargetChars: SCREENSHOT_MAX_CHARS,
+    screenshotMaxDecodedBytes: 270 * 1024,
+    screenshotTargetDecodedBytes: 255 * 1024,
+    screenshotMaxUploadBytes: MAX_UPLOAD_IMAGE_BYTES,
   });
 
   const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -91,6 +97,11 @@
   let lastSubmittedReportId = '';
   let previewExpanded = false;
   let dragDepth = 0;
+  let captureSeq = 0;
+  let activeCaptureHook = null;
+  let activeCaptureAbort = null;
+  let pendingOpenRefreshTimer = null;
+  let webpEncodeSupported = null;
 
   // ---------- 辅助函数（全部私有，零全局泄漏） ----------
   function byId(id) {
@@ -626,25 +637,182 @@
     return limited.state;
   }
 
-  // ---------- 可选压缩截图（1280×720 阶梯压缩 + Post-Render 画布钩子 + 上传/粘贴/拖拽） ----------
-  function encodeImageSourceToDataUrl(src, srcW, srcH) {
+  // ---------- 可选压缩截图（非阻塞异步编码 + WebP 回退早停 + Post-Render 轻量拷贝 + 上传/粘贴/拖拽） ----------
+  function estimateDataUrlDecodedBytes(dataUrl) {
+    if (typeof dataUrl !== 'string') return 0;
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return 0;
+    const b64 = dataUrl.slice(commaIdx + 1);
+    if (!b64.length) return 0;
+    const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+    return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+  }
+
+  function formatKiB(bytesOrChars) {
+    const kib = Number(bytesOrChars) / 1024;
+    if (!Number.isFinite(kib) || kib < 0) return '0.0';
+    return kib >= 100 ? String(Math.round(kib)) : kib.toFixed(1);
+  }
+
+  function yieldToMainThread() {
+    if (typeof setTimeout !== 'function') return Promise.resolve();
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  function cancelPendingCapture() {
+    captureSeq++;
+    if (pendingOpenRefreshTimer !== null) {
+      clearTimeout(pendingOpenRefreshTimer);
+      pendingOpenRefreshTimer = null;
+    }
+    const eng = getEngineRef();
+    if (eng && activeCaptureHook && eng._onPostRenderCapture === activeCaptureHook) {
+      eng._onPostRenderCapture = null;
+    }
+    activeCaptureHook = null;
+    if (typeof activeCaptureAbort === 'function') {
+      const abortFn = activeCaptureAbort;
+      activeCaptureAbort = null;
+      try { abortFn(); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve) => {
+      if (!blob || typeof global.FileReader !== 'function') {
+        resolve(null);
+        return;
+      }
+      try {
+        const reader = new global.FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function tryEncodeViaDataUrl(off, mime, quality) {
+    if (!off || typeof off.toDataURL !== 'function') return null;
+    try {
+      const dataUrl = off.toDataURL(mime, quality);
+      if (mime === 'image/webp' && typeof dataUrl === 'string' && !dataUrl.startsWith('data:image/webp')) {
+        webpEncodeSupported = false;
+        return { unsupportedWebp: true, dataUrl: null };
+      }
+      if (typeof dataUrl !== 'string') return null;
+      return { dataUrl, decodedBytes: estimateDataUrlDecodedBytes(dataUrl) };
+    } catch (_) {
+      return { securityError: true, dataUrl: null };
+    }
+  }
+
+  function encodeCanvasAttemptAsync(off, mime, quality) {
+    // 优先使用浏览器异步 canvas.toBlob，避免在主线程同步阻塞编码大图；
+    // 若 toBlob 返回 null 或当前环境不可用，则安全回退到 toDataURL。
+    if (typeof off.toBlob === 'function' && typeof global.FileReader === 'function') {
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        };
+        const timer = setTimeout(() => done(null), 1500);
+        try {
+          off.toBlob((blob) => {
+            if (!blob) {
+              done(tryEncodeViaDataUrl(off, mime, quality));
+              return;
+            }
+            if (mime === 'image/webp' && blob.type && blob.type !== 'image/webp') {
+              webpEncodeSupported = false;
+              done({ unsupportedWebp: true, dataUrl: null });
+              return;
+            }
+            // base64 约膨胀 4/3，超过上限直接提前跳过 FileReader 读取
+            if (typeof blob.size === 'number' && Math.ceil((blob.size * 4) / 3) + 32 > SCREENSHOT_MAX_CHARS) {
+              done({ tooLarge: true, dataUrl: null });
+              return;
+            }
+            void blobToDataUrl(blob).then((url) => {
+              if (!url) {
+                done(tryEncodeViaDataUrl(off, mime, quality));
+                return;
+              }
+              const decodedBytes =
+                typeof blob.size === 'number' && Number.isFinite(blob.size) && blob.size > 0
+                  ? blob.size
+                  : estimateDataUrlDecodedBytes(url);
+              done({ dataUrl: url, decodedBytes });
+            });
+          }, mime, quality);
+        } catch (_) {
+          done({ securityError: true, dataUrl: null });
+        }
+      });
+    }
+    return Promise.resolve(tryEncodeViaDataUrl(off, mime, quality));
+  }
+
+  function copySourceToOffscreenCanvas(src, maxW, maxH) {
+    if (!src || !global.document || typeof global.document.createElement !== 'function') return null;
+    const sw = Number(src.naturalWidth) || Number(src.width) || 0;
+    const sh = Number(src.naturalHeight) || Number(src.height) || 0;
+    if (sw <= 0 || sh <= 0) return null;
+    const scale = Math.min(1, maxW / sw, maxH / sh);
+    const tw = Math.max(1, Math.round(sw * scale));
+    const th = Math.max(1, Math.round(sh * scale));
+    const off = global.document.createElement('canvas');
+    let ctx = null;
+    try {
+      ctx = typeof off.getContext === 'function' ? off.getContext('2d') : null;
+    } catch (_) {
+      ctx = null;
+    }
+    if (!ctx || typeof ctx.drawImage !== 'function') return null;
+    off.width = tw;
+    off.height = th;
+    try {
+      ctx.drawImage(src, 0, 0, tw, th);
+    } catch (_) {
+      return null;
+    }
+    return { canvas: off, width: tw, height: th };
+  }
+
+  async function encodeImageSourceAsync(src, srcW, srcH, opts) {
     if (!src || !global.document || typeof global.document.createElement !== 'function') return null;
     const sw = Number(srcW) || Number(src.naturalWidth) || Number(src.width) || 0;
     const sh = Number(srcH) || Number(src.naturalHeight) || Number(src.height) || 0;
     if (sw <= 0 || sh <= 0) return null;
 
-    const baseScale = Math.min(1, SCREENSHOT_MAX_W / sw, SCREENSHOT_MAX_H / sh);
-    const scaleSteps = [1, 0.85, 0.7, 0.55];
-    const attempts = [
-      ['image/webp', 0.86],
-      ['image/webp', 0.74],
-      ['image/webp', 0.60],
-      ['image/webp', 0.46],
-      ['image/jpeg', 0.84],
-      ['image/jpeg', 0.70],
-      ['image/jpeg', 0.56],
-      ['image/jpeg', 0.42],
-    ];
+    const fast = !!(opts && opts.fast);
+    const token = opts && opts.token != null ? opts.token : null;
+    const maxW = fast ? AUTO_SHOT_MAX_W : SCREENSHOT_MAX_W;
+    const maxH = fast ? AUTO_SHOT_MAX_H : SCREENSHOT_MAX_H;
+    const baseScale = Math.min(1, maxW / sw, maxH / sh);
+    const scaleSteps = fast ? [1, 0.75] : [1, 0.85, 0.7, 0.55];
+    const attempts = fast
+      ? [
+          ['image/webp', 0.78],
+          ['image/webp', 0.58],
+          ['image/jpeg', 0.76],
+          ['image/jpeg', 0.54],
+        ]
+      : [
+          ['image/webp', 0.86],
+          ['image/webp', 0.74],
+          ['image/webp', 0.60],
+          ['image/webp', 0.46],
+          ['image/jpeg', 0.84],
+          ['image/jpeg', 0.70],
+          ['image/jpeg', 0.56],
+          ['image/jpeg', 0.42],
+        ];
 
     const off = global.document.createElement('canvas');
     let ctx = null;
@@ -653,8 +821,7 @@
     } catch (_) {
       ctx = null;
     }
-    if (!ctx || typeof ctx.drawImage !== 'function' || typeof off.toDataURL !== 'function') {
-      // 无 2D 上下文环境时，对 canvas 源尝试直接导出
+    if (!ctx || typeof ctx.drawImage !== 'function' || (typeof off.toDataURL !== 'function' && typeof off.toBlob !== 'function')) {
       try {
         if (typeof src.toDataURL === 'function') {
           const direct = src.toDataURL('image/jpeg', 0.65);
@@ -663,7 +830,14 @@
             direct.length <= SCREENSHOT_MAX_CHARS &&
             SCREENSHOT_DATA_URL_RE.test(direct)
           ) {
-            return { dataUrl: direct, width: sw, height: sh, chars: direct.length };
+            return {
+              dataUrl: direct,
+              width: sw,
+              height: sh,
+              chars: direct.length,
+              dataUrlChars: direct.length,
+              decodedBytes: estimateDataUrlDecodedBytes(direct),
+            };
           }
         }
       } catch (_) {
@@ -672,7 +846,13 @@
       return null;
     }
 
+    const useAsyncYield = typeof off.toBlob === 'function' && typeof global.FileReader === 'function';
+
     for (let si = 0; si < scaleSteps.length; si++) {
+      if (token !== null && token !== captureSeq) return null;
+      if (si > 0 && useAsyncYield) await yieldToMainThread();
+      if (token !== null && token !== captureSeq) return null;
+
       const s = Math.min(1, baseScale * scaleSteps[si]);
       const tw = Math.max(1, Math.round(sw * s));
       const th = Math.max(1, Math.round(sh * s));
@@ -685,27 +865,39 @@
         return null;
       }
       for (let i = 0; i < attempts.length; i++) {
-        try {
-          const dataUrl = off.toDataURL(attempts[i][0], attempts[i][1]);
-          if (
-            typeof dataUrl === 'string' &&
-            dataUrl.length <= SCREENSHOT_MAX_CHARS &&
-            SCREENSHOT_DATA_URL_RE.test(dataUrl)
-          ) {
-            return { dataUrl, width: tw, height: th, chars: dataUrl.length };
-          }
-        } catch (_) {
-          // SecurityError (tainted canvas) 或不支持编码格式，安全降级返回 null
-          return null;
+        if (token !== null && token !== captureSeq) return null;
+        const mime = attempts[i][0];
+        const quality = attempts[i][1];
+        if (mime === 'image/webp' && webpEncodeSupported === false) continue;
+
+        const attemptRes = await encodeCanvasAttemptAsync(off, mime, quality);
+        if (token !== null && token !== captureSeq) return null;
+        if (!attemptRes) continue;
+        if (attemptRes.securityError) return null;
+        if (attemptRes.unsupportedWebp) continue;
+        const dataUrl = attemptRes.dataUrl;
+        if (
+          typeof dataUrl === 'string' &&
+          dataUrl.length <= SCREENSHOT_MAX_CHARS &&
+          SCREENSHOT_DATA_URL_RE.test(dataUrl)
+        ) {
+          if (mime === 'image/webp') webpEncodeSupported = true;
+          const decodedBytes =
+            typeof attemptRes.decodedBytes === 'number' && Number.isFinite(attemptRes.decodedBytes)
+              ? attemptRes.decodedBytes
+              : estimateDataUrlDecodedBytes(dataUrl);
+          return {
+            dataUrl,
+            width: tw,
+            height: th,
+            chars: dataUrl.length,
+            dataUrlChars: dataUrl.length,
+            decodedBytes,
+          };
         }
       }
     }
     return null;
-  }
-
-  function encodeCanvasToDataUrl(srcCanvas) {
-    const res = encodeImageSourceToDataUrl(srcCanvas, srcCanvas && srcCanvas.width, srcCanvas && srcCanvas.height);
-    return res ? res.dataUrl : null;
   }
 
   function captureScreenshotResult(opts) {
@@ -715,25 +907,64 @@
     if (!srcCanvas) return Promise.resolve(null);
     if (eng && eng._contextLost) return Promise.resolve(null);
 
-    if (immediate || !eng || typeof global.requestAnimationFrame !== 'function') {
-      return Promise.resolve(encodeImageSourceToDataUrl(srcCanvas, srcCanvas.width, srcCanvas.height));
+    const token = ++captureSeq;
+    if (eng && activeCaptureHook && eng._onPostRenderCapture === activeCaptureHook) {
+      eng._onPostRenderCapture = null;
+      activeCaptureHook = null;
     }
 
-    // WebGL 默认 preserveDrawingBuffer=false：挂接下一帧 composer.render() 后的同步捕获回调，并设 120ms 超时兜底
+    if (immediate || !eng || typeof global.requestAnimationFrame !== 'function') {
+      return encodeImageSourceAsync(srcCanvas, srcCanvas.width, srcCanvas.height, { fast: true, token });
+    }
+
+    // WebGL 默认 preserveDrawingBuffer=false：在下一帧 composer.render() 后仅做一次轻量 2D 拷贝，
+    // 随后立刻退出 rAF 并在独立事件循环中异步压缩编码，杜绝点击反馈时卡住渲染主线程
     return new Promise((resolve) => {
       let settled = false;
-      const finish = (canvasEl) => {
+      const cleanupHook = () => {
+        clearTimeout(timer);
+        if (activeCaptureHook && eng._onPostRenderCapture === activeCaptureHook) {
+          eng._onPostRenderCapture = null;
+        }
+        activeCaptureHook = null;
+        if (activeCaptureAbort === abort) activeCaptureAbort = null;
+      };
+      const abort = () => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanupHook();
+        resolve(null);
+      };
+      const finishFromCanvas = (canvasEl) => {
+        if (settled) return;
+        settled = true;
+        cleanupHook();
+        if (token !== captureSeq) {
+          resolve(null);
+          return;
+        }
         const target = canvasEl || srcCanvas;
-        resolve(encodeImageSourceToDataUrl(target, target && target.width, target && target.height));
+        const copied = copySourceToOffscreenCanvas(target, AUTO_SHOT_MAX_W, AUTO_SHOT_MAX_H);
+        const runEncode = () => {
+          if (token !== captureSeq) {
+            resolve(null);
+            return;
+          }
+          if (copied) {
+            void encodeImageSourceAsync(copied.canvas, copied.width, copied.height, { fast: true, token }).then(resolve);
+          } else {
+            void encodeImageSourceAsync(target, target && target.width, target && target.height, { fast: true, token }).then(resolve);
+          }
+        };
+        if (typeof setTimeout === 'function') setTimeout(runEncode, 0);
+        else runEncode();
       };
       const timer = setTimeout(() => {
-        if (eng._onPostRenderCapture === hook) eng._onPostRenderCapture = null;
-        finish(srcCanvas);
-      }, 120);
-      const hook = (renderedCanvas) => finish(renderedCanvas || srcCanvas);
+        finishFromCanvas(srcCanvas);
+      }, 140);
+      const hook = (renderedCanvas) => finishFromCanvas(renderedCanvas || srcCanvas);
+      activeCaptureHook = hook;
+      activeCaptureAbort = abort;
       eng._onPostRenderCapture = hook;
     });
   }
@@ -759,7 +990,7 @@
       return { ok: false, error: '无法识别该文件格式，请上传 PNG、JPG 或 WebP 截图。' };
     }
     if (typeof file.size === 'number' && Number.isFinite(file.size) && file.size > MAX_UPLOAD_IMAGE_BYTES) {
-      return { ok: false, error: '原始图片超过 20 MB，请裁剪后重试。' };
+      return { ok: false, error: '原始图片超过 20 MiB 上限，请裁剪后重试。' };
     }
     return { ok: true };
   }
@@ -848,16 +1079,25 @@
         width: 0,
         height: 0,
         chars: 0,
+        dataUrlChars: 0,
+        decodedBytes: 0,
       };
     }
     const src = lastScreenshotMeta.source || 'file';
+    const dataUrlChars = lastScreenshot.length;
+    const decodedBytes =
+      typeof lastScreenshotMeta.decodedBytes === 'number' && Number.isFinite(lastScreenshotMeta.decodedBytes)
+        ? lastScreenshotMeta.decodedBytes
+        : estimateDataUrlDecodedBytes(lastScreenshot);
     return {
       hasScreenshot: true,
       source: src,
       sourceLabel: SHOT_SOURCE_LABELS[src] || '本地上传',
       width: lastScreenshotMeta.width || 0,
       height: lastScreenshotMeta.height || 0,
-      chars: lastScreenshot.length,
+      chars: dataUrlChars,
+      dataUrlChars,
+      decodedBytes,
     };
   }
 
@@ -876,34 +1116,47 @@
       return { ok: false, error: msg };
     }
 
-    const encoded = encodeImageSourceToDataUrl(decoded.img, decoded.width, decoded.height);
+    const token = ++captureSeq;
+    const encoded = await encodeImageSourceAsync(decoded.img, decoded.width, decoded.height, { fast: false, token });
+    if (token !== captureSeq) {
+      return { ok: false, error: '截图处理已取消。' };
+    }
     if (!encoded || !encoded.dataUrl) {
-      const msg = '图片体积过大或无法压缩至 340 KB 以内，请适当裁剪后重试。';
+      const msg = '图片体积过大，自动压缩后仍超出客户端 340 KiB Data URL 编码目标（约 255 KiB 解码图像；服务端上限 360 KiB / 368,640 字符），请适当裁剪或降低分辨率后重试。';
       setStatusMessage(msg, 'warn');
       return { ok: false, error: msg };
     }
 
     const normSource = Object.prototype.hasOwnProperty.call(SHOT_SOURCE_LABELS, source) ? source : 'file';
+    const decodedBytes =
+      typeof encoded.decodedBytes === 'number' && Number.isFinite(encoded.decodedBytes)
+        ? encoded.decodedBytes
+        : estimateDataUrlDecodedBytes(encoded.dataUrl);
     lastScreenshot = encoded.dataUrl;
     lastScreenshotMeta = {
       source: normSource,
       width: encoded.width,
       height: encoded.height,
       chars: encoded.chars,
+      dataUrlChars: encoded.chars,
+      decodedBytes,
     };
     const shotChk = byId('fbIncludeShot');
     if (shotChk) shotChk.checked = true;
     renderScreenshotPreview(lastScreenshot, lastScreenshotMeta);
-    const kbText = (encoded.chars / 1024).toFixed(1);
+    const decodedKiBText = formatKiB(decodedBytes);
+    const encodedKiBText = formatKiB(encoded.chars);
     setStatusMessage(
-      '已附带截图（' + SHOT_SOURCE_LABELS[normSource] + ' · ' + encoded.width + '×' + encoded.height + ' · ' + kbText + ' KB）。',
+      '已附带截图（' + SHOT_SOURCE_LABELS[normSource] + ' · ' + encoded.width + '×' + encoded.height + ' · 图像 ' + decodedKiBText + ' KiB / 编码 ' + encodedKiBText + ' KiB）。',
       'ok',
     );
     recordEvent('feedback_screenshot_attached', {
       source: normSource,
       width: encoded.width,
       height: encoded.height,
-      kb: Number(kbText),
+      dataUrlChars: encoded.chars,
+      decodedBytes,
+      kb: Number((encoded.chars / 1024).toFixed(1)),
     });
     return { ok: true, dataUrl: encoded.dataUrl, meta: getScreenshotMeta() };
   }
@@ -911,19 +1164,25 @@
   async function captureCanvasToPreview(opts) {
     const res = await captureScreenshotResult(opts);
     if (res && res.dataUrl) {
+      const decodedBytes =
+        typeof res.decodedBytes === 'number' && Number.isFinite(res.decodedBytes)
+          ? res.decodedBytes
+          : estimateDataUrlDecodedBytes(res.dataUrl);
       lastScreenshot = res.dataUrl;
       lastScreenshotMeta = {
         source: 'canvas',
         width: res.width,
         height: res.height,
         chars: res.chars,
+        dataUrlChars: res.chars,
+        decodedBytes,
       };
       const shotChk = byId('fbIncludeShot');
       if (shotChk) shotChk.checked = true;
       renderScreenshotPreview(lastScreenshot, lastScreenshotMeta);
       if (opts && opts.announce) {
         setStatusMessage(
-          '已抓取当前游戏画面（' + res.width + '×' + res.height + ' · ' + (res.chars / 1024).toFixed(1) + ' KB）。',
+          '已抓取当前游戏画面（' + res.width + '×' + res.height + ' · 图像 ' + formatKiB(decodedBytes) + ' KiB / 编码 ' + formatKiB(res.chars) + ' KiB）。',
           'ok',
         );
       }
@@ -1237,7 +1496,17 @@
         if (cap && cap.dataUrl) {
           screenshot = cap.dataUrl;
           lastScreenshot = cap.dataUrl;
-          lastScreenshotMeta = { source: 'canvas', width: cap.width, height: cap.height, chars: cap.chars };
+          lastScreenshotMeta = {
+            source: 'canvas',
+            width: cap.width,
+            height: cap.height,
+            chars: cap.chars,
+            dataUrlChars: cap.chars,
+            decodedBytes:
+              typeof cap.decodedBytes === 'number' && Number.isFinite(cap.decodedBytes)
+                ? cap.decodedBytes
+                : estimateDataUrlDecodedBytes(cap.dataUrl),
+          };
         }
       }
       if (screenshot && (screenshot.length > LIMITS.screenshotMaxChars || !SCREENSHOT_DATA_URL_RE.test(screenshot))) {
@@ -1362,6 +1631,16 @@
     if (box) box.classList.add('hidden');
   }
 
+  function renderStateJsonPreview(state) {
+    const pre = byId('fbStatePreview');
+    if (!pre) return;
+    try {
+      pre.textContent = JSON.stringify(state || lastCapturedState || {}, null, 2);
+    } catch (_) {
+      pre.textContent = '{}';
+    }
+  }
+
   function renderStateSummaryAndPreview(state) {
     const chipsEl = byId('fbStateChips');
     if (chipsEl && global.document) {
@@ -1384,13 +1663,8 @@
       }
     }
 
-    const pre = byId('fbStatePreview');
-    if (pre) {
-      try {
-        pre.textContent = JSON.stringify(state, null, 2);
-      } catch (_) {
-        pre.textContent = '{}';
-      }
+    if (previewExpanded) {
+      renderStateJsonPreview(state);
     }
     const sizeEl = byId('fbStateSize');
     if (sizeEl) {
@@ -1423,7 +1697,14 @@
       if (clearBtn) clearBtn.disabled = false;
       if (note) {
         const dims = (m.width > 0 && m.height > 0) ? (m.width + '×' + m.height + ' · ') : '';
-        note.textContent = dims + (dataUrl.length / 1024).toFixed(1) + ' KB（支持 Ctrl+V 粘贴或拖拽图片替换）';
+        const decodedBytes =
+          typeof m.decodedBytes === 'number' && Number.isFinite(m.decodedBytes)
+            ? m.decodedBytes
+            : estimateDataUrlDecodedBytes(dataUrl);
+        note.textContent =
+          dims +
+          '图像 ' + formatKiB(decodedBytes) + ' KiB (编码 ' + formatKiB(dataUrl.length) + ' KiB)' +
+          '（支持 Ctrl+V 粘贴或拖拽图片替换）';
       }
     } else {
       if (img) img.removeAttribute('src');
@@ -1498,11 +1779,44 @@
     return { state, screenshot: lastScreenshot, screenshotMeta: getScreenshotMeta() };
   }
 
+  function ensureModalLayoutFallback(modal) {
+    if (!modal || !modal.style || typeof global.getComputedStyle !== 'function') return false;
+    try {
+      const cs = global.getComputedStyle(modal);
+      if (cs && cs.position === 'fixed') return false;
+    } catch (_) {
+      return false;
+    }
+    // 兜底：若外部样式表因浏览器/CDN 缓存陈旧尚未包含 #feedbackModal 规则，强制内联关键浮层布局防止弹窗被压在 #game/#menu 后导致卡死
+    modal.style.position = 'fixed';
+    modal.style.inset = '0';
+    modal.style.zIndex = '35';
+    modal.style.display = 'flex';
+    modal.style.alignItems = 'center';
+    modal.style.justifyContent = 'center';
+    modal.style.background = 'rgba(4, 6, 10, 0.86)';
+    modal.style.padding = '12px';
+    const panel = typeof modal.querySelector === 'function' ? modal.querySelector('.fb-panel') : null;
+    if (panel && panel.style) {
+      panel.style.width = 'min(740px, 96vw)';
+      panel.style.maxHeight = '92vh';
+      panel.style.overflowY = 'auto';
+      panel.style.background = 'rgba(16, 18, 22, 0.98)';
+      panel.style.border = '1px solid rgba(255, 255, 255, 0.16)';
+      panel.style.borderRadius = '10px';
+      panel.style.padding = '16px 20px';
+      panel.style.color = '#f3f4f6';
+    }
+    return true;
+  }
+
   function open(opts) {
     init();
     const modal = byId('feedbackModal');
     if (!modal) return false;
     if (modalOpen) {
+      modal.classList.remove('hidden');
+      ensureModalLayoutFallback(modal);
       void refreshState();
       return true;
     }
@@ -1514,60 +1828,107 @@
     const pauseEl = byId('pause');
     const ctpEl = byId('clickToPlay');
 
-    modalOpen = true;
-    returnFocusEl = (global.document && global.document.activeElement) ? global.document.activeElement : null;
-    openedFromPause = !!(pauseEl && !pauseEl.classList.contains('hidden'));
+    try {
+      modalOpen = true;
+      returnFocusEl = (global.document && global.document.activeElement) ? global.document.activeElement : null;
+      openedFromPause = !!(pauseEl && !pauseEl.classList.contains('hidden'));
 
-    // 释放指针锁定与触控遮罩，但不误弹暂停菜单
-    if (eng) {
-      eng._feedbackUnlockT = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-      if (eng._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
-        eng._voicePttHeld = false;
-        VoiceChat.setPttActive(false);
+      // 释放指针锁定、全屏键锁与触控遮罩，但不误弹暂停菜单
+      if (eng) {
+        eng._feedbackUnlockT = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        if (eng._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
+          eng._voicePttHeld = false;
+          VoiceChat.setPttActive(false);
+        }
       }
-    }
-    if (input) {
-      input.softActive = false;
-      if (input.locked && typeof input.unlock === 'function') {
-        input.unlock();
+      if (input) {
+        input.softActive = false;
+        if (typeof input.syncKeyboardLock === 'function') {
+          input.syncKeyboardLock(false);
+        }
+        if (input.locked && typeof input.unlock === 'function') {
+          input.unlock();
+        }
       }
-    }
-    if (hud) {
-      if (hud.radioOpen && typeof hud.closeRadio === 'function') hud.closeRadio(false);
-    }
-    if (touchHud && typeof touchHud.setVisible === 'function') {
-      touchHud.setVisible(false);
-    }
-    if (ctpEl) ctpEl.classList.add('hidden');
-    if (openedFromPause && pauseEl) pauseEl.classList.add('under-modal');
+      if (hud) {
+        if (hud.radioOpen && typeof hud.closeRadio === 'function') hud.closeRadio(false);
+      }
+      if (touchHud && typeof touchHud.setVisible === 'function') {
+        touchHud.setVisible(false);
+      }
+      if (ctpEl) ctpEl.classList.add('hidden');
+      if (openedFromPause && pauseEl) pauseEl.classList.add('under-modal');
 
-    if (opts && opts.category && CATEGORY_SET.has(opts.category)) {
-      const catEl = byId('fbCategory');
-      if (catEl) catEl.value = opts.category;
-    }
-    if (opts && opts.severity && SEVERITY_SET.has(opts.severity)) {
-      const sevEl = byId('fbSeverity');
-      if (sevEl) sevEl.value = opts.severity;
-    }
+      if (opts && opts.category && CATEGORY_SET.has(opts.category)) {
+        const catEl = byId('fbCategory');
+        if (catEl) catEl.value = opts.category;
+      }
+      if (opts && opts.severity && SEVERITY_SET.has(opts.severity)) {
+        const sevEl = byId('fbSeverity');
+        if (sevEl) sevEl.value = opts.severity;
+      }
 
-    hideSuccessBanner();
-    setStatusMessage('', '');
-    modal.classList.remove('hidden');
-    recordEvent('feedback_opened', { fromPause: openedFromPause, inMatch: !!(eng && eng.game) });
-    renderHistoryList();
-    void refreshState({ immediateShot: !!(opts && opts.immediateShot) });
+      hideSuccessBanner();
+      setStatusMessage('', '');
+      modal.classList.remove('hidden');
+      ensureModalLayoutFallback(modal);
+      recordEvent('feedback_opened', { fromPause: openedFromPause, inMatch: !!(eng && eng.game) });
+      renderHistoryList();
 
-    const sumEl = byId('fbSummary');
-    if (sumEl && typeof sumEl.focus === 'function') {
-      try { sumEl.focus(); } catch (_) { /* ignore */ }
+      const state = captureState();
+      renderStateSummaryAndPreview(state);
+      const shotEl = byId('fbIncludeShot');
+      const wantShot = shotEl ? !!shotEl.checked : true;
+      const isManualShot = !!(lastScreenshot && lastScreenshotMeta && lastScreenshotMeta.source !== 'canvas');
+      if (!wantShot) {
+        lastScreenshot = null;
+        lastScreenshotMeta = null;
+        renderScreenshotPreview(null, null);
+      } else if (isManualShot) {
+        renderScreenshotPreview(lastScreenshot, lastScreenshotMeta);
+      } else if (opts && opts.immediateShot) {
+        void captureCanvasToPreview({ immediate: true });
+      } else {
+        // 先让弹窗完成首帧绘制，再异步抓取画布截图，彻底消除点击卡顿
+        if (pendingOpenRefreshTimer !== null) clearTimeout(pendingOpenRefreshTimer);
+        if (typeof setTimeout === 'function') {
+          pendingOpenRefreshTimer = setTimeout(() => {
+            pendingOpenRefreshTimer = null;
+            if (!modalOpen) return;
+            const chk = byId('fbIncludeShot');
+            if (chk && !chk.checked) return;
+            if (lastScreenshot && lastScreenshotMeta && lastScreenshotMeta.source !== 'canvas') return;
+            void captureCanvasToPreview({ immediate: false });
+          }, 0);
+        } else {
+          void captureCanvasToPreview({ immediate: false });
+        }
+      }
+
+      const sumEl = byId('fbSummary');
+      if (sumEl && typeof sumEl.focus === 'function') {
+        try {
+          sumEl.focus({ preventScroll: true });
+        } catch (_) {
+          try { sumEl.focus(); } catch (_2) { /* ignore */ }
+        }
+      }
+      return true;
+    } catch (err) {
+      modalOpen = false;
+      openedFromPause = false;
+      modal.classList.add('hidden');
+      if (pauseEl) pauseEl.classList.remove('under-modal');
+      recordError('feedback.open', err && err.message ? err.message : 'Failed to open feedback modal');
+      return false;
     }
-    return true;
   }
 
   function close(opts) {
     const modal = byId('feedbackModal');
     if (!modalOpen && (!modal || modal.classList.contains('hidden'))) return false;
     modalOpen = false;
+    cancelPendingCapture();
     if (modal) modal.classList.add('hidden');
     const pauseEl = byId('pause');
     if (pauseEl) pauseEl.classList.remove('under-modal');
@@ -1575,6 +1936,7 @@
     const eng = getEngineRef();
     const input = getInputRef();
     const hud = getHudRef();
+    const settings = getSettingsRef();
 
     const skipRelockHint = !!(opts && opts.skipRelockHint);
     const skipFocusReturn = !!(opts && opts.skipFocusReturn);
@@ -1582,6 +1944,10 @@
     if (eng && eng.game && !eng.paused && !eng.game.over) {
       if (hud && typeof hud.syncTouchHud === 'function') {
         hud.syncTouchHud();
+      }
+      if (!openedFromPause && input && typeof input.isFullscreen === 'function' && input.isFullscreen() &&
+        typeof input.syncKeyboardLock === 'function' && (!settings || !settings.data || settings.data.kbLock !== false)) {
+        input.syncKeyboardLock(true);
       }
       if (!openedFromPause && !skipRelockHint && input && !input.locked && !input.softActive && !eng.forceRun) {
         if (typeof eng.showClickToPlayPill === 'function') {
@@ -1641,6 +2007,7 @@
     if (btnTogglePreview && previewBody) {
       btnTogglePreview.addEventListener('click', () => {
         previewExpanded = !previewExpanded;
+        if (previewExpanded) renderStateJsonPreview(lastCapturedState);
         previewBody.classList.toggle('hidden', !previewExpanded);
         btnTogglePreview.setAttribute('aria-expanded', previewExpanded ? 'true' : 'false');
         btnTogglePreview.textContent = previewExpanded ? '收起实时 JSON' : '展开实时 JSON';
@@ -1778,6 +2145,7 @@
     attachImageFile,
     clearScreenshot,
     getScreenshotMeta,
+    estimateDataUrlDecodedBytes,
     handlePasteEvent,
     validateImageFile,
     submit,
@@ -1794,6 +2162,7 @@
     getErrors: () => runtimeErrors.slice(),
     getEvents: () => recentEvents.slice(),
     resetState: () => {
+      cancelPendingCapture();
       runtimeErrors.length = 0;
       recentEvents.length = 0;
       frameSamples.fill(0);
@@ -1808,7 +2177,9 @@
       openedFromPause = false;
       returnFocusEl = null;
       submitting = false;
+      previewExpanded = false;
       dragDepth = 0;
+      webpEncodeSupported = null;
     },
   };
 

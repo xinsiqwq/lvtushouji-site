@@ -85,7 +85,34 @@ export const SANDSTORM_KITS = {
 } as const;
 export const SANDSTORM_KIT_VERSION = 1;
 export const SANDSTORM_KIT_VERSION_V9 = 2;
+export const SANDSTORM_KIT_VERSION_MAX = SANDSTORM_KIT_VERSION_V9;
+export const SANDSTORM_SUPPORTED_KIT_VERSIONS = [
+  SANDSTORM_KIT_VERSION,
+  SANDSTORM_KIT_VERSION_V9,
+] as const;
 export const SANDSTORM_MAX_ACTIVE_NADES = 12;
+
+export function isSandstormDeepSpaceMap(mapId: unknown): boolean {
+  const id = typeof mapId === 'string' ? mapId.trim().toLowerCase() : '';
+  return id === 'orbital' || id === 'iwanna' || id === 'lost_station';
+}
+
+export function isSandstormCompetitiveMode(mode: unknown): boolean {
+  const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  return m === 'comp' || m === 'elimination' || m === 'wingman';
+}
+
+// F08 + AGENTS.md: 仅标准排位竞技房（comp/elimination/wingman）与深空轨道图/跑酷锁定默认气候；
+// 标准非竞技房（TDM/FFA/Domination/Heist 等）允许自由同步全部 6 套气候预设。
+export function isSandstormWeatherLocked(
+  mode: unknown,
+  mapId: unknown,
+  isRankedStandard: boolean,
+): boolean {
+  const m = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+  if (isSandstormDeepSpaceMap(mapId) || m === 'parkour') return true;
+  return Boolean(isRankedStandard && isSandstormCompetitiveMode(m));
+}
 
 // Batch 5 M06: Extended entertainment kits (explicitly distinct from the 6 V8 kits above).
 export const SANDSTORM_KITS_V9 = {

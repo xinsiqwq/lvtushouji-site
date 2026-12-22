@@ -31,7 +31,8 @@ export const sandstormFeedbackRoutes = new Hono<{
 
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const RATE_LIMIT_MAX_REPORTS = 10;
-const MAX_REQUEST_BODY_BYTES = 512 * 1024; // 64KB state + 360KB screenshot + metadata headroom
+// 64 KiB state + 360 KiB Data URL screenshot (368,640 chars, ~270 KiB decoded image) + metadata headroom
+const MAX_REQUEST_BODY_BYTES = FEEDBACK_LIMITS.maxRequestBodyBytes;
 
 const FEEDBACK_DDL_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS sandstorm_feedback_reports (
@@ -206,7 +207,7 @@ sandstormFeedbackRoutes.post('/api/sandstorm/feedback', async (c) => {
         : 400;
     const msg =
       status === 413
-        ? '反馈内容总体积超过上限（最大 512KB）'
+        ? `反馈请求体总体积超过 512 KiB（${MAX_REQUEST_BODY_BYTES} 字节）上限，请精简描述或缩小截图后重试`
         : err instanceof Error && err.message
           ? err.message
           : '反馈 JSON 格式无效';
@@ -313,6 +314,8 @@ sandstormFeedbackRoutes.post('/api/sandstorm/feedback', async (c) => {
           rttMs: data.extracted.rttMs,
           errorCount: data.extracted.errorCount,
           hasScreenshot: Boolean(data.screenshotDataUrl),
+          screenshotChars: data.screenshotMeta?.dataUrlChars ?? 0,
+          screenshotDecodedBytes: data.screenshotMeta?.decodedBytes ?? 0,
           userId,
         },
       },

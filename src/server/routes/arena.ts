@@ -10,6 +10,7 @@ import {
 import { ApiError } from '../../shared/errors';
 import {
   computeRoomActiveRuleTags,
+  isSandstormWeatherLocked,
   isValidSandstormMap,
   isValidSandstormWeapon,
   isV9ModeId,
@@ -1242,7 +1243,6 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     !presetId &&
     mutators.length === 0 &&
     !coopMode;
-  const isCompetitiveStandard = isRankedStandard && (mode === 'elimination' || mode === 'wingman');
   let weatherPreset: SandstormWeatherPreset = 'default';
   if (body.weatherPreset !== undefined && body.weatherPreset !== null && body.weatherPreset !== '') {
     if (typeof body.weatherPreset !== 'string') {
@@ -1252,8 +1252,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     if (normalizedWeather === 'default' && body.weatherPreset.trim().toLowerCase() !== 'default') {
       throw new ApiError('天气预设无效，可选 default/noon/sunset/rainstorm/night/morning_fog/sandstorm', 400);
     }
-    const isSpaceMap = mapId === 'orbital' || mapId === 'iwanna' || mapId === 'lost_station';
-    weatherPreset = isCompetitiveStandard || isSpaceMap ? 'default' : normalizedWeather;
+    weatherPreset = isSandstormWeatherLocked(mode, mapId, isRankedStandard) ? 'default' : normalizedWeather;
   }
 
   const region = parseRegionHint(body.region);

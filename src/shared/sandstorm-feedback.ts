@@ -27,7 +27,16 @@ export const FEEDBACK_LIMITS = Object.freeze({
   clientVersionMaxLen: 64,
   adminNoteMaxLen: 1000,
   stateMaxBytes: 64 * 1024,
+  /** Encoded Data URL length cap (including data:image/...;base64, prefix): 360 KiB = 368,640 chars (~270 KiB decoded image). */
   screenshotMaxChars: 360 * 1024,
+  /** Client compression target Data URL length: 340 KiB = 348,160 chars (~255 KiB decoded image). */
+  screenshotClientTargetChars: 340 * 1024,
+  /** Approximate maximum decoded binary image size corresponding to 360 KiB Base64 Data URL. */
+  screenshotApproxMaxDecodedBytes: 270 * 1024,
+  /** Maximum original image file size accepted by the client before automatic compression: 20 MiB. */
+  screenshotMaxOriginalBytes: 20 * 1024 * 1024,
+  /** Maximum raw JSON HTTP request body size accepted by POST /api/sandstorm/feedback: 512 KiB. */
+  maxRequestBodyBytes: 512 * 1024,
   maxDepth: 10,
   maxStringLeafChars: 2000,
   maxArrayLength: 100,
@@ -74,6 +83,10 @@ export interface SanitizedFeedbackPayload {
   state: Record<string, unknown>;
   stateJson: string;
   screenshotDataUrl: string | null;
+  screenshotMeta: {
+    dataUrlChars: number;
+    decodedBytes: number;
+  } | null;
   extracted: {
     mode: string | null;
     map: string | null;
@@ -187,6 +200,15 @@ export function redactSensitiveDeep<T>(value: T, depth = 0, seen?: WeakSet<objec
   } finally {
     tracker.delete(value as object);
   }
+}
+
+export function estimateDataUrlDecodedBytes(dataUrl: string): number {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return 0;
+  const b64 = dataUrl.slice(commaIdx + 1);
+  if (!b64.length) return 0;
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
 }
 
 export function isValidFeedbackCategory(raw: unknown): raw is FeedbackCategory {
@@ -325,13 +347,19 @@ export function validateAndSanitizeFeedbackPayload(
   }
 
   let screenshotDataUrl: string | null = null;
+  let screenshotMeta: { dataUrlChars: number; decodedBytes: number } | null = null;
   if (body.screenshot !== undefined && body.screenshot !== null && body.screenshot !== '') {
     if (typeof body.screenshot !== 'string') {
       return { ok: false, error: '截图数据必须为 base64 Data URL 字符串' };
     }
     const trimmedShot = body.screenshot.trim();
     if (trimmedShot.length > FEEDBACK_LIMITS.screenshotMaxChars) {
-      return { ok: false, error: '截图体积超过 360KB 限制' };
+      const decodedBytes = estimateDataUrlDecodedBytes(trimmedShot);
+      const decodedKiB = (decodedBytes / 1024).toFixed(1);
+      return {
+        ok: false,
+        error: `截图 Data URL 编码长度超过 360 KiB（${FEEDBACK_LIMITS.screenshotMaxChars} 字符，对应解码后图像约 270 KiB）上限（当前 ${trimmedShot.length} 字符，解码约 ${decodedKiB} KiB）`,
+      };
     }
     if (!SCREENSHOT_DATA_URL_RE.test(trimmedShot)) {
       return {
@@ -340,6 +368,10 @@ export function validateAndSanitizeFeedbackPayload(
       };
     }
     screenshotDataUrl = trimmedShot;
+    screenshotMeta = {
+      dataUrlChars: trimmedShot.length,
+      decodedBytes: estimateDataUrlDecodedBytes(trimmedShot),
+    };
   }
 
   const matchObj = asPlainObject(redactedState.match);
@@ -380,6 +412,7 @@ export function validateAndSanitizeFeedbackPayload(
       state: redactedState,
       stateJson,
       screenshotDataUrl,
+      screenshotMeta,
       extracted,
     },
   };

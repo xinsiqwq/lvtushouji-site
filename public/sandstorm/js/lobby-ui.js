@@ -175,13 +175,15 @@ const LobbyUI = (() => {
     if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.isRankedLocked === 'function') {
       return !!WeatherPresets.isRankedLocked(o);
     }
-    if (o.isRankedStandard === true || o.ranked === true) return true;
-    if (o.isRankedStandard === false) return false;
-    const mode = typeof o.mode === 'string' ? o.mode.trim().toLowerCase() : 'comp';
+    const mapId = typeof o.map === 'string' ? o.map.trim().toLowerCase() : (typeof o.mapId === 'string' ? o.mapId.trim().toLowerCase() : '');
+    const mode = typeof o.mode === 'string' ? o.mode.trim().toLowerCase() : '';
+    if (mapId === 'orbital' || mapId === 'iwanna' || mapId === 'lost_station' || mode === 'parkour') return true;
     const isCompMode = mode === 'comp' || mode === 'wingman' || mode === 'elimination';
+    if (o.isRankedStandard === true || o.ranked === true) return isCompMode || !mode;
+    if (o.isRankedStandard === false) return false;
     if ((o.online || o.isRoom) && isCompMode) {
       const muts = Array.isArray(o.mutators) ? o.mutators : [];
-      return !o.sameLoadout && !o.presetId && !o.coopMode && !o.lowGrav && muts.length === 0;
+      return !o.sameLoadout && !o.extendedKits && !o.infiniteNades && !o.presetId && !o.coopMode && !o.lowGrav && muts.length === 0;
     }
     return false;
   }
@@ -737,8 +739,11 @@ const LobbyUI = (() => {
       weatherRow.classList.toggle('hidden', isSpaceMap);
       const locked = isWeatherLockedFor({
         mode: O.mode,
+        map: O.map,
         mutators: O.mutators,
         sameLoadout: O.sameLoadout,
+        extendedKits: O.extendedKits,
+        infiniteNades: O.infiniteNades,
         lowGrav: O.lowGrav,
         online: false,
         isRoom: false,
@@ -880,10 +885,14 @@ const LobbyUI = (() => {
     const cWeatherBox = $('cloudCreateWeather');
     const cWeatherHint = $('cloudWeatherHint');
     if (cWeatherBox) {
+      const isCloudSpaceOrParkour = cloudDraft.map === 'orbital' || cloudDraft.map === 'iwanna' || cloudDraft.map === 'lost_station' || cloudDraft.mode === 'parkour';
       const locked = isWeatherLockedFor({
         mode: cloudDraft.mode,
+        map: cloudDraft.map,
         mutators: cloudDraft.mutators,
         sameLoadout: cloudDraft.sameLoadout,
+        extendedKits: cloudDraft.extendedKits,
+        infiniteNades: cloudDraft.infiniteNades,
         coopMode: cloudDraft.coopMode,
         presetId: cloudDraft.presetId || '',
         online: true,
@@ -894,7 +903,7 @@ const LobbyUI = (() => {
       }
       const curW = locked ? 'default' : (cloudDraft.weatherPreset || 'default');
       if (cWeatherHint) {
-        cWeatherHint.textContent = locked ? '标准竞技锁定默认' : '房主同步至全员';
+        cWeatherHint.textContent = locked ? (isCloudSpaceOrParkour ? '深空/跑酷锁定默认' : '标准竞技锁定默认') : '房主同步至全员';
         cWeatherHint.classList.toggle('locked', locked);
         cWeatherHint.title = locked ? WEATHER_RANKED_LOCK_TIP : '所有加入房间的玩家将同步应用此天气预设';
       }
@@ -1558,8 +1567,11 @@ const LobbyUI = (() => {
         if (!b || b.disabled || typeof Engine === 'undefined') return;
         const locked = isWeatherLockedFor({
           mode: Engine.opts.mode,
+          map: Engine.opts.map,
           mutators: Engine.opts.mutators,
           sameLoadout: Engine.opts.sameLoadout,
+          extendedKits: Engine.opts.extendedKits,
+          infiniteNades: Engine.opts.infiniteNades,
           lowGrav: Engine.opts.lowGrav,
           online: false,
           isRoom: false,
@@ -1650,8 +1662,11 @@ const LobbyUI = (() => {
         if (cw && !cw.disabled) {
           const locked = isWeatherLockedFor({
             mode: cloudDraft.mode,
+            map: cloudDraft.map,
             mutators: cloudDraft.mutators,
             sameLoadout: cloudDraft.sameLoadout,
+            extendedKits: cloudDraft.extendedKits,
+            infiniteNades: cloudDraft.infiniteNades,
             coopMode: cloudDraft.coopMode,
             presetId: cloudDraft.presetId || '',
             online: true,
@@ -1756,8 +1771,11 @@ const LobbyUI = (() => {
             map: cloudDraft.map,
             weatherPreset: isWeatherLockedFor({
               mode: cloudDraft.mode,
+              map: cloudDraft.map,
               mutators: cloudDraft.mutators,
               sameLoadout: cloudDraft.sameLoadout,
+              extendedKits: cloudDraft.extendedKits,
+              infiniteNades: cloudDraft.infiniteNades,
               coopMode: cloudDraft.coopMode,
               presetId: cloudDraft.presetId || '',
               online: true,

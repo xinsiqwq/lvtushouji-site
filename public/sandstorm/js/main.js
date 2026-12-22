@@ -1448,6 +1448,7 @@ const Engine = {
     }
     this.paused = true;
     Input.softActive = false;
+    if (Input.locked) Input.unlock();
     if (typeof TouchHud !== 'undefined' && typeof TouchHud.setVisible === 'function') TouchHud.setVisible(false);
     if (typeof HUD !== 'undefined' && HUD.syncTouchHud) HUD.syncTouchHud();
     $('clickToPlay').classList.add('hidden');

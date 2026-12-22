@@ -232,18 +232,36 @@
     ];
   }
 
-  // 标准竞技排位房严格锁定地图默认气候，禁止自定义修改天气预设
+  const DEEP_SPACE_MAPS = new Set(['orbital', 'iwanna', 'lost_station']);
+  const COMP_WEATHER_MODES = new Set(['comp', 'wingman', 'elimination']);
+
+  function isDeepSpaceMap(mapId) {
+    const m = typeof mapId === 'string' ? mapId.trim().toLowerCase() : '';
+    return DEEP_SPACE_MAPS.has(m);
+  }
+
+  // 与后端 isSandstormWeatherLocked 对齐：
+  // 1) 深空地图（orbital / iwanna / lost_station）与跑酷模式（parkour）始终锁定默认气候；
+  // 2) 标准竞技排位房（comp / wingman / elimination 且 isRankedStandard）锁定默认气候；
+  // 3) 非竞技模式（tdm / deathmatch / ffa / domination / heist 等）即使 isRankedStandard=true 也不锁定。
   function isRankedLocked(opts) {
     if (!opts || typeof opts !== 'object') return false;
-    if (opts.isRankedStandard === true || opts.ranked === true) return true;
-    if (opts.isRankedStandard === false) return false;
+    const mapId = typeof opts.map === 'string' ? opts.map : (typeof opts.mapId === 'string' ? opts.mapId : '');
     const mode = typeof opts.mode === 'string' ? opts.mode.trim().toLowerCase() : '';
-    const isCompMode = mode === 'comp' || mode === 'wingman' || mode === 'elimination';
+    if (isDeepSpaceMap(mapId) || mode === 'parkour') return true;
+    const isCompMode = COMP_WEATHER_MODES.has(mode);
+    if (opts.isRankedStandard === true || opts.ranked === true) {
+      return isCompMode || !mode;
+    }
+    if (opts.isRankedStandard === false) return false;
     if ((opts.online || opts.isRoom) && isCompMode) {
       const hasCustomRule = Boolean(
         opts.sameLoadout ||
+        opts.extendedKits ||
+        opts.infiniteNades ||
         opts.presetId ||
         opts.coopMode ||
+        opts.lowGrav ||
         (Array.isArray(opts.mutators) && opts.mutators.length > 0)
       );
       return !hasCustomRule;
@@ -259,11 +277,13 @@
 
   function resolveForMap(mapMeta, requestedPreset, opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
-    const locked = isRankedLocked(o);
+    const map = mapMeta && typeof mapMeta === 'object' ? mapMeta : {};
+    const mapId = typeof map.id === 'string' ? map.id : (typeof mapMeta === 'string' ? mapMeta : (typeof o.map === 'string' ? o.map : (typeof o.mapId === 'string' ? o.mapId : 'dust')));
+    const baseWeather = typeof map.weather === 'string' && map.weather ? map.weather : 'dust';
+    const isSpaceMap = baseWeather === 'space' || isDeepSpaceMap(mapId);
+    const locked = isSpaceMap || isRankedLocked(Object.assign({ map: mapId }, o));
     const normReq = normalize(requestedPreset);
     const effective = locked ? 'default' : normReq;
-    const map = mapMeta && typeof mapMeta === 'object' ? mapMeta : {};
-    const mapId = typeof map.id === 'string' ? map.id : (typeof mapMeta === 'string' ? mapMeta : 'dust');
     const baseLighting = (map.lighting && typeof map.lighting === 'object') ? map.lighting : {
       el: 44, az: 38, sunColor: 0xffe4c0, sun: 2.8,
       hemiSky: 0xb9cfff, hemiGround: 0x9b7e5c, hemi: 0.9,
@@ -271,8 +291,6 @@
       turbidity: 4.0, rayleigh: 1.2, mie: 0.005, env: 1.0,
       ground: [0.4, 0.31, 0.2], tintHi: [0.014, 0.006, -0.012], tintLo: [-0.01, 0, 0.014],
     };
-    const baseWeather = typeof map.weather === 'string' && map.weather ? map.weather : 'dust';
-    const isSpaceMap = baseWeather === 'space';
 
     if (effective === 'default' || !PRESETS[effective]) {
       const fogD = getEffectiveFogDensity(baseLighting.fogDensity);

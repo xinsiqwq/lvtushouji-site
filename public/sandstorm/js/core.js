@@ -165,7 +165,7 @@ const SameLoadout = (() => {
   const ids = Object.keys(kits);
   for (const kit of Object.values(kits)) { Object.freeze(kit.nades); Object.freeze(kit); }
   return Object.freeze({
-    version: 1, kits: Object.freeze(kits),
+    version: 1, maxVersion: 2, supportedVersions: Object.freeze([1, 2]), kits: Object.freeze(kits),
     allowed(mode, muts) {
       return ['comp', 'wingman', 'retake'].includes(mode) &&
         !['randomgun', 'pistol', 'sniper', 'scout'].some(k => Array.isArray(muts) ? muts.includes(k) : muts && muts[k]);
@@ -938,6 +938,9 @@ const Input = {
   },
   isInteractive() {
     if (typeof HUD !== 'undefined' && HUD.isChatOpen) return false;
+    if (typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.isOpen === 'function' && FeedbackReporter.isOpen()) {
+      return false;
+    }
     return this.locked || (this.softActive && !this.isTyping());
   },
   isGameActive() {
@@ -1120,7 +1123,7 @@ const Input = {
     });
 
     const isEditableOutsideLock = (t) => !this.locked && !!(
-      t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable || (t.closest && t.closest('#fatal')))
+      t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable || (t.closest && (t.closest('#fatal') || t.closest('#feedbackModal'))))
     );
     const isSideBackForwardBlocked = (e) =>
       (e.button === 3 || e.button === 4) &&

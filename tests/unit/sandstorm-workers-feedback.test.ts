@@ -2,6 +2,8 @@ import { env, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createSha256Hasher } from '../../src/client/features/toolkit/shared/streaming-hash';
 import {
+  estimateDataUrlDecodedBytes,
+  FEEDBACK_LIMITS,
   redactSensitiveDeep,
   validateAndSanitizeFeedbackPayload,
   type FeedbackDetailRecord,
@@ -718,6 +720,106 @@ describe('Post-V8 E07 SANDSTORM Issue Feedback Backend', () => {
       }),
     });
     expect(overBodyRes.status).toBe(413);
+  });
+
+  it('enforces exact 368,640 vs 368,641 Data URL char screenshot boundary and exact 524,288 vs 524,289 raw body byte boundary', async () => {
+    const prefix = 'data:image/webp;base64,';
+    const exactMaxShot = prefix + 'A'.repeat(FEEDBACK_LIMITS.screenshotMaxChars - prefix.length);
+    expect(exactMaxShot.length).toBe(368_640);
+    const expectedDecodedBytes = estimateDataUrlDecodedBytes(exactMaxShot);
+    expect(expectedDecodedBytes).toBe(Math.floor((368_640 - prefix.length) * 3 / 4));
+    expect(expectedDecodedBytes).toBeLessThanOrEqual(270 * 1024);
+
+    // 1. Exact 368,640 Data URL chars -> 201 PASS & round-trip intact
+    const exactOkRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        category: 'render_flicker',
+        severity: 'high',
+        summary: '精确 368,640 字符 Data URL 边界通过验收',
+        state: buildSampleRuntimeState(),
+        screenshot: exactMaxShot,
+      }),
+    });
+    expect(exactOkRes.status).toBe(201);
+    const exactCreated = (await exactOkRes.json()) as FeedbackSubmitResponse;
+    expect(exactCreated.ok).toBe(true);
+
+    const exactDetailRes = await SELF.fetch(
+      `${ORIGIN}/api/sandstorm/feedback/${exactCreated.reportId}`,
+      { headers: { 'x-feedback-token': exactCreated.reporterToken } },
+    );
+    expect(exactDetailRes.status).toBe(200);
+    const exactDetail = (await exactDetailRes.json()) as {
+      ok: boolean;
+      report: FeedbackDetailRecord;
+    };
+    expect(exactDetail.report.screenshotDataUrl).toBe(exactMaxShot);
+    expect(exactDetail.report.screenshotDataUrl?.length).toBe(368_640);
+
+    // 2. Exact 368,641 Data URL chars (+1 over 360 KiB cap) -> 400 REJECT with clear Chinese hint
+    const overByOneShot = prefix + 'B'.repeat(FEEDBACK_LIMITS.screenshotMaxChars + 1 - prefix.length);
+    expect(overByOneShot.length).toBe(368_641);
+    const overByOneRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        category: 'render_flicker',
+        severity: 'high',
+        summary: '精确 368,641 字符 Data URL 应被 400 拒绝',
+        state: buildSampleRuntimeState(),
+        screenshot: overByOneShot,
+      }),
+    });
+    expect(overByOneRes.status).toBe(400);
+    const overByOneErr = (await overByOneRes.json()) as { error?: string };
+    expect(overByOneErr.error).toContain('360 KiB');
+    expect(overByOneErr.error).toContain('368640');
+    expect(overByOneErr.error).toContain('270 KiB');
+
+    // 3. Raw request body exact 524,288 bytes (512 KiB) -> 201 PASS
+    const baseJson = JSON.stringify({
+      category: 'render_flicker',
+      severity: 'medium',
+      summary: '精确 512 KiB 请求体边界通过验收',
+      state: buildSampleRuntimeState(),
+      screenshot: exactMaxShot,
+    });
+    const baseBytes = encoder.encode(baseJson).byteLength;
+    expect(baseBytes).toBeLessThan(FEEDBACK_LIMITS.maxRequestBodyBytes);
+    const exactBody512k = baseJson + ' '.repeat(FEEDBACK_LIMITS.maxRequestBodyBytes - baseBytes);
+    expect(encoder.encode(exactBody512k).byteLength).toBe(524_288);
+    const exactBodyRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+      },
+      body: exactBody512k,
+    });
+    expect(exactBodyRes.status).toBe(201);
+
+    // 4. Raw request body exact 524,289 bytes (512 KiB + 1 byte) -> 413 REJECT
+    const overBody512k = exactBody512k + ' ';
+    expect(encoder.encode(overBody512k).byteLength).toBe(524_289);
+    const overBodyRes = await SELF.fetch(`${ORIGIN}/api/sandstorm/feedback`, {
+      method: 'POST',
+      headers: {
+        origin: ORIGIN,
+        'content-type': 'application/json',
+      },
+      body: overBody512k,
+    });
+    expect(overBodyRes.status).toBe(413);
+    const overBodyErr = (await overBodyRes.json()) as { error?: string };
+    expect(overBodyErr.error).toContain('512 KiB');
   });
 
   it('enforces per-IP rate limit of 10 reports per 10 minutes via D1 count', async () => {

@@ -29,6 +29,43 @@
     return typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,48}$/.test(id);
   }
 
+  function extractRound(opts, item) {
+    const o = opts || {};
+    let raw;
+    if (o.round !== undefined && o.round !== null) raw = o.round;
+    else if (o.rd !== undefined && o.rd !== null) raw = o.rd;
+    else if (item && item.round !== undefined && item.round !== null) raw = item.round;
+    else if (item && item.rd !== undefined && item.rd !== null) raw = item.rd;
+    else return null;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n >= 0 ? n : -1;
+  }
+
+  function rayAABBEntry(ox, oy, oz, dx, dy, dz, minX, minY, minZ, maxX, maxY, maxZ) {
+    let tMin = -Infinity;
+    let tMax = Infinity;
+    const axes = [
+      [ox, dx, minX, maxX],
+      [oy, dy, minY, maxY],
+      [oz, dz, minZ, maxZ],
+    ];
+    for (let i = 0; i < 3; i++) {
+      const o = axes[i][0], d = axes[i][1], lo = axes[i][2], hi = axes[i][3];
+      if (Math.abs(d) < 1e-8) {
+        if (o < lo || o > hi) return Infinity;
+      } else {
+        let t1 = (lo - o) / d;
+        let t2 = (hi - o) / d;
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+        if (t1 > tMin) tMin = t1;
+        if (t2 < tMax) tMax = t2;
+        if (tMin > tMax) return Infinity;
+      }
+    }
+    if (tMax < 0) return Infinity;
+    return tMin > 0 ? tMin : 0;
+  }
+
   // ---------------- 共享程序化裂纹/弹孔纹理（惰性创建，Headless Node 安全降级） ----------------
   let _sharedTexCache = null;
   function getSharedTextures() {
@@ -770,6 +807,7 @@
 
   function exportDoorStates(world) {
     if (!world || !Array.isArray(world.doors)) return [];
+    const rd = Number.isSafeInteger(world.doorRound) && world.doorRound >= 0 ? world.doorRound : 0;
     const out = [];
     for (let i = 0; i < world.doors.length; i++) {
       const d = world.doors[i];
@@ -779,25 +817,75 @@
         openDir: d.openDir === -1 ? -1 : 1,
         angle: Number(d.angle.toFixed(4)),
         rev: d.rev || 0,
+        round: rd,
       });
     }
     return out;
   }
 
+  function beginDoorRound(world, round) {
+    if (!world) return false;
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0) return false;
+    const cur = Number.isSafeInteger(world.doorRound) && world.doorRound >= 0 ? world.doorRound : 0;
+    if (round < cur) return false;
+    if (round > cur) resetDoors(world, round);
+    return true;
+  }
+
+  function _emitDoorStateAudio(world, door) {
+    if (!door || !door.center) return;
+    if (world && typeof world.onDoorToggle === 'function') {
+      try { world.onDoorToggle(door, null, { fromNet: true, emitAudio: true }); } catch (_e) { /* resilient */ }
+      return;
+    }
+    if (typeof Sound !== 'undefined') {
+      const sndName = door.isOpen
+        ? ((Sound.has && Sound.has('door_open')) ? 'door_open' : 'imp_wood')
+        : ((Sound.has && Sound.has('door_close')) ? 'door_close' : 'imp_wood');
+      try {
+        if (typeof Sound.playAt === 'function') {
+          Sound.playAt(sndName, door.center, { vol: 0.78, ref: 4.5, maxDist: 28, rev: 0.14 });
+        } else if (typeof Sound.play === 'function') {
+          Sound.play(sndName, { pos: door.center, vol: 0.78, ref: 4.5, maxDist: 28, rev: 0.14 });
+        }
+      } catch (_e) { /* resilient */ }
+    }
+  }
+
   function applyDoorStates(world, list, opts) {
     if (!world || !world.doorById || !Array.isArray(list)) return 0;
     const o = opts || {};
+    const topRound = extractRound(o, null);
+    if (topRound === -1) return 0;
+    if (topRound != null && !o.force) {
+      if (!beginDoorRound(world, topRound)) return 0;
+    }
     let applied = 0;
     for (let i = 0; i < list.length; i++) {
       const st = list[i];
       if (!st || !st.id) continue;
+      if (topRound == null && !o.force) {
+        const itemRound = extractRound(null, st);
+        if (itemRound === -1) continue;
+        if (itemRound != null && !beginDoorRound(world, itemRound)) continue;
+      }
       const door = world.doorById.get(st.id);
       if (!door) continue;
-      if (!o.force && st.rev != null && Number.isFinite(st.rev) && st.rev < (door.rev || 0)) continue;
-      door.isOpen = !!st.isOpen;
-      door.openDir = st.openDir === -1 ? -1 : 1;
+      const prevOpen = !!door.isOpen;
+      const prevOpenDir = door.openDir === -1 ? -1 : 1;
+      const prevRev = door.rev || 0;
+      const hasRev = st.rev != null && Number.isFinite(Number(st.rev));
+      const nextRev = hasRev ? Number(st.rev) : prevRev;
+      if (!o.force && hasRev && nextRev < prevRev) continue;
+      const nextOpen = !!st.isOpen;
+      const nextOpenDir = st.openDir === -1 ? -1 : 1;
+      const isDuplicate = !o.force && hasRev && nextRev === prevRev && nextOpen === prevOpen && nextOpenDir === prevOpenDir && !(o.instant || o.immediate || st.instant);
+      if (isDuplicate) continue;
+      door.isOpen = nextOpen;
+      door.openDir = nextOpenDir;
       door.targetAngle = door.isOpen ? door.openDir * door.maxAngle : 0;
-      if (o.instant || st.instant) {
+      if (o.instant || o.immediate || st.instant) {
         door.angle = Number.isFinite(st.angle) ? clampNum(st.angle, -door.maxAngle, door.maxAngle) : door.targetAngle;
         door.moving = Math.abs(door.targetAngle - door.angle) > 1e-4;
       } else {
@@ -806,15 +894,23 @@
         }
         door.moving = Math.abs(door.targetAngle - door.angle) > 1e-4;
       }
-      if (st.rev != null && Number.isFinite(st.rev)) door.rev = Math.max(door.rev || 0, st.rev);
+      if (hasRev) door.rev = Math.max(prevRev, nextRev);
       syncDoorCollisionBox(door);
       applied++;
+      const stateChanged = (prevOpen !== door.isOpen) || (hasRev && nextRev > prevRev);
+      if (o.emitAudio && !o.silent && stateChanged) {
+        _emitDoorStateAudio(world, door);
+      }
     }
     return applied;
   }
 
-  function resetDoors(world) {
-    if (!world || !Array.isArray(world.doors)) return;
+  function resetDoors(world, round) {
+    if (!world) return;
+    if (round != null && Number.isSafeInteger(round) && round >= 0) {
+      world.doorRound = round;
+    }
+    if (!Array.isArray(world.doors)) return;
     for (let i = 0; i < world.doors.length; i++) {
       const d = world.doors[i];
       d.isOpen = false;
@@ -922,6 +1018,7 @@
       mass,
       tipped: false,
       awake: false,
+      rev: 0,
       transient: !!def.transient,
       age: 0,
       maxLife: kind === 'decor' ? clampNum(def.maxLife != null ? Number(def.maxLife) : DECOR_MAX_LIFE, 0.5, DECOR_MAX_LIFE) : Infinity,
@@ -950,6 +1047,7 @@
     p.angVel.z = clampNum(p.angVel.z - (ix * invM) * 2.2 * torqueBias, -12, 12);
     p.angVel.y = clampNum(p.angVel.y + ((ix - iz) * invM) * 1.4, -10, 10);
     if (hSpeed > (p.kind === 'cover' ? 2.1 : 1.4)) p.tipped = true;
+    if (p.kind === 'cover') p.rev = (p.rev || 0) + 1;
     p.awake = true;
   }
 
@@ -965,26 +1063,45 @@
     if (dl < 1e-6) return null;
     dx /= dl; dy /= dl; dz /= dl;
     const maxDist = ray.maxDist != null ? Number(ray.maxDist) : 60;
-    const power = ray.power != null ? Math.max(0.5, Number(ray.power)) : 14.0;
+    const rawPower = ray.impulse != null ? ray.impulse : ray.power;
+    const power = (rawPower != null && Number.isFinite(Number(rawPower))) ? Math.max(0.5, Number(rawPower)) : 14.0;
+    const decorOnly = !!(ray.decorOnly || ray.allowCover === false);
 
-    let bestT = maxDist;
+    let bestT = maxDist + 1e-6;
     let bestProp = null;
     let hitPt = null;
     for (let i = 0; i < world.microProps.length; i++) {
       const p = world.microProps[i];
       if (!p) continue;
-      const cx = p.pos.x, cy = p.pos.y + p.height * 0.5, cz = p.pos.z;
-      const hitR = Math.max(p.radius, p.height * 0.5) + 0.08;
-      const lx = cx - ox, ly = cy - oy, lz = cz - oz;
-      const proj = lx * dx + ly * dy + lz * dz;
-      if (proj < 0 || proj > bestT) continue;
-      const d2 = (lx * lx + ly * ly + lz * lz) - proj * proj;
-      if (d2 > hitR * hitR) continue;
-      const tHit = Math.max(0, proj - Math.sqrt(Math.max(0, hitR * hitR - d2)));
-      if (tHit < bestT) {
-        bestT = tHit;
+      if (decorOnly && p.kind === 'cover') continue;
+      let tFront = Infinity;
+      if (p.kind === 'cover') {
+        const b = p.box;
+        const r = p.tipped ? Math.max(p.radius, p.height * 0.48) : p.radius;
+        const h = p.tipped ? Math.max(p.radius * 2, 0.42) : p.height;
+        const minX = b ? b.minX : (p.pos.x - r);
+        const maxX = b ? b.maxX : (p.pos.x + r);
+        const minY = b ? b.minY : p.pos.y;
+        const maxY = b ? b.maxY : (p.pos.y + h);
+        const minZ = b ? b.minZ : (p.pos.z - r);
+        const maxZ = b ? b.maxZ : (p.pos.z + r);
+        tFront = rayAABBEntry(ox, oy, oz, dx, dy, dz, minX, minY, minZ, maxX, maxY, maxZ);
+      } else {
+        const cx = p.pos.x, cy = p.pos.y + p.height * 0.5, cz = p.pos.z;
+        const hitR = Math.max(p.radius, p.height * 0.5) + 0.08;
+        const lx = cx - ox, ly = cy - oy, lz = cz - oz;
+        const proj = lx * dx + ly * dy + lz * dz;
+        if (proj < -hitR) continue;
+        const d2 = (lx * lx + ly * ly + lz * lz) - proj * proj;
+        if (d2 > hitR * hitR) continue;
+        const halfChord = Math.sqrt(Math.max(0, hitR * hitR - d2));
+        if (proj + halfChord < 0) continue;
+        tFront = Math.max(0, proj - halfChord);
+      }
+      if (tFront <= bestT) {
+        bestT = tFront;
         bestProp = p;
-        hitPt = { x: ox + dx * tHit, y: oy + dy * tHit, z: oz + dz * tHit };
+        hitPt = { x: ox + dx * tFront, y: oy + dy * tFront, z: oz + dz * tFront };
       }
     }
     if (!bestProp) return null;
@@ -997,6 +1114,7 @@
       prop: bestProp,
       propId: bestProp.id,
       kind: bestProp.kind,
+      power,
       point: hitPt,
       normal: { x: -dx, y: -dy, z: -dz },
     };
@@ -1046,9 +1164,11 @@
     return spawned;
   }
 
-  function onExplosionProps(world, center, radius, power) {
+  function onExplosionProps(world, center, radius, power, opts) {
     const affected = [];
     if (!world || !center) return affected;
+    const o = opts || {};
+    const decorOnly = !!(o.decorOnly || o.allowCover === false);
     const c = toVec3(center, [0, 0, 0]);
     const rad = radius != null ? Math.max(0.5, Number(radius)) : 7.5;
     const pow = power != null ? Math.max(1, Number(power)) : 32.0;
@@ -1057,6 +1177,7 @@
       for (let i = 0; i < world.microProps.length; i++) {
         const p = world.microProps[i];
         if (!p) continue;
+        if (decorOnly && p.kind === 'cover') continue;
         const dx = p.pos.x - c.x;
         const dy = (p.pos.y + p.height * 0.5) - c.y;
         const dz = p.pos.z - c.z;
@@ -1196,6 +1317,7 @@
 
   function exportPropStates(world) {
     if (!world || !Array.isArray(world.microProps)) return [];
+    const rd = Number.isSafeInteger(world.propRound) && world.propRound >= 0 ? world.propRound : 0;
     const out = [];
     for (let i = 0; i < world.microProps.length; i++) {
       const p = world.microProps[i];
@@ -1206,19 +1328,44 @@
         rot: [Number(p.rot.x.toFixed(3)), Number(p.rot.y.toFixed(3)), Number(p.rot.z.toFixed(3))],
         vel: [Number(p.vel.x.toFixed(3)), Number(p.vel.y.toFixed(3)), Number(p.vel.z.toFixed(3))],
         tipped: !!p.tipped,
+        rev: p.rev || 0,
+        round: rd,
       });
     }
     return out;
   }
 
-  function applyPropStates(world, list) {
+  function beginPropRound(world, round) {
+    if (!world) return false;
+    if (round == null) return true;
+    if (!Number.isSafeInteger(round) || round < 0) return false;
+    const cur = Number.isSafeInteger(world.propRound) && world.propRound >= 0 ? world.propRound : 0;
+    if (round < cur) return false;
+    if (round > cur) resetMicroProps(world, round);
+    return true;
+  }
+
+  function applyPropStates(world, list, opts) {
     if (!world || !world.microPropById || !Array.isArray(list)) return 0;
+    const o = opts || {};
+    const topRound = extractRound(o, null);
+    if (topRound === -1) return 0;
+    if (topRound != null && !o.force) {
+      if (!beginPropRound(world, topRound)) return 0;
+    }
     let applied = 0;
     for (let i = 0; i < list.length; i++) {
       const st = list[i];
       if (!st || !st.id) continue;
+      if (topRound == null && !o.force) {
+        const itemRound = extractRound(null, st);
+        if (itemRound === -1) continue;
+        if (itemRound != null && !beginPropRound(world, itemRound)) continue;
+      }
       const p = world.microPropById.get(st.id);
       if (!p || p.kind !== 'cover') continue;
+      const hasRev = st.rev != null && Number.isFinite(Number(st.rev));
+      if (!o.force && hasRev && Number(st.rev) < (p.rev || 0)) continue;
       const np = toVec3(st.pos, [p.pos.x, p.pos.y, p.pos.z]);
       const nr = toVec3(st.rot, [p.rot.x, p.rot.y, p.rot.z]);
       const nv = toVec3(st.vel, [0, 0, 0]);
@@ -1226,6 +1373,7 @@
       p.rot.x = nr.x; p.rot.y = nr.y; p.rot.z = nr.z;
       p.vel.x = nv.x; p.vel.y = nv.y; p.vel.z = nv.z;
       p.tipped = !!st.tipped;
+      if (hasRev) p.rev = Math.max(p.rev || 0, Number(st.rev));
       p.awake = (nv.x * nv.x + nv.y * nv.y + nv.z * nv.z) > 0.004;
       _syncCoverPropBox(p);
       _syncPropMesh(p);
@@ -1234,8 +1382,12 @@
     return applied;
   }
 
-  function resetMicroProps(world) {
-    if (!world || !Array.isArray(world.microProps)) return;
+  function resetMicroProps(world, round) {
+    if (!world) return;
+    if (round != null && Number.isSafeInteger(round) && round >= 0) {
+      world.propRound = round;
+    }
+    if (!Array.isArray(world.microProps)) return;
     for (let i = world.microProps.length - 1; i >= 0; i--) {
       const p = world.microProps[i];
       if (!p || p.transient) {
@@ -1250,6 +1402,7 @@
       p.angVel.x = p.angVel.y = p.angVel.z = 0;
       p.tipped = false;
       p.awake = false;
+      p.rev = 0;
       p.age = 0;
       if (p.kind === 'cover') _syncCoverPropBox(p);
       _syncPropMesh(p);
@@ -1298,6 +1451,7 @@
     update: updateMicroProps,
     exportPropStates,
     applyPropStates,
+    beginPropRound,
     reset: resetMicroProps,
   };
 
@@ -1327,6 +1481,7 @@
     findInteractableDoor,
     exportDoorStates,
     applyDoorStates,
+    beginDoorRound,
     resetDoors,
     // F05
     MicroProps,
@@ -1334,6 +1489,7 @@
     onExplosionProps,
     exportPropStates,
     applyPropStates,
+    beginPropRound,
     // Frame visuals
     updateVisuals,
   };
