@@ -366,18 +366,28 @@
     const round = Math.max(1, Math.floor(Number(opts.round) || 1));
     const key = makeRoundKey(matchGen, half, round);
     const actorsMeta = {};
+    const actorTeams = {};
     if (Array.isArray(opts.actors)) {
       for (let i = 0; i < opts.actors.length; i++) {
         const a = opts.actors[i];
         if (!a) continue;
         const id = normId(a.id);
         if (!id) continue;
+        const tm = normTeam(a.team) || 'CT';
         actorsMeta[id] = {
           id,
           name: String(a.name || ('P' + id)).slice(0, 24),
-          team: normTeam(a.team) || 'CT',
+          team: tm,
           isBot: !!a.isBot,
         };
+        actorTeams[id] = tm;
+      }
+    }
+    if (opts.actorTeams && typeof opts.actorTeams === 'object') {
+      for (const [idKey, tmVal] of Object.entries(opts.actorTeams)) {
+        const id = normId(idKey);
+        const tm = normTeam(tmVal);
+        if (id && tm) actorTeams[id] = tm;
       }
     }
     return {
@@ -394,8 +404,40 @@
       keyframes: [],
       seenEventIds: new Set(),
       actorsMeta,
+      actorTeams,
       outcome: null,
     };
+  }
+
+  function recordActorTeam(rec, actorId, team) {
+    if (!rec) return;
+    const id = normId(actorId);
+    const tm = normTeam(team);
+    if (!id || !tm) return;
+    if (!rec.actorTeams) rec.actorTeams = {};
+    // 严格保留该回合记录时的阵营，防止换边后后续状态覆盖历史归属
+    if (!rec.actorTeams[id]) rec.actorTeams[id] = tm;
+  }
+
+  function resolveViewerTeamForRound(roundRec, viewerOpts) {
+    const vo = viewerOpts || {};
+    if (vo.isSpectator || vo.viewerRole === 'spec' || vo.viewerRole === 'spectator') {
+      return '';
+    }
+    const viewerId = normId(vo.viewerId);
+    if (viewerId && roundRec) {
+      if (roundRec.actorTeams && roundRec.actorTeams[viewerId]) {
+        return normTeam(roundRec.actorTeams[viewerId]);
+      }
+      if (roundRec.actorsMeta && roundRec.actorsMeta[viewerId] && roundRec.actorsMeta[viewerId].team) {
+        return normTeam(roundRec.actorsMeta[viewerId].team);
+      }
+      if (roundRec.actorTeams && Object.keys(roundRec.actorTeams).length > 0) {
+        // 该回合已登记参与角色阵营，但查看者未参与该回合时，绝不沿用换边后的当前阵营放行旧视角
+        return '';
+      }
+    }
+    return normTeam(vo.viewerTeam);
   }
 
   function getActiveRecordRound() {
@@ -532,16 +574,39 @@
 
   function projectEventForViewer(ev, viewerTeam, matchOver) {
     if (matchOver) {
-      return Object.assign({}, ev, { posHidden: false });
+      return Object.assign({}, ev, { posHidden: false, audibleOnly: false });
     }
-    const actorIsAlly = ev.team === viewerTeam;
-    const spotted = actorIsAlly ||
-      (Array.isArray(ev.visibleToTeams) && ev.visibleToTeams.includes(viewerTeam)) ||
-      (Array.isArray(ev.heardByTeams) && ev.heardByTeams.includes(viewerTeam));
+    const actorIsAlly = !!(viewerTeam && ev.team === viewerTeam);
+    const visuallySpotted = actorIsAlly ||
+      (!!viewerTeam && Array.isArray(ev.visibleToTeams) && ev.visibleToTeams.includes(viewerTeam));
+    const heardByViewer = !visuallySpotted &&
+      (!!viewerTeam && Array.isArray(ev.heardByTeams) && ev.heardByTeams.includes(viewerTeam));
 
-    if (ev.type === 'kill' && !spotted) {
+    if (ev.type === 'shot' && !visuallySpotted) {
+      // 未目击的敌方枪声（含非消音枪声）：严禁泄露精确射击点与落点坐标，仅允许粗粒度可听方向扇区
+      const sectorMap = ev.audibleSectorByTeam && typeof ev.audibleSectorByTeam === 'object' ? ev.audibleSectorByTeam : null;
+      const sectorInfo = sectorMap && viewerTeam ? sectorMap[viewerTeam] : null;
+      const sectorDeg = sectorInfo && Number.isFinite(Number(sectorInfo.sectorDeg))
+        ? Number(sectorInfo.sectorDeg)
+        : (ev.audibleSector != null && Number.isFinite(Number(ev.audibleSector)) ? Number(ev.audibleSector) : null);
+      const band = sectorInfo && sectorInfo.band ? String(sectorInfo.band) : (ev.audibleBand || null);
+      return Object.assign({}, ev, {
+        x: null,
+        y: null,
+        z: null,
+        toX: null,
+        toY: null,
+        toZ: null,
+        posHidden: true,
+        audibleOnly: heardByViewer,
+        audibleSector: sectorDeg,
+        audibleBand: band,
+      });
+    }
+
+    if (ev.type === 'kill' && !visuallySpotted) {
       // 击杀事件对本方公开击杀关系，但严禁泄露未点亮敌方射手的精确坐标
-      const targetIsAlly = ev.targetTeam === viewerTeam;
+      const targetIsAlly = !!(viewerTeam && ev.targetTeam === viewerTeam);
       return Object.assign({}, ev, {
         x: targetIsAlly ? ev.toX : null,
         y: targetIsAlly ? ev.toY : null,
@@ -550,13 +615,20 @@
         toY: targetIsAlly ? ev.toY : null,
         toZ: targetIsAlly ? ev.toZ : null,
         posHidden: !targetIsAlly,
+        audibleOnly: false,
       });
     }
-    if (ev.type === 'c4_plant' && !spotted) {
-      // 安包语音提示包点，但不泄露未点亮雷包精确点位直至目击或己方视野
-      return Object.assign({}, ev, { posHidden: false });
+    if (ev.type === 'c4_plant' && !visuallySpotted) {
+      // 安包语音提示包点，但不泄露未点亮安包者的精确点位直至目击或己方视野
+      return Object.assign({}, ev, {
+        x: null,
+        y: null,
+        z: null,
+        posHidden: true,
+        audibleOnly: false,
+      });
     }
-    return Object.assign({}, ev, { posHidden: false });
+    return Object.assign({}, ev, { posHidden: false, audibleOnly: false });
   }
 
   function sampleActorsAtTime(roundRec, tSec, viewerTeam, matchOver) {
@@ -774,12 +846,14 @@
           if (!a) continue;
           const id = normId(a.id);
           if (!id) continue;
+          const tm = normTeam(a.team) || 'CT';
           rec.actorsMeta[id] = {
             id,
             name: String(a.name || ('P' + id)).slice(0, 24),
-            team: normTeam(a.team) || 'CT',
+            team: tm,
             isBot: !!a.isBot,
           };
+          recordActorTeam(rec, id, tm);
         }
       }
 
@@ -821,9 +895,10 @@
         if (!id) continue;
         const pos = cloneVec3(a.pos || a);
         if (!pos) continue;
-        const team = normTeam(a.team) || (rec.actorsMeta[id] && rec.actorsMeta[id].team) || 'CT';
+        const team = normTeam(a.team) || (rec.actorTeams && rec.actorTeams[id]) || (rec.actorsMeta[id] && rec.actorsMeta[id].team) || 'CT';
         const name = String(a.name || (rec.actorsMeta[id] && rec.actorsMeta[id].name) || ('P' + id)).slice(0, 24);
         rec.actorsMeta[id] = { id, name, team, isBot: !!a.isBot };
+        recordActorTeam(rec, id, team);
 
         const spottedBy = computeSpottedByForActor(gameOrSnap, a, srcActors);
         compactActors.push({
@@ -899,6 +974,7 @@
 
       const item = {
         idx: rec.events.length,
+        eventId: ev.eventId != null && ev.eventId !== '' ? String(ev.eventId) : '',
         t: relT,
         type: String(ev.type),
         actorId: normId(ev.actorId),
@@ -922,7 +998,14 @@
         flags: ev.flags && typeof ev.flags === 'object' ? Object.assign({}, ev.flags) : null,
         visibleToTeams,
         heardByTeams,
+        audibleSector: ev.audibleSector != null && Number.isFinite(Number(ev.audibleSector)) ? Number(ev.audibleSector) : null,
+        audibleBand: ev.audibleBand ? String(ev.audibleBand) : null,
+        audibleSectorByTeam: ev.audibleSectorByTeam && typeof ev.audibleSectorByTeam === 'object'
+          ? JSON.parse(JSON.stringify(ev.audibleSectorByTeam))
+          : null,
       };
+      if (item.actorId && item.team) recordActorTeam(rec, item.actorId, item.team);
+      if (item.targetId && item.targetTeam) recordActorTeam(rec, item.targetId, item.targetTeam);
 
       rec.events.push(item);
       if (relT > rec.duration) rec.duration = relT;
@@ -981,6 +1064,7 @@
       rec.duration = relT;
 
       this.recordEvent({
+        eventId: 'round_end_' + rec.key,
         roundKey: rec.key,
         t: relT,
         type: 'round_end',
@@ -1097,7 +1181,7 @@
       const rec = getPlaybackRound(viewerOpts && viewerOpts.roundKey);
       if (!rec || !rec.keyframes.length) return state.playback.currentTime;
       const matchOver = viewerOpts && viewerOpts.matchOver !== undefined ? Boolean(viewerOpts.matchOver) : state.matchOver;
-      const viewerTeam = normTeam(viewerOpts && viewerOpts.viewerTeam);
+      const viewerTeam = matchOver ? normTeam(viewerOpts && viewerOpts.viewerTeam) : resolveViewerTeamForRound(rec, viewerOpts);
 
       const allowedKfs = rec.keyframes.filter((kf) => {
         if (matchOver) return true;
@@ -1148,7 +1232,9 @@
       const vo = viewerOpts || {};
       const rec = getPlaybackRound(vo.roundKey);
       const effectiveMatchOver = vo.matchOver !== undefined ? Boolean(vo.matchOver) : state.matchOver;
-      const viewerTeam = normTeam(vo.viewerTeam);
+      const viewerTeam = effectiveMatchOver
+        ? normTeam(vo.viewerTeam)
+        : resolveViewerTeamForRound(rec, vo);
       const visibilityMode = effectiveMatchOver ? 'full_postmatch' : 'viewer_fog';
       const visibilityLabel = effectiveMatchOver ? '双方完整轨迹（赛后）' : '本人合法视野（局内）';
 
@@ -1162,6 +1248,7 @@
           t: 0,
           duration: 0,
           matchOver: effectiveMatchOver,
+          resolvedViewerTeam: viewerTeam,
           visibilityMode,
           visibilityLabel,
           actors: [],
@@ -1207,6 +1294,7 @@
         t: clampedT,
         duration: rec.duration,
         matchOver: effectiveMatchOver,
+        resolvedViewerTeam: viewerTeam,
         visibilityMode,
         visibilityLabel,
         actors,
@@ -1217,6 +1305,350 @@
         bomb,
         outcome: rec.outcome ? Object.assign({}, rec.outcome) : null,
       };
+    },
+
+    // R01 (#12): 房主按查看者在该回合的合法权限导出紧凑单回合/历史同步包（严禁越权下发未点亮敌方轨迹与枪点）
+    exportRoundSyncForViewer(roundKeyOrOpts, viewerOpts) {
+      let rec = null;
+      if (typeof roundKeyOrOpts === 'string') {
+        rec = state.rounds.get(roundKeyOrOpts) || null;
+      } else if (roundKeyOrOpts && typeof roundKeyOrOpts === 'object') {
+        if (roundKeyOrOpts.roundKey && state.rounds.has(roundKeyOrOpts.roundKey)) {
+          rec = state.rounds.get(roundKeyOrOpts.roundKey);
+        } else if (roundKeyOrOpts.round != null) {
+          const mg = roundKeyOrOpts.matchGen != null ? roundKeyOrOpts.matchGen : state.matchGen;
+          const hf = Number(roundKeyOrOpts.half) === 2 ? 2 : 1;
+          rec = state.rounds.get(makeRoundKey(mg, hf, roundKeyOrOpts.round)) || null;
+        }
+      } else {
+        rec = getActiveRecordRound();
+      }
+      if (!rec) return null;
+
+      const vo = viewerOpts || {};
+      const effectiveMatchOver = vo.matchOver !== undefined ? Boolean(vo.matchOver) : state.matchOver;
+      const viewerTeam = effectiveMatchOver ? '' : resolveViewerTeamForRound(rec, vo);
+      const maxSamples = Math.max(12, Math.min(240, Number(vo.maxSamples) || 96));
+
+      // 下采样保留首尾与均匀样本，仅携带合法可见角色与雷包
+      const srcSamples = rec.samples || [];
+      const stride = srcSamples.length > maxSamples ? Math.ceil(srcSamples.length / maxSamples) : 1;
+      const filteredSamples = [];
+      for (let i = 0; i < srcSamples.length; i++) {
+        if (stride > 1 && i !== 0 && i !== srcSamples.length - 1 && (i % stride) !== 0) continue;
+        const s = srcSamples[i];
+        const actorsOut = [];
+        for (let j = 0; j < s.actors.length; j++) {
+          const a = s.actors[j];
+          const vis = effectiveMatchOver || (viewerTeam && (a.team === viewerTeam || (a.spottedBy && a.spottedBy[viewerTeam])));
+          if (!vis) continue;
+          actorsOut.push({
+            id: a.id,
+            name: a.name,
+            team: a.team,
+            x: a.x,
+            y: a.y,
+            z: a.z,
+            yaw: a.yaw,
+            alive: a.alive,
+            hp: a.hp,
+            hasC4: a.hasC4,
+            weaponId: a.weaponId,
+            spottedBy: effectiveMatchOver
+              ? Object.assign({}, a.spottedBy)
+              : { CT: a.team === 'CT' || viewerTeam === 'CT', T: a.team === 'T' || viewerTeam === 'T' },
+          });
+        }
+        let bombOut = null;
+        if (s.bomb) {
+          const bVis = effectiveMatchOver ||
+            s.bomb.planted ||
+            (viewerTeam && s.bomb.carrierTeam === viewerTeam) ||
+            (viewerTeam && s.bomb.spottedBy && s.bomb.spottedBy[viewerTeam]);
+          if (bVis) {
+            bombOut = Object.assign({}, s.bomb, {
+              spottedBy: s.bomb.spottedBy ? Object.assign({}, s.bomb.spottedBy) : { CT: !!s.bomb.planted, T: true },
+            });
+          }
+        }
+        filteredSamples.push({ t: s.t, actors: actorsOut, bomb: bombOut });
+      }
+
+      const filteredEvents = [];
+      for (let i = 0; i < rec.events.length; i++) {
+        const ev = rec.events[i];
+        if (!effectiveMatchOver && !isEventVisibleToTeam(ev, viewerTeam)) continue;
+        const proj = projectEventForViewer(ev, viewerTeam, effectiveMatchOver);
+        // 清理未公开的队伍方向映射，仅保留查看者自己的扇区
+        if (!effectiveMatchOver && proj.audibleSectorByTeam) {
+          proj.audibleSectorByTeam = viewerTeam && proj.audibleSectorByTeam[viewerTeam]
+            ? { [viewerTeam]: Object.assign({}, proj.audibleSectorByTeam[viewerTeam]) }
+            : null;
+        }
+        filteredEvents.push(proj);
+      }
+
+      return {
+        key: rec.key,
+        matchGen: rec.matchGen,
+        half: rec.half,
+        round: rec.round,
+        mapId: rec.mapId,
+        startTime: rec.startTime,
+        duration: rec.duration,
+        actorTeams: Object.assign({}, rec.actorTeams || {}),
+        actorsMeta: JSON.parse(JSON.stringify(rec.actorsMeta || {})),
+        samples: filteredSamples,
+        events: filteredEvents,
+        outcome: rec.outcome ? Object.assign({}, rec.outcome) : null,
+      };
+    },
+
+    exportHistorySyncForViewer(viewerOpts) {
+      const vo = viewerOpts || {};
+      const rounds = [];
+      for (let i = 0; i < state.roundOrder.length; i++) {
+        const r = this.exportRoundSyncForViewer(state.roundOrder[i], vo);
+        if (r) rounds.push(r);
+      }
+      return {
+        matchId: state.matchId,
+        matchGen: state.matchGen,
+        mapId: state.mapId,
+        modeId: state.modeId,
+        matchOver: vo.matchOver !== undefined ? Boolean(vo.matchOver) : state.matchOver,
+        rounds,
+      };
+    },
+
+    importRoundSync(roundPayload) {
+      if (!roundPayload || typeof roundPayload !== 'object') return false;
+      const incomingGen = roundPayload.matchGen != null ? roundPayload.matchGen : state.matchGen;
+      if (state.rounds.size > 0 && state.matchGen && incomingGen && String(incomingGen) !== String(state.matchGen)) {
+        this.beginMatch({
+          matchId: roundPayload.matchId || state.matchId,
+          matchGen: incomingGen,
+          mapId: roundPayload.mapId || state.mapId,
+          modeId: roundPayload.modeId || state.modeId,
+        });
+      } else if (incomingGen) {
+        state.matchGen = incomingGen;
+      }
+
+      const half = Number(roundPayload.half) === 2 ? 2 : 1;
+      const round = Math.max(1, Math.floor(Number(roundPayload.round) || 1));
+      const key = makeRoundKey(state.matchGen, half, round);
+      let rec = state.rounds.get(key);
+      if (!rec) {
+        rec = createRoundRecord({
+          matchGen: state.matchGen,
+          half,
+          round,
+          mapId: roundPayload.mapId || state.mapId,
+          startTime: roundPayload.startTime != null ? roundPayload.startTime : 0,
+          actorTeams: roundPayload.actorTeams,
+        });
+        state.rounds.set(key, rec);
+        if (!state.roundOrder.includes(key)) {
+          state.roundOrder.push(key);
+          while (state.roundOrder.length > MAX_ROUNDS_RETAINED) {
+            const oldest = state.roundOrder.shift();
+            if (oldest) state.rounds.delete(oldest);
+          }
+        }
+      }
+
+      if (roundPayload.actorTeams && typeof roundPayload.actorTeams === 'object') {
+        for (const [idKey, tmVal] of Object.entries(roundPayload.actorTeams)) {
+          recordActorTeam(rec, idKey, tmVal);
+        }
+      }
+      if (roundPayload.actorsMeta && typeof roundPayload.actorsMeta === 'object') {
+        for (const [idKey, meta] of Object.entries(roundPayload.actorsMeta)) {
+          if (!meta || typeof meta !== 'object') continue;
+          const id = normId(meta.id != null ? meta.id : idKey);
+          const tm = normTeam(meta.team) || 'CT';
+          if (!id) continue;
+          rec.actorsMeta[id] = {
+            id,
+            name: String(meta.name || ('P' + id)).slice(0, 24),
+            team: tm,
+            isBot: !!meta.isBot,
+          };
+          recordActorTeam(rec, id, tm);
+        }
+      }
+
+      // 合并样本（按 t 去重并保序）
+      if (Array.isArray(roundPayload.samples) && roundPayload.samples.length) {
+        for (let i = 0; i < roundPayload.samples.length; i++) {
+          const s = roundPayload.samples[i];
+          if (!s || !Array.isArray(s.actors)) continue;
+          const st = r2(Math.max(0, Number(s.t) || 0));
+          const dupIdx = rec.samples.findIndex((x) => Math.abs(x.t - st) < 0.02);
+          if (dupIdx >= 0) {
+            // 房主同步样本（尤其是赛后全量）覆盖更少角色的旧样本
+            if (s.actors.length >= rec.samples[dupIdx].actors.length) {
+              rec.samples[dupIdx] = {
+                t: st,
+                actors: s.actors.map((a) => Object.assign({}, a)),
+                bomb: s.bomb ? Object.assign({}, s.bomb) : rec.samples[dupIdx].bomb,
+              };
+            }
+          } else if (rec.samples.length < MAX_SAMPLES_PER_ROUND) {
+            rec.samples.push({
+              t: st,
+              actors: s.actors.map((a) => Object.assign({}, a)),
+              bomb: s.bomb ? Object.assign({}, s.bomb) : null,
+            });
+          }
+          if (st > rec.duration) rec.duration = st;
+        }
+        rec.samples.sort((a, b) => a.t - b.t);
+        if (rec.samples.length) rec.lastSampleT = rec.samples[rec.samples.length - 1].t;
+      }
+
+      // 合并事件（按 eventId 或复合签名去重，重建有序关键帧）
+      if (Array.isArray(roundPayload.events) && roundPayload.events.length) {
+        const existingCompKeys = new Set();
+        for (let i = 0; i < rec.events.length; i++) {
+          const e = rec.events[i];
+          existingCompKeys.add(e.type + '|' + r2(e.t) + '|' + e.actorId + '|' + e.targetId + '|' + e.site);
+        }
+        for (let i = 0; i < roundPayload.events.length; i++) {
+          const ev = roundPayload.events[i];
+          if (!ev || !ev.type) continue;
+          const eid = ev.eventId ? String(ev.eventId) : '';
+          const compKey = String(ev.type) + '|' + r2(ev.t) + '|' + normId(ev.actorId) + '|' + normId(ev.targetId) + '|' + String(ev.site || '');
+          if (eid && rec.seenEventIds.has(eid)) continue;
+          if (existingCompKeys.has(compKey)) {
+            if (eid) rec.seenEventIds.add(eid);
+            continue;
+          }
+          if (rec.events.length >= MAX_EVENTS_PER_ROUND) break;
+          if (eid) rec.seenEventIds.add(eid);
+          existingCompKeys.add(compKey);
+
+          const relT = r2(Math.max(0, Number(ev.t) || 0));
+          const item = {
+            idx: rec.events.length,
+            eventId: eid,
+            t: relT,
+            type: String(ev.type),
+            actorId: normId(ev.actorId),
+            actorName: ev.actorName ? String(ev.actorName).slice(0, 24) : '',
+            team: normTeam(ev.team),
+            targetId: normId(ev.targetId),
+            targetName: ev.targetName ? String(ev.targetName).slice(0, 24) : '',
+            targetTeam: normTeam(ev.targetTeam),
+            x: ev.x != null ? r2(ev.x) : null,
+            y: ev.y != null ? r2(ev.y) : null,
+            z: ev.z != null ? r2(ev.z) : null,
+            toX: ev.toX != null ? r2(ev.toX) : null,
+            toY: ev.toY != null ? r2(ev.toY) : null,
+            toZ: ev.toZ != null ? r2(ev.toZ) : null,
+            weaponId: ev.weaponId ? String(ev.weaponId) : '',
+            weaponName: ev.weaponName ? String(ev.weaponName) : '',
+            nadeType: ev.nadeType ? String(ev.nadeType) : '',
+            site: ev.site ? String(ev.site) : '',
+            winner: normTeam(ev.winner),
+            reason: ev.reason ? String(ev.reason) : '',
+            flags: ev.flags && typeof ev.flags === 'object' ? Object.assign({}, ev.flags) : null,
+            visibleToTeams: normalizeTeamsList(ev.visibleToTeams),
+            heardByTeams: normalizeTeamsList(ev.heardByTeams),
+            audibleSector: ev.audibleSector != null && Number.isFinite(Number(ev.audibleSector)) ? Number(ev.audibleSector) : null,
+            audibleBand: ev.audibleBand ? String(ev.audibleBand) : null,
+            audibleSectorByTeam: ev.audibleSectorByTeam && typeof ev.audibleSectorByTeam === 'object'
+              ? JSON.parse(JSON.stringify(ev.audibleSectorByTeam))
+              : null,
+          };
+          rec.events.push(item);
+          if (relT > rec.duration) rec.duration = relT;
+        }
+        rec.events.sort((a, b) => a.t - b.t || a.idx - b.idx);
+        rec.keyframes = [];
+        for (let i = 0; i < rec.events.length; i++) {
+          const item = rec.events[i];
+          item.idx = i;
+          if (KEYFRAME_TYPES.has(item.type)) {
+            insertKeyframeSorted(rec.keyframes, {
+              t: item.t,
+              type: item.type,
+              label: item.type === 'kill'
+                ? ((item.actorName || '击杀') + ' 击杀 ' + (item.targetName || '目标'))
+                : item.type === 'c4_plant'
+                  ? ('安放 C4' + (item.site ? ' (' + item.site + ')' : ''))
+                  : item.type === 'c4_defuse'
+                    ? '拆除 C4'
+                    : item.type === 'c4_explode'
+                      ? 'C4 引爆'
+                      : item.type === 'nade_detonate'
+                        ? ('投掷物生效 · ' + (item.nadeType || '道具'))
+                        : ('回合结束 · ' + (item.winner || '')),
+              eventIndex: item.idx,
+            });
+          }
+        }
+      }
+
+      if (Number.isFinite(Number(roundPayload.duration)) && Number(roundPayload.duration) > rec.duration) {
+        rec.duration = r2(Number(roundPayload.duration));
+      }
+
+      if (roundPayload.outcome && typeof roundPayload.outcome === 'object') {
+        const oc = roundPayload.outcome;
+        rec.outcome = {
+          winner: normTeam(oc.winner) || 'CT',
+          reason: String(oc.reason || 'elim'),
+          mvpId: normId(oc.mvpId),
+          mvpName: oc.mvpName ? String(oc.mvpName).slice(0, 24) : '',
+          scoreCT: Math.max(0, Math.round(Number(oc.scoreCT) || 0)),
+          scoreT: Math.max(0, Math.round(Number(oc.scoreT) || 0)),
+          duration: r2(Math.max(rec.duration, Number(oc.duration) || 0)),
+        };
+        const histEntry = {
+          key: rec.key,
+          matchGen: rec.matchGen,
+          round: rec.round,
+          half: rec.half,
+          winner: rec.outcome.winner,
+          reason: rec.outcome.reason,
+          mvpId: rec.outcome.mvpId,
+          mvpName: rec.outcome.mvpName,
+          scoreCT: rec.outcome.scoreCT,
+          scoreT: rec.outcome.scoreT,
+          duration: rec.outcome.duration,
+        };
+        const existIdx = state.perRoundHistory.findIndex((h) => h.key === rec.key);
+        if (existIdx >= 0) state.perRoundHistory[existIdx] = histEntry;
+        else state.perRoundHistory.push(histEntry);
+      }
+
+      if (!state.activeRecordKey) state.activeRecordKey = key;
+      if (!state.playback.roundKey) state.playback.roundKey = key;
+      return true;
+    },
+
+    importHistorySync(payload) {
+      if (!payload || typeof payload !== 'object') return false;
+      const incomingGen = payload.matchGen != null ? payload.matchGen : (payload.mg != null ? payload.mg : state.matchGen);
+      if (state.rounds.size > 0 && state.matchGen && incomingGen && String(incomingGen) !== String(state.matchGen)) {
+        this.beginMatch({
+          matchId: payload.matchId || state.matchId,
+          matchGen: incomingGen,
+          mapId: payload.mapId || state.mapId,
+          modeId: payload.modeId || state.modeId,
+        });
+      } else if (incomingGen) {
+        state.matchGen = incomingGen;
+      }
+      if (payload.matchOver) state.matchOver = true;
+      const list = Array.isArray(payload.rounds) ? payload.rounds : (payload.round ? [payload.round] : []);
+      let imported = 0;
+      for (let i = 0; i < list.length; i++) {
+        if (this.importRoundSync(list[i])) imported++;
+      }
+      return imported > 0 || Boolean(payload.matchOver);
     },
   };
 

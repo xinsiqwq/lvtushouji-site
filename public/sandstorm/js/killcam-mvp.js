@@ -302,6 +302,34 @@ const KillcamMVP = (() => {
         ? RoundReplay.Utility.getAllStats()
         : null);
 
+    const isSpectator = Boolean(game && (game.spectatorOnly || (game.net && game.net.isSpectator)));
+    const isTraining = Boolean(
+      (raw && raw.isTraining) ||
+      (game && typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats(game)),
+    );
+    const usePersonalFromRaw = Boolean(raw && raw._personalComputed && !isSpectator && !isTraining);
+    let xpGain = usePersonalFromRaw ? Number(raw.xpGain || 0) : 0;
+    let levelBefore = usePersonalFromRaw ? (raw.levelBefore || null) : null;
+    let levelAfter = usePersonalFromRaw ? (raw.levelAfter || null) : null;
+    let unlocks = usePersonalFromRaw && Array.isArray(raw.unlocks) ? raw.unlocks : [];
+
+    if (!isSpectator && !isTraining && !usePersonalFromRaw && game && typeof game.computePersonalSummary === 'function') {
+      const pers = game.computePersonalSummary({
+        modeId: String((raw && raw.modeId) || md.id || 'comp'),
+        winnerTeam,
+        draw,
+        teams,
+        mvp: mvpCard,
+        isTraining,
+      });
+      if (pers) {
+        xpGain = Number(pers.xpGain || 0);
+        levelBefore = pers.levelBefore || null;
+        levelAfter = pers.levelAfter || null;
+        unlocks = Array.isArray(pers.unlocks) ? pers.unlocks : [];
+      }
+    }
+
     return {
       matchId: String((raw && raw.matchId) || game.matchId || (game.net && game.net.roomCode) || 'local'),
       matchGen: Number((raw && raw.matchGen) || game.matchGen || 1),
@@ -317,13 +345,33 @@ const KillcamMVP = (() => {
       topDamage: pickBest(raw && raw.topDamage, 'damage'),
       mvp: mvpCard,
       mvpMusicKit,
-      xpGain: Number((raw && raw.xpGain) || 0),
-      levelBefore: (raw && raw.levelBefore) || null,
-      levelAfter: (raw && raw.levelAfter) || null,
-      unlocks: Array.isArray(raw && raw.unlocks) ? raw.unlocks : [],
+      xpGain,
+      levelBefore,
+      levelAfter,
+      unlocks,
+      isSpectator,
+      isTraining,
+      _personalComputed: true,
       utilityStats,
       partyPreserved: raw && raw.partyPreserved != null ? !!raw.partyPreserved : !!game.net,
     };
+  }
+
+  // 与 src/shared/sandstorm-ranks.ts:432-450 严格同源的赛后经验公式（联机 0 贡献败局 = 90，单人 = 50）
+  function computeMatchXp(source, won, stats, isMvp) {
+    const s = stats && typeof stats === 'object' ? stats : {};
+    const kills = Math.max(0, Math.min(60, Math.round(Number(s.kills) || 0)));
+    const headshots = Math.max(0, Math.min(kills, Math.round(Number(s.headshots) || 0)));
+    const assists = Math.max(0, Math.min(40, Math.round(Number(s.assists) || 0)));
+    const isOnline = source === 'online';
+    const base = isOnline ? 80 : 40;
+    const outcome = won ? (isOnline ? 70 : 30) : 10;
+    const combat =
+      kills * (isOnline ? 10 : 5) +
+      headshots * (isOnline ? 4 : 2) +
+      assists * (isOnline ? 3 : 1);
+    const mvpBonus = isMvp ? (isOnline ? 50 : 20) : 0;
+    return Math.min(1200, Math.max(10, base + outcome + combat + mvpBonus));
   }
 
   function startMvpPodium(game) {
@@ -684,6 +732,7 @@ const KillcamMVP = (() => {
     emitMedal,
     startMvpPodium,
     buildPostMatchSummary,
+    computeMatchXp,
 
     update(game, dt) {
       // 更新勋章横幅计时

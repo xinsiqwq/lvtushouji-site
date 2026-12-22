@@ -134,7 +134,15 @@ class Game {
         if (this.net && this.net.host) {
           this.emit({ t: 'brk', id: br.id, k: br.kind, st: br.maxStage || br.stage || 2, p: _nv(pt), n: _nv(nn) });
         }
-        if (!this.client && typeof Contracts !== 'undefined' && Contracts.onBreakableShatter) Contracts.onBreakableShatter({ kind: br.kind, mapId: this.map && this.map.id });
+        if (!this.client && typeof Contracts !== 'undefined' && Contracts.onBreakableShatter) {
+          Contracts.onBreakableShatter({
+            kind: br.kind,
+            mapId: this.map && this.map.id,
+            modeId: this.mode && this.mode.id,
+            isTestFire: !!this.isTestFire,
+            game: this,
+          });
+        }
       };
       // F02 渐进破坏阶段回调（裂纹玻璃 / 破损木门）
       this.world.onBreakableStage = (br, prevStage, nextStage, hitPt, hitN) => {
@@ -172,28 +180,46 @@ class Game {
         this.playAt(sName, pt, { vol: 0.72, ref: 4, maxDist: 32, net: false });
       };
     }
+    if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.clearActiveLoadout === 'function') {
+      CosmeticsV9.clearActiveLoadout();
+    } else if (typeof Skins !== 'undefined' && typeof Skins.clearLoadoutOverride === 'function') {
+      Skins.clearLoadoutOverride();
+    }
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.reset) KillcamMVP.reset(this);
     // 联机：net = NetHost（房主，权威对局）或 NetClient（加入者，照快照显示）
     this.net = this.opts.net || null; this.client = !!(this.net && this.net.client);
-    this.matchId = this.client ? null : Date.now().toString(36);
     this.matchGen = (this.net && Number.isSafeInteger(this.net.matchGen) && this.net.matchGen > 0)
       ? this.net.matchGen
       : ((this.opts && Number.isSafeInteger(this.opts.matchGen) && this.opts.matchGen > 0) ? this.opts.matchGen : 1);
+    Game._matchSeq = (Game._matchSeq || 0) + 1;
+    this.matchId = this.client ? null : (Date.now().toString(36) + '_' + this.matchGen + '_' + Game._matchSeq);
     this.combatSeq = 0;
     this.matchSummary = null;
+    this._publicMatchSummary = null;
+    this._personalXpBase = null;
     this.lastRetakeOutcome = null;
     this._utilSyncRev = -1;
     const modeId = this.opts.mode || 'comp';
     if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.beginMatch === 'function') {
       window.RoundReplay.beginMatch({
-        matchId: this.matchId || ('m_' + Date.now()),
+        matchId: this.matchId || ('m_' + this.matchGen + '_' + Game._matchSeq),
         matchGen: this.matchGen,
         mapId: (this.map && this.map.id) || (this.opts && this.opts.map) || 'dust',
         modeId,
       });
     }
-    if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.resetMatchUnlocks === 'function') {
-      window.AchievementsV9.resetMatchUnlocks();
+    if (typeof window !== 'undefined' && window.AchievementsV9) {
+      const initTraining = !!(modeId === 'range' || modeId === 'parkour' || (this.opts && (this.opts.retakeTraining || this.opts.retakeEditor)));
+      if (typeof window.AchievementsV9.beginMatch === 'function') {
+        window.AchievementsV9.beginMatch({
+          matchId: this.matchId || ('m_' + this.matchGen + '_' + Game._matchSeq),
+          matchGen: this.matchGen,
+          modeId,
+          isTraining: initTraining,
+        });
+      } else if (typeof window.AchievementsV9.resetMatchUnlocks === 'function') {
+        window.AchievementsV9.resetMatchUnlocks(this.matchId);
+      }
     }
     if (typeof window !== 'undefined' && window.NadeTrainer && typeof window.NadeTrainer.clearSession === 'function') {
       window.NadeTrainer.clearSession();
@@ -436,12 +462,18 @@ class Game {
     if (typeof CosmeticsV9 === 'undefined' || typeof CosmeticsV9.applyLoadoutForMatch !== 'function') return null;
     const modeId = (this.mode && this.mode.id) || (this.opts && this.opts.mode) || 'comp';
     const applied = CosmeticsV9.applyLoadoutForMatch(a.team || 'CT', modeId, {
+      vm: this.vm || null,
       isUnlocked: (kind, id) => (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.isItemUnlocked === 'function')
         ? SandstormAccount.isItemUnlocked(kind, id)
         : true,
     });
-    if (applied && applied.glove && this.vm && typeof this.vm.setGloves === 'function') {
-      this.vm.setGloves(applied.glove.id, applied.glove.wear, a.team || 'CT');
+    if (applied) {
+      const gloveCfg = applied.gloves || applied.glove || null;
+      if (gloveCfg && this.vm && typeof this.vm.setGloves === 'function') {
+        this.vm.setGloves(gloveCfg.id, gloveCfg.wear, a.team || 'CT');
+      }
+      if (applied.dogtagStyle) a.dogtagStyle = applied.dogtagStyle;
+      if (applied.mvpMusicKit) a.mvpMusicKit = applied.mvpMusicKit;
     }
     return applied;
   }
@@ -1338,6 +1370,25 @@ class Game {
     const shBlind = !!(sh && (sh.isPlayer ? this.flashAmt > 0.45 : (sh.blind || 0) > 0.6));
     const shNoscope = !!(def.type === 'sniper' && !wasScoped);
 
+    // R04 (#29): 在进入伤害/击杀结算之前登记本发开火，保证 3 发 3 中 3 杀在第三杀判奖时即已计入 3/3
+    const trackShot = !!(pelletIdx === 0 && sh && !this.client && !visualOnly);
+    const shotEventId = trackShot
+      ? ++this.combatSeq
+      : ((sh && sh._activeShotEventId) || 0);
+    if (trackShot) {
+      sh._activeShotEventId = shotEventId;
+      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.onShot === 'function') {
+        window.AchievementsV9.onShot(sh.id, {
+          hit: false,
+          hs: false,
+          eventId: shotEventId,
+          matchId: this.matchId || '',
+          round: (this.mode && this.mode.round) || 0,
+        });
+      }
+    }
+    let recordedShotHit = false;
+
     // v5.2 I Wanna Save Blaster：射击激活 SAVE 水晶 / 触发假存档陷阱 / 探测隐形砖
     if (!visualOnly && sh && sh.isPlayer && this.map && this.map.isIwanna &&
       this.mode && this.mode.id === 'parkour' && this.world && typeof this.world.hitSaveOrInvisible === 'function') {
@@ -1381,6 +1432,19 @@ class Game {
               if (pelletAudioOk) this.playAt('imp_flesh', pt, { vol: pelletIdx ? 0.45 : 0.72, ref: 2, maxDist: 35, rev: 0, delay: pelletIdx * 0.018, net: false });
             }
             const thruSmoke = !!(typeof Effects !== 'undefined' && Effects.smokeBlocks && Effects.smokeBlocks(o, pt, this.time));
+            if (
+              !this.client && sh && enemy && !recordedShotHit && shotEventId &&
+              typeof window !== 'undefined' && window.AchievementsV9 &&
+              typeof window.AchievementsV9.recordShotHit === 'function'
+            ) {
+              recordedShotHit = true;
+              window.AchievementsV9.recordShotHit(sh.id, {
+                eventId: shotEventId,
+                hs: ah.group === 'head',
+                matchId: this.matchId || '',
+                round: (this.mode && this.mode.round) || 0,
+              });
+            }
             this.applyDamage(v, sh, damage, ah.group, def, d, pt, wall, false, {
               wall, smoke: thruSmoke, noscope: shNoscope, air: shAir, blind: shBlind,
               wasScoped: !!wasScoped, lastRound: !!opts?.lastRound,
@@ -1486,25 +1550,68 @@ class Game {
         for (let hi = 0; hi < distHits.length; hi++) Effects.smokeDisturb(distHits[hi], d);
       }
     }
-    // R01 / R04: 记录单发枪火事件与回合内射击/命中统计（仅首发弹丸记录，避免霰弹重复计数）
-    if (pelletIdx === 0 && sh && !this.client) {
-      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.onShot === 'function') {
-        window.AchievementsV9.onShot(sh.id, { hit: hitSomeone, hs: hitHead, eventId: ++this.combatSeq });
-      }
+    // R01 (#02): 记录单发枪火事件（仅首发弹丸记录，严格区分视觉点亮与非消音可听方向扇区，绝不向未点亮敌方泄露精确坐标）
+    if (pelletIdx === 0 && sh && !this.client && !visualOnly) {
       if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
-        const heardBy = def && def.suppressed ? [sh.team] : ['CT', 'T'];
+        const shTeam = sh.team === 'T' ? 'T' : 'CT';
+        const enemyTeam = shTeam === 'CT' ? 'T' : 'CT';
+        const visibleToTeams = [shTeam];
+        let enemySpotted = Boolean(sh._spottedUntil && this.time <= sh._spottedUntil && (!sh._spottedByTeam || sh._spottedByTeam === enemyTeam));
+        if (!enemySpotted && typeof this.visible === 'function' && Array.isArray(this.actors)) {
+          const shEye = sh.eyePos ? sh.eyePos(_g1) : o;
+          for (let ai = 0; ai < this.actors.length; ai++) {
+            const obs = this.actors[ai];
+            if (!obs || !obs.alive || obs.disconnected || obs.team !== enemyTeam) continue;
+            const oEye = obs.eyePos ? obs.eyePos(_g2) : obs.pos;
+            try {
+              if (this.visible(oEye, shEye)) { enemySpotted = true; break; }
+            } catch (_) { /* ignore */ }
+          }
+        }
+        if (enemySpotted) visibleToTeams.push(enemyTeam);
+
+        const heardByTeams = [shTeam];
+        let audibleSectorByTeam = null;
+        if (!(def && def.suppressed)) {
+          let nearestEnemy = null;
+          let nearestDist = 42.0; // 非消音枪声现实可听半径 (m)
+          if (Array.isArray(this.actors)) {
+            for (let ai = 0; ai < this.actors.length; ai++) {
+              const obs = this.actors[ai];
+              if (!obs || !obs.alive || obs.disconnected || obs.team !== enemyTeam || !obs.pos) continue;
+              const dist = Math.hypot(o.x - obs.pos.x, o.z - obs.pos.z);
+              if (dist <= nearestDist) {
+                nearestDist = dist;
+                nearestEnemy = obs;
+              }
+            }
+          }
+          if (nearestEnemy) {
+            heardByTeams.push(enemyTeam);
+            const rawDeg = ((Math.atan2(o.z - nearestEnemy.pos.z, o.x - nearestEnemy.pos.x) * 180 / Math.PI) + 360) % 360;
+            const sectorDeg = (Math.round(rawDeg / 45) * 45) % 360;
+            const band = nearestDist <= 14 ? 'near' : (nearestDist <= 28 ? 'mid' : 'far');
+            audibleSectorByTeam = { [enemyTeam]: { sectorDeg, band } };
+          }
+        }
+
         window.RoundReplay.recordEvent({
+          eventId: 'shot_' + (shotEventId || (++this.combatSeq)),
           type: 'shot',
           absTime: this.time,
+          matchGen: this.matchGen || 1,
+          round: (this.mode && this.mode.round) || 1,
+          half: (this.mode && this.mode._halftimeDone) ? 2 : 1,
           actorId: sh.id,
           actorName: sh.name,
-          team: sh.team,
+          team: shTeam,
           pos: o,
           toPos: tracerEnd,
           weaponId: def && def.id,
           weaponName: def && def.name,
-          visibleToTeams: [sh.team],
-          heardByTeams: heardBy,
+          visibleToTeams,
+          heardByTeams,
+          audibleSectorByTeam,
         });
       }
     }
@@ -1896,8 +2003,9 @@ class Game {
         if (typeof FunModes !== 'undefined' && FunModes.onDamageDealt) {
           FunModes.onDamageDealt(this, att, v, d, group, v.hp <= 0);
         }
-        // 战术悬赏伤害进度
-        if (att.isPlayer && typeof Contracts !== 'undefined' && Contracts.onDamage) {
+        // 战术悬赏伤害进度（T01 #10: 严禁回防训练/靶场/试射写入正式悬赏）
+        const isTrainingDmg = !!(typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats(this));
+        if (att.isPlayer && !isTrainingDmg && typeof Contracts !== 'undefined' && Contracts.onDamage) {
           Contracts.onDamage({
             weaponId: def && def.id,
             dmg: d,
@@ -1905,6 +2013,8 @@ class Game {
             modeId: this.mode && this.mode.id,
             isHE: !!(def && def.id === 'he'),
             isTestFire: !!this.isTestFire,
+            isTraining: isTrainingDmg,
+            game: this,
           });
         }
       }
@@ -2113,9 +2223,10 @@ class Game {
         visibleToTeams: killerVisTeams,
       });
     }
-    // R04 & R05: 权威成就与生涯军牌判定（严格排除观战、训练/回防训练、试射与自杀）
+    // R04 & R05 (#13): 权威成就与生涯军牌判定（覆盖房主与所有远端加入者，严格排除观战、训练/回防训练、试射与自杀）
+    let achRes = null;
     if (!this.client && typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.onKill === 'function') {
-      const achRes = window.AchievementsV9.onKill({
+      achRes = window.AchievementsV9.onKill({
         game: this,
         matchId: this.matchId,
         round: md.round || 0,
@@ -2163,18 +2274,48 @@ class Game {
         }
       }
     }
-    if (att && enemyKill && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.onRoundKill === 'function') {
+    let reactiveStageVal = null;
+    const allowReactive = !isTrainingRetake && md.id !== 'range' && md.id !== 'parkour' && !this.isTestFire;
+    if (att && enemyKill && allowReactive && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.onRoundKill === 'function') {
       const rSt = CosmeticsV9.onRoundKill(att.id, att.roundKills || 1);
-      if (att.isPlayer && typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function' && rSt && rSt.stage != null) {
-        Skins.setReactiveStage(rSt.stage);
+      if (rSt && rSt.stage != null) {
+        reactiveStageVal = rSt.stage;
+        if (att.isPlayer && typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') {
+          Skins.setReactiveStage(rSt.stage);
+        }
+        if (!this.client && this.net && this.net.host) {
+          this.emit({ t: 'reactive_stage', a: att.id, stage: rSt.stage, rd: md.round || 0 });
+        }
+      }
+    }
+    // #13: 房主将远端玩家本击杀获得的 6 项新荣誉、军牌收藏与动态涂装阶段单播给该获奖者本人（严禁广播给旁观/他人）
+    if (!this.client && att && att.remote && enemyKill && this.net && this.net.host && typeof this.net.tell === 'function') {
+      const remoteAwards = (achRes && achRes.allowed && Array.isArray(achRes.achievements))
+        ? achRes.achievements.map((a) => a.id)
+        : [];
+      const remoteDogtags = (achRes && achRes.allowed && achRes.badges && Array.isArray(achRes.badges.badgeKeys))
+        ? achRes.badges.badgeKeys.slice()
+        : [];
+      if (remoteAwards.length || remoteDogtags.length || reactiveStageVal != null) {
+        this.net.tell(att, {
+          t: 'ach_v9',
+          eid: 'kill_' + stamp.eventId,
+          matchId: this.matchId || ('m_' + (this.matchGen || 1)),
+          round: md.round || 0,
+          modeId: md && md.id,
+          actorId: att.id,
+          awards: remoteAwards,
+          dogtagBadges: remoteDogtags,
+          reactiveStage: reactiveStageVal,
+        });
       }
     }
     if (att && att.isPlayer && enemyKill) {
       const streakRate = 1 + Math.min(4, Math.max(0, (att.roundKills || 1) - 1)) * 0.075;
       Sound.play(hs ? 'kill_hs' : 'kill_confirm', { vol: hs ? 0.64 : 0.56, rate: streakRate });
       this.killPulse = Math.max(this.killPulse, hs ? 1.0 : 0.68);
-      if (def && def.id && md.id !== 'range' && !this.isTestFire && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(def.id);
-      if (typeof Contracts !== 'undefined' && Contracts.onKill) {
+      if (def && def.id && md.id !== 'range' && md.id !== 'parkour' && !this.isTestFire && !isTrainingRetake && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(def.id);
+      if (!isTrainingRetake && typeof Contracts !== 'undefined' && Contracts.onKill) {
         Contracts.onKill({
           weaponId: def && def.id,
           hs: !!hs,
@@ -2186,6 +2327,8 @@ class Game {
           victimIsZombie: !!v.isZombie,
           isMelee,
           isTestFire: !!this.isTestFire,
+          isTraining: isTrainingRetake,
+          game: this,
           multiKill: att.roundKills || 1,
           thruSmoke: kfSmoke,
           wall: wb,
@@ -5546,6 +5689,181 @@ class Game {
     return false;
   }
 
+  // R06 (#14): 与 src/shared/sandstorm-ranks.ts:432-450 严格同源的个人 XP 计算（联机 0 贡献败局 = 90，单人 = 50）
+  computePersonalMatchXp(source, won, stats, isMvp) {
+    if (typeof KillcamMVP !== 'undefined' && typeof KillcamMVP.computeMatchXp === 'function') {
+      return KillcamMVP.computeMatchXp(source, won, stats, isMvp);
+    }
+    const s = stats && typeof stats === 'object' ? stats : {};
+    const kills = Math.max(0, Math.min(60, Math.round(Number(s.kills) || 0)));
+    const headshots = Math.max(0, Math.min(kills, Math.round(Number(s.headshots) || 0)));
+    const assists = Math.max(0, Math.min(40, Math.round(Number(s.assists) || 0)));
+    const isOnline = source === 'online';
+    const base = isOnline ? 80 : 40;
+    const outcome = won ? (isOnline ? 70 : 30) : 10;
+    const combat =
+      kills * (isOnline ? 10 : 5) +
+      headshots * (isOnline ? 4 : 2) +
+      assists * (isOnline ? 3 : 1);
+    const mvpBonus = isMvp ? (isOnline ? 50 : 20) : 0;
+    return Math.min(1200, Math.max(10, base + outcome + combat + mvpBonus));
+  }
+
+  getPublicMatchSummary(rawSummary) {
+    const src = rawSummary || this._publicMatchSummary || this.matchSummary;
+    if (!src || typeof src !== 'object') return null;
+    const stripRow = (r) => {
+      if (!r || typeof r !== 'object') return r;
+      const c = Object.assign({}, r);
+      delete c.isPlayer;
+      return c;
+    };
+    const teams = src.teams && typeof src.teams === 'object'
+      ? {
+          CT: Array.isArray(src.teams.CT) ? src.teams.CT.map(stripRow) : [],
+          T: Array.isArray(src.teams.T) ? src.teams.T.map(stripRow) : [],
+        }
+      : { CT: [], T: [] };
+    return {
+      matchId: src.matchId,
+      matchGen: src.matchGen,
+      modeId: src.modeId,
+      mapId: src.mapId,
+      score: src.score ? { CT: Number(src.score.CT) || 0, T: Number(src.score.T) || 0 } : { CT: 0, T: 0 },
+      winnerTeam: src.winnerTeam,
+      draw: !!src.draw,
+      perRoundHistory: Array.isArray(src.perRoundHistory) ? src.perRoundHistory.map((h) => Object.assign({}, h)) : [],
+      teams,
+      topKills: src.topKills ? stripRow(src.topKills) : null,
+      topAssists: src.topAssists ? stripRow(src.topAssists) : null,
+      topDamage: src.topDamage ? stripRow(src.topDamage) : null,
+      mvp: src.mvp ? stripRow(src.mvp) : null,
+      mvpMusicKit: src.mvpMusicKit || 'default_sandstorm',
+      utilityStats: src.utilityStats ? JSON.parse(JSON.stringify(src.utilityStats)) : {},
+      partyPreserved: !!src.partyPreserved,
+      isTraining: !!src.isTraining,
+    };
+  }
+
+  computePersonalSummary(publicSummary) {
+    const pub = publicSummary && typeof publicSummary === 'object' ? publicSummary : {};
+    const modeId = String(pub.modeId || (this.mode && this.mode.id) || (this.opts && this.opts.mode) || 'comp');
+    const isSpectator = Boolean(this.spectatorOnly || (this.net && this.net.isSpectator));
+    const isTraining = Boolean(
+      pub.isTraining ||
+      this.isTestFire ||
+      modeId === 'range' ||
+      modeId === 'parkour' ||
+      (typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats(this)),
+    );
+    if (isSpectator || isTraining) {
+      return {
+        xpGain: 0,
+        levelBefore: null,
+        levelAfter: null,
+        unlocks: [],
+        isSpectator,
+        isTraining,
+      };
+    }
+
+    const allRows = [
+      ...((pub.teams && Array.isArray(pub.teams.CT)) ? pub.teams.CT : []),
+      ...((pub.teams && Array.isArray(pub.teams.T)) ? pub.teams.T : []),
+    ];
+    const myActorId = (this.net && this.net.myId != null)
+      ? this.net.myId
+      : (this.player && this.player.id != null ? this.player.id : null);
+    const myPid = (this.net && this.net.conn && this.net.conn.id != null)
+      ? this.net.conn.id
+      : (this.player && this.player.pid != null ? this.player.pid : null);
+
+    let meRow = null;
+    if (myActorId != null) {
+      meRow = allRows.find((r) => r && r.id != null && String(r.id) === String(myActorId)) || null;
+    }
+    if (!meRow && myPid != null && myPid !== 0) {
+      meRow = allRows.find((r) => r && r.pid != null && Number(r.pid) === Number(myPid)) || null;
+    }
+    if (!meRow && this.player && !this.client) {
+      meRow = allRows.find((r) => r && r.id != null && String(r.id) === String(this.player.id)) || null;
+    }
+    if (!meRow && this.player) {
+      meRow = {
+        id: this.player.id,
+        name: this.player.name || '',
+        team: this.player.team === 'T' ? 'T' : 'CT',
+        kills: Math.max(0, Math.round(this.player.kills || 0)),
+        deaths: Math.max(0, Math.round(this.player.deaths || 0)),
+        assists: Math.max(0, Math.round(this.player.assists || 0)),
+        headshots: Math.max(0, Math.round(this.player.headshots || 0)),
+        damage: Math.max(0, Math.round(this.player.damageDealt || 0)),
+      };
+    }
+    if (!meRow) {
+      return { xpGain: 0, levelBefore: null, levelAfter: null, unlocks: [], isSpectator: false, isTraining: false };
+    }
+
+    const draw = !!pub.draw || pub.winnerTeam === 'draw';
+    const mvp = pub.mvp || null;
+    const isMvp = Boolean(
+      mvp &&
+      (
+        (mvp.id != null && meRow.id != null && String(mvp.id) === String(meRow.id)) ||
+        (mvp.name && meRow.name && mvp.name === meRow.name && Number(mvp.kills || 0) === Number(meRow.kills || 0))
+      ) &&
+      ((Number(meRow.kills) || 0) > 0 || allRows.length <= 1),
+    );
+    const won = modeId === 'ffa'
+      ? isMvp
+      : (!draw && meRow.team === pub.winnerTeam);
+    const source = this.net ? 'online' : 'solo';
+    const xpGain = this.computePersonalMatchXp(source, won, meRow, isMvp);
+
+    if (!this._personalXpBase) {
+      const profBefore = (typeof SandstormAccount !== 'undefined' && SandstormAccount.getMyRankProgress)
+        ? SandstormAccount.getMyRankProgress()
+        : { rank: { id: 'private', tier: 1, name: '列兵' }, currentXp: 0, progressPct: 0 };
+      this._personalXpBase = {
+        tier: profBefore.rank ? profBefore.rank.tier : 1,
+        name: profBefore.rank ? profBefore.rank.name : '列兵',
+        xp: Math.max(0, Number(profBefore.currentXp) || 0),
+      };
+    }
+    const levelBefore = Object.assign({}, this._personalXpBase);
+    const afterXp = levelBefore.xp + xpGain;
+    const rankAfter = (typeof SandstormAccount !== 'undefined' && SandstormAccount.getRankMeta)
+      ? SandstormAccount.getRankMeta(afterXp)
+      : { tier: levelBefore.tier, name: levelBefore.name };
+    const levelAfter = {
+      tier: rankAfter ? rankAfter.tier : levelBefore.tier,
+      name: rankAfter ? rankAfter.name : levelBefore.name,
+      xp: afterXp,
+    };
+    const unlocks = (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.getNewlyUnlockedThisMatch === 'function')
+      ? window.AchievementsV9.getNewlyUnlockedThisMatch()
+      : [];
+
+    return {
+      xpGain,
+      levelBefore,
+      levelAfter,
+      unlocks,
+      isSpectator: false,
+      isTraining: false,
+    };
+  }
+
+  applyMatchSummary(publicSummary) {
+    const pub = this.getPublicMatchSummary(publicSummary);
+    if (!pub) return null;
+    this._publicMatchSummary = pub;
+    const personal = this.computePersonalSummary(pub);
+    const merged = Object.assign({}, pub, personal, { _personalComputed: true });
+    this.matchSummary = merged;
+    return merged;
+  }
+
   buildMatchSummary(forcedWinner) {
     const md = this.mode || {};
     const scCT = Math.max(0, Math.round((md.score && md.score.CT) || 0));
@@ -5570,6 +5888,7 @@ class Game {
         || (a.isPlayer && typeof window !== 'undefined' && window.AchievementsV9 ? window.AchievementsV9.getEquippedDogtagStyle() : 'tactical_steel');
       return {
         id: a.id != null ? a.id : (idx + 1),
+        pid: a.pid != null ? Number(a.pid) : (a.isPlayer && this.net && this.net.conn ? Number(this.net.conn.id) || 0 : 0),
         name: a.name || ('特勤 ' + (idx + 1)),
         team: a.team === 'T' ? 'T' : 'CT',
         isPlayer: !!a.isPlayer,
@@ -5601,25 +5920,10 @@ class Game {
     const perRoundHistory = (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.getPerRoundHistory === 'function')
       ? window.RoundReplay.getPerRoundHistory()
       : [];
-    const me = rows.find((r) => r.isPlayer) || null;
     const isTraining = !!(typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats(this));
-    const meWon = !draw && me && me.team === winnerTeam;
-    const xpGain = isTraining || !me
-      ? 0
-      : Math.max(20, (meWon ? 120 : 55) + me.kills * 12 + me.assists * 5 + me.headshots * 4 + (mvpRow && me && mvpRow.id === me.id ? 45 : 0));
-    const profBefore = (typeof SandstormAccount !== 'undefined' && SandstormAccount.getMyRankProgress)
-      ? SandstormAccount.getMyRankProgress()
-      : { rank: { id: 'private', tier: 1, name: '列兵' }, currentXp: 0, progressPct: 0 };
-    const afterXp = (profBefore.currentXp || 0) + xpGain;
-    const rankAfter = (typeof SandstormAccount !== 'undefined' && SandstormAccount.getRankMeta)
-      ? SandstormAccount.getRankMeta(afterXp)
-      : profBefore.rank;
-    const unlocks = (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.getNewlyUnlockedThisMatch === 'function')
-      ? window.AchievementsV9.getNewlyUnlockedThisMatch()
-      : [];
     const mvpMusicKit = (mvpRow && mvpRow.mvpMusicKit) || 'default_sandstorm';
 
-    const summary = {
+    const publicSummary = {
       matchId: this.matchId || ('m_' + this.matchGen),
       matchGen: this.matchGen || 1,
       modeId: md.id || 'comp',
@@ -5634,16 +5938,11 @@ class Game {
       topDamage,
       mvp: mvpRow ? Object.assign({}, mvpRow, { title: (typeof KillcamMVP !== 'undefined' && KillcamMVP.getState && KillcamMVP.getState().mvp?.title) || '全场最佳' }) : null,
       mvpMusicKit,
-      xpGain,
-      levelBefore: { tier: profBefore.rank ? profBefore.rank.tier : 1, name: profBefore.rank ? profBefore.rank.name : '列兵', xp: profBefore.currentXp || 0 },
-      levelAfter: { tier: rankAfter ? rankAfter.tier : 1, name: rankAfter ? rankAfter.name : '列兵', xp: afterXp },
-      unlocks,
       utilityStats: utilMap,
       partyPreserved: Boolean(!this.net || (typeof Lobby !== 'undefined' && Lobby.roomCode)),
       isTraining,
     };
-    this.matchSummary = summary;
-    return summary;
+    return this.applyMatchSummary(publicSummary);
   }
 
   getMatchSummary() {
@@ -5733,7 +6032,9 @@ class Game {
             mvps: mvpAdd,
             weapons: matchWeapons,
             maps: { [mapId]: { played: 1, wins: won ? 1 : 0 } },
-          });
+            modeId: md.id,
+            isTraining: false,
+          }, this);
         }
       }
       localStorage.setItem(CAREER_KEY, JSON.stringify(career));
@@ -5754,7 +6055,7 @@ class Game {
     const summary = this.buildMatchSummary(forcedWinner);
     if (this.net && this.net.host && typeof this.net.broadcastMatchSummary === 'function') {
       this._syncUtilityStats();
-      this.net.broadcastMatchSummary(summary);
+      this.net.broadcastMatchSummary(this.getPublicMatchSummary(summary));
     }
     // 启动赛后 3D MVP 荣耀特写舞台
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.startMvpPodium) {
@@ -6061,6 +6362,11 @@ class Game {
       this.vm.cur.attachCharm(ownedCharm);
       this.vm.curCharm = ownedCharm;
     }
+    if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.clearActiveLoadout === 'function') {
+      CosmeticsV9.clearActiveLoadout();
+    } else if (typeof Skins !== 'undefined' && typeof Skins.clearLoadoutOverride === 'function') {
+      Skins.clearLoadoutOverride();
+    }
     if (typeof KillcamMVP !== 'undefined' && KillcamMVP.reset) KillcamMVP.reset(this);
     if (this.world) {
       this.world.onBreakableShatter = null;
@@ -6124,7 +6430,17 @@ class ModeTDM {
       const cnt = Math.max(0, n - g.humans(team));
       for (let i = 0; i < cnt; i++) g.createActor(team, true, g.botName(team, i));
     }
-    for (const a of g.actors) { this.loadout(a); this.spawn(a); }
+    for (const a of g.actors) {
+      this.loadout(a);
+      this.spawn(a);
+      if (a.isPlayer && typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(a);
+    }
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.beginRound === 'function') {
+      window.RoundReplay.beginRound({ matchGen: g.matchGen || 1, round: 1, half: 1, mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust', startTime: g.time || 0, actors: g.actors });
+    }
+    if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.beginRound === 'function') {
+      window.AchievementsV9.beginRound({ matchId: g.matchId || ('m_' + (g.matchGen || 1)), round: 1, half: 1, modeId: this.id, isTraining: false, liveStartT: g.time || 0, actors: g.actors });
+    }
     g.center(['团队死斗', '', 3, `先达到 ${this.limit} 击杀的队伍获胜 · 按 B 免费换枪`]);
     g.sound2d(['round_start', 0.5]);
   }
@@ -6225,6 +6541,12 @@ class ModeFFA extends ModeTDM {
       g.createActor(tm, true, g.botName(tm, i));
     }
     for (const a of g.actors) { this.loadout(a); this.spawn(a); }
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.beginRound === 'function') {
+      window.RoundReplay.beginRound({ matchGen: g.matchGen || 1, round: 1, half: 1, mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust', startTime: g.time || 0, actors: g.actors });
+    }
+    if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.beginRound === 'function') {
+      window.AchievementsV9.beginRound({ matchId: g.matchId || ('m_' + (g.matchGen || 1)), round: 1, half: 1, modeId: this.id, isTraining: false, liveStartT: g.time || 0, actors: g.actors });
+    }
     g.center(['自由混战热身', '', 3.2, `全员皆敌 · 击杀回血补弹 · 先达 ${this.limit} 击杀获胜 · 按 B 免费换枪`]);
     g.sound2d(['round_start', 0.5]);
   }
@@ -6752,6 +7074,12 @@ class ModeArmsRace {
       this.spawn(a);
     }
     this.syncScores();
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.beginRound === 'function') {
+      window.RoundReplay.beginRound({ matchGen: g.matchGen || 1, round: 1, half: 1, mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust', startTime: g.time || 0, actors: g.actors });
+    }
+    if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.beginRound === 'function') {
+      window.AchievementsV9.beginRound({ matchId: g.matchId || ('m_' + (g.matchGen || 1)), round: 1, half: 1, modeId: this.id, isTraining: false, liveStartT: g.time || 0, actors: g.actors });
+    }
     g.center(['军备竞赛', '', 3.5, '每 2 击杀升阶（爆头/刀杀直接升阶）· 终阶黄金爪子刀制胜']);
     g.sound2d(['round_start', 0.5]);
   }
@@ -7185,6 +7513,11 @@ class ModeComp {
         }
       } else { B.defuser = null; B.defuseT = 0; }
       if (B.timer <= 0) {
+        // T01 (#27): 引爆前先快照当前拆弹进度与拆弹钳状态，避免清零后超时差值归零
+        const activeDefuser = defuser || B.defuser || null;
+        B.preDetonateDefuseProgress = Math.max(0, Number(B.defuseT) || 0);
+        B.preDetonateDefuser = activeDefuser;
+        B.preDetonateHasKit = activeDefuser ? !!(activeDefuser.inv && activeDefuser.inv.defuser) : null;
         if (defuser) { defuser.defusing = false; defuser.defuseT = 0; }
         B.defuser = null; B.defuseT = 0;
         this.explodeBomb(); return;
@@ -7280,7 +7613,20 @@ class ModeComp {
     if (a.isPlayer) HUD.moneyFlash();
     a.mvpFlag = true;
     if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
-      window.RoundReplay.recordEvent({ type: 'c4_plant', absTime: g.time, actorId: a.id, actorName: a.name, team: a.team, pos: B.pos, site, visibleToTeams: ['CT', 'T'] });
+      window.RoundReplay.recordEvent({
+        eventId: 'c4_plant_' + this.round,
+        type: 'c4_plant',
+        absTime: g.time,
+        matchGen: g.matchGen || 1,
+        round: this.round || 1,
+        half: this._halftimeDone ? 2 : 1,
+        actorId: a.id,
+        actorName: a.name,
+        team: a.team,
+        pos: B.pos,
+        site,
+        visibleToTeams: ['CT', 'T'],
+      });
     }
     g.center(['炸弹已安放', 'win-t', 3, `${site} 包点 · ${C4Clock.duration} 秒后爆炸`]);
     // 机器人：CT 回防拆弹，T 守包
@@ -7302,7 +7648,17 @@ class ModeComp {
     }
     if (this.bombMesh) this.bombMesh.visible = false;
     if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
-      window.RoundReplay.recordEvent({ type: 'c4_explode', absTime: g.time, pos: B.pos, site: B.site || '', visibleToTeams: ['CT', 'T'] });
+      window.RoundReplay.recordEvent({
+        eventId: 'c4_explode_' + this.round,
+        type: 'c4_explode',
+        absTime: g.time,
+        matchGen: g.matchGen || 1,
+        round: this.round || 1,
+        half: this._halftimeDone ? 2 : 1,
+        pos: B.pos,
+        site: B.site || '',
+        visibleToTeams: ['CT', 'T'],
+      });
     }
     this.endRound('T', 'bomb');
   }
@@ -7317,8 +7673,12 @@ class ModeComp {
     if (reason === 'defuse' && this.bomb?.defused && this.bomb.defuser) {
       if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
         window.RoundReplay.recordEvent({
+          eventId: 'c4_defuse_' + this.round,
           type: 'c4_defuse',
           absTime: g.time,
+          matchGen: g.matchGen || 1,
+          round: this.round || 1,
+          half: this._halftimeDone ? 2 : 1,
           actorId: this.bomb.defuser.id,
           actorName: this.bomb.defuser.name,
           team: this.bomb.defuser.team,
@@ -7334,7 +7694,7 @@ class ModeComp {
         if (actor === g.player) KillcamMVP.confirmDefuse(medal);
         if (actor.remote) g.emit(medal);
         if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.onDefuse === 'function') {
-          window.AchievementsV9.onDefuse({
+          const defRes = window.AchievementsV9.onDefuse({
             game: g,
             matchId: g.matchId,
             round: this.round,
@@ -7347,6 +7707,18 @@ class ModeComp {
             isSpectator: !!g.spectatorOnly,
             isTestFire: !!g.isTestFire,
           });
+          if (!g.client && actor.remote && defRes && defRes.allowed && defRes.achievements && defRes.achievements.length && g.net && g.net.host && typeof g.net.tell === 'function') {
+            g.net.tell(actor, {
+              t: 'ach_v9',
+              eid: 'defuse_' + medal.eventId,
+              matchId: g.matchId || ('m_' + (g.matchGen || 1)),
+              round: this.round,
+              modeId: this.id,
+              actorId: actor.id,
+              awards: defRes.achievements.map((a) => a.id),
+              dogtagBadges: [],
+            });
+          }
         }
       }
     }
@@ -7394,19 +7766,23 @@ class ModeComp {
     }
     if (mvp) mvp.mvp++;
     for (const a of g.actors) a.mvpFlag = false;
-    // C05: 回合结束立即恢复动态涂装至默认状态
+    // C05: 回合结束立即恢复动态涂装至默认状态（同步广播给所有客户端）
     if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') {
       CosmeticsV9.resetRoundReactive();
     }
     if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') {
       Skins.setReactiveStage(0);
     }
-    // R01: 记录本回合胜负节点
+    if (!g.client && g.net && g.net.host) {
+      g.emit({ t: 'reactive_stage', reset: 1, rd: this.round });
+    }
+    // R01 (#12): 记录本回合胜负节点并向非房主下发权限过滤后的紧凑回合时间轴摘要
+    const roundHalfNum = this._halftimeDone ? 2 : 1;
     if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.endRound === 'function') {
       window.RoundReplay.endRound({
         matchGen: g.matchGen || 1,
         round: this.round,
-        half: this._halftimeDone ? 2 : 1,
+        half: roundHalfNum,
         winner,
         reason,
         mvpId: mvp ? mvp.id : '',
@@ -7415,7 +7791,14 @@ class ModeComp {
         absTime: g.time || 0,
       });
     }
-    // R04: 残局 1v3+「一夫当关」与最后生还者「绝境翻盘」回合结束判定
+    if (!g.client && g.net && g.net.host && typeof g.net.broadcastRoundReplayEnd === 'function') {
+      g.net.broadcastRoundReplayEnd({
+        matchGen: g.matchGen || 1,
+        round: this.round,
+        half: roundHalfNum,
+      });
+    }
+    // R04 (#13): 残局 1v3+「一夫当关」与最后生还者「绝境翻盘」回合结束判定（房主与远端加入者各得自己的）
     if (!g.client && typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.onRoundEnd === 'function') {
       const reRes = window.AchievementsV9.onRoundEnd({
         game: g,
@@ -7442,13 +7825,38 @@ class ModeComp {
           tier: Math.max(...reRes.localEarned.map((m) => m.tier || 2)),
         });
       }
+      if (reRes && reRes.byActor && g.net && g.net.host && typeof g.net.tell === 'function') {
+        for (const [aidStr, info] of Object.entries(reRes.byActor)) {
+          const targetActor = g.actors.find((x) => x && String(x.id) === String(aidStr));
+          if (!targetActor || !targetActor.remote || !info || !Array.isArray(info.achievements) || !info.achievements.length) continue;
+          g.net.tell(targetActor, {
+            t: 'ach_v9',
+            eid: 'roundend_' + this.round + '_' + targetActor.id,
+            matchId: g.matchId || ('m_' + (g.matchGen || 1)),
+            round: this.round,
+            modeId: this.id,
+            actorId: targetActor.id,
+            awards: info.achievements.map((m) => m.id),
+            combinedDisplay: info.combinedLabel || '',
+            dogtagBadges: [],
+          });
+        }
+      }
     }
-    // T01: 若启用回防训练编辑器，计算精确提前/超时秒数
+    // T01 (#27): 若启用回防训练编辑器，使用引爆前快照的拆弹进度与真实 reason 精确计算提前/超时秒数
     if (this.id === 'retake' && typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.isTrainingMode === 'function' && window.RetakeEditor.isTrainingMode(g)) {
       const playerSide = (g.player && g.player.team) || 'CT';
       const wonByPlayer = winner === playerSide;
-      const defuserKit = !!(g.player && g.player.inv && g.player.inv.defuser);
-      const defuseRequiredSec = defuserKit ? 5 : 10;
+      const isBombExplode = reason === 'bomb' || reason === 'explode' || reason === 'exploded' || reason === 'bomb_exploded' || reason === 'detonated';
+      const snapHasKit = (isBombExplode && this.bomb && this.bomb.preDetonateHasKit != null)
+        ? Boolean(this.bomb.preDetonateHasKit)
+        : (playerSide === 'CT'
+          ? !!(g.player && g.player.inv && g.player.inv.defuser)
+          : !!(typeof window.RetakeEditor.getConfig === 'function' && window.RetakeEditor.getConfig().hasDefuseKit));
+      const defuseRequiredSec = snapHasKit ? 5 : 10;
+      const defuseProgressSec = isBombExplode && this.bomb && this.bomb.preDetonateDefuseProgress != null
+        ? Number(this.bomb.preDetonateDefuseProgress) || 0
+        : ((this.bomb && this.bomb.defuseT) || 0);
       const bombTimeLeftSec = reason === 'defuse' && this.bomb && this.bomb.remainingAtDefuse != null
         ? this.bomb.remainingAtDefuse
         : (this.bomb ? Math.max(0, this.bomb.timer || 0) : 0);
@@ -7458,9 +7866,10 @@ class ModeComp {
           reason,
           bombTimeLeftSec,
           defuseRequiredSec,
-          defuseProgressSec: (this.bomb && this.bomb.defuseT) || 0,
-          hasDefuseKit: defuserKit,
+          defuseProgressSec,
+          hasDefuseKit: snapHasKit,
           playerSide,
+          site: this.tSite || (this.bomb && this.bomb.site) || 'A',
         })
         : null;
       g.lastRetakeOutcome = outcome;
@@ -7757,21 +8166,7 @@ class ModeRetake extends ModeComp {
     this.phase = 'freeze'; this.t = this.freezeTime; g.frozen = true; g.noFire = true;
     this.assignRetakeTasks(site);
     HUD.hideDeath(); g.flashAmt = 0; g.deathT = 0;
-    const last = (wantHalfSwap && !this._halftimeDone && this.round === this.half)
-      ? '（换边前最后一局）'
-      : ((this.score.CT === this.toWin - 1 || this.score.T === this.toWin - 1) ? '（赛点）' : '');
-    if (isHalf) {
-      g.center((P) => ['半场换边', P.team === 'T' ? 'win-t' : 'win-ct', 3.0, `攻防互换 · 残局回防第 ${this.round} 回合 (${site}点)`]);
-    } else {
-      g.center((P) => [
-        `残局回防 · 第 ${this.round} 回合 (${site}点)${last}`,
-        P.team === 'T' ? 'win-t' : 'win-ct',
-        3.2,
-        P.team === 'T' ? `C4 已安放在 ${site} 包点 · 守住 40 秒直至引爆` : `C4 已在 ${site} 包点启动 · 40 秒内回防拆除！`,
-      ]);
-    }
-    if (typeof g._activatePendingTimeout === 'function') g._activatePendingTimeout();
-    // T01: 若回防训练编辑器激活，覆盖应用确定性种子配置（包点/攻守/1v2|1v3/剩余时间/拆弹器/装备/出生点）
+    // T01 (#27): 必须在显示冻结横幅之前先覆盖应用回防训练编辑器所选的包点/攻守/剩余时间/装备/出生点
     const retakeTraining = !!(typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.isTrainingMode === 'function' && window.RetakeEditor.isTrainingMode(g));
     if (retakeTraining && typeof window.RetakeEditor.buildScenarioInstance === 'function') {
       const cfg = typeof window.RetakeEditor.getConfig === 'function' ? window.RetakeEditor.getConfig() : null;
@@ -7824,6 +8219,7 @@ class ModeRetake extends ModeComp {
             g.resetModel(g.player, true);
             if (g.vm) g.vm.setTeam(g.player.team);
           }
+          if (typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(g.player);
           applyLoadout(g.player, inst.player.loadout);
           if (inst.player.pos) {
             const pp = this.snap(new THREE.Vector3(inst.player.pos.x || 0, inst.player.pos.y || 0, inst.player.pos.z || 0), g.player.pos);
@@ -7851,6 +8247,22 @@ class ModeRetake extends ModeComp {
         this.assignRetakeTasks(this.tSite);
       }
     }
+    const displaySite = this.tSite || (this.bomb && this.bomb.site) || site;
+    const displayTimer = Math.round((this.bomb && Number.isFinite(this.bomb.timer)) ? this.bomb.timer : C4Clock.duration);
+    const last = (wantHalfSwap && !this._halftimeDone && this.round === this.half)
+      ? '（换边前最后一局）'
+      : ((this.score.CT === this.toWin - 1 || this.score.T === this.toWin - 1) ? '（赛点）' : '');
+    if (isHalf) {
+      g.center((P) => ['半场换边', P.team === 'T' ? 'win-t' : 'win-ct', 3.0, `攻防互换 · 残局回防第 ${this.round} 回合 (${displaySite}点)`]);
+    } else {
+      g.center((P) => [
+        `残局回防 · 第 ${this.round} 回合 (${displaySite}点)${last}`,
+        P.team === 'T' ? 'win-t' : 'win-ct',
+        3.2,
+        P.team === 'T' ? `C4 已安放在 ${displaySite} 包点 · 守住 ${displayTimer} 秒直至引爆` : `C4 已在 ${displaySite} 包点启动 · ${displayTimer} 秒内回防拆除！`,
+      ]);
+    }
+    if (typeof g._activatePendingTimeout === 'function') g._activatePendingTimeout();
     const halfNum = this._halftimeDone ? 2 : 1;
     if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.beginRound === 'function') {
       window.RoundReplay.beginRound({

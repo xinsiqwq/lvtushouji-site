@@ -1726,8 +1726,10 @@ class NetHost {
     if (typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility) {
       this.conn.sendTo(pid, Object.assign({ t: 'util_sync', payload: window.RoundReplay.Utility.exportSyncPayload() }, mg), forceWs);
     }
+    this.sendReplaySyncTo(pid, { mode: 'reconnect', forceWs });
     if (g.matchSummary) {
-      this.conn.sendTo(pid, Object.assign({ t: 'match_summary', summary: g.matchSummary }, mg), forceWs);
+      const pubSummary = this._sanitizePublicMatchSummary(g.matchSummary);
+      this.conn.sendTo(pid, Object.assign({ t: 'match_summary', summary: pubSummary }, mg), forceWs);
     }
     if (typeof g.worldSnapshot === 'function') {
       const snap = g.worldSnapshot(targetActor ? targetActor.team : null);
@@ -1753,10 +1755,114 @@ class NetHost {
     this.conn.sendTo('*', Object.assign({ t: 'util_sync', payload }, mg), true);
   }
 
+  _sanitizePublicMatchSummary(summary) {
+    if (!summary || typeof summary !== 'object') return summary;
+    if (this.g && typeof this.g.getPublicMatchSummary === 'function') {
+      return this.g.getPublicMatchSummary(summary);
+    }
+    const clean = Object.assign({}, summary);
+    delete clean.xpGain;
+    delete clean.levelBefore;
+    delete clean.levelAfter;
+    delete clean.unlocks;
+    delete clean.isSpectator;
+    delete clean._personalComputed;
+    if (clean.teams && typeof clean.teams === 'object') {
+      const stripRow = (r) => {
+        if (!r || typeof r !== 'object') return r;
+        const c = Object.assign({}, r);
+        delete c.isPlayer;
+        return c;
+      };
+      clean.teams = {
+        CT: Array.isArray(clean.teams.CT) ? clean.teams.CT.map(stripRow) : [],
+        T: Array.isArray(clean.teams.T) ? clean.teams.T.map(stripRow) : [],
+      };
+    }
+    if (clean.mvp && typeof clean.mvp === 'object') {
+      const m = Object.assign({}, clean.mvp);
+      delete m.isPlayer;
+      clean.mvp = m;
+    }
+    return clean;
+  }
+
+  _allConnectedViewerPids() {
+    const pids = new Set();
+    for (const a of this.remotes()) {
+      if (a && a.pid) pids.add(a.pid);
+    }
+    if (typeof Lobby !== 'undefined' && Array.isArray(Lobby.spectators)) {
+      for (const sp of Lobby.spectators) {
+        if (sp && sp.id) pids.add(sp.id);
+      }
+    }
+    if (this.conn && this.conn.peers && typeof this.conn.peers.keys === 'function') {
+      for (const pid of this.conn.peers.keys()) {
+        if (pid) pids.add(pid);
+      }
+    }
+    return Array.from(pids);
+  }
+
+  sendReplaySyncTo(pid, opts) {
+    const g = this.g;
+    if (!g || !this.conn || !pid) return false;
+    if (typeof window === 'undefined' || !window.RoundReplay || typeof window.RoundReplay.exportHistorySyncForViewer !== 'function') {
+      return false;
+    }
+    const o = opts || {};
+    const targetActor = this.byPid(pid);
+    const isSpec = !targetActor;
+    const matchOver = o.matchOver !== undefined ? Boolean(o.matchOver) : Boolean(g.over || (window.RoundReplay.isMatchOver && window.RoundReplay.isMatchOver()));
+    const viewerOpts = {
+      viewerId: targetActor ? targetActor.id : '',
+      viewerTeam: targetActor ? targetActor.team : '',
+      isSpectator: isSpec,
+      matchOver,
+    };
+    const mg = this.matchGen ? { mg: this.matchGen } : null;
+    let payload = null;
+    if (o.roundKey || o.round != null) {
+      const roundRec = typeof window.RoundReplay.exportRoundSyncForViewer === 'function'
+        ? window.RoundReplay.exportRoundSyncForViewer(o.roundKey ? o.roundKey : { matchGen: o.matchGen || this.matchGen || 1, half: o.half || 1, round: o.round }, viewerOpts)
+        : null;
+      if (!roundRec) return false;
+      payload = {
+        matchId: g.matchId || '',
+        matchGen: this.matchGen || g.matchGen || 1,
+        mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust',
+        modeId: (g.mode && g.mode.id) || (g.opts && g.opts.mode) || 'comp',
+        matchOver,
+        rounds: [roundRec],
+      };
+    } else {
+      payload = window.RoundReplay.exportHistorySyncForViewer(viewerOpts);
+    }
+    if (!payload) return false;
+    this.conn.sendTo(pid, Object.assign({ t: 'replay_sync', mode: o.mode || 'sync', payload }, mg), o.forceWs !== false);
+    return true;
+  }
+
+  broadcastRoundReplayEnd(roundOpts) {
+    if (!this.conn) return;
+    const pids = this._allConnectedViewerPids();
+    for (let i = 0; i < pids.length; i++) {
+      this.sendReplaySyncTo(pids[i], Object.assign({ mode: 'round_end', forceWs: true }, roundOpts || {}));
+    }
+  }
+
   broadcastMatchSummary(summary) {
     if (!this.conn || !summary) return;
     const mg = this.matchGen ? { mg: this.matchGen } : null;
-    this.conn.sendTo('*', Object.assign({ t: 'match_summary', summary }, mg), true);
+    // R06 (#14): 严禁在公共广播中包含房主的个人 XP/段位/解锁，仅广播全场公共数据
+    const publicSummary = this._sanitizePublicMatchSummary(summary);
+    this.conn.sendTo('*', Object.assign({ t: 'match_summary', summary: publicSummary }, mg), true);
+    // R01 (#12): 赛后向所有已连接客户端开放双方完整回合历史
+    const pids = this._allConnectedViewerPids();
+    for (let i = 0; i < pids.length; i++) {
+      this.sendReplaySyncTo(pids[i], { mode: 'match_over', matchOver: true, forceWs: true });
+    }
   }
 
   hostNetLabel() {
@@ -3000,9 +3106,85 @@ class NetClient {
       if (m.payload && typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility && typeof window.RoundReplay.Utility.applySyncPayload === 'function') {
         window.RoundReplay.Utility.applySyncPayload(m.payload);
       }
+    } else if (m.t === 'replay_sync') {
+      const payload = m.payload || m;
+      if (payload && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.importHistorySync === 'function') {
+        window.RoundReplay.importHistorySync(Object.assign({}, payload, { matchGen: payload.matchGen != null ? payload.matchGen : (m.mg != null ? m.mg : this.matchGen) }));
+      }
+    } else if (m.t === 'ach_v9') {
+      // R03-R05 & C05 (#13): 客户端仅接收并持久化归属本人的权威成就/军牌/动态阶段，严格拒绝观战、试射与非本人包
+      if (this.isSpectator || !this.g || this.g.spectatorOnly || this.g.isTestFire) return;
+      if (m.actorId != null && this.myId != null && String(m.actorId) !== String(this.myId)) return;
+      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.applyRemoteAward === 'function') {
+        const res = window.AchievementsV9.applyRemoteAward({
+          eid: m.eid,
+          matchId: m.matchId || this.g.matchId || ('m_' + (this.matchGen || 1)),
+          round: m.round != null ? m.round : ((this.g.mode && this.g.mode.round) || 0),
+          modeId: m.modeId || (this.g.mode && this.g.mode.id) || (this.g.opts && this.g.opts.mode) || 'comp',
+          awards: Array.isArray(m.awards) ? m.awards : [],
+          dogtagBadges: Array.isArray(m.dogtagBadges) ? m.dogtagBadges : [],
+          combinedDisplay: m.combinedDisplay || '',
+          game: this.g,
+          isSpectator: false,
+          isTestFire: !!this.g.isTestFire,
+        });
+        if (res && res.applied && Array.isArray(res.achievements) && res.achievements.length && typeof HUD !== 'undefined' && typeof HUD.onAchievement === 'function') {
+          if (res.combinedDisplay) {
+            const first = res.achievements[0];
+            HUD.onAchievement({
+              matchId: m.matchId || ('m_' + (this.matchGen || 1)),
+              round: m.round || 0,
+              type: first.id,
+              id: first.id,
+              title: res.combinedDisplay,
+              desc: first.desc,
+              subtitle: first.desc,
+              color: first.color,
+              tier: Math.max(...res.achievements.map((a) => a.tier || 2)),
+            });
+          } else {
+            for (const aMeta of res.achievements) {
+              HUD.onAchievement({
+                matchId: m.matchId || ('m_' + (this.matchGen || 1)),
+                round: m.round || 0,
+                type: aMeta.id,
+                id: aMeta.id,
+                title: aMeta.name,
+                desc: aMeta.desc,
+                subtitle: aMeta.desc,
+                color: aMeta.color,
+                tier: aMeta.tier,
+              });
+            }
+          }
+        }
+      }
+      if (m.reactiveStage != null && Number.isFinite(Number(m.reactiveStage))) {
+        if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.onRoundKill === 'function' && this.myId != null) {
+          CosmeticsV9.onRoundKill(this.myId, Math.max(1, Number(m.reactiveStage)));
+        }
+        if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') {
+          Skins.setReactiveStage(Number(m.reactiveStage));
+        }
+      }
+    } else if (m.t === 'reactive_stage') {
+      if (m.reset) {
+        if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
+        if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
+      } else if (m.stage != null && Number.isFinite(Number(m.stage))) {
+        if (!this.isSpectator && m.a != null && this.myId != null && String(m.a) === String(this.myId)) {
+          if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(Number(m.stage));
+        }
+      }
     } else if (m.t === 'match_summary') {
       if (m.summary && typeof m.summary === 'object' && this.g) {
-        this.g.matchSummary = m.summary;
+        this._publicMatchSummary = m.summary;
+        if (typeof this.g.applyMatchSummary === 'function') {
+          this.g.applyMatchSummary(m.summary);
+        } else {
+          const clean = Object.assign({}, m.summary, { xpGain: 0, levelBefore: null, levelAfter: null, unlocks: [] });
+          this.g.matchSummary = clean;
+        }
         if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.setMatchOver === 'function') {
           window.RoundReplay.setMatchOver(true);
         }
@@ -3078,6 +3260,24 @@ class NetClient {
       if (ev.t === 'pickup_ok') {
         if (this.g && typeof this.g.handleRemotePickupConfirm === 'function') {
           this.g.handleRemotePickupConfirm(ev);
+        }
+        if (this.g && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+          const md = this.g.mode;
+          window.RoundReplay.recordEvent({
+            eventId: ev.eventId != null ? ('pickup_' + ev.eventId) : undefined,
+            type: ev.swappedFrom ? 'swap' : 'pickup',
+            absTime: this.g.time || 0,
+            matchGen: this.matchGen || this.g.matchGen || 1,
+            round: (md && md.round) || 1,
+            half: (md && md._halftimeDone) ? 2 : 1,
+            actorId: P.id,
+            actorName: P.name,
+            team: P.team,
+            pos: P.pos,
+            weaponId: ev.wid || '',
+            weaponName: ev.name || ev.wid || '',
+            visibleToTeams: [P.team],
+          });
         }
         continue;
       }
@@ -3402,17 +3602,24 @@ class NetClient {
     }
 
     // 终局翻转为 over 时，非观战加入端立即持久化个人生涯统计到 sandstorm_career_v1 并启动赛后 3D MVP 特写
+    // R06 (#14): 无论 match_summary 先于还是晚于终局快照到达，都用本机权威个人公式重新绑定个人 XP/段位/解锁
     if (!wasOver && g.over) {
       if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.setMatchOver === 'function') {
         window.RoundReplay.setMatchOver(true);
       }
-      if (!g.matchSummary && typeof g.buildMatchSummary === 'function') g.buildMatchSummary();
+      if (this._publicMatchSummary && typeof g.applyMatchSummary === 'function') {
+        g.applyMatchSummary(this._publicMatchSummary);
+      } else if (!g.matchSummary && typeof g.buildMatchSummary === 'function') {
+        g.buildMatchSummary();
+      }
       if (!this.isSpectator && typeof g.recordCareerLocal === 'function') g.recordCareerLocal();
       if (typeof KillcamMVP !== 'undefined' && KillcamMVP.startMvpPodium) KillcamMVP.startMvpPodium(g);
     }
 
     if (M.ph === 'freeze' && this.lastPh !== 'freeze') {
       for (const a of g.actors) a.roundKills = 0;
+      if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
+      if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
       if (!this.isSpectator && P.alive && md && md.cb && Settings.data.autoOpenBuy !== false) HUD.openBuy(g);
     }
     this.lastPh = M.ph;
@@ -3432,7 +3639,12 @@ class NetClient {
     const team = (fl & 1) ? 'T' : 'CT';
     const alive = !!(fl & 2);
     const wasAlive = P.alive;
-    if (team !== P.team) { P.team = team; g.resetModel(P, true); g.vm.setTeam(P.team); }
+    if (team !== P.team) {
+      P.team = team;
+      g.resetModel(P, true);
+      g.vm.setTeam(P.team);
+      if (typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(P);
+    }
 
     if (!((P.maxHp || 100) > 255 && row[12] >= 255)) P.hp = row[12];
     P.helmet = !!(fl & 512);
@@ -4059,6 +4271,47 @@ class NetClient {
         if (!a || !def) break;
         const origin = this._safeVec3(ev.o);
         if (!origin) break;
+        // R01 (#12): 客户端同步记录合法可见/可听枪火事件到本机时间轴（未点亮敌方绝不暴露精确点位）
+        if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+          const md = g.mode;
+          const aTeam = a.team === 'T' ? 'T' : 'CT';
+          const enemyTeam = aTeam === 'CT' ? 'T' : 'CT';
+          const visTeams = [aTeam];
+          if (!this.isSpectator && P && P.team === enemyTeam && typeof g.visible === 'function') {
+            try {
+              const pEye = P.eyePos ? P.eyePos(new THREE.Vector3()) : P.pos;
+              if (g.visible(pEye, origin)) visTeams.push(enemyTeam);
+            } catch (_) { /* ignore */ }
+          }
+          const heardTeams = [aTeam];
+          let audibleSectorByTeam = null;
+          if (!def.suppressed && !this.isSpectator && P && P.team === enemyTeam && P.pos) {
+            const dist = Math.hypot(origin.x - P.pos.x, origin.z - P.pos.z);
+            if (dist <= 42.0) {
+              heardTeams.push(enemyTeam);
+              const rawDeg = ((Math.atan2(origin.z - P.pos.z, origin.x - P.pos.x) * 180 / Math.PI) + 360) % 360;
+              const sectorDeg = (Math.round(rawDeg / 45) * 45) % 360;
+              audibleSectorByTeam = { [enemyTeam]: { sectorDeg, band: dist <= 14 ? 'near' : (dist <= 28 ? 'mid' : 'far') } };
+            }
+          }
+          window.RoundReplay.recordEvent({
+            eventId: ev.eid != null ? ('shot_' + ev.eid) : ('cshot_' + a.id + '_' + Math.round((ev.ht || g.time || 0) * 1000)),
+            type: 'shot',
+            absTime: g.time || 0,
+            matchGen: this.matchGen || g.matchGen || 1,
+            round: (md && md.round) || 1,
+            half: (md && md._halftimeDone) ? 2 : 1,
+            actorId: a.id,
+            actorName: a.name,
+            team: aTeam,
+            pos: origin,
+            weaponId: def.id,
+            weaponName: def.name,
+            visibleToTeams: visTeams,
+            heardByTeams: heardTeams,
+            audibleSectorByTeam,
+          });
+        }
         // 若为自己刚才已本地预测过的开火，跳过重复枪声/曳光
         if (!this.isSpectator && ev.a === this.myId && this._consumePredQueue(this._predShotTimes)) break;
         g.weaponFired(a, def);
@@ -4257,6 +4510,38 @@ class NetClient {
         };
         if (!this.isSpectator) KillcamMVP.confirmKill(g, feed);
         HUD.killfeed(feed);
+        // R01 (#12): 客户端同步记录击杀关键帧到回合时间轴
+        if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+          const md = g.mode;
+          const kVis = k ? [k.team] : [];
+          if (k && v && k.team !== v.team && typeof g.visible === 'function') {
+            try {
+              const kEye = k.eyePos ? k.eyePos(new THREE.Vector3()) : k.pos;
+              const vEye = v.eyePos ? v.eyePos(new THREE.Vector3()) : v.pos;
+              if (g.visible(vEye, kEye)) kVis.push(v.team);
+            } catch (_) { /* ignore */ }
+          }
+          window.RoundReplay.recordEvent({
+            eventId: ev.eventId ? ('kill_' + ev.eventId) : ('ckill_' + Math.round((ev.ht || g.time || 0) * 1000) + '_' + ev.v),
+            type: 'kill',
+            absTime: g.time || 0,
+            matchGen: this.matchGen || g.matchGen || 1,
+            round: (md && md.round) || 1,
+            half: (md && md._halftimeDone) ? 2 : 1,
+            actorId: k && k !== v ? k.id : '',
+            actorName: k && k !== v ? k.name : '',
+            team: k && k !== v ? k.team : '',
+            targetId: v.id,
+            targetName: v.name,
+            targetTeam: v.team,
+            pos: k && k !== v ? k.pos : v.pos,
+            toPos: v.pos,
+            weaponId: ev.wid || '',
+            weaponName: ev.w || '',
+            flags: { hs: !!ev.hs, wallbang: !!ev.wb, throughSmoke: !!(ev.smk || ev.smoke), flashedKill: !!(ev.bld || ev.bl || ev.blind), noscope: !!(ev.ns || ev.noscope), jumpShot: !!ev.air, lastRound: !!feed.lastRound },
+            visibleToTeams: kVis,
+          });
+        }
         const isFFA = g.mode && g.mode.id === 'ffa';
         const isEnemyKill = !!(k && k !== v && (isFFA || k.team !== v.team));
         if (isEnemyKill) k.roundKills = (k.roundKills || 0) + 1;
@@ -4267,7 +4552,8 @@ class NetClient {
           if (ev.wid) {
             if (!P.weaponKills) P.weaponKills = {};
             P.weaponKills[ev.wid] = (P.weaponKills[ev.wid] || 0) + 1;
-            if (g.mode.id !== 'range' && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(ev.wid);
+            const isTrainClient = !!(g.isTestFire || (typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats(g)));
+            if (!isTrainClient && g.mode.id !== 'range' && g.mode.id !== 'parkour' && typeof StatTrak !== 'undefined' && StatTrak.recordKill) StatTrak.recordKill(ev.wid);
           }
           const streaks = { 2: ['双杀 · DOUBLE KILL', ev.hs ? '爆头终结' : '连续击杀'], 3: ['三杀 · TRIPLE KILL', '手感火热！'], 4: ['四杀 · QUADRA KILL', '势不可挡！'], 5: ['五杀 · ACE！', '全场最佳表现'] };
           const st = streaks[P.roundKills];
@@ -4435,10 +4721,39 @@ class NetClient {
           this.drops.delete(nid);
         }
         for (const a of g.actors) { a.roundKills = 0; if (a.dmgTo) a.dmgTo.clear(); if (a.dmgFrom) a.dmgFrom.clear(); }
+        if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
+        if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
         break;
+      case 'reactive_stage': {
+        if (ev.reset) {
+          if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
+          if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
+        } else if (ev.stage != null && Number.isFinite(Number(ev.stage))) {
+          if (!this.isSpectator && ev.a != null && this.myId != null && String(ev.a) === String(this.myId)) {
+            if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(Number(ev.stage));
+          }
+        }
+        break;
+      }
       case 'c4x': {
         const pos = this._safeVec3(ev.p);
-        if (pos) g.c4Fx(pos);
+        if (pos) {
+          g.c4Fx(pos);
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            window.RoundReplay.recordEvent({
+              eventId: 'c4_explode_' + ((md && md.round) || 1),
+              type: 'c4_explode',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
+              pos,
+              site: (md && md.bomb && md.bomb.site) || '',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
+        }
         break;
       }
       case 'brk': {
@@ -4701,11 +5016,30 @@ class ModeMirror {
   syncBomb(b) {
     if (!b) { this.bomb = null; this.clearMesh(); return; }
     if (this.bombMesh && (!b.p || b.e || this.bomb?.round !== this.round)) this.clearMesh();
+    const prevSameRound = this.bomb && this.bomb.round === this.round;
+    const prevPlanted = !!(prevSameRound && this.bomb.planted);
+    const prevDefused = !!(prevSameRound && this.bomb.defused);
+    const prevExploded = !!(prevSameRound && this.bomb.exploded);
     const B = this.bomb || (this.bomb = { pos: new THREE.Vector3() });
     B.round = this.round;
     B.dropped = !!b.d; B.planted = !!b.p; B.exploded = !!b.e; B.defused = !!b.f; vn(b.x, B.pos);
     B.site = b.st || '';
     B.timer = Number.isFinite(b.tm) ? clamp(b.tm, 0, C4Clock.duration) : null;
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+      const mg = (this.g && this.g.matchGen) || 1;
+      const rd = this.round || 1;
+      const hf = this._halftimeDone ? 2 : 1;
+      const absTime = (this.g && this.g.time) || 0;
+      if (!prevPlanted && B.planted) {
+        window.RoundReplay.recordEvent({ eventId: 'c4_plant_' + rd, type: 'c4_plant', absTime, matchGen: mg, round: rd, half: hf, pos: B.pos, site: B.site, visibleToTeams: ['CT', 'T'] });
+      }
+      if (!prevDefused && B.defused) {
+        window.RoundReplay.recordEvent({ eventId: 'c4_defuse_' + rd, type: 'c4_defuse', absTime, matchGen: mg, round: rd, half: hf, pos: B.pos, site: B.site, visibleToTeams: ['CT', 'T'] });
+      }
+      if (!prevExploded && B.exploded) {
+        window.RoundReplay.recordEvent({ eventId: 'c4_explode_' + rd, type: 'c4_explode', absTime, matchGen: mg, round: rd, half: hf, pos: B.pos, site: B.site, visibleToTeams: ['CT', 'T'] });
+      }
+    }
     if (B.planted && !B.exploded && !this.bombMesh) {
       const m = this.g.bombModel(B.pos, b.y);
       this.bombMesh = m.group;

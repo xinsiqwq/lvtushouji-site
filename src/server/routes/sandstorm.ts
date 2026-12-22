@@ -387,14 +387,90 @@ type SandstormV9LoadoutPreset = {
   mvpMusicKit: string;
 };
 
+const COSMETIC_LOADOUT_SLOT_KEY_RE = /^(CT|T):(default|comp|tdm|fun)$/;
+const COSMETIC_MAX_TRACKED_KEYS = 64;
+
+type SandstormV9CosmeticsMeta = {
+  stickers: Record<string, number>;
+  nameTags: Record<string, number>;
+  gloves: { CT: number; T: number };
+  loadouts: Record<string, number>;
+};
+
+type SandstormV9CosmeticsDeleted = {
+  stickers: Record<string, number>;
+  nameTags: Record<string, number>;
+  loadouts: Record<string, number>;
+};
+
 type SandstormV9CosmeticsExt = {
   schemaVersion: 1;
   stickers: Record<string, SandstormV9StickerEntry[]>;
   nameTags: Record<string, string>;
   gloves: Record<'CT' | 'T', SandstormV9GloveSpec>;
   loadouts: Record<'CT' | 'T', Record<'default' | 'comp' | 'tdm' | 'fun', SandstormV9LoadoutPreset>>;
+  _meta?: SandstormV9CosmeticsMeta;
+  _deleted?: SandstormV9CosmeticsDeleted;
   updatedAt?: string;
 };
+
+function sanitizeCosmeticTs(raw: unknown): number {
+  const n = Math.floor(typeof raw === 'number' ? raw : Number(raw) || 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(9_999_999_999_999, n);
+}
+
+function sanitizeCosmeticTsMap(
+  raw: unknown,
+  keyRe: RegExp,
+  lowercaseKey: boolean,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!isPlainObject(raw)) return out;
+  const entries: Array<[string, number]> = [];
+  for (const [k, v] of Object.entries(raw)) {
+    const cleanK = lowercaseKey ? k.trim().toLowerCase() : k.trim();
+    if (!keyRe.test(cleanK)) continue;
+    const ts = sanitizeCosmeticTs(v);
+    if (ts > 0) entries.push([cleanK, ts]);
+  }
+  if (entries.length > COSMETIC_MAX_TRACKED_KEYS) {
+    entries.sort((a, b) => b[1] - a[1]);
+    entries.length = COSMETIC_MAX_TRACKED_KEYS;
+  }
+  for (const [k, ts] of entries) {
+    out[k] = ts;
+  }
+  return out;
+}
+
+function emptyV9CosmeticsMeta(): SandstormV9CosmeticsMeta {
+  return {
+    stickers: {},
+    nameTags: {},
+    gloves: { CT: 0, T: 0 },
+    loadouts: {},
+  };
+}
+
+function emptyV9CosmeticsDeleted(): SandstormV9CosmeticsDeleted {
+  return {
+    stickers: {},
+    nameTags: {},
+    loadouts: {},
+  };
+}
+
+function isV9LoadoutPresetEmpty(preset: SandstormV9LoadoutPreset, defaultGlove: string): boolean {
+  if (Object.keys(preset.skins).length > 0) return false;
+  if (Object.keys(preset.charms).length > 0) return false;
+  if (Object.keys(preset.stickers).length > 0) return false;
+  if (Object.keys(preset.nameTags).length > 0) return false;
+  if (preset.dogtagStyle) return false;
+  if (preset.mvpMusicKit) return false;
+  if (preset.gloves.id !== defaultGlove || Math.abs(preset.gloves.wear - 0.08) > 0.001) return false;
+  return true;
+}
 
 function clampCosmeticNum(raw: unknown, lo: number, hi: number): number {
   const n = typeof raw === 'number' ? raw : Number(raw);
@@ -638,12 +714,62 @@ function sanitizeV9CosmeticsObject(raw: unknown): SandstormV9CosmeticsExt | null
       ? raw.updatedAt.slice(0, 40)
       : undefined;
 
+  const meta = emptyV9CosmeticsMeta();
+  if (isPlainObject(raw._meta)) {
+    meta.stickers = sanitizeCosmeticTsMap(raw._meta.stickers, COSMETIC_WEAPON_KEY_RE, true);
+    meta.nameTags = sanitizeCosmeticTsMap(raw._meta.nameTags, COSMETIC_WEAPON_KEY_RE, true);
+    meta.loadouts = sanitizeCosmeticTsMap(raw._meta.loadouts, COSMETIC_LOADOUT_SLOT_KEY_RE, false);
+    if (isPlainObject(raw._meta.gloves)) {
+      meta.gloves.CT = sanitizeCosmeticTs(raw._meta.gloves.CT);
+      meta.gloves.T = sanitizeCosmeticTs(raw._meta.gloves.T);
+    }
+  }
+  const deleted = emptyV9CosmeticsDeleted();
+  if (isPlainObject(raw._deleted)) {
+    deleted.stickers = sanitizeCosmeticTsMap(raw._deleted.stickers, COSMETIC_WEAPON_KEY_RE, true);
+    deleted.nameTags = sanitizeCosmeticTsMap(raw._deleted.nameTags, COSMETIC_WEAPON_KEY_RE, true);
+    deleted.loadouts = sanitizeCosmeticTsMap(raw._deleted.loadouts, COSMETIC_LOADOUT_SLOT_KEY_RE, false);
+  }
+
+  for (const [wid, delTs] of Object.entries(deleted.stickers)) {
+    const wTs = meta.stickers[wid] ?? 0;
+    if (delTs > wTs) {
+      delete stickers[wid];
+      delete meta.stickers[wid];
+    } else if (stickers[wid]) {
+      delete deleted.stickers[wid];
+    }
+  }
+  for (const [wid, delTs] of Object.entries(deleted.nameTags)) {
+    const wTs = meta.nameTags[wid] ?? 0;
+    if (delTs > wTs) {
+      delete nameTags[wid];
+      delete meta.nameTags[wid];
+    } else if (nameTags[wid]) {
+      delete deleted.nameTags[wid];
+    }
+  }
+  for (const [lkey, delTs] of Object.entries(deleted.loadouts)) {
+    const wTs = meta.loadouts[lkey] ?? 0;
+    const [tm, mg] = lkey.split(':') as ['CT' | 'T', 'default' | 'comp' | 'tdm' | 'fun'];
+    if (delTs > wTs) {
+      if (loadouts[tm]?.[mg]) {
+        loadouts[tm][mg] = emptyV9LoadoutPreset(tm === 'T' ? 'desert_nomad' : 'tactical_black');
+      }
+      delete meta.loadouts[lkey];
+    } else if (wTs > 0) {
+      delete deleted.loadouts[lkey];
+    }
+  }
+
   return {
     schemaVersion: 1,
     stickers,
     nameTags,
     gloves,
     loadouts,
+    _meta: meta,
+    _deleted: deleted,
     ...(updatedAt ? { updatedAt } : {}),
   };
 }
@@ -679,28 +805,161 @@ function extractV9CosmeticsFields(
   return out;
 }
 
+function mergeV9KeyedMapWithTombstones<T>(
+  exMap: Record<string, T>,
+  exMeta: Record<string, number>,
+  exDel: Record<string, number>,
+  incMap: Record<string, T>,
+  incMeta: Record<string, number>,
+  incDel: Record<string, number>,
+  preferIncoming: boolean,
+  authoritativeIncomingMap: boolean,
+  nowMs: number,
+): { map: Record<string, T>; meta: Record<string, number>; deleted: Record<string, number> } {
+  const outMap: Record<string, T> = {};
+  const outMeta: Record<string, number> = {};
+  const outDel: Record<string, number> = {};
+
+  const effectiveIncDel: Record<string, number> = { ...incDel };
+  // 在 PUT 权威保存中，若前端显式提交了完整 stickers/nameTags 对象且移除了旧键，自动补齐删除墓碑防止复活！
+  if (preferIncoming && authoritativeIncomingMap) {
+    for (const k of Object.keys(exMap)) {
+      if (!Object.prototype.hasOwnProperty.call(incMap, k) && !effectiveIncDel[k]) {
+        const exWTs = exMeta[k] ?? 0;
+        effectiveIncDel[k] = Math.max(nowMs, exWTs + 1);
+      }
+    }
+  }
+
+  const keys = new Set<string>([
+    ...Object.keys(exMap),
+    ...Object.keys(exDel),
+    ...Object.keys(incMap),
+    ...Object.keys(effectiveIncDel),
+  ]);
+
+  for (const k of keys) {
+    const hasEx = Object.prototype.hasOwnProperty.call(exMap, k);
+    const hasInc = Object.prototype.hasOwnProperty.call(incMap, k);
+    const exDelTs = exDel[k] ?? 0;
+    const incDelTs = effectiveIncDel[k] ?? 0;
+    const exWriteTs = hasEx ? (exMeta[k] || 1) : 0;
+    const incWriteTs = hasInc
+      ? (incMeta[k] || (preferIncoming ? Math.max(nowMs, exWriteTs + 1, exDelTs + 1) : 1))
+      : 0;
+
+    const exIsDel = exDelTs > exWriteTs;
+    const incIsDel = incDelTs > incWriteTs;
+    const exTs = exIsDel ? exDelTs : exWriteTs;
+    const incTs = incIsDel ? incDelTs : incWriteTs;
+
+    if (exTs === 0 && incTs === 0) continue;
+
+    let chooseInc: boolean;
+    if (exTs === 0) {
+      chooseInc = true;
+    } else if (incTs === 0) {
+      chooseInc = false;
+    } else if (incTs !== exTs) {
+      chooseInc = incTs > exTs;
+    } else if (incIsDel && !exIsDel && preferIncoming) {
+      chooseInc = true;
+    } else if (exIsDel && !incIsDel && !preferIncoming) {
+      chooseInc = false;
+    } else {
+      chooseInc = preferIncoming;
+    }
+
+    if (chooseInc) {
+      if (incIsDel) {
+        outDel[k] = incDelTs;
+      } else if (hasInc) {
+        outMap[k] = incMap[k]!;
+        outMeta[k] = incMeta[k] || incWriteTs;
+      }
+    } else if (exIsDel) {
+      outDel[k] = exDelTs;
+    } else if (hasEx) {
+      outMap[k] = exMap[k]!;
+      outMeta[k] = exMeta[k] || nowMs;
+    }
+  }
+
+  return { map: outMap, meta: outMeta, deleted: outDel };
+}
+
 function mergeV9CosmeticsFields(
   existingSettings: Record<string, unknown>,
   incomingSettings: Record<string, unknown>,
   incomingTopLevelCos: unknown,
   preferIncoming: boolean,
 ): Record<string, unknown> {
+  const rawIncomingCos = isPlainObject(incomingTopLevelCos)
+    ? incomingTopLevelCos
+    : isPlainObject(incomingSettings.cosmeticsV9)
+      ? incomingSettings.cosmeticsV9
+      : null;
   const ex = extractV9CosmeticsFields(existingSettings);
   const inc = extractV9CosmeticsFields(incomingSettings, incomingTopLevelCos);
   const exCos = isPlainObject(ex.cosmeticsV9) ? sanitizeV9CosmeticsObject(ex.cosmeticsV9) : null;
   const incCos = isPlainObject(inc.cosmeticsV9) ? sanitizeV9CosmeticsObject(inc.cosmeticsV9) : null;
   const out: Record<string, unknown> = {};
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
   if (exCos && incCos) {
-    const stickers = preferIncoming
-      ? { ...exCos.stickers, ...incCos.stickers }
-      : { ...incCos.stickers, ...exCos.stickers };
-    const nameTags = preferIncoming
-      ? { ...exCos.nameTags, ...incCos.nameTags }
-      : { ...incCos.nameTags, ...exCos.nameTags };
-    const gloves: Record<'CT' | 'T', SandstormV9GloveSpec> = preferIncoming
-      ? { CT: incCos.gloves.CT, T: incCos.gloves.T }
-      : { CT: exCos.gloves.CT, T: exCos.gloves.T };
+    const exMeta = exCos._meta ?? emptyV9CosmeticsMeta();
+    const exDel = exCos._deleted ?? emptyV9CosmeticsDeleted();
+    const incMeta = incCos._meta ?? emptyV9CosmeticsMeta();
+    const incDel = incCos._deleted ?? emptyV9CosmeticsDeleted();
+
+    const incHasStickersObj = Boolean(rawIncomingCos && isPlainObject(rawIncomingCos.stickers));
+    const incHasNameTagsObj = Boolean(rawIncomingCos && isPlainObject(rawIncomingCos.nameTags));
+
+    const mStickers = mergeV9KeyedMapWithTombstones(
+      exCos.stickers,
+      exMeta.stickers,
+      exDel.stickers,
+      incCos.stickers,
+      incMeta.stickers,
+      incDel.stickers,
+      preferIncoming,
+      incHasStickersObj,
+      nowMs,
+    );
+    const mTags = mergeV9KeyedMapWithTombstones(
+      exCos.nameTags,
+      exMeta.nameTags,
+      exDel.nameTags,
+      incCos.nameTags,
+      incMeta.nameTags,
+      incDel.nameTags,
+      preferIncoming,
+      incHasNameTagsObj,
+      nowMs,
+    );
+
+    const gloves: Record<'CT' | 'T', SandstormV9GloveSpec> = {
+      CT: { id: 'tactical_black', wear: 0.08 },
+      T: { id: 'desert_nomad', wear: 0.08 },
+    };
+    const nextMeta = emptyV9CosmeticsMeta();
+    const nextDel = emptyV9CosmeticsDeleted();
+    nextMeta.stickers = mStickers.meta;
+    nextDel.stickers = mStickers.deleted;
+    nextMeta.nameTags = mTags.meta;
+    nextDel.nameTags = mTags.deleted;
+
+    for (const tm of VALID_V9_TEAMS) {
+      const exGTs = exMeta.gloves[tm] ?? 0;
+      const rawGlovesObj = rawIncomingCos && isPlainObject(rawIncomingCos.gloves) ? rawIncomingCos.gloves : null;
+      const rawHasGlove = Boolean(rawGlovesObj && rawGlovesObj[tm] !== undefined);
+      const incGTs = incMeta.gloves[tm] || (preferIncoming && rawHasGlove ? Math.max(nowMs, exGTs + 1) : 0);
+      const takeInc = incGTs !== exGTs ? incGTs > exGTs : preferIncoming;
+      gloves[tm] = takeInc ? incCos.gloves[tm] : exCos.gloves[tm];
+      nextMeta.gloves[tm] = Math.max(exGTs, incGTs);
+    }
+
     const loadouts = {
       CT: {
         default: emptyV9LoadoutPreset(gloves.CT.id),
@@ -715,10 +974,70 @@ function mergeV9CosmeticsFields(
         fun: emptyV9LoadoutPreset(gloves.T.id),
       },
     };
+
+    const rawIncLoadouts = rawIncomingCos && isPlainObject(rawIncomingCos.loadouts) ? rawIncomingCos.loadouts : null;
+
     for (const tm of VALID_V9_TEAMS) {
+      const defG = tm === 'T' ? 'desert_nomad' : 'tactical_black';
+      const rawIncTeam = rawIncLoadouts && isPlainObject(rawIncLoadouts[tm]) ? rawIncLoadouts[tm] : null;
       for (const mg of VALID_V9_MODE_GROUPS) {
+        const lkey = `${tm}:${mg}`;
         const eP = exCos.loadouts[tm][mg];
         const iP = incCos.loadouts[tm][mg];
+        const exDelTs = exDel.loadouts[lkey] ?? 0;
+        const incDelTs = incDel.loadouts[lkey] ?? 0;
+        const exWTs = exMeta.loadouts[lkey] ?? 0;
+        const rawSentPreset = Boolean(rawIncTeam && isPlainObject(rawIncTeam[mg]));
+        const incWTs =
+          incMeta.loadouts[lkey] ||
+          (preferIncoming && rawSentPreset && !incDelTs && !isV9LoadoutPresetEmpty(iP, defG)
+            ? Math.max(nowMs, exWTs + 1, exDelTs + 1)
+            : 0);
+        const exIsDel = exDelTs > exWTs;
+        const incIsDel = incDelTs > incWTs;
+        const exEffTs = exIsDel ? exDelTs : exWTs;
+        const incEffTs = incIsDel ? incDelTs : incWTs;
+
+        if (exIsDel || incIsDel) {
+          const chooseInc = incEffTs !== exEffTs ? incEffTs > exEffTs : preferIncoming;
+          if (chooseInc) {
+            if (incIsDel) {
+              loadouts[tm][mg] = emptyV9LoadoutPreset(defG);
+              nextDel.loadouts[lkey] = incDelTs;
+            } else {
+              loadouts[tm][mg] = iP;
+              if (incWTs > 0) nextMeta.loadouts[lkey] = incWTs;
+            }
+          } else if (exIsDel) {
+            loadouts[tm][mg] = emptyV9LoadoutPreset(defG);
+            nextDel.loadouts[lkey] = exDelTs;
+          } else {
+            loadouts[tm][mg] = eP;
+            if (exWTs > 0) nextMeta.loadouts[lkey] = exWTs;
+          }
+          continue;
+        }
+
+        if (exWTs > 0 || incWTs > 0) {
+          const exEmpty = isV9LoadoutPresetEmpty(eP, exCos.gloves[tm].id);
+          const incEmpty = isV9LoadoutPresetEmpty(iP, incCos.gloves[tm].id);
+          if (incWTs > exWTs || (incWTs === exWTs && preferIncoming)) {
+            loadouts[tm][mg] = iP;
+            nextMeta.loadouts[lkey] = incWTs;
+          } else if (exWTs > incWTs) {
+            loadouts[tm][mg] = eP;
+            nextMeta.loadouts[lkey] = exWTs;
+          } else if (exEmpty && !incEmpty) {
+            loadouts[tm][mg] = iP;
+            nextMeta.loadouts[lkey] = nowMs;
+          } else {
+            loadouts[tm][mg] = eP;
+            nextMeta.loadouts[lkey] = exWTs;
+          }
+          continue;
+        }
+
+        // 无显式 _meta 时间戳的兼容合并（保持历史 PUT/SYNC 语义，同时对非空写入补时间戳）
         loadouts[tm][mg] = preferIncoming
           ? {
               skins: { ...eP.skins, ...iP.skins },
@@ -738,20 +1057,52 @@ function mergeV9CosmeticsFields(
               dogtagStyle: eP.dogtagStyle || iP.dogtagStyle,
               mvpMusicKit: eP.mvpMusicKit || iP.mvpMusicKit,
             };
+        if (!isV9LoadoutPresetEmpty(loadouts[tm][mg], gloves[tm].id)) {
+          nextMeta.loadouts[lkey] = nowMs;
+        }
       }
     }
+
     out.cosmeticsV9 = {
       schemaVersion: 1,
-      stickers,
-      nameTags,
+      stickers: mStickers.map,
+      nameTags: mTags.map,
       gloves,
       loadouts,
-      updatedAt: new Date().toISOString(),
+      _meta: nextMeta,
+      _deleted: nextDel,
+      updatedAt: nowIso,
     };
   } else if (incCos || exCos) {
     const chosen = preferIncoming ? (incCos ?? exCos) : (exCos ?? incCos);
     if (chosen) {
-      out.cosmeticsV9 = { ...chosen, updatedAt: new Date().toISOString() };
+      const meta = chosen._meta ? { ...chosen._meta } : emptyV9CosmeticsMeta();
+      const rawChosenLoadouts =
+        chosen === incCos && rawIncomingCos && isPlainObject(rawIncomingCos.loadouts)
+          ? rawIncomingCos.loadouts
+          : null;
+      for (const k of Object.keys(chosen.stickers)) {
+        if (!meta.stickers[k]) meta.stickers[k] = nowMs;
+      }
+      for (const k of Object.keys(chosen.nameTags)) {
+        if (!meta.nameTags[k]) meta.nameTags[k] = nowMs;
+      }
+      for (const tm of VALID_V9_TEAMS) {
+        const rawTeam = rawChosenLoadouts && isPlainObject(rawChosenLoadouts[tm]) ? rawChosenLoadouts[tm] : null;
+        for (const mg of VALID_V9_MODE_GROUPS) {
+          const lkey = `${tm}:${mg}`;
+          const explicitlySent = Boolean(rawTeam && isPlainObject(rawTeam[mg]));
+          if (!meta.loadouts[lkey] && (explicitlySent || !isV9LoadoutPresetEmpty(chosen.loadouts[tm][mg], chosen.gloves[tm].id))) {
+            meta.loadouts[lkey] = nowMs;
+          }
+        }
+      }
+      out.cosmeticsV9 = {
+        ...chosen,
+        _meta: meta,
+        _deleted: chosen._deleted ?? emptyV9CosmeticsDeleted(),
+        updatedAt: nowIso,
+      };
     }
   }
 

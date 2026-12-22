@@ -1279,6 +1279,22 @@ const Engine = {
       this._lastCatchupSteps = 0;
       if (net) { opts.net = net.ctx; $('lobby').classList.add('hidden'); }
       this.game = new Game(this, opts);
+      // C06 (#16): 确保开局后本地玩家完整应用当前阵营与模式装备预设（枪皮/挂件/贴纸/铭牌/手套/军牌/音乐）
+      if (this.game && this.game.player && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.applyLoadoutForMatch === 'function') {
+        const appliedTeam = this.game.player.team || viewerTeam || 'CT';
+        const appliedMode = (this.game.mode && this.game.mode.id) || opts.mode || 'comp';
+        const applied = CosmeticsV9.applyLoadoutForMatch(appliedTeam, appliedMode, {
+          vm: this.vm,
+          actor: this.game.player,
+          game: this.game,
+        });
+        this.game._activeCosmeticLoadout = applied;
+        if (applied && this.vm && this.game.player.weapon && typeof this.vm.setWeapon === 'function') {
+          const curWid = this.game.player.weapon.id;
+          const skinId = (applied.skins && applied.skins[curWid]) || (typeof Skins !== 'undefined' ? Skins.forWeapon(curWid) : 'default');
+          this.vm.setWeapon(curWid, skinId);
+        }
+      }
       // 若处于军械工坊实弹试射且 Game 尚未自带 enterTestFire，则提供轻量靶场回退
       if (opts.testFire && this.game && !this.game._testFireApplied && typeof this.game.enterTestFire !== 'function') {
         const tf = opts.testFire;
@@ -1899,10 +1915,57 @@ const Engine = {
       staticFallback: false,
       squadMembers: [],
       squadSlots: [],
+      stats: {
+        backdropSwitches: 0,
+        disposedSquadMeshes: 0,
+      },
       inspectT: 0,
       inspectIdx: 0,
     };
     if (this.armoryEnvRT) scene.environment = this.armoryEnvRT.texture;
+  },
+
+  // C07: 查询大厅 3D 舞台当前活跃网格/材质/队员槽位计数（供低配快速切图与组队进退零泄漏验证）
+  getLobbyStageStats() {
+    const L = this.lobbyStage;
+    if (!L) {
+      return {
+        initialized: false,
+        backdropMapId: '',
+        staticFallback: false,
+        backdropSwitches: 0,
+        squadMemberCount: 0,
+        activeSquadSlots: 0,
+        disposedSquadMeshes: 0,
+        activeMeshes: 0,
+        activeMaterials: 0,
+        activeGeometries: 0,
+      };
+    }
+    let meshes = 0;
+    const mats = new Set();
+    const geos = new Set();
+    if (L.pivot && typeof L.pivot.traverse === 'function') {
+      L.pivot.traverse((o) => {
+        if (!o || !o.isMesh) return;
+        meshes++;
+        if (o.geometry) geos.add(o.geometry);
+        if (Array.isArray(o.material)) o.material.forEach((m) => { if (m) mats.add(m); });
+        else if (o.material) mats.add(o.material);
+      });
+    }
+    return {
+      initialized: true,
+      backdropMapId: L.backdropMapId || '',
+      staticFallback: !!L.staticFallback,
+      backdropSwitches: (L.stats && L.stats.backdropSwitches) || 0,
+      squadMemberCount: Array.isArray(L.squadMembers) ? L.squadMembers.length : 0,
+      activeSquadSlots: Array.isArray(L.squadSlots) ? L.squadSlots.length : 0,
+      disposedSquadMeshes: (L.stats && L.stats.disposedSquadMeshes) || 0,
+      activeMeshes: meshes,
+      activeMaterials: mats.size,
+      activeGeometries: geos.size,
+    };
   },
 
   // C07: 按所选地图实时切换 3D 大厅背景光影（含快速切图防抖 + 低配静态 CSS 渐变回退，零几何/材质泄漏）
@@ -1938,25 +2001,48 @@ const Engine = {
     }
     if (!L) return { mapId: targetId, staticFallback: isLowSpec, backdrop: bd };
 
+    const prevStatic = !!L.staticFallback;
     L.staticFallback = isLowSpec;
     L.backdropMapId = targetId;
+    if (!L.stats) L.stats = { backdropSwitches: 0, disposedSquadMeshes: 0 };
+    L.stats.backdropSwitches++;
+    // 切换至低配静态回退时立即释放额外 3D 队员模型，确保零 GPU 网格残留
+    if (isLowSpec && Array.isArray(L.squadSlots) && L.squadSlots.length > 0) {
+      for (const sl of L.squadSlots) {
+        if (sl && sl.op && sl.op.root) {
+          if (typeof sl.op.root.traverse === 'function') {
+            sl.op.root.traverse((obj) => { if (obj && obj.isMesh) L.stats.disposedSquadMeshes++; });
+          }
+          if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(sl.op.root);
+          if (L.pivot && typeof L.pivot.remove === 'function') L.pivot.remove(sl.op.root);
+        }
+      }
+      L.squadSlots = [];
+    } else if (!isLowSpec && prevStatic && Array.isArray(L.squadMembers) && L.squadMembers.length > 1) {
+      this.updateLobbySquad(L.squadMembers);
+    }
+    const setColorSafe = (target, val) => {
+      if (!target || val == null) return;
+      if (typeof val === 'number' && typeof target.setHex === 'function') target.setHex(val);
+      else if (typeof target.set === 'function') target.set(val);
+    };
     const reqId = ++L.backdropReqId;
     const applyStageLights = () => {
       if (!this.lobbyStage || reqId !== this.lobbyStage.backdropReqId) return;
       if (L.hemi && L.hemi.color && L.hemi.groundColor) {
-        if (bd.hemiSky != null) L.hemi.color.setHex(bd.hemiSky);
-        if (bd.hemiGround != null) L.hemi.groundColor.setHex(bd.hemiGround);
+        setColorSafe(L.hemi.color, bd.hemiSky);
+        setColorSafe(L.hemi.groundColor, bd.hemiGround);
       }
       if (L.key && L.key.color) {
-        if (bd.sunColor != null) L.key.color.setHex(bd.sunColor);
+        setColorSafe(L.key.color, bd.sunColor);
         if (Number.isFinite(bd.sunIntensity)) L.key.intensity = clamp(bd.sunIntensity, 0.8, 3.2);
       }
-      if (L.rim && L.rim.color && bd.accentColor != null) {
-        L.rim.color.setHex(bd.accentColor);
+      if (L.rim && L.rim.color) {
+        setColorSafe(L.rim.color, bd.accentColor);
       }
-      if (L.ringMat && bd.accentColor != null) {
-        L.ringMat.color.setHex(bd.accentColor);
-        L.ringMat.emissive.setHex(bd.accentColor);
+      if (L.ringMat) {
+        setColorSafe(L.ringMat.color, bd.accentColor);
+        setColorSafe(L.ringMat.emissive, bd.accentColor);
       }
     };
 
@@ -1993,9 +2079,13 @@ const Engine = {
     }));
 
     // 清理旧的额外队员模型，彻底杜绝离队/切队几何材质泄漏
+    if (!L.stats) L.stats = { backdropSwitches: 0, disposedSquadMeshes: 0 };
     if (Array.isArray(L.squadSlots)) {
       for (const sl of L.squadSlots) {
         if (sl && sl.op) {
+          if (sl.op.root && typeof sl.op.root.traverse === 'function') {
+            sl.op.root.traverse((obj) => { if (obj && obj.isMesh) L.stats.disposedSquadMeshes++; });
+          }
           if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(sl.op.root);
           L.pivot.remove(sl.op.root);
         }
@@ -2310,6 +2400,9 @@ const Engine = {
     A.dockedInLobby = false;
     A.cam.clearViewOffset();
     A.cam.updateProjectionMatrix();
+    if (!this.game && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.clearActiveLoadout === 'function') {
+      CosmeticsV9.clearActiveLoadout();
+    }
     const armEl = $('armory');
     if (armEl) {
       armEl.classList.add('hidden');
@@ -2845,7 +2938,7 @@ const Engine = {
       const sumEl = $('armLoadoutSummary');
       if (sumEl && typeof CosmeticsV9.resolveLoadout === 'function') {
         const res = CosmeticsV9.resolveLoadout(lt, lm);
-        const gloveObj = res && res.glove ? res.glove : { id: 'tactical_black', wear: 0.12 };
+        const gloveObj = res && (res.gloves || res.glove) ? (res.gloves || res.glove) : { id: 'tactical_black', wear: 0.12 };
         const skinCount = res && res.skins ? Object.keys(res.skins).length : 0;
         const charmCount = res && res.charms ? Object.keys(res.charms).length : 0;
         sumEl.innerHTML =
@@ -3604,9 +3697,14 @@ const Engine = {
         if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.saveLoadoutPreset) {
           const lt = self.armory.loadoutTeam === 'T' ? 'T' : 'CT';
           const lm = self.armory.loadoutMode || 'default';
+          const eqGlove = typeof CosmeticsV9.getEquippedGlove === 'function' ? CosmeticsV9.getEquippedGlove(lt, lm) : undefined;
+          const syncSnap = typeof CosmeticsV9.exportSyncState === 'function' ? CosmeticsV9.exportSyncState() : null;
           CosmeticsV9.saveLoadoutPreset(lt, lm, {
             skins: Object.assign({}, Settings.data.skins || {}),
             charms: Object.assign({}, Settings.data.weaponCharms || {}),
+            stickers: syncSnap && syncSnap.stickers ? Object.assign({}, syncSnap.stickers) : undefined,
+            nameTags: syncSnap && syncSnap.nameTags ? Object.assign({}, syncSnap.nameTags) : undefined,
+            gloves: eqGlove ? { id: eqGlove.id, wear: eqGlove.wear } : undefined,
             dogtagStyle: Settings.data.dogtagStyle || 'tactical_steel',
             mvpMusicKit: Settings.data.mvpMusicKit || 'default_sandstorm',
           });
@@ -3621,11 +3719,15 @@ const Engine = {
         if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.applyLoadoutForMatch) {
           const lt = self.armory.loadoutTeam === 'T' ? 'T' : 'CT';
           const lm = self.armory.loadoutMode || 'default';
-          CosmeticsV9.applyLoadoutForMatch(lt, lm);
-          self.armory.skinId = Skins.forWeapon(self.armory.wid);
-          self.armory.charmId = Skins.charmForWeapon(self.armory.wid);
+          // C06 (#16): 非破坏性应用分队/模式装备预设（通过 CosmeticsV9 + Skins override 生效，不覆盖全局配置）
+          const resolved = CosmeticsV9.applyLoadoutForMatch(lt, lm, { vm: self.vm });
+          self.armory.gloveTeam = lt;
+          self.armory.skinId = Skins.forWeapon(self.armory.wid) || (resolved && resolved.skins && resolved.skins[self.armory.wid]) || 'default';
+          self.armory.charmId = Skins.charmForWeapon(self.armory.wid) || (resolved && resolved.charms && resolved.charms[self.armory.wid]) || 'none';
           self.renderArmoryUI();
+          self.renderArmoryV9Panels();
           self.rebuildArmoryModel();
+          self.rebuildLobbyShowcase();
           if ($('armStatus')) $('armStatus').textContent = `已载入个人装备预设：${lt} · ${lm}`;
           Sound.play('ui_click');
         }

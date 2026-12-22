@@ -2092,7 +2092,68 @@ const Skins = (() => {
     return '战痕累累';
   }
 
+  // Batch 6 C06 / RW2 #16: 非破坏性对局/预览装备预设覆写（切换阵营或退出预览不污染全局 Settings.data）
+  let _loadoutOverride = null;
+
+  function setLoadoutOverride(override) {
+    if (!override || typeof override !== 'object') {
+      _loadoutOverride = null;
+      return null;
+    }
+    const hasStructured =
+      Object.prototype.hasOwnProperty.call(override, 'skins') ||
+      Object.prototype.hasOwnProperty.call(override, 'charms') ||
+      Object.prototype.hasOwnProperty.call(override, 'wear') ||
+      Object.prototype.hasOwnProperty.call(override, 'team') ||
+      Object.prototype.hasOwnProperty.call(override, 'modeGroup');
+    const rawSkins = hasStructured ? override.skins : override;
+    const skins = {};
+    if (rawSkins && typeof rawSkins === 'object') {
+      for (const k of Object.keys(rawSkins)) {
+        if (typeof rawSkins[k] === 'string') skins[k] = normalize(rawSkins[k]);
+      }
+    }
+    const charms = {};
+    if (hasStructured && override.charms && typeof override.charms === 'object') {
+      for (const k of Object.keys(override.charms)) {
+        if (typeof override.charms[k] === 'string') charms[k] = normalizeCharm(override.charms[k]);
+      }
+    }
+    const wear = {};
+    if (hasStructured && override.wear && typeof override.wear === 'object') {
+      for (const k of Object.keys(override.wear)) {
+        if (Number.isFinite(Number(override.wear[k]))) wear[k] = clamp(Number(override.wear[k]), 0, 0.75);
+      }
+    }
+    _loadoutOverride = {
+      skins,
+      charms,
+      wear,
+      team: hasStructured && typeof override.team === 'string' ? override.team : '',
+      modeGroup: hasStructured && typeof override.modeGroup === 'string' ? override.modeGroup : '',
+    };
+    return getLoadoutOverride();
+  }
+
+  function getLoadoutOverride() {
+    if (!_loadoutOverride) return null;
+    return {
+      skins: Object.assign({}, _loadoutOverride.skins),
+      charms: Object.assign({}, _loadoutOverride.charms),
+      wear: Object.assign({}, _loadoutOverride.wear),
+      team: _loadoutOverride.team,
+      modeGroup: _loadoutOverride.modeGroup,
+    };
+  }
+
+  function clearLoadoutOverride() {
+    return setLoadoutOverride(null);
+  }
+
   function forWeapon(wid) {
+    if (_loadoutOverride && _loadoutOverride.skins && Object.prototype.hasOwnProperty.call(_loadoutOverride.skins, wid)) {
+      return normalize(_loadoutOverride.skins[wid]);
+    }
     const map = typeof Settings !== 'undefined' && Settings.data && Settings.data.skins;
     if (!map || typeof map !== 'object') return 'default';
     return normalize(map[wid] || 'default');
@@ -2103,6 +2164,9 @@ const Skins = (() => {
     const id = normalize(skinId);
     if (id === 'default') delete Settings.data.skins[wid];
     else Settings.data.skins[wid] = id;
+    if (_loadoutOverride && _loadoutOverride.skins && Object.prototype.hasOwnProperty.call(_loadoutOverride.skins, wid)) {
+      delete _loadoutOverride.skins[wid];
+    }
     Settings.save();
     return id;
   }
@@ -2113,12 +2177,23 @@ const Skins = (() => {
     for (const w of weapons) {
       if (id === 'default') delete Settings.data.skins[w];
       else Settings.data.skins[w] = id;
+      if (_loadoutOverride && _loadoutOverride.skins && Object.prototype.hasOwnProperty.call(_loadoutOverride.skins, w)) {
+        delete _loadoutOverride.skins[w];
+      }
     }
     Settings.save();
     return id;
   }
 
   function wearForWeapon(wid) {
+    if (
+      _loadoutOverride &&
+      _loadoutOverride.wear &&
+      Object.prototype.hasOwnProperty.call(_loadoutOverride.wear, wid) &&
+      Number.isFinite(Number(_loadoutOverride.wear[wid]))
+    ) {
+      return clamp(Number(_loadoutOverride.wear[wid]), 0, 0.75);
+    }
     if (typeof Settings === 'undefined' || !Settings.data) return 0.08;
     const per = Settings.data.weaponWear;
     if (per && typeof per === 'object' && per[wid] != null && Number.isFinite(Number(per[wid]))) {
@@ -2135,12 +2210,18 @@ const Skins = (() => {
     } else {
       if (!Settings.data.weaponWear || typeof Settings.data.weaponWear !== 'object') Settings.data.weaponWear = {};
       Settings.data.weaponWear[wid] = w;
+      if (_loadoutOverride && _loadoutOverride.wear && Object.prototype.hasOwnProperty.call(_loadoutOverride.wear, wid)) {
+        delete _loadoutOverride.wear[wid];
+      }
     }
     Settings.save();
     return w;
   }
 
   function charmForWeapon(wid) {
+    if (_loadoutOverride && _loadoutOverride.charms && Object.prototype.hasOwnProperty.call(_loadoutOverride.charms, wid)) {
+      return normalizeCharm(_loadoutOverride.charms[wid]);
+    }
     if (typeof Settings === 'undefined' || !Settings.data) return 'none';
     const per = Settings.data.weaponCharms;
     if (per && typeof per === 'object' && per[wid]) return normalizeCharm(per[wid]);
@@ -2155,6 +2236,9 @@ const Skins = (() => {
       if (!Settings.data.weaponCharms || typeof Settings.data.weaponCharms !== 'object') Settings.data.weaponCharms = {};
       if (cid === 'none') delete Settings.data.weaponCharms[wid];
       else Settings.data.weaponCharms[wid] = cid;
+      if (_loadoutOverride && _loadoutOverride.charms && Object.prototype.hasOwnProperty.call(_loadoutOverride.charms, wid)) {
+        delete _loadoutOverride.charms[wid];
+      }
     }
     Settings.save();
     return cid;
@@ -2179,12 +2263,18 @@ const Skins = (() => {
     indexOf,
     byIndex,
     wearLabel,
+    setLoadoutOverride,
+    getLoadoutOverride,
+    clearLoadoutOverride,
     forWeapon,
+    getWeapon: forWeapon,
     setWeapon,
     applyAll,
     wearForWeapon,
+    getWear: wearForWeapon,
     setWear,
     charmForWeapon,
+    getCharm: charmForWeapon,
     setCharm,
   };
 })();

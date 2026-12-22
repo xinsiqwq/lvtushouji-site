@@ -50,7 +50,7 @@ const Optics = (() => {
     const zLvl = Number(zoomLevel) || 0;
     if (opticType === 'holo' || id === 'p90' || id === 'vector') return 'holo';
     if (opticType === 'aug' || opticType === 'sg553' || id === 'aug' || id === 'sg553') return 'reddot';
-    if (opticType === 'sniper' || (typeof weaponOrId === 'object' && weaponOrId.type === 'sniper')) {
+    if (opticType === 'sniper' || id === 'mk14_dmr' || id === 'awp' || id === 'ssg08' || id === 'scar20' || id === 'barrett' || (typeof weaponOrId === 'object' && weaponOrId.type === 'sniper')) {
       return zLvl >= 2 ? 'sniper2' : 'sniper1';
     }
     return null;
@@ -108,6 +108,9 @@ const Optics = (() => {
       }
       if (m.uniforms.uLineWidth) m.uniforms.uLineWidth.value = prof.lineWidth;
       if (m.uniforms.uCenterDot) m.uniforms.uCenterDot.value = prof.centerDot ? 1.0 : 0.0;
+    }
+    if (typeof HUD !== 'undefined' && typeof HUD.invalidateScopeCache === 'function') {
+      HUD.invalidateScopeCache();
     }
   }
 

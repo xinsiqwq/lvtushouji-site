@@ -1984,14 +1984,48 @@ const HUD = (() => {
         }
       }
 
-      // 固定在相机中心。倍率、距离及分辨率不变时直接复用画布。
+      // 固定在相机中心。倍率、距离、分倍率外观配置及分辨率不变时直接复用画布。
+      const zoomLevel = Math.max(1, Number(a.scoped) || 1);
+      const profile = (typeof Optics !== 'undefined' && typeof Optics.getProfile === 'function')
+        ? Optics.getProfile(def, zoomLevel)
+        : {
+            slot: zoomLevel >= 2 ? 'sniper2' : 'sniper1',
+            color: (spec && spec.accentColor) || '#d8f4ff',
+            centerDot: true,
+            lineWidth: 1.0,
+            sens: 1.0,
+          };
+      const leftHand = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
+      const profSlot = (profile && profile.slot) || (zoomLevel >= 2 ? 'sniper2' : 'sniper1');
+      const profColor = (profile && typeof profile.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(profile.color))
+        ? profile.color.toLowerCase()
+        : ((spec && spec.accentColor) || '#d8f4ff');
+      const profDot = profile ? !!profile.centerDot : true;
+      const profLineW = (profile && Number.isFinite(Number(profile.lineWidth)))
+        ? clamp(Number(profile.lineWidth), 0.5, 3.0)
+        : 1.0;
+
       const range = wantRange ? (scopeRangeM == null ? ' — m' : '  ' + scopeRangeM.toFixed(1) + ' m') : '';
-      const key = [W, H, dpr, Settings.data.hudScale, def.id, zoomIdx, range].join('|');
+      const key = [
+        W, H, dpr,
+        (typeof Settings !== 'undefined' && Settings.data ? Settings.data.hudScale : 1),
+        def.id, zoomIdx, range,
+        `${profSlot}:${profColor}:${profDot ? 1 : 0}:${profLineW.toFixed(2)}:${leftHand ? 1 : 0}`,
+      ].join('|');
       if (cache.scopeFrame === key) return;
       cache.scopeFrame = key;
       ctx.setTransform(c.width / W, 0, 0, c.height / H, 0, 0);
       ctx.clearRect(0, 0, W, H);
       const cx = W / 2, cy = H / 2, R = Math.min(W, H) * 0.495;
+      if (c.dataset) {
+        c.dataset.opticSlot = profSlot;
+        c.dataset.opticColor = profColor;
+        c.dataset.opticDot = profDot ? '1' : '0';
+        c.dataset.opticLineWidth = profLineW.toFixed(2);
+        c.dataset.opticCenterX = String(cx);
+        c.dataset.opticCenterY = String(cy);
+        c.dataset.leftHand = leftHand ? '1' : '0';
+      }
       ctx.save();
       ctx.translate(cx, cy);
       const edge = ctx.createRadialGradient(0, 0, R * 0.90, 0, 0, R);
@@ -2001,17 +2035,17 @@ const HUD = (() => {
       ctx.fillStyle = edge;
       ctx.fillRect(-cx, -cy, W, H);
 
-      // 窄十字线配浅色衬线，四周加粗，中心保留清晰的瞄点。
+      // 分倍率自定义颜色与线宽（外层暗色衬边防亮景淹没，内层严格采用用户 profile.color 与 profile.lineWidth）
       const line = (x, y, u, v) => { ctx.moveTo(x, y); ctx.lineTo(u, v); };
       const stroke = (width) => {
-        ctx.lineWidth = width + 1.2;
-        ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+        ctx.lineWidth = width + 1.4;
+        ctx.strokeStyle = 'rgba(6,8,10,0.78)';
         ctx.stroke();
         ctx.lineWidth = width;
-        ctx.strokeStyle = '#080a0b';
+        ctx.strokeStyle = profColor;
         ctx.stroke();
       };
-      const thin = clamp(R / 420, 1, 1.65);
+      const thin = clamp((R / 420) * profLineW, 0.65, 4.8);
       const bdc = styleKey === 'scar_bdc' || styleKey === 'barrett_cf';
       const gap = bdc ? 6 : 0;
       ctx.beginPath();
@@ -2021,7 +2055,7 @@ const HUD = (() => {
       }
       const step = R * 0.105;
       for (let i = 1; i <= (bdc ? 5 : 3); i++) {
-        const t = step * i, half = thin * (i % 2 ? 2 : 4);
+        const t = step * i, half = Math.max(2, thin * (i % 2 ? 2 : 4));
         for (const sign of [-1, 1]) line(t * sign, -half, t * sign, half);
         const span = bdc ? step * (0.57 - i * 0.075) : half;
         line(-span, t, span, t);
@@ -2032,18 +2066,31 @@ const HUD = (() => {
         line(R * 0.65 * sign, 0, R * 0.975 * sign, 0);
         line(0, R * 0.65 * sign, 0, R * 0.975 * sign);
       }
-      stroke(thin * 3);
-      if (bdc || def.id === 'ssg08') {
+      ctx.lineWidth = thin * 2.8 + 1.4;
+      ctx.strokeStyle = '#080a0b';
+      ctx.stroke();
+      ctx.lineWidth = Math.max(0.9, thin * 1.15);
+      ctx.strokeStyle = profColor;
+      ctx.stroke();
+      if (profDot) {
         ctx.beginPath();
         if (styleKey === 'scar_bdc') {
           ctx.moveTo(-4, 4); ctx.lineTo(0, 0); ctx.lineTo(4, 4);
-        } else ctx.arc(0, 0, 1.15 * thin, 0, Math.PI * 2);
-        ctx.strokeStyle = '#080a0b';
-        ctx.lineWidth = 3.3;
-        ctx.stroke();
-        ctx.strokeStyle = spec?.accentColor || '#ff493b';
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
+          ctx.strokeStyle = '#080a0b';
+          ctx.lineWidth = Math.max(2.4, thin * 1.9 + 1.2);
+          ctx.stroke();
+          ctx.strokeStyle = profColor;
+          ctx.lineWidth = Math.max(1.2, thin * 1.15);
+          ctx.stroke();
+        } else {
+          const dotR = clamp(1.35 * thin, 1.1, 4.2);
+          ctx.arc(0, 0, dotR, 0, Math.PI * 2);
+          ctx.fillStyle = profColor;
+          ctx.fill();
+          ctx.strokeStyle = '#080a0b';
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+        }
       }
       // 倍率和测距避开十字线，宽屏直接放在镜外。
       // 留出右侧装备栏和底部弹药面板的空间。
@@ -2056,6 +2103,10 @@ const HUD = (() => {
       ctx.shadowBlur = 3;
       ctx.fillText(zLbl + range, outside ? R + 12 : R * 0.42, outside ? R * 0.30 : R * 0.64, outside ? gutter - 12 : R * 0.55);
       ctx.restore();
+    },
+
+    invalidateScopeCache() {
+      cache.scopeFrame = '';
     },
 
     // 敌我标识 + 3D 战术标点投影（准星敌检节流至 ~15Hz）
@@ -3252,11 +3303,32 @@ const HUD = (() => {
         const isNet = !!g.net;
         const canRematch = !isNet || (typeof Lobby !== 'undefined' && Lobby.role === 'host');
         const summary = mvp.summary || (typeof KillcamMVP !== 'undefined' && KillcamMVP.buildPostMatchSummary ? KillcamMVP.buildPostMatchSummary(g) : null);
+        // R06 (#14): 仅展示本机玩家的个人 XP/军衔晋升/解锁，旁观与客端绝不显示房主个人摘要
+        const isSpectatorViewer = !!(g.spectating || g.spectatorOnly || !g.player || g.player.isSpectator);
+        const localViewerId = g.player ? String(g.player.pid != null ? g.player.pid : (g.player.id != null ? g.player.id : 'local')) : '';
+        let personalProg = null;
+        if (!isSpectatorViewer) {
+          if (g.personalPostMatchSummary && typeof g.personalPostMatchSummary === 'object') {
+            personalProg = g.personalPostMatchSummary;
+          } else if (g.localPersonalSummary && typeof g.localPersonalSummary === 'object') {
+            personalProg = g.localPersonalSummary;
+          } else if (summary) {
+            if (summary.personal && typeof summary.personal === 'object' && (!summary.personal.ownerId || String(summary.personal.ownerId) === localViewerId)) {
+              personalProg = summary.personal;
+            } else if (summary.personalByPid && localViewerId && summary.personalByPid[localViewerId]) {
+              personalProg = summary.personalByPid[localViewerId];
+            } else if (!g.isClient || summary.isLocalPersonal || (summary.ownerId != null && String(summary.ownerId) === localViewerId)) {
+              personalProg = summary;
+            }
+          }
+        }
+        const myXpGain = personalProg ? Math.max(0, Number(personalProg.xpGain || 0)) : 0;
+        const myUnlocks = personalProg && Array.isArray(personalProg.unlocks) ? personalProg.unlocks : [];
         const mvCounts = mapVoteState && mapVoteState.counts ? Object.values(mapVoteState.counts).join(',') : '';
         const mvRem = mapVoteState && mapVoteState.endsAt ? Math.max(0, Math.ceil((mapVoteState.endsAt - Date.now()) / 1000)) : 0;
         const musicPlaying = typeof Sound !== 'undefined' && Sound.isMvpMusicPlaying ? Sound.isMvpMusicPlaying() : false;
         const musicMuted = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.mvpMusicMute);
-        const sig = `${mvp.name}|${mvp.title}|${mvp.weaponName}|${mvp.skinName}|${mvp.kills}/${mvp.deaths}|${canRematch ? 1 : 0}|${mapVoteState ? mapVoteState.winner : ''}|${mapVoteState ? mapVoteState.myVote : ''}|${mvCounts}|${mvRem}|${musicPlaying ? 1 : 0}|${musicMuted ? 1 : 0}|${summary ? (summary.score.CT + ':' + summary.score.T + ':' + summary.xpGain + ':' + (summary.unlocks ? summary.unlocks.length : 0)) : ''}`;
+        const sig = `${mvp.name}|${mvp.title}|${mvp.weaponName}|${mvp.skinName}|${mvp.kills}/${mvp.deaths}|${canRematch ? 1 : 0}|${mapVoteState ? mapVoteState.winner : ''}|${mapVoteState ? mapVoteState.myVote : ''}|${mvCounts}|${mvRem}|${musicPlaying ? 1 : 0}|${musicMuted ? 1 : 0}|${summary ? (summary.score.CT + ':' + summary.score.T) : ''}|${myXpGain}:${myUnlocks.length}:${isSpectatorViewer ? 1 : 0}`;
         if (sig !== mvpSig) {
           mvpSig = sig;
           const tCls = mvp.team === 'CT' ? 'cCT' : 'cT';
@@ -3313,21 +3385,21 @@ const HUD = (() => {
             ? `<div class="mvp-lineup">${renderLineup('CT', summary.teams.CT)}${renderLineup('T', summary.teams.T)}</div>`
             : '';
 
-          // XP progress & newly unlocked items
+          // XP progress & newly unlocked items (strictly local player personal summary only — never host's for guest/spectator)
           const lvName = (lv) => (lv && typeof lv === 'object' ? String(lv.name || '') : (lv != null ? String(lv) : ''));
           const lvTier = (lv) => (lv && typeof lv === 'object' && Number.isFinite(Number(lv.tier)) ? Number(lv.tier) : null);
-          const beforeName = summary ? lvName(summary.levelBefore) : '';
-          const afterName = summary ? lvName(summary.levelAfter) : '';
-          const beforeTier = summary ? lvTier(summary.levelBefore) : null;
-          const afterTier = summary ? lvTier(summary.levelAfter) : null;
+          const beforeName = personalProg ? lvName(personalProg.levelBefore) : '';
+          const afterName = personalProg ? lvName(personalProg.levelAfter) : '';
+          const beforeTier = personalProg ? lvTier(personalProg.levelBefore) : null;
+          const afterTier = personalProg ? lvTier(personalProg.levelAfter) : null;
           const promoted = Boolean(
             (afterTier != null && beforeTier != null && afterTier > beforeTier) ||
             (afterName && beforeName && afterName !== beforeName)
           );
-          const xpHtml = summary && (summary.xpGain > 0 || (summary.unlocks && summary.unlocks.length))
+          const xpHtml = personalProg && (myXpGain > 0 || myUnlocks.length > 0)
             ? `<div class="mvp-prog">` +
-              (summary.xpGain > 0 ? `<span class="mvp-xp">+${Math.round(summary.xpGain)} XP${promoted && afterName ? ` · 晋升 ${esc(afterName)}` : ''}</span>` : '') +
-              (summary.unlocks && summary.unlocks.length ? `<div class="mvp-unlocks">新解锁：${summary.unlocks.map((u) => `<span class="mvp-ul-pill">${esc(typeof u === 'string' ? u : (u.name || u.title || u.id))}</span>`).join('')}</div>` : '') +
+              (myXpGain > 0 ? `<span class="mvp-xp">+${Math.round(myXpGain)} XP${promoted && afterName ? ` · 晋升 ${esc(afterName)}` : ''}</span>` : '') +
+              (myUnlocks.length ? `<div class="mvp-unlocks">新解锁：${myUnlocks.map((u) => `<span class="mvp-ul-pill">${esc(typeof u === 'string' ? u : (u.name || u.title || u.id))}</span>`).join('')}</div>` : '') +
               `</div>`
             : '';
 
@@ -3727,20 +3799,36 @@ const HUD = (() => {
           (g.mode && g.mode.id === 'retake' && RetakeEditor.isActive && RetakeEditor.isActive())));
       show('retakeTrainBar', isRetakeTrain && !g.over);
       if (!isRetakeTrain || g.over) { retakeTrainSig = ''; return; }
-      const cfg = RetakeEditor.getConfig ? RetakeEditor.getConfig() : {};
-      const inst = RetakeEditor.getCurrentInstance ? RetakeEditor.getCurrentInstance() : null;
+      const inst = (g && g._retakeInstance) || (RetakeEditor.getCurrentInstance ? RetakeEditor.getCurrentInstance() : null);
+      const rawCfg = (inst && inst.config) || (g && g._retakeConfig) || (RetakeEditor.getConfig ? RetakeEditor.getConfig() : {}) || {};
       const out = g.lastRetakeOutcome || (RetakeEditor.getLastOutcome ? RetakeEditor.getLastOutcome() : null);
-      const seedTxt = (inst && inst.seed) || cfg.seed || '--';
-      const metaTxt = `回防训练 · ${cfg.site || 'A'}点 · ${cfg.playerSide || 'CT'} ${cfg.scenario || '1v2'} · ${cfg.timeLeftSec || 28}s · 种子 #${seedTxt}`;
-      const outTxt = out && out.label ? out.label : '';
-      const outCls = out ? (out.won ? 'rtb-outcome win' : 'rtb-outcome loss') : 'rtb-outcome hidden';
-      const sig = `${metaTxt}|${outTxt}|${outCls}`;
+      const siteVal = (inst && inst.site) || rawCfg.site || 'A';
+      const sideVal = (inst && inst.playerSide) || rawCfg.playerSide || 'CT';
+      const scenVal = (inst && inst.scenario) || rawCfg.scenario || '1v2';
+      const timeVal = (inst && inst.timeLeftSec != null) ? inst.timeLeftSec : (rawCfg.timeLeftSec != null ? rawCfg.timeLeftSec : 28);
+      const seedTxt = (inst && inst.seed) || rawCfg.seed || '--';
+      const phaseTag = g.phase === 'freeze' ? ' · 冻结准备' : '';
+      const metaTxt = `回防训练 · ${siteVal}点 · ${sideVal} ${scenVal} · ${timeVal}s · 种子 #${seedTxt}${phaseTag}`;
+      let outTxt = '';
+      if (out) {
+        if (out.label) {
+          outTxt = out.label;
+        } else if (out.status === 'overtime_explode' || Number(out.overtimeSec) > 0) {
+          outTxt = `超时 ${Number(out.overtimeSec || 0).toFixed(2)}s 未拆完`;
+        } else if (out.status === 'early_defuse' || Number(out.earlySec) > 0) {
+          outTxt = `提前 ${Number(out.earlySec || 0).toFixed(2)}s 拆除`;
+        }
+      }
+      const outCls = out && outTxt ? (out.won ? 'rtb-outcome win' : 'rtb-outcome loss') : 'rtb-outcome hidden';
+      const outDetail = (out && out.detail) ? String(out.detail) : '';
+      const sig = `${metaTxt}|${outTxt}|${outCls}|${outDetail}`;
       if (sig === retakeTrainSig) return;
       retakeTrainSig = sig;
       if (E.rtbMeta && E.rtbMeta.textContent !== metaTxt) E.rtbMeta.textContent = metaTxt;
       if (E.rtbOutcome) {
         if (E.rtbOutcome.textContent !== outTxt) E.rtbOutcome.textContent = outTxt;
         if (E.rtbOutcome.className !== outCls) E.rtbOutcome.className = outCls;
+        if (E.rtbOutcome.title !== outDetail) E.rtbOutcome.title = outDetail;
       }
     },
 
@@ -3794,18 +3882,29 @@ const HUD = (() => {
         mine = arr.find((x) => x && P && (x.actorId === P.id || x.name === P.name)) || arr[0] || null;
       }
       if (!mine) return '';
-      const eFl = Number(mine.enemiesFlashed || 0);
-      const eSec = Number(mine.enemyBlindSec || 0).toFixed(1);
-      const tFl = Number(mine.teamFlashed || 0);
-      const utilDmg = Math.round(Number(mine.heDamageEnemy || 0) + Number(mine.mollyDamageEnemy || 0));
-      const ext = Number(mine.firesExtinguished || 0);
-      if (!eFl && !tFl && !utilDmg && !ext) return '';
+      const eFl = Math.max(0, Math.round(Number(mine.enemiesFlashed || 0)));
+      const eSecNum = Math.max(0, Number(mine.enemyBlindSec || 0));
+      const eSec = eSecNum.toFixed(1);
+      const tFl = Math.max(0, Math.round(Number(mine.teamFlashed || 0)));
+      const tSecNum = Math.max(0, Number(mine.teamBlindSec || 0));
+      const tSec = tSecNum.toFixed(1);
+      const heEnemy = Math.max(0, Math.round(Number(mine.heDamageEnemy || 0)));
+      const heTeam = Math.max(0, Math.round(Number(mine.heDamageTeam || 0)));
+      const mollyEnemy = Math.max(0, Math.round(Number(mine.mollyDamageEnemy || 0)));
+      const mollyTeam = Math.max(0, Math.round(Number(mine.mollyDamageTeam || 0)));
+      const ext = Math.max(0, Math.round(Number(mine.firesExtinguished || 0)));
+      const hasAny = eFl > 0 || eSecNum > 0 || tFl > 0 || tSecNum > 0 ||
+        heEnemy > 0 || heTeam > 0 || mollyEnemy > 0 || mollyTeam > 0 || ext > 0;
+      if (!hasAny) return '';
       return `<div class="util-summary-bar" aria-label="道具贡献统计">` +
         `<span class="us-lbl">道具贡献</span>` +
-        `<span class="us-chip">有效闪白 <b>${eFl}</b>人 / ${eSec}s</span>` +
-        `<span class="us-chip${tFl > 0 ? ' warn' : ''}">友闪 <b>${tFl}</b></span>` +
-        `<span class="us-chip">雷/火伤害 <b>${utilDmg}</b></span>` +
-        `<span class="us-chip">灭火 <b>${ext}</b></span>` +
+        `<span class="us-chip" data-util-col="enemy-flash">敌闪 <b>${eFl}</b>人 / ${eSec}s</span>` +
+        `<span class="us-chip${(tFl > 0 || tSecNum > 0) ? ' warn' : ''}" data-util-col="team-flash">友闪 <b>${tFl}</b>人 / ${tSec}s</span>` +
+        `<span class="us-chip" data-util-col="enemy-he">敌HE <b>${heEnemy}</b></span>` +
+        `<span class="us-chip${heTeam > 0 ? ' warn' : ''}" data-util-col="team-he">友HE <b>${heTeam}</b></span>` +
+        `<span class="us-chip" data-util-col="enemy-molly">敌火 <b>${mollyEnemy}</b></span>` +
+        `<span class="us-chip${mollyTeam > 0 ? ' warn' : ''}" data-util-col="team-molly">友火 <b>${mollyTeam}</b></span>` +
+        `<span class="us-chip" data-util-col="extinguish">灭火 <b>${ext}</b></span>` +
         `</div>`;
     },
 
@@ -3855,9 +3954,16 @@ const HUD = (() => {
         if (pbKey && E.rtRoundSelect.value !== pbKey) E.rtRoundSelect.value = pbKey;
       }
       const P = gg && gg.player;
+      const viewerId = P ? (P.id != null ? P.id : (P.pid || 'local')) : 'local';
+      // R01 (#02): 传入 viewerId 与 isSpectator，由 RoundReplay 按该回合记录时本人阵营解析权限（换边后不越权放行上半场敌人）
+      const recordTeam = (typeof RoundReplay.getViewerTeamForRound === 'function')
+        ? RoundReplay.getViewerTeamForRound(pbKey, viewerId)
+        : null;
       const frame = RoundReplay.getFrameAt(pbT || 0, {
-        viewerId: P ? (P.id != null ? P.id : (P.pid || 'local')) : 'local',
-        viewerTeam: P ? P.team : 'CT',
+        viewerId,
+        viewerTeam: recordTeam || undefined,
+        fallbackTeam: P ? P.team : 'CT',
+        isSpectator: !!(gg && (gg.spectatorOnly || gg.spectating)),
         matchOver: !!(gg && gg.over),
         roundKey: pbKey,
       });
@@ -3945,7 +4051,7 @@ const HUD = (() => {
       // 活动事件（交火/击杀/投掷/C4）
       const activeEvs = Array.isArray(frame.activeEvents) ? frame.activeEvents : [];
       for (const ev of activeEvs) {
-        if (!ev || ev.x == null || ev.z == null) continue;
+        if (!ev || ev.posHidden || ev.x == null || ev.z == null) continue;
         const [sx, sy] = toXY(ev.x, ev.z);
         if (ev.type === 'kill') {
           ctx.strokeStyle = '#ff4a3d'; ctx.lineWidth = 2.2;
@@ -4849,9 +4955,16 @@ const HUD = (() => {
       if (descEl) descEl.textContent = overview.desc || (overview.preview && overview.preview.fallbackText) || '';
       if (legendEl) legendEl.textContent = `已显示 ${viewerTeam} 允许出生区与包点 · 敌方坐标已加密隐藏`;
 
-      // 图片加载失败时自动切换纯文字/排版回退，绝不出现破图
+      // C08 (#35): 正常加载显示真实地图实景预览，仅在明确缺失或图片加载失败时切换文字回退，绝不出现破图
       if (img) {
-        const url = (o.imageUrl !== undefined ? o.imageUrl : (overview.preview && overview.preview.imageUrl)) || '';
+        const defaultUrl = (overview.preview && overview.preview.imageUrl)
+          || (typeof MapsV9 !== 'undefined' && typeof MapsV9.renderMapScenePreview === 'function' ? MapsV9.renderMapScenePreview(mapId) : '');
+        const url = (o.imageUrl !== undefined ? o.imageUrl : defaultUrl) || '';
+        img.onload = () => {
+          img.classList.remove('hidden');
+          img.dataset.fallbackActive = '0';
+          if (fb) fb.classList.remove('text-fallback-active');
+        };
         img.onerror = () => {
           img.classList.add('hidden');
           img.dataset.fallbackActive = '1';
@@ -4859,12 +4972,14 @@ const HUD = (() => {
         };
         if (url) {
           img.dataset.fallbackActive = '0';
+          if (fb) fb.classList.remove('text-fallback-active');
           img.src = url;
           img.classList.remove('hidden');
         } else {
           img.removeAttribute('src');
           img.classList.add('hidden');
           img.dataset.fallbackActive = '1';
+          if (fb) fb.classList.add('text-fallback-active');
         }
       }
 

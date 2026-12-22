@@ -1656,6 +1656,168 @@
     return Object.prototype.hasOwnProperty.call(MAP_ENRICHMENT, clean);
   }
 
+  // C08 (#35): 全 19 张地图的确定性实景战术预览图生成器（SVG Data URL，零网络 404，含专属天际线/地貌/氛围/包点轮廓，绝不展示敌方出生区）
+  const SCENE_PREVIEW_CACHE = new Map();
+
+  function escSvg(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function buildSceneSilhouette(mapId, accent, floorTint) {
+    switch (mapId) {
+      case 'dust':
+        return `<path d="M0 240 L70 198 L130 212 L185 162 L245 162 L265 188 L330 176 L390 128 L420 128 L440 165 L520 170 L580 142 L640 184 L740 172 L800 205 L800 360 L0 360 Z" fill="${floorTint}" opacity="0.88"/>` +
+          `<rect x="200" y="185" width="38" height="58" rx="19" fill="#1a120a" opacity="0.65"/>` +
+          `<path d="M405 92 L416 128 L394 128 Z" fill="${accent}" opacity="0.72"/>`;
+      case 'frost':
+      case 'polar_outpost':
+        return `<polygon points="0,255 110,140 210,215 335,105 455,200 580,118 710,196 800,155 800,360 0,360" fill="${floorTint}" opacity="0.88"/>` +
+          `<polygon points="110,140 145,176 92,174" fill="#e6f4ff" opacity="0.62"/>` +
+          `<polygon points="335,105 378,150 302,150" fill="#e6f4ff" opacity="0.7"/>` +
+          `<circle cx="560" cy="192" r="24" fill="none" stroke="${accent}" stroke-width="2.2" opacity="0.85"/>` +
+          `<line x1="560" y1="168" x2="578" y2="148" stroke="${accent}" stroke-width="2.2" opacity="0.85"/>`;
+      case 'harbor':
+      case 'neon_harbor':
+        return `<rect x="0" y="248" width="800" height="112" fill="#08131f" opacity="0.88"/>` +
+          `<path d="M90 248 L90 112 L215 112 L215 130 L110 130 L110 248 Z M520 248 L520 96 L675 96 L675 116 L544 116 L544 248 Z" fill="${floorTint}" opacity="0.92"/>` +
+          `<rect x="165" y="198" width="110" height="50" fill="${accent}" opacity="0.52"/>` +
+          `<rect x="310" y="210" width="96" height="38" fill="${floorTint}" opacity="0.95"/>` +
+          `<rect x="430" y="186" width="82" height="62" fill="${accent}" opacity="0.38"/>` +
+          `<line x1="0" y1="274" x2="800" y2="274" stroke="${accent}" stroke-width="1.4" stroke-dasharray="14 10" opacity="0.55"/>`;
+      case 'mars':
+        return `<path d="M0 242 L95 190 L215 190 L260 222 L385 168 L515 168 L568 206 L690 176 L800 218 L800 360 L0 360 Z" fill="${floorTint}" opacity="0.9"/>` +
+          `<path d="M290 242 A95 62 0 0 1 480 242 Z" fill="none" stroke="${accent}" stroke-width="2.5" opacity="0.82"/>` +
+          `<line x1="335" y1="189" x2="335" y2="242" stroke="${accent}" stroke-width="1.2" opacity="0.5"/>` +
+          `<line x1="435" y1="189" x2="435" y2="242" stroke="${accent}" stroke-width="1.2" opacity="0.5"/>`;
+      case 'ship':
+        return `<rect x="0" y="255" width="800" height="105" fill="#0a243d" opacity="0.92"/>` +
+          `<path d="M70 255 L110 210 L690 210 L735 255 Z" fill="${floorTint}" opacity="0.94"/>` +
+          `<rect x="290" y="138" width="160" height="72" fill="#182b3e" opacity="0.92"/>` +
+          `<rect x="315" y="156" width="110" height="16" fill="${accent}" opacity="0.72"/>` +
+          `<line x1="370" y1="88" x2="370" y2="138" stroke="${accent}" stroke-width="2.4" opacity="0.8"/>`;
+      case 'skyline':
+        return `<rect x="55" y="102" width="84" height="258" fill="${floorTint}" opacity="0.9"/>` +
+          `<rect x="165" y="76" width="102" height="284" fill="#132238" opacity="0.94"/>` +
+          `<rect x="515" y="88" width="108" height="272" fill="#132238" opacity="0.94"/>` +
+          `<rect x="650" y="128" width="90" height="232" fill="${floorTint}" opacity="0.88"/>` +
+          `<rect x="267" y="152" width="248" height="18" fill="${accent}" opacity="0.74"/>` +
+          `<ellipse cx="391" cy="118" rx="44" ry="10" fill="none" stroke="${accent}" stroke-width="2" opacity="0.85"/>` +
+          `<text x="391" y="122" text-anchor="middle" fill="${accent}" font-size="11" font-family="monospace" font-weight="700">H</text>`;
+      case 'biolab':
+        return `<rect x="0" y="244" width="800" height="116" fill="#091d22" opacity="0.92"/>` +
+          `<rect x="150" y="128" width="56" height="116" rx="10" fill="none" stroke="${accent}" stroke-width="2.4" opacity="0.85"/>` +
+          `<rect x="372" y="110" width="56" height="134" rx="10" fill="none" stroke="${accent}" stroke-width="2.4" opacity="0.85"/>` +
+          `<rect x="594" y="128" width="56" height="116" rx="10" fill="none" stroke="${accent}" stroke-width="2.4" opacity="0.85"/>` +
+          `<rect x="158" y="168" width="40" height="72" rx="6" fill="${accent}" opacity="0.34"/>` +
+          `<rect x="380" y="148" width="40" height="92" rx="6" fill="${accent}" opacity="0.4"/>` +
+          `<rect x="602" y="172" width="40" height="68" rx="6" fill="${accent}" opacity="0.34"/>`;
+      case 'orbital':
+      case 'iwanna':
+      case 'lost_station':
+        return `<circle cx="625" cy="108" r="46" fill="${accent}" opacity="0.22"/>` +
+          `<ellipse cx="625" cy="108" rx="84" ry="18" transform="rotate(-14 625 108)" fill="none" stroke="${accent}" stroke-width="2" opacity="0.65"/>` +
+          `<path d="M60 240 L210 212 L340 226 L460 198 L610 218 L740 192 L740 224 L60 264 Z" fill="${floorTint}" opacity="0.92"/>` +
+          `<circle cx="395" cy="176" r="34" fill="none" stroke="${accent}" stroke-width="2" stroke-dasharray="8 6" opacity="0.78"/>`;
+      case 'citadel':
+        return `<polygon points="0,360 0,220 95,172 145,210 230,132 300,192 400,108 500,192 570,132 655,210 705,172 800,220 800,360" fill="${floorTint}" opacity="0.92"/>` +
+          `<path d="M356 260 A44 44 0 0 1 444 260 L444 310 L356 310 Z" fill="${accent}" opacity="0.38"/>`;
+      case 'abandoned_mall':
+        return `<path d="M80 250 L80 145 Q400 72 720 145 L720 250 Z" fill="none" stroke="${accent}" stroke-width="2.2" opacity="0.75"/>` +
+          `<rect x="0" y="246" width="800" height="114" fill="${floorTint}" opacity="0.88"/>` +
+          `<line x1="150" y1="246" x2="295" y2="178" stroke="${accent}" stroke-width="3" opacity="0.7"/>` +
+          `<line x1="650" y1="246" x2="505" y2="178" stroke="${accent}" stroke-width="3" opacity="0.7"/>` +
+          `<rect x="295" y="176" width="210" height="10" fill="${accent}" opacity="0.58"/>`;
+      case 'subway_station':
+        return `<path d="M40 275 A360 185 0 0 1 760 275" fill="none" stroke="${accent}" stroke-width="2.2" opacity="0.65"/>` +
+          `<rect x="0" y="255" width="800" height="105" fill="${floorTint}" opacity="0.9"/>` +
+          `<rect x="235" y="178" width="330" height="76" rx="12" fill="#18222e" stroke="${accent}" stroke-width="2" opacity="0.9"/>` +
+          `<rect x="262" y="196" width="66" height="28" rx="4" fill="${accent}" opacity="0.45"/>` +
+          `<rect x="366" y="196" width="66" height="28" rx="4" fill="${accent}" opacity="0.45"/>` +
+          `<rect x="470" y="196" width="66" height="28" rx="4" fill="${accent}" opacity="0.45"/>`;
+      case 'island_resort':
+        return `<rect x="0" y="248" width="800" height="112" fill="#0f5f68" opacity="0.85"/>` +
+          `<path d="M0 248 Q210 198 415 232 Q615 190 800 242 L800 272 L0 272 Z" fill="${floorTint}" opacity="0.88"/>` +
+          `<rect x="470" y="182" width="115" height="52" fill="#e2e8f0" opacity="0.72"/>` +
+          `<polygon points="462,182 528,150 594,182" fill="${accent}" opacity="0.82"/>` +
+          `<path d="M188 232 Q194 176 210 148 M210 148 Q174 146 154 166 M210 148 Q236 138 258 158 M210 148 Q192 126 168 134" fill="none" stroke="${accent}" stroke-width="3" opacity="0.85"/>`;
+      case 'foundry_factory':
+        return `<rect x="0" y="248" width="800" height="112" fill="${floorTint}" opacity="0.92"/>` +
+          `<rect x="120" y="96" width="54" height="152" fill="#231c1a" opacity="0.92"/>` +
+          `<rect x="215" y="118" width="62" height="130" fill="#231c1a" opacity="0.92"/>` +
+          `<rect x="545" y="102" width="70" height="146" fill="#231c1a" opacity="0.92"/>` +
+          `<rect x="330" y="170" width="160" height="78" fill="#1c1412" stroke="${accent}" stroke-width="2"/>` +
+          `<rect x="358" y="198" width="104" height="36" rx="4" fill="${accent}" opacity="0.65"/>` +
+          `<line x1="174" y1="158" x2="545" y2="158" stroke="${accent}" stroke-width="2.2" opacity="0.72"/>`;
+      case 'ancient_courtyard':
+        return `<rect x="0" y="248" width="800" height="112" fill="${floorTint}" opacity="0.9"/>` +
+          `<path d="M190 176 Q400 112 610 176 L580 186 L220 186 Z" fill="#1e242c" stroke="${accent}" stroke-width="2"/>` +
+          `<path d="M245 138 Q400 88 555 138 L530 146 L270 146 Z" fill="#1e242c" stroke="${accent}" stroke-width="1.8"/>` +
+          `<rect x="255" y="186" width="290" height="62" fill="#2b2622" opacity="0.88"/>` +
+          `<circle cx="400" cy="222" r="24" fill="${accent}" opacity="0.34" stroke="${accent}" stroke-width="2"/>`;
+      case 'abyssal_base':
+        return `<rect x="0" y="246" width="800" height="114" fill="${floorTint}" opacity="0.92"/>` +
+          `<circle cx="215" cy="176" r="44" fill="#062236" stroke="${accent}" stroke-width="3"/>` +
+          `<circle cx="400" cy="168" r="52" fill="#062236" stroke="${accent}" stroke-width="3.2"/>` +
+          `<circle cx="585" cy="176" r="44" fill="#062236" stroke="${accent}" stroke-width="3"/>` +
+          `<circle cx="385" cy="154" r="7" fill="${accent}" opacity="0.55"/>` +
+          `<circle cx="416" cy="176" r="5" fill="${accent}" opacity="0.45"/>`;
+      default:
+        return `<polygon points="0,250 160,175 320,210 510,150 690,198 800,170 800,360 0,360" fill="${floorTint}" opacity="0.88"/>`;
+    }
+  }
+
+  function renderMapScenePreview(id) {
+    const mapId = normalizeMapId(id, 'dust');
+    if (SCENE_PREVIEW_CACHE.has(mapId)) return SCENE_PREVIEW_CACHE.get(mapId);
+    const base = (typeof MapGen !== 'undefined' && MapGen.MAP_BY_ID && MapGen.MAP_BY_ID[mapId]) || null;
+    const extra = MAP_ENRICHMENT[mapId] || MAP_ENRICHMENT.dust;
+    const bd = extra.backdrop || {};
+    const skyTop = typeof bd.skyTop === 'string' ? bd.skyTop : '#0f172a';
+    const skyBottom = typeof bd.skyBottom === 'string' ? bd.skyBottom : '#1e293b';
+    const accent = (base && base.accent) || extra.accent || '#38bdf8';
+    const floorTint = typeof bd.floorTint === 'string' ? bd.floorTint : '#263244';
+    const isSpace = !!bd.isSpace;
+    const sites = Array.isArray(extra.sitesPreview) ? extra.sitesPreview : [];
+    const name = escSvg((base && base.name) || mapId);
+    const en = escSvg((base && base.en) || mapId.toUpperCase());
+
+    const starsSvg = isSpace
+      ? `<g fill="#ffffff" opacity="0.72"><circle cx="72" cy="48" r="1.4"/><circle cx="154" cy="82" r="1.1"/><circle cx="242" cy="36" r="1.6"/><circle cx="348" cy="64" r="1.2"/><circle cx="468" cy="44" r="1.5"/><circle cx="536" cy="86" r="1.1"/><circle cx="718" cy="54" r="1.4"/><circle cx="760" cy="112" r="1.2"/></g>`
+      : `<circle cx="660" cy="86" r="42" fill="${accent}" opacity="0.18"/>`;
+
+    const sitePins = sites.map((s, idx) => {
+      const sx = Math.round(280 + idx * 140 + (Number(s.x) || 0) * 1.4);
+      const sy = Math.round(278 + (Number(s.z) || 0) * 0.45);
+      const cx = Math.max(96, Math.min(704, sx));
+      const cy = Math.max(256, Math.min(324, sy));
+      return `<g opacity="0.9"><circle cx="${cx}" cy="${cy}" r="11" fill="rgba(8,12,20,0.75)" stroke="${accent}" stroke-width="1.8"/><text x="${cx}" y="${cy + 4}" text-anchor="middle" fill="#f8fafc" font-size="11" font-family="monospace" font-weight="700">${escSvg(s.id || 'A')}</text></g>`;
+    }).join('');
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 360" width="800" height="360">` +
+      `<defs>` +
+      `<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${skyTop}"/><stop offset="100%" stop-color="${skyBottom}"/></linearGradient>` +
+      `<linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="rgba(6,10,18,0)"/><stop offset="100%" stop-color="rgba(6,10,18,0.72)"/></linearGradient>` +
+      `</defs>` +
+      `<rect width="800" height="360" fill="url(#sky)"/>` +
+      starsSvg +
+      `<g stroke="${accent}" stroke-opacity="0.14" stroke-width="1">` +
+      `<line x1="0" y1="292" x2="800" y2="292"/><line x1="0" y1="326" x2="800" y2="326"/>` +
+      `<line x1="200" y1="248" x2="120" y2="360"/><line x1="400" y1="248" x2="400" y2="360"/><line x1="600" y1="248" x2="680" y2="360"/>` +
+      `</g>` +
+      buildSceneSilhouette(mapId, accent, floorTint) +
+      `<rect width="800" height="360" fill="url(#fade)"/>` +
+      sitePins +
+      `<text x="772" y="34" text-anchor="end" fill="${accent}" font-size="11" font-family="monospace" letter-spacing="2" opacity="0.82">${en} // ${name}</text>` +
+      `</svg>`;
+    const dataUrl = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    SCENE_PREVIEW_CACHE.set(mapId, dataUrl);
+    return dataUrl;
+  }
+
   function buildEnrichedMeta(id) {
     const mapId = normalizeMapId(id, 'dust');
     const base = (typeof MapGen !== 'undefined' && MapGen.MAP_BY_ID && MapGen.MAP_BY_ID[mapId]) || null;
@@ -1683,7 +1845,7 @@
       weather,
       gradient: extra.gradient || backdrop.cssGradient,
       badge: extra.badge || '',
-      imageUrl: extra.imageUrl || '',
+      imageUrl: extra.imageUrl || renderMapScenePreview(mapId),
       fallbackText: `${name} · ${en}${desc ? ' — ' + desc : ''}`,
       tips,
       sites: Array.isArray(extra.sitesPreview) ? extra.sitesPreview.map((s) => Object.assign({}, s)) : [],
@@ -1828,6 +1990,7 @@
     normalizeMapId,
     getLobbyBackdrop,
     getPreview,
+    renderMapScenePreview,
     getLoadingOverview,
     getRadarFloors,
     resolveFloor,

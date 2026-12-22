@@ -236,7 +236,9 @@ const RetakeEditor = (() => {
     currentInstance: null,
     lastOutcome: null,
   };
-  state.active = !!state.config.enabled;
+  // T01 (#10): 从 localStorage 读取已保存的回防配置绝不自动开启训练态，
+  // 避免保存配置并刷新后污染普通正式竞技局的游客迁移与战绩统计。
+  state.active = false;
 
   function extractMapCtx(mapOrCtx) {
     if (!mapOrCtx || typeof mapOrCtx !== 'object') return { map: null, world: null, game: null };
@@ -577,7 +579,16 @@ const RetakeEditor = (() => {
       status = 'early_defuse';
       label = `提前 ${earlySec.toFixed(2)}s 拆除`;
       detail = `C4 余量 ${earlySec.toFixed(2)}s · 拆弹耗时 ${defuseRequiredSec.toFixed(1)}s`;
-    } else if (reason === 'explode' || reason === 'exploded' || reason === 'detonate' || reason === 'bomb_exploded' || reason === 'timeout') {
+    } else if (
+      reason === 'bomb' ||
+      reason === 'explode' ||
+      reason === 'exploded' ||
+      reason === 'detonate' ||
+      reason === 'detonated' ||
+      reason === 'bomb_exploded' ||
+      reason === 'c4_explode' ||
+      reason === 'timeout'
+    ) {
       // 未拆完/爆炸：若传入负数 bombTimeLeftSec 直接作为超时差值，否则以 remainingDefuseSec - bombTimeLeftSec 精确计算
       if (hasBombTime && bombTimeLeftSec < 0) {
         overtimeSec = -bombTimeLeftSec;
@@ -600,6 +611,13 @@ const RetakeEditor = (() => {
       detail = `C4 剩余 ${earlySec.toFixed(2)}s`;
     }
 
+    const activeSite = p.site
+      ? (String(p.site).toUpperCase() === 'B' ? 'B' : 'A')
+      : ((state.currentInstance && state.currentInstance.site) || state.config.site);
+    const activeScenario = p.scenario
+      ? (String(p.scenario) === '1v3' ? '1v3' : '1v2')
+      : ((state.currentInstance && state.currentInstance.scenario) || state.config.scenario);
+
     const result = {
       won,
       reason,
@@ -611,8 +629,8 @@ const RetakeEditor = (() => {
       defuseRequiredSec,
       defuseProgressSec,
       seed: state.config.seed,
-      scenario: state.config.scenario,
-      site: state.config.site,
+      scenario: activeScenario,
+      site: activeSite,
       label,
       detail,
       evaluatedAt: Date.now(),
@@ -622,16 +640,26 @@ const RetakeEditor = (() => {
   }
 
   function isTrainingMode(gameOrMode) {
-    if (gameOrMode == null) return !!state.active;
+    if (gameOrMode == null) {
+      // 若当前存在运行中的正式对局，严格以实时对局模式为准，绝不因历史配置误判为训练局
+      const liveGame = (typeof window !== 'undefined' && window.Engine && window.Engine.game)
+        ? window.Engine.game
+        : null;
+      if (liveGame) return isTrainingMode(liveGame);
+      return !!state.active;
+    }
     if (typeof gameOrMode === 'string') {
       const id = gameOrMode.toLowerCase();
-      if (id === 'range' || id === 'training' || id === 'practice' || id === 'retake_training') return true;
+      if (id === 'range' || id === 'parkour' || id === 'training' || id === 'practice' || id === 'retake_training') return true;
       if (id === 'retake') return !!state.active;
       return false;
     }
     if (typeof gameOrMode === 'object') {
-      if (gameOrMode.isRetakeTraining || gameOrMode.retakeTraining || gameOrMode.retakeEditorActive || gameOrMode.isTestFire) {
+      if (gameOrMode.isRetakeTraining || gameOrMode.retakeTraining || gameOrMode.retakeEditorActive || gameOrMode.isTestFire || gameOrMode.isTraining) {
         return true;
+      }
+      if (gameOrMode.isTraining === false || gameOrMode.excludeFromFormalStats === false) {
+        return false;
       }
       const opts = gameOrMode.opts || gameOrMode.options || null;
       if (opts && (opts.retakeTraining || opts.retakeEditor || opts.training || opts.isRetakeTraining)) {
@@ -640,13 +668,14 @@ const RetakeEditor = (() => {
       const modeObj = gameOrMode.mode || gameOrMode;
       if (modeObj && (modeObj.isRetakeTraining || modeObj.retakeEditorActive)) return true;
       const modeId = String((modeObj && (modeObj.id || modeObj.modeId || modeObj.mode)) || '').toLowerCase();
-      if (modeId === 'range' || modeId === 'training' || modeId === 'practice' || modeId === 'retake_training') {
+      if (modeId === 'range' || modeId === 'parkour' || modeId === 'training' || modeId === 'practice' || modeId === 'retake_training') {
         return true;
       }
       if (modeId === 'retake') {
         return !!state.active;
       }
-      if (!modeId) return !!state.active;
+      if (modeId) return false;
+      // 传入无 modeId 的非对局对象（例如 guestDelta 统计包）绝不因历史配置误判为训练态
       return false;
     }
     return false;
@@ -696,8 +725,9 @@ const RetakeEditor = (() => {
 
     setConfig(partial) {
       state.config = normalizeConfig(partial, state.config);
-      if (partial && Object.prototype.hasOwnProperty.call(partial, 'enabled')) {
-        state.active = !!state.config.enabled;
+      // 仅保存配置不会自动把非训练对局变成训练态；仅显式关闭时同步停用
+      if (partial && Object.prototype.hasOwnProperty.call(partial, 'enabled') && !state.config.enabled) {
+        state.active = false;
       }
       writeStorage(state.config);
       return Object.assign({}, state.config);

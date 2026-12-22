@@ -11,13 +11,19 @@
 //         跨设备同步、未解锁或已移除物品透明安全回退）
 // ======================================================================
 (function () {
-  const STORAGE_KEY = 'sandstorm_cosmetics_v9_v1';
+  const LEGACY_STORAGE_KEY = 'sandstorm_cosmetics_v9_v1';
+  const STORAGE_KEY = LEGACY_STORAGE_KEY;
+  const GUEST_STORAGE_KEY = 'sandstorm_cosmetics_v9_guest_v1';
+  const USER_STORAGE_PREFIX = 'sandstorm_cosmetics_v9_u_';
+  const LEGACY_MIGRATION_KEY = 'sandstorm_cosmetics_v9_legacy_meta_v1';
   const SCHEMA_VERSION = 1;
   const MAX_STICKER_SLOTS = 4;
   const MAX_SCRAPE_STAGE = 4;
   const NAME_TAG_MIN_LEN = 1;
   const NAME_TAG_MAX_LEN = 20;
   const REACTIVE_MAX_STAGE = 3;
+  const MAX_TRACKED_KEYS = 64;
+  const LOADOUT_SLOT_KEY_RE = /^(CT|T):(default|comp|tdm|fun)$/;
 
   const TEAMS = Object.freeze(['CT', 'T']);
   const MODE_GROUPS = Object.freeze(['default', 'comp', 'tdm', 'fun']);
@@ -296,28 +302,130 @@
   }
 
   // -------------------- C06 状态结构与版本迁移（v0 -> schemaVersion: 1） --------------------
-  function emptyLoadoutPreset() {
+  function sanitizeOwnerId(raw) {
+    if (typeof raw !== 'string') return 'guest';
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'guest') return 'guest';
+    return trimmed.slice(0, 64);
+  }
+
+  function storageKeyForOwner(ownerId) {
+    const scope = sanitizeOwnerId(ownerId);
+    return scope === 'guest' ? GUEST_STORAGE_KEY : (USER_STORAGE_PREFIX + encodeURIComponent(scope));
+  }
+
+  function sanitizeTs(v) {
+    const n = Math.floor(Number(v) || 0);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(9_999_999_999_999, n);
+  }
+
+  function sanitizeTsMap(raw, keyValidator) {
+    const out = {};
+    if (!isPlainObj(raw)) return out;
+    const entries = [];
+    for (const [k, v] of Object.entries(raw)) {
+      const cleanK = keyValidator(k);
+      if (!cleanK) continue;
+      const ts = sanitizeTs(v);
+      if (ts > 0) entries.push([cleanK, ts]);
+    }
+    if (entries.length > MAX_TRACKED_KEYS) {
+      entries.sort((a, b) => b[1] - a[1]);
+      entries.length = MAX_TRACKED_KEYS;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      out[entries[i][0]] = entries[i][1];
+    }
+    return out;
+  }
+
+  function normLoadoutSlotKey(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    return LOADOUT_SLOT_KEY_RE.test(trimmed) ? trimmed : '';
+  }
+
+  function createEmptyMeta() {
+    return {
+      stickers: {},
+      nameTags: {},
+      gloves: { CT: 0, T: 0 },
+      loadouts: {},
+    };
+  }
+
+  function createEmptyDeleted() {
+    return {
+      stickers: {},
+      nameTags: {},
+      loadouts: {},
+    };
+  }
+
+  function isPresetEmpty(preset, defaultGloveId) {
+    if (!isPlainObj(preset)) return true;
+    if (preset.skins && Object.keys(preset.skins).length > 0) return false;
+    if (preset.charms && Object.keys(preset.charms).length > 0) return false;
+    if (preset.stickers && Object.keys(preset.stickers).length > 0) return false;
+    if (preset.nameTags && Object.keys(preset.nameTags).length > 0) return false;
+    if (preset.dogtagStyle) return false;
+    if (preset.mvpMusicKit) return false;
+    const defG = defaultGloveId || 'tactical_black';
+    if (preset.gloves && (preset.gloves.id !== defG || Math.abs((preset.gloves.wear || 0.08) - 0.08) > 0.001)) {
+      return false;
+    }
+    return true;
+  }
+
+  function hasNonEmptyCosmetics(st) {
+    if (!isPlainObj(st)) return false;
+    if (isPlainObj(st.stickers) && Object.keys(st.stickers).length > 0) return true;
+    if (isPlainObj(st.nameTags) && Object.keys(st.nameTags).length > 0) return true;
+    if (isPlainObj(st.gloves)) {
+      if (st.gloves.CT && (st.gloves.CT.id !== 'tactical_black' || Math.abs((st.gloves.CT.wear || 0.08) - 0.08) > 0.001)) return true;
+      if (st.gloves.T && (st.gloves.T.id !== 'desert_nomad' || Math.abs((st.gloves.T.wear || 0.08) - 0.08) > 0.001)) return true;
+    }
+    if (isPlainObj(st.loadouts)) {
+      for (const tm of TEAMS) {
+        const defG = tm === 'T' ? 'desert_nomad' : 'tactical_black';
+        for (const mg of MODE_GROUPS) {
+          if (!isPresetEmpty(st.loadouts[tm] && st.loadouts[tm][mg], defG)) return true;
+        }
+      }
+    }
+    if (isPlainObj(st._deleted)) {
+      if (isPlainObj(st._deleted.stickers) && Object.keys(st._deleted.stickers).length > 0) return true;
+      if (isPlainObj(st._deleted.nameTags) && Object.keys(st._deleted.nameTags).length > 0) return true;
+      if (isPlainObj(st._deleted.loadouts) && Object.keys(st._deleted.loadouts).length > 0) return true;
+    }
+    return false;
+  }
+
+  function emptyLoadoutPreset(defaultGloveId) {
     return {
       skins: {},
       stickers: {},
       nameTags: {},
       charms: {},
-      gloves: { id: 'tactical_black', wear: 0.08 },
+      gloves: { id: GLOVE_BY_ID[defaultGloveId] ? defaultGloveId : 'tactical_black', wear: 0.08 },
       dogtagStyle: '',
       mvpMusicKit: '',
     };
   }
 
-  function createEmptyState() {
+  function createEmptyState(ownerId) {
     const loadouts = {};
     for (const tm of TEAMS) {
+      const defG = tm === 'T' ? 'desert_nomad' : 'tactical_black';
       loadouts[tm] = {};
       for (const mg of MODE_GROUPS) {
-        loadouts[tm][mg] = emptyLoadoutPreset();
+        loadouts[tm][mg] = emptyLoadoutPreset(defG);
       }
     }
     return {
       schemaVersion: SCHEMA_VERSION,
+      ownerId: sanitizeOwnerId(ownerId || 'guest'),
       stickers: {},
       nameTags: {},
       gloves: {
@@ -325,6 +433,8 @@
         T: { id: 'desert_nomad', wear: 0.08 },
       },
       loadouts,
+      _meta: createEmptyMeta(),
+      _deleted: createEmptyDeleted(),
       updatedAt: '',
     };
   }
@@ -488,44 +598,205 @@
     if (typeof raw.updatedAt === 'string' && raw.updatedAt.length <= 40) {
       out.updatedAt = raw.updatedAt;
     }
+    if (typeof raw.ownerId === 'string' && raw.ownerId.trim()) {
+      out.ownerId = sanitizeOwnerId(raw.ownerId);
+    }
+
+    // 5) Per-key timestamps (_meta) & deletion tombstones (_deleted)
+    if (isPlainObj(raw._meta)) {
+      out._meta.stickers = sanitizeTsMap(raw._meta.stickers, normWeaponId);
+      out._meta.nameTags = sanitizeTsMap(raw._meta.nameTags, normWeaponId);
+      out._meta.loadouts = sanitizeTsMap(raw._meta.loadouts, normLoadoutSlotKey);
+      if (isPlainObj(raw._meta.gloves)) {
+        out._meta.gloves.CT = sanitizeTs(raw._meta.gloves.CT);
+        out._meta.gloves.T = sanitizeTs(raw._meta.gloves.T);
+      }
+    }
+    if (isPlainObj(raw._deleted)) {
+      out._deleted.stickers = sanitizeTsMap(raw._deleted.stickers, normWeaponId);
+      out._deleted.nameTags = sanitizeTsMap(raw._deleted.nameTags, normWeaponId);
+      out._deleted.loadouts = sanitizeTsMap(raw._deleted.loadouts, normLoadoutSlotKey);
+    }
+
+    // Reconcile internal consistency between values, _meta, and _deleted
+    for (const [wid, delTs] of Object.entries(out._deleted.stickers)) {
+      const wTs = out._meta.stickers[wid] || 0;
+      if (delTs > wTs) {
+        delete out.stickers[wid];
+        delete out._meta.stickers[wid];
+      } else if (out.stickers[wid]) {
+        delete out._deleted.stickers[wid];
+      }
+    }
+    for (const [wid, delTs] of Object.entries(out._deleted.nameTags)) {
+      const wTs = out._meta.nameTags[wid] || 0;
+      if (delTs > wTs) {
+        delete out.nameTags[wid];
+        delete out._meta.nameTags[wid];
+      } else if (out.nameTags[wid]) {
+        delete out._deleted.nameTags[wid];
+      }
+    }
+    for (const [lkey, delTs] of Object.entries(out._deleted.loadouts)) {
+      const wTs = out._meta.loadouts[lkey] || 0;
+      const parts = lkey.split(':');
+      const tm = parts[0];
+      const mg = parts[1];
+      if (delTs > wTs) {
+        if (out.loadouts[tm] && out.loadouts[tm][mg]) {
+          out.loadouts[tm][mg] = emptyLoadoutPreset(tm === 'T' ? 'desert_nomad' : 'tactical_black');
+        }
+        delete out._meta.loadouts[lkey];
+      } else if (wTs > 0) {
+        delete out._deleted.loadouts[lkey];
+      }
+    }
+
     out.schemaVersion = SCHEMA_VERSION;
     return out;
   }
 
-  // -------------------- 本地持久化与内存态 --------------------
-  let state = loadFromStorage();
+  // -------------------- 本地持久化与内存态（按账号隔离 + 旧档单次迁移） --------------------
+  let activeOwnerId = 'guest';
+  let lastMutationTs = 0;
+  let activeMatchLoadout = null;
+  let savedGlobalAchCosmetics = null;
+
+  function nextMutationTs() {
+    const now = Date.now();
+    lastMutationTs = Math.max(now, lastMutationTs + 1);
+    return lastMutationTs;
+  }
+
+  function readLegacyMeta() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(LEGACY_MIGRATION_KEY);
+        if (raw) {
+          const p = JSON.parse(raw);
+          if (isPlainObj(p)) {
+            return {
+              migrated: Boolean(p.migrated),
+              ownerId: typeof p.ownerId === 'string' ? p.ownerId : '',
+              claimableByFirstUser: Boolean(p.claimableByFirstUser),
+              migratedAt: typeof p.migratedAt === 'string' ? p.migratedAt : '',
+            };
+          }
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return { migrated: false, ownerId: '', claimableByFirstUser: false, migratedAt: '' };
+  }
+
+  function writeLegacyMeta(meta) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(LEGACY_MIGRATION_KEY, JSON.stringify({
+          migrated: Boolean(meta.migrated),
+          ownerId: typeof meta.ownerId === 'string' ? meta.ownerId : '',
+          claimableByFirstUser: Boolean(meta.claimableByFirstUser),
+          migratedAt: meta.migratedAt || new Date().toISOString(),
+        }));
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function readScopedStorage(scope) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(storageKeyForOwner(scope));
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (isPlainObj(parsed)) {
+            if (parsed.ownerId && sanitizeOwnerId(parsed.ownerId) !== scope) {
+              return null;
+            }
+            const migrated = migrateState(parsed);
+            migrated.ownerId = scope;
+            return migrated;
+          }
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function loadFromStorage(targetOwnerId) {
+    const scope = sanitizeOwnerId(targetOwnerId || activeOwnerId || 'guest');
+    const scoped = readScopedStorage(scope);
+    if (scoped) return scoped;
+
+    // 仅在尚未迁移过旧档时执行一次 v0/v1 遗留数据迁移，并立即清理遗留键，绝不允许其他账号重复吸收！
+    const legacyMeta = readLegacyMeta();
+    if (!legacyMeta.migrated) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          const rawLegacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+          if (rawLegacy) {
+            const parsed = JSON.parse(rawLegacy);
+            if (isPlainObj(parsed)) {
+              const migrated = migrateState(parsed);
+              migrated.ownerId = scope;
+              localStorage.setItem(storageKeyForOwner(scope), JSON.stringify(migrated));
+              localStorage.removeItem(LEGACY_STORAGE_KEY);
+              writeLegacyMeta({
+                migrated: true,
+                ownerId: scope,
+                claimableByFirstUser: scope === 'guest',
+                migratedAt: new Date().toISOString(),
+              });
+              return migrated;
+            }
+          }
+        }
+      } catch (e) { /* ignore */ }
+
+      if (
+        scope === 'guest' &&
+        typeof Settings !== 'undefined' &&
+        Settings.data &&
+        isPlainObj(Settings.data.cosmeticsV9) &&
+        (!Settings.data.cosmeticsV9.ownerId || sanitizeOwnerId(Settings.data.cosmeticsV9.ownerId) === 'guest')
+      ) {
+        const migrated = migrateState(Settings.data.cosmeticsV9);
+        migrated.ownerId = 'guest';
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(storageKeyForOwner('guest'), JSON.stringify(migrated));
+          }
+        } catch (e) { /* ignore */ }
+        writeLegacyMeta({
+          migrated: true,
+          ownerId: 'guest',
+          claimableByFirstUser: true,
+          migratedAt: new Date().toISOString(),
+        });
+        return migrated;
+      }
+    }
+
+    return createEmptyState(scope);
+  }
+
+  let state = loadFromStorage('guest');
   const stickerDrafts = Object.create(null);
   const stickerTexCache = Object.create(null);
   const gloveMatCache = Object.create(null);
   const reactiveByActor = Object.create(null);
   const listeners = new Set();
 
-  function loadFromStorage() {
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          return migrateState(parsed);
-        }
-      }
-    } catch (e) { /* ignore storage errors */ }
-    if (typeof Settings !== 'undefined' && Settings.data && isPlainObj(Settings.data.cosmeticsV9)) {
-      return migrateState(Settings.data.cosmeticsV9);
-    }
-    return createEmptyState();
-  }
-
   function persistState(triggerCloudSave = true) {
     state.schemaVersion = SCHEMA_VERSION;
+    state.ownerId = activeOwnerId;
     state.updatedAt = new Date().toISOString();
     try {
       if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        localStorage.setItem(storageKeyForOwner(activeOwnerId), JSON.stringify(state));
       }
     } catch (e) { /* ignore */ }
     if (typeof Settings !== 'undefined' && Settings.data) {
-      Settings.data.cosmeticsV9 = exportSyncState();
+      const exported = exportSyncState();
+      Settings.data.cosmeticsV9 = Object.assign({}, exported, { ownerId: activeOwnerId });
       if (triggerCloudSave && typeof Settings.save === 'function') {
         Settings.save();
       }
@@ -917,9 +1188,98 @@
     }
   }
 
-  // -------------------- 同步序列化 --------------------
+  // -------------------- 同步序列化 & 时间戳/墓碑合并助手 --------------------
   function exportSyncState() {
-    return migrateState(state);
+    const clean = migrateState(state);
+    delete clean.ownerId;
+    return clean;
+  }
+
+  function mergeKeyedMapWithTombstones(exMap, exMeta, exDel, incMap, incMeta, incDel, preferIncoming, cloneFn) {
+    const outMap = {};
+    const outMeta = {};
+    const outDel = {};
+    const keys = new Set([
+      ...Object.keys(exMap || {}),
+      ...Object.keys(exDel || {}),
+      ...Object.keys(incMap || {}),
+      ...Object.keys(incDel || {}),
+    ]);
+    for (const k of keys) {
+      const hasEx = Object.prototype.hasOwnProperty.call(exMap || {}, k);
+      const hasInc = Object.prototype.hasOwnProperty.call(incMap || {}, k);
+      const exDelTs = sanitizeTs(exDel && exDel[k]);
+      const incDelTs = sanitizeTs(incDel && incDel[k]);
+      const exWriteTs = hasEx ? (sanitizeTs(exMeta && exMeta[k]) || 1) : 0;
+      const incWriteTs = hasInc ? (sanitizeTs(incMeta && incMeta[k]) || 1) : 0;
+
+      const exIsDel = exDelTs > exWriteTs;
+      const incIsDel = incDelTs > incWriteTs;
+      const exTs = exIsDel ? exDelTs : exWriteTs;
+      const incTs = incIsDel ? incDelTs : incWriteTs;
+
+      if (exTs === 0 && incTs === 0) continue;
+
+      let chooseInc;
+      if (exTs === 0) {
+        chooseInc = true;
+      } else if (incTs === 0) {
+        chooseInc = false;
+      } else if (incTs !== exTs) {
+        chooseInc = incTs > exTs;
+      } else {
+        // 时间戳相同时：如一方有显式墓碑，按 preferIncoming 与墓碑优先处理
+        if (incIsDel && !exIsDel && preferIncoming) chooseInc = true;
+        else if (exIsDel && !incIsDel && !preferIncoming) chooseInc = false;
+        else chooseInc = Boolean(preferIncoming);
+      }
+
+      if (chooseInc) {
+        if (incIsDel) {
+          outDel[k] = incDelTs;
+        } else if (hasInc) {
+          outMap[k] = cloneFn ? cloneFn(incMap[k]) : incMap[k];
+          if (sanitizeTs(incMeta && incMeta[k]) > 0) outMeta[k] = sanitizeTs(incMeta[k]);
+        }
+      } else {
+        if (exIsDel) {
+          outDel[k] = exDelTs;
+        } else if (hasEx) {
+          outMap[k] = cloneFn ? cloneFn(exMap[k]) : exMap[k];
+          if (sanitizeTs(exMeta && exMeta[k]) > 0) outMeta[k] = sanitizeTs(exMeta[k]);
+        }
+      }
+    }
+    return { map: outMap, meta: outMeta, deleted: outDel };
+  }
+
+  function clearActiveLoadoutInternal(shouldEmit) {
+    activeMatchLoadout = null;
+    if (typeof Skins !== 'undefined' && typeof Skins.setLoadoutOverride === 'function') {
+      Skins.setLoadoutOverride(null);
+    }
+    if (typeof window !== 'undefined' && window.AchievementsV9) {
+      if (typeof window.AchievementsV9.setLoadoutOverride === 'function') {
+        window.AchievementsV9.setLoadoutOverride(null);
+      } else if (savedGlobalAchCosmetics) {
+        const prev = savedGlobalAchCosmetics;
+        savedGlobalAchCosmetics = null;
+        if (typeof window.AchievementsV9.setEquippedDogtagStyle === 'function' && prev.dogtagStyle) {
+          window.AchievementsV9.setEquippedDogtagStyle(prev.dogtagStyle, { force: true });
+        }
+        if (typeof window.AchievementsV9.setEquippedMvpMusicKit === 'function' && prev.mvpMusicKit) {
+          window.AchievementsV9.setEquippedMvpMusicKit(prev.mvpMusicKit, { force: true });
+        }
+      }
+    }
+    if (shouldEmit) emitChange();
+  }
+
+  function cancelAllDraftsInternal(shouldEmit) {
+    const keys = Object.keys(stickerDrafts);
+    for (let i = 0; i < keys.length; i++) delete stickerDrafts[keys[i]];
+    if (shouldEmit && keys.length > 0) emitChange();
+    return keys.length;
   }
 
   // -------------------- 公开 API --------------------
@@ -961,6 +1321,9 @@
       const wid = normWeaponId(weaponId);
       if (!wid) return [];
       if (stickerDrafts[wid]) return cloneStickers(stickerDrafts[wid]);
+      if (activeMatchLoadout && activeMatchLoadout.stickers && Array.isArray(activeMatchLoadout.stickers[wid])) {
+        return cloneStickers(activeMatchLoadout.stickers[wid]);
+      }
       return cloneStickers(state.stickers[wid] || []);
     },
 
@@ -1027,13 +1390,25 @@
       return wid ? cloneStickers(state.stickers[wid] || []) : [];
     },
 
+    cancelAllDrafts() {
+      return cancelAllDraftsInternal(true);
+    },
+
     commitStickerDraft(weaponId) {
       const wid = normWeaponId(weaponId);
       if (!wid) return [];
       if (stickerDrafts[wid]) {
         const clean = sanitizeWeaponStickers(stickerDrafts[wid], wid);
-        if (clean.length) state.stickers[wid] = clean;
-        else delete state.stickers[wid];
+        const ts = nextMutationTs();
+        if (clean.length) {
+          state.stickers[wid] = clean;
+          state._meta.stickers[wid] = ts;
+          delete state._deleted.stickers[wid];
+        } else {
+          delete state.stickers[wid];
+          delete state._meta.stickers[wid];
+          state._deleted.stickers[wid] = ts;
+        }
         delete stickerDrafts[wid];
         persistState(true);
       }
@@ -1044,8 +1419,16 @@
       const wid = normWeaponId(weaponId);
       if (!wid) return [];
       const clean = sanitizeWeaponStickers(list, wid);
-      if (clean.length) state.stickers[wid] = clean;
-      else delete state.stickers[wid];
+      const ts = nextMutationTs();
+      if (clean.length) {
+        state.stickers[wid] = clean;
+        state._meta.stickers[wid] = ts;
+        delete state._deleted.stickers[wid];
+      } else {
+        delete state.stickers[wid];
+        delete state._meta.stickers[wid];
+        state._deleted.stickers[wid] = ts;
+      }
       delete stickerDrafts[wid];
       persistState(true);
       return cloneStickers(state.stickers[wid] || []);
@@ -1065,14 +1448,19 @@
       const wid = normWeaponId(weaponId);
       if (!wid) return { ok: false, text: '', error: '无效武器标识', code: 'INVALID_WEAPON' };
       const rawStr = raw == null ? '' : String(raw).trim();
+      const ts = nextMutationTs();
       if (!rawStr) {
         delete state.nameTags[wid];
+        delete state._meta.nameTags[wid];
+        state._deleted.nameTags[wid] = ts;
         persistState(true);
         return { ok: true, text: '', error: '', code: 'CLEARED' };
       }
       const res = validateNameTag(rawStr);
       if (!res.ok) return res;
       state.nameTags[wid] = res.text;
+      state._meta.nameTags[wid] = ts;
+      delete state._deleted.nameTags[wid];
       persistState(true);
       return res;
     },
@@ -1081,7 +1469,11 @@
     getEffectiveNameTag(weaponInst, ownSavedTags, ownOwnerId) {
       const inst = isPlainObj(weaponInst) ? weaponInst : null;
       const wid = normWeaponId((inst && (inst.id || inst.weaponId)) || (typeof weaponInst === 'string' ? weaponInst : ''));
-      const savedMap = isPlainObj(ownSavedTags) ? ownSavedTags : state.nameTags;
+      const savedMap = isPlainObj(ownSavedTags)
+        ? ownSavedTags
+        : ((activeMatchLoadout && isPlainObj(activeMatchLoadout.nameTags) && wid && typeof activeMatchLoadout.nameTags[wid] === 'string')
+          ? activeMatchLoadout.nameTags
+          : state.nameTags);
 
       if (inst) {
         const instOwner = inst.ownerId != null ? String(inst.ownerId) : '';
@@ -1136,13 +1528,22 @@
       const prev = CosmeticsV9.getEquippedGlove(tm, modeGroup);
       const w = round3(clampNum(wear != null ? wear : prev.wear, 0, 0.75));
       const spec = { id, wear: w };
+      const ts = nextMutationTs();
       if (modeGroup) {
         const mg = normModeGroup(modeGroup);
         state.loadouts[tm][mg].gloves = Object.assign({}, spec);
-        if (mg === 'default') state.gloves[tm] = Object.assign({}, spec);
+        state._meta.loadouts[`${tm}:${mg}`] = ts;
+        delete state._deleted.loadouts[`${tm}:${mg}`];
+        if (mg === 'default') {
+          state.gloves[tm] = Object.assign({}, spec);
+          state._meta.gloves[tm] = ts;
+        }
       } else {
         state.gloves[tm] = Object.assign({}, spec);
         state.loadouts[tm].default.gloves = Object.assign({}, spec);
+        state._meta.gloves[tm] = ts;
+        state._meta.loadouts[`${tm}:default`] = ts;
+        delete state._deleted.loadouts[`${tm}:default`];
       }
       persistState(true);
       return spec;
@@ -1216,34 +1617,82 @@
       return JSON.parse(JSON.stringify(src));
     },
 
-    saveLoadoutPreset(team = 'CT', modeGroup = 'default', patch = {}) {
+    saveLoadoutPreset(team = 'CT', modeGroup = 'default', patch = {}, opts = {}) {
       const tm = normTeam(team);
       const mg = normModeGroup(modeGroup);
-      const prev = state.loadouts[tm][mg] || emptyLoadoutPreset();
+      const defGlove = (state.gloves[tm] && state.gloves[tm].id) || (tm === 'T' ? 'desert_nomad' : 'tactical_black');
+      const prev = opts && opts.replace
+        ? emptyLoadoutPreset(defGlove)
+        : (state.loadouts[tm][mg] || emptyLoadoutPreset(defGlove));
       const merged = Object.assign({}, prev);
       if (isPlainObj(patch)) {
-        if (isPlainObj(patch.skins)) merged.skins = Object.assign({}, prev.skins, patch.skins);
-        if (isPlainObj(patch.charms)) merged.charms = Object.assign({}, prev.charms, patch.charms);
-        if (isPlainObj(patch.stickers)) merged.stickers = Object.assign({}, prev.stickers, patch.stickers);
-        if (isPlainObj(patch.nameTags)) merged.nameTags = Object.assign({}, prev.nameTags, patch.nameTags);
+        if (isPlainObj(patch.skins)) {
+          merged.skins = opts && opts.replace ? Object.assign({}, patch.skins) : Object.assign({}, prev.skins, patch.skins);
+          for (const [k, v] of Object.entries(patch.skins)) {
+            if (v === null || v === '') delete merged.skins[k];
+          }
+        }
+        if (isPlainObj(patch.charms)) {
+          merged.charms = opts && opts.replace ? Object.assign({}, patch.charms) : Object.assign({}, prev.charms, patch.charms);
+          for (const [k, v] of Object.entries(patch.charms)) {
+            if (v === null || v === '') delete merged.charms[k];
+          }
+        }
+        if (isPlainObj(patch.stickers)) {
+          merged.stickers = opts && opts.replace ? Object.assign({}, patch.stickers) : Object.assign({}, prev.stickers, patch.stickers);
+          for (const [k, v] of Object.entries(patch.stickers)) {
+            if (!Array.isArray(v) || v.length === 0) delete merged.stickers[k];
+          }
+        }
+        if (isPlainObj(patch.nameTags)) {
+          merged.nameTags = opts && opts.replace ? Object.assign({}, patch.nameTags) : Object.assign({}, prev.nameTags, patch.nameTags);
+          for (const [k, v] of Object.entries(patch.nameTags)) {
+            if (v === null || v === '') delete merged.nameTags[k];
+          }
+        }
         if (patch.gloves !== undefined) merged.gloves = patch.gloves;
         if (patch.dogtagStyle !== undefined) merged.dogtagStyle = patch.dogtagStyle;
         if (patch.mvpMusicKit !== undefined) merged.mvpMusicKit = patch.mvpMusicKit;
       }
-      const clean = sanitizePreset(merged, tm === 'T' ? 'desert_nomad' : 'tactical_black');
+      const clean = sanitizePreset(merged, defGlove);
+      const ts = nextMutationTs();
+      const lkey = `${tm}:${mg}`;
       state.loadouts[tm][mg] = clean;
-      if (mg === 'default') {
+      state._meta.loadouts[lkey] = ts;
+      delete state._deleted.loadouts[lkey];
+      if (mg === 'default' && patch && patch.gloves !== undefined) {
         state.gloves[tm] = { id: clean.gloves.id, wear: clean.gloves.wear };
+        state._meta.gloves[tm] = ts;
       }
       persistState(true);
       return JSON.parse(JSON.stringify(clean));
     },
 
+    clearLoadoutPreset(team = 'CT', modeGroup = 'default') {
+      const tm = normTeam(team);
+      const mg = normModeGroup(modeGroup);
+      const defGlove = tm === 'T' ? 'desert_nomad' : 'tactical_black';
+      const lkey = `${tm}:${mg}`;
+      const ts = nextMutationTs();
+      state.loadouts[tm][mg] = emptyLoadoutPreset(defGlove);
+      delete state._meta.loadouts[lkey];
+      state._deleted.loadouts[lkey] = ts;
+      persistState(true);
+      return JSON.parse(JSON.stringify(state.loadouts[tm][mg]));
+    },
+
     resolveLoadout(team = 'CT', modeGroup = 'default', opts = {}) {
       const tm = normTeam(team);
       const mg = normModeGroup(modeGroup);
-      const defPreset = (state.loadouts[tm] && state.loadouts[tm].default) || emptyLoadoutPreset();
+      const defPreset = (state.loadouts[tm] && state.loadouts[tm].default) || emptyLoadoutPreset(tm === 'T' ? 'desert_nomad' : 'tactical_black');
       const modePreset = (mg !== 'default' && state.loadouts[tm] && state.loadouts[tm][mg]) ? state.loadouts[tm][mg] : null;
+      const modeHasCustom = Boolean(
+        modePreset &&
+        (
+          (state._meta && state._meta.loadouts && state._meta.loadouts[`${tm}:${mg}`] > 0) ||
+          !isPresetEmpty(modePreset, tm === 'T' ? 'desert_nomad' : 'tactical_black')
+        ),
+      );
       const fallbacks = [];
 
       const checkUnlock = (kind, id) => defaultIsUnlocked(kind, id, opts);
@@ -1314,10 +1763,10 @@
         if (vr.ok) resolvedTags[cleanWid] = vr.text;
       }
 
-      // gloves
-      const rawGlove = (modePreset && modePreset.gloves && modePreset.gloves.id)
+      // gloves（若模式预设未自定义则沿用阵营默认手套）
+      const rawGlove = (modeHasCustom && modePreset && modePreset.gloves && modePreset.gloves.id)
         ? modePreset.gloves
-        : (defPreset.gloves || state.gloves[tm] || { id: 'tactical_black', wear: 0.08 });
+        : ((defPreset.gloves && defPreset.gloves.id) ? defPreset.gloves : (state.gloves[tm] || { id: 'tactical_black', wear: 0.08 }));
       let resolvedGlove = { id: rawGlove.id, wear: clampNum(rawGlove.wear, 0, 0.75) };
       if (!checkUnlock('glove', resolvedGlove.id)) {
         fallbacks.push({ kind: 'glove', requested: resolvedGlove.id, fallback: 'tactical_black' });
@@ -1352,6 +1801,7 @@
         stickers: resolvedStickers,
         nameTags: resolvedTags,
         gloves: resolvedGlove,
+        glove: Object.assign({}, resolvedGlove),
         dogtagStyle: resolvedDogtag,
         mvpMusicKit: resolvedMusic,
         fallbacks,
@@ -1361,50 +1811,268 @@
     applyLoadoutForMatch(team = 'CT', mode = 'comp', opts = {}) {
       const mg = modeToGroup(mode);
       const resolved = CosmeticsV9.resolveLoadout(team, mg, opts);
-      if (opts && opts.vm && typeof opts.vm.setGloves === 'function') {
-        opts.vm.setGloves(resolved.gloves.id, resolved.gloves.wear, resolved.team);
-      } else if (typeof ViewModel !== 'undefined' && ViewModel._activeInstance && typeof ViewModel._activeInstance.setGloves === 'function') {
-        ViewModel._activeInstance.setGloves(resolved.gloves.id, resolved.gloves.wear, resolved.team);
+      activeMatchLoadout = resolved;
+
+      // 1) 非破坏性应用枪皮 & 挂件覆写（不篡改 Settings.data 全局默认皮肤）
+      if (opts.applySkinsOverride !== false && typeof Skins !== 'undefined' && typeof Skins.setLoadoutOverride === 'function') {
+        Skins.setLoadoutOverride({
+          skins: resolved.skins,
+          charms: resolved.charms,
+          team: resolved.team,
+          modeGroup: resolved.modeGroup,
+        });
       }
+
+      // 2) 应用手套及当前 1P 武器外观（枪皮/挂件/贴纸/铭牌）
+      const vm = (opts && opts.vm) || (typeof ViewModel !== 'undefined' ? ViewModel._activeInstance : null);
+      if (vm) {
+        if (typeof vm.applyLoadout === 'function') {
+          vm.applyLoadout(resolved, { refreshWeapon: opts.refreshViewModel !== false });
+        } else if (typeof vm.setGloves === 'function') {
+          vm.setGloves(resolved.gloves.id, resolved.gloves.wear, resolved.team);
+        }
+      }
+
+      // 3) 非破坏性应用军牌样式 & MVP 音乐盒（退出预览/对局通过 clearActiveLoadout 还原全局配置）
       if (typeof window !== 'undefined' && window.AchievementsV9) {
-        if (typeof window.AchievementsV9.setEquippedDogtagStyle === 'function' && resolved.dogtagStyle) {
-          window.AchievementsV9.setEquippedDogtagStyle(resolved.dogtagStyle, { force: false });
-        }
-        if (typeof window.AchievementsV9.setEquippedMvpMusicKit === 'function' && resolved.mvpMusicKit) {
-          window.AchievementsV9.setEquippedMvpMusicKit(resolved.mvpMusicKit, { force: false });
+        if (typeof window.AchievementsV9.setLoadoutOverride === 'function') {
+          window.AchievementsV9.setLoadoutOverride({
+            dogtagStyle: resolved.dogtagStyle,
+            mvpMusicKit: resolved.mvpMusicKit,
+          });
+        } else {
+          if (!savedGlobalAchCosmetics) {
+            savedGlobalAchCosmetics = {
+              dogtagStyle: typeof window.AchievementsV9.getEquippedDogtagStyle === 'function'
+                ? window.AchievementsV9.getEquippedDogtagStyle()
+                : 'tactical_steel',
+              mvpMusicKit: typeof window.AchievementsV9.getEquippedMvpMusicKit === 'function'
+                ? window.AchievementsV9.getEquippedMvpMusicKit()
+                : 'default_sandstorm',
+            };
+          }
+          if (typeof window.AchievementsV9.setEquippedDogtagStyle === 'function' && resolved.dogtagStyle) {
+            window.AchievementsV9.setEquippedDogtagStyle(resolved.dogtagStyle, { force: false });
+          }
+          if (typeof window.AchievementsV9.setEquippedMvpMusicKit === 'function' && resolved.mvpMusicKit) {
+            window.AchievementsV9.setEquippedMvpMusicKit(resolved.mvpMusicKit, { force: false });
+          }
         }
       }
+      emitChange();
       return resolved;
+    },
+
+    getActiveLoadout() {
+      return activeMatchLoadout ? JSON.parse(JSON.stringify(activeMatchLoadout)) : null;
+    },
+
+    clearActiveLoadout() {
+      clearActiveLoadoutInternal(true);
     },
 
     isCosmeticUnlocked(kind, id, opts) {
       return defaultIsUnlocked(kind, id, opts);
     },
 
-    // ---- 账号跨设备同步 ----
+    // ---- 账号作用域隔离 & 跨设备墓碑合并（RW2 #15） ----
+    getAccountScope() {
+      return activeOwnerId;
+    },
+
+    setAccountScope(userId, opts = {}) {
+      const nextScope = sanitizeOwnerId(userId || 'guest');
+      const prevScope = activeOwnerId;
+      if (nextScope === prevScope) {
+        return { prevOwner: prevScope, ownerId: nextScope, switched: false };
+      }
+
+      // 切号/登出瞬间立即丢弃未提交草稿与激活预设覆写，严禁跨账号污染！
+      cancelAllDraftsInternal(false);
+      clearActiveLoadoutInternal(false);
+
+      if (nextScope === 'guest') {
+        CosmeticsV9.resetForLogout();
+        return { prevOwner: prevScope, ownerId: 'guest', switched: true };
+      }
+
+      if (prevScope !== 'guest') {
+        // 直接从用户 A 切换到用户 B（未经过登出态）：彻底清空内存与 Settings 缓存，只加载用户 B 自身作用域
+        if (typeof Settings !== 'undefined' && Settings.data) {
+          Settings.data.cosmeticsV9 = null;
+        }
+        writeLegacyMeta({
+          migrated: true,
+          ownerId: prevScope,
+          claimableByFirstUser: false,
+          migratedAt: new Date().toISOString(),
+        });
+        activeOwnerId = nextScope;
+        state = loadFromStorage(nextScope);
+        state.ownerId = nextScope;
+        emitChange();
+        return { prevOwner: prevScope, ownerId: nextScope, switched: true };
+      }
+
+      // prevScope === 'guest' -> 登录用户 nextScope
+      const legacyMeta = readLegacyMeta();
+      const guestState = state;
+      const guestHasData = hasNonEmptyCosmetics(guestState);
+      const existingUserState = readScopedStorage(nextScope);
+      const allowClaimGuest = opts.discardGuest !== true && opts.claimGuest !== false;
+
+      if (typeof Settings !== 'undefined' && Settings.data && isPlainObj(Settings.data.cosmeticsV9)) {
+        const settingsOwner = Settings.data.cosmeticsV9.ownerId ? sanitizeOwnerId(Settings.data.cosmeticsV9.ownerId) : 'guest';
+        if (settingsOwner !== 'guest' && settingsOwner !== nextScope) {
+          Settings.data.cosmeticsV9 = null;
+        }
+      }
+
+      activeOwnerId = nextScope;
+      if (existingUserState) {
+        state = existingUserState;
+      } else if (allowClaimGuest && guestHasData && (!legacyMeta.migrated || legacyMeta.claimableByFirstUser || legacyMeta.ownerId === 'guest')) {
+        state = migrateState(guestState);
+        state.ownerId = nextScope;
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(storageKeyForOwner(nextScope), JSON.stringify(state));
+            localStorage.removeItem(GUEST_STORAGE_KEY);
+            localStorage.removeItem(LEGACY_STORAGE_KEY);
+          }
+        } catch (e) { /* ignore */ }
+      } else {
+        state = loadFromStorage(nextScope);
+        state.ownerId = nextScope;
+      }
+
+      // 只要有真实账号接管过该浏览器，旧版遗留数据立即封存，后续其他账号永不再吸收！
+      writeLegacyMeta({
+        migrated: true,
+        ownerId: nextScope,
+        claimableByFirstUser: false,
+        migratedAt: new Date().toISOString(),
+      });
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+        }
+      } catch (e) { /* ignore */ }
+
+      emitChange();
+      return { prevOwner: prevScope, ownerId: nextScope, switched: true };
+    },
+
     exportSyncState,
 
     mergeCloudState(cloudRaw, opts = {}) {
       if (!isPlainObj(cloudRaw)) return exportSyncState();
+
+      // 严格校验账号归属：若当前处于另一用户 A，先彻底切至用户 B 隔离域再合并，严禁并入 A 的数据！
+      if (typeof opts.ownerUserId === 'string' && opts.ownerUserId.trim()) {
+        const targetOwner = sanitizeOwnerId(opts.ownerUserId);
+        if (targetOwner !== activeOwnerId) {
+          CosmeticsV9.setAccountScope(targetOwner, {
+            discardGuest: activeOwnerId !== 'guest',
+            claimGuest: activeOwnerId === 'guest',
+          });
+        }
+      }
+
       const cloud = migrateState(cloudRaw);
       const preferCloud = opts.preferCloud !== false;
-      const next = createEmptyState();
+      const next = createEmptyState(activeOwnerId);
 
-      // Stickers & NameTags & Gloves & Loadouts
-      next.stickers = preferCloud
-        ? Object.assign({}, state.stickers, cloud.stickers)
-        : Object.assign({}, cloud.stickers, state.stickers);
-      next.nameTags = preferCloud
-        ? Object.assign({}, state.nameTags, cloud.nameTags)
-        : Object.assign({}, cloud.nameTags, state.nameTags);
-      next.gloves = preferCloud
-        ? { CT: cloud.gloves.CT, T: cloud.gloves.T }
-        : { CT: state.gloves.CT, T: state.gloves.T };
+      // 1) Stickers（带时间戳与墓碑，删除后绝不复活）
+      const mStickers = mergeKeyedMapWithTombstones(
+        state.stickers,
+        state._meta && state._meta.stickers,
+        state._deleted && state._deleted.stickers,
+        cloud.stickers,
+        cloud._meta && cloud._meta.stickers,
+        cloud._deleted && cloud._deleted.stickers,
+        preferCloud,
+        cloneStickers,
+      );
+      next.stickers = mStickers.map;
+      next._meta.stickers = mStickers.meta;
+      next._deleted.stickers = mStickers.deleted;
 
+      // 2) NameTags（带时间戳与墓碑，清空最后一条后绝不复活）
+      const mTags = mergeKeyedMapWithTombstones(
+        state.nameTags,
+        state._meta && state._meta.nameTags,
+        state._deleted && state._deleted.nameTags,
+        cloud.nameTags,
+        cloud._meta && cloud._meta.nameTags,
+        cloud._deleted && cloud._deleted.nameTags,
+        preferCloud,
+        null,
+      );
+      next.nameTags = mTags.map;
+      next._meta.nameTags = mTags.meta;
+      next._deleted.nameTags = mTags.deleted;
+
+      // 3) Gloves
       for (const tm of TEAMS) {
+        const localGTs = sanitizeTs(state._meta && state._meta.gloves && state._meta.gloves[tm]);
+        const cloudGTs = sanitizeTs(cloud._meta && cloud._meta.gloves && cloud._meta.gloves[tm]);
+        const takeCloud = cloudGTs !== localGTs ? (cloudGTs > localGTs) : preferCloud;
+        next.gloves[tm] = takeCloud ? Object.assign({}, cloud.gloves[tm]) : Object.assign({}, state.gloves[tm]);
+        next._meta.gloves[tm] = Math.max(localGTs, cloudGTs);
+      }
+
+      // 4) Loadouts per (CT|T, default|comp|tdm|fun) with per-slot timestamps & tombstones
+      for (const tm of TEAMS) {
+        const defG = tm === 'T' ? 'desert_nomad' : 'tactical_black';
         for (const mg of MODE_GROUPS) {
+          const lkey = `${tm}:${mg}`;
           const localP = state.loadouts[tm][mg];
           const cloudP = cloud.loadouts[tm][mg];
+          const localDelTs = sanitizeTs(state._deleted && state._deleted.loadouts && state._deleted.loadouts[lkey]);
+          const cloudDelTs = sanitizeTs(cloud._deleted && cloud._deleted.loadouts && cloud._deleted.loadouts[lkey]);
+          const localWTs = sanitizeTs(state._meta && state._meta.loadouts && state._meta.loadouts[lkey]);
+          const cloudWTs = sanitizeTs(cloud._meta && cloud._meta.loadouts && cloud._meta.loadouts[lkey]);
+
+          const localIsDel = localDelTs > localWTs;
+          const cloudIsDel = cloudDelTs > cloudWTs;
+          const localEffTs = localIsDel ? localDelTs : localWTs;
+          const cloudEffTs = cloudIsDel ? cloudDelTs : cloudWTs;
+
+          if (localIsDel || cloudIsDel) {
+            const chooseCloud = cloudEffTs !== localEffTs ? (cloudEffTs > localEffTs) : preferCloud;
+            if (chooseCloud) {
+              if (cloudIsDel) {
+                next.loadouts[tm][mg] = emptyLoadoutPreset(defG);
+                next._deleted.loadouts[lkey] = cloudDelTs;
+              } else {
+                next.loadouts[tm][mg] = JSON.parse(JSON.stringify(cloudP));
+                if (cloudWTs > 0) next._meta.loadouts[lkey] = cloudWTs;
+              }
+            } else {
+              if (localIsDel) {
+                next.loadouts[tm][mg] = emptyLoadoutPreset(defG);
+                next._deleted.loadouts[lkey] = localDelTs;
+              } else {
+                next.loadouts[tm][mg] = JSON.parse(JSON.stringify(localP));
+                if (localWTs > 0) next._meta.loadouts[lkey] = localWTs;
+              }
+            }
+            continue;
+          }
+
+          if (cloudWTs > 0 || localWTs > 0) {
+            if (cloudWTs > localWTs || (cloudWTs === localWTs && preferCloud)) {
+              next.loadouts[tm][mg] = JSON.parse(JSON.stringify(cloudP));
+              next._meta.loadouts[lkey] = cloudWTs;
+            } else {
+              next.loadouts[tm][mg] = JSON.parse(JSON.stringify(localP));
+              next._meta.loadouts[lkey] = localWTs;
+            }
+            continue;
+          }
+
+          // 兼容无时间戳旧快照的字段级合并
           next.loadouts[tm][mg] = preferCloud
             ? {
                 skins: Object.assign({}, localP.skins, cloudP.skins),
@@ -1428,23 +2096,57 @@
       }
       next.updatedAt = cloud.updatedAt || state.updatedAt || new Date().toISOString();
       state = migrateState(next);
+      state.ownerId = activeOwnerId;
       persistState(false);
       return exportSyncState();
     },
 
     resetForLogout() {
-      state = createEmptyState();
-      for (const k of Object.keys(stickerDrafts)) delete stickerDrafts[k];
+      const prevOwner = activeOwnerId;
+      cancelAllDraftsInternal(false);
+      clearActiveLoadoutInternal(false);
       try {
-        if (typeof localStorage !== 'undefined') localStorage.removeItem(STORAGE_KEY);
+        if (typeof localStorage !== 'undefined') {
+          if (prevOwner && prevOwner !== 'guest') {
+            localStorage.removeItem(storageKeyForOwner(prevOwner));
+          }
+          localStorage.removeItem(GUEST_STORAGE_KEY);
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+        }
       } catch (e) { /* ignore */ }
+      writeLegacyMeta({
+        migrated: true,
+        ownerId: '',
+        claimableByFirstUser: false,
+        migratedAt: new Date().toISOString(),
+      });
+      if (typeof Settings !== 'undefined' && Settings.data) {
+        Settings.data.cosmeticsV9 = null;
+      }
+      activeOwnerId = 'guest';
+      state = createEmptyState('guest');
       emitChange();
     },
 
     _resetForTest() {
-      state = createEmptyState();
-      for (const k of Object.keys(stickerDrafts)) delete stickerDrafts[k];
+      const prevOwner = activeOwnerId;
+      cancelAllDraftsInternal(false);
+      clearActiveLoadoutInternal(false);
+      savedGlobalAchCosmetics = null;
+      activeOwnerId = 'guest';
+      lastMutationTs = 0;
+      state = createEmptyState('guest');
       for (const k of Object.keys(reactiveByActor)) delete reactiveByActor[k];
+      try {
+        if (typeof localStorage !== 'undefined') {
+          if (prevOwner && prevOwner !== 'guest') {
+            localStorage.removeItem(storageKeyForOwner(prevOwner));
+          }
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+          localStorage.removeItem(GUEST_STORAGE_KEY);
+          localStorage.removeItem(LEGACY_MIGRATION_KEY);
+        }
+      } catch (e) { /* ignore */ }
       syncLocalReactiveUniform();
     },
   };

@@ -466,6 +466,21 @@ const Contracts = (() => {
     return best;
   }
 
+  function isTrainingExcluded(evt) {
+    if (!evt || typeof evt !== 'object') return false;
+    if (evt.isTestFire || evt.isTraining || evt.isRetakeTraining) return true;
+    const mid = String(evt.modeId || (evt.game && evt.game.mode && evt.game.mode.id) || '').toLowerCase();
+    if (mid === 'range' || mid === 'training' || mid === 'practice' || mid === 'retake_training') return true;
+    if (typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function') {
+      if (evt.game) {
+        if (window.RetakeEditor.shouldExcludeFromFormalStats(evt.game)) return true;
+      } else if (mid === 'retake' && window.RetakeEditor.shouldExcludeFromFormalStats('retake')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   const api = {
     MASTERY_TIERS,
     HONOR_ROADMAP,
@@ -481,7 +496,7 @@ const Contracts = (() => {
 
     onKill(evt) {
       if (!evt || typeof evt !== 'object') return;
-      if (evt.modeId === 'range' || evt.isTestFire) return;
+      if (isTrainingExcluded(evt)) return;
       const st = ensureLoaded();
       const wid = evt.weaponId || '';
       const isHs = !!evt.hs;
@@ -507,7 +522,7 @@ const Contracts = (() => {
 
     onDamage(evt) {
       if (!evt || typeof evt !== 'object') return;
-      if (evt.modeId === 'range' || evt.isTestFire) return;
+      if (isTrainingExcluded(evt)) return;
       const dmg = Math.max(0, Number(evt.dmg) || 0);
       if (dmg <= 0) return;
       const st = ensureLoaded();
@@ -521,7 +536,7 @@ const Contracts = (() => {
 
     onModeFinish(evt) {
       if (!evt || typeof evt !== 'object') return;
-      if (evt.modeId === 'range' || evt.isTestFire) return;
+      if (isTrainingExcluded(evt)) return;
       const st = ensureLoaded();
       if (evt.won) {
         advanceMetric('wins', 1);
@@ -543,7 +558,8 @@ const Contracts = (() => {
       saveState();
     },
 
-    onBreakableShatter() {
+    onBreakableShatter(evt) {
+      if (evt && isTrainingExcluded(evt)) return;
       const st = ensureLoaded();
       st.lifetime.breakablesShattered = (st.lifetime.breakablesShattered || 0) + 1;
       saveState();

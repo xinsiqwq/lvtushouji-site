@@ -685,6 +685,8 @@
   // ====================================================================
   //  R03 徽章解析 & R04 回合内状态追踪器
   // ====================================================================
+  const matchSeenEventIds = new Set();
+
   const roundState = {
     matchId: '',
     round: 0,
@@ -826,8 +828,31 @@
     canAwardInContext,
     buildKillBadges,
 
-    resetMatchUnlocks() {
+    resetMatchUnlocks(nextMatchId) {
       newlyUnlockedThisMatch = [];
+      matchSeenEventIds.clear();
+      // R04 (#29): 连续 TDM / FFA / 军备竞赛重赛必须彻底重置去重键与局内统计，绝不残留上一局状态
+      roundState.matchId = nextMatchId != null ? String(nextMatchId) : '';
+      roundState.round = 0;
+      roundState.half = 1;
+      roundState.liveStartT = null;
+      roundState.firstKillClaimed = false;
+      roundState.seenEventIds.clear();
+      roundState.teamInitialIds.CT.clear();
+      roundState.teamInitialIds.T.clear();
+      roundState.aliveByTeam.CT.clear();
+      roundState.aliveByTeam.T.clear();
+      roundState.clutchStartEnemies.clear();
+      roundState.actorStats.clear();
+    },
+
+    beginMatch(ctx) {
+      const c = ctx || {};
+      this.resetMatchUnlocks(c.matchId || ('m_' + (c.matchGen || 1)));
+      if (c.modeId) roundState.modeId = String(c.modeId).toLowerCase();
+      roundState.isTraining = Boolean(c.isTraining || c.isRetakeTraining);
+      if (c.liveStartT != null) roundState.liveStartT = Number(c.liveStartT);
+      return { matchId: roundState.matchId, modeId: roundState.modeId };
     },
 
     getNewlyUnlockedThisMatch() {
@@ -878,13 +903,101 @@
       const st = getActorRound(actorId);
       if (!st) return;
       const o = opts || {};
+      const mId = String(o.matchId || roundState.matchId);
+      const rd = o.round != null ? o.round : roundState.round;
       if (o.eventId != null && o.eventId !== '') {
-        const key = 'shot:' + String(o.eventId);
+        const key = 'shot:' + mId + ':' + String(rd) + ':' + String(o.eventId);
         if (roundState.seenEventIds.has(key)) return;
         roundState.seenEventIds.add(key);
       }
       st.shots += 1;
-      if (o.hit) st.hits += 1;
+      if (o.hit) {
+        if (o.eventId != null && o.eventId !== '') {
+          const hitKey = 'shothit:' + mId + ':' + String(rd) + ':' + String(o.eventId);
+          if (!roundState.seenEventIds.has(hitKey)) {
+            roundState.seenEventIds.add(hitKey);
+            st.hits += 1;
+          }
+        } else {
+          st.hits += 1;
+        }
+      }
+    },
+
+    // R04 (#29): 在 applyDamage / kill 之前登记命中，确保 3 枪 3 中 3 杀在第三击判定时即为 3/3 (100%)
+    recordShotHit(actorId, opts) {
+      const st = getActorRound(actorId);
+      if (!st) return false;
+      const o = opts || {};
+      const mId = String(o.matchId || roundState.matchId);
+      const rd = o.round != null ? o.round : roundState.round;
+      if (o.eventId != null && o.eventId !== '') {
+        const hitKey = 'shothit:' + mId + ':' + String(rd) + ':' + String(o.eventId);
+        if (roundState.seenEventIds.has(hitKey)) return false;
+        roundState.seenEventIds.add(hitKey);
+      }
+      st.hits += 1;
+      if (st.shots < st.hits) st.shots = st.hits;
+      return true;
+    },
+
+    // R03-R05 (#13): 客户端接收房主权威单播的个人新成就与军牌收藏（严格去重，严禁观战/回放/训练入库）
+    applyRemoteAward(payload) {
+      const p = payload && typeof payload === 'object' ? payload : null;
+      const out = {
+        applied: false,
+        achievements: [],
+        newlyUnlocked: [],
+        dogtagBadges: [],
+        combinedDisplay: '',
+      };
+      if (!p) return out;
+      if (!canAwardInContext(p)) return out;
+
+      const mId = String(p.matchId || roundState.matchId || '');
+      const rd = p.round != null ? String(p.round) : String(roundState.round || 0);
+      const eid = p.eid != null && p.eid !== '' ? String(p.eid) : (p.eventId != null ? String(p.eventId) : '');
+      if (eid) {
+        const dedupKey = 'remote_ach:' + mId + ':' + rd + ':' + eid;
+        if (matchSeenEventIds.has(dedupKey)) return out;
+        matchSeenEventIds.add(dedupKey);
+      }
+
+      const rawAwards = Array.isArray(p.awards) ? p.awards : [];
+      const rawBadges = Array.isArray(p.dogtagBadges) ? p.dogtagBadges : [];
+      let changed = false;
+
+      for (let i = 0; i < rawAwards.length; i++) {
+        const rawItem = rawAwards[i];
+        const achId = typeof rawItem === 'string' ? rawItem : (rawItem && rawItem.id ? String(rawItem.id) : '');
+        if (!achId || !CATALOG_MAP[achId]) continue;
+        const meta = CATALOG_MAP[achId];
+        out.achievements.push(meta);
+        const rec = recordCareerAchievement(achId, false);
+        if (rec.isFirstUnlock) out.newlyUnlocked.push(meta);
+        changed = true;
+      }
+
+      const validBadges = [];
+      for (let i = 0; i < rawBadges.length; i++) {
+        const k = String(rawBadges[i] || '');
+        if (KILL_BADGES[k] && !validBadges.includes(k)) validBadges.push(k);
+      }
+      if (validBadges.length) {
+        recordCareerDogtagBadges(validBadges, false);
+        out.dogtagBadges = validBadges;
+        changed = true;
+      }
+
+      if (p.combinedDisplay) out.combinedDisplay = String(p.combinedDisplay);
+      if (changed) {
+        persistStore();
+        if (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.scheduleSettingsSave === 'function' && SandstormAccount.isAuthenticated && SandstormAccount.isAuthenticated()) {
+          SandstormAccount.scheduleSettingsSave();
+        }
+      }
+      out.applied = true;
+      return out;
     },
 
     onKill(ctx) {

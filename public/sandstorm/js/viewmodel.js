@@ -627,6 +627,284 @@ class ViewModel {
     return { gloveId: gid, wear: w, team: this.team, appliedMeshes, reusedHandRig: true };
   }
 
+  // Batch 6 C06 / RW2 #16: 统一应用完整阵营/模式装备预设（手套 + 1P 枪皮/挂件/贴纸/铭牌即时刷新）
+  applyLoadout(resolved, opts = {}) {
+    if (!resolved || typeof resolved !== 'object') return null;
+    const team = resolved.team === 'T' ? 'T' : 'CT';
+    const gloveSpec = resolved.gloves || resolved.glove || null;
+    if (gloveSpec && gloveSpec.id) {
+      this.setGloves(gloveSpec.id, gloveSpec.wear, team);
+    } else if (team !== this.team) {
+      this.setTeam(team);
+    }
+    if (this.cur && this.curId && opts.refreshWeapon !== false) {
+      const wid = this.curId;
+      const targetSkin = (resolved.skins && Object.prototype.hasOwnProperty.call(resolved.skins, wid))
+        ? resolved.skins[wid]
+        : (typeof Skins !== 'undefined' && Skins.forWeapon ? Skins.forWeapon(wid) : this.curSkin || 'default');
+      const targetCharm = (resolved.charms && Object.prototype.hasOwnProperty.call(resolved.charms, wid))
+        ? resolved.charms[wid]
+        : (typeof Skins !== 'undefined' && Skins.charmForWeapon ? Skins.charmForWeapon(wid) : this.curCharm || 'none');
+      const targetWear = (typeof Skins !== 'undefined' && Skins.wearForWeapon)
+        ? Skins.wearForWeapon(wid)
+        : (this.curWear != null ? this.curWear : 0.08);
+      this.setWeapon(wid, targetSkin, targetWear, targetCharm);
+      const cosOpts = { weaponId: wid };
+      if (resolved.stickers && Array.isArray(resolved.stickers[wid])) {
+        cosOpts.stickers = resolved.stickers[wid];
+      }
+      if (resolved.nameTags && typeof resolved.nameTags[wid] === 'string') {
+        cosOpts.nameTag = resolved.nameTags[wid];
+      }
+      this.applyCosmetics(this.cur, cosOpts);
+    }
+    return {
+      team,
+      modeGroup: resolved.modeGroup || 'default',
+      weaponId: this.curId || '',
+      skinId: this.curSkin || 'default',
+      charmId: this.curCharm || 'none',
+      gloveId: this.curGloveId || 'tactical_black',
+      gloveWear: this.curGloveWear != null ? this.curGloveWear : 0.08,
+    };
+  }
+
+  // Batch 6 C03 / RW2: 确定性多姿态手套几何/间隙审计助手（idle | reload | inspect | knife × 左右手 × CT/T）
+  inspectGlovePose(pose = 'idle', leftHand = false, gloveId = 'tactical_black', wear = 0.08, team = 'CT', opts = {}) {
+    const normPose = ['idle', 'reload', 'inspect', 'knife'].includes(String(pose || '').toLowerCase())
+      ? String(pose).toLowerCase()
+      : 'idle';
+    const lh = !!leftHand;
+    const tm = team === 'T' ? 'T' : 'CT';
+    const wid = (opts && opts.weaponId) || (normPose === 'knife' ? 'karambit' : 'ak47');
+    const def = (typeof WEAPONS !== 'undefined' && WEAPONS[wid])
+      ? WEAPONS[wid]
+      : { id: wid, type: normPose === 'knife' ? 'knife' : 'rifle', speed: 220 * (typeof U !== 'undefined' ? U : 0.019), draw: 0.8 };
+    const hasSettings = typeof Settings !== 'undefined' && Settings.data;
+    const prevLeftHand = hasSettings ? Settings.data.leftHand : false;
+    const prevVmFov = hasSettings ? Settings.data.vmFov : undefined;
+
+    const round4 = (v) => Math.round((Number(v) || 0) * 10000) / 10000;
+    const boxMetrics = (obj) => {
+      if (!obj) return null;
+      const box = new THREE.Box3().setFromObject(obj);
+      if (box.isEmpty()) return null;
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+      return {
+        box,
+        min: [round4(box.min.x), round4(box.min.y), round4(box.min.z)],
+        max: [round4(box.max.x), round4(box.max.y), round4(box.max.z)],
+        size: [round4(size.x), round4(size.y), round4(size.z)],
+        center: [round4(center.x), round4(center.y), round4(center.z)],
+        volume: round4(Math.max(0, size.x) * Math.max(0, size.y) * Math.max(0, size.z)),
+      };
+    };
+
+    try {
+      if (hasSettings) Settings.data.leftHand = lh;
+      const origFistRGeo = this.fistR ? this.fistR.geometry : null;
+      const origFistLGeo = this.fistL ? this.fistL.geometry : null;
+      const origSupportRGeo = this.supportR ? this.supportR.geometry : null;
+      const origSupportLGeo = this.supportL ? this.supportL.geometry : null;
+
+      this.setTeam(tm);
+      const gloveApplied = this.setGloves(gloveId, wear, tm);
+      this.setWeapon(wid, (opts && opts.skinId) || 'default', 0.08, 'none');
+      this.drawT = 1;
+      this.knifeDrawT = 1;
+      this.m9DrawT = 1;
+      this.katanaDrawT = 1;
+      this.tomahawkDrawT = 1;
+      this.bfAnim = null;
+      this.kbAnim = null;
+      this.reload = null;
+      this.inspect = -1;
+      this.knife = null;
+      this.nade = null;
+      this.plant = -1;
+      this.t = 0;
+
+      const actor = {
+        alive: true,
+        team: tm,
+        isPlayer: true,
+        onGround: true,
+        duckAmt: 0,
+        slideAmt: 0,
+        sprinting: false,
+        sliding: false,
+        scoped: 0,
+        zoom: 0,
+        yaw: 0,
+        vel: { x: 0, y: 0, z: 0 },
+        pos: { x: 0, y: 0, z: 0 },
+        weapon: { id: wid, mag: normPose === 'reload' ? 0 : 30 },
+        def,
+        events: [],
+        hspeed: () => 0,
+        skinOf: () => (opts && opts.skinId) || 'default',
+        wearOf: () => 0.08,
+        charmOf: () => 'none',
+      };
+      const q = new THREE.Quaternion();
+
+      if (normPose === 'reload') {
+        this.handle({ t: 'reload', id: wid, dur: 2.0, empty: true }, actor);
+        this.update(0.45, actor, q, 0, 0, 1);
+      } else if (normPose === 'inspect') {
+        this.handle({ t: 'inspect', id: wid }, actor);
+        this.update(0.55, actor, q, 0, 0, 1);
+      } else if (normPose === 'knife') {
+        this.handle({ t: 'knife', id: wid, heavy: false }, actor);
+        this.update(0.18, actor, q, 0, 0, 1);
+      } else {
+        this.update(0.016, actor, q, 0, 0, 1);
+      }
+
+      this.scene.updateMatrixWorld(true);
+
+      const primaryMesh = lh ? this.fistL : this.fistR;
+      const oppositePrimaryMesh = lh ? this.fistR : this.fistL;
+      const supportMesh = lh ? this.supportL : this.supportR;
+      const oppositeSupportMesh = lh ? this.supportR : this.supportL;
+
+      const primaryM = boxMetrics(primaryMesh);
+      const supportVisible = !!(this.handL && this.handL.visible && supportMesh && supportMesh.visible);
+      const supportM = supportVisible ? boxMetrics(supportMesh) : null;
+      const weaponM = this.cur && this.cur.group ? boxMetrics(this.cur.group) : null;
+
+      let primaryHandToGripDist = 0;
+      if (this.cur && this.cur.grip && this.cur.group && this.handR) {
+        const gripWorld = this.cur.grip.clone().applyMatrix4(this.cur.group.matrixWorld);
+        const handWorld = new THREE.Vector3();
+        this.handR.getWorldPosition(handWorld);
+        primaryHandToGripDist = round4(handWorld.distanceTo(gripWorld));
+      }
+
+      let primaryHandToWeaponDist = 0;
+      let overlapRatio = 0;
+      if (primaryM && weaponM) {
+        const pc = new THREE.Vector3(...primaryM.center);
+        const wc = new THREE.Vector3(...weaponM.center);
+        primaryHandToWeaponDist = round4(pc.distanceTo(wc));
+        const inter = primaryM.box.clone().intersect(weaponM.box);
+        if (!inter.isEmpty() && primaryM.volume > 1e-9) {
+          const isz = new THREE.Vector3();
+          inter.getSize(isz);
+          const ivol = Math.max(0, isz.x) * Math.max(0, isz.y) * Math.max(0, isz.z);
+          overlapRatio = round4(Math.min(1, ivol / primaryM.volume));
+        }
+      }
+
+      let supportHandToWeaponDist = null;
+      if (supportM && weaponM) {
+        const sc = new THREE.Vector3(...supportM.center);
+        const wc = new THREE.Vector3(...weaponM.center);
+        supportHandToWeaponDist = round4(sc.distanceTo(wc));
+      }
+
+      const nearPlane = this.camera ? (this.camera.near || 0.02) : 0.02;
+      const primaryCameraNearClearance = primaryM ? round4(-primaryM.max[2] - nearPlane) : 0;
+      const supportCameraNearClearance = supportM ? round4(-supportM.max[2] - nearPlane) : null;
+
+      const mat = primaryMesh ? primaryMesh.material : null;
+      const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+        ? window.CosmeticsV9
+        : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+      const gloveMeta = (cv9 && cv9.GLOVE_BY_ID && cv9.GLOVE_BY_ID[gloveApplied.gloveId]) || null;
+      const allHandMeshes = [this.fistR, this.fistL, this.supportR, this.supportL, this.dualFistL].filter(Boolean);
+      const matchesAllHandMeshes = Boolean(mat) && allHandMeshes.every((hm) => hm.material === mat);
+      const reusedHandRig = Boolean(
+        this.fistR && this.fistR.geometry === origFistRGeo &&
+        this.fistL && this.fistL.geometry === origFistLGeo &&
+        this.supportR && this.supportR.geometry === origSupportRGeo &&
+        this.supportL && this.supportL.geometry === origSupportLGeo,
+      );
+      const handednessMirrorOk = Boolean(
+        primaryMesh && primaryMesh.visible &&
+        (!oppositePrimaryMesh || !oppositePrimaryMesh.visible) &&
+        (!supportVisible || (supportMesh && supportMesh.visible && (!oppositeSupportMesh || !oppositeSupportMesh.visible))) &&
+        (lh ? this.handR.position.x < 0 : this.handR.position.x > 0),
+      );
+      const sleeveMat = this.armR && this.armR.material ? this.armR.material : null;
+      const sleeveColorHex = (sleeveMat && sleeveMat.color && typeof sleeveMat.color.getHexString === 'function')
+        ? ('#' + sleeveMat.color.getHexString())
+        : '';
+
+      return {
+        pose: normPose,
+        weaponId: wid,
+        leftHand: lh,
+        team: tm,
+        reusedHandRig,
+        handednessMirrorOk,
+        appliedMeshes: gloveApplied.appliedMeshes,
+        primaryHand: primaryM ? {
+          visible: !!primaryMesh.visible,
+          min: primaryM.min,
+          max: primaryM.max,
+          size: primaryM.size,
+          center: primaryM.center,
+          volume: primaryM.volume,
+        } : null,
+        supportHand: supportM ? {
+          visible: true,
+          min: supportM.min,
+          max: supportM.max,
+          size: supportM.size,
+          center: supportM.center,
+          volume: supportM.volume,
+        } : { visible: false },
+        weaponBounds: weaponM ? {
+          min: weaponM.min,
+          max: weaponM.max,
+          size: weaponM.size,
+          center: weaponM.center,
+          volume: weaponM.volume,
+        } : null,
+        clearance: {
+          primaryHandToGripDist,
+          primaryHandToWeaponDist,
+          supportHandToWeaponDist,
+          primaryCameraNearClearance,
+          supportCameraNearClearance,
+          overlapRatio,
+          zeroNearPlaneClip: primaryCameraNearClearance > 0 && (supportCameraNearClearance === null || supportCameraNearClearance > 0),
+        },
+        material: {
+          gloveId: (mat && mat.userData && mat.userData.gloveId) || gloveApplied.gloveId,
+          wear: (mat && mat.userData && typeof mat.userData.wear === 'number') ? mat.userData.wear : gloveApplied.wear,
+          requestedWear: gloveApplied.wear,
+          baseColor: (gloveMeta && gloveMeta.pbr && gloveMeta.pbr.base) || '',
+          accentColor: (gloveMeta && gloveMeta.accent) || '',
+          roughness: mat && typeof mat.roughness === 'number' ? round4(mat.roughness) : 0,
+          metalness: mat && typeof mat.metalness === 'number' ? round4(mat.metalness) : 0,
+          hasTextureMap: Boolean(mat && mat.map),
+          matchesAllHandMeshes,
+          teamSleeveColor: sleeveColorHex,
+        },
+      };
+    } finally {
+      if (hasSettings) {
+        Settings.data.leftHand = prevLeftHand;
+        if (prevVmFov !== undefined) Settings.data.vmFov = prevVmFov;
+      }
+    }
+  }
+
+  static inspectGlovePose(pose = 'idle', leftHand = false, gloveId = 'tactical_black', wear = 0.08, team = 'CT', opts = {}) {
+    const prevActive = ViewModel._activeInstance;
+    const targetVm = (opts && opts.vm) ? opts.vm : new ViewModel();
+    try {
+      return targetVm.inspectGlovePose(pose, leftHand, gloveId, wear, team, opts);
+    } finally {
+      ViewModel._activeInstance = prevActive;
+    }
+  }
+
   // Batch 6 C01 & C02: 统一向武器模型挂载/刷新贴纸层与纯文本自定义铭牌（严格遵守瞄具安全区与他枪隔离）
   applyCosmetics(weaponObj, opts = {}) {
     const m = weaponObj || this.cur;

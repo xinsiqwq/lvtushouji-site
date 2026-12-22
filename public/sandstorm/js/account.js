@@ -331,10 +331,37 @@ const SandstormAccount = {
     try { localStorage.removeItem(SANDSTORM_GUEST_DELTA_KEY); } catch (e) { /* ignore */ }
   },
 
-  recordGuestDelta(matchDelta) {
-    if (this.isAuthenticated() || !matchDelta) return;
-    if (typeof window !== 'undefined' && window.RetakeEditor && typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' && window.RetakeEditor.shouldExcludeFromFormalStats()) {
-      return;
+  recordGuestDelta(matchDelta, matchCtx) {
+    if (this.isAuthenticated() || !matchDelta) return false;
+    // RW2 #10: 仅当本次对局显式处于训练模式（含传入 matchCtx 或 matchDelta.isTraining）时跳过游客增量；
+    // 绝不无参调用 RetakeEditor.shouldExcludeFromFormalStats()，避免仅保存过回防配置导致后续普通正式局跳过迁移！
+    if (matchDelta.isTraining || matchDelta.training || matchDelta.excludeFromFormalStats) {
+      return false;
+    }
+    if (matchCtx && typeof matchCtx === 'object') {
+      if (matchCtx.isTraining || matchCtx.training || matchCtx.excludeFromFormalStats) {
+        return false;
+      }
+      if (
+        typeof window !== 'undefined' &&
+        window.RetakeEditor &&
+        typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' &&
+        window.RetakeEditor.shouldExcludeFromFormalStats(matchCtx)
+      ) {
+        return false;
+      }
+    } else if (typeof matchDelta.mode === 'string' && matchDelta.mode.trim()) {
+      const m = matchDelta.mode.trim().toLowerCase();
+      if (m === 'range' || m === 'training') return false;
+      if (
+        m === 'retake' &&
+        typeof window !== 'undefined' &&
+        window.RetakeEditor &&
+        typeof window.RetakeEditor.shouldExcludeFromFormalStats === 'function' &&
+        window.RetakeEditor.shouldExcludeFromFormalStats({ mode: m })
+      ) {
+        return false;
+      }
     }
     try {
       const cur = this.getGuestDelta() || {
@@ -379,7 +406,8 @@ const SandstormAccount = {
       }
       cur.updatedAt = new Date().toISOString();
       localStorage.setItem(SANDSTORM_GUEST_DELTA_KEY, JSON.stringify(cur));
-    } catch (e) { /* ignore */ }
+      return true;
+    } catch (e) { return false; }
   },
 
   readCareerCache() {
@@ -549,17 +577,23 @@ const SandstormAccount = {
     }
     if (
       typeof window !== 'undefined' &&
-      window.CosmeticsV9 &&
-      typeof window.CosmeticsV9.mergeCloudState === 'function' &&
-      profile.settings &&
-      typeof profile.settings === 'object' &&
-      profile.settings.cosmeticsV9 &&
-      typeof profile.settings.cosmeticsV9 === 'object'
+      window.CosmeticsV9
     ) {
-      window.CosmeticsV9.mergeCloudState(profile.settings.cosmeticsV9, {
-        ownerUserId: userId || '',
-        preferCloud: applySettings !== false,
-      });
+      if (userId && typeof window.CosmeticsV9.setAccountScope === 'function') {
+        window.CosmeticsV9.setAccountScope(userId);
+      }
+      if (
+        typeof window.CosmeticsV9.mergeCloudState === 'function' &&
+        profile.settings &&
+        typeof profile.settings === 'object' &&
+        profile.settings.cosmeticsV9 &&
+        typeof profile.settings.cosmeticsV9 === 'object'
+      ) {
+        window.CosmeticsV9.mergeCloudState(profile.settings.cosmeticsV9, {
+          ownerUserId: userId || '',
+          preferCloud: applySettings !== false,
+        });
+      }
     }
     if (
       applySettings !== false &&
@@ -610,15 +644,32 @@ const SandstormAccount = {
       }
       const meta = this.getSyncMeta();
       const cachedCareer = this.readCareerCache();
-      if (wasAuth || meta.ownerUserId || (cachedCareer && cachedCareer._ownerUserId)) {
+      const cosScope = (
+        typeof window !== 'undefined' &&
+        window.CosmeticsV9 &&
+        typeof window.CosmeticsV9.getAccountScope === 'function'
+      ) ? window.CosmeticsV9.getAccountScope() : 'guest';
+      const hadOwnedState = Boolean(
+        wasAuth ||
+        meta.ownerUserId ||
+        (cachedCareer && cachedCareer._ownerUserId) ||
+        (cosScope && cosScope !== 'guest'),
+      );
+      if (hadOwnedState) {
         try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
         this.setSyncMeta({ ownerUserId: '', legacyMigrated: true });
+        if (typeof Settings !== 'undefined' && Settings.data) {
+          Settings.data.cosmeticsV9 = null;
+          Settings.data.achievementsV9 = null;
+        }
         if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.resetForLogout === 'function') {
           window.AchievementsV9.resetForLogout();
         }
         if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.resetForLogout === 'function') {
           window.CosmeticsV9.resetForLogout();
         }
+      } else if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.cancelAllDrafts === 'function') {
+        window.CosmeticsV9.cancelAllDrafts();
       }
       this.user = null;
       this.profile = null;
@@ -633,9 +684,30 @@ const SandstormAccount = {
     if (nextCsrf) this.csrfToken = nextCsrf;
 
     const meta = this.getSyncMeta();
+    const prevOwnedUserId = prevUserId || meta.ownerUserId || '';
+    const isDirectAccountSwitch = Boolean(prevOwnedUserId && prevOwnedUserId !== nextUser.id);
     const userChanged = prevUserId !== nextUser.id || (meta.ownerUserId && meta.ownerUserId !== nextUser.id);
-    if (meta.ownerUserId && meta.ownerUserId !== nextUser.id) {
+
+    // RW2 #15: 直接从账号 A 切到账号 B（未经登出态）时，立即中止 A 的待保存定时器、丢弃未提交草稿与内存态，严禁 A 的饰品/生涯并入 B！
+    if (isDirectAccountSwitch) {
+      if (this._saveTimer) {
+        clearTimeout(this._saveTimer);
+        this._saveTimer = null;
+      }
       try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
+      if (typeof Settings !== 'undefined' && Settings.data) {
+        Settings.data.cosmeticsV9 = null;
+        Settings.data.achievementsV9 = null;
+      }
+      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.resetForLogout === 'function') {
+        window.AchievementsV9.resetForLogout();
+      }
+    }
+    if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.setAccountScope === 'function') {
+      window.CosmeticsV9.setAccountScope(nextUser.id, {
+        discardGuest: isDirectAccountSwitch,
+        claimGuest: !isDirectAccountSwitch,
+      });
     }
 
     const hasGuestDelta = Boolean(this.getGuestDelta());
@@ -699,6 +771,9 @@ const SandstormAccount = {
 
         let cosExport = null;
         if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.exportSyncState === 'function') {
+          if (typeof window.CosmeticsV9.setAccountScope === 'function' && typeof window.CosmeticsV9.getAccountScope === 'function' && window.CosmeticsV9.getAccountScope() !== this.user.id) {
+            window.CosmeticsV9.setAccountScope(this.user.id);
+          }
           cosExport = window.CosmeticsV9.exportSyncState();
           settingsData.cosmeticsV9 = cosExport;
         }
@@ -788,6 +863,9 @@ const SandstormAccount = {
       }
       let cosExport = null;
       if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.exportSyncState === 'function') {
+        if (typeof window.CosmeticsV9.setAccountScope === 'function' && typeof window.CosmeticsV9.getAccountScope === 'function' && window.CosmeticsV9.getAccountScope() !== this.user.id) {
+          window.CosmeticsV9.setAccountScope(this.user.id);
+        }
         cosExport = window.CosmeticsV9.exportSyncState();
         settingsData.cosmeticsV9 = cosExport;
       }
