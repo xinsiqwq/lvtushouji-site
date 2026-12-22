@@ -1683,7 +1683,7 @@
       weather,
       gradient: extra.gradient || backdrop.cssGradient,
       badge: extra.badge || '',
-      imageUrl: `assets/maps/${mapId}.webp`,
+      imageUrl: extra.imageUrl || '',
       fallbackText: `${name} · ${en}${desc ? ' — ' + desc : ''}`,
       tips,
       sites: Array.isArray(extra.sitesPreview) ? extra.sitesPreview.map((s) => Object.assign({}, s)) : [],
