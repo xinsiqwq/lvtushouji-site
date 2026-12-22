@@ -4,6 +4,17 @@
 // Weapons (32), Melee/Knives (6), Skins (21), Charms (6 + none), Honors (6)
 // ============================================================================
 
+export type SandstormExtendedMapId =
+  | 'neon_harbor'
+  | 'polar_outpost'
+  | 'abandoned_mall'
+  | 'subway_station'
+  | 'island_resort'
+  | 'foundry_factory'
+  | 'ancient_courtyard'
+  | 'abyssal_base'
+  | 'lost_station';
+
 export type SandstormMapId =
   | 'dust'
   | 'frost'
@@ -14,7 +25,8 @@ export type SandstormMapId =
   | 'biolab'
   | 'orbital'
   | 'citadel'
-  | 'iwanna';
+  | 'iwanna'
+  | SandstormExtendedMapId;
 
 export type SandstormClientModeId =
   | 'comp'
@@ -294,8 +306,10 @@ export type SandstormMapMeta = {
   en: string;
   subtitle: string;
   tag?: string;
+  conceptCode?: 'L01' | 'L02' | 'L03' | 'L04' | 'L05' | 'L06' | 'L07' | 'L08' | 'L09' | 'L10';
   accent: string;
   isNew?: boolean;
+  hasLowGravity?: boolean;
   modes: readonly SandstormClientModeId[];
 };
 
@@ -466,10 +480,11 @@ export const SANDSTORM_MAPS: readonly SandstormMapMeta[] = [
     id: 'skyline',
     name: '霓虹天际塔',
     en: 'Neon Skyline',
-    subtitle: '雨夜赛博摩天楼顶 · 三层立体可碎玻璃天桥',
+    subtitle: '雨夜赛博摩天楼顶 · 楼顶停机坪、垂直绕行与可碎玻璃天桥',
+    conceptCode: 'L03',
     accent: '#06b6d4',
     isNew: true,
-    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'],
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'domination', 'prophunt', 'heist', 'sniper_duel'],
   },
   {
     id: 'biolab',
@@ -510,13 +525,130 @@ export const SANDSTORM_MAPS: readonly SandstormMapMeta[] = [
   },
 ] as const;
 
-export const SANDSTORM_MAP_IDS: readonly SandstormMapId[] = SANDSTORM_MAPS.map((m) => m.id);
+// Batch 6 (L01-L10): 9 new distinct maps (L03 upgrades `skyline` in-place — zero duplicate aliases!)
+export const SANDSTORM_EXTENDED_MAPS: readonly SandstormMapMeta[] = [
+  {
+    id: 'neon_harbor',
+    name: '霓虹港湾',
+    en: 'Neon Harbor',
+    subtitle: '暴雨夜港 · 室内街区、码头栈桥与双层垂直绕行',
+    tag: 'L01 雨夜',
+    conceptCode: 'L01',
+    accent: '#38bdf8',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'heist', 'domination', 'prophunt'],
+  },
+  {
+    id: 'polar_outpost',
+    name: '极地前哨',
+    en: 'Polar Outpost',
+    subtitle: '暴风雪科研站 · 中远距对狙线与掩体近路绕后',
+    tag: 'L02 暴雪',
+    conceptCode: 'L02',
+    accent: '#7dd3fc',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'sniper_duel', 'domination'],
+  },
+  {
+    id: 'abandoned_mall',
+    name: '废弃商场',
+    en: 'Abandoned Mall',
+    subtitle: '多层中庭、扶梯坡道、外圈店铺与地下停车场',
+    tag: 'L04 占点',
+    conceptCode: 'L04',
+    accent: '#f59e0b',
+    isNew: true,
+    modes: ['domination', 'prophunt', 'comp', 'tdm', 'ffa', 'armsrace', 'zombie', 'heist'],
+  },
+  {
+    id: 'subway_station',
+    name: '地下铁',
+    en: 'Subway Station',
+    subtitle: '双侧站台、铁轨隧道、可穿行废弃车厢与维修转点道',
+    tag: 'L05 地铁',
+    conceptCode: 'L05',
+    accent: '#64748b',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'domination', 'heist'],
+  },
+  {
+    id: 'island_resort',
+    name: '海上孤岛',
+    en: 'Island Resort',
+    subtitle: '热带度假村、海景别墅、细沙海岸与浅水边界快节奏攻防',
+    tag: 'L06 海岛',
+    conceptCode: 'L06',
+    accent: '#14b8a6',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'domination', 'prophunt'],
+  },
+  {
+    id: 'foundry_factory',
+    name: '熔炉工厂',
+    en: 'Foundry Factory',
+    subtitle: '重型钢铁炉区、高架工业管道与多层金属栈道',
+    tag: 'L07 工业',
+    conceptCode: 'L07',
+    accent: '#f97316',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'domination', 'escape'],
+  },
+  {
+    id: 'ancient_courtyard',
+    name: '古城迷踪',
+    en: 'Ancient Courtyard',
+    subtitle: '中式四合庭院、青石长巷、游廊与开放越墙投掷点',
+    tag: 'L08 古城',
+    conceptCode: 'L08',
+    accent: '#ef4444',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'prophunt', 'knife_arena'],
+  },
+  {
+    id: 'abyssal_base',
+    name: '深海基地',
+    en: 'Abyssal Base',
+    subtitle: '深海耐压观测舱、密闭气闸连廊与可破坏内部隔断玻璃',
+    tag: 'L09 深海',
+    conceptCode: 'L09',
+    accent: '#0284c7',
+    isNew: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'escape', 'domination'],
+  },
+  {
+    id: 'lost_station',
+    name: '失落空间站',
+    en: 'Lost Station',
+    subtitle: '深空战舰廊道与中枢局部失重交战区 (0.42g)',
+    tag: 'L10 失重',
+    conceptCode: 'L10',
+    accent: '#8b5cf6',
+    isNew: true,
+    hasLowGravity: true,
+    modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'domination', 'sniper_duel', 'zombie'],
+  },
+] as const;
+
+export const SANDSTORM_ALL_MAPS: readonly SandstormMapMeta[] = [
+  ...SANDSTORM_MAPS,
+  ...SANDSTORM_EXTENDED_MAPS,
+];
+
+export const SANDSTORM_EXTENDED_MAP_IDS: readonly SandstormExtendedMapId[] =
+  SANDSTORM_EXTENDED_MAPS.map((m) => m.id as SandstormExtendedMapId);
+export const SANDSTORM_EXTENDED_MAP_SET: ReadonlySet<string> = new Set(SANDSTORM_EXTENDED_MAP_IDS);
+
+export const SANDSTORM_MAP_IDS: readonly SandstormMapId[] = SANDSTORM_ALL_MAPS.map((m) => m.id);
 export const SANDSTORM_MAP_SET: ReadonlySet<string> = new Set(SANDSTORM_MAP_IDS);
 export const SANDSTORM_MAPS_BY_ID: Readonly<Record<SandstormMapId, SandstormMapMeta>> =
-  Object.fromEntries(SANDSTORM_MAPS.map((m) => [m.id, m])) as Record<
+  Object.fromEntries(SANDSTORM_ALL_MAPS.map((m) => [m.id, m])) as Record<
     SandstormMapId,
     SandstormMapMeta
   >;
+
+export function isExtendedSandstormMap(raw: unknown): raw is SandstormExtendedMapId {
+  return typeof raw === 'string' && SANDSTORM_EXTENDED_MAP_SET.has(raw);
+}
 
 // ----------------------------------------------------------------------------
 // 2. Client Modes (10) & Online ArenaGameMode (9)

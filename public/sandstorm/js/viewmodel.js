@@ -39,6 +39,10 @@ class ViewModel {
     this.models = {};
     this.cur = null; this.curId = null; this.curSkin = 'default'; this.curWear = 0;
     this.team = 'CT';
+    this.curGloveId = 'tactical_black';
+    this.curGloveWear = 0.08;
+    this._lastCosmeticSig = '';
+    this._charmReloadTelemetry = { lastPhase: '', impulseCount: 0, peakSpeed: 0, lastImpulseT: -1 };
     this.t = 0; this.bob = 0; this.swayX = 0; this.swayY = 0; this.swayR = 0; this.strafeRoll = 0;
     this.moveLagX = 0; this.moveLagZ = 0; this.airDip = 0; this.sprayClimb = 0;
     this.kickZ = new Spring(230, 22); this.kickY = new Spring(210, 20); this.kickRX = new Spring(195, 20); this.kickRY = new Spring(185, 19); this.kickRZ = new Spring(190, 20);
@@ -565,6 +569,150 @@ class ViewModel {
     const sl = team === 'T' ? M.sleeveT : M.sleeveCT;
     if (this.armR && this.armR.isMesh) this.armR.material = sl;
     if (this.armL && this.armL.isMesh) this.armL.material = sl;
+    this._syncGlovesForTeam();
+  }
+
+  _syncGlovesForTeam() {
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    if (cv9 && typeof cv9.getEquippedGlove === 'function') {
+      const eq = cv9.getEquippedGlove(this.team);
+      if (eq && eq.id) {
+        this.setGloves(eq.id, eq.wear, this.team);
+        return;
+      }
+    }
+    this.setGloves(this.curGloveId || 'tactical_black', this.curGloveWear || 0.08, this.team);
+  }
+
+  // Batch 6 C03: 复用既有第一人称手部骨架，直接替换手套 PBR 材质（换弹/验枪/持刀/左右手零穿模）
+  setGloves(gloveId = 'tactical_black', wear = 0.08, team) {
+    if (team && (team === 'CT' || team === 'T') && team !== this.team) {
+      this.team = team;
+      const M = typeof Models !== 'undefined' && Models.mats ? Models.mats() : null;
+      if (M && !this._armsAreGLB) {
+        const sl = team === 'T' ? M.sleeveT : M.sleeveCT;
+        if (this.armR && this.armR.isMesh) this.armR.material = sl;
+        if (this.armL && this.armL.isMesh) this.armL.material = sl;
+      }
+    }
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    const gid = (cv9 && cv9.GLOVE_BY_ID && cv9.GLOVE_BY_ID[gloveId]) ? gloveId : 'tactical_black';
+    const w = clamp(Number(wear) || 0, 0, 0.75);
+    this.curGloveId = gid;
+    this.curGloveWear = w;
+    const mat = (cv9 && typeof cv9.getGloveMaterial === 'function')
+      ? cv9.getGloveMaterial(gid, w)
+      : ((typeof Models !== 'undefined' && Models.mats && Models.mats().glove) || null);
+    let appliedMeshes = 0;
+    const handParts = [this.fistR, this.fistL, this.supportR, this.supportL, this.dualFistL];
+    for (let i = 0; i < handParts.length; i++) {
+      const hp = handParts[i];
+      if (!hp || !mat) continue;
+      if (hp.isMesh) {
+        hp.material = mat;
+        appliedMeshes++;
+      } else if (typeof hp.traverse === 'function') {
+        hp.traverse((ch) => {
+          if (ch.isMesh) {
+            ch.material = mat;
+            appliedMeshes++;
+          }
+        });
+      }
+    }
+    return { gloveId: gid, wear: w, team: this.team, appliedMeshes, reusedHandRig: true };
+  }
+
+  // Batch 6 C01 & C02: 统一向武器模型挂载/刷新贴纸层与纯文本自定义铭牌（严格遵守瞄具安全区与他枪隔离）
+  applyCosmetics(weaponObj, opts = {}) {
+    const m = weaponObj || this.cur;
+    if (!m || !m.group || typeof Gunsmith === 'undefined') return null;
+    const wid = opts.weaponId || m.id || this.curId || '';
+    const lh = opts.leftHand !== undefined
+      ? !!opts.leftHand
+      : !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+
+    // C01 贴纸
+    const stickers = Array.isArray(opts.stickers)
+      ? opts.stickers
+      : (cv9 && typeof cv9.getActiveStickers === 'function' ? cv9.getActiveStickers(wid) : []);
+    if (typeof Gunsmith.updateStickerLayer === 'function') {
+      Gunsmith.updateStickerLayer(m, stickers, {
+        weaponId: wid,
+        leftHand: lh,
+        viewmodel: true,
+        bothSides: false,
+      });
+    }
+
+    // C02 铭牌（拾取他人武器通过 getEffectiveNameTag 展示对方铭牌，绝不覆写本机收藏）
+    let tagText = '';
+    if (typeof opts.nameTag === 'string') {
+      tagText = cv9 && cv9.formatPlainTextNameTag ? cv9.formatPlainTextNameTag(opts.nameTag) : opts.nameTag.trim().slice(0, 20);
+    } else if (cv9 && typeof cv9.getEffectiveNameTag === 'function') {
+      tagText = cv9.getEffectiveNameTag(opts.weaponInst || { id: wid }, opts.ownSavedTags, opts.ownOwnerId);
+    }
+    if (typeof Gunsmith.buildNamePlaque === 'function' && typeof Gunsmith.updateNamePlaque === 'function') {
+      if (!m.namePlaque) {
+        m.namePlaque = Gunsmith.buildNamePlaque(tagText, { leftHand: lh });
+        const sideSign = lh ? 1 : -1;
+        m.namePlaque.position.set(sideSign * (m.pistol ? 0.017 : 0.0255), m.pistol ? 0.032 : 0.012, m.pistol ? -0.055 : -0.095);
+        m.group.add(m.namePlaque);
+      } else {
+        const sideSign = lh ? 1 : -1;
+        m.namePlaque.position.x = sideSign * (m.pistol ? 0.017 : 0.0255);
+        Gunsmith.updateNamePlaque(m.namePlaque, tagText, { leftHand: lh });
+      }
+    }
+    return {
+      weaponId: wid,
+      leftHand: lh,
+      stickerCount: m.stickerLayer && m.stickerLayer.userData ? m.stickerLayer.userData.stickers.length : 0,
+      nameTag: tagText,
+    };
+  }
+
+  // Batch 6 C05: 挂件换弹惯性脉冲触发与状态查询
+  triggerCharmReloadImpulse(phase = 'magin', strength = 1.0) {
+    const m = this.cur;
+    if (!m || !m.charmPivot || typeof Gunsmith === 'undefined' || typeof Gunsmith.applyCharmReloadImpulse !== 'function') {
+      return null;
+    }
+    const res = Gunsmith.applyCharmReloadImpulse(m.charmPivot, phase, strength);
+    if (res) {
+      this._charmReloadTelemetry.lastPhase = res.phase;
+      this._charmReloadTelemetry.impulseCount = (this._charmReloadTelemetry.impulseCount || 0) + 1;
+      this._charmReloadTelemetry.peakSpeed = Math.max(this._charmReloadTelemetry.peakSpeed || 0, res.speed || 0);
+      this._charmReloadTelemetry.lastImpulseT = this.t || 0;
+    }
+    return res;
+  }
+
+  getCharmReloadInertiaState() {
+    const m = this.cur;
+    const pv = m && m.charmPivot ? m.charmPivot : null;
+    const p = pv && pv.userData && pv.userData.charmPhys ? pv.userData.charmPhys : null;
+    return {
+      active: Boolean(pv),
+      charmId: (m && m.charmId) || this.curCharm || 'none',
+      rx: p ? p.rx : 0,
+      ry: p ? p.ry : 0,
+      rz: p ? p.rz : 0,
+      vx: p ? p.vx : 0,
+      vy: p ? p.vy : 0,
+      vz: p ? p.vz : 0,
+      speed: p ? Math.hypot(p.vx, p.vy, p.vz) : 0,
+      lastPhase: (p && p.lastPhase) || this._charmReloadTelemetry.lastPhase || '',
+      impulseCount: (p && p.impulseCount) || this._charmReloadTelemetry.impulseCount || 0,
+      peakSpeed: Math.max((p && p.peakSpeed) || 0, this._charmReloadTelemetry.peakSpeed || 0),
+    };
   }
   refreshArms() {
     const wantGLB = typeof GLTFCharacters !== 'undefined' && GLTFCharacters.isEnabled() && GLTFCharacters.isReadyArms(this.team);
@@ -640,6 +788,7 @@ class ViewModel {
         }
         this._armsAreGLB = true;
         this._armsTeam = this.team;
+        this._syncGlovesForTeam();
         return;
       }
     }
@@ -687,6 +836,7 @@ class ViewModel {
     for (const o of [this.armR, this.armL, this.handR, this.handL]) this.root.add(o);
     this._armsAreGLB = false;
     this._armsTeam = this.team;
+    this._syncGlovesForTeam();
   }
   buildFistMesh(mat, side = 1) {
     const items = [];
@@ -946,6 +1096,8 @@ class ViewModel {
     this.root.add(this.cur.group);
     this.resetParts(this.cur);
     this.cur.group.visible = true;
+    this._lastCosmeticSig = '';
+    this.applyCosmetics(this.cur, { weaponId: id });
     this.clearPendingShells();
     this.barrelHeat = 0;
     this.heatEmitAcc = 0;
@@ -1276,6 +1428,26 @@ class ViewModel {
       const kCount = actor.isPlayer && typeof StatTrak !== 'undefined' && StatTrak.get ? StatTrak.get(id) : 0;
       Gunsmith.updateStatTrak(m.statTrak, kCount, false);
     }
+    // Batch 6 C01/C02: 实时同步当前武器贴纸与铭牌（切皮肤、左右手切换或拾取他枪均保持正确状态）
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    if (cv9) {
+      const lhNow = !!(typeof Settings !== 'undefined' && Settings.data && Settings.data.leftHand);
+      const effTag = cv9.getEffectiveNameTag(actor.weapon || { id }, undefined, actor.isPlayer ? 'local' : (actor.id || ''));
+      const stickersNow = actor.isPlayer ? cv9.getActiveStickers(id) : [];
+      const sig = `${id}|${this.curSkin}|${lhNow ? 1 : 0}|${effTag}|${JSON.stringify(stickersNow)}`;
+      if (sig !== this._lastCosmeticSig) {
+        this._lastCosmeticSig = sig;
+        this.applyCosmetics(m, {
+          weaponId: id,
+          leftHand: lhNow,
+          stickers: stickersNow,
+          nameTag: effTag,
+          weaponInst: actor.weapon,
+        });
+      }
+    }
 
     // 区分真 3D 光学 ADS（AUG / SG553 / P90 / Vector / Mk14 1.6x 低倍 / Crossbow）与双阶全屏高倍狙击镜（SSG08 / AWP / SCAR20 / Barrett / Mk14 4.2x 高倍）
     const isDmrLowMag = def.opticType === 'dmr' && (actor.scoped === 1 || !actor.scoped);
@@ -1545,7 +1717,14 @@ class ViewModel {
       const isEmpty = !!r.empty;
       const hasMagPart = !!(m.mag && m.magBase && !m.isGLB);
       const snd = (key, at, name, vol = 0.55) => { if (!r.s[key] && T >= at) { r.s[key] = 1; Sound.play(name, { vol }); } };
+      const charmKick = (key, at, phase, strength = 1.0) => {
+        if (!r.s[key] && T >= at) {
+          r.s[key] = 1;
+          this.triggerCharmReloadImpulse(phase, strength);
+        }
+      };
       if (r.shell) {
+        charmKick('ck_sh', 0.28, 'shell', 0.85);
         if (T >= 1 && !actor.reloading) this._cancelReload();
         else if (T > 1) r.t = 1;
       } else if (m.dualWield) {
@@ -1558,6 +1737,8 @@ class ViewModel {
           this._spawnDroppedMag(m, 'dual', lh, -0.45);
           this._spawnDroppedMag(m, 'dual', lh, 0.45);
         }
+        charmKick('ck_o', 0.18, 'magout', 0.95);
+        charmKick('ck_i', 0.58, 'magin', 1.05);
         snd('o', 0.18, 'magout'); snd('i', 0.58, 'magin');
         if (isEmpty || !feelOn) snd('b', 0.82, 'slideback');
         if (T >= 1) this._cancelReload();
@@ -1584,6 +1765,9 @@ class ViewModel {
           if (k > 0.5) L.z += Math.sin((k - 0.5) * 2 * Math.PI) * 0.05;
           if (T > 0.86) L.lerpVectors(_vmT.copy(m.bolt.position).add(_vmT2.set(0.03, 0, 0.02)), m.guard, seg(T, 0.86, 0.97));
         } else L.lerpVectors(_vmT.copy(mw).add(_vmT2.set(0, -0.06, 0)), m.guard, seg(T, 0.74, 0.92));
+        charmKick('ck_o', 0.18, 'magout', 0.95);
+        charmKick('ck_i', 0.60, 'magin', 1.10);
+        if (r.empty) charmKick('ck_b', 0.80, 'bolt', 1.0);
         snd('o', 0.18, 'magout'); snd('i', 0.6, 'magin');
         if (r.empty) snd('b', 0.8, pistol ? 'slideback' : (type === 'sniper' ? 'awpbolt' : 'bolt'));
         if (r.empty && T > 0.8) this.slideBack = 0;
@@ -1688,6 +1872,9 @@ class ViewModel {
         } else {
           L.lerpVectors(_vmT.set(mwX, mwY - 0.055, mwZ), m.guard, seg(T, 0.70, 0.90));
         }
+        charmKick('ck_o', 0.17, 'magout', heavy ? 1.25 : 1.0);
+        charmKick('ck_i', 0.58, 'magin', heavy ? 1.35 : 1.15);
+        if (isEmpty) charmKick('ck_b', 0.78, 'bolt', heavy ? 1.2 : 1.0);
         snd('o', 0.17, 'magout');
         snd('i', 0.58, 'magin');
         if (isEmpty) snd('b', 0.78, pistol ? 'slideback' : (cls === 'bolt_sniper' ? 'awpbolt' : 'bolt'));

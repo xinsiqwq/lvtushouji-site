@@ -538,9 +538,9 @@ describe('Batch 4 E04 Adaptive Quality Scaler & F02-F08 UI/HUD/Settings Integrat
     expect(mainJs).toContain('const baseShadows = !!(Q && Q.shadows !== false && Q.shadow > 0);');
     expect(mainJs).toContain('this._baseShadowsEnabled = baseShadows;');
 
-    // Verify 43 scripts in index.html & ordering before world.js / effects.js / game.js / main.js
+    // Verify 45 scripts in index.html & ordering before world.js / effects.js / game.js / main.js
     const loadedScripts = [...html.matchAll(/<script\s+src="(js\/[^"]+)"><\/script>/g)].map((m) => m[1]);
-    expect(loadedScripts).toHaveLength(43);
+    expect(loadedScripts).toHaveLength(45);
     const idxWorld = loadedScripts.indexOf('js/world.js');
     for (const s of ['js/adaptive-gfx.js', 'js/env-destruct-doors.js', 'js/volumetric-util.js', 'js/weather-presets.js']) {
       const idx = loadedScripts.indexOf(s);

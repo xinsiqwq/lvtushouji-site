@@ -1252,7 +1252,8 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     if (normalizedWeather === 'default' && body.weatherPreset.trim().toLowerCase() !== 'default') {
       throw new ApiError('天气预设无效，可选 default/noon/sunset/rainstorm/night/morning_fog/sandstorm', 400);
     }
-    weatherPreset = isCompetitiveStandard ? 'default' : normalizedWeather;
+    const isSpaceMap = mapId === 'orbital' || mapId === 'iwanna' || mapId === 'lost_station';
+    weatherPreset = isCompetitiveStandard || isSpaceMap ? 'default' : normalizedWeather;
   }
 
   const region = parseRegionHint(body.region);

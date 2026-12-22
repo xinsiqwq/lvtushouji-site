@@ -59,6 +59,7 @@ class Actor {
     this.onLadder = false; this.ladderRef = null; this.ladderDetachT = 0; this._ladderStepDist = 0;
     this.enableDoubleJump = false; this.doubleJumpUsed = false;
     this._movingPlat = null; this._lastCrumbleId = null;
+    this.gravityMul = 1.0; this.inLowGravity = false; this.gravityZoneId = null;
     this._acidTickT = 0;
     this.isZombie = false; this.isMotherZombie = false; this.isHero = false; this.canBecomeHero = false; this.permaDead = false;
     this.zombieRageT = 0; this.zombieRageCD = 0; this.zombieDmgBuff = 1.0;
@@ -147,6 +148,7 @@ class Actor {
     this.onLadder = false; this.ladderRef = null; this.ladderDetachT = 0; this._acidTickT = 0;
     this.doubleJumpUsed = false;
     this._movingPlat = null; this._lastCrumbleId = null;
+    this.gravityMul = 1.0; this.inLowGravity = false; this.gravityZoneId = null;
     this.nadeHold = 0; this.throwAt = 0; this.blind = 0; this.blindMax = 0; this.onGround = true;
     this.lastFlashedBy = null; this.lastFlashTime = -99;
     this.damageBy.clear(); this.dmgTo.clear(); this.dmgFrom.clear(); this.lastAttacker = null; this.roundKills = 0;
@@ -537,7 +539,13 @@ class Actor {
     }
 
     const gravZone = W.getGravityZone ? W.getGravityZone(this.pos, this.hullH()) : null;
-    const gMul = ((g.opts && g.opts.lowGrav) ? 0.48 : 1) * (gravZone ? gravZone.gravityScale : 1);
+    const zoneMul = W.getGravityMultiplier
+      ? W.getGravityMultiplier(this.pos.x, this.pos.y + this.hullH() * 0.5, this.pos.z)
+      : (gravZone ? (gravZone.gravityMul != null ? gravZone.gravityMul : gravZone.gravityScale) : 1);
+    const gMul = ((g.opts && g.opts.lowGrav) ? 0.48 : 1) * zoneMul;
+    this.gravityMul = gMul;
+    this.inLowGravity = gMul < 0.95;
+    this.gravityZoneId = gravZone ? gravZone.id : null;
     const wasOnSurf = !!this.onSurf;
     this._slideHitSurf = false;
     if (this.onGround && !wasOnSurf) {
@@ -646,6 +654,17 @@ class Actor {
       }
     } else {
       this._acidTickT = 0;
+    }
+
+    // 地图致命坠落边界检测（L03 天际危机 / L10 失落空间站等高空地图）
+    if (mid !== 'parkour' && !g.client && this.alive && g.map) {
+      const fallY = typeof g.map.fallY === 'number'
+        ? g.map.fallY
+        : (typeof g.map.voidY === 'number' ? g.map.voidY : null);
+      if (fallY !== null && this.pos.y < fallY) {
+        g.applyDamage(this, null, Math.max(200, (this.hp || 100) + 100), 'fall', null, null);
+        return;
+      }
     }
 
     // 滑铲视觉
@@ -783,8 +802,12 @@ class Actor {
       if (fs > 4.5) Effects.landDust(this.pos, clamp(fs / 9, 0.3, 1));
     }
     if (isParkour) return;
-    const gMul = (this.game.opts && this.game.opts.lowGrav) ? 0.48 : 1;
-    const fallThresh = gMul < 1 ? 760 : 580;
+    const W2 = this.game && this.game.world;
+    const zoneMul2 = (W2 && W2.getGravityMultiplier)
+      ? W2.getGravityMultiplier(this.pos.x, this.pos.y + this.hullH() * 0.5, this.pos.z)
+      : 1;
+    const gMul = ((this.game.opts && this.game.opts.lowGrav) ? 0.48 : 1) * zoneMul2;
+    const fallThresh = gMul < 0.95 ? 760 : 580;
     if (fsu > fallThresh) this.game.applyDamage(this, null, Math.round((fsu - fallThresh) * (100 / (1024 - fallThresh))), 'fall', null, null);
   }
   updateDuck(dt, want) {

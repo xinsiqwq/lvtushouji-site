@@ -1214,7 +1214,61 @@ const Engine = {
       if ((opts.map === 'orbital' || opts.map === 'iwanna') && !opts.testFire && opts.mode !== 'range') {
         opts.mode = 'parkour';
       }
-      await this.ensureMap(opts.map || 'dust', true);
+      // C08: 显示富媒体对局加载页（零人为延迟，ensureMap 完成即刻同步隐藏）
+      if (typeof HUD !== 'undefined' && typeof HUD.showMatchLoading === 'function') {
+        const viewerTeam = opts.team === 'T' ? 'T' : 'CT';
+        const myName = opts.name || (typeof Lobby !== 'undefined' && Lobby.myName ? Lobby.myName() : '特勤干员');
+        const ctRoster = [];
+        const tRoster = [];
+        if (viewerTeam === 'CT') ctRoster.push({ name: myName, isMe: true });
+        else tRoster.push({ name: myName, isMe: true });
+        if (Array.isArray(opts.humans)) {
+          for (const h of opts.humans) {
+            if (!h) continue;
+            const entry = { name: h.name || '队友', isBot: false };
+            if (h.team === 'T') tRoster.push(entry);
+            else ctRoster.push(entry);
+          }
+        }
+        const teamSize = Math.max(1, Math.min(5, Number(opts.size) || 5));
+        for (let bi = ctRoster.length; bi < teamSize; bi++) ctRoster.push({ name: `CT-BOT ${bi + 1}`, isBot: true });
+        for (let bi = tRoster.length; bi < teamSize; bi++) tRoster.push({ name: `T-BOT ${bi + 1}`, isBot: true });
+        const ld = (Settings.data && Settings.data.loadout && Settings.data.loadout[viewerTeam]) || {};
+        const primId = ld.rifle || (viewerTeam === 'T' ? 'ak47' : 'm4a4');
+        const primName = (typeof WEAPONS !== 'undefined' && WEAPONS[primId] && WEAPONS[primId].name) || primId.toUpperCase();
+        const myNameTag = (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.getWeaponNameTag === 'function')
+          ? CosmeticsV9.getWeaponNameTag(primId)
+          : '';
+        const myGlove = (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.getEquippedGlove === 'function')
+          ? CosmeticsV9.getEquippedGlove(viewerTeam, CosmeticsV9.modeToGroup ? CosmeticsV9.modeToGroup(opts.mode) : 'default')
+          : null;
+        const gloveMeta = (myGlove && typeof CosmeticsV9 !== 'undefined' && Array.isArray(CosmeticsV9.GLOVE_CATALOG))
+          ? CosmeticsV9.GLOVE_CATALOG.find((x) => x.id === myGlove.id)
+          : null;
+        const rankProg = (typeof SandstormAccount !== 'undefined' && SandstormAccount.getMyRankProgress)
+          ? SandstormAccount.getMyRankProgress()
+          : null;
+        HUD.showMatchLoading({
+          mapId: opts.map || 'dust',
+          mode: opts.mode || 'comp',
+          modeLabel: (typeof LobbyUI !== 'undefined' && LobbyUI.MODE_BY_ID && LobbyUI.MODE_BY_ID[opts.mode])
+            ? LobbyUI.MODE_BY_ID[opts.mode].name
+            : (opts.mode || '战术对局'),
+          viewerTeam,
+          rosters: { CT: ctRoster, T: tRoster },
+          personal: {
+            name: myName,
+            rankName: (rankProg && rankProg.rank && rankProg.rank.name) || '战术干员',
+            dogtagStyle: (Settings.data && Settings.data.dogtagStyle) || 'tactical_steel',
+            weaponName: primName,
+            nameTag: myNameTag,
+            gloveName: (gloveMeta && gloveMeta.name) || '默认战术手套',
+          },
+        });
+      }
+      await this.ensureMap(opts.map || 'dust', false);
+      // 零人为最小等待：资源就绪后立即隐藏 C08 加载页
+      if (typeof HUD !== 'undefined' && typeof HUD.hideMatchLoading === 'function') HUD.hideMatchLoading();
       // 若加载期间被 hostleft / quitToMenu / 新一轮 startGame 取消，则安全退出，绝不遗留孤立 Game
       if (token !== this._startToken) {
         $('loading').classList.add('hidden');
@@ -1297,6 +1351,7 @@ const Engine = {
         Input.lock({ skipFullscreen: true });
       }
     } finally {
+      if (typeof HUD !== 'undefined' && typeof HUD.hideMatchLoading === 'function') HUD.hideMatchLoading();
       if (token === this._startToken) this._starting = false;
     }
   },
@@ -1319,6 +1374,7 @@ const Engine = {
       delete this.opts.weeklyEvent;
     }
     $('loading').classList.add('hidden');
+    if (typeof HUD !== 'undefined' && typeof HUD.hideMatchLoading === 'function') HUD.hideMatchLoading();
     const wasNet = !!(this.game && this.game.net);
     const prevMode = this.game && this.game.mode ? this.game.mode.id : '';
     if (this.game) { const g = this.game; this.game = null; g.dispose(); }
@@ -1836,8 +1892,164 @@ const Engine = {
       px: 0, py: 0, tx: 0, ty: 0,
       dragging: false, lx: 0,
       visible: true,
+      backdropMapId: '',
+      backdropReqId: 0,
+      backdropTimer: null,
+      staticFallback: false,
+      squadMembers: [],
+      squadSlots: [],
+      inspectT: 0,
+      inspectIdx: 0,
     };
     if (this.armoryEnvRT) scene.environment = this.armoryEnvRT.texture;
+  },
+
+  // C07: 按所选地图实时切换 3D 大厅背景光影（含快速切图防抖 + 低配静态 CSS 渐变回退，零几何/材质泄漏）
+  setLobbyMapBackdrop(mapId, opts) {
+    const L = this.lobbyStage;
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const targetId = (typeof MapsV9 !== 'undefined' && typeof MapsV9.normalizeMapId === 'function')
+      ? MapsV9.normalizeMapId(mapId, 'dust')
+      : (mapId || 'dust');
+    const isLowSpec = !!(o.forceStatic || (typeof Settings !== 'undefined' && Settings.data && Settings.data.quality === 'low') || this._contextLost);
+    const bd = (typeof MapsV9 !== 'undefined' && typeof MapsV9.getLobbyBackdrop === 'function')
+      ? MapsV9.getLobbyBackdrop(targetId)
+      : {
+        id: targetId,
+        skyTop: 0x1a2639,
+        skyBottom: 0x0b1120,
+        fogColor: [0.08, 0.11, 0.16],
+        fogDensity: 0.012,
+        sunColor: 0xfff0d8,
+        sunIntensity: 2.2,
+        hemiSky: 0xdce8ff,
+        hemiGround: 0x2a241e,
+        accentColor: 0x3fa9ff,
+        cssGradient: 'radial-gradient(ellipse at 72% 35%, rgba(56,189,248,0.20), rgba(11,15,25,0.96) 70%)',
+        isSpace: targetId === 'orbital' || targetId === 'iwanna' || targetId === 'lost_station',
+      };
+
+    const staticEl = $('lobbyStaticBackdrop');
+    if (staticEl) {
+      staticEl.style.background = bd.cssGradient || 'radial-gradient(ellipse at 72% 35%, rgba(56,189,248,0.20), rgba(11,15,25,0.96) 70%)';
+      staticEl.dataset.mapId = targetId;
+      staticEl.classList.toggle('hidden', !isLowSpec || !!this.game);
+    }
+    if (!L) return { mapId: targetId, staticFallback: isLowSpec, backdrop: bd };
+
+    L.staticFallback = isLowSpec;
+    L.backdropMapId = targetId;
+    const reqId = ++L.backdropReqId;
+    const applyStageLights = () => {
+      if (!this.lobbyStage || reqId !== this.lobbyStage.backdropReqId) return;
+      if (L.hemi && L.hemi.color && L.hemi.groundColor) {
+        if (bd.hemiSky != null) L.hemi.color.setHex(bd.hemiSky);
+        if (bd.hemiGround != null) L.hemi.groundColor.setHex(bd.hemiGround);
+      }
+      if (L.key && L.key.color) {
+        if (bd.sunColor != null) L.key.color.setHex(bd.sunColor);
+        if (Number.isFinite(bd.sunIntensity)) L.key.intensity = clamp(bd.sunIntensity, 0.8, 3.2);
+      }
+      if (L.rim && L.rim.color && bd.accentColor != null) {
+        L.rim.color.setHex(bd.accentColor);
+      }
+      if (L.ringMat && bd.accentColor != null) {
+        L.ringMat.color.setHex(bd.accentColor);
+        L.ringMat.emissive.setHex(bd.accentColor);
+      }
+    };
+
+    if (L.backdropTimer) {
+      clearTimeout(L.backdropTimer);
+      L.backdropTimer = null;
+    }
+    if (o.immediate) {
+      applyStageLights();
+    } else {
+      L.backdropTimer = setTimeout(() => {
+        L.backdropTimer = null;
+        applyStageLights();
+      }, 65);
+    }
+    return { mapId: targetId, staticFallback: isLowSpec, backdrop: bd };
+  },
+
+  // C07: 组队成员同台展示（最多 5 人站位、加入/离队清理、待机与检视姿态）
+  updateLobbySquad(members) {
+    const L = this.lobbyStage;
+    if (!L) return [];
+    const list = Array.isArray(members)
+      ? members.filter((m) => m && typeof m === 'object').slice(0, 5)
+      : [];
+    L.squadMembers = list.map((m, idx) => ({
+      id: String(m.id || m.pid || idx),
+      name: String(m.name || `队员 ${idx + 1}`).slice(0, 18),
+      team: m.team === 'T' ? 'T' : 'CT',
+      wid: (m.wid && typeof WEAPONS !== 'undefined' && WEAPONS[m.wid]) ? m.wid : (m.team === 'T' ? 'ak47' : 'm4a4'),
+      skinId: m.skinId || 'default',
+      ready: !!m.ready,
+      isMe: !!m.isMe || idx === 0,
+    }));
+
+    // 清理旧的额外队员模型，彻底杜绝离队/切队几何材质泄漏
+    if (Array.isArray(L.squadSlots)) {
+      for (const sl of L.squadSlots) {
+        if (sl && sl.op) {
+          if (typeof Models !== 'undefined' && Models.disposeObject) Models.disposeObject(sl.op.root);
+          L.pivot.remove(sl.op.root);
+        }
+      }
+    }
+    L.squadSlots = [];
+
+    const offsets = [
+      [-1.02, 0, -0.52, 0.22],
+      [1.02, 0, -0.52, -0.22],
+      [-1.88, 0, -1.08, 0.36],
+      [1.88, 0, -1.08, -0.36],
+    ];
+    const extraMembers = L.squadMembers.slice(1, 5);
+    if (typeof Models !== 'undefined' && Models.Humanoid && !L.staticFallback) {
+      extraMembers.forEach((m, i) => {
+        const off = offsets[i] || [0, 0, -1, 0];
+        const op = new Models.Humanoid(m.team);
+        op.root.position.set(off[0], off[1], off[2]);
+        op.root.rotation.y = Math.PI + off[3];
+        if (Models.weapon) {
+          const wModel = Models.weapon(m.wid, m.skinId, { wear: 0.1, charm: 'none', kills: 0 });
+          wModel.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.frustumCulled = false; } });
+          op.gunMount.add(wModel.group);
+          op.weapon = wModel;
+          op.gunMount.position.set(0.12, 0.38, -0.08);
+        }
+        op.update(0.016, { speed: 0, crouch: 0, pitch: -0.02, reloading: false });
+        L.pivot.add(op.root);
+        L.squadSlots.push({ member: m, op, baseYaw: Math.PI + off[3] });
+      });
+    }
+
+    const strip = $('showcaseSquadStrip');
+    if (strip) {
+      if (L.squadMembers.length <= 1) {
+        strip.classList.add('hidden');
+        strip.innerHTML = '';
+      } else {
+        strip.classList.remove('hidden');
+        strip.innerHTML = L.squadMembers.map((m, idx) =>
+          `<button type="button" class="sq-chip ${m.team === 'T' ? 't' : 'ct'}${idx === L.inspectIdx ? ' on' : ''}" data-sq-idx="${idx}">${escHtml(m.name)} · ${m.team}${m.ready ? ' ✓' : ''}</button>`,
+        ).join('');
+      }
+    }
+    return L.squadMembers;
+  },
+
+  inspectLobbyShowcase(idx) {
+    const L = this.lobbyStage;
+    if (!L) return;
+    if (idx != null && Number.isFinite(Number(idx))) L.inspectIdx = Math.max(0, Math.trunc(Number(idx)));
+    L.inspectT = 1.85;
+    L.spinT = Math.max(L.spinT || 0, Math.PI * 0.35);
+    if (typeof Sound !== 'undefined' && Sound.play) Sound.play('deploy', { vol: 0.4 });
   },
 
   _showcaseWeaponPool(team) {
@@ -1956,7 +2168,18 @@ const Engine = {
     L.lastYaw = L.yaw;
     L.pivot.rotation.y = L.yaw;
 
-    L.operator.update(dt, { speed: 0, crouch: 0, pitch: -0.03 + L.py * 0.08, reloading: false });
+    if (L.inspectT > 0) L.inspectT = Math.max(0, L.inspectT - dt);
+    const inspectPitch = L.inspectT > 0 ? Math.sin(L.inspectT * 3.2) * 0.14 : 0;
+    L.operator.update(dt, { speed: 0, crouch: 0, pitch: -0.03 + L.py * 0.08 + inspectPitch, reloading: false });
+    if (Array.isArray(L.squadSlots) && L.squadSlots.length) {
+      for (let i = 0; i < L.squadSlots.length; i++) {
+        const sl = L.squadSlots[i];
+        if (sl && sl.op && sl.op.update) {
+          const isInsp = L.inspectT > 0 && L.inspectIdx === i + 1;
+          sl.op.update(dt, { speed: 0, crouch: 0, pitch: -0.02 + (isInsp ? inspectPitch : Math.sin(this.menuT * 1.1 + i) * 0.02), reloading: false });
+        }
+      }
+    }
     if (L.charmPivot && typeof Gunsmith !== 'undefined' && typeof Gunsmith.updateCharmPhysics === 'function') {
       Gunsmith.updateCharmPhysics(L.charmPivot, dt, 0, 0, 0, yawVel * 0.9, L.py * 0.35);
     }
@@ -2004,6 +2227,12 @@ const Engine = {
       scene, cam, pivot, studioDome, model: null, charmPivot: null,
       wid: 'ak47', skinId: Skins.forWeapon('ak47'), wear: Skins.wearForWeapon('ak47'), charmId: Skins.charmForWeapon('ak47'),
       cat: 'all',
+      subTab: 'skins',
+      stickerSlot: 0,
+      gloveTeam: 'CT',
+      reactiveStage: 0,
+      loadoutTeam: 'CT',
+      loadoutMode: 'default',
       yaw: 0.65, pitch: 0.14, lastYaw: 0.65, lastPitch: 0.14,
       zoom: 1.0, spinT: 0, dragging: false, lx: 0, ly: 0,
       _vpKey: '', _stageScale: 1,
@@ -2255,8 +2484,38 @@ const Engine = {
       A.charmPivot = null;
     }
     const kills = (typeof StatTrak !== 'undefined' && StatTrak.get) ? StatTrak.get(A.wid) : 0;
-    const m = Models.weapon(A.wid, A.skinId, { wear: A.wear, charm: A.charmId, kills });
-    this._decorateWeaponModel(m, A.wid, A.skinId, A.wear, A.charmId);
+    if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') {
+      Skins.setReactiveStage(A.subTab === 'reactive' ? (A.reactiveStage || 0) : 0);
+    }
+    let m = null;
+    if (A.subTab === 'gloves' && typeof Gunsmith !== 'undefined' && typeof Gunsmith.previewGloves === 'function') {
+      const gTeam = A.gloveTeam === 'T' ? 'T' : 'CT';
+      const eqG = (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.getEquippedGlove === 'function')
+        ? CosmeticsV9.getEquippedGlove(gTeam, 'default')
+        : { id: 'tactical_black', wear: 0.12 };
+      const gGroup = Gunsmith.previewGloves(eqG.id, eqG.wear, gTeam);
+      m = { group: gGroup, charmPivot: null };
+    } else {
+      m = Models.weapon(A.wid, A.skinId, { wear: A.wear, charm: A.charmId, kills });
+      this._decorateWeaponModel(m, A.wid, A.skinId, A.wear, A.charmId);
+      // C01 贴纸实时预览层
+      if (typeof CosmeticsV9 !== 'undefined' && typeof Gunsmith !== 'undefined' && typeof Gunsmith.buildStickerLayer === 'function') {
+        const stickers = (CosmeticsV9.hasStickerDraft && CosmeticsV9.hasStickerDraft(A.wid))
+          ? CosmeticsV9.getStickerDraft(A.wid)
+          : (CosmeticsV9.getStickers ? CosmeticsV9.getStickers(A.wid) : []);
+        if (Array.isArray(stickers) && stickers.length) {
+          Gunsmith.buildStickerLayer(m.group, A.wid, stickers);
+        }
+      }
+      // C02 武器铭牌 3D 预览牌
+      if (typeof CosmeticsV9 !== 'undefined' && typeof Gunsmith !== 'undefined' && typeof Gunsmith.buildNamePlaque === 'function') {
+        const tag = CosmeticsV9.getWeaponNameTag ? CosmeticsV9.getWeaponNameTag(A.wid) : '';
+        if (tag) {
+          const plaque = Gunsmith.buildNamePlaque(tag);
+          if (plaque) m.group.add(plaque);
+        }
+      }
+    }
     m.group.traverse((o) => { if (o.isMesh) { o.castShadow = false; o.frustumCulled = false; } });
     // 真实包围盒自适应缩放：确保巴雷特/AWP/M4A4/唐刀等超长武器 360° 旋转均完整居中，绝不裁切边缘
     const box = new THREE.Box3().setFromObject(m.group);
@@ -2428,8 +2687,9 @@ const Engine = {
     const CARVED_IDS = new Set(['case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic']);
     const AI_PBR_IDS = new Set(['mars_forge', 'nebula_carbon', 'orbital_white']);
     const sEl = $('armSkins');
+    const fullSkinsList = (typeof Skins !== 'undefined' && Array.isArray(Skins.ALL_LIST)) ? Skins.ALL_LIST : Skins.LIST;
     if (sEl) {
-      sEl.innerHTML = Skins.LIST.map((s) => {
+      sEl.innerHTML = fullSkinsList.map((s) => {
         const isPrev = s.id === A.skinId;
         const isEq = s.id === equippedId;
         const unlocked = (typeof Account === 'undefined' || !Account.isItemUnlocked) ? true : Account.isItemUnlocked('skin', s.id);
@@ -2452,6 +2712,148 @@ const Engine = {
         const isEq = c.id === equippedCharm;
         return `<button type="button" class="arm-charm${isPrev ? ' on' : ''}${isEq ? ' equipped' : ''}${unlocked ? '' : ' locked'}" data-acharm="${escHtml(c.id)}" title="${escHtml(c.unlockDesc || c.name)}" aria-pressed="${isPrev ? 'true' : 'false'}"><i class="ch-dot" style="background:${escHtml(c.color)}"></i><span>${escHtml(c.name)}</span>${unlocked ? (isEq ? '<b>✓</b>' : '') : '<b>🔒</b>'}</button>`;
       }).join('');
+    }
+    this.renderArmoryV9Panels();
+  },
+
+  setArmorySubTab(tab) {
+    const A = this.armory;
+    if (!A) return;
+    const valid = ['skins', 'stickers', 'nametag', 'gloves', 'reactive', 'loadouts'];
+    const next = valid.includes(tab) ? tab : 'skins';
+    A.subTab = next;
+    if (next === 'stickers' && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.beginStickerDraft === 'function') {
+      if (!CosmeticsV9.hasStickerDraft || !CosmeticsV9.hasStickerDraft(A.wid)) {
+        CosmeticsV9.beginStickerDraft(A.wid);
+      }
+    }
+    this.renderArmoryV9Panels();
+    this.rebuildArmoryModel();
+  },
+
+  renderArmoryV9Panels() {
+    const A = this.armory;
+    if (!A) return;
+    const sub = A.subTab || 'skins';
+    const tabsEl = $('armSubTabs');
+    if (tabsEl) {
+      tabsEl.querySelectorAll('[data-asub]').forEach((b) => {
+        const on = b.dataset.asub === sub;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    }
+    const panelMap = {
+      skins: 'armPanelSkins',
+      stickers: 'armPanelStickers',
+      nametag: 'armPanelNameTag',
+      gloves: 'armPanelGloves',
+      reactive: 'armPanelReactive',
+      loadouts: 'armPanelLoadouts',
+    };
+    for (const k of Object.keys(panelMap)) {
+      const el = $(panelMap[k]);
+      if (el) el.classList.toggle('hidden', k !== sub);
+    }
+
+    // C01 贴纸编辑器
+    if (sub === 'stickers' && typeof CosmeticsV9 !== 'undefined') {
+      const draft = (CosmeticsV9.hasStickerDraft && CosmeticsV9.hasStickerDraft(A.wid))
+        ? CosmeticsV9.getStickerDraft(A.wid)
+        : (CosmeticsV9.getStickers ? CosmeticsV9.getStickers(A.wid) : []);
+      const slotIdx = clamp(Number(A.stickerSlot) || 0, 0, 3);
+      const slotsEl = $('armStickerSlots');
+      if (slotsEl) {
+        slotsEl.innerHTML = [0, 1, 2, 3].map((i) => {
+          const entry = Array.isArray(draft) ? draft[i] : null;
+          const lbl = entry && entry.stickerId ? `槽 ${i + 1} ✓` : `槽 ${i + 1}`;
+          return `<button type="button" class="mini${i === slotIdx ? ' on primary' : ''}" data-st-slot="${i}">${lbl}</button>`;
+        }).join('');
+      }
+      const cur = (Array.isArray(draft) && draft[slotIdx]) || null;
+      const catEl = $('armStickerCatalog');
+      const catalog = Array.isArray(CosmeticsV9.STICKER_CATALOG) ? CosmeticsV9.STICKER_CATALOG : [];
+      if (catEl) {
+        catEl.innerHTML = catalog.map((st) => {
+          const on = !!(cur && cur.stickerId === st.id);
+          return `<button type="button" class="arm-v9-pill${on ? ' on' : ''}" data-st-id="${escHtml(st.id)}">${escHtml(st.name || st.id)}</button>`;
+        }).join('');
+      }
+      if ($('armStickerX')) $('armStickerX').value = cur ? Number(cur.x || 0).toFixed(2) : '0';
+      if ($('armStickerY')) $('armStickerY').value = cur ? Number(cur.y || 0).toFixed(2) : '0';
+      if ($('armStickerScale')) $('armStickerScale').value = cur ? Number(cur.scale || 1).toFixed(2) : '1';
+      if ($('armStickerRot')) $('armStickerRot').value = cur ? String(Math.round(Number(cur.rotation || 0))) : '0';
+      if ($('armStickerScrape')) $('armStickerScrape').value = cur ? String(Math.round(Number(cur.scrape || 0))) : '0';
+      const flagEl = $('armStickerOpticFlag');
+      if (flagEl) {
+        const clamped = !!(cur && cur._opticClamped);
+        flagEl.textContent = clamped ? '镜心保护已介入：贴纸已自动避让瞄具中心' : '镜心安全区：正常（未遮挡瞄具中心）';
+        flagEl.className = 'arm-optic-flag ' + (clamped ? 'clamped' : 'safe');
+      }
+    }
+
+    // C02 武器铭牌（严格纯文本 textContent）
+    if (sub === 'nametag') {
+      const saved = (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.getWeaponNameTag)
+        ? CosmeticsV9.getWeaponNameTag(A.wid)
+        : '';
+      const inp = $('armNameTagInput');
+      if (inp && document.activeElement !== inp) inp.value = saved || '';
+      const pv = $('armNameTagPreview');
+      if (pv) pv.textContent = (inp && inp.value.trim()) || saved || '未设置铭牌';
+    }
+
+    // C03 独立手套
+    if (sub === 'gloves' && typeof CosmeticsV9 !== 'undefined') {
+      const gTeam = A.gloveTeam === 'T' ? 'T' : 'CT';
+      const eq = CosmeticsV9.getEquippedGlove ? CosmeticsV9.getEquippedGlove(gTeam, 'default') : { id: 'tactical_black', wear: 0.12 };
+      const teamEl = $('armGloveTeam');
+      if (teamEl) teamEl.querySelectorAll('[data-gteam]').forEach((b) => b.classList.toggle('on', b.dataset.gteam === gTeam));
+      if ($('armGloveWear')) $('armGloveWear').value = Number(eq.wear || 0.12).toFixed(2);
+      if ($('armGloveWearVal')) $('armGloveWearVal').textContent = `${Number(eq.wear || 0.12).toFixed(2)} · ${Skins.wearLabel(eq.wear || 0.12)}`;
+      const listEl = $('armGloveList');
+      const catalog = Array.isArray(CosmeticsV9.GLOVE_CATALOG) ? CosmeticsV9.GLOVE_CATALOG : [];
+      if (listEl) {
+        listEl.innerHTML = catalog.map((g) =>
+          `<button type="button" class="arm-v9-pill${g.id === eq.id ? ' on' : ''}" data-glove-id="${escHtml(g.id)}">${escHtml(g.name || g.id)}</button>`,
+        ).join('');
+      }
+    }
+
+    // C05 动态涂装与挂件惯性
+    if (sub === 'reactive') {
+      const rList = (typeof Skins !== 'undefined' && Array.isArray(Skins.REACTIVE_LIST)) ? Skins.REACTIVE_LIST : [];
+      const rEl = $('armReactiveSkins');
+      if (rEl) {
+        rEl.innerHTML = rList.map((s) =>
+          `<button type="button" class="arm-v9-pill${A.skinId === s.id ? ' on' : ''}" data-reactive-skin="${escHtml(s.id)}">${escHtml(s.name)} ★动态反应</button>`,
+        ).join('');
+      }
+      const stEl = $('armReactiveStages');
+      if (stEl) {
+        stEl.querySelectorAll('[data-rstage]').forEach((b) => b.classList.toggle('on', Number(b.dataset.rstage) === (A.reactiveStage || 0)));
+      }
+    }
+
+    // C06 个人装备预设（按 CT/T 与模式）
+    if (sub === 'loadouts' && typeof CosmeticsV9 !== 'undefined') {
+      const lt = A.loadoutTeam === 'T' ? 'T' : 'CT';
+      const lm = A.loadoutMode || 'default';
+      if ($('armLoadoutTeam')) $('armLoadoutTeam').querySelectorAll('[data-lteam]').forEach((b) => b.classList.toggle('on', b.dataset.lteam === lt));
+      if ($('armLoadoutMode')) $('armLoadoutMode').querySelectorAll('[data-lmode]').forEach((b) => b.classList.toggle('on', b.dataset.lmode === lm));
+      const sumEl = $('armLoadoutSummary');
+      if (sumEl && typeof CosmeticsV9.resolveLoadout === 'function') {
+        const res = CosmeticsV9.resolveLoadout(lt, lm);
+        const gloveObj = res && res.glove ? res.glove : { id: 'tactical_black', wear: 0.12 };
+        const skinCount = res && res.skins ? Object.keys(res.skins).length : 0;
+        const charmCount = res && res.charms ? Object.keys(res.charms).length : 0;
+        sumEl.innerHTML =
+          `<span>阵营：<b>${lt}</b></span>` +
+          `<span>模式组：<b>${escHtml(lm)}</b></span>` +
+          `<span>手套：<b>${escHtml(gloveObj.id)}</b> (${Number(gloveObj.wear || 0).toFixed(2)})</span>` +
+          `<span>已配置枪械涂装：<b>${skinCount}</b> · 挂件：<b>${charmCount}</b></span>` +
+          `<span>军牌：<b>${escHtml((res && res.dogtagStyle) || 'tactical_steel')}</b></span>`;
+      }
     }
   },
 
@@ -3001,6 +3403,232 @@ const Engine = {
     }
     if ($('btnArmInspect')) {
       $('btnArmInspect').addEventListener('click', () => { self.armory.spinT = Math.PI * 2; Sound.play('deploy', { vol: 0.45 }); });
+    }
+    // C01–C06 军械工坊子页签与控件事件绑定
+    if ($('armSubTabs')) {
+      $('armSubTabs').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-asub]');
+        if (!b) return;
+        self.setArmorySubTab(b.dataset.asub);
+        Sound.play('ui_click');
+      });
+    }
+    if ($('armStickerSlots')) {
+      $('armStickerSlots').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-st-slot]');
+        if (!b) return;
+        self.armory.stickerSlot = clamp(Number(b.dataset.stSlot) || 0, 0, 3);
+        self.renderArmoryV9Panels();
+        Sound.play('ui_click');
+      });
+    }
+    if ($('armStickerCatalog')) {
+      $('armStickerCatalog').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-st-id]');
+        if (!b || typeof CosmeticsV9 === 'undefined') return;
+        if (CosmeticsV9.beginStickerDraft && (!CosmeticsV9.hasStickerDraft || !CosmeticsV9.hasStickerDraft(self.armory.wid))) {
+          CosmeticsV9.beginStickerDraft(self.armory.wid);
+        }
+        CosmeticsV9.updateStickerDraft(self.armory.wid, self.armory.stickerSlot || 0, { stickerId: b.dataset.stId });
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+        Sound.play('ui_click');
+      });
+    }
+    const bindStickerSlider = (elId, key, parseFn) => {
+      const el = $(elId);
+      if (!el) return;
+      el.addEventListener('input', () => {
+        if (typeof CosmeticsV9 === 'undefined' || !CosmeticsV9.updateStickerDraft) return;
+        if (CosmeticsV9.beginStickerDraft && (!CosmeticsV9.hasStickerDraft || !CosmeticsV9.hasStickerDraft(self.armory.wid))) {
+          CosmeticsV9.beginStickerDraft(self.armory.wid);
+        }
+        CosmeticsV9.updateStickerDraft(self.armory.wid, self.armory.stickerSlot || 0, { [key]: parseFn(el.value) });
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+      });
+    };
+    bindStickerSlider('armStickerX', 'x', (v) => parseFloat(v) || 0);
+    bindStickerSlider('armStickerY', 'y', (v) => parseFloat(v) || 0);
+    bindStickerSlider('armStickerScale', 'scale', (v) => parseFloat(v) || 1);
+    bindStickerSlider('armStickerRot', 'rotation', (v) => parseFloat(v) || 0);
+    bindStickerSlider('armStickerScrape', 'scrape', (v) => Math.round(parseFloat(v) || 0));
+    if ($('btnArmStickerRemove')) {
+      $('btnArmStickerRemove').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.removeStickerDraft) {
+          CosmeticsV9.removeStickerDraft(self.armory.wid, self.armory.stickerSlot || 0);
+          self.renderArmoryV9Panels();
+          self.rebuildArmoryModel();
+        }
+      });
+    }
+    if ($('btnArmStickerCancel')) {
+      $('btnArmStickerCancel').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.cancelStickerDraft) {
+          CosmeticsV9.cancelStickerDraft(self.armory.wid);
+          self.renderArmoryV9Panels();
+          self.rebuildArmoryModel();
+          if ($('armStatus')) $('armStatus').textContent = '已取消贴纸草稿更改';
+        }
+      });
+    }
+    if ($('btnArmStickerSave')) {
+      $('btnArmStickerSave').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.commitStickerDraft) {
+          CosmeticsV9.commitStickerDraft(self.armory.wid);
+          self.renderArmoryV9Panels();
+          self.rebuildArmoryModel();
+          if ($('armStatus')) $('armStatus').textContent = '已保存当前武器贴纸配置';
+          Sound.play('ui_buy', { vol: 0.45 });
+        }
+      });
+    }
+    if ($('armNameTagInput')) {
+      $('armNameTagInput').addEventListener('input', (e) => {
+        const val = String(e.target.value || '');
+        const pv = $('armNameTagPreview');
+        if (pv) pv.textContent = val.trim() || '未设置铭牌';
+      });
+    }
+    if ($('btnArmNameTagSave')) {
+      $('btnArmNameTagSave').addEventListener('click', () => {
+        const inp = $('armNameTagInput');
+        const msg = $('armNameTagMsg');
+        const raw = inp ? inp.value : '';
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.setWeaponNameTag) {
+          const res = CosmeticsV9.setWeaponNameTag(self.armory.wid, raw);
+          if (res && res.ok) {
+            if (msg) msg.textContent = '已保存铭牌（纯文本安全显示）';
+            self.rebuildArmoryModel();
+            Sound.play('ui_buy', { vol: 0.45 });
+          } else if (msg) {
+            msg.textContent = (res && res.error) || '铭牌格式无效（1–20 字符）';
+          }
+        }
+      });
+    }
+    if ($('btnArmNameTagClear')) {
+      $('btnArmNameTagClear').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.setWeaponNameTag) {
+          CosmeticsV9.setWeaponNameTag(self.armory.wid, '');
+          if ($('armNameTagInput')) $('armNameTagInput').value = '';
+          if ($('armNameTagPreview')) $('armNameTagPreview').textContent = '未设置铭牌';
+          if ($('armNameTagMsg')) $('armNameTagMsg').textContent = '已清除武器铭牌';
+          self.rebuildArmoryModel();
+        }
+      });
+    }
+    if ($('armGloveTeam')) {
+      $('armGloveTeam').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-gteam]');
+        if (!b) return;
+        self.armory.gloveTeam = b.dataset.gteam === 'T' ? 'T' : 'CT';
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+      });
+    }
+    if ($('armGloveList')) {
+      $('armGloveList').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-glove-id]');
+        if (!b || typeof CosmeticsV9 === 'undefined' || !CosmeticsV9.setEquippedGlove) return;
+        const gTeam = self.armory.gloveTeam === 'T' ? 'T' : 'CT';
+        const wear = $('armGloveWear') ? parseFloat($('armGloveWear').value) || 0.12 : 0.12;
+        CosmeticsV9.setEquippedGlove(gTeam, b.dataset.gloveId, wear, 'default');
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+        Sound.play('ui_buy', { vol: 0.4 });
+      });
+    }
+    if ($('armGloveWear')) {
+      $('armGloveWear').addEventListener('input', (e) => {
+        if (typeof CosmeticsV9 === 'undefined' || !CosmeticsV9.setEquippedGlove) return;
+        const gTeam = self.armory.gloveTeam === 'T' ? 'T' : 'CT';
+        const eq = CosmeticsV9.getEquippedGlove ? CosmeticsV9.getEquippedGlove(gTeam, 'default') : { id: 'tactical_black' };
+        const wear = clamp(parseFloat(e.target.value) || 0.12, 0, 0.75);
+        CosmeticsV9.setEquippedGlove(gTeam, eq.id, wear, 'default');
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+      });
+    }
+    if ($('armReactiveSkins')) {
+      $('armReactiveSkins').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-reactive-skin]');
+        if (!b) return;
+        self.armory.skinId = b.dataset.reactiveSkin;
+        self.renderArmoryUI();
+        self.rebuildArmoryModel();
+        Sound.play('ui_click');
+      });
+    }
+    if ($('armReactiveStages')) {
+      $('armReactiveStages').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-rstage]');
+        if (!b) return;
+        self.armory.reactiveStage = clamp(Number(b.dataset.rstage) || 0, 0, 3);
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.setPreviewReactiveStage) {
+          CosmeticsV9.setPreviewReactiveStage(self.armory.reactiveStage);
+        }
+        self.renderArmoryV9Panels();
+        self.rebuildArmoryModel();
+        Sound.play('ui_click');
+      });
+    }
+    if ($('btnArmCharmInertia')) {
+      $('btnArmCharmInertia').addEventListener('click', () => {
+        if (self.armory && self.armory.charmPivot && typeof Gunsmith !== 'undefined' && typeof Gunsmith.applyCharmReloadImpulse === 'function') {
+          Gunsmith.applyCharmReloadImpulse(self.armory.charmPivot, 'mag_in', 1.15);
+        }
+        if ($('armStatus')) $('armStatus').textContent = '已触发 3D 挂件换弹惯性摆动预览';
+        Sound.play('magin', { vol: 0.4 });
+      });
+    }
+    if ($('armLoadoutTeam')) {
+      $('armLoadoutTeam').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-lteam]');
+        if (!b) return;
+        self.armory.loadoutTeam = b.dataset.lteam === 'T' ? 'T' : 'CT';
+        self.renderArmoryV9Panels();
+      });
+    }
+    if ($('armLoadoutMode')) {
+      $('armLoadoutMode').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-lmode]');
+        if (!b) return;
+        self.armory.loadoutMode = b.dataset.lmode || 'default';
+        self.renderArmoryV9Panels();
+      });
+    }
+    if ($('btnArmLoadoutSave')) {
+      $('btnArmLoadoutSave').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.saveLoadoutPreset) {
+          const lt = self.armory.loadoutTeam === 'T' ? 'T' : 'CT';
+          const lm = self.armory.loadoutMode || 'default';
+          CosmeticsV9.saveLoadoutPreset(lt, lm, {
+            skins: Object.assign({}, Settings.data.skins || {}),
+            charms: Object.assign({}, Settings.data.weaponCharms || {}),
+            dogtagStyle: Settings.data.dogtagStyle || 'tactical_steel',
+            mvpMusicKit: Settings.data.mvpMusicKit || 'default_sandstorm',
+          });
+          self.renderArmoryV9Panels();
+          if ($('armStatus')) $('armStatus').textContent = `已保存个人装备预设：${lt} · ${lm}`;
+          Sound.play('ui_buy', { vol: 0.45 });
+        }
+      });
+    }
+    if ($('btnArmLoadoutApply')) {
+      $('btnArmLoadoutApply').addEventListener('click', () => {
+        if (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.applyLoadoutForMatch) {
+          const lt = self.armory.loadoutTeam === 'T' ? 'T' : 'CT';
+          const lm = self.armory.loadoutMode || 'default';
+          CosmeticsV9.applyLoadoutForMatch(lt, lm);
+          self.armory.skinId = Skins.forWeapon(self.armory.wid);
+          self.armory.charmId = Skins.charmForWeapon(self.armory.wid);
+          self.renderArmoryUI();
+          self.rebuildArmoryModel();
+          if ($('armStatus')) $('armStatus').textContent = `已载入个人装备预设：${lt} · ${lm}`;
+          Sound.play('ui_click');
+        }
+      });
     }
     if ($('btnArmToggleGLB')) {
       $('btnArmToggleGLB').addEventListener('click', () => {

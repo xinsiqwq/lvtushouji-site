@@ -1797,22 +1797,53 @@ class World {
     const id = def.id || ('grav_' + this.gravityZones.length);
     const mn = _W5_MATH.toArr3(def.min);
     const mx = _W5_MATH.toArr3(def.max);
+    const minX = Math.min(mn[0], mx[0]), maxX = Math.max(mn[0], mx[0]);
+    const minY = Math.min(mn[1], mx[1]), maxY = Math.max(mn[1], mx[1]);
+    const minZ = Math.min(mn[2], mx[2]), maxZ = Math.max(mn[2], mx[2]);
+    const rawMul = def.gravityMul != null
+      ? Number(def.gravityMul)
+      : (def.gravityScale != null ? Number(def.gravityScale) : 0.42);
+    const mul = Number.isFinite(rawMul) ? clamp(rawMul, 0.15, 2.0) : 0.42;
+    const label = typeof def.label === 'string' && def.label.trim()
+      ? def.label.trim()
+      : (mul < 0.95 ? `低重力区 ${mul.toFixed(2)}g` : `重力区 ${mul.toFixed(2)}g`);
     const gz = {
       id,
-      minX: Math.min(mn[0], mx[0]), maxX: Math.max(mn[0], mx[0]),
-      minY: Math.min(mn[1], mx[1]), maxY: Math.max(mn[1], mx[1]),
-      minZ: Math.min(mn[2], mx[2]), maxZ: Math.max(mn[2], mx[2]),
-      gravityScale: def.gravityScale != null ? Number(def.gravityScale) : 0.38,
+      minX, maxX, minY, maxY, minZ, maxZ,
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      gravityMul: mul,
+      gravityScale: mul,
+      label,
       mesh: def.mesh || null,
     };
-    this.gravityZones.push(gz);
+    const existingIdx = this.gravityZones.findIndex((z) => z.id === id);
+    if (existingIdx >= 0) this.gravityZones[existingIdx] = gz;
+    else this.gravityZones.push(gz);
     return gz;
   }
 
   getGravityZone(pos, height) {
-    if (!this.gravityZones.length || !pos) return null;
-    const cy = pos.y + (height > 0 ? height * 0.5 : 0.9);
-    const px = pos.x, pz = pos.z;
+    if (!this.gravityZones.length || pos == null) return null;
+    let px = 0, py = 0, pz = 0;
+    let h = height;
+    if (typeof pos === 'number') {
+      px = pos;
+      py = Number(height) || 0;
+      pz = Number(arguments[2]) || 0;
+      h = arguments.length >= 4 ? Number(arguments[3]) || 0 : 0;
+    } else if (Array.isArray(pos)) {
+      px = Number(pos[0]) || 0;
+      py = Number(pos[1]) || 0;
+      pz = Number(pos[2]) || 0;
+      if (h === undefined) h = 1.8;
+    } else {
+      px = Number(pos.x) || 0;
+      py = Number(pos.y) || 0;
+      pz = Number(pos.z) || 0;
+      if (h === undefined) h = 1.8;
+    }
+    const cy = py + (h > 0 ? h * 0.5 : 0);
     for (let i = 0; i < this.gravityZones.length; i++) {
       const gz = this.gravityZones[i];
       if (px >= gz.minX && px <= gz.maxX && cy >= gz.minY && cy <= gz.maxY && pz >= gz.minZ && pz <= gz.maxZ) {
@@ -1820,6 +1851,16 @@ class World {
       }
     }
     return null;
+  }
+
+  getGravityMultiplier(x, y, z, height = 0) {
+    if (!this.gravityZones.length) return 1.0;
+    const gz = (x != null && typeof x === 'object')
+      ? this.getGravityZone(x, y)
+      : this.getGravityZone(Number(x) || 0, Number(y) || 0, Number(z) || 0, Number(height) || 0);
+    if (!gz) return 1.0;
+    const mul = gz.gravityMul != null ? gz.gravityMul : gz.gravityScale;
+    return Number.isFinite(mul) ? mul : 1.0;
   }
 
   _revealInvisibleBlock(fb, fullOpacity = 0.92) {

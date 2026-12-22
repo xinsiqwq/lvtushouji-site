@@ -430,6 +430,20 @@ class Game {
     } else { a.money = this.getStartMoney(); a.stripForNewGame(); a.alive = false; }   // 爆破 / 搭档 / 回防：下一回合出生
     return a;
   }
+  applyCosmeticLoadoutForActor(a) {
+    if (!a || !a.isPlayer) return null;
+    if (typeof CosmeticsV9 === 'undefined' || typeof CosmeticsV9.applyLoadoutForMatch !== 'function') return null;
+    const modeId = (this.mode && this.mode.id) || (this.opts && this.opts.mode) || 'comp';
+    const applied = CosmeticsV9.applyLoadoutForMatch(a.team || 'CT', modeId, {
+      isUnlocked: (kind, id) => (typeof SandstormAccount !== 'undefined' && typeof SandstormAccount.isItemUnlocked === 'function')
+        ? SandstormAccount.isItemUnlocked(kind, id)
+        : true,
+    });
+    if (applied && applied.glove && this.vm && typeof this.vm.setGloves === 'function') {
+      this.vm.setGloves(applied.glove.id, applied.glove.wear, a.team || 'CT');
+    }
+    return applied;
+  }
   removeRemote(pid) {
     const a = this.actors.find((x) => x.remote && x.pid === pid);
     if (a) {
@@ -2112,6 +2126,12 @@ class Game {
         }
       }
     }
+    if (att && enemyKill && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.onRoundKill === 'function') {
+      const rSt = CosmeticsV9.onRoundKill(att.id, att.roundKills || 1);
+      if (att.isPlayer && typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function' && rSt && rSt.stage != null) {
+        Skins.setReactiveStage(rSt.stage);
+      }
+    }
     if (att && att.isPlayer && enemyKill) {
       const streakRate = 1 + Math.min(4, Math.max(0, (att.roundKills || 1) - 1)) * 0.075;
       Sound.play(hs ? 'kill_hs' : 'kill_confirm', { vol: hs ? 0.64 : 0.56, rate: streakRate });
@@ -2245,6 +2265,7 @@ class Game {
       rest: d.rest ? 1 : 0, owner: d.owner?.id, age: _r3(d.t || 0),
       round,
     };
+    if (!d.c4 && typeof d.nameTag === 'string' && d.nameTag) out.nt = d.nameTag.slice(0, 20);
     if (Number.isSafeInteger(d.dropVer) && d.dropVer >= 0) out.dropVer = d.dropVer;
     return out;
   }
@@ -2318,11 +2339,24 @@ class Game {
       if (Number.isFinite(Number(leverRem)) && Number(leverRem) > 0) inst.leverCycleLeft = Number(leverRem);
     }
     const skinId = !isC4 && typeof Skins !== 'undefined' && d.sk != null ? Skins.byIndex(d.sk) : 'default';
+    let safeNt = '';
+    if (!isC4 && typeof d.nt === 'string' && d.nt) {
+      if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.validateNameTag === 'function') {
+        const vr = CosmeticsV9.validateNameTag(d.nt);
+        if (vr && vr.ok) safeNt = vr.text;
+      } else {
+        safeNt = d.nt.trim().slice(0, 20);
+      }
+    }
+    if (inst && safeNt) {
+      inst.customNameTag = safeNt;
+      if (d.owner != null) inst.foreignOwnerId = d.owner;
+    }
     const mesh = Models.thirdPerson(isC4 ? 'c4' : d.w, skinId).group;
     const vel = new THREE.Vector3();
     if (Array.isArray(d.v) && d.v.length >= 3 && d.v.slice(0, 3).every(Number.isFinite)) _vn(d.v, vel);
     const drop = {
-      inst, ammoKnown, skinId, c4: isC4, mesh, pos: _vn(d.p), vel,
+      inst, ammoKnown, skinId, nameTag: safeNt, c4: isC4, mesh, pos: _vn(d.p), vel,
       ry: Number.isFinite(d.ry) ? d.ry : 0, spin: Number.isFinite(d.sp) ? d.sp : 0,
       rest: !!d.rest, t: Number.isFinite(d.age) ? Math.max(0, d.age) : 0,
       owner: this.net?.byId?.get(d.owner) || null, nid: d.n,
@@ -2337,12 +2371,28 @@ class Game {
   }
   dropWeapon(a, inst, isC4, dirOverride) {
     const skId = (!isC4 && a.skinOf) ? a.skinOf(inst.id) : 'default';
+    let nameTag = '';
+    if (!isC4 && inst) {
+      if (typeof inst.customNameTag === 'string' && inst.customNameTag) {
+        nameTag = inst.customNameTag;
+      } else if (a && a.isPlayer && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.getWeaponNameTag === 'function') {
+        nameTag = CosmeticsV9.getWeaponNameTag(inst.id) || '';
+      } else if (a && a.remoteNameTags && typeof a.remoteNameTags[inst.id] === 'string') {
+        nameTag = a.remoteNameTags[inst.id];
+      }
+      if (nameTag && typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.validateNameTag === 'function') {
+        const vr = CosmeticsV9.validateNameTag(nameTag);
+        nameTag = (vr && vr.ok) ? vr.text : '';
+      }
+      if (nameTag) inst.customNameTag = nameTag;
+      if (a && a.id != null && !inst.foreignOwnerId) inst.foreignOwnerId = a.id;
+    }
     const mdl = Models.thirdPerson(isC4 ? 'c4' : inst.id, skId);
     this.scene.add(mdl.group);
     const eye = a.eyePos(new THREE.Vector3());
     const f = dirOverride ? dirOverride.clone().normalize() : a.forward(new THREE.Vector3());
     const d = {
-      inst, skinId: skId, c4: !!isC4, mesh: mdl.group,
+      inst, skinId: skId, nameTag, c4: !!isC4, mesh: mdl.group,
       pos: eye.clone().addScaledVector(f, 0.35).add(_g1.set(0, -0.35, 0)),
       vel: f.multiplyScalar(a.alive ? (dirOverride ? 5.2 : 4.2) : 0.8).add(a.vel),
       ry: Math.random() * 6.28, spin: rand(4, 9), rest: false, t: 0, owner: a,
@@ -2535,6 +2585,14 @@ class Game {
     const dropId = d.nid;
     const dropSkinId = d.skinId || 'default';
     const inst = d.inst;
+    // C02: 保留掉落武器附带的纯文本铭牌在实例上；拾取他人武器绝不写入本地玩家的个人收藏！
+    if (inst && typeof d.nameTag === 'string' && d.nameTag) {
+      inst.customNameTag = d.nameTag;
+    }
+    if (inst && d.owner && d.owner !== a) {
+      inst.foreignOwnerId = d.owner.id;
+      inst.isForeignPickup = true;
+    }
     const ammoKnown = d.ammoKnown !== false && Number.isSafeInteger(inst.mag) && Number.isSafeInteger(inst.reserve);
     // 先移除目标再丢旧枪，避免达到 22 件上限时回收掉落物导致下标错位。
     this.removeDrop(i);
@@ -6808,7 +6866,15 @@ class ModeComp {
       const sp = pts[a.team].pop() || this.getSpawns(a.team)[0];
       a.spawnAt(sp, a.team === 'T' ? 0 : Math.PI);
       a.roundKills = 0;
+      if (a.isPlayer && typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(a);
       if (typeof FunModes !== 'undefined' && FunModes.onActorSpawn) FunModes.onActorSpawn(g, a);
+    }
+    // C05: 每回合开局重置动态涂装阶段为默认
+    if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') {
+      CosmeticsV9.resetRoundReactive();
+    }
+    if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') {
+      Skins.setReactiveStage(0);
     }
     // 炸弹
     const ts = g.actors.filter((a) => a.team === 'T');
@@ -6876,7 +6942,10 @@ class ModeComp {
     }
     if (g._timeoutPending === 'CT') g._timeoutPending = 'T';
     else if (g._timeoutPending === 'T') g._timeoutPending = 'CT';
-    if (g.vm && g.player) g.vm.setTeam(g.player.team);
+    if (g.vm && g.player) {
+      g.vm.setTeam(g.player.team);
+      if (typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(g.player);
+    }
     g.center(['半场换边', '', 3.0, '攻防互换 · 经济重置']);
     if (g.net && g.net.host) {
       g.net.rosterDirty = true;
@@ -7229,6 +7298,13 @@ class ModeComp {
     }
     if (mvp) mvp.mvp++;
     for (const a of g.actors) a.mvpFlag = false;
+    // C05: 回合结束立即恢复动态涂装至默认状态
+    if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') {
+      CosmeticsV9.resetRoundReactive();
+    }
+    if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') {
+      Skins.setReactiveStage(0);
+    }
     // R01: 记录本回合胜负节点
     if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.endRound === 'function') {
       window.RoundReplay.endRound({

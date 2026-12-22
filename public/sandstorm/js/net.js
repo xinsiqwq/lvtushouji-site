@@ -4317,11 +4317,15 @@ function normLobbyOpts(raw, fallback) {
     : (['default', 'noon', 'sunset', 'rainstorm', 'night', 'morning_fog', 'sandstorm'].includes(String(rawWeather || '').toLowerCase())
       ? String(rawWeather).toLowerCase()
       : 'default');
+  const rawMapId = typeof src.map === 'string' && src.map ? src.map : (base.map || 'dust');
+  const safeMapId = (typeof window !== 'undefined' && window.MapsV9 && typeof window.MapsV9.normalizeMapId === 'function')
+    ? window.MapsV9.normalizeMapId(rawMapId, base.map || 'dust')
+    : rawMapId;
   return {
     mode,
     diff: ['easy', 'normal', 'hard', 'cosmic'].includes(src.diff) ? src.diff : (base.diff || 'normal'),
     size,
-    map: typeof src.map === 'string' && src.map ? src.map : (base.map || 'dust'),
+    map: safeMapId,
     ff: !!(src.ff !== undefined ? src.ff : base.ff),
     lowGrav,
     mutators,
@@ -7237,6 +7241,9 @@ const Lobby = {
       this._renderCountdown();
       this.renderPublicRooms();
       this.renderFriendsActive();
+      if (typeof Engine !== 'undefined' && typeof Engine.updateLobbySquad === 'function') {
+        Engine.updateLobbySquad([]);
+      }
       return;
     }
     if ($('lbRoomCode')) $('lbRoomCode').textContent = (this.roomCode || '------') + (this.hasPassword ? ' 🔒' : '');
@@ -7434,6 +7441,23 @@ const Lobby = {
     this.renderLobbyChat();
     this.renderPresetAndFriendPickers();
     if (voiceApi && typeof voiceApi.syncUI === 'function') voiceApi.syncUI();
+    // C07: 实时同步组队成员至大厅 3D 同台展示
+    if (typeof Engine !== 'undefined' && typeof Engine.updateLobbySquad === 'function') {
+      Engine.updateLobbySquad(this.players.map((p) => ({
+        id: p.pid,
+        name: p.name,
+        team: p.team,
+        ready: !!p.ready,
+        isMe: p.pid === myPid,
+      })));
+    }
+    // C08: 若对局加载页正在显示，实时同步队伍变更至双方阵容列表
+    if (typeof HUD !== 'undefined' && typeof HUD.isMatchLoadingVisible === 'function' && HUD.isMatchLoadingVisible() && typeof HUD.updateMatchLoadingRoster === 'function') {
+      HUD.updateMatchLoadingRoster({
+        CT: this.players.filter((p) => p && p.team === 'CT').map((p) => ({ name: p.name, isMe: p.pid === myPid })),
+        T: this.players.filter((p) => p && p.team === 'T').map((p) => ({ name: p.name, isMe: p.pid === myPid })),
+      });
+    }
   },
 };
 // ============================================================================

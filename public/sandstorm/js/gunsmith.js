@@ -12,6 +12,8 @@ const Gunsmith = (() => {
   let _charmMats = null;
   let _statTrakHousingMat = null;
   let _statTrakBezelMat = null;
+  let _plaqueHousingMat = null;
+  let _plaqueTrimMat = null;
 
   // -------------------- 平面侧轴 UV 投影（消除武器涂装拉伸与接缝错位） --------------------
   function applyPlanarUV(geom, scale = 2.6, axis = 'side') {
@@ -854,15 +856,69 @@ const Gunsmith = (() => {
     }
 
     pivot.userData.charmId = charmId;
-    pivot.userData.charmPhys = { rx: 0, rz: 0, ry: 0, vx: 0, vz: 0, vy: 0 };
+    pivot.userData.charmPhys = {
+      rx: 0, rz: 0, ry: 0, vx: 0, vz: 0, vy: 0,
+      lastPhase: '', impulseCount: 0, peakSpeed: 0,
+    };
     return pivot;
   }
 
-  // 2 自由度阻尼弹簧挂件物理更新（响应奔跑、急停、跳跃落地、甩枪角速度与后坐力）
+  // C05: 换弹瞬间向 3D 挂件弹簧注入真实角速度惯性脉冲（抽匣 / 插匣 / 拉栓 / 装填）
+  function applyCharmReloadImpulse(charmPivot, phase = 'magin', strength = 1.0) {
+    if (!charmPivot || !charmPivot.userData) return null;
+    if (!charmPivot.userData.charmPhys) {
+      charmPivot.userData.charmPhys = {
+        rx: 0, rz: 0, ry: 0, vx: 0, vz: 0, vy: 0,
+        lastPhase: '', impulseCount: 0, peakSpeed: 0,
+      };
+    }
+    const p = charmPivot.userData.charmPhys;
+    const s = clamp(Number(strength) || 1.0, 0.2, 2.5);
+    let dvx = 0, dvy = 0, dvz = 0;
+    if (phase === 'magout') {
+      dvx = 4.2 * s;
+      dvz = -6.8 * s;
+      dvy = 3.2 * s;
+    } else if (phase === 'bolt' || phase === 'slide') {
+      dvx = -5.6 * s;
+      dvz = 4.5 * s;
+      dvy = -2.8 * s;
+    } else if (phase === 'shell') {
+      dvx = 3.2 * s;
+      dvz = 4.0 * s;
+      dvy = 1.8 * s;
+    } else {
+      // magin: 插匣上顶冲击
+      dvx = -6.4 * s;
+      dvz = 7.6 * s;
+      dvy = -3.4 * s;
+    }
+    p.vx = clamp(p.vx + dvx, -26, 26);
+    p.vy = clamp(p.vy + dvy, -20, 20);
+    p.vz = clamp(p.vz + dvz, -28, 28);
+    p.lastPhase = String(phase || 'magin');
+    p.impulseCount = (p.impulseCount || 0) + 1;
+    const spd = Math.hypot(p.vx, p.vy, p.vz);
+    p.peakSpeed = Math.max(p.peakSpeed || 0, spd);
+    return {
+      phase: p.lastPhase,
+      impulseCount: p.impulseCount,
+      vx: p.vx,
+      vy: p.vy,
+      vz: p.vz,
+      speed: spd,
+      peakSpeed: p.peakSpeed,
+    };
+  }
+
+  // 2 自由度阻尼弹簧挂件物理更新（响应奔跑、急停、跳跃落地、甩枪角速度、后坐力与换弹脉冲）
   function updateCharmPhysics(charmPivot, dt, velX = 0, velY = 0, velZ = 0, yawVel = 0, pitchVel = 0) {
     if (!charmPivot || !charmPivot.userData) return;
     if (!charmPivot.userData.charmPhys) {
-      charmPivot.userData.charmPhys = { rx: 0, rz: 0, ry: 0, vx: 0, vz: 0, vy: 0 };
+      charmPivot.userData.charmPhys = {
+        rx: 0, rz: 0, ry: 0, vx: 0, vz: 0, vy: 0,
+        lastPhase: '', impulseCount: 0, peakSpeed: 0,
+      };
     }
     const p = charmPivot.userData.charmPhys;
     const stepDt = Math.min(Math.max(dt || 0.016, 0.001), 0.05);
@@ -889,8 +945,340 @@ const Gunsmith = (() => {
       p.rz = clamp(p.rz + p.vz * h, -1.05, 1.05);
       p.ry = clamp(p.ry + p.vy * h, -1.2, 1.2);
     }
+    const spd = Math.hypot(p.vx, p.vy, p.vz);
+    if (spd > (p.peakSpeed || 0)) p.peakSpeed = spd;
 
     charmPivot.rotation.set(p.rx, p.ry, p.rz);
+  }
+
+  // -------------------- 7. Batch 6 C01: 武器 3D 贴纸层（防共面、瞄具中心保护、跨皮肤与左右手稳定） --------------------
+  function computeReceiverAnchor(weaponRoot, opts = {}) {
+    // 稳定基准机匣包围盒（不依赖皮肤材质或贴图变化，确保切皮肤后贴纸零偏移）
+    const wid = String(opts.weaponId || '').toLowerCase();
+    const isPistol = opts.isPistol || wid === 'deagle' || wid === 'usp' || wid === 'glock' || wid === 'p250' || wid === 'elite' || wid === 'revolver' || wid === 'flare_gun';
+    const isSniper = wid === 'awp' || wid === 'ssg08' || wid === 'scar20' || wid === 'barrett' || wid === 'mk14_dmr';
+    const halfW = isPistol ? 0.0165 : (isSniper ? 0.026 : 0.0245);
+    const zMin = isPistol ? -0.145 : (isSniper ? -0.34 : -0.28);
+    const zMax = isPistol ? 0.015 : 0.04;
+    const yMin = isPistol ? 0.020 : 0.004;
+    const yMax = isPistol ? 0.056 : 0.068;
+    // 光学瞄具底边硬上限（绝不侵入镜筒/分划视线中心）
+    const opticFloorY = (opts.adsAnchorY != null && Number.isFinite(opts.adsAnchorY))
+      ? Math.min(yMax, opts.adsAnchorY - 0.036)
+      : yMax;
+    return { halfW, zMin, zMax, yMin, yMax: Math.max(yMin + 0.012, opticFloorY) };
+  }
+
+  function buildStickerLayer(root, weaponId, stickers, opts = {}) {
+    const grp = new THREE.Group();
+    grp.name = 'sticker_layer';
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    const leftHand = !!opts.leftHand;
+    const bothSides = opts.bothSides !== undefined ? !!opts.bothSides : !opts.viewmodel;
+    const anchor = computeReceiverAnchor(root, {
+      weaponId,
+      isPistol: opts.isPistol,
+      adsAnchorY: opts.adsAnchorY,
+    });
+    const list = Array.isArray(stickers) ? stickers : [];
+    const placed = [];
+
+    for (let i = 0; i < Math.min(4, list.length); i++) {
+      const raw = list[i];
+      if (!raw || !raw.stickerId || raw.stickerId === 'none') continue;
+      const clamped = cv9 && typeof cv9.clampStickerPlacement === 'function'
+        ? cv9.clampStickerPlacement(raw, weaponId).entry
+        : {
+            slot: i,
+            stickerId: raw.stickerId,
+            x: clamp(Number(raw.x) || 0, -0.82, 0.82),
+            y: clamp(Number(raw.y) || -0.04, -0.55, 0.30),
+            scale: clamp(Number(raw.scale) || 1, 0.45, 1.6),
+            rotDeg: clamp(Number(raw.rotDeg) || 0, -180, 180),
+            scrape: clamp(Math.round(Number(raw.scrape) || 0), 0, 4),
+          };
+      const tex = cv9 && typeof cv9.renderStickerTexture === 'function'
+        ? cv9.renderStickerTexture(clamped.stickerId, clamped.scrape, 256)
+        : null;
+      const mat = new THREE.MeshStandardMaterial({
+        map: tex && tex.isTexture ? tex : null,
+        color: 0xffffff,
+        transparent: true,
+        alphaTest: 0.08,
+        roughness: clamp(0.36 + clamped.scrape * 0.12, 0.25, 0.92),
+        metalness: clamp(0.18 - clamped.scrape * 0.03, 0.02, 0.25),
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        depthWrite: false,
+      });
+      mat.userData = { owned: true, stickerId: clamped.stickerId, scrape: clamped.scrape };
+
+      const sizeM = 0.036 * clamped.scale;
+      const zPos = lerp(anchor.zMax, anchor.zMin, (clamped.x + 1) * 0.5);
+      const yNorm = clamp((clamped.y + 0.55) / 1.13, 0, 1);
+      const yPos = clamp(lerp(anchor.yMin, anchor.yMax, yNorm), anchor.yMin, anchor.yMax - sizeM * 0.35);
+      const sides = bothSides ? [-1, 1] : [leftHand ? 1 : -1];
+
+      for (let si = 0; si < sides.length; si++) {
+        const sideSign = sides[si];
+        const geo = new THREE.PlaneGeometry(sizeM, sizeM);
+        const mesh = new THREE.Mesh(geo, mat);
+        // 严格抬离机匣表面 +0.0024m 并开启 polygonOffset，杜绝 Z-fighting
+        mesh.position.set(sideSign * (anchor.halfW + 0.0024), yPos, zPos);
+        mesh.rotation.y = sideSign > 0 ? Math.PI * 0.5 : -Math.PI * 0.5;
+        mesh.rotation.z = (clamped.rotDeg * Math.PI / 180) * (sideSign > 0 ? -1 : 1);
+        mesh.frustumCulled = false;
+        mesh.userData = {
+          isStickerMesh: true,
+          slot: clamped.slot,
+          stickerId: clamped.stickerId,
+          scrape: clamped.scrape,
+          sideSign,
+        };
+        grp.add(mesh);
+      }
+      placed.push({
+        slot: clamped.slot,
+        stickerId: clamped.stickerId,
+        x: clamped.x,
+        y: clamped.y,
+        scale: clamped.scale,
+        rotDeg: clamped.rotDeg,
+        scrape: clamped.scrape,
+        localY: yPos,
+        localZ: zPos,
+      });
+    }
+
+    grp.userData = {
+      isStickerLayer: true,
+      weaponId: weaponId || '',
+      leftHand,
+      opticClear: true,
+      stickers: placed,
+    };
+    if (root && typeof root.add === 'function') root.add(grp);
+    return grp;
+  }
+
+  function updateStickerLayer(weaponObj, stickers, opts = {}) {
+    if (!weaponObj || !weaponObj.group) return null;
+    if (weaponObj.stickerLayer && weaponObj.stickerLayer.parent) {
+      weaponObj.stickerLayer.parent.remove(weaponObj.stickerLayer);
+      if (typeof Models !== 'undefined' && typeof Models.disposeObject === 'function') {
+        Models.disposeObject(weaponObj.stickerLayer);
+      }
+    }
+    weaponObj.stickerLayer = null;
+    const list = Array.isArray(stickers) ? stickers : [];
+    if (!list.length) return null;
+    const adsAnchorY = weaponObj.adsAnchor && weaponObj.adsAnchor.position
+      ? weaponObj.adsAnchor.position.y
+      : undefined;
+    const layer = buildStickerLayer(weaponObj.group, weaponObj.id || opts.weaponId || '', list, Object.assign({}, opts, {
+      isPistol: !!weaponObj.pistol,
+      adsAnchorY,
+    }));
+    weaponObj.stickerLayer = layer;
+    return layer;
+  }
+
+  // -------------------- 8. Batch 6 C02: 3D 自定义武器铭牌（纯文本支持中文、绝不解释 HTML） --------------------
+  function drawNamePlaqueCanvas(ctx, w, h, plainText) {
+    ctx.fillStyle = '#14171e';
+    ctx.fillRect(0, 0, w, h);
+    // 拉丝钛钢边框
+    ctx.strokeStyle = '#9aa6ba';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(3, 3, w - 6, h - 6);
+    // 两侧铆钉点
+    ctx.fillStyle = '#cbd5e1';
+    for (const rx of [14, w - 14]) {
+      ctx.beginPath();
+      ctx.arc(rx, h * 0.5, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // 严格按纯文本渲染（Canvas fillText 永不解析 HTML 标签，完整支持中文/CJK/ASCII）
+    const safeText = String(plainText || '').slice(0, 20);
+    const fontSize = safeText.length > 14 ? 22 : (safeText.length > 9 ? 26 : 30);
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = `bold ${fontSize}px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(safeText, w * 0.5, h * 0.52, w - 42);
+  }
+
+  function buildNamePlaque(text = '', opts = {}) {
+    const grp = new THREE.Group();
+    grp.name = 'name_plaque';
+    if (!_plaqueHousingMat) {
+      _plaqueHousingMat = new THREE.MeshStandardMaterial({ color: 0x22262f, metalness: 0.86, roughness: 0.34, envMapIntensity: 1.2 });
+      _plaqueTrimMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.94, roughness: 0.24, envMapIntensity: 1.4 });
+    }
+    const base = new THREE.Mesh(new THREE.BoxGeometry(0.0045, 0.013, 0.056), _plaqueHousingMat);
+    tagZone(base, 'rawMetal');
+    grp.add(base);
+    for (const sy of [-1, 1]) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(0.0052, 0.0016, 0.058), _plaqueTrimMat);
+      bar.position.set(0, sy * 0.0066, 0);
+      tagZone(bar, 'rawMetal');
+      grp.add(bar);
+    }
+
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    const cleanText = cv9 && typeof cv9.formatPlainTextNameTag === 'function'
+      ? cv9.formatPlainTextNameTag(text)
+      : String(text || '').replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim().slice(0, 20);
+
+    const canvas = (typeof document !== 'undefined' && document.createElement) ? document.createElement('canvas') : null;
+    let ctx = null;
+    let tex = null;
+    if (canvas) {
+      canvas.width = 320;
+      canvas.height = 72;
+      ctx = canvas.getContext && canvas.getContext('2d');
+      if (ctx) drawNamePlaqueCanvas(ctx, 320, 72, cleanText);
+      tex = new THREE.CanvasTexture(canvas);
+      tex.encoding = THREE.sRGBEncoding;
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.userData = { owned: true };
+    }
+    const faceMat = new THREE.MeshStandardMaterial({
+      map: tex,
+      color: 0xffffff,
+      roughness: 0.28,
+      metalness: 0.35,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    faceMat.userData = { owned: true };
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(0.052, 0.0105), faceMat);
+    face.position.set(-0.0028, 0, 0);
+    face.rotation.y = -Math.PI * 0.5;
+    grp.add(face);
+
+    const sideSign = opts.leftHand ? 1 : -1;
+    if (sideSign > 0) {
+      face.position.set(0.0028, 0, 0);
+      face.rotation.y = Math.PI * 0.5;
+    }
+
+    grp.userData.namePlaque = {
+      canvas, ctx, tex, faceMat, face, text: cleanText, leftHand: !!opts.leftHand,
+    };
+    grp.visible = cleanText.length > 0;
+    return grp;
+  }
+
+  function updateNamePlaque(plaqueObj, text, opts = {}) {
+    if (!plaqueObj || !plaqueObj.userData || !plaqueObj.userData.namePlaque) return '';
+    const np = plaqueObj.userData.namePlaque;
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    const cleanText = cv9 && typeof cv9.formatPlainTextNameTag === 'function'
+      ? cv9.formatPlainTextNameTag(text)
+      : String(text || '').replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim().slice(0, 20);
+
+    plaqueObj.visible = cleanText.length > 0;
+    if (opts.leftHand !== undefined && np.face) {
+      const lh = !!opts.leftHand;
+      np.leftHand = lh;
+      np.face.position.x = lh ? 0.0028 : -0.0028;
+      np.face.rotation.y = lh ? Math.PI * 0.5 : -Math.PI * 0.5;
+    }
+    if (np.text !== cleanText) {
+      np.text = cleanText;
+      if (np.ctx && np.canvas) {
+        drawNamePlaqueCanvas(np.ctx, np.canvas.width, np.canvas.height, cleanText);
+        if (np.tex) np.tex.needsUpdate = true;
+      }
+    }
+    return cleanText;
+  }
+
+  // -------------------- 9. Batch 6 C03: 独立手套 3D 军械工坊预览台模型 --------------------
+  function previewGloves(gloveId = 'tactical_black', wear = 0.08, team = 'CT') {
+    const cv9 = (typeof window !== 'undefined' && window.CosmeticsV9)
+      ? window.CosmeticsV9
+      : (typeof CosmeticsV9 !== 'undefined' ? CosmeticsV9 : null);
+    const tm = String(team || 'CT').toUpperCase() === 'T' ? 'T' : 'CT';
+    const w = clamp(Number(wear) || 0, 0, 0.75);
+    const gloveMat = cv9 && typeof cv9.getGloveMaterial === 'function'
+      ? cv9.getGloveMaterial(gloveId, w)
+      : new THREE.MeshStandardMaterial({ color: 0x303642, roughness: clamp(0.72 + w * 0.2, 0.3, 0.96), metalness: 0.14 });
+    const sleeveMat = new THREE.MeshStandardMaterial({
+      color: tm === 'T' ? 0x9b8a72 : 0x3b4d66,
+      roughness: 0.90,
+      metalness: 0.04,
+      envMapIntensity: 0.65,
+    });
+    const cuffMat = new THREE.MeshStandardMaterial({ color: 0x1b1e24, roughness: 0.65, metalness: 0.25 });
+
+    const root = new THREE.Group();
+    root.name = 'glove_preview_' + String(gloveId || 'tactical_black');
+
+    for (const side of [-1, 1]) {
+      const handGrp = new THREE.Group();
+      handGrp.position.set(side * 0.095, 0, 0);
+      handGrp.rotation.set(0.18, -side * 0.24, side * 0.08);
+
+      // 袖管前臂段
+      const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.033, 0.041, 0.16, 14), sleeveMat);
+      sleeve.rotation.x = Math.PI * 0.5;
+      sleeve.position.set(0, -0.012, 0.12);
+      handGrp.add(sleeve);
+
+      // 魔术贴战术腕口
+      const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.0345, 0.0355, 0.026, 14), cuffMat);
+      cuff.rotation.x = Math.PI * 0.5;
+      cuff.position.set(0, -0.010, 0.036);
+      handGrp.add(cuff);
+
+      // 掌背主壳与指节防撞护甲
+      const palm = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.028, 0.088), gloveMat);
+      palm.position.set(0, -0.008, -0.022);
+      handGrp.add(palm);
+
+      const knuckleBar = new THREE.Mesh(new THREE.BoxGeometry(0.074, 0.014, 0.020), gloveMat);
+      knuckleBar.position.set(0, 0.006, -0.056);
+      handGrp.add(knuckleBar);
+
+      // 四指自然微曲 + 拇指
+      for (let i = 0; i < 4; i++) {
+        const fx = -0.026 + i * 0.0175;
+        const flen = i === 3 ? 0.050 : (i === 1 ? 0.064 : 0.058);
+        const f1 = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.015, flen * 0.55), gloveMat);
+        f1.position.set(fx, -0.006, -0.068 - flen * 0.22);
+        f1.rotation.x = -0.22;
+        handGrp.add(f1);
+        const f2 = new THREE.Mesh(new THREE.BoxGeometry(0.013, 0.013, flen * 0.45), gloveMat);
+        f2.position.set(fx, -0.016, -0.072 - flen * 0.62);
+        f2.rotation.x = -0.58;
+        handGrp.add(f2);
+      }
+      const thumb = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.016, 0.048), gloveMat);
+      thumb.position.set(-side * 0.040, -0.014, -0.032);
+      thumb.rotation.set(-0.18, side * 0.48, -side * 0.24);
+      handGrp.add(thumb);
+
+      root.add(handGrp);
+    }
+
+    root.userData = {
+      isGlovePreview: true,
+      gloveId: String(gloveId || 'tactical_black'),
+      wear: w,
+      team: tm,
+    };
+    return root;
   }
 
   return {
@@ -911,6 +1299,12 @@ const Gunsmith = (() => {
     buildStatTrak,
     updateStatTrak,
     buildCharm,
+    applyCharmReloadImpulse,
     updateCharmPhysics,
+    buildStickerLayer,
+    updateStickerLayer,
+    buildNamePlaque,
+    updateNamePlaque,
+    previewGloves,
   };
 })();

@@ -111,6 +111,10 @@ function isCompetitiveStandardMode(mode: ArenaGameMode): boolean {
   return mode === 'elimination' || mode === 'wingman';
 }
 
+function isDeepSpaceMap(mapId: ArenaMapId): boolean {
+  return mapId === 'orbital' || mapId === 'iwanna' || mapId === 'lost_station';
+}
+
 type CoopCheckpointEntry = {
   pid: number;
   name: string;
@@ -1769,10 +1773,13 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         !coopMode &&
         mutators.length === 0;
       const isRankedStandard = payload.isRankedStandard === false ? false : computedStandard;
+      const normalizedMapId = normalizeArenaMapId(payload.mapId);
       const requestedWeather = normalizeSandstormWeatherPreset(payload.weatherPreset);
-      // F08: 标准排位竞技房严格锁定为地图默认气候（default），自定义房允许同步 6 套预设
+      // F08 + AGENTS.md: 标准排位竞技房及深空轨道图严格锁定为地图默认气候（default），自定义房允许同步 6 套预设
       const weatherPreset: SandstormWeatherPreset =
-        isRankedStandard && isCompetitiveStandardMode(normalizedMode) ? 'default' : requestedWeather;
+        isDeepSpaceMap(normalizedMapId) || (isRankedStandard && isCompetitiveStandardMode(normalizedMode))
+          ? 'default'
+          : requestedWeather;
       const normalizedCode = payload.code.toUpperCase();
       let passwordHash =
         typeof payload.passwordHash === 'string' && /^[a-f0-9]{64}$/i.test(payload.passwordHash.trim())
@@ -1812,7 +1819,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         hostRankId: typeof payload.hostRankId === 'string' && payload.hostRankId ? payload.hostRankId.trim().slice(0, 32) : 'private',
         hostAvatar: typeof payload.hostAvatar === 'string' && payload.hostAvatar ? payload.hostAvatar.trim().slice(0, 24) : 'orbit',
         mode: normalizedMode,
-        mapId: normalizeArenaMapId(payload.mapId),
+        mapId: normalizedMapId,
         mutators,
         isPublic: Boolean(payload.isPublic),
         maxHumans: Math.max(
@@ -3829,13 +3836,14 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               metaDirty = true;
               dirty = true;
             }
-            // F08: 同步自定义房天气预设；标准排位竞技房始终强制锁定 default
+            // F08 + AGENTS.md: 同步自定义房天气预设；标准排位竞技房与深空轨道图始终强制锁定 default
             const requestedWeather =
               ctrl.opts && typeof ctrl.opts.weatherPreset === 'string'
                 ? normalizeSandstormWeatherPreset(ctrl.opts.weatherPreset)
                 : this.meta.weatherPreset;
             const enforcedWeather: SandstormWeatherPreset =
-              this.meta.isRankedStandard && isCompetitiveStandardMode(this.meta.mode)
+              isDeepSpaceMap(this.meta.mapId) ||
+              (this.meta.isRankedStandard && isCompetitiveStandardMode(this.meta.mode))
                 ? 'default'
                 : requestedWeather;
             if (enforcedWeather !== this.meta.weatherPreset) {

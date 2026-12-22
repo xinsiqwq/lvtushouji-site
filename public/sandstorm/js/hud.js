@@ -674,8 +674,10 @@ const HUD = (() => {
         'progress', 'progressLabel', 'progressBar', 'netgraph',
         'bottomCenterStack', 'dmgSummary', 'deathinfo', 'spectate',
         'scoreboard', 'buymenu', 'vcursor', 'tags', 'radioWheel', 'postMatchBar',
-        'parkourHud', 'modeV9Hud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud', 'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar',
+        'parkourHud', 'modeV9Hud', 'lowGravZoneBadge', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud', 'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar',
         'netDiagPill', 'timeoutBanner', 'chatOverlay', 'chatFeed', 'chatBar', 'chatScopeBtn', 'chatInput', 'chatSendBtn',
+        'matchLoadingOverlay', 'mlMapVisual', 'mlMapImg', 'mlMapFallback', 'mlMapTitle', 'mlMapEn', 'mlMapDesc', 'mlModeBadge',
+        'mlRosterCT', 'mlRosterT', 'mlPersonalCard', 'mlMinimapCanvas', 'mlMinimapLegend', 'mlTipText',
       ]) E[id] = $(id);
       E.tctx = E.tags.getContext('2d');
       E.rctx = E.radar.getContext('2d');
@@ -1207,7 +1209,7 @@ const HUD = (() => {
       for (const id of [
         'arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'v9WeaponBadge', 'scope',
         'deathinfo', 'spectate', 'progress', 'reloadBar', 'nadeThrowPill', 'contextPrompt', 'pickupToast', 'bombRingWrap',
-        'spawnProtBadge', 'postMatchBar', 'scoreboard', 'parkourHud', 'modeV9Hud', 'w01CompareModal', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
+        'spawnProtBadge', 'postMatchBar', 'scoreboard', 'parkourHud', 'modeV9Hud', 'lowGravZoneBadge', 'w01CompareModal', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
         'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar', 'netDiagPill', 'timeoutBanner',
       ]) {
         show(id, false);
@@ -2435,9 +2437,19 @@ const HUD = (() => {
       show('spawnProtBadge', spProt);
       if (spProt) setText('spawnProtBadge', `复活保护 ${a.spawnProtect.toFixed(1)}s`);
 
-      // 武器（附带已装备皮肤名 + StatTrak 击杀计数 + 开火模式徽标）
+      // 武器（附带已装备皮肤名 + C02 纯文本自定义铭牌 + StatTrak 击杀计数 + 开火模式徽标）
       const w = a.weapon, def = w ? w.def : null;
       let wHtml = def ? esc(def.name) : '';
+      if (def && w) {
+        let customTag = '';
+        if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.getEffectiveNameTag === 'function') {
+          const ownTags = a.isPlayer ? undefined : (a.remoteNameTags || {});
+          customTag = CosmeticsV9.getEffectiveNameTag(w, ownTags) || '';
+        } else if (typeof w.customNameTag === 'string' && w.customNameTag) {
+          customTag = w.customNameTag;
+        }
+        if (customTag) wHtml += ` <span class="wname-tag">「${esc(customTag)}」</span>`;
+      }
       if (def && a.skinOf && typeof Skins !== 'undefined') {
         const sk = Skins.BY_ID[a.skinOf(def.id)];
         if (sk && sk.id !== 'default') wHtml += ' · ' + esc(sk.name);
@@ -2447,6 +2459,23 @@ const HUD = (() => {
         if (st > 0) wHtml += ` <span class="st-tag">★ ${st}</span>`;
       }
       setHTML('wname', wHtml);
+      // L10 局部失重/低重力区 HUD 徽章（持久化 DOM 原地更新，零每帧 innerHTML 抖动）
+      if (E.lowGravZoneBadge) {
+        let gravInfo = null;
+        if (typeof MapsV9 !== 'undefined' && typeof MapsV9.getGravityHudInfo === 'function') {
+          gravInfo = MapsV9.getGravityHudInfo(g.world, a);
+        } else if (a && a.pos && g.world && typeof g.world.getGravityMultiplier === 'function') {
+          const gm = Number(g.world.getGravityMultiplier(a.pos.x, a.pos.y, a.pos.z));
+          if (Number.isFinite(gm) && gm > 0 && gm < 0.95) {
+            gravInfo = { inLowGravity: true, gravityMul: gm, label: `低重力区 ${gm.toFixed(2)}g` };
+          }
+        } else if (a && Number.isFinite(a.gravityMul) && a.gravityMul > 0 && a.gravityMul < 0.95) {
+          gravInfo = { inLowGravity: true, gravityMul: a.gravityMul, label: `低重力区 ${a.gravityMul.toFixed(2)}g` };
+        }
+        const showGrav = !!(gravInfo && gravInfo.inLowGravity);
+        show('lowGravZoneBadge', showGrav);
+        if (showGrav) setText('lowGravZoneBadge', gravInfo.label || `低重力区 ${(gravInfo.gravityMul || 0.42).toFixed(2)}g`);
+      }
       const hasBurst = !!(def && def.burstMode && w);
       show('fireMode', hasBurst);
       if (hasBurst) {
@@ -4232,7 +4261,11 @@ const HUD = (() => {
       c.fillStyle = '#ffffff'; c.fill(); c.lineWidth = 1.6; c.strokeStyle = '#000'; c.stroke();
       c.restore();
 
-      const area = api.areaName(g, a.pos);
+      let area = api.areaName(g, a.pos);
+      if (g.map && typeof MapsV9 !== 'undefined' && typeof MapsV9.resolveFloor === 'function' && a.pos) {
+        const fl = MapsV9.resolveFloor(g.map.id, a.pos.y);
+        if (fl && fl.label) area = area ? `${area} · ${fl.label}` : fl.label;
+      }
       setText('radarLabel', area);
     },
 
@@ -4688,6 +4721,207 @@ const HUD = (() => {
       if (id) g.buy(g.player, id, true);
       buyCat = -1;
       api.renderBuy(g);
+    },
+
+    // ---------------- C08 富媒体对局加载页（零人为延迟、绝不暴露敌方精确出生点） ----------------
+    _mlTipTimer: null,
+    _mlTipIdx: 0,
+    _mlTips: [],
+    _mlVisible: false,
+
+    isMatchLoadingVisible() {
+      const el = E.matchLoadingOverlay || $('matchLoadingOverlay');
+      return !!(this._mlVisible && el && !el.classList.contains('hidden'));
+    },
+
+    drawMatchLoadingMinimap(canvas, overview) {
+      if (!canvas) return;
+      const ctx = canvas.getContext && canvas.getContext('2d');
+      if (!ctx) return;
+      const W = canvas.width || 220;
+      const H = canvas.height || 220;
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = '#0b1120';
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+      ctx.lineWidth = 1;
+      for (let i = 1; i < 4; i++) {
+        ctx.beginPath(); ctx.moveTo((W * i) / 4, 0); ctx.lineTo((W * i) / 4, H); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, (H * i) / 4); ctx.lineTo(W, (H * i) / 4); ctx.stroke();
+      }
+      const ov = overview && typeof overview === 'object' ? overview : {};
+      // 坐标系映射 [-56, 56] -> [16, W-16]
+      const toPt = (x, z) => [
+        clamp(((Number(x) || 0) + 56) / 112, 0.08, 0.92) * W,
+        clamp(((Number(z) || 0) + 56) / 112, 0.08, 0.92) * H,
+      ];
+      // 严格只绘制己方允许展示的出生区（严禁读取或绘制敌方精确出生点）
+      const own = ov.ownSpawnZone;
+      if (own && Array.isArray(own.min) && Array.isArray(own.max)) {
+        const [x0, y0] = toPt(own.min[0], own.min[1]);
+        const [x1, y1] = toPt(own.max[0], own.max[1]);
+        const rx = Math.min(x0, x1), ry = Math.min(y0, y1);
+        const rw = Math.max(24, Math.abs(x1 - x0)), rh = Math.max(20, Math.abs(y1 - y0));
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.24)';
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.6;
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeRect(rx, ry, rw, rh);
+        ctx.fillStyle = '#bae6fd';
+        ctx.font = 'bold 10px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(own.label || '我方出生区', rx + rw * 0.5, ry + rh * 0.5 + 3);
+      }
+      // 包点标记 (A / B)
+      const sites = Array.isArray(ov.sites) ? ov.sites : [];
+      for (const s of sites) {
+        if (!s) continue;
+        const [sx, sy] = toPt(s.x != null ? s.x : (s.pos && s.pos[0]), s.z != null ? s.z : (s.pos && s.pos[1]));
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.24)';
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.arc(sx, sy, 13, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#fef3c7';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(String(s.id || s.label || 'A').slice(0, 2), sx, sy + 4);
+      }
+    },
+
+    updateMatchLoadingRoster(rosters) {
+      const ctEl = E.mlRosterCT || $('mlRosterCT');
+      const tEl = E.mlRosterT || $('mlRosterT');
+      const r = rosters && typeof rosters === 'object' ? rosters : {};
+      const renderSide = (el, list) => {
+        if (!el) return;
+        const arr = Array.isArray(list) ? list : [];
+        if (!arr.length) {
+          el.innerHTML = '<div class="ml-roster-row"><span>待定队员</span><span>—</span></div>';
+          return;
+        }
+        el.innerHTML = arr.slice(0, 8).map((p) => {
+          const name = esc((p && p.name) || '特勤干员');
+          const tag = p && p.isBot ? 'BOT' : (p && p.rankName ? esc(p.rankName) : '玩家');
+          return `<div class="ml-roster-row${p && p.isMe ? ' me' : ''}"><span>${name}</span><span>${tag}</span></div>`;
+        }).join('');
+      };
+      renderSide(ctEl, r.CT);
+      renderSide(tEl, r.T);
+    },
+
+    showMatchLoading(opts) {
+      const overlay = E.matchLoadingOverlay || $('matchLoadingOverlay');
+      if (!overlay) return;
+      const o = opts && typeof opts === 'object' ? opts : {};
+      const mapId = o.mapId || 'dust';
+      const viewerTeam = o.viewerTeam === 'T' ? 'T' : 'CT';
+      const overview = (typeof MapsV9 !== 'undefined' && typeof MapsV9.getLoadingOverview === 'function')
+        ? MapsV9.getLoadingOverview(mapId, viewerTeam)
+        : {
+          id: mapId,
+          name: o.mapName || mapId,
+          en: String(mapId).toUpperCase(),
+          desc: o.mapDesc || '正在载入战术地图与导航网格…',
+          accent: '#38bdf8',
+          preview: { gradient: 'linear-gradient(135deg, #1e293b, #0f172a)', imageUrl: '', fallbackText: o.mapName || mapId },
+          sites: [{ id: 'A', x: 18, z: -18 }, { id: 'B', x: -18, z: -18 }],
+          ownSpawnZone: viewerTeam === 'CT'
+            ? { min: [-12, -44], max: [12, -32], label: 'CT 允许出生区' }
+            : { min: [-12, 32], max: [12, 44], label: 'T 允许出生区' },
+          tips: ['静步接近转角可隐藏脚步声。', '按 B 打开购买菜单可查看下回合胜负经济预估。', '善用烟雾弹封锁狙击长枪线。'],
+        };
+
+      const vis = E.mlMapVisual || $('mlMapVisual');
+      const img = E.mlMapImg || $('mlMapImg');
+      const fb = E.mlMapFallback || $('mlMapFallback');
+      const titleEl = E.mlMapTitle || $('mlMapTitle');
+      const enEl = E.mlMapEn || $('mlMapEn');
+      const descEl = E.mlMapDesc || $('mlMapDesc');
+      const modeEl = E.mlModeBadge || $('mlModeBadge');
+      const legendEl = E.mlMinimapLegend || $('mlMinimapLegend');
+
+      if (vis && overview.preview && overview.preview.gradient) {
+        vis.style.background = overview.preview.gradient;
+      }
+      if (modeEl) modeEl.textContent = o.modeLabel || o.mode || '战术对局';
+      if (titleEl) titleEl.textContent = overview.name || mapId;
+      if (enEl) enEl.textContent = overview.en || String(mapId).toUpperCase();
+      if (descEl) descEl.textContent = overview.desc || (overview.preview && overview.preview.fallbackText) || '';
+      if (legendEl) legendEl.textContent = `已显示 ${viewerTeam} 允许出生区与包点 · 敌方坐标已加密隐藏`;
+
+      // 图片加载失败时自动切换纯文字/排版回退，绝不出现破图
+      if (img) {
+        const url = (o.imageUrl !== undefined ? o.imageUrl : (overview.preview && overview.preview.imageUrl)) || '';
+        img.onerror = () => {
+          img.classList.add('hidden');
+          img.dataset.fallbackActive = '1';
+          if (fb) fb.classList.add('text-fallback-active');
+        };
+        if (url) {
+          img.dataset.fallbackActive = '0';
+          img.src = url;
+          img.classList.remove('hidden');
+        } else {
+          img.removeAttribute('src');
+          img.classList.add('hidden');
+          img.dataset.fallbackActive = '1';
+        }
+      }
+
+      // 双方阵容（支持后续通过 updateMatchLoadingRoster 实时更新）
+      this.updateMatchLoadingRoster(o.rosters || { CT: [], T: [] });
+
+      // 个人展示卡（军衔、军牌样式、当前主力武器与手套）
+      const pcEl = E.mlPersonalCard || $('mlPersonalCard');
+      if (pcEl) {
+        const p = o.personal || {};
+        const pName = esc(p.name || (typeof Lobby !== 'undefined' && Lobby.myName ? Lobby.myName() : '特勤干员'));
+        const rankName = esc(p.rankName || '战术干员');
+        const dogtag = esc(p.dogtagStyle || (Settings && Settings.data && Settings.data.dogtagStyle) || 'tactical_steel');
+        const wepName = esc(p.weaponName || (viewerTeam === 'T' ? 'AK-47' : 'M4A4'));
+        const tagTxt = p.nameTag ? ` 「${esc(p.nameTag)}」` : '';
+        const gloveName = esc(p.gloveName || '默认战术手套');
+        pcEl.innerHTML =
+          `<div class="ml-sec-title">个人展示卡 · ${viewerTeam}</div>` +
+          `<div class="ml-pc-name">${pName}</div>` +
+          `<div class="ml-pc-meta">军衔：<b>${rankName}</b> · 军牌：${dogtag}</div>` +
+          `<div class="ml-pc-meta">主力武器：<b>${wepName}</b>${tagTxt}</div>` +
+          `<div class="ml-pc-meta">装备手套：<b>${gloveName}</b></div>`;
+      }
+
+      this.drawMatchLoadingMinimap(E.mlMinimapCanvas || $('mlMinimapCanvas'), overview);
+
+      // 技巧轮播
+      const tips = Array.isArray(overview.tips) && overview.tips.length
+        ? overview.tips
+        : ['按 E 可主动立即拾取地面武器。', '急停后首发精度最高，移动射击会增大散布。'];
+      this._mlTips = tips;
+      this._mlTipIdx = 0;
+      const tipEl = E.mlTipText || $('mlTipText');
+      if (tipEl) tipEl.textContent = tips[0];
+      if (this._mlTipTimer) { clearInterval(this._mlTipTimer); this._mlTipTimer = null; }
+      if (tips.length > 1) {
+        this._mlTipTimer = setInterval(() => {
+          if (!this._mlVisible || !this._mlTips.length) return;
+          this._mlTipIdx = (this._mlTipIdx + 1) % this._mlTips.length;
+          const el = E.mlTipText || $('mlTipText');
+          if (el) el.textContent = this._mlTips[this._mlTipIdx];
+        }, 3200);
+      }
+
+      this._mlVisible = true;
+      overlay.classList.remove('hidden');
+    },
+
+    hideMatchLoading() {
+      // 零人为最小等待：资源就绪后立即同步隐藏
+      this._mlVisible = false;
+      if (this._mlTipTimer) {
+        clearInterval(this._mlTipTimer);
+        this._mlTipTimer = null;
+      }
+      const overlay = E.matchLoadingOverlay || $('matchLoadingOverlay');
+      if (overlay) overlay.classList.add('hidden');
     },
   };
   return api;

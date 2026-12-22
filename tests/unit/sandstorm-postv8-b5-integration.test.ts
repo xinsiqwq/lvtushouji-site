@@ -264,12 +264,12 @@ describe('Batch 5 Runtime Integration & UI — M01–M06 & W01–W08 End-to-End'
     domById = built.domById;
   });
 
-  it('registers exact 43 scripts in index.html with zero duplicate IDs and required Batch 5 DOM & responsive CSS', () => {
+  it('registers exact 45 scripts in index.html with zero duplicate IDs and required Batch 5 DOM & responsive CSS', () => {
     const html = fs.readFileSync(path.join(SANDSTORM_DIR, 'index.html'), 'utf8');
     const css = fs.readFileSync(path.join(SANDSTORM_DIR, 'css', 'style.css'), 'utf8');
 
     const loadedScripts = [...html.matchAll(/<script\s+src="(js\/[^"]+)"><\/script>/g)].map((m) => m[1]);
-    expect(loadedScripts).toHaveLength(43);
+    expect(loadedScripts).toHaveLength(45);
     expect(loadedScripts.indexOf('js/weapons-v9.js')).toBe(loadedScripts.indexOf('js/weapons.js') + 1);
     expect(loadedScripts.indexOf('js/modes-v9.js')).toBe(loadedScripts.indexOf('js/modes-fun.js') + 1);
 

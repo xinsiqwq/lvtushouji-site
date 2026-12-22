@@ -22,6 +22,8 @@ const MapGen = (() => {
     sack: 1.2, paint: 2, glass: 2, darkmetal: 2, rubber: 2, cloth: 2, lamp: 1,
     wet_asphalt: 4, obsidian: 3.5, cyber_panel: 3, lab_floor: 2.2, lab_wall: 3.5, acid: 3,
     orbital_deck: 3.0, orbital_wall: 4.0,
+    bluestone: 3.0, terracotta: 2.6, wood_timber: 2.4, foundry_floor: 3.2, furnace_glow: 2.5,
+    abyss_hull: 3.5, mall_tile: 3.0, subway_tile: 2.4, resort_wood: 2.6, hull_glass: 2.5,
     neon_cyan: 2, neon_magenta: 2, neon_amber: 2, neon_lime: 2, neon_crimson: 2, neon_gold: 2,
   };
   const FACEUV = { crate: true, door: true };
@@ -33,6 +35,8 @@ const MapGen = (() => {
     sack: 'sand', paint: 'metal', darkmetal: 'metal', glass: 'glass', rubber: 'wood', cloth: 'wood',
     wet_asphalt: 'asphalt', obsidian: 'obsidian', cyber_panel: 'metal', lab_floor: 'tile', lab_wall: 'concrete', acid: 'acid',
     orbital_deck: 'metal', orbital_wall: 'obsidian',
+    bluestone: 'stone', terracotta: 'stone', wood_timber: 'wood', foundry_floor: 'metal', furnace_glow: 'metal',
+    abyss_hull: 'metal', mall_tile: 'tile', subway_tile: 'tile', resort_wood: 'wood', hull_glass: 'glass',
     neon_cyan: 'neon', neon_magenta: 'neon', neon_amber: 'neon', neon_lime: 'neon', neon_crimson: 'neon', neon_gold: 'neon',
   };
 
@@ -467,6 +471,17 @@ reflectedLight.directDiffuse *= dirAO;`);
       lab_floor: () => std(T.tile || T.concrete, { color: 0x455866, roughness: 0.48, metalness: 0.24, envMapIntensity: 0.85 }),
       lab_wall: () => std(T.concrete, { color: 0x2e3d49, roughness: 0.66, metalness: 0.22, envMapIntensity: 0.65 }),
       acid: () => trackMat(new THREE.MeshStandardMaterial({ color: 0x0c3c2e, emissive: 0x16e088, emissiveIntensity: 1.85, roughness: 0.16, metalness: 0.1, vertexColors: true })),
+      bluestone: () => std(T.tile || T.concrete, { color: 0x6c7a86, roughness: 0.78, metalness: 0.08, envMapIntensity: 0.58 }),
+      terracotta: () => std(T.sandstone || T.plaster, { color: 0x625a56, roughness: 0.84, metalness: 0.06, envMapIntensity: 0.48 }),
+      wood_timber: () => std(T.beam || T.door, { color: 0x6e3124, roughness: 0.72, metalness: 0.08, envMapIntensity: 0.55 }),
+      foundry_floor: () => std(T.ship_deck || T.metal, { color: 0x3b4048, roughness: 0.58, metalness: 0.46, envMapIntensity: 0.72 }),
+      // L07 熔炉柔光严格低于 Bloom 1.38 阈值（杜绝高反差闪烁）
+      furnace_glow: () => trackMat(new THREE.MeshStandardMaterial({ color: 0x5c2210, emissive: 0xe8641c, emissiveIntensity: 1.24, roughness: 0.44, metalness: 0.18, vertexColors: true })),
+      abyss_hull: () => std(T.metal || T.concrete, { color: 0x263f54, roughness: 0.52, metalness: 0.44, envMapIntensity: 0.78 }),
+      mall_tile: () => std(T.tile || T.concrete, { color: 0xc2b9aa, roughness: 0.42, metalness: 0.12, envMapIntensity: 0.82 }),
+      subway_tile: () => std(T.tile || T.concrete, { color: 0x9aa4ad, roughness: 0.46, metalness: 0.14, envMapIntensity: 0.78 }),
+      resort_wood: () => std(T.beam || T.crate, { color: 0xb68a5c, roughness: 0.74, metalness: 0.06, envMapIntensity: 0.56 }),
+      hull_glass: () => trackMat(new THREE.MeshStandardMaterial({ color: 0x4ca8cc, emissive: 0x0b3a54, emissiveIntensity: 0.42, transparent: true, opacity: 0.30, roughness: 0.12, metalness: 0.22, depthWrite: false })),
     };
     const getMat = (k) => {
       if (M_STORE[k]) return M_STORE[k];
@@ -516,7 +531,11 @@ reflectedLight.directDiffuse *= dirAO;`);
 
     const vis = [];
     const solid = (x0, y0, z0, x1, y1, z1, mat, o = {}) => {
-      const b = world.add(x0, y0, z0, x1, y1, z1, o.phys || PHYS_MAT[o.top || mat] || 'stone', { ramp: !!o.ramp, noDecal: !!o.noDecal || !!o.ramp });
+      const extra = { ramp: !!o.ramp, noDecal: !!o.noDecal || !!o.ramp };
+      if (o.hullViewport) extra.hullViewport = true;
+      if (o.breakable !== undefined) extra.breakable = o.breakable;
+      if (o.viewportId) extra.viewportId = o.viewportId;
+      const b = world.add(x0, y0, z0, x1, y1, z1, o.phys || PHYS_MAT[o.top || mat] || 'stone', extra);
       if (!o.noVis) vis.push(Object.assign({ x0: b.minX, y0: b.minY, z0: b.minZ, x1: b.maxX, y1: b.maxY, z1: b.maxZ, mat }, o));
       return b;
     };
@@ -1887,11 +1906,13 @@ reflectedLight.directDiffuse *= dirAO;`);
       const cx = (mn[0] + mx[0]) * 0.5, cy = (mn[1] + mx[1]) * 0.5, cz = (mn[2] + mx[2]) * 0.5;
       const g = new THREE.Group();
       g.position.set(cx, cy, cz);
+      const colHex = def.color || 0x8b5cf6;
+      const edgeHex = def.edgeColor || 0xa855f7;
       const volMat = trackMat(new THREE.MeshBasicMaterial({
-        color: 0x8b5cf6, transparent: true, opacity: 0.075, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending,
+        color: colHex, transparent: true, opacity: 0.055, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending,
       }));
       const wireMat = trackMat(new THREE.LineBasicMaterial({
-        color: 0xa855f7, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false,
+        color: edgeHex, transparent: true, opacity: 0.38, blending: THREE.AdditiveBlending, depthWrite: false,
       }));
       const tmpGravBox = new THREE.BoxGeometry(sx, sy, sz);
       const gravWire = new THREE.LineSegments(new THREE.EdgesGeometry(tmpGravBox), wireMat);
@@ -2209,6 +2230,9 @@ reflectedLight.directDiffuse *= dirAO;`);
     let isIwanna = !!meta.isIwanna;
     let mvpStage = null;
     let voidY = -12;
+    let fallY = null;
+    let radarFloors = null;
+    let hasLowGravity = false;
     let skipAutoBuildings = false;
     let skipAutoFloor = false;
     let skipSkyline = false;
@@ -2251,6 +2275,9 @@ reflectedLight.directDiffuse *= dirAO;`);
       if (res.isIwanna != null) isIwanna = !!res.isIwanna;
       if (res.mvpStage) mvpStage = res.mvpStage;
       if (res.voidY != null) voidY = res.voidY;
+      if (res.fallY != null) fallY = res.fallY;
+      if (Array.isArray(res.radarFloors)) radarFloors = res.radarFloors;
+      if (res.hasLowGravity != null) hasLowGravity = !!res.hasLowGravity;
       skipAutoBuildings = res.skipAutoBuildings !== false;
       skipAutoFloor = !!res.skipAutoFloor;
       skipSkyline = res.skipSkyline !== false;
@@ -3841,7 +3868,16 @@ reflectedLight.directDiffuse *= dirAO;`);
           g.stroke();
         }
       }
-      for (const [k, fill, stroke] of [['A', 'rgba(255,95,70,0.22)', 'rgba(255,115,85,0.58)'], ['B', 'rgba(255,185,65,0.20)', 'rgba(255,200,85,0.55)']]) {
+      if (world.gravityZones && world.gravityZones.length) {
+        g.fillStyle = 'rgba(139,92,246,0.22)';
+        g.strokeStyle = 'rgba(168,85,247,0.72)';
+        g.lineWidth = 1.5;
+        for (const gz of world.gravityZones) {
+          g.fillRect((gz.minX - O) * RS, (gz.minZ - O) * RS, (gz.maxX - gz.minX) * RS, (gz.maxZ - gz.minZ) * RS);
+          g.strokeRect((gz.minX - O) * RS, (gz.minZ - O) * RS, (gz.maxX - gz.minX) * RS, (gz.maxZ - gz.minZ) * RS);
+        }
+      }
+      for (const [k, fill, stroke] of [['A', 'rgba(255,95,70,0.22)', 'rgba(255,115,85,0.58)'], ['B', 'rgba(255,185,65,0.20)', 'rgba(255,200,85,0.55)'], ['C', 'rgba(56,189,248,0.20)', 'rgba(56,189,248,0.58)']]) {
         const s = sites[k];
         if (!s) continue;
         const rx = (s.min[0] - O) * RS, rz = (s.min[1] - O) * RS;
@@ -3904,6 +3940,15 @@ reflectedLight.directDiffuse *= dirAO;`);
       };
     }
 
+    const resolvedFallY = fallY != null ? fallY : voidY;
+    const resolvedHasLowG = hasLowGravity || (world.gravityZones && world.gravityZones.length > 0);
+    const v9Meta = (typeof MapsV9 !== 'undefined' && typeof MapsV9.getMapMeta === 'function')
+      ? MapsV9.getMapMeta(meta.id)
+      : null;
+    const resolvedRadarFloors = radarFloors || (v9Meta && v9Meta.radarFloors) || [
+      { id: '1F', label: '1F 主层', minY: -2, maxY: 3.2, y: 0 },
+    ];
+
     return {
       id: meta.id,
       name: meta.name,
@@ -3923,6 +3968,7 @@ reflectedLight.directDiffuse *= dirAO;`);
       isIwanna,
       radar: RC,
       radarScale: RS,
+      radarFloors: resolvedRadarFloors,
       origin: O,
       size: 96,
       minimap: { origin: O, size: 96, minX: O, maxX: O + 96, minZ: O, maxZ: O + 96 },
@@ -3943,6 +3989,10 @@ reflectedLight.directDiffuse *= dirAO;`);
       parkourCheckpoints,
       mvpStage,
       voidY,
+      fallY: resolvedFallY,
+      hasLowGravity: resolvedHasLowG,
+      preview: v9Meta ? v9Meta.preview : null,
+      backdrop: v9Meta ? v9Meta.backdrop : null,
       skyline,
       verts: totalV,
       inSite(p) {

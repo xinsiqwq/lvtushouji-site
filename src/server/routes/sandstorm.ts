@@ -331,6 +331,433 @@ const VALID_V9_MVP_KITS = new Set([
   'silent_kit',
 ]);
 
+const VALID_V9_REACTIVE_SKINS = new Set([
+  'reactive_ember',
+  'reactive_plasma',
+  'reactive_prism',
+]);
+
+const VALID_V9_GLOVES = new Set([
+  'tactical_black',
+  'desert_nomad',
+  'arctic_grip',
+  'crimson_weave',
+  'cyber_carbon',
+  'obsidian_leather',
+]);
+
+const VALID_V9_STICKERS = new Set([
+  'dragon_crest',
+  'sandstorm_star',
+  'neon_bolt',
+  'tactical_skull',
+  'phoenix_wing',
+  'apex_crown',
+  'mars_emblem',
+  'cyber_lotus',
+]);
+
+const VALID_V9_TEAMS = ['CT', 'T'] as const;
+const VALID_V9_MODE_GROUPS = ['default', 'comp', 'tdm', 'fun'] as const;
+const COSMETIC_WEAPON_KEY_RE = /^[a-z0-9_-]{1,24}$/;
+const COSMETIC_ID_RE = /^[a-z0-9_-]{1,32}$/;
+
+type SandstormV9StickerEntry = {
+  slot: number;
+  stickerId: string;
+  x: number;
+  y: number;
+  scale: number;
+  rotDeg: number;
+  scrape: number;
+};
+
+type SandstormV9GloveSpec = {
+  id: string;
+  wear: number;
+};
+
+type SandstormV9LoadoutPreset = {
+  skins: Record<string, string>;
+  charms: Record<string, string>;
+  stickers: Record<string, SandstormV9StickerEntry[]>;
+  nameTags: Record<string, string>;
+  gloves: SandstormV9GloveSpec;
+  dogtagStyle: string;
+  mvpMusicKit: string;
+};
+
+type SandstormV9CosmeticsExt = {
+  schemaVersion: 1;
+  stickers: Record<string, SandstormV9StickerEntry[]>;
+  nameTags: Record<string, string>;
+  gloves: Record<'CT' | 'T', SandstormV9GloveSpec>;
+  loadouts: Record<'CT' | 'T', Record<'default' | 'comp' | 'tdm' | 'fun', SandstormV9LoadoutPreset>>;
+  updatedAt?: string;
+};
+
+function clampCosmeticNum(raw: unknown, lo: number, hi: number): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return lo;
+  return n < lo ? lo : n > hi ? hi : n;
+}
+
+function sanitizeV9NameTag(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(cleaned);
+  if (chars.length < 1 || chars.length > 20) return null;
+  return cleaned;
+}
+
+function sanitizeV9StickerArray(raw: unknown, srcVersion: number): SandstormV9StickerEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const bySlot = new Map<number, SandstormV9StickerEntry>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!isPlainObject(item)) continue;
+    const rawId =
+      typeof item.stickerId === 'string'
+        ? item.stickerId
+        : srcVersion < 1 && typeof item.id === 'string'
+          ? item.id
+          : '';
+    const stickerId = rawId.trim().toLowerCase();
+    if (!VALID_V9_STICKERS.has(stickerId)) continue;
+    const slot = Math.max(0, Math.min(3, Math.floor(Number(item.slot ?? i) || 0)));
+    const scale = Math.round(clampCosmeticNum(item.scale ?? 1, 0.45, 1.6) * 1000) / 1000;
+    const rotRaw = item.rotDeg ?? (srcVersion < 1 ? item.rot : 0);
+    const rotDeg = Math.round(clampCosmeticNum(rotRaw ?? 0, -180, 180));
+    const scrapeRaw =
+      item.scrape !== undefined
+        ? item.scrape
+        : srcVersion < 1 && item.wear !== undefined
+          ? Math.round(Number(item.wear) * 4)
+          : 0;
+    const scrape = Math.max(0, Math.min(4, Math.round(clampCosmeticNum(scrapeRaw, 0, 4))));
+    const rawX = item.x ?? (srcVersion < 1 ? item.posX : [-0.46, -0.15, 0.16, 0.46][slot]);
+    const rawY = item.y ?? (srcVersion < 1 ? item.posY : -0.04);
+    const x = Math.round(clampCosmeticNum(rawX ?? 0, -0.82, 0.82) * 1000) / 1000;
+    let y = Math.round(clampCosmeticNum(rawY ?? -0.04, -0.55, 0.58) * 1000) / 1000;
+    const r = scale * 0.14;
+    if (x >= -0.34 - r && x <= 0.34 + r && y >= 0.34 - r) {
+      y = Math.round(Math.max(-0.55, 0.34 - r - 0.02) * 1000) / 1000;
+    }
+    bySlot.set(slot, { slot, stickerId, x, y, scale, rotDeg, scrape });
+    if (bySlot.size >= 4) break;
+  }
+  return [...bySlot.values()].sort((a, b) => a.slot - b.slot);
+}
+
+function sanitizeV9GloveSpec(raw: unknown, fallbackId: string): SandstormV9GloveSpec {
+  const safeFallback = VALID_V9_GLOVES.has(fallbackId) ? fallbackId : 'tactical_black';
+  if (typeof raw === 'string') {
+    const id = raw.trim().toLowerCase();
+    return { id: VALID_V9_GLOVES.has(id) ? id : safeFallback, wear: 0.08 };
+  }
+  if (!isPlainObject(raw)) return { id: safeFallback, wear: 0.08 };
+  const idRaw = typeof raw.id === 'string' ? raw.id.trim().toLowerCase() : '';
+  const wear = Math.round(clampCosmeticNum(raw.wear ?? 0.08, 0, 0.75) * 1000) / 1000;
+  return { id: VALID_V9_GLOVES.has(idRaw) ? idRaw : safeFallback, wear };
+}
+
+function emptyV9LoadoutPreset(defaultGlove: string): SandstormV9LoadoutPreset {
+  return {
+    skins: {},
+    charms: {},
+    stickers: {},
+    nameTags: {},
+    gloves: { id: defaultGlove, wear: 0.08 },
+    dogtagStyle: '',
+    mvpMusicKit: '',
+  };
+}
+
+function sanitizeV9LoadoutPreset(
+  raw: unknown,
+  defaultGlove: string,
+  srcVersion: number,
+): SandstormV9LoadoutPreset {
+  const out = emptyV9LoadoutPreset(defaultGlove);
+  if (!isPlainObject(raw)) return out;
+  if (isPlainObject(raw.skins)) {
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.skins)) {
+      if (count >= 48) break;
+      const wid = k.trim().toLowerCase();
+      if (!COSMETIC_WEAPON_KEY_RE.test(wid) || typeof v !== 'string') continue;
+      const sid = v.trim().toLowerCase();
+      if (COSMETIC_ID_RE.test(sid)) {
+        out.skins[wid] = sid;
+        count += 1;
+      }
+    }
+  }
+  if (isPlainObject(raw.charms)) {
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.charms)) {
+      if (count >= 48) break;
+      const wid = k.trim().toLowerCase();
+      if (!COSMETIC_WEAPON_KEY_RE.test(wid) || typeof v !== 'string') continue;
+      const cid = v.trim().toLowerCase();
+      if (COSMETIC_ID_RE.test(cid)) {
+        out.charms[wid] = cid;
+        count += 1;
+      }
+    }
+  }
+  if (isPlainObject(raw.stickers)) {
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.stickers)) {
+      if (count >= 48) break;
+      const wid = k.trim().toLowerCase();
+      if (!COSMETIC_WEAPON_KEY_RE.test(wid)) continue;
+      const clean = sanitizeV9StickerArray(v, srcVersion);
+      if (clean.length > 0) {
+        out.stickers[wid] = clean;
+        count += 1;
+      }
+    }
+  }
+  if (isPlainObject(raw.nameTags)) {
+    let count = 0;
+    for (const [k, v] of Object.entries(raw.nameTags)) {
+      if (count >= 48) break;
+      const wid = k.trim().toLowerCase();
+      if (!COSMETIC_WEAPON_KEY_RE.test(wid)) continue;
+      const clean = sanitizeV9NameTag(v);
+      if (clean) {
+        out.nameTags[wid] = clean;
+        count += 1;
+      }
+    }
+  }
+  if (raw.gloves !== undefined) {
+    out.gloves = sanitizeV9GloveSpec(raw.gloves, defaultGlove);
+  }
+  if (typeof raw.dogtagStyle === 'string') {
+    const ds = raw.dogtagStyle.trim().toLowerCase();
+    out.dogtagStyle = VALID_V9_DOGTAG_STYLES.has(ds) ? ds : (ds ? 'tactical_steel' : '');
+  }
+  if (typeof raw.mvpMusicKit === 'string') {
+    const mk = raw.mvpMusicKit.trim().toLowerCase();
+    out.mvpMusicKit = VALID_V9_MVP_KITS.has(mk) ? mk : (mk ? 'default_sandstorm' : '');
+  }
+  return out;
+}
+
+function sanitizeV9CosmeticsObject(raw: unknown): SandstormV9CosmeticsExt | null {
+  if (!isPlainObject(raw)) return null;
+  const srcVersion = Number(raw.schemaVersion ?? raw.v ?? 0);
+
+  const stickers: Record<string, SandstormV9StickerEntry[]> = {};
+  const rawStickers = isPlainObject(raw.stickers)
+    ? raw.stickers
+    : isPlainObject(raw.weaponStickers)
+      ? raw.weaponStickers
+      : null;
+  if (rawStickers) {
+    let count = 0;
+    for (const [k, v] of Object.entries(rawStickers)) {
+      if (count >= 48) break;
+      const wid = k.trim().toLowerCase();
+      if (!COSMETIC_WEAPON_KEY_RE.test(wid)) continue;
+      const clean = sanitizeV9StickerArray(v, srcVersion);
+      if (clean.length > 0) {
+        stickers[wid] = clean;
+        count += 1;
+      }
+    }
+  }
+
+  const nameTags: Record<string, string> = {};
+  const rawTags = isPlainObject(raw.nameTags)
+    ? raw.nameTags
+    : isPlainObject(raw.weaponNameTags)
+      ? raw.weaponNameTags
+      : isPlainObject(raw.tags)
+        ? raw.tags
+        : null;
+  if (rawTags) {
+    let count = 0;
+    for (const [k, v] of Object.entries(rawTags)) {
+      if (count >= 48) break;
+      const wid = k.trim().toLowerCase();
+      if (!COSMETIC_WEAPON_KEY_RE.test(wid)) continue;
+      const clean = sanitizeV9NameTag(v);
+      if (clean) {
+        nameTags[wid] = clean;
+        count += 1;
+      }
+    }
+  }
+
+  const gloves: Record<'CT' | 'T', SandstormV9GloveSpec> = {
+    CT: isPlainObject(raw.gloves)
+      ? sanitizeV9GloveSpec(raw.gloves.CT, 'tactical_black')
+      : sanitizeV9GloveSpec(raw.gloveCT, 'tactical_black'),
+    T: isPlainObject(raw.gloves)
+      ? sanitizeV9GloveSpec(raw.gloves.T, 'desert_nomad')
+      : sanitizeV9GloveSpec(raw.gloveT, 'desert_nomad'),
+  };
+
+  const loadouts = {
+    CT: {
+      default: emptyV9LoadoutPreset(gloves.CT.id),
+      comp: emptyV9LoadoutPreset(gloves.CT.id),
+      tdm: emptyV9LoadoutPreset(gloves.CT.id),
+      fun: emptyV9LoadoutPreset(gloves.CT.id),
+    },
+    T: {
+      default: emptyV9LoadoutPreset(gloves.T.id),
+      comp: emptyV9LoadoutPreset(gloves.T.id),
+      tdm: emptyV9LoadoutPreset(gloves.T.id),
+      fun: emptyV9LoadoutPreset(gloves.T.id),
+    },
+  };
+  if (isPlainObject(raw.loadouts)) {
+    for (const tm of VALID_V9_TEAMS) {
+      const tmObj = raw.loadouts[tm];
+      if (!isPlainObject(tmObj)) continue;
+      for (const mg of VALID_V9_MODE_GROUPS) {
+        if (isPlainObject(tmObj[mg])) {
+          loadouts[tm][mg] = sanitizeV9LoadoutPreset(tmObj[mg], gloves[tm].id, srcVersion);
+        }
+      }
+    }
+  } else {
+    loadouts.CT.default.gloves = { ...gloves.CT };
+    loadouts.T.default.gloves = { ...gloves.T };
+  }
+
+  const updatedAt =
+    typeof raw.updatedAt === 'string' && Number.isFinite(Date.parse(raw.updatedAt))
+      ? raw.updatedAt.slice(0, 40)
+      : undefined;
+
+  return {
+    schemaVersion: 1,
+    stickers,
+    nameTags,
+    gloves,
+    loadouts,
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+function extractReactiveSkinsFromMap(rawSkins: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!isPlainObject(rawSkins)) return out;
+  for (const [wid, sid] of Object.entries(rawSkins)) {
+    const cleanWid = wid.trim().toLowerCase();
+    if (!COSMETIC_WEAPON_KEY_RE.test(cleanWid) || typeof sid !== 'string') continue;
+    const cleanSid = sid.trim().toLowerCase();
+    if (VALID_V9_REACTIVE_SKINS.has(cleanSid)) {
+      out[cleanWid] = cleanSid;
+    }
+  }
+  return out;
+}
+
+function extractV9CosmeticsFields(
+  rawSettings: Record<string, unknown>,
+  topLevelCosmetics?: unknown,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const srcCos = isPlainObject(topLevelCosmetics)
+    ? topLevelCosmetics
+    : isPlainObject(rawSettings.cosmeticsV9)
+      ? rawSettings.cosmeticsV9
+      : null;
+  const cleanCos = srcCos ? sanitizeV9CosmeticsObject(srcCos) : null;
+  if (cleanCos) {
+    out.cosmeticsV9 = cleanCos;
+  }
+  return out;
+}
+
+function mergeV9CosmeticsFields(
+  existingSettings: Record<string, unknown>,
+  incomingSettings: Record<string, unknown>,
+  incomingTopLevelCos: unknown,
+  preferIncoming: boolean,
+): Record<string, unknown> {
+  const ex = extractV9CosmeticsFields(existingSettings);
+  const inc = extractV9CosmeticsFields(incomingSettings, incomingTopLevelCos);
+  const exCos = isPlainObject(ex.cosmeticsV9) ? sanitizeV9CosmeticsObject(ex.cosmeticsV9) : null;
+  const incCos = isPlainObject(inc.cosmeticsV9) ? sanitizeV9CosmeticsObject(inc.cosmeticsV9) : null;
+  const out: Record<string, unknown> = {};
+
+  if (exCos && incCos) {
+    const stickers = preferIncoming
+      ? { ...exCos.stickers, ...incCos.stickers }
+      : { ...incCos.stickers, ...exCos.stickers };
+    const nameTags = preferIncoming
+      ? { ...exCos.nameTags, ...incCos.nameTags }
+      : { ...incCos.nameTags, ...exCos.nameTags };
+    const gloves: Record<'CT' | 'T', SandstormV9GloveSpec> = preferIncoming
+      ? { CT: incCos.gloves.CT, T: incCos.gloves.T }
+      : { CT: exCos.gloves.CT, T: exCos.gloves.T };
+    const loadouts = {
+      CT: {
+        default: emptyV9LoadoutPreset(gloves.CT.id),
+        comp: emptyV9LoadoutPreset(gloves.CT.id),
+        tdm: emptyV9LoadoutPreset(gloves.CT.id),
+        fun: emptyV9LoadoutPreset(gloves.CT.id),
+      },
+      T: {
+        default: emptyV9LoadoutPreset(gloves.T.id),
+        comp: emptyV9LoadoutPreset(gloves.T.id),
+        tdm: emptyV9LoadoutPreset(gloves.T.id),
+        fun: emptyV9LoadoutPreset(gloves.T.id),
+      },
+    };
+    for (const tm of VALID_V9_TEAMS) {
+      for (const mg of VALID_V9_MODE_GROUPS) {
+        const eP = exCos.loadouts[tm][mg];
+        const iP = incCos.loadouts[tm][mg];
+        loadouts[tm][mg] = preferIncoming
+          ? {
+              skins: { ...eP.skins, ...iP.skins },
+              charms: { ...eP.charms, ...iP.charms },
+              stickers: { ...eP.stickers, ...iP.stickers },
+              nameTags: { ...eP.nameTags, ...iP.nameTags },
+              gloves: iP.gloves,
+              dogtagStyle: iP.dogtagStyle || eP.dogtagStyle,
+              mvpMusicKit: iP.mvpMusicKit || eP.mvpMusicKit,
+            }
+          : {
+              skins: { ...iP.skins, ...eP.skins },
+              charms: { ...iP.charms, ...eP.charms },
+              stickers: { ...iP.stickers, ...eP.stickers },
+              nameTags: { ...iP.nameTags, ...eP.nameTags },
+              gloves: eP.gloves,
+              dogtagStyle: eP.dogtagStyle || iP.dogtagStyle,
+              mvpMusicKit: eP.mvpMusicKit || iP.mvpMusicKit,
+            };
+      }
+    }
+    out.cosmeticsV9 = {
+      schemaVersion: 1,
+      stickers,
+      nameTags,
+      gloves,
+      loadouts,
+      updatedAt: new Date().toISOString(),
+    };
+  } else if (incCos || exCos) {
+    const chosen = preferIncoming ? (incCos ?? exCos) : (exCos ?? incCos);
+    if (chosen) {
+      out.cosmeticsV9 = { ...chosen, updatedAt: new Date().toISOString() };
+    }
+  }
+
+  return out;
+}
+
 type SandstormV9CareerExt = {
   v: 1;
   counts: Record<string, number>;
@@ -530,7 +957,10 @@ function enforceCosmeticEntitlements(
   effectiveUnlocked: { skins: readonly string[]; charms: readonly string[] },
   v9Ctx?: { isAdmin: boolean; totalKills: number; totalMvps: number },
 ): Record<string, unknown> {
-  const allowedSkins = new Set(effectiveUnlocked.skins);
+  const allowedSkins = new Set<string>([
+    ...effectiveUnlocked.skins,
+    ...VALID_V9_REACTIVE_SKINS,
+  ]);
   const allowedCharms = new Set(effectiveUnlocked.charms);
   const out: Record<string, unknown> = { ...settings };
 
@@ -597,6 +1027,60 @@ function enforceCosmeticEntitlements(
     }
   }
 
+  // Batch 6 C06: 对 cosmeticsV9 按 CT/T 与模式组装备预设执行权限校验与安全回退（未解锁/已移除物品安全回退）
+  if (isPlainObject(out.cosmeticsV9)) {
+    const cleanCos = sanitizeV9CosmeticsObject(out.cosmeticsV9);
+    if (cleanCos) {
+      const cleanAch = isPlainObject(out.achievementsV9) ? sanitizeV9CareerObject(out.achievementsV9) : null;
+      const entCtx = v9Ctx
+        ? {
+            isAdmin: v9Ctx.isAdmin,
+            totalKills: v9Ctx.totalKills,
+            totalMvps: v9Ctx.totalMvps,
+            counts: cleanAch?.counts ?? {},
+          }
+        : null;
+      for (const tm of VALID_V9_TEAMS) {
+        if (!VALID_V9_GLOVES.has(cleanCos.gloves[tm].id)) {
+          cleanCos.gloves[tm] = { id: 'tactical_black', wear: 0.08 };
+        }
+        for (const mg of VALID_V9_MODE_GROUPS) {
+          const preset = cleanCos.loadouts[tm][mg];
+          const safeSkins: Record<string, string> = {};
+          for (const [wid, sid] of Object.entries(preset.skins)) {
+            safeSkins[wid] = sid === 'default' || allowedSkins.has(sid) ? sid : 'default';
+          }
+          preset.skins = safeSkins;
+
+          const safeCharms: Record<string, string> = {};
+          for (const [wid, cid] of Object.entries(preset.charms)) {
+            safeCharms[wid] = cid === 'none' || allowedCharms.has(cid) ? cid : 'none';
+          }
+          preset.charms = safeCharms;
+
+          if (!VALID_V9_GLOVES.has(preset.gloves.id)) {
+            preset.gloves = { id: 'tactical_black', wear: 0.08 };
+          }
+          if (preset.dogtagStyle) {
+            const okDt =
+              VALID_V9_DOGTAG_STYLES.has(preset.dogtagStyle) &&
+              (!entCtx || isV9CosmeticEntitled('dogtag', preset.dogtagStyle, entCtx));
+            if (!okDt) preset.dogtagStyle = 'tactical_steel';
+          }
+          if (preset.mvpMusicKit) {
+            const okMk =
+              VALID_V9_MVP_KITS.has(preset.mvpMusicKit) &&
+              (!entCtx || isV9CosmeticEntitled('music', preset.mvpMusicKit, entCtx));
+            if (!okMk) preset.mvpMusicKit = 'default_sandstorm';
+          }
+        }
+      }
+      out.cosmeticsV9 = cleanCos;
+    } else {
+      delete out.cosmeticsV9;
+    }
+  }
+
   return out;
 }
 
@@ -611,9 +1095,18 @@ export function mapSandstormProfileRow(
   opts?: { isAdmin?: boolean },
 ): SandstormProfile {
   const rawSettingsObj = parseJsonObject(row.settings_json);
+  const sanitizedBase = sanitizeSandstormSettings(rawSettingsObj);
+  const reactiveSkins = extractReactiveSkinsFromMap(rawSettingsObj.skins);
+  if (Object.keys(reactiveSkins).length > 0) {
+    sanitizedBase.skins = {
+      ...(isPlainObject(sanitizedBase.skins) ? sanitizedBase.skins : {}),
+      ...reactiveSkins,
+    };
+  }
   const settings: Record<string, unknown> = {
-    ...sanitizeSandstormSettings(rawSettingsObj),
+    ...sanitizedBase,
     ...extractV9CareerFields(rawSettingsObj),
+    ...extractV9CosmeticsFields(rawSettingsObj),
   };
   let careerTotal: SandstormCareerStats = { ...EMPTY_CAREER, weapons: {}, maps: {} };
   try {
@@ -1217,10 +1710,21 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
   if (body.rangeBest !== undefined && !isPlainObject(body.rangeBest)) {
     throw new CloudSecurityError('rangeBest 必须为对象', 400);
   }
+  if (body.cosmeticsV9 !== undefined && !isPlainObject(body.cosmeticsV9)) {
+    throw new CloudSecurityError('cosmeticsV9 必须为对象', 400);
+  }
   if (body.achievementsV9 !== undefined && !isPlainObject(body.achievementsV9)) {
     throw new CloudSecurityError('achievementsV9 必须为对象', 400);
   }
-  if (body.settings === undefined && body.rangeBest === undefined && body.achievementsV9 === undefined) {
+  if (body.cosmeticsV9 !== undefined && !isPlainObject(body.cosmeticsV9)) {
+    throw new CloudSecurityError('cosmeticsV9 必须为对象', 400);
+  }
+  if (
+    body.settings === undefined &&
+    body.rangeBest === undefined &&
+    body.achievementsV9 === undefined &&
+    body.cosmeticsV9 === undefined
+  ) {
     throw new CloudSecurityError('缺少要保存的配置数据', 400);
   }
 
@@ -1234,13 +1738,25 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
     const current = mapSandstormProfileRow(row, { isAdmin });
     const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
     const incomingSettingsObj = isPlainObject(body.settings) ? body.settings : {};
+    const mergedPutBase = mergeSettingsForPut(
+      current.settings,
+      incomingSettingsObj,
+      topRangeBest,
+    );
+    const putReactive = {
+      ...extractReactiveSkinsFromMap(current.settings.skins),
+      ...extractReactiveSkinsFromMap(incomingSettingsObj.skins),
+    };
+    if (Object.keys(putReactive).length > 0) {
+      mergedPutBase.skins = {
+        ...(isPlainObject(mergedPutBase.skins) ? mergedPutBase.skins : {}),
+        ...putReactive,
+      };
+    }
     const nextSettings: Record<string, unknown> = {
-      ...mergeSettingsForPut(
-        current.settings,
-        incomingSettingsObj,
-        topRangeBest,
-      ),
+      ...mergedPutBase,
       ...mergeV9CareerFields(current.settings, incomingSettingsObj, body.achievementsV9, true),
+      ...mergeV9CosmeticsFields(current.settings, incomingSettingsObj, body.cosmeticsV9, true),
     };
     if (JSON.stringify(nextSettings).length > 24_576) {
       throw new CloudSecurityError('配置数据过大', 413);
@@ -1326,6 +1842,9 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
   if (body.rangeBest !== undefined && !isPlainObject(body.rangeBest)) {
     throw new CloudSecurityError('rangeBest 必须为对象', 400);
   }
+  if (body.cosmeticsV9 !== undefined && !isPlainObject(body.cosmeticsV9)) {
+    throw new CloudSecurityError('cosmeticsV9 必须为对象', 400);
+  }
 
   let savedSyncResponse: SandstormSyncResponse | null = null;
   for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
@@ -1338,13 +1857,25 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
 
     const topRangeBest = body.rangeBest ? normalizeRangeBest(body.rangeBest) : null;
     const incomingSettingsObj = isPlainObject(body.settings) ? body.settings : {};
+    const mergedSyncBase = mergeSettingsForSync(
+      current.settings,
+      incomingSettingsObj,
+      topRangeBest,
+    );
+    const syncReactive = {
+      ...extractReactiveSkinsFromMap(incomingSettingsObj.skins),
+      ...extractReactiveSkinsFromMap(current.settings.skins),
+    };
+    if (Object.keys(syncReactive).length > 0) {
+      mergedSyncBase.skins = {
+        ...(isPlainObject(mergedSyncBase.skins) ? mergedSyncBase.skins : {}),
+        ...syncReactive,
+      };
+    }
     const nextSettings: Record<string, unknown> = {
-      ...mergeSettingsForSync(
-        current.settings,
-        incomingSettingsObj,
-        topRangeBest,
-      ),
+      ...mergedSyncBase,
       ...mergeV9CareerFields(current.settings, incomingSettingsObj, body.achievementsV9, false),
+      ...mergeV9CosmeticsFields(current.settings, incomingSettingsObj, body.cosmeticsV9, false),
     };
     if (JSON.stringify(nextSettings).length > 24_576) {
       throw new CloudSecurityError('配置数据过大', 413);

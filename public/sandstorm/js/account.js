@@ -12,6 +12,7 @@ const SANDSTORM_FREE_SKINS = new Set([
   'default', 'asiimov', 'fade', 'dragon', 'doppler', 'printstream', 'cyber', 'arctic', 'gold',
   'case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic',
   'mars_forge', 'nebula_carbon', 'orbital_white',
+  'reactive_ember', 'reactive_plasma', 'reactive_prism',
 ]);
 const SANDSTORM_FREE_CHARMS = new Set([
   'none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm_dice',
@@ -21,6 +22,7 @@ const SANDSTORM_ALL_SKINS = new Set([
   'case_hardened', 'damascus', 'oni_crimson', 'desert_strike', 'prismatic',
   'magma', 'singularity', 'biovenom', 'royal_aurora',
   'mars_forge', 'nebula_carbon', 'orbital_white',
+  'reactive_ember', 'reactive_plasma', 'reactive_prism',
 ]);
 const SANDSTORM_ALL_CHARMS = new Set([
   'none', 'charm_karambit', 'charm_mars', 'charm_he', 'charm_dice', 'charm_virus', 'charm_crown',
@@ -133,6 +135,18 @@ const SandstormAccount = {
       typeof window.AchievementsV9.isCosmeticUnlocked === 'function'
     ) {
       return window.AchievementsV9.isCosmeticUnlocked(rawType, id, {
+        isAdmin: this.isAdmin(),
+        profile: this.profile,
+      });
+    }
+    if (
+      (rawType === 'glove' || rawType === 'gloves' || rawType === 'sticker' || rawType === 'stickers') &&
+      typeof window !== 'undefined' &&
+      window.CosmeticsV9 &&
+      typeof window.CosmeticsV9.isCosmeticUnlocked === 'function'
+    ) {
+      const k = rawType.startsWith('glove') ? 'glove' : 'sticker';
+      return window.CosmeticsV9.isCosmeticUnlocked(k, id, {
         isAdmin: this.isAdmin(),
         profile: this.profile,
       });
@@ -534,6 +548,20 @@ const SandstormAccount = {
       });
     }
     if (
+      typeof window !== 'undefined' &&
+      window.CosmeticsV9 &&
+      typeof window.CosmeticsV9.mergeCloudState === 'function' &&
+      profile.settings &&
+      typeof profile.settings === 'object' &&
+      profile.settings.cosmeticsV9 &&
+      typeof profile.settings.cosmeticsV9 === 'object'
+    ) {
+      window.CosmeticsV9.mergeCloudState(profile.settings.cosmeticsV9, {
+        ownerUserId: userId || '',
+        preferCloud: applySettings !== false,
+      });
+    }
+    if (
       applySettings !== false &&
       typeof Settings !== 'undefined' &&
       typeof Settings.applyCloud === 'function'
@@ -587,6 +615,9 @@ const SandstormAccount = {
         this.setSyncMeta({ ownerUserId: '', legacyMigrated: true });
         if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.resetForLogout === 'function') {
           window.AchievementsV9.resetForLogout();
+        }
+        if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.resetForLogout === 'function') {
+          window.CosmeticsV9.resetForLogout();
         }
       }
       this.user = null;
@@ -666,8 +697,15 @@ const SandstormAccount = {
           settingsData.mvpMusicMute = achExport.mvpMusicMute;
         }
 
+        let cosExport = null;
+        if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.exportSyncState === 'function') {
+          cosExport = window.CosmeticsV9.exportSyncState();
+          settingsData.cosmeticsV9 = cosExport;
+        }
+
         const payload = { settings: settingsData };
         if (achExport) payload.achievementsV9 = achExport;
+        if (cosExport) payload.cosmeticsV9 = cosExport;
         if (rangeBest) payload.rangeBest = rangeBest;
         if (settingsData && settingsData.unlockedItems) payload.unlockedItems = settingsData.unlockedItems;
         if (settingsData && settingsData.parkourBestMs > 0) payload.parkourBestMs = settingsData.parkourBestMs;
@@ -748,8 +786,14 @@ const SandstormAccount = {
         settingsData.mvpMusicKit = achExport.mvpMusicKit;
         settingsData.mvpMusicMute = achExport.mvpMusicMute;
       }
+      let cosExport = null;
+      if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.exportSyncState === 'function') {
+        cosExport = window.CosmeticsV9.exportSyncState();
+        settingsData.cosmeticsV9 = cosExport;
+      }
       const payload = { settings: settingsData };
       if (achExport) payload.achievementsV9 = achExport;
+      if (cosExport) payload.cosmeticsV9 = cosExport;
       if (settingsData.rangeBest) payload.rangeBest = settingsData.rangeBest;
       if (settingsData.unlockedItems) payload.unlockedItems = settingsData.unlockedItems;
       if (settingsData.parkourBestMs > 0) payload.parkourBestMs = settingsData.parkourBestMs;

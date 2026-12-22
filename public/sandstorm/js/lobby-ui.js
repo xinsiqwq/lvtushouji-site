@@ -62,8 +62,43 @@ const LobbyUI = (() => {
     { id: 'orbital', name: '星环身法圣殿', en: 'ORBITAL SANCTUARY', sub: '6 阶 16 点 KZ·Surf·跳跳乐', tag: '跑酷', accent: '#8e82b8', isNew: true, modes: ['parkour'] },
     { id: 'citadel', name: '黑曜角斗场',   en: 'OBSIDIAN CITADEL', sub: '双层跳台冷兵器擂台',   tag: '刀锋', accent: '#b56e7a', isNew: true, modes: ['knife_arena', 'wingman', 'sniper_duel', 'tdm', 'ffa'] },
     { id: 'iwanna',  name: '异星坑爹塔',   en: 'I WANNA 3D',       sub: '7 阶 16 点 · 无提示硬核整蛊', tag: '整蛊', accent: '#ff3b5c', isNew: true, modes: ['parkour'] },
+    // Batch 6 L01–L10 新增 9 张独立战术地图（L03 天际危机原位升级 skyline，零重复别名）
+    { id: 'neon_harbor',       name: '霓虹港湾',   en: 'NEON HARBOR',       sub: 'L01 雨夜码头室内外双通路',     tag: 'L01', accent: '#38bdf8', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'polar_outpost',     name: '极地前哨',   en: 'POLAR OUTPOST',     sub: 'L02 暴风雪科研区与近路绕行',   tag: 'L02', accent: '#7dd3fc', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'abandoned_mall',    name: '废弃商场',   en: 'ABANDONED MALL',    sub: 'L04 多层中庭扶梯与停车场',     tag: 'L04', accent: '#f59e0b', isNew: true, modes: ['domination', 'prophunt', 'comp', 'wingman', 'retake', 'heist', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'subway_station',    name: '地下铁',     en: 'SUBWAY STATION',    sub: 'L05 站台隧道废弃列车快速转点', tag: 'L05', accent: '#a78bfa', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'island_resort',     name: '海上孤岛',   en: 'ISLAND RESORT',     sub: 'L06 度假村别墅浅水沙滩快节奏', tag: 'L06', accent: '#34d399', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'tdm', 'ffa', 'armsrace'] },
+    { id: 'foundry_factory',   name: '熔炉工厂',   en: 'FOUNDRY FACTORY',   sub: 'L07 钢铁炉区工业管道多层平台', tag: 'L07', accent: '#fb923c', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'domination', 'escape', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'ancient_courtyard', name: '古城迷踪',   en: 'ANCIENT COURTYARD', sub: 'L08 中式庭院青石巷回廊越墙点', tag: 'L08', accent: '#f87171', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'prophunt', 'tdm', 'ffa', 'armsrace'] },
+    { id: 'abyssal_base',      name: '深海基地',   en: 'ABYSSAL BASE',      sub: 'L09 海底观察舱与密闭连廊',     tag: 'L09', accent: '#22d3ee', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'lost_station',      name: '失落空间站', en: 'LOST STATION',      sub: 'L10 深空舰内走廊与局部失重区', tag: 'L10', accent: '#818cf8', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'tdm', 'ffa', 'armsrace'] },
   ];
   const MAP_BY_ID = Object.fromEntries(MAPS.map((m) => [m.id, m]));
+
+  function getAllMaps() {
+    if (typeof MapsV9 !== 'undefined' && typeof MapsV9.listMaps === 'function') {
+      const v9List = MapsV9.listMaps();
+      if (Array.isArray(v9List) && v9List.length) {
+        return v9List.map((m) => {
+          const base = MAP_BY_ID[m.id] || {};
+          return Object.assign({
+            id: m.id,
+            name: m.name || base.name || m.id,
+            en: m.en || base.en || String(m.id).toUpperCase(),
+            sub: m.sub || m.desc || base.sub || '',
+            tag: m.conceptCode || base.tag || '战术',
+            accent: m.accent || base.accent || '#38bdf8',
+            isNew: !!(m.conceptCode || base.isNew),
+            modes: Array.isArray(base.modes) ? base.modes : ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'],
+          }, base, { name: m.name || base.name || m.id });
+        });
+      }
+    }
+    return MAPS;
+  }
+  function getMapMeta(id) {
+    return getAllMaps().find((m) => m.id === id) || MAP_BY_ID[id] || MAPS[0];
+  }
 
   const MUTATORS = [
     { id: '',          name: '标准武器',   group: 'weapon', desc: '默认完整武器库' },
@@ -181,6 +216,115 @@ const LobbyUI = (() => {
   let hallHistory = [];
   let hallLoading = false;
   let initialized = false;
+  const friendToasts = [];
+  const dismissedToastKeys = new Set();
+
+  // C07 好友上线与邀请侧边提示（可关闭、去重）
+  function renderFriendToasts() {
+    const stack = $('friendToastStack');
+    if (!stack) return;
+    if (!friendToasts.length) {
+      stack.innerHTML = '';
+      return;
+    }
+    stack.innerHTML = friendToasts.slice(0, 4).map((t) => {
+      const cls = t.kind === 'invite' ? 'friend-toast invite' : 'friend-toast online';
+      const actions = t.roomCode
+        ? `<div class="ft-actions">` +
+          `<button type="button" class="mini primary" data-ft-join="${esc(t.roomCode)}" data-ft-id="${esc(t.id)}">加入房间</button>` +
+          `<button type="button" class="mini" data-ft-spec="${esc(t.roomCode)}" data-ft-id="${esc(t.id)}">观战</button>` +
+          `</div>`
+        : '';
+      return `<div class="${cls}" data-toast-id="${esc(t.id)}">` +
+        `<div class="ft-head"><span class="ft-title">${esc(t.title)}</span><button type="button" class="mini ft-close" data-ft-dismiss="${esc(t.id)}" aria-label="关闭提示">×</button></div>` +
+        `<div class="ft-body">${esc(t.body)}</div>` +
+        `${actions}` +
+        `</div>`;
+    }).join('');
+  }
+
+  function pushFriendToast(toast) {
+    if (!toast || typeof toast !== 'object') return false;
+    const key = String(toast.key || toast.id || `${toast.kind || 'online'}:${toast.userId || toast.from || ''}:${toast.roomCode || ''}`).trim();
+    if (!key) return false;
+    if (dismissedToastKeys.has(key)) return false;
+    if (friendToasts.some((x) => x.key === key)) return false;
+    const entry = {
+      id: key,
+      key,
+      kind: toast.kind === 'invite' ? 'invite' : 'online',
+      title: String(toast.title || (toast.kind === 'invite' ? '好友战局邀请' : '好友上线')),
+      body: String(toast.body || ''),
+      roomCode: toast.roomCode ? String(toast.roomCode).toUpperCase().slice(0, 6) : '',
+      createdAt: Date.now(),
+    };
+    friendToasts.unshift(entry);
+    if (friendToasts.length > 6) friendToasts.pop();
+    renderFriendToasts();
+    return true;
+  }
+
+  function dismissFriendToast(id) {
+    const k = String(id || '');
+    if (!k) return false;
+    dismissedToastKeys.add(k);
+    const idx = friendToasts.findIndex((x) => x.id === k || x.key === k);
+    if (idx >= 0) {
+      friendToasts.splice(idx, 1);
+      renderFriendToasts();
+      return true;
+    }
+    return false;
+  }
+
+  function clearFriendToasts(resetDismissed) {
+    friendToasts.length = 0;
+    if (resetDismissed) dismissedToastKeys.clear();
+    renderFriendToasts();
+  }
+
+  function receiveRoomInvite(inv) {
+    if (!inv || typeof inv !== 'object') return false;
+    const fromName = String(inv.fromName || inv.displayName || inv.username || '好友');
+    const code = String(inv.roomCode || inv.code || '').toUpperCase().slice(0, 6);
+    const mp = getMapMeta(inv.mapId || 'dust');
+    return pushFriendToast({
+      key: `invite:${code}:${inv.fromUserId || fromName}`,
+      kind: 'invite',
+      title: `${fromName} 邀请你加入战局`,
+      body: `房间 ${code || '------'} · ${mp.name}`,
+      roomCode: code,
+    });
+  }
+
+  function renderLobbyDashboardSummary() {
+    const el = $('lobbyDashboardSummary');
+    if (!el || typeof Engine === 'undefined') return;
+    const team = Engine.opts.team === 'T' ? 'T' : 'CT';
+    const ld = (Settings && Settings.data && Settings.data.loadout && Settings.data.loadout[team]) || {};
+    const primId = ld.rifle || (team === 'T' ? 'ak47' : 'm4a4');
+    const secId = ld.pistol || (team === 'T' ? 'glock' : 'usp');
+    const primName = (typeof WEAPONS !== 'undefined' && WEAPONS[primId] && WEAPONS[primId].name) || primId.toUpperCase();
+    const secName = (typeof WEAPONS !== 'undefined' && WEAPONS[secId] && WEAPONS[secId].name) || secId.toUpperCase();
+    const nt = (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.getWeaponNameTag) ? CosmeticsV9.getWeaponNameTag(primId) : '';
+    const gl = (typeof CosmeticsV9 !== 'undefined' && CosmeticsV9.getEquippedGlove)
+      ? CosmeticsV9.getEquippedGlove(team, CosmeticsV9.modeToGroup ? CosmeticsV9.modeToGroup(Engine.opts.mode) : 'default')
+      : null;
+    const glMeta = (gl && typeof CosmeticsV9 !== 'undefined' && Array.isArray(CosmeticsV9.GLOVE_CATALOG))
+      ? CosmeticsV9.GLOVE_CATALOG.find((x) => x.id === gl.id)
+      : null;
+    const rankProg = (typeof SandstormAccount !== 'undefined' && SandstormAccount.getMyRankProgress)
+      ? SandstormAccount.getMyRankProgress()
+      : { rank: { name: '列兵', color: '#94a3b8' }, currentXp: 0 };
+    const lastMatch = Array.isArray(hallHistory) && hallHistory.length ? hallHistory[0] : null;
+    const recentTxt = lastMatch
+      ? `${lastMatch.won ? '胜' : '负'} ${lastMatch.scoreBlue ?? 0}:${lastMatch.scoreRed ?? 0} (${lastMatch.kills}/${lastMatch.deaths})`
+      : '暂无近期战报';
+    el.innerHTML =
+      `<div class="lds-cell"><span class="lds-lbl">当前 ${team} 装备</span><span class="lds-val">${esc(primName)}${nt ? ` 「${esc(nt)}」` : ''}</span><span class="lds-sub">副武 ${esc(secName)} · ${esc((glMeta && glMeta.name) || '战术手套')}</span></div>` +
+      `<div class="lds-cell"><span class="lds-lbl">军衔与等级</span><span class="lds-val" style="color:${esc(rankProg.rank.color || '#cbd5e1')}">${esc(rankProg.rank.name)}</span><span class="lds-sub">${Number(rankProg.currentXp) || 0} XP</span></div>` +
+      `<div class="lds-cell"><span class="lds-lbl">近期战绩</span><span class="lds-val">${esc(recentTxt)}</span><span class="lds-sub">${esc(getMapMeta(Engine.opts.map).name)}</span></div>`;
+  }
 
   function esc(s) {
     return typeof escHtml === 'function'
@@ -492,10 +636,11 @@ const LobbyUI = (() => {
       }).join('');
     }
 
-    // 3. 10 Visual Map Cards（统一深黑曜石玻璃表面 + 极克制微弱环境氛围光带）
+    // 3. 19 Visual Map Cards（含 Batch 6 L01–L10 全图）
     const mapGrid = $('optMap');
+    const allMaps = getAllMaps();
     if (mapGrid) {
-      mapGrid.innerHTML = MAPS.map((mp) => {
+      mapGrid.innerHTML = allMaps.map((mp) => {
         const on = O.map === mp.id;
         const suited = mp.modes.includes(O.mode) || O.mode === 'range';
         const badge = mp.isNew ? `<span class="mc-tag new">${esc(mp.tag)}</span>` : `<span class="mc-tag">${esc(mp.tag)}</span>`;
@@ -588,7 +733,7 @@ const LobbyUI = (() => {
     const weatherEl = $('optWeatherPresets');
     const weatherHint = $('optWeatherHint');
     if (weatherRow && weatherEl) {
-      const isSpaceMap = O.map === 'orbital' || O.map === 'iwanna';
+      const isSpaceMap = O.map === 'orbital' || O.map === 'iwanna' || O.map === 'lost_station';
       weatherRow.classList.toggle('hidden', isSpaceMap);
       const locked = isWeatherLockedFor({
         mode: O.mode,
@@ -648,15 +793,16 @@ const LobbyUI = (() => {
     syncSeg('optSize', O.size);
     syncSeg('optGrav', O.lowGrav ? '1' : '0');
 
-    // Deploy CTA summary
+    // Deploy CTA summary + C07 Integrated Dashboard Summary
     const sum = $('deploySummary');
     if (sum) {
       const mMeta = MODE_BY_ID[O.mode] || MODES[0];
-      const mpMeta = MAP_BY_ID[O.map] || MAPS[0];
+      const mpMeta = getMapMeta(O.map);
       const mutCount = (O.mutators || []).length;
       const trackTxt = '';
       sum.textContent = `${mMeta.short} · ${mpMeta.name}${trackTxt}${O.lowGrav ? ' · 0.48g' : ''}${mutCount ? ` · ${mutCount} 项词条` : ''}`;
     }
+    renderLobbyDashboardSummary();
   }
 
   // ---------------- Tab 3: 云端战局 ----------------
@@ -718,7 +864,7 @@ const LobbyUI = (() => {
     }
     const mapBox = $('cloudCreateMaps');
     if (mapBox) {
-      mapBox.innerHTML = MAPS.map((mp) => {
+      mapBox.innerHTML = getAllMaps().map((mp) => {
         const on = cloudDraft.map === mp.id;
         return `<button type="button" class="cc-pill${on ? ' on' : ''}" data-cmap="${mp.id}" aria-pressed="${on ? 'true' : 'false'}">${esc(mp.name)}</button>`;
       }).join('');
@@ -826,6 +972,19 @@ const LobbyUI = (() => {
         : `<button type="button" class="mini primary" data-friend-join="${code}">加入</button><button type="button" class="mini" data-friend-spec="${code}">观战</button>`;
       return `<div class="fa-chip"><strong class="fa-name">${name}${lockBadge}</strong><span class="fa-meta">${esc(mp.name)} · ${Number(f.humanCount) || 0}/${Number(f.maxHumans) || 10}${f.locked ? ' · 已锁' : ''}</span>${btn}</div>`;
     }).join('');
+    // C07: 好友上线侧边提示（按 userId + roomCode 去重，可关闭）
+    for (const f of rows.slice(0, 3)) {
+      const uid = f.userId || f.username || f.displayName || '';
+      const code = f.roomCode || f.code || '';
+      const mp = getMapMeta(f.mapId || 'dust');
+      pushFriendToast({
+        key: `online:${uid}:${code}`,
+        kind: 'online',
+        title: `${f.displayName || f.username || '好友'} 正在线`,
+        body: code ? `正在「${mp.name}」战局中 (${code})` : `当前在线 · ${mp.name}`,
+        roomCode: code,
+      });
+    }
   }
 
   async function refreshCloudFriendsAndPing() {
@@ -1346,7 +1505,7 @@ const LobbyUI = (() => {
         const b = e.target && e.target.closest && e.target.closest('[data-v]');
         if (!b || typeof Engine === 'undefined') return;
         const mapId = b.dataset.v;
-        const mpMeta = MAP_BY_ID[mapId];
+        const mpMeta = getMapMeta(mapId);
         Engine.opts.map = mapId;
         Settings.data.map = mapId;
         // 跑酷专属地图（星环身法圣殿 / 异星坑爹塔）自动切换至星际跑酷模式
@@ -1357,6 +1516,7 @@ const LobbyUI = (() => {
         }
         Settings.save();
         renderDeployTab();
+        if (typeof Engine.setLobbyMapBackdrop === 'function') Engine.setLobbyMapBackdrop(mapId);
         if (typeof Sound !== 'undefined' && Sound.play) { Sound.init(); Sound.play('ui_click'); }
         if (!Engine.game) await Engine.ensureMap(mapId, false);
       });
@@ -1804,6 +1964,37 @@ const LobbyUI = (() => {
         }
       });
     }
+    if ($('btnShowcaseInspect')) {
+      $('btnShowcaseInspect').addEventListener('click', () => {
+        if (typeof Engine !== 'undefined' && Engine.inspectLobbyShowcase) Engine.inspectLobbyShowcase();
+      });
+    }
+    if ($('showcaseSquadStrip')) {
+      $('showcaseSquadStrip').addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-sq-idx]');
+        if (!b || typeof Engine === 'undefined' || !Engine.inspectLobbyShowcase) return;
+        Engine.inspectLobbyShowcase(Number(b.dataset.sqIdx) || 0);
+      });
+    }
+    if ($('friendToastStack')) {
+      $('friendToastStack').addEventListener('click', (e) => {
+        const t = e.target;
+        if (!t || !t.closest) return;
+        const dis = t.closest('[data-ft-dismiss]');
+        if (dis) { dismissFriendToast(dis.dataset.ftDismiss); return; }
+        const jn = t.closest('[data-ft-join]');
+        if (jn && typeof Lobby !== 'undefined') {
+          dismissFriendToast(jn.dataset.ftId);
+          Lobby.openWithRoom(jn.dataset.ftJoin, 'guest');
+          return;
+        }
+        const sp = t.closest('[data-ft-spec]');
+        if (sp && typeof Lobby !== 'undefined') {
+          dismissFriendToast(sp.dataset.ftId);
+          Lobby.openWithRoom(sp.dataset.ftSpec, 'spec');
+        }
+      });
+    }
     if ($('btnShowcaseSpin')) {
       $('btnShowcaseSpin').addEventListener('click', () => {
         if (typeof Engine !== 'undefined' && Engine.spinLobbyShowcase) Engine.spinLobbyShowcase();
@@ -1896,6 +2087,14 @@ const LobbyUI = (() => {
     updateTopBadges,
     isWeatherLockedFor,
     getWeatherPresetList,
+    getAllMaps,
+    getMapMeta,
+    pushFriendToast,
+    dismissFriendToast,
+    clearFriendToasts,
+    receiveRoomInvite,
+    getFriendToasts() { return friendToasts.slice(); },
+    renderLobbyDashboardSummary,
 
     onMenuShown() {
       syncFullscreenButtons();

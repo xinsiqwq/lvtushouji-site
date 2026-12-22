@@ -120,6 +120,27 @@ const Skins = (() => {
     },
   ];
 
+  // -------- Batch 6 C05: 3 款回合动态反应涂装（跟随击杀/回合状态 0..3 阶演变，回合结束恢复 0 阶） --------
+  const REACTIVE_LIST = [
+    {
+      id: 'reactive_ember', name: '炽焰反应堆', en: 'Reactive Ember', rarity: 'mythic', rarityLabel: '动态反应',
+      color: '#ff6422', swatch: 'linear-gradient(135deg, #161418 0%, #4a1e12 45%, #ff5a18 76%, #ffd66b 100%)',
+      unlockType: 'free', unlockDesc: 'C05 反应涂装 · 随单回合击杀升温蜕变', animated: true, reactive: true,
+    },
+    {
+      id: 'reactive_plasma', name: '电浆脉动', en: 'Reactive Plasma', rarity: 'mythic', rarityLabel: '动态反应',
+      color: '#2ce6ff', swatch: 'linear-gradient(135deg, #0c1420 0%, #103a66 45%, #20d8ff 76%, #a882ff 100%)',
+      unlockType: 'free', unlockDesc: 'C05 反应涂装 · 随单回合击杀过载充能', animated: true, reactive: true,
+    },
+    {
+      id: 'reactive_prism', name: '棱镜共鸣', en: 'Reactive Prism', rarity: 'mythic', rarityLabel: '动态反应',
+      color: '#c27cff', swatch: 'linear-gradient(135deg, #12151f 0%, #24485c 42%, #9a5cff 74%, #5ef2d6 100%)',
+      unlockType: 'free', unlockDesc: 'C05 反应涂装 · 随单回合击杀折射光谱', animated: true, reactive: true,
+    },
+  ];
+
+  const ALL_LIST = LIST.concat(REACTIVE_LIST);
+
   const CHARMS = [
     {
       id: 'none', name: '无挂件', en: 'None', rarity: 'common', color: '#78808c',
@@ -151,7 +172,7 @@ const Skins = (() => {
     },
   ];
 
-  const BY_ID = Object.fromEntries(LIST.map((s) => [s.id, s]));
+  const BY_ID = Object.fromEntries(ALL_LIST.map((s) => [s.id, s]));
   const CHARM_BY_ID = Object.fromEntries(CHARMS.map((c) => [c.id, c]));
   const SPEC_CACHE = {};
   const MAT_CACHE = {};
@@ -161,12 +182,15 @@ const Skins = (() => {
     'mars_forge', 'nebula_carbon', 'orbital_white',
   ]);
   const EMISSIVE_FLOW_SKINS = new Set(['cyber', 'mars_forge', 'orbital_white']);
+  const REACTIVE_IDS = new Set(['reactive_ember', 'reactive_plasma', 'reactive_prism']);
   const ANIM_MATS = [];
   const ANIM_NORM_CACHE = {};
   const _sharedTimeUniform = { value: 0 };
+  const _sharedReactiveUniform = { value: 0 };
   let _wearMaskCanvas = null;
   let _sharedRawMetal = null;
   let _animTime = 0;
+  let _reactiveStage = 0;
 
   function getAniso() {
     if (typeof Tex !== 'undefined') {
@@ -545,6 +569,90 @@ const Skins = (() => {
         skRough = mix(0.38, 0.14, glow);
         skMetal = mix(0.76, 0.28, glow);
       `;
+    } else if (id === 'reactive_ember') {
+      // C05 炽焰反应堆：深炭锻钢基底 + 随 uReactiveStage (0..3) 逐步点亮与扩散的炽热熔脉（严格控制亮度防爆闪/保敌我辨识）
+      baseMetal = 0.78;
+      baseRough = 0.36;
+      envI = 1.52;
+      normScale = 0.38;
+      bodyGlsl = `
+        float st = clamp(uReactiveStage / 3.0, 0.0, 1.0);
+        vec2 p = vSkinUv * vec2(5.4, 3.4);
+        float q = sk_fbm(p + vec2(uSkinTime * (0.06 + st * 0.14), -uSkinTime * 0.05));
+        float n = sk_fbm(p * 1.35 + vec2(q * 1.4, -q * 1.1));
+        float ridge = 1.0 - abs(n * 2.0 - 1.0);
+        float thresh = mix(0.84, 0.58, st);
+        float vein = smoothstep(thresh, min(0.98, thresh + 0.16), ridge);
+        float core = smoothstep(0.86, 0.98, ridge) * st;
+        float pulse = 0.85 + 0.15 * sin(uSkinTime * (1.8 + st * 3.0) + q * 5.2);
+        vec3 baseMetalCol = mix(vec3(0.055, 0.058, 0.068), vec3(0.11, 0.088, 0.082), sk_fbm(vSkinUv * 14.0));
+        vec3 emberLow = vec3(0.74, 0.16, 0.03);
+        vec3 emberMid = vec3(0.98, 0.44, 0.06);
+        vec3 emberHigh = vec3(1.0, 0.84, 0.38);
+        vec3 glowCol = mix(emberLow, emberMid, smoothstep(0.0, 0.65, st));
+        glowCol = mix(glowCol, emberHigh, core * 0.72);
+        float emiStrength = mix(0.12, 1.08, st) * pulse * mix(1.0, 0.85, uSkinIsBlade);
+        skAlb = mix(baseMetalCol, glowCol * 0.46, vein * (0.28 + st * 0.52));
+        skEmi = glowCol * (vein * 0.78 + core * 0.42) * emiStrength;
+        skRimCol = mix(vec3(0.85, 0.28, 0.08), emberHigh, st);
+        skRimAmt = 0.10 + st * 0.24;
+        skRough = mix(0.42, 0.18, vein * (0.3 + st * 0.7));
+        skMetal = mix(0.82, 0.38, vein * st);
+      `;
+    } else if (id === 'reactive_plasma') {
+      // C05 电浆脉动：深钢蓝钛合金 + 随 uReactiveStage (0..3) 加速脉冲的青紫电浆导流纹（严格 GLSL NaN 安全）
+      baseMetal = 0.84;
+      baseRough = 0.28;
+      envI = 1.60;
+      normScale = 0.34;
+      bodyGlsl = `
+        float st = clamp(uReactiveStage / 3.0, 0.0, 1.0);
+        vec2 p = vSkinUv * vec2(6.2, 3.8);
+        float flow = sk_fbm(p + vec2(uSkinTime * (0.08 + st * 0.24), sin(vSkinUv.x * 6.28 + uSkinTime) * 0.22));
+        float arcWave = 0.5 + 0.5 * sin(vSkinUv.x * (16.0 + st * 14.0) - uSkinTime * (1.8 + st * 3.8) + flow * 5.2);
+        float conduit = smoothstep(mix(0.84, 0.56, st), 0.96, arcWave);
+        float spark = pow(max(conduit, 0.0001), 3.0) * st;
+        vec3 alloy = mix(vec3(0.042, 0.060, 0.088), vec3(0.088, 0.115, 0.155), flow);
+        vec3 cyanP = vec3(0.10, 0.78, 0.96);
+        vec3 violetP = vec3(0.56, 0.36, 1.0);
+        vec3 plasmaCol = mix(cyanP, violetP, smoothstep(0.35, 1.0, st) * (0.35 + 0.65 * flow));
+        float emiScale = mix(0.14, 1.06, st) * mix(1.0, 0.85, uSkinIsBlade);
+        skAlb = mix(alloy, plasmaCol * 0.52, conduit * (0.25 + st * 0.50));
+        skEmi = plasmaCol * (conduit * 0.72 + spark * 0.45) * emiScale;
+        skRimCol = plasmaCol;
+        skRimAmt = 0.12 + st * 0.28;
+        skRough = mix(0.32, 0.14, conduit);
+        skMetal = mix(0.86, 0.48, conduit * st);
+      `;
+    } else if (id === 'reactive_prism') {
+      // C05 棱镜共鸣：黑曜拉丝镜面 + 随 uReactiveStage (0..3) 逐步展开的全光谱棱镜晶面反射
+      baseMetal = 0.92;
+      baseRough = 0.20;
+      envI = 1.72;
+      normScale = 0.26;
+      bodyGlsl = `
+        float st = clamp(uReactiveStage / 3.0, 0.0, 1.0);
+        vec2 p = vSkinUv * vec2(4.4, 2.8);
+        float f1 = sk_fbm(p + vec2(uSkinTime * (0.05 + st * 0.16), -uSkinTime * 0.07));
+        float facet = 0.5 + 0.5 * sin(p.x * 5.2 - p.y * 4.4 + f1 * 4.8 + uSkinTime * (0.7 + st * 1.4));
+        float band = smoothstep(mix(0.76, 0.34, st), 0.96, facet);
+        float specT = fract(f1 * 0.9 + facet * 0.45 + st * 0.32 + uSkinTime * 0.06);
+        vec3 c0 = vec3(0.14, 0.82, 0.78);
+        vec3 c1 = vec3(0.42, 0.46, 0.98);
+        vec3 c2 = vec3(0.92, 0.34, 0.76);
+        vec3 c3 = vec3(0.96, 0.78, 0.34);
+        vec3 prism = mix(c0, c1, smoothstep(0.0, 0.33, specT));
+        prism = mix(prism, c2, smoothstep(0.33, 0.66, specT));
+        prism = mix(prism, c3, smoothstep(0.66, 1.0, specT));
+        vec3 obsidian = mix(vec3(0.048, 0.054, 0.072), vec3(0.11, 0.125, 0.16), f1);
+        float shimmer = pow(max(band, 0.0001), 4.0);
+        skAlb = mix(obsidian, prism * 0.72, band * (0.24 + st * 0.62));
+        skEmi = prism * (band * 0.54 + shimmer * 0.42) * mix(0.10, 0.98, st) * mix(1.0, 0.85, uSkinIsBlade);
+        skRimCol = prism;
+        skRimAmt = 0.14 + st * 0.30;
+        skRough = mix(0.24, 0.10, band);
+        skMetal = 0.92;
+      `;
     } else {
       // royal_aurora 极光统帅：彻底移除 8-bit 像素方块！
       // 丝绸级全息极光渐变流带 + 香槟鎏金金属珠光 + 连续大马士革波纹高光 + 极光虹彩菲涅尔！
@@ -589,11 +697,13 @@ const Skins = (() => {
     });
     const wearUniform = { value: wearVal };
     const bladeUniform = { value: isBlade ? 1.0 : 0.0 };
-    mat.customProgramCacheKey = () => `sandstorm_anim_pbr_${id}_v51`;
+    const isReactiveSkin = REACTIVE_IDS.has(id);
+    mat.customProgramCacheKey = () => `sandstorm_anim_pbr_${id}_v52`;
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uSkinTime = _sharedTimeUniform;
       shader.uniforms.uSkinWear = wearUniform;
       shader.uniforms.uSkinIsBlade = bladeUniform;
+      shader.uniforms.uReactiveStage = _sharedReactiveUniform;
 
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', '#include <common>\nvarying vec2 vSkinUv;')
@@ -606,6 +716,7 @@ const Skins = (() => {
           uniform float uSkinTime;
           uniform float uSkinWear;
           uniform float uSkinIsBlade;
+          uniform float uReactiveStage;
           varying vec2 vSkinUv;
           ${ANIM_NOISE_GLSL}`,
         )
@@ -647,8 +758,14 @@ const Skins = (() => {
         );
     };
 
-    mat.uniforms = { uTime: _sharedTimeUniform, uWear: wearUniform, uIsBlade: bladeUniform };
+    mat.uniforms = {
+      uTime: _sharedTimeUniform,
+      uWear: wearUniform,
+      uIsBlade: bladeUniform,
+      uReactiveStage: _sharedReactiveUniform,
+    };
     mat.userData.isAnimatedSkin = true;
+    mat.userData.isReactiveSkin = isReactiveSkin;
     mat.userData.skinId = id;
     ANIM_MATS.push(mat);
     return mat;
@@ -1804,13 +1921,16 @@ const Skins = (() => {
     const polyRough = gp ? (gp.roughnessMap || gp.roughness || null) : metalRough;
     const rawMetal = getRawMetalMat();
 
-    // 实时 GPU 动态流光 Shader 皮肤（4 款）
+    // 实时 GPU 动态流光 / 反应 Shader 皮肤（4 流光 + 3 C05 反应涂装）
     if (meta && meta.animated) {
       const accentPalette = {
         magma: { accent: 0x2a1410, trim: 0xff6218 },
         singularity: { accent: 0x160c38, trim: 0x4ae8ff },
         biovenom: { accent: 0x0f2214, trim: 0x36ff6e },
         royal_aurora: { accent: 0x1d2648, trim: 0xffd85e },
+        reactive_ember: { accent: 0x241612, trim: 0xff6422 },
+        reactive_plasma: { accent: 0x101d2e, trim: 0x2ce6ff },
+        reactive_prism: { accent: 0x1a182b, trim: 0xc27cff },
       }[id] || { accent: 0x1c2028, trim: 0xd0d8e8 };
 
       const primary = buildAnimatedShaderMat(id, w, false);
@@ -1936,11 +2056,32 @@ const Skins = (() => {
     }
   }
 
+  function setReactiveStage(stage) {
+    const s = clamp(Number(stage) || 0, 0, 3);
+    _reactiveStage = s;
+    _sharedReactiveUniform.value = s;
+    for (let i = 0; i < ANIM_MATS.length; i++) {
+      const m = ANIM_MATS[i];
+      if (m && m.uniforms && m.uniforms.uReactiveStage && m.uniforms.uReactiveStage !== _sharedReactiveUniform) {
+        m.uniforms.uReactiveStage.value = s;
+      }
+    }
+    return s;
+  }
+
+  function getReactiveStage() {
+    return _reactiveStage;
+  }
+
+  function isReactive(id) {
+    return REACTIVE_IDS.has(id) || !!(BY_ID[id] && BY_ID[id].reactive);
+  }
+
   function normalize(id) { return BY_ID[id] ? id : 'default'; }
   function normalizeCharm(id) { return CHARM_BY_ID[id] ? id : 'none'; }
   function isAnimated(id) { return !!(BY_ID[id] && BY_ID[id].animated); }
-  function indexOf(id) { const idx = LIST.findIndex((s) => s.id === id); return idx >= 0 ? idx : 0; }
-  function byIndex(idx) { return (LIST[idx] && LIST[idx].id) || 'default'; }
+  function indexOf(id) { const idx = ALL_LIST.findIndex((s) => s.id === id); return idx >= 0 ? idx : 0; }
+  function byIndex(idx) { return (ALL_LIST[idx] && ALL_LIST[idx].id) || 'default'; }
 
   function wearLabel(wear) {
     const w = clamp(Number(wear) || 0, 0, 0.75);
@@ -2021,12 +2162,17 @@ const Skins = (() => {
 
   return {
     LIST,
+    REACTIVE_LIST,
+    ALL_LIST,
     BY_ID,
     CHARMS,
     CHARM_BY_ID,
     mats,
     onUpgrade,
     update,
+    setReactiveStage,
+    getReactiveStage,
+    isReactive,
     normalize,
     normalizeCharm,
     isAnimated,
