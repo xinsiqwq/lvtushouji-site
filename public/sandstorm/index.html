@@ -73,9 +73,10 @@
   </div>
   <div id="arBar" class="hidden"></div>
 
-  <!-- 异变生化模式专属 HUD / 星际跑酷 HUD 3.0 / 3D I Wanna 机关反馈 -->
+  <!-- 异变生化模式专属 HUD / 星际跑酷 HUD 3.0 / Batch 5 模式专属条 / 3D I Wanna 机关反馈 -->
   <div id="zombieHud" class="hidden"></div>
   <div id="parkourHud" class="hidden"></div>
+  <div id="modeV9Hud" class="hidden" role="region" aria-label="玩法模式专属状态"></div>
   <div id="iwannaToast" class="hidden" aria-live="polite"></div>
   <div id="iwannaDeath" class="hidden" role="status" aria-live="assertive"></div>
 
@@ -109,6 +110,13 @@
           <button type="button" class="mini" data-nb-act="save" id="btnNbSave">保存点位</button>
         </div>
         <div class="rp-nb-list" id="rpNadeBmList"></div>
+      </div>
+      <div class="rp-v9" id="rpWeaponsV9">
+        <div class="rp-cs-head">
+          <span class="rp-cs-title">候选武器验证台 (W01–W08)</span>
+          <button type="button" class="mini primary" data-v9-act="compare-w01" id="btnW01Compare">W01 对比</button>
+        </div>
+        <div class="rp-v9-grid" id="rpWeaponsV9List"></div>
       </div>
       <div class="rp-keys">T 30s挑战 · M 跟枪 · U 急停十枪 · H 抛物线 · N 复投 · J 动/静靶 · K 弹着 · L 清屏</div>
     </div>
@@ -154,7 +162,7 @@
 
   <div id="weaponbar"></div>
   <div id="ammobox">
-    <div class="ammo-top"><span id="fireMode" class="hidden"></span><div id="wname">AK-47</div></div>
+    <div class="ammo-top"><span id="v9WeaponBadge" class="hidden"></span><span id="fireMode" class="hidden"></span><div id="wname">AK-47</div></div>
     <div><span id="mag">30</span><span id="reserve">/ 90</span></div>
   </div>
 
@@ -303,6 +311,21 @@
     <div class="row-actions">
       <button type="button" id="btnRteApplyOnly" class="mini">仅保存配置</button>
       <button type="button" id="btnRteStart" class="primary">应用并开始回防训练</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ W01 靶场定量对比弹窗（MK14 DMR vs SCAR-20 / AWP） ============ -->
+<div id="w01CompareModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="w01CmpTitle">
+  <div class="panel wide w01-cmp-panel">
+    <div class="rtl-head">
+      <h2 id="w01CmpTitle" class="ptitle" style="margin:0">W01 可变倍率精确步枪 · 靶场同场定量对比</h2>
+      <button type="button" id="btnW01CmpClose" class="mini">关闭</button>
+    </div>
+    <div id="w01CompareBody" class="w01-cmp-body"></div>
+    <div class="row-actions">
+      <button type="button" id="btnW01Equip" class="mini">装备 MK14 DMR 实测</button>
+      <button type="button" id="btnW01ToggleBuy" class="mini primary">启用常规购买验证</button>
     </div>
   </div>
 </div>
@@ -911,6 +934,7 @@
 <script src="js/maps-v5.js"></script>
 <script src="js/nav.js"></script>
 <script src="js/weapons.js"></script>
+<script src="js/weapons-v9.js"></script>
 <script src="js/gltf-models.js"></script>
 <script src="js/models.js"></script>
 <script src="js/effects.js"></script>
@@ -921,6 +945,7 @@
 <script src="js/contracts.js"></script>
 <script src="js/parkour.js"></script>
 <script src="js/modes-fun.js"></script>
+<script src="js/modes-v9.js"></script>
 <script src="js/replay-timeline.js"></script>
 <script src="js/achievements-v9.js"></script>
 <script src="js/training-retake.js"></script>

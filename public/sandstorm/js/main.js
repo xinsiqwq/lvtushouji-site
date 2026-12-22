@@ -247,6 +247,10 @@ const Engine = {
     lowGrav: !!Settings.data.lowGrav,
     mutators: Array.isArray(Settings.data.mutators) ? Settings.data.mutators.slice() : [],
     sameLoadout: !!Settings.data.sameLoadout,
+    extendedKits: false,
+    infiniteNades: false,
+    maxActiveNades: 12,
+    sniperDuel: { teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' },
     parkourTrack: 'hardcore',
     ff: false,
   },
@@ -3382,6 +3386,38 @@ const Engine = {
           if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
           return true;
         }
+      }
+      // Batch 5 M05 捉迷藏快捷键（L 锁定/解锁朝向，1-6 切换伪装道具）与 W07 信号枪模式切换（KeyV）
+      if (self.game && !self.game.over && !self.paused && noModal && !Input.isTyping() && self.game.player && self.game.player.alive) {
+        if (self.game.mode && self.game.mode.id === 'prophunt') {
+          if (e.code === 'KeyL' && !e.repeat && typeof self.game.prophuntToggleLock === 'function') {
+            self.game.prophuntToggleLock(self.game.player);
+            return true;
+          }
+          if (/^Digit[1-6]$/.test(e.code) && !e.repeat && typeof ModesV9 !== 'undefined' && ModesV9.PROP_CATALOG) {
+            const idx = Number(e.code.slice(5)) - 1;
+            const propList = Array.isArray(ModesV9.PROP_CATALOG)
+              ? ModesV9.PROP_CATALOG
+              : (Array.isArray(ModesV9.PROP_IDS) ? ModesV9.PROP_IDS.map((id) => ModesV9.PROP_CATALOG[id]) : Object.values(ModesV9.PROP_CATALOG));
+            const pr = propList[idx];
+            if (pr && typeof self.game.prophuntDisguise === 'function') {
+              self.game.prophuntDisguise(self.game.player, pr.id);
+              return true;
+            }
+          }
+        }
+        if (e.code === 'KeyV' && !e.repeat && self.game.player.weapon && self.game.player.weapon.def && self.game.player.weapon.def.type === 'flare') {
+          if (self.game.client && self.game.net) self.game.net.send({ t: 'w_act', act: 'flare_mode' });
+          else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares && typeof WeaponsV9.flares.toggleFlareMode === 'function') {
+            WeaponsV9.flares.toggleFlareMode(self.game.player.weapon);
+          }
+          if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+          return true;
+        }
+      }
+      if (e.code === 'Escape' && typeof HUD !== 'undefined' && HUD.isW01CompareOpen) {
+        if (!e.repeat && typeof HUD.closeW01CompareModal === 'function') HUD.closeW01CompareModal();
+        return true;
       }
       // 观战快捷键：KeyX 切换 2D 透视，KeyF 切换自由漫游视角
       if (self.game && !self.game.over && !self.paused && noModal && !Input.isTyping() && (self.game.spectating || self.game.spectatorOnly)) {

@@ -18,13 +18,18 @@ const LobbyUI = (() => {
     { id: 'comp',        onlineId: 'elimination', group: 'tactical', name: '5v5 爆破竞技', short: '5v5 爆破', desc: '经典 C4 安放与拆除 · 完整经济与回合战术博弈 · 先胜 9 局', accent: '#f97316', defaultMap: 'dust' },
     { id: 'wingman',     onlineId: 'wingman',     group: 'tactical', name: '2v2 搭档',     short: '2v2 搭档', desc: '双人单包点快节奏 · 紧凑经济攻防 · 先胜 5 局', accent: '#38bdf8', defaultMap: 'frost' },
     { id: 'retake',      onlineId: 'retake',      group: 'tactical', name: '残局回防',     short: '残局回防', desc: '40s 已下包高强度瞬时攻防 · 开局即战', accent: '#f59e0b', defaultMap: 'skyline' },
+    { id: 'heist',       onlineId: 'heist',       group: 'tactical', name: '战术夺金 (M01)', short: '战术夺金', desc: '5v5 争夺保险箱与高价值物资 · 携带减速 · 阵亡掉落 · 护送撤离', accent: '#fbbf24', defaultMap: 'harbor', isNew: true },
+    { id: 'sniper_duel', onlineId: 'sniper_duel', group: 'tactical', name: '狙击对决 (M02)', short: '狙击对决', desc: '1v1/2v2/5v5 狙击与近战限定 · 对称无直视出生 · 可选仅盲狙/一击决胜', accent: '#38bdf8', defaultMap: 'dust', isNew: true },
+    { id: 'domination',  onlineId: 'domination',  group: 'arcade',   name: '三点占领 (M03)', short: '三点占领', desc: 'A/B/C 三据点争夺 · 争夺暂停进度 · 多点加速得分 · 安全复活', accent: '#22d3ee', defaultMap: 'dust', isNew: true },
+    { id: 'escape',      onlineId: 'escape',      group: 'arcade',   name: '感染逃生 (M04)', short: '感染逃生', desc: '开启机关守电梯防线 · 分阶段撤离安全区 · 感染体绕后追击', accent: '#10b981', defaultMap: 'biolab', isNew: true },
+    { id: 'prophunt',    onlineId: 'prophunt',    group: 'arcade',   name: '捉迷藏 (M05)',   short: '捉迷藏',   desc: '箱桶桌椅伪装 · 锁定朝向 · 定时提示音 · 猎手误击扣血 · 终段加速', accent: '#c084fc', defaultMap: 'dust', isNew: true },
     { id: 'zombie',      onlineId: 'zombie',      group: 'arcade',   name: '异变生化',     short: '异变生化', desc: '12s 抢占高台 · 枪械击退母体 · 空投重火箱 · 赤霄剑圣觉醒', accent: '#22c55e', defaultMap: 'biolab', isNew: true },
     { id: 'tdm',         onlineId: 'deathmatch',  group: 'arcade',   name: '团队死斗',     short: '团队死斗', desc: '全武器自由配装 · 即时复活畅爽刚枪 · 先达 50 杀', accent: '#ef4444', defaultMap: 'ship' },
     { id: 'ffa',         onlineId: 'ffa',         group: 'arcade',   name: '自由混战',     short: '自由混战', desc: '全员皆敌 · 动态安全复活 · 击杀回血补弹极速热手', accent: '#ec4899', defaultMap: 'citadel' },
     { id: 'armsrace',    onlineId: 'armsrace',    group: 'arcade',   name: '军备竞赛',     short: '军备竞赛', desc: '全武器阶梯逐级晋升 · 终极冷兵器绝杀夺冠', accent: '#eab308', defaultMap: 'harbor' },
     { id: 'knife_arena', onlineId: 'knife_arena', group: 'arcade',   name: '刀锋竞技场',   short: '刀锋竞技', desc: '纯冷兵器身法擂台 · 6 把近战 1-6 瞬切 · 移速 +8% 击杀回满血', accent: '#f43f5e', defaultMap: 'citadel', isNew: true },
     { id: 'parkour',     onlineId: 'parkour',     group: 'training', name: '星际跑酷 KZ·Surf', short: '星际跑酷', desc: '真斜面 Surf 滑翔 · 连跳浮台 · 精密身法 · 云端竞速榜', accent: '#a855f7', defaultMap: 'orbital', isNew: true },
-    { id: 'range',       onlineId: null,          group: 'training', name: '靶场 3.0',     short: '靶场 3.0', desc: '弹道压枪图谱 · 3D 抛物线复投 · 30s 定位与跟枪测试', accent: '#14b8a6', defaultMap: 'mars' },
+    { id: 'range',       onlineId: null,          group: 'training', name: '靶场 3.0',     short: '靶场 3.0', desc: '弹道压枪图谱 · 3D 抛物线复投 · 30s 定位与跟枪 · W01–W08 候选验证', accent: '#14b8a6', defaultMap: 'mars' },
   ];
   const MODE_BY_ID = Object.fromEntries(MODES.map((m) => [m.id, m]));
   const ONLINE_MODE_LABELS = {
@@ -32,6 +37,11 @@ const LobbyUI = (() => {
     comp: '5v5 爆破竞技',
     wingman: '2v2 搭档',
     retake: '残局回防',
+    heist: '战术夺金',
+    sniper_duel: '狙击对决',
+    domination: '三点占领',
+    escape: '感染逃生',
+    prophunt: '捉迷藏',
     zombie: '异变生化',
     deathmatch: '团队死斗',
     tdm: '团队死斗',
@@ -42,15 +52,15 @@ const LobbyUI = (() => {
   };
 
   const MAPS = [
-    { id: 'dust',    name: '炽沙小镇',     en: 'DUST TOWN',        sub: '经典沙漠双包点',       tag: '经典', accent: '#d4a359', modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'] },
-    { id: 'frost',   name: '极地科研站',   en: 'FROST STATION',    sub: '冰面滑行双通道',       tag: '雪地', accent: '#7aa7c7', modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'] },
-    { id: 'harbor',  name: '黄昏货运港',   en: 'SUNSET HARBOR',    sub: '集装箱群巷战',         tag: '港口', accent: '#c98a5b', modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'] },
-    { id: 'mars',    name: '赤岩前哨',     en: 'MARS OUTPOST',     sub: '火星科研穹顶',         tag: '火星', accent: '#b86b5e', modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie', 'range'] },
-    { id: 'ship',    name: '运输船',       en: 'CARGO SHIP',       sub: '快节奏对称甲板',       tag: '刚枪', accent: '#6d94b8', modes: ['tdm', 'ffa', 'armsrace', 'wingman', 'knife_arena'] },
-    { id: 'skyline', name: '霓虹天际塔',   en: 'NEON SKYLINE',     sub: '雨夜 3 层玻璃天桥',    tag: 'NEW',  accent: '#5ea3b5', isNew: true, modes: ['comp', 'wingman', 'retake', 'tdm', 'ffa', 'armsrace', 'zombie'] },
-    { id: 'biolab',  name: '深渊生化所',   en: 'ABYSS BIOLAB',     sub: '反应釜高台断桥',       tag: '生化', accent: '#5fa382', isNew: true, modes: ['zombie', 'comp', 'tdm', 'ffa', 'armsrace'] },
+    { id: 'dust',    name: '炽沙小镇',     en: 'DUST TOWN',        sub: '经典沙漠双包点',       tag: '经典', accent: '#d4a359', modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'frost',   name: '极地科研站',   en: 'FROST STATION',    sub: '冰面滑行双通道',       tag: '雪地', accent: '#7aa7c7', modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'harbor',  name: '黄昏货运港',   en: 'SUNSET HARBOR',    sub: '集装箱群巷战',         tag: '港口', accent: '#c98a5b', modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'mars',    name: '赤岩前哨',     en: 'MARS OUTPOST',     sub: '火星科研穹顶',         tag: '火星', accent: '#b86b5e', modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie', 'range'] },
+    { id: 'ship',    name: '运输船',       en: 'CARGO SHIP',       sub: '快节奏对称甲板',       tag: '刚枪', accent: '#6d94b8', modes: ['tdm', 'ffa', 'armsrace', 'wingman', 'sniper_duel', 'domination', 'knife_arena'] },
+    { id: 'skyline', name: '霓虹天际塔',   en: 'NEON SKYLINE',     sub: '雨夜 3 层玻璃天桥',    tag: 'NEW',  accent: '#5ea3b5', isNew: true, modes: ['comp', 'wingman', 'retake', 'heist', 'sniper_duel', 'domination', 'escape', 'prophunt', 'tdm', 'ffa', 'armsrace', 'zombie'] },
+    { id: 'biolab',  name: '深渊生化所',   en: 'ABYSS BIOLAB',     sub: '反应釜高台断桥',       tag: '生化', accent: '#5fa382', isNew: true, modes: ['zombie', 'escape', 'prophunt', 'comp', 'tdm', 'ffa', 'armsrace'] },
     { id: 'orbital', name: '星环身法圣殿', en: 'ORBITAL SANCTUARY', sub: '6 阶 16 点 KZ·Surf·跳跳乐', tag: '跑酷', accent: '#8e82b8', isNew: true, modes: ['parkour'] },
-    { id: 'citadel', name: '黑曜角斗场',   en: 'OBSIDIAN CITADEL', sub: '双层跳台冷兵器擂台',   tag: '刀锋', accent: '#b56e7a', isNew: true, modes: ['knife_arena', 'wingman', 'tdm', 'ffa'] },
+    { id: 'citadel', name: '黑曜角斗场',   en: 'OBSIDIAN CITADEL', sub: '双层跳台冷兵器擂台',   tag: '刀锋', accent: '#b56e7a', isNew: true, modes: ['knife_arena', 'wingman', 'sniper_duel', 'tdm', 'ffa'] },
     { id: 'iwanna',  name: '异星坑爹塔',   en: 'I WANNA 3D',       sub: '7 阶 16 点 · 无提示硬核整蛊', tag: '整蛊', accent: '#ff3b5c', isNew: true, modes: ['parkour'] },
   ];
   const MAP_BY_ID = Object.fromEntries(MAPS.map((m) => [m.id, m]));
@@ -157,6 +167,10 @@ const LobbyUI = (() => {
     coopMode: false,
     presetId: '',
     mutators: [],
+    sameLoadout: false,
+    extendedKits: false,
+    infiniteNades: false,
+    sniperDuel: { teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' },
   };
   let cloudPresets = [];
   let hallBoard = 'online'; // 'online' | 'xp' | 'parkour' | 'weekly'
@@ -330,6 +344,125 @@ const LobbyUI = (() => {
     });
   }
 
+  function ensureDeployM2M6Rows() {
+    const slRow = $('optSameLoadoutRow');
+    if (slRow && slRow.parentNode && !$('optM6SubRow')) {
+      const m6 = document.createElement('div');
+      m6.id = 'optM6SubRow';
+      m6.className = 'm6-subcontrols';
+      m6.innerHTML =
+        `<label class="lbchk" for="optExtendedKitsChk"><input type="checkbox" id="optExtendedKitsChk"><span>M06 扩展娱乐套装（双持加烟 / 近战电击 / 投掷狂欢 · v2）</span></label>` +
+        `<label class="lbchk" for="optInfiniteNadesChk"><input type="checkbox" id="optInfiniteNadesChk"><span>无限投掷(娱乐 · 同屏上限12)</span></label>`;
+      slRow.parentNode.insertBefore(m6, slRow.nextSibling);
+      const ek = $('optExtendedKitsChk');
+      const inf = $('optInfiniteNadesChk');
+      if (ek) {
+        ek.addEventListener('change', () => {
+          if (typeof Engine === 'undefined') return;
+          Engine.opts.extendedKits = !!ek.checked;
+          if (Engine.opts.extendedKits) Engine.opts.kitVersion = 2;
+          else Engine.opts.kitVersion = Engine.opts.infiniteNades ? 2 : 1;
+          renderDeployTab();
+          if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click');
+        });
+      }
+      if (inf) {
+        inf.addEventListener('change', () => {
+          if (typeof Engine === 'undefined') return;
+          Engine.opts.infiniteNades = !!inf.checked;
+          Engine.opts.maxActiveNades = 12;
+          if (Engine.opts.sameLoadout) Engine.opts.kitVersion = (Engine.opts.extendedKits || Engine.opts.infiniteNades) ? 2 : 1;
+          renderDeployTab();
+          if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click');
+        });
+      }
+    }
+    const modeCards = $('modeCards');
+    if (modeCards && modeCards.parentNode && !$('optSniperDuelRow')) {
+      const m2 = document.createElement('div');
+      m2.id = 'optSniperDuelRow';
+      m2.className = 'm2-subcontrols hidden';
+      m2.innerHTML =
+        `<span>M02 狙击对决规则：</span>` +
+        `<div class="seg" id="optSdSize"><button type="button" data-sd-size="1" class="on">1v1</button><button type="button" data-sd-size="2">2v2</button><button type="button" data-sd-size="5">5v5</button></div>` +
+        `<label class="lbchk" for="optSdNoscope"><input type="checkbox" id="optSdNoscope"><span>仅盲狙</span></label>` +
+        `<label class="lbchk" for="optSdOneShot"><input type="checkbox" id="optSdOneShot"><span>一击决胜</span></label>` +
+        `<div class="m2-rule-tags" id="optSdRuleTags"></div>`;
+      modeCards.parentNode.appendChild(m2);
+      m2.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-sd-size]');
+        if (!b || typeof Engine === 'undefined') return;
+        const sz = Number(b.dataset.sdSize) === 2 ? 2 : (Number(b.dataset.sdSize) === 5 ? 5 : 1);
+        Engine.opts.sniperDuel = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, Engine.opts.sniperDuel || null, { teamSize: sz });
+        Engine.opts.size = sz;
+        renderDeployTab();
+        if (typeof Sound !== 'undefined' && Sound.play) Sound.play('ui_click');
+      });
+      const ns = $('optSdNoscope');
+      const os = $('optSdOneShot');
+      if (ns) ns.addEventListener('change', () => {
+        if (typeof Engine === 'undefined') return;
+        Engine.opts.sniperDuel = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, Engine.opts.sniperDuel || null, { noscopeOnly: !!ns.checked });
+        renderDeployTab();
+      });
+      if (os) os.addEventListener('change', () => {
+        if (typeof Engine === 'undefined') return;
+        Engine.opts.sniperDuel = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, Engine.opts.sniperDuel || null, { oneShotKill: !!os.checked });
+        renderDeployTab();
+      });
+    }
+  }
+  function ensureCloudM2M6Rows() {
+    const slRow = $('cloudSameLoadoutRow');
+    if (slRow && slRow.parentNode && !$('cloudM6SubRow')) {
+      const m6 = document.createElement('div');
+      m6.id = 'cloudM6SubRow';
+      m6.className = 'm6-subcontrols';
+      m6.innerHTML =
+        `<label class="lbchk" for="cloudExtendedKitsChk"><input type="checkbox" id="cloudExtendedKitsChk"><span>M06 扩展套装(v2)</span></label>` +
+        `<label class="lbchk" for="cloudInfiniteNadesChk"><input type="checkbox" id="cloudInfiniteNadesChk"><span>无限投掷(娱乐 · ≤12)</span></label>`;
+      slRow.parentNode.appendChild(m6);
+      const ek = $('cloudExtendedKitsChk');
+      const inf = $('cloudInfiniteNadesChk');
+      if (ek) ek.addEventListener('change', () => { cloudDraft.extendedKits = !!ek.checked; renderCloudTab(); });
+      if (inf) inf.addEventListener('change', () => { cloudDraft.infiniteNades = !!inf.checked; renderCloudTab(); });
+    }
+    const modeBox = $('cloudCreateModes');
+    if (modeBox && modeBox.parentNode && !$('cloudSniperDuelRow')) {
+      const m2 = document.createElement('div');
+      m2.id = 'cloudSniperDuelRow';
+      m2.className = 'm2-subcontrols hidden';
+      m2.innerHTML =
+        `<span>M02 狙击对决：</span>` +
+        `<div class="seg" id="cloudSdSize"><button type="button" data-csd-size="1" class="on">1v1</button><button type="button" data-csd-size="2">2v2</button><button type="button" data-csd-size="5">5v5</button></div>` +
+        `<label class="lbchk" for="cloudSdNoscope"><input type="checkbox" id="cloudSdNoscope"><span>仅盲狙</span></label>` +
+        `<label class="lbchk" for="cloudSdOneShot"><input type="checkbox" id="cloudSdOneShot"><span>一击决胜</span></label>`;
+      modeBox.parentNode.appendChild(m2);
+      m2.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest && e.target.closest('[data-csd-size]');
+        if (!b) return;
+        const sz = Number(b.dataset.csdSize) === 2 ? 2 : (Number(b.dataset.csdSize) === 5 ? 5 : 1);
+        cloudDraft.sniperDuel = Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, cloudDraft.sniperDuel || null, { teamSize: sz });
+        renderCloudTab();
+      });
+      const ns = $('cloudSdNoscope');
+      const os = $('cloudSdOneShot');
+      if (ns) ns.addEventListener('change', () => { cloudDraft.sniperDuel.noscopeOnly = !!ns.checked; renderCloudTab(); });
+      if (os) os.addEventListener('change', () => { cloudDraft.sniperDuel.oneShotKill = !!os.checked; renderCloudTab(); });
+    }
+  }
+  function formatSdRuleTags(sd) {
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.formatSniperDuelRuleTags === 'function') {
+      return ModesV9.formatSniperDuelRuleTags(sd);
+    }
+    const r = sd || {};
+    const sz = r.teamSize === 2 ? '2v2' : (r.teamSize === 5 ? '5v5' : '1v1');
+    const out = [sz, '仅狙击+近战'];
+    if (r.noscopeOnly) out.push('仅盲狙');
+    if (r.oneShotKill) out.push('一击决胜');
+    return out;
+  }
+
   function renderDeployTab() {
     if (typeof Engine === 'undefined') return;
     const O = Engine.opts;
@@ -427,6 +560,29 @@ const LobbyUI = (() => {
       }
     }
     ensureDeploySameLoadoutRow();
+    ensureDeployM2M6Rows();
+    const isSniperDuel = O.mode === 'sniper_duel';
+    const sdRow = $('optSniperDuelRow');
+    if (sdRow) {
+      sdRow.classList.toggle('hidden', !isSniperDuel);
+      const sd = O.sniperDuel || (O.sniperDuel = { teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' });
+      const szBox = $('optSdSize');
+      if (szBox) szBox.querySelectorAll('[data-sd-size]').forEach((b) => b.classList.toggle('on', Number(b.dataset.sdSize) === (sd.teamSize || 1)));
+      if ($('optSdNoscope')) $('optSdNoscope').checked = !!sd.noscopeOnly;
+      if ($('optSdOneShot')) $('optSdOneShot').checked = !!sd.oneShotKill;
+      if ($('optSdRuleTags')) $('optSdRuleTags').innerHTML = formatSdRuleTags(sd).map((t) => `<span class="m2-rtag">${esc(t)}</span>`).join('');
+    }
+    const m6Row = $('optM6SubRow');
+    if (m6Row) {
+      m6Row.classList.toggle('hidden', isRange || isParkour);
+      if ($('optExtendedKitsChk')) {
+        $('optExtendedKitsChk').disabled = !(V8_SL_MODES.has(O.mode) && O.sameLoadout);
+        $('optExtendedKitsChk').checked = !!(V8_SL_MODES.has(O.mode) && O.sameLoadout && O.extendedKits);
+      }
+      if ($('optInfiniteNadesChk')) {
+        $('optInfiniteNadesChk').checked = !!O.infiniteNades;
+      }
+    }
     // F08 6 套天气预设选择器（标准竞技模式锁定默认天气并提示原因）
     const weatherRow = $('optWeatherRow');
     const weatherEl = $('optWeatherPresets');
@@ -534,7 +690,8 @@ const LobbyUI = (() => {
       const roomBadges = (r.hasPassword ? '<span class="lbpub-state pass">🔒 密码</span>' : '') +
         (r.locked ? '<span class="lbpub-state lock">已锁</span>' : '') +
         (r.coopMode ? '<span class="lbpub-state">好友协作</span>' : '') +
-        (r.isRankedStandard === false && !r.coopMode ? '<span class="lbpub-state">自定义</span>' : '');
+        (r.isRankedStandard === false && !r.coopMode ? '<span class="lbpub-state">自定义</span>' : '') +
+        (Array.isArray(r.activeRuleTags) ? r.activeRuleTags.slice(0, 4).map((tg) => `<span class="m2-rtag">${esc(tg)}</span>`).join('') : '');
       const actions = full
         ? `<button type="button" class="mini primary" data-cloud-spec="${esc(r.code)}">观战</button>`
         : (isLive
@@ -616,6 +773,21 @@ const LobbyUI = (() => {
     const coopChk = $('cloudCoopChk');
     if (coopChk) coopChk.checked = !!cloudDraft.coopMode;
     ensureCloudSameLoadoutRow();
+    ensureCloudM2M6Rows();
+    const cSdRow = $('cloudSniperDuelRow');
+    if (cSdRow) {
+      cSdRow.classList.toggle('hidden', cloudDraft.mode !== 'sniper_duel');
+      const csd = cloudDraft.sniperDuel || (cloudDraft.sniperDuel = { teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' });
+      const cSzBox = $('cloudSdSize');
+      if (cSzBox) cSzBox.querySelectorAll('[data-csd-size]').forEach((b) => b.classList.toggle('on', Number(b.dataset.csdSize) === (csd.teamSize || 1)));
+      if ($('cloudSdNoscope')) $('cloudSdNoscope').checked = !!csd.noscopeOnly;
+      if ($('cloudSdOneShot')) $('cloudSdOneShot').checked = !!csd.oneShotKill;
+    }
+    if ($('cloudExtendedKitsChk')) {
+      $('cloudExtendedKitsChk').disabled = !(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout);
+      $('cloudExtendedKitsChk').checked = !!(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout && cloudDraft.extendedKits);
+    }
+    if ($('cloudInfiniteNadesChk')) $('cloudInfiniteNadesChk').checked = !!cloudDraft.infiniteNades;
     const cSlChk = $('cloudSameLoadoutChk');
     const cSlNote = $('cloudSameLoadoutNote');
     if (cSlChk && cSlNote) {
@@ -1433,9 +1605,14 @@ const LobbyUI = (() => {
             }) ? 'default' : (cloudDraft.weatherPreset || 'default'),
             mutators: cloudDraft.mutators.slice(),
             sameLoadout: !!(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout),
+            extendedKits: !!(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout && cloudDraft.extendedKits),
+            infiniteNades: !!cloudDraft.infiniteNades,
+            maxActiveNades: cloudDraft.infiniteNades ? 12 : undefined,
+            kitVersion: (V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout) ? ((cloudDraft.extendedKits || cloudDraft.infiniteNades) ? 2 : 1) : undefined,
+            ...(cloudDraft.mode === 'sniper_duel' ? { sniperDuel: Object.assign({ teamSize: 1, noscopeOnly: false, oneShotKill: false, sniperWeapon: 'awp' }, cloudDraft.sniperDuel || null) } : {}),
             coopMode: !!cloudDraft.coopMode,
             presetId: cloudDraft.presetId || '',
-            size: cloudDraft.mode === 'wingman' ? 2 : (Engine.opts.size || 5),
+            size: cloudDraft.mode === 'wingman' ? 2 : (cloudDraft.mode === 'sniper_duel' ? ((cloudDraft.sniperDuel && cloudDraft.sniperDuel.teamSize) || 1) : (Engine.opts.size || 5)),
             diff: Engine.opts.diff || 'normal',
             lowGrav: Engine.opts.lowGrav || cloudDraft.mutators.includes('scout'),
           });

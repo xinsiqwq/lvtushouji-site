@@ -764,9 +764,9 @@ describe('Multiplayer V7 Upgrades — Backend Governance, Binary 0x03, VRTC, Dis
     expect(publicHeadersRaw).not.toContain('microphone=()');
     expect(arenaPageRaw).toContain('microphone');
 
-    // 2. index.html preserves exact 41 js scripts (including Batch 4 adaptive-gfx.js, env-destruct-doors.js, volumetric-util.js, weather-presets.js) and has zero duplicate IDs
+    // 2. index.html preserves exact 43 js scripts (including Batch 5 weapons-v9.js & modes-v9.js) and has zero duplicate IDs
     const scriptMatches = [...sandstormHtmlRaw.matchAll(/<script\s+src="js\/[^"]+"/g)];
-    expect(scriptMatches).toHaveLength(41);
+    expect(scriptMatches).toHaveLength(43);
     const idMatches = [...sandstormHtmlRaw.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]!);
     expect(new Set(idMatches).size).toBe(idMatches.length);
 

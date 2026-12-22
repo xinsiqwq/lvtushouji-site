@@ -66,6 +66,9 @@ class ViewModel {
     this.revCylAng = 0; this.revCylTarget = 0; this.revHammer = 0; this.revFanT = 0;
     this.beltShake = 0;
     this.barrettKick = 0;
+    this.leverAnim = 0;
+    this.shieldBlend = 0;
+    this.tkThrowAnim = 0;
     this.m9DrawT = 1;
     this.knifeDrawT = 1;
     this.tomahawkDrawT = 1;
@@ -145,12 +148,12 @@ class ViewModel {
   }
 
   static heatGainFor(def) {
-    if (!def || def.type === 'knife' || def.type === 'grenade' || def.type === 'c4' || def.type === 'zeus') return 0;
+    if (!def || def.type === 'knife' || def.type === 'throwing_knife' || def.type === 'grenade' || def.type === 'c4' || def.type === 'zeus' || def.type === 'crossbow' || def.type === 'flare') return 0;
     if (def.type === 'lmg') return 0.075;
     if (def.type === 'smg') return 0.068;
     if (def.type === 'shotgun') return 0.18;
     if (def.type === 'sniper') return def.autoSniper ? 0.16 : 0.22;
-    if (def.type === 'pistol') return def.id === 'deagle' || def.id === 'revolver' ? 0.16 : 0.08;
+    if (def.type === 'pistol' || def.type === 'shield') return def.id === 'deagle' || def.id === 'revolver' ? 0.16 : 0.08;
     return 0.095;
   }
 
@@ -159,11 +162,11 @@ class ViewModel {
   }
 
   static wallThresholdFor(id, type) {
-    if (type === 'knife' || type === 'grenade' || type === 'c4' || type === 'zeus') return 0;
+    if (type === 'knife' || type === 'throwing_knife' || type === 'grenade' || type === 'c4' || type === 'zeus' || type === 'shield') return 0;
     if (type === 'sniper' || type === 'lmg') return id === 'barrett' ? 1.02 : 0.90;
-    if (type === 'rifle' || type === 'shotgun') return 0.78;
+    if (type === 'rifle' || type === 'shotgun' || type === 'crossbow') return 0.78;
     if (type === 'smg') return id === 'p90' ? 0.60 : 0.66;
-    if (type === 'pistol') return 0.48;
+    if (type === 'pistol' || type === 'flare') return 0.48;
     return 0;
   }
 
@@ -425,6 +428,14 @@ class ViewModel {
       case 'nova': return { mode: 'bolt', delay: 0.19, spdR: 1.60, spdU: 0.95, spdB: -0.45, kind: 'shotgun' };
       case 'xm1014':
       case 'aa12': return { mode: 'instant', spdR: 1.75, spdU: 1.05, spdB: -0.45, kind: 'shotgun' };
+      case 'db_shotgun': return { mode: 'none', kind: 'shotgun' };
+      case 'lever_rifle': return { mode: 'bolt', delay: 0.22, spdR: 1.50, spdU: 1.02, spdB: -0.42, kind: 'rifle' };
+      case 'mk14_dmr': return { mode: 'instant', spdR: 1.62, spdU: 1.02, spdB: -0.46, kind: 'rifle' };
+      case 'mp5sd': return { mode: 'instant', spdR: 1.38, spdU: 0.94, spdB: -0.28, kind: 'pistol' };
+      case 'riot_shield': return { mode: 'instant', spdR: 1.25, spdU: 0.88, spdB: -0.22, kind: 'pistol' };
+      case 'crossbow':
+      case 'flare_gun':
+      case 'throwing_knife': return { mode: 'none', kind: 'pistol' };
       case 'scar20':
       case 'barrett': return { mode: 'instant', spdR: 1.65, spdU: 1.02, spdB: -0.48, kind: 'sniper' };
       case 'elite': return { mode: 'dual', spdR: 1.35, spdU: 0.95, spdB: -0.25, kind: 'pistol' };
@@ -447,10 +458,13 @@ class ViewModel {
     if (wid === 'deagle' || wid === 'usp' || wid === 'glock' || wid === 'p250') return 'pistol';
     if (wid === 'awp' || wid === 'ssg08') return 'bolt_sniper';
     if (wid === 'scar20' || wid === 'barrett') return 'semi_sniper';
-    if (wid === 'nova' || wid === 'xm1014') return 'shell_shotgun';
+    if (wid === 'nova' || wid === 'xm1014' || wid === 'db_shotgun' || wid === 'lever_rifle') return 'shell_shotgun';
     if (wid === 'aa12') return 'drum_shotgun';
     if (wid === 'p90') return 'smg_top';
-    if (wid === 'mp9' || wid === 'vector') return 'smg';
+    if (wid === 'mp9' || wid === 'vector' || wid === 'mp5sd') return 'smg';
+    if (wid === 'mk14_dmr') return 'semi_sniper';
+    if (wid === 'riot_shield' || wid === 'flare_gun') return 'pistol';
+    if (wid === 'crossbow') return 'rifle';
     if (wid === 'm249' || wid === 'negev') return 'lmg';
     return 'rifle';
   }
@@ -830,6 +844,8 @@ class ViewModel {
       if (m.sheath) m.sheathBase = m.sheath.position.clone();
       if (m.clawsR) { m.clawsRBase = m.clawsR.position.clone(); m.clawsRRot = m.clawsR.rotation.clone(); }
       if (m.clawsL) { m.clawsLBase = m.clawsL.position.clone(); m.clawsLRot = m.clawsL.rotation.clone(); }
+      if (m.lever) { m.leverBase = m.lever.position.clone(); m.leverRot = m.lever.rotation.clone(); }
+      if (m.shieldBody) { m.shieldBase = m.shieldBody.position.clone(); m.shieldRot = m.shieldBody.rotation.clone(); }
       if (m.charge) {
         let cMat = null;
         m.charge.traverse((o) => {
@@ -894,6 +910,8 @@ class ViewModel {
     if (m.hammer) m.hammer.rotation.set(0, 0, 0);
     if (m.clawsR && m.clawsRBase) { m.clawsR.position.copy(m.clawsRBase); m.clawsR.rotation.copy(m.clawsRRot); }
     if (m.clawsL && m.clawsLBase) { m.clawsL.position.copy(m.clawsLBase); m.clawsL.rotation.copy(m.clawsLRot); }
+    if (m.lever && m.leverBase) { m.lever.position.copy(m.leverBase); if (m.leverRot) m.lever.rotation.copy(m.leverRot); }
+    if (m.shieldBody && m.shieldBase) { m.shieldBody.position.copy(m.shieldBase); if (m.shieldRot) m.shieldBody.rotation.copy(m.shieldRot); }
     if (m.flame && m.flameBase) {
       m.flame.position.copy(m.flameBase);
       if (m.flameRot) m.flame.rotation.copy(m.flameRot);
@@ -1054,6 +1072,12 @@ class ViewModel {
         if (def.type === 'lmg') this.beltShake = 1.0;
         // 巴雷特短后坐枪管复进
         if (def.id === 'barrett') this.barrettKick = 1.0;
+        if (def.id === 'lever_rifle') this.leverAnim = 1.0;
+        if (def.id === 'throwing_knife') this.tkThrowAnim = 1.0;
+        if (ev.doubleBarrel) {
+          this.kickZ.v += 2.2;
+          this.kickRX.v += 6.5;
+        }
         // G02 枪管积热
         this.barrelHeat = clamp((this.barrelHeat || 0) + ViewModel.heatGainFor(def), 0, 1);
 
@@ -1155,6 +1179,19 @@ class ViewModel {
         }
         break;
       }
+      case 'double_fire':
+        this.kickZ.v += 2.6;
+        this.kickRX.v += 7.2;
+        this.flashT = 0;
+        break;
+      case 'lever_cycle':
+        this.leverAnim = 1.0;
+        break;
+      case 'shield_toggle':
+        break;
+      case 'throwing_knife_throw':
+        this.tkThrowAnim = 1.0;
+        break;
       case 'pin': this.nade = { s: 'pin', t: 0 }; break;
       case 'throw': this.nade = { s: 'throw', t: 0 }; break;
       case 'plant': this.plant = 0; break;
@@ -1240,9 +1277,11 @@ class ViewModel {
       Gunsmith.updateStatTrak(m.statTrak, kCount, false);
     }
 
-    // 区分真 3D 光学 ADS（AUG / SG553 / P90 / Vector）与双阶全屏高倍狙击镜（SSG08 / AWP / SCAR20 / Barrett）
+    // 区分真 3D 光学 ADS（AUG / SG553 / P90 / Vector / Mk14 1.6x 低倍 / Crossbow）与双阶全屏高倍狙击镜（SSG08 / AWP / SCAR20 / Barrett / Mk14 4.2x 高倍）
+    const isDmrLowMag = def.opticType === 'dmr' && (actor.scoped === 1 || !actor.scoped);
     const is3dOptic = !!(
-      (def.opticType && def.opticType !== 'sniper')
+      isDmrLowMag
+      || (def.opticType && def.opticType !== 'sniper' && def.opticType !== 'dmr')
       || (typeof Optics !== 'undefined' && Optics.is3dOptic && Optics.is3dOptic(id))
       || def.scopeOverlay === 'dot'
     );
@@ -1437,8 +1476,8 @@ class ViewModel {
 
     // 左手默认目标（枪局部）
     const L = _vmL.copy(m.guard);
-    let leftVis = !(type === 'knife' || type === 'grenade' || type === 'zeus' || m.isClaws);
-    if (m.dualWield) leftVis = true;
+    let leftVis = !(type === 'knife' || type === 'throwing_knife' || type === 'grenade' || type === 'zeus' || m.isClaws);
+    if (m.dualWield || def.riotShield) leftVis = true;
     let magOff = 0, magVis = true, magZ = 0;
 
     // 掏枪（含战术匕首斜抽、M9 翻转掏刀、赤霄唐刀左手扶鞘拔刃、战术战斧旋腕接斧）
@@ -1727,6 +1766,55 @@ class ViewModel {
       } else {
         m.belt.position.copy(m.beltBase);
       }
+    }
+
+    // W03 杠杆步枪射后独立杠杆循环摆动动画
+    if (m.lever && m.leverRot) {
+      const lcLeft = (actor && actor.weapon && actor.weapon.id === 'lever_rifle') ? (actor.weapon.leverCycleLeft || 0) : 0;
+      const lcDur = (actor && actor.weapon && actor.weapon.leverCycleDur) || 0.72;
+      if (lcLeft > 0.001 && lcDur > 0) {
+        const u = 1 - clamp(lcLeft / lcDur, 0, 1);
+        const swing = Math.sin(u * Math.PI);
+        m.lever.rotation.x = m.leverRot.x - swing * 0.92;
+        rot.z += swing * 0.12;
+        rot.x += swing * 0.06;
+      } else if (this.leverAnim > 0) {
+        this.leverAnim = Math.max(0, this.leverAnim - dt * 2.2);
+        const swing = Math.sin(this.leverAnim * Math.PI);
+        m.lever.rotation.x = m.leverRot.x - swing * 0.85;
+      } else {
+        m.lever.rotation.copy(m.leverRot);
+      }
+    }
+
+    // W05 第一人称战术防暴盾举盾/收盾姿态插值（视野清晰区分：举盾防弹窗居中护面，收盾侧移露出手枪）
+    if (def.riotShield && m.shieldBody && m.shieldBase && m.shieldRot) {
+      const wantShield = !!(actor && (actor.shieldRaised || (actor.weapon && actor.weapon.shieldRaised)));
+      this.shieldBlend = damp(this.shieldBlend || 0, wantShield ? 1 : 0, 14, dt);
+      const sb = this.shieldBlend;
+      m.shieldBody.position.set(
+        lerp(m.shieldBase.x - 0.14, 0.01, sb),
+        lerp(m.shieldBase.y - 0.12, 0.06, sb),
+        lerp(m.shieldBase.z + 0.06, -0.05, sb),
+      );
+      m.shieldBody.rotation.set(
+        lerp(m.shieldRot.x + 0.14, 0.0, sb),
+        lerp(m.shieldRot.y + 0.58, 0.0, sb),
+        lerp(m.shieldRot.z + 0.24, 0.0, sb),
+      );
+      pos.x += lerp(0.03, -0.06, sb);
+      pos.y += lerp(-0.02, 0.04, sb);
+      this._vmShieldState = wantShield ? 'raised' : 'stowed';
+    }
+
+    // W08 飞刀投掷前冲与甩腕动画
+    if (id === 'throwing_knife' && this.tkThrowAnim > 0) {
+      this.tkThrowAnim = Math.max(0, this.tkThrowAnim - dt * 3.4);
+      const u = 1 - this.tkThrowAnim;
+      const snap = Math.sin(u * Math.PI);
+      pos.z -= snap * 0.24;
+      pos.y += snap * 0.05;
+      rot.x -= snap * 1.15;
     }
 
     // M82A1 巴雷特标志性短后坐重枪管向后缓冲复进
@@ -2609,6 +2697,17 @@ ViewModel.POSE = {
   grenade:      { p: [0.14, -0.15, -0.3], r: [0.2, 0.2, -0.2], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
   molotov:      { p: [0.145, -0.115, -0.31], r: [0.1, 0.16, -0.14], er: [0.1, -0.2, 0.24], el: [-0.1, -0.2, 0.2] },
   c4:           { p: [0.0, -0.18, -0.36], r: [0.55, 0, 0], er: [0.14, -0.2, 0.22], el: [-0.14, -0.2, 0.22] },
+  // Batch 5 W01–W08 1P 持枪基准姿态
+  mk14_dmr:       { p: [0.132, -0.150, -0.35], r: [0.0, 0.046, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  db_shotgun:     { p: [0.138, -0.145, -0.34], r: [0.0, 0.050, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  lever_rifle:    { p: [0.132, -0.140, -0.34], r: [0.0, 0.048, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  mp5sd:          { p: [0.122, -0.128, -0.32], r: [0.0, 0.048, 0], er: [0.12, -0.2, 0.24], el: [-0.12, -0.22, 0.20] },
+  riot_shield:    { p: [0.020, -0.145, -0.34], r: [0.0, 0.020, 0], er: [0.14, -0.2, 0.24], el: [-0.14, -0.2, 0.22] },
+  shield:         { p: [0.020, -0.145, -0.34], r: [0.0, 0.020, 0], er: [0.14, -0.2, 0.24], el: [-0.14, -0.2, 0.22] },
+  crossbow:       { p: [0.128, -0.144, -0.33], r: [0.0, 0.042, 0], er: [0.12, -0.2, 0.24], el: [-0.13, -0.22, 0.22] },
+  flare_gun:      { p: [0.102, -0.120, -0.33], r: [0.0, 0.068, 0], er: [0.12, -0.2, 0.26], el: [-0.13, -0.2, 0.24] },
+  flare:          { p: [0.102, -0.120, -0.33], r: [0.0, 0.068, 0], er: [0.12, -0.2, 0.26], el: [-0.13, -0.2, 0.24] },
+  throwing_knife: { p: [0.140, -0.135, -0.28], r: [0.18, -0.22, -0.20], er: [0.10, -0.2, 0.24], el: [-0.10, -0.2, 0.20] },
 };
 const _vmP = new THREE.Vector3(), _vmR = new THREE.Vector3(), _vmL = new THREE.Vector3(), _vmT = new THREE.Vector3(), _vmT2 = new THREE.Vector3(), _vmT3 = new THREE.Vector3();
 const _vmA = new THREE.Vector3(), _vmB = new THREE.Vector3(), _vmC = new THREE.Vector3(), _vmD = new THREE.Vector3();

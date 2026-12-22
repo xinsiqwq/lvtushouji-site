@@ -1053,9 +1053,31 @@ const FunModes = (() => {
   }
 
   function onNadeThrown(game, actor, nadeId) {
-    if (!game || !actor || nadeId !== 'he') return;
+    if (!game || !actor || actor.isZombie) return;
+    const infiniteNades = !!(game.opts && game.opts.infiniteNades);
+    if (infiniteNades) {
+      const cap = (typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) ? ModesV9.MAX_ACTIVE_NADES : 12;
+      const delay = (typeof ModesV9 !== 'undefined' && ModesV9.NADE_REFILL_DELAY_SEC) ? ModesV9.NADE_REFILL_DELAY_SEC : 1.6;
+      if (typeof ModesV9 !== 'undefined' && ModesV9.recordInfiniteNadeThrow) {
+        ModesV9.recordInfiniteNadeThrow(actor, game.time || 0);
+      }
+      if (typeof game.later === 'function') {
+        game.later(delay, () => {
+          if (!actor.alive || actor.disconnected || actor.isZombie) return;
+          const activeNades = Array.isArray(game.grenades) ? game.grenades.length : 0;
+          if (activeNades >= cap) return;
+          if (!actor.inv.nades) actor.inv.nades = emptyNades();
+          const key = nadeId || 'he';
+          actor.inv.nades[key] = Math.max(actor.inv.nades[key] || 0, 1);
+          if (actor.isPlayer && typeof Sound !== 'undefined' && Sound.play) {
+            Sound.play('magin', { vol: 0.35, rate: 1.35 });
+          }
+        });
+      }
+      return;
+    }
+    if (nadeId !== 'he') return;
     if (!(game.mut && game.mut.nadefest)) return;
-    if (actor.isZombie) return;
     game.later(1.8, () => {
       if (!actor.alive || actor.disconnected || actor.isZombie) return;
       if (!actor.inv.nades) actor.inv.nades = emptyNades();
@@ -1064,6 +1086,17 @@ const FunModes = (() => {
         Sound.play('magin', { vol: 0.35, rate: 1.35 });
       }
     });
+  }
+
+  function canThrowNade(game, actor) {
+    if (!game || !actor) return true;
+    if (!(game.opts && game.opts.infiniteNades)) return true;
+    const activeCount = Array.isArray(game.grenades) ? game.grenades.length : 0;
+    const maxCap = (game.opts && game.opts.maxActiveNades) || ((typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) || 12);
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.canSpawnInfiniteNade === 'function') {
+      return ModesV9.canSpawnInfiniteNade(activeCount, actor, game.time || 0, maxCap).allowed;
+    }
+    return activeCount < Math.min(12, maxCap);
   }
 
   function onDamageDealt(game, attacker, victim, dmg, group, killed) {
@@ -1191,6 +1224,7 @@ const FunModes = (() => {
     getBigheadDR,
     onActorSpawn,
     onNadeThrown,
+    canThrowNade,
     onDamageDealt,
     onKillMutators,
     triggerZombieRage(actor) { return activeZombie ? activeZombie.triggerRage(actor) : false; },
@@ -1203,12 +1237,19 @@ const FunModes = (() => {
       const hasMutators = Array.isArray(opts.mutators)
         ? opts.mutators.length > 0
         : Boolean(mut.nadefest || mut.vampire || mut.bighead || mut.randomgun || mut.pistol || mut.sniper || mut.scout || mut.hsonly);
+      const isV9Mode = !!(game && game.mode && ['heist', 'sniper_duel', 'domination', 'escape', 'prophunt'].includes(game.mode.id));
+      const modeV9 = isV9Mode && game.mode && typeof game.mode.getHudState === 'function'
+        ? game.mode.getHudState()
+        : null;
       return {
         mode: (game && game.mode && game.mode.id) || '',
         coopMode: !!opts.coopMode,
-        isRankedStandard: !(opts.coopMode || opts.presetId || hasMutators),
+        isRankedStandard: !(opts.coopMode || opts.presetId || hasMutators || opts.extendedKits || opts.infiniteNades || isV9Mode),
+        infiniteNades: !!opts.infiniteNades,
+        maxActiveNades: opts.infiniteNades ? Math.min(12, Number(opts.maxActiveNades) || 12) : undefined,
         zombie: zb,
         knifeArena: ka,
+        modeV9,
         mutators: {
           nadefest: !!mut.nadefest,
           vampire: !!mut.vampire,

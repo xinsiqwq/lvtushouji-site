@@ -9,15 +9,22 @@ import {
 } from '../../shared/arena-utils';
 import { ApiError } from '../../shared/errors';
 import {
+  computeRoomActiveRuleTags,
   isValidSandstormMap,
   isValidSandstormWeapon,
+  isV9ModeId,
   mapSandstormWireMode,
   normalizeSandstormMapId,
   SANDSTORM_MAP_IDS,
+  SANDSTORM_MAX_ACTIVE_NADES,
   SANDSTORM_ONLINE_MODE_IDS,
   sanitizeSandstormMutators,
+  sanitizeSniperDuelRules,
   sameLoadoutError,
   SANDSTORM_KIT_VERSION,
+  SANDSTORM_KIT_VERSION_V9,
+  validateSniperDuelRoom,
+  type SandstormSniperDuelRules,
 } from '../../shared/sandstorm-catalog';
 import { computeSandstormRank } from '../../shared/sandstorm-ranks';
 import type {
@@ -103,6 +110,11 @@ type ArenaLobbyExtraParsed = {
   tSize?: number;
   sameLoadout?: boolean;
   kitVersion?: number;
+  extendedKits?: boolean;
+  infiniteNades?: boolean;
+  maxActiveNades?: number;
+  sniperDuel?: SandstormSniperDuelRules;
+  activeRuleTags?: string[];
   allVsAi?: boolean;
   startMoney?: number;
   halftimeSwap?: boolean;
@@ -137,6 +149,30 @@ function parseLobbyExtraJson(raw: unknown): ArenaLobbyExtraParsed {
     if (parsed.sameLoadout === true && typeof parsed.kitVersion === 'number') {
       out.sameLoadout = true;
       out.kitVersion = parsed.kitVersion;
+    }
+    if (typeof parsed.extendedKits === 'boolean') {
+      out.extendedKits = parsed.extendedKits;
+    }
+    if (typeof parsed.infiniteNades === 'boolean') {
+      out.infiniteNades = parsed.infiniteNades;
+    }
+    if (
+      typeof parsed.maxActiveNades === 'number' &&
+      Number.isInteger(parsed.maxActiveNades) &&
+      parsed.maxActiveNades >= 1 &&
+      parsed.maxActiveNades <= SANDSTORM_MAX_ACTIVE_NADES
+    ) {
+      out.maxActiveNades = parsed.maxActiveNades;
+    }
+    if (parsed.sniperDuel && typeof parsed.sniperDuel === 'object' && !Array.isArray(parsed.sniperDuel)) {
+      out.sniperDuel = sanitizeSniperDuelRules(parsed.sniperDuel);
+    }
+    if (Array.isArray(parsed.activeRuleTags)) {
+      const cleanTags = parsed.activeRuleTags
+        .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        .map((t) => t.trim().slice(0, 32))
+        .slice(0, 8);
+      if (cleanTags.length > 0) out.activeRuleTags = cleanTags;
     }
     if (typeof parsed.allVsAi === 'boolean') {
       out.allVsAi = parsed.allVsAi;
@@ -378,6 +414,11 @@ function mapLobbyRow(row: ArenaLobbyRow): ArenaLobbySummaryV65 {
     ...(extra.ctSize !== undefined ? { ctSize: extra.ctSize } : {}),
     ...(extra.tSize !== undefined ? { tSize: extra.tSize } : {}),
     ...(extra.sameLoadout ? { sameLoadout: true, kitVersion: extra.kitVersion } : {}),
+    ...(extra.extendedKits !== undefined ? { extendedKits: extra.extendedKits } : {}),
+    ...(extra.infiniteNades !== undefined ? { infiniteNades: extra.infiniteNades } : {}),
+    ...(extra.maxActiveNades !== undefined ? { maxActiveNades: extra.maxActiveNades } : {}),
+    ...(extra.sniperDuel ? { sniperDuel: extra.sniperDuel } : {}),
+    ...(extra.activeRuleTags && extra.activeRuleTags.length > 0 ? { activeRuleTags: extra.activeRuleTags } : {}),
     ...(extra.allVsAi !== undefined ? { allVsAi: extra.allVsAi } : {}),
     ...(extra.startMoney !== undefined ? { startMoney: extra.startMoney } : {}),
     ...(extra.halftimeSwap !== undefined ? { halftimeSwap: extra.halftimeSwap } : {}),
@@ -1154,9 +1195,53 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
     }
     coopMode = body.coopMode;
   }
-  const kitError = sameLoadoutError(body.sameLoadout, body.kitVersion, mode, body.mutators ?? mutators);
+  let extendedKits = false;
+  if (body.extendedKits !== undefined) {
+    if (typeof body.extendedKits !== 'boolean') {
+      throw new ApiError('扩展同装套装标识必须为布尔值', 400);
+    }
+    extendedKits = body.extendedKits;
+  }
+  let infiniteNades = false;
+  if (body.infiniteNades !== undefined) {
+    if (typeof body.infiniteNades !== 'boolean') {
+      throw new ApiError('无限投掷娱乐规则标识必须为布尔值', 400);
+    }
+    infiniteNades = body.infiniteNades;
+  }
+  const maxActiveNades =
+    body.maxActiveNades !== undefined && body.maxActiveNades !== null
+      ? parseIntInRange(body.maxActiveNades, '同屏投掷物上限', 1, SANDSTORM_MAX_ACTIVE_NADES)
+      : infiniteNades
+        ? SANDSTORM_MAX_ACTIVE_NADES
+        : undefined;
+  const sniperErr = validateSniperDuelRoom(mode, body.sniperDuel, body.mutators ?? mutators);
+  if (sniperErr) throw new ApiError(sniperErr, 400);
+  const sniperDuelRules = mode === 'sniper_duel' ? sanitizeSniperDuelRules(body.sniperDuel) : undefined;
+  const kitError = sameLoadoutError(body.sameLoadout, body.kitVersion, mode, body.mutators ?? mutators, {
+    extendedKits,
+    infiniteNades,
+    selectedKitId: typeof body.kitId === 'string' ? body.kitId : undefined,
+  });
   if (kitError) throw new ApiError(kitError, 400);
-  const isRankedStandard = !body.sameLoadout && !presetId && mutators.length === 0 && !coopMode;
+  const effectiveKitVersion =
+    extendedKits || infiniteNades ? SANDSTORM_KIT_VERSION_V9 : SANDSTORM_KIT_VERSION;
+  const activeRuleTags = computeRoomActiveRuleTags({
+    mode,
+    sniperDuel: sniperDuelRules,
+    sameLoadout: Boolean(body.sameLoadout),
+    extendedKits,
+    infiniteNades,
+    maxActiveNades,
+  });
+  const isRankedStandard =
+    !body.sameLoadout &&
+    !extendedKits &&
+    !infiniteNades &&
+    !isV9ModeId(mode) &&
+    !presetId &&
+    mutators.length === 0 &&
+    !coopMode;
   const isCompetitiveStandard = isRankedStandard && (mode === 'elimination' || mode === 'wingman');
   let weatherPreset: SandstormWeatherPreset = 'default';
   if (body.weatherPreset !== undefined && body.weatherPreset !== null && body.weatherPreset !== '') {
@@ -1289,7 +1374,11 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         mode,
         mapId,
         mutators,
-        ...(body.sameLoadout ? { sameLoadout: true, kitVersion: SANDSTORM_KIT_VERSION } : {}),
+        ...(body.sameLoadout ? { sameLoadout: true, kitVersion: effectiveKitVersion } : {}),
+        ...(extendedKits ? { extendedKits: true } : {}),
+        ...(infiniteNades ? { infiniteNades: true, maxActiveNades: maxActiveNades ?? SANDSTORM_MAX_ACTIVE_NADES } : {}),
+        ...(sniperDuelRules ? { sniperDuel: sniperDuelRules } : {}),
+        ...(activeRuleTags.length > 0 ? { activeRuleTags } : {}),
         isPublic,
         maxHumans,
         botCount,

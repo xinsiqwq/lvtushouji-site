@@ -306,6 +306,12 @@ const Sound = (() => {
     barrett: { dur: 2.65, crack: 1.22, crackHP: 1350, body: 1.38, bodyLP: 1550, bodyDecay: 0.135, mid: 0.78, midF: 290, midDecay: 0.24, thump: 1.65, f0: 92, f1: 24, thumpDecay: 0.22, tail: 0.45, tailLP: 480, tailDecay: 0.98, echo: 0.38, echoDelay: 0.18 },
     elite: { dur: 0.88, crack: 0.94, crackHP: 3450, body: 0.82, bodyLP: 3700, bodyDecay: 0.028, mid: 0.40, midF: 1120, midDecay: 0.058, thump: 0.54, f0: 205, f1: 66, thumpDecay: 0.048, tail: 0.15, tailLP: 980, tailDecay: 0.24, echo: 0.12, echoDelay: 0.088 },
     revolver: { dur: 1.62, crack: 1.08, crackHP: 1850, body: 1.12, bodyLP: 2150, bodyDecay: 0.072, mid: 0.62, midF: 470, midDecay: 0.135, thump: 1.24, f0: 122, f1: 38, thumpDecay: 0.125, tail: 0.30, tailLP: 660, tailDecay: 0.56, echo: 0.25, echoDelay: 0.135 },
+    // Batch 5 W01–W08 独立程序化枪声参数
+    mk14_dmr: { dur: 1.48, crack: 1.04, crackHP: 2450, body: 1.02, bodyLP: 2700, bodyDecay: 0.058, mid: 0.56, midF: 680, midDecay: 0.115, thump: 1.02, f0: 145, f1: 46, thumpDecay: 0.095, tail: 0.26, tailLP: 820, tailDecay: 0.42, echo: 0.21, echoDelay: 0.115 },
+    db_shotgun: { dur: 1.72, crack: 1.02, crackHP: 1500, body: 1.28, bodyLP: 1720, bodyDecay: 0.092, mid: 0.72, midF: 340, midDecay: 0.16, thump: 1.48, f0: 102, f1: 28, thumpDecay: 0.15, tail: 0.34, tailLP: 540, tailDecay: 0.58, echo: 0.28, echoDelay: 0.14 },
+    db_shotgun_double: { dur: 2.05, crack: 1.18, crackHP: 1250, body: 1.52, bodyLP: 1500, bodyDecay: 0.122, mid: 0.86, midF: 280, midDecay: 0.21, thump: 1.82, f0: 88, f1: 22, thumpDecay: 0.19, tail: 0.42, tailLP: 480, tailDecay: 0.72, echo: 0.35, echoDelay: 0.15 },
+    lever_rifle: { dur: 1.55, crack: 1.06, crackHP: 2050, body: 1.08, bodyLP: 2280, bodyDecay: 0.068, mid: 0.58, midF: 560, midDecay: 0.125, thump: 1.18, f0: 130, f1: 40, thumpDecay: 0.115, tail: 0.28, tailLP: 720, tailDecay: 0.48, echo: 0.22, echoDelay: 0.125 },
+    riot_pistol: { dur: 0.92, crack: 0.92, crackHP: 3300, body: 0.84, bodyLP: 3500, bodyDecay: 0.032, mid: 0.40, midF: 1040, midDecay: 0.065, thump: 0.60, f0: 198, f1: 66, thumpDecay: 0.055, tail: 0.15, tailLP: 940, tailDecay: 0.26, echo: 0.13, echoDelay: 0.088 },
   };
   function genShot(p) {
     const out = new Float32Array(len(p.dur));
@@ -338,6 +344,98 @@ const Sound = (() => {
     for (const k in SHOT) reg('shot_' + k, 3, () => genShot(SHOT[k]));
     reg('shot_usp', 3, () => genSuppressed(false));
     reg('shot_m4a1s', 3, () => genSuppressed(true));
+    // W04 MP5-SD 一体消音微冲（更低闷闷噗声 + 干脆滚柱闭锁机械声）
+    reg('shot_mp5sd', 3, () => {
+      const o = new Float32Array(len(0.42));
+      mix(o, filt(filt(white(len(0.12)), 'bp', 440, 1.0), 'lp', 1350), 0, 2.2, env(0.0005, 0.020));
+      mix(o, tone(0.09, 155, 58, 0.022), 0, 0.65, env(0.0008, 0.024));
+      mix(o, click(3600, 3.8, 0.0032), 0.002, 0.52);
+      mix(o, click(2750, 4.2, 0.0045), 0.026, 0.38);
+      mix(o, filt(white(len(0.28)), 'lp', 420), 0.008, 0.28, env(0.008, 0.09));
+      return norm(o, 0.74);
+    });
+    // W03 杠杆步枪金属下压/上提杠杆循环音效
+    reg('lever_cycle', 2, () => {
+      const o = new Float32Array(len(0.44));
+      mix(o, click(2500, 3.6, 0.0045), 0.0, 0.95);
+      mix(o, filt(white(len(0.11)), 'bp', 1750, 1.5), 0.02, 0.55, env(0.005, 0.036));
+      mix(o, click(1950, 3.4, 0.005), 0.16, 1.05);
+      mix(o, ring(0.14, [[2150, 0.36, 0.032], [3280, 0.24, 0.022]]), 0.16, 0.9);
+      mix(o, click(2850, 4.2, 0.0048), 0.29, 1.25);
+      mix(o, tone(0.08, 220, 125, 0.02), 0.29, 0.45, env(0.001, 0.022));
+      return norm(o, 0.88);
+    });
+    // W05 战术防暴盾正面防弹格挡铿锵声 & 举/收盾切换声
+    reg('shield_block', 3, () => {
+      const o = new Float32Array(len(0.36));
+      mix(o, click(3200 + rand(-350, 350), 2.8, 0.005), 0, 1.35);
+      const f0 = 920 + rand(-80, 80);
+      mix(o, ring(0.32, [[f0, 0.85, 0.085], [f0 * 1.72, 0.62, 0.065], [f0 * 2.84, 0.42, 0.042], [f0 * 4.1, 0.24, 0.025]]), 0, 1.05);
+      mix(o, tone(0.12, 160, 64, 0.025), 0, 0.9, env(0.0005, 0.04));
+      return norm(o, 0.90);
+    });
+    reg('shield_toggle', 2, () => {
+      const o = new Float32Array(len(0.24));
+      mix(o, filt(white(len(0.14)), 'bp', 950, 1.1), 0, 0.72, env(0.01, 0.048));
+      mix(o, click(1850, 3.2, 0.0055), 0.08, 1.0);
+      mix(o, tone(0.09, 140, 82, 0.022), 0.08, 0.55, env(0.002, 0.028));
+      return norm(o, 0.74);
+    });
+    // W06 弓弩弦震释放与弩箭命中入木/入体闷响
+    reg('shot_crossbow', 3, () => {
+      const o = new Float32Array(len(0.34));
+      mix(o, click(2950, 3.4, 0.0038), 0, 1.15);
+      mix(o, ring(0.28, [[245, 0.88, 0.075], [492, 0.54, 0.055], [985, 0.28, 0.034]]), 0.002, 0.95);
+      const sw = sweepBP(len(0.16), 2400, 720, 1.8);
+      mix(o, sw, 0.006, 0.78, env(0.002, 0.045));
+      return norm(o, 0.82);
+    });
+    reg('bolt_impact', 2, () => {
+      const o = new Float32Array(len(0.22));
+      mix(o, tone(0.11, 185, 62, 0.024), 0, 1.1, env(0.001, 0.036));
+      mix(o, filt(white(len(0.10)), 'bp', 880, 1.6), 0, 1.35, env(0.001, 0.028));
+      mix(o, click(2400, 3.0, 0.004), 0.002, 0.75);
+      return norm(o, 0.84);
+    });
+    // W07 信号枪闷炮弹出声与燃烧嘶鸣声
+    reg('shot_flare_gun', 2, () => {
+      const o = new Float32Array(len(0.85));
+      mix(o, tone(0.22, 165, 52, 0.042), 0, 1.35, env(0.001, 0.075));
+      mix(o, filt(white(len(0.24)), 'lp', 1450), 0, 1.55, env(0.002, 0.065));
+      const hiss = sweepBP(len(0.65), 1400, 3400, 1.4);
+      mix(o, hiss, 0.03, 0.92, env(0.02, 0.26));
+      return norm(o, 0.90);
+    });
+    reg('flare_burn', 2, () => {
+      const o = new Float32Array(len(0.60));
+      const nz = filt(filt(white(o.length), 'bp', 2400, 0.9), 'hp', 650);
+      for (let i = 0; i < o.length; i++) {
+        const t = i / SR;
+        o[i] = nz[i] * (0.7 + 0.3 * Math.sin(t * 42)) * Math.exp(-t / 0.35);
+      }
+      return norm(o, 0.62);
+    });
+    // W08 飞刀破风掷出、钉墙/落地质感与拾取回收清脆金属声
+    reg('shot_throwing_knife', 3, () => {
+      const n = len(0.24);
+      const o = new Float32Array(n);
+      const sw = sweepBP(n, rand(1400, 1800), rand(3800, 4600), 1.9);
+      for (let i = 0; i < n; i++) o[i] = sw[i] * Math.pow(Math.sin(Math.PI * i / n), 1.4);
+      mix(o, ring(0.14, [[3600, 0.32, 0.028], [5400, 0.20, 0.020]]), 0.015, 0.55);
+      return norm(o, 0.72);
+    });
+    reg('knife_stick', 2, () => {
+      const o = new Float32Array(len(0.20));
+      mix(o, tone(0.09, 210, 74, 0.02), 0, 1.0, env(0.001, 0.03));
+      mix(o, ring(0.18, [[2450, 0.55, 0.042], [4100, 0.32, 0.026]]), 0, 0.85);
+      return norm(o, 0.80);
+    });
+    reg('knife_pickup', 2, () => {
+      const o = new Float32Array(len(0.18));
+      mix(o, click(3800, 3.8, 0.003), 0, 0.95);
+      mix(o, ring(0.16, [[2950, 0.58, 0.045], [4420, 0.42, 0.035]]), 0.018, 0.85);
+      return norm(o, 0.68);
+    });
     // Zeus x27 高压电弧击发 + 低频爆裂
     reg('shot_zeus', 3, () => {
       const dur = 0.48, n = len(dur), o = new Float32Array(n);
@@ -371,6 +469,16 @@ const Sound = (() => {
     B.barrett = B.shot_barrett;
     B.elite = B.shot_elite;
     B.revolver = B.shot_revolver;
+    B.mk14_dmr = B.shot_mk14_dmr;
+    B.db_shotgun = B.shot_db_shotgun;
+    B.db_shotgun_double = B.shot_db_shotgun_double;
+    B.lever_rifle = B.shot_lever_rifle;
+    B.mp5sd = B.shot_mp5sd;
+    B.riot_shield = B.shot_riot_pistol;
+    B.riot_pistol = B.shot_riot_pistol;
+    B.crossbow = B.shot_crossbow;
+    B.flare_gun = B.shot_flare_gun;
+    B.throwing_knife = B.shot_throwing_knife;
     // 诱饵弹金属罐弹跳 / 爆鸣触发
     reg('decoy', 3, () => {
       const o = new Float32Array(len(0.24));

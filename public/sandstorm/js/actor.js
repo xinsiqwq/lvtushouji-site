@@ -64,8 +64,9 @@ class Actor {
     this.zombieRageT = 0; this.zombieRageCD = 0; this.zombieDmgBuff = 1.0;
     this.bigheadScale = 1.0; this.bigheadStreak = 0;
     const initKnife = this.isPlayer ? normKnife(Settings.data.knife) : this.remote ? normKnife(o.knife) : pick(['knife', 'butterfly', 'karambit', 'm9', 'katana', 'tomahawk']);
-    this.inv = { primary: null, secondary: null, knife: new WeaponInst(initKnife), zeus: null, nades: emptyNades(), c4: false, defuser: false };
+    this.inv = { primary: null, secondary: null, knife: new WeaponInst(initKnife), zeus: null, throwingKnife: null, nades: emptyNades(), c4: false, defuser: false };
     this.slot = 'knife'; this.lastSlot = 'knife'; this.weapon = this.inv.knife; this.nadeId = 'he';
+    this.shieldRaised = false;
     this.drawEnd = 0; this.nextFire = 0; this.reloadEnd = 0; this.reloading = false;
     this.recoilIdx = 0; this.lastShot = -9; this.fireInacc = 0; this.recoilP = 0; this.recoilY = 0;
     this.punchP = 0; this.punchY = 0; this.punchR = 0; this.aimPunchP = 0; this.aimPunchY = 0;
@@ -140,6 +141,7 @@ class Actor {
     this.flinch = 0; this.flinchHead = 0; this.flinchSide = 0;
     this._knifeBuf = 0; this._knifeBufUntil = 0; this.meleeAnimT = 0; this.meleeAnimDur = 0;
     this.scoped = 0; this.rezoom = 0; this.adsAmount = 0; this.reloading = false; this.planting = false; this.plantT = 0; this.defusing = false; this.defuseT = 0;
+    this.shieldRaised = false;
     this.revolverCharge = 0; this.revolverCharging = false; this.negevShots = 0; this.dualHand = 0;
     this.onSurf = false; this._slideHitSurf = false;
     this.onLadder = false; this.ladderRef = null; this.ladderDetachT = 0; this._acidTickT = 0;
@@ -174,13 +176,36 @@ class Actor {
       this.switchTo('zeus');
       return;
     }
+    if (def.type === 'throwing_knife') {
+      this.inv.throwingKnife = new WeaponInst('throwing_knife');
+      this.switchTo('throwingKnife');
+      return;
+    }
     const w = new WeaponInst(id);
     if (def.slot === 1) { this.inv.primary = w; this.switchTo('primary'); }
     else if (def.slot === 2) { this.inv.secondary = w; this.switchTo('secondary'); }
   }
   stripForNewGame() {
-    this.inv.primary = null; this.inv.secondary = null; this.inv.zeus = null; this.inv.nades = emptyNades();
+    this.inv.primary = null; this.inv.secondary = null; this.inv.zeus = null; this.inv.throwingKnife = null; this.inv.nades = emptyNades();
     this.inv.c4 = false; this.inv.defuser = false; this.armor = 0; this.helmet = false;
+    this.shieldRaised = false;
+  }
+
+  // W05 战术防暴盾举盾/收盾控制
+  setShieldRaised(raised) {
+    const isShield = !!(this.weapon && this.weapon.def && this.weapon.def.riotShield);
+    const next = isShield ? !!raised : false;
+    if (this.shieldRaised === next) return next;
+    this.shieldRaised = next;
+    if (this.weapon && this.weapon.def && this.weapon.def.riotShield) {
+      this.weapon.shieldRaised = next;
+    }
+    this.events.push({ t: 'shield_toggle', raised: next, id: 'riot_shield' });
+    this.sfx('shield_toggle', 0.45, next ? 1.05 : 0.92);
+    return next;
+  }
+  toggleShield() {
+    return this.setShieldRaised(!this.shieldRaised);
   }
 
   // ================= 切枪 =================
@@ -190,6 +215,7 @@ class Actor {
     if (slot === 'secondary') return I.secondary;
     if (slot === 'knife') return I.knife;
     if (slot === 'zeus') return I.zeus;
+    if (slot === 'throwingKnife' || slot === 'throwing_knife') return I.throwingKnife;
     if (slot === 'c4') return I.c4 ? (this._c4inst || (this._c4inst = new WeaponInst('c4'))) : null;
     if (typeof slot === 'string' && slot.startsWith('nade:')) {
       const nid = slot.slice(5);
@@ -223,6 +249,8 @@ class Actor {
     if (this.slot !== normSlot) this.lastSlot = this.slot;
     this.slot = normSlot; this.weapon = w;
     if (directNadeId) this.nadeId = directNadeId;
+    // W05 切离防暴盾自动收盾，切回恢复实例状态
+    this.shieldRaised = !!(w.def && w.def.riotShield && w.shieldRaised);
     this.reloading = false; this.scoped = 0; this.rezoom = 0; this.adsAmount = 0; this.nadeHold = 0; this.throwAt = 0;
     this.revolverCharge = 0; this.revolverCharging = false; this.negevShots = 0;
     this.planting = false; this.plantT = 0;
@@ -235,7 +263,9 @@ class Actor {
     this.meleeAnimT = 0; this.meleeAnimDur = 0;
     const now = this.game.time;
     this.drawEnd = now + (instant ? 0.05 : (w.def.draw || 1) * 0.85);
-    this.nextFire = Math.max(this.nextFire, this.drawEnd);
+    // W03 杠杆步枪防跳冷却：切枪绝不清空 leverCycleLeft，切回必须补完剩余杠杆循环时间！
+    const leverLeft = (w.def && w.def.leverAction && w.leverCycleLeft > 0) ? w.leverCycleLeft : 0;
+    this.nextFire = Math.max(this.nextFire, this.drawEnd + leverLeft);
     this.recoilIdx = 0; this.fireInacc = 0;
     this.events.push({ t: 'draw', id: w.id });
     if (this.model) this.model.setWeapon(w.id, this.skinOf(w.id), this.wearOf(w.id));
@@ -280,6 +310,8 @@ class Actor {
     const mid = g.mode && g.mode.id;
     let maxSpeed = def.speed;
     if (this.scoped && def.scopedSpeed) maxSpeed = def.scopedSpeed;
+    // W05 举盾移速惩罚（0.72×）
+    if (def.riotShield && this.shieldRaised) maxSpeed *= (def.shieldMoveMul || 0.72);
     if (this.isZombie) {
       maxSpeed = (this.isMotherZombie ? 285 : 275) * U;
       if (this.zombieRageT > 0) maxSpeed *= 1.28;
@@ -288,6 +320,7 @@ class Actor {
     } else if (mid === 'knife_arena') {
       maxSpeed *= 1.08;
     }
+    if (Number.isFinite(this.modeSpeedMul) && this.modeSpeedMul > 0 && this.modeSpeedMul !== 1) maxSpeed *= this.modeSpeedMul;
     maxSpeed *= this.velMod;
     const frozen = g.frozen || this.planting || this.defusing;
 
@@ -423,7 +456,7 @@ class Actor {
     }
 
     const hs = this.hspeed();
-    this.sprinting = !!c.sprint && c.fwd > 0 && this.onGround && !this.ducked && !this.sliding && !this.scoped && !frozen && this.def.type !== 'c4';
+    this.sprinting = !!c.sprint && c.fwd > 0 && this.onGround && !this.ducked && !this.sliding && !this.scoped && !this.shieldRaised && !frozen && this.def.type !== 'c4';
     if (this.sprinting) this.sprintRecover = 0.16; else this.sprintRecover = Math.max(0, this.sprintRecover - dt);
 
     // 滑铲触发：接近满速奔跑时按蹲
@@ -1051,12 +1084,32 @@ class Actor {
     }
     this.zoomT += dt;
     if (now < this.drawEnd) return;
+    // W03 杠杆步枪射后独立循环状态机（仅在掏枪完成且未换弹时推进，切枪/换弹/检视绝不可跳过）
+    if (def.leverAction && (w.leverCycleLeft || 0) > 0) {
+      if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.tickLeverCycle) {
+        WeaponsV9.tickLeverCycle(this, dt);
+      } else if (!this.reloading && !this.planting && !this.defusing) {
+        w.leverCycleLeft = Math.max(0, w.leverCycleLeft - dt);
+        w.leverCycleActive = w.leverCycleLeft > 1e-6;
+        if (!w.leverCycleActive) {
+          w.leverCycleLeft = 0;
+          this.events.push({ t: 'lever_done', id: w.id });
+          this.sfx('lever_cycle', 0.42, 1.0);
+        }
+      }
+    }
     if (this.reloading && now >= this.reloadEnd) {
       if (def.shellReload) {
-        if (w.mag < def.mag && (w.reserve > 0 || g.infiniteAmmo)) {
-          w.mag++; if (!g.infiniteAmmo) w.reserve--;
-        }
-        if (w.mag < def.mag && (w.reserve > 0 || g.infiniteAmmo)) {
+        const shellRes = (typeof WeaponsV9 !== 'undefined' && WeaponsV9.reloadOneShell)
+          ? WeaponsV9.reloadOneShell(w, g.infiniteAmmo)
+          : (() => {
+            if (w.mag < def.mag && (w.reserve > 0 || g.infiniteAmmo)) {
+              w.mag++; if (!g.infiniteAmmo) w.reserve--;
+              return { loaded: true, complete: !(w.mag < def.mag && (w.reserve > 0 || g.infiniteAmmo)) };
+            }
+            return { loaded: false, complete: true };
+          })();
+        if (!shellRes.complete) {
           this.reloadEnd = now + def.reload;
           this.events.push({ t: 'shellLoad', id: def.id });
           this.sfx('magin', 0.48, 1.15);
@@ -1072,7 +1125,7 @@ class Actor {
             this.nextFire = Math.max(this.nextFire, now + 0.34);
             this.sound('nova_pump', 0.45, 0.65);
           } else {
-            // XM1014 半自动/全自动逐发装填无拉泵延迟
+            // XM1014 / 双管霰弹 / 杠杆步枪逐发装填无拉泵延迟（杠杆仍保留未完成的 leverCycleLeft！）
             this.sfx('bolt', 0.36, 1.15);
           }
         }
@@ -1090,12 +1143,28 @@ class Actor {
     if (type === 'c4') return this.updateC4(dt);
     if (type === 'knife') return this.updateKnife(wantInspect);
     if (type === 'zeus') return this.updateZeus(wantInspect);
+    if (type === 'throwing_knife') return this.updateThrowingKnife(wantInspect);
     if (wantInspect && !this.reloading && !this.defusing && !this.planting && now >= this.nextFire) {
       this.events.push({ t: 'inspect' });
     }
-    const trigger = w.burst ? c.attackPressed : (def.auto ? c.attack : c.attackPressed);
-    // 霰弹枪逐发填装过程中开火可立即中断换弹并射击
-    if (trigger && this.reloading && def.shellReload && w.mag > 0 && now >= this.nextFire && !g.noFire && !this.defusing && !this.planting) {
+    // W05 战术防暴盾：右键举盾/收盾
+    if (def.riotShield && !this.reloading && !this.defusing && !this.planting && c.attack2Pressed) {
+      this.toggleShield();
+    }
+    // W07 信号枪：右键切换区域标记 (mark) <-> 呼叫补给 (supply)
+    if (type === 'flare' && !this.reloading && !this.defusing && !this.planting && c.attack2Pressed) {
+      if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares && WeaponsV9.flares.toggleFlareMode) {
+        WeaponsV9.flares.toggleFlareMode(w);
+      } else {
+        w.flareMode = w.flareMode === 'supply' ? 'mark' : 'supply';
+      }
+      this.sfx('burst_toggle', 0.45);
+    }
+    const wantDoubleBarrel = !!(def.doubleBarrel && c.attack2Pressed);
+    const trigger = w.burst ? c.attackPressed : (def.auto ? c.attack : (c.attackPressed || wantDoubleBarrel));
+    const leverReady = !def.leverAction || ((w.leverCycleLeft || 0) <= 1e-6);
+    // 霰弹枪/杠杆逐发填装过程中开火可立即中断换弹并射击（杠杆枪仍严格受 leverCycleLeft 约束！）
+    if (trigger && this.reloading && def.shellReload && w.mag > 0 && leverReady && now >= this.nextFire && !g.noFire && !this.defusing && !this.planting) {
       this.reloading = false;
     }
     const autoReloadPref = this.isPlayer
@@ -1157,7 +1226,7 @@ class Actor {
         }
       }
     }
-    const canFire = !this.reloading && !this.defusing && !this.planting && this.burstQueue === 0 && now >= this.nextFire && this.sprintRecover <= 0 && !this.sprinting && !g.noFire;
+    const canFire = !this.reloading && !this.defusing && !this.planting && this.burstQueue === 0 && leverReady && !(def.riotShield && this.shieldRaised) && now >= this.nextFire && this.sprintRecover <= 0 && !this.sprinting && !g.noFire;
     // R8 战术左轮专属机制：左键 0.18s 击锤蓄力精准重击；右键近距快速扇击
     if (def.chargeFire) {
       if (canFire && w.mag > 0) {
@@ -1195,15 +1264,145 @@ class Actor {
 
     if (trigger && canFire) {
       if (w.mag > 0) {
-        if (w.burst) {
+        if (type === 'crossbow') {
+          this.fireCrossbow(now);
+        } else if (type === 'flare') {
+          this.fireFlareGun(now);
+        } else if (w.burst) {
           this.fire(now, true);
           this.burstQueue = Math.min(2, w.mag);
           if (this.burstQueue > 0) this.burstTimer = 0.055;
           else this.nextFire = now + (def.id === 'glock' ? 0.34 : 0.28);
         } else {
-          this.fire(now, false);
+          this.fire(now, false, wantDoubleBarrel ? { doubleBarrel: true } : undefined);
         }
-      } else if (c.attackPressed) { this.sfx('dry', 0.5); this.nextFire = now + 0.2; }
+      } else if (c.attackPressed || wantDoubleBarrel) { this.sfx('dry', 0.5); this.nextFire = now + 0.2; }
+    }
+  }
+
+  fireCrossbow(now) {
+    const w = this.weapon, def = w.def, g = this.game;
+    this.spawnProtect = 0;
+    w.mag = Math.max(0, w.mag - 1);
+    this.nextFire = now + (def.cycle || 1.35);
+    this.lastShot = now;
+    const eye = this.eyePos(this._t.b).clone();
+    const dir = dirFromAngles(this.yaw, this.pitch, new THREE.Vector3());
+    this.punchP += (def.viewKick && def.viewKick[0]) || 1.35;
+    this.punchY += rand(-0.24, 0.24);
+    if (typeof g.fireCrossbowBolt === 'function') {
+      g.fireCrossbowBolt(this, eye, dir, def);
+    } else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.bolts) {
+      WeaponsV9.bolts.spawnBolt({
+        ownerId: this.id,
+        team: this.team,
+        origin: eye,
+        dir,
+        speed: def.boltSpeed || 68,
+        gravity: def.boltGravity || 9.8,
+        damage: def.damage || 98,
+        hsMult: def.hsMult || 2.6,
+        armorPen: def.armorPen || 0.92,
+        createdAt: now,
+      });
+    }
+    if (typeof g.weaponFired === 'function') g.weaponFired(this, def);
+    this.events.push({ t: 'crossbow_fire', id: def.id, empty: w.mag === 0 });
+    this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0 });
+  }
+
+  fireFlareGun(now) {
+    const w = this.weapon, def = w.def, g = this.game;
+    const modeId = (g && g.mode && g.mode.id) || 'range';
+    const flareMode = w.flareMode === 'supply' ? 'supply' : 'mark';
+    if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares) {
+      const gate = WeaponsV9.flares.canUseFlare(modeId, g && g.opts);
+      if (!gate.ok) {
+        this.sfx('ui_deny', 0.5);
+        this.nextFire = now + 0.35;
+        return;
+      }
+      const cd = WeaponsV9.flares.getCooldownRemaining(this.id, now);
+      if (cd > 0) {
+        this.sfx('dry', 0.45);
+        this.nextFire = now + 0.25;
+        return;
+      }
+    }
+    this.spawnProtect = 0;
+    w.mag = Math.max(0, w.mag - 1);
+    this.nextFire = now + (def.cycle || 1.2);
+    this.lastShot = now;
+    const eye = this.eyePos(this._t.b).clone();
+    const dir = dirFromAngles(this.yaw, this.pitch, new THREE.Vector3());
+    this.punchP += (def.viewKick && def.viewKick[0]) || 2.4;
+    this.punchY += rand(-0.45, 0.45);
+    if (typeof g.fireFlare === 'function') {
+      g.fireFlare(this, eye, dir, def, flareMode);
+    } else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares) {
+      WeaponsV9.flares.fireFlare({
+        ownerId: this.id,
+        team: this.team,
+        flareMode,
+        origin: eye,
+        dir,
+        now,
+        modeId,
+        opts: g && g.opts,
+      });
+    }
+    if (typeof g.weaponFired === 'function') g.weaponFired(this, def);
+    this.events.push({ t: 'flare_fire', id: def.id, flareMode, empty: w.mag === 0 });
+    this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0 });
+  }
+
+  updateThrowingKnife(wantInspect) {
+    const c = this.cmd, g = this.game, now = g.time, w = this.weapon, def = this.def;
+    if (wantInspect && !this.defusing && !this.planting && now >= this.nextFire) {
+      this.events.push({ t: 'inspect', id: def.id });
+    }
+    if (this.defusing || this.planting || g.noFire || now < this.nextFire) return;
+    if (c.attackPressed) {
+      if (!w || w.mag <= 0) {
+        if (w && w.reserve > 0) {
+          w.mag = 1;
+          w.reserve -= 1;
+        } else {
+          this.sfx('dry', 0.45);
+          this.nextFire = now + 0.2;
+          return;
+        }
+      }
+      this.spawnProtect = 0;
+      w.mag = Math.max(0, w.mag - 1);
+      if (w.mag === 0 && w.reserve > 0) {
+        w.mag = 1;
+        w.reserve -= 1;
+      }
+      this.nextFire = now + (def.cycle || 0.65);
+      this.lastShot = now;
+      const eye = this.eyePos(this._t.b).clone();
+      const dir = dirFromAngles(this.yaw, this.pitch, new THREE.Vector3());
+      this.punchP += 0.9;
+      if (typeof g.throwKnifeProjectile === 'function') {
+        g.throwKnifeProjectile(this, eye, dir, def);
+      } else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.knives) {
+        WeaponsV9.knives.throwKnife({
+          ownerId: this.id,
+          team: this.team,
+          origin: eye,
+          dir,
+          speed: def.throwSpeed || 34,
+          gravity: def.throwGravity || 9.8,
+          damage: def.damage || 105,
+          hsMult: def.hsMult || 2.0,
+          createdAt: now,
+        });
+      }
+      this.sound('shot_throwing_knife', 0.56, 0.50);
+      if (g && typeof g.noise === 'function') g.noise(this, this.pos, def.soundRadiusM || 6);
+      this.events.push({ t: 'throwing_knife_throw', id: def.id, empty: w.mag === 0 && w.reserve === 0 });
+      this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0 && w.reserve === 0 });
     }
   }
 
@@ -1211,10 +1410,42 @@ class Actor {
     const w = this.weapon, def = w.def, g = this.game;
     const isFan = !!(fireOpts && fireOpts.fan);
     const isCharged = !!(fireOpts && fireOpts.charged);
+    const wantDouble = !!(fireOpts && fireOpts.doubleBarrel && def.doubleBarrel);
     this.spawnProtect = 0;
-    const lastRound = w.mag === 1;
-    w.mag--;
-    this.nextFire = now + (isFan && def.fanCycle ? def.fanCycle : def.cycle);
+    let shellsConsumed = 1;
+    let pellets = def.pellets || 1;
+    let cycleSec = isFan && def.fanCycle ? def.fanCycle : def.cycle;
+    let kickScale = 1;
+    let firedBarrels = 1;
+    let soundOverride = null;
+    if (def.doubleBarrel) {
+      const dbRes = (typeof WeaponsV9 !== 'undefined' && WeaponsV9.resolveDoubleBarrelFire)
+        ? WeaponsV9.resolveDoubleBarrelFire(w, wantDouble, g.infiniteAmmo)
+        : {
+          barrels: wantDouble && w.mag >= 2 ? 2 : 1,
+          shellsConsumed: wantDouble && w.mag >= 2 ? 2 : 1,
+          pellets: (def.pellets || 9) * (wantDouble && w.mag >= 2 ? 2 : 1),
+          cycleSec: (wantDouble && w.mag >= 2) ? (def.doubleCycle || 0.48) : (def.cycle || 0.28),
+          kickMul: (wantDouble && w.mag >= 2) ? 1.55 : 1.0,
+          soundKey: (wantDouble && w.mag >= 2) ? (def.doubleSound || 'db_shotgun_double') : def.sound,
+        };
+      firedBarrels = dbRes.barrels;
+      shellsConsumed = dbRes.shellsConsumed;
+      pellets = dbRes.pellets;
+      cycleSec = dbRes.cycleSec;
+      kickScale = dbRes.kickMul || 1;
+      soundOverride = dbRes.soundKey || null;
+    }
+    const lastRound = w.mag <= shellsConsumed;
+    if (!g.infiniteAmmo) w.mag = Math.max(0, w.mag - shellsConsumed);
+    this.nextFire = now + cycleSec;
+    if (def.leverAction) {
+      const lcDur = (typeof WeaponsV9 !== 'undefined' && WeaponsV9.beginLeverCycle)
+        ? WeaponsV9.beginLeverCycle(w)
+        : (w.leverCycleLeft = def.leverCycleDur || 0.72, w.leverCycleDur = def.leverCycleDur || 0.72, w.leverCycleActive = true, w.leverCycleDur);
+      this.nextFire = Math.max(this.nextFire, now + lcDur);
+      this.events.push({ t: 'lever_cycle', id: def.id, dur: lcDur });
+    }
     this.lastShot = now;
     if (def.negevRamp) this.negevShots = Math.min(150, (this.negevShots || 0) + 1);
     if (def.dualWield) this.dualHand = 1 - (this.dualHand || 0);
@@ -1230,7 +1461,6 @@ class Actor {
     const baseDir = dirFromAngles(by, bp, new THREE.Vector3());
     const cyw = Math.cos(by), syw = Math.sin(by), sp = Math.sin(bp), cp = Math.cos(bp);
     const eye = this.eyePos(this._t.b);
-    const pellets = def.pellets || 1;
     const dirs = [];
     for (let i = 0; i < pellets; i++) {
       let sx, sy;
@@ -1250,7 +1480,7 @@ class Actor {
     }
     this.recoilIdx += 1;
     this.fireInacc = Math.min(this.fireInacc + def.inaccFire * recMul, def.inaccFire * 12);
-    const vkMul = recMul * (isFan ? 1.25 : 1);
+    const vkMul = recMul * (isFan ? 1.25 : 1) * kickScale;
     this.punchP += def.viewKick[0] * rand(0.9, 1.15) * vkMul;
     const kickYaw = rand(-1, 1) * def.viewKick[1] * vkMul;
     this.punchY += kickYaw;
@@ -1267,14 +1497,19 @@ class Actor {
     if (this.remote && g.net) g.net.rewind(this, shootAll);
     else shootAll();
     if (this.isPlayer && typeof HUD !== 'undefined' && HUD.flushHitmarker) HUD.flushHitmarker();
-    g.weaponFired(this, def);
-    this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0, hand: def.dualWield ? this.dualHand : 0, fan: isFan });
+    const fireDef = soundOverride && soundOverride !== def.sound ? Object.assign({}, def, { sound: soundOverride }) : def;
+    g.weaponFired(this, fireDef);
+    if (firedBarrels === 2) {
+      this.events.push({ t: 'double_fire', id: def.id, barrels: 2, shellsConsumed });
+    }
+    this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0, hand: def.dualWield ? this.dualHand : 0, fan: isFan, doubleBarrel: firedBarrels === 2, barrels: firedBarrels });
   }
 
   startReload() {
     const w = this.weapon, def = this.def;
     this.reloading = true;
     this.reloadEnd = this.game.time + def.reload;
+    if (def.riotShield && this.shieldRaised) this.setShieldRaised(false);
     this.scoped = 0; this.rezoom = 0;
     this.burstQueue = 0; this.burstTimer = 0;
     this.events.push({ t: 'reload', dur: def.reload, empty: w.mag === 0, id: def.id });

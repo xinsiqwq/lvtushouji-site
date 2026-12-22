@@ -39,7 +39,9 @@ const HUD = (() => {
     awp: 'AWP', ssg08: 'SSG', scar20: 'SCR', barrett: 'M82', p90: 'P90', mp9: 'MP9', vector: 'VEC',
     m249: '249', negev: 'NGV', nova: 'NOV', xm1014: 'XM', aa12: 'A12',
     deagle: 'DG', usp: 'USP', p250: '250', glock: 'GLK', elite: 'DU', revolver: 'R8', zeus: 'Z',
+    mk14_dmr: 'MK14', db_shotgun: 'DB', lever_rifle: 'LVR', mp5sd: 'SD', riot_shield: 'SHD', crossbow: 'XBW', flare_gun: 'FLR', throwing_knife: 'TK',
   };
+  let modeV9Sig = '', rangeV9Sig = '', w01CompareOpen = false;
   function v8GearTag(a) {
     const out = [];
     const pri = a && a.inv && a.inv.primary ? (V8_SHORT_WEP[a.inv.primary.id] || a.inv.primary.id.slice(0, 3).toUpperCase()) : '';
@@ -662,15 +664,17 @@ const HUD = (() => {
         'timer', 'bombIcon', 'bombRingWrap', 'bombRingArc', 'bombRingCrit', 'arBar', 'killfeed', 'radioFeed',
         'rangePanel', 'sprayCanvas', 'rpAcc', 'rpChallenge', 'rpBadges', 'rpCounterStrafe', 'rpCsStats', 'rpCsLog', 'btnCsToggle', 'btnCsReset',
         'rpNadeBookmarks', 'rpNadeBmList', 'btnNbSave',
+        'rpWeaponsV9', 'rpWeaponsV9List', 'btnW01Compare',
+        'w01CompareModal', 'w01CompareBody', 'btnW01CmpClose', 'btnW01Equip', 'btnW01ToggleBuy',
         'retakeTrainBar', 'rtbMeta', 'rtbOutcome', 'btnRtRetry', 'btnRtRerand', 'btnRtOpenEditor',
         'nadePipWrap', 'nadePipTitle', 'nadePipBounces', 'nadePipViewport', 'nadePipDelta', 'btnNpClose', 'btnNpReplay',
         'replayTimelineModal', 'rtVisBadge', 'rtRoundSelect', 'btnRtClose', 'rtRadarCanvas', 'btnRtPrevKf', 'btnRtPlay', 'btnRtNextKf', 'rtScrub', 'rtTimeLabel', 'rtEventList', 'rtUtilSummary',
         'center', 'subcenter', 'hpbox', 'hp', 'armor', 'hpbar', 'armorbar', 'armorIco',
-        'weaponbar', 'fireMode', 'wname', 'mag', 'reserve',
+        'weaponbar', 'v9WeaponBadge', 'fireMode', 'wname', 'mag', 'reserve',
         'progress', 'progressLabel', 'progressBar', 'netgraph',
         'bottomCenterStack', 'dmgSummary', 'deathinfo', 'spectate',
         'scoreboard', 'buymenu', 'vcursor', 'tags', 'radioWheel', 'postMatchBar',
-        'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud', 'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar',
+        'parkourHud', 'modeV9Hud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud', 'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar',
         'netDiagPill', 'timeoutBanner', 'chatOverlay', 'chatFeed', 'chatBar', 'chatScopeBtn', 'chatInput', 'chatSendBtn',
       ]) E[id] = $(id);
       E.tctx = E.tags.getContext('2d');
@@ -1052,6 +1056,62 @@ const HUD = (() => {
         });
       }
 
+      // Batch 5 靶场 W01–W08 快捷试装与 W01 定量对比弹窗交互
+      if (E.rpWeaponsV9) {
+        E.rpWeaponsV9.addEventListener('click', (e) => {
+          const cmpBtn = e.target && e.target.closest && e.target.closest('[data-v9-act="compare-w01"]');
+          if (cmpBtn) {
+            api.openW01CompareModal();
+            if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+            return;
+          }
+          const eqBtn = e.target && e.target.closest && e.target.closest('[data-v9-equip]');
+          if (eqBtn && game && game.mode && typeof game.mode.equipCandidateWeapon === 'function') {
+            game.mode.equipCandidateWeapon(eqBtn.dataset.v9Equip);
+            rangeV9Sig = '';
+            api.updateRangePanel(game);
+          }
+        });
+      }
+      if (E.w01CompareModal) {
+        if (E.btnW01CmpClose) E.btnW01CmpClose.addEventListener('click', () => api.closeW01CompareModal());
+        if (E.btnW01Equip) {
+          E.btnW01Equip.addEventListener('click', () => {
+            if (game && game.mode && typeof game.mode.equipCandidateWeapon === 'function') {
+              game.mode.equipCandidateWeapon('mk14_dmr');
+            }
+            api.closeW01CompareModal();
+          });
+        }
+        if (E.btnW01ToggleBuy) {
+          E.btnW01ToggleBuy.addEventListener('click', () => {
+            if (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.isRegularBuyEnabled === 'function' && typeof WeaponsV9.setRegularBuyEnabled === 'function') {
+              const next = !WeaponsV9.isRegularBuyEnabled('mk14_dmr');
+              WeaponsV9.setRegularBuyEnabled('mk14_dmr', next);
+              api.renderW01CompareModal();
+              if (typeof Sound !== 'undefined') Sound.play('ui_click', { vol: 0.4 });
+            }
+          });
+        }
+      }
+      // M05 捉迷藏 HUD 伪装与锁定点击
+      if (E.modeV9Hud) {
+        E.modeV9Hud.addEventListener('click', (e) => {
+          if (!game) return;
+          const pBtn = e.target && e.target.closest && e.target.closest('[data-ph-prop]');
+          if (pBtn && typeof game.prophuntDisguise === 'function') {
+            game.prophuntDisguise(game.player, pBtn.dataset.phProp);
+            modeV9Sig = '';
+            return;
+          }
+          const lBtn = e.target && e.target.closest && e.target.closest('[data-ph-lock]');
+          if (lBtn && typeof game.prophuntToggleLock === 'function') {
+            game.prophuntToggleLock(game.player);
+            modeV9Sig = '';
+          }
+        });
+      }
+
       // 可选安全挂钩：性能诊断与双摇杆触屏 HUD（由外部模块按需启用）
       if (typeof PerfDiag !== 'undefined' && typeof PerfDiag.init === 'function') {
         try { PerfDiag.init(E.hud || document.body); } catch (_) { /* ignore */ }
@@ -1133,6 +1193,7 @@ const HUD = (() => {
       crossKey = ''; buySig = ''; spraySig = '';
       parkourSig = ''; iwannaDeathSig = ''; iwannaToastSig = ''; zombieSig = ''; killcamSig = ''; mvpSig = ''; medalSig = ''; testFireSig = ''; knifeBarSig = '';
       netDiagLastTs = 0; netDiagSig = ''; timeoutSig = ''; scoreboardSig = '';
+      modeV9Sig = ''; rangeV9Sig = ''; w01CompareOpen = false;
       mapVoteState = null;
       chatItems.length = 0; chatSig = '';
       renderChatPool();
@@ -1144,9 +1205,9 @@ const HUD = (() => {
       showingFFA = null; aliveStates.length = 0;
       document.body.classList.remove('match-over');
       for (const id of [
-        'arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'scope',
+        'arBar', 'dmgSummary', 'rangePanel', 'fireMode', 'v9WeaponBadge', 'scope',
         'deathinfo', 'spectate', 'progress', 'reloadBar', 'nadeThrowPill', 'contextPrompt', 'pickupToast', 'bombRingWrap',
-        'spawnProtBadge', 'postMatchBar', 'scoreboard', 'parkourHud', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
+        'spawnProtBadge', 'postMatchBar', 'scoreboard', 'parkourHud', 'modeV9Hud', 'w01CompareModal', 'iwannaDeath', 'iwannaToast', 'zombieHud', 'killcamHud',
         'mvpOverlay', 'medalBanner', 'testFireBanner', 'knifeBar', 'netDiagPill', 'timeoutBanner',
       ]) {
         show(id, false);
@@ -1523,13 +1584,20 @@ const HUD = (() => {
       const badges = [];
       const mkKfTag = (clsName, key, labelTxt) =>
         `<span class="kf-tag ${clsName}" title="${esc(labelTxt)}"><i class="kf-ico">${getKillBadgeSvg(key)}</i>${esc(labelTxt)}</span>`;
-      const isKnifeKill = !!(data.knife || data.isMelee || data.knifeKill || (data.wid && typeof WEAPONS !== 'undefined' && WEAPONS[data.wid] && WEAPONS[data.wid].type === 'knife'));
+      const isThrowingKnifeKill = !!(data.throwingKnife || data.killBadge === 'throwing_knife' || data.wid === 'throwing_knife');
+      const isKnifeKill = !isThrowingKnifeKill && !!(data.knife || data.isMelee || data.knifeKill || (data.wid && typeof WEAPONS !== 'undefined' && WEAPONS[data.wid] && WEAPONS[data.wid].type === 'knife'));
       const isGrenadeKill = !!(data.grenade || data.isHE || data.grenadeKill || data.wid === 'he' || data.wid === 'molotov' || data.wid === 'inc');
       if (data.wallbang || data.wall) badges.push(mkKfTag('wb', 'wallbang', '穿墙'));
       if (data.smoke || data.throughSmoke) badges.push(mkKfTag('smk', 'throughSmoke', '穿烟'));
       if (data.blind || data.flashed || data.flashedKill) badges.push(mkKfTag('bld', 'flashedKill', '闪白'));
       if (data.noscope) badges.push(mkKfTag('ns', 'noscope', '盲狙'));
       if (data.air || data.jumpShot) badges.push(mkKfTag('air', 'jumpShot', '跳射'));
+      if (isThrowingKnifeKill) {
+        const tkMeta = (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.getWeaponIcon === 'function') ? WeaponsV9.getWeaponIcon('throwing_knife') : null;
+        const tkLbl = (tkMeta && tkMeta.killBadgeLabel) || '飞刀绝杀';
+        const tkSvg = (tkMeta && tkMeta.svg) || getKillBadgeSvg('knifeKill');
+        badges.push(`<span class="kf-tag tk" title="${esc(tkLbl)}"><i class="kf-ico">${tkSvg}</i>${esc(tkLbl)}</span>`);
+      }
       if (isKnifeKill) badges.push(mkKfTag('knf', 'knifeKill', '刀杀'));
       if (isGrenadeKill) badges.push(mkKfTag('grd', 'grenadeKill', '手雷'));
       if (data.hs) badges.push(mkKfTag('hs', 'headshot', '爆头'));
@@ -2008,6 +2076,7 @@ const HUD = (() => {
       if (!isFFA && !(g.spectating && g.specXray)) {
         for (const a of g.actors) {
           if (!a.alive || a === view || a.team !== team) continue;
+          if (typeof g.shouldHideActorTag === 'function' && g.shouldHideActorTag(view, a)) continue;
           g.aimPoint(a, 'head', v); v.y += 0.32;
           const d = v.distanceTo(eye);
           v.project(cam);
@@ -2029,6 +2098,7 @@ const HUD = (() => {
         const camFwdX = _hp1.set(0, 0, -1).applyQuaternion(cam.quaternion);
         for (const a of g.actors) {
           if (!a || !a.alive) continue;
+          if (typeof g.shouldHideActorTag === 'function' && g.shouldHideActorTag(P, a)) continue;
           if (!g.specFreeCam && g.specFirstPerson && a === view) continue;
           const rx = a.renderPos ? a.renderPos.x : a.pos.x;
           const ry = a.renderPos ? a.renderPos.y : a.pos.y;
@@ -2194,7 +2264,7 @@ const HUD = (() => {
           const f = dirFromAngles(P.yaw, P.pitch, _hd), e = P.eyePos(_he);
           const wh = g.world.raycast(e.x, e.y, e.z, f.x, f.y, f.z, 80, {});
           const ah = g.rayActors(e.x, e.y, e.z, f, wh ? wh.t : 80, new Set([P]));
-          if (ah && (isFFA || ah.actor.team !== P.team) && !Effects.smokeBlocks(e, _hv.copy(e).addScaledVector(f, ah.t))) {
+          if (ah && (isFFA || ah.actor.team !== P.team) && !(typeof g.shouldHideActorTag === 'function' && g.shouldHideActorTag(P, ah.actor)) && !Effects.smokeBlocks(e, _hv.copy(e).addScaledVector(f, ah.t))) {
             tagAimEnemy = ah.actor;
           }
         }
@@ -2383,6 +2453,36 @@ const HUD = (() => {
         const isBurst = !!w.burst;
         setText('fireMode', isBurst ? '三连发' : (def.auto ? '全自动' : '单发'));
         E.fireMode.classList.toggle('burst', isBurst);
+      }
+      // W01–W08 武器专属状态徽章（盾牌举起/收起、双管、杠杆循环、信号枪模式、飞刀）
+      if (E.v9WeaponBadge) {
+        let bTxt = '', bCls = '';
+        if (def && def.riotShield) {
+          bTxt = a.shieldRaised ? '盾牌举起 · 正面格挡' : '盾牌收起 · 右键举盾';
+          bCls = a.shieldRaised ? 'raised' : 'stowed';
+        } else if (def && def.doubleBarrel) {
+          bTxt = w && w.mag >= 2 ? '右键 双管齐发' : '单管剩余';
+          bCls = w && w.mag >= 2 ? 'raised' : 'warn';
+        } else if (def && def.leverAction) {
+          bTxt = (w && (w.leverCycleLeft || 0) > 0) ? `拉栓循环 ${w.leverCycleLeft.toFixed(1)}s` : '杠杆就绪';
+          bCls = (w && (w.leverCycleLeft || 0) > 0) ? 'warn' : 'stowed';
+        } else if (def && def.type === 'flare') {
+          const fm = (w && w.flareMode) || 'mark';
+          bTxt = fm === 'supply' ? '信号枪 · 空投补给' : '信号枪 · 区域标记';
+          bCls = 'raised';
+        } else if (def && def.id === 'mk14_dmr') {
+          const zIdx = a.scoped === 2 ? '4.2×' : (a.scoped === 1 ? '1.6×' : '1.6×/4.2×');
+          bTxt = `可变倍率 ${zIdx}`;
+          bCls = a.scoped ? 'raised' : 'stowed';
+        } else if (def && def.id === 'throwing_knife') {
+          bTxt = '飞刀 · 可回收';
+          bCls = 'raised';
+        }
+        show('v9WeaponBadge', !!bTxt);
+        if (bTxt) {
+          setText('v9WeaponBadge', bTxt);
+          E.v9WeaponBadge.className = bCls;
+        }
       }
       if (def && def.mag) {
         setText('mag', String(w.mag)); setText('reserve', '/ ' + (g.infiniteAmmo ? '∞' : w.reserve));
@@ -3040,6 +3140,9 @@ const HUD = (() => {
         }
       }
 
+      // 3b. Batch 5 (M01–M05) 独立模式专属 HUD 条 (#modeV9Hud)
+      api.updateModeV9Hud(g);
+
       // 4. Killcam + Medal Banner + Post-Match 3D MVP (KillcamMVP)
       const km = (typeof KillcamMVP !== 'undefined' && KillcamMVP.getState) ? KillcamMVP.getState() : null;
 
@@ -3421,6 +3524,170 @@ const HUD = (() => {
           }
         }
       }
+
+      // W01–W08 候选武器靶场验证台快捷装备条
+      if (E.rpWeaponsV9List && typeof WeaponsV9 !== 'undefined' && Array.isArray(WeaponsV9.IDS)) {
+        const curWid = (g && g.player && g.player.weapon && g.player.weapon.id) || '';
+        const v9Key = `${curWid}|${WeaponsV9.IDS.join(',')}`;
+        if (v9Key !== rangeV9Sig) {
+          rangeV9Sig = v9Key;
+          E.rpWeaponsV9List.innerHTML = WeaponsV9.IDS.map((wid) => {
+            const ic = typeof WeaponsV9.getWeaponIcon === 'function' ? WeaponsV9.getWeaponIcon(wid) : null;
+            const wDef = typeof WEAPONS !== 'undefined' ? WEAPONS[wid] : null;
+            const lbl = (ic && (ic.short || ic.label)) || (wDef && (wDef.short || wDef.name)) || wid;
+            const code = (ic && ic.code) || '';
+            const onCls = curWid === wid ? ' on' : '';
+            return `<button type="button" class="rp-v9-btn${onCls}" data-v9-equip="${esc(wid)}" title="一键试装 ${esc((wDef && wDef.name) || lbl)}"><span>${esc(lbl)}</span><span class="rp-v9-code">${esc(code)}</span></button>`;
+          }).join('');
+        }
+      }
+    },
+
+    updateModeV9Hud(g) {
+      if (!E.modeV9Hud) return;
+      const md = g && g.mode;
+      const v9Ids = ['heist', 'sniper_duel', 'domination', 'escape', 'prophunt'];
+      const st = (md && v9Ids.includes(md.id) && typeof md.getHudState === 'function') ? md.getHudState() : null;
+      const on = !!(st && st.active !== false && !g.over);
+      show('modeV9Hud', on);
+      if (!on) { modeV9Sig = ''; return; }
+      const modeId = st.mode || md.id;
+      E.modeV9Hud.classList.toggle('interactive', modeId === 'prophunt');
+      let html = '';
+      let sig = modeId + '|';
+      if (modeId === 'heist') {
+        const ct = Number(st.score && st.score.CT) || 0;
+        const t = Number(st.score && st.score.T) || 0;
+        const target = Number(st.targetCash) || 25000;
+        const vault = st.vaultState || 'ready';
+        const carry = st.localCarrying ? `$${Number(st.localBagValue) || 0}` : '';
+        sig += `${ct}|${t}|${target}|${vault}|${carry}|${Math.ceil(Number(st.timeLeft) || 0)}`;
+        if (sig === modeV9Sig) return;
+        modeV9Sig = sig;
+        html =
+          `<span class="mv9-chip ct">CT $${ct.toLocaleString()}</span>` +
+          `<span class="mv9-chip gold">夺金目标 $${target.toLocaleString()} · 保险箱:${esc(vault === 'opened' ? '已破' : vault === 'empty' ? '已清空' : '可夺')}</span>` +
+          `<span class="mv9-chip t">T $${t.toLocaleString()}</span>` +
+          (carry ? `<span class="mv9-chip warn">携带赃款 ${esc(carry)} · 移速降低 · 护送至撤离区</span>` : '');
+      } else if (modeId === 'sniper_duel') {
+        const tags = Array.isArray(st.ruleTags) && st.ruleTags.length
+          ? st.ruleTags
+          : (typeof md.getRuleTags === 'function' ? md.getRuleTags() : ['狙击对决']);
+        sig += tags.join(',');
+        if (sig === modeV9Sig) return;
+        modeV9Sig = sig;
+        html = `<span class="mv9-chip gold">狙击对决 (M02)</span>` +
+          tags.map((tg) => `<span class="mv9-chip ct">${esc(tg)}</span>`).join('');
+      } else if (modeId === 'domination') {
+        const pts = Array.isArray(st.points) ? st.points : [];
+        const ct = Number(st.score && st.score.CT) || 0;
+        const t = Number(st.score && st.score.T) || 0;
+        const target = Number(st.targetScore) || 200;
+        const ptSig = pts.map((p) => `${p.id}:${p.owner || 'N'}:${Math.round((Number(p.progress) || 0) * 100)}:${p.contested ? 1 : 0}`).join(';');
+        sig += `${ct}|${t}|${target}|${ptSig}`;
+        if (sig === modeV9Sig) return;
+        modeV9Sig = sig;
+        const ptHtml = pts.map((p) => {
+          const ownCls = p.owner === 'CT' ? 'ct' : (p.owner === 'T' ? 't' : '');
+          const contCls = p.contested ? ' contested' : '';
+          const pct = Math.round(clamp(Number(p.progress) || 0, 0, 1) * 100);
+          return `<div class="mv9-pt ${ownCls}${contCls}" title="${esc(p.id)}点${p.contested ? '争夺中' : ''}"><span>${esc(p.id)}</span><small>${p.contested ? '争' : (pct > 0 && pct < 100 ? pct + '%' : (p.owner || '-'))}</small></div>`;
+        }).join('');
+        html =
+          `<span class="mv9-chip ct">CT ${Math.floor(ct)}/${target}</span>` +
+          `<div class="mv9-dom-pts">${ptHtml}</div>` +
+          `<span class="mv9-chip t">T ${Math.floor(t)}/${target}</span>`;
+      } else if (modeId === 'escape') {
+        const idx = (Number(st.stageIndex) || 0) + 1;
+        const cnt = Number(st.stageCount) || 4;
+        const sName = st.stageName || '逃生防线';
+        const tLeft = Math.max(0, Math.ceil(Number(st.timerLeft) || 0));
+        const hAlive = Number(st.humansAlive) || 0;
+        const iAlive = Number(st.infectedAlive) || 0;
+        sig += `${idx}/${cnt}|${sName}|${tLeft}|${st.gateOpen ? 1 : 0}|${hAlive}|${iAlive}`;
+        if (sig === modeV9Sig) return;
+        modeV9Sig = sig;
+        html =
+          `<span class="mv9-chip gold">阶段 ${idx}/${cnt} · ${esc(sName)}</span>` +
+          `<span class="mv9-chip ${st.gateOpen ? 'ok' : 'warn'}">${st.gateOpen ? '闸门已开 · 快速撤离' : `守线倒计时 ${tLeft}s`}</span>` +
+          `<span class="mv9-chip ct">人类 ${hAlive}</span>` +
+          `<span class="mv9-chip t">感染体 ${iAlive}</span>`;
+      } else if (modeId === 'prophunt') {
+        const role = st.localRole || (g.player && g.player.team === 'T' ? 'hider' : 'hunter');
+        const dis = st.disguiseId || (g.player && (g.player.propId || g.player.propDisguiseId)) || '';
+        const locked = !!(st.facingLocked || (g.player && (g.player.propFacingLocked || g.player.facingLocked)));
+        const finalP = !!st.finalPhase;
+        const hintCd = Math.max(0, Math.ceil(Number(st.hintCooldown) || 0));
+        const rawProps = typeof ModesV9 !== 'undefined' ? ModesV9.PROP_CATALOG : null;
+        const props = Array.isArray(st.props) && st.props.length
+          ? st.props
+          : (Array.isArray(rawProps) ? rawProps : (rawProps && typeof rawProps === 'object' ? Object.values(rawProps) : []));
+        sig += `${role}|${dis}|${locked ? 1 : 0}|${finalP ? 1 : 0}|${hintCd}|${st.hidersAlive || 0}|${st.huntersAlive || 0}`;
+        if (sig === modeV9Sig) return;
+        modeV9Sig = sig;
+        const roleChip = role === 'hider'
+          ? `<span class="mv9-chip ok">躲藏者 · 伪装中</span>`
+          : `<span class="mv9-chip warn">猎手 · 误击扣血</span>`;
+        const lockBtn = role === 'hider'
+          ? `<button type="button" class="mv9-prop-btn${locked ? ' on' : ''}" data-ph-lock="1">朝向锁定: ${locked ? '开' : '关'} (L)</button>`
+          : '';
+        const propBar = role === 'hider' && props.length
+          ? `<div class="mv9-ph-props">${props.map((pr, idx) => `<button type="button" class="mv9-prop-btn${dis === pr.id ? ' on' : ''}" data-ph-prop="${esc(pr.id)}">${idx + 1}.${esc(pr.name || pr.id)}</button>`).join('')}</div>`
+          : '';
+        html = roleChip +
+          (finalP ? '<span class="mv9-chip warn">最终阶段 · 移速提升 · 提示音加快!</span>' : `<span class="mv9-chip">下次提示音 ${hintCd}s</span>`) +
+          lockBtn + propBar;
+      }
+      if (html) setHTML('modeV9Hud', html);
+    },
+
+    get isW01CompareOpen() { return w01CompareOpen; },
+    openW01CompareModal() {
+      if (!E.w01CompareModal) return;
+      w01CompareOpen = true;
+      show('w01CompareModal', true);
+      if (typeof Input !== 'undefined' && Input.locked) Input.unlock();
+      api.renderW01CompareModal();
+    },
+    closeW01CompareModal() {
+      if (!w01CompareOpen) return;
+      w01CompareOpen = false;
+      show('w01CompareModal', false);
+    },
+    renderW01CompareModal() {
+      if (!E.w01CompareBody) return;
+      const cmp = (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.compareW01InRange === 'function')
+        ? WeaponsV9.compareW01InRange({ modeId: 'range' })
+        : null;
+      if (!cmp || !cmp.weapons) {
+        E.w01CompareBody.innerHTML = '<div class="rtl-empty">W01 候选武器模块未加载</div>';
+        return;
+      }
+      const rows = ['mk14_dmr', 'scar20', 'awp'].map((wid) => {
+        const w = cmp.weapons[wid];
+        if (!w) return '';
+        const zTxt = Array.isArray(w.zoomLevels) ? w.zoomLevels.join('× / ') + '×' : (Array.isArray(w.zoom) ? w.zoom.join('° / ') + '°' : '--');
+        const adsTxt = w.adsTimeSec != null ? Math.round(w.adsTimeSec * 1000) + 'ms' : (w.adsSpeedMs != null ? w.adsSpeedMs + 'ms' : (w.draw != null ? w.draw + 's' : '--'));
+        const spdTxt = w.scopedMoveSpeedU != null ? w.scopedMoveSpeedU + 'u/s' : (w.moveSpeed != null ? w.moveSpeed : (w.speed != null ? w.speed : '--'));
+        const rpmTxt = w.rpm != null ? w.rpm + ' RPM' : (w.cycle != null ? Math.round(60 / w.cycle) + ' RPM' : '--');
+        const ttkTxt = w.ttkBodyMs != null ? w.ttkBodyMs + 'ms' : (w.ttkMs != null ? w.ttkMs + 'ms' : (w.damage != null ? w.damage + ' dmg' : '--'));
+        return `<tr class="${wid === 'mk14_dmr' ? 'hi' : ''}">` +
+          `<td>${esc(w.name || wid)}</td>` +
+          `<td>${esc(zTxt)}</td>` +
+          `<td>${esc(adsTxt)}</td>` +
+          `<td>${esc(spdTxt)}</td>` +
+          `<td>${esc(rpmTxt)}</td>` +
+          `<td>${esc(ttkTxt)}</td>` +
+          `</tr>`;
+      }).join('');
+      const buyOn = typeof WeaponsV9.isRegularBuyEnabled === 'function' ? WeaponsV9.isRegularBuyEnabled('mk14_dmr') : false;
+      if (E.btnW01ToggleBuy) {
+        E.btnW01ToggleBuy.textContent = buyOn ? '已允许常规购买（点击关闭）' : '靶场验证通过 · 启用常规购买';
+      }
+      const lines = Array.isArray(cmp.summaryLines) ? cmp.summaryLines.map((l) => `<div>• ${esc(l)}</div>`).join('') : '';
+      E.w01CompareBody.innerHTML =
+        `<table class="w01-cmp-table"><thead><tr><th>武器</th><th>倍率档位</th><th>开镜/切枪</th><th>移速</th><th>射速</th><th>TTK/伤害</th></tr></thead><tbody>${rows}</tbody></table>` +
+        `<div class="w01-cmp-verdict"><strong>判定结论：</strong>${esc(cmp.verdict || 'MK14 DMR 具备独立近距 1.6× + 远距 4.2× 精准步枪操控差异（超出 T03 单纯倍率配置）。')}${lines}</div>`;
     },
 
     // T01 回防训练局内快捷栏（显示当前场景、同局重试/重新随机、以及提前/超时精确秒数）
@@ -3914,6 +4181,7 @@ const HUD = (() => {
 
       for (const o of g.actors) {
         if (o === a || !o.alive) continue;
+        if (typeof g.shouldHideActorRadar === 'function' && g.shouldHideActorRadar(a, o)) continue;
         if (!isFFA && o.team === g.player.team) drawTeammate(o);
         else if (g.time - (o.spottedT || -9) < 0.65) drawEnemyDot(o);
       }

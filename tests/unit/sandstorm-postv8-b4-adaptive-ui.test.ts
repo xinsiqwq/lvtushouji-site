@@ -490,7 +490,7 @@ describe('Batch 4 E04 Adaptive Quality Scaler & F02-F08 UI/HUD/Settings Integrat
     expect(hudSource).toContain('AdaptiveGfx.getBadgeText');
   });
 
-  it('locks F08 weather presets in standard ranked competitive cloud rooms (aligned with WeatherPresets.isRankedLocked) and exposes all 6 presets in lobby-ui.js & index.html with 41 registered scripts', () => {
+  it('locks F08 weather presets in standard ranked competitive cloud rooms (aligned with WeatherPresets.isRankedLocked) and exposes all 6 presets in lobby-ui.js & index.html with 43 registered scripts', () => {
     const ctx = createLightweightVm(['js/core.js', 'js/weather-presets.js', 'js/lobby-ui.js']);
     const html = fs.readFileSync(path.join(SANDSTORM_DIR, 'index.html'), 'utf8');
     const mainJs = fs.readFileSync(path.join(SANDSTORM_DIR, 'js', 'main.js'), 'utf8');
@@ -538,9 +538,9 @@ describe('Batch 4 E04 Adaptive Quality Scaler & F02-F08 UI/HUD/Settings Integrat
     expect(mainJs).toContain('const baseShadows = !!(Q && Q.shadows !== false && Q.shadow > 0);');
     expect(mainJs).toContain('this._baseShadowsEnabled = baseShadows;');
 
-    // Verify 41 scripts in index.html & ordering before world.js / effects.js / game.js / main.js
+    // Verify 43 scripts in index.html & ordering before world.js / effects.js / game.js / main.js
     const loadedScripts = [...html.matchAll(/<script\s+src="(js\/[^"]+)"><\/script>/g)].map((m) => m[1]);
-    expect(loadedScripts).toHaveLength(41);
+    expect(loadedScripts).toHaveLength(43);
     const idxWorld = loadedScripts.indexOf('js/world.js');
     for (const s of ['js/adaptive-gfx.js', 'js/env-destruct-doors.js', 'js/volumetric-util.js', 'js/weather-presets.js']) {
       const idx = loadedScripts.indexOf(s);

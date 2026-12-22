@@ -102,12 +102,13 @@ class BotBrain {
     if (a.inv.zeus && a.inv.zeus.mag > 0 && dist <= 5.4) return 'zeus';
     if (this.hasAmmo(a.inv.primary)) return 'primary';
     if (this.hasAmmo(a.inv.secondary)) return 'secondary';
+    if (a.inv.throwingKnife && this.hasAmmo(a.inv.throwingKnife) && dist <= 18) return 'throwingKnife';
     if (a.inv.zeus && a.inv.zeus.mag > 0) return 'zeus';
     return 'knife';
   }
   isOpticRifle(def) {
     if (!def) return false;
-    if (def.opticType === 'aug' || def.opticType === 'sg553' || def.opticType === 'holo') return true;
+    if (def.opticType === 'aug' || def.opticType === 'sg553' || def.opticType === 'holo' || def.opticType === 'dmr') return true;
     return !!(def.type === 'rifle' && (def.scopeOverlay === 'dot' || (def.zoom && def.zoom.length === 1)));
   }
   meleeReach(def = this.a.def) {
@@ -244,6 +245,33 @@ class BotBrain {
   hear(pos) {
     if (this.target && this.targetVisible) return;
     this.hearPos.copy(pos); this.hearT = this.g.time;
+  }
+  // W04 统一声学听觉判定：所有玩家与机器人开火严格按 weapon.soundRadiusM / suppressed 生效
+  getWeaponSoundRadius(weaponOrRadius) {
+    if (typeof weaponOrRadius === 'number' && Number.isFinite(weaponOrRadius)) return Math.max(0, weaponOrRadius);
+    if (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.getSoundRadius === 'function') {
+      return WeaponsV9.getSoundRadius(weaponOrRadius);
+    }
+    const def = weaponOrRadius && (weaponOrRadius.def || weaponOrRadius);
+    if (!def) return 60;
+    if (typeof def.soundRadiusM === 'number') return Math.max(0, def.soundRadiusM);
+    return def.suppressed ? 12 : (def.type === 'smg' ? 32 : 75);
+  }
+  canHearShot(pos, weaponOrRadius) {
+    const a = this.a;
+    if (!a || !a.alive || !pos) return false;
+    const baseRadius = this.getWeaponSoundRadius(weaponOrRadius);
+    const hearMul = (this.d && typeof this.d.hear === 'number') ? this.d.hear : 0.72;
+    const dist = a.pos.distanceTo(pos);
+    return dist < baseRadius * hearMul;
+  }
+  hearShot(src, pos, weaponOrRadius) {
+    const a = this.a;
+    if (!a || !a.alive || !pos || src === a) return false;
+    if (src && !this.isEnemy(src)) return false;
+    if (!this.canHearShot(pos, weaponOrRadius)) return false;
+    this.hear(pos);
+    return true;
   }
   onPing(pos, isDanger) {
     const a = this.a;
@@ -1461,14 +1489,38 @@ class BotBrain {
       return;
     }
 
-    // 带镜步枪（AUG / SG 553，单段红点镜）：远距开镜，近距自动退镜腰射
+    // 带镜步枪（AUG / SG 553 / Mk14 EBR 变倍精确步枪 / 弓弩）：按距离分级开镜
     if (this.isOpticRifle(def)) {
-      if (!a.scoped && dist > 18 && !a.reloading && this._scopeCD <= 0) {
+      if (def.opticType === 'dmr') {
+        if (!a.scoped && dist > 10 && !a.reloading && this._scopeCD <= 0) {
+          c.attack2Pressed = true;
+          this._scopeCD = 0.25;
+        } else if (a.scoped === 1 && dist > 28 && !a.reloading && this._scopeCD <= 0) {
+          c.attack2Pressed = true;
+          this._scopeCD = 0.35;
+        } else if (a.scoped > 0 && dist < 8) {
+          this.unscope(c);
+        }
+      } else if (!a.scoped && dist > 18 && !a.reloading && this._scopeCD <= 0) {
         c.attack2Pressed = true;
         this._scopeCD = 0.25;
       } else if (a.scoped > 0 && dist < 12) {
         this.unscope(c);
       }
+    }
+
+    // W05 战术防暴盾走位：推进或受压时举盾推进，近距窗口收盾射击
+    if (def.riotShield) {
+      const underFire = (this.g.time - this.alertT) < 1.2;
+      const wantShield = dist > 9.5 || (underFire && dist > 5.0);
+      if (wantShield !== !!a.shieldRaised && this._scopeCD <= 0) {
+        c.attack2Pressed = true;
+        this._scopeCD = 0.45;
+      }
+      c.fwd = dist > 5.5 ? 0.9 : 0.2;
+      c.side = this.strafeMove ? this.strafeDir * 0.55 : 0;
+      this.avoidFire(c);
+      return;
     }
 
     // 电击枪 Zeus x27：高速贴近至 5.3m 内一击电杀
@@ -1619,10 +1671,21 @@ class BotBrain {
       || (def.type === 'shotgun' && dist < 16)
       || def.type === 'zeus'
       || Math.random() > this.d.stopShoot;
-    // 仅狙击枪在 >7m 时强制开镜；带镜步枪（AUG/SG553）允许腰射
+    // 仅狙击枪在 >7m 时强制开镜；带镜步枪（AUG/SG553/Mk14）允许腰射
     if (def.type === 'sniper' && !a.scoped && dist > 7) return;
+    if (def.riotShield && a.shieldRaised) return;
+    if (def.leverAction && (w.leverCycleLeft || 0) > 1e-6) return;
     if (err > tol || !accurate) return;
     if (!this.isFFA() && g.teammateInLine(a, eye, p)) return;
+
+    // W02 双管霰弹枪：8.5m 内且满 2 发时右键双管齐发，否则单管点射
+    if (def.doubleBarrel) {
+      if (g.time >= a.nextFire) {
+        if (w.mag >= 2 && dist < 8.5) c.attack2Pressed = true;
+        else c.attackPressed = true;
+      }
+      return;
+    }
 
     // R8 战术左轮：近距右键扇击速射，中远距左键蓄力精准重击
     if (def.chargeFire) {

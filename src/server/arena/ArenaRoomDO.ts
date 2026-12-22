@@ -22,17 +22,24 @@ import {
   sanitizeRoomName,
 } from '../../shared/arena-utils';
 import {
+  computeRoomActiveRuleTags,
   isValidSandstormCharm,
   isValidSandstormKnife,
   isValidSandstormSkin,
   isValidSandstormWeapon,
+  isV9ModeId,
   mapSandstormWireMap,
   mapSandstormWireMode,
   normalizeSandstormMapId,
   sanitizeSandstormMutators,
+  sanitizeSniperDuelRules,
   sameLoadoutError,
   SANDSTORM_KIT_VERSION,
+  SANDSTORM_KIT_VERSION_V9,
+  SANDSTORM_MAX_ACTIVE_NADES,
+  validateSniperDuelRoom,
   type SandstormMutatorId,
+  type SandstormSniperDuelRules,
 } from '../../shared/sandstorm-catalog';
 import {
   type ArenaBotDifficulty,
@@ -346,6 +353,11 @@ type InitRoomPayload = {
   mapId?: ArenaMapId;
   sameLoadout?: boolean;
   kitVersion?: number;
+  extendedKits?: boolean;
+  infiniteNades?: boolean;
+  maxActiveNades?: number;
+  sniperDuel?: SandstormSniperDuelRules;
+  activeRuleTags?: string[];
   mutators?: SandstormMutatorId[];
   isPublic: boolean;
   maxHumans: number;
@@ -1098,7 +1110,16 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     const parsedMutators = parseMutatorsJson(row.mutators_json);
     const parsedPresetId = typeof row.preset_id === 'string' ? row.preset_id.trim().slice(0, 64) : '';
     const parsedCoopMode = Number(row.coop_mode) === 1;
-    const defaultStandard = !parsedPresetId && !parsedCoopMode && parsedMutators.length === 0;
+    const parsedMode = normalizeArenaMode(row.mode);
+    const parsedRules = parseRoomExtendedRulesJson(row.rules_json);
+    const defaultStandard =
+      !parsedPresetId &&
+      !parsedCoopMode &&
+      parsedMutators.length === 0 &&
+      !parsedRules.sameLoadout &&
+      !parsedRules.extendedKits &&
+      !parsedRules.infiniteNades &&
+      !isV9ModeId(parsedMode);
     const parsedRankedStandard =
       row.is_ranked_standard === undefined || row.is_ranked_standard === null
         ? defaultStandard
@@ -1111,7 +1132,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       hostUserId: typeof row.host_user_id === 'string' ? row.host_user_id : '',
       hostRankId: typeof row.host_rank_id === 'string' && row.host_rank_id ? row.host_rank_id : 'private',
       hostAvatar: typeof row.host_avatar === 'string' && row.host_avatar ? row.host_avatar : 'orbit',
-      mode: normalizeArenaMode(row.mode),
+      mode: parsedMode,
       mapId: normalizeArenaMapId(row.map_id),
       mutators: parsedMutators,
       isPublic: Number(row.is_public) === 1,
@@ -1127,13 +1148,13 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       presetId: parsedPresetId,
       coopMode: parsedCoopMode,
       weatherPreset:
-        parsedRankedStandard && isCompetitiveStandardMode(normalizeArenaMode(row.mode))
+        parsedRankedStandard && isCompetitiveStandardMode(parsedMode)
           ? 'default'
           : normalizeSandstormWeatherPreset(row.weather_preset),
       passwordHash: typeof row.password_hash === 'string' ? row.password_hash : '',
       locked: Number(row.locked) === 1,
       region: normalizeArenaRegion(row.region),
-      rules: parseRoomExtendedRulesJson(row.rules_json),
+      rules: parsedRules,
       createdAt: row.created_at,
       expiresAt: Number(row.expires_at),
     };
@@ -1729,11 +1750,25 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       const mutators = sanitizeSandstormMutators(payload.mutators);
       const presetId = typeof payload.presetId === 'string' ? payload.presetId.trim().slice(0, 64) : '';
       const coopMode = Boolean(payload.coopMode);
-      const kitError = sameLoadoutError(payload.sameLoadout, payload.kitVersion, payload.mode, payload.mutators);
-      if (kitError) return Response.json({ error: kitError }, { status: 400 });
-      const computedStandard = !payload.sameLoadout && !presetId && !coopMode && mutators.length === 0;
-      const isRankedStandard = payload.isRankedStandard === false ? false : computedStandard;
       const normalizedMode = normalizeArenaMode(payload.mode);
+      const extendedKits = Boolean(payload.extendedKits);
+      const infiniteNades = Boolean(payload.infiniteNades);
+      const sniperErr = validateSniperDuelRoom(normalizedMode, payload.sniperDuel, payload.mutators);
+      if (sniperErr) return Response.json({ error: sniperErr }, { status: 400 });
+      const kitError = sameLoadoutError(payload.sameLoadout, payload.kitVersion, payload.mode, payload.mutators, {
+        extendedKits,
+        infiniteNades,
+      });
+      if (kitError) return Response.json({ error: kitError }, { status: 400 });
+      const computedStandard =
+        !payload.sameLoadout &&
+        !extendedKits &&
+        !infiniteNades &&
+        !isV9ModeId(normalizedMode) &&
+        !presetId &&
+        !coopMode &&
+        mutators.length === 0;
+      const isRankedStandard = payload.isRankedStandard === false ? false : computedStandard;
       const requestedWeather = normalizeSandstormWeatherPreset(payload.weatherPreset);
       // F08: 标准排位竞技房严格锁定为地图默认气候（default），自定义房允许同步 6 套预设
       const weatherPreset: SandstormWeatherPreset =
@@ -1749,6 +1784,25 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       const locked = Boolean(payload.locked);
       const region = normalizeArenaRegion(payload.region);
       const rules = sanitizeRoomExtendedRules(payload);
+      if (normalizedMode === 'sniper_duel') {
+        rules.sniperDuel = sanitizeSniperDuelRules(payload.sniperDuel);
+      } else {
+        delete rules.sniperDuel;
+      }
+      if (rules.infiniteNades) {
+        rules.maxActiveNades = rules.maxActiveNades ?? SANDSTORM_MAX_ACTIVE_NADES;
+      }
+      const computedRuleTags = computeRoomActiveRuleTags({
+        mode: normalizedMode,
+        sniperDuel: rules.sniperDuel,
+        sameLoadout: Boolean(rules.sameLoadout),
+        extendedKits: Boolean(rules.extendedKits),
+        infiniteNades: Boolean(rules.infiniteNades),
+        maxActiveNades: rules.maxActiveNades,
+      });
+      if (computedRuleTags.length > 0) {
+        rules.activeRuleTags = computedRuleTags;
+      }
 
       this.meta = {
         code: normalizedCode,
@@ -2817,11 +2871,16 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.pruneExpiredReconnectSlots(nowMs);
       let peers = this.getOpenSandstormSockets();
 
-      if (this.meta.rules.sameLoadout && (parsed.kitVersion !== SANDSTORM_KIT_VERSION ||
-          parsed.kitVersion !== this.meta.rules.kitVersion)) {
-        this.sendSandstormSys(ws, { t: 'error', code: 'kit_version', msg: '同装对决套装版本不兼容，请更新客户端' });
-        ws.close(1008, 'kit_version');
-        return;
+      if (this.meta.rules.sameLoadout) {
+        const expectedKitVer =
+          this.meta.rules.extendedKits || this.meta.rules.infiniteNades
+            ? SANDSTORM_KIT_VERSION_V9
+            : SANDSTORM_KIT_VERSION;
+        if (parsed.kitVersion !== expectedKitVer || parsed.kitVersion !== this.meta.rules.kitVersion) {
+          this.sendSandstormSys(ws, { t: 'error', code: 'kit_version', msg: '同装对决套装版本不兼容，请更新客户端' });
+          ws.close(1008, 'kit_version');
+          return;
+        }
       }
       if (parsed.role === 'spec') {
         if (!passwordMatches) {
@@ -3433,6 +3492,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               map?: string;
               sameLoadout?: unknown;
               kitVersion?: unknown;
+              extendedKits?: unknown;
+              infiniteNades?: unknown;
+              maxActiveNades?: unknown;
+              sniperDuel?: unknown;
               mutators?: unknown;
               coopMode?: unknown;
               roundsToWin?: unknown;
@@ -3606,13 +3669,36 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               : null;
 
             if (ctrl.opts) {
+              const targetMode = nextMode ?? this.meta.mode;
               const wasEnabled = !!this.meta.rules.sameLoadout;
               const enabled = ctrl.opts.sameLoadout === undefined ? wasEnabled : ctrl.opts.sameLoadout;
-              const error = sameLoadoutError(enabled, ctrl.opts.kitVersion ?? this.meta.rules.kitVersion,
-                nextMode ?? this.meta.mode, ctrl.opts.mutators ?? this.meta.mutators);
+              const nextExtendedKits =
+                ctrl.opts.extendedKits === undefined
+                  ? Boolean(this.meta.rules.extendedKits)
+                  : Boolean(ctrl.opts.extendedKits);
+              const nextInfiniteNades =
+                ctrl.opts.infiniteNades === undefined
+                  ? Boolean(this.meta.rules.infiniteNades)
+                  : Boolean(ctrl.opts.infiniteNades);
+              const error = sameLoadoutError(
+                enabled,
+                ctrl.opts.kitVersion ?? this.meta.rules.kitVersion,
+                targetMode,
+                ctrl.opts.mutators ?? this.meta.mutators,
+                { extendedKits: nextExtendedKits, infiniteNades: nextInfiniteNades },
+              );
               this.ensureSocketCache();
               if (error || (enabled !== wasEnabled && (ctrl.t !== 'lobby' || ctrl.ing || this.guestsByPid.size))) {
                 this.sendSandstormSys(ws, { t: 'error', code: 'kit_rules', msg: error || '仅空房候场时可切换同装对决' });
+                return;
+              }
+              const sniperErr = validateSniperDuelRoom(
+                targetMode,
+                ctrl.opts.sniperDuel !== undefined ? ctrl.opts.sniperDuel : this.meta.rules.sniperDuel,
+                ctrl.opts.mutators ?? this.meta.mutators,
+              );
+              if (sniperErr) {
+                this.sendSandstormSys(ws, { t: 'error', code: 'mode_rules', msg: sniperErr });
                 return;
               }
             }
@@ -3705,18 +3791,39 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
             }
             if (ctrl.opts && typeof ctrl.opts === 'object') {
               const patchedRules = sanitizeRoomExtendedRules(ctrl.opts);
-              if (Object.keys(patchedRules).length > 0) {
-                const mergedRules: RoomExtendedRules = { ...this.meta.rules, ...patchedRules };
-                if (!mergedRules.sameLoadout) delete mergedRules.kitVersion;
-                if (JSON.stringify(mergedRules) !== JSON.stringify(this.meta.rules)) {
-                  this.meta.rules = mergedRules;
-                  metaDirty = true;
-                  dirty = true;
-                }
+              const mergedRules: RoomExtendedRules = { ...this.meta.rules, ...patchedRules };
+              if (!mergedRules.sameLoadout) delete mergedRules.kitVersion;
+              if (this.meta.mode === 'sniper_duel') {
+                mergedRules.sniperDuel = sanitizeSniperDuelRules(
+                  ctrl.opts.sniperDuel !== undefined ? ctrl.opts.sniperDuel : mergedRules.sniperDuel,
+                );
+              } else {
+                delete mergedRules.sniperDuel;
+              }
+              const nextRuleTags = computeRoomActiveRuleTags({
+                mode: this.meta.mode,
+                sniperDuel: mergedRules.sniperDuel,
+                sameLoadout: Boolean(mergedRules.sameLoadout),
+                extendedKits: Boolean(mergedRules.extendedKits),
+                infiniteNades: Boolean(mergedRules.infiniteNades),
+                maxActiveNades: mergedRules.maxActiveNades,
+              });
+              if (nextRuleTags.length > 0) mergedRules.activeRuleTags = nextRuleTags;
+              else delete mergedRules.activeRuleTags;
+              if (JSON.stringify(mergedRules) !== JSON.stringify(this.meta.rules)) {
+                this.meta.rules = mergedRules;
+                metaDirty = true;
+                dirty = true;
               }
             }
             const nextStandard =
-              !this.meta.rules.sameLoadout && !this.meta.presetId && !this.meta.coopMode && this.meta.mutators.length === 0;
+              !this.meta.rules.sameLoadout &&
+              !this.meta.rules.extendedKits &&
+              !this.meta.rules.infiniteNades &&
+              !isV9ModeId(this.meta.mode) &&
+              !this.meta.presetId &&
+              !this.meta.coopMode &&
+              this.meta.mutators.length === 0;
             if (nextStandard !== this.meta.isRankedStandard) {
               this.meta.isRankedStandard = nextStandard;
               metaDirty = true;
