@@ -9,7 +9,14 @@ const Sound = (() => {
   let voices = 0;
   let windNode = null, windGain = null;
   let ambKind = 'dust', activeAmbKind = null, ambStarted = false;
-  const AMB_GAIN = { dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16, rain: 0.16, lab: 0.15, space: 0.14, arena: 0.15 };
+  let weatherAudioPreset = null, thunderTimer = null;
+  const AMB_GAIN = {
+    dust: 0.16, snow: 0.15, embers: 0.17, mars: 0.16, sea: 0.16, rain: 0.16, lab: 0.15, space: 0.14, arena: 0.15,
+    noon: 0.12, sunset: 0.14, rainstorm: 0.20, night: 0.13, morning_fog: 0.13, sandstorm: 0.21,
+  };
+  function stopThunderTimer() {
+    if (thunderTimer) { clearTimeout(thunderTimer); thunderTimer = null; }
+  }
   let tinnitusOsc = null, tinnitusGain = null, tinnitusTimer = null;
   let tinnitusActive = false;
   let ambDuckTimer = null, ambDuckActive = false;
@@ -92,6 +99,7 @@ const Sound = (() => {
         stopTinnitusNow();
         restoreAmbDuckNow();
         stopMvpMusicNow();
+        stopThunderTimer();
       }
     });
   }
@@ -112,6 +120,11 @@ const Sound = (() => {
     ricochet: 0.055,
     whiz: 0.080,
     fire_crackle: 0.18,
+    imp_water: 0.045,
+    water_wade: 0.14,
+    sand_slide: 0.14,
+    door_open: 0.10,
+    door_close: 0.10,
   };
   function cooldownFor(name) {
     if (SOUND_COOLDOWN[name] != null) return SOUND_COOLDOWN[name];
@@ -994,6 +1007,67 @@ const Sound = (() => {
     // 跨模块兼容别名（供 game.js / net.js / killcam-mvp.js 直接调用）
     if (B.glass_shatter) B.glass_break = B.glass_shatter;
     if (B.medal_unlock) B.medal_chime = B.medal_unlock;
+
+    // F04 水面与沙地表面反馈音效（纯程序化合成）
+    reg('imp_water', 3, () => {
+      const o = new Float32Array(len(0.38));
+      // 水柱入水气泡低频扑通 + 高频水花飞溅
+      mix(o, tone(0.11, 210 + rand(-30, 30), 75, 0.028), 0, 1.05, env(0.002, 0.038));
+      mix(o, sweepBP(len(0.24), rand(1400, 1900), rand(3600, 4600), 1.3), 0.006, 1.45, env(0.008, 0.085));
+      mix(o, filt(white(len(0.32)), 'bp', 2400 + rand(-300, 300), 0.9), 0.015, 1.15, env(0.012, 0.11));
+      return norm(o, 0.80);
+    });
+    reg('water_wade', 3, () => {
+      const o = new Float32Array(len(0.34));
+      mix(o, tone(0.10, 145 + rand(-20, 20), 62, 0.03), 0, 0.72, env(0.004, 0.04));
+      mix(o, sweepBP(len(0.26), 950, 2900, 1.1), 0.005, 1.35, env(0.01, 0.095));
+      mix(o, filt(white(len(0.22)), 'bp', 1800 + rand(-250, 250), 1.0), 0.03, 0.88, env(0.012, 0.08));
+      return norm(o, 0.68);
+    });
+    B.step_water = B.water_wade;
+    reg('sand_slide', 2, () => {
+      const o = new Float32Array(len(0.30));
+      const nz = filt(white(o.length), 'bp', 1550 + rand(-180, 180), 0.85);
+      for (let i = 0; i < o.length; i++) {
+        const t = i / SR;
+        const grain = Math.random() < 0.08 ? 1.7 : 0.45;
+        o[i] = nz[i] * grain * (1 - Math.exp(-t / 0.015)) * Math.exp(-t / 0.09);
+      }
+      mix(o, filt(white(len(0.18)), 'lp', 650), 0, 0.75, env(0.005, 0.065));
+      return norm(o, 0.56);
+    });
+
+    // F03 动态门开关音效
+    reg('door_open', 2, () => {
+      const o = new Float32Array(len(0.42));
+      mix(o, click(2500 + rand(-200, 200), 3.4, 0.006, 0.045), 0, 1.15);
+      mix(o, tone(0.09, 170, 92, 0.025), 0.008, 0.65, env(0.002, 0.035));
+      mix(o, sweepBP(len(0.28), 380, 740, 3.2), 0.04, 0.62, env(0.02, 0.11));
+      mix(o, ring(0.22, [[420 + rand(-25, 25), 0.35, 0.06], [890, 0.22, 0.045]]), 0.05, 0.55);
+      return norm(o, 0.74);
+    });
+    reg('door_close', 2, () => {
+      const o = new Float32Array(len(0.44));
+      mix(o, sweepBP(len(0.16), 620, 310, 2.4), 0, 0.55, env(0.01, 0.06));
+      mix(o, tone(0.16, 128, 44, 0.035), 0.12, 1.35, env(0.002, 0.055));
+      mix(o, filt(white(len(0.12)), 'lp', 520), 0.12, 1.65, env(0.001, 0.042));
+      mix(o, click(2100 + rand(-180, 180), 3.2, 0.006, 0.04), 0.135, 0.95);
+      return norm(o, 0.84);
+    });
+
+    // F08 暴雨远雷滚鸣
+    reg('thunder', 2, () => {
+      const dur = 3.6, n = len(dur), o = new Float32Array(n);
+      mix(o, filt(white(len(0.16)), 'bp', 950 + rand(-150, 150), 0.9), 0, 1.1, env(0.008, 0.06));
+      const rum = filt(filt(white(n), 'lp', 185), 'hp', 28);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const roll = (1 - Math.exp(-t / 0.14)) * Math.exp(-t / 1.35) * (0.62 + 0.38 * Math.sin(t * 4.3 + 0.6) * Math.sin(t * 1.9));
+        o[i] += rum[i] * 2.6 * roll;
+      }
+      mix(o, tone(1.8, 72, 29, 0.45), 0.08, 0.68, env(0.04, 0.85));
+      return norm(o, 0.85);
+    });
   }
 
   // 多地图程序化环境循环音（按需惰性合成，避免启动时生成全部 5 张地图 ~2.9M 采样）
@@ -1118,6 +1192,76 @@ const Sound = (() => {
         f[i] = wind[i] * 1.15 * sw + res[i] * 0.95 * (0.5 + 0.5 * Math.sin(t * 0.38 + 2.1));
       }
       return makeLoop(f, 1.0, 0.46);
+    },
+    // F08 6 套气候预设专属环境风/雨/夜底噪
+    noon() {
+      const n = len(11);
+      const air = filt(filt(white(n), 'lp', 480), 'hp', 55);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        f[i] = air[i] * (0.45 + 0.25 * Math.sin(t * 0.52) + 0.15 * Math.sin(t * 1.1 + 0.9));
+      }
+      return makeLoop(f, 1.0, 0.38);
+    },
+    sunset() {
+      const n = len(12);
+      const breeze = filt(filt(white(n), 'lp', 580), 'hp', 45);
+      const warm = filt(white(n), 'bp', 310, 3.2);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const sw = 0.52 + 0.32 * Math.sin(t * 0.48 + 0.3) + 0.16 * Math.sin(t * 0.96);
+        f[i] = breeze[i] * 0.85 * sw + warm[i] * 0.55 * (0.55 + 0.45 * Math.sin(t * 0.31 + 1.5));
+      }
+      return makeLoop(f, 1.0, 0.44);
+    },
+    rainstorm() {
+      const n = len(11);
+      const downpour = filt(filt(white(n), 'lp', 4200), 'hp', 520);
+      const gale = filt(filt(white(n), 'lp', 340), 'hp', 42);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const gust = 0.72 + 0.20 * Math.sin(t * 0.78) + 0.08 * Math.sin(t * 1.65 + 0.4);
+        f[i] = downpour[i] * 1.05 * gust + gale[i] * 1.18 * (0.65 + 0.35 * Math.sin(t * 0.44 + 1.1));
+      }
+      return makeLoop(f, 1.0, 0.52);
+    },
+    night() {
+      const n = len(12);
+      const hush = filt(filt(white(n), 'lp', 320), 'hp', 38);
+      const cricket = filt(white(n), 'bp', 4100, 14.0);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const chirp = Math.max(0, Math.sin(t * 2.4)) * Math.max(0, Math.sin(t * 36.0)) * 0.12;
+        f[i] = hush[i] * (0.62 + 0.28 * Math.sin(t * 0.36)) + cricket[i] * chirp;
+      }
+      return makeLoop(f, 1.0, 0.40);
+    },
+    morning_fog() {
+      const n = len(12);
+      const mist = filt(filt(white(n), 'lp', 420), 'hp', 50);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        f[i] = mist[i] * (0.52 + 0.24 * Math.sin(t * 0.32 + 0.7));
+      }
+      return makeLoop(f, 1.0, 0.38);
+    },
+    sandstorm() {
+      const n = len(12);
+      const gale = filt(filt(white(n), 'lp', 760), 'hp', 55);
+      const grit = filt(white(n), 'bp', 1850, 1.6);
+      const howl = filt(white(n), 'bp', 520, 6.5);
+      const f = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const t = i / SR;
+        const surge = 0.58 + 0.28 * Math.sin(t * 0.68) + 0.14 * Math.sin(t * 1.48 + 0.9);
+        f[i] = gale[i] * 1.25 * surge + grit[i] * 0.52 * surge + howl[i] * 1.05 * (0.45 + 0.55 * Math.sin(t * 0.41 + 2.0));
+      }
+      return makeLoop(f, 1.0, 0.54);
     },
   };
   function ensureAmb(kind) {
@@ -1560,6 +1704,47 @@ const Sound = (() => {
       api.setAmbience(ambKind);
     },
 
+    // F08 6 套气候预设专属环境风雷音效（切回菜单/切预设自动清理雷声定时器）
+    setWeatherAudio(preset) {
+      stopThunderTimer();
+      if (!preset || preset === 'off' || preset === 'none') {
+        weatherAudioPreset = null;
+        return { preset: null, ambKind, thunderScheduled: false };
+      }
+      const key = String(preset).trim().toLowerCase();
+      weatherAudioPreset = key;
+      const mapped = AMB_GEN[key] ? key : (key === 'default' ? 'dust' : 'dust');
+      api.setAmbience(mapped);
+      let thunderScheduled = false;
+      if (key === 'rainstorm') {
+        thunderScheduled = true;
+        const scheduleNextThunder = () => {
+          if (weatherAudioPreset !== 'rainstorm') return;
+          const delayMs = Math.round(rand(11000, 22000));
+          thunderTimer = setTimeout(() => {
+            thunderTimer = null;
+            if (weatherAudioPreset !== 'rainstorm') return;
+            const S = (typeof Settings !== 'undefined' && Settings.data) || {};
+            const hidden = typeof document !== 'undefined' && !!document.hidden;
+            if (ctx && ctx.state === 'running' && !S.muted && !hidden) {
+              api.play('thunder', { vol: rand(0.38, 0.58), bus: 'amb', rev: 0.12 });
+            }
+            scheduleNextThunder();
+          }, delayMs);
+        };
+        scheduleNextThunder();
+      }
+      return { preset: weatherAudioPreset, ambKind: mapped, thunderScheduled };
+    },
+
+    getWeatherAudioState() {
+      return {
+        preset: weatherAudioPreset,
+        ambKind,
+        thunderActive: !!thunderTimer,
+      };
+    },
+
     // F01 短促清脆爆头受击/命中反馈（严格尊重静音、低动态/低刺激设置）
     playHeadshotHit(opts = {}) {
       const S = (typeof Settings !== 'undefined' && Settings.data) || {};
@@ -1723,6 +1908,8 @@ const Sound = (() => {
     stopAll() {
       stopHeartbeatNow();
       stopMvpMusicNow();
+      stopThunderTimer();
+      weatherAudioPreset = null;
       if (!ctx) return;
       const t = ctx.currentTime;
       muffleEndT = 0;

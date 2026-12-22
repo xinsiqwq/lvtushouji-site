@@ -1395,6 +1395,18 @@ const HUD = (() => {
           parts: { key: target.holding ? '' : keyTxt, verb, empty: false, ammo: '', eta, etaCls: state },
         };
       }
+      if (target.kind === 'door') {
+        const isOpen = !!target.isOpen;
+        const rawLabel = typeof target.label === 'string' && target.label.trim()
+          ? target.label.trim()
+          : (isOpen ? '关闭门' : '打开门');
+        const verb = ' ' + rawLabel;
+        return {
+          kind: 'door', emptyMag: false, state: isOpen ? 'open' : 'closed',
+          text: `${keyTxt}${verb}`,
+          parts: { key: keyTxt, verb, empty: false, ammo: '', eta: '', etaCls: '' },
+        };
+      }
       return { text: '', kind: '', emptyMag: false, state: '', parts: null };
     },
 
@@ -2588,6 +2600,26 @@ const HUD = (() => {
             };
           }
         }
+        // F03 交互门提示：严格低于 C4 安放/拆除与地面拾取优先级
+        if (!ctxTarget && g.world && (typeof g.world.findInteractableDoor === 'function' || typeof g.world.findNearbyDoor === 'function')) {
+          try {
+            const eye = P.eyePos ? P.eyePos() : P.pos;
+            const dir = typeof dirFromAngles === 'function' && typeof THREE !== 'undefined'
+              ? dirFromAngles(P.yaw || 0, P.pitch || 0, new THREE.Vector3())
+              : null;
+            const finder = g.world.findInteractableDoor || g.world.findNearbyDoor;
+            const dHit = finder.call(g.world, eye, dir, 2.8);
+            if (dHit) {
+              const isOpen = !!(dHit.isOpen !== undefined ? dHit.isOpen : (dHit.door && dHit.door.isOpen));
+              ctxTarget = {
+                kind: 'door',
+                doorId: dHit.doorId || (dHit.door && dHit.door.id) || '',
+                isOpen,
+                label: dHit.label || (isOpen ? '关闭门' : '打开门'),
+              };
+            }
+          } catch (_) { /* ignore */ }
+        }
         if (ctxTarget) {
           api.setContextTarget(ctxTarget, { isTouch, useKeyLabel: useKeyLbl });
         } else if (lastPrompt && E.contextPrompt && E.contextPrompt._ctxRefs) {
@@ -2619,6 +2651,10 @@ const HUD = (() => {
           if (hl) s += `  ${hl}`;
         }
         if (g.opts && g.opts.lowGrav) s += '  0.48g';
+        if (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.getBadgeText === 'function') {
+          const aqBadge = AdaptiveGfx.getBadgeText();
+          if (aqBadge) s += `  ${aqBadge}`;
+        }
         if (isRange) s += `\n散布 ${a.inaccuracy().toFixed(1)} mrad · 后坐 ${a.recoilIdx.toFixed(1)}${a.sliding ? ' · 滑铲' : a.sprinting ? ' · 冲刺' : a.ducked ? ' · 蹲' : a.onGround ? '' : ' · 空中'}`;
         setText('netgraph', s);
       } else setText('netgraph', '');
@@ -2627,7 +2663,8 @@ const HUD = (() => {
       if (typeof PerfDiag !== 'undefined' && typeof PerfDiag.recordFrame === 'function') {
         try {
           const r = (g && g.renderer) || (typeof Engine !== 'undefined' ? Engine.renderer : null);
-          PerfDiag.recordFrame((Number(dt) || 0) * 1000, r);
+          const catchup = typeof Engine !== 'undefined' ? (Engine._lastCatchupSteps || 0) : 0;
+          PerfDiag.recordFrame((Number(dt) || 0) * 1000, r, catchup);
         } catch (_) { /* ignore */ }
       }
       api.updateCombatSummary(g);

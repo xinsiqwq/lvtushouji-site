@@ -45,8 +45,13 @@ const NET_ALLOWED_FX = new Set([
   'iwannaDeath',
   'flashPop',
   'smoke',
+  'smokeDisturb',
+  'smokeDisrupt',
   'fire',
   'steamPuff',
+  'waterImpact',
+  'waterStep',
+  'sandFootDust',
   'zeusArc',
 ]);
 
@@ -1509,7 +1514,10 @@ class NetHost {
     // 同步关键可破坏物 / 回合重置 / 生化状态帧经 WS 上报 DO，保证全员 P2P 或空房时 DO SQLite/welcome 权威一致
     if (!this.conn) return;
     if (ev.t === 'brk' && typeof ev.id === 'string' && ev.id) {
-      this.conn.sendTo('*', { t: 'breakable_break', id: ev.id, round: ev.round, p: ev.p, n: ev.n }, true);
+      const stage = Number.isInteger(ev.st) ? ev.st : undefined;
+      if (stage == null || stage >= 2) {
+        this.conn.sendTo('*', { t: 'breakable_break', id: ev.id, round: ev.round, p: ev.p, n: ev.n, ...(stage != null ? { st: stage } : {}) }, true);
+      }
     } else if (ev.t === 'clr') {
       this.conn.sendTo('*', { t: 'round_start', round: ev.round, ...(ev.dropVer != null ? { dropVer: ev.dropVer } : {}) }, true);
     } else if (ev.t === 'zombie_infect') {
@@ -1702,6 +1710,14 @@ class NetHost {
       if (g.mode && g.mode.id === 'knife_arena' && typeof m.id === 'string' && typeof g.mode.selectMelee === 'function') {
         g.mode.selectMelee(a, m.id);
         this.forceStateSync();
+      }
+    } else if (m.t === 'door') {
+      const doorId = typeof m.id === 'string' ? m.id.trim().slice(0, 48) : '';
+      if (doorId && a.alive && !a.disconnected && typeof g.toggleDoor === 'function') {
+        const near = typeof g.findNearbyDoorForActor === 'function' ? g.findNearbyDoorForActor(a) : null;
+        if (!near || near.doorId === doorId) {
+          g.toggleDoor(doorId, a);
+        }
       }
     } else if (m.t === 'pref') {
       if (typeof m.pickupEquipMode === 'string' && typeof g.updateRemotePickupPref === 'function') {
@@ -2524,7 +2540,17 @@ class NetClient {
   _breakEvent(ev) {
     const world = this.g.world;
     const br = world?.getBreakable(ev.id);
-    if (!br || !world.beginBreakableRound(ev.round) || br.broken) return;
+    if (!br || !world.beginBreakableRound(ev.round)) return;
+    const targetStage = Number.isInteger(ev.st) ? ev.st : (br.maxStage || 2);
+    const maxStage = br.maxStage || 2;
+    if (targetStage < maxStage && typeof world.mergeBreakableStages === 'function') {
+      if ((br.stage || 0) >= targetStage) return;
+      const prevStage = br.stage || 0;
+      world.mergeBreakableStages([{ id: ev.id, stage: targetStage }], ev.round, false);
+      world.onBreakableStage?.(br, prevStage, targetStage, this._safeVec3(ev.p) || br.center, this._safeVec3(ev.n));
+      return;
+    }
+    if (br.broken) return;
     world.mergeBrokenBreakables([ev.id], ev.round);
     world.onBreakableShatter?.(br, this._safeVec3(ev.p) || br.center, this._safeVec3(ev.n));
   }
@@ -2539,6 +2565,7 @@ class NetClient {
         (ev.t === 'zeus' && ev.id === myId) ||
         ev.t === 'clr' || ev.t === 'ping' || ev.t === 'fire' || ev.t === 'ext' || ev.t === 'radio' ||
         ev.t === 'brk' || ev.t === 'drop' || ev.t === 'undrop' ||
+        ev.t === 'smoke_disrupt' || ev.t === 'door' || ev.t === 'props' ||
         ev.t === 'zombie_infect' || ev.t === 'zombie_supply' || ev.t === 'zombie_hero' || ev.t === 'zombie_rage'
       ) {
         try { this.event(ev); } catch (err) { console.warn('[NetClient] malformed event ignored:', ev.t, err); }
@@ -3723,20 +3750,61 @@ class NetClient {
         const pos = this._safeVec3(ev.p);
         if (!pos) break;
         g.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
-        if (Effects.fire) Effects.fire(pos, 7.5, 3.3);
+        if (Effects.fire) Effects.fire(pos, 7.5, 3.3, { id: ev.id, cells: Array.isArray(ev.cells) ? ev.cells : null, createdAt: g.time, world: g.world });
         break;
       }
       case 'ext': {
         const pos = this._safeVec3(ev.p);
         if (!pos) break;
-        const cnt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(pos, 4.4) : 0;
+        let cnt = 0;
+        if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.extinguishFireBySmoke === 'function') {
+          const res = window.VolumetricUtil.extinguishFireBySmoke(pos, Number(ev.r) || 4.4, g.world);
+          cnt = res ? res.totalExtinguishedCells : 0;
+          if (cnt > 0 && Effects.extinguishFireCells) Effects.extinguishFireCells(res.extinguishedCells);
+        }
+        if (cnt === 0) {
+          cnt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(pos, Number(ev.r) || 4.4) : 0;
+        }
         if (ev.f === 1) {
           // 燃烧弹直接落入烟雾团内（尚未生火）：始终喷出浓密蒸汽并播放灭火音效
           if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
           g.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
-        } else if (cnt > 0) {
+        } else if (cnt > 0 || (Array.isArray(ev.cells) && ev.cells.length > 0)) {
+          if (cnt === 0 && Array.isArray(ev.cells) && Effects.extinguishFireCells) Effects.extinguishFireCells(ev.cells);
           g.playAt('fire_extinguish', pos, { vol: 1.15, ref: 6, roll: 0.9, rev: 0.25, net: false });
         }
+        break;
+      }
+      case 'smoke_disrupt': {
+        const pos = this._safeVec3(ev.p);
+        if (!pos) break;
+        if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.applyExplosionDisruption === 'function') {
+          const res = window.VolumetricUtil.applyExplosionDisruption({
+            smokeId: ev.smokeId,
+            pos,
+            radius: Number(ev.r) || 4.8,
+            now: g.time,
+            openAt: Number.isFinite(Number(ev.openAt)) ? Number(ev.openAt) : g.time,
+            peakDur: Number(ev.peakDur) || 1.45,
+            refillDur: Number(ev.refillDur) || 1.25,
+          });
+          if (res && res.length && Effects.smokeDisrupt) {
+            for (let i = 0; i < res.length; i++) Effects.smokeDisrupt(res[i]);
+          }
+        }
+        break;
+      }
+      case 'door': {
+        if (!ev.id || !g.world) break;
+        const st = [{ id: ev.id, isOpen: !!ev.o, openDir: ev.d === -1 ? -1 : 1, rev: Number(ev.r) || 0 }];
+        if (typeof g.world.applyDoorStates === 'function') g.world.applyDoorStates(st, { emitAudio: true });
+        else if (typeof g.world.syncDoorStates === 'function') g.world.syncDoorStates(st, { emitAudio: true });
+        break;
+      }
+      case 'props': {
+        if (!Array.isArray(ev.list) || !g.world) break;
+        if (typeof g.world.applyPropStates === 'function') g.world.applyPropStates(ev.list);
+        else if (typeof g.world.syncCoverPropStates === 'function') g.world.syncCoverPropStates(ev.list);
         break;
       }
       case 'ping': {
@@ -4089,6 +4157,12 @@ function normLobbyOpts(raw, fallback) {
   const tacticalTimeout = src.tacticalTimeout !== undefined
     ? !!src.tacticalTimeout
     : (base.tacticalTimeout !== undefined ? !!base.tacticalTimeout : true);
+  const rawWeather = src.weatherPreset !== undefined ? src.weatherPreset : base.weatherPreset;
+  const weatherPreset = (typeof window !== 'undefined' && window.WeatherPresets && typeof window.WeatherPresets.normalize === 'function')
+    ? window.WeatherPresets.normalize(rawWeather)
+    : (['default', 'noon', 'sunset', 'rainstorm', 'night', 'morning_fog', 'sandstorm'].includes(String(rawWeather || '').toLowerCase())
+      ? String(rawWeather).toLowerCase()
+      : 'default');
   return {
     mode,
     diff: ['easy', 'normal', 'hard', 'cosmic'].includes(src.diff) ? src.diff : (base.diff || 'normal'),
@@ -4108,6 +4182,7 @@ function normLobbyOpts(raw, fallback) {
     roundsToWin,
     halftimeSwap,
     tacticalTimeout,
+    weatherPreset,
   };
 }
 
@@ -4154,6 +4229,7 @@ const Lobby = {
     roundsToWin: 5,
     halftimeSwap: false,
     tacticalTimeout: true,
+    weatherPreset: (typeof Settings !== 'undefined' && Settings.data && Settings.data.weatherPreset) || 'default',
   },
   isRankedStandard: true,
   roomLocked: false,
@@ -4992,6 +5068,7 @@ const Lobby = {
         roundsToWin: this.opts.roundsToWin,
         halftimeSwap: !!this.opts.halftimeSwap,
         tacticalTimeout: this.opts.tacticalTimeout !== false,
+        weatherPreset: this.opts.weatherPreset || 'default',
         region: this.region,
         isPublic,
         maxHumans,
@@ -5106,6 +5183,11 @@ const Lobby = {
         (typeof SandstormAccount !== 'undefined' ? SandstormAccount.getUserId() : '');
       this.conn = conn; this.role = 'host'; this.roomCode = code; this.name = verifiedName; this.hostIn = true; this.hostGame = false;
       this.isRankedStandard = hostWelcome && hostWelcome.isRankedStandard === false ? false : (!this.opts.sameLoadout && !this.opts.presetId && !this.opts.coopMode && !this.opts.allVsAi && (!this.opts.mutators || this.opts.mutators.length === 0));
+      if (hostWelcome && typeof hostWelcome.weatherPreset === 'string') {
+        this.opts = normLobbyOpts({ weatherPreset: this.isRankedStandard ? 'default' : hostWelcome.weatherPreset }, this.opts);
+      } else if (this.isRankedStandard && this.opts.weatherPreset !== 'default') {
+        this.opts = normLobbyOpts({ weatherPreset: 'default' }, this.opts);
+      }
       this.coopCheckpoints = Array.isArray(hostWelcome && hostWelcome.coopCheckpoints) ? hostWelcome.coopCheckpoints.slice() : [];
       this.spectators = [];
       this.stopPublicPoll();
@@ -5329,6 +5411,11 @@ const Lobby = {
       if (welcome && welcome.roundsToWin != null) welcomeRulePatch.roundsToWin = welcome.roundsToWin;
       if (welcome && typeof welcome.halftimeSwap === 'boolean') welcomeRulePatch.halftimeSwap = welcome.halftimeSwap;
       if (welcome && typeof welcome.tacticalTimeout === 'boolean') welcomeRulePatch.tacticalTimeout = welcome.tacticalTimeout;
+      if (welcome && typeof welcome.weatherPreset === 'string') {
+        welcomeRulePatch.weatherPreset = this.isRankedStandard ? 'default' : welcome.weatherPreset;
+      } else if (this.isRankedStandard) {
+        welcomeRulePatch.weatherPreset = 'default';
+      }
       this.opts = normLobbyOpts(welcomeRulePatch, this.opts);
       this.coopCheckpoints = Array.isArray(welcome && welcome.coopCheckpoints) ? welcome.coopCheckpoints.slice() : [];
       this.pendingBrokenDestructibles = Array.isArray(welcome && welcome.brokenDestructibles)
@@ -6496,7 +6583,14 @@ const Lobby = {
     }));
     this.inGame = true;
     Engine.startGame({
-      opts: Object.assign({}, this.opts, { team: me.team, name: me.name, humans, coopCheckpoints: this.coopCheckpoints.slice() }),
+      opts: Object.assign({}, this.opts, {
+        team: me.team,
+        name: me.name,
+        humans,
+        isRankedStandard: this.isRankedStandard,
+        weatherPreset: this.isRankedStandard ? 'default' : (this.opts.weatherPreset || 'default'),
+        coopCheckpoints: this.coopCheckpoints.slice(),
+      }),
       ctx,
     }).then(() => {
       // 防止加载地图期间房主退出/断线/新一轮开始导致向已关闭通道发送陈旧 start
@@ -6899,6 +6993,8 @@ const Lobby = {
           name: this.name,
           spec: isSpec,
           spectatorOnly: isSpec,
+          isRankedStandard: this.isRankedStandard,
+          weatherPreset: this.isRankedStandard ? 'default' : ((m.opts && m.opts.weatherPreset) || this.opts.weatherPreset || 'default'),
           coopCheckpoints: this.coopCheckpoints.slice(),
         }),
         ctx,

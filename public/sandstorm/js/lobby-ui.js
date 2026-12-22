@@ -106,6 +106,41 @@ const LobbyUI = (() => {
     { id: 'charm_crown',  kind: 'charm', name: '统帅皇冠 (3D 挂件)',     req: '火星元帅 (35,000 XP) 或管理员专属授予', color: '#fbbf24' },
   ];
 
+  const WEATHER_PRESET_FALLBACK = [
+    { id: 'default',     name: '默认',     desc: '地图原厂预设光照与氛围' },
+    { id: 'noon',        name: '正午',     desc: '烈日高照 · 高对比清晰视野' },
+    { id: 'sunset',      name: '金色黄昏', desc: '低角度暖金余晖与长影' },
+    { id: 'rainstorm',   name: '暴雨',     desc: '雷雨闪电 · 湿地反射与雨声' },
+    { id: 'night',       name: '夜间',     desc: '月夜冷光 · 战术环境灯照明' },
+    { id: 'morning_fog', name: '晨雾',     desc: '薄雾氤氲 · 统一中远距雾效' },
+    { id: 'sandstorm',   name: '沙尘',     desc: '风沙呼啸 · 沙暴氛围与风声' },
+  ];
+  const WEATHER_RANKED_LOCK_TIP = '标准排位竞技模式固定为默认天气以确保双方绝对公平；勾选自定义词条、同装对决、好友协作或切换非竞技模式后可自由选择 6 套天气预设';
+
+  function getWeatherPresetList() {
+    if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.getPresetList === 'function') {
+      const list = WeatherPresets.getPresetList();
+      if (Array.isArray(list) && list.length) return list;
+    }
+    return WEATHER_PRESET_FALLBACK;
+  }
+
+  function isWeatherLockedFor(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.isRankedLocked === 'function') {
+      return !!WeatherPresets.isRankedLocked(o);
+    }
+    if (o.isRankedStandard === true || o.ranked === true) return true;
+    if (o.isRankedStandard === false) return false;
+    const mode = typeof o.mode === 'string' ? o.mode.trim().toLowerCase() : 'comp';
+    const isCompMode = mode === 'comp' || mode === 'wingman' || mode === 'elimination';
+    if ((o.online || o.isRoom) && isCompMode) {
+      const muts = Array.isArray(o.mutators) ? o.mutators : [];
+      return !o.sameLoadout && !o.presetId && !o.coopMode && !o.lowGrav && muts.length === 0;
+    }
+    return false;
+  }
+
   let activeTab = 'deploy';
   let activeGroup = 'tactical';
   let cloudPollTimer = null;
@@ -114,6 +149,7 @@ const LobbyUI = (() => {
   let cloudDraft = {
     mode: 'comp',
     map: 'dust',
+    weatherPreset: 'default',
     diff: 'normal',
     size: 5,
     region: 'apac',
@@ -391,6 +427,38 @@ const LobbyUI = (() => {
       }
     }
     ensureDeploySameLoadoutRow();
+    // F08 6 套天气预设选择器（标准竞技模式锁定默认天气并提示原因）
+    const weatherRow = $('optWeatherRow');
+    const weatherEl = $('optWeatherPresets');
+    const weatherHint = $('optWeatherHint');
+    if (weatherRow && weatherEl) {
+      const isSpaceMap = O.map === 'orbital' || O.map === 'iwanna';
+      weatherRow.classList.toggle('hidden', isSpaceMap);
+      const locked = isWeatherLockedFor({
+        mode: O.mode,
+        mutators: O.mutators,
+        sameLoadout: O.sameLoadout,
+        lowGrav: O.lowGrav,
+        online: false,
+        isRoom: false,
+      });
+      if (locked && O.weatherPreset && O.weatherPreset !== 'default') {
+        O.weatherPreset = 'default';
+      }
+      const curW = locked ? 'default' : (O.weatherPreset || 'default');
+      if (weatherHint) {
+        weatherHint.textContent = locked ? '标准竞技已锁定默认天气' : '支持 6 套天气与环境光影';
+        weatherHint.classList.toggle('locked', locked);
+        weatherHint.title = locked ? WEATHER_RANKED_LOCK_TIP : '自定义对局可实时切换 6 套天气预设';
+      }
+      const list = getWeatherPresetList();
+      weatherEl.innerHTML = list.map((w) => {
+        const on = curW === w.id;
+        const dis = locked && w.id !== 'default';
+        const tip = dis ? WEATHER_RANKED_LOCK_TIP : (w.desc || w.name);
+        return `<button type="button" class="weather-pill${on ? ' on' : ''}${dis ? ' locked' : ''}" data-weather="${esc(w.id)}" title="${esc(tip)}" aria-pressed="${on ? 'true' : 'false'}"${dis ? ' disabled aria-disabled="true"' : ''}>${esc(w.name)}</button>`;
+      }).join('');
+    }
     const slRow = $('optSameLoadoutRow');
     const slChk = $('optSameLoadoutChk');
     const slNote = $('optSameLoadoutNote');
@@ -504,6 +572,35 @@ const LobbyUI = (() => {
       mutBox.innerHTML = MUTATORS.map((m) => {
         const on = m.group === 'weapon' ? m.id === wepMut : cloudDraft.mutators.includes(m.id);
         return `<button type="button" class="cc-pill${on ? ' on' : ''}" data-cmut="${m.id}" aria-pressed="${on ? 'true' : 'false'}">${esc(m.name)}</button>`;
+      }).join('');
+    }
+    const cWeatherBox = $('cloudCreateWeather');
+    const cWeatherHint = $('cloudWeatherHint');
+    if (cWeatherBox) {
+      const locked = isWeatherLockedFor({
+        mode: cloudDraft.mode,
+        mutators: cloudDraft.mutators,
+        sameLoadout: cloudDraft.sameLoadout,
+        coopMode: cloudDraft.coopMode,
+        presetId: cloudDraft.presetId || '',
+        online: true,
+        isRoom: true,
+      });
+      if (locked && cloudDraft.weatherPreset !== 'default') {
+        cloudDraft.weatherPreset = 'default';
+      }
+      const curW = locked ? 'default' : (cloudDraft.weatherPreset || 'default');
+      if (cWeatherHint) {
+        cWeatherHint.textContent = locked ? '标准竞技锁定默认' : '房主同步至全员';
+        cWeatherHint.classList.toggle('locked', locked);
+        cWeatherHint.title = locked ? WEATHER_RANKED_LOCK_TIP : '所有加入房间的玩家将同步应用此天气预设';
+      }
+      const list = getWeatherPresetList();
+      cWeatherBox.innerHTML = list.map((w) => {
+        const on = curW === w.id;
+        const dis = locked && w.id !== 'default';
+        const tip = dis ? WEATHER_RANKED_LOCK_TIP : (w.desc || w.name);
+        return `<button type="button" class="cc-pill weather-pill${on ? ' on' : ''}${dis ? ' locked' : ''}" data-cweather="${esc(w.id)}" title="${esc(tip)}" aria-pressed="${on ? 'true' : 'false'}"${dis ? ' disabled aria-disabled="true"' : ''}>${esc(w.name)}</button>`;
       }).join('');
     }
     const regBox = $('cloudCreateRegion');
@@ -1122,6 +1219,31 @@ const LobbyUI = (() => {
       });
     }
 
+    const weatherEl = $('optWeatherPresets');
+    if (weatherEl) {
+      weatherEl.addEventListener('click', (e) => {
+        const b = e.target && e.target.closest ? e.target.closest('[data-weather]') : null;
+        if (!b || b.disabled || typeof Engine === 'undefined') return;
+        const locked = isWeatherLockedFor({
+          mode: Engine.opts.mode,
+          mutators: Engine.opts.mutators,
+          sameLoadout: Engine.opts.sameLoadout,
+          lowGrav: Engine.opts.lowGrav,
+          online: false,
+          isRoom: false,
+        });
+        const nextW = locked ? 'default' : (b.dataset.weather || 'default');
+        Engine.opts.weatherPreset = nextW;
+        Settings.data.weatherPreset = nextW;
+        Settings.save();
+        if (typeof Engine.applyWeatherPreset === 'function') {
+          Engine.applyWeatherPreset(nextW, Engine.opts);
+        }
+        renderDeployTab();
+        if (typeof Sound !== 'undefined' && Sound.play) { Sound.init(); Sound.play('ui_click'); }
+      });
+    }
+
     // Tab 3: Cloud Battles events
     const tabCloud = $('tabCloud');
     if (tabCloud) {
@@ -1188,6 +1310,22 @@ const LobbyUI = (() => {
             cloudDraft.sameLoadout = false;
           }
           cloudDraft.mutators = normMutators(Array.from(cur));
+          renderCloudTab();
+          if (typeof Sound !== 'undefined') Sound.play('ui_click');
+          return;
+        }
+        const cw = t.closest('[data-cweather]');
+        if (cw && !cw.disabled) {
+          const locked = isWeatherLockedFor({
+            mode: cloudDraft.mode,
+            mutators: cloudDraft.mutators,
+            sameLoadout: cloudDraft.sameLoadout,
+            coopMode: cloudDraft.coopMode,
+            presetId: cloudDraft.presetId || '',
+            online: true,
+            isRoom: true,
+          });
+          cloudDraft.weatherPreset = locked ? 'default' : (cw.dataset.cweather || 'default');
           renderCloudTab();
           if (typeof Sound !== 'undefined') Sound.play('ui_click');
           return;
@@ -1284,6 +1422,15 @@ const LobbyUI = (() => {
           Lobby.opts = Object.assign({}, Lobby.opts, {
             mode: cloudDraft.mode,
             map: cloudDraft.map,
+            weatherPreset: isWeatherLockedFor({
+              mode: cloudDraft.mode,
+              mutators: cloudDraft.mutators,
+              sameLoadout: cloudDraft.sameLoadout,
+              coopMode: cloudDraft.coopMode,
+              presetId: cloudDraft.presetId || '',
+              online: true,
+              isRoom: true,
+            }) ? 'default' : (cloudDraft.weatherPreset || 'default'),
             mutators: cloudDraft.mutators.slice(),
             sameLoadout: !!(V8_SL_MODES.has(cloudDraft.mode) && cloudDraft.sameLoadout),
             coopMode: !!cloudDraft.coopMode,
@@ -1570,6 +1717,8 @@ const LobbyUI = (() => {
     refreshCloudRooms,
     syncFullscreenButtons,
     updateTopBadges,
+    isWeatherLockedFor,
+    getWeatherPresetList,
 
     onMenuShown() {
       syncFullscreenButtons();

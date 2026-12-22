@@ -104,12 +104,39 @@ class Game {
         const pt = hitPt ? new THREE.Vector3(hitPt.x || 0, hitPt.y || 0, hitPt.z || 0) : new THREE.Vector3(br.center.x, br.center.y, br.center.z);
         const nn = hitN ? new THREE.Vector3(hitN.x || 0, hitN.y || 0.2, hitN.z || 0) : new THREE.Vector3(0, 1, 0);
         if (typeof Effects !== 'undefined' && Effects.shatter) Effects.shatter(pt, br.kind, nn);
-        const sName = br.kind === 'vent' ? 'imp_metal' : (Sound && Sound.has && Sound.has('glass_break') ? 'glass_break' : 'imp_ice');
+        const sName = br.kind === 'vent' ? 'imp_metal' : (br.kind === 'wood' ? 'imp_wood' : (Sound && Sound.has && Sound.has('glass_break') ? 'glass_break' : 'imp_ice'));
         this.playAt(sName, pt, { vol: 1.0, ref: 5, maxDist: 40, net: false });
         if (this.net && this.net.host) {
-          this.emit({ t: 'brk', id: br.id, k: br.kind, p: _nv(pt), n: _nv(nn) });
+          this.emit({ t: 'brk', id: br.id, k: br.kind, st: br.maxStage || br.stage || 2, p: _nv(pt), n: _nv(nn) });
         }
         if (!this.client && typeof Contracts !== 'undefined' && Contracts.onBreakableShatter) Contracts.onBreakableShatter({ kind: br.kind, mapId: this.map && this.map.id });
+      };
+      // F02 渐进破坏阶段回调（裂纹玻璃 / 破损木门）
+      this.world.onBreakableStage = (br, prevStage, nextStage, hitPt, hitN) => {
+        if (!br || nextStage <= prevStage) return;
+        const pt = hitPt ? new THREE.Vector3(hitPt.x || 0, hitPt.y || 0, hitPt.z || 0) : new THREE.Vector3(br.center.x, br.center.y, br.center.z);
+        const nn = hitN ? new THREE.Vector3(hitN.x || 0, hitN.y || 0.2, hitN.z || 0) : new THREE.Vector3(0, 1, 0);
+        if (nextStage < (br.maxStage || 2)) {
+          const matKey = br.kind === 'wood' ? 'wood' : (br.kind === 'vent' ? 'metal' : 'glass');
+          if (typeof Effects !== 'undefined' && Effects.impact) Effects.impact(pt, nn, matKey, null, true);
+          const sName = br.kind === 'wood' ? 'imp_wood' : (br.kind === 'vent' ? 'imp_metal' : 'imp_ice');
+          this.playAt(sName, pt, { vol: 0.82, ref: 4, maxDist: 32, net: false });
+          if (this.net && this.net.host) {
+            this.emit({ t: 'brk', id: br.id, k: br.kind, st: nextStage, p: _nv(pt), n: _nv(nn) });
+          }
+        }
+      };
+      // F03 动态门开关音效与房主同步
+      this.world.onDoorToggle = (door) => {
+        if (!door || !door.center) return;
+        const pt = new THREE.Vector3(door.center.x || 0, door.center.y || 1.1, door.center.z || 0);
+        const sndName = door.isOpen
+          ? (Sound && Sound.has && Sound.has('door_open') ? 'door_open' : 'imp_wood')
+          : (Sound && Sound.has && Sound.has('door_close') ? 'door_close' : 'imp_wood');
+        this.playAt(sndName, pt, { vol: 0.78, ref: 4.5, maxDist: 28, rev: 0.14, net: false });
+        if (this.net && this.net.host) {
+          this.emit({ t: 'door', id: door.id, o: door.isOpen ? 1 : 0, d: door.openDir || 1, r: door.rev || 0 });
+        }
       };
       this.world.onCrumbleBreak = (tile) => {
         if (!tile || !tile.center) return;
@@ -446,7 +473,25 @@ class Game {
 
   // ---------------- 联机广播与中途加入世界快照 ----------------
   emit(ev) { if (this.net && this.net.host) this.net.emit(ev); }
+  // F04 水面涉水涟漪 & 沙地脚下轻扬尘（纯表层视觉/水花反馈，绝不改变脚步探测半径与音量规则）
+  _triggerSurfaceStepFx(name, pos, o) {
+    if (!pos || typeof name !== 'string' || !name.startsWith('step_')) return;
+    if (!this.world || typeof this.world.getSurfaceType !== 'function' || typeof Effects === 'undefined') return;
+    const surf = this.world.getSurfaceType(pos.x, pos.y, pos.z);
+    if (surf === 'water') {
+      const actor = o && o.src != null ? this.actors.find((x) => x && x.id === o.src) : null;
+      const spd = actor && actor.hspeed ? actor.hspeed() : 4.2;
+      if (Effects.waterStep) Effects.waterStep(pos, spd);
+      if (typeof Sound !== 'undefined' && Sound.has && Sound.has('water_wade')) {
+        Sound.play('water_wade', { pos, vol: 0.24, ref: 2.5, roll: 1.4, rev: 0.06 });
+      }
+    } else if (surf === 'sand') {
+      const actor = o && o.src != null ? this.actors.find((x) => x && x.id === o.src) : null;
+      if (Effects.sandFootDust) Effects.sandFootDust(pos, actor ? actor.vel : null, 0.55);
+    }
+  }
   emitSnd(name, pos, o) {
+    this._triggerSurfaceStepFx(name, pos, o);
     if (!(this.net && this.net.host)) return;
     const oo = Object.assign({}, o); delete oo.src; delete oo.net;
     this.net.emit({ t: 'snd', n: name, p: _nv(pos), o: oo, s: o.src });
@@ -485,17 +530,28 @@ class Game {
         }
       }
     }
-    const rawSmokes = (typeof Effects !== 'undefined' && ((typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes)) || [];
-    const smokes = [];
-    for (const s of rawSmokes) {
-      if (!s || !s.pos || s.t >= (s.life || 18)) continue;
-      smokes.push({ p: _nv(s.pos), t: _r2(s.t || 0), life: _r2(s.life || 18) });
-    }
-    const fires = [];
-    for (const f of this.fires) {
-      if (!f || !f.pos || f.t >= (f.life || 7.5)) continue;
-      fires.push({ p: _nv(f.pos), t: _r2(f.t || 0), life: _r2(f.life || 7.5), r: _r2(f.r || 3.3) });
-    }
+    const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+    const smokes = (VU && typeof VU.exportSmokeSnapshots === 'function' && VU.getSmokes().length > 0)
+      ? VU.exportSmokeSnapshots(this.time)
+      : (() => {
+        const rawSmokes = (typeof Effects !== 'undefined' && ((typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes)) || [];
+        const list = [];
+        for (const s of rawSmokes) {
+          if (!s || !s.pos || s.t >= (s.life || 18)) continue;
+          list.push({ p: _nv(s.pos), t: _r2(s.t || 0), life: _r2(s.life || 18) });
+        }
+        return list;
+      })();
+    const fires = (VU && typeof VU.exportFireSnapshots === 'function' && VU.getFires().length > 0)
+      ? VU.exportFireSnapshots(this.time)
+      : (() => {
+        const list = [];
+        for (const f of this.fires) {
+          if (!f || !f.pos || f.t >= (f.life || 7.5)) continue;
+          list.push({ p: _nv(f.pos), t: _r2(f.t || 0), life: _r2(f.life || 7.5), r: _r2(f.r || 3.3) });
+        }
+        return list;
+      })();
     const pings = [];
     for (const p of this.pings) {
       if (!p || !p.pos || p.t >= (p.ttl || 5.5)) continue;
@@ -536,6 +592,10 @@ class Game {
       fires,
       pings,
       broken: (this.world && typeof this.world.getBrokenBreakableIds === 'function') ? this.world.getBrokenBreakableIds() : [],
+      breakableStages: (this.world && typeof this.world.getBreakableStates === 'function') ? this.world.getBreakableStates() : [],
+      doors: (this.world && typeof this.world.exportDoorStates === 'function') ? this.world.exportDoorStates() : [],
+      props: (this.world && typeof this.world.exportPropStates === 'function') ? this.world.exportPropStates() : [],
+      weatherPreset: (this.opts && this.opts.weatherPreset) || 'default',
       matchId: this.matchId, combatSeq: this.combatSeq,
       round,
       site: (md && md.bomb && md.bomb.site) || '',
@@ -925,28 +985,48 @@ class Game {
       const meta = { round: snapRound, ...(hasValidVer ? { dropVer: rawVer } : {}) };
       for (const d of snap.drops) this.restoreDrop(d, true, meta);
     }
+    const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
     if (Array.isArray(snap.smokes) && typeof Effects !== 'undefined' && Effects.smoke) {
-      const curSmokes = (typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes || [];
-      for (const s of snap.smokes) {
-        if (!s || !Array.isArray(s.p)) continue;
-        const pos = _vn(s.p, new THREE.Vector3());
-        if (curSmokes.some((x) => x && x.pos && x.pos.distanceTo(pos) < 0.7)) continue;
-        const rem = Math.max(0.5, (Number(s.life) || 18) - (Number(s.t) || 0));
-        const sm = Effects.smoke(pos);
-        if (sm) { sm.life = rem; sm.t = 0; }
+      if (VU && typeof VU.importSmokeSnapshots === 'function') {
+        const addedSmokes = VU.importSmokeSnapshots(snap.smokes, this.world, this.time);
+        const curSmokes = (typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes || [];
+        for (const vol of addedSmokes) {
+          const pos = new THREE.Vector3(vol.pos.x, vol.pos.y, vol.pos.z);
+          if (curSmokes.some((x) => x && ((x.id && x.id === vol.id) || (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
+          const elapsed = Math.max(0, this.time - vol.createdAt);
+          const sm = Effects.smoke(pos, { id: vol.id, vol, createdAt: vol.createdAt, life: vol.life, maxR: vol.maxR, elapsed });
+          if (sm) { sm.life = vol.life; sm.t = elapsed; }
+        }
+      } else {
+        const curSmokes = (typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes || [];
+        for (const s of snap.smokes) {
+          if (!s || !Array.isArray(s.p)) continue;
+          const pos = _vn(s.p, new THREE.Vector3());
+          if (curSmokes.some((x) => x && x.pos && x.pos.distanceTo(pos) < 0.7)) continue;
+          const rem = Math.max(0.5, (Number(s.life) || 18) - (Number(s.t) || 0));
+          const sm = Effects.smoke(pos);
+          if (sm) { sm.life = rem; sm.t = 0; }
+        }
       }
     }
     if (Array.isArray(snap.fires)) {
+      const importedPatches = (VU && typeof VU.importFireSnapshots === 'function')
+        ? VU.importFireSnapshots(snap.fires, this.world, this.time)
+        : [];
+      const patchById = new Map(importedPatches.map((pt) => [pt.id, pt]));
       for (const f of snap.fires) {
         if (!f || !Array.isArray(f.p)) continue;
         const pos = _vn(f.p, new THREE.Vector3());
-        if (this.fires.some((x) => x && x.pos && x.pos.distanceTo(pos) < 0.7)) continue;
+        if (this.fires.some((x) => x && ((f.id && x.id === f.id) || (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
         const life = Number(f.life) || 7.5;
         const elapsed = Number(f.t) || 0;
         const rem = Math.max(0.4, life - elapsed);
         const rad = Number(f.r) || 3.3;
-        const fx = (typeof Effects !== 'undefined' && Effects.fire) ? Effects.fire(pos, rem, rad) : null;
-        this.fires.push({ pos, owner: null, t: elapsed, life, r: rad, fx, tick: 0, sfxT: 0 });
+        const patch = (f.id && patchById.get(f.id)) || null;
+        const fx = (typeof Effects !== 'undefined' && Effects.fire)
+          ? Effects.fire(pos, rem, rad, { id: f.id, patch, cells: f.cells, elapsed, world: this.world })
+          : null;
+        this.fires.push({ id: f.id || ('fire_snap_' + this.fires.length), pos, owner: null, t: elapsed, life, r: rad, fx, patch, tick: 0, sfxT: 0 });
       }
     }
     if (Array.isArray(snap.pings)) {
@@ -978,8 +1058,28 @@ class Game {
       if (hasRound) this.mode.round = rawRound;
       if (snap.site && this.mode.bomb) this.mode.bomb.site = snap.site;
     }
-    if (Array.isArray(snap.broken)) {
+    if (Array.isArray(snap.breakableStages) && snap.breakableStages.length && this.world?.mergeBreakableStages) {
+      this.world.mergeBreakableStages(snap.breakableStages, hasRound ? rawRound : snap.round, false);
+    } else if (Array.isArray(snap.broken)) {
       this.world?.mergeBrokenBreakables?.(snap.broken, hasRound ? rawRound : snap.round);
+    }
+    if (Array.isArray(snap.doors) && this.world) {
+      if (typeof this.world.applyDoorStates === 'function') this.world.applyDoorStates(snap.doors, { immediate: true });
+      else if (typeof this.world.syncDoorStates === 'function') this.world.syncDoorStates(snap.doors, { immediate: true });
+    }
+    if (Array.isArray(snap.props) && this.world) {
+      if (typeof this.world.applyPropStates === 'function') this.world.applyPropStates(snap.props);
+      else if (typeof this.world.syncCoverPropStates === 'function') this.world.syncCoverPropStates(snap.props);
+    }
+    if (typeof snap.weatherPreset === 'string' && this.opts) {
+      this.opts.weatherPreset = snap.weatherPreset;
+      if (typeof window !== 'undefined' && window.WeatherPresets && typeof window.WeatherPresets.apply === 'function' && this.eng) {
+        window.WeatherPresets.apply(this.eng, snap.weatherPreset, {
+          mode: this.opts.mode,
+          isRankedStandard: this.opts.isRankedStandard,
+          online: !!this.net,
+        });
+      }
     }
     return true;
   }
@@ -1038,7 +1138,7 @@ class Game {
     }
     return out.set(a.pos.x, a.pos.y + (part === 'head' ? a.eyeHeight() + 0.05 : a.eyeHeight() * 0.72), a.pos.z);
   }
-  visible(a, b) { return this.world.clear(a.x, a.y, a.z, b.x, b.y, b.z) && !Effects.smokeBlocks(a, b); }
+  visible(a, b) { return this.world.clear(a.x, a.y, a.z, b.x, b.y, b.z) && !Effects.smokeBlocks(a, b, this.time); }
   teammateInLine(a, eye, p) {
     if (this.mode && this.mode.id === 'ffa') return false;
     const dx = p.x - eye.x, dy = p.y - eye.y, dz = p.z - eye.z, L = Math.hypot(dx, dy, dz);
@@ -1072,6 +1172,7 @@ class Game {
   playAt(name, pos, o = {}) {
     // 房主默认把定位音同步给所有人；加入者自己会模拟出来的（枪声/弹着/手雷）标 net:false
     if (o.net !== false) this.emitSnd(name, pos, o);
+    else if (typeof this._triggerSurfaceStepFx === 'function') this._triggerSurfaceStepFx(name, pos, o);
     const cam = this.camera.position;
     const d = cam.distanceTo(pos);
     if (o.maxDist && d > o.maxDist) return;
@@ -1162,7 +1263,7 @@ class Game {
               if (ah.group === 'head' && Effects.headshotSpark) Effects.headshotSpark(pt, d, !!(v.armor > 0 && v.helmet));
               if (pelletAudioOk) this.playAt('imp_flesh', pt, { vol: pelletIdx ? 0.45 : 0.72, ref: 2, maxDist: 35, rev: 0, delay: pelletIdx * 0.018, net: false });
             }
-            const thruSmoke = !!(typeof Effects !== 'undefined' && Effects.smokeBlocks && Effects.smokeBlocks(o, pt));
+            const thruSmoke = !!(typeof Effects !== 'undefined' && Effects.smokeBlocks && Effects.smokeBlocks(o, pt, this.time));
             this.applyDamage(v, sh, damage, ah.group, def, d, pt, wall, false, {
               wall, smoke: thruSmoke, noscope: shNoscope, air: shAir, blind: shBlind,
               wasScoped: !!wasScoped, lastRound: !!opts?.lastRound,
@@ -1195,10 +1296,21 @@ class Game {
       }
       Effects.impact(hp, n, whBox.mat, d, whBox.noDecal);
       if (!tracerEnd) tracerEnd = hp.clone();
+      // F05 子弹命中微小物/轻型路障施加物理冲量
+      if (this.world) {
+        const propHit = typeof this.world.onBulletHitProp === 'function'
+          ? this.world.onBulletHitProp({ origin: _g1.set(ox, oy, oz), dir: d, maxDist: whT + 0.15, hitPoint: hp, impulse: Math.max(2, dmg * 0.08) })
+          : null;
+        if (propHit && propHit.kind === 'cover' && this.net && this.net.host && typeof this.world.exportPropStates === 'function') {
+          this.emit({ t: 'props', list: this.world.exportPropStates() });
+        }
+      }
+      const surfType = (this.world && typeof this.world.getSurfaceType === 'function') ? this.world.getSurfaceType(hp.x, hp.y, hp.z) : null;
       const mat = MATS[whBox.mat] || MATS.stone;
       if (pelletAudioOk && hp.distanceToSquared(this.camera.position) < 900) {
-        this.playAt(mat.snd, hp, { vol: pelletIdx ? 0.34 : 0.5, ref: 1.5, maxDist: 30, rev: 0, delay: pelletIdx * 0.018, net: false });
-        if (pelletIdx === 0 && mat.fx !== 'sand' && Math.random() < 0.12) this.playAt('ricochet', hp, { vol: 0.35, ref: 2, maxDist: 30, net: false });
+        const impSnd = (surfType === 'water' && Sound && Sound.has && Sound.has('imp_water')) ? 'imp_water' : mat.snd;
+        this.playAt(impSnd, hp, { vol: pelletIdx ? 0.34 : 0.5, ref: 1.5, maxDist: 30, rev: 0, delay: pelletIdx * 0.018, net: false });
+        if (pelletIdx === 0 && surfType !== 'water' && mat.fx !== 'sand' && Math.random() < 0.12) this.playAt('ricochet', hp, { vol: 0.35, ref: 2, maxDist: 30, net: false });
       }
       // 多盒穿透：按每个碰撞盒各自材质的 mat.pen 与 mat.dmg 扣减剩余穿透预算
       const penPower = def.pen || 0;
@@ -1235,6 +1347,13 @@ class Game {
       ox = px + d.x * 0.01; oy = py + d.y * 0.01; oz = pz + d.z * 0.01;
     }
     if (!tracerEnd) tracerEnd = new THREE.Vector3(o.x + d.x * 100, o.y + d.y * 100, o.z + d.z * 100);
+    // F06 子弹穿烟局部微涡视觉扰动（纯装饰微涡，绝不提供透视作弊）
+    if (pelletIdx === 0 && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.registerBulletDisturbance === 'function') {
+      const distHits = window.VolumetricUtil.registerBulletDisturbance(o, tracerEnd, this.time);
+      if (distHits && distHits.length && typeof Effects !== 'undefined' && Effects.smokeDisturb) {
+        for (let hi = 0; hi < distHits.length; hi++) Effects.smokeDisturb(distHits[hi], d);
+      }
+    }
     // R01 / R04: 记录单发枪火事件与回合内射击/命中统计（仅首发弹丸记录，避免霰弹重复计数）
     if (pelletIdx === 0 && sh && !this.client) {
       if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.onShot === 'function') {
@@ -2527,9 +2646,45 @@ class Game {
       if (g.mesh) g.mesh.visible = false;
       Effects.explosion(p);
       this.playAt('explode', p, { vol: 1.7, ref: 11, roll: 0.78, rev: 0.65, net: false });
-      // 冲击波同步震碎范围内可破坏玻璃与通风口
+      // 冲击波同步震碎范围内可破坏玻璃与通风口 + F02 吊灯摆动 + F05 爆炸带起微小物
       if (!this.client && this.world && typeof this.world.damageBreakablesInRadius === 'function') {
         this.world.damageBreakablesInRadius(p, 7.5, 160);
+      }
+      if (this.world && typeof this.world.impulseChandeliersInRadius === 'function') {
+        this.world.impulseChandeliersInRadius(p, 8.5, 9.0);
+      }
+      if (this.world && typeof this.world.onExplosionProps === 'function') {
+        const movedProps = this.world.onExplosionProps(p, 8.5, 11.0);
+        if (movedProps && !this.client && this.net && this.net.host && typeof this.world.exportPropStates === 'function') {
+          const st = this.world.exportPropStates();
+          if (st && st.length) this.emit({ t: 'props', list: st });
+        }
+      }
+      // F06 HE 爆轰按统一时钟确定性驱散烟雾再回填（房主/加入端/Bot 100% 一致）
+      if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.applyExplosionDisruption === 'function') {
+        const disList = window.VolumetricUtil.applyExplosionDisruption({
+          pos: p,
+          radius: 4.8,
+          now: this.time,
+          openAt: this.time,
+          peakDur: 1.45,
+          refillDur: 1.25,
+        });
+        for (let di = 0; di < disList.length; di++) {
+          const dd = disList[di];
+          if (typeof Effects !== 'undefined' && Effects.smokeDisrupt) Effects.smokeDisrupt(dd);
+          if (!this.client && this.net && this.net.host) {
+            this.emit({
+              t: 'smoke_disrupt',
+              smokeId: dd.smokeId,
+              p: dd.p,
+              r: dd.r,
+              openAt: dd.openAt,
+              peakDur: dd.peakDur,
+              refillDur: dd.refillDur,
+            });
+          }
+        }
       }
       for (const a of this.actors) {
         if (!a.alive || a.disconnected) continue;
@@ -2589,7 +2744,7 @@ class Game {
       for (const a of this.actors) {
         if (!a.alive || a.disconnected) continue;
         const eye = a.eyePos(_g2), d = eye.distanceTo(p);
-        if (d > 32 || !this.world.clear(p.x, p.y + 0.1, p.z, eye.x, eye.y, eye.z) || Effects.smokeBlocks(p, eye)) continue;
+        if (d > 32 || !this.world.clear(p.x, p.y + 0.1, p.z, eye.x, eye.y, eye.z) || Effects.smokeBlocks(p, eye, this.time)) continue;
         const f = a.forward(_g3), dir = _g4.subVectors(p, eye).normalize();
         const dot = f.dot(dir);
         const ang = dot > 0.6 ? 1 : dot > 0 ? 0.55 + dot * 0.75 : dot > -0.2 ? 0.36 + (dot + 0.2) * 0.95 : clamp(0.12 + (dot + 1.0) * 0.25, 0.12, 0.32);
@@ -2629,9 +2784,10 @@ class Game {
         }
       }
     } else if (g.id === 'smoke') {
-      Effects.smoke(p);
+      const smokeId = g.utilId || ('smk_' + (++this.combatSeq));
+      const sm = Effects.smoke(p, { id: smokeId, createdAt: this.time, life: 18, maxR: 3.6, world: this.world });
       this.playAt('smokepop', p, { vol: 1.0, ref: 4, net: false });
-      if (!this.client) this.extinguishFiresAt(p, 4.4, g.owner, g.utilId);
+      if (!this.client) this.extinguishFiresAt(p, 4.4, g.owner, g.utilId, sm && sm.vol);
     } else if (g.id === 'molotov') {
       if (g.mesh) g.mesh.visible = false;
       if (!this.client) this.spawnFire(p, g.owner, g.utilId);
@@ -2750,7 +2906,41 @@ class Game {
 
   spawnFire(p, owner, utilId) {
     const pos = p.clone();
-    // 落入已展开的烟雾弹内时直接熄灭
+    const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+    const fireId = 'fire_' + (++this.combatSeq);
+    if (VU && typeof VU.createFirePatch === 'function') {
+      const patch = VU.createFirePatch({
+        id: fireId,
+        utilId: utilId || fireId,
+        pos,
+        ownerId: owner ? owner.id : null,
+        createdAt: this.time,
+        life: 7.5,
+        maxR: 3.3,
+        world: this.world,
+      });
+      if (patch && typeof VU.extinguishPatchByActiveSmokes === 'function') {
+        const maskRes = VU.extinguishPatchByActiveSmokes(patch, this.time, this.world);
+        if (maskRes.remaining === 0) {
+          if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
+          this.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
+          this.emit({ t: 'ext', p: _nv(pos), f: 1 });
+          return;
+        }
+        if (maskRes.extinguished > 0 && Effects.steamPuff) {
+          Effects.steamPuff(pos, 1.6);
+        }
+      }
+      const firePos = patch ? new THREE.Vector3(patch.pos.x, patch.pos.y, patch.pos.z) : pos;
+      this.playAt('moly_break', firePos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
+      if (Effects.fire) Effects.fire(firePos, 7.5, 3.3, { id: fireId, utilId: utilId || fireId, patch, createdAt: this.time, world: this.world });
+      this.fires.push({ id: fireId, utilId: utilId || fireId, pos: firePos, r: 3.3, t: 0, life: 7.5, tickT: 0, crackleT: 0.4, owner, patch });
+      const activeCells = patch ? patch.cells.filter((c) => c.active).map((c) => [_r2(c.x), _r2(c.y), _r2(c.z)]) : null;
+      this.emit({ t: 'fire', id: fireId, p: _nv(firePos), ...(activeCells ? { cells: activeCells } : {}) });
+      this.noise(owner || this.player, firePos, 32);
+      return;
+    }
+    // 兼容兜底路径
     if (Effects.smokes && Effects.smokes.some((s) => s.r > 1.5 && Math.hypot(s.pos.x - pos.x, s.pos.z - pos.z) < s.r + 0.6 && Math.abs(s.pos.y - pos.y) < 2.5)) {
       if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
       this.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
@@ -2759,12 +2949,52 @@ class Game {
     }
     this.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
     if (Effects.fire) Effects.fire(pos, 7.5, 3.3);
-    const fireId = 'fire_' + (++this.combatSeq);
     this.fires.push({ id: fireId, utilId: utilId || fireId, pos, r: 3.3, t: 0, life: 7.5, tickT: 0, crackleT: 0.4, owner });
-    this.emit({ t: 'fire', p: _nv(pos) });
+    this.emit({ t: 'fire', id: fireId, p: _nv(pos) });
     this.noise(owner || this.player, pos, 32);
   }
-  extinguishFiresAt(p, radius = 4.4, extOwner = null, smokeUtilId = null) {
+  extinguishFiresAt(p, radius = 4.4, extOwner = null, smokeUtilId = null, smokeVol = null) {
+    const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+    if (VU && typeof VU.extinguishFireBySmoke === 'function' && VU.getFires().length > 0) {
+      const res = VU.extinguishFireBySmoke(smokeVol || p, radius, this.world);
+      const extIds = new Set(res.extinguishedPatches.map((pt) => pt.id));
+      let recordedAny = false;
+      const recordExt = (fireId) => {
+        if (extOwner && typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility) {
+          window.RoundReplay.Utility.recordFireExtinguished({
+            utilId: smokeUtilId || ('smoke_' + extOwner.id + '_' + (++this.combatSeq)),
+            throwerId: extOwner.id,
+            throwerName: extOwner.name,
+            throwerTeam: extOwner.team,
+            fireId: fireId || ('fire_' + (++this.combatSeq)),
+          });
+          recordedAny = true;
+        }
+      };
+      for (let i = this.fires.length - 1; i >= 0; i--) {
+        const f = this.fires[i];
+        if (f && extIds.has(f.id)) {
+          this.fires.splice(i, 1);
+          recordExt(f.id);
+        }
+      }
+      for (let i = 0; i < res.partialPatches.length; i++) {
+        const pp = res.partialPatches[i];
+        if (pp && pp.patch) recordExt(pp.patch.id);
+      }
+      if (recordedAny) this._syncUtilityStats();
+      if (res.totalExtinguishedCells > 0) {
+        if (Effects.extinguishFireCells) Effects.extinguishFireCells(res.extinguishedCells);
+        this.playAt('fire_extinguish', p, { vol: 1.15, ref: 6, roll: 0.9, rev: 0.25, net: false });
+        this.emit({
+          t: 'ext',
+          p: _nv(p),
+          r: _r2(radius),
+          cells: res.extinguishedCells.slice(0, 36).map((c) => [_r2(c.x), _r2(c.y), _r2(c.z)]),
+        });
+      }
+      return res.totalExtinguishedCells;
+    }
     let ext = 0;
     for (let i = this.fires.length - 1; i >= 0; i--) {
       const f = this.fires[i];
@@ -2795,10 +3025,19 @@ class Game {
     const dpsMin = mDef.dpsMin || 45;
     const dpsMax = mDef.dpsMax || 76;
     const fireDef = { id: 'molotov', armorPen: mDef.armorPen || 0.82, type: 'grenade', name: '燃烧弹', killReward: 300 };
+    const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
     for (let i = this.fires.length - 1; i >= 0; i--) {
       const f = this.fires[i];
       f.t += dt;
-      if (f.t >= f.life) { this.fires.splice(i, 1); continue; }
+      if (f.patch && (!f.patch.active || !f.patch.cells.some((c) => c.active))) {
+        this.fires.splice(i, 1);
+        continue;
+      }
+      if (f.t >= f.life) {
+        if (VU && f.id && typeof VU.removeFire === 'function') VU.removeFire(f.id);
+        this.fires.splice(i, 1);
+        continue;
+      }
       f.crackleT -= dt;
       if (f.crackleT <= 0) {
         f.crackleT = rand(0.55, 0.95);
@@ -2810,12 +3049,18 @@ class Game {
         const dmg = lerp(dpsMin, dpsMax, clamp(f.t / 3, 0, 1)) * 0.25;
         for (const a of this.actors) {
           if (!a.alive || a.disconnected) continue;
-          const dx = a.pos.x - f.pos.x, dz = a.pos.z - f.pos.z;
-          if (dx * dx + dz * dz > f.r * f.r) continue;
-          if (Math.abs(a.pos.y - f.pos.y) >= 1.8) continue;
-          // 隔墙不灼烧（world.clear LOS 校验）
-          if (!this.world.clear(f.pos.x, f.pos.y + 0.35, f.pos.z, a.pos.x, a.pos.y + 0.5, a.pos.z)) continue;
-          const dir = _g3.set(dx, 0.5, dz).normalize();
+          let burning = false;
+          if (f.patch && VU && typeof VU.isActorInFire === 'function') {
+            burning = VU.isActorInFire(f.patch, a.pos, this.world);
+          } else {
+            const dx = a.pos.x - f.pos.x, dz = a.pos.z - f.pos.z;
+            const dy = a.pos.y - f.pos.y;
+            if (dx * dx + dz * dz <= f.r * f.r && dy >= -0.35 && dy <= 1.35) {
+              burning = this.world.clear(f.pos.x, f.pos.y + 0.35, f.pos.z, a.pos.x, a.pos.y + 0.5, a.pos.z);
+            }
+          }
+          if (!burning) continue;
+          const dir = _g3.set(a.pos.x - f.pos.x, 0.5, a.pos.z - f.pos.z).normalize();
           this.applyDamage(a, f.owner, a === f.owner ? dmg * 0.75 : dmg, 'chest', Object.assign({ utilId: f.utilId || f.id }, fireDef), dir, a.pos, false);
         }
       }
@@ -2994,7 +3239,7 @@ class Game {
     const lim = wh ? wh.t : maxD;
     const ah = this.rayActors(eye.x, eye.y, eye.z, dir, lim, new Set([a]));
     let hitPt, danger = false;
-    if (ah && ah.actor && this.isEnemy(a, ah.actor) && !Effects.smokeBlocks(eye, _g1.copy(eye).addScaledVector(dir, ah.t))) {
+    if (ah && ah.actor && this.isEnemy(a, ah.actor) && !Effects.smokeBlocks(eye, _g1.copy(eye).addScaledVector(dir, ah.t), this.time)) {
       danger = true;
       hitPt = eye.clone().addScaledVector(dir, ah.t);
     } else if (wh) {
@@ -3713,7 +3958,7 @@ class Game {
       }
     }
     if (this.client) return this.tickClient(dt);
-    if (this.world && typeof this.world.updateDynamic === 'function') this.world.updateDynamic(dt, this.time);
+    if (this.world && typeof this.world.updateDynamic === 'function') this.world.updateDynamic(dt, this.time, this.actors);
     if (this.net) this.net.preTick();
     this.updateBlackboard(dt);
     for (const a of this.actors) if (a.brain && a.alive && !a.disconnected) a.brain.tick(dt);
@@ -3753,6 +3998,8 @@ class Game {
     // 在地上捡枪消耗 usePressed 前，先处理异变生化英雄 E 键觉醒
     if (this.mode && typeof this.mode.tryHeroTransform === 'function') this.mode.tryHeroTransform();
     this.updateDrops(dt);
+    // F03 动态门 E 键交互：严格排在英雄觉醒、安拆包、地面拾取之后
+    this.updateDoorInteractions();
     this.mode.tick(dt);
     this._tickSpottingAndPings(dt);
     if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordSample === 'function') {
@@ -3775,7 +4022,7 @@ class Game {
   }
   // 加入者：只模拟自己的移动；手雷 / 掉落物照房主给的初速度本地演算
   tickClient(dt) {
-    if (this.world && typeof this.world.updateDynamic === 'function') this.world.updateDynamic(dt, this.time);
+    if (this.world && typeof this.world.updateDynamic === 'function') this.world.updateDynamic(dt, this.time, this.actors);
     const P = this.player;
     if (!this.spectatorOnly) P.simulate(dt);
     if (P.alive && !this.spectatorOnly) {
@@ -3797,6 +4044,7 @@ class Game {
     this.updateGrenades(dt);
     this.updateDecoys(dt);
     this.updateDrops(dt);
+    this.updateDoorInteractions();
     for (let i = this.pings.length - 1; i >= 0; i--) {
       this.pings[i].t += dt;
       if (this.pings[i].t >= this.pings[i].ttl) this.pings.splice(i, 1);
@@ -3870,6 +4118,8 @@ class Game {
     if (remoteRound != null) this.world?.beginBreakableRound?.(remoteRound);
     else this.world?.resetBreakables?.();
     if (this.world && typeof this.world.resetDynamic === 'function') this.world.resetDynamic();
+    if (this.world && typeof this.world.resetDoors === 'function') this.world.resetDoors();
+    if (this.world && typeof this.world.resetMicroProps === 'function') this.world.resetMicroProps();
     if (this._clientSupply) {
       if (this._clientSupply.mesh) { this.scene.remove(this._clientSupply.mesh); disposeObj(this._clientSupply.mesh); }
       this._clientSupply = null;
@@ -4084,6 +4334,49 @@ class Game {
     }
   }
 
+  findNearbyDoorForActor(a) {
+    if (!a || !a.alive || a.disconnected || !this.world) return null;
+    const finder = this.world.findInteractableDoor || this.world.findNearbyDoor;
+    if (typeof finder !== 'function') return null;
+    const eye = a.eyePos ? a.eyePos(_g1) : a.pos;
+    const fwd = a.forward ? a.forward(_g2) : _g2.set(-Math.sin(a.yaw || 0), 0, -Math.cos(a.yaw || 0));
+    return finder.call(this.world, eye, fwd, 2.8);
+  }
+
+  toggleDoor(doorId, actor) {
+    if (!doorId || !this.world || typeof this.world.toggleDoor !== 'function') return null;
+    const pos = actor && actor.pos ? actor.pos : null;
+    return this.world.toggleDoor(doorId, pos, { actors: this.actors });
+  }
+
+  updateDoorInteractions() {
+    if (!this.world) return;
+    if (this.client) {
+      const P = this.player;
+      if (!P || !P.alive || this.spectatorOnly || !P.cmd || !P.cmd.usePressed) return;
+      const usingBomb = P.planting || P.defusing || this.canDefuseAt(P) || this.plantSiteAt(P);
+      if (usingBomb) return;
+      if (this.hasAnyPickupDropNear && this.hasAnyPickupDropNear(P)) return;
+      const nearDoor = this.findNearbyDoorForActor(P);
+      if (nearDoor && nearDoor.doorId && this.net && typeof this.net.send === 'function') {
+        this.net.send({ t: 'door', id: nearDoor.doorId });
+        P.cmd.usePressed = false;
+      }
+      return;
+    }
+    for (const a of this.actors) {
+      if (!a || !a.alive || a.mirror || a.disconnected || !a.cmd || !a.cmd.usePressed) continue;
+      const usingBomb = a.planting || a.defusing || this.canDefuseAt(a) || this.plantSiteAt(a);
+      if (usingBomb) continue;
+      if (this.hasAnyPickupDropNear && this.hasAnyPickupDropNear(a)) continue;
+      const nearDoor = this.findNearbyDoorForActor(a);
+      if (nearDoor && nearDoor.doorId) {
+        this.toggleDoor(nearDoor.doorId, a);
+        a.cmd.usePressed = false;
+      }
+    }
+  }
+
   canDefuseAt(a) {
     if (!C4Clock.active(this.mode) || !a || !a.alive || a.disconnected || a.team !== 'CT' || !a.onGround) return false;
     const p = this.mode.bomb.pos;
@@ -4139,6 +4432,20 @@ class Game {
       if (!HUD.setContextTarget) HUD.setPrompt(`[${useKey}] 交换 ${nearDrop.inst.def.name}`);
       return;
     }
+    // 4) F03 动态门交互提示（严格低于 C4 安拆包与地面捡枪优先级）
+    const nearDoor = this.findNearbyDoorForActor(P);
+    if (nearDoor && nearDoor.doorId) {
+      const doorLabel = nearDoor.label || (nearDoor.isOpen ? '关闭门' : '打开门');
+      this.contextTarget = {
+        kind: 'door',
+        doorId: nearDoor.doorId,
+        isOpen: !!nearDoor.isOpen,
+        label: doorLabel,
+        dist: nearDoor.dist,
+      };
+      if (!HUD.setContextTarget) HUD.setPrompt(`[${useKey}] ${doorLabel}`);
+      return;
+    }
     HUD.setPrompt('');
   }
 
@@ -4183,7 +4490,7 @@ class Game {
     this.updateCamera(dt);
     // 靶场 3.0 抛物线实时预览
     if (this.mode && this.mode.renderTraj) this.mode.renderTraj();
-    Effects.update(dt, cam);
+    Effects.update(dt, cam, this.time);
     const kcOrMvp = typeof KillcamMVP !== 'undefined' && (
       (KillcamMVP.isKillcamActive && KillcamMVP.isKillcamActive()) ||
       (KillcamMVP.isMvpActive && KillcamMVP.isMvpActive())

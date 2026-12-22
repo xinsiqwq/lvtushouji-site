@@ -3589,3 +3589,47 @@ body.touch-hud-active #nadePipWrap .np-viewport { height: 96px; }
 @media (max-width: 720px) {
   .rtl-body, .mvp-lineup, .rte-grid { grid-template-columns: 1fr; }
 }
+
+/* F08 6 套动态天气预设选择器（作战部署与云端建房） */
+.weather-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.weather-pill {
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.weather-pill:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #f8fafc;
+}
+.weather-pill.on {
+  color: #fef3c7;
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.65);
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35) inset;
+}
+.weather-pill.locked,
+.weather-pill:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  border-style: dashed;
+}
+.weather-hint.locked {
+  color: #fbbf24;
+  font-weight: 600;
+}
+body.touch-hud-active #perf-diag {
+  font-size: 9.5px !important;
+  line-height: 20px !important;
+  max-width: calc(var(--touch-width, 100vw) - 180px) !important;
+  overflow: hidden;
+}

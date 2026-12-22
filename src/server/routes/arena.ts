@@ -49,7 +49,9 @@ import {
   deleteArenaLobbyRow,
   hashRoomPassword,
   insertArenaMatchAndPrune,
+  normalizeSandstormWeatherPreset,
   type ArenaLobbySummaryV65,
+  type SandstormWeatherPreset,
 } from '../arena/ArenaRoomDO';
 import { writeAppLog } from '../lib/app-logger';
 import { areUsersFriends, emitUserNotification } from '../lib/authz';
@@ -1155,6 +1157,18 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
   const kitError = sameLoadoutError(body.sameLoadout, body.kitVersion, mode, body.mutators ?? mutators);
   if (kitError) throw new ApiError(kitError, 400);
   const isRankedStandard = !body.sameLoadout && !presetId && mutators.length === 0 && !coopMode;
+  const isCompetitiveStandard = isRankedStandard && (mode === 'elimination' || mode === 'wingman');
+  let weatherPreset: SandstormWeatherPreset = 'default';
+  if (body.weatherPreset !== undefined && body.weatherPreset !== null && body.weatherPreset !== '') {
+    if (typeof body.weatherPreset !== 'string') {
+      throw new ApiError('天气预设必须为字符串', 400);
+    }
+    const normalizedWeather = normalizeSandstormWeatherPreset(body.weatherPreset);
+    if (normalizedWeather === 'default' && body.weatherPreset.trim().toLowerCase() !== 'default') {
+      throw new ApiError('天气预设无效，可选 default/noon/sunset/rainstorm/night/morning_fog/sandstorm', 400);
+    }
+    weatherPreset = isCompetitiveStandard ? 'default' : normalizedWeather;
+  }
 
   const region = parseRegionHint(body.region);
   let isPublic = true;
@@ -1285,6 +1299,7 @@ arenaRoutes.post('/api/arena/rooms', async (c) => {
         isRankedStandard,
         presetId,
         coopMode,
+        weatherPreset,
         region,
         locked,
         ...(passwordHash ? { passwordHash } : {}),

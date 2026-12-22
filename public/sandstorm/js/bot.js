@@ -43,6 +43,7 @@ class BotBrain {
     this._blindSide = 0; this._wasBlind = false;
     this._unscopeCD = 0; this._scopeCD = 0;
     this._breakTarget = null; this._activeLadder = null; this._ladderClimbT = 0; this._jumpPadAirT = 0;
+    this._doorPauseT = 0; this._lastDoorTryT = -99; this._lastDoorId = null;
     this._zombieSpot = null; this._rageTryT = -99; this._knifeBaitT = 0; this._knifeBaitIn = true;
     this._hazardsBuf = [];
     this._e = new THREE.Vector3(); this._p = new THREE.Vector3(); this._d = new THREE.Vector3();
@@ -59,6 +60,7 @@ class BotBrain {
     this._blindSide = 0; this._wasBlind = false;
     this._unscopeCD = 0; this._scopeCD = 0;
     this._breakTarget = null; this._activeLadder = null; this._ladderClimbT = 0; this._jumpPadAirT = 0;
+    this._doorPauseT = 0; this._lastDoorTryT = -99; this._lastDoorId = null;
     this._zombieSpot = null; this._rageTryT = -99; this._knifeBaitT = 0; this._knifeBaitIn = true;
     this.stuckT = 0; this.stuckCount = 0; this._unstuckT = 0; this._escapeWp = null;
   }
@@ -726,6 +728,22 @@ class BotBrain {
     }
   }
 
+  // F06: 统一体素烟雾与 HE 驱散缺口视线判定（与房主/客户端同源，且尊重关闭中的动态门阻挡）
+  _isLineClearForBot(eye, pt) {
+    const g = this.g;
+    if (!g || !eye || !pt) return false;
+    if (typeof g.visible === 'function' && !g.visible(eye, pt)) return false;
+    if (typeof g.visible !== 'function' && g.world && typeof g.world.clear === 'function') {
+      if (!g.world.clear(eye.x, eye.y, eye.z, pt.x, pt.y, pt.z)) return false;
+    }
+    const vu = (typeof window !== 'undefined' && window.VolumetricUtil)
+      || (typeof VolumetricUtil !== 'undefined' ? VolumetricUtil : null);
+    if (vu && typeof vu.isLineBlockedBySmoke === 'function') {
+      if (vu.isLineBlockedBySmoke(eye, pt, g.time)) return false;
+    }
+    return true;
+  }
+
   // ---------------- 感知 ----------------
   think() {
     const a = this.a, g = this.g;
@@ -746,8 +764,8 @@ class BotBrain {
         if (!known && dot < cosF) continue;
         // 远处、移动慢、蹲着的目标更难发现
         if (!known && dist > 30 && e.hspeed() < 1 && e.ducked && Math.random() < 0.4) continue;
-        let vis = g.visible(eye, head);
-        if (!vis) vis = g.visible(eye, g.aimPoint(e, 'chest', _v1));
+        let vis = this._isLineClearForBot(eye, head);
+        if (!vis) vis = this._isLineClearForBot(eye, g.aimPoint(e, 'chest', _v1));
         if (!vis) continue;
         const score = dist * (dot > 0.95 ? 0.7 : 1) * (e === this.target ? 0.6 : 1) * (this.isZombieMode() && !this.isZombie(a) && dist < 14 ? 0.55 : 1);
         if (score < bestScore) { bestScore = score; best = e; }
@@ -1645,10 +1663,70 @@ class BotBrain {
     return null;
   }
 
+  // F03: 机器人检测前方路径上的关闭动态门并主动调用 toggleDoor 开门通行
+  _tryOpenPathDoor(moveX, moveZ) {
+    const a = this.a, g = this.g, W = g && g.world;
+    if (!W || !Array.isArray(W.doors) || !W.doors.length) return false;
+    const now = g.time || 0;
+    const eye = a.eyePos(this._e);
+    let targetDoor = null;
+
+    // 1. 优先沿移动方向向前射线检测（最精确，直接命中阻挡路径的闭门）
+    if (typeof W.raycast === 'function' && (Math.abs(moveX) + Math.abs(moveZ)) > 1e-4) {
+      const mLen = Math.hypot(moveX, moveZ) || 1;
+      const rh = W.raycast(eye.x, a.pos.y + 1.0, eye.z, moveX / mLen, 0, moveZ / mLen, 2.35, this._doorRay || (this._doorRay = {}));
+      if (rh && rh.doorId && typeof W.getDoor === 'function') {
+        const dHit = W.getDoor(rh.doorId);
+        if (dHit && !dHit.isOpen) targetDoor = dHit;
+      }
+    }
+
+    // 2. 兜底扫描前方 2.4m 内的关闭动态门
+    if (!targetDoor) {
+      const mLen = Math.hypot(moveX, moveZ);
+      const ux = mLen > 1e-4 ? moveX / mLen : -Math.sin(a.yaw);
+      const uz = mLen > 1e-4 ? moveZ / mLen : -Math.cos(a.yaw);
+      let bestDist = 2.45;
+      for (let i = 0; i < W.doors.length; i++) {
+        const dr = W.doors[i];
+        if (!dr || dr.isOpen) continue;
+        if (a.pos.y + 1.7 < dr.minY || a.pos.y > dr.maxY + 0.25) continue;
+        const dx = dr.center.x - a.pos.x, dz = dr.center.z - a.pos.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > bestDist || dist < 1e-4) continue;
+        const dot = (dx * ux + dz * uz) / dist;
+        if (dot < 0.28) continue;
+        bestDist = dist;
+        targetDoor = dr;
+      }
+    }
+
+    if (!targetDoor) return false;
+    if (this._lastDoorId === targetDoor.id && (now - this._lastDoorTryT) < 0.55) return false;
+    this._lastDoorId = targetDoor.id;
+    this._lastDoorTryT = now;
+
+    let res = null;
+    if (typeof W.toggleDoor === 'function') {
+      res = W.toggleDoor(targetDoor.id, a.pos, { actor: a, byBot: true, time: now });
+    } else if (typeof EnvInteract !== 'undefined' && typeof EnvInteract.toggleDoor === 'function') {
+      res = EnvInteract.toggleDoor(W, targetDoor.id, a.pos, { actor: a, byBot: true, time: now });
+    }
+    if (res && res.changed) {
+      this._doorPauseT = 0.18;
+      return true;
+    }
+    return false;
+  }
+
   navigate(dt) {
     const a = this.a, c = a.cmd, W = this.g && this.g.world;
     c.fwd = 0; c.side = 0;
     this._activeLadder = null;
+    if (this._doorPauseT > 0) {
+      this._doorPauseT = Math.max(0, this._doorPauseT - dt);
+      return;
+    }
 
     // 临时卡角脱困侧移
     if (this._unstuckT > 0) {
@@ -1761,6 +1839,7 @@ class BotBrain {
     const yTol = wp.linkType === 'drop' ? 1.5 : 1.2;
     if (d < (last ? 0.55 : 0.95) && Math.abs(wp.y - a.pos.y) < yTol) { this.pathIdx++; return; }
     const wx = dx / d, wz = dz / d;
+    if (this._tryOpenPathDoor(wx, wz)) return;
     const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
     c.fwd = wx * -sy + wz * -cy;
     c.side = wx * cy + wz * -sy;
@@ -1781,6 +1860,15 @@ class BotBrain {
           const eye = a.eyePos(this._e);
           const fwd = a.forward(this._d);
           const rh = W.raycast(eye.x, eye.y, eye.z, fwd.x, fwd.y, fwd.z, 2.5, this._brkRay || (this._brkRay = {}));
+          if (rh && rh.doorId && W.getDoor) {
+            const dr = W.getDoor(rh.doorId);
+            if (dr && !dr.isOpen && typeof W.toggleDoor === 'function') {
+              W.toggleDoor(dr.id, a.pos, { actor: a, byBot: true, time: this.g.time || 0 });
+              this._doorPauseT = 0.18;
+              this.stuckRef.copy(a.pos); this.stuckT = 0;
+              return;
+            }
+          }
           if (rh && rh.breakableId && W.getBreakable) {
             const br = W.getBreakable(rh.breakableId);
             if (br && !br.broken) {

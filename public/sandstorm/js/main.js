@@ -234,6 +234,7 @@ const Engine = {
   _mapReqId: 0, _startToken: 0, _resizeTimer: null, _matchOverUnlocked: false,
   _chatUnlockT: 0, _feedbackUnlockT: 0, _voicePttHeld: false, _onPostRenderCapture: null,
   _lastScale: null, _lastDpr: null, _lastQuality: null,
+  _lastAdaptiveScale: 1, _lastAdaptiveTier: 0, _lastCatchupSteps: 0, _baseShadowsEnabled: true,
   _rebinding: null,
   _testFireReturn: null,
   opts: {
@@ -242,6 +243,7 @@ const Engine = {
     diff: Settings.data.lastDiff || 'normal',
     size: Settings.data.lastSize || 5,
     map: Settings.data.map || 'dust',
+    weatherPreset: Settings.data.weatherPreset || 'default',
     lowGrav: !!Settings.data.lowGrav,
     mutators: Array.isArray(Settings.data.mutators) ? Settings.data.mutators.slice() : [],
     sameLoadout: !!Settings.data.sameLoadout,
@@ -256,6 +258,9 @@ const Engine = {
     const bootStartedAt = performance.now();
     this.initV8Settings();
     const S = Settings.data;
+    if (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.syncFromSettings === 'function') {
+      AdaptiveGfx.syncFromSettings(S);
+    }
     this.forceRun = /[?&]test=1/.test(location.search);
     await this.step(0.02, '初始化渲染器');
     const canvas = $('game');
@@ -731,8 +736,54 @@ const Engine = {
     this.nav.build(seeds);
     Effects.setWorld(this.world);
     this.applyMapLighting(this.map.lighting, this.map.weather);
+    this.applyWeatherPreset((this.opts && this.opts.weatherPreset) || Settings.data.weatherPreset || 'default', this.opts);
     if (showNotice && reqId === this._mapReqId) $('loading').classList.add('hidden');
     return this.map;
+  },
+
+  applyWeatherPreset(requestedPreset, opts) {
+    if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.apply === 'function') {
+      try {
+        return WeatherPresets.apply(this, requestedPreset || 'default', opts || this.opts || {});
+      } catch (e) {
+        console.warn('[WeatherPresets] apply failed:', e);
+      }
+    }
+    return null;
+  },
+
+  applyAdaptiveState(state) {
+    const st = state || (typeof AdaptiveGfx !== 'undefined' && AdaptiveGfx.getState ? AdaptiveGfx.getState() : null);
+    if (!st) return;
+    const S = Settings.data, Q = QUALITY[S.quality] || QUALITY.high;
+    const baseShadows = !!(Q && Q.shadows !== false && Q.shadow > 0);
+    this._baseShadowsEnabled = baseShadows;
+    const dpr = devicePixelRatio || 1;
+    const userScale = S.renderScale || 1;
+    const prevScale = this._lastAdaptiveScale || 1;
+    this._lastAdaptiveTier = st.tier || 0;
+    this._lastAdaptiveScale = st.worldRenderScale || 1;
+    const wantShadows = !!(baseShadows && st.shadowsEnabled !== false);
+    if (this.renderer && this.renderer.shadowMap) {
+      this.renderer.shadowMap.enabled = wantShadows;
+    }
+    if (this.sun) {
+      this.sun.castShadow = wantShadows;
+    }
+    if (this.renderer && this.composer && Math.abs(this._lastAdaptiveScale - prevScale) > 0.004) {
+      // E04: scale ONLY the 3D WebGL world renderer & composer targets — NEVER touch HTML HUD, #crosshair, #scopeCanvas, or #tags DPR
+      const nw = Math.max(1, innerWidth), nh = Math.max(1, innerHeight);
+      this.renderer.setPixelRatio(Math.min(Q.pr, dpr) * userScale * this._lastAdaptiveScale);
+      this.renderer.setSize(nw, nh);
+      const sz = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+      sz.x = Math.max(1, sz.x); sz.y = Math.max(1, sz.y);
+      this.composer.setSize(sz.x, sz.y);
+      if (this.final && this.final.uniforms && this.final.uniforms.res) this.final.uniforms.res.value.set(sz.x, sz.y);
+      if (this.fxaa && this.fxaa.material && this.fxaa.material.uniforms) {
+        if (this.fxaa.material.uniforms.resolution) this.fxaa.material.uniforms.resolution.value.set(1 / sz.x, 1 / sz.y);
+        if (this.fxaa.material.uniforms.res) this.fxaa.material.uniforms.res.value.set(sz.x, sz.y);
+      }
+    }
   },
 
   // 环境贴图（CS2 Source 2 风格天空 + 地平线过渡 + 太阳高光热点 + 地面反弹）—— 烘焙后立即释放全部临时 GPU 资源
@@ -915,10 +966,15 @@ const Engine = {
     const r = this.renderer, S = Settings.data, Q = QUALITY[S.quality] || QUALITY.high;
     const dpr = devicePixelRatio || 1;
     const scale = S.renderScale || 1;
-    const pr = Math.min(Q.pr, dpr) * scale;
+    const aqScale = (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.getWorldRenderScale === 'function')
+      ? AdaptiveGfx.getWorldRenderScale()
+      : 1;
+    const pr = Math.min(Q.pr, dpr) * scale * aqScale;
     this._lastScale = scale;
+    this._lastAdaptiveScale = aqScale;
     this._lastDpr = dpr;
     this._lastQuality = S.quality;
+    this._baseShadowsEnabled = !!(Q && Q.shadows !== false && Q.shadow > 0);
     r.setPixelRatio(pr);
     r.setSize(innerWidth, innerHeight);
     const size = r.getDrawingBufferSize(new THREE.Vector2());
@@ -1080,7 +1136,11 @@ const Engine = {
         return;
       }
       const nw = Math.max(1, innerWidth), nh = Math.max(1, innerHeight);
-      this.renderer.setPixelRatio(Math.min(Q.pr, dpr) * scale);
+      const aqScale = (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.getWorldRenderScale === 'function')
+        ? AdaptiveGfx.getWorldRenderScale()
+        : 1;
+      this._lastAdaptiveScale = aqScale;
+      this.renderer.setPixelRatio(Math.min(Q.pr, dpr) * scale * aqScale);
       this.renderer.setSize(nw, nh);
       const sz = this.renderer.getDrawingBufferSize(new THREE.Vector2());
       sz.x = Math.max(1, sz.x); sz.y = Math.max(1, sz.y);
@@ -1157,6 +1217,8 @@ const Engine = {
         return;
       }
       if (Sound.setAmbience) Sound.setAmbience((this.map && this.map.weather) || 'dust');
+      this.applyWeatherPreset(opts.weatherPreset || (this.opts && this.opts.weatherPreset) || Settings.data.weatherPreset || 'default', Object.assign({}, opts, { online: !!net }));
+      this._lastCatchupSteps = 0;
       if (net) { opts.net = net.ctx; $('lobby').classList.add('hidden'); }
       this.game = new Game(this, opts);
       // 若处于军械工坊实弹试射且 Game 尚未自带 enterTestFire，则提供轻量靶场回退
@@ -1290,6 +1352,9 @@ const Engine = {
     this.camera.layers.set(0);
     this.camera.fov = 73.74; this.camera.updateProjectionMatrix();
     Sound.stopAll();
+    if (typeof WeatherPresets !== 'undefined' && typeof WeatherPresets.stopAudio === 'function') {
+      try { WeatherPresets.stopAudio(); } catch (_) { /* ignore */ }
+    }
     if (wasNet && !silent) Lobby.gameEnded();
   },
   navigateToArcade() {
@@ -1380,14 +1445,18 @@ const Engine = {
     if (document.hidden) return; // 后台联机由 Worker 独占推进，单机暂停
     const now = performance.now();
     const elapsed = this.sampleFrame(now);
+    const frameMs = elapsed * 1000;
     if (elapsed > 0 && typeof FeedbackReporter !== 'undefined' && typeof FeedbackReporter.recordFrame === 'function') {
-      FeedbackReporter.recordFrame(elapsed * 1000);
+      FeedbackReporter.recordFrame(frameMs);
     }
     const dt = Math.min(elapsed, 0.05);
     if (this._contextLost) return;
     if (typeof MapGen !== 'undefined' && typeof MapGen.updateWater === 'function') MapGen.updateWater(dt);
     const nowSec = now / 1000;
     if (typeof Skins !== 'undefined' && typeof Skins.update === 'function') Skins.update(dt, nowSec);
+    if (this.world && typeof EnvInteract !== 'undefined' && typeof EnvInteract.updateVisuals === 'function') {
+      try { EnvInteract.updateVisuals(dt, this.world, this.game ? this.game.actors : null); } catch (_) { /* ignore */ }
+    }
 
     const g = this.game;
     const S = Settings.data;
@@ -1598,6 +1667,14 @@ const Engine = {
     }
 
     if (this._contextLost) return;
+    if (elapsed > 0 && typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.tick === 'function') {
+      const catchup = this._lastCatchupSteps || 0;
+      this._lastCatchupSteps = 0;
+      const aqState = AdaptiveGfx.tick(frameMs, catchup, { dtSec: dt });
+      if (aqState && (aqState.changed || aqState.tier !== this._lastAdaptiveTier || Math.abs((aqState.worldRenderScale || 1) - (this._lastAdaptiveScale || 1)) > 0.004)) {
+        this.applyAdaptiveState(aqState);
+      }
+    }
     this.composer.readBuffer = this.composer.renderTarget1;
     this.composer.writeBuffer = this.composer.renderTarget2;
     this.composer.render(dt);
@@ -2380,6 +2457,7 @@ const Engine = {
     const dt = Math.min(elapsed, 0.25);
     this.acc += dt;
     const steps = Math.floor((this.acc + 1e-10) / TICK);
+    this._lastCatchupSteps = steps;
     this.acc = Math.max(0, this.acc - steps * TICK);
     for (let i = 0; i < steps; i++) {
       if (live) g.buildPlayerCmd(); else g.idleCmd();
@@ -3603,6 +3681,10 @@ const Engine = {
       { k: 'v8HeatShimmer', l: '枪管热浪扭曲 (V8)', t: 'bool', d: '持续射击后在枪口上方渲染局部轻热浪，低画质与开镜下自动隐藏' },
       { k: 'glbModels', l: '高精度 3D 模型（GLB + Flow 贴图）', t: 'bool', d: '开启后使用全量 27 款武器、CT/T 12 骨平滑蒙皮人物与 1P 战术手臂高精度 .glb 及 Flow PBR 贴图；关闭即切回程序化极速模式' },
       { k: 'renderScale', l: '渲染比例', t: 'range', min: 0.5, max: 1, step: 0.05 },
+      { k: 'adaptiveQuality', l: '自适应画质调节 (E04)', t: 'bool', d: '持续掉帧时逐级削减装饰粒子、动态阴影与世界渲染分辨率；保留 HUD/准星/文字清晰度，不减弱战术烟雾与碰撞判定' },
+      { k: 'adaptiveDownMs', l: '自适应降级帧耗时阈值 (ms)', t: 'range', min: 15, max: 40, step: 0.5, d: '帧耗时持续高于此阈值 2 秒时逐级降档（默认 22ms）' },
+      { k: 'adaptiveUpMs', l: '自适应恢复帧耗时阈值 (ms)', t: 'range', min: 8, max: 20, step: 0.5, d: '帧耗时持续低于此阈值并满恢复等待后逐级回升（默认 13.5ms）' },
+      { k: 'adaptiveRecoverySec', l: '自适应画质恢复等待 (秒)', t: 'range', min: 2, max: 15, step: 1, d: '帧率稳定后等待该秒数再升档，防止画质来回震荡（默认 6 秒）' },
       { k: 'fov', l: '水平视野 FOV', t: 'range', min: 80, max: 106, step: 1 },
       { k: 'sharpness', l: '画面锐化 (sRGB CAS)', t: 'range', min: 0, max: 1, step: 0.05, d: '在 ACES 色调映射与 sRGB 转换后执行自适应锐化，清晰无亮边光晕' },
       { k: 'fxShake', l: '镜头震动与受击抖动', t: 'bool' },
@@ -4082,6 +4164,10 @@ const Engine = {
     if (this.final) {
       if (S.sharpness != null) this.final.uniforms.sharpness.value = S.sharpness;
       this.final.uniforms.darkFlash.value = S.darkFlash ? 1.0 : 0.0;
+    }
+    if (typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.syncFromSettings === 'function') {
+      const aqState = AdaptiveGfx.syncFromSettings(S);
+      this.applyAdaptiveState(aqState);
     }
     if (rebuild) this.buildComposer();
     else if (this._lastScale !== (S.renderScale || 1)) {

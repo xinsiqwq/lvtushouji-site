@@ -76,6 +76,33 @@ const VRTC_MAX_PAYLOAD_BYTES = 16_384;
 const BINARY_INPUT_MIN_BYTES = 4;
 const BINARY_INPUT_MAX_BYTES = 256;
 const BREAKABLE_ID_RE = /^[A-Za-z0-9_.:-]{1,48}$/;
+export type SandstormWeatherPreset =
+  | 'default'
+  | 'noon'
+  | 'sunset'
+  | 'rainstorm'
+  | 'night'
+  | 'morning_fog'
+  | 'sandstorm';
+const VALID_WEATHER_PRESETS = new Set<SandstormWeatherPreset>([
+  'default',
+  'noon',
+  'sunset',
+  'rainstorm',
+  'night',
+  'morning_fog',
+  'sandstorm',
+]);
+
+export function normalizeSandstormWeatherPreset(raw: unknown): SandstormWeatherPreset {
+  if (typeof raw !== 'string') return 'default';
+  const k = raw.trim().toLowerCase() as SandstormWeatherPreset;
+  return VALID_WEATHER_PRESETS.has(k) ? k : 'default';
+}
+
+function isCompetitiveStandardMode(mode: ArenaGameMode): boolean {
+  return mode === 'elimination' || mode === 'wingman';
+}
 
 type CoopCheckpointEntry = {
   pid: number;
@@ -284,6 +311,7 @@ type RoomMeta = {
   isRankedStandard: boolean;
   presetId: string;
   coopMode: boolean;
+  weatherPreset: SandstormWeatherPreset;
   passwordHash: string;
   locked: boolean;
   region: ArenaRegionHint;
@@ -328,6 +356,7 @@ type InitRoomPayload = {
   isRankedStandard?: boolean;
   presetId?: string;
   coopMode?: boolean;
+  weatherPreset?: string;
   passwordHash?: string;
   password?: string;
   locked?: boolean;
@@ -459,6 +488,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         is_ranked_standard INTEGER NOT NULL DEFAULT 1,
         preset_id TEXT NOT NULL DEFAULT '',
         coop_mode INTEGER NOT NULL DEFAULT 0,
+        weather_preset TEXT NOT NULL DEFAULT 'default',
         password_hash TEXT NOT NULL DEFAULT '',
         locked INTEGER NOT NULL DEFAULT 0,
         region TEXT NOT NULL DEFAULT 'apac',
@@ -553,6 +583,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     if (!metaCols.has('coop_mode')) {
       this.ctx.storage.sql.exec(
         'ALTER TABLE room_meta ADD COLUMN coop_mode INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!metaCols.has('weather_preset')) {
+      this.ctx.storage.sql.exec(
+        "ALTER TABLE room_meta ADD COLUMN weather_preset TEXT NOT NULL DEFAULT 'default'",
       );
     }
     if (!metaCols.has('password_hash')) {
@@ -1029,6 +1064,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         is_ranked_standard?: number;
         preset_id?: string;
         coop_mode?: number;
+        weather_preset?: string;
         password_hash?: string;
         locked?: number;
         region?: string;
@@ -1090,6 +1126,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       isRankedStandard: parsedRankedStandard,
       presetId: parsedPresetId,
       coopMode: parsedCoopMode,
+      weatherPreset:
+        parsedRankedStandard && isCompetitiveStandardMode(normalizeArenaMode(row.mode))
+          ? 'default'
+          : normalizeSandstormWeatherPreset(row.weather_preset),
       passwordHash: typeof row.password_hash === 'string' ? row.password_hash : '',
       locked: Number(row.locked) === 1,
       region: normalizeArenaRegion(row.region),
@@ -1176,8 +1216,8 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
     this.ctx.storage.sql.exec(
       `INSERT OR REPLACE INTO room_meta (
          id, code, name, host_name, host_user_id, host_rank_id, host_avatar, mode, map_id, mutators_json, is_public, max_humans, bot_count,
-         bot_difficulty, rounds_to_win, target_kills, is_ranked_standard, preset_id, coop_mode, password_hash, locked, region, rules_json, created_at, expires_at
-       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         bot_difficulty, rounds_to_win, target_kills, is_ranked_standard, preset_id, coop_mode, weather_preset, password_hash, locked, region, rules_json, created_at, expires_at
+       ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       this.meta.code,
       this.meta.name,
       this.meta.hostName,
@@ -1196,6 +1236,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       this.meta.isRankedStandard ? 1 : 0,
       this.meta.presetId || '',
       this.meta.coopMode ? 1 : 0,
+      this.meta.weatherPreset || 'default',
       this.meta.passwordHash || '',
       this.meta.locked ? 1 : 0,
       this.meta.region || 'apac',
@@ -1374,9 +1415,10 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       locked: this.meta.locked,
       region: this.meta.region,
       ...this.meta.rules,
+      ...(this.meta.weatherPreset ? { weatherPreset: this.meta.weatherPreset } : {}),
       createdAt: this.meta.createdAt,
       updatedAt: new Date().toISOString(),
-    };
+    } as ArenaLobbySummaryV65 & { weatherPreset?: SandstormWeatherPreset };
   }
 
   private clearDeferredLobbySync(): void {
@@ -1691,6 +1733,11 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       if (kitError) return Response.json({ error: kitError }, { status: 400 });
       const computedStandard = !payload.sameLoadout && !presetId && !coopMode && mutators.length === 0;
       const isRankedStandard = payload.isRankedStandard === false ? false : computedStandard;
+      const normalizedMode = normalizeArenaMode(payload.mode);
+      const requestedWeather = normalizeSandstormWeatherPreset(payload.weatherPreset);
+      // F08: 标准排位竞技房严格锁定为地图默认气候（default），自定义房允许同步 6 套预设
+      const weatherPreset: SandstormWeatherPreset =
+        isRankedStandard && isCompetitiveStandardMode(normalizedMode) ? 'default' : requestedWeather;
       const normalizedCode = payload.code.toUpperCase();
       let passwordHash =
         typeof payload.passwordHash === 'string' && /^[a-f0-9]{64}$/i.test(payload.passwordHash.trim())
@@ -1710,7 +1757,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         hostUserId: typeof payload.hostUserId === 'string' ? payload.hostUserId.trim().slice(0, 64) : '',
         hostRankId: typeof payload.hostRankId === 'string' && payload.hostRankId ? payload.hostRankId.trim().slice(0, 32) : 'private',
         hostAvatar: typeof payload.hostAvatar === 'string' && payload.hostAvatar ? payload.hostAvatar.trim().slice(0, 24) : 'orbit',
-        mode: normalizeArenaMode(payload.mode),
+        mode: normalizedMode,
         mapId: normalizeArenaMapId(payload.mapId),
         mutators,
         isPublic: Boolean(payload.isPublic),
@@ -1728,6 +1775,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         isRankedStandard,
         presetId,
         coopMode,
+        weatherPreset,
         passwordHash,
         locked,
         region,
@@ -2294,6 +2342,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
       isRankedStandard: this.meta.isRankedStandard,
       presetId: this.meta.presetId,
       coopMode: this.meta.coopMode,
+      weatherPreset: this.meta.weatherPreset,
       hasPassword: Boolean(this.meta.passwordHash),
       locked: this.meta.locked,
       region: this.meta.region,
@@ -2852,6 +2901,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           isRankedStandard: this.meta.isRankedStandard,
           presetId: this.meta.presetId,
           coopMode: this.meta.coopMode,
+          weatherPreset: this.meta.weatherPreset,
           hasPassword: Boolean(this.meta.passwordHash),
           locked: this.meta.locked,
           region: this.meta.region,
@@ -3099,6 +3149,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
           isRankedStandard: this.meta.isRankedStandard,
           presetId: this.meta.presetId,
           coopMode: this.meta.coopMode,
+          weatherPreset: this.meta.weatherPreset,
           hasPassword: Boolean(this.meta.passwordHash),
           locked: this.meta.locked,
           region: this.meta.region,
@@ -3259,6 +3310,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         isRankedStandard: this.meta.isRankedStandard,
         presetId: this.meta.presetId,
         coopMode: this.meta.coopMode,
+        weatherPreset: this.meta.weatherPreset,
         hasPassword: Boolean(this.meta.passwordHash),
         locked: this.meta.locked,
         region: this.meta.region,
@@ -3390,6 +3442,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               startMoney?: unknown;
               halftimeSwap?: unknown;
               tacticalTimeout?: unknown;
+              weatherPreset?: unknown;
             };
             sc?: unknown;
             id?: unknown;
@@ -3666,6 +3719,20 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
               !this.meta.rules.sameLoadout && !this.meta.presetId && !this.meta.coopMode && this.meta.mutators.length === 0;
             if (nextStandard !== this.meta.isRankedStandard) {
               this.meta.isRankedStandard = nextStandard;
+              metaDirty = true;
+              dirty = true;
+            }
+            // F08: 同步自定义房天气预设；标准排位竞技房始终强制锁定 default
+            const requestedWeather =
+              ctrl.opts && typeof ctrl.opts.weatherPreset === 'string'
+                ? normalizeSandstormWeatherPreset(ctrl.opts.weatherPreset)
+                : this.meta.weatherPreset;
+            const enforcedWeather: SandstormWeatherPreset =
+              this.meta.isRankedStandard && isCompetitiveStandardMode(this.meta.mode)
+                ? 'default'
+                : requestedWeather;
+            if (enforcedWeather !== this.meta.weatherPreset) {
+              this.meta.weatherPreset = enforcedWeather;
               metaDirty = true;
               dirty = true;
             }
@@ -4009,6 +4076,7 @@ export class ArenaRoomDO extends DurableObject<AppBindings> {
         isRankedStandard: this.meta.isRankedStandard,
         presetId: this.meta.presetId,
         coopMode: this.meta.coopMode,
+        weatherPreset: this.meta.weatherPreset,
         hasPassword: Boolean(this.meta.passwordHash),
         locked: this.meta.locked,
         region: this.meta.region,

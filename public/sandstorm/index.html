@@ -367,6 +367,14 @@
         <div class="map-grid" id="optMap" role="group" aria-label="战术地图"></div>
       </div>
 
+      <div class="deploy-sec" id="optWeatherRow">
+        <div class="deploy-sec-head">
+          <span class="sec-kicker">WEATHER PRESET · 6 套动态天气</span>
+          <span class="sec-hint weather-hint" id="optWeatherHint">标准竞技已锁定默认天气</span>
+        </div>
+        <div class="weather-pills" id="optWeatherPresets" role="group" aria-label="地图天气预设"></div>
+      </div>
+
       <div class="deploy-sec" id="optMutRow">
         <div class="deploy-sec-head">
           <span class="sec-kicker">MUTATORS · 8 款自由混搭词条</span>
@@ -461,6 +469,10 @@
           <div class="cc-sec">
             <span class="cc-lbl">战场地图（10 张地图）</span>
             <div class="cc-pills" id="cloudCreateMaps"></div>
+          </div>
+          <div class="cc-sec" id="cloudWeatherRow">
+            <span class="cc-lbl">天气预设（F08） <span id="cloudWeatherHint" class="weather-hint">标准竞技锁定默认</span></span>
+            <div class="cc-pills" id="cloudCreateWeather"></div>
           </div>
           <div class="cc-sec">
             <span class="cc-lbl">混搭词条（8 款）</span>
@@ -890,6 +902,10 @@
 <script src="js/optics.js"></script>
 <script src="js/qol-tactics.js"></script>
 <script src="js/training-counterstrafe.js"></script>
+<script src="js/adaptive-gfx.js"></script>
+<script src="js/env-destruct-doors.js"></script>
+<script src="js/volumetric-util.js"></script>
+<script src="js/weather-presets.js"></script>
 <script src="js/world.js"></script>
 <script src="js/map.js"></script>
 <script src="js/maps-v5.js"></script>

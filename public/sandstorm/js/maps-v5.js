@@ -43,7 +43,7 @@
       tintHi: [-0.006, 0.010, 0.018], tintLo: [0.010, -0.004, 0.018],
     },
   }, (ctx) => {
-    const { solid, decor, crate, barrel, container, ramp, stairs, lamp, wire, V, hold, props, SP, jumpPad, ladder, breakable, addCyberRain } = ctx;
+    const { solid, decor, crate, barrel, container, ramp, stairs, lamp, wire, V, hold, props, SP, jumpPad, ladder, breakable, chandelier, interactiveDoor, surfaceZone, microProp, addCyberRain } = ctx;
 
     // ---- 1F 湿滑反光屋顶地板（为南楼梯井与东西电梯通风井精准留出开口） ----
     // 南半区 (z: 26..42)
@@ -119,6 +119,30 @@
     solid(5.5, 0, -24.5, 18, 3.6, -23.5, 'obsidian', { tint: [0.84, 0.9, 0.98] });
     decor(-18, 3.5, -24.55, -5.5, 3.66, -23.45, 'neon_cyan', { ao: false, noShadow: true });
     decor(5.5, 3.5, -24.55, 18, 3.66, -23.45, 'neon_cyan', { ao: false, noShadow: true });
+    // F03 霓虹天际塔中路动态旋转门（左右门框严格距墙 >=0.04m，零共面 Z-fighting）
+    if (interactiveDoor) {
+      interactiveDoor({ id: 'skyline_door_mid_w', hinge: [-5.42, 0, -24.0], closedDir: [1, 0], width: 1.65, height: 2.36, mat: 'metal' });
+      interactiveDoor({ id: 'skyline_door_mid_e', hinge: [5.42, 0, -24.0], closedDir: [-1, 0], width: 1.65, height: 2.36, mat: 'metal' });
+    }
+    // F02 霓虹天际塔二层悬板下方可击灭灯具与阻尼摆动吊灯（顶部严格低于 y=3.85 底面 >=0.04m）
+    breakable({ id: 'skyline_lamp_2f_w1', min: [-29.22, 3.30, -2.22], max: [-28.78, 3.64, -1.78], hp: 15, kind: 'glass', visualKind: 'lamp' });
+    breakable({ id: 'skyline_lamp_2f_w2', min: [-29.22, 3.30, 8.78], max: [-28.78, 3.64, 9.22], hp: 15, kind: 'glass', visualKind: 'lamp' });
+    breakable({ id: 'skyline_lamp_2f_e1', min: [28.78, 3.30, -2.22], max: [29.22, 3.64, -1.78], hp: 15, kind: 'glass', visualKind: 'lamp' });
+    breakable({ id: 'skyline_lamp_2f_e2', min: [28.78, 3.30, 8.78], max: [29.22, 3.64, 9.22], hp: 15, kind: 'glass', visualKind: 'lamp' });
+    if (chandelier) {
+      chandelier({ id: 'skyline_ch_atrium_w', x: -29.0, pivotY: 3.81, z: 3.0, armLen: 0.72, hp: 25 });
+      chandelier({ id: 'skyline_ch_atrium_e', x: 29.0, pivotY: 3.81, z: 3.0, armLen: 0.72, hp: 25 });
+    }
+    // F04 雨夜屋顶积水浅池 + F05 轻型物理道具（易拉罐/锥桶/路障/油桶）
+    if (surfaceZone) {
+      surfaceZone({ id: 'skyline_rain_puddle', surface: 'water', min: [-12.0, 0, 16.5], max: [-5.5, 0.06, 22.0], waterLevel: 0.04 });
+    }
+    if (microProp) {
+      microProp({ id: 'skyline_can_1', kind: 'decor', propType: 'can', pos: [4.5, 0, 14.5], color: 0x06b6d4 });
+      microProp({ id: 'skyline_cone_1', kind: 'decor', propType: 'cone', pos: [-11.0, 0, 8.0] });
+      microProp({ id: 'skyline_barricade_1', kind: 'cover', propType: 'barricade', pos: [11.5, 0, 7.5] });
+      microProp({ id: 'skyline_drum_1', kind: 'cover', propType: 'barrel', pos: [-11.5, 0, -14.0], color: 0x0ea5e9 });
+    }
 
     // A 包点（东侧全息数据甲板 x: 18..38, z: -32..-12）
     solid(28, 0, -28, 31.2, 2.7, -25.2, 'cyber_panel', { tint: [0.65, 0.82, 0.98] });

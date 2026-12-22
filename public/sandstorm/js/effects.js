@@ -303,7 +303,54 @@ const Effects = (() => {
   const zeusArcs = [];
   const SHOCK_POOL = 6;
   const shockRings = [];
+  const RIPPLE_POOL = 24;
+  const rippleRings = [];
   const smokes = [], fires = [];
+  let lastSimTime = 0;
+
+  function getDecorScale() {
+    if (typeof window !== 'undefined' && window.AdaptiveGfx && typeof window.AdaptiveGfx.getDecorScale === 'function') {
+      const s = Number(window.AdaptiveGfx.getDecorScale());
+      if (Number.isFinite(s)) return clamp(s, 0.15, 1.0);
+    }
+    return 1.0;
+  }
+
+  function resolveSurfaceType(pos, matKey) {
+    if (pos && curWorld && typeof curWorld.getSurfaceType === 'function') {
+      const st = curWorld.getSurfaceType(pos.x, pos.y, pos.z);
+      if (typeof st === 'string' && st) return st;
+    }
+    const k = String(matKey || '').toLowerCase();
+    if (k === 'water' || k === 'shallow_water' || k === 'puddle') return 'water';
+    if (k === 'sand' || k === 'mars_sand' || k === 'desert') return 'sand';
+    if (k === 'snow') return 'snow';
+    if (k === 'ice') return 'ice';
+    const fx = (typeof MATS !== 'undefined' && MATS[k]) ? MATS[k].fx : '';
+    if (fx === 'sand' || fx === 'mars') return 'sand';
+    if (fx) return fx;
+    return 'stone';
+  }
+
+  function spawnRippleRing(x, y, z, maxR = 1.15, dur = 0.85, opacity = 0.62) {
+    if (!rippleRings.length) return;
+    let rr = null;
+    for (let i = 0; i < rippleRings.length; i++) {
+      if (!rippleRings[i].active) { rr = rippleRings[i]; break; }
+      if (!rr || rippleRings[i].t > rr.t) rr = rippleRings[i];
+    }
+    if (!rr) return;
+    rr.active = true;
+    rr.t = 0;
+    rr.dur = Math.max(0.25, dur);
+    rr.maxR = Math.max(0.3, maxR);
+    rr.baseOp = opacity;
+    // AGENTS.md：贴地/贴水涟漪环抬离 >= 0.026m + polygonOffset 彻底杜绝 Z-fighting
+    rr.mesh.position.set(x, y + 0.028, z);
+    rr.mesh.scale.setScalar(0.14);
+    rr.mat.opacity = opacity;
+    rr.mesh.visible = true;
+  }
   const tmpHit = {};
   const _shellHit = {};
   let _lastShellSndMs = 0;
@@ -601,6 +648,22 @@ const Effects = (() => {
         scene.add(mesh);
         shockRings.push({ mesh, mat: sMat, t: 0, dur: 0.34, maxR: 7.5, active: false });
       }
+      // F04：水面扩散涟漪环池（预分配，polygonOffset 防共面，亮度严格低于 Bloom 阈值 1.38）
+      rippleRings.length = 0;
+      const ripGeo = new THREE.RingGeometry(0.78, 1.0, 28);
+      ripGeo.rotateX(-Math.PI / 2);
+      for (let i = 0; i < RIPPLE_POOL; i++) {
+        const rMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(0.86, 0.96, 1.06),
+          transparent: true, opacity: 0.6,
+          side: THREE.DoubleSide, depthWrite: false,
+          polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        });
+        const rMesh = new THREE.Mesh(ripGeo, rMat);
+        rMesh.visible = false; rMesh.frustumCulled = false; rMesh.renderOrder = 13;
+        scene.add(rMesh);
+        rippleRings.push({ mesh: rMesh, mat: rMat, t: 0, dur: 0.85, maxR: 1.15, baseOp: 0.6, active: false });
+      }
     },
 
     setWorld(w) { curWorld = w; },
@@ -613,18 +676,95 @@ const Effects = (() => {
       best.l.intensity = intensity;
     },
 
+    waterImpact(point, normal) {
+      if (!point || !P) return;
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const qMul = (S.quality === 'low' ? 0.5 : 1.0) * getDecorScale();
+      const px = point.x, py = point.y, pz = point.z;
+      const ny = normal ? Math.max(0.4, normal.y || 1) : 1;
+      // 水柱上冲水花颗粒（绝不留固态弹孔贴花）
+      const colN = Math.max(2, Math.round(10 * qMul));
+      for (let i = 0; i < colN; i++) {
+        const sp = rand(2.2, 5.8);
+        const sz = rand(0.022, 0.052);
+        P.spawnRaw(px + rand(-0.04, 0.04), py + 0.04, pz + rand(-0.04, 0.04),
+          rand(-0.85, 0.85), ny * sp, rand(-0.85, 0.85),
+          rand(0.32, 0.68), sz, sz * 0.7, -1, rand(-8, 8), 0.78,
+          0.78, 0.90, 0.98, 0.65, 11.2, 0, 0);
+      }
+      const mistN = Math.max(1, Math.round(4 * qMul));
+      for (let i = 0; i < mistN; i++) {
+        P.spawnRaw(px + rand(-0.06, 0.06), py + 0.08, pz + rand(-0.06, 0.06),
+          rand(-0.5, 0.5), rand(1.2, 2.4), rand(-0.5, 0.5),
+          rand(0.42, 0.78), 0.10, rand(0.42, 0.68), -1, rand(-0.6, 0.6), 0.36,
+          0.84, 0.93, 0.99, 2.4, 1.4, 1, 0);
+      }
+      spawnRippleRing(px, py, pz, rand(0.95, 1.35), rand(0.75, 1.05), 0.68);
+      if (qMul >= 0.5) spawnRippleRing(px, py, pz, rand(0.55, 0.78), rand(0.48, 0.66), 0.46);
+    },
+
+    waterStep(pos, speed = 4.0) {
+      if (!pos || !P) return;
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const qMul = (S.quality === 'low' ? 0.5 : 1.0) * getDecorScale();
+      const px = pos.x, py = pos.y, pz = pos.z;
+      const k = clamp(speed / 5.5, 0.35, 1.25);
+      // 仅脚踝低位触发水花（y + 0.06..0.16），绝不遮挡第一人称准星
+      const n = Math.max(1, Math.round(6 * k * qMul));
+      for (let i = 0; i < n; i++) {
+        const a = Math.random() * 6.2831853;
+        const r = rand(0.08, 0.24);
+        P.spawnRaw(px + Math.cos(a) * r, py + 0.06, pz + Math.sin(a) * r,
+          Math.cos(a) * rand(0.7, 1.9) * k, rand(0.8, 1.9) * k, Math.sin(a) * rand(0.7, 1.9) * k,
+          rand(0.26, 0.48), rand(0.018, 0.036), 0.012, -1, 0, 0.68,
+          0.80, 0.92, 0.99, 0.9, 10.5, 0, 0);
+      }
+      spawnRippleRing(px, py, pz, lerp(0.65, 1.25, k * 0.7), rand(0.62, 0.92), 0.55);
+    },
+
+    sandFootDust(pos, vel, intensity = 0.6) {
+      if (!pos || !P) return;
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const qMul = (S.quality === 'low' ? 0.45 : 1.0) * getDecorScale();
+      const k = clamp(Number(intensity) || 0.5, 0.2, 1.2);
+      const n = Math.max(1, Math.round(3 * k * qMul));
+      const vx = vel ? (vel.x || 0) : 0;
+      const vz = vel ? (vel.z || 0) : 0;
+      const col = weatherKind === 'mars' ? DUST.mars : DUST.sand;
+      // 偏移到脚后低位，柔和透明度绝不遮挡准星
+      for (let i = 0; i < n; i++) {
+        P.spawnRaw(
+          pos.x - vx * 0.035 + rand(-0.14, 0.14),
+          pos.y + 0.05,
+          pos.z - vz * 0.035 + rand(-0.14, 0.14),
+          vx * 0.14 + rand(-0.28, 0.28),
+          rand(0.12, 0.36) * k,
+          vz * 0.14 + rand(-0.28, 0.28),
+          rand(0.45, 0.85), 0.10, rand(0.32, 0.54) * k,
+          -1, rand(-0.5, 0.5), 0.24 * k,
+          col[0], col[1], col[2], 2.5, -0.05, 1, 0,
+        );
+      }
+    },
+
     impact(point, normal, matKey, dir, noDecal) {
+      // F04 表面严格分流：水面命中使用独立水柱+涟漪，绝不混入硬地火花/弹孔
+      const surfType = resolveSurfaceType(point, matKey);
+      if (surfType === 'water') {
+        api.waterImpact(point, normal);
+        return;
+      }
       const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
       const lowQ = S.quality === 'low';
       const fx = (MATS[matKey] || MATS.stone).fx;
       const nx = normal.x, ny = normal.y, nz = normal.z;
       const dust = DUST[fx] || DUST.stone;
       const d0 = dust[0], d1 = dust[1], d2 = dust[2];
-      const isDusty = fx === 'sand' || fx === 'mars';
+      const isDusty = fx === 'sand' || fx === 'mars' || surfType === 'sand';
       const isGlass = matKey === 'glass' || fx === 'glass' || fx === 'ice';
       const px = point.x, py = point.y, pz = point.z;
-      // 碎屑（低画质自动减半，5 类材质明显区分：金属火花/石屑尘/木片/沙雾/玻璃晶屑）
-      const qMul = lowQ ? 0.5 : 1.0;
+      // 碎屑（低画质与 AdaptiveGfx 自动减量，5 类材质明显区分：金属火花/石屑尘/木片/沙雾/玻璃晶屑）
+      const qMul = (lowQ ? 0.5 : 1.0) * getDecorScale();
       const nChips = Math.max(1, Math.round((fx === 'metal' ? 2 : isGlass ? 8 : isDusty ? 7 : 6) * qMul));
       for (let i = 0; i < nChips; i++) {
         const s = 2 + Math.random() * 4;
@@ -971,19 +1111,41 @@ const Effects = (() => {
     },
 
     slideDust(pos, vel) {
-      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? SEA_DUST_RGB : DUST.sand;
-      for (let i = 0; i < 2; i++) {
+      const surf = resolveSurfaceType(pos);
+      if (surf === 'water') {
+        api.waterStep(pos, vel ? Math.hypot(vel.x || 0, vel.z || 0) : 5.5);
+        return;
+      }
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const qMul = (S.quality === 'low' ? 0.45 : 1.0) * getDecorScale();
+      const isSand = surf === 'sand';
+      const col = surf === 'snow' || weatherKind === 'snow'
+        ? DUST.snow
+        : (weatherKind === 'mars' ? DUST.mars : (isSand ? DUST.sand : (weatherKind === 'sea' ? SEA_DUST_RGB : DUST.stone)));
+      const count = Math.max(1, Math.round((isSand ? 3 : 2) * qMul));
+      for (let i = 0; i < count; i++) {
         P.spawnRaw(pos.x + rand(-0.2, 0.2), pos.y + 0.05, pos.z + rand(-0.2, 0.2),
-          vel.x * 0.25 + rand(-0.3, 0.3), rand(0.2, 0.6), vel.z * 0.25 + rand(-0.3, 0.3),
-          rand(0.6, 1.1), 0.15, rand(0.6, 0.9), -1, 0, 0.32, col[0], col[1], col[2], 2.0, -0.1, 1, 0);
+          vel.x * 0.22 + rand(-0.32, 0.32), rand(0.16, isSand ? 0.52 : 0.38), vel.z * 0.22 + rand(-0.32, 0.32),
+          rand(0.55, 1.05), 0.12, rand(0.45, isSand ? 0.82 : 0.65), -1, 0, isSand ? 0.30 : 0.22, col[0], col[1], col[2], 2.2, -0.08, 1, 0);
       }
     },
     landDust(pos, k) {
-      const col = weatherKind === 'snow' ? DUST.snow : weatherKind === 'mars' ? DUST.mars : weatherKind === 'sea' ? SEA_DUST_RGB : DUST.sand;
-      for (let i = 0; i < 6; i++) {
-        const a = i / 6 * 6.28;
-        P.spawnRaw(pos.x, pos.y + 0.05, pos.z, Math.cos(a) * 1.2 * k, 0.2, Math.sin(a) * 1.2 * k,
-          0.7, 0.12, 0.5, -1, 0, 0.25 * k, col[0], col[1], col[2], 3, 0, 1, 0);
+      const surf = resolveSurfaceType(pos);
+      if (surf === 'water') {
+        api.waterStep(pos, 5.2 * clamp(Number(k) || 0.7, 0.4, 1.3));
+        return;
+      }
+      const S = typeof Settings !== 'undefined' && Settings.data ? Settings.data : {};
+      const qMul = (S.quality === 'low' ? 0.5 : 1.0) * getDecorScale();
+      const isSand = surf === 'sand';
+      const col = surf === 'snow' || weatherKind === 'snow'
+        ? DUST.snow
+        : (weatherKind === 'mars' ? DUST.mars : (isSand ? DUST.sand : (weatherKind === 'sea' ? SEA_DUST_RGB : DUST.stone)));
+      const n = Math.max(2, Math.round((isSand ? 7 : 5) * qMul));
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * 6.2831853;
+        P.spawnRaw(pos.x, pos.y + 0.05, pos.z, Math.cos(a) * 1.2 * k, isSand ? 0.22 : 0.16, Math.sin(a) * 1.2 * k,
+          0.68, 0.11, isSand ? 0.54 : 0.42, -1, 0, (isSand ? 0.28 : 0.20) * k, col[0], col[1], col[2], 3, 0, 1, 0);
       }
     },
 
@@ -1158,17 +1320,114 @@ const Effects = (() => {
       }
       api.light(pos, 60, 0.15, 0xffffff, 26);
     },
-    smoke(pos) {
-      const s = { pos: pos.clone(), r: 0, maxR: 3.6, t: 0, life: 18, emitAcc: 0, parts: [] };
+    smoke(pos, opts) {
+      const o = opts && typeof opts === 'object' ? opts : {};
+      const maxR = Number(o.maxR) || 3.6;
+      const life = Number(o.life) || 18;
+      const createdAt = Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : lastSimTime;
+      let vol = o.vol || null;
+      if (!vol && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.createSmokeVolume === 'function') {
+        vol = window.VolumetricUtil.createSmokeVolume({
+          id: o.id,
+          pos,
+          createdAt,
+          life,
+          maxR,
+          world: o.world || curWorld,
+          disruptions: o.disruptions,
+        });
+      }
+      const s = {
+        id: (vol && vol.id) || o.id || ('smk_fx_' + smokes.length),
+        pos: pos.clone ? pos.clone() : new THREE.Vector3(pos.x || 0, pos.y || 0, pos.z || 0),
+        r: 0,
+        maxR,
+        t: Number(o.elapsed) || 0,
+        life,
+        createdAt,
+        emitAcc: 0,
+        decorAcc: 0,
+        vol,
+        parts: [],
+      };
       smokes.push(s);
       return s;
     },
-    fire(pos, dur = 7.5, radius = 3.3) {
+    // F06 子弹穿烟短促局部涡旋扰动（仅纯视觉微涡，绝不破坏核心遮蔽）
+    smokeDisturb(pos, dir) {
+      if (!pos || !P) return;
+      const qMul = getDecorScale();
+      const n = Math.max(1, Math.round(3 * qMul));
+      const dx = dir ? (dir.x || 0) : 0;
+      const dy = dir ? (dir.y || 0) : 0;
+      const dz = dir ? (dir.z || 0) : 0;
+      for (let i = 0; i < n; i++) {
+        P.spawnRaw(
+          pos.x + rand(-0.18, 0.18), pos.y + rand(-0.18, 0.18), pos.z + rand(-0.18, 0.18),
+          dx * 1.4 + rand(-0.85, 0.85), dy * 0.9 + rand(-0.4, 0.7), dz * 1.4 + rand(-0.85, 0.85),
+          rand(0.24, 0.38), 0.38, rand(0.75, 1.05), -1, rand(-2.2, 2.2),
+          0.32, 0.78, 0.80, 0.82, 2.8, 0, 1, 0.08,
+        );
+      }
+    },
+    // F06 HE 爆轰驱散烟雾瞬间气浪特效
+    smokeDisrupt(desc) {
+      if (!desc || !P) return;
+      const p = Array.isArray(desc.p) ? { x: desc.p[0], y: desc.p[1], z: desc.p[2] } : (desc.pos || desc);
+      if (!p || !Number.isFinite(p.x)) return;
+      const rad = Math.max(1.5, Number(desc.r || desc.radius) || 4.4);
+      const n = Math.max(6, Math.round(14 * getDecorScale()));
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * 6.2831853 + rand(-0.15, 0.15);
+        const sp = rand(3.2, 6.4);
+        P.spawnRaw(
+          p.x + Math.cos(a) * 0.6, p.y + rand(0.3, 1.6), p.z + Math.sin(a) * 0.6,
+          Math.cos(a) * sp, rand(0.4, 1.8), Math.sin(a) * sp,
+          rand(0.55, 1.05), 0.75, rand(1.6, 2.4), -1, rand(-1.4, 1.4),
+          0.52, 0.72, 0.74, 0.76, 2.2, 0, 1, 0.06,
+        );
+      }
+      let sr = shockRings.find((x) => !x.active) || shockRings[0];
+      if (sr) {
+        sr.active = true; sr.t = 0; sr.dur = 0.28; sr.maxR = Math.min(rad, 5.2);
+        sr.mesh.position.set(p.x, p.y + 0.55, p.z);
+        sr.mesh.scale.setScalar(0.35);
+        sr.mat.color.setRGB(1.18, 1.24, 1.30);
+        sr.mat.opacity = 0.62;
+        sr.mesh.visible = true;
+      }
+    },
+    fire(pos, dur = 7.5, radius = 3.3, opts) {
       if (!pos) return null;
-      const f = { pos: pos.clone(), r: radius, t: 0, life: dur, active: true, flameAcc: 0, sparkAcc: 0, smokeAcc: 0 };
+      const o = opts && typeof opts === 'object' ? opts : {};
+      let patch = o.patch || null;
+      if (!patch && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.createFirePatch === 'function') {
+        patch = window.VolumetricUtil.createFirePatch({
+          id: o.id,
+          utilId: o.utilId,
+          pos,
+          createdAt: Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : lastSimTime,
+          life: dur,
+          maxR: radius,
+          cells: o.cells,
+          world: o.world || curWorld,
+        });
+      }
+      const f = {
+        id: (patch && patch.id) || o.id || ('fire_fx_' + fires.length),
+        pos: pos.clone ? pos.clone() : new THREE.Vector3(pos.x || 0, pos.y || 0, pos.z || 0),
+        r: radius,
+        t: Number(o.elapsed) || 0,
+        life: dur,
+        active: true,
+        flameAcc: 0,
+        sparkAcc: 0,
+        smokeAcc: 0,
+        patch,
+      };
       fires.push(f);
       const h = curWorld ? curWorld.raycast(pos.x, pos.y + 0.4, pos.z, 0, -1, 0, 2.4, tmpHit, true) : null;
-      const gy = h ? pos.y + 0.4 - h.t : pos.y + 0.01;
+      const gy = (patch && patch.pos && Number.isFinite(patch.pos.y)) ? patch.pos.y : (h ? pos.y + 0.4 - h.t : pos.y + 0.01);
       scorch.add(_v2.set(pos.x, gy, pos.z), _v3.set(0, 1, 0), rand(radius * 0.9, radius * 1.15), SCORCH_FIRE_RGB);
       for (let i = 0; i < 18; i++) {
         const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * radius * 0.65;
@@ -1191,13 +1450,38 @@ const Effects = (() => {
       return f;
     },
     steamPuff(pos, radius = 3.0) {
-      if (!pos) return;
-      for (let k = 0; k < 20; k++) {
+      if (!pos || !P) return;
+      const n = Math.max(6, Math.round(18 * getDecorScale()));
+      for (let k = 0; k < n; k++) {
         const a = Math.random() * 6.28, rr = Math.sqrt(Math.random()) * radius * 0.9;
         P.spawnRaw(pos.x + Math.cos(a) * rr, pos.y + 0.25, pos.z + Math.sin(a) * rr,
           Math.cos(a) * rand(0.3, 1.2), rand(1.2, 2.8), Math.sin(a) * rand(0.3, 1.2),
           rand(1.2, 2.3), rand(0.55, 0.9), rand(1.9, 3.0), -1, rand(-0.4, 0.4), 0.66, 0.92, 0.95, 0.98, 1.8, -0.55, 1, 0.08);
       }
+    },
+    extinguishFireCells(cells) {
+      if (!Array.isArray(cells) || !cells.length) return 0;
+      let count = 0;
+      for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        if (!c) continue;
+        const cx = Array.isArray(c) ? c[0] : c.x;
+        const cy = Array.isArray(c) ? c[1] : c.y;
+        const cz = Array.isArray(c) ? c[2] : c.z;
+        if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(cz)) {
+          api.steamPuff({ x: cx, y: cy, z: cz }, 1.1);
+          count++;
+        }
+      }
+      for (let i = fires.length - 1; i >= 0; i--) {
+        const f = fires[i];
+        if (f && f.patch && (!f.patch.active || !f.patch.cells.some((x) => x.active))) {
+          f.active = false;
+          fires.splice(i, 1);
+        }
+      }
+      if (!fires.length && fireLight) fireLight.intensity = 0;
+      return count;
     },
     extinguishFiresNear(pos, radius = 4.2) {
       if (!pos) return 0;
@@ -1205,6 +1489,30 @@ const Effects = (() => {
       for (let i = fires.length - 1; i >= 0; i--) {
         const f = fires[i];
         if (!f.active) { fires.splice(i, 1); continue; }
+        if (f.patch && Array.isArray(f.patch.cells) && f.patch.cells.length) {
+          let cellExt = 0, cellRem = 0;
+          for (let c = 0; c < f.patch.cells.length; c++) {
+            const cell = f.patch.cells[c];
+            if (!cell.active) continue;
+            const d = Math.hypot(cell.x - pos.x, cell.z - pos.z);
+            if (d <= radius + 0.35 && Math.abs(cell.y - pos.y) <= 2.4 && (!curWorld || !curWorld.clear || curWorld.clear(pos.x, pos.y + 0.4, pos.z, cell.x, cell.y + 0.35, cell.z))) {
+              cell.active = false;
+              cellExt++;
+              if (cellExt <= 6) api.steamPuff({ x: cell.x, y: cell.y, z: cell.z }, 1.15);
+            } else {
+              cellRem++;
+            }
+          }
+          if (cellExt > 0) {
+            count++;
+            if (cellRem === 0) {
+              f.patch.active = false;
+              f.active = false;
+              fires.splice(i, 1);
+            }
+          }
+          continue;
+        }
         if (f.pos.distanceTo(pos) <= radius) {
           f.active = false;
           fires.splice(i, 1);
@@ -1428,13 +1736,16 @@ const Effects = (() => {
       api.light(_v1.set(lerp(from.x, to.x, 0.72), lerp(from.y, to.y, 0.72), lerp(from.z, to.z, 0.72)), 18, 0.16, 0x38d8ff, 12);
     },
 
-    update(dt, cam) {
+    update(dt, cam, simTime) {
       const dtC = Math.min(dt, 0.1);
-      // 环境天气粒子：使用确定性 dt 累加器确保 20 FPS ~ 240 FPS 密度一致
+      if (Number.isFinite(Number(simTime))) lastSimTime = Number(simTime);
+      else lastSimTime += dtC;
+      const decorScale = getDecorScale();
+      // 环境天气粒子：使用确定性 dt 累加器确保 20 FPS ~ 240 FPS 密度一致（绝不影响雾效遮挡）
       if (Settings.data.quality !== 'low' && Settings.data.motionFx !== false && Settings.data.fxWeather !== false) {
         const c = cam.position;
         if (weatherKind === 'snow') {
-          wAcc1 += dtC * 36;
+          wAcc1 += dtC * 36 * decorScale;
           let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 8) n1 = 8;
           for (let i = 0; i < n1; i++) {
             const sz = rand(0.014, 0.028);
@@ -1442,46 +1753,97 @@ const Effects = (() => {
               rand(-0.35, 0.45), rand(-1.3, -0.7), rand(-0.3, 0.35),
               rand(4.5, 7.5), sz, sz, -1, 0, 0.72, 0.95, 0.98, 1.05, 0.18, 0.12, 0, 0.2);
           }
-        } else if (weatherKind === 'embers') {
-          wAcc1 += dtC * 14; wAcc2 += dtC * 5;
+        } else if (weatherKind === 'embers' || weatherKind === 'sunset') {
+          wAcc1 += dtC * 14 * decorScale; wAcc2 += dtC * 5 * decorScale;
           let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
           let n2 = wAcc2 | 0; wAcc2 -= n2; if (n2 > 4) n2 = 4;
           for (let i = 0; i < n1; i++) {
             const sz = rand(0.01, 0.02);
             P.spawnRaw(c.x + rand(-8, 8), c.y + rand(-1.0, 2.5), c.z + rand(-8, 8),
               rand(0.15, 0.5), rand(0.02, 0.12), rand(-0.15, 0.2),
-              rand(3.5, 6), sz, sz, -1, 0, 0.48, 1.5, 1.1, 0.85, 0.15, 0, 0, 0.2);
+              rand(3.5, 6), sz, sz, -1, 0, 0.48, 1.32, 1.02, 0.76, 0.15, 0, 0, 0.2);
           }
           for (let i = 0; i < n2; i++) {
             PA.spawnRaw(c.x + rand(-8, 8), c.y + rand(-0.8, 1.6), c.z + rand(-8, 8),
               rand(0.15, 0.6), rand(0.15, 0.5), rand(-0.2, 0.2),
-              rand(2.2, 4.2), rand(0.012, 0.024), 0.005, -1, 0, 0.85, 4.5, 1.8, 0.4, 0.2, 0, 2, 0.15);
+              rand(2.2, 4.2), rand(0.012, 0.024), 0.005, -1, 0, 0.75, 1.30, 0.88, 0.35, 0.2, 0, 2, 0.15);
           }
         } else if (weatherKind === 'mars') {
-          wAcc1 += dtC * 24; wAcc2 += dtC * 7;
+          wAcc1 += dtC * 24 * decorScale; wAcc2 += dtC * 7 * decorScale;
           let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 8) n1 = 8;
           let n2 = wAcc2 | 0; wAcc2 -= n2; if (n2 > 4) n2 = 4;
           for (let i = 0; i < n1; i++) {
             const sz = rand(0.012, 0.026);
             P.spawnRaw(c.x + rand(-10, 10), c.y + rand(-1.0, 3.2), c.z + rand(-10, 10),
               rand(0.9, 2.2), rand(-0.12, 0.14), rand(-0.35, 0.35),
-              rand(3.2, 5.5), sz, sz, -1, 0, 0.62, 1.35, 0.62, 0.36, 0.14, 0, 0, 0.2);
+              rand(3.2, 5.5), sz, sz, -1, 0, 0.62, 1.30, 0.62, 0.36, 0.14, 0, 0, 0.2);
           }
           for (let i = 0; i < n2; i++) {
             P.spawnRaw(c.x + rand(-12, 12), c.y + rand(-1.4, 0.4), c.z + rand(-12, 12),
               rand(2.2, 4.2), rand(-0.04, 0.08), rand(-0.4, 0.4),
               rand(2.4, 4.0), rand(0.5, 0.9), rand(1.6, 2.5), -1, rand(-0.2, 0.2), 0.16, 0.82, 0.40, 0.24, 0.28, 0, 1, 0.25);
           }
-        } else if (weatherKind === 'rain') {
-          wAcc1 += dtC * 72;
-          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 14) n1 = 14;
+        } else if (weatherKind === 'rain' || weatherKind === 'rainstorm') {
+          const isStorm = weatherKind === 'rainstorm';
+          wAcc1 += dtC * (isStorm ? 96 : 72) * decorScale;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 16) n1 = 16;
           for (let i = 0; i < n1; i++) {
-            PA.spawnRaw(c.x + rand(-13, 13), c.y + rand(4.0, 9.0), c.z + rand(-13, 13),
-              rand(-0.5, 0.5), rand(-14.5, -10.5), rand(-0.5, 0.5),
-              rand(0.55, 0.95), 0.022, 0.014, 0, 0, 0.45, 1.1, 1.8, 2.5, 0, 0, 2, 0.05);
+            PA.spawnRaw(c.x + rand(-13, 13), c.y + rand(4.0, 9.5), c.z + rand(-13, 13),
+              isStorm ? rand(-2.4, -1.0) : rand(-0.5, 0.5),
+              isStorm ? rand(-17.5, -13.0) : rand(-14.5, -10.5),
+              isStorm ? rand(-1.2, 0.4) : rand(-0.5, 0.5),
+              rand(0.45, 0.85), isStorm ? 0.025 : 0.022, 0.014, 0, 0, isStorm ? 0.52 : 0.45,
+              0.85, 1.12, 1.32, 0, 0, 2, 0.05);
+          }
+        } else if (weatherKind === 'sandstorm') {
+          wAcc1 += dtC * 34 * decorScale; wAcc2 += dtC * 9 * decorScale;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 10) n1 = 10;
+          let n2 = wAcc2 | 0; wAcc2 -= n2; if (n2 > 5) n2 = 5;
+          for (let i = 0; i < n1; i++) {
+            const sz = rand(0.014, 0.028);
+            P.spawnRaw(c.x + rand(-11, 11), c.y + rand(-1.0, 3.0), c.z + rand(-11, 11),
+              rand(2.6, 5.2), rand(-0.18, 0.16), rand(-0.8, 0.8),
+              rand(2.0, 3.8), sz, sz, -1, 0, 0.58, 0.86, 0.72, 0.50, 0.12, 0, 0, 0.18);
+          }
+          for (let i = 0; i < n2; i++) {
+            P.spawnRaw(c.x + rand(-12, 12), c.y + rand(-1.3, 0.6), c.z + rand(-12, 12),
+              rand(3.0, 5.4), rand(-0.05, 0.12), rand(-0.6, 0.6),
+              rand(2.0, 3.6), rand(0.65, 1.1), rand(1.8, 2.8), -1, rand(-0.25, 0.25), 0.16,
+              0.82, 0.66, 0.45, 0.24, 0, 1, 0.22);
+          }
+        } else if (weatherKind === 'morning_fog') {
+          wAcc1 += dtC * 8 * decorScale;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 4) n1 = 4;
+          for (let i = 0; i < n1; i++) {
+            const ox = rand(-14, 14), oz = rand(-14, 14);
+            if (ox * ox + oz * oz < 9) continue;
+            P.spawnRaw(c.x + ox, c.y + rand(-1.2, 0.8), c.z + oz,
+              rand(0.25, 0.65), rand(-0.02, 0.05), rand(-0.2, 0.25),
+              rand(3.2, 5.5), rand(0.9, 1.4), rand(2.2, 3.2), -1, rand(-0.1, 0.1), 0.11,
+              0.82, 0.86, 0.90, 0.35, 0, 1, 0.28);
+          }
+        } else if (weatherKind === 'night') {
+          wAcc1 += dtC * 8 * decorScale;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 4) n1 = 4;
+          for (let i = 0; i < n1; i++) {
+            const ox = rand(-12, 12), oz = rand(-12, 12);
+            if (ox * ox + oz * oz < 9) continue;
+            P.spawnRaw(c.x + ox, c.y + rand(-0.8, 3.2), c.z + oz,
+              rand(-0.18, 0.22), rand(-0.06, 0.10), rand(-0.18, 0.22),
+              rand(4.0, 6.8), rand(0.010, 0.018), 0.006, -1, 0, 0.34,
+              0.52, 0.72, 1.15, 0.12, 0, 0, 0.26);
+          }
+        } else if (weatherKind === 'noon') {
+          wAcc1 += dtC * 8 * decorScale;
+          let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 4) n1 = 4;
+          for (let i = 0; i < n1; i++) {
+            const sz = rand(0.008, 0.014);
+            P.spawnRaw(c.x + rand(-8, 8), c.y + rand(-1.0, 2.5), c.z + rand(-8, 8),
+              rand(0.05, 0.22), rand(-0.02, 0.05), rand(-0.08, 0.08),
+              rand(3.5, 6.0), sz, sz, -1, 0, 0.36, 1.18, 1.12, 0.96, 0.1, 0, 0, 0.25);
           }
         } else if (weatherKind === 'bio') {
-          wAcc1 += dtC * 16;
+          wAcc1 += dtC * 16 * decorScale;
           let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
           for (let i = 0; i < n1; i++) {
             PA.spawnRaw(c.x + rand(-10, 10), c.y + rand(-1.0, 3.0), c.z + rand(-10, 10),
@@ -1489,7 +1851,7 @@ const Effects = (() => {
               rand(3.0, 5.2), rand(0.014, 0.028), 0.006, -1, 0, 0.65, 1.2, 4.8, 3.4, 0.25, 0, 0, 0.2);
           }
         } else if (weatherKind === 'space') {
-          wAcc1 += dtC * 7;
+          wAcc1 += dtC * 7 * decorScale;
           let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 3) n1 = 3;
           for (let i = 0; i < n1; i++) {
             const ox = rand(-14, 14), oz = rand(-14, 14);
@@ -1500,7 +1862,7 @@ const Effects = (() => {
               rand(4.5, 7.0), rand(0.012, 0.020), 0.006, -1, 0, 0.28, 0.42, 0.80, 1.22, 0.08, 0, 0, 0.28);
           }
         } else if (weatherKind === 'sea') {
-          wAcc1 += dtC * 16; wAcc2 += dtC * 4;
+          wAcc1 += dtC * 16 * decorScale; wAcc2 += dtC * 4 * decorScale;
           let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
           let n2 = wAcc2 | 0; wAcc2 -= n2; if (n2 > 4) n2 = 4;
           for (let i = 0; i < n1; i++) {
@@ -1515,13 +1877,13 @@ const Effects = (() => {
               rand(2.2, 3.6), rand(0.45, 0.8), rand(1.5, 2.3), -1, rand(-0.15, 0.15), 0.10, 0.82, 0.91, 0.98, 0.3, 0, 1, 0.3);
           }
         } else {
-          wAcc1 += dtC * 14;
+          wAcc1 += dtC * 14 * decorScale;
           let n1 = wAcc1 | 0; wAcc1 -= n1; if (n1 > 6) n1 = 6;
           for (let i = 0; i < n1; i++) {
             const sz = rand(0.008, 0.016);
             P.spawnRaw(c.x + rand(-7, 7), c.y + rand(-1.2, 2.5), c.z + rand(-7, 7),
               rand(0.05, 0.25), rand(-0.03, 0.06), rand(-0.1, 0.1),
-              rand(4, 7), sz, sz, -1, 0, 0.55, 1.6, 1.45, 1.2, 0.1, 0, 0, 0.25);
+              rand(4, 7), sz, sz, -1, 0, 0.55, 1.32, 1.24, 1.04, 0.1, 0, 0, 0.25);
           }
         }
       }
@@ -1706,17 +2068,33 @@ const Effects = (() => {
         sr.mesh.scale.setScalar(lerp(0.35, sr.maxR, easeOut(f)));
         sr.mat.opacity = (1 - f) * (1 - f) * 0.92;
       }
+      // F04 水面扩散涟漪环更新
+      for (let i = 0; i < rippleRings.length; i++) {
+        const rr = rippleRings[i];
+        if (!rr.active) continue;
+        rr.t += dt;
+        if (rr.t >= rr.dur) {
+          rr.active = false;
+          rr.mesh.visible = false;
+          continue;
+        }
+        const f = rr.t / rr.dur;
+        rr.mesh.scale.setScalar(lerp(0.14, rr.maxR, easeOut(f)));
+        rr.mat.opacity = (1 - f) * (1 - f) * rr.baseOp;
+      }
       // 抛物线落点光环呼吸
       if (trajRing && trajRing.visible) {
         trajPulseT += dt;
         trajRing.scale.setScalar(1 + Math.sin(trajPulseT * 6) * 0.07);
       }
-      // 烟雾弹（确定性 dt 累加器：90 puff/s × 2.4s = 216 puff/烟，20~240 FPS 遮蔽完全一致）
+      // F06 空间贴合体积烟雾（核心遮蔽团永不受低画质/AdaptiveGfx 削弱；仅次级装饰涡丝可降量）
+      const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
       for (let i = smokes.length - 1; i >= 0; i--) {
         const s = smokes[i];
         const prevT = s.t;
         s.t += dt;
         s.r = s.maxR * smoothstep(0, 2.2, s.t) * (s.t > s.life - 2 ? smoothstep(s.life + 1, s.life - 2, s.t) : 1);
+        const volCells = s.vol && Array.isArray(s.vol.cells) && s.vol.cells.length ? s.vol.cells : null;
         if (prevT < 2.4) {
           const activeDt = Math.min(Math.min(s.t, 2.4) - prevT, 0.1);
           s.emitAcc = (s.emitAcc || 0) + activeDt * 90;
@@ -1724,60 +2102,111 @@ const Effects = (() => {
           s.emitAcc -= count;
           if (count > 16) count = 16;
           for (let k = 0; k < count; k++) {
-            // 半球分布：向四周与上方翻涌，最终约 3.6m 半径、3m 高；按高度分层明暗配合体积着色营造 CS2 烟团层次
-            const a = Math.random() * 6.2831853;
-            const rr = Math.sqrt(Math.random()) * s.maxR * 0.95;
-            const yy = Math.pow(Math.random(), 0.7) * s.maxR * 0.95;
-            const hFrac = clamp(yy / (s.maxR * 0.95), 0, 1);
-            const g = 0.64 + hFrac * 0.22 + Math.random() * 0.08;
-            const ca = Math.cos(a), sa = Math.sin(a);
+            if (volCells) {
+              const cell = volCells[(Math.random() * volCells.length) | 0];
+              const hFrac = clamp((cell.y - s.pos.y) / Math.max(1, s.maxR * 0.9), 0, 1);
+              const g = 0.64 + hFrac * 0.22 + Math.random() * 0.08;
+              // 核心不透明烟团严格在合法 BFS 单元格内生成，绝不穿墙且低画质下不降不透明度
+              smokeSys.spawnRaw(
+                cell.x + rand(-0.22, 0.22), cell.y + rand(-0.18, 0.22), cell.z + rand(-0.22, 0.22),
+                rand(-0.28, 0.28), rand(0.04, 0.26), rand(-0.28, 0.28),
+                Math.max(1.2, s.life - s.t + rand(-0.6, 1.0)), 1.45, rand(2.65, 3.55), -1, rand(-0.14, 0.14),
+                0.92, g, g * 0.995, g * 0.975, 1.55, 0, 1, 0.06,
+              );
+            } else {
+              const a = Math.random() * 6.2831853;
+              const rr = Math.sqrt(Math.random()) * s.maxR * 0.95;
+              const yy = Math.pow(Math.random(), 0.7) * s.maxR * 0.95;
+              const hFrac = clamp(yy / (s.maxR * 0.95), 0, 1);
+              const g = 0.64 + hFrac * 0.22 + Math.random() * 0.08;
+              const ca = Math.cos(a), sa = Math.sin(a);
+              smokeSys.spawnRaw(
+                s.pos.x + ca * rr * 0.2, s.pos.y + 0.4, s.pos.z + sa * rr * 0.2,
+                ca * rr * 1.1, yy * 1.25, sa * rr * 1.1,
+                s.life - s.t + rand(-1, 1.5), 1.35, rand(2.8, 3.85), -1, rand(-0.15, 0.15),
+                0.90, g, g * 0.995, g * 0.975, 1.35, 0, 1, 0.06,
+              );
+            }
+          }
+        } else if (s.t < s.life - 1.5 && volCells && decorScale > 0.25) {
+          // 装饰性边缘轻缓翻涌（可由低画质/AdaptiveGfx 减量，不影响核心不透明遮蔽）
+          s.decorAcc = (s.decorAcc || 0) + dtC * 8 * decorScale;
+          let dn = s.decorAcc | 0; s.decorAcc -= dn; if (dn > 2) dn = 2;
+          for (let k = 0; k < dn; k++) {
+            const cell = volCells[(Math.random() * volCells.length) | 0];
+            if (VU && s.vol && s.vol.disruptions && s.vol.disruptions.length) {
+              const clock = s.createdAt + s.t;
+              let openHere = false;
+              for (let di = 0; di < s.vol.disruptions.length; di++) {
+                const d = s.vol.disruptions[di];
+                const fac = VU.getDisruptionFactor(d, clock);
+                if (fac >= 0.45 && Math.hypot(cell.x - d.x, cell.y - d.y, cell.z - d.z) <= d.radius * (0.45 + 0.55 * fac)) {
+                  openHere = true; break;
+                }
+              }
+              if (openHere) continue;
+            }
             smokeSys.spawnRaw(
-              s.pos.x + ca * rr * 0.2, s.pos.y + 0.4, s.pos.z + sa * rr * 0.2,
-              ca * rr * 1.1, yy * 1.25, sa * rr * 1.1,
-              s.life - s.t + rand(-1, 1.5), 1.35, rand(2.8, 3.85), -1, rand(-0.15, 0.15),
-              0.90, g, g * 0.995, g * 0.975, 1.35, 0, 1, 0.06,
+              cell.x + rand(-0.3, 0.3), cell.y + rand(-0.2, 0.25), cell.z + rand(-0.3, 0.3),
+              rand(-0.18, 0.18), rand(0.05, 0.18), rand(-0.18, 0.18),
+              rand(1.2, 2.1), 1.35, 2.35, -1, rand(-0.15, 0.15),
+              0.42, 0.72, 0.72, 0.71, 1.8, 0, 1, 0.18,
             );
           }
         }
         if (s.t > s.life + 1) smokes.splice(i, 1);
       }
-      // 燃烧弹火焰体积（确定性累加器）
+      // F07 地形感知燃烧弹火焰体积（仅在未熄灭单元格按真实地表高度渲染）
       let nearFire = null, nearD2 = Infinity, nearK = 0;
       for (let i = fires.length - 1; i >= 0; i--) {
         const f = fires[i];
         f.t += dt;
+        let activeCells = null;
+        if (f.patch && Array.isArray(f.patch.cells)) {
+          activeCells = f.patch.cells.filter((c) => c && c.active);
+          if (!activeCells.length) f.active = false;
+        }
         if (!f.active || f.t >= f.life) { f.active = false; fires.splice(i, 1); continue; }
         const k = smoothstep(0, 0.35, f.t) * (f.t > f.life - 1.1 ? smoothstep(f.life, f.life - 1.1, f.t) : 1);
         const rad = f.r * (0.28 + 0.72 * smoothstep(0, 0.55, f.t));
-        f.flameAcc = (f.flameAcc || 0) + dtC * 52 * k;
+        const cellFrac = activeCells && f.patch && f.patch.cells.length ? clamp(activeCells.length / f.patch.cells.length, 0.15, 1.0) : 1.0;
+        const pickFirePt = () => {
+          if (activeCells && activeCells.length) {
+            const c = activeCells[(Math.random() * activeCells.length) | 0];
+            return { x: c.x + rand(-0.42, 0.42), y: c.y, z: c.z + rand(-0.42, 0.42) };
+          }
+          const a = Math.random() * 6.2831853, rr = Math.sqrt(Math.random()) * rad * 0.92;
+          return { x: f.pos.x + Math.cos(a) * rr, y: f.pos.y, z: f.pos.z + Math.sin(a) * rr };
+        };
+        f.flameAcc = (f.flameAcc || 0) + dtC * 52 * k * cellFrac;
         let flameCount = f.flameAcc | 0; f.flameAcc -= flameCount; if (flameCount > 6) flameCount = 6;
         for (let m = 0; m < flameCount; m++) {
-          const a = Math.random() * 6.2831853, rr = Math.sqrt(Math.random()) * rad * 0.92;
+          const pt = pickFirePt();
           const hot = Math.random();
-          PA.spawnRaw(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.12, f.pos.z + Math.sin(a) * rr,
+          PA.spawnRaw(pt.x, pt.y + 0.12, pt.z,
             rand(-0.45, 0.45), rand(1.1, 2.3), rand(-0.45, 0.45),
             rand(0.28, 0.58), rand(0.32, 0.62), rand(0.72, 1.3), -1, rand(-1.4, 1.4), 0.78 * k,
             8.0 + hot * 2.8, 2.3 + hot * 3.3, 0.35 + hot * 0.95, 1.6, -1.7, 1, 0.12);
         }
-        f.sparkAcc = (f.sparkAcc || 0) + dtC * 16 * k;
+        f.sparkAcc = (f.sparkAcc || 0) + dtC * 16 * k * cellFrac * decorScale;
         let sparkCount = f.sparkAcc | 0; f.sparkAcc -= sparkCount; if (sparkCount > 3) sparkCount = 3;
         for (let m = 0; m < sparkCount; m++) {
-          const a = Math.random() * 6.2831853, rr = Math.sqrt(Math.random()) * rad * 0.85;
-          PA.spawnRaw(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.25, f.pos.z + Math.sin(a) * rr,
+          const pt = pickFirePt();
+          PA.spawnRaw(pt.x, pt.y + 0.25, pt.z,
             rand(-0.7, 0.7), rand(2.2, 4.4), rand(-0.7, 0.7),
             rand(0.4, 0.85), 0.032, 0.008, -1, 0, 0.95 * k, 12.5, 6.8, 1.8, 0.8, 0.8, 2, 0);
         }
-        f.smokeAcc = (f.smokeAcc || 0) + dtC * 15 * k;
+        f.smokeAcc = (f.smokeAcc || 0) + dtC * 15 * k * cellFrac * decorScale;
         let smokeCount = f.smokeAcc | 0; f.smokeAcc -= smokeCount; if (smokeCount > 3) smokeCount = 3;
         for (let m = 0; m < smokeCount; m++) {
-          const a = Math.random() * 6.2831853, rr = Math.sqrt(Math.random()) * rad * 0.78;
-          P.spawnRaw(f.pos.x + Math.cos(a) * rr, f.pos.y + 0.45, f.pos.z + Math.sin(a) * rr,
+          const pt = pickFirePt();
+          P.spawnRaw(pt.x, pt.y + 0.45, pt.z,
             rand(-0.35, 0.35), rand(1.1, 2.1), rand(-0.35, 0.35),
             rand(1.0, 1.8), rand(0.45, 0.72), rand(1.4, 2.3), -1, rand(-0.4, 0.4), 0.34 * k,
             0.14, 0.12, 0.11, 1.4, -0.45, 1, 0.14);
         }
         const d2 = f.pos.distanceToSquared(cam.position);
-        if (d2 < nearD2) { nearD2 = d2; nearFire = f; nearK = k; }
+        if (d2 < nearD2) { nearD2 = d2; nearFire = f; nearK = k * cellFrac; }
       }
       if (fireLight) {
         if (nearFire) {
@@ -1789,8 +2218,15 @@ const Effects = (() => {
       }
     },
 
-    // 视线是否被烟雾遮挡
-    smokeBlocks(a, b) {
+    // 视线是否被烟雾遮挡（优先委托给 VolumetricUtil 统一时钟/空间贴合判定，低画质严禁透视）
+    smokeBlocks(a, b, now) {
+      if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.isLineBlockedBySmoke === 'function') {
+        const vSmokes = window.VolumetricUtil.getSmokes ? window.VolumetricUtil.getSmokes() : null;
+        if (vSmokes && vSmokes.length) {
+          const clockNow = Number.isFinite(Number(now)) ? Number(now) : lastSimTime;
+          return window.VolumetricUtil.isLineBlockedBySmoke(a, b, clockNow);
+        }
+      }
       for (const s of smokes) {
         if (s.r < 0.8) continue;
         const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
@@ -1816,6 +2252,9 @@ const Effects = (() => {
     },
     clearRound() {
       smokes.length = 0;
+      if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.clearAll === 'function') {
+        window.VolumetricUtil.clearAll();
+      }
       if (smokeSys) smokeSys.clear();
       if (P) P.clear();
       if (PA) PA.clear();
@@ -1843,6 +2282,10 @@ const Effects = (() => {
       for (let i = 0; i < shockRings.length; i++) {
         shockRings[i].active = false;
         shockRings[i].mesh.visible = false;
+      }
+      for (let i = 0; i < rippleRings.length; i++) {
+        rippleRings[i].active = false;
+        rippleRings[i].mesh.visible = false;
       }
       wAcc1 = 0; wAcc2 = 0;
       api.clearImpactMarkers();

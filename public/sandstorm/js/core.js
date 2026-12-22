@@ -144,6 +144,7 @@ const VALID_PARKOUR_TRACKS = ['hardcore'];
 const VALID_DIFFS = ['easy', 'normal', 'hard', 'cosmic'];
 const VALID_COLORBLIND = ['default', 'protanopia', 'deuteranopia', 'tritanopia'];
 const VALID_PICKUP_EQUIP_MODES = ['always_equip', 'primary_only', 'keep_current'];
+const VALID_WEATHER_PRESETS = ['default', 'noon', 'sunset', 'rainstorm', 'night', 'morning_fog', 'sandstorm'];
 const OPTIC_SLOT_KEYS = ['reddot', 'holo', 'sniper1', 'sniper2'];
 const DEFAULT_OPTIC_PROFILES = Object.freeze({
   reddot: Object.freeze({ color: '#4cff8a', centerDot: true, lineWidth: 1.0, sens: 1.0 }),
@@ -240,6 +241,8 @@ const DEFAULT_SETTINGS = {
   volume: 0.7, volSfx: 1.0, volAmb: 0.75, volUi: 0.85, muted: false, tinnitus: true, tinnitusOff: false,
   // 画面与分拆特效
   quality: 'high', glbModels: true, renderScale: 1.0, fov: 92, sharpness: 0.35, showFps: true, motionFx: true,
+  adaptiveQuality: true, adaptiveDownMs: 22, adaptiveUpMs: 13.5, adaptiveRecoverySec: 6,
+  weatherPreset: 'default',
   fxShake: true, fxGrain: true, fxVignette: true, fxWeather: true,
   reducedMotion: false, v8ReducedMotion: false,
   // 无障碍与 HUD 偏好
@@ -490,6 +493,8 @@ const Settings = {
       this.data.fxGrain = this.data.fxGrain !== false;
       this.data.fxVignette = this.data.fxVignette !== false;
       this.data.fxWeather = this.data.fxWeather !== false;
+      this.data.adaptiveQuality = this.data.adaptiveQuality !== false;
+      if (!VALID_WEATHER_PRESETS.includes(this.data.weatherPreset)) this.data.weatherPreset = DEFAULT_SETTINGS.weatherPreset;
       this.data.darkFlash = !!this.data.darkFlash;
       this.data.muted = !!this.data.muted;
       this.data.pickupEquipMode = normPickupEquipMode(this.data.pickupEquipMode);
@@ -528,6 +533,20 @@ const Settings = {
       this.data.radarNorthLock = !!this.data.radarNorthLock;
       this.data.autoOpenBuy = this.data.autoOpenBuy !== false;
       this.data.motionFx = !!(this.data.fxShake || this.data.fxGrain || this.data.fxVignette || this.data.fxWeather);
+    this.data.adaptiveQuality = this.data.adaptiveQuality !== false;
+    this.data.adaptiveDownMs = Number.isFinite(Number(this.data.adaptiveDownMs))
+      ? clamp(Number(this.data.adaptiveDownMs), 14, 60)
+      : DEFAULT_SETTINGS.adaptiveDownMs;
+    this.data.adaptiveUpMs = Number.isFinite(Number(this.data.adaptiveUpMs))
+      ? clamp(Number(this.data.adaptiveUpMs), 5, 40)
+      : DEFAULT_SETTINGS.adaptiveUpMs;
+    if (this.data.adaptiveUpMs >= this.data.adaptiveDownMs - 1) {
+      this.data.adaptiveUpMs = Math.max(5, Math.round((this.data.adaptiveDownMs - 2) * 10) / 10);
+    }
+    this.data.adaptiveRecoverySec = Number.isFinite(Number(this.data.adaptiveRecoverySec))
+      ? clamp(Number(this.data.adaptiveRecoverySec), 1, 30)
+      : DEFAULT_SETTINGS.adaptiveRecoverySec;
+    if (!VALID_WEATHER_PRESETS.includes(this.data.weatherPreset)) this.data.weatherPreset = DEFAULT_SETTINGS.weatherPreset;
 
       const numClamp = (k, mn, mx, def) => {
         const n = Number(this.data[k]);
@@ -545,6 +564,12 @@ const Settings = {
       numClamp('crossGap', -2, 20, DEFAULT_SETTINGS.crossGap);
       numClamp('crossSize', 0, 20, DEFAULT_SETTINGS.crossSize);
       numClamp('crossThick', 1, 6, DEFAULT_SETTINGS.crossThick);
+      numClamp('adaptiveDownMs', 14, 60, DEFAULT_SETTINGS.adaptiveDownMs);
+      numClamp('adaptiveUpMs', 5, 40, DEFAULT_SETTINGS.adaptiveUpMs);
+      if (this.data.adaptiveUpMs >= this.data.adaptiveDownMs - 1) {
+        this.data.adaptiveUpMs = Math.max(5, Math.round((this.data.adaptiveDownMs - 2) * 10) / 10);
+      }
+      numClamp('adaptiveRecoverySec', 1, 30, DEFAULT_SETTINGS.adaptiveRecoverySec);
     } catch (e) { /* 隐私模式等 */ }
   },
   getWear(wid) {
@@ -612,6 +637,20 @@ const Settings = {
   },
   save() {
     this.data.motionFx = !!(this.data.fxShake || this.data.fxGrain || this.data.fxVignette || this.data.fxWeather);
+    this.data.adaptiveQuality = this.data.adaptiveQuality !== false;
+    this.data.adaptiveDownMs = Number.isFinite(Number(this.data.adaptiveDownMs))
+      ? clamp(Number(this.data.adaptiveDownMs), 14, 60)
+      : DEFAULT_SETTINGS.adaptiveDownMs;
+    this.data.adaptiveUpMs = Number.isFinite(Number(this.data.adaptiveUpMs))
+      ? clamp(Number(this.data.adaptiveUpMs), 5, 40)
+      : DEFAULT_SETTINGS.adaptiveUpMs;
+    if (this.data.adaptiveUpMs >= this.data.adaptiveDownMs - 1) {
+      this.data.adaptiveUpMs = Math.max(5, Math.round((this.data.adaptiveDownMs - 2) * 10) / 10);
+    }
+    this.data.adaptiveRecoverySec = Number.isFinite(Number(this.data.adaptiveRecoverySec))
+      ? clamp(Number(this.data.adaptiveRecoverySec), 1, 30)
+      : DEFAULT_SETTINGS.adaptiveRecoverySec;
+    if (!VALID_WEATHER_PRESETS.includes(this.data.weatherPreset)) this.data.weatherPreset = DEFAULT_SETTINGS.weatherPreset;
     this.data.pickupEquipMode = normPickupEquipMode(this.data.pickupEquipMode);
     this.data.bombRingHud = this.data.bombRingHud !== false;
     this.data.opticProfiles = normOpticProfiles(this.data.opticProfiles);
@@ -697,6 +736,20 @@ const Settings = {
       merged.parkourBestMs = lPb > 0 && cPb > 0 ? Math.min(lPb, cPb) : Math.max(lPb, cPb);
       if (this.data.qualityChosen) merged.qualityChosen = true;
       merged.glbModels = merged.glbModels !== false;
+      merged.adaptiveQuality = merged.adaptiveQuality !== false;
+      merged.adaptiveDownMs = Number.isFinite(Number(merged.adaptiveDownMs))
+        ? clamp(Number(merged.adaptiveDownMs), 14, 60)
+        : DEFAULT_SETTINGS.adaptiveDownMs;
+      merged.adaptiveUpMs = Number.isFinite(Number(merged.adaptiveUpMs))
+        ? clamp(Number(merged.adaptiveUpMs), 5, 40)
+        : DEFAULT_SETTINGS.adaptiveUpMs;
+      if (merged.adaptiveUpMs >= merged.adaptiveDownMs - 1) {
+        merged.adaptiveUpMs = Math.max(5, Math.round((merged.adaptiveDownMs - 2) * 10) / 10);
+      }
+      merged.adaptiveRecoverySec = Number.isFinite(Number(merged.adaptiveRecoverySec))
+        ? clamp(Number(merged.adaptiveRecoverySec), 1, 30)
+        : DEFAULT_SETTINGS.adaptiveRecoverySec;
+      if (!VALID_WEATHER_PRESETS.includes(merged.weatherPreset)) merged.weatherPreset = DEFAULT_SETTINGS.weatherPreset;
       merged.pickupEquipMode = normPickupEquipMode(merged.pickupEquipMode);
       merged.bombRingHud = merged.bombRingHud !== false;
       const cloudZoomFallback = (cloud.opticProfiles === undefined && !this.data.opticProfiles && cloud.zoomSens !== undefined && Number.isFinite(Number(cloud.zoomSens)))
