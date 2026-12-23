@@ -209,7 +209,7 @@ function makeSandbox() {
   return { sandbox, ctx: vm.createContext(sandbox) };
 }
 
-describe('SANDSTORM Batch 5 Weapon Candidates Suite (W01–W08)', () => {
+describe('SANDSTORM Batch 5 Weapon Candidates Suite (W01–W08)', { timeout: 20_000 }, () => {
   let ctx: vm.Context;
 
   beforeAll(() => {

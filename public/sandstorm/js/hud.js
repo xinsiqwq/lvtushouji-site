@@ -3684,15 +3684,22 @@ const HUD = (() => {
         const ct = Number(st.score && st.score.CT) || 0;
         const t = Number(st.score && st.score.T) || 0;
         const target = Number(st.targetScore) || 200;
-        const ptSig = pts.map((p) => `${p.id}:${p.owner || 'N'}:${Math.round((Number(p.progress) || 0) * 100)}:${p.contested ? 1 : 0}`).join(';');
+        const ptPct = (p) => {
+          const raw = Number.isFinite(Number(p && p.progressPct)) ? Number(p.progressPct) : Number(p && p.progress);
+          return Math.round(clamp(Number.isFinite(raw) ? raw : 0, 0, 100));
+        };
+        const ptSig = pts.map((p) => `${p.id}:${p.owner || 'N'}:${ptPct(p)}:${p.contested ? 1 : 0}`).join(';');
         sig += `${ct}|${t}|${target}|${ptSig}`;
         if (sig === modeV9Sig) return;
         modeV9Sig = sig;
         const ptHtml = pts.map((p) => {
           const ownCls = p.owner === 'CT' ? 'ct' : (p.owner === 'T' ? 't' : '');
           const contCls = p.contested ? ' contested' : '';
-          const pct = Math.round(clamp(Number(p.progress) || 0, 0, 1) * 100);
-          return `<div class="mv9-pt ${ownCls}${contCls}" title="${esc(p.id)}点${p.contested ? '争夺中' : ''}"><span>${esc(p.id)}</span><small>${p.contested ? '争' : (pct > 0 && pct < 100 ? pct + '%' : (p.owner || '-'))}</small></div>`;
+          const pct = ptPct(p);
+          const label = p.contested
+            ? `争 ${pct}%`
+            : (p.owner && pct >= 100 ? `${p.owner} 100%` : `${pct}%`);
+          return `<div class="mv9-pt ${ownCls}${contCls}" title="${esc(p.id)}点${p.contested ? '争夺中' : ''}"><span>${esc(p.id)}</span><small>${esc(label)}</small></div>`;
         }).join('');
         html =
           `<span class="mv9-chip ct">CT ${Math.floor(ct)}/${target}</span>` +
@@ -4649,8 +4656,28 @@ const HUD = (() => {
       show('buymenu', false); show('vcursor', false);
       api.syncTouchHud();
     },
+    getEffectiveBuyMenu(g) {
+      const md = g && g.mode;
+      const base = BUY_MENU.map((cat) => ({ title: cat.title, items: cat.items.slice() }));
+      if (typeof WeaponsV9 === 'undefined' || typeof WeaponsV9.getBuyMenuExtras !== 'function' || !md) return base;
+      const extras = WeaponsV9.getBuyMenuExtras(md.id, g && g.opts);
+      if (!extras) return base;
+      const pushUnique = (catIdx, list) => {
+        if (!Array.isArray(list) || !base[catIdx]) return;
+        for (const id of list) {
+          if (id && (WEAPONS[id] || EQUIP[id]) && !base[catIdx].items.includes(id)) {
+            base[catIdx].items.push(id);
+          }
+        }
+      };
+      pushUnique(0, extras.pistols);
+      pushUnique(3, extras.rifles);
+      pushUnique(4, extras.special);
+      return base;
+    },
     renderBuy(g) {
       const P = g.player, md = g.mode;
+      const effMenu = api.getEffectiveBuyMenu(g);
       const hasLast = !!(g.lastPurchases && g.lastPurchases.length);
       const mapId = (g.map && g.map.id) || '';
       const I = P.inv || {};
@@ -4662,9 +4689,10 @@ const HUD = (() => {
         Math.ceil(P.armor || 0), P.helmet ? 1 : 0, I.defuser ? 1 : 0, I.zeus ? 1 : 0,
         nadeOrder().map((k) => (I.nades && I.nades[k]) || 0).join(','),
       ].join(':');
-      const sigParts = [md.id, md.phase || '', md.infiniteMoney ? 'inf' : P.money, buyCat, mapId, hasLast ? 1 : 0, buyKeyName, loadoutSig];
-      for (let ci = 0; ci < BUY_MENU.length; ci++) {
-        const items = BUY_MENU[ci].items;
+      const menuSig = effMenu.map((c) => c.items.join(',')).join('/');
+      const sigParts = [md.id, md.phase || '', md.infiniteMoney ? 'inf' : P.money, buyCat, mapId, hasLast ? 1 : 0, buyKeyName, loadoutSig, menuSig];
+      for (let ci = 0; ci < effMenu.length; ci++) {
+        const items = effMenu[ci].items;
         const colStates = [];
         for (let ii = 0; ii < items.length; ii++) {
           const id = items[ii];
@@ -4689,7 +4717,7 @@ const HUD = (() => {
       buySig = sig;
       clearVHover();
 
-      const cols = BUY_MENU.map((cat, ci) => {
+      const cols = effMenu.map((cat, ci) => {
         const items = states[ci].map(({ id, st, effPrice, info, skId, stK }, ii) => {
           const it = WEAPONS[id] || EQUIP[id];
           if (!it) return '';
@@ -4822,8 +4850,9 @@ const HUD = (() => {
       return false;
     },
     buyKey(g, n) {
-      if (buyCat < 0) { if (n >= 1 && n <= BUY_MENU.length) { buyCat = n - 1; Sound.play('ui_click'); api.renderBuy(g); } return; }
-      const id = BUY_MENU[buyCat].items[n - 1];
+      const effMenu = api.getEffectiveBuyMenu(g);
+      if (buyCat < 0) { if (n >= 1 && n <= effMenu.length) { buyCat = n - 1; Sound.play('ui_click'); api.renderBuy(g); } return; }
+      const id = effMenu[buyCat] && effMenu[buyCat].items[n - 1];
       if (id) g.buy(g.player, id, true);
       buyCat = -1;
       api.renderBuy(g);

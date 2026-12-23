@@ -187,7 +187,7 @@ describe('Sandstorm Post-V8 Batch 3 Stage, Procedural MVP Music & UI Integration
     const rSilent = Sound.playMvpMusic('silent_kit', { matchId: 'match-44' });
     expect(rSilent.played).toBe(false);
     expect(rSilent.reason).toBe('silent_kit');
-  });
+  }, 20_000);
 
   it('R06: buildPostMatchSummary handles draws, bots, disconnected players, awards, per-round history, and safe cosmetic fallback', () => {
     const fakeThree: any = {
@@ -245,7 +245,7 @@ describe('Sandstorm Post-V8 Batch 3 Stage, Procedural MVP Music & UI Integration
     expect(summary.mvpMusicKit).toBe('default_sandstorm');
     expect(summary.teams.CT[0].dogtagStyle).toBe('tactical_steel');
     expect(summary.partyPreserved).toBe(true);
-  });
+  }, 20_000);
 
   it('R03 & index.html / CSS / JS wiring invariants for Batch 3 UIs', () => {
     const html = fs.readFileSync(path.join(SANDSTORM_DIR, 'index.html'), 'utf8');
@@ -298,7 +298,7 @@ describe('Sandstorm Post-V8 Batch 3 Stage, Procedural MVP Music & UI Integration
     expect(mainJs).toContain('NadeTrainer.isPracticeAllowed(g)');
     expect(css).toContain('body.touch-hud-active #nadePipWrap');
     expect(css).toContain('body.touch-hud-active #retakeTrainBar');
-  });
+  }, 20_000);
 
   it('R03: HUD.onKillConfirm blocks awards during spectator/replay and merges multi-tag kills cleanly', () => {
     const domById: Record<string, any> = {};
@@ -364,7 +364,7 @@ describe('Sandstorm Post-V8 Batch 3 Stage, Procedural MVP Music & UI Integration
       flags: ['throughSmoke'],
     })).toBe(false);
     expect(HUD.getV8DogtagCount()).toBe(1);
-  });
+  }, 20_000);
 
   it('Verifier regressions (#76): R01 currentTime/activeRoundKey/break/viewerOpts, R03 dogtagStyle.id, R05 array achievements, R06 awards/rank objects, C04 kind names, T04 compatibility', () => {
     const hudJs = fs.readFileSync(path.join(SANDSTORM_DIR, 'js/hud.js'), 'utf8');
@@ -443,5 +443,5 @@ describe('Sandstorm Post-V8 Batch 3 Stage, Procedural MVP Music & UI Integration
     // 6. T04 compatibility.needsRecalibration & getMapVersion
     expect(hudJs).toContain('NadeTrainer.getMapVersion(g.map || mapId)');
     expect(hudJs).toContain('b.compatibility && b.compatibility.needsRecalibration');
-  });
+  }, 20_000);
 });

@@ -42,6 +42,15 @@
     return { x: Number(v && v.x) || 0, y: Number(v && v.y) || 0, z: Number(v && v.z) || 0 };
   }
 
+  function rotFromVel(v) {
+    const x = Number(v && v.x) || 0;
+    const y = Number(v && v.y) || 0;
+    const z = Number(v && v.z) || 0;
+    const h = Math.hypot(x, z);
+    if (h < 1e-6 && Math.abs(y) < 1e-6) return { yaw: 0, pitch: 0 };
+    return { yaw: Math.atan2(-x, -z), pitch: Math.atan2(y, h) };
+  }
+
   function pointToSegDistSq(px, py, pz, ax, ay, az, bx, by, bz) {
     const abx = bx - ax, aby = by - ay, abz = bz - az;
     const lenSq = abx * abx + aby * aby + abz * abz;
@@ -594,6 +603,58 @@
     return { ok: true, reason: 'allowed' };
   }
 
+  function canBuyWeaponInMode(id, modeId, opts) {
+    const o = opts || {};
+    const m = String(modeId || 'comp').toLowerCase();
+    const gate = isWeaponAllowedInMode(id, m, o);
+    if (!gate.ok) return gate;
+    if (!isCandidate(id)) return { ok: true, reason: 'standard' };
+    if (isEntertainmentOnly(id)) return { ok: true, reason: gate.reason };
+    if (m === 'range') return { ok: true, reason: 'range_bench' };
+    if (isRegularBuyEnabled(id)) return { ok: true, reason: 'regular_buy_enabled' };
+    if (o.customRoom || o.entertainment) return { ok: true, reason: 'custom_entertainment' };
+    return { ok: false, reason: 'regular_buy_disabled' };
+  }
+
+  function getBuyMenuExtras(modeId, opts) {
+    const m = String(modeId || 'comp').toLowerCase();
+    const o = opts || {};
+    const rifles = [];
+    const pistols = [];
+    const special = [];
+    const seen = new Set();
+    const addUnique = (arr, id) => {
+      if (!seen.has(id)) {
+        seen.add(id);
+        arr.push(id);
+      }
+    };
+
+    if (isRegularBuyEnabled('mk14_dmr') && isWeaponAllowedInMode('mk14_dmr', m, o).ok) {
+      addUnique(rifles, 'mk14_dmr');
+    }
+    for (let i = 0; i < IDS.length; i++) {
+      const id = IDS[i];
+      if (id === 'mk14_dmr' || id === 'riot_shield' || id === 'flare_gun') continue;
+      if (isRegularBuyEnabled(id) && isWeaponAllowedInMode(id, m, o).ok) {
+        addUnique(special, id);
+      }
+    }
+    if (isWeaponAllowedInMode('riot_shield', m, o).ok) {
+      addUnique(special, 'riot_shield');
+    }
+    if (isWeaponAllowedInMode('flare_gun', m, o).ok) {
+      addUnique(pistols, 'flare_gun');
+    }
+
+    const all = rifles.concat(pistols, special);
+    const sections = [];
+    if (rifles.length) sections.push({ title: '变倍精确步枪', items: rifles.slice() });
+    const funItems = pistols.concat(special);
+    if (funItems.length) sections.push({ title: '娱乐战术装备', items: funItems });
+    return { rifles, pistols, special, all, sections };
+  }
+
   // ====================================================================
   //  W01: 靶场量化对比基准（Mk14 EBR vs SCAR-20 vs AWP）
   // ====================================================================
@@ -720,12 +781,12 @@
   // ====================================================================
   function resolveDoubleBarrelFire(weaponInst, wantDouble, infiniteAmmo) {
     if (!weaponInst || !weaponInst.def) {
-      return { ok: false, barrels: 0, shellsConsumed: 0, pellets: 0, magAfter: 0, fallbackSingle: false, cycleSec: 0.2, soundKey: 'dry', kickMul: 1 };
+      return { ok: false, barrels: 0, shellsConsumed: 0, pellets: 0, magAfter: 0, fallbackSingle: false, cycleSec: 0.2, cooldownSec: 0.2, soundKey: 'dry', kickMul: 1 };
     }
     const def = weaponInst.def;
     const curMag = Math.max(0, Math.floor(Number(weaponInst.mag) || 0));
     if (curMag <= 0) {
-      return { ok: false, barrels: 0, shellsConsumed: 0, pellets: 0, magAfter: 0, fallbackSingle: false, cycleSec: 0.2, soundKey: 'dry', kickMul: 1 };
+      return { ok: false, barrels: 0, shellsConsumed: 0, pellets: 0, magAfter: 0, fallbackSingle: false, cycleSec: 0.2, cooldownSec: 0.2, soundKey: 'dry', kickMul: 1 };
     }
     const basePellets = def.pellets || 9;
     const reqDouble = !!wantDouble && !!def.doubleBarrel;
@@ -733,6 +794,7 @@
     const fallbackSingle = reqDouble && curMag === 1;
     const shellsConsumed = barrels;
     const magAfter = infiniteAmmo ? curMag : Math.max(0, curMag - shellsConsumed);
+    const cd = barrels === 2 ? (def.doubleCycle || 0.48) : (def.cycle || 0.28);
     return {
       ok: true,
       barrels,
@@ -740,7 +802,8 @@
       pellets: basePellets * barrels,
       magAfter,
       fallbackSingle,
-      cycleSec: barrels === 2 ? (def.doubleCycle || 0.48) : (def.cycle || 0.28),
+      cycleSec: cd,
+      cooldownSec: cd,
       soundKey: barrels === 2 ? (def.doubleSound || 'db_shotgun_double') : (def.sound || 'db_shotgun'),
       kickMul: barrels === 2 ? 1.55 : 1.0,
     };
@@ -1176,7 +1239,16 @@
       step,
       canSettleBoltHit,
       markBoltSettled,
-      getActive: () => Array.from(active.values()),
+      getActive: () => Array.from(active.values()).map((b) => Object.assign({}, b, {
+        id: b.boltId,
+        pos: copyVec3(b.pos),
+        vel: copyVec3(b.vel),
+        dir: normVec3(b.vel),
+        rot: rotFromVel(b.vel),
+        stuck: !!b.stuck,
+        recovered: false,
+        mode: 'bolt',
+      })),
       isSettled: (id) => settledBolts.has(String(id || '')),
       clear,
       exportSnapshot,
@@ -1209,6 +1281,21 @@
       const key = String(ownerId != null ? ownerId : 'local');
       const readyAt = cooldownUntil.get(key) || 0;
       return Math.max(0, readyAt - (Number(now) || 0));
+    }
+
+    function canActorFire(actorOrId, now, modeId, opts) {
+      const id = (actorOrId && typeof actorOrId === 'object')
+        ? (actorOrId.id != null ? actorOrId.id : 'local')
+        : (actorOrId != null ? actorOrId : 'local');
+      if (modeId != null) {
+        const gate = canUseFlare(modeId, opts);
+        if (!gate.ok) return { ok: false, reason: gate.reason, cooldownLeft: 0 };
+      }
+      const rem = getCooldownRemaining(id, now);
+      if (rem > 1e-6) {
+        return { ok: false, reason: 'cooldown', cooldownLeft: Math.round(rem * 100) / 100 };
+      }
+      return { ok: true, reason: 'ok', cooldownLeft: 0 };
     }
 
     function validateFlareLanding(pos, opts) {
@@ -1425,12 +1512,69 @@
 
     return {
       canUseFlare,
+      canActorFire,
       toggleFlareMode,
       getCooldownRemaining,
       validateFlareLanding,
       fireFlare,
       step,
       claimSupplyCrate,
+      getActive: () => {
+        const out = [];
+        for (const f of projectiles.values()) {
+          out.push({
+            id: f.flareId,
+            flareId: f.flareId,
+            kind: 'projectile',
+            ownerId: f.ownerId,
+            team: f.team,
+            mode: f.mode,
+            pos: copyVec3(f.pos),
+            vel: copyVec3(f.vel),
+            dir: normVec3(f.vel),
+            rot: rotFromVel(f.vel),
+            stuck: false,
+            recovered: false,
+            visibleRadiusM: f.visibleRadiusM,
+            expiresAt: 0,
+          });
+        }
+        for (const z of activeZones.values()) {
+          out.push({
+            id: z.flareId,
+            flareId: z.flareId,
+            kind: 'zone',
+            ownerId: z.ownerId,
+            team: z.team,
+            mode: z.mode,
+            pos: copyVec3(z.pos),
+            vel: { x: 0, y: 0, z: 0 },
+            dir: { x: 0, y: 1, z: 0 },
+            rot: { yaw: 0, pitch: 0 },
+            stuck: true,
+            recovered: false,
+            visibleRadiusM: z.visibleRadiusM,
+            expiresAt: z.expiresAt || 0,
+          });
+        }
+        return out;
+      },
+      getSupplyDrops: () => Array.from(supplyCrates.values()).map((c) => ({
+        id: c.crateId,
+        crateId: c.crateId,
+        flareId: c.flareId,
+        ownerId: c.ownerId,
+        team: c.team,
+        mode: 'supply',
+        pos: copyVec3(c.pos),
+        vel: { x: 0, y: 0, z: 0 },
+        dir: { x: 0, y: -1, z: 0 },
+        rot: { yaw: 0, pitch: 0 },
+        stuck: true,
+        state: c.state,
+        claimedBy: c.claimedBy,
+        recovered: c.claimedBy != null,
+      })),
       getActiveZones: () => Array.from(activeZones.values()),
       getSupplyCrates: () => Array.from(supplyCrates.values()),
       getProjectiles: () => Array.from(projectiles.values()),
@@ -1725,6 +1869,34 @@
       tryRecoverKnife,
       registerStuck,
       isRecovered: (id) => recoveredKnives.has(String(id || '')),
+      getActive: () => Array.from(inFlight.values()).map((k) => ({
+        id: k.knifeId,
+        knifeId: k.knifeId,
+        ownerId: k.ownerId,
+        team: k.team,
+        mode: 'throwing_knife',
+        pos: copyVec3(k.pos),
+        vel: copyVec3(k.vel),
+        dir: normVec3(k.vel),
+        rot: rotFromVel(k.vel),
+        stuck: false,
+        recovered: false,
+        age: k.age,
+      })),
+      getStuck: () => Array.from(stuckKnives.values()).map((s) => ({
+        id: s.knifeId,
+        knifeId: s.knifeId,
+        ownerId: s.ownerId,
+        team: s.team || null,
+        mode: 'throwing_knife',
+        pos: copyVec3(s.pos),
+        vel: { x: 0, y: 0, z: 0 },
+        dir: copyVec3(s.normal || { x: 0, y: 1, z: 0 }),
+        normal: copyVec3(s.normal || { x: 0, y: 1, z: 0 }),
+        rot: { yaw: 0, pitch: 0 },
+        stuck: true,
+        recovered: !!s.recovered,
+      })),
       getStuckKnives: () => Array.from(stuckKnives.values()),
       getInFlight: () => Array.from(inFlight.values()),
       clear,
@@ -1790,6 +1962,8 @@
       sh: actor.shieldRaised ? 1 : 0,
       lc: leverInst ? Math.round((Number(leverInst.leverCycleLeft) || 0) * 1000) / 1000 : 0,
       fm: flareInst ? (flareInst.flareMode || 'mark') : 'mark',
+      hasTk: tkInst ? 1 : 0,
+      tkActive: (w && w.id === 'throwing_knife') ? 1 : 0,
       tkMag: tkInst ? (Number(tkInst.mag) || 0) : 0,
       tkRes: tkInst ? (Number(tkInst.reserve) || 0) : 0,
     };
@@ -1818,12 +1992,39 @@
         : (actor.weapon && actor.weapon.id === 'flare_gun' ? actor.weapon : null);
       if (flareInst) flareInst.flareMode = state.fm === 'supply' ? 'supply' : 'mark';
     }
-    if (typeof state.tkMag === 'number' || typeof state.tkRes === 'number') {
-      const tkInst = (actor.inv && actor.inv.throwingKnife)
+    const wantTk = !!(
+      state.hasTk ||
+      state.tkActive ||
+      (typeof state.tkMag === 'number' && state.tkMag > 0) ||
+      (typeof state.tkRes === 'number' && state.tkRes > 0)
+    );
+    if (wantTk || typeof state.tkMag === 'number' || typeof state.tkRes === 'number') {
+      let tkInst = (actor.inv && actor.inv.throwingKnife)
         || (actor.weapon && actor.weapon.id === 'throwing_knife' ? actor.weapon : null);
+      if (!tkInst && wantTk) {
+        if (!actor.inv) actor.inv = {};
+        if (typeof WeaponInst === 'function') {
+          tkInst = new WeaponInst('throwing_knife');
+        } else {
+          tkInst = {
+            id: 'throwing_knife',
+            def: CANDIDATES.throwing_knife,
+            mag: CANDIDATES.throwing_knife.mag || 1,
+            reserve: CANDIDATES.throwing_knife.reserve || 1,
+          };
+        }
+        actor.inv.throwingKnife = tkInst;
+      }
       if (tkInst) {
         if (typeof state.tkMag === 'number') tkInst.mag = Math.max(0, Math.floor(state.tkMag));
         if (typeof state.tkRes === 'number') tkInst.reserve = Math.max(0, Math.floor(state.tkRes));
+        if (state.tkActive && actor.weapon !== tkInst) {
+          if (typeof actor.switchTo === 'function') actor.switchTo('throwingKnife', true);
+          else {
+            actor.slot = 'throwingKnife';
+            actor.weapon = tkInst;
+          }
+        }
       }
     }
   }
@@ -1842,6 +2043,8 @@
     isRegularBuyEnabled,
     setRegularBuyEnabled,
     isWeaponAllowedInMode,
+    canBuyWeaponInMode,
+    getBuyMenuExtras,
     compareW01InRange,
     resolveDoubleBarrelFire,
     reloadOneShell,

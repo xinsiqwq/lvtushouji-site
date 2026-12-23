@@ -514,3 +514,26 @@ class WeaponInst {
     this.doubleBarrelReady = !!this.def.doubleBarrel;
   }
 }
+
+function getBuyMenuForMode(modeId, opts) {
+  const base = BUY_MENU.map((cat) => ({ title: cat.title, items: cat.items.slice() }));
+  if (typeof WeaponsV9 === 'undefined' || !WeaponsV9 || typeof WeaponsV9.getBuyMenuExtras !== 'function') {
+    return base;
+  }
+  const extras = WeaponsV9.getBuyMenuExtras(modeId, opts);
+  if (!extras || !Array.isArray(extras.all) || !extras.all.length) return base;
+  if (extras.rifles && extras.rifles.length) {
+    const rifleCat = base.find((c) => c.title.includes('狙击') || c.title.includes('步枪'));
+    const target = base[3] || rifleCat;
+    if (target) {
+      for (const id of extras.rifles) {
+        if (!target.items.includes(id)) target.items.push(id);
+      }
+    }
+  }
+  const funItems = [].concat(extras.pistols || [], extras.special || []);
+  if (funItems.length) {
+    base.push({ title: '娱乐 / 战术装备', items: funItems });
+  }
+  return base;
+}

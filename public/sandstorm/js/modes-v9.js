@@ -643,6 +643,9 @@ const ModesV9 = (() => {
     }
 
     getSnapshot() {
+      const vaultProgress = this.vault.crackSec > 0
+        ? Math.min(1, Math.round((this.vault.progress / this.vault.crackSec) * 1000) / 1000)
+        : 0;
       return {
         mode: 'heist',
         phase: this.phase,
@@ -650,9 +653,13 @@ const ModesV9 = (() => {
         extractions: { CT: this.extractions.CT, T: this.extractions.T },
         vaultExtractions: { CT: this.vaultExtractions.CT, T: this.vaultExtractions.T },
         targetCash: this.targetCash,
+        carrySpeedMul: this.carrySpeedMul,
         timeLeft: Math.max(0, Math.round(this.timeLeft() * 10) / 10),
         winner: this.winner,
         winReason: this.winReason,
+        vaultState: this.vault.state,
+        vaultProgress,
+        vaultRespawnLeft: Math.ceil(this.vault.respawnT),
         vault: {
           state: this.vault.state,
           progress: Math.round(this.vault.progress * 100) / 100,
@@ -843,7 +850,9 @@ const ModesV9 = (() => {
     enforceNoScope(actor) {
       if (this.rules.noscopeOnly && actor) {
         actor.scope = 0;
-        actor.scoped = false;
+        actor.scoped = 0;
+        actor.rezoom = 0;
+        actor.adsAmount = 0;
       }
     }
 
@@ -1438,16 +1447,21 @@ const ModesV9 = (() => {
         timeLeft: Math.max(0, Math.round(this.timeLeft() * 10) / 10),
         winner: this.winner,
         winReason: this.winReason,
-        points: this.points.map((p) => ({
-          id: p.id,
-          owner: p.owner,
-          progress: Math.round(p.progress * 10) / 10,
-          capturingTeam: p.capturingTeam,
-          contested: p.contested,
-          ctCount: p.ctCount,
-          tCount: p.tCount,
-          pos: [p.pos.x, p.pos.y, p.pos.z],
-        })),
+        points: this.points.map((p) => {
+          const pVal = _clamp(Number(p.progress) || 0, 0, 100);
+          return {
+            id: p.id,
+            owner: p.owner,
+            progress: Math.round(pVal * 10) / 10,
+            progressPct: Math.round(pVal),
+            progress01: Math.round((pVal / 100) * 1000) / 1000,
+            capturingTeam: p.capturingTeam,
+            contested: p.contested,
+            ctCount: p.ctCount,
+            tCount: p.tCount,
+            pos: [p.pos.x, p.pos.y, p.pos.z],
+          };
+        }),
       };
     }
 
@@ -1464,7 +1478,7 @@ const ModesV9 = (() => {
           const pt = this.getPoint(sp.id);
           if (!pt) continue;
           pt.owner = sp.owner || null;
-          pt.progress = Number(sp.progress) || 0;
+          pt.progress = _clamp(Number(sp.progress) || 0, 0, 100);
           pt.capturingTeam = sp.capturingTeam || null;
           pt.contested = !!sp.contested;
           pt.ctCount = Number(sp.ctCount) || 0;
@@ -1482,13 +1496,18 @@ const ModesV9 = (() => {
         targetScore: this.targetScore,
         timeLeft: Math.ceil(this.timeLeft()),
         heldCounts: this.getHeldCounts(),
-        points: this.points.map((p) => ({
-          id: p.id,
-          owner: p.owner,
-          progress: Math.round(p.progress),
-          capturingTeam: p.capturingTeam,
-          contested: p.contested,
-        })),
+        points: this.points.map((p) => {
+          const pVal = _clamp(Number(p.progress) || 0, 0, 100);
+          return {
+            id: p.id,
+            owner: p.owner,
+            progress: Math.round(pVal),
+            progressPct: Math.round(pVal),
+            progress01: Math.round((pVal / 100) * 1000) / 1000,
+            capturingTeam: p.capturingTeam,
+            contested: p.contested,
+          };
+        }),
         winner: this.winner,
       };
     }
@@ -1605,6 +1624,7 @@ const ModesV9 = (() => {
       const startPos = _toThreeVec3((g && g.map && g.map.spawns && g.map.spawns.T && g.map.spawns.T[0]) || this.stages[0].pos);
       for (const a of (g && g.actors) || []) {
         if (!a) continue;
+        if (g && typeof g.clearActorRagdoll === 'function') g.clearActorRagdoll(a);
         a.team = 'CT';
         a.isZombie = false;
         a.isMotherZombie = false;
@@ -1754,8 +1774,22 @@ const ModesV9 = (() => {
         victim.inv.knife = _makeWeaponInst('zombie_claws', 'knife');
       }
       if (typeof victim.switchTo === 'function') victim.switchTo('knife', true);
+      if (this.g && typeof this.g.clearActorRagdoll === 'function') {
+        this.g.clearActorRagdoll(victim);
+      }
+      if (victim.model && victim.model.root) {
+        victim.model.root.visible = true;
+      }
       if (typeof FunModes !== 'undefined' && typeof FunModes.applyZombieModelStyle === 'function') {
         FunModes.applyZombieModelStyle(victim, !!isMother);
+      }
+      if (this.g && typeof this.g.emit === 'function') {
+        this.g.emit({
+          t: 'escape_infect',
+          id: victim.id,
+          clearRagdoll: true,
+          isMother: !!isMother,
+        });
       }
       void attacker;
     }
@@ -1784,8 +1818,8 @@ const ModesV9 = (() => {
       if (victim.isZombie) {
         victim.respawnAt = ((this.g && this.g.time) || 0) + this.zombieRespawnSec;
       } else {
-        this.infectActor(victim, killer, false);
         victim.alive = true;
+        this.infectActor(victim, killer, false);
       }
     }
 
@@ -1926,6 +1960,14 @@ const ModesV9 = (() => {
 
     getSnapshot() {
       const st = this.stages[this.currentStage] || this.stages[0];
+      const actors = (this.g && this.g.actors) || [];
+      let humansAlive = 0;
+      let infectedAlive = 0;
+      for (const a of actors) {
+        if (!a || !a.alive || a.disconnected) continue;
+        if (a.isZombie) infectedAlive++;
+        else humansAlive++;
+      }
       return {
         mode: 'escape',
         phase: this.phase,
@@ -1940,6 +1982,8 @@ const ModesV9 = (() => {
         stageActivated: this.stageActivated,
         timerLeft: Math.round(this.stageTimer * 10) / 10,
         gateOpen: this.gateOpen,
+        humansAlive,
+        infectedAlive,
         extractProgress: Math.round(this.extractProgress * 10) / 10,
         extractHoldSec: this.extractHoldSec,
         winner: this.winner,
@@ -2005,27 +2049,274 @@ const ModesV9 = (() => {
   //      定时提示音、猎人误击扣血、最后阶段加速、严格反泄密
   // ==================================================================
   const PROP_CATALOG = Object.freeze({
-    crate: Object.freeze({ id: 'crate', name: '军用木箱', dims: Object.freeze({ w: 1.0, h: 1.0, d: 1.0 }), color: 0x9a6b3e }),
-    barrel: Object.freeze({ id: 'barrel', name: '工业铁桶', dims: Object.freeze({ w: 0.72, h: 1.12, d: 0.72 }), color: 0x3b82f6 }),
-    table: Object.freeze({ id: 'table', name: '工作台', dims: Object.freeze({ w: 1.5, h: 0.82, d: 0.9 }), color: 0x78553a }),
-    chair: Object.freeze({ id: 'chair', name: '办公椅', dims: Object.freeze({ w: 0.62, h: 0.96, d: 0.62 }), color: 0x475569 }),
-    cone: Object.freeze({ id: 'cone', name: '警示锥桶', dims: Object.freeze({ w: 0.46, h: 0.74, d: 0.46 }), color: 0xf97316 }),
-    pc_desk: Object.freeze({ id: 'pc_desk', name: '战术电脑桌', dims: Object.freeze({ w: 1.4, h: 1.15, d: 0.78 }), color: 0x334155 }),
+    crate: Object.freeze({ id: 'crate', name: '军用木箱', shape: 'box', dims: Object.freeze({ w: 1.0, h: 1.0, d: 1.0 }), color: 0x9a6b3e }),
+    barrel: Object.freeze({ id: 'barrel', name: '工业铁桶', shape: 'cylinder', dims: Object.freeze({ w: 0.72, h: 1.12, d: 0.72 }), color: 0x3b82f6 }),
+    table: Object.freeze({ id: 'table', name: '工作台', shape: 'table', dims: Object.freeze({ w: 1.5, h: 0.82, d: 0.9 }), color: 0x78553a }),
+    chair: Object.freeze({ id: 'chair', name: '办公椅', shape: 'chair', dims: Object.freeze({ w: 0.62, h: 0.96, d: 0.62 }), color: 0x475569 }),
+    cone: Object.freeze({ id: 'cone', name: '警示锥桶', shape: 'cone', dims: Object.freeze({ w: 0.46, h: 0.74, d: 0.46 }), color: 0xf97316 }),
+    pc_desk: Object.freeze({ id: 'pc_desk', name: '战术电脑桌', shape: 'desk', dims: Object.freeze({ w: 1.4, h: 1.15, d: 0.78 }), color: 0x334155 }),
   });
   const PROP_IDS = Object.freeze(Object.keys(PROP_CATALOG));
 
-  function computePropBox(pos, dims) {
+  function computePropBox(pos, dims, yaw = 0, propId = null, shape = 'box') {
     const p = _vec3(pos);
+    const yw = Number.isFinite(Number(yaw)) ? Number(yaw) : 0;
     const hw = dims.w * 0.5;
     const hd = dims.d * 0.5;
+    const c = Math.abs(Math.cos(yw));
+    const s = Math.abs(Math.sin(yw));
+    const cClean = c < 1e-12 ? 0 : c;
+    const sClean = s < 1e-12 ? 0 : s;
+    const rx = hw * cClean + hd * sClean;
+    const rz = hw * sClean + hd * cClean;
     return {
-      minX: p.x - hw,
-      maxX: p.x + hw,
+      minX: p.x - rx,
+      maxX: p.x + rx,
       minY: p.y,
       maxY: p.y + dims.h,
-      minZ: p.z - hd,
-      maxZ: p.z + hd,
+      minZ: p.z - rz,
+      maxZ: p.z + rz,
+      cx: p.x,
+      cy: p.y + dims.h * 0.5,
+      cz: p.z,
+      hx: hw,
+      hy: dims.h * 0.5,
+      hz: hd,
+      yaw: yw,
+      shape: shape || 'box',
+      propId: propId || null,
       dims: { w: dims.w, h: dims.h, d: dims.d },
+    };
+  }
+
+  function getPropOrientedBox(actor) {
+    if (!actor || !actor.isProp) return null;
+    const prop = PROP_CATALOG[actor.propId] || PROP_CATALOG.crate;
+    const dims = (actor.propDims && typeof actor.propDims.w === 'number') ? actor.propDims : prop.dims;
+    const yaw = actor.propFacingLocked
+      ? (Number(actor.propLockedYaw) || 0)
+      : (Number(actor.yaw) || 0);
+    return computePropBox(actor.pos, dims, yaw, prop.id, prop.shape || 'box');
+  }
+
+  function _rayBoxLocal(ox, oy, oz, dx, dy, dz, x0, x1, y0, y1, z0, z1, maxDist) {
+    let tmin = 0;
+    let tmax = maxDist;
+    let nx = 0, ny = 0, nz = 0;
+    const axes = [
+      [ox, dx, x0, x1, 1, 0, 0],
+      [oy, dy, y0, y1, 0, 1, 0],
+      [oz, dz, z0, z1, 0, 0, 1],
+    ];
+    for (let i = 0; i < 3; i++) {
+      const o = axes[i][0], d = axes[i][1], lo = axes[i][2], hi = axes[i][3];
+      if (Math.abs(d) < 1e-8) {
+        if (o < lo || o > hi) return null;
+      } else {
+        let t1 = (lo - o) / d;
+        let t2 = (hi - o) / d;
+        let sign = -1;
+        if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; sign = 1; }
+        if (t1 > tmin) {
+          tmin = t1;
+          nx = axes[i][4] * sign;
+          ny = axes[i][5] * sign;
+          nz = axes[i][6] * sign;
+        }
+        if (t2 < tmax) tmax = t2;
+        if (tmin > tmax) return null;
+      }
+    }
+    if (tmin < 0 || tmin > maxDist) return null;
+    return { t: tmin, nx, ny, nz };
+  }
+
+  function _rayCylinderLocal(ox, oy, oz, dx, dy, dz, r, h, maxDist) {
+    let best = null;
+    const a = dx * dx + dz * dz;
+    if (a > 1e-10) {
+      const b = 2 * (ox * dx + oz * dz);
+      const c = ox * ox + oz * oz - r * r;
+      const disc = b * b - 4 * a * c;
+      if (disc >= 0) {
+        const sq = Math.sqrt(disc);
+        const roots = [(-b - sq) / (2 * a), (-b + sq) / (2 * a)];
+        for (let i = 0; i < roots.length; i++) {
+          const t = roots[i];
+          if (t < 0 || t > maxDist) continue;
+          const hy = oy + dy * t;
+          if (hy >= 0 && hy <= h) {
+            const hx = ox + dx * t;
+            const hz = oz + dz * t;
+            const invR = r > 1e-6 ? 1 / r : 1;
+            if (!best || t < best.t) {
+              best = { t, nx: hx * invR, ny: 0, nz: hz * invR };
+            }
+          }
+        }
+      }
+    }
+    if (Math.abs(dy) > 1e-8) {
+      for (const capY of [0, h]) {
+        const t = (capY - oy) / dy;
+        if (t < 0 || t > maxDist) continue;
+        const hx = ox + dx * t;
+        const hz = oz + dz * t;
+        if (hx * hx + hz * hz <= r * r + 1e-6) {
+          if (!best || t < best.t) {
+            best = { t, nx: 0, ny: capY > 0 ? 1 : -1, nz: 0 };
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  function _rayConeLocal(ox, oy, oz, dx, dy, dz, r, h, maxDist) {
+    let best = null;
+    const k = h > 1e-6 ? (r / h) : 0.5;
+    const k2 = k * k;
+    const oyH = oy - h;
+    const a = dx * dx + dz * dz - k2 * dy * dy;
+    const b = 2 * (ox * dx + oz * dz - k2 * oyH * dy);
+    const c = ox * ox + oz * oz - k2 * oyH * oyH;
+    const checkT = (t) => {
+      if (t < 0 || t > maxDist) return;
+      const hy = oy + dy * t;
+      if (hy < 0 || hy > h) return;
+      const hx = ox + dx * t;
+      const hz = oz + dz * t;
+      const rl = Math.hypot(hx, hz) || 1;
+      const ny = k;
+      const nl = Math.hypot(1, ny);
+      if (!best || t < best.t) {
+        best = { t, nx: (hx / rl) / nl, ny: ny / nl, nz: (hz / rl) / nl };
+      }
+    };
+    if (Math.abs(a) < 1e-10) {
+      if (Math.abs(b) > 1e-10) checkT(-c / b);
+    } else {
+      const disc = b * b - 4 * a * c;
+      if (disc >= 0) {
+        const sq = Math.sqrt(disc);
+        checkT((-b - sq) / (2 * a));
+        checkT((-b + sq) / (2 * a));
+      }
+    }
+    if (Math.abs(dy) > 1e-8) {
+      const t = (0 - oy) / dy;
+      if (t >= 0 && t <= maxDist) {
+        const hx = ox + dx * t;
+        const hz = oz + dz * t;
+        if (hx * hx + hz * hz <= r * r + 1e-6 && (!best || t < best.t)) {
+          best = { t, nx: 0, ny: -1, nz: 0 };
+        }
+      }
+    }
+    return best;
+  }
+
+  function _rayCompositeBoxesLocal(ox, oy, oz, dx, dy, dz, parts, maxDist) {
+    let best = null;
+    for (let i = 0; i < parts.length; i++) {
+      const b = parts[i];
+      const hit = _rayBoxLocal(ox, oy, oz, dx, dy, dz, b[0], b[1], b[2], b[3], b[4], b[5], best ? best.t : maxDist);
+      if (hit && (!best || hit.t < best.t)) best = hit;
+    }
+    return best;
+  }
+
+  function raycastPropHit(actor, origin, dir, maxDist = 200) {
+    if (!actor || !actor.isProp || !actor.alive || !origin || !dir) return null;
+    const obox = getPropOrientedBox(actor);
+    if (!obox) return null;
+    const dLen = Math.hypot(dir.x || 0, dir.y || 0, dir.z || 0);
+    if (dLen < 1e-8) return null;
+    const wx = (dir.x || 0) / dLen;
+    const wy = (dir.y || 0) / dLen;
+    const wz = (dir.z || 0) / dLen;
+
+    // 转换到道具局部坐标系（平移至脚底中心，绕 Y 轴逆旋转 -yaw）
+    const relX = (origin.x || 0) - obox.cx;
+    const relY = (origin.y || 0) - obox.minY;
+    const relZ = (origin.z || 0) - obox.cz;
+    const cosN = Math.cos(-obox.yaw);
+    const sinN = Math.sin(-obox.yaw);
+    const ox = relX * cosN - relZ * sinN;
+    const oy = relY;
+    const oz = relX * sinN + relZ * cosN;
+    const dx = wx * cosN - wz * sinN;
+    const dy = wy;
+    const dz = wx * sinN + wz * cosN;
+
+    const hx = obox.hx;
+    const hz = obox.hz;
+    const h = obox.dims.h;
+    const shape = obox.shape || 'box';
+    let hit = null;
+
+    if (shape === 'cylinder') {
+      hit = _rayCylinderLocal(ox, oy, oz, dx, dy, dz, Math.min(hx, hz), h, maxDist);
+    } else if (shape === 'cone') {
+      hit = _rayConeLocal(ox, oy, oz, dx, dy, dz, Math.min(hx, hz), h, maxDist);
+    } else if (shape === 'table') {
+      const legW = Math.max(0.06, Math.min(hx, hz) * 0.22);
+      const topY0 = h * 0.84;
+      const parts = [
+        [-hx, hx, topY0, h, -hz, hz], // 桌面
+        [-hx, -hx + legW, 0, topY0, -hz, -hz + legW],
+        [hx - legW, hx, 0, topY0, -hz, -hz + legW],
+        [-hx, -hx + legW, 0, topY0, hz - legW, hz],
+        [hx - legW, hx, 0, topY0, hz - legW, hz],
+      ];
+      hit = _rayCompositeBoxesLocal(ox, oy, oz, dx, dy, dz, parts, maxDist);
+    } else if (shape === 'chair') {
+      const seatY0 = h * 0.42;
+      const seatY1 = h * 0.52;
+      const backDepth = Math.max(0.08, obox.dims.d * 0.22);
+      const legW = Math.max(0.05, Math.min(hx, hz) * 0.24);
+      const parts = [
+        [-hx, hx, seatY0, seatY1, -hz, hz], // 座垫
+        [-hx, hx, seatY1, h, -hz, -hz + backDepth], // 椅背
+        [-hx, -hx + legW, 0, seatY0, -hz, -hz + legW],
+        [hx - legW, hx, 0, seatY0, -hz, -hz + legW],
+        [-hx, -hx + legW, 0, seatY0, hz - legW, hz],
+        [hx - legW, hx, 0, seatY0, hz - legW, hz],
+      ];
+      hit = _rayCompositeBoxesLocal(ox, oy, oz, dx, dy, dz, parts, maxDist);
+    } else if (shape === 'desk') {
+      const topY0 = h * 0.60;
+      const topY1 = h * 0.68;
+      const sideW = Math.max(0.08, obox.dims.w * 0.10);
+      const parts = [
+        [-hx, hx, topY0, topY1, -hz, hz], // 桌面
+        [-hx, -hx + sideW, 0, topY0, -hz, hz], // 左侧板
+        [hx - sideW, hx, 0, topY0, -hz, hz], // 右侧板
+        [-hx * 0.55, hx * 0.55, topY1, h, -hz, -hz * 0.2], // 显示器区域
+      ];
+      hit = _rayCompositeBoxesLocal(ox, oy, oz, dx, dy, dz, parts, maxDist);
+    } else {
+      hit = _rayBoxLocal(ox, oy, oz, dx, dy, dz, -hx, hx, 0, h, -hz, hz, maxDist);
+    }
+
+    if (!hit) return null;
+    const cosP = Math.cos(obox.yaw);
+    const sinP = Math.sin(obox.yaw);
+    const wnx = hit.nx * cosP - hit.nz * sinP;
+    const wnz = hit.nx * sinP + hit.nz * cosP;
+    return {
+      hit: true,
+      t: hit.t,
+      dist: hit.t,
+      point: {
+        x: (origin.x || 0) + wx * hit.t,
+        y: (origin.y || 0) + wy * hit.t,
+        z: (origin.z || 0) + wz * hit.t,
+      },
+      normal: { x: wnx, y: hit.ny, z: wnz },
+      group: 'chest',
+      propId: obox.propId,
+      shape,
     };
   }
 
@@ -2035,11 +2326,11 @@ const ModesV9 = (() => {
       a.minZ < b.maxZ && a.maxZ > b.minZ;
   }
 
-  function validatePropPlacement(pos, propId, world, map) {
+  function validatePropPlacement(pos, propId, world, map, yaw = 0) {
     const prop = PROP_CATALOG[propId];
     if (!prop) return { ok: false, reason: 'invalid_prop' };
     const p = _vec3(pos);
-    const box = computePropBox(p, prop.dims);
+    const box = computePropBox(p, prop.dims, yaw, prop.id, prop.shape || 'box');
     const bounds = _getMapBounds(map);
 
     if (
@@ -2186,25 +2477,36 @@ const ModesV9 = (() => {
 
     disguiseAs(actor, propId) {
       if (!actor || !actor.alive || !actor.isProp) return { ok: false, reason: 'not_hider' };
-      const check = validatePropPlacement(actor.pos, propId, this.g && this.g.world, this.g && this.g.map);
+      const effYaw = this.getEffectivePropYaw(actor);
+      const check = validatePropPlacement(actor.pos, propId, this.g && this.g.world, this.g && this.g.map, effYaw);
       if (!check.ok) return check;
       actor.propId = propId;
       actor.propDims = Object.assign({}, check.dims);
       actor.propBox = check.box;
       if (this.g && typeof this.g.emit === 'function') {
-        this.g.emit({ t: 'prophunt_disguise', id: actor.id, propId, dims: check.dims });
+        this.g.emit({ t: 'prophunt_disguise', id: actor.id, propId, dims: check.dims, yaw: effYaw });
       }
       return { ok: true, prop: check.prop, dims: check.dims, box: check.box };
+    }
+
+    getPropOrientedBox(actor) {
+      return getPropOrientedBox(actor);
     }
 
     getPropCollisionBox(actor) {
       if (!actor || !actor.isProp) return null;
       const prop = PROP_CATALOG[actor.propId] || PROP_CATALOG.crate;
-      return computePropBox(actor.pos, prop.dims);
+      const dims = (actor.propDims && typeof actor.propDims.w === 'number') ? actor.propDims : prop.dims;
+      const effYaw = actor.propFacingLocked ? (Number(actor.propLockedYaw) || 0) : 0;
+      return computePropBox(actor.pos, dims, effYaw, prop.id, prop.shape || 'box');
     }
 
-    validatePlacement(pos, propId) {
-      return validatePropPlacement(pos, propId, this.g && this.g.world, this.g && this.g.map);
+    raycastPropHit(actor, origin, dir, maxDist = 200) {
+      return raycastPropHit(actor, origin, dir, maxDist);
+    }
+
+    validatePlacement(pos, propId, yaw = 0) {
+      return validatePropPlacement(pos, propId, this.g && this.g.world, this.g && this.g.map, yaw);
     }
 
     toggleLockFacing(actor) {
@@ -2365,9 +2667,16 @@ const ModesV9 = (() => {
         if (!a || !a.alive || a.disconnected) continue;
         if (a.isProp) {
           hidersAlive++;
-          a.propBox = this.getPropCollisionBox(a);
-          const clamped = _clampToMapBounds(a.pos, g && g.map, (a.propDims ? Math.max(a.propDims.w, a.propDims.d) * 0.5 : 0.5));
-          if (a.pos) { a.pos.x = clamped.x; a.pos.z = clamped.z; }
+          const obox = this.getPropOrientedBox(a);
+          a.propBox = obox;
+          const b = _getMapBounds(g && g.map);
+          const padX = obox ? (obox.maxX - obox.minX) * 0.5 : 0.5;
+          const padZ = obox ? (obox.maxZ - obox.minZ) * 0.5 : 0.5;
+          if (a.pos) {
+            a.pos.x = _clamp(a.pos.x, b.minX + padX, b.maxX - padX);
+            a.pos.z = _clamp(a.pos.z, b.minZ + padZ, b.maxZ - padZ);
+            a.propBox = this.getPropOrientedBox(a);
+          }
         } else if (a.isHunter) {
           huntersAlive++;
         }
@@ -2447,6 +2756,8 @@ const ModesV9 = (() => {
         score: { CT: this.score.CT, T: this.score.T },
         timeLeft: Math.max(0, Math.round(this.timeLeft() * 10) / 10),
         finalPhase: this.isFinalPhase(),
+        finalHunterSpeedMul: this.finalHunterSpeedMul,
+        finalHiderSpeedMul: this.finalHiderSpeedMul,
         hintCooldown: Math.max(0, Math.round(this.hintTimer * 10) / 10),
         hidersAlive,
         huntersAlive,
@@ -2684,6 +2995,197 @@ const ModesV9 = (() => {
   }
 
   // ------------------------------------------------------------------
+  //  #17 & #32 跨端纯函数：统一移动倍率 & 镜像 HUD 构建器
+  // ------------------------------------------------------------------
+  function getModeSpeedMultiplier(modeOrSnap, actor, state) {
+    if (!modeOrSnap || !actor) return 1.0;
+    const modeId = modeOrSnap.id || modeOrSnap.mode || (state && (state.mode || state.id)) || '';
+    if (modeId === 'heist') {
+      if (typeof modeOrSnap.getCarrySpeedMultiplier === 'function') {
+        return Number(modeOrSnap.getCarrySpeedMultiplier(actor)) || 1.0;
+      }
+      const bags = Array.isArray(modeOrSnap.bags)
+        ? modeOrSnap.bags
+        : (state && Array.isArray(state.bags) ? state.bags : null);
+      if (bags) {
+        const carrying = bags.some((b) => b && b.status === 'carried' && b.holderId === actor.id);
+        if (carrying) return _clamp(Number(modeOrSnap.carrySpeedMul) || 0.82, 0.55, 0.95);
+      }
+      return 1.0;
+    }
+    if (modeId === 'prophunt') {
+      if (typeof modeOrSnap.getSpeedMultiplier === 'function') {
+        return Number(modeOrSnap.getSpeedMultiplier(actor)) || 1.0;
+      }
+      const isFinal = !!(modeOrSnap.finalPhase || (state && state.finalPhase));
+      if (!isFinal) return 1.0;
+      const isHunter = actor.isHunter != null
+        ? !!actor.isHunter
+        : (actor.isProp != null ? !actor.isProp : actor.team === 'CT');
+      const hunterMul = Number(modeOrSnap.finalHunterSpeedMul) || 1.20;
+      const hiderMul = Number(modeOrSnap.finalHiderSpeedMul) || 1.15;
+      return isHunter ? hunterMul : hiderMul;
+    }
+    if (typeof modeOrSnap.getSpeedMultiplier === 'function') {
+      return Number(modeOrSnap.getSpeedMultiplier(actor)) || 1.0;
+    }
+    return 1.0;
+  }
+
+  function buildMirrorHudState(modeId, snap, localActor, actors) {
+    const id = String(modeId || (snap && snap.mode) || '').toLowerCase();
+    const s = snap && typeof snap === 'object' ? snap : {};
+    const score = s.score ? { CT: Number(s.score.CT) || 0, T: Number(s.score.T) || 0 } : { CT: 0, T: 0 };
+    const timeLeft = typeof s.timeLeft === 'number' ? Math.ceil(Math.max(0, s.timeLeft)) : 0;
+
+    if (id === 'heist') {
+      const rawBags = Array.isArray(s.bags) ? s.bags : [];
+      let carrierCount = 0;
+      let myBag = null;
+      const activeBags = [];
+      for (let i = 0; i < rawBags.length; i++) {
+        const b = rawBags[i];
+        if (!b) continue;
+        if (b.status === 'carried') {
+          carrierCount++;
+          if (localActor && b.holderId === localActor.id) myBag = b;
+        }
+        if (b.status !== 'extracted') activeBags.push(b);
+      }
+      const baseCarryMul = _clamp(Number(s.carrySpeedMul) || 0.82, 0.55, 0.95);
+      const vaultObj = s.vault && typeof s.vault === 'object' ? s.vault : {};
+      const vaultState = s.vaultState || vaultObj.state || 'ready';
+      const crackSec = Number(vaultObj.crackSec) || 3.0;
+      const vaultProgress = typeof s.vaultProgress === 'number'
+        ? _clamp(s.vaultProgress, 0, 1)
+        : (crackSec > 0 ? _clamp((Number(vaultObj.progress) || 0) / crackSec, 0, 1) : 0);
+      const vaultRespawnLeft = typeof s.vaultRespawnLeft === 'number'
+        ? Math.ceil(Math.max(0, s.vaultRespawnLeft))
+        : Math.ceil(Math.max(0, Number(vaultObj.respawnT) || 0));
+      return {
+        active: true,
+        mode: 'heist',
+        phase: s.phase || 'live',
+        score,
+        targetCash: Number(s.targetCash) || 25000,
+        timeLeft,
+        carrierCount,
+        localCarrying: !!myBag,
+        localBagValue: myBag ? (Number(myBag.value) || 0) : 0,
+        carrySpeedMul: myBag ? baseCarryMul : 1.0,
+        vaultState,
+        vaultProgress,
+        vaultRespawnLeft,
+        extractZones: s.extractZones || null,
+        bags: activeBags,
+        winner: s.winner || null,
+      };
+    }
+
+    if (id === 'escape') {
+      let humansAlive = typeof s.humansAlive === 'number' ? s.humansAlive : 0;
+      let infectedAlive = typeof s.infectedAlive === 'number' ? s.infectedAlive : 0;
+      if ((typeof s.humansAlive !== 'number' || typeof s.infectedAlive !== 'number') && Array.isArray(actors)) {
+        humansAlive = 0;
+        infectedAlive = 0;
+        for (let i = 0; i < actors.length; i++) {
+          const a = actors[i];
+          if (!a || !a.alive || a.disconnected) continue;
+          if (a.isZombie) infectedAlive++;
+          else humansAlive++;
+        }
+      }
+      const holdSec = Number(s.extractHoldSec) || 10;
+      const rawExt = Number(s.extractProgress) || 0;
+      const extractProgress = rawExt > 1 ? _clamp(rawExt / Math.max(1, holdSec), 0, 1) : _clamp(rawExt, 0, 1);
+      return {
+        active: true,
+        mode: 'escape',
+        phase: s.phase || 'live',
+        round: Number(s.round) || 1,
+        score,
+        timeLeft,
+        stageIndex: Number(s.stageIndex) || 0,
+        stageCount: Number(s.stageCount) || 4,
+        stageName: s.stageName || '',
+        stageType: s.stageType || '',
+        timerLeft: Math.ceil(Math.max(0, Number(s.timerLeft) || 0)),
+        gateOpen: !!s.gateOpen,
+        humansAlive,
+        infectedAlive,
+        extractProgress,
+        winner: s.winner || null,
+      };
+    }
+
+    if (id === 'domination') {
+      const rawPts = Array.isArray(s.points) ? s.points : [];
+      const heldCounts = { CT: 0, T: 0 };
+      const points = rawPts.map((p) => {
+        if (p && (p.owner === 'CT' || p.owner === 'T')) heldCounts[p.owner]++;
+        const pVal = _clamp(Number(p && p.progress) || 0, 0, 100);
+        return {
+          id: p && p.id ? p.id : 'A',
+          owner: (p && p.owner) || null,
+          progress: Math.round(pVal),
+          progressPct: Math.round(pVal),
+          progress01: Math.round((pVal / 100) * 1000) / 1000,
+          capturingTeam: (p && p.capturingTeam) || null,
+          contested: !!(p && p.contested),
+        };
+      });
+      return {
+        active: true,
+        mode: 'domination',
+        phase: s.phase || 'live',
+        score,
+        targetScore: Number(s.targetScore) || 200,
+        timeLeft,
+        heldCounts,
+        points,
+        winner: s.winner || null,
+      };
+    }
+
+    if (id === 'prophunt') {
+      return {
+        active: true,
+        mode: 'prophunt',
+        phase: s.phase || 'live',
+        round: Number(s.round) || 1,
+        score,
+        timeLeft,
+        finalPhase: !!s.finalPhase,
+        localRole: localActor && (localActor.isProp || localActor.team === 'T') ? 'hider' : 'hunter',
+        disguiseId: localActor && localActor.isProp ? (localActor.propId || 'crate') : null,
+        facingLocked: !!(localActor && localActor.propFacingLocked),
+        hintCooldown: Math.ceil(Math.max(0, Number(s.hintCooldown) || 0)),
+        hidersAlive: Number(s.hidersAlive) || 0,
+        huntersAlive: Number(s.huntersAlive) || 0,
+        props: PROP_IDS.map((pid) => PROP_CATALOG[pid]),
+        winner: s.winner || null,
+      };
+    }
+
+    if (id === 'sniper_duel') {
+      const rules = sanitizeSniperDuelRules(s.rules);
+      return {
+        active: true,
+        mode: 'sniper_duel',
+        phase: s.phase || 'live',
+        round: Number(s.round) || 1,
+        score,
+        timeLeft,
+        rules,
+        ruleTags: formatSniperDuelRuleTags(rules),
+        winner: s.winner || null,
+      };
+    }
+
+    return Object.assign({ active: true, mode: id, score, timeLeft }, s);
+  }
+
+  // ------------------------------------------------------------------
   //  工厂函数
   // ------------------------------------------------------------------
   function createMode(g, modeId, opts) {
@@ -2740,6 +3242,10 @@ const ModesV9 = (() => {
     formatSniperDuelRuleTags,
     validatePropPlacement,
     computePropBox,
+    getPropOrientedBox,
+    raycastPropHit,
+    getModeSpeedMultiplier,
+    buildMirrorHudState,
 
     compareExtendedKitsAgainstV8,
     canUseExtendedSameLoadout,

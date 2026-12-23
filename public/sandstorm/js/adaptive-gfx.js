@@ -37,6 +37,8 @@
   let catchupStepsLast = 0;
   let catchupStepsTotal = 0;
   let catchupStepsMax = 0;
+  let expectedStepsLast = 1;
+  let backlogStepsLast = 0;
   let clockSec = 0;
   let transitions = [];
 
@@ -192,9 +194,19 @@
       return Object.assign(getState(), { changed: false });
     }
 
-    const heavyCatchup = steps >= 4;
+    const tickHz = (opts && Number.isFinite(Number(opts.tickHz)) && Number(opts.tickHz) > 0)
+      ? Number(opts.tickHz)
+      : (typeof global.TICK === 'number' && global.TICK > 0 ? Math.round(1 / global.TICK) : 128);
+    // At 128Hz fixed-step (7.8125ms), a normal 100 FPS (10ms) frame legitimately runs 1 or 2 substeps.
+    // Only steps exceeding expectedSteps represent genuine simulation catch-up backlog.
+    const expectedSteps = Math.max(1, Math.ceil((ms / 1000) * tickHz));
+    const backlogSteps = Math.max(0, steps - expectedSteps);
+    expectedStepsLast = expectedSteps;
+    backlogStepsLast = backlogSteps;
+
+    const heavyCatchup = steps >= 4 || backlogSteps >= 2;
     const isSlow = ms > downThresholdMs || heavyCatchup;
-    const isFast = ms < upThresholdMs && steps <= 1;
+    const isFast = ms < upThresholdMs && backlogSteps === 0 && steps <= expectedSteps;
 
     if (isSlow) {
       overSec += dtSec;
@@ -311,6 +323,8 @@
       catchupStepsLast,
       catchupStepsTotal,
       catchupStepsMax,
+      expectedStepsLast,
+      backlogStepsLast,
       transitions: transitions.map((t) => Object.assign({}, t)),
     };
   }
@@ -332,6 +346,8 @@
     catchupStepsLast = 0;
     catchupStepsTotal = 0;
     catchupStepsMax = 0;
+    expectedStepsLast = 1;
+    backlogStepsLast = 0;
     clockSec = 0;
     transitions = [];
     if (opts && opts.resetConfig) {

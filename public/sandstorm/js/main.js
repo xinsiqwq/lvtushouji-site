@@ -1747,7 +1747,8 @@ const Engine = {
     if (elapsed > 0 && typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.tick === 'function') {
       const catchup = this._lastCatchupSteps || 0;
       this._lastCatchupSteps = 0;
-      const aqState = AdaptiveGfx.tick(frameMs, catchup, { dtSec: dt });
+      const tickHz = (typeof TICK === 'number' && TICK > 0) ? Math.round(1 / TICK) : 128;
+      const aqState = AdaptiveGfx.tick(frameMs, catchup, { dtSec: dt, tickHz });
       if (aqState && (aqState.changed || aqState.tier !== this._lastAdaptiveTier || Math.abs((aqState.worldRenderScale || 1) - (this._lastAdaptiveScale || 1)) > 0.004)) {
         this.applyAdaptiveState(aqState);
       }

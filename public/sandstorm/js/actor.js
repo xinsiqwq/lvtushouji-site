@@ -244,6 +244,8 @@ class Actor {
     if (typeof slot === 'string' && slot.startsWith('nade:')) {
       directNadeId = slot.slice(5);
       normSlot = 'nade';
+    } else if (slot === 'throwing_knife') {
+      normSlot = 'throwingKnife';
     }
     const w = this.slotWeapon(slot);
     if (!w) return false;
@@ -322,7 +324,11 @@ class Actor {
     } else if (mid === 'knife_arena') {
       maxSpeed *= 1.08;
     }
-    if (Number.isFinite(this.modeSpeedMul) && this.modeSpeedMul > 0 && this.modeSpeedMul !== 1) maxSpeed *= this.modeSpeedMul;
+    let modeMul = (Number.isFinite(this.modeSpeedMul) && this.modeSpeedMul > 0) ? this.modeSpeedMul : 1;
+    if (modeMul === 1 && typeof ModesV9 !== 'undefined' && ModesV9.getModeSpeedMultiplier && g && g.mode) {
+      modeMul = ModesV9.getModeSpeedMultiplier(g.mode, this);
+    }
+    if (Number.isFinite(modeMul) && modeMul > 0 && modeMul !== 1) maxSpeed *= modeMul;
     maxSpeed *= this.velMod;
     const frozen = g.frozen || this.planting || this.defusing;
 
@@ -901,13 +907,17 @@ class Actor {
     const dtNet = clamp(nowT - prevNetT, TICK, 0.25);
     this._lastNetT = nowT;
 
-    const baseSpd = Math.max((this.def && this.def.speed) || 250 * U, 250 * U);
+    let netModeMul = (Number.isFinite(this.modeSpeedMul) && this.modeSpeedMul > 0) ? this.modeSpeedMul : 1;
+    if (netModeMul === 1 && typeof ModesV9 !== 'undefined' && ModesV9.getModeSpeedMultiplier && g && g.mode) {
+      netModeMul = ModesV9.getModeSpeedMultiplier(g.mode, this);
+    }
+    const baseSpd = Math.max((this.def && this.def.speed) || 250 * U, 250 * U) * netModeMul;
     const hasHighMobility = !!(
       (g && g.mode && (g.mode.id === 'parkour' || g.mode.id === 'zombie' || g.mode.id === 'knife_arena')) ||
       (g && g.world && ((g.world.jumpPads && g.world.jumpPads.length) || (g.world.surfs && g.world.surfs.length))) ||
       this.isZombie
     );
-    const maxHorizSpd = hasHighMobility ? 24.0 : Math.max(baseSpd * PHYS.sprintMul, 9.6);
+    const maxHorizSpd = hasHighMobility ? 24.0 : Math.max(baseSpd * PHYS.sprintMul, 9.6 * netModeMul);
     let obsSpd = 0;
     let dx = 0, dz = 0;
 
@@ -1158,7 +1168,13 @@ class Actor {
         this.reloading = false;
       }
     }
-    if (this.rezoom && now >= this.nextFire - 0.05 && !this.reloading && !this.defusing && !this.planting) {
+    const allowScope = !(g && g.mode && typeof g.mode.canScope === 'function' && g.mode.canScope(this) === false);
+    if (!allowScope) {
+      this.scoped = 0;
+      this.rezoom = 0;
+      this.adsAmount = 0;
+    }
+    if (allowScope && this.rezoom && now >= this.nextFire - 0.05 && !this.reloading && !this.defusing && !this.planting) {
       this.scoped = this.rezoom; this.rezoom = 0; this.zoomT = 0;
     }
     const type = def.type;
@@ -1209,7 +1225,7 @@ class Actor {
     const holdScope = this.isPlayer
       ? Settings.data.scopeMode === 'hold'
       : Boolean(this.remote && this.prefHoldScope);
-    if (def.scope && !this.reloading && !this.defusing && !this.planting) {
+    if (def.scope && allowScope && !this.reloading && !this.defusing && !this.planting) {
       const maxStages = (def.zoom && def.zoom.length) ? def.zoom.length : 1;
       if (holdScope) {
         const want = !!c.attack2;
@@ -1338,32 +1354,28 @@ class Actor {
     const w = this.weapon, def = w.def, g = this.game;
     const modeId = (g && g.mode && g.mode.id) || 'range';
     const flareMode = w.flareMode === 'supply' ? 'supply' : 'mark';
-    if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares) {
-      const gate = WeaponsV9.flares.canUseFlare(modeId, g && g.opts);
-      if (!gate.ok) {
-        this.sfx('ui_deny', 0.5);
-        this.nextFire = now + 0.35;
-        return;
-      }
-      const cd = WeaponsV9.flares.getCooldownRemaining(this.id, now);
-      if (cd > 0) {
-        this.sfx('dry', 0.45);
-        this.nextFire = now + 0.25;
-        return;
-      }
+    let gate = null;
+    if (g && typeof g.canFireFlare === 'function') {
+      gate = g.canFireFlare(this, now);
+    } else if (g && g._flareMgr && typeof g._flareMgr.canActorFire === 'function') {
+      gate = g._flareMgr.canActorFire(this, now, modeId, g.opts);
+    } else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares) {
+      gate = typeof WeaponsV9.flares.canActorFire === 'function'
+        ? WeaponsV9.flares.canActorFire(this, now, modeId, g && g.opts)
+        : WeaponsV9.flares.canUseFlare(modeId, g && g.opts);
     }
-    this.spawnProtect = 0;
-    w.mag = Math.max(0, w.mag - 1);
-    this.nextFire = now + (def.cycle || 1.2);
-    this.lastShot = now;
+    if (gate && gate.ok === false) {
+      this.sfx(gate.reason === 'cooldown' ? 'dry' : 'ui_deny', 0.45);
+      this.nextFire = now + (gate.reason === 'cooldown' ? 0.25 : 0.35);
+      return { ok: false, reason: gate.reason || 'blocked' };
+    }
     const eye = this.eyePos(this._t.b).clone();
     const dir = dirFromAngles(this.yaw, this.pitch, new THREE.Vector3());
-    this.punchP += (def.viewKick && def.viewKick[0]) || 2.4;
-    this.punchY += rand(-0.45, 0.45);
-    if (typeof g.fireFlare === 'function') {
-      g.fireFlare(this, eye, dir, def, flareMode);
+    let fireRes = null;
+    if (g && typeof g.fireFlare === 'function') {
+      fireRes = g.fireFlare(this, eye, dir, def, flareMode);
     } else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares) {
-      WeaponsV9.flares.fireFlare({
+      fireRes = WeaponsV9.flares.fireFlare({
         ownerId: this.id,
         team: this.team,
         flareMode,
@@ -1374,9 +1386,21 @@ class Actor {
         opts: g && g.opts,
       });
     }
-    if (typeof g.weaponFired === 'function') g.weaponFired(this, def);
+    if (fireRes && fireRes.ok === false) {
+      this.sfx(fireRes.reason === 'cooldown' ? 'dry' : 'ui_deny', 0.45);
+      this.nextFire = now + (fireRes.reason === 'cooldown' ? 0.25 : 0.35);
+      return fireRes;
+    }
+    this.spawnProtect = 0;
+    if (!(g && g.infiniteAmmo)) w.mag = Math.max(0, w.mag - 1);
+    this.nextFire = now + (def.cycle || 1.2);
+    this.lastShot = now;
+    this.punchP += (def.viewKick && def.viewKick[0]) || 2.4;
+    this.punchY += rand(-0.45, 0.45);
+    if (g && typeof g.weaponFired === 'function') g.weaponFired(this, def);
     this.events.push({ t: 'flare_fire', id: def.id, flareMode, empty: w.mag === 0 });
     this.events.push({ t: 'fire', id: def.id, empty: w.mag === 0 });
+    return fireRes || { ok: true };
   }
 
   updateThrowingKnife(wantInspect) {
@@ -1431,6 +1455,12 @@ class Actor {
 
   fire(now, isBurst, fireOpts) {
     const w = this.weapon, def = w.def, g = this.game;
+    const scopeAllowed = !(g && g.mode && typeof g.mode.canScope === 'function' && g.mode.canScope(this) === false);
+    if (!scopeAllowed) {
+      this.scoped = 0;
+      this.rezoom = 0;
+      this.adsAmount = 0;
+    }
     const isFan = !!(fireOpts && fireOpts.fan);
     const isCharged = !!(fireOpts && fireOpts.charged);
     const wantDouble = !!(fireOpts && fireOpts.doubleBarrel && def.doubleBarrel);
@@ -1508,7 +1538,7 @@ class Actor {
     const kickYaw = rand(-1, 1) * def.viewKick[1] * vkMul;
     this.punchY += kickYaw;
     this.punchR += (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * 0.45 * vkMul);
-    const wasScoped = this.scoped;
+    const wasScoped = scopeAllowed ? this.scoped : 0;
     // 仅拉栓狙击枪开火后退镜回栓；SCAR-20 连狙及 AUG/SG553/P90/Vector 保持开镜连射
     if (def.scope && def.type === 'sniper' && !def.autoSniper && this.scoped) { this.rezoom = this.scoped; this.scoped = 0; }
     if (g.net && g.net.host) {
@@ -1516,7 +1546,7 @@ class Actor {
         ? { t: 'shot', a: this.id, o: _anv(eye), ds: dirs.map(_anv), w: def.id }
         : { t: 'shot', a: this.id, o: _anv(eye), d: _anv(dirs[0]), w: def.id });
     }
-    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, lastRound, pelletIdx: i, fan: isFan }); };
+    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, noscope: !wasScoped, lastRound, pelletIdx: i, fan: isFan }); };
     if (this.remote && g.net) g.net.rewind(this, shootAll);
     else shootAll();
     if (this.isPlayer && typeof HUD !== 'undefined' && HUD.flushHitmarker) HUD.flushHitmarker();

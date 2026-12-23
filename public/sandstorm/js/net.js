@@ -18,7 +18,7 @@ const NET_EXTRAP_MAX = 0.06;     // 短时丢包外推上限（秒）
 const NET_REWIND_MAX = 0.25;     // 延迟补偿硬上限 250ms（实际按 RTT/2 + 100ms 动态钳位）
 const NET_HIST_TICKS = 96;       // 房主保留 96 tick（750ms）全姿态历史
 const NET_HIST_STRIDE = 8;       // [t, x, y, z, yaw, pitch, duckAmt, slideAmt]
-const NET_SLOTS = ['primary', 'secondary', 'knife', 'nade', 'c4', 'zeus'];
+const NET_SLOTS = ['primary', 'secondary', 'knife', 'nade', 'c4', 'zeus', 'throwingKnife'];
 const NET_BINARY_META_MAX = 65000;
 // 自己身上的这些声音由本机模拟产生，房主转发回来的同名声音要跳过
 const NET_SELF_LOCAL = /^(step_|jump$|land$|slidemove$|magout$|magin$|armor_break$)/;
@@ -2472,6 +2472,9 @@ class NetHost {
         I.knife.id, I.nades.he, I.nades.flash, I.nades.smoke,
         I.c4 ? 1 : 0, I.defuser ? 1 : 0, I.nades.molotov || 0,
         I.nades.decoy || 0, I.zeus ? 1 : 0,
+        I.throwingKnife ? 1 : 0,
+        I.throwingKnife ? (I.throwingKnife.mag || 0) : 0,
+        I.throwingKnife ? (I.throwingKnife.reserve || 0) : 0,
       ],
       typeof Skins !== 'undefined' ? Skins.indexOf(a.skinOf(wid)) : 0,
       a.headshots || 0, Math.round(a.damageDealt || 0),
@@ -3423,6 +3426,16 @@ class NetClient {
         if (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.applyActorState === 'function') {
           WeaponsV9.applyActorState(a, ext);
         }
+        if (ext.hasTk && a.inv && !a.inv.throwingKnife && this._hasWeapon('throwing_knife')) {
+          const tk = new WeaponInst('throwing_knife');
+          if (Number.isFinite(Number(ext.tkMag))) tk.mag = Math.max(0, Number(ext.tkMag));
+          if (Number.isFinite(Number(ext.tkRes))) tk.reserve = Math.max(0, Number(ext.tkRes));
+          a.inv.throwingKnife = tk;
+        }
+        if (ext.tkActive && a.inv && a.inv.throwingKnife && (!isMe || this.now() >= this._predSlotUntil)) {
+          a.slot = 'throwingKnife';
+          a.weapon = a.inv.throwingKnife;
+        }
         if (ext.sh != null) a.shieldRaised = !!ext.sh;
         if (typeof ext.ph === 'string') { a.propId = ext.ph; a.propDisguiseId = ext.ph; }
         if (a.weapon && Number.isFinite(Number(ext.lcl)) && Number(ext.lcl) >= 0) {
@@ -3461,6 +3474,16 @@ class NetClient {
     I.nades.decoy = v.length > 13 ? (Number(v[13]) || 0) : 0;
     const hasZeus = v.length > 14 ? !!v[14] : false;
     I.zeus = hasZeus ? (I.zeus && I.zeus.id === 'zeus' ? I.zeus : new WeaponInst('zeus')) : null;
+    if (v.length > 15) {
+      if (v[15] && this._hasWeapon('throwing_knife')) {
+        const tk = (I.throwingKnife && I.throwingKnife.id === 'throwing_knife') ? I.throwingKnife : new WeaponInst('throwing_knife');
+        if (v.length > 16 && Number.isFinite(Number(v[16]))) tk.mag = Math.max(0, Number(v[16]));
+        if (v.length > 17 && Number.isFinite(Number(v[17]))) tk.reserve = Math.max(0, Number(v[17]));
+        I.throwingKnife = tk;
+      } else {
+        I.throwingKnife = null;
+      }
+    }
     I.c4 = !!v[10]; I.defuser = !!v[11];
 
     const slot = NET_SLOTS[st[8]] || 'knife';
@@ -3492,6 +3515,10 @@ class NetClient {
       else if (slot === 'secondary' && I.secondary && I.secondary.id === wid) w = I.secondary;
       else if (slot === 'knife' && I.knife.id === wid) w = I.knife;
       else if (slot === 'zeus' && I.zeus) w = I.zeus;
+      else if (slot === 'throwingKnife' || wid === 'throwing_knife') {
+        if (!I.throwingKnife && this._hasWeapon('throwing_knife')) I.throwingKnife = new WeaponInst('throwing_knife');
+        w = I.throwingKnife || new WeaponInst('throwing_knife');
+      }
       else w = new WeaponInst(wid);
       a.weapon = w;
     }
@@ -3748,6 +3775,8 @@ class NetClient {
         }
       } else if (targetSlot === 'zeus') {
         wNext = (P.inv && P.inv.zeus) || null;
+      } else if (targetSlot === 'throwingKnife') {
+        wNext = (P.inv && P.inv.throwingKnife) || null;
       } else if (targetSlot === 'knife' && P.slot === 'knife' && P.inv && P.inv.zeus) {
         targetSlot = 'zeus';
         wNext = P.inv.zeus;
@@ -3868,9 +3897,10 @@ class NetClient {
     const adsTarget = (def.scope && P.scoped > 0 && !P.reloading) ? 1 : 0;
     P.adsAmount = damp(P.adsAmount || 0, adsTarget, 16, dt);
 
-    // 4. 本地换弹预测（含空匣自动换弹与霰弹枪中断装填）
+    // 4. 本地换弹预测（含空匣自动换弹与霰弹枪中断装填，支持 W02 右键齐发中断）
     const trigger = w.burst ? c.attackPressed : (def.auto ? c.attack : c.attackPressed);
-    if (trigger && P.reloading && def.shellReload && w.mag > 0 && now >= this._pNextFire && !g.frozen && !g.noFire) {
+    const dbAltTrigger = !!(def.doubleBarrel && c.attack2Pressed);
+    if ((trigger || dbAltTrigger) && P.reloading && def.shellReload && w.mag > 0 && now >= this._pNextFire && !g.frozen && !g.noFire) {
       P.reloading = false;
     }
     const autoReloadPref = Settings.data.autoReload !== false;
@@ -3917,14 +3947,27 @@ class NetClient {
     }
     const canFire = !P.reloading && !leverBlocked && this._pBurstQ === 0 && now >= this._pNextFire &&
       P.sprintRecover <= 0 && !P.sprinting && !g.frozen && !g.noFire && !g.over;
-    // W02 双管霰弹枪右键双管齐发预测（剩 2 发扣 2 发，剩 1 发优雅回退单管）
+    // W02 (#34) 双管霰弹枪右键双管齐发预测（剩 2 发扣 2 发 18 丸 0.48s；剩 1 发优雅回退单管 9 丸 0.28s）
     if (def.doubleBarrel && canFire && c.attack2Pressed && w.mag > 0) {
       const dbl = (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.resolveDoubleBarrelFire === 'function')
         ? WeaponsV9.resolveDoubleBarrelFire(w, true, !!g.infiniteAmmo)
-        : { barrels: w.mag >= 2 ? 2 : 1, shellsConsumed: w.mag >= 2 ? 2 : 1, soundKey: w.mag >= 2 ? 'shot_db_shotgun_double' : 'shot_db_shotgun' };
+        : {
+          barrels: w.mag >= 2 ? 2 : 1,
+          shellsConsumed: w.mag >= 2 ? 2 : 1,
+          pellets: w.mag >= 2 ? 18 : 9,
+          cooldownSec: w.mag >= 2 ? 0.48 : 0.28,
+          soundKey: w.mag >= 2 ? 'shot_db_shotgun_double' : 'shot_db_shotgun',
+        };
       const extraShell = Math.max(0, (dbl.shellsConsumed || 1) - 1);
       if (extraShell > 0 && !g.infiniteAmmo) w.mag = Math.max(0, w.mag - extraShell);
-      this._predictFireOnce(now, false, { doubleBarrel: (dbl.barrels || 1) >= 2, soundKey: dbl.soundKey });
+      const isDouble = (dbl.barrels || 1) >= 2;
+      this._predictFireOnce(now, false, {
+        doubleBarrel: isDouble,
+        barrels: dbl.barrels || 1,
+        pellets: dbl.pellets || (isDouble ? 18 : 9),
+        cooldownSec: dbl.cooldownSec || dbl.cycleSec || (isDouble ? 0.48 : 0.28),
+        soundKey: dbl.soundKey || (isDouble ? 'shot_db_shotgun_double' : 'shot_db_shotgun'),
+      });
       return;
     }
     // R8 战术左轮专属预测：左键 0.18s 击锤蓄力重击；右键近距扇击（对齐 actor.js tryShoot）
@@ -3969,6 +4012,17 @@ class NetClient {
           this._pBurstQ = Math.min(2, w.mag);
           if (this._pBurstQ > 0) this._pBurstT = 0.055;
           else this._pNextFire = now + (def.id === 'glock' ? 0.34 : 0.28);
+        } else if (def.doubleBarrel) {
+          const sgl = (typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.resolveDoubleBarrelFire === 'function')
+            ? WeaponsV9.resolveDoubleBarrelFire(w, false, !!g.infiniteAmmo)
+            : { barrels: 1, shellsConsumed: 1, pellets: 9, cooldownSec: 0.28, soundKey: 'shot_db_shotgun' };
+          this._predictFireOnce(now, false, {
+            doubleBarrel: false,
+            barrels: 1,
+            pellets: sgl.pellets || 9,
+            cooldownSec: sgl.cooldownSec || sgl.cycleSec || 0.28,
+            soundKey: sgl.soundKey || 'shot_db_shotgun',
+          });
         } else {
           this._predictFireOnce(now, false);
         }
@@ -3983,8 +4037,11 @@ class NetClient {
     const g = this.g, P = g.player, w = P.weapon, def = w.def;
     const isFan = !!(fireOpts && fireOpts.fan);
     const wallNow = this.now();
-    w.mag = Math.max(0, w.mag - 1);
-    this._pNextFire = now + (isFan && def.fanCycle ? def.fanCycle : def.cycle);
+    if (!g.infiniteAmmo) w.mag = Math.max(0, w.mag - 1);
+    const cycleSec = (fireOpts && Number.isFinite(fireOpts.cooldownSec) && fireOpts.cooldownSec > 0)
+      ? fireOpts.cooldownSec
+      : (isFan && def.fanCycle ? def.fanCycle : def.cycle);
+    this._pNextFire = now + cycleSec;
     P.lastShot = now;
     this._predMagWid = def.id;
     this._predMagUntil = wallNow + this._graceSec();
@@ -3996,7 +4053,9 @@ class NetClient {
     const by = P.yaw - (pat[1] * scMul - P.aimPunchY) * DEG;
     const eye = P.eyePos(new THREE.Vector3());
     const baseDir = dirFromAngles(by, bp, new THREE.Vector3());
-    const pellets = def.pellets || 1;
+    const pellets = (fireOpts && Number.isFinite(fireOpts.pellets) && fireOpts.pellets > 0)
+      ? fireOpts.pellets
+      : (def.pellets || 1);
     if (pellets === 1) {
       g.fireBullet(P, eye, baseDir, def, { visualOnly: true });
     } else {
@@ -4028,7 +4087,7 @@ class NetClient {
     }
     if (def.dualWield) P.dualHand = P.dualHand ? 0 : 1;
 
-    g.weaponFired(P, def);
+    g.weaponFired(P, def, fireOpts);
     P.events.push({ t: 'fire', id: def.id, empty: w.mag === 0, hand: P.dualHand || 0 });
     this._predShotTimes.push(wallNow);
     this._predFireEvTimes.push(wallNow);
@@ -4764,6 +4823,7 @@ class NetClient {
         const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
         if (o && d && g._v9Bolts && typeof g._v9Bolts.spawnBolt === 'function') {
           g._v9Bolts.spawnBolt({ boltId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, visualOnly: true });
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
         break;
       }
@@ -4771,26 +4831,61 @@ class NetClient {
         const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
         if (o && d && g._v9Flares && typeof g._v9Flares.fireFlare === 'function') {
           g._v9Flares.fireFlare({ flareId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, flareMode: ev.fm || 'mark', visualOnly: true, now: g.time });
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
         break;
       }
       case 'v9_supply': {
         const p = this._safeVec3(ev.p);
         if (p && Array.isArray(g._v9SupplyCrates)) {
-          g._v9SupplyCrates.push({ id: ev.id, crateId: ev.id, pos: p, team: ev.tm || 'CT', ownerId: ev.ow || 0, claimed: false });
+          if (!g._v9SupplyCrates.some((x) => x && (x.id === ev.id || x.crateId === ev.id))) {
+            g._v9SupplyCrates.push({ id: ev.id, crateId: ev.id, pos: p, team: ev.tm || 'CT', ownerId: ev.ow || 0, claimed: false });
+          }
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
+        break;
+      }
+      case 'v9_supply_claim': {
+        if (Array.isArray(g._v9SupplyCrates)) {
+          for (let i = g._v9SupplyCrates.length - 1; i >= 0; i--) {
+            const c = g._v9SupplyCrates[i];
+            if (c && (c.id === ev.id || c.crateId === ev.id)) {
+              c.claimed = true;
+              g._v9SupplyCrates.splice(i, 1);
+            }
+          }
+        }
+        if (g._v9Flares && typeof g._v9Flares.claimSupplyCrate === 'function') {
+          g._v9Flares.claimSupplyCrate(ev.id, A(ev.by) || { id: ev.by });
+        }
+        if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         break;
       }
       case 'v9_knife': {
         const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
         if (o && d && g._v9Knives && typeof g._v9Knives.throwKnife === 'function') {
           g._v9Knives.throwKnife({ knifeId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, visualOnly: true });
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
         break;
       }
       case 'v9_knife_rec': {
         if (ev.id && g._v9Knives && typeof g._v9Knives.tryRecoverKnife === 'function') {
           g._v9Knives.tryRecoverKnife(ev.id, A(ev.by) || { id: ev.by });
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'escape_infect': {
+        const v = A(ev.id != null ? ev.id : ev.v);
+        if (v) {
+          v.alive = true;
+          v.team = 'T';
+          v.isInfected = true;
+          v.isMotherInfected = !!ev.isMother;
+          if (ev.clearRagdoll !== false && typeof g.clearActorRagdoll === 'function') {
+            g.clearActorRagdoll(v);
+          }
         }
         break;
       }
@@ -5058,7 +5153,41 @@ class ModeMirror {
   }
   dispose() { this.clearMesh(); }
   applySnapshot(snap) { this._v9Snap = snap || null; }
-  getHudState() { return this._v9Snap ? Object.assign({ active: true, mode: this.id }, this._v9Snap) : null; }
+  // M01/M05 (#17): 与房主同源的速度倍率，供 Game.getModeSpeedMultiplier / Actor.simulate 使用
+  getCarrySpeedMultiplier(actor) {
+    if (this.id !== 'heist') return 1.0;
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.getModeSpeedMultiplier === 'function') {
+      return ModesV9.getModeSpeedMultiplier(this._v9Snap, actor);
+    }
+    return 1.0;
+  }
+  getSpeedMultiplier(actor) {
+    if (this.id !== 'prophunt') return 1.0;
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.getModeSpeedMultiplier === 'function') {
+      return ModesV9.getModeSpeedMultiplier(this._v9Snap, actor);
+    }
+    return 1.0;
+  }
+  getPropOrientedBox(actor) {
+    if (this.id !== 'prophunt') return null;
+    return (typeof ModesV9 !== 'undefined' && typeof ModesV9.getPropOrientedBox === 'function')
+      ? ModesV9.getPropOrientedBox(actor)
+      : (actor && actor.propBox ? actor.propBox : null);
+  }
+  raycastPropHit(actor, origin, dir, maxDist) {
+    if (this.id !== 'prophunt') return null;
+    return (typeof ModesV9 !== 'undefined' && typeof ModesV9.raycastPropHit === 'function')
+      ? ModesV9.raycastPropHit(actor, origin, dir, maxDist)
+      : null;
+  }
+  // M01/M04 (#32): 镜像 HUD 经 ModesV9.buildMirrorHudState 补齐携金/保险箱/逃生阶段/人数等全部字段
+  getHudState() {
+    if (!this._v9Snap) return null;
+    if (typeof ModesV9 !== 'undefined' && typeof ModesV9.buildMirrorHudState === 'function') {
+      return ModesV9.buildMirrorHudState(this.id, this._v9Snap, this.g && this.g.player, this.g && this.g.actors);
+    }
+    return Object.assign({ active: true, mode: this.id }, this._v9Snap);
+  }
   canScope() {
     if (this.id !== 'sniper_duel') return true;
     const sd = (this._v9Snap && this._v9Snap.rules) || (this.g && this.g.opts && this.g.opts.sniperDuel) || null;
