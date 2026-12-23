@@ -272,6 +272,7 @@ function loadSandstormSandbox(
     if (rel === 'js/contracts.js') code += '\nwindow.Contracts = Contracts;\n';
     if (rel === 'js/account.js') code += '\nwindow.SandstormAccount = SandstormAccount;\n';
     if (rel === 'js/killcam-mvp.js') code += '\nwindow.KillcamMVP = KillcamMVP;\n';
+    if (rel === 'js/hud.js') code += '\nwindow.HUD = HUD;\n';
     vm.runInContext(code, ctx, { filename: rel });
   }
 
@@ -1255,5 +1256,172 @@ describe('RW2 Finding #14 — R06 Per-Player Personal Summary Isolation & Server
     expect(spec.cg.matchSummary.levelBefore).toBeNull();
     expect(spec.cg.matchSummary.levelAfter).toBeNull();
     expect(spec.cg.matchSummary.unlocks).toEqual([]);
+  });
+});
+
+describe('RW5 Regression — Guest ach_v9 vs V8 ev Achievement Dedup', () => {
+  it('fires HUD.onAchievement exactly once each for last_bullet, clutch_defuse & art_of_death while persisting all 3 in R05 career', () => {
+    const makeEl = (tag = 'div'): any => {
+      const el: any = {
+        tagName: tag.toUpperCase(),
+        id: '',
+        className: '',
+        textContent: '',
+        innerHTML: '',
+        style: {},
+        children: [] as any[],
+        attributes: {} as Record<string, string>,
+        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        setAttribute(k: string, v: string) { el.attributes[k] = String(v); },
+        appendChild(c: any) { el.children.push(c); return c; },
+        remove() {},
+      };
+      return el;
+    };
+    const bodyEl = makeEl('body');
+    const fakeDocument = {
+      body: bodyEl,
+      createElement: (tag: string) => makeEl(tag),
+      getElementById: () => null,
+    };
+
+    const guestEnv = loadSandstormSandbox(
+      [
+        'js/achievements-v9.js',
+        'js/killcam-mvp.js',
+        'js/replay-timeline.js',
+        'js/hud.js',
+        'js/net.js',
+      ],
+      { extraCtx: { document: fakeDocument } },
+    );
+
+    const me = makeActor(guestEnv.THREE, { id: 2, pid: 20, name: 'Astra', team: 'CT', isPlayer: true, alive: true });
+    const victim1 = makeActor(guestEnv.THREE, { id: 3, pid: 30, name: 'BotT1', team: 'T', isBot: true, alive: true });
+    const victim2 = makeActor(guestEnv.THREE, { id: 4, pid: 40, name: 'BotT2', team: 'T', isBot: true, alive: true });
+
+    const clientGame: any = {
+      client: true,
+      matchId: 'm_rw5_dedup',
+      matchGen: 1,
+      time: 12.0,
+      over: false,
+      spectatorOnly: false,
+      isTestFire: false,
+      map: { id: 'dust' },
+      opts: { mode: 'comp', map: 'dust' },
+      mode: { id: 'comp', round: 1, _halftimeDone: false },
+      actors: [me, victim1, victim2],
+      player: me,
+      makeRagdoll() {},
+      playAt() {},
+    };
+
+    const netClient = new guestEnv.ctx.NetClient({ id: 20, sendTo() {} }, { matchGen: 1 });
+    netClient.g = clientGame;
+    netClient.me = me;
+    netClient.isSpectator = false;
+    netClient.byId.set(2, me);
+    netClient.byId.set(3, victim1);
+    netClient.byId.set(4, victim2);
+
+    // Wrap real HUD.onAchievement identically to tests/fixtures/sandstorm-v8/replay-browser.mjs
+    const emitted: string[] = [];
+    const origOnAchievement = guestEnv.ctx.HUD.onAchievement;
+    guestEnv.ctx.HUD.killfeed = () => {};
+    guestEnv.ctx.HUD.onAchievement = (e: any) => {
+      const ok = origOnAchievement(e);
+      if (ok) emitted.push(e.type);
+      return ok;
+    };
+
+    // 1) Deliver ach_v9 packets containing V8 achievements (last_bullet, clutch_defuse) AND R04 art_of_death
+    const achKillMsg = {
+      t: 'ach_v9',
+      eid: 'kill_1',
+      matchId: 'm_rw5_dedup',
+      round: 1,
+      modeId: 'comp',
+      actorId: 2,
+      awards: ['last_bullet', 'art_of_death'],
+      dogtagBadges: ['headshot', 'last_bullet'],
+    };
+    const achDefuseMsg = {
+      t: 'ach_v9',
+      eid: 'defuse_2',
+      matchId: 'm_rw5_dedup',
+      round: 1,
+      modeId: 'comp',
+      actorId: 2,
+      awards: ['clutch_defuse'],
+      dogtagBadges: [],
+    };
+    netClient.onMessage(10, achKillMsg);
+    netClient.onMessage(10, achKillMsg); // duplicate ach_v9 must be deduped
+    netClient.onMessage(10, achDefuseMsg);
+    netClient.onMessage(10, achDefuseMsg);
+
+    // 2) Deliver V8 ev packets (kill with lastRound + clutch_defuse medal), duplicated like replay-browser.mjs
+    const evPacket = {
+      t: 'ev',
+      ev: [
+        {
+          t: 'kill',
+          matchId: 'm_rw5_dedup',
+          round: 1,
+          eventId: 1,
+          v: 3,
+          k: 2,
+          w: 'AUG',
+          wid: 'aug',
+          hs: 1,
+          lastRound: 1,
+          ht: 12.0,
+        },
+        {
+          t: 'medal',
+          matchId: 'm_rw5_dedup',
+          round: 1,
+          eventId: 2,
+          a: 2,
+          type: 'clutch_defuse',
+          remaining: 0.192,
+        },
+      ],
+    };
+    netClient.onMessage(10, structuredClone(evPacket));
+    netClient.onMessage(10, structuredClone(evPacket));
+
+    // Exact once-each HUD emission for art_of_death, last_bullet, clutch_defuse
+    expect(emitted).toEqual(['art_of_death', 'last_bullet', 'clutch_defuse']);
+
+    // All 3 persisted cleanly in R05 career with exact count 1
+    const col = guestEnv.ctx.AchievementsV9.getCareerCollection();
+    expect(col.counts.last_bullet).toBe(1);
+    expect(col.counts.clutch_defuse).toBe(1);
+    expect(col.counts.art_of_death).toBe(1);
+
+    // Untagged duplicate last_bullet (e.g. Host secondary path) is suppressed,
+    // while a 2nd distinct last-bullet kill in the same round with a distinct eventId still fires!
+    expect(guestEnv.ctx.HUD.onAchievement({ matchId: 'm_rw5_dedup', round: 1, type: 'last_bullet' })).toBe(false);
+    netClient.onMessage(10, {
+      t: 'ev',
+      ev: [
+        {
+          t: 'kill',
+          matchId: 'm_rw5_dedup',
+          round: 1,
+          eventId: 3,
+          v: 4,
+          k: 2,
+          w: 'USP-S',
+          wid: 'usp',
+          hs: 0,
+          lastRound: 1,
+          ht: 15.0,
+        },
+      ],
+    });
+    expect(emitted).toEqual(['art_of_death', 'last_bullet', 'clutch_defuse', 'last_bullet']);
   });
 });

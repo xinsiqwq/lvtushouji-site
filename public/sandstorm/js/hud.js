@@ -1749,6 +1749,9 @@ const HUD = (() => {
       const key = ev.eventId ? `${mId}:${rd}:${ev.eventId}` : `${mId}:${rd}:${normType}`;
       if (v8SeenAchs.has(key)) return false;
       v8SeenAchs.add(key);
+      if (ev.eventId && (normType === 'last_bullet' || normType === 'clutch_defuse')) {
+        v8SeenAchs.add(`${mId}:${rd}:${normType}`);
+      }
       pruneBoundedSet(v8SeenAchs, 64);
 
       const title = ev.title || (normType === 'last_bullet' ? '最后一发' : normType === 'clutch_defuse' ? '极限拆除' : '成就达成');

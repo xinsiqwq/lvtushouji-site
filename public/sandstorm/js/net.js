@@ -3119,10 +3119,12 @@ class NetClient {
       if (this.isSpectator || !this.g || this.g.spectatorOnly || this.g.isTestFire) return;
       if (m.actorId != null && this.myId != null && String(m.actorId) !== String(this.myId)) return;
       if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.applyRemoteAward === 'function') {
+        const achMatchId = m.matchId || this.g.matchId || ('m_' + (this.matchGen || 1));
+        const achRound = m.round != null ? m.round : ((this.g.mode && this.g.mode.round) || 0);
         const res = window.AchievementsV9.applyRemoteAward({
           eid: m.eid,
-          matchId: m.matchId || this.g.matchId || ('m_' + (this.matchGen || 1)),
-          round: m.round != null ? m.round : ((this.g.mode && this.g.mode.round) || 0),
+          matchId: achMatchId,
+          round: achRound,
           modeId: m.modeId || (this.g.mode && this.g.mode.id) || (this.g.opts && this.g.opts.mode) || 'comp',
           awards: Array.isArray(m.awards) ? m.awards : [],
           dogtagBadges: Array.isArray(m.dogtagBadges) ? m.dogtagBadges : [],
@@ -3131,25 +3133,32 @@ class NetClient {
           isSpectator: false,
           isTestFire: !!this.g.isTestFire,
         });
-        if (res && res.applied && Array.isArray(res.achievements) && res.achievements.length && typeof HUD !== 'undefined' && typeof HUD.onAchievement === 'function') {
+        // V8 `ev` 管线（kill -> HUD.onKillConfirm / medal -> KillcamMVP.confirmDefuse）已以权威 eventId 与详情
+        // 触发 last_bullet 与 clutch_defuse 的 HUD 横幅；此处保留两者 R05 生涯入库，仅对非 V8 成就弹出 HUD。
+        const hudAchs = (res && res.applied && Array.isArray(res.achievements))
+          ? res.achievements.filter((a) => a && a.id !== 'last_bullet' && a.id !== 'clutch_defuse')
+          : [];
+        if (hudAchs.length && typeof HUD !== 'undefined' && typeof HUD.onAchievement === 'function') {
           if (res.combinedDisplay) {
-            const first = res.achievements[0];
+            const first = hudAchs[0];
             HUD.onAchievement({
-              matchId: m.matchId || ('m_' + (this.matchGen || 1)),
-              round: m.round || 0,
+              matchId: achMatchId,
+              round: achRound,
+              eventId: m.eid ? (m.eid + ':' + first.id) : undefined,
               type: first.id,
               id: first.id,
               title: res.combinedDisplay,
               desc: first.desc,
               subtitle: first.desc,
               color: first.color,
-              tier: Math.max(...res.achievements.map((a) => a.tier || 2)),
+              tier: Math.max(...hudAchs.map((a) => a.tier || 2)),
             });
           } else {
-            for (const aMeta of res.achievements) {
+            for (const aMeta of hudAchs) {
               HUD.onAchievement({
-                matchId: m.matchId || ('m_' + (this.matchGen || 1)),
-                round: m.round || 0,
+                matchId: achMatchId,
+                round: achRound,
+                eventId: m.eid ? (m.eid + ':' + aMeta.id) : undefined,
                 type: aMeta.id,
                 id: aMeta.id,
                 title: aMeta.name,
