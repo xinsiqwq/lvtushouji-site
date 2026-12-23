@@ -325,8 +325,16 @@ class Actor {
       maxSpeed *= 1.08;
     }
     let modeMul = (Number.isFinite(this.modeSpeedMul) && this.modeSpeedMul > 0) ? this.modeSpeedMul : 1;
-    if (modeMul === 1 && typeof ModesV9 !== 'undefined' && ModesV9.getModeSpeedMultiplier && g && g.mode) {
-      modeMul = ModesV9.getModeSpeedMultiplier(g.mode, this);
+    if (modeMul === 1 && g && g.mode) {
+      const gm = g.mode;
+      if (typeof gm.getCarrySpeedMultiplier === 'function'
+        || typeof gm.getSpeedMultiplier === 'function'
+        || gm._v9Snap || gm._modeSnap
+        || mid === 'heist' || mid === 'prophunt') {
+        if (typeof ModesV9 !== 'undefined' && ModesV9.getModeSpeedMultiplier) {
+          modeMul = ModesV9.getModeSpeedMultiplier(gm, this);
+        }
+      }
     }
     if (Number.isFinite(modeMul) && modeMul > 0 && modeMul !== 1) maxSpeed *= modeMul;
     maxSpeed *= this.velMod;

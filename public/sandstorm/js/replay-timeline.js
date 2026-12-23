@@ -78,6 +78,22 @@
     return a + diff * alpha;
   }
 
+  function cloneAudibleSectorByTeam(src) {
+    if (!src || typeof src !== 'object') return null;
+    const out = {};
+    for (const k in src) {
+      if (!Object.prototype.hasOwnProperty.call(src, k)) continue;
+      const v = src[k];
+      if (v === undefined) continue;
+      if (v && typeof v === 'object') {
+        out[k] = Object.assign({}, v);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
   // ====================================================================
   //  R02 —— 道具贡献统计（按道具实例去重、区分友敌、阵亡后归属原投掷者、房主同步）
   // ====================================================================
@@ -1000,9 +1016,7 @@
         heardByTeams,
         audibleSector: ev.audibleSector != null && Number.isFinite(Number(ev.audibleSector)) ? Number(ev.audibleSector) : null,
         audibleBand: ev.audibleBand ? String(ev.audibleBand) : null,
-        audibleSectorByTeam: ev.audibleSectorByTeam && typeof ev.audibleSectorByTeam === 'object'
-          ? JSON.parse(JSON.stringify(ev.audibleSectorByTeam))
-          : null,
+        audibleSectorByTeam: cloneAudibleSectorByTeam(ev.audibleSectorByTeam),
       };
       if (item.actorId && item.team) recordActorTeam(rec, item.actorId, item.team);
       if (item.targetId && item.targetTeam) recordActorTeam(rec, item.targetId, item.targetTeam);
@@ -1558,9 +1572,7 @@
             heardByTeams: normalizeTeamsList(ev.heardByTeams),
             audibleSector: ev.audibleSector != null && Number.isFinite(Number(ev.audibleSector)) ? Number(ev.audibleSector) : null,
             audibleBand: ev.audibleBand ? String(ev.audibleBand) : null,
-            audibleSectorByTeam: ev.audibleSectorByTeam && typeof ev.audibleSectorByTeam === 'object'
-              ? JSON.parse(JSON.stringify(ev.audibleSectorByTeam))
-              : null,
+            audibleSectorByTeam: cloneAudibleSectorByTeam(ev.audibleSectorByTeam),
           };
           rec.events.push(item);
           if (relT > rec.duration) rec.duration = relT;

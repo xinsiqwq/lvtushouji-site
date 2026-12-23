@@ -5,6 +5,7 @@
 //              观战、模式（爆破/搭档/死斗/混战/军备/回防/靶场 3.0）、经济
 // ======================================================================
 const GROUP_MULT = { head: 4, chest: 1, stomach: 1.25, arm: 1, leg: 0.75 };
+const _GAME_DEFAULT_SOFT_DIMS = Object.freeze({ r: 0.4, h: 1.6 });
 const RADIO_LABELS = {
   follow: '跟我走',
   hold: '守住此点',
@@ -4426,10 +4427,12 @@ class Game {
     if (this.client) return this.tickClient(dt);
     if (this.world && typeof this.world.updateDynamic === 'function') this.world.updateDynamic(dt, this.time, this.actors);
     // M01/M05 (#17): 在 preTick() 远端输入校验之前先同步 modeSpeedMul，保证房主校验与本地 simulate 一致
-    for (const a of this.actors) {
-      if (!a.disconnected) a.modeSpeedMul = this.getModeSpeedMultiplier(a);
+    if (this.net) {
+      for (const a of this.actors) {
+        if (!a.disconnected) a.modeSpeedMul = this.getModeSpeedMultiplier(a);
+      }
+      this.net.preTick();
     }
-    if (this.net) this.net.preTick();
     this.updateBlackboard(dt);
     for (const a of this.actors) if (a.brain && a.alive && !a.disconnected) a.brain.tick(dt);
     for (const a of this.actors) {
@@ -4452,12 +4455,13 @@ class Game {
     }
     // 角色之间的软碰撞（M05 伪装躲藏者按 propBox 半宽而非硬编码人体半径；远端玩家以对方本机为准不推它）
     const al = this.actors;
+    const isPH = !!(this.mode && this.mode.id === 'prophunt');
     for (let i = 0; i < al.length; i++) {
       const a = al[i]; if (!a.alive || a.disconnected) continue;
-      const dA = this._actorSoftDims(a);
+      const dA = isPH ? this._actorSoftDims(a) : _GAME_DEFAULT_SOFT_DIMS;
       for (let j = i + 1; j < al.length; j++) {
         const b = al[j]; if (!b.alive || b.disconnected) continue;
-        const dB = this._actorSoftDims(b);
+        const dB = isPH ? this._actorSoftDims(b) : _GAME_DEFAULT_SOFT_DIMS;
         const minD = dA.r + dB.r;
         const maxH = Math.max(dA.h, dB.h);
         const dx = b.pos.x - a.pos.x, dz = b.pos.z - a.pos.z, d = Math.hypot(dx, dz);
@@ -4512,10 +4516,11 @@ class Game {
     if (P) P.modeSpeedMul = this.getModeSpeedMultiplier(P);
     if (!this.spectatorOnly) P.simulate(dt);
     if (P.alive && !this.spectatorOnly) {
-      const dP = this._actorSoftDims(P);
+      const isPH = !!(this.mode && this.mode.id === 'prophunt');
+      const dP = isPH ? this._actorSoftDims(P) : _GAME_DEFAULT_SOFT_DIMS;
       for (const b of this.actors) {
         if (b === P || !b.alive || b.disconnected) continue;
-        const dB = this._actorSoftDims(b);
+        const dB = isPH ? this._actorSoftDims(b) : _GAME_DEFAULT_SOFT_DIMS;
         const minD = dP.r + dB.r;
         const maxH = Math.max(dP.h, dB.h);
         const dx = b.pos.x - P.pos.x, dz = b.pos.z - P.pos.z, d = Math.hypot(dx, dz);
@@ -4776,25 +4781,31 @@ class Game {
 
   // ---------------- Batch 5 (M01–M06 / W01–W08) 运行时桥接方法 ----------------
   getModeSpeedMultiplier(a) {
-    if (!a || !this.mode) return 1.0;
+    const mode = this.mode;
+    if (!a || !mode) return 1.0;
+    const hasCarry = typeof mode.getCarrySpeedMultiplier === 'function';
+    const hasSpeed = typeof mode.getSpeedMultiplier === 'function';
+    const snap = mode._v9Snap || mode._modeSnap;
+    const mid = mode.id || mode.mode || '';
+    if (!hasCarry && !hasSpeed && !snap && mid !== 'heist' && mid !== 'prophunt') return 1.0;
     let mul = 1.0;
     let usedMethod = false;
-    if (typeof this.mode.getCarrySpeedMultiplier === 'function') {
-      const c = Number(this.mode.getCarrySpeedMultiplier(a));
+    if (hasCarry) {
+      const c = Number(mode.getCarrySpeedMultiplier(a));
       if (Number.isFinite(c) && c > 0) { mul *= c; usedMethod = true; }
     }
-    if (typeof this.mode.getSpeedMultiplier === 'function') {
-      const s = Number(this.mode.getSpeedMultiplier(a));
+    if (hasSpeed) {
+      const s = Number(mode.getSpeedMultiplier(a));
       if (Number.isFinite(s) && s > 0) { mul *= s; usedMethod = true; }
     }
     if (!usedMethod && typeof ModesV9 !== 'undefined' && typeof ModesV9.getModeSpeedMultiplier === 'function') {
-      const m = Number(ModesV9.getModeSpeedMultiplier(this.mode._v9Snap || this.mode, a));
+      const m = Number(ModesV9.getModeSpeedMultiplier(snap || mode, a));
       if (Number.isFinite(m) && m > 0) mul *= m;
     }
     return mul;
   }
   _actorSoftDims(a) {
-    if (a && this.mode && this.mode.id === 'prophunt' && (a.propId || a.propDisguiseId || a.propBox)) {
+    if (a && this.mode && this.mode.id === 'prophunt' && (a.propId || a.propDisguiseId || a.propBox || a._propDisguised)) {
       const box = (typeof this.mode.getPropOrientedBox === 'function' ? this.mode.getPropOrientedBox(a) : null)
         || (typeof ModesV9 !== 'undefined' && typeof ModesV9.getPropOrientedBox === 'function' ? ModesV9.getPropOrientedBox(a) : null)
         || a.propBox;
@@ -4805,7 +4816,7 @@ class Game {
         return { r: Math.max(0.18, Math.min(1.1, Math.max(hx, hz))), h: Math.max(0.4, h) };
       }
     }
-    return { r: 0.4, h: 1.6 };
+    return _GAME_DEFAULT_SOFT_DIMS;
   }
   // W07 (#23): 统一本局信号枪冷却与模式门禁校验（与 fireFlare 使用同一 _v9Flares 实例）
   canFireFlare(actor, now) {
@@ -5300,6 +5311,16 @@ class Game {
     }
     return grp;
   }
+  _pruneV9MeshPool(map, activeSet) {
+    if (!map || map.size === 0) return;
+    for (const [id, mesh] of map) {
+      if (!activeSet || !activeSet.has(id)) {
+        if (typeof this.scene.remove === 'function') this.scene.remove(mesh);
+        disposeObj(mesh);
+        map.delete(id);
+      }
+    }
+  }
   _syncV9Visuals(dt) {
     if (!this.scene || typeof THREE === 'undefined') return;
     if (!this._v9BoltMeshes) this._v9BoltMeshes = new Map();
@@ -5307,16 +5328,6 @@ class Game {
     if (!this._v9SupplyMeshes) this._v9SupplyMeshes = new Map();
     if (!this._v9KnifeMeshes) this._v9KnifeMeshes = new Map();
     if (!this._v9PropDisguiseMeshes) this._v9PropDisguiseMeshes = new Map();
-    const syncPool = (map, activeSet) => {
-      if (!map) return;
-      for (const [id, mesh] of Array.from(map.entries())) {
-        if (!activeSet.has(id)) {
-          if (typeof this.scene.remove === 'function') this.scene.remove(mesh);
-          disposeObj(mesh);
-          map.delete(id);
-        }
-      }
-    };
 
     // 1. M05 捉迷藏伪装网格（#20：不同道具区分结构网格 + 跟随角色/锁定朝向旋转）
     const isPH = !!(this.mode && this.mode.id === 'prophunt');
@@ -5350,14 +5361,14 @@ class Game {
         }
         entry.visible = !(a === this.firstPersonActor);
       }
-      syncPool(this._v9PropDisguiseMeshes, activeIds);
+      this._pruneV9MeshPool(this._v9PropDisguiseMeshes, activeIds);
     } else if (this._v9PropDisguiseMeshes.size > 0) {
-      syncPool(this._v9PropDisguiseMeshes, new Set());
+      this._pruneV9MeshPool(this._v9PropDisguiseMeshes, null);
     }
 
     // 2. W06 弓弩弩箭 3D 可见实体（#22：主客/旁观/回放全链可见飞行与下坠）
-    if (this._v9Bolts && typeof this._v9Bolts.getActive === 'function') {
-      const bolts = this._v9Bolts.getActive() || [];
+    const bolts = (this._v9Bolts && typeof this._v9Bolts.getActive === 'function') ? this._v9Bolts.getActive() : null;
+    if (bolts && bolts.length > 0) {
       const activeBolts = new Set();
       for (const b of bolts) {
         if (!b || !b.pos) continue;
@@ -5393,14 +5404,14 @@ class Game {
           if (typeof mesh.lookAt === 'function') mesh.lookAt(lx, ly, lz);
         }
       }
-      syncPool(this._v9BoltMeshes, activeBolts);
+      this._pruneV9MeshPool(this._v9BoltMeshes, activeBolts);
     } else if (this._v9BoltMeshes.size > 0) {
-      syncPool(this._v9BoltMeshes, new Set());
+      this._pruneV9MeshPool(this._v9BoltMeshes, null);
     }
 
     // 3. W07 信号弹飞行体与落点信标 3D 可见实体（#22）
-    if (this._v9Flares && typeof this._v9Flares.getActive === 'function') {
-      const flares = this._v9Flares.getActive() || [];
+    const flares = (this._v9Flares && typeof this._v9Flares.getActive === 'function') ? this._v9Flares.getActive() : null;
+    if (flares && flares.length > 0) {
       const activeFlares = new Set();
       for (const f of flares) {
         if (!f || !f.pos) continue;
@@ -5440,17 +5451,19 @@ class Game {
           mesh.userData._ring.scale.set(sc, sc, 1);
         }
       }
-      syncPool(this._v9FlareMeshes, activeFlares);
+      this._pruneV9MeshPool(this._v9FlareMeshes, activeFlares);
     } else if (this._v9FlareMeshes.size > 0) {
-      syncPool(this._v9FlareMeshes, new Set());
+      this._pruneV9MeshPool(this._v9FlareMeshes, null);
     }
 
     // 4. W07 信号枪空投补给箱 3D 可见实体（#22）
-    {
+    const flareDrops = (this._v9Flares && typeof this._v9Flares.getSupplyDrops === 'function') ? this._v9Flares.getSupplyDrops() : null;
+    const supplyCrates = Array.isArray(this._v9SupplyCrates) ? this._v9SupplyCrates : null;
+    if ((flareDrops && flareDrops.length > 0) || (supplyCrates && supplyCrates.length > 0)) {
       const supplyList = [];
       const seenSup = new Set();
-      if (this._v9Flares && typeof this._v9Flares.getSupplyDrops === 'function') {
-        for (const s of (this._v9Flares.getSupplyDrops() || [])) {
+      if (flareDrops) {
+        for (const s of flareDrops) {
           if (!s || s.claimed || !s.pos) continue;
           const sid = String(s.id || s.crateId || '');
           if (!sid || seenSup.has(sid)) continue;
@@ -5458,8 +5471,8 @@ class Game {
           supplyList.push({ id: sid, pos: s.pos, team: s.team || 'CT' });
         }
       }
-      if (Array.isArray(this._v9SupplyCrates)) {
-        for (const c of this._v9SupplyCrates) {
+      if (supplyCrates) {
+        for (const c of supplyCrates) {
           if (!c || c.claimed || c.claimedBy != null || !c.pos) continue;
           const sid = String(c.id || c.crateId || '');
           if (!sid || seenSup.has(sid)) continue;
@@ -5467,80 +5480,93 @@ class Game {
           supplyList.push({ id: sid, pos: c.pos, team: c.team || 'CT' });
         }
       }
-      const activeSupplies = new Set();
-      for (const s of supplyList) {
-        activeSupplies.add(s.id);
-        let mesh = this._v9SupplyMeshes.get(s.id);
-        if (!mesh) {
-          mesh = new THREE.Group();
-          const col = s.team === 'T' ? 0xf59e0b : 0x0ea5e9;
-          const crate = new THREE.Mesh(
-            new THREE.BoxGeometry(0.76, 0.56, 0.58),
-            new THREE.MeshStandardMaterial({ color: col, roughness: 0.55, metalness: 0.35 }),
-          );
-          crate.position.y = 0.28;
-          mesh.add(crate);
-          const band = new THREE.Mesh(
-            new THREE.BoxGeometry(0.8, 0.1, 0.62),
-            new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.4, metalness: 0.6 }),
-          );
-          band.position.y = 0.28;
-          mesh.add(band);
-          mesh.userData._v9Type = 'supply';
-          this.scene.add(mesh);
-          this._v9SupplyMeshes.set(s.id, mesh);
+      if (supplyList.length > 0) {
+        const activeSupplies = new Set();
+        for (const s of supplyList) {
+          activeSupplies.add(s.id);
+          let mesh = this._v9SupplyMeshes.get(s.id);
+          if (!mesh) {
+            mesh = new THREE.Group();
+            const col = s.team === 'T' ? 0xf59e0b : 0x0ea5e9;
+            const crate = new THREE.Mesh(
+              new THREE.BoxGeometry(0.76, 0.56, 0.58),
+              new THREE.MeshStandardMaterial({ color: col, roughness: 0.55, metalness: 0.35 }),
+            );
+            crate.position.y = 0.28;
+            mesh.add(crate);
+            const band = new THREE.Mesh(
+              new THREE.BoxGeometry(0.8, 0.1, 0.62),
+              new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.4, metalness: 0.6 }),
+            );
+            band.position.y = 0.28;
+            mesh.add(band);
+            mesh.userData._v9Type = 'supply';
+            this.scene.add(mesh);
+            this._v9SupplyMeshes.set(s.id, mesh);
+          }
+          mesh.position.set(s.pos.x || 0, s.pos.y || 0, s.pos.z || 0);
+          mesh.rotation.y += (dt || 0) * 0.6;
         }
-        mesh.position.set(s.pos.x || 0, s.pos.y || 0, s.pos.z || 0);
-        mesh.rotation.y += (dt || 0) * 0.6;
+        this._pruneV9MeshPool(this._v9SupplyMeshes, activeSupplies);
+      } else if (this._v9SupplyMeshes.size > 0) {
+        this._pruneV9MeshPool(this._v9SupplyMeshes, null);
       }
-      syncPool(this._v9SupplyMeshes, activeSupplies);
+    } else if (this._v9SupplyMeshes.size > 0) {
+      this._pruneV9MeshPool(this._v9SupplyMeshes, null);
     }
 
     // 5. W08 战术飞刀（飞行中 + 插地/插墙可回收）3D 可见实体（#22）
     if (this._v9Knives) {
-      const flying = typeof this._v9Knives.getActive === 'function' ? (this._v9Knives.getActive() || []) : [];
+      const flying = typeof this._v9Knives.getActive === 'function' ? this._v9Knives.getActive() : null;
       const stuck = typeof this._v9Knives.getStuck === 'function'
-        ? (this._v9Knives.getStuck() || [])
-        : (typeof this._v9Knives.getStuckKnives === 'function' ? (this._v9Knives.getStuckKnives() || []) : []);
-      const activeKnives = new Set();
-      const allKnives = flying.concat(stuck);
-      for (const k of allKnives) {
-        if (!k || k.recovered || !k.pos) continue;
-        const id = String(k.id || k.knifeId || '');
-        if (!id) continue;
-        activeKnives.add(id);
-        let mesh = this._v9KnifeMeshes.get(id);
-        if (!mesh) {
-          mesh = new THREE.Group();
-          const blade = new THREE.Mesh(
-            new THREE.BoxGeometry(0.03, 0.012, 0.28),
-            new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.25, metalness: 0.92 }),
-          );
-          blade.position.z = 0.08;
-          mesh.add(blade);
-          const grip = new THREE.Mesh(
-            new THREE.BoxGeometry(0.034, 0.022, 0.14),
-            new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.75, metalness: 0.2 }),
-          );
-          grip.position.z = -0.11;
-          mesh.add(grip);
-          mesh.userData._v9Type = 'knife';
-          this.scene.add(mesh);
-          this._v9KnifeMeshes.set(id, mesh);
-        }
-        mesh.position.set(k.pos.x || 0, k.pos.y || 0, k.pos.z || 0);
-        if (k.stuck) {
-          const dv = k.dir || k.rot;
-          if (dv && typeof mesh.lookAt === 'function') {
-            mesh.lookAt((k.pos.x || 0) + (dv.x || 0), (k.pos.y || 0) + (dv.y || 0), (k.pos.z || 0) + (dv.z || 1));
+        ? this._v9Knives.getStuck()
+        : (typeof this._v9Knives.getStuckKnives === 'function' ? this._v9Knives.getStuckKnives() : null);
+      const hasFlying = !!(flying && flying.length > 0);
+      const hasStuck = !!(stuck && stuck.length > 0);
+      if (hasFlying || hasStuck) {
+        const activeKnives = new Set();
+        const processKnife = (k) => {
+          if (!k || k.recovered || !k.pos) return;
+          const id = String(k.id || k.knifeId || '');
+          if (!id) return;
+          activeKnives.add(id);
+          let mesh = this._v9KnifeMeshes.get(id);
+          if (!mesh) {
+            mesh = new THREE.Group();
+            const blade = new THREE.Mesh(
+              new THREE.BoxGeometry(0.03, 0.012, 0.28),
+              new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.25, metalness: 0.92 }),
+            );
+            blade.position.z = 0.08;
+            mesh.add(blade);
+            const grip = new THREE.Mesh(
+              new THREE.BoxGeometry(0.034, 0.022, 0.14),
+              new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.75, metalness: 0.2 }),
+            );
+            grip.position.z = -0.11;
+            mesh.add(grip);
+            mesh.userData._v9Type = 'knife';
+            this.scene.add(mesh);
+            this._v9KnifeMeshes.set(id, mesh);
           }
-        } else {
-          mesh.rotation.x += (dt || 0) * 18;
-        }
+          mesh.position.set(k.pos.x || 0, k.pos.y || 0, k.pos.z || 0);
+          if (k.stuck) {
+            const dv = k.dir || k.rot;
+            if (dv && typeof mesh.lookAt === 'function') {
+              mesh.lookAt((k.pos.x || 0) + (dv.x || 0), (k.pos.y || 0) + (dv.y || 0), (k.pos.z || 0) + (dv.z || 1));
+            }
+          } else {
+            mesh.rotation.x += (dt || 0) * 18;
+          }
+        };
+        if (hasFlying) for (let i = 0; i < flying.length; i++) processKnife(flying[i]);
+        if (hasStuck) for (let i = 0; i < stuck.length; i++) processKnife(stuck[i]);
+        this._pruneV9MeshPool(this._v9KnifeMeshes, activeKnives);
+      } else if (this._v9KnifeMeshes.size > 0) {
+        this._pruneV9MeshPool(this._v9KnifeMeshes, null);
       }
-      syncPool(this._v9KnifeMeshes, activeKnives);
     } else if (this._v9KnifeMeshes.size > 0) {
-      syncPool(this._v9KnifeMeshes, new Set());
+      this._pruneV9MeshPool(this._v9KnifeMeshes, null);
     }
   }
   toggleSpecFreeCam() {
