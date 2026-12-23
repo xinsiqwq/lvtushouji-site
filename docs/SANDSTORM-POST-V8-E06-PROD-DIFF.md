@@ -79,3 +79,24 @@
 3. **V8.0 干净基线目标**：`3088dfe6-84fe-4f5d-8d1c-852925d70e53`（无 E07 反馈前端与后端）。
 4. **D1 迁移回退兼容性**：`migrations/0022_sandstorm_feedback.sql` 为纯新增表（`CREATE TABLE IF NOT EXISTS sandstorm_feedback_reports`）与索引，**无破坏性列修改或删表操作**，因此回退到 `02af9438`、`608ec10a` 或 `3088dfe6` 均无需执行破坏性 D1 回滚。
 5. **缓存处理**：回退 Worker 版本后，由于 `/sandstorm/index.html` 与 `/sw.js` 均受 `no-cache` 控制且所有核心样式/脚本均为内容哈希文件（`bundle-style.<hash>.css`、`bundle-app.<hash>.js`、`bundle-lib.<hash>.js`），客户端刷新即自动回退到对应版本的哈希产物。
+
+---
+
+## 5. 2026-12-23 二次送审前只读复核增补（`2026-12-23T13:51:52Z`）
+
+在二次送审最终门禁窗口（`2026-12-23T13:51:52Z`）再次执行严格只读 `npx wrangler deployments list --json` 与 `GET https://lvtushouji.xyz/sandstorm/`，确认线上在 `2026-12-22..23` 期间由主站（`Desktop/html`）进行了 **6 次主站更新部署**（未修改本候选工作树，也未由本任务执行）：
+
+| 时间（UTC） | Version ID | 部署说明（`workers/message` / trigger） |
+|---|---|---|
+| `2026-12-22T12:19:16Z` | `6273d083-4835-48bf-a7a3-a7e956efb057` | `secret` |
+| `2026-12-22T12:20:14Z` | `ab6b995c-509c-498e-b831-efad00b4c698` | `deployment` |
+| `2026-12-22T15:00:14Z` | `74e49600-4c9a-481c-8f53-fa747a6b04be` | `Repair edge caching and assets, add VPS monitor with guarded operations` |
+| `2026-12-23T08:34:27Z` | `0767e9da-1dd6-4f48-81ee-caf71c05af16` | `Optimize homepage transfer, public mirror caching, performance samples and D1 batching` |
+| `2026-12-23T08:43:20Z` | `cc347f57-790a-46bb-8d84-ce8ef3321dcd` | `Cover navigation and runtime glyphs to eliminate duplicate CJK downloads` |
+| `2026-12-23T08:52:53Z` | `627fa066-fe89-48fb-84f8-c3ef84b0a7f4` | `Strip injected analytics from offline public shell before validation and storage`（**当前现网 100%**） |
+
+- **当前线上 `/sandstorm/` 入口（`GET 200`, `CF-Ray: a6e7c1d0ea684965-LAX`）**：引用 `css/style.css`、`bundle-lib.b2cdeefb.js`、`bundle-app.67dd9ba9.js`（因主站工作区 `Desktop/html` 在 12-22..23 基于主站分支发布首页/VPS/字体更新）。
+- **主站与候选隔离结论强化**：
+  1. 本候选分支已完整保留 `02af9438` 全部 5 文件 SANDSTORM 卡死热修（含 `bundle-style.<hash>.css` 哈希化、异步 `toBlob`、输入锁与暂停解锁守卫）。
+  2. 主站目录 `C:\Users\asus\Desktop\html` 在本轮前后保持完全未动（`32` 已跟踪修改 / `60` 未跟踪条目，前后计数完全一致），`main=71a67b5` 与远端 `origin` 零改动。
+  3. **未来正式上线前置要求**：必须在主站最新集成分支上合并本候选的 SANDSTORM 改动（保留星夜邮局 `/christmas` 及 `2026-12-22..23` 主站更新），**严禁以本候选分支直接整包覆盖生产 Worker**。

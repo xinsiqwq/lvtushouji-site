@@ -1,5 +1,13 @@
 # SANDSTORM Post-V8 · Final Delivery & Verification Report (For 6.3 Astra Audit)
 
+> **⚠️ 二次送审入口提示（Historical V1 Record Preserved）**：本文件为首次送审（`6ac3b8218e7f77246f3b88f4448b9ada56fb9e80`）的历史交付记录，予以完整保留供对比。针对 6.3 Astra 首审报告（[SANDSTORM-POST-V8-ASTRA-AUDIT-6ac3b82.md](SANDSTORM-POST-V8-ASTRA-AUDIT-6ac3b82.md)）全部 42 条发现的全量返工、复测与二次送审材料，请直接查阅：
+> - **二次送审总报告（64 项全量验收矩阵 & 实测证据）**：[SANDSTORM-POST-V8-DELIVERY-V2.md](SANDSTORM-POST-V8-DELIVERY-V2.md)
+> - **42 条审核发现全量返工台账（P1 01–26 / P2 27–42）**：[SANDSTORM-POST-V8-REWORK-LEDGER-V2.md](SANDSTORM-POST-V8-REWORK-LEDGER-V2.md)
+> - **二次送审独立复跑原始证据日志**：[SANDSTORM-POST-V8-EVIDENCE-V2.txt](SANDSTORM-POST-V8-EVIDENCE-V2.txt)
+> - **生产只读热修对齐台账**：[SANDSTORM-POST-V8-E06-PROD-DIFF.md](SANDSTORM-POST-V8-E06-PROD-DIFF.md)
+
+---
+
 > **Branch**: `sandstorm_backlog_implementation` (local worktree `C:/Users/asus/.gemini/antigravity/worktrees/html/sandstorm_backlog_implementation`)
 > **Base SHA (V8.0 Baseline)**: `1b8faef` (`1b8faefb1945dfeac80de2588193e69882b4f89a`)
 > **Implementation Candidate SHA**: `2618db5` + Batch 7 C08 `.webp` 404 fix & delivery docs (this commit)
