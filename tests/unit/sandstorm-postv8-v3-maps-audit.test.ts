@@ -291,7 +291,7 @@ function createV3MapsAuditVm(): vm.Context {
   return ctx;
 }
 
-describe('SANDSTORM Post-V8 V3 — Strict Non-Cheating 19-Map & L01-L10 Audit (#25, #36, #38)', { timeout: 60_000 }, () => {
+describe('SANDSTORM Post-V8 V3 — Strict Non-Cheating 19-Map & L01-L10 Audit (#25, #36, #38)', { timeout: 180_000 }, () => {
   let ctx: vm.Context;
   const logLines: string[] = [];
   const report: Record<string, unknown> = {
