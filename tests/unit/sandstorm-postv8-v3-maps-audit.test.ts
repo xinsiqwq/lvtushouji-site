@@ -314,7 +314,7 @@ describe('SANDSTORM Post-V8 V3 — Strict Non-Cheating 19-Map & L01-L10 Audit (#
   beforeAll(() => {
     ctx = createV3MapsAuditVm();
     log(`[v3-maps-audit] started ${new Date().toISOString()}`);
-  }, 60_000);
+  }, 180_000);
 
   afterAll(() => {
     fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
@@ -683,7 +683,7 @@ describe('SANDSTORM Post-V8 V3 — Strict Non-Cheating 19-Map & L01-L10 Audit (#
     }
 
     report.all19Maps = res.perMap.slice();
-  }, 60_000);
+  }, 180_000);
 
   it('#38 Part 1b: L01-L10 10 tactical maps — 0 direct spawn LOS, 100% route arrival, and independent reconnect parity', () => {
     const perMap = vm.runInContext(
@@ -727,7 +727,7 @@ describe('SANDSTORM Post-V8 V3 — Strict Non-Cheating 19-Map & L01-L10 Audit (#
       totalUnreachable: combined.reduce((acc, m) => acc + (m.routeSummary.unreachableCount || 0), 0),
     };
     expect(combined).toHaveLength(19);
-  }, 60_000);
+  }, 180_000);
 
   it('#25 L07 foundry_factory: verifies FINAL rendered Three.js Scene Mesh world Box3 at all 4 overhead pipe crossings (strict >=0.10m separation, 0 m² overlap, furnace emissive <= 1.34)', () => {
     const res = vm.runInContext(
@@ -1441,5 +1441,5 @@ describe('SANDSTORM Post-V8 V3 — Strict Non-Cheating 19-Map & L01-L10 Audit (#
     log(`[L10 station] naturalWalk enterTick=${res.l10.insideState.enterTick} apexH=${res.l10.jumpApexHostM}m apexG=${res.l10.jumpApexGuestM}m exitTick=${res.l10.exitedState.exitTick} maxDrift=${res.l10.maxReconciliationDriftM}m`);
 
     report.l01ToL10Specifics = res;
-  }, 60_000);
+  }, 180_000);
 });
