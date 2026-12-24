@@ -425,14 +425,179 @@
     };
   }
 
-  function recordActorTeam(rec, actorId, team) {
+  function recordActorTeam(rec, actorId, team, overwrite) {
     if (!rec) return;
     const id = normId(actorId);
     const tm = normTeam(team);
     if (!id || !tm) return;
     if (!rec.actorTeams) rec.actorTeams = {};
-    // 严格保留该回合记录时的阵营，防止换边后后续状态覆盖历史归属
-    if (!rec.actorTeams[id]) rec.actorTeams[id] = tm;
+    // 保留历史回合记录时的阵营；仅在同一回合显式同步/换边刷新时允许覆写当前回合归属
+    if (overwrite || !rec.actorTeams[id]) rec.actorTeams[id] = tm;
+  }
+
+  function applyActorsToRound(rec, actorsOrMap, overwrite) {
+    if (!rec || !actorsOrMap) return;
+    if (Array.isArray(actorsOrMap)) {
+      for (let i = 0; i < actorsOrMap.length; i++) {
+        const a = actorsOrMap[i];
+        if (!a) continue;
+        const id = normId(a.id);
+        if (!id) continue;
+        const tm = normTeam(a.team) || (rec.actorTeams && rec.actorTeams[id]) || (rec.actorsMeta && rec.actorsMeta[id] && rec.actorsMeta[id].team) || 'CT';
+        rec.actorsMeta[id] = {
+          id,
+          name: String(a.name || (rec.actorsMeta[id] && rec.actorsMeta[id].name) || ('P' + id)).slice(0, 24),
+          team: tm,
+          isBot: a.isBot !== undefined ? !!a.isBot : Boolean(rec.actorsMeta[id] && rec.actorsMeta[id].isBot),
+        };
+        recordActorTeam(rec, id, tm, overwrite);
+      }
+    } else if (typeof actorsOrMap === 'object') {
+      for (const [idKey, tmVal] of Object.entries(actorsOrMap)) {
+        const id = normId(idKey);
+        const tm = normTeam(tmVal);
+        if (!id || !tm) continue;
+        recordActorTeam(rec, id, tm, overwrite);
+        if (rec.actorsMeta && rec.actorsMeta[id]) {
+          rec.actorsMeta[id].team = tm;
+        }
+      }
+    }
+  }
+
+  function cloneEndpointVec(v) {
+    if (!v) return null;
+    if (Array.isArray(v) && v.length >= 3) {
+      const x = Number(v[0]), y = Number(v[1]), z = Number(v[2]);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        return { x: r2(x), y: r2(y), z: r2(z) };
+      }
+      return null;
+    }
+    return cloneVec3(v);
+  }
+
+  function attachEventExtraFields(dst, src) {
+    if (!dst || !src) return dst;
+    // R01 (#12): 射击稳定身份与客户端镜像元数据
+    const rawShotId = src.shotId != null && src.shotId !== ''
+      ? src.shotId
+      : (src.type === 'shot' && src.eid != null && src.eid !== '' ? src.eid : null);
+    if (rawShotId != null && rawShotId !== '') dst.shotId = String(rawShotId);
+    if (src.shotSeq != null && Number.isFinite(Number(src.shotSeq))) dst.shotSeq = Number(src.shotSeq);
+    if (src.ht != null && Number.isFinite(Number(src.ht))) dst.ht = r3(Number(src.ht));
+    if (src.pelletIdx != null && Number.isFinite(Number(src.pelletIdx))) dst.pelletIdx = Math.floor(Number(src.pelletIdx));
+    if (src.source != null && src.source !== '') dst.source = String(src.source);
+
+    // W06/W07/W08 (#22): 投射物与补给箱/飞刀终点持久化字段（严禁在导出/导入链路剥离）
+    const recPos = cloneEndpointVec(src.recoverPos);
+    if (recPos) dst.recoverPos = recPos;
+    const dropPos = cloneEndpointVec(src.dropPos);
+    if (dropPos) dst.dropPos = dropPos;
+    const impPos = cloneEndpointVec(src.impactPos);
+    if (impPos) dst.impactPos = impPos;
+    if (src.p !== undefined) {
+      const pVec = cloneEndpointVec(src.p);
+      if (pVec) dst.p = pVec;
+    }
+    if (src.knifeId != null && src.knifeId !== '') dst.knifeId = String(src.knifeId);
+    if (src.boltId != null && src.boltId !== '') dst.boltId = String(src.boltId);
+    if (src.flareId != null && src.flareId !== '') dst.flareId = String(src.flareId);
+    if (src.crateId != null && src.crateId !== '') dst.crateId = String(src.crateId);
+    if (src.hitActorId !== undefined && src.hitActorId !== null && src.hitActorId !== '') {
+      dst.hitActorId = normId(src.hitActorId);
+    } else if (src.hitActorId === null) {
+      dst.hitActorId = null;
+    }
+    if (typeof src.stuck === 'boolean') dst.stuck = src.stuck;
+    if (src.kind != null && src.kind !== '') dst.kind = String(src.kind);
+    return dst;
+  }
+
+  function isClientMirrorShot(ev) {
+    if (!ev || ev.type !== 'shot') return false;
+    if (ev.source === 'client_mirror') return true;
+    const eid = ev.eventId ? String(ev.eventId) : '';
+    return /^cshot_/.test(eid);
+  }
+
+  function extractClientMirrorHostTime(ev) {
+    if (!ev) return null;
+    if (ev.ht != null && Number.isFinite(Number(ev.ht))) return Number(ev.ht);
+    const eid = ev.eventId ? String(ev.eventId) : '';
+    const m = eid.match(/^cshot_[^_]+_(\d+)$/);
+    if (m) {
+      const ms = Number(m[1]);
+      if (Number.isFinite(ms)) return ms / 1000;
+    }
+    return null;
+  }
+
+  function getStableShotKey(ev) {
+    if (!ev || ev.type !== 'shot') return '';
+    if (ev.shotId != null && ev.shotId !== '') return 'sid:' + String(ev.shotId);
+    if (ev.shotSeq != null && Number.isFinite(Number(ev.shotSeq))) return 'seq:' + Number(ev.shotSeq);
+    return '';
+  }
+
+  function canMatchShotMirrorPair(hostEv, mirrorEv) {
+    if (!hostEv || !mirrorEv || hostEv.type !== 'shot' || mirrorEv.type !== 'shot') {
+      return { match: false, score: Infinity };
+    }
+    if (isClientMirrorShot(hostEv) || !isClientMirrorShot(mirrorEv)) {
+      return { match: false, score: Infinity };
+    }
+    if (normId(hostEv.actorId) !== normId(mirrorEv.actorId)) {
+      return { match: false, score: Infinity };
+    }
+    const hw = hostEv.weaponId ? String(hostEv.weaponId) : '';
+    const mw = mirrorEv.weaponId ? String(mirrorEv.weaponId) : '';
+    if (hw && mw && hw !== mw) {
+      return { match: false, score: Infinity };
+    }
+    const hp = hostEv.pelletIdx != null && Number.isFinite(Number(hostEv.pelletIdx)) ? Math.floor(Number(hostEv.pelletIdx)) : null;
+    const mp = mirrorEv.pelletIdx != null && Number.isFinite(Number(mirrorEv.pelletIdx)) ? Math.floor(Number(mirrorEv.pelletIdx)) : null;
+    if (hp != null && mp != null && hp !== mp) {
+      return { match: false, score: Infinity };
+    }
+    const hKey = getStableShotKey(hostEv);
+    const mKey = getStableShotKey(mirrorEv);
+    if (hKey && mKey) {
+      return hKey === mKey ? { match: true, score: 0 } : { match: false, score: Infinity };
+    }
+    const hasHPos = hostEv.x != null && hostEv.y != null && hostEv.z != null;
+    const hasMPos = mirrorEv.x != null && mirrorEv.y != null && mirrorEv.z != null;
+    let dist = 0;
+    if (hasHPos && hasMPos) {
+      dist = Math.hypot(
+        Number(hostEv.x) - Number(mirrorEv.x),
+        Number(hostEv.y) - Number(mirrorEv.y),
+        Number(hostEv.z) - Number(mirrorEv.z),
+      );
+      if (dist > 0.35 + 1e-6) {
+        return { match: false, score: Infinity };
+      }
+    }
+    const mirrorHt = extractClientMirrorHostTime(mirrorEv);
+    const hostHt = (hostEv.ht != null && Number.isFinite(Number(hostEv.ht))) ? Number(hostEv.ht) : Number(hostEv.t);
+    if (mirrorHt != null && Number.isFinite(hostHt)) {
+      const dtHt = Math.abs(mirrorHt - hostHt);
+      if (dtHt <= 0.025) {
+        return { match: true, score: dtHt + dist * 0.1 };
+      }
+    }
+    const dtRel = Math.abs(Number(hostEv.t) - Number(mirrorEv.t));
+    if (dtRel <= 0.15 + 1e-6 && ((hasHPos && hasMPos) || (!hasHPos && !hasMPos))) {
+      return { match: true, score: 0.05 + dtRel + dist * 0.1 };
+    }
+    return { match: false, score: Infinity };
+  }
+
+  function makeEventCompKey(e) {
+    const pIdx = e.pelletIdx != null && Number.isFinite(Number(e.pelletIdx)) ? ('|p' + Math.floor(Number(e.pelletIdx))) : '';
+    const sKey = getStableShotKey(e);
+    const objId = e.knifeId || e.boltId || e.flareId || e.crateId || '';
+    return String(e.type) + '|' + r2(e.t) + '|' + normId(e.actorId) + '|' + normId(e.targetId) + '|' + String(e.site || '') + pIdx + (sKey ? ('|' + sKey) : '') + (objId ? ('|' + objId) : '');
   }
 
   function resolveViewerTeamForRound(roundRec, viewerOpts) {
@@ -588,9 +753,18 @@
     return false;
   }
 
+  function cloneProjectedEvent(ev, extra) {
+    const out = Object.assign({}, ev, extra || null);
+    if (ev.recoverPos) out.recoverPos = cloneEndpointVec(ev.recoverPos);
+    if (ev.dropPos) out.dropPos = cloneEndpointVec(ev.dropPos);
+    if (ev.impactPos) out.impactPos = cloneEndpointVec(ev.impactPos);
+    if (ev.p) out.p = cloneEndpointVec(ev.p);
+    return out;
+  }
+
   function projectEventForViewer(ev, viewerTeam, matchOver) {
     if (matchOver) {
-      return Object.assign({}, ev, { posHidden: false, audibleOnly: false });
+      return cloneProjectedEvent(ev, { posHidden: false, audibleOnly: false });
     }
     const actorIsAlly = !!(viewerTeam && ev.team === viewerTeam);
     const visuallySpotted = actorIsAlly ||
@@ -606,7 +780,7 @@
         ? Number(sectorInfo.sectorDeg)
         : (ev.audibleSector != null && Number.isFinite(Number(ev.audibleSector)) ? Number(ev.audibleSector) : null);
       const band = sectorInfo && sectorInfo.band ? String(sectorInfo.band) : (ev.audibleBand || null);
-      return Object.assign({}, ev, {
+      return cloneProjectedEvent(ev, {
         x: null,
         y: null,
         z: null,
@@ -623,7 +797,7 @@
     if (ev.type === 'kill' && !visuallySpotted) {
       // 击杀事件对本方公开击杀关系，但严禁泄露未点亮敌方射手的精确坐标
       const targetIsAlly = !!(viewerTeam && ev.targetTeam === viewerTeam);
-      return Object.assign({}, ev, {
+      return cloneProjectedEvent(ev, {
         x: targetIsAlly ? ev.toX : null,
         y: targetIsAlly ? ev.toY : null,
         z: targetIsAlly ? ev.toZ : null,
@@ -636,7 +810,7 @@
     }
     if (ev.type === 'c4_plant' && !visuallySpotted) {
       // 安包语音提示包点，但不泄露未点亮安包者的精确点位直至目击或己方视野
-      return Object.assign({}, ev, {
+      return cloneProjectedEvent(ev, {
         x: null,
         y: null,
         z: null,
@@ -644,7 +818,7 @@
         audibleOnly: false,
       });
     }
-    return Object.assign({}, ev, { posHidden: false, audibleOnly: false });
+    return cloneProjectedEvent(ev, { posHidden: false, audibleOnly: false });
   }
 
   function isActorVisibleInSample(actor, viewerTeam, matchOver) {
@@ -911,6 +1085,7 @@
           mapId: o.mapId || state.mapId,
           startTime: o.startTime != null ? o.startTime : 0,
           actors: o.actors,
+          actorTeams: o.actorTeams,
         });
         state.rounds.set(key, rec);
         if (!state.roundOrder.includes(key)) {
@@ -920,21 +1095,13 @@
             if (oldest) state.rounds.delete(oldest);
           }
         }
-      } else if (Array.isArray(o.actors)) {
-        for (let i = 0; i < o.actors.length; i++) {
-          const a = o.actors[i];
-          if (!a) continue;
-          const id = normId(a.id);
-          if (!id) continue;
-          const tm = normTeam(a.team) || 'CT';
-          rec.actorsMeta[id] = {
-            id,
-            name: String(a.name || ('P' + id)).slice(0, 24),
-            team: tm,
-            isBot: !!a.isBot,
-          };
-          recordActorTeam(rec, id, tm);
+      } else {
+        // R01 (#02): 同 (matchGen, half, round) 幂等复用已有样本，同时刷新换边后的最新阵营映射
+        if (o.startTime != null && Number.isFinite(Number(o.startTime)) && rec.samples.length === 0) {
+          rec.startTime = Number(o.startTime);
         }
+        if (Array.isArray(o.actors)) applyActorsToRound(rec, o.actors, true);
+        if (o.actorTeams && typeof o.actorTeams === 'object') applyActorsToRound(rec, o.actorTeams, true);
       }
 
       state.activeRecordKey = key;
@@ -944,10 +1111,70 @@
       return rec;
     },
 
+    syncActorTeams(actorsOrMap, opts) {
+      if (!actorsOrMap) return false;
+      const o = opts && typeof opts === 'object' ? opts : {};
+      let rec = null;
+      if (o.roundKey && state.rounds.has(o.roundKey)) {
+        rec = state.rounds.get(o.roundKey);
+      } else if (o.round != null) {
+        const mg = o.matchGen != null ? o.matchGen : state.matchGen;
+        if (state.matchGen && mg && String(mg) !== String(state.matchGen)) return false;
+        const hf = o.half != null ? (Number(o.half) === 2 ? 2 : 1) : (getActiveRecordRound()?.half || 1);
+        const key = makeRoundKey(mg, hf, o.round);
+        rec = state.rounds.get(key) || null;
+        if (!rec && o.createIfMissing) {
+          rec = this.beginRound({
+            matchGen: mg,
+            half: hf,
+            round: o.round,
+            mapId: o.mapId || state.mapId,
+            startTime: o.startTime != null ? o.startTime : 0,
+            actors: Array.isArray(actorsOrMap) ? actorsOrMap : undefined,
+            actorTeams: !Array.isArray(actorsOrMap) ? actorsOrMap : undefined,
+          });
+          return Boolean(rec);
+        }
+      } else {
+        rec = getActiveRecordRound();
+      }
+      if (!rec) return false;
+      applyActorsToRound(rec, actorsOrMap, true);
+      return true;
+    },
+
     recordSample(gameOrSnap, opts) {
-      const rec = getActiveRecordRound();
-      if (!rec || !gameOrSnap) return false;
+      if (!gameOrSnap) return false;
       const o = opts || {};
+      if (o.matchGen != null && state.matchGen && String(o.matchGen) !== String(state.matchGen)) return false;
+
+      let rec = getActiveRecordRound();
+      if (o.round != null || o.half != null) {
+        const targetHalf = o.half != null ? (Number(o.half) === 2 ? 2 : 1) : (rec ? rec.half : 1);
+        const targetRound = o.round != null ? Math.max(1, Math.floor(Number(o.round))) : (rec ? rec.round : 1);
+        if (!rec) {
+          rec = this.beginRound({
+            matchGen: o.matchGen != null ? o.matchGen : state.matchGen,
+            half: targetHalf,
+            round: targetRound,
+            mapId: o.mapId || state.mapId,
+            startTime: o.startTime != null ? o.startTime : 0,
+            actors: Array.isArray(gameOrSnap.actors) ? gameOrSnap.actors : undefined,
+          });
+        } else if (rec.round !== targetRound || rec.half !== targetHalf) {
+          const isForwardAdvance = targetHalf > rec.half || (targetHalf === rec.half && targetRound > rec.round);
+          if (!isForwardAdvance) return false;
+          rec = this.beginRound({
+            matchGen: o.matchGen != null ? o.matchGen : rec.matchGen,
+            half: targetHalf,
+            round: targetRound,
+            mapId: o.mapId || state.mapId,
+            startTime: o.startTime != null ? o.startTime : 0,
+            actors: Array.isArray(gameOrSnap.actors) ? gameOrSnap.actors : undefined,
+          });
+        }
+      }
+      if (!rec) return false;
 
       // 校验换边 / 回合隔离：绝不把其他回合或半场写入当前回合
       if (o.matchGen != null && String(o.matchGen) !== String(rec.matchGen)) return false;
@@ -975,10 +1202,12 @@
         if (!id) continue;
         const pos = cloneVec3(a.pos || a);
         if (!pos) continue;
-        const team = normTeam(a.team) || (rec.actorTeams && rec.actorTeams[id]) || (rec.actorsMeta[id] && rec.actorsMeta[id].team) || 'CT';
+        const explicitTeam = normTeam(a.team);
+        const team = explicitTeam || (rec.actorTeams && rec.actorTeams[id]) || (rec.actorsMeta[id] && rec.actorsMeta[id].team) || 'CT';
         const name = String(a.name || (rec.actorsMeta[id] && rec.actorsMeta[id].name) || ('P' + id)).slice(0, 24);
         rec.actorsMeta[id] = { id, name, team, isBot: !!a.isBot };
-        recordActorTeam(rec, id, team);
+        // 当前活跃回合样本带显式阵营时即时刷新，杜绝换边首轮残留旧阵营
+        recordActorTeam(rec, id, team, Boolean(explicitTeam));
 
         const spottedBy = computeSpottedByForActor(gameOrSnap, a, srcActors);
         compactActors.push({
@@ -1045,14 +1274,14 @@
           : (ev.absTime != null ? Number(ev.absTime) - rec.startTime : rec.duration),
       ));
 
-      const p = cloneVec3(ev.pos) || (ev.x != null ? { x: r2(ev.x), y: r2(ev.y || 0), z: r2(ev.z || 0) } : null);
+      const p = cloneVec3(ev.pos) || cloneEndpointVec(ev.p) || (ev.x != null ? { x: r2(ev.x), y: r2(ev.y || 0), z: r2(ev.z || 0) } : null);
       const to = cloneVec3(ev.toPos) || (ev.toX != null ? { x: r2(ev.toX), y: r2(ev.toY || 0), z: r2(ev.toZ || 0) } : null);
       const actorTeam = normTeam(ev.team);
       const visibleToTeams = normalizeTeamsList(ev.visibleToTeams);
       if (actorTeam && !visibleToTeams.includes(actorTeam)) visibleToTeams.push(actorTeam);
       const heardByTeams = normalizeTeamsList(ev.heardByTeams);
 
-      const item = {
+      const item = attachEventExtraFields({
         idx: rec.events.length,
         eventId: ev.eventId != null && ev.eventId !== '' ? String(ev.eventId) : '',
         t: relT,
@@ -1081,7 +1310,7 @@
         audibleSector: ev.audibleSector != null && Number.isFinite(Number(ev.audibleSector)) ? Number(ev.audibleSector) : null,
         audibleBand: ev.audibleBand ? String(ev.audibleBand) : null,
         audibleSectorByTeam: cloneAudibleSectorByTeam(ev.audibleSectorByTeam),
-      };
+      }, ev);
       if (item.actorId && item.team) recordActorTeam(rec, item.actorId, item.team);
       if (item.targetId && item.targetTeam) recordActorTeam(rec, item.targetId, item.targetTeam);
 
@@ -1539,7 +1768,7 @@
 
       if (roundPayload.actorTeams && typeof roundPayload.actorTeams === 'object') {
         for (const [idKey, tmVal] of Object.entries(roundPayload.actorTeams)) {
-          recordActorTeam(rec, idKey, tmVal);
+          recordActorTeam(rec, idKey, tmVal, true);
         }
       }
       if (roundPayload.actorsMeta && typeof roundPayload.actorsMeta === 'object') {
@@ -1554,7 +1783,7 @@
             team: tm,
             isBot: !!meta.isBot,
           };
-          recordActorTeam(rec, id, tm);
+          recordActorTeam(rec, id, tm, true);
         }
       }
 
@@ -1587,29 +1816,28 @@
         if (rec.samples.length) rec.lastSampleT = rec.samples[rec.samples.length - 1].t;
       }
 
-      // 合并事件（按 eventId 或复合签名去重，重建有序关键帧）
+      // 合并事件（按 eventId、稳定 shotId/shotSeq、客端镜像 1-to-1 配对或复合签名去重，重建有序关键帧）
       if (Array.isArray(roundPayload.events) && roundPayload.events.length) {
         const existingCompKeys = new Set();
+        const existingByEventId = new Map();
+        const existingByShotKey = new Map();
+        const pairedMirrorIndices = new Set();
+        const pairedHostIndices = new Set();
         for (let i = 0; i < rec.events.length; i++) {
           const e = rec.events[i];
-          existingCompKeys.add(e.type + '|' + r2(e.t) + '|' + e.actorId + '|' + e.targetId + '|' + e.site);
+          existingCompKeys.add(makeEventCompKey(e));
+          if (e.eventId) existingByEventId.set(e.eventId, i);
+          const sk = getStableShotKey(e);
+          if (sk && !existingByShotKey.has(sk)) existingByShotKey.set(sk, i);
         }
+
         for (let i = 0; i < roundPayload.events.length; i++) {
           const ev = roundPayload.events[i];
           if (!ev || !ev.type) continue;
           const eid = ev.eventId ? String(ev.eventId) : '';
-          const compKey = String(ev.type) + '|' + r2(ev.t) + '|' + normId(ev.actorId) + '|' + normId(ev.targetId) + '|' + String(ev.site || '');
-          if (eid && rec.seenEventIds.has(eid)) continue;
-          if (existingCompKeys.has(compKey)) {
-            if (eid) rec.seenEventIds.add(eid);
-            continue;
-          }
-          if (rec.events.length >= MAX_EVENTS_PER_ROUND) break;
-          if (eid) rec.seenEventIds.add(eid);
-          existingCompKeys.add(compKey);
-
           const relT = r2(Math.max(0, Number(ev.t) || 0));
-          const item = {
+          const p = cloneVec3(ev.pos) || cloneEndpointVec(ev.p);
+          const item = attachEventExtraFields({
             idx: rec.events.length,
             eventId: eid,
             t: relT,
@@ -1620,9 +1848,9 @@
             targetId: normId(ev.targetId),
             targetName: ev.targetName ? String(ev.targetName).slice(0, 24) : '',
             targetTeam: normTeam(ev.targetTeam),
-            x: ev.x != null ? r2(ev.x) : null,
-            y: ev.y != null ? r2(ev.y) : null,
-            z: ev.z != null ? r2(ev.z) : null,
+            x: ev.x != null ? r2(ev.x) : (p ? p.x : null),
+            y: ev.y != null ? r2(ev.y) : (p ? p.y : null),
+            z: ev.z != null ? r2(ev.z) : (p ? p.z : null),
             toX: ev.toX != null ? r2(ev.toX) : null,
             toY: ev.toY != null ? r2(ev.toY) : null,
             toZ: ev.toZ != null ? r2(ev.toZ) : null,
@@ -1638,7 +1866,113 @@
             audibleSector: ev.audibleSector != null && Number.isFinite(Number(ev.audibleSector)) ? Number(ev.audibleSector) : null,
             audibleBand: ev.audibleBand ? String(ev.audibleBand) : null,
             audibleSectorByTeam: cloneAudibleSectorByTeam(ev.audibleSectorByTeam),
-          };
+          }, ev);
+
+          const incomingIsMirror = isClientMirrorShot(item);
+          const incomingShotKey = getStableShotKey(item);
+          const compKey = makeEventCompKey(item);
+
+          // 1) 精确 eventId 匹配：若本地为镜像而导入为权威房主版本则原地替换，否则跳过
+          if (eid && rec.seenEventIds.has(eid)) {
+            const existIdx = existingByEventId.get(eid);
+            if (existIdx != null && isClientMirrorShot(rec.events[existIdx]) && !incomingIsMirror) {
+              item.idx = existIdx;
+              rec.events[existIdx] = item;
+              pairedMirrorIndices.add(existIdx);
+              existingCompKeys.add(compKey);
+              if (incomingShotKey) existingByShotKey.set(incomingShotKey, existIdx);
+              if (relT > rec.duration) rec.duration = relT;
+            }
+            continue;
+          }
+
+          // 2) 稳定 shotId / shotSeq 匹配：合并为权威房主版本（单条保留）
+          if (incomingShotKey && existingByShotKey.has(incomingShotKey)) {
+            const existIdx = existingByShotKey.get(incomingShotKey);
+            if (!incomingIsMirror && isClientMirrorShot(rec.events[existIdx])) {
+              const oldEid = rec.events[existIdx].eventId;
+              if (oldEid) rec.seenEventIds.add(oldEid);
+              item.idx = existIdx;
+              rec.events[existIdx] = item;
+              if (eid) {
+                rec.seenEventIds.add(eid);
+                existingByEventId.set(eid, existIdx);
+              }
+              pairedMirrorIndices.add(existIdx);
+              existingCompKeys.add(compKey);
+              if (relT > rec.duration) rec.duration = relT;
+            } else if (eid) {
+              rec.seenEventIds.add(eid);
+            }
+            continue;
+          }
+
+          // 3) 房主权威枪声 <-> 客端 cshot_* 镜像 1-to-1 配对去重（绝不合并两条权威枪声！）
+          if (item.type === 'shot') {
+            if (!incomingIsMirror) {
+              let bestIdx = -1;
+              let bestScore = Infinity;
+              for (let j = 0; j < rec.events.length; j++) {
+                if (pairedMirrorIndices.has(j)) continue;
+                const cand = rec.events[j];
+                if (!isClientMirrorShot(cand)) continue;
+                const m = canMatchShotMirrorPair(item, cand);
+                if (m.match && m.score < bestScore) {
+                  bestScore = m.score;
+                  bestIdx = j;
+                }
+              }
+              if (bestIdx >= 0) {
+                const oldEid = rec.events[bestIdx].eventId;
+                if (oldEid) rec.seenEventIds.add(oldEid);
+                item.idx = bestIdx;
+                rec.events[bestIdx] = item;
+                pairedMirrorIndices.add(bestIdx);
+                if (eid) {
+                  rec.seenEventIds.add(eid);
+                  existingByEventId.set(eid, bestIdx);
+                }
+                if (incomingShotKey) existingByShotKey.set(incomingShotKey, bestIdx);
+                existingCompKeys.add(compKey);
+                if (relT > rec.duration) rec.duration = relT;
+                continue;
+              }
+            } else {
+              let matchedHostIdx = -1;
+              let bestScore = Infinity;
+              for (let j = 0; j < rec.events.length; j++) {
+                if (pairedHostIndices.has(j)) continue;
+                const cand = rec.events[j];
+                if (cand.type !== 'shot' || isClientMirrorShot(cand)) continue;
+                const m = canMatchShotMirrorPair(cand, item);
+                if (m.match && m.score < bestScore) {
+                  bestScore = m.score;
+                  matchedHostIdx = j;
+                }
+              }
+              if (matchedHostIdx >= 0) {
+                pairedHostIndices.add(matchedHostIdx);
+                if (eid) rec.seenEventIds.add(eid);
+                continue;
+              }
+            }
+          }
+
+          // 4) 复合签名去重（保留不同权威 eventId 的独立枪声，不误伤同毫秒双发/多弹丸）
+          const hasDistinctAuthShotId = item.type === 'shot' && !incomingIsMirror && Boolean(eid);
+          if (!hasDistinctAuthShotId && existingCompKeys.has(compKey)) {
+            if (eid) rec.seenEventIds.add(eid);
+            continue;
+          }
+          if (rec.events.length >= MAX_EVENTS_PER_ROUND) break;
+          if (eid) {
+            rec.seenEventIds.add(eid);
+            existingByEventId.set(eid, rec.events.length);
+          }
+          if (incomingShotKey && !existingByShotKey.has(incomingShotKey)) {
+            existingByShotKey.set(incomingShotKey, rec.events.length);
+          }
+          existingCompKeys.add(compKey);
           rec.events.push(item);
           if (relT > rec.duration) rec.duration = relT;
         }

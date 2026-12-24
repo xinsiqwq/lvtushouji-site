@@ -862,28 +862,45 @@
     extinguishHistory.length = 0;
   }
 
+  function isExtinguishCausallyValidForFire(extMeta, fireMeta, opts) {
+    const ext = extMeta && typeof extMeta === 'object' ? extMeta : {};
+    const fire = fireMeta && typeof fireMeta === 'object' ? fireMeta : {};
+    const o = opts && typeof opts === 'object' ? opts : {};
+
+    const extRound = extractRoundOpt(ext);
+    const fireRound = extractRoundOpt(fire);
+    if (extRound === -1 || fireRound === -1) return false;
+    if (extRound != null && fireRound != null && extRound !== fireRound) return false;
+
+    const extEid = readFiniteOpt(ext.eid);
+    const fireEid = readFiniteOpt(fire.eid);
+    if (extEid != null && fireEid != null) {
+      return extEid >= fireEid;
+    }
+
+    const extHt = readFiniteOpt(ext.ht);
+    const fireHt = readFiniteOpt(fire.ht);
+    if (extHt != null && fireHt != null) {
+      return extHt >= fireHt - 1e-6;
+    }
+
+    // 历史回放（延迟到达的新火）严禁被无时序记录吞掉带明确 eid/ht 的更新火源
+    if (o.isHistoryReplay) {
+      if (extEid == null && extHt == null && (fireEid != null || fireHt != null) && !ext.allowUntimestampedFuture) {
+        return false;
+      }
+      if (fireRound == null && extRound != null && extRound !== currentRound) return false;
+      return !ext.matchedExisting;
+    }
+
+    // 实时灭火对已存在同回合活跃火源放行（兼容未携带 eid/ht 的单机/旧版灭火调用）
+    if (extRound != null && fireRound == null && extRound !== currentRound) return false;
+    return true;
+  }
+
   function doesExtinguishZoneApplyToFire(zone, fireOpts) {
     if (!zone) return false;
-    const o = fireOpts && typeof fireOpts === 'object' ? fireOpts : {};
-    const fireRound = extractRoundOpt(o);
-    if (fireRound === -1) return false;
-
-    if (fireRound != null && fireRound !== zone.round) return false;
-
-    const fireEid = readFiniteOpt(o.eid);
-    const fireHt = readFiniteOpt(o.ht);
-
-    if (zone.eid != null && fireEid != null) {
-      return zone.eid > fireEid;
-    }
-    if (zone.ht != null && fireHt != null) {
-      return zone.ht >= fireHt;
-    }
-    if (fireRound == null) {
-      if (zone.round !== currentRound) return false;
-      return !zone.matchedExisting;
-    }
-    return !zone.matchedExisting;
+    return isExtinguishCausallyValidForFire(zone, fireOpts, { isHistoryReplay: true });
   }
 
   function cellCoveredByExtinguishZone(cell, zone, world) {
@@ -910,11 +927,16 @@
     }
     const o = opts && typeof opts === 'object' ? opts : {};
     const world = o.world || null;
+    const fireMeta = {
+      round: o.round !== undefined ? o.round : (o.rd !== undefined ? o.rd : (patch.hasExplicitRound ? patch.round : undefined)),
+      eid: o.eid !== undefined ? o.eid : patch.eid,
+      ht: o.ht !== undefined ? o.ht : patch.ht,
+    };
     let extinguished = 0;
     if (extinguishHistory.length) {
       for (let z = 0; z < extinguishHistory.length; z++) {
         const zone = extinguishHistory[z];
-        if (!doesExtinguishZoneApplyToFire(zone, o)) continue;
+        if (!doesExtinguishZoneApplyToFire(zone, fireMeta)) continue;
         for (let c = 0; c < patch.cells.length; c++) {
           const cell = patch.cells[c];
           if (!cell || !cell.active) continue;
@@ -959,6 +981,8 @@
     const createdAt = Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : 0;
     const life = Math.max(0.5, Number(o.life) || 7.5);
     const maxR = Math.max(1.0, Number(o.maxR != null ? o.maxR : o.r) || 3.3);
+    const fireEid = readFiniteOpt(o.eid);
+    const fireHt = readFiniteOpt(o.ht);
 
     let startY = pos.y;
     let cells;
@@ -985,6 +1009,10 @@
       createdAt,
       life,
       maxR,
+      round: evRound != null ? evRound : currentRound,
+      hasExplicitRound: evRound != null,
+      eid: fireEid,
+      ht: fireHt,
       cells,
       active: cells.some((c) => c.active),
     };
@@ -1042,7 +1070,7 @@
     return true;
   }
 
-  // 局部灭火：仅熄灭与烟雾体积相交的燃烧单元格，未相交单元格继续燃烧
+  // 局部灭火：仅熄灭与烟雾体积相交且满足因果时序的燃烧单元格，未相交或更新的火焰继续燃烧
   function extinguishFireBySmoke(smokeOrPos, radius, world, opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const evRound = extractRoundOpt(o);
@@ -1050,6 +1078,11 @@
       return { extinguishedPatches: [], partialPatches: [], extinguishedCells: [], totalExtinguishedCells: 0 };
     }
     const rad = Math.max(0.5, Number(radius) || 4.2);
+    const extMeta = {
+      round: evRound != null ? evRound : undefined,
+      eid: o.eid,
+      ht: o.ht,
+    };
     const extinguishedPatches = [];
     const partialPatches = [];
     const extinguishedCells = [];
@@ -1058,6 +1091,10 @@
       const patch = fires[i];
       if (!patch || !patch.active) {
         fires.splice(i, 1);
+        continue;
+      }
+      // F07 (#07): 统一因果时序门控，旧灭火绝不熄灭更新的火源
+      if (!isExtinguishCausallyValidForFire(extMeta, patch, { isHistoryReplay: false })) {
         continue;
       }
       let extHere = 0;
@@ -1084,7 +1121,7 @@
       }
     }
 
-    if (o.recordHistory !== false) {
+    if (o.recordHistory !== false && o.skipHistoryRecord !== true) {
       const recPos = readVec(smokeOrPos && (smokeOrPos.pos || smokeOrPos));
       const recCells = Array.isArray(o.cells) && o.cells.length ? o.cells : null;
       if (recPos || recCells) {
@@ -1172,12 +1209,47 @@
     return out;
   }
 
-  function importFireSnapshots(list, world, now, opts) {
+  function findMatchingFirePatch(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const rawId = (typeof o.id === 'string' && o.id.trim())
+      ? o.id.trim()
+      : ((typeof o.uid === 'string' && o.uid.trim()) ? o.uid.trim() : '');
+    if (rawId) {
+      return fires.find((x) => x && x.active && x.id === rawId) || null;
+    }
+    const pos = readVec(o.pos || o.p);
+    if (!pos) return null;
+    const maxDist = Number.isFinite(Number(o.maxDist)) ? Number(o.maxDist) : 0.7;
+    const hasCreatedAt = Number.isFinite(Number(o.createdAt));
+    const targetCreatedAt = hasCreatedAt ? Number(o.createdAt) : 0;
+    const hasLife = Number.isFinite(Number(o.life));
+    const targetLife = hasLife ? Number(o.life) : 0;
+    const excludeSet = o.excludeSet instanceof Set ? o.excludeSet : null;
+
+    let best = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < fires.length; i++) {
+      const x = fires[i];
+      if (!x || !x.active) continue;
+      if (excludeSet && excludeSet.has(x)) continue;
+      const d = Math.hypot(x.pos.x - pos.x, x.pos.y - pos.y, x.pos.z - pos.z);
+      if (d >= maxDist) continue;
+      if (hasCreatedAt && Math.abs(x.createdAt - targetCreatedAt) > 0.25) continue;
+      if (hasLife && Math.abs(x.life - targetLife) > 0.15) continue;
+      if (d < bestDist) {
+        bestDist = d;
+        best = x;
+      }
+    }
+    return best;
+  }
+
+  function importFireSnapshotsWithPatches(list, world, now, opts) {
     if (!Array.isArray(list)) return [];
     const evRound = extractRoundOpt(opts);
     if (evRound === -1 || (evRound != null && !beginRound(evRound))) return [];
     const ts = Number.isFinite(Number(now)) ? Number(now) : 0;
-    const added = [];
+    const results = [];
     for (let i = 0; i < list.length; i++) {
       const f = list[i];
       const pos = readVec(f && (f.p || f.pos));
@@ -1196,7 +1268,10 @@
       const existing = incomingId
         ? fires.find((x) => x.id === incomingId)
         : fires.find((x) => Math.hypot(x.pos.x - pos.x, x.pos.y - pos.y, x.pos.z - pos.z) < 0.7);
-      if (existing) continue;
+      if (existing) {
+        results.push({ snap: f, patch: existing, created: false });
+        continue;
+      }
       const patch = createFirePatch({
         id: incomingId || undefined,
         utilId: f.utilId,
@@ -1205,9 +1280,21 @@
         life,
         maxR: f.r || f.maxR || 3.3,
         cells: Array.isArray(f.cells) ? f.cells : null,
+        round: evRound != null ? evRound : undefined,
+        eid: f.eid,
+        ht: f.ht,
         world,
       });
-      if (patch) added.push(patch);
+      if (patch) results.push({ snap: f, patch, created: true });
+    }
+    return results;
+  }
+
+  function importFireSnapshots(list, world, now, opts) {
+    const entries = importFireSnapshotsWithPatches(list, world, now, opts);
+    const added = [];
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].created && entries[i].patch) added.push(entries[i].patch);
     }
     return added;
   }
@@ -1277,14 +1364,17 @@
     clearFires,
     getFires() { return fires; },
     isActorInFire,
+    isExtinguishCausallyValidForFire,
     recordExtinguishZone,
     clearExtinguishHistory,
     getExtinguishHistory() { return extinguishHistory; },
     applyExtinguishHistoryToFire,
     extinguishFireBySmoke,
     extinguishPatchByActiveSmokes,
+    findMatchingFirePatch,
     exportFireSnapshots,
     importFireSnapshots,
+    importFireSnapshotsWithPatches,
     pruneExpired,
     clearAll,
   };

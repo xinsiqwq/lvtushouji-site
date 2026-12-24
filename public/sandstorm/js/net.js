@@ -1266,6 +1266,39 @@ class NetConn {
     return true;
   }
 
+  // C06 (#16): 同步客户端当前半场/阵营临时装配（军牌、MVP音乐盒、手套）给房主，绝不修改持久 Settings.data
+  syncLocalLoadout(actor, force) {
+    if (this.isSpectator || !this.conn || typeof this.conn.send !== 'function') return false;
+    const P = actor || (this.g && this.g.player);
+    if (!P) return false;
+    const team = P.team === 'T' ? 'T' : 'CT';
+    const dogtagStyle = (typeof P.dogtagStyle === 'string' && P.dogtagStyle)
+      ? P.dogtagStyle
+      : ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedDogtagStyle)
+        ? window.AchievementsV9.getEquippedDogtagStyle()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.dogtagStyle) || 'tactical_steel'));
+    const mvpMusicKit = (typeof P.mvpMusicKit === 'string' && P.mvpMusicKit)
+      ? P.mvpMusicKit
+      : ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedMvpMusicKit)
+        ? window.AchievementsV9.getEquippedMvpMusicKit()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.mvpMusicKit) || 'default_sandstorm'));
+    const gloveId = (typeof P.gloveId === 'string' && P.gloveId)
+      ? P.gloveId
+      : ((typeof Settings !== 'undefined' && Settings.data && typeof Settings.data.gloves === 'string') ? Settings.data.gloves : '');
+    const key = `${this.matchGen || 0}|${team}|${dogtagStyle}|${mvpMusicKit}|${gloveId}`;
+    if (!force && this._lastLoadoutSyncKey === key) return false;
+    this._lastLoadoutSyncKey = key;
+    this.conn.send({
+      t: 'loadout_sync',
+      ...(this.matchGen ? { mg: this.matchGen } : {}),
+      team,
+      dogtagStyle,
+      mvpMusicKit,
+      ...(gloveId ? { gloveId } : {}),
+    });
+    return true;
+  }
+
   send(obj) {
     const json = JSON.stringify(obj);
     const p = this.hostPid ? this.peers.get(this.hostPid) : this.peers.values().next().value;
@@ -2138,8 +2171,52 @@ class NetHost {
         WeaponsV9.flares.toggleFlareMode(a.weapon);
         this.forceStateSync();
       } else if (m.act === 'recover_knife' && typeof m.knifeId === 'string' && g._v9Knives && typeof g._v9Knives.tryRecoverKnife === 'function') {
+        const epBefore = typeof g._v9Knives.getEndpoint === 'function' ? g._v9Knives.getEndpoint(m.knifeId) : null;
         const rec = g._v9Knives.tryRecoverKnife(m.knifeId, a);
-        if (rec && rec.ok !== false) g.emit({ t: 'v9_knife_rec', id: m.knifeId, by: a.id });
+        if (rec && rec.ok !== false) {
+          const recPt = (rec.recoverPos || (epBefore && (epBefore.recoverPos || epBefore.pos)) || a.pos);
+          g.emit({ t: 'v9_knife_rec', id: m.knifeId, knifeId: m.knifeId, by: a.id, ...(recPt ? { recoverPos: nv(recPt) } : {}) });
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_knife_rec_' + m.knifeId,
+              type: 'v9_knife_rec',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
+              actorId: a.id,
+              team: a.team || 'CT',
+              knifeId: m.knifeId,
+              stuck: false,
+              pos: recPt,
+              recoverPos: recPt,
+              p: recPt,
+              weaponId: 'throwing_knife',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
+        }
+      }
+    } else if (m.t === 'loadout_sync') {
+      if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return;
+      let changed = false;
+      if (typeof m.dogtagStyle === 'string' && m.dogtagStyle.trim()) {
+        const ds = m.dogtagStyle.trim().slice(0, 48);
+        if (a.dogtagStyle !== ds) { a.dogtagStyle = ds; changed = true; }
+      }
+      if (typeof m.mvpMusicKit === 'string' && m.mvpMusicKit.trim()) {
+        const mk = m.mvpMusicKit.trim().slice(0, 48);
+        if (a.mvpMusicKit !== mk) { a.mvpMusicKit = mk; changed = true; }
+      }
+      if (typeof m.gloveId === 'string' && m.gloveId.trim()) {
+        const gl = m.gloveId.trim().slice(0, 48);
+        if (a.gloveId !== gl) { a.gloveId = gl; changed = true; }
+      }
+      // C06 (#16): 仅更新该远端角色本局临时装扮并向全房广播名册，严禁修改持久 Settings.data
+      if (changed) {
+        this.rosterDirty = true;
+        this.sendRoster();
       }
     }
   }
@@ -2601,6 +2678,7 @@ class NetHost {
       verified: a.verified ? 1 : 0,
       dogtagStyle: a.dogtagStyle || 'tactical_steel',
       mvpMusicKit: a.mvpMusicKit || 'default_sandstorm',
+      gloveId: a.gloveId || '',
     }));
   }
   sendRoster() {
@@ -2763,6 +2841,9 @@ class NetClient {
     this._reactiveResetRound = -1;
     this._reactiveRound = -1;
     this._reactiveMatchGen = this.matchGen;
+    this._lastReplayRoundKey = '';
+    this._initialLoadoutSynced = false;
+    this._lastLoadoutSyncKey = '';
   }
 
   attach(g) {
@@ -2781,6 +2862,9 @@ class NetClient {
     this._reactiveResetRound = -1;
     this._reactiveRound = -1;
     this._reactiveMatchGen = this.matchGen;
+    this._lastReplayRoundKey = '';
+    this._initialLoadoutSynced = false;
+    this._lastLoadoutSyncKey = '';
     this._snapLossWin.length = 0;
     this.lossPct = 0;
     this.lastSnapSq = 0;
@@ -3463,7 +3547,8 @@ class NetClient {
         ev.t === 'brk' || ev.t === 'drop' || ev.t === 'undrop' ||
         ev.t === 'smoke_disrupt' || ev.t === 'door' || ev.t === 'props' ||
         ev.t === 'zombie_infect' || ev.t === 'zombie_supply' || ev.t === 'zombie_hero' || ev.t === 'zombie_rage' ||
-        ev.t === 'v9_bolt' || ev.t === 'v9_flare' || ev.t === 'v9_supply' || ev.t === 'v9_knife' || ev.t === 'v9_knife_rec' || ev.t === 'v9_mode_ev'
+        ev.t === 'v9_bolt' || ev.t === 'v9_bolt_hit' || ev.t === 'v9_flare' || ev.t === 'v9_flare_land' ||
+        ev.t === 'v9_supply' || ev.t === 'v9_supply_claim' || ev.t === 'v9_knife' || ev.t === 'v9_knife_hit' || ev.t === 'v9_knife_rec' || ev.t === 'v9_mode_ev'
       ) {
         try { this.event(ev); } catch (err) { console.warn('[NetClient] malformed event ignored:', ev.t, err); }
       } else {
@@ -3548,8 +3633,11 @@ class NetClient {
       a.userId = typeof r.userId === 'string' ? r.userId : '';
       a.rankId = typeof r.rankId === 'string' ? r.rankId : '';
       a.verified = !!r.verified;
-      if (typeof r.dogtagStyle === 'string') a.dogtagStyle = r.dogtagStyle;
-      if (typeof r.mvpMusicKit === 'string') a.mvpMusicKit = r.mvpMusicKit;
+      if (!isLocalPlayer || !this._initialLoadoutSynced) {
+        if (typeof r.dogtagStyle === 'string') a.dogtagStyle = r.dogtagStyle;
+        if (typeof r.mvpMusicKit === 'string') a.mvpMusicKit = r.mvpMusicKit;
+        if (typeof r.gloveId === 'string') a.gloveId = r.gloveId;
+      }
       // 首次名单落地时，把 DO welcome.zombieState 立即应用到对应角色（防首帧 st 尚未到达前模型错态）
       if (zs) {
         const keyPid = Number(r.pid) || Number(r.n);
@@ -3834,21 +3922,41 @@ class NetClient {
       if (M.htd != null) md._halftimeDone = !!M.htd;
       if (Number.isFinite(Number(M.hlf)) && Number(M.hlf) >= 1) md.half = Math.round(Number(M.hlf));
       md.tl = M.tl;
+      const snapActorTeams = {};
+      for (let ai = 0; ai < m.A.length; ai++) {
+        const ar = m.A[ai];
+        if (Array.isArray(ar) && ar.length >= 2 && ar[0] != null) {
+          snapActorTeams[String(ar[0])] = (ar[1] & 1) ? 'T' : 'CT';
+        }
+      }
       if (M.rd != null && Number.isFinite(Number(M.rd))) {
-        const prevRd = md.round || 0;
         const nextRd = Number(M.rd);
         g.beginDropRound?.(nextRd);
         this._advanceEnvRound(nextRd, m.ht);
         md.round = nextRd;
-        if (nextRd > prevRd && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.beginRound === 'function') {
-          window.RoundReplay.beginRound({
-            matchGen: this.matchGen || g.matchGen || 1,
-            round: nextRd,
-            half: md._halftimeDone ? 2 : 1,
-            mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust',
-            startTime: g.time || 0,
-            actors: g.actors,
-          });
+        const RR = (typeof window !== 'undefined' && window.RoundReplay) ? window.RoundReplay : null;
+        if (RR && typeof RR.beginRound === 'function' && nextRd >= 1) {
+          const rrMg = this.matchGen || g.matchGen || 1;
+          const rrHalf = (Number.isFinite(Number(M.hlf)) && Number(M.hlf) >= 1)
+            ? (Math.round(Number(M.hlf)) === 2 ? 2 : 1)
+            : (md._halftimeDone ? 2 : 1);
+          const rrKey = `${rrMg}|${rrHalf}|${nextRd}`;
+          const rrState = typeof RR.getState === 'function' ? RR.getState() : null;
+          const needsInit = !rrState || rrState.activeRecordKey !== rrKey || this._lastReplayRoundKey !== rrKey;
+          if (needsInit) {
+            this._lastReplayRoundKey = rrKey;
+            RR.beginRound({
+              matchGen: rrMg,
+              round: nextRd,
+              half: rrHalf,
+              mapId: (g.map && g.map.id) || (g.opts && g.opts.map) || 'dust',
+              startTime: g.time || 0,
+              actors: g.actors,
+              actorTeams: snapActorTeams,
+            });
+          } else if (typeof RR.syncActorTeams === 'function' && Object.keys(snapActorTeams).length > 0) {
+            RR.syncActorTeams(snapActorTeams, { matchGen: rrMg, half: rrHalf, round: nextRd });
+          }
         }
       }
       g.world?.beginBreakableRound?.(M.rd);
@@ -3900,6 +4008,22 @@ class NetClient {
       g.resetModel(P, true);
       g.vm.setTeam(P.team);
       if (typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(P);
+      this._initialLoadoutSynced = true;
+      this.syncLocalLoadout(P);
+      if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.syncActorTeams === 'function') {
+        const rrHalf = (md && Number.isFinite(Number(md.half)) && md.half >= 1)
+          ? (md.half === 2 ? 2 : 1)
+          : ((md && md._halftimeDone) ? 2 : 1);
+        window.RoundReplay.syncActorTeams({ [P.id]: P.team }, {
+          matchGen: this.matchGen || g.matchGen || 1,
+          half: rrHalf,
+          round: (md && md.round) || 1,
+        });
+      }
+    } else if (!this._initialLoadoutSynced) {
+      this._initialLoadoutSynced = true;
+      if (typeof g.applyCosmeticLoadoutForActor === 'function') g.applyCosmeticLoadoutForActor(P);
+      this.syncLocalLoadout(P);
     }
 
     if (!((P.maxHp || 100) > 255 && row[12] >= 255)) P.hp = row[12];
@@ -4597,8 +4721,16 @@ class NetClient {
               audibleSectorByTeam = { [enemyTeam]: { sectorDeg, band: dist <= 14 ? 'near' : (dist <= 28 ? 'mid' : 'far') } };
             }
           }
+          const shotHt = (ev.ht != null && Number.isFinite(Number(ev.ht))) ? Number(ev.ht) : (g.time || 0);
+          const stableShotId = (ev.sid != null && ev.sid !== '')
+            ? String(ev.sid)
+            : (ev.eid != null && ev.eid !== '' ? ('shot_' + ev.eid) : null);
           window.RoundReplay.recordEvent({
-            eventId: ev.eid != null ? ('shot_' + ev.eid) : ('cshot_' + a.id + '_' + Math.round((ev.ht || g.time || 0) * 1000)),
+            eventId: stableShotId || ('cshot_' + a.id + '_' + Math.round(shotHt * 1000)),
+            shotId: stableShotId,
+            ht: (ev.ht != null && Number.isFinite(Number(ev.ht))) ? Number(ev.ht) : undefined,
+            pelletIdx: 0,
+            source: 'client_mirror',
             type: 'shot',
             absTime: g.time || 0,
             matchGen: this.matchGen || g.matchGen || 1,
@@ -4935,47 +5067,32 @@ class NetClient {
         const extKey = `ext:${evRd != null ? evRd : 'legacy'}:${ev.eid != null ? ev.eid : `${ev.ht != null ? ev.ht : ''}_${ev.p[0]}_${ev.p[1]}_${ev.p[2]}_${ev.r != null ? ev.r : ''}_${ev.f ? 1 : 0}`}`;
         if (!this._acceptEnvEvent(ev, extKey)) break;
         let cnt = 0;
+        let vuEvaluated = false;
         const extRadius = Number(ev.r) || 4.4;
         const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
-        const roundOnlyOpts = evRd != null ? { round: evRd, rd: evRd } : undefined;
-        const causalZoneOpts = {
-          pos,
-          radius: extRadius,
+        const causalExtOpts = {
           ...(evRd != null ? { round: evRd, rd: evRd } : {}),
           ...(ev.eid != null ? { eid: ev.eid } : {}),
           ...(ev.ht != null ? { ht: ev.ht } : {}),
           ...(Array.isArray(ev.cells) && ev.cells.length ? { cells: ev.cells } : {}),
         };
         if (VU && typeof VU.extinguishFireBySmoke === 'function') {
-          const activeFires = typeof VU.getFires === 'function' ? VU.getFires() : [];
-          const hasNearbyFire = Array.isArray(activeFires) && activeFires.some((fp) => {
-            if (!fp || !fp.active || !fp.pos) return false;
-            const reach = extRadius + (Number(fp.maxR) || 3.5) + 1.5;
-            const dx = fp.pos.x - pos.x, dz = fp.pos.z - pos.z;
-            return Math.abs(fp.pos.y - pos.y) <= 3.5 && (dx * dx + dz * dz) <= reach * reach;
-          });
-          if (hasNearbyFire || typeof VU.recordExtinguishZone !== 'function') {
-            const res = VU.extinguishFireBySmoke(pos, extRadius, g.world, roundOnlyOpts);
-            cnt = res ? res.totalExtinguishedCells : 0;
-            if (cnt > 0 && Effects.extinguishFireCells) Effects.extinguishFireCells(res.extinguishedCells);
-            if (typeof VU.recordExtinguishZone === 'function' && (ev.eid != null || ev.ht != null || (Array.isArray(ev.cells) && ev.cells.length))) {
-              VU.recordExtinguishZone(Object.assign({}, causalZoneOpts, { matchedExisting: cnt > 0 }));
-            }
-          } else {
-            VU.recordExtinguishZone(Object.assign({}, causalZoneOpts, { matchedExisting: false }));
-          }
+          vuEvaluated = true;
+          const res = VU.extinguishFireBySmoke(pos, extRadius, g.world, causalExtOpts);
+          cnt = res ? res.totalExtinguishedCells : 0;
+          if (cnt > 0 && Effects.extinguishFireCells) Effects.extinguishFireCells(res.extinguishedCells);
         } else if (VU && typeof VU.recordExtinguishZone === 'function') {
-          VU.recordExtinguishZone(Object.assign({}, causalZoneOpts, { matchedExisting: false }));
+          VU.recordExtinguishZone(Object.assign({ pos, radius: extRadius, matchedExisting: false }, causalExtOpts));
         }
-        if (cnt === 0) {
-          cnt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(pos, extRadius) : 0;
+        if (!vuEvaluated && cnt === 0) {
+          cnt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(pos, extRadius, causalExtOpts) : 0;
         }
         if (ev.f === 1) {
           // 燃烧弹直接落入烟雾团内（尚未生火）：始终喷出浓密蒸汽并播放灭火音效
           if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
           g.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
-        } else if (cnt > 0 || (Array.isArray(ev.cells) && ev.cells.length > 0)) {
-          if (cnt === 0 && Array.isArray(ev.cells) && Effects.extinguishFireCells) Effects.extinguishFireCells(ev.cells);
+        } else if (cnt > 0 || (!vuEvaluated && Array.isArray(ev.cells) && ev.cells.length > 0)) {
+          if (cnt === 0 && !vuEvaluated && Array.isArray(ev.cells) && Effects.extinguishFireCells) Effects.extinguishFireCells(ev.cells);
           g.playAt('fire_extinguish', pos, { vol: 1.15, ref: 6, roll: 0.9, rev: 0.25, net: false });
         }
         break;
@@ -5145,12 +5262,15 @@ class NetClient {
               absTime: g.time || 0,
               matchGen: this.matchGen || g.matchGen || 1,
               round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
               actorId: ev.ow != null ? ev.ow : '',
               targetId: ev.hitActorId != null ? ev.hitActorId : '',
               boltId: bid,
               hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
               stuck: !!ev.stuck,
               pos: pt,
+              impactPos: pt,
+              p: pt,
               weaponId: 'crossbow',
               visibleToTeams: ['CT', 'T'],
             });
@@ -5230,12 +5350,15 @@ class NetClient {
                 absTime: g.time || 0,
                 matchGen: this.matchGen || g.matchGen || 1,
                 round: (md && md.round) || 1,
+                half: (md && md._halftimeDone) ? 2 : 1,
                 actorId: ev.ow != null ? ev.ow : '',
                 team: ev.tm || 'CT',
                 flareId: fid,
                 crateId: ev.crateId || null,
                 kind: ev.kind || 'mark',
                 pos: p,
+                impactPos: p,
+                p,
                 dropPos: dp,
                 weaponId: 'flare_gun',
                 visibleToTeams: ['CT', 'T'],
@@ -5314,12 +5437,15 @@ class NetClient {
               absTime: g.time || 0,
               matchGen: this.matchGen || g.matchGen || 1,
               round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
               actorId: ev.ow != null ? ev.ow : '',
               targetId: ev.hitActorId != null ? ev.hitActorId : '',
               knifeId: kid,
               hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
               stuck: ev.stuck !== false,
               pos: pt,
+              impactPos: pt,
+              p: pt,
               recoverPos: recPos,
               weaponId: 'throwing_knife',
               visibleToTeams: ['CT', 'T'],
@@ -5330,8 +5456,38 @@ class NetClient {
         break;
       }
       case 'v9_knife_rec': {
-        if (ev.id && g._v9Knives && typeof g._v9Knives.tryRecoverKnife === 'function') {
-          g._v9Knives.tryRecoverKnife(ev.id, A(ev.by) || { id: ev.by }, { skipDistCheck: true, allowAnyPickup: true });
+        const kid = ev.knifeId || ev.id;
+        if (kid && g._v9Knives) {
+          const byActor = A(ev.by) || (ev.by != null ? { id: ev.by } : null);
+          const recPos = this._safeVec3(ev.recoverPos || ev.p);
+          if (typeof g._v9Knives.markKnifeRecovered === 'function') {
+            g._v9Knives.markKnifeRecovered(kid, byActor, {
+              authoritative: true,
+              grantAmmo: false,
+              ...(recPos ? { recoverPos: recPos } : {}),
+            });
+          } else if (typeof g._v9Knives.tryRecoverKnife === 'function') {
+            g._v9Knives.tryRecoverKnife(kid, byActor, { authoritative: true, skipDistCheck: true, allowAnyPickup: true });
+          }
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            const ep = typeof g._v9Knives.getEndpoint === 'function' ? g._v9Knives.getEndpoint(kid) : null;
+            const finalRecPos = recPos || (ep && (ep.recoverPos || ep.pos)) || null;
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_knife_rec_' + kid,
+              type: 'v9_knife_rec',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              half: (md && md._halftimeDone) ? 2 : 1,
+              actorId: ev.by != null ? ev.by : '',
+              knifeId: kid,
+              stuck: false,
+              ...(finalRecPos ? { pos: finalRecPos, recoverPos: finalRecPos, p: finalRecPos } : {}),
+              weaponId: 'throwing_knife',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
           if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
         break;
@@ -5339,14 +5495,20 @@ class NetClient {
       case 'escape_infect': {
         const v = A(ev.id != null ? ev.id : ev.v);
         if (v) {
-          v.alive = true;
-          v.killedSq = -1;
           if (ev.spawnSeq != null && Number.isFinite(Number(ev.spawnSeq))) {
-            const nextSq = Number(ev.spawnSeq);
-            if (nextSq > (Number(v.spawnSeq) || 0)) {
-              v.spawnSeq = nextSq;
+            const evSeq = Number(ev.spawnSeq) & 255;
+            const curSeq = (Number(v.spawnSeq) || 0) & 255;
+            const diff = (evSeq - curSeq + 256) & 255;
+            const killedSeqMatch = (v.killedSq != null && v.killedSq >= 0 && (Number(v.killedSq) & 255) === evSeq);
+            if (diff > 128 || killedSeqMatch) {
+              break;
+            }
+            if (diff > 0) {
+              v.spawnSeq = evSeq;
             }
           }
+          v.alive = true;
+          v.killedSq = -1;
           v.team = 'T';
           v.isInfected = true;
           v.isMotherInfected = !!ev.isMother;
@@ -5490,6 +5652,39 @@ class NetClient {
     if (this.isSpectator || !patch || typeof patch !== 'object') return false;
     const msg = Object.assign({ t: 'pref' }, patch);
     this.conn.send(msg);
+    return true;
+  }
+
+  // C06 (#16): 同步客户端当前半场/阵营临时装配（军牌、MVP音乐盒、手套）给房主，绝不修改持久 Settings.data
+  syncLocalLoadout(actor, force) {
+    if (this.isSpectator || !this.conn || typeof this.conn.send !== 'function') return false;
+    const P = actor || (this.g && this.g.player);
+    if (!P) return false;
+    const team = P.team === 'T' ? 'T' : 'CT';
+    const dogtagStyle = (typeof P.dogtagStyle === 'string' && P.dogtagStyle)
+      ? P.dogtagStyle
+      : ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedDogtagStyle)
+        ? window.AchievementsV9.getEquippedDogtagStyle()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.dogtagStyle) || 'tactical_steel'));
+    const mvpMusicKit = (typeof P.mvpMusicKit === 'string' && P.mvpMusicKit)
+      ? P.mvpMusicKit
+      : ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedMvpMusicKit)
+        ? window.AchievementsV9.getEquippedMvpMusicKit()
+        : ((typeof Settings !== 'undefined' && Settings.data && Settings.data.mvpMusicKit) || 'default_sandstorm'));
+    const gloveId = (typeof P.gloveId === 'string' && P.gloveId)
+      ? P.gloveId
+      : ((typeof Settings !== 'undefined' && Settings.data && typeof Settings.data.gloves === 'string') ? Settings.data.gloves : '');
+    const key = `${this.matchGen || 0}|${team}|${dogtagStyle}|${mvpMusicKit}|${gloveId}`;
+    if (!force && this._lastLoadoutSyncKey === key) return false;
+    this._lastLoadoutSyncKey = key;
+    this.conn.send({
+      t: 'loadout_sync',
+      ...(this.matchGen ? { mg: this.matchGen } : {}),
+      team,
+      dogtagStyle,
+      mvpMusicKit,
+      ...(gloveId ? { gloveId } : {}),
+    });
     return true;
   }
 

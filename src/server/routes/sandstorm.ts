@@ -160,6 +160,8 @@ const SYNC_MAX_XP_PER_CALL = 2_000;
 const SYNC_MAX_MATCHES_PER_DAY = 30;
 const SYNC_MAX_KILLS_PER_DAY = 400;
 const SYNC_MAX_XP_PER_DAY = 3_000;
+const GUEST_MIGRATION_ID_RE = /^[A-Za-z0-9_.:-]{4,80}$/;
+const MAX_APPLIED_MIGRATION_IDS = 32;
 
 function isValidParkourMap(raw: string): raw is ArenaMapId {
   return isValidSandstormMap(raw) && PARKOUR_MAP_IDS.has(raw);
@@ -171,7 +173,24 @@ type CareerSyncMeta = {
   syncDayMatches: number;
   syncDayKills: number;
   syncDayXp: number;
+  appliedMigrationIds: string[];
 };
+
+function sanitizeAppliedMigrationIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!GUEST_MIGRATION_ID_RE.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out.length > MAX_APPLIED_MIGRATION_IDS
+    ? out.slice(-MAX_APPLIED_MIGRATION_IDS)
+    : out;
+}
 
 function extractCareerSyncMeta(rawCareerTotalJson: string): CareerSyncMeta {
   const obj = parseJsonObject(rawCareerTotalJson);
@@ -181,6 +200,7 @@ function extractCareerSyncMeta(rawCareerTotalJson: string): CareerSyncMeta {
     syncDayMatches: Math.max(0, Math.round(Number(obj._syncDayMatches) || 0)),
     syncDayKills: Math.max(0, Math.round(Number(obj._syncDayKills) || 0)),
     syncDayXp: Math.max(0, Math.round(Number(obj._syncDayXp) || 0)),
+    appliedMigrationIds: sanitizeAppliedMigrationIds(obj._appliedMigrationIds),
   };
 }
 
@@ -1613,6 +1633,9 @@ function buildPersistSandstormProfileStatement(
     careerPayload._syncDayKills = syncMeta.syncDayKills;
     careerPayload._syncDayXp = syncMeta.syncDayXp;
   }
+  if (syncMeta?.appliedMigrationIds?.length) {
+    careerPayload._appliedMigrationIds = syncMeta.appliedMigrationIds.slice(-MAX_APPLIED_MIGRATION_IDS);
+  }
   const careerTotalJson = JSON.stringify(careerPayload);
   const unlockedItemsJson = JSON.stringify(normalizeUnlockedItems(profile.unlockedItems));
   const parkourBestMs = Math.max(0, Math.round(Number(profile.parkourBestMs) || 0));
@@ -1700,6 +1723,9 @@ function buildCasUpdateSandstormProfileStatement(
     if (syncMeta.syncDayMatches > 0) careerPayload._syncDayMatches = syncMeta.syncDayMatches;
     if (syncMeta.syncDayKills > 0) careerPayload._syncDayKills = syncMeta.syncDayKills;
     if (syncMeta.syncDayXp > 0) careerPayload._syncDayXp = syncMeta.syncDayXp;
+    if (syncMeta.appliedMigrationIds.length > 0) {
+      careerPayload._appliedMigrationIds = syncMeta.appliedMigrationIds.slice(-MAX_APPLIED_MIGRATION_IDS);
+    }
   }
   const careerTotalJson = JSON.stringify(careerPayload);
   const unlockedItemsJson = JSON.stringify(normalizeUnlockedItems(profile.unlockedItems));
@@ -1913,7 +1939,6 @@ export async function recordSandstormMatchResults(
   const isRankedStandard = opts?.isRankedStandard !== false && opts?.coopMode !== true;
   const seenUsers = new Set<string>();
   const rankedPlayers = [...record.players].sort(compareSandstormMvpCandidates);
-  const topPlayerId = rankedPlayers[0]?.id ?? null;
   const isDraw = record.winnerTeam === 'draw';
   const canonicalMvp = resolveSandstormCanonicalMvp(rankedPlayers, {
     winnerTeam: record.winnerTeam,
@@ -1969,11 +1994,6 @@ export async function recordSandstormMatchResults(
       continue;
     }
 
-    const won =
-      record.mode === 'ffa'
-        ? player.id === topPlayerId && (player.kills > 0 || rankedPlayers.length === 1)
-        : !isDraw && player.team === record.winnerTeam;
-
     let isMvp = false;
     if (!mvpClaimed && canonicalMvp) {
       const mvpUid = typeof canonicalMvp.userId === 'string' ? canonicalMvp.userId.trim() : '';
@@ -1986,6 +2006,13 @@ export async function recordSandstormMatchResults(
         mvpClaimed = true;
       }
     }
+
+    // R06 (#14): Align FFA win determination strictly with client game.js (computePersonalSummary / recordCareerLocal):
+    // in FFA, canonical MVP (including 0-kill damage > 0 tie-break winner) wins, while 0-contrib draw has no winner.
+    const won =
+      record.mode === 'ffa'
+        ? isMvp
+        : !isDraw && player.team === record.winnerTeam;
 
     let settledForUser = false;
     let finalUpdatedProfile: SandstormProfile | null = null;
@@ -2207,9 +2234,6 @@ sandstormRoutes.put('/api/sandstorm/profile', async (c) => {
   if (body.achievementsV9 !== undefined && !isPlainObject(body.achievementsV9)) {
     throw new CloudSecurityError('achievementsV9 必须为对象', 400);
   }
-  if (body.cosmeticsV9 !== undefined && !isPlainObject(body.cosmeticsV9)) {
-    throw new CloudSecurityError('cosmeticsV9 必须为对象', 400);
-  }
   if (
     body.settings === undefined &&
     body.rangeBest === undefined &&
@@ -2336,6 +2360,22 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
   if (body.cosmeticsV9 !== undefined && !isPlainObject(body.cosmeticsV9)) {
     throw new CloudSecurityError('cosmeticsV9 必须为对象', 400);
   }
+  let guestMigrationId = '';
+  if (body.guestMigrationId !== undefined && body.guestMigrationId !== null && body.guestMigrationId !== '') {
+    if (typeof body.guestMigrationId !== 'string') {
+      throw new CloudSecurityError('guestMigrationId 必须为字符串', 400);
+    }
+    const cleanMig = body.guestMigrationId.trim();
+    if (!GUEST_MIGRATION_ID_RE.test(cleanMig)) {
+      throw new CloudSecurityError('guestMigrationId 格式无效', 400);
+    }
+    guestMigrationId = cleanMig;
+  } else if (isPlainObject(body.careerDelta) && typeof body.careerDelta.claimId === 'string') {
+    const cleanClaim = body.careerDelta.claimId.trim();
+    if (GUEST_MIGRATION_ID_RE.test(cleanClaim)) {
+      guestMigrationId = cleanClaim;
+    }
+  }
 
   let savedSyncResponse: SandstormSyncResponse | null = null;
   for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
@@ -2376,19 +2416,23 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
     let nextTotalXp = current.totalXp;
     const nextSyncMeta: CareerSyncMeta =
       prevSyncMeta.syncBudgetDay === todayUtc
-        ? { ...prevSyncMeta }
+        ? { ...prevSyncMeta, appliedMigrationIds: [...prevSyncMeta.appliedMigrationIds] }
         : {
             lastSyncedDeltaAt: prevSyncMeta.lastSyncedDeltaAt,
             syncBudgetDay: todayUtc,
             syncDayMatches: 0,
             syncDayKills: 0,
             syncDayXp: 0,
+            appliedMigrationIds: [...prevSyncMeta.appliedMigrationIds],
           };
 
     if (isPlainObject(body.careerDelta)) {
       const ownedByCloudCache =
         typeof body.careerDelta._ownerUserId === 'string' &&
         body.careerDelta._ownerUserId.trim().length > 0;
+      const alreadyAppliedMigration = Boolean(
+        guestMigrationId && nextSyncMeta.appliedMigrationIds.includes(guestMigrationId),
+      );
       const remainingDayMatches = Math.max(0, SYNC_MAX_MATCHES_PER_DAY - nextSyncMeta.syncDayMatches);
       const remainingDayKills = Math.max(0, SYNC_MAX_KILLS_PER_DAY - nextSyncMeta.syncDayKills);
       const remainingDayXp = Math.max(0, SYNC_MAX_XP_PER_DAY - nextSyncMeta.syncDayXp);
@@ -2409,6 +2453,7 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
 
       if (
         !ownedByCloudCache &&
+        !alreadyAppliedMigration &&
         !isDuplicateSnapshot &&
         (safeDelta.matches > 0 || safeDelta.kills > 0)
       ) {
@@ -2421,6 +2466,14 @@ sandstormRoutes.post('/api/sandstorm/sync', async (c) => {
         nextSyncMeta.syncDayMatches += safeDelta.matches;
         nextSyncMeta.syncDayKills += safeDelta.kills;
         nextSyncMeta.syncDayXp += xpGain;
+        if (guestMigrationId) {
+          nextSyncMeta.appliedMigrationIds.push(guestMigrationId);
+          if (nextSyncMeta.appliedMigrationIds.length > MAX_APPLIED_MIGRATION_IDS) {
+            nextSyncMeta.appliedMigrationIds = nextSyncMeta.appliedMigrationIds.slice(
+              -MAX_APPLIED_MIGRATION_IDS,
+            );
+          }
+        }
       }
     }
 

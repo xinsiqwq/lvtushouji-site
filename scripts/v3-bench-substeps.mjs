@@ -1,15 +1,55 @@
 import { chromium } from 'playwright';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import { fileURLToPath } from 'node:url';
 
-// Usage: node scripts/v3-bench-substeps.mjs <label> <publicSandstormDir> [rounds=3]
-// Samples REAL physics substeps BEFORE main.js:1748-1749 clears Engine._lastCatchupSteps
-// by wrapping AdaptiveGfx.tick(frameMs, catchup, meta) AND Engine.game.advance!
-const label = process.argv[2] || 'cand';
-const sandstormRoot = path.resolve(process.argv[3] || path.join('public', 'sandstorm'));
-const rounds = Math.max(1, Number(process.argv[4]) || 3);
+// Usage:
+//   node scripts/v3-bench-substeps.mjs <label> <publicSandstormDir> [rounds=3] [--warmupMs 15000] [--sampleMs 60000]
+// Samples REAL physics substeps passed into AdaptiveGfx.tick(frameMs, catchup, meta)
+// BEFORE main.js resets Engine._lastCatchupSteps = 0.
+const rawArgs = process.argv.slice(2);
+const positional = [];
+let warmupMs = 15000;
+let sampleMs = 60000;
+
+for (let i = 0; i < rawArgs.length; i++) {
+  const arg = rawArgs[i];
+  if (arg === '--warmupMs' && i + 1 < rawArgs.length) {
+    warmupMs = Math.max(0, Number(rawArgs[++i]) || 0);
+  } else if (arg.startsWith('--warmupMs=')) {
+    warmupMs = Math.max(0, Number(arg.slice('--warmupMs='.length)) || 0);
+  } else if (arg === '--sampleMs' && i + 1 < rawArgs.length) {
+    sampleMs = Math.max(500, Number(rawArgs[++i]) || 500);
+  } else if (arg.startsWith('--sampleMs=')) {
+    sampleMs = Math.max(500, Number(arg.slice('--sampleMs='.length)) || 500);
+  } else if (!arg.startsWith('--')) {
+    positional.push(arg);
+  }
+}
+
+const label = positional[0] || 'cand';
+const sandstormRoot = path.resolve(positional[1] || path.join('public', 'sandstorm'));
+const rounds = Math.max(1, Number(positional[2]) || 3);
 const fontsRoot = path.resolve('public');
+
+const scriptPath = fileURLToPath(import.meta.url);
+const scriptSha256 = crypto.createHash('sha256').update(fs.readFileSync(scriptPath)).digest('hex');
+
+console.log(
+  JSON.stringify({
+    meta: true,
+    script: path.relative(process.cwd(), scriptPath).replace(/\\/g, '/'),
+    scriptSha256,
+    argv: rawArgs,
+    label,
+    sandstormRoot,
+    rounds,
+    warmupMs,
+    sampleMs,
+  }),
+);
 
 const MIME = {
   '.js': 'application/javascript',
@@ -86,40 +126,37 @@ try {
     });
 
     const result = await page.evaluate(
-      () =>
+      ({ warmupMs: wMs, sampleMs: sMs }) =>
         new Promise((resolve) => {
           const g = Engine.game;
           const p = g.player;
           const start = performance.now();
+          const totalMs = wMs + sMs;
 
-          // Hook AdaptiveGfx.tick BEFORE main.js clears _lastCatchupSteps, AND hook g.advance for ground truth
           const stepHist = {};
           let sampledSubstepFrames = 0;
+          let totalSubsteps = 0;
           let extraSubsteps = 0;
           let peakSubsteps = 0;
-          let totalAdvanceCalls = 0;
           let samplingActive = false;
 
-          const origTick = typeof AdaptiveGfx !== 'undefined' && AdaptiveGfx.tick
-            ? AdaptiveGfx.tick.bind(AdaptiveGfx)
-            : null;
+          const origTick =
+            typeof AdaptiveGfx !== 'undefined' && typeof AdaptiveGfx.tick === 'function'
+              ? AdaptiveGfx.tick.bind(AdaptiveGfx)
+              : null;
           if (origTick) {
             AdaptiveGfx.tick = (frameMs, catchupSteps, metaArg) => {
               if (samplingActive) {
                 const s = Math.max(0, Math.round(Number(catchupSteps) || 0));
                 stepHist[s] = (stepHist[s] || 0) + 1;
                 sampledSubstepFrames++;
+                totalSubsteps += s;
                 extraSubsteps += Math.max(0, s - 1);
                 if (s > peakSubsteps) peakSubsteps = s;
               }
               return origTick(frameMs, catchupSteps, metaArg);
             };
           }
-          const origAdvance = g.advance.bind(g);
-          g.advance = (...args) => {
-            if (samplingActive) totalAdvanceCalls++;
-            return origAdvance(...args);
-          };
 
           let last = null;
           let cycle = -1;
@@ -133,7 +170,7 @@ try {
             const now = performance.now();
             const t = now - start;
             const n = Math.floor(t / 2500);
-            if (t >= 15000) {
+            if (t >= wMs) {
               samplingActive = true;
               if (last !== null) times.push(now - last);
               last = now;
@@ -160,21 +197,21 @@ try {
             } else {
               Input.mouse[0] = false;
             }
-            if (t < 75000) return requestAnimationFrame(step);
+            if (t < totalMs) return requestAnimationFrame(step);
 
             samplingActive = false;
             if (origTick) AdaptiveGfx.tick = origTick;
-            g.advance = origAdvance;
 
             times.sort((a, b) => a - b);
-            const pick = (q) => +times[Math.ceil(times.length * q) - 1].toFixed(3);
+            const pick = (q) =>
+              times.length > 0 ? +times[Math.max(0, Math.ceil(times.length * q) - 1)].toFixed(3) : 0;
             resolve({
               frames: times.length,
               p50: pick(0.5),
               p95: pick(0.95),
               p99: pick(0.99),
               sampledSubstepFrames,
-              totalAdvanceCalls,
+              totalSubsteps,
               extraSubsteps,
               peakSubsteps,
               stepHist,
@@ -188,9 +225,10 @@ try {
           }
           step();
         }),
+      { warmupMs, sampleMs },
     );
 
-    const row = { label, round: i + 1, ...meta, ...result, errors };
+    const row = { label, round: i + 1, warmupMs, sampleMs, ...meta, ...result, errors };
     summaries.push(row);
     console.log(JSON.stringify(row));
     await page.close();
@@ -202,14 +240,19 @@ try {
 
 const p95s = summaries.map((s) => s.p95).sort((a, b) => a - b);
 const p99s = summaries.map((s) => s.p99).sort((a, b) => a - b);
+const substeps = summaries.map((s) => s.totalSubsteps).sort((a, b) => a - b);
 const mid = Math.floor(p95s.length / 2);
 console.log(
   JSON.stringify({
     summary: true,
     label,
+    scriptSha256,
     rounds,
+    warmupMs,
+    sampleMs,
     medianP95: p95s[mid],
     medianP99: p99s[mid],
+    medianTotalSubsteps: substeps[mid],
     allGlZero: summaries.every((s) => s.gl === 0),
     totalErrors: summaries.reduce((n, s) => n + s.errors.length, 0),
   }),

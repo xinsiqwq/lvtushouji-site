@@ -97,7 +97,7 @@ class Actor {
   _isDisguisedProp() {
     return !!(
       this.game && this.game.mode && this.game.mode.id === 'prophunt' &&
-      this.isProp && (this.propId || this.propDisguiseId || this.propBox)
+      (this.propId || this.propDisguiseId || this.propBox || this._propDisguised)
     );
   }
   _getPropDims() {
@@ -108,8 +108,12 @@ class Actor {
     if (typeof ModesV9 !== 'undefined' && ModesV9.PROP_CATALOG && pid && ModesV9.PROP_CATALOG[pid]) {
       return ModesV9.PROP_CATALOG[pid].dims;
     }
-    if (this.propBox && this.propBox.dims && Number.isFinite(this.propBox.dims.w)) {
-      return this.propBox.dims;
+    if (this.propBox) {
+      if (this.propBox.dims && Number.isFinite(this.propBox.dims.w)) return this.propBox.dims;
+      if (Number.isFinite(this.propBox.hx) && Number.isFinite(this.propBox.hz)) {
+        const h = Number.isFinite(this.propBox.hy) ? this.propBox.hy * 2 : (Number.isFinite(this.propBox.h) ? this.propBox.h : 1.6);
+        return { w: this.propBox.hx * 2, d: this.propBox.hz * 2, h };
+      }
     }
     return null;
   }
@@ -1760,12 +1764,18 @@ class Actor {
     const wasScoped = scopeAllowed ? this.scoped : 0;
     // 仅拉栓狙击枪开火后退镜回栓；SCAR-20 连狙及 AUG/SG553/P90/Vector 保持开镜连射
     if (def.scope && def.type === 'sniper' && !def.autoSniper && this.scoped) { this.rezoom = this.scoped; this.scoped = 0; }
+    const shotSid = !g.client
+      ? (typeof g.nextShotEventId === 'function'
+        ? g.nextShotEventId(this.id)
+        : ('shot_' + this.id + '_' + (g._shotEventSeq = (g._shotEventSeq || 0) + 1)))
+      : null;
     if (g.net && g.net.host) {
+      const shotHt = Math.round((g.time || 0) * 1000) / 1000;
       g.net.emit(dirs.length > 1
-        ? { t: 'shot', a: this.id, o: _anv(eye), ds: dirs.map(_anv), w: def.id }
-        : { t: 'shot', a: this.id, o: _anv(eye), d: _anv(dirs[0]), w: def.id });
+        ? { t: 'shot', a: this.id, o: _anv(eye), ds: dirs.map(_anv), w: def.id, sid: shotSid, ht: shotHt }
+        : { t: 'shot', a: this.id, o: _anv(eye), d: _anv(dirs[0]), w: def.id, sid: shotSid, ht: shotHt });
     }
-    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, noscope: !wasScoped, lastRound, pelletIdx: i, fan: isFan }); };
+    const shootAll = () => { for (let i = 0; i < dirs.length; i++) g.fireBullet(this, eye, dirs[i], def, { wasScoped, noscope: !wasScoped, lastRound, pelletIdx: i, fan: isFan, shotId: shotSid }); };
     if (this.remote && g.net) g.net.rewind(this, shootAll);
     else shootAll();
     if (this.isPlayer && typeof HUD !== 'undefined' && HUD.flushHitmarker) HUD.flushHitmarker();

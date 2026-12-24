@@ -471,11 +471,20 @@ class Game {
     });
     if (applied) {
       const gloveCfg = applied.gloves || applied.glove || null;
+      if (gloveCfg && gloveCfg.id) a.gloveId = gloveCfg.id;
       if (gloveCfg && this.vm && typeof this.vm.setGloves === 'function') {
         this.vm.setGloves(gloveCfg.id, gloveCfg.wear, a.team || 'CT');
       }
       if (applied.dogtagStyle) a.dogtagStyle = applied.dogtagStyle;
       if (applied.mvpMusicKit) a.mvpMusicKit = applied.mvpMusicKit;
+      // C06 (#16): 房主标脏名册广播；加入端通过 loadout_sync 同步本局临时阵营装配给房主（不改持久默认）
+      if (this.net) {
+        if (this.net.host) {
+          this.net.rosterDirty = true;
+        } else if (typeof this.net.syncLocalLoadout === 'function') {
+          this.net.syncLocalLoadout(a);
+        }
+      }
     }
     return applied;
   }
@@ -1135,29 +1144,44 @@ class Game {
       }
     }
     if (Array.isArray(snap.fires)) {
-      const importedPatches = (VU && typeof VU.importFireSnapshots === 'function')
-        ? VU.importFireSnapshots(snap.fires, this.world, this.time, roundOpt)
-        : [];
-      const patchById = new Map(importedPatches.map((pt) => [pt.id, pt]));
-      for (const f of snap.fires) {
+      const entries = (VU && typeof VU.importFireSnapshotsWithPatches === 'function')
+        ? VU.importFireSnapshotsWithPatches(snap.fires, this.world, this.time, roundOpt)
+        : snap.fires.map((f) => ({ snap: f, patch: null, created: false }));
+      for (const entry of entries) {
+        const f = entry && entry.snap;
+        const patch = (entry && entry.patch) || null;
         if (!f || !Array.isArray(f.p)) continue;
         const pos = _vn(f.p, new THREE.Vector3());
-        if (this.fires.some((x) => x && (f.id ? x.id === f.id : (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
-        const life = Math.max(0.5, Number(f.life) || 7.5);
-        const patch = (f.id && patchById.get(f.id)) || null;
+        const resolvedId = (patch && patch.id) || f.id || null;
+        if (this.fires.some((x) => x && (
+          (resolvedId && (x.id === resolvedId || (x.patch && x.patch.id === resolvedId))) ||
+          (!resolvedId && x.pos && x.pos.distanceTo(pos) < 0.7)
+        ))) continue;
+        const life = patch ? Math.max(0.5, Number(patch.life) || Number(f.life) || 7.5) : Math.max(0.5, Number(f.life) || 7.5);
         const elapsed = patch
           ? Math.max(0, this.time - patch.createdAt)
           : Math.max(0, Number.isFinite(Number(f.age)) ? Number(f.age) : (Number(f.t) || 0));
         if (elapsed >= life) continue;
-        const rad = Number(f.r) || 3.3;
-        // F07 统一约定：life = fullLife, t = elapsed，避免重复扣除已燃时长导致重连首帧火焰消失
+        const rad = Number(f.r) || (patch && Number(patch.maxR)) || 3.3;
+        const fireId = resolvedId || ('fire_snap_' + this.fires.length);
+        // F07 (#09) 统一约定：life = fullLife, t = elapsed，直接复用同一 patch 杜绝无 ID 快照生成双火
         const fx = (typeof Effects !== 'undefined' && Effects.fire)
-          ? Effects.fire(pos, life, rad, { id: f.id, patch, cells: f.cells, elapsed, createdAt: this.time - elapsed, world: this.world })
+          ? Effects.fire(pos, life, rad, {
+            id: fireId,
+            patch,
+            cells: f.cells,
+            elapsed,
+            createdAt: patch ? patch.createdAt : (this.time - elapsed),
+            world: this.world,
+            ...(roundOpt || {}),
+          })
           : null;
+        const finalPatch = patch || (fx && fx.patch) || null;
+        const finalId = (finalPatch && finalPatch.id) || fireId;
         this.fires.push({
-          id: f.id || ('fire_snap_' + this.fires.length),
-          utilId: f.utilId || f.id || ('fire_snap_' + this.fires.length),
-          pos, owner: null, t: elapsed, life, r: rad, fx, patch, tickT: 0, crackleT: 0.4,
+          id: finalId,
+          utilId: f.utilId || finalId,
+          pos, owner: null, t: elapsed, life, r: rad, fx, patch: finalPatch, tickT: 0, crackleT: 0.4,
         });
       }
     }
@@ -1471,8 +1495,14 @@ class Game {
     const shotEventId = trackShot
       ? ++this.combatSeq
       : ((sh && sh._activeShotEventId) || 0);
+    const stableShotId = (opts && opts.shotId)
+      ? String(opts.shotId)
+      : (trackShot
+        ? this.nextShotEventId(sh.id)
+        : ((sh && sh._activeShotSid) || null));
     if (trackShot) {
       sh._activeShotEventId = shotEventId;
+      sh._activeShotSid = stableShotId;
       if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.onShot === 'function') {
         window.AchievementsV9.onShot(sh.id, {
           hit: false,
@@ -1691,8 +1721,14 @@ class Game {
           }
         }
 
+        const finalShotId = stableShotId || this.nextShotEventId(sh && sh.id);
         window.RoundReplay.recordEvent({
-          eventId: 'shot_' + (shotEventId || (++this.combatSeq)),
+          eventId: finalShotId,
+          shotId: finalShotId,
+          shotSeq: shotEventId || undefined,
+          ht: this.time,
+          pelletIdx,
+          source: 'host',
           type: 'shot',
           absTime: this.time,
           matchGen: this.matchGen || 1,
@@ -3507,7 +3543,7 @@ class Game {
         }
       }
     }
-    const fxExt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(p, radius) : 0;
+    const fxExt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(p, radius, { round: rd, rd, ht: this.time }) : 0;
     if (ext > 0 || fxExt > 0) {
       this.playAt('fire_extinguish', p, { vol: 1.15, ref: 6, roll: 0.9, rev: 0.25, net: false });
       const rd = this._currentRound();
@@ -4531,10 +4567,8 @@ class Game {
           ux = dx / d; uz = dz / d;
         }
         const push = (minD - d) * 0.5, nx = ux * push, nz = uz * push;
-        const hA = Math.max(0.2, Math.min(PHYS.hullHalf, dA.r));
-        const hB = Math.max(0.2, Math.min(PHYS.hullHalf, dB.r));
-        if (!a.remote && !this.world.overlapHull(a.pos.x - nx, a.pos.y, a.pos.z - nz, hA, a.hullH())) { a.pos.x -= nx; a.pos.z -= nz; }
-        if (!b.remote && !this.world.overlapHull(b.pos.x + nx, b.pos.y, b.pos.z + nz, hB, b.hullH())) { b.pos.x += nx; b.pos.z += nz; }
+        if (!a.remote) this._trySoftPushActor(a, -nx, -nz, isPH, dA);
+        if (!b.remote) this._trySoftPushActor(b, nx, nz, isPH, dB);
       }
     }
     this.updateGrenades(dt);
@@ -4590,8 +4624,7 @@ class Game {
           ux = dx / d; uz = dz / d;
         }
         const push = (minD - d) * 0.5, nx = ux * push, nz = uz * push;
-        const hP = Math.max(0.2, Math.min(PHYS.hullHalf, dP.r));
-        if (!this.world.overlapHull(P.pos.x - nx, P.pos.y, P.pos.z - nz, hP, P.hullH())) { P.pos.x -= nx; P.pos.z -= nz; }
+        this._trySoftPushActor(P, -nx, -nz, isPH, dP);
       }
     }
     this.updateGrenades(dt);
@@ -4860,6 +4893,66 @@ class Game {
       if (Number.isFinite(m) && m > 0) mul *= m;
     }
     return mul;
+  }
+  nextShotEventId(actorId) {
+    this._shotEventSeq = (this._shotEventSeq || 0) + 1;
+    return 'shot_' + (actorId != null ? actorId : 0) + '_' + this._shotEventSeq;
+  }
+  _trySoftPushActor(a, dx, dz, isPH, softDims) {
+    if (!a || !this.world || (Math.abs(dx) < 1e-9 && Math.abs(dz) < 1e-9)) return false;
+    const W = this.world;
+    const isPropCandidate = !!(isPH && (a.isProp || a.propId || a.propDisguiseId || a.propBox || a._propDisguised));
+    let hull = null;
+    if (typeof a.getCollisionHull === 'function') {
+      const ch = a.getCollisionHull();
+      if (ch && (ch.isProp || Math.abs(ch.hx - ch.hz) > 1e-4)) hull = ch;
+    }
+    if (!hull && isPropCandidate) {
+      const box = (this.mode && typeof this.mode.getPropOrientedBox === 'function' ? this.mode.getPropOrientedBox(a) : null)
+        || (typeof ModesV9 !== 'undefined' && typeof ModesV9.getPropOrientedBox === 'function' ? ModesV9.getPropOrientedBox(a) : null)
+        || a.propBox;
+      if (box) {
+        const hx = Number.isFinite(box.hx) ? box.hx : (Number.isFinite(box.maxX) && Number.isFinite(box.minX) ? (box.maxX - box.minX) * 0.5 : PHYS.hullHalf);
+        const hz = Number.isFinite(box.hz) ? box.hz : (Number.isFinite(box.maxZ) && Number.isFinite(box.minZ) ? (box.maxZ - box.minZ) * 0.5 : PHYS.hullHalf);
+        const h = Number.isFinite(box.hy) ? box.hy * 2 : (Number.isFinite(box.h) ? box.h : (Number.isFinite(box.maxY) && Number.isFinite(box.minY) ? (box.maxY - box.minY) : (typeof a.hullH === 'function' ? a.hullH() : PHYS.standH)));
+        hull = { isProp: true, hx: Math.max(0.18, hx), hz: Math.max(0.18, hz), h: Math.max(0.35, h) };
+      }
+    }
+    if (hull && (hull.isProp || Math.abs(hull.hx - hull.hz) > 1e-4) && typeof W.overlapHullXZ === 'function') {
+      const bounds = typeof a._getPropMapBounds === 'function' ? a._getPropMapBounds() : null;
+      const fits = (cx, cz) => {
+        if (bounds) {
+          if (cx - hull.hx < bounds.minX - 1e-4 || cx + hull.hx > bounds.maxX + 1e-4) return false;
+          if (cz - hull.hz < bounds.minZ - 1e-4 || cz + hull.hz > bounds.maxZ + 1e-4) return false;
+        }
+        return !W.overlapHullXZ(cx, a.pos.y, cz, hull.hx, hull.hz, hull.h);
+      };
+      const tx = a.pos.x + dx;
+      const tz = a.pos.z + dz;
+      if (fits(tx, tz)) {
+        a.pos.x = tx;
+        a.pos.z = tz;
+        return true;
+      }
+      let moved = false;
+      if (Math.abs(dx) > 1e-9 && fits(a.pos.x + dx, a.pos.z)) {
+        a.pos.x += dx;
+        moved = true;
+      }
+      if (Math.abs(dz) > 1e-9 && fits(a.pos.x, a.pos.z + dz)) {
+        a.pos.z += dz;
+        moved = true;
+      }
+      return moved;
+    }
+    const hw = Math.max(0.2, Math.min(PHYS.hullHalf, (softDims && softDims.r) || PHYS.hullHalf));
+    const hh = typeof a.hullH === 'function' ? a.hullH() : PHYS.standH;
+    if (!W.overlapHull(a.pos.x + dx, a.pos.y, a.pos.z + dz, hw, hh)) {
+      a.pos.x += dx;
+      a.pos.z += dz;
+      return true;
+    }
+    return false;
   }
   _actorSoftDims(a) {
     if (a && this.mode && this.mode.id === 'prophunt' && (a.propId || a.propDisguiseId || a.propBox || a._propDisguised)) {
@@ -5140,12 +5233,15 @@ class Game {
               absTime: this.time,
               matchGen: this.matchGen || 1,
               round: (this.mode && this.mode.round) || 1,
+              half: (this.mode && this.mode._halftimeDone) ? 2 : 1,
               actorId: ev.ownerId != null ? ev.ownerId : '',
               targetId: v.id,
               boltId: ev.boltId,
               hitActorId: v.id,
               stuck: false,
               pos: pt,
+              impactPos: pt,
+              p: pt,
               weaponId: 'crossbow',
               visibleToTeams: ['CT', 'T'],
             });
@@ -5175,10 +5271,13 @@ class Game {
               absTime: this.time,
               matchGen: this.matchGen || 1,
               round: (this.mode && this.mode.round) || 1,
+              half: (this.mode && this.mode._halftimeDone) ? 2 : 1,
               boltId: wev.boltId,
               hitActorId: null,
               stuck: true,
               pos: pt,
+              impactPos: pt,
+              p: pt,
               weaponId: 'crossbow',
               visibleToTeams: ['CT', 'T'],
             });
@@ -5230,12 +5329,15 @@ class Game {
                 absTime: this.time,
                 matchGen: this.matchGen || 1,
                 round: (this.mode && this.mode.round) || 1,
+                half: (this.mode && this.mode._halftimeDone) ? 2 : 1,
                 actorId: zone.ownerId != null ? zone.ownerId : '',
                 team: zone.team || 'CT',
                 flareId: zone.flareId,
                 crateId,
                 kind: zone.mode || 'mark',
                 pos: zPt,
+                impactPos: zPt,
+                p: zPt,
                 dropPos: new THREE.Vector3(cPos.x || 0, cPos.y || 0, cPos.z || 0),
                 weaponId: 'flare_gun',
                 visibleToTeams: ['CT', 'T'],
@@ -5350,12 +5452,15 @@ class Game {
               absTime: this.time,
               matchGen: this.matchGen || 1,
               round: (this.mode && this.mode.round) || 1,
+              half: (this.mode && this.mode._halftimeDone) ? 2 : 1,
               actorId: st.ownerId != null ? st.ownerId : '',
               targetId: st.hitActorId != null ? st.hitActorId : '',
               knifeId: st.knifeId,
               hitActorId: st.hitActorId != null ? st.hitActorId : null,
               stuck: true,
               pos: pt,
+              impactPos: pt,
+              p: pt,
               recoverPos: recPt || pt,
               weaponId: 'throwing_knife',
               visibleToTeams: ['CT', 'T'],
@@ -5379,8 +5484,29 @@ class Game {
             if (rec && rec.ok !== false) {
               const pSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('knife_pickup')) ? 'knife_pickup' : 'deploy';
               if (a.isPlayer && typeof Sound !== 'undefined' && Sound.play) Sound.play(pSnd, { vol: 0.65 });
+              const recSrc = sk.recoverPos || sk.pos || a.pos;
+              const recPt = recSrc ? new THREE.Vector3(recSrc.x || 0, recSrc.y || 0, recSrc.z || 0) : null;
               if (!this.client && this.net && this.net.host) {
-                this.emit({ t: 'v9_knife_rec', id: kid, by: a.id });
+                this.emit({ t: 'v9_knife_rec', id: kid, knifeId: kid, by: a.id, ...(recPt ? { recoverPos: _nv(recPt) } : {}) });
+              }
+              if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+                window.RoundReplay.recordEvent({
+                  eventId: 'v9_knife_rec_' + kid,
+                  type: 'v9_knife_rec',
+                  absTime: this.time,
+                  matchGen: this.matchGen || 1,
+                  round: (this.mode && this.mode.round) || 1,
+                  half: (this.mode && this.mode._halftimeDone) ? 2 : 1,
+                  actorId: a.id,
+                  team: a.team || 'CT',
+                  knifeId: kid,
+                  stuck: false,
+                  pos: recPt || a.pos,
+                  recoverPos: recPt || a.pos,
+                  p: recPt || a.pos,
+                  weaponId: 'throwing_knife',
+                  visibleToTeams: ['CT', 'T'],
+                });
               }
               break;
             }

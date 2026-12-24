@@ -1867,7 +1867,8 @@
     let seq = 0;
     const inFlight = new Map();       // knifeId -> proj
     const stuckKnives = new Map();    // knifeId -> stuck item
-    const recoveredKnives = new Set(); // 已回收 knifeId（重连/同步/并发严格防复制！）
+    const recoveredKnives = new Set(); // 已回收 knifeId（终态墓碑：重连/乱序/并发严格防复制！）
+    const recoveredMeta = new Map();   // knifeId -> { knifeId, byActorId, recoveredAt, recoverPos }
     const settledHits = new Set();     // 防止同一把飞刀重复结算命中伤害
     const endpoints = new Map();       // knifeId -> authoritative hit/stick/recover endpoint
 
@@ -1909,9 +1910,16 @@
     }
 
     function registerStuck(knifeId, pos, normal, ownerId, team, extra) {
-      if (recoveredKnives.has(knifeId)) return null;
+      const id = String(knifeId || '');
+      if (!id || recoveredKnives.has(id)) {
+        if (id) {
+          inFlight.delete(id);
+          stuckKnives.delete(id);
+        }
+        return null;
+      }
       const item = {
-        knifeId,
+        knifeId: id,
         pos: copyVec3(pos),
         normal: normal ? copyVec3(normal) : { x: 0, y: 1, z: 0 },
         ownerId: ownerId != null ? ownerId : null,
@@ -1923,8 +1931,75 @@
         recoverPos: (extra && extra.recoverPos) ? copyVec3(extra.recoverPos) : copyVec3(pos),
         isMapTrap: false,
       };
-      stuckKnives.set(knifeId, item);
+      stuckKnives.set(id, item);
       return item;
+    }
+
+    function grantKnifeAmmoToActor(actor) {
+      if (!actor || typeof actor !== 'object') return false;
+      const maxCarry = CANDIDATES.throwing_knife.maxCarry || 2;
+      const wSlot = actor.inv && actor.inv.throwingKnife
+        ? actor.inv.throwingKnife
+        : (actor.weapon && actor.weapon.id === 'throwing_knife' ? actor.weapon : null);
+      let totalCarried = 0;
+      if (wSlot) totalCarried = (wSlot.mag || 0) + (wSlot.reserve || 0);
+      if (totalCarried >= maxCarry) return false;
+      if (wSlot) {
+        if ((wSlot.mag || 0) < (CANDIDATES.throwing_knife.mag || 1)) wSlot.mag = (wSlot.mag || 0) + 1;
+        else wSlot.reserve = (wSlot.reserve || 0) + 1;
+        return true;
+      }
+      if (actor.inv && typeof WeaponInst !== 'undefined') {
+        const inst = new WeaponInst('throwing_knife');
+        inst.mag = 1;
+        inst.reserve = 0;
+        actor.inv.throwingKnife = inst;
+        return true;
+      }
+      return false;
+    }
+
+    function markKnifeRecovered(knifeId, byActorOrId, meta) {
+      const id = String(knifeId || '');
+      if (!id) return { ok: false, transitioned: false, alreadyRecovered: false, reason: 'invalid_id', knifeId: '' };
+      const already = recoveredKnives.has(id);
+      const st = stuckKnives.get(id);
+      if (st) st.recovered = true;
+      inFlight.delete(id);
+      stuckKnives.delete(id);
+      recoveredKnives.add(id);
+
+      const actorObj = (byActorOrId && typeof byActorOrId === 'object') ? byActorOrId : null;
+      const byActorId = actorObj
+        ? (actorObj.id != null ? actorObj.id : 'local')
+        : (byActorOrId != null ? byActorOrId : null);
+      const m = meta && typeof meta === 'object' ? meta : {};
+      if (!already || !recoveredMeta.has(id)) {
+        recoveredMeta.set(id, {
+          knifeId: id,
+          byActorId,
+          recoveredAt: Number.isFinite(Number(m.recoveredAt)) ? Number(m.recoveredAt) : (Number(m.now) || 0),
+          recoverPos: m.recoverPos ? copyVec3(m.recoverPos) : (st && st.recoverPos ? copyVec3(st.recoverPos) : null),
+        });
+      }
+      const ep = endpoints.get(id);
+      if (ep) {
+        ep.stuck = false;
+        ep.recovered = true;
+        ep.recoveredBy = byActorId;
+      }
+      let ammoGranted = false;
+      if (!already && m.grantAmmo && actorObj) {
+        ammoGranted = grantKnifeAmmoToActor(actorObj);
+      }
+      return {
+        ok: true,
+        transitioned: !already,
+        alreadyRecovered: already,
+        ammoGranted,
+        knifeId: id,
+        actorId: byActorId,
+      };
     }
 
     function applyAuthoritativeHit(ev) {
@@ -1934,12 +2009,14 @@
       const recPos = ev.recoverPos ? copyVec3(ev.recoverPos) : copyVec3(pt);
       const nrm = ev.normal ? copyVec3(ev.normal) : { x: 0, y: 1, z: 0 };
       const hitActorId = ev.hitActorId != null ? ev.hitActorId : null;
-      const stuck = ev.stuck !== false;
+      const alreadyRecovered = recoveredKnives.has(id);
+      const stuck = !alreadyRecovered && ev.stuck !== false;
       const prev = inFlight.get(id) || stuckKnives.get(id) || null;
       const ownerId = ev.ownerId != null ? ev.ownerId : (prev ? prev.ownerId : null);
       const team = ev.team || (prev ? prev.team : null);
       inFlight.delete(id);
       if (hitActorId != null) settledHits.add(id);
+      const recInfo = alreadyRecovered ? recoveredMeta.get(id) : null;
       const ep = {
         knifeId: id,
         pos: copyVec3(pt),
@@ -1947,12 +2024,18 @@
         normal: copyVec3(nrm),
         hitActorId,
         stuck,
+        recovered: alreadyRecovered,
+        ...(recInfo ? { recoveredBy: recInfo.byActorId } : {}),
         ownerId,
         team,
         authoritative: true,
       };
       endpoints.set(id, ep);
-      if (stuck && !recoveredKnives.has(id)) {
+      if (alreadyRecovered) {
+        stuckKnives.delete(id);
+        return ep;
+      }
+      if (stuck) {
         registerStuck(id, recPos, nrm, ownerId, team, {
           hitActorId,
           hitPoint: pt,
@@ -2133,12 +2216,31 @@
     function tryRecoverKnife(knifeId, actor, opts) {
       const id = String(knifeId || '');
       if (!id) return { ok: false, reason: 'invalid_id' };
+      const o = opts && typeof opts === 'object' ? opts : {};
       // 原子防复制：一旦 recoveredKnives 包含该 knifeId，并发/二次触碰/重连绝不可重复回收！
       if (recoveredKnives.has(id)) {
+        inFlight.delete(id);
+        stuckKnives.delete(id);
         return { ok: false, reason: 'already_recovered', knifeId: id };
       }
       const st = stuckKnives.get(id);
       if (!st || st.recovered) {
+        // W08 (#22): 权威远端回收先于命中到达时，立即写入终态墓碑并清理残留实体，禁止后续 hit 复活插地刀
+        if (o.authoritative || (o.skipDistCheck && o.allowAnyPickup)) {
+          const markRes = markKnifeRecovered(id, actor, {
+            grantAmmo: Boolean(o.grantAmmo),
+            recoveredAt: o.recoveredAt,
+            now: o.now,
+            recoverPos: o.recoverPos,
+          });
+          return {
+            ok: markRes.transitioned,
+            transitioned: markRes.transitioned,
+            tombstone: true,
+            knifeId: id,
+            actorId: markRes.actorId,
+          };
+        }
         return { ok: false, reason: 'not_found_or_recovered', knifeId: id };
       }
       if (!actor || actor.alive === false) {
@@ -2148,12 +2250,12 @@
         st.ownerId != null &&
         actor.id != null &&
         String(actor.id) !== String(st.ownerId) &&
-        !(opts && opts.allowAnyPickup)
+        !o.allowAnyPickup
       ) {
         return { ok: false, reason: 'not_owner', knifeId: id };
       }
-      const maxDist = (opts && Number.isFinite(Number(opts.maxDist))) ? Number(opts.maxDist) : 2.2;
-      if (actor.pos && st.pos && !(opts && opts.skipDistCheck)) {
+      const maxDist = Number.isFinite(Number(o.maxDist)) ? Number(o.maxDist) : 2.2;
+      if (actor.pos && st.pos && !o.skipDistCheck) {
         const d = Math.hypot(actor.pos.x - st.pos.x, actor.pos.y - st.pos.y, actor.pos.z - st.pos.z);
         if (d > maxDist) return { ok: false, reason: 'too_far', dist: d, knifeId: id };
       }
@@ -2165,28 +2267,22 @@
         return { ok: false, reason: 'carry_limit', knifeId: id };
       }
 
-      // 原子标记已回收
-      st.recovered = true;
-      recoveredKnives.add(id);
-      stuckKnives.delete(id);
+      // 原子标记已回收（通过统一终态墓碑接口）
+      const markRes = markKnifeRecovered(id, actor, {
+        grantAmmo: true,
+        recoveredAt: o.recoveredAt,
+        now: o.now,
+        recoverPos: st.recoverPos || st.pos,
+      });
 
-      if (wSlot) {
-        if ((wSlot.mag || 0) < (CANDIDATES.throwing_knife.mag || 1)) wSlot.mag = (wSlot.mag || 0) + 1;
-        else wSlot.reserve = (wSlot.reserve || 0) + 1;
-      } else if (actor.inv && typeof WeaponInst !== 'undefined') {
-        const inst = new WeaponInst('throwing_knife');
-        inst.mag = 1;
-        inst.reserve = 0;
-        actor.inv.throwingKnife = inst;
-      }
-
-      return { ok: true, knifeId: id, actorId: actor.id != null ? actor.id : 'local' };
+      return { ok: markRes.transitioned, transitioned: markRes.transitioned, knifeId: id, actorId: markRes.actorId };
     }
 
     function clear() {
       inFlight.clear();
       stuckKnives.clear();
       recoveredKnives.clear();
+      recoveredMeta.clear();
       settledHits.clear();
       endpoints.clear();
     }
@@ -2251,8 +2347,11 @@
           const ep = snap.endpoints[i];
           if (!ep || !ep.knifeId) continue;
           const id = String(ep.knifeId);
+          const isRec = recoveredKnives.has(id) || Boolean(ep.recovered);
           endpoints.set(id, Object.assign({}, ep, {
             knifeId: id,
+            stuck: isRec ? false : Boolean(ep.stuck),
+            recovered: isRec,
             pos: copyVec3(ep.pos),
             recoverPos: ep.recoverPos ? copyVec3(ep.recoverPos) : copyVec3(ep.pos),
             normal: ep.normal ? copyVec3(ep.normal) : { x: 0, y: 1, z: 0 },
@@ -2321,7 +2420,9 @@
       step,
       applyAuthoritativeHit,
       tryRecoverKnife,
+      markKnifeRecovered,
       registerStuck,
+      spawnStuckKnife: registerStuck,
       isRecovered: (id) => recoveredKnives.has(String(id || '')),
       getEndpoint: (id) => endpoints.get(String(id || '')) || null,
       getEndpoints: () => Array.from(endpoints.values()),

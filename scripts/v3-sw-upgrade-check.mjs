@@ -1,8 +1,18 @@
 #!/usr/bin/env node
 /**
- * V3 Wave 3c — Astra Finding #26 Part 1:
- * Isolated Old-SW (6ac3b82) -> New-Build (HEAD) Cache Upgrade Verification
+ * V4 Wave 1a — Astra Finding #26:
+ * Isolated Old-SW (--old-ref, default f1ee594e140f3a103aec461ee4ba83db4aba7b33; also supports 6ac3b82)
+ * -> New-Build (HEAD) Cache Upgrade Verification
+ * + Resource 200s (HTML/JS/CSS/19 WebPs) + Zero 404s
  * + Pause / Feedback Modal / Real Screenshot / Input Lock & Resume Verification.
+ *
+ * Root cause of V3 60s status:"timeout":
+ * - Calling reg.update() on /sandstorm/ immediately after navigation queued behind Chromium's
+ *   deferred soft-update job (~60s hard ceiling), while the script's 15s timeout fired before
+ *   reg.update() even issued GET /sw.js.
+ * - Using navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' })
+ *   dispatches an immediate RegisterJob (<200ms), cleanly observing
+ *   installing -> installed -> activating -> activated + controllerchange with zero 60s stall.
  *
  * Safety boundaries:
  * - Ephemeral local HTTP server on 127.0.0.1:0 (NEVER 4173).
@@ -20,8 +30,29 @@ import { chromium } from 'playwright';
 
 const ROOT = process.cwd();
 const NEW_DIST = path.resolve(ROOT, 'dist', 'client');
-const OUT_DIR = path.resolve(ROOT, 'docs', 'SANDSTORM-POST-V8-EVIDENCE-V3', 'w3-sw-hw');
-const OLD_COMMIT = '6ac3b82';
+const DEFAULT_OLD_COMMIT = 'f1ee594e140f3a103aec461ee4ba83db4aba7b33';
+
+function parseArgs(argv) {
+  let oldRef = DEFAULT_OLD_COMMIT;
+  let outDir = path.resolve(ROOT, 'docs', 'SANDSTORM-POST-V8-EVIDENCE-V3', 'w3-sw-hw');
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === '--old-ref' || arg === '--oldRef') && i + 1 < argv.length) {
+      oldRef = argv[++i];
+    } else if (arg.startsWith('--old-ref=')) {
+      oldRef = arg.slice('--old-ref='.length);
+    } else if (arg.startsWith('--oldRef=')) {
+      oldRef = arg.slice('--oldRef='.length);
+    } else if ((arg === '--out-dir' || arg === '--outDir') && i + 1 < argv.length) {
+      outDir = path.resolve(ROOT, argv[++i]);
+    } else if (arg.startsWith('--out-dir=')) {
+      outDir = path.resolve(ROOT, arg.slice('--out-dir='.length));
+    }
+  }
+  return { oldRef, outDir };
+}
+
+const { oldRef: OLD_COMMIT, outDir: OUT_DIR } = parseArgs(process.argv.slice(2));
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -64,9 +95,9 @@ function inspectBuild(distDir) {
   const appMatch = html.match(/src="(bundle-app\.[a-f0-9]+\.js)"/);
   const swCacheMatch = sw.match(/const CACHE_NAME = PREFIX \+ '([^']+)'/);
   const mapPreviewDir = path.join(distDir, 'sandstorm', 'assets', 'maps');
-  const webpCount = fs.existsSync(mapPreviewDir)
-    ? fs.readdirSync(mapPreviewDir).filter((f) => f.endsWith('.webp')).length
-    : 0;
+  const mapPreviewFiles = fs.existsSync(mapPreviewDir)
+    ? fs.readdirSync(mapPreviewDir).filter((f) => f.endsWith('.webp')).sort()
+    : [];
   return {
     distDir,
     styleRef: styleMatch ? styleMatch[1] : null,
@@ -76,7 +107,8 @@ function inspectBuild(distDir) {
     swCacheName: swCacheMatch ? `lvtushouji-shell-${swCacheMatch[1]}` : null,
     swSha256: sha256File(swPath).slice(0, 12),
     htmlSha256: sha256File(htmlPath).slice(0, 12),
-    mapPreviewWebpCount: webpCount,
+    mapPreviewWebpCount: mapPreviewFiles.length,
+    mapPreviewFiles,
   };
 }
 
@@ -90,7 +122,7 @@ function exportAndBuildOldCommit(oldCommit, tempWorkDir) {
   fs.mkdirSync(tempWorkDir, { recursive: true });
   const srcDir = path.join(tempWorkDir, 'src');
   fs.mkdirSync(srcDir, { recursive: true });
-  execFileSync('git', ['archive', '--format=tar', `-o`, tarPath, oldCommit], { cwd: ROOT });
+  execFileSync('git', ['archive', '--format=tar', '-o', tarPath, oldCommit], { cwd: ROOT });
   execFileSync('tar', ['-xf', tarPath, '-C', srcDir]);
   fs.unlinkSync(tarPath);
 
@@ -110,7 +142,13 @@ function exportAndBuildOldCommit(oldCommit, tempWorkDir) {
 
 function cacheControlFor(pathname) {
   if (pathname === '/sw.js') return 'no-cache, no-store, must-revalidate';
-  if (pathname === '/' || pathname === '/index.html' || pathname === '/sandstorm' || pathname === '/sandstorm/' || pathname === '/sandstorm/index.html') {
+  if (
+    pathname === '/' ||
+    pathname === '/index.html' ||
+    pathname === '/sandstorm' ||
+    pathname === '/sandstorm/' ||
+    pathname === '/sandstorm/index.html'
+  ) {
     return 'public, max-age=0, must-revalidate';
   }
   if (pathname.startsWith('/sandstorm/bundle-') || pathname.startsWith('/assets/') || pathname.endsWith('.woff2')) {
@@ -198,6 +236,7 @@ function startSwitchableServer(initialRoot) {
 }
 
 async function main() {
+  const tStart = Date.now();
   const startedAt = new Date().toISOString();
   const headSha = runGit(['rev-parse', 'HEAD']);
   const oldSha = runGit(['rev-parse', OLD_COMMIT]);
@@ -257,7 +296,8 @@ async function main() {
     });
 
     // Step 1a: Seed a 2-gen-old legacy cache BEFORE registering OLD SW so Chrome's creation-order
-    // caches.keys() has [000000legacy, <oldBuildCache>] -> proving sw.js prunes oldest and retains 1 prev gen!
+    // caches.keys() has [000000legacy, <oldBuildCache>] -> proving sw.js prunes oldest (2-gen-old)
+    // and intentionally retains 1 previous-gen cache for live-tab lazy-chunk safety!
     await page.goto(`${origin}/__seed`, { waitUntil: 'domcontentloaded', timeout: 15000 });
     await page.evaluate(async () => {
       await caches.open('lvtushouji-shell-000000legacy');
@@ -266,7 +306,7 @@ async function main() {
     // Visit root '/' on OLD build to register /sw.js (scope '/')
     log('Step 1a: Visiting / on OLD build to register OLD Service Worker...');
     await page.goto(`${origin}/`, { waitUntil: 'load', timeout: 30000 });
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(400);
     const oldSwState = await page.evaluate(async () => {
       const reg = await navigator.serviceWorker.ready;
       if (!navigator.serviceWorker.controller) {
@@ -275,7 +315,7 @@ async function main() {
           setTimeout(res, 5000);
         });
       }
-      const keys = await caches.keys();
+      const keys = (await caches.keys()).sort();
       return {
         scope: reg.scope,
         activeScript: reg.active ? reg.active.scriptURL : null,
@@ -307,44 +347,74 @@ async function main() {
     srv.setRoot(NEW_DIST, 'new');
     const newPhaseStartReqIdx = srv.getRequestLog().length;
 
-    // Step 3: Trigger SW update check + wait for new SW activation + reload /sandstorm/
-    log('Step 3: Triggering SW update & reloading /sandstorm/?test=1&autostart=1&mode=tdm&map=dust...');
+    // Step 3: Trigger immediate SW update via register('/sw.js', { scope: '/', updateViaCache: 'none' })
+    // (avoids Chromium's ~60s deferred soft-update queue stall on reg.update() right after navigation)
+    log('Step 3: Triggering immediate SW update & observing installing -> installed -> activating -> activated + controllerchange...');
     const swUpgradeResult = await page.evaluate(async (expectedNewCache) => {
-      const reg = await navigator.serviceWorker.getRegistration('/');
-      if (!reg) throw new Error('No SW registration found');
+      const t0 = performance.now();
+      const existingReg = await navigator.serviceWorker.getRegistration('/');
+      if (!existingReg) throw new Error('No SW registration found');
+      const prevController = navigator.serviceWorker.controller;
+      const cacheKeysBefore = (await caches.keys()).sort();
       const states = [];
+      const watched = new WeakSet();
+      let controllerChanged = false;
       let resolveActivated;
       const activatedDone = new Promise((resolve) => {
         resolveActivated = resolve;
-        setTimeout(() => resolve('timeout'), 15000);
       });
+      const timeoutHandle = setTimeout(() => resolveActivated('timeout'), 15000);
+
       const watch = (sw) => {
-        if (!sw) return;
+        if (!sw || watched.has(sw)) return;
+        watched.add(sw);
         states.push(sw.state);
-        if (sw.state === 'activated') resolveActivated('activated');
+        if (sw.state === 'activated') {
+          clearTimeout(timeoutHandle);
+          resolveActivated('activated');
+          return;
+        }
         sw.addEventListener('statechange', () => {
           states.push(sw.state);
-          if (sw.state === 'activated') resolveActivated('activated');
+          if (sw.state === 'activated') {
+            clearTimeout(timeoutHandle);
+            resolveActivated('activated');
+          }
         });
       };
-      navigator.serviceWorker.addEventListener('controllerchange', () => resolveActivated('controllerchange'), { once: true });
-      reg.addEventListener('updatefound', () => watch(reg.installing), { once: true });
-      await reg.update();
+
+      navigator.serviceWorker.addEventListener(
+        'controllerchange',
+        () => {
+          controllerChanged = true;
+        },
+        { once: true },
+      );
+      existingReg.addEventListener('updatefound', () => watch(existingReg.installing), { once: true });
+
+      const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' });
       if (reg.installing) watch(reg.installing);
+      else if (reg.waiting) watch(reg.waiting);
+
       const status = await activatedDone;
-      let keys = [];
+      let cacheKeysAfter = [];
       for (let i = 0; i < 20; i++) {
-        keys = (await caches.keys()).sort();
-        if (keys.includes(expectedNewCache) && !keys.includes('lvtushouji-shell-000000legacy')) break;
-        await new Promise((r) => setTimeout(r, 150));
+        cacheKeysAfter = (await caches.keys()).sort();
+        if (cacheKeysAfter.includes(expectedNewCache) && !cacheKeysAfter.includes('lvtushouji-shell-000000legacy')) break;
+        await new Promise((r) => setTimeout(r, 100));
       }
+      const controllerSwitched = controllerChanged || (navigator.serviceWorker.controller !== prevController);
       return {
         status,
+        updateDurationMs: Math.round(performance.now() - t0),
         states,
+        controllerChanged: controllerSwitched,
         activeState: reg.active ? reg.active.state : null,
         waitingState: reg.waiting ? reg.waiting.state : null,
         installingState: reg.installing ? reg.installing.state : null,
-        cacheKeys: keys,
+        cachePolicy: 'retain-1-prev-gen-prune-2-gen-old',
+        cacheKeysBefore,
+        cacheKeys: cacheKeysAfter,
         hasController: !!navigator.serviceWorker.controller,
       };
     }, newMeta.swCacheName);
@@ -355,9 +425,28 @@ async function main() {
       () => typeof Engine !== 'undefined' && typeof Input !== 'undefined' && Boolean(Engine && Input && window.FeedbackReporter),
       { timeout: 25000 },
     );
-    // Wait a moment for match init
     await page.waitForFunction(() => typeof Engine !== 'undefined' && Boolean(Engine && Engine.game), { timeout: 25000 });
-    await page.waitForTimeout(800);
+    await page.waitForTimeout(500);
+
+    // Verify all 19 map preview WebPs return HTTP 200 with image/webp under the upgraded SW
+    const webpCheck = await page.evaluate(async (files) => {
+      const results = await Promise.all(
+        files.map(async (f) => {
+          const res = await fetch(`/sandstorm/assets/maps/${f}`, { cache: 'no-store' });
+          return {
+            file: f,
+            status: res.status,
+            contentType: res.headers.get('content-type') || '',
+          };
+        }),
+      );
+      return {
+        total: results.length,
+        okCount: results.filter((r) => r.status === 200 && r.contentType.includes('image/webp')).length,
+        failed: results.filter((r) => r.status !== 200 || !r.contentType.includes('image/webp')),
+      };
+    }, newMeta.mapPreviewFiles);
+    log(`Map preview WebPs under upgraded SW: ${webpCheck.okCount}/${webpCheck.total} HTTP 200 image/webp`);
 
     const newSandstormState = await page.evaluate(async () => {
       const links = [...document.querySelectorAll('link[rel="stylesheet"]')].map((el) => el.getAttribute('href'));
@@ -468,9 +557,17 @@ async function main() {
     const assertions = {
       oldHasDifferentAppHash: oldMeta.appRef !== newMeta.appRef,
       oldHasDifferentSwHash: oldMeta.swCacheName !== newMeta.swCacheName,
+      swActivatedWithoutTimeout: swUpgradeResult.status === 'activated' && swUpgradeResult.activeState === 'activated' && swUpgradeResult.waitingState === null,
+      swLifecycleObserved:
+        swUpgradeResult.states.includes('installing') &&
+        swUpgradeResult.states.includes('installed') &&
+        swUpgradeResult.states.includes('activating') &&
+        swUpgradeResult.states.includes('activated'),
+      swControllerChanged: swUpgradeResult.controllerChanged === true,
       newHtmlHttp200: reloadResp && reloadResp.status() === 200,
       newHasHashedCss: newSandstormState.links.includes(newMeta.styleRef),
       newHasHashedAppJs: newSandstormState.scripts.includes(newMeta.appRef),
+      all19MapWebpsHttp200: webpCheck.total === 19 && webpCheck.okCount === 19,
       zeroStaleCssOrJs: !newSandstormState.links.includes('css/style.css') && !newSandstormState.scripts.includes(oldMeta.appRef),
       zeroNewPhase404s: newPhase404s.length === 0,
       newSwActiveAndControlling: newSandstormState.controlledBySw && newSandstormState.cacheKeys.includes(newMeta.swCacheName),
@@ -487,11 +584,14 @@ async function main() {
     };
 
     const failedAssertions = Object.entries(assertions).filter(([, ok]) => !ok).map(([k]) => k);
-    log(`Assertions summary: ${Object.keys(assertions).length - failedAssertions.length}/${Object.keys(assertions).length} passed; failed=${JSON.stringify(failedAssertions)}`);
+    const elapsedSec = ((Date.now() - tStart) / 1000).toFixed(2);
+    log(`Assertions summary: ${Object.keys(assertions).length - failedAssertions.length}/${Object.keys(assertions).length} passed in ${elapsedSec}s; failed=${JSON.stringify(failedAssertions)}`);
 
     const report = {
       startedAt,
       finishedAt: new Date().toISOString(),
+      elapsedSec: Number(elapsedSec),
+      oldRefArg: OLD_COMMIT,
       oldCommit: oldSha,
       newCommit: headSha,
       oldBuild: oldMeta,
@@ -499,6 +599,7 @@ async function main() {
       oldSwState,
       oldSandstormState,
       swUpgradeResult,
+      webpCheck,
       newSandstormState,
       newPhase404s,
       feedbackFlow,

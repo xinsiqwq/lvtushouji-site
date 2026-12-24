@@ -1552,15 +1552,33 @@ const Effects = (() => {
       const fullLife = Math.max(0.5, Number(dur) || 7.5);
       const elapsed = Math.max(0, Number(o.elapsed) || 0);
       if (elapsed >= fullLife) return null;
-      let patch = o.patch || null;
-      const hasVU = typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.createFirePatch === 'function';
+      const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+      const hasValidPatch = Boolean(o.patch && typeof o.patch === 'object' && Array.isArray(o.patch.cells));
+      let patch = hasValidPatch ? o.patch : null;
+      const createdAt = Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : (lastSimTime - elapsed);
+      // F07 (#09): 无 ID 旧快照恢复若已由 VolumetricUtil.importFireSnapshots 创建共享 patch，则直接复用而非重复建第二份
+      if (!patch && VU && typeof VU.findMatchingFirePatch === 'function' && !o.id && !o.uid && elapsed > 0) {
+        const ownedPatches = new Set();
+        for (let i = 0; i < fires.length; i++) {
+          if (fires[i] && fires[i].active && fires[i].patch) ownedPatches.add(fires[i].patch);
+        }
+        const matched = VU.findMatchingFirePatch({
+          pos,
+          createdAt,
+          life: fullLife,
+          maxDist: 0.7,
+          excludeSet: ownedPatches,
+        });
+        if (matched) patch = matched;
+      }
+      const hasVU = Boolean(VU && typeof VU.createFirePatch === 'function');
       if (!patch && hasVU) {
         const fireOpts = {
           id: o.id || o.uid,
           uid: o.uid || o.id,
           utilId: o.utilId,
           pos,
-          createdAt: Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : (lastSimTime - elapsed),
+          createdAt,
           life: fullLife,
           maxR: radius,
           cells: o.cells,
@@ -1570,11 +1588,11 @@ const Effects = (() => {
         if (o.ht !== undefined) fireOpts.ht = o.ht;
         if (o.round !== undefined) fireOpts.round = o.round;
         if (o.rd !== undefined) fireOpts.rd = o.rd;
-        patch = window.VolumetricUtil.createFirePatch(fireOpts);
+        patch = VU.createFirePatch(fireOpts);
         if (!patch || !patch.active) return null;
-      } else if (patch && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.applyExtinguishHistoryToFire === 'function') {
+      } else if (patch && VU && typeof VU.applyExtinguishHistoryToFire === 'function') {
         if (o.eid !== undefined || o.ht !== undefined || o.round !== undefined || o.rd !== undefined) {
-          window.VolumetricUtil.applyExtinguishHistoryToFire(patch, {
+          VU.applyExtinguishHistoryToFire(patch, {
             eid: o.eid,
             ht: o.ht,
             round: o.round,
@@ -1674,12 +1692,18 @@ const Effects = (() => {
       if (!fires.length && fireLight) fireLight.intensity = 0;
       return count;
     },
-    extinguishFiresNear(pos, radius = 4.2) {
+    extinguishFiresNear(pos, radius = 4.2, opts) {
       if (!pos) return 0;
+      const o = opts && typeof opts === 'object' ? opts : null;
+      const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+      const hasCausalCheck = Boolean(o && VU && typeof VU.isExtinguishCausallyValidForFire === 'function');
       let count = 0;
       for (let i = fires.length - 1; i >= 0; i--) {
         const f = fires[i];
         if (!f.active) { fires.splice(i, 1); continue; }
+        if (f.patch && hasCausalCheck && !VU.isExtinguishCausallyValidForFire(o, f.patch, { isHistoryReplay: false })) {
+          continue;
+        }
         if (f.patch && Array.isArray(f.patch.cells) && f.patch.cells.length) {
           let cellExt = 0, cellRem = 0;
           for (let c = 0; c < f.patch.cells.length; c++) {
