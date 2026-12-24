@@ -4186,6 +4186,7 @@ class NetClient {
           pellets: w.mag >= 2 ? 18 : 9,
           cooldownSec: w.mag >= 2 ? 0.48 : 0.28,
           soundKey: w.mag >= 2 ? 'shot_db_shotgun_double' : 'shot_db_shotgun',
+          kickMul: w.mag >= 2 ? 1.55 : 1.0,
         };
       const extraShell = Math.max(0, (dbl.shellsConsumed || 1) - 1);
       if (extraShell > 0 && !g.infiniteAmmo) w.mag = Math.max(0, w.mag - extraShell);
@@ -4196,6 +4197,7 @@ class NetClient {
         pellets: dbl.pellets || (isDouble ? 18 : 9),
         cooldownSec: dbl.cooldownSec || dbl.cycleSec || (isDouble ? 0.48 : 0.28),
         soundKey: dbl.soundKey || (isDouble ? 'shot_db_shotgun_double' : 'shot_db_shotgun'),
+        kickMul: (dbl.kickMul != null && Number.isFinite(dbl.kickMul)) ? dbl.kickMul : (isDouble ? 1.55 : 1.0),
       });
       return;
     }
@@ -4315,10 +4317,12 @@ class NetClient {
 
     P.recoilIdx += 1;
     P.fireInacc = Math.min(P.fireInacc + def.inaccFire, def.inaccFire * 12);
-    P.punchP += def.viewKick[0] * scMul * rand(0.9, 1.15);
-    const kickYaw = rand(-1, 1) * def.viewKick[1] * scMul;
+    const kickMul = ((fireOpts && Number.isFinite(fireOpts.kickMul) && fireOpts.kickMul > 0) ? fireOpts.kickMul : 1) * (isFan ? 1.25 : 1);
+    const vkMul = scMul * kickMul;
+    P.punchP += def.viewKick[0] * vkMul * rand(0.9, 1.15);
+    const kickYaw = rand(-1, 1) * def.viewKick[1] * vkMul;
     P.punchY += kickYaw;
-    P.punchR = (P.punchR || 0) + (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * scMul * 0.45);
+    P.punchR = (P.punchR || 0) + (kickYaw * 0.65 + rand(-0.35, 0.45) * def.viewKick[0] * vkMul * 0.45);
     this._predRecoilUntil = wallNow + Math.max(0.28, this._graceSec());
     // 仅栓动狙击枪开火后自动退出开镜；连狙(SCAR-20)与 AUG/SG553/P90/Vector 光学镜保持开镜连射
     if (def.scope && def.type === 'sniper' && !def.autoSniper && P.scoped) {

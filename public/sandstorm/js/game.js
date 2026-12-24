@@ -3979,6 +3979,9 @@ class Game {
       } else if (def.type === 'zeus') {
         own = !!a.inv.zeus;
         if (own) ok = false;
+      } else if (def.type === 'throwing_knife') {
+        own = !!a.inv.throwingKnife;
+        if (own) ok = false;
       } else {
         const cur = def.slot === 1 ? a.inv.primary : a.inv.secondary;
         own = !!cur && cur.id === id;
@@ -4008,12 +4011,13 @@ class Game {
     if (!md.infiniteMoney) a.money -= price;
     if (WEAPONS[id]) {
       const def = WEAPONS[id];
-      if (def.type !== 'grenade' && def.type !== 'zeus') {
+      if (def.type !== 'grenade' && def.type !== 'zeus' && def.type !== 'throwing_knife') {
         previous = def.slot === 1 ? a.inv.primary : a.inv.secondary;
         if (previous && md.id !== 'range') dropId = this.dropWeapon(a, previous).nid;
       }
       a.giveWeapon(id);
-      if (def.slot === 1 || def.slot === 2) purchased = def.slot === 1 ? a.inv.primary : a.inv.secondary;
+      if (def.type === 'throwing_knife') purchased = a.inv.throwingKnife;
+      else if (def.slot === 1 || def.slot === 2) purchased = def.slot === 1 ? a.inv.primary : a.inv.secondary;
     } else if (id === 'kevlar') {
       a.armor = 100;
     } else if (id === 'helmet') {
@@ -4136,6 +4140,11 @@ class Game {
         if (!a.inv.zeus || a.inv.zeus.mag <= 0) return false;
         a.inv.zeus = null;
         if (a.slot === 'zeus') { a.weapon = null; a.switchTo(a.bestSlot(), true); }
+      } else if (def.type === 'throwing_knife') {
+        if (!a.inv.throwingKnife || a.inv.throwingKnife.mag <= 0) return false;
+        if (entry.purchased && a.inv.throwingKnife !== entry.purchased) return false;
+        a.inv.throwingKnife = null;
+        if (a.slot === 'throwingKnife') { a.weapon = null; a.switchTo(a.bestSlot(), true); }
       } else if (def.slot === 1 || def.slot === 2) {
         const slot = def.slot === 1 ? 'primary' : 'secondary';
         if (!entry.purchased || a.inv[slot] !== entry.purchased) return false;
