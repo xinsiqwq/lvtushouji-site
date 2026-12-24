@@ -724,11 +724,24 @@ const RetakeEditor = (() => {
     },
 
     setConfig(partial) {
-      state.config = normalizeConfig(partial, state.config);
-      // 仅保存配置不会自动把非训练对局变成训练态；仅显式关闭时同步停用
-      if (partial && Object.prototype.hasOwnProperty.call(partial, 'enabled') && !state.config.enabled) {
+      const patch = Object.assign({}, partial && typeof partial === 'object' ? partial : {});
+      state.config = normalizeConfig(patch, state.config);
+      // V3 #10: 仅保存配置绝不自动启用训练态；仅显式关闭时同步停用
+      if (Object.prototype.hasOwnProperty.call(patch, 'enabled') && !state.config.enabled) {
         state.active = false;
+      } else if (!state.active) {
+        state.config.enabled = false;
       }
+      writeStorage(state.config);
+      return Object.assign({}, state.config);
+    },
+
+    // V3 #10: 专供“仅保存配置”按钮调用，只持久化编辑器参数，绝不激活训练态
+    saveConfig(partial) {
+      const patch = Object.assign({}, partial && typeof partial === 'object' ? partial : {});
+      delete patch.enabled;
+      state.config = normalizeConfig(patch, state.config);
+      if (!state.active) state.config.enabled = false;
       writeStorage(state.config);
       return Object.assign({}, state.config);
     },

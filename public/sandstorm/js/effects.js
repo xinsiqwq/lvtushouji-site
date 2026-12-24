@@ -1455,20 +1455,24 @@ const Effects = (() => {
       const createdAt = Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : (lastSimTime - elapsed);
       let vol = o.vol || null;
       if (!vol && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.createSmokeVolume === 'function') {
-        vol = window.VolumetricUtil.createSmokeVolume({
-          id: o.id,
+        const smokeOpts = {
+          id: o.id || o.uid,
+          uid: o.uid || o.id,
           pos,
           createdAt,
           life,
           maxR,
           world: o.world || curWorld,
           disruptions: o.disruptions,
-        });
+        };
+        if (o.round !== undefined) smokeOpts.round = o.round;
+        if (o.rd !== undefined) smokeOpts.rd = o.rd;
+        vol = window.VolumetricUtil.createSmokeVolume(smokeOpts);
       }
       const volCells = vol && Array.isArray(vol.cells) && vol.cells.length ? vol.cells : null;
       const coreTarget = volCells ? Math.min(168, Math.max(96, volCells.length * 3)) : 120;
       const s = {
-        id: (vol && vol.id) || o.id || ('smk_fx_' + smokes.length),
+        id: (vol && vol.id) || o.id || o.uid || ('smk_fx_' + smokes.length),
         pos: pos.clone ? pos.clone() : new THREE.Vector3(pos.x || 0, pos.y || 0, pos.z || 0),
         r: maxR * smoothstep(0, 2.2, elapsed) * (elapsed > life - 2 ? smoothstep(life + 1, life - 2, elapsed) : 1),
         maxR,
@@ -1549,9 +1553,11 @@ const Effects = (() => {
       const elapsed = Math.max(0, Number(o.elapsed) || 0);
       if (elapsed >= fullLife) return null;
       let patch = o.patch || null;
-      if (!patch && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.createFirePatch === 'function') {
-        patch = window.VolumetricUtil.createFirePatch({
-          id: o.id,
+      const hasVU = typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.createFirePatch === 'function';
+      if (!patch && hasVU) {
+        const fireOpts = {
+          id: o.id || o.uid,
+          uid: o.uid || o.id,
           utilId: o.utilId,
           pos,
           createdAt: Number.isFinite(Number(o.createdAt)) ? Number(o.createdAt) : (lastSimTime - elapsed),
@@ -1559,12 +1565,29 @@ const Effects = (() => {
           maxR: radius,
           cells: o.cells,
           world: o.world || curWorld,
-        });
+        };
+        if (o.eid !== undefined) fireOpts.eid = o.eid;
+        if (o.ht !== undefined) fireOpts.ht = o.ht;
+        if (o.round !== undefined) fireOpts.round = o.round;
+        if (o.rd !== undefined) fireOpts.rd = o.rd;
+        patch = window.VolumetricUtil.createFirePatch(fireOpts);
+        if (!patch || !patch.active) return null;
+      } else if (patch && typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.applyExtinguishHistoryToFire === 'function') {
+        if (o.eid !== undefined || o.ht !== undefined || o.round !== undefined || o.rd !== undefined) {
+          window.VolumetricUtil.applyExtinguishHistoryToFire(patch, {
+            eid: o.eid,
+            ht: o.ht,
+            round: o.round,
+            rd: o.rd,
+            world: o.world || curWorld,
+          });
+        }
+        if (!patch.active) return null;
       }
       const activeCells = (patch && Array.isArray(patch.cells)) ? patch.cells.filter((c) => c && c.active) : null;
       if (activeCells && !activeCells.length) return null;
       const f = {
-        id: (patch && patch.id) || o.id || ('fire_fx_' + fires.length),
+        id: (patch && patch.id) || o.id || o.uid || ('fire_fx_' + fires.length),
         pos: pos.clone ? pos.clone() : new THREE.Vector3(pos.x || 0, pos.y || 0, pos.z || 0),
         r: radius,
         t: elapsed,

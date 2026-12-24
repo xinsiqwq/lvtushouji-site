@@ -1035,6 +1035,9 @@ const FunModes = (() => {
   // ==================================================================
   function onActorSpawn(game, actor) {
     if (!game || !actor) return;
+    if (actor._infNadeRefillPending && typeof actor._infNadeRefillPending.clear === 'function') {
+      actor._infNadeRefillPending.clear();
+    }
     const mut = game.mut || {};
     if (mut.nadefest && game.mode && game.mode.id !== 'parkour' && !actor.isZombie) {
       if (!actor.inv.nades) actor.inv.nades = emptyNades();
@@ -1054,25 +1057,41 @@ const FunModes = (() => {
 
   function onNadeThrown(game, actor, nadeId) {
     if (!game || !actor || actor.isZombie) return;
-    const infiniteNades = !!(game.opts && game.opts.infiniteNades);
+    const infiniteNades = !!(game.opts && game.opts.infiniteNades) || !!(game.mode && game.mode.sameLoadout && game.mode.sameLoadout.infiniteNades);
     if (infiniteNades) {
-      const cap = (typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) ? ModesV9.MAX_ACTIVE_NADES : 12;
+      const maxLim = (typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) ? ModesV9.MAX_ACTIVE_NADES : 12;
+      const cap = Math.max(1, Math.min(Number(game.opts && game.opts.maxActiveNades) || maxLim, maxLim));
       const delay = (typeof ModesV9 !== 'undefined' && ModesV9.NADE_REFILL_DELAY_SEC) ? ModesV9.NADE_REFILL_DELAY_SEC : 1.6;
       if (typeof ModesV9 !== 'undefined' && ModesV9.recordInfiniteNadeThrow) {
         ModesV9.recordInfiniteNadeThrow(actor, game.time || 0);
       }
+      const key = nadeId || 'he';
+      if (!actor._infNadeRefillPending) actor._infNadeRefillPending = new Set();
+      if (actor._infNadeRefillPending.has(key)) return;
       if (typeof game.later === 'function') {
-        game.later(delay, () => {
-          if (!actor.alive || actor.disconnected || actor.isZombie) return;
-          const activeNades = Array.isArray(game.grenades) ? game.grenades.length : 0;
-          if (activeNades >= cap) return;
+        actor._infNadeRefillPending.add(key);
+        const attemptRefill = () => {
+          if (!actor.alive || actor.disconnected || actor.isZombie) {
+            actor._infNadeRefillPending.delete(key);
+            return;
+          }
           if (!actor.inv.nades) actor.inv.nades = emptyNades();
-          const key = nadeId || 'he';
-          actor.inv.nades[key] = Math.max(actor.inv.nades[key] || 0, 1);
+          if ((actor.inv.nades[key] || 0) >= 1) {
+            actor._infNadeRefillPending.delete(key);
+            return;
+          }
+          const activeNades = Array.isArray(game.grenades) ? game.grenades.length : 0;
+          if (activeNades >= cap) {
+            game.later(0.5, attemptRefill);
+            return;
+          }
+          actor._infNadeRefillPending.delete(key);
+          actor.inv.nades[key] = 1;
           if (actor.isPlayer && typeof Sound !== 'undefined' && Sound.play) {
             Sound.play('magin', { vol: 0.35, rate: 1.35 });
           }
-        });
+        };
+        game.later(delay, attemptRefill);
       }
       return;
     }
@@ -1090,13 +1109,15 @@ const FunModes = (() => {
 
   function canThrowNade(game, actor) {
     if (!game || !actor) return true;
-    if (!(game.opts && game.opts.infiniteNades)) return true;
+    const infiniteNades = !!(game.opts && game.opts.infiniteNades) || !!(game.mode && game.mode.sameLoadout && game.mode.sameLoadout.infiniteNades);
+    if (!infiniteNades) return true;
     const activeCount = Array.isArray(game.grenades) ? game.grenades.length : 0;
-    const maxCap = (game.opts && game.opts.maxActiveNades) || ((typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) || 12);
+    const maxLim = (typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) ? ModesV9.MAX_ACTIVE_NADES : 12;
+    const maxCap = Math.max(1, Math.min(Number(game.opts && game.opts.maxActiveNades) || maxLim, maxLim));
     if (typeof ModesV9 !== 'undefined' && typeof ModesV9.canSpawnInfiniteNade === 'function') {
       return ModesV9.canSpawnInfiniteNade(activeCount, actor, game.time || 0, maxCap).allowed;
     }
-    return activeCount < Math.min(12, maxCap);
+    return activeCount < maxCap;
   }
 
   function onDamageDealt(game, attacker, victim, dmg, group, killed) {

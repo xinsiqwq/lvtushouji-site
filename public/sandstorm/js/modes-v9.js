@@ -2628,10 +2628,10 @@ const ModesV9 = (() => {
         const ev = { actorId: a.id, pos: _vec3(a.pos), t: (this.g && this.g.time) || 0 };
         emitted.push(ev);
         if (this.g && typeof this.g.playAt === 'function') {
-          this.g.playAt('ping', _toThreeVec3(a.pos), { vol: 0.72, ref: 6, maxDist: 34 });
+          this.g.playAt('ping', _toThreeVec3(a.pos), { vol: 0.72, ref: 6, maxDist: 34, src: a.id, srcId: a.id, propHint: true });
         }
         if (this.g && typeof this.g.emit === 'function') {
-          this.g.emit({ t: 'prophunt_hint', id: a.id, p: [ev.pos.x, ev.pos.y, ev.pos.z] });
+          this.g.emit({ t: 'prophunt_hint', id: a.id, srcId: a.id, maxDist: 34, p: [ev.pos.x, ev.pos.y, ev.pos.z] });
         }
       }
       if (emitted.length) this.hintsEmitted.push({ t: (this.g && this.g.time) || 0, count: emitted.length, finalPhase: this.isFinalPhase() });

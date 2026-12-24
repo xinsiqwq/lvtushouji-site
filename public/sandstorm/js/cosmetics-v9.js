@@ -1255,22 +1255,12 @@
 
   function clearActiveLoadoutInternal(shouldEmit) {
     activeMatchLoadout = null;
+    savedGlobalAchCosmetics = null;
     if (typeof Skins !== 'undefined' && typeof Skins.setLoadoutOverride === 'function') {
       Skins.setLoadoutOverride(null);
     }
-    if (typeof window !== 'undefined' && window.AchievementsV9) {
-      if (typeof window.AchievementsV9.setLoadoutOverride === 'function') {
-        window.AchievementsV9.setLoadoutOverride(null);
-      } else if (savedGlobalAchCosmetics) {
-        const prev = savedGlobalAchCosmetics;
-        savedGlobalAchCosmetics = null;
-        if (typeof window.AchievementsV9.setEquippedDogtagStyle === 'function' && prev.dogtagStyle) {
-          window.AchievementsV9.setEquippedDogtagStyle(prev.dogtagStyle, { force: true });
-        }
-        if (typeof window.AchievementsV9.setEquippedMvpMusicKit === 'function' && prev.mvpMusicKit) {
-          window.AchievementsV9.setEquippedMvpMusicKit(prev.mvpMusicKit, { force: true });
-        }
-      }
+    if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.setLoadoutOverride === 'function') {
+      window.AchievementsV9.setLoadoutOverride(null);
     }
     if (shouldEmit) emitChange();
   }
@@ -1773,20 +1763,30 @@
         resolvedGlove = { id: 'tactical_black', wear: 0.08 };
       }
 
-      // dogtagStyle
+      // dogtagStyle（读取持久化全局默认而非临时覆写，避免换边时沿用上一阵营的临时覆写）
+      const defaultPersistentDogtag = (typeof window !== 'undefined' && window.AchievementsV9)
+        ? (typeof window.AchievementsV9.getPersistentDogtagStyle === 'function'
+          ? window.AchievementsV9.getPersistentDogtagStyle()
+          : (typeof window.AchievementsV9.getEquippedDogtagStyle === 'function' ? window.AchievementsV9.getEquippedDogtagStyle() : 'tactical_steel'))
+        : 'tactical_steel';
       const rawDogtag = (modePreset && modePreset.dogtagStyle)
         || defPreset.dogtagStyle
-        || ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedDogtagStyle) ? window.AchievementsV9.getEquippedDogtagStyle() : 'tactical_steel');
+        || defaultPersistentDogtag;
       let resolvedDogtag = rawDogtag || 'tactical_steel';
       if (!checkUnlock('dogtag', resolvedDogtag)) {
         fallbacks.push({ kind: 'dogtag', requested: resolvedDogtag, fallback: 'tactical_steel' });
         resolvedDogtag = 'tactical_steel';
       }
 
-      // mvpMusicKit
+      // mvpMusicKit（读取持久化全局默认而非临时覆写，避免换边时沿用上一阵营的临时覆写）
+      const defaultPersistentMusic = (typeof window !== 'undefined' && window.AchievementsV9)
+        ? (typeof window.AchievementsV9.getPersistentMvpMusicKit === 'function'
+          ? window.AchievementsV9.getPersistentMvpMusicKit()
+          : (typeof window.AchievementsV9.getEquippedMvpMusicKit === 'function' ? window.AchievementsV9.getEquippedMvpMusicKit() : 'default_sandstorm'))
+        : 'default_sandstorm';
       const rawMusic = (modePreset && modePreset.mvpMusicKit)
         || defPreset.mvpMusicKit
-        || ((typeof window !== 'undefined' && window.AchievementsV9 && window.AchievementsV9.getEquippedMvpMusicKit) ? window.AchievementsV9.getEquippedMvpMusicKit() : 'default_sandstorm');
+        || defaultPersistentMusic;
       let resolvedMusic = rawMusic || 'default_sandstorm';
       if (!checkUnlock('music', resolvedMusic)) {
         fallbacks.push({ kind: 'music', requested: resolvedMusic, fallback: 'default_sandstorm' });
@@ -1833,31 +1833,12 @@
         }
       }
 
-      // 3) 非破坏性应用军牌样式 & MVP 音乐盒（退出预览/对局通过 clearActiveLoadout 还原全局配置）
-      if (typeof window !== 'undefined' && window.AchievementsV9) {
-        if (typeof window.AchievementsV9.setLoadoutOverride === 'function') {
-          window.AchievementsV9.setLoadoutOverride({
-            dogtagStyle: resolved.dogtagStyle,
-            mvpMusicKit: resolved.mvpMusicKit,
-          });
-        } else {
-          if (!savedGlobalAchCosmetics) {
-            savedGlobalAchCosmetics = {
-              dogtagStyle: typeof window.AchievementsV9.getEquippedDogtagStyle === 'function'
-                ? window.AchievementsV9.getEquippedDogtagStyle()
-                : 'tactical_steel',
-              mvpMusicKit: typeof window.AchievementsV9.getEquippedMvpMusicKit === 'function'
-                ? window.AchievementsV9.getEquippedMvpMusicKit()
-                : 'default_sandstorm',
-            };
-          }
-          if (typeof window.AchievementsV9.setEquippedDogtagStyle === 'function' && resolved.dogtagStyle) {
-            window.AchievementsV9.setEquippedDogtagStyle(resolved.dogtagStyle, { force: false });
-          }
-          if (typeof window.AchievementsV9.setEquippedMvpMusicKit === 'function' && resolved.mvpMusicKit) {
-            window.AchievementsV9.setEquippedMvpMusicKit(resolved.mvpMusicKit, { force: false });
-          }
-        }
+      // 3) V3 #16: 严格通过 AchievementsV9.setLoadoutOverride 非破坏性应用军牌样式 & MVP 音乐盒（绝不调用持久 setter 或 Settings.save）
+      if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.setLoadoutOverride === 'function') {
+        window.AchievementsV9.setLoadoutOverride({
+          dogtagStyle: resolved.dogtagStyle,
+          mvpMusicKit: resolved.mvpMusicKit,
+        });
       }
       emitChange();
       return resolved;

@@ -1748,6 +1748,8 @@ class Actor {
     if (count <= 0) { this.nadeHold = 0; return; }
     if (this.game.noFire) return;
     if ((c.attack || c.attack2) && !this.nadeHold) {
+      if (typeof this.game.canSpawnGrenade === 'function' && !this.game.canSpawnGrenade(this)) return;
+      if (typeof FunModes !== 'undefined' && typeof FunModes.canThrowNade === 'function' && !FunModes.canThrowNade(this.game, this)) return;
       this.nadeHold = c.attack ? 1 : 2; this.pinTime = now;
       this.events.push({ t: 'pin', id: wid });
       this.sfx(wid === 'molotov' ? 'lighter' : 'pin', 0.5);
@@ -1764,10 +1766,13 @@ class Actor {
   }
   throwNade() {
     const g = this.game, id = this.weapon && this.weapon.id;
-    if (!id || !this.inv.nades || (this.inv.nades[id] || 0) <= 0) return;
-    this.spawnProtect = 0;
+    if (!id || !this.inv.nades || (this.inv.nades[id] || 0) <= 0) return false;
+    if (typeof g.canSpawnGrenade === 'function' && !g.canSpawnGrenade(this)) return false;
+    if (typeof FunModes !== 'undefined' && typeof FunModes.canThrowNade === 'function' && !FunModes.canThrowNade(g, this)) return false;
     const { src, vel } = this.computeThrow(this.throwStrength);
-    g.spawnGrenade(id, src, vel, this);
+    const spawned = g.spawnGrenade(id, src, vel, this);
+    if (spawned === null) return false;
+    this.spawnProtect = 0;
     if (this.isPlayer && g.mode && g.mode.id === 'range') {
       g.mode.lastNade = { id, pos: src.clone(), vel: vel.clone(), strength: this.throwStrength };
     } else {
@@ -1781,6 +1786,7 @@ class Actor {
       if ((this.inv.nades[id] || 0) > 0) { this.weapon = null; this.nadeId = id; this.switchTo('nade'); }
       else if (!this.switchTo(this.lastSlot !== 'nade' ? this.lastSlot : this.bestSlot())) this.switchTo(this.bestSlot());
     });
+    return true;
   }
 
   updateC4(dt) {

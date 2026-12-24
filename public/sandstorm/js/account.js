@@ -86,6 +86,32 @@ const SandstormAccount = {
   _applyingCloud: false,
   _saveTimer: null,
   _syncInFlight: null,
+  _authSessionGen: 0,
+  _profileReqSeq: 0,
+  _lastAppliedProfileSeq: 0,
+  _pendingSaveOwnerId: '',
+  _pendingSaveGen: 0,
+
+  _bumpAuthSessionGen() {
+    this._authSessionGen = (Number(this._authSessionGen) || 0) + 1;
+    return this._authSessionGen;
+  },
+
+  _cancelPendingSaves() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    this._pendingSaveOwnerId = '';
+    this._pendingSaveGen = 0;
+  },
+
+  _isSessionCurrent(ownerId, authSessionGen) {
+    if (authSessionGen !== this._authSessionGen) return false;
+    const curId = this.getUserId();
+    if (!ownerId) return !curId;
+    return curId === ownerId;
+  },
 
   isEmbedded() {
     try {
@@ -483,12 +509,14 @@ const SandstormAccount = {
 
   async fetchMe(opts) {
     const force = !!(opts && opts.force);
+    const reqGen = this._authSessionGen;
     try {
       const res = await fetch('/api/account/me', {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (this._authSessionGen !== reqGen) return null;
       if (!res.ok) {
         if (force && res.status === 401) {
           await this.applyAuthState({ user: null }, { fromParent: false });
@@ -497,6 +525,7 @@ const SandstormAccount = {
         return null;
       }
       const data = await res.json();
+      if (this._authSessionGen !== reqGen) return null;
       const hasServerUser = Boolean(data && data.user && data.user.id);
       if (force || !this._receivedParentState || (hasServerUser && !this.isAuthenticated())) {
         await this.applyAuthState({
@@ -510,6 +539,7 @@ const SandstormAccount = {
       this._markReady();
       return data;
     } catch (e) {
+      if (this._authSessionGen !== reqGen) return null;
       if (typeof SandstormLog !== 'undefined') {
         SandstormLog.warn('sandstorm', 'account fetchMe failed', { path: '/api/account/me', method: 'GET', meta: { err: e && e.message } });
       }
@@ -525,14 +555,18 @@ const SandstormAccount = {
 
   async ensureCsrfToken(forceRefresh) {
     if (!forceRefresh && this.csrfToken) return this.csrfToken;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     try {
       const res = await fetch('/api/account/me', {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return '';
       if (res.ok) {
         const data = await res.json();
+        if (!this._isSessionCurrent(ownerId, reqGen)) return '';
         if (data && typeof data.csrfToken === 'string') {
           this.csrfToken = data.csrfToken;
         }
@@ -541,6 +575,7 @@ const SandstormAccount = {
         }
       }
     } catch (e) { /* ignore */ }
+    if (!this._isSessionCurrent(ownerId, reqGen)) return '';
     return this.csrfToken || '';
   },
 
@@ -554,65 +589,74 @@ const SandstormAccount = {
 
   _applyProfileToLocal(profile, userId, applySettings) {
     if (!profile || typeof profile !== 'object') return;
+    const curUid = this.getUserId();
+    if (userId && curUid && userId !== curUid) return;
+    if (profile.userId && curUid && String(profile.userId) !== curUid) return;
     this.profile = profile;
     if (profile.careerTotal) {
       this.writeCareerCache(profile.careerTotal, userId);
     }
-    if (
-      typeof window !== 'undefined' &&
-      window.AchievementsV9 &&
-      typeof window.AchievementsV9.mergeCloudState === 'function' &&
-      profile.settings &&
-      typeof profile.settings === 'object'
-    ) {
-      const cloudAch = profile.settings.achievementsV9 || {
-        dogtagStyle: profile.settings.dogtagStyle,
-        mvpMusicKit: profile.settings.mvpMusicKit,
-        mvpMusicMute: profile.settings.mvpMusicMute,
-      };
-      window.AchievementsV9.mergeCloudState(cloudAch, {
-        ownerUserId: userId || '',
-        preferCloudCosmetics: applySettings !== false,
-      });
-    }
-    if (
-      typeof window !== 'undefined' &&
-      window.CosmeticsV9
-    ) {
-      if (userId && typeof window.CosmeticsV9.setAccountScope === 'function') {
-        window.CosmeticsV9.setAccountScope(userId);
-      }
+    const prevApplying = this._applyingCloud;
+    this._applyingCloud = true;
+    try {
       if (
-        typeof window.CosmeticsV9.mergeCloudState === 'function' &&
+        typeof window !== 'undefined' &&
+        window.AchievementsV9 &&
+        typeof window.AchievementsV9.mergeCloudState === 'function' &&
         profile.settings &&
-        typeof profile.settings === 'object' &&
-        profile.settings.cosmeticsV9 &&
-        typeof profile.settings.cosmeticsV9 === 'object'
+        typeof profile.settings === 'object'
       ) {
-        window.CosmeticsV9.mergeCloudState(profile.settings.cosmeticsV9, {
+        const cloudAch = profile.settings.achievementsV9 || {
+          dogtagStyle: profile.settings.dogtagStyle,
+          mvpMusicKit: profile.settings.mvpMusicKit,
+          mvpMusicMute: profile.settings.mvpMusicMute,
+        };
+        window.AchievementsV9.mergeCloudState(cloudAch, {
           ownerUserId: userId || '',
-          preferCloud: applySettings !== false,
+          preferCloudCosmetics: applySettings !== false,
         });
       }
-    }
-    if (
-      applySettings !== false &&
-      typeof Settings !== 'undefined' &&
-      typeof Settings.applyCloud === 'function'
-    ) {
-      const cloudSettings = Object.assign(
-        {},
-        (profile.settings && typeof profile.settings === 'object') ? profile.settings : {},
-      );
-      if (profile.unlockedItems && typeof profile.unlockedItems === 'object') {
-        cloudSettings.unlockedItems = profile.unlockedItems;
+      if (
+        typeof window !== 'undefined' &&
+        window.CosmeticsV9
+      ) {
+        if (userId && typeof window.CosmeticsV9.setAccountScope === 'function') {
+          window.CosmeticsV9.setAccountScope(userId);
+        }
+        if (
+          typeof window.CosmeticsV9.mergeCloudState === 'function' &&
+          profile.settings &&
+          typeof profile.settings === 'object' &&
+          profile.settings.cosmeticsV9 &&
+          typeof profile.settings.cosmeticsV9 === 'object'
+        ) {
+          window.CosmeticsV9.mergeCloudState(profile.settings.cosmeticsV9, {
+            ownerUserId: userId || '',
+            preferCloud: applySettings !== false,
+          });
+        }
       }
-      if (typeof profile.parkourBestMs === 'number' && profile.parkourBestMs > 0) {
-        cloudSettings.parkourBestMs = profile.parkourBestMs;
+      if (
+        applySettings !== false &&
+        typeof Settings !== 'undefined' &&
+        typeof Settings.applyCloud === 'function'
+      ) {
+        const cloudSettings = Object.assign(
+          {},
+          (profile.settings && typeof profile.settings === 'object') ? profile.settings : {},
+        );
+        if (profile.unlockedItems && typeof profile.unlockedItems === 'object') {
+          cloudSettings.unlockedItems = profile.unlockedItems;
+        }
+        if (typeof profile.parkourBestMs === 'number' && profile.parkourBestMs > 0) {
+          cloudSettings.parkourBestMs = profile.parkourBestMs;
+        }
+        if (Object.keys(cloudSettings).length > 0) {
+          Settings.applyCloud(cloudSettings);
+        }
       }
-      if (Object.keys(cloudSettings).length > 0) {
-        Settings.applyCloud(cloudSettings);
-      }
+    } finally {
+      this._applyingCloud = prevApplying;
     }
   },
 
@@ -638,10 +682,11 @@ const SandstormAccount = {
     const prevUserId = this.user ? this.user.id : '';
 
     if (!nextUser) {
-      if (this._saveTimer) {
-        clearTimeout(this._saveTimer);
-        this._saveTimer = null;
-      }
+      // V3 #15: 登出立即递增会话代次、取消未执行保存并解除在途同步绑定，防止旧响应污染登出后的游客/下个账号
+      this._bumpAuthSessionGen();
+      this._cancelPendingSaves();
+      this._syncInFlight = null;
+      this._lastAppliedProfileSeq = this._profileReqSeq;
       const meta = this.getSyncMeta();
       const cachedCareer = this.readCareerCache();
       const cosScope = (
@@ -680,20 +725,26 @@ const SandstormAccount = {
       return;
     }
 
-    this.user = nextUser;
-    if (nextCsrf) this.csrfToken = nextCsrf;
-
     const meta = this.getSyncMeta();
     const prevOwnedUserId = prevUserId || meta.ownerUserId || '';
     const isDirectAccountSwitch = Boolean(prevOwnedUserId && prevOwnedUserId !== nextUser.id);
     const userChanged = prevUserId !== nextUser.id || (meta.ownerUserId && meta.ownerUserId !== nextUser.id);
 
+    // V3 #15: 登录或切换账号立即递增会话代次、中止旧账号待保存定时器与在途同步
+    if (userChanged || isDirectAccountSwitch) {
+      this._bumpAuthSessionGen();
+      this._cancelPendingSaves();
+      this._syncInFlight = null;
+      this._lastAppliedProfileSeq = this._profileReqSeq;
+    }
+
+    this.user = nextUser;
+    if (nextCsrf) this.csrfToken = nextCsrf;
+
     // RW2 #15: 直接从账号 A 切到账号 B（未经登出态）时，立即中止 A 的待保存定时器、丢弃未提交草稿与内存态，严禁 A 的饰品/生涯并入 B！
     if (isDirectAccountSwitch) {
-      if (this._saveTimer) {
-        clearTimeout(this._saveTimer);
-        this._saveTimer = null;
-      }
+      this._cancelPendingSaves();
+      this.profile = null;
       try { localStorage.removeItem(SANDSTORM_CAREER_KEY); } catch (e) { /* ignore */ }
       if (typeof Settings !== 'undefined' && Settings.data) {
         Settings.data.cosmeticsV9 = null;
@@ -743,17 +794,23 @@ const SandstormAccount = {
     if (!this.isAuthenticated()) return null;
     if (this._syncInFlight) return this._syncInFlight;
 
-    this._syncInFlight = (async () => {
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
+    const reqSeq = ++this._profileReqSeq;
+
+    const myPromise = (async () => {
       this.syncStatus = 'syncing';
       this._emit();
 
       // If embedded in ArenaPage, allow AuthProvider's syncLocalDataToCloud a brief head start
       if (this.isEmbedded() && this._receivedParentState && this.getGuestDelta()) {
         await new Promise((r) => setTimeout(r, 300));
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       }
 
       try {
         const csrf = await this.ensureCsrfToken();
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
         const meta = this.getSyncMeta();
         const guestDelta = this.getGuestDelta();
         const legacyCareer = !meta.legacyMigrated ? this.readCareerCache() : null;
@@ -771,8 +828,8 @@ const SandstormAccount = {
 
         let cosExport = null;
         if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.exportSyncState === 'function') {
-          if (typeof window.CosmeticsV9.setAccountScope === 'function' && typeof window.CosmeticsV9.getAccountScope === 'function' && window.CosmeticsV9.getAccountScope() !== this.user.id) {
-            window.CosmeticsV9.setAccountScope(this.user.id);
+          if (typeof window.CosmeticsV9.setAccountScope === 'function' && typeof window.CosmeticsV9.getAccountScope === 'function' && window.CosmeticsV9.getAccountScope() !== ownerId) {
+            window.CosmeticsV9.setAccountScope(ownerId);
           }
           cosExport = window.CosmeticsV9.exportSyncState();
           settingsData.cosmeticsV9 = cosExport;
@@ -796,6 +853,9 @@ const SandstormAccount = {
           body: JSON.stringify(payload),
         });
 
+        // V3 #15: 若在途期间发生切号或登出，立即静默丢弃过期响应，绝不覆盖新会话状态！
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
+
         if (res.status === 401) {
           this.syncStatus = 'error';
           await this.applyAuthState({ user: null });
@@ -811,12 +871,22 @@ const SandstormAccount = {
         }
 
         const json = await res.json();
-        this.clearGuestDelta();
-        this.setSyncMeta({ ownerUserId: this.user.id, legacyMigrated: true });
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
 
         const mergedProf = this._mergeProfileEnvelope(json);
+        if (mergedProf && mergedProf.userId && String(mergedProf.userId) !== ownerId) {
+          return null;
+        }
+        if (reqSeq < this._lastAppliedProfileSeq) {
+          return null;
+        }
+
+        this.clearGuestDelta();
+        this.setSyncMeta({ ownerUserId: ownerId, legacyMigrated: true });
+
         if (mergedProf) {
-          this._applyProfileToLocal(mergedProf, this.user.id, true);
+          this._lastAppliedProfileSeq = reqSeq;
+          this._applyProfileToLocal(mergedProf, ownerId, true);
           this.syncStatus = 'synced';
           this._notifyParentProfileUpdated(mergedProf);
         } else {
@@ -825,6 +895,7 @@ const SandstormAccount = {
         this._emit();
         return json;
       } catch (e) {
+        if (!this._isSessionCurrent(ownerId, reqGen)) return null;
         if (typeof SandstormLog !== 'undefined') {
           SandstormLog.warn('sandstorm', 'account syncOnLogin network error', { path: '/api/sandstorm/sync', method: 'POST', meta: { err: e && e.message } });
         }
@@ -832,26 +903,38 @@ const SandstormAccount = {
         this._emit();
         return null;
       } finally {
-        this._syncInFlight = null;
+        if (this._syncInFlight === myPromise) {
+          this._syncInFlight = null;
+        }
       }
     })();
 
-    return this._syncInFlight;
+    this._syncInFlight = myPromise;
+    return myPromise;
   },
 
   scheduleSettingsSave() {
     if (!this.isAuthenticated() || this._applyingCloud) return;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     if (this._saveTimer) clearTimeout(this._saveTimer);
+    this._pendingSaveOwnerId = ownerId;
+    this._pendingSaveGen = reqGen;
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
+      if (!this._isSessionCurrent(ownerId, reqGen)) return;
       void this.saveSettingsNow();
     }, 1500);
   },
 
   async saveSettingsNow() {
     if (!this.isAuthenticated()) return null;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
+    const reqSeq = ++this._profileReqSeq;
     try {
       const csrf = await this.ensureCsrfToken();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const settingsData = typeof Settings !== 'undefined' && Settings.data ? Object.assign({}, Settings.data) : {};
       let achExport = null;
       if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.exportSyncState === 'function') {
@@ -863,8 +946,8 @@ const SandstormAccount = {
       }
       let cosExport = null;
       if (typeof window !== 'undefined' && window.CosmeticsV9 && typeof window.CosmeticsV9.exportSyncState === 'function') {
-        if (typeof window.CosmeticsV9.setAccountScope === 'function' && typeof window.CosmeticsV9.getAccountScope === 'function' && window.CosmeticsV9.getAccountScope() !== this.user.id) {
-          window.CosmeticsV9.setAccountScope(this.user.id);
+        if (typeof window.CosmeticsV9.setAccountScope === 'function' && typeof window.CosmeticsV9.getAccountScope === 'function' && window.CosmeticsV9.getAccountScope() !== ownerId) {
+          window.CosmeticsV9.setAccountScope(ownerId);
         }
         cosExport = window.CosmeticsV9.exportSyncState();
         settingsData.cosmeticsV9 = cosExport;
@@ -886,6 +969,8 @@ const SandstormAccount = {
         body: JSON.stringify(payload),
       });
 
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
+
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
@@ -898,8 +983,12 @@ const SandstormAccount = {
       }
 
       const json = await res.json();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const mergedProf = this._mergeProfileEnvelope(json);
       if (mergedProf) {
+        if (mergedProf.userId && String(mergedProf.userId) !== ownerId) return null;
+        if (reqSeq < this._lastAppliedProfileSeq) return null;
+        this._lastAppliedProfileSeq = reqSeq;
         this.profile = mergedProf;
         this.syncStatus = 'synced';
         this._notifyParentProfileUpdated(mergedProf);
@@ -913,22 +1002,30 @@ const SandstormAccount = {
 
   async refreshProfile() {
     if (!this.isAuthenticated()) return null;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
+    const reqSeq = ++this._profileReqSeq;
     try {
       const res = await fetch('/api/sandstorm/profile', {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
       }
       if (!res.ok) return null;
       const json = await res.json();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const mergedProf = this._mergeProfileEnvelope(json);
       if (mergedProf) {
+        if (mergedProf.userId && String(mergedProf.userId) !== ownerId) return null;
+        if (reqSeq < this._lastAppliedProfileSeq) return null;
+        this._lastAppliedProfileSeq = reqSeq;
         const applySettings = !this._saveTimer;
-        this._applyProfileToLocal(mergedProf, this.user.id, applySettings);
+        this._applyProfileToLocal(mergedProf, ownerId, applySettings);
         this.syncStatus = 'synced';
         this._notifyParentProfileUpdated(mergedProf);
         this._emit();
@@ -1035,8 +1132,11 @@ const SandstormAccount = {
     }
 
     if (!this.isAuthenticated() || !payload.runToken) return { localOnly: true, timeMs, mapId, track };
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     try {
       const csrf = await this.ensureCsrfToken();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const res = await fetch('/api/sandstorm/parkour', {
         method: 'POST',
         credentials: 'same-origin',
@@ -1054,6 +1154,7 @@ const SandstormAccount = {
           peakSpeed,
         }),
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
@@ -1065,10 +1166,13 @@ const SandstormAccount = {
         return null;
       }
       const json = await res.json().catch(() => null);
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (json && json.profile) {
-        this._applyProfileToLocal(json.profile, this.user.id, false);
-        this._notifyParentProfileUpdated(json.profile);
-        this._emit();
+        if (!json.profile.userId || String(json.profile.userId) === ownerId) {
+          this._applyProfileToLocal(json.profile, ownerId, false);
+          this._notifyParentProfileUpdated(json.profile);
+          this._emit();
+        }
       }
       return json;
     } catch (e) {
@@ -1133,8 +1237,11 @@ const SandstormAccount = {
 
   async startWeeklyRun() {
     if (!this.isAuthenticated()) return null;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     try {
       const csrf = await this.ensureCsrfToken();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const res = await fetch('/api/sandstorm/weekly/start', {
         method: 'POST',
         credentials: 'same-origin',
@@ -1144,6 +1251,7 @@ const SandstormAccount = {
         },
         body: '{}',
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
@@ -1157,8 +1265,11 @@ const SandstormAccount = {
 
   async submitWeeklyRun(payload) {
     if (!this.isAuthenticated() || !payload || typeof payload !== 'object') return null;
+    const ownerId = this.getUserId();
+    const reqGen = this._authSessionGen;
     try {
       const csrf = await this.ensureCsrfToken();
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       const res = await fetch('/api/sandstorm/weekly/submit', {
         method: 'POST',
         credentials: 'same-origin',
@@ -1168,11 +1279,13 @@ const SandstormAccount = {
         },
         body: JSON.stringify(payload),
       });
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (res.status === 401) {
         await this.applyAuthState({ user: null });
         return null;
       }
       const json = await res.json().catch(() => null);
+      if (!this._isSessionCurrent(ownerId, reqGen)) return null;
       if (!res.ok) {
         if (typeof SandstormLog !== 'undefined') {
           SandstormLog.warn('sandstorm', 'submitWeeklyRun failed', { path: '/api/sandstorm/weekly/submit', method: 'POST', status: res.status, meta: { error: json && json.error } });

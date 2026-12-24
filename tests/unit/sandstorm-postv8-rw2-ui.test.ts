@@ -364,17 +364,19 @@ describe('SANDSTORM Post-V8 RW2 · Optics (#11), R02 (#28), C08 (#35), UI Wiring
     expect(allZero).toBe('');
   });
 
-  it('#35 (C08): generates distinct real SVG Data URL scene previews for all 19 maps on normal load, hides enemy spawns, and falls back ONLY on image failure', () => {
+  it('#35 (C08): wires distinct real 3D WebP scene previews for all 19 maps on normal load, hides enemy spawns, and falls back ONLY on image failure', () => {
     const { HUD, MapsV9, dom } = loadHudAndOptics();
 
-    // 1. All 19 maps have unique, valid SVG Data URLs (zero network 404s)
+    // 1. All 19 maps resolve to real `assets/maps/<mapId>.webp` files on disk (never SVG data URLs)
     const seenUrls = new Set<string>();
     for (const id of ALL_19_MAPS) {
       const url = MapsV9.renderMapScenePreview(id);
-      expect(url.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true);
+      expect(url).toBe(`assets/maps/${id}.webp`);
+      expect(url.startsWith('data:image/svg+xml')).toBe(false);
       expect(url).not.toContain('/sandstorm/preview/');
       const preview = MapsV9.getPreview(id);
       expect(preview.imageUrl).toBe(url);
+      expect(fs.existsSync(path.join(SANDSTORM_DIR, url))).toBe(true);
       seenUrls.add(url);
     }
     expect(seenUrls.size).toBe(19);
@@ -388,7 +390,8 @@ describe('SANDSTORM Post-V8 RW2 · Optics (#11), R02 (#28), C08 (#35), UI Wiring
       viewerTeam: 'CT',
       rosters: { CT: [{ name: 'Alpha', isMe: true }], T: [{ name: 'Enemy1' }] },
     });
-    expect(imgEl.src.startsWith('data:image/svg+xml;charset=utf-8,')).toBe(true);
+    expect(imgEl.src).toBe('assets/maps/dust.webp');
+    expect(imgEl.src.startsWith('data:image/svg+xml')).toBe(false);
     expect(imgEl.classList.contains('hidden')).toBe(false);
     expect(imgEl.dataset.fallbackActive).toBe('0');
     expect(fbEl.classList.contains('text-fallback-active')).toBe(false);

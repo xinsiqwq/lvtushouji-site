@@ -1503,7 +1503,15 @@ class NetHost {
       g.player.transport = this.transport;
     }
   }
-  detach() { this.g = null; }
+  detach() {
+    this.g = null;
+    if (this._replayChunkReassembler && typeof this._replayChunkReassembler.reset === 'function') {
+      this._replayChunkReassembler.reset();
+    }
+    if (this._seenAchV9Keys) this._seenAchV9Keys.clear();
+    this._reactiveResetRound = -1;
+    this._reactiveRound = -1;
+  }
   remotes() { return this.g ? this.g.actors.filter((a) => a.remote) : []; }
   byPid(pid) { return this.g && this.g.actors.find((a) => a.remote && a.pid === pid); }
   hasSpectators() { return typeof Lobby !== 'undefined' && Array.isArray(Lobby.spectators) && Lobby.spectators.length > 0; }
@@ -1549,13 +1557,44 @@ class NetHost {
       world.clear(eye.x, eye.y, eye.z, targetActor.pos.x, targetActor.pos.y + propH * 0.85, targetActor.pos.z)
     );
   }
+  _canViewerHearPropHuntEvent(viewerActor, isSpec, targetActor, posArr, maxDist) {
+    if (!this._isPropHunt()) return true;
+    const md = this.g && this.g.mode;
+    if (md && (md.phase === 'post' || md.phase === 'over')) return true;
+    if (targetActor && !targetActor.alive) return true;
+    const viewerRole = this._propHuntViewerRoleFor(viewerActor, isSpec);
+    if (viewerRole === 'hider') return true;
+    // 观战席绝对禁止接收任何伪装躲藏者的提示与空间定位音
+    if (viewerRole === 'spec' || isSpec || !viewerActor) return false;
+    // 躲藏准备阶段：猎手绝对禁止接收任何伪装躲藏者的提示与定位音
+    if (md && md.phase === 'hide') return false;
+    const pos = Array.isArray(posArr) && posArr.length >= 3
+      ? { x: Number(posArr[0]), y: Number(posArr[1]), z: Number(posArr[2]) }
+      : (targetActor && targetActor.pos ? targetActor.pos : null);
+    if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
+    if (!viewerActor.pos) return false;
+    const limit = (Number.isFinite(Number(maxDist)) && Number(maxDist) > 0) ? Number(maxDist) : 34;
+    const dist = Math.hypot(viewerActor.pos.x - pos.x, viewerActor.pos.y - pos.y, viewerActor.pos.z - pos.z);
+    if (dist > limit) return false;
+    if (targetActor) {
+      return this._canViewerSeeActorInPropHunt(viewerActor, false, targetActor);
+    }
+    const world = this.g && this.g.world;
+    if (!world || typeof world.clear !== 'function') return false;
+    const eye = typeof viewerActor.eyePos === 'function'
+      ? viewerActor.eyePos()
+      : { x: viewerActor.pos.x, y: viewerActor.pos.y + 1.55, z: viewerActor.pos.z };
+    return Boolean(
+      world.clear(eye.x, eye.y, eye.z, pos.x, pos.y + 0.5, pos.z) ||
+      world.clear(eye.x, eye.y, eye.z, pos.x, pos.y + 0.85, pos.z)
+    );
+  }
   _filterEventsForPropHuntViewer(events, viewerActor, isSpec) {
     if (!Array.isArray(events) || !events.length) return [];
     const viewerRole = this._propHuntViewerRoleFor(viewerActor, isSpec);
     if (viewerRole === 'hider') return events;
-    const md = this.g && this.g.mode;
     const actors = (this.g && this.g.actors) || [];
-    const byActorId = (id) => actors.find((x) => x && x.id === id) || null;
+    const byActorId = (id) => (id != null ? actors.find((x) => x && x.id === id) || null : null);
     const out = [];
     for (const ev of events) {
       if (!ev || typeof ev !== 'object') continue;
@@ -1566,16 +1605,36 @@ class NetHost {
         continue;
       }
       if (ev.t === 'prophunt_hint') {
-        // 观战席禁止直接下发精确躲藏者位置；猎手仅保留提示信息而不暴露精确 actor id
-        if (isSpec) continue;
-        const { id: _redactedId, ...rest } = ev;
+        const srcId = ev.srcId != null ? ev.srcId : ev.id;
+        const target = byActorId(srcId);
+        const maxDist = ev.maxDist != null ? ev.maxDist : 34;
+        if (!this._canViewerHearPropHuntEvent(viewerActor, isSpec, target, ev.p, maxDist)) continue;
+        const { id: _redactedId, srcId: _redactedSrcId, ...rest } = ev;
         out.push(rest);
         continue;
       }
-      if (ev.t === 'snd' && ev.s != null) {
-        const src = byActorId(ev.s);
-        if (src && (src.isProp || src.team === 'T') && !this._canViewerSeeActorInPropHunt(viewerActor, isSpec, src)) {
-          if (isSpec || (md && md.phase === 'hide')) continue;
+      if (ev.t === 'snd') {
+        const srcId = ev.srcId != null ? ev.srcId : (ev.s != null ? ev.s : ev.a);
+        const src = byActorId(srcId);
+        const isPropHint = !!(ev.propHint || (ev.o && ev.o.propHint));
+        const isHiderSrc = isPropHint || !!(src && (src.isProp || src.team === 'T'));
+        // 防御性兜底：捉迷藏模式下未标来源的 ping 空间音同样按躲藏提示音严格过滤
+        const isUntaggedPropPing = !isHiderSrc && srcId == null && ev.n === 'ping';
+        if (isHiderSrc || isUntaggedPropPing) {
+          const maxDist = (ev.o && ev.o.maxDist != null) ? ev.o.maxDist : (ev.maxDist != null ? ev.maxDist : 34);
+          if (!this._canViewerHearPropHuntEvent(viewerActor, isSpec, src, ev.p, maxDist)) continue;
+          // 仅允许有效范围内未遮挡的猎手接收，且脱敏来源 actor id 防止泄露实体编号
+          const clean = Object.assign({}, ev);
+          delete clean.s;
+          delete clean.srcId;
+          delete clean.propHint;
+          if (clean.o && typeof clean.o === 'object' && ('propHint' in clean.o || 'srcId' in clean.o)) {
+            clean.o = Object.assign({}, clean.o);
+            delete clean.o.propHint;
+            delete clean.o.srcId;
+          }
+          out.push(clean);
+          continue;
         }
       }
       out.push(ev);
@@ -1840,7 +1899,31 @@ class NetHost {
       payload = window.RoundReplay.exportHistorySyncForViewer(viewerOpts);
     }
     if (!payload) return false;
-    this.conn.sendTo(pid, Object.assign({ t: 'replay_sync', mode: o.mode || 'sync', payload }, mg), o.forceWs !== false);
+    const mode = o.mode || 'sync';
+    const singleMsg = Object.assign({ t: 'replay_sync', mode, payload }, mg);
+    const reqMaxBytes = Number(o.maxUtf8Bytes);
+    const maxUtf8Bytes = Math.max(256, Math.min(65535, Number.isFinite(reqMaxBytes) && reqMaxBytes > 0 ? Math.floor(reqMaxBytes) : 48000));
+    const wrapperPrefix = typeof o.wrapperPrefix === 'string' ? o.wrapperPrefix : '999|';
+    const wireStr = wrapperPrefix + JSON.stringify(singleMsg);
+    const wireBytes = typeof window.RoundReplay.utf8ByteLength === 'function'
+      ? window.RoundReplay.utf8ByteLength(wireStr)
+      : (typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(wireStr).length : wireStr.length * 3);
+    if ((o.chunked === true || wireBytes > maxUtf8Bytes) && typeof window.RoundReplay.buildChunkedSyncFrames === 'function') {
+      const frames = window.RoundReplay.buildChunkedSyncFrames(payload, {
+        maxUtf8Bytes,
+        mode,
+        mg: this.matchGen || null,
+        wrapperPrefix,
+        ...(o.syncId ? { syncId: o.syncId } : {}),
+      });
+      if (!frames || !frames.length) return false;
+      const forceWs = o.forceWs !== false;
+      for (let i = 0; i < frames.length; i++) {
+        this.conn.sendTo(pid, frames[i], forceWs);
+      }
+      return true;
+    }
+    this.conn.sendTo(pid, singleMsg, o.forceWs !== false);
     return true;
   }
 
@@ -2671,6 +2754,12 @@ class NetClient {
     this._roundStartHostT = null;
     this._seenEnvEvKeys = new Set();
     this._doorRevByRound = new Map();
+    this._replayChunkReassembler = null;
+    this._replayChunkMatchGen = this.matchGen;
+    this._seenAchV9Keys = new Set();
+    this._reactiveResetRound = -1;
+    this._reactiveRound = -1;
+    this._reactiveMatchGen = this.matchGen;
   }
 
   attach(g) {
@@ -2680,6 +2769,15 @@ class NetClient {
     this._roundStartHostT = null;
     this._seenEnvEvKeys = new Set();
     this._doorRevByRound = new Map();
+    if (this._replayChunkReassembler && typeof this._replayChunkReassembler.reset === 'function') {
+      this._replayChunkReassembler.reset();
+    }
+    this._replayChunkMatchGen = this.matchGen;
+    if (this._seenAchV9Keys) this._seenAchV9Keys.clear();
+    else this._seenAchV9Keys = new Set();
+    this._reactiveResetRound = -1;
+    this._reactiveRound = -1;
+    this._reactiveMatchGen = this.matchGen;
     this._snapLossWin.length = 0;
     this.lossPct = 0;
     this.lastSnapSq = 0;
@@ -2757,7 +2855,15 @@ class NetClient {
     this.conn.sendFast({ t: 'pi', c: performance.now() });
     this.pingT = 0.5;
   }
-  detach() { this.g = null; }
+  detach() {
+    this.g = null;
+    if (this._replayChunkReassembler && typeof this._replayChunkReassembler.reset === 'function') {
+      this._replayChunkReassembler.reset();
+    }
+    if (this._seenAchV9Keys) this._seenAchV9Keys.clear();
+    this._reactiveResetRound = -1;
+    this._reactiveRound = -1;
+  }
   get myId() { return this.me ? this.me.id : -1; }
   get transport() { return this.conn ? (this.conn.transport || 'ws') : 'ws'; }
   now() { return performance.now() / 1000; }
@@ -2869,8 +2975,95 @@ class NetClient {
       this._roundStartHostT = (hostT != null && Number.isFinite(Number(hostT))) ? Number(hostT) : null;
       this.g?.world?.beginDoorRound?.(round);
       this.g?.world?.beginPropRound?.(round);
+      if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.beginRound === 'function') {
+        window.VolumetricUtil.beginRound(round);
+      }
     }
     return true;
+  }
+
+  _ensureReplayChunkReassembler() {
+    if (!this._replayChunkReassembler && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.createChunkReassembler === 'function') {
+      this._replayChunkReassembler = window.RoundReplay.createChunkReassembler();
+    }
+    return this._replayChunkReassembler || null;
+  }
+
+  _applyReplaySyncPayload(payload, msgMg) {
+    if (!payload || typeof payload !== 'object') return false;
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.importHistorySync === 'function') {
+      return window.RoundReplay.importHistorySync(Object.assign({}, payload, {
+        matchGen: payload.matchGen != null ? payload.matchGen : (msgMg != null ? msgMg : this.matchGen),
+      }));
+    }
+    return false;
+  }
+
+  _syncReactiveMatchGen() {
+    if (!this._seenAchV9Keys) this._seenAchV9Keys = new Set();
+    if (this._reactiveMatchGen !== this.matchGen) {
+      this._reactiveMatchGen = this.matchGen;
+      this._seenAchV9Keys.clear();
+      this._reactiveResetRound = -1;
+      this._reactiveRound = -1;
+    }
+  }
+
+  _isReplayOrSpectatorView() {
+    if (this.isSpectator || !this.g || this.g.spectatorOnly || this.g.isTestFire) return true;
+    if (this.g.isReplay || this.g.replayMode) return true;
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.getPlaybackState === 'function') {
+      const pb = window.RoundReplay.getPlaybackState();
+      if (pb && (pb.active || pb.playing || pb.open)) return true;
+    }
+    return false;
+  }
+
+  _isRoundAllowedForReactive(rawRound) {
+    const hasRd = rawRound != null && Number.isSafeInteger(Number(rawRound)) && Number(rawRound) >= 0;
+    const evRd = hasRd ? Number(rawRound) : null;
+    const curRound = this._getCurrentRound();
+    if (evRd != null) {
+      if (curRound > 0 && evRd < curRound) return false;
+      if (this._reactiveResetRound > 0 && evRd < this._reactiveResetRound) return false;
+    }
+    return true;
+  }
+
+  _handleReactiveStageMessage(m) {
+    if (!m || typeof m !== 'object') return false;
+    this._syncReactiveMatchGen();
+    if (this.matchGen > 0 && m.mg != null && m.mg !== this.matchGen) return false;
+    if (this._isReplayOrSpectatorView()) return false;
+    const rawRd = m.round !== undefined ? m.round : m.rd;
+    if (!this._isRoundAllowedForReactive(rawRd)) return false;
+    const evRd = (rawRd != null && Number.isSafeInteger(Number(rawRd)) && Number(rawRd) >= 0) ? Number(rawRd) : null;
+    const curRound = this._getCurrentRound();
+    const effRd = evRd != null ? evRd : curRound;
+    if (m.eid != null) {
+      const rKey = `rs:${m.mg != null ? m.mg : this.matchGen}:${effRd}:${m.reset ? 'reset' : (m.stage != null ? m.stage : '')}:${String(m.eid)}`;
+      if (this._seenAchV9Keys.has(rKey)) return false;
+      this._seenAchV9Keys.add(rKey);
+      if (this._seenAchV9Keys.size > 512) {
+        const oldest = this._seenAchV9Keys.values().next().value;
+        if (oldest !== undefined) this._seenAchV9Keys.delete(oldest);
+      }
+    }
+    if (m.reset) {
+      this._reactiveResetRound = Math.max(this._reactiveResetRound || -1, effRd);
+      this._reactiveRound = Math.max(this._reactiveRound || -1, effRd);
+      if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
+      if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
+      return true;
+    }
+    if (m.stage != null && Number.isFinite(Number(m.stage))) {
+      if (m.a != null && this.myId != null && String(m.a) === String(this.myId)) {
+        this._reactiveRound = Math.max(this._reactiveRound || -1, effRd);
+        if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(Number(m.stage));
+        return true;
+      }
+    }
+    return false;
   }
 
   // F03/F05/F07 跨回合与 WS<->P2P 重复事件隔离（同时保留无回合号旧包兼容语义）
@@ -3018,6 +3211,9 @@ class NetClient {
         this.g.world?.resetBreakables?.();
         this.g.world?.resetDoors?.();
         this.g.world?.resetMicroProps?.();
+        if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.clearExtinguishHistory === 'function') {
+          window.VolumetricUtil.clearExtinguishHistory();
+        }
         if (this._seenEnvEvKeys) this._seenEnvEvKeys.clear();
         if (this._doorRevByRound) this._doorRevByRound.clear();
       } else {
@@ -3110,17 +3306,39 @@ class NetClient {
         window.RoundReplay.Utility.applySyncPayload(m.payload);
       }
     } else if (m.t === 'replay_sync') {
-      const payload = m.payload || m;
-      if (payload && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.importHistorySync === 'function') {
-        window.RoundReplay.importHistorySync(Object.assign({}, payload, { matchGen: payload.matchGen != null ? payload.matchGen : (m.mg != null ? m.mg : this.matchGen) }));
+      this._applyReplaySyncPayload(m.payload || m, m.mg);
+    } else if (m.t === 'replay_sync_chunk') {
+      const reasm = this._ensureReplayChunkReassembler();
+      if (reasm) {
+        if (this._replayChunkMatchGen !== this.matchGen) {
+          reasm.reset();
+          this._replayChunkMatchGen = this.matchGen;
+        }
+        const res = reasm.push(m);
+        if (res && res.complete && res.payload) {
+          this._applyReplaySyncPayload(res.payload, m.mg);
+        }
       }
     } else if (m.t === 'ach_v9') {
-      // R03-R05 & C05 (#13): 客户端仅接收并持久化归属本人的权威成就/军牌/动态阶段，严格拒绝观战、试射与非本人包
-      if (this.isSpectator || !this.g || this.g.spectatorOnly || this.g.isTestFire) return;
+      // R03-R05 & C05 (#13): 客户端仅接收并持久化归属本人的权威成就/军牌/动态阶段，严格拒绝观战、回放、试射、旧轮与重复 eid 包
+      if (this._isReplayOrSpectatorView()) return;
       if (m.actorId != null && this.myId != null && String(m.actorId) !== String(this.myId)) return;
+      this._syncReactiveMatchGen();
+      const rawRd = m.round !== undefined ? m.round : m.rd;
+      const hasRd = rawRd != null && Number.isSafeInteger(Number(rawRd)) && Number(rawRd) >= 0;
+      const evRd = hasRd ? Number(rawRd) : null;
+      if (m.eid != null) {
+        const achKey = `ach_v9:${m.mg != null ? m.mg : this.matchGen}:${evRd != null ? evRd : 'na'}:${String(m.eid)}`;
+        if (this._seenAchV9Keys.has(achKey)) return;
+        this._seenAchV9Keys.add(achKey);
+        if (this._seenAchV9Keys.size > 512) {
+          const oldest = this._seenAchV9Keys.values().next().value;
+          if (oldest !== undefined) this._seenAchV9Keys.delete(oldest);
+        }
+      }
       if (typeof window !== 'undefined' && window.AchievementsV9 && typeof window.AchievementsV9.applyRemoteAward === 'function') {
         const achMatchId = m.matchId || this.g.matchId || ('m_' + (this.matchGen || 1));
-        const achRound = m.round != null ? m.round : ((this.g.mode && this.g.mode.round) || 0);
+        const achRound = evRd != null ? evRd : ((this.g.mode && this.g.mode.round) || 0);
         const res = window.AchievementsV9.applyRemoteAward({
           eid: m.eid,
           matchId: achMatchId,
@@ -3171,7 +3389,9 @@ class NetClient {
           }
         }
       }
-      if (m.reactiveStage != null && Number.isFinite(Number(m.reactiveStage))) {
+      if (m.reactiveStage != null && Number.isFinite(Number(m.reactiveStage)) && this._isRoundAllowedForReactive(rawRd)) {
+        const effRd = evRd != null ? evRd : this._getCurrentRound();
+        this._reactiveRound = Math.max(this._reactiveRound || -1, effRd);
         if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.onRoundKill === 'function' && this.myId != null) {
           CosmeticsV9.onRoundKill(this.myId, Math.max(1, Number(m.reactiveStage)));
         }
@@ -3180,14 +3400,7 @@ class NetClient {
         }
       }
     } else if (m.t === 'reactive_stage') {
-      if (m.reset) {
-        if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
-        if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
-      } else if (m.stage != null && Number.isFinite(Number(m.stage))) {
-        if (!this.isSpectator && m.a != null && this.myId != null && String(m.a) === String(this.myId)) {
-          if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(Number(m.stage));
-        }
-      }
+      this._handleReactiveStageMessage(m);
     } else if (m.t === 'match_summary') {
       if (m.summary && typeof m.summary === 'object' && this.g) {
         this._publicMatchSummary = m.summary;
@@ -4451,10 +4664,16 @@ class NetClient {
       }
       case 'snd': {
         if (typeof ev.n !== 'string' || !ev.n) break;
+        if (g.mode && g.mode.id === 'prophunt' && (this.isSpectator || g.spectatorOnly) && (ev.propHint || (ev.o && ev.o.propHint))) {
+          break;
+        }
         if (ev.n === 'beep' && g.mode && typeof g.mode.pulseBombLight === 'function') {
           g.mode.pulseBombLight();
         }
-        const sndOpts = (ev.o && typeof ev.o === 'object') ? ev.o : {};
+        const sndOpts = Object.assign({}, (ev.o && typeof ev.o === 'object') ? ev.o : null);
+        if (ev.srcId != null && sndOpts.srcId == null) sndOpts.srcId = ev.srcId;
+        if (ev.s != null && sndOpts.src == null) sndOpts.src = ev.s;
+        if (ev.propHint) sndOpts.propHint = true;
         if (!this.isSpectator && ev.s != null && ev.s === this.myId) {
           if (!NET_SELF_LOCAL.test(ev.n)) Sound.play(ev.n, { vol: sndOpts.pv != null ? sndOpts.pv : 0.5 });
           break;
@@ -4660,7 +4879,10 @@ class NetClient {
         const a = A(ev.a);
         const np = this._safeVec3(ev.p);
         const nv2 = this._safeVec3(ev.v);
-        if (a && np && nv2 && typeof ev.id === 'string' && ev.id) g.spawnGrenade(ev.id, np, nv2, a);
+        if (a && np && nv2 && typeof ev.id === 'string' && ev.id) {
+          const nadeOpts = (typeof ev.uid === 'string' && ev.uid.trim()) ? { uid: ev.uid.trim() } : undefined;
+          g.spawnGrenade(ev.id, np, nv2, a, nadeOpts);
+        }
         break;
       }
       case 'fire': {
@@ -4669,8 +4891,19 @@ class NetClient {
         const evRd = Number.isSafeInteger(ev.round) ? ev.round : (Number.isSafeInteger(ev.rd) ? ev.rd : null);
         const fireKey = `fire:${evRd != null ? evRd : 'legacy'}:${ev.id || `${ev.p[0]}_${ev.p[1]}_${ev.p[2]}_${ev.ht != null ? ev.ht : ''}`}`;
         if (!this._acceptEnvEvent(ev, fireKey)) break;
-        g.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
-        if (Effects.fire) Effects.fire(pos, 7.5, 3.3, { id: ev.id, cells: Array.isArray(ev.cells) ? ev.cells : null, createdAt: g.time, world: g.world, ...(evRd != null ? { round: evRd, rd: evRd } : {}) });
+        const fireOpts = {
+          id: ev.id,
+          cells: Array.isArray(ev.cells) ? ev.cells : null,
+          createdAt: g.time,
+          world: g.world,
+          ...(ev.eid != null ? { eid: ev.eid } : {}),
+          ...(ev.ht != null ? { ht: ev.ht } : {}),
+          ...(evRd != null ? { round: evRd, rd: evRd } : {}),
+        };
+        const fx = Effects.fire ? Effects.fire(pos, 7.5, 3.3, fireOpts) : null;
+        if (fx || !Effects.fire) {
+          g.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
+        }
         break;
       }
       case 'ext': {
@@ -4680,14 +4913,40 @@ class NetClient {
         const extKey = `ext:${evRd != null ? evRd : 'legacy'}:${ev.eid != null ? ev.eid : `${ev.ht != null ? ev.ht : ''}_${ev.p[0]}_${ev.p[1]}_${ev.p[2]}_${ev.r != null ? ev.r : ''}_${ev.f ? 1 : 0}`}`;
         if (!this._acceptEnvEvent(ev, extKey)) break;
         let cnt = 0;
-        if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.extinguishFireBySmoke === 'function') {
-          const extOpts = evRd != null ? { round: evRd, rd: evRd } : undefined;
-          const res = window.VolumetricUtil.extinguishFireBySmoke(pos, Number(ev.r) || 4.4, g.world, extOpts);
-          cnt = res ? res.totalExtinguishedCells : 0;
-          if (cnt > 0 && Effects.extinguishFireCells) Effects.extinguishFireCells(res.extinguishedCells);
+        const extRadius = Number(ev.r) || 4.4;
+        const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+        const roundOnlyOpts = evRd != null ? { round: evRd, rd: evRd } : undefined;
+        const causalZoneOpts = {
+          pos,
+          radius: extRadius,
+          ...(evRd != null ? { round: evRd, rd: evRd } : {}),
+          ...(ev.eid != null ? { eid: ev.eid } : {}),
+          ...(ev.ht != null ? { ht: ev.ht } : {}),
+          ...(Array.isArray(ev.cells) && ev.cells.length ? { cells: ev.cells } : {}),
+        };
+        if (VU && typeof VU.extinguishFireBySmoke === 'function') {
+          const activeFires = typeof VU.getFires === 'function' ? VU.getFires() : [];
+          const hasNearbyFire = Array.isArray(activeFires) && activeFires.some((fp) => {
+            if (!fp || !fp.active || !fp.pos) return false;
+            const reach = extRadius + (Number(fp.maxR) || 3.5) + 1.5;
+            const dx = fp.pos.x - pos.x, dz = fp.pos.z - pos.z;
+            return Math.abs(fp.pos.y - pos.y) <= 3.5 && (dx * dx + dz * dz) <= reach * reach;
+          });
+          if (hasNearbyFire || typeof VU.recordExtinguishZone !== 'function') {
+            const res = VU.extinguishFireBySmoke(pos, extRadius, g.world, roundOnlyOpts);
+            cnt = res ? res.totalExtinguishedCells : 0;
+            if (cnt > 0 && Effects.extinguishFireCells) Effects.extinguishFireCells(res.extinguishedCells);
+            if (typeof VU.recordExtinguishZone === 'function' && (ev.eid != null || ev.ht != null || (Array.isArray(ev.cells) && ev.cells.length))) {
+              VU.recordExtinguishZone(Object.assign({}, causalZoneOpts, { matchedExisting: cnt > 0 }));
+            }
+          } else {
+            VU.recordExtinguishZone(Object.assign({}, causalZoneOpts, { matchedExisting: false }));
+          }
+        } else if (VU && typeof VU.recordExtinguishZone === 'function') {
+          VU.recordExtinguishZone(Object.assign({}, causalZoneOpts, { matchedExisting: false }));
         }
         if (cnt === 0) {
-          cnt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(pos, Number(ev.r) || 4.4) : 0;
+          cnt = Effects.extinguishFiresNear ? Effects.extinguishFiresNear(pos, extRadius) : 0;
         }
         if (ev.f === 1) {
           // 燃烧弹直接落入烟雾团内（尚未生火）：始终喷出浓密蒸汽并播放灭火音效
@@ -4781,6 +5040,9 @@ class NetClient {
         } else {
           if (this._seenEnvEvKeys) this._seenEnvEvKeys.clear();
           if (this._doorRevByRound) this._doorRevByRound.clear();
+          if (typeof window !== 'undefined' && window.VolumetricUtil && typeof window.VolumetricUtil.clearExtinguishHistory === 'function') {
+            window.VolumetricUtil.clearExtinguishHistory();
+          }
           if (ev.ht != null && Number.isFinite(Number(ev.ht))) this._roundStartHostT = Number(ev.ht);
         }
         g.clearRoundFx(ev.round, ev.dropVer);
@@ -4789,18 +5051,15 @@ class NetClient {
           this.drops.delete(nid);
         }
         for (const a of g.actors) { a.roundKills = 0; if (a.dmgTo) a.dmgTo.clear(); if (a.dmgFrom) a.dmgFrom.clear(); }
-        if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
-        if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
-        break;
-      case 'reactive_stage': {
-        if (ev.reset) {
+        if (!this._isReplayOrSpectatorView()) {
+          const resetRd = ev.round != null ? ev.round : this._getCurrentRound();
+          this._reactiveResetRound = Math.max(this._reactiveResetRound || -1, resetRd);
           if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.resetRoundReactive === 'function') CosmeticsV9.resetRoundReactive();
           if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(0);
-        } else if (ev.stage != null && Number.isFinite(Number(ev.stage))) {
-          if (!this.isSpectator && ev.a != null && this.myId != null && String(ev.a) === String(this.myId)) {
-            if (typeof Skins !== 'undefined' && typeof Skins.setReactiveStage === 'function') Skins.setReactiveStage(Number(ev.stage));
-          }
         }
+        break;
+      case 'reactive_stage': {
+        this._handleReactiveStageMessage(ev);
         break;
       }
       case 'c4x': {

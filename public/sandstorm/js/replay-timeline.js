@@ -647,64 +647,128 @@
     return Object.assign({}, ev, { posHidden: false, audibleOnly: false });
   }
 
+  function isActorVisibleInSample(actor, viewerTeam, matchOver) {
+    if (!actor) return false;
+    if (matchOver) return true;
+    return Boolean(viewerTeam && (actor.team === viewerTeam || (actor.spottedBy && actor.spottedBy[viewerTeam])));
+  }
+
   function sampleActorsAtTime(roundRec, tSec, viewerTeam, matchOver) {
     const samples = roundRec.samples;
     if (!samples.length) return { actors: [], bomb: null };
 
-    // 找到 tSec 两侧相邻样本 s0 <= tSec <= s1
+    // 找到满足 samples[idx0].t <= tSec <= samples[idx1].t 的相邻样本
     let idx1 = samples.length - 1;
+    let foundGe = false;
     for (let i = 0; i < samples.length; i++) {
-      if (samples[i].t >= tSec) {
+      if (samples[i].t >= tSec - 1e-5) {
         idx1 = i;
+        foundGe = true;
         break;
       }
     }
-    const idx0 = Math.max(0, idx1 - 1);
+    const idx0 = foundGe ? Math.max(0, idx1 - 1) : (samples.length - 1);
     const s0 = samples[idx0];
     const s1 = samples[idx1];
     const span = s1.t - s0.t;
-    const alpha = span > 1e-5 ? clampNum((tSec - s0.t) / span, 0, 1) : 0;
+    const isBeforeFirst = tSec < samples[0].t - 1e-5;
+    const isExactS1 = !isBeforeFirst && (idx0 === idx1 || Math.abs(tSec - s1.t) <= 1e-5 || tSec > s1.t);
+    const alpha = (!isBeforeFirst && span > 1e-5) ? clampNum((tSec - s0.t) / span, 0, 1) : 0;
 
     const map0 = new Map();
     for (let i = 0; i < s0.actors.length; i++) map0.set(s0.actors[i].id, s0.actors[i]);
+    const map1 = new Map();
+    for (let i = 0; i < s1.actors.length; i++) map1.set(s1.actors[i].id, s1.actors[i]);
 
     const actors = [];
-    for (let i = 0; i < s1.actors.length; i++) {
-      const a1 = s1.actors[i];
-      const a0 = map0.get(a1.id) || a1;
-
-      const visibleAt0 = matchOver || (viewerTeam && (a0.team === viewerTeam || (a0.spottedBy && a0.spottedBy[viewerTeam])));
-      const visibleAt1 = matchOver || (viewerTeam && (a1.team === viewerTeam || (a1.spottedBy && a1.spottedBy[viewerTeam])));
-
-      if (!matchOver && !visibleAt1) {
-        // 严格防透视：局内未在合法视野内的敌人绝对不出现在返回列表中
-        continue;
+    if (matchOver) {
+      // 赛后完整轨迹：保留所有角色（合并 s0/s1 避免个别样本缺项），正常插值
+      const orderedIds = [];
+      for (let i = 0; i < s1.actors.length; i++) orderedIds.push(s1.actors[i].id);
+      for (let i = 0; i < s0.actors.length; i++) {
+        if (!map1.has(s0.actors[i].id)) orderedIds.push(s0.actors[i].id);
       }
-
-      const canInterp = matchOver || (visibleAt0 && visibleAt1);
-      const x = canInterp ? r2(a0.x + (a1.x - a0.x) * alpha) : a1.x;
-      const y = canInterp ? r2(a0.y + (a1.y - a0.y) * alpha) : a1.y;
-      const z = canInterp ? r2(a0.z + (a1.z - a0.z) * alpha) : a1.z;
-      const yaw = canInterp ? r3(lerpAngle(a0.yaw, a1.yaw, alpha)) : a1.yaw;
-
-      actors.push({
-        id: a1.id,
-        name: a1.name,
-        team: a1.team,
-        x,
-        y,
-        z,
-        yaw,
-        alive: a1.alive,
-        hp: a1.hp,
-        hasC4: a1.hasC4,
-        weaponId: a1.weaponId,
-        spotted: true,
-      });
+      for (let i = 0; i < orderedIds.length; i++) {
+        const id = orderedIds[i];
+        const a0 = map0.get(id);
+        const a1 = map1.get(id);
+        const base = isExactS1 ? (a1 || a0) : (a0 || a1);
+        const canInterp = Boolean(a0 && a1 && span > 1e-5 && !isBeforeFirst);
+        const x = canInterp ? r2(a0.x + (a1.x - a0.x) * alpha) : base.x;
+        const y = canInterp ? r2(a0.y + (a1.y - a0.y) * alpha) : base.y;
+        const z = canInterp ? r2(a0.z + (a1.z - a0.z) * alpha) : base.z;
+        const yaw = canInterp ? r3(lerpAngle(a0.yaw, a1.yaw, alpha)) : base.yaw;
+        actors.push({
+          id: base.id,
+          name: base.name,
+          team: base.team,
+          x,
+          y,
+          z,
+          yaw,
+          alive: base.alive,
+          hp: base.hp,
+          hasC4: base.hasC4,
+          weaponId: base.weaponId,
+          spotted: true,
+        });
+      }
+    } else if (!isBeforeFirst) {
+      // 局内严格防透视（#02）：
+      // · 若 t === s1.t（或已到末尾样本）：按 s1 合法可见性展示
+      // · 若 s0.t <= t < s1.t：角色必须在 s0 合法可见才可出现在 t，严禁把仅在未来 s1 首次点亮的敌人倒推显示！
+      //   s0 与 s1 均合法可见时平滑插值；仅 s0 可见时严格停留在 s0（绝不泄露未目击的未来坐标）。
+      if (isExactS1) {
+        for (let i = 0; i < s1.actors.length; i++) {
+          const a1 = s1.actors[i];
+          if (!isActorVisibleInSample(a1, viewerTeam, false)) continue;
+          actors.push({
+            id: a1.id,
+            name: a1.name,
+            team: a1.team,
+            x: a1.x,
+            y: a1.y,
+            z: a1.z,
+            yaw: a1.yaw,
+            alive: a1.alive,
+            hp: a1.hp,
+            hasC4: a1.hasC4,
+            weaponId: a1.weaponId,
+            spotted: true,
+          });
+        }
+      } else {
+        for (let i = 0; i < s0.actors.length; i++) {
+          const a0 = s0.actors[i];
+          if (!isActorVisibleInSample(a0, viewerTeam, false)) continue;
+          const a1 = map1.get(a0.id) || null;
+          const vis1 = Boolean(a1 && isActorVisibleInSample(a1, viewerTeam, false));
+          const x = vis1 ? r2(a0.x + (a1.x - a0.x) * alpha) : a0.x;
+          const y = vis1 ? r2(a0.y + (a1.y - a0.y) * alpha) : a0.y;
+          const z = vis1 ? r2(a0.z + (a1.z - a0.z) * alpha) : a0.z;
+          const yaw = vis1 ? r3(lerpAngle(a0.yaw, a1.yaw, alpha)) : a0.yaw;
+          actors.push({
+            id: a0.id,
+            name: a0.name,
+            team: a0.team,
+            x,
+            y,
+            z,
+            yaw,
+            alive: a0.alive,
+            hp: a0.hp,
+            hasC4: a0.hasC4,
+            weaponId: a0.weaponId,
+            spotted: true,
+          });
+        }
+      }
     }
 
     let bomb = null;
-    const bSrc = s1.bomb || s0.bomb;
+    const bSrc = matchOver
+      ? (isExactS1 ? (s1.bomb || s0.bomb) : (s0.bomb || s1.bomb))
+      : (isBeforeFirst ? null : (isExactS1 ? s1.bomb : s0.bomb));
     if (bSrc) {
       const bombVisible = matchOver ||
         bSrc.planted ||
@@ -735,7 +799,7 @@
 
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i];
-      if (s.t > tSec + 1e-4) break;
+      if (s.t > tSec + 1e-5) break;
       for (let j = 0; j < s.actors.length; j++) {
         const a = s.actors[j];
         const vis = matchOver || (viewerTeam && (a.team === viewerTeam || (a.spottedBy && a.spottedBy[viewerTeam])));
@@ -1275,9 +1339,10 @@
         };
       }
 
-      const clampedT = r2(clampNum(tSec != null ? tSec : state.playback.currentTime, 0, Math.max(0, rec.duration)));
-      const { actors, bomb } = sampleActorsAtTime(rec, clampedT, viewerTeam, effectiveMatchOver);
-      const trails = buildTrailsUpTo(rec, clampedT, viewerTeam, effectiveMatchOver);
+      const rawClampedT = clampNum(tSec != null ? tSec : state.playback.currentTime, 0, Math.max(0, rec.duration));
+      const clampedT = r3(rawClampedT);
+      const { actors, bomb } = sampleActorsAtTime(rec, rawClampedT, viewerTeam, effectiveMatchOver);
+      const trails = buildTrailsUpTo(rec, rawClampedT, viewerTeam, effectiveMatchOver);
 
       const events = [];
       const activeEvents = [];
@@ -1285,9 +1350,9 @@
         const ev = rec.events[i];
         if (!effectiveMatchOver && !isEventVisibleToTeam(ev, viewerTeam)) continue;
         const proj = projectEventForViewer(ev, viewerTeam, effectiveMatchOver);
-        if (ev.t <= clampedT + 1e-4) {
+        if (ev.t <= rawClampedT + 1e-5) {
           events.push(proj);
-          if (clampedT - ev.t <= 1.25) activeEvents.push(proj);
+          if (rawClampedT - ev.t <= 1.25) activeEvents.push(proj);
         }
       }
 
@@ -1662,7 +1727,374 @@
       }
       return imported > 0 || Boolean(payload.matchOver);
     },
+
+    // R01 (#12): UTF-8 字节预算精确计算、安全分片序列化与乱序重组器（严守 DO 65,536 B 文本上限）
+    utf8ByteLength(str) {
+      return utf8ByteLength(str);
+    },
+
+    buildChunkedSyncFrames(syncPayload, opts) {
+      if (!syncPayload || typeof syncPayload !== 'object') return [];
+      const o = opts && typeof opts === 'object' ? opts : {};
+      const rawJson = JSON.stringify(syncPayload);
+      if (typeof rawJson !== 'string' || !rawJson.length) return [];
+
+      const mode = typeof o.mode === 'string' && o.mode ? o.mode : 'sync';
+      const hasMg = o.mg != null && o.mg !== '' && o.mg !== 0;
+      const mg = hasMg ? o.mg : null;
+      const syncId = (o.syncId != null && String(o.syncId))
+        ? String(o.syncId)
+        : ('rs_' + String(hasMg ? mg : (state.matchGen || 0)) + '_' + (++chunkSyncSeq));
+      const wrapperPrefix = typeof o.wrapperPrefix === 'string' ? o.wrapperPrefix : '999|';
+      const hardCap = 65535;
+      const reqCap = Number(o.maxUtf8Bytes);
+      const maxUtf8Bytes = Math.max(
+        256,
+        Math.min(hardCap, Number.isFinite(reqCap) && reqCap > 0 ? Math.floor(reqCap) : 48000),
+      );
+
+      const checksum = fnv1a32Hex(rawJson);
+      const totalBytes = utf8ByteLength(rawJson);
+      const probeFrame = Object.assign(
+        {
+          t: 'replay_sync_chunk',
+          syncId,
+          mode,
+          seq: 999999,
+          total: 999999,
+          chunk: '',
+          checksum,
+          totalBytes,
+        },
+        hasMg ? { mg } : null,
+      );
+      const envelopeBytes = utf8ByteLength(wrapperPrefix + JSON.stringify(probeFrame));
+      const chunkBudget = Math.max(16, maxUtf8Bytes - envelopeBytes);
+
+      const chunks = [];
+      let start = 0;
+      let used = 0;
+      let i = 0;
+      const len = rawJson.length;
+      while (i < len) {
+        const code = rawJson.charCodeAt(i);
+        let step = 1;
+        let charJsonBytes = 1;
+        if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+          charJsonBytes = 2;
+        } else if (code < 0x20) {
+          charJsonBytes = 6;
+        } else if (code <= 0x7f) {
+          charJsonBytes = 1;
+        } else if (code <= 0x7ff) {
+          charJsonBytes = 2;
+        } else if (code >= 0xd800 && code <= 0xdbff) {
+          if (i + 1 < len) {
+            const next = rawJson.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+              step = 2;
+              charJsonBytes = 4;
+            } else {
+              charJsonBytes = 6;
+            }
+          } else {
+            charJsonBytes = 6;
+          }
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          charJsonBytes = 6;
+        } else {
+          charJsonBytes = 3;
+        }
+
+        if (used > 0 && used + charJsonBytes > chunkBudget) {
+          chunks.push(rawJson.slice(start, i));
+          start = i;
+          used = 0;
+        }
+        used += charJsonBytes;
+        i += step;
+      }
+      if (start < len || !chunks.length) {
+        chunks.push(rawJson.slice(start));
+      }
+
+      const total = chunks.length;
+      const frames = new Array(total);
+      for (let seq = 0; seq < total; seq++) {
+        const frame = {
+          t: 'replay_sync_chunk',
+          syncId,
+          mode,
+          seq,
+          total,
+          chunk: chunks[seq],
+          checksum,
+          totalBytes,
+        };
+        if (hasMg) frame.mg = mg;
+        frames[seq] = frame;
+      }
+      return frames;
+    },
+
+    createChunkReassembler(opts) {
+      const o = opts && typeof opts === 'object' ? opts : {};
+      const ttlMs = Math.max(1000, Number(o.ttlMs) || 30000);
+      const maxPending = Math.max(1, Number(o.maxPending) || 16);
+      const maxTotalChunks = Math.max(1, Number(o.maxTotalChunks) || 512);
+      const maxHistory = Math.max(8, Number(o.maxCompletedHistory) || 64);
+      const getNow = typeof o.now === 'function' ? o.now : () => Date.now();
+
+      const pending = new Map();
+      const completedIds = new Set();
+      const supersededIds = new Set();
+      let highestMg = null;
+      let orderSeq = 0;
+
+      function rememberBounded(setRef, id) {
+        setRef.add(id);
+        if (setRef.size > maxHistory) {
+          const oldest = setRef.values().next().value;
+          if (oldest !== undefined) setRef.delete(oldest);
+        }
+      }
+
+      function makeRes(fields) {
+        return Object.assign(
+          {
+            complete: false,
+            duplicate: false,
+            ignored: false,
+            invalid: false,
+            syncId: '',
+            received: 0,
+            total: 0,
+            payload: null,
+            mode: 'sync',
+            error: null,
+          },
+          fields || null,
+        );
+      }
+
+      function prune(nowMs) {
+        const now = nowMs != null && Number.isFinite(Number(nowMs)) ? Number(nowMs) : getNow();
+        let pruned = 0;
+        for (const [sid, entry] of pending.entries()) {
+          if (now - entry.updatedAt > ttlMs) {
+            pending.delete(sid);
+            rememberBounded(supersededIds, sid);
+            pruned++;
+          }
+        }
+        return pruned;
+      }
+
+      function reset() {
+        pending.clear();
+        completedIds.clear();
+        supersededIds.clear();
+        highestMg = null;
+        orderSeq = 0;
+      }
+
+      function push(frame, nowMs) {
+        const now = nowMs != null && Number.isFinite(Number(nowMs)) ? Number(nowMs) : getNow();
+        if (!frame || typeof frame !== 'object' || frame.t !== 'replay_sync_chunk') {
+          return makeRes({ invalid: true, error: 'invalid_frame' });
+        }
+        const syncId = frame.syncId != null ? String(frame.syncId) : '';
+        const mode = typeof frame.mode === 'string' && frame.mode ? frame.mode : 'sync';
+        const seq = frame.seq;
+        const total = frame.total;
+        if (
+          !syncId ||
+          !Number.isInteger(seq) ||
+          !Number.isInteger(total) ||
+          total <= 0 ||
+          total > maxTotalChunks ||
+          seq < 0 ||
+          seq >= total ||
+          typeof frame.chunk !== 'string'
+        ) {
+          return makeRes({ invalid: true, syncId, total: Number.isInteger(total) ? total : 0, mode, error: 'invalid_chunk_bounds' });
+        }
+
+        const frameMg = frame.mg != null && Number.isFinite(Number(frame.mg)) ? Number(frame.mg) : null;
+        if (frameMg != null && highestMg != null && frameMg < highestMg) {
+          return makeRes({ ignored: true, syncId, total, mode, error: 'stale_match_gen' });
+        }
+        if (frameMg != null && (highestMg == null || frameMg > highestMg)) {
+          // 代际推进：丢弃旧代际未完成分片，防止跨局残留
+          for (const [sid, entry] of pending.entries()) {
+            if (entry.mg != null && entry.mg < frameMg) {
+              pending.delete(sid);
+              rememberBounded(supersededIds, sid);
+            }
+          }
+          highestMg = frameMg;
+        }
+
+        prune(now);
+
+        if (completedIds.has(syncId)) {
+          return makeRes({ duplicate: true, ignored: true, syncId, received: total, total, mode });
+        }
+        if (supersededIds.has(syncId)) {
+          return makeRes({ ignored: true, syncId, total, mode, error: 'superseded' });
+        }
+
+        const checksum = typeof frame.checksum === 'string' ? frame.checksum : '';
+        const totalBytes = frame.totalBytes != null && Number.isFinite(Number(frame.totalBytes))
+          ? Number(frame.totalBytes)
+          : null;
+
+        let entry = pending.get(syncId);
+        if (!entry) {
+          if (pending.size >= maxPending) {
+            // 淘汰最久未更新的未完成同步
+            let oldestId = null;
+            let oldestAt = Infinity;
+            for (const [sid, ent] of pending.entries()) {
+              if (ent.updatedAt < oldestAt) {
+                oldestAt = ent.updatedAt;
+                oldestId = sid;
+              }
+            }
+            if (oldestId != null) {
+              pending.delete(oldestId);
+              rememberBounded(supersededIds, oldestId);
+            }
+          }
+          entry = {
+            syncId,
+            mode,
+            mg: frameMg,
+            total,
+            checksum,
+            totalBytes,
+            chunks: new Array(total),
+            received: 0,
+            createdAt: now,
+            updatedAt: now,
+            order: ++orderSeq,
+          };
+          pending.set(syncId, entry);
+        } else {
+          if (
+            entry.total !== total ||
+            (entry.checksum && checksum && entry.checksum !== checksum) ||
+            (entry.totalBytes != null && totalBytes != null && entry.totalBytes !== totalBytes)
+          ) {
+            pending.delete(syncId);
+            return makeRes({ invalid: true, syncId, received: entry.received, total, mode, error: 'metadata_mismatch' });
+          }
+          if (!entry.checksum && checksum) entry.checksum = checksum;
+          if (entry.totalBytes == null && totalBytes != null) entry.totalBytes = totalBytes;
+          entry.updatedAt = now;
+        }
+
+        if (entry.chunks[seq] !== undefined) {
+          if (entry.chunks[seq] !== frame.chunk) {
+            pending.delete(syncId);
+            return makeRes({ invalid: true, syncId, received: entry.received, total, mode, error: 'chunk_conflict' });
+          }
+          return makeRes({ duplicate: true, ignored: true, syncId, received: entry.received, total, mode });
+        }
+
+        entry.chunks[seq] = frame.chunk;
+        entry.received += 1;
+
+        if (entry.received < entry.total) {
+          return makeRes({ syncId, received: entry.received, total: entry.total, mode: entry.mode });
+        }
+
+        const fullJson = entry.chunks.join('');
+        pending.delete(syncId);
+
+        if (entry.totalBytes != null && utf8ByteLength(fullJson) !== entry.totalBytes) {
+          return makeRes({ invalid: true, syncId, received: entry.received, total: entry.total, mode: entry.mode, error: 'length_mismatch' });
+        }
+        if (entry.checksum && fnv1a32Hex(fullJson) !== entry.checksum) {
+          return makeRes({ invalid: true, syncId, received: entry.received, total: entry.total, mode: entry.mode, error: 'checksum_mismatch' });
+        }
+
+        let payload = null;
+        try {
+          payload = JSON.parse(fullJson);
+        } catch (err) {
+          return makeRes({ invalid: true, syncId, received: entry.received, total: entry.total, mode: entry.mode, error: 'json_parse_error' });
+        }
+
+        rememberBounded(completedIds, syncId);
+        // 完整状态同步完成后，将同模式或被赛后全量覆盖的更早未完成 syncId 标记为已过期，杜绝旧分片乱入
+        const supersedesAll = entry.mode === 'match_over';
+        const supersedesSameFullMode = entry.mode === 'reconnect' || entry.mode === 'sync';
+        if (supersedesAll || supersedesSameFullMode) {
+          for (const [otherId, otherEntry] of pending.entries()) {
+            if (otherEntry.order < entry.order && (supersedesAll || otherEntry.mode === entry.mode)) {
+              pending.delete(otherId);
+              rememberBounded(supersededIds, otherId);
+            }
+          }
+        }
+
+        return makeRes({
+          complete: true,
+          syncId,
+          received: entry.total,
+          total: entry.total,
+          payload,
+          mode: entry.mode,
+        });
+      }
+
+      return { push, reset, prune };
+    },
   };
+
+  let chunkSyncSeq = 0;
+
+  function utf8ByteLength(str) {
+    const s = String(str == null ? '' : str);
+    let bytes = 0;
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      if (code <= 0x7f) {
+        bytes += 1;
+      } else if (code <= 0x7ff) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 < s.length) {
+          const next = s.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            bytes += 4;
+            i++;
+            continue;
+          }
+        }
+        bytes += 3;
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
+  function fnv1a32Hex(str) {
+    const s = String(str == null ? '' : str);
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h ^= c & 0xff;
+      h = Math.imul(h, 0x01000193);
+      if (c > 0xff) {
+        h ^= (c >>> 8) & 0xff;
+        h = Math.imul(h, 0x01000193);
+      }
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+  }
 
   if (typeof window !== 'undefined') window.RoundReplay = RoundReplay;
   if (typeof globalThis !== 'undefined') globalThis.RoundReplay = RoundReplay;

@@ -1406,6 +1406,12 @@ const Engine = {
     if (HUD.closeChat) HUD.closeChat(false);
     if (HUD.closeReplayTimeline) HUD.closeReplayTimeline();
     if (typeof this.closeRetakeEditor === 'function') this.closeRetakeEditor();
+    if (typeof RetakeEditor !== 'undefined' && typeof RetakeEditor.setActive === 'function' && RetakeEditor.isActive && RetakeEditor.isActive()) {
+      RetakeEditor.setActive(false);
+    }
+    if (typeof CosmeticsV9 !== 'undefined' && typeof CosmeticsV9.clearActiveLoadout === 'function') {
+      CosmeticsV9.clearActiveLoadout();
+    }
     if (typeof NadeTrainer !== 'undefined' && typeof NadeTrainer.clearSession === 'function') NadeTrainer.clearSession();
     if (this._voicePttHeld && typeof VoiceChat !== 'undefined' && VoiceChat.setPttActive) {
       this._voicePttHeld = false;
@@ -4245,8 +4251,13 @@ const Engine = {
     if ($('btnRteApplyOnly')) {
       $('btnRteApplyOnly').addEventListener('click', () => {
         const cfg = readDraft();
-        if (typeof RetakeEditor !== 'undefined' && typeof RetakeEditor.setActive === 'function') {
-          RetakeEditor.setActive(true, cfg);
+        // V3 #10: “仅保存配置”只持久化回防参数，严禁调用 setActive(true) 激活训练态
+        if (typeof RetakeEditor !== 'undefined') {
+          if (typeof RetakeEditor.saveConfig === 'function') {
+            RetakeEditor.saveConfig(cfg);
+          } else if (typeof RetakeEditor.setConfig === 'function') {
+            RetakeEditor.setConfig(cfg);
+          }
         }
         if (typeof LobbyUI !== 'undefined' && LobbyUI.renderDeployTab) LobbyUI.renderDeployTab();
         this.closeRetakeEditor();
@@ -4267,7 +4278,7 @@ const Engine = {
           this.opts.mode = 'retake';
           this.opts.team = cfg.playerSide;
           if (typeof LobbyUI !== 'undefined' && LobbyUI.renderDeployTab) LobbyUI.renderDeployTab();
-          this.startGameFromUserGesture(null, { overrideOpts: { mode: 'retake', team: cfg.playerSide, map: cfg.mapId } });
+          this.startGameFromUserGesture(null, { overrideOpts: { mode: 'retake', team: cfg.playerSide, map: cfg.mapId, retakeTraining: true } });
         }
       });
     }

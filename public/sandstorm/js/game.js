@@ -587,8 +587,14 @@ class Game {
   emitSnd(name, pos, o) {
     this._triggerSurfaceStepFx(name, pos, o);
     if (!(this.net && this.net.host)) return;
-    const oo = Object.assign({}, o); delete oo.src; delete oo.net;
-    this.net.emit({ t: 'snd', n: name, p: _nv(pos), o: oo, s: o.src });
+    const oo = Object.assign({}, o);
+    const srcId = oo.srcId != null ? oo.srcId : oo.src;
+    const isPropHint = !!oo.propHint;
+    delete oo.src; delete oo.net; delete oo.srcId; delete oo.propHint;
+    const ev = { t: 'snd', n: name, p: _nv(pos), o: oo, s: srcId };
+    if (srcId != null) ev.srcId = srcId;
+    if (isPropHint) ev.propHint = 1;
+    this.net.emit(ev);
   }
   // 本机播放并同步给所有人的特效
   fx(name, ...args) { Effects[name](...args); if (this.net && this.net.host) this.emit({ t: 'fx', f: name, a: args.map(_fxEnc) }); }
@@ -1108,10 +1114,10 @@ class Game {
         const curSmokes = (typeof Effects.getSmokes === 'function' && Effects.getSmokes()) || Effects.smokes || [];
         for (const vol of addedSmokes) {
           const pos = new THREE.Vector3(vol.pos.x, vol.pos.y, vol.pos.z);
-          if (curSmokes.some((x) => x && ((x.id && x.id === vol.id) || (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
+          if (curSmokes.some((x) => x && (vol.id ? x.id === vol.id : (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
           const elapsed = Math.max(0, this.time - vol.createdAt);
           if (elapsed >= vol.life) continue;
-          const sm = Effects.smoke(pos, { id: vol.id, vol, createdAt: vol.createdAt, life: vol.life, maxR: vol.maxR, elapsed });
+          const sm = Effects.smoke(pos, { id: vol.id, uid: vol.id, vol, createdAt: vol.createdAt, life: vol.life, maxR: vol.maxR, elapsed });
           if (sm) { sm.life = vol.life; sm.t = elapsed; }
         }
       } else {
@@ -1136,7 +1142,7 @@ class Game {
       for (const f of snap.fires) {
         if (!f || !Array.isArray(f.p)) continue;
         const pos = _vn(f.p, new THREE.Vector3());
-        if (this.fires.some((x) => x && ((f.id && x.id === f.id) || (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
+        if (this.fires.some((x) => x && (f.id ? x.id === f.id : (x.pos && x.pos.distanceTo(pos) < 0.7)))) continue;
         const life = Math.max(0.5, Number(f.life) || 7.5);
         const patch = (f.id && patchById.get(f.id)) || null;
         const elapsed = patch
@@ -1354,10 +1360,45 @@ class Game {
   }
 
   // ---------------- 声音 ----------------
+  _canLocalHearPropHuntSound(pos, o) {
+    if (!(this.mode && this.mode.id === 'prophunt')) return true;
+    const md = this.mode;
+    if (md.phase === 'post' || md.phase === 'over') return true;
+    const srcId = o && (o.srcId != null ? o.srcId : o.src);
+    const srcActor = srcId != null && Array.isArray(this.actors)
+      ? this.actors.find((x) => x && x.id === srcId) || null
+      : null;
+    const isPropHint = !!(o && o.propHint);
+    const isHiderSrc = isPropHint || !!(srcActor && (srcActor.isProp || srcActor.team === 'T'));
+    if (!isHiderSrc) return true;
+    if (srcActor && !srcActor.alive) return true;
+    if (this.spectatorOnly || (this.net && this.net.isSpectator)) return false;
+    const viewer = this.player;
+    if (!viewer || viewer.isSpectator || viewer.role === 'spec' || viewer.role === 'spectator') return false;
+    if (viewer === srcActor || viewer.isProp || viewer.team === 'T') return true;
+    if (md.phase === 'hide') return false;
+    const vPos = viewer.pos || (this.camera && this.camera.position);
+    if (!vPos || !pos) return false;
+    const maxDist = (o && Number.isFinite(Number(o.maxDist)) && Number(o.maxDist) > 0) ? Number(o.maxDist) : 34;
+    const dist = Math.hypot(vPos.x - pos.x, vPos.y - pos.y, vPos.z - pos.z);
+    if (dist > maxDist) return false;
+    if (srcActor && typeof md.isHiderVisibleTo === 'function') {
+      return !!md.isHiderVisibleTo(viewer, srcActor, this.world);
+    }
+    if (!this.world || typeof this.world.clear !== 'function') return false;
+    const eye = typeof viewer.eyePos === 'function'
+      ? viewer.eyePos()
+      : { x: vPos.x, y: vPos.y + 1.55, z: vPos.z };
+    return Boolean(
+      this.world.clear(eye.x, eye.y, eye.z, pos.x, pos.y + 0.5, pos.z) ||
+      this.world.clear(eye.x, eye.y, eye.z, pos.x, pos.y + 0.85, pos.z)
+    );
+  }
   playAt(name, pos, o = {}) {
-    // 房主默认把定位音同步给所有人；加入者自己会模拟出来的（枪声/弹着/手雷）标 net:false
+    // 房主默认把定位音同步给所有人（捉迷藏由房主分发层按观察者权限裁剪）；加入者自己会模拟出来的（枪声/弹着/手雷）标 net:false
     if (o.net !== false) this.emitSnd(name, pos, o);
     else if (typeof this._triggerSurfaceStepFx === 'function') this._triggerSurfaceStepFx(name, pos, o);
+    if (typeof this._canLocalHearPropHuntSound === 'function' && !this._canLocalHearPropHuntSound(pos, o)) return;
     const cam = this.camera.position;
     const d = cam.distanceTo(pos);
     if (o.maxDist && d > o.maxDist) return;
@@ -2896,34 +2937,38 @@ class Game {
   }
 
   // ---------------- 投掷物 / 火焰 / 诱饵弹 / 战术标点 / 无线电 ----------------
-  spawnGrenade(id, pos, vel, owner) {
+  canSpawnGrenade(owner) {
     // M06 无限投掷娱乐规则：严格执行同屏活跃投掷物上限（<= 12）与单人冷却，绝不破坏 V8 互斥规则
     const infNadesOn = !!(this.opts && this.opts.infiniteNades) || !!(this.mode && this.mode.sameLoadout && this.mode.sameLoadout.infiniteNades);
     if (!this.client && infNadesOn) {
-      const cap = clamp(
-        Number(this.opts && this.opts.maxActiveNades) || ((typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) || 12),
-        1,
-        (typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) || 12,
-      );
-      if (this.grenades.length >= cap) return null;
+      const maxLim = (typeof ModesV9 !== 'undefined' && ModesV9.MAX_ACTIVE_NADES) || 12;
+      const cap = clamp(Number(this.opts && this.opts.maxActiveNades) || maxLim, 1, maxLim);
+      if (this.grenades.length >= cap) return false;
       if (typeof ModesV9 !== 'undefined' && typeof ModesV9.canSpawnInfiniteNade === 'function') {
         const chk = ModesV9.canSpawnInfiniteNade(this.grenades.length, owner, this.time, cap);
-        if (chk === false || (chk && (chk.allowed === false || chk.ok === false))) return null;
+        if (chk === false || (chk && (chk.allowed === false || chk.ok === false))) return false;
       }
+    }
+    return true;
+  }
+  spawnGrenade(id, pos, vel, owner, opts) {
+    // M06 无限投掷娱乐规则：严格执行同屏活跃投掷物上限（<= 12）与单人冷却，绝不破坏 V8 互斥规则
+    const infNadesOn = !!(this.opts && this.opts.infiniteNades) || !!(this.mode && this.mode.sameLoadout && this.mode.sameLoadout.infiniteNades);
+    if (!this.client && infNadesOn) {
+      if (!this.canSpawnGrenade(owner)) return null;
       if (typeof ModesV9 !== 'undefined' && typeof ModesV9.recordInfiniteNadeThrow === 'function') {
         ModesV9.recordInfiniteNadeThrow(owner, this.time);
       }
-      if (owner && owner.inv && owner.inv.nades) {
-        this.later(1.35, () => {
-          if (!owner || !owner.alive || owner.disconnected || !owner.inv || !owner.inv.nades) return;
-          if ((owner.inv.nades[id] || 0) < 1) owner.inv.nades[id] = 1;
-        });
-      }
     }
-    const utilId = (typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility)
+    const reqUid = opts && typeof opts === 'object' && typeof opts.uid === 'string' && opts.uid.trim()
+      ? opts.uid.trim()
+      : (opts && typeof opts === 'object' && typeof opts.id === 'string' && opts.id.trim() ? opts.id.trim() : '');
+    const utilId = reqUid || ((typeof window !== 'undefined' && window.RoundReplay && window.RoundReplay.Utility)
       ? window.RoundReplay.Utility.nextInstanceId(id)
-      : (id + '_' + (++this.combatSeq));
-    this.emit({ t: 'nade', id, p: _nv(pos), v: _nv(vel), a: owner ? owner.id : 0, uid: utilId });
+      : (id + '_' + (++this.combatSeq)));
+    if (!this.client) {
+      this.emit({ t: 'nade', id, p: _nv(pos), v: _nv(vel), a: owner ? owner.id : 0, uid: utilId });
+    }
     const mdl = Models.thirdPerson(id);
     this.scene.add(mdl.group);
     let fakeWeapon = 'ak47';
@@ -3224,9 +3269,10 @@ class Game {
       }
     } else if (g.id === 'smoke') {
       const smokeId = g.utilId || ('smk_' + (++this.combatSeq));
-      const sm = Effects.smoke(p, { id: smokeId, createdAt: this.time, life: 18, maxR: 3.6, world: this.world });
+      const rd = this._currentRound();
+      const sm = Effects.smoke(p, { id: smokeId, uid: smokeId, createdAt: this.time, life: 18, maxR: 3.6, world: this.world, round: rd, rd });
       this.playAt('smokepop', p, { vol: 1.0, ref: 4, net: false });
-      if (!this.client) this.extinguishFiresAt(p, 4.4, g.owner, g.utilId, sm && sm.vol);
+      if (!this.client) this.extinguishFiresAt(p, 4.4, g.owner, smokeId, sm && sm.vol);
     } else if (g.id === 'molotov') {
       if (g.mesh) g.mesh.visible = false;
       if (!this.client) this.spawnFire(p, g.owner, g.utilId);
@@ -3347,6 +3393,7 @@ class Game {
     const pos = p.clone();
     const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
     const fireId = 'fire_' + (++this.combatSeq);
+    const rd = this._currentRound();
     if (VU && typeof VU.createFirePatch === 'function') {
       const patch = VU.createFirePatch({
         id: fireId,
@@ -3357,13 +3404,15 @@ class Game {
         life: 7.5,
         maxR: 3.3,
         world: this.world,
+        round: rd,
+        rd,
+        ht: this.time,
       });
       if (patch && typeof VU.extinguishPatchByActiveSmokes === 'function') {
         const maskRes = VU.extinguishPatchByActiveSmokes(patch, this.time, this.world);
         if (maskRes.remaining === 0) {
           if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
           this.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
-          const rd = this._currentRound();
           this.emit({ t: 'ext', p: _nv(pos), f: 1, rd, round: rd });
           return;
         }
@@ -3373,10 +3422,9 @@ class Game {
       }
       const firePos = patch ? new THREE.Vector3(patch.pos.x, patch.pos.y, patch.pos.z) : pos;
       this.playAt('moly_break', firePos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
-      if (Effects.fire) Effects.fire(firePos, 7.5, 3.3, { id: fireId, utilId: utilId || fireId, patch, createdAt: this.time, world: this.world });
+      if (Effects.fire) Effects.fire(firePos, 7.5, 3.3, { id: fireId, utilId: utilId || fireId, patch, createdAt: this.time, world: this.world, round: rd, rd, ht: this.time });
       this.fires.push({ id: fireId, utilId: utilId || fireId, pos: firePos, r: 3.3, t: 0, life: 7.5, tickT: 0, crackleT: 0.4, owner, patch });
       const activeCells = patch ? patch.cells.filter((c) => c.active).map((c) => [_r2(c.x), _r2(c.y), _r2(c.z)]) : null;
-      const rd = this._currentRound();
       this.emit({ t: 'fire', id: fireId, p: _nv(firePos), ...(activeCells ? { cells: activeCells } : {}), rd, round: rd });
       this.noise(owner || this.player, firePos, 32);
       return;
@@ -3385,21 +3433,20 @@ class Game {
     if (Effects.smokes && Effects.smokes.some((s) => s.r > 1.5 && Math.hypot(s.pos.x - pos.x, s.pos.z - pos.z) < s.r + 0.6 && Math.abs(s.pos.y - pos.y) < 2.5)) {
       if (Effects.steamPuff) Effects.steamPuff(pos, 2.6);
       this.playAt('fire_extinguish', pos, { vol: 1.1, ref: 6, roll: 0.9, rev: 0.25, net: false });
-      const rd = this._currentRound();
       this.emit({ t: 'ext', p: _nv(pos), f: 1, rd, round: rd });
       return;
     }
     this.playAt('moly_break', pos, { vol: 1.25, ref: 7, roll: 0.9, rev: 0.4, net: false });
-    if (Effects.fire) Effects.fire(pos, 7.5, 3.3);
+    if (Effects.fire) Effects.fire(pos, 7.5, 3.3, { id: fireId, round: rd, rd, ht: this.time });
     this.fires.push({ id: fireId, utilId: utilId || fireId, pos, r: 3.3, t: 0, life: 7.5, tickT: 0, crackleT: 0.4, owner });
-    const rd = this._currentRound();
     this.emit({ t: 'fire', id: fireId, p: _nv(pos), rd, round: rd });
     this.noise(owner || this.player, pos, 32);
   }
   extinguishFiresAt(p, radius = 4.4, extOwner = null, smokeUtilId = null, smokeVol = null) {
     const VU = (typeof window !== 'undefined' && window.VolumetricUtil) ? window.VolumetricUtil : null;
+    const rd = this._currentRound();
     if (VU && typeof VU.extinguishFireBySmoke === 'function' && VU.getFires().length > 0) {
-      const res = VU.extinguishFireBySmoke(smokeVol || p, radius, this.world);
+      const res = VU.extinguishFireBySmoke(smokeVol || p, radius, this.world, { round: rd, rd, ht: this.time });
       const extIds = new Set(res.extinguishedPatches.map((pt) => pt.id));
       let recordedAny = false;
       const recordExt = (fireId) => {

@@ -31,8 +31,35 @@
 
   const smokes = [];
   const fires = [];
+  const extinguishHistory = [];
+  const MAX_EXTINGUISH_HISTORY = 64;
   let seqId = 0;
   let currentRound = 0;
+
+  function bumpSeqFromId(idStr) {
+    if (typeof idStr !== 'string' || !idStr) return;
+    const m = idStr.match(/(\d+)$/);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isSafeInteger(n) && n > seqId) seqId = n;
+    }
+  }
+
+  function readFiniteOpt(val) {
+    if (val == null || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function normalizeCellList(rawCells) {
+    if (!Array.isArray(rawCells) || !rawCells.length) return [];
+    const out = [];
+    for (let i = 0; i < rawCells.length; i++) {
+      const v = readVec(rawCells[i]);
+      if (v) out.push({ x: r3(v.x), y: r3(v.y), z: r3(v.z) });
+    }
+    return out;
+  }
 
   function extractRoundOpt(opts) {
     if (!opts || typeof opts !== 'object') return null;
@@ -48,6 +75,7 @@
     if (round > currentRound) {
       smokes.length = 0;
       fires.length = 0;
+      extinguishHistory.length = 0;
       currentRound = round;
     }
     return true;
@@ -361,9 +389,20 @@
 
   function createSmokeVolume(opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
+    const evRound = extractRoundOpt(o);
+    if (evRound === -1 || (evRound != null && !beginRound(evRound))) return null;
     const pos = readVec(o.pos || o.p);
     if (!pos) return null;
-    const id = typeof o.id === 'string' && o.id ? o.id : ('smk_' + (++seqId));
+    const rawId = (typeof o.id === 'string' && o.id.trim())
+      ? o.id.trim()
+      : ((typeof o.uid === 'string' && o.uid.trim()) ? o.uid.trim() : '');
+    let id;
+    if (rawId) {
+      id = rawId;
+      bumpSeqFromId(id);
+    } else {
+      id = 'smk_' + (++seqId);
+    }
     const existingIdx = smokes.findIndex((x) => x.id === id);
     if (existingIdx >= 0) smokes.splice(existingIdx, 1);
 
@@ -476,7 +515,9 @@
     }
     const peakDur = Math.max(0.1, Number(o.peakDur) || HE_PEAK_DUR);
     const refillDur = Math.max(0.1, Number(o.refillDur) || HE_REFILL_DUR);
-    const targetId = typeof o.smokeId === 'string' && o.smokeId ? o.smokeId : null;
+    const targetId = typeof o.smokeId === 'string' && o.smokeId
+      ? o.smokeId
+      : (typeof o.uid === 'string' && o.uid ? o.uid : null);
     const applied = [];
 
     for (let i = 0; i < smokes.length; i++) {
@@ -661,9 +702,12 @@
       if (age >= life) continue;
       const createdAt = r3(ts - age);
       const mappedDisruptions = remapDisruptions(s.disruptions, s, createdAt);
-      const existing = smokes.find((x) =>
-        (s.id && x.id === s.id) || Math.hypot(x.pos.x - pos.x, x.pos.y - pos.y, x.pos.z - pos.z) < 0.7
-      );
+      const incomingId = (typeof s.id === 'string' && s.id.trim())
+        ? s.id.trim()
+        : ((typeof s.uid === 'string' && s.uid.trim()) ? s.uid.trim() : '');
+      const existing = incomingId
+        ? smokes.find((x) => x.id === incomingId)
+        : smokes.find((x) => Math.hypot(x.pos.x - pos.x, x.pos.y - pos.y, x.pos.z - pos.z) < 0.7);
       if (existing) {
         for (let j = 0; j < mappedDisruptions.length; j++) {
           const d = mappedDisruptions[j];
@@ -680,7 +724,7 @@
         continue;
       }
       const created = createSmokeVolume({
-        id: s.id,
+        id: incomingId || undefined,
         pos,
         createdAt,
         life,
@@ -768,13 +812,147 @@
     return { startY: r3(startY), cells };
   }
 
+  function recordExtinguishZone(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const evRound = extractRoundOpt(o);
+    if (evRound === -1 || (evRound != null && !beginRound(evRound))) return null;
+    const pos = readVec(o.pos || o.p);
+    const cells = normalizeCellList(o.cells);
+    if (!pos && !cells.length) return null;
+    const radius = Math.max(0.5, Number(o.radius != null ? o.radius : o.r) || 4.2);
+    const eid = readFiniteOpt(o.eid);
+    const ht = readFiniteOpt(o.ht);
+    const round = evRound != null ? evRound : currentRound;
+    const hasExplicitRound = evRound != null;
+    const matchedExisting = Boolean(o.matchedExisting);
+
+    // 去重同回合相同 eid 或相同点位时间戳的灭火区
+    for (let i = extinguishHistory.length - 1; i >= 0; i--) {
+      const z = extinguishHistory[i];
+      if (z.round !== round) continue;
+      const sameByEid = eid != null && z.eid != null && z.eid === eid;
+      const sameByPosHt = eid == null && z.eid == null &&
+        ht != null && z.ht != null && Math.abs(z.ht - ht) < 1e-4 &&
+        pos && z.pos && Math.hypot(z.pos.x - pos.x, z.pos.y - pos.y, z.pos.z - pos.z) < 0.2 &&
+        Math.abs(z.radius - radius) < 0.1;
+      if (sameByEid || sameByPosHt) {
+        if (cells.length) {
+          for (let j = 0; j < cells.length; j++) z.cells.push(cells[j]);
+        }
+        return z;
+      }
+    }
+
+    const zone = {
+      pos: pos ? { x: r3(pos.x), y: r3(pos.y), z: r3(pos.z) } : null,
+      radius: r2(radius),
+      round,
+      hasExplicitRound,
+      eid,
+      ht,
+      cells,
+      matchedExisting,
+    };
+    extinguishHistory.push(zone);
+    if (extinguishHistory.length > MAX_EXTINGUISH_HISTORY) extinguishHistory.shift();
+    return zone;
+  }
+
+  function clearExtinguishHistory() {
+    extinguishHistory.length = 0;
+  }
+
+  function doesExtinguishZoneApplyToFire(zone, fireOpts) {
+    if (!zone) return false;
+    const o = fireOpts && typeof fireOpts === 'object' ? fireOpts : {};
+    const fireRound = extractRoundOpt(o);
+    if (fireRound === -1) return false;
+
+    if (fireRound != null && fireRound !== zone.round) return false;
+
+    const fireEid = readFiniteOpt(o.eid);
+    const fireHt = readFiniteOpt(o.ht);
+
+    if (zone.eid != null && fireEid != null) {
+      return zone.eid > fireEid;
+    }
+    if (zone.ht != null && fireHt != null) {
+      return zone.ht >= fireHt;
+    }
+    if (fireRound == null) {
+      if (zone.round !== currentRound) return false;
+      return !zone.matchedExisting;
+    }
+    return !zone.matchedExisting;
+  }
+
+  function cellCoveredByExtinguishZone(cell, zone, world) {
+    if (!cell || !zone) return false;
+    if (zone.cells && zone.cells.length) {
+      for (let i = 0; i < zone.cells.length; i++) {
+        const zc = zone.cells[i];
+        const dx = cell.x - zc.x;
+        const dz = cell.z - zc.z;
+        if (Math.abs(cell.y - zc.y) <= 1.2 && dx * dx + dz * dz <= 0.55 * 0.55) {
+          return true;
+        }
+      }
+    }
+    if (zone.pos) {
+      return cellIntersectsSmoke(cell, zone.pos, zone.radius, world);
+    }
+    return false;
+  }
+
+  function applyExtinguishHistoryToFire(patch, opts) {
+    if (!patch || !Array.isArray(patch.cells)) {
+      return { extinguished: 0, remaining: 0, active: false };
+    }
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const world = o.world || null;
+    let extinguished = 0;
+    if (extinguishHistory.length) {
+      for (let z = 0; z < extinguishHistory.length; z++) {
+        const zone = extinguishHistory[z];
+        if (!doesExtinguishZoneApplyToFire(zone, o)) continue;
+        for (let c = 0; c < patch.cells.length; c++) {
+          const cell = patch.cells[c];
+          if (!cell || !cell.active) continue;
+          if (cellCoveredByExtinguishZone(cell, zone, world)) {
+            cell.active = false;
+            extinguished++;
+          }
+        }
+      }
+    }
+    let remaining = 0;
+    for (let c = 0; c < patch.cells.length; c++) {
+      if (patch.cells[c] && patch.cells[c].active) remaining++;
+    }
+    patch.active = remaining > 0;
+    if (!patch.active) {
+      const idx = fires.indexOf(patch);
+      if (idx >= 0) fires.splice(idx, 1);
+    }
+    return { extinguished, remaining, active: patch.active };
+  }
+
   function createFirePatch(opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const evRound = extractRoundOpt(o);
     if (evRound === -1 || (evRound != null && !beginRound(evRound))) return null;
     const pos = readVec(o.pos || o.p);
     if (!pos) return null;
-    const id = typeof o.id === 'string' && o.id ? o.id : ('fire_' + (++seqId));
+    const rawId = (typeof o.id === 'string' && o.id.trim())
+      ? o.id.trim()
+      : ((typeof o.uid === 'string' && o.uid.trim()) ? o.uid.trim() : '');
+    let id;
+    if (rawId) {
+      id = rawId;
+      bumpSeqFromId(id);
+    } else {
+      id = 'fire_' + (++seqId);
+    }
     const existingIdx = fires.findIndex((x) => x.id === id);
     if (existingIdx >= 0) fires.splice(existingIdx, 1);
 
@@ -810,6 +988,9 @@
       cells,
       active: cells.some((c) => c.active),
     };
+    if (patch.active && o.ignoreExtinguishHistory !== true) {
+      applyExtinguishHistoryToFire(patch, o);
+    }
     if (patch.active) fires.push(patch);
     return patch;
   }
@@ -863,7 +1044,8 @@
 
   // 局部灭火：仅熄灭与烟雾体积相交的燃烧单元格，未相交单元格继续燃烧
   function extinguishFireBySmoke(smokeOrPos, radius, world, opts) {
-    const evRound = extractRoundOpt(opts);
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const evRound = extractRoundOpt(o);
     if (evRound === -1 || (evRound != null && !beginRound(evRound))) {
       return { extinguishedPatches: [], partialPatches: [], extinguishedCells: [], totalExtinguishedCells: 0 };
     }
@@ -899,6 +1081,22 @@
         } else {
           partialPatches.push({ patch, extinguishedCount: extHere, remainingCount: remHere });
         }
+      }
+    }
+
+    if (o.recordHistory !== false) {
+      const recPos = readVec(smokeOrPos && (smokeOrPos.pos || smokeOrPos));
+      const recCells = Array.isArray(o.cells) && o.cells.length ? o.cells : null;
+      if (recPos || recCells) {
+        recordExtinguishZone({
+          pos: recPos,
+          radius: rad,
+          round: evRound != null ? evRound : undefined,
+          eid: o.eid,
+          ht: o.ht,
+          cells: recCells,
+          matchedExisting: extinguishedCells.length > 0,
+        });
       }
     }
 
@@ -992,12 +1190,15 @@
       else age = 0;
       if (age >= life) continue;
       const createdAt = r3(ts - age);
-      const existing = fires.find((x) =>
-        (f.id && x.id === f.id) || Math.hypot(x.pos.x - pos.x, x.pos.y - pos.y, x.pos.z - pos.z) < 0.7
-      );
+      const incomingId = (typeof f.id === 'string' && f.id.trim())
+        ? f.id.trim()
+        : ((typeof f.uid === 'string' && f.uid.trim()) ? f.uid.trim() : '');
+      const existing = incomingId
+        ? fires.find((x) => x.id === incomingId)
+        : fires.find((x) => Math.hypot(x.pos.x - pos.x, x.pos.y - pos.y, x.pos.z - pos.z) < 0.7);
       if (existing) continue;
       const patch = createFirePatch({
-        id: f.id,
+        id: incomingId || undefined,
         utilId: f.utilId,
         pos,
         createdAt,
@@ -1027,13 +1228,17 @@
     smokes.length = 0;
   }
 
-  function clearFires() {
+  function clearFires(opts) {
     fires.length = 0;
+    if (opts && typeof opts === 'object' && opts.clearExtinguishHistory) {
+      extinguishHistory.length = 0;
+    }
   }
 
   function clearAll(opts) {
     smokes.length = 0;
     fires.length = 0;
+    extinguishHistory.length = 0;
     if (Number.isSafeInteger(opts) && opts >= 0) {
       currentRound = opts;
     } else if (!(opts && opts.keepEpoch)) {
@@ -1055,6 +1260,7 @@
     beginRound,
     getCurrentRound() { return currentRound; },
     createSmokeVolume,
+    createSmokeCloud: createSmokeVolume,
     removeSmoke,
     clearSmokes,
     getSmokes() { return smokes; },
@@ -1071,6 +1277,10 @@
     clearFires,
     getFires() { return fires; },
     isActorInFire,
+    recordExtinguishZone,
+    clearExtinguishHistory,
+    getExtinguishHistory() { return extinguishHistory; },
+    applyExtinguishHistoryToFire,
     extinguishFireBySmoke,
     extinguishPatchByActiveSmokes,
     exportFireSnapshots,

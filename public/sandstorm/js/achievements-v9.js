@@ -439,6 +439,30 @@
 
   let careerStore = defaultStore();
   let newlyUnlockedThisMatch = [];
+  // V3 #16 (C06): 非破坏性临时装备预设覆写（军牌样式 & MVP 音乐盒），绝不写入 careerStore / Settings.data / localStorage
+  let _loadoutOverride = null;
+
+  function resolveEffectiveDogtagId() {
+    if (_loadoutOverride && typeof _loadoutOverride.dogtagStyle === 'string' && _loadoutOverride.dogtagStyle) {
+      const ovId = _loadoutOverride.dogtagStyle;
+      if (DOGTAG_STYLE_MAP[ovId] && isCosmeticUnlocked('dogtag', ovId)) {
+        return ovId;
+      }
+      return 'tactical_steel';
+    }
+    return DOGTAG_STYLE_MAP[careerStore.dogtagStyle] ? careerStore.dogtagStyle : 'tactical_steel';
+  }
+
+  function resolveEffectiveMvpMusicKitId() {
+    if (_loadoutOverride && typeof _loadoutOverride.mvpMusicKit === 'string' && _loadoutOverride.mvpMusicKit) {
+      const ovId = _loadoutOverride.mvpMusicKit;
+      if (MVP_MUSIC_KIT_MAP[ovId] && isCosmeticUnlocked('music', ovId)) {
+        return ovId;
+      }
+      return 'default_sandstorm';
+    }
+    return MVP_MUSIC_KIT_MAP[careerStore.mvpMusicKit] ? careerStore.mvpMusicKit : 'default_sandstorm';
+  }
 
   function sanitizeStore(raw) {
     const out = defaultStore();
@@ -800,7 +824,7 @@
     const mergedLabel = badges.map((b) => b.label).join(' · ');
     const styleId = (e.dogtagStyle && DOGTAG_STYLE_MAP[e.dogtagStyle])
       ? e.dogtagStyle
-      : careerStore.dogtagStyle;
+      : resolveEffectiveDogtagId();
 
     return {
       primary,
@@ -1304,6 +1328,7 @@
     },
 
     resetForLogout() {
+      _loadoutOverride = null;
       if (careerStore.ownerUserId) {
         careerStore = defaultStore();
         careerStore.migratedLegacy = true;
@@ -1316,6 +1341,45 @@
       return this.getCareerCollection();
     },
 
+    // V3 #16 (C06): 非破坏性临时装备预设覆写（仅影响有效读取，绝不篡改全局默认配置或触发 Settings.save）
+    setLoadoutOverride(overrideOrNull) {
+      if (!overrideOrNull || typeof overrideOrNull !== 'object') {
+        _loadoutOverride = null;
+        return null;
+      }
+      const next = {};
+      if (typeof overrideOrNull.dogtagStyle === 'string' && overrideOrNull.dogtagStyle.trim()) {
+        const dtId = overrideOrNull.dogtagStyle.trim().toLowerCase();
+        next.dogtagStyle = (DOGTAG_STYLE_MAP[dtId] && isCosmeticUnlocked('dogtag', dtId)) ? dtId : 'tactical_steel';
+      }
+      if (typeof overrideOrNull.mvpMusicKit === 'string' && overrideOrNull.mvpMusicKit.trim()) {
+        const mkId = overrideOrNull.mvpMusicKit.trim().toLowerCase();
+        next.mvpMusicKit = (MVP_MUSIC_KIT_MAP[mkId] && isCosmeticUnlocked('music', mkId)) ? mkId : 'default_sandstorm';
+      }
+      if (!next.dogtagStyle && !next.mvpMusicKit) {
+        _loadoutOverride = null;
+        return null;
+      }
+      _loadoutOverride = next;
+      return Object.assign({}, _loadoutOverride);
+    },
+
+    getLoadoutOverride() {
+      return _loadoutOverride ? Object.assign({}, _loadoutOverride) : null;
+    },
+
+    clearLoadoutOverride() {
+      return this.setLoadoutOverride(null);
+    },
+
+    getPersistentDogtagStyle() {
+      return DOGTAG_STYLE_MAP[careerStore.dogtagStyle] ? careerStore.dogtagStyle : 'tactical_steel';
+    },
+
+    getPersistentMvpMusicKit() {
+      return MVP_MUSIC_KIT_MAP[careerStore.mvpMusicKit] ? careerStore.mvpMusicKit : 'default_sandstorm';
+    },
+
     getDogtagStyles() {
       return DOGTAG_STYLES.map((s) => Object.assign({}, s, {
         unlocked: isCosmeticUnlocked('dogtag', s.id),
@@ -1324,7 +1388,10 @@
     },
 
     getDogtagStyle(id) {
-      return DOGTAG_STYLE_MAP[id] || DOGTAG_STYLES[0];
+      if (id !== undefined && id !== null && id !== '') {
+        return DOGTAG_STYLE_MAP[id] || DOGTAG_STYLES[0];
+      }
+      return DOGTAG_STYLE_MAP[resolveEffectiveDogtagId()] || DOGTAG_STYLES[0];
     },
 
     getMvpMusicKits() {
@@ -1335,13 +1402,16 @@
     },
 
     getMvpMusicKit(id) {
-      return MVP_MUSIC_KIT_MAP[id] || MVP_MUSIC_KITS[0];
+      if (id !== undefined && id !== null && id !== '') {
+        return MVP_MUSIC_KIT_MAP[id] || MVP_MUSIC_KITS[0];
+      }
+      return MVP_MUSIC_KIT_MAP[resolveEffectiveMvpMusicKitId()] || MVP_MUSIC_KITS[0];
     },
 
     isCosmeticUnlocked,
 
     getEquippedDogtagStyle() {
-      return DOGTAG_STYLE_MAP[careerStore.dogtagStyle] ? careerStore.dogtagStyle : 'tactical_steel';
+      return resolveEffectiveDogtagId();
     },
 
     setEquippedDogtagStyle(id, opts) {
@@ -1354,7 +1424,7 @@
     },
 
     getEquippedMvpMusicKit() {
-      return MVP_MUSIC_KIT_MAP[careerStore.mvpMusicKit] ? careerStore.mvpMusicKit : 'default_sandstorm';
+      return resolveEffectiveMvpMusicKitId();
     },
 
     setEquippedMvpMusicKit(id, opts) {
