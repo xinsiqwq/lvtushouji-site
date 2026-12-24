@@ -1,0 +1,5 @@
+# Findings #10 / #14 / #15 — Real Account, Retake Editor DOM E2E, Canonical MVP & D1 Single-Claim Migration
+# Source tests: tests/unit/sandstorm-postv8-v4-acct-mvp.test.ts (5 tests) + tests/unit/sandstorm-workers-v4-acct-mvp.test.ts (2 tests)
+# Evidence tier: 单元测试 + VM/模拟传输 + 本地真实 D1/Workers 持久层
+ [32m鉁?[39m [30m[42m assets [49m[39m tests/unit/sandstorm-postv8-v4-acct-mvp.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 17626[2mms[22m[39m
+ [32m鉁?[39m [30m[42m workers [49m[39m tests/unit/sandstorm-workers-v4-acct-mvp.test.ts [2m([22m[2m2 tests[22m[2m)[22m[33m 3210[2mms[22m[39m

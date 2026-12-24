@@ -1,0 +1,577 @@
+{
+  "generatedAt": "2026-12-24T12:15:13.310Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "evidenceSource": "real_miniflare_arena_room_do_and_browser_netconn",
+  "syntheticRosterUsed": false,
+  "roomCode": "MXWESL",
+  "hostAccount": "v4_c07_host",
+  "videoFile": "c07-real-room-squad.webm",
+  "videoBytes": 2105972,
+  "durationSec": 25.424,
+  "codec": "video/webm;codecs=vp9",
+  "allGlZero": true,
+  "realRoomTransitionVerified": true,
+  "totalUpdateLobbySquadCalls": 18,
+  "updateLobbySquadCallTrace": [
+    {
+      "ts": 1798114488028,
+      "count": 1,
+      "ids": [
+        1
+      ],
+      "names": [
+        "AlphaHost"
+      ]
+    },
+    {
+      "ts": 1798114488847,
+      "count": 2,
+      "ids": [
+        1,
+        2
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2"
+      ]
+    },
+    {
+      "ts": 1798114489821,
+      "count": 3,
+      "ids": [
+        1,
+        2,
+        3
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3"
+      ]
+    },
+    {
+      "ts": 1798114490650,
+      "count": 4,
+      "ids": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4"
+      ]
+    },
+    {
+      "ts": 1798114491453,
+      "count": 5,
+      "ids": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4",
+        "SquadOp_5"
+      ]
+    },
+    {
+      "ts": 1798114493277,
+      "count": 5,
+      "ids": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4",
+        "SquadOp_5"
+      ]
+    },
+    {
+      "ts": 1798114493281,
+      "count": 5,
+      "ids": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4",
+        "SquadOp_5"
+      ]
+    },
+    {
+      "ts": 1798114493288,
+      "count": 5,
+      "ids": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4",
+        "SquadOp_5"
+      ]
+    },
+    {
+      "ts": 1798114493290,
+      "count": 5,
+      "ids": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4",
+        "SquadOp_5"
+      ]
+    },
+    {
+      "ts": 1798114493308,
+      "count": 5,
+      "ids": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4",
+        "SquadOp_5"
+      ]
+    },
+    {
+      "ts": 1798114493310,
+      "count": 5,
+      "ids": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4",
+        "SquadOp_5"
+      ]
+    },
+    {
+      "ts": 1798114501783,
+      "count": 4,
+      "ids": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3",
+        "SquadOp_4"
+      ]
+    },
+    {
+      "ts": 1798114501792,
+      "count": 3,
+      "ids": [
+        1,
+        2,
+        3
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2",
+        "SquadOp_3"
+      ]
+    },
+    {
+      "ts": 1798114501816,
+      "count": 2,
+      "ids": [
+        1,
+        2
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2"
+      ]
+    },
+    {
+      "ts": 1798114503350,
+      "count": 2,
+      "ids": [
+        1,
+        2
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2"
+      ]
+    },
+    {
+      "ts": 1798114503352,
+      "count": 2,
+      "ids": [
+        1,
+        2
+      ],
+      "names": [
+        "AlphaHost",
+        "SquadOp_2"
+      ]
+    },
+    {
+      "ts": 1798114511852,
+      "count": 1,
+      "ids": [
+        1
+      ],
+      "names": [
+        "AlphaHost"
+      ]
+    },
+    {
+      "ts": 1798114513221,
+      "count": 0,
+      "ids": [],
+      "names": []
+    }
+  ],
+  "stages": [
+    {
+      "stage": "c07-squad-1",
+      "expectedCount": 1,
+      "file": "c07-squad-1.webp",
+      "bytes": 152942,
+      "doStatus": {
+        "code": "MXWESL",
+        "name": "AlphaHost 的沙暴战局",
+        "hostName": "AlphaHost",
+        "mode": "elimination",
+        "mapId": "dust",
+        "isPublic": true,
+        "phase": "lobby",
+        "humanCount": 1,
+        "maxHumans": 10,
+        "botCount": 9,
+        "botDifficulty": "veteran",
+        "roundsToWin": 5,
+        "targetKills": 25,
+        "scoreRed": 0,
+        "scoreBlue": 0,
+        "isRankedStandard": true,
+        "presetId": "",
+        "coopMode": false,
+        "hasPassword": false,
+        "locked": false,
+        "region": "apac",
+        "ctSize": 5,
+        "tSize": 5,
+        "extendedKits": false,
+        "infiniteNades": false,
+        "allVsAi": false,
+        "startMoney": 800,
+        "halftimeSwap": false,
+        "tacticalTimeout": true,
+        "createdAt": "2026-12-24T12:14:47.846Z",
+        "updatedAt": "2026-12-24T12:14:48.061Z"
+      },
+      "timecodeSec": 0.882,
+      "roomCode": "MXWESL",
+      "rosterCount": 1,
+      "roster": [
+        {
+          "pid": 1,
+          "name": "AlphaHost",
+          "team": "CT",
+          "host": true,
+          "userId": "usr_12155845b2724de4bdf8",
+          "disconnected": false
+        }
+      ],
+      "activeSquadSlots": 0,
+      "totalVisibleOperatives": 1,
+      "activeMeshes": 22,
+      "pivotMeshCount": 22,
+      "disposedSquadMeshes": 0,
+      "staticFallback": false,
+      "squadCallCount": 1,
+      "glError": 0,
+      "memory": {
+        "geometries": 71,
+        "textures": 53
+      }
+    },
+    {
+      "stage": "c07-squad-5",
+      "expectedCount": 5,
+      "file": "c07-squad-5.webp",
+      "bytes": 158996,
+      "doStatus": {
+        "code": "MXWESL",
+        "name": "AlphaHost 的沙暴战局",
+        "hostName": "AlphaHost",
+        "mode": "elimination",
+        "mapId": "dust",
+        "isPublic": true,
+        "phase": "lobby",
+        "humanCount": 5,
+        "maxHumans": 10,
+        "botCount": 9,
+        "botDifficulty": "veteran",
+        "roundsToWin": 5,
+        "targetKills": 25,
+        "scoreRed": 0,
+        "scoreBlue": 0,
+        "isRankedStandard": true,
+        "presetId": "",
+        "coopMode": false,
+        "hasPassword": false,
+        "locked": false,
+        "region": "apac",
+        "ctSize": 5,
+        "tSize": 5,
+        "extendedKits": false,
+        "infiniteNades": false,
+        "allVsAi": false,
+        "startMoney": 800,
+        "halftimeSwap": false,
+        "tacticalTimeout": true,
+        "createdAt": "2026-12-24T12:14:47.846Z",
+        "updatedAt": "2026-12-24T12:14:51.445Z"
+      },
+      "timecodeSec": 4.47,
+      "roomCode": "MXWESL",
+      "rosterCount": 5,
+      "roster": [
+        {
+          "pid": 1,
+          "name": "AlphaHost",
+          "team": "CT",
+          "host": true,
+          "userId": "usr_12155845b2724de4bdf8",
+          "disconnected": false
+        },
+        {
+          "pid": 2,
+          "name": "SquadOp_2",
+          "team": "T",
+          "host": false,
+          "userId": "usr_08fd430bdfac4a2b85a7",
+          "disconnected": false
+        },
+        {
+          "pid": 3,
+          "name": "SquadOp_3",
+          "team": "CT",
+          "host": false,
+          "userId": "usr_095e07c5fd404ecf8096",
+          "disconnected": false
+        },
+        {
+          "pid": 4,
+          "name": "SquadOp_4",
+          "team": "T",
+          "host": false,
+          "userId": "usr_50b7458a66d348ea8684",
+          "disconnected": false
+        },
+        {
+          "pid": 5,
+          "name": "SquadOp_5",
+          "team": "CT",
+          "host": false,
+          "userId": "usr_ac17bd33a85b4a6cb9ce",
+          "disconnected": false
+        }
+      ],
+      "activeSquadSlots": 4,
+      "totalVisibleOperatives": 5,
+      "activeMeshes": 100,
+      "pivotMeshCount": 100,
+      "disposedSquadMeshes": 116,
+      "staticFallback": false,
+      "squadCallCount": 5,
+      "glError": 0,
+      "memory": {
+        "geometries": 86,
+        "textures": 63
+      }
+    },
+    {
+      "stage": "c07-squad-2",
+      "expectedCount": 2,
+      "file": "c07-squad-2.webp",
+      "bytes": 173204,
+      "doStatus": {
+        "code": "MXWESL",
+        "name": "AlphaHost 的沙暴战局",
+        "hostName": "AlphaHost",
+        "mode": "elimination",
+        "mapId": "dust",
+        "isPublic": true,
+        "phase": "lobby",
+        "humanCount": 2,
+        "maxHumans": 10,
+        "botCount": 9,
+        "botDifficulty": "veteran",
+        "roundsToWin": 5,
+        "targetKills": 25,
+        "scoreRed": 0,
+        "scoreBlue": 0,
+        "isRankedStandard": true,
+        "presetId": "",
+        "coopMode": false,
+        "hasPassword": false,
+        "locked": false,
+        "region": "apac",
+        "ctSize": 5,
+        "tSize": 5,
+        "extendedKits": false,
+        "infiniteNades": false,
+        "allVsAi": false,
+        "startMoney": 800,
+        "halftimeSwap": false,
+        "tacticalTimeout": true,
+        "createdAt": "2026-12-24T12:14:47.846Z",
+        "updatedAt": "2026-12-24T12:14:53.268Z"
+      },
+      "timecodeSec": 14.756,
+      "roomCode": "MXWESL",
+      "rosterCount": 2,
+      "roster": [
+        {
+          "pid": 1,
+          "name": "AlphaHost",
+          "team": "CT",
+          "host": true,
+          "userId": "usr_12155845b2724de4bdf8",
+          "disconnected": false
+        },
+        {
+          "pid": 2,
+          "name": "SquadOp_2",
+          "team": "T",
+          "host": false,
+          "userId": "usr_08fd430bdfac4a2b85a7",
+          "disconnected": false
+        }
+      ],
+      "activeSquadSlots": 1,
+      "totalVisibleOperatives": 2,
+      "activeMeshes": 41,
+      "pivotMeshCount": 41,
+      "disposedSquadMeshes": 759,
+      "staticFallback": false,
+      "squadCallCount": 14,
+      "glError": 0,
+      "memory": {
+        "geometries": 86,
+        "textures": 60
+      }
+    },
+    {
+      "stage": "c07-squad-1-leave",
+      "expectedCount": 1,
+      "file": "c07-squad-1-leave.webp",
+      "bytes": 167426,
+      "doStatus": {
+        "code": "MXWESL",
+        "name": "AlphaHost 的沙暴战局",
+        "hostName": "AlphaHost",
+        "mode": "elimination",
+        "mapId": "dust",
+        "isPublic": true,
+        "phase": "lobby",
+        "humanCount": 1,
+        "maxHumans": 10,
+        "botCount": 9,
+        "botDifficulty": "veteran",
+        "roundsToWin": 5,
+        "targetKills": 25,
+        "scoreRed": 0,
+        "scoreBlue": 0,
+        "isRankedStandard": true,
+        "presetId": "",
+        "coopMode": false,
+        "hasPassword": false,
+        "locked": false,
+        "region": "apac",
+        "ctSize": 5,
+        "tSize": 5,
+        "extendedKits": false,
+        "infiniteNades": false,
+        "allVsAi": false,
+        "startMoney": 800,
+        "halftimeSwap": false,
+        "tacticalTimeout": true,
+        "createdAt": "2026-12-24T12:14:47.846Z",
+        "updatedAt": "2026-12-24T12:15:03.341Z"
+      },
+      "timecodeSec": 24.795,
+      "roomCode": "MXWESL",
+      "rosterCount": 1,
+      "roster": [
+        {
+          "pid": 1,
+          "name": "AlphaHost",
+          "team": "CT",
+          "host": true,
+          "userId": "usr_12155845b2724de4bdf8",
+          "disconnected": false
+        }
+      ],
+      "activeSquadSlots": 0,
+      "totalVisibleOperatives": 1,
+      "activeMeshes": 22,
+      "pivotMeshCount": 22,
+      "disposedSquadMeshes": 816,
+      "staticFallback": false,
+      "squadCallCount": 17,
+      "glError": 0,
+      "memory": {
+        "geometries": 87,
+        "textures": 59
+      }
+    }
+  ],
+  "pageErrors": 0,
+  "consoleErrors": 0
+}

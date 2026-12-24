@@ -1,0 +1,6 @@
+#10 [ [ 'comp', false ], [ 'retake', true ] ]
+guest true
+[
+  { user: 'user_a', matches: 1, kills: 4 },
+  { user: 'user_b', matches: 1, kills: 4 }
+] [ 'user_b', 'user_b', null ]

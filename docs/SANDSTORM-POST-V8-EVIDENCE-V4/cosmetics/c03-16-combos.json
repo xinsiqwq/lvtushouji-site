@@ -1,0 +1,1488 @@
+{
+  "generatedAt": "2026-12-24T12:10:13.383Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "totalAutomatedCombos": 16,
+  "totalRepresentativeVideos": 4,
+  "allGlZero": true,
+  "allHandednessOk": true,
+  "allNearPlaneClear": true,
+  "allZeroFullOcclusion": true,
+  "representativeVideos": [
+    {
+      "file": "c03-right-ct-reload.webm",
+      "bytes": 392202,
+      "leftHand": false,
+      "team": "CT",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "weaponId": "m4a4",
+      "totalFrames": 75,
+      "durationSec": 3.492,
+      "codec": "video/webm;codecs=vp9",
+      "maxGlError": 0,
+      "minNearPlaneClearanceM": 0.24,
+      "actions": [
+        {
+          "pose": "reload",
+          "heavy": false,
+          "startSec": 0.463,
+          "endSec": 3.459,
+          "steps": 67
+        }
+      ],
+      "allGlZero": true,
+      "zeroNearClip": true
+    },
+    {
+      "file": "c03-left-t-inspect.webm",
+      "bytes": 422534,
+      "leftHand": true,
+      "team": "T",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "weaponId": "ak47",
+      "totalFrames": 81,
+      "durationSec": 3.569,
+      "codec": "video/webm;codecs=vp9",
+      "maxGlError": 0,
+      "minNearPlaneClearanceM": 0.2001,
+      "actions": [
+        {
+          "pose": "inspect",
+          "heavy": false,
+          "startSec": 0.395,
+          "endSec": 3.539,
+          "steps": 73
+        }
+      ],
+      "allGlZero": true,
+      "zeroNearClip": true
+    },
+    {
+      "file": "c03-right-t-knife.webm",
+      "bytes": 283036,
+      "leftHand": false,
+      "team": "T",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "weaponId": "knife",
+      "totalFrames": 55,
+      "durationSec": 2.254,
+      "codec": "video/webm;codecs=vp9",
+      "maxGlError": 0,
+      "minNearPlaneClearanceM": 0.1707,
+      "actions": [
+        {
+          "pose": "knife",
+          "heavy": false,
+          "startSec": 0.333,
+          "endSec": 1.202,
+          "steps": 21
+        },
+        {
+          "pose": "knife",
+          "heavy": true,
+          "startSec": 1.202,
+          "endSec": 2.239,
+          "steps": 26
+        }
+      ],
+      "allGlZero": true,
+      "zeroNearClip": true
+    },
+    {
+      "file": "c03-left-ct-reload-inspect.webm",
+      "bytes": 729527,
+      "leftHand": true,
+      "team": "CT",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "weaponId": "m4a4",
+      "totalFrames": 127,
+      "durationSec": 5.118,
+      "codec": "video/webm;codecs=vp9",
+      "maxGlError": 0,
+      "minNearPlaneClearanceM": 0.2,
+      "actions": [
+        {
+          "pose": "reload",
+          "heavy": false,
+          "startSec": 0.297,
+          "endSec": 2.659,
+          "steps": 58
+        },
+        {
+          "pose": "inspect",
+          "heavy": false,
+          "startSec": 2.659,
+          "endSec": 5.086,
+          "steps": 61
+        }
+      ],
+      "allGlZero": true,
+      "zeroNearClip": true
+    }
+  ],
+  "combos": [
+    {
+      "id": "c03-right-ct-idle",
+      "leftHand": false,
+      "team": "CT",
+      "pose": "idle",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.496,
+          "metalness": 0.398,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0119,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.25,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1824,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0108,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.182,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0099,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.75,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0092,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 0.95,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.009,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-ct-reload",
+      "leftHand": false,
+      "team": "CT",
+      "pose": "reload",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.496,
+          "metalness": 0.398,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0119,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.182,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0099,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.009,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1824,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0099,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 1.9,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1833,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0114,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-ct-inspect",
+      "leftHand": false,
+      "team": "CT",
+      "pose": "inspect",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.496,
+          "metalness": 0.398,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0119,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.55,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1819,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0097,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1.1,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1818,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0091,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.65,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1827,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0104,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 2.09,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1838,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0122,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-ct-knife",
+      "leftHand": false,
+      "team": "CT",
+      "pose": "knife",
+      "weaponId": "knife",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.496,
+          "metalness": 0.398,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.137,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0658,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.15,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.1367,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0654,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.3,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.1364,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0649,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.45,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.1361,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0645,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 0.57,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.1359,
+          "nearPlaneClearanceM": 0.1707,
+          "weaponTopY": -0.0643,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-t-idle",
+      "leftHand": false,
+      "team": "T",
+      "pose": "idle",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.792,
+          "metalness": 0.129,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0118,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.25,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1824,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0106,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.182,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0096,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.75,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0089,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 0.95,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0087,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-t-reload",
+      "leftHand": false,
+      "team": "T",
+      "pose": "reload",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.792,
+          "metalness": 0.129,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0118,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.182,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0096,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0087,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1824,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0095,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 1.9,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1833,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0112,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-t-inspect",
+      "leftHand": false,
+      "team": "T",
+      "pose": "inspect",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.792,
+          "metalness": 0.129,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0118,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.55,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1819,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0094,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1.1,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1818,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0087,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.65,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1827,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0101,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 2.09,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "primaryHandCenterY": -0.1838,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0121,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-t-knife",
+      "leftHand": false,
+      "team": "T",
+      "pose": "knife",
+      "weaponId": "knife",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.792,
+          "metalness": 0.129,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.137,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0658,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.15,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.1367,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0654,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.3,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.1364,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0649,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.45,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.1361,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0645,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 0.57,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "primaryHandCenterY": -0.1359,
+          "nearPlaneClearanceM": 0.1707,
+          "weaponTopY": -0.0643,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-ct-idle",
+      "leftHand": true,
+      "team": "CT",
+      "pose": "idle",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.496,
+          "metalness": 0.398,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0119,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.25,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1824,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0108,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.182,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0099,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.75,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0092,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 0.95,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.009,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-ct-reload",
+      "leftHand": true,
+      "team": "CT",
+      "pose": "reload",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.496,
+          "metalness": 0.398,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0119,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.182,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0099,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.009,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1824,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0099,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 1.9,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1833,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0114,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-ct-inspect",
+      "leftHand": true,
+      "team": "CT",
+      "pose": "inspect",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.496,
+          "metalness": 0.398,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0119,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.55,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1819,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0097,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1.1,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1818,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0091,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.65,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1827,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0104,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 2.09,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1838,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0122,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-ct-knife",
+      "leftHand": true,
+      "team": "CT",
+      "pose": "knife",
+      "weaponId": "knife",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.496,
+          "metalness": 0.398,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.137,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0658,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.15,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.1367,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0654,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.3,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.1364,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0649,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.45,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.1361,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0645,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 0.57,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.1359,
+          "nearPlaneClearanceM": 0.1707,
+          "weaponTopY": -0.0643,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-t-idle",
+      "leftHand": true,
+      "team": "T",
+      "pose": "idle",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.792,
+          "metalness": 0.129,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0118,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.25,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1824,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0106,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.182,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0096,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.75,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0089,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 0.95,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0087,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-t-reload",
+      "leftHand": true,
+      "team": "T",
+      "pose": "reload",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.792,
+          "metalness": 0.129,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0118,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.182,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0096,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1817,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0087,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.5,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1824,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0095,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 1.9,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1833,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0112,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-t-inspect",
+      "leftHand": true,
+      "team": "T",
+      "pose": "inspect",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.792,
+          "metalness": 0.129,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.183,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0118,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.55,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1819,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0094,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1.1,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1818,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0087,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.65,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1827,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0101,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 2.09,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "primaryHandCenterY": -0.1838,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponTopY": -0.0121,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-t-knife",
+      "leftHand": true,
+      "team": "T",
+      "pose": "knife",
+      "weaponId": "knife",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "materials": [
+        {
+          "type": "MeshStandardMaterial",
+          "colorHex": "#ffffff",
+          "roughness": 0.792,
+          "metalness": 0.129,
+          "hasMap": true
+        }
+      ],
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "zeroFullOcclusion": true,
+      "allGlZero": true,
+      "keyframes": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.137,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0658,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.15,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.1367,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0654,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.3,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.1364,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0649,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.45,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.1361,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponTopY": -0.0645,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        },
+        {
+          "tNorm": 0.95,
+          "tSec": 0.57,
+          "glError": 0,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "primaryHandCenterY": -0.1359,
+          "nearPlaneClearanceM": 0.1707,
+          "weaponTopY": -0.0643,
+          "weaponVisible": true,
+          "noCrosshairFullOcclusion": true
+        }
+      ]
+    }
+  ]
+}

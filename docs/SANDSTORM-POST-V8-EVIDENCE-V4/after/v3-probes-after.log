@@ -1,0 +1,20 @@
+#02 snapshot ["T",true,[[3,2,1]],[{"id":"1","name":"你","team":"T","x":1,"y":1,"z":1,"yaw":0,"alive":true,"hp":100,"hasC4":false,"weaponId":"","spotted":true}]]
+#02 start ["T",true,[[2,1,0],[3,2,1]],[{"id":"1","name":"你","team":"T","x":1,"y":1,"z":1,"yaw":0,"alive":true,"hp":100,"hasC4":false,"weaponId":"","spotted":true}]]
+fx fire(pos, dur = 7.5, radius = 3.3, opts) {
+      if (!pos) return null;
+   
+#07 reverse {"before":[["F",1]],"after":[["F",1]]}
+fx fire(pos, dur = 7.5, radius = 3.3, opts) {
+      if (!pos) return null;
+   
+#07 near [["old",1],["new",1]]
+fx fire(pos, dur = 7.5, radius = 3.3, opts) {
+      if (!pos) return null;
+   
+#09 legacy [["fire_1"],["fire_1"]]
+#12 shot [[["shot","shot_2_1000",1]],[["shot","cshot_2_1000",1.08]],[["shot","shot_2_1000",1]]]
+#19 stale [false,6,6,"CT"]
+#20 push {"soft":{"r":0.75,"h":0.8},"widths":[],"overlap":null,"x":0.76,"left":0.010000000000000009}
+#22 queue [[],0,true]
+#14 zero [null,null,["mvp","mvpActorId","mvpUserId","mvpName","mvpMusicKit"]]
+#14 stage ["A","A","A",null]

@@ -1,0 +1,16 @@
+# Finding #03 (M06) Real public/sandstorm/js/net.js NetConn -> Real Local ArenaRoomDO (Miniflare workerd)
+# Source test: tests/unit/sandstorm-postv8-v4-netconn-do.test.ts (clean-export pass)
+# Evidence tier: 本地实际 DO 联调
+ [32m鉁?[39m [30m[42m assets [49m[39m tests/unit/sandstorm-postv8-v4-netconn-do.test.ts [2m([22m[2m2 tests[22m[2m)[22m[33m 9298[2mms[22m[39m
+   [32m鉁?[39m V4 Wave 1a Finding #03 鈥?Real public/sandstorm/js/net.js NetConn -> Real Local ArenaRoomDO (Miniflare workerd) [2m(2)[22m
+     [33m[2m鉁?[22m[39m Real NetConn v1/v2 negotiation, 6 classic kits, 4 mutator exclusions, room listing & V1 rejection on V2 room[33m 2423[2mms[22m[39m
+     [33m[2m鉁?[22m[39m Real NetConn full lifecycle: create -> join -> spectate -> disconnect -> sessionStorage reconnect -> unexpected drop auto-reconnect -> host transfer & infiniteNades 12-cap relay[33m 1969[2mms[22m[39m
+   [32m鉁?[39m ArenaRoomDO rolling TTL and idleReclaimAt timeout safety [2m(5)[22m
+   [32m鉁?[39m SANDSTORM v5.0 D1 Migration 0009, Parkour API, Admin Governance & ArenaRoomDO v5 Sync [2m(5)[22m
+     [33m[2m鉁?[22m[39m validates ArenaRoomDO v5 maps (skyline/biolab/orbital/citadel), modes (zombie/parkour/knife_arena), mutators, destructible breakables sync, and zombie state with zero D1 writes[33m 1220[2mms[22m[39m
+   [32m鉁?[39m V3 Wave 1b Real Local ArenaRoomDO Integration 鈥?#12 Chunked Replay Sync & #03 Real Protocol Wire Contract [2m(4)[22m
+     [33m[2m鉁?[22m[39m Finding #12 (Negative Control + Positive Proof): ArenaRoomDO drops unchunked >70KiB reconnect & >140KiB match_over replay_sync frames, while chunked replay_sync_chunk frames stay <49,152B and reassemble losslessly for Guest and Spectator[33m 2036[2mms[22m[39m
+     [33m[2m鉁?[22m[39m Finding #12 (Resilience): handles out-of-order arrival, mid-stream & post-completion duplicate chunks, and reconnect dedup over real ArenaRoomDO[33m 960[2mms[22m[39m
+     [33m[2m鉁?[22m[39m Finding #03 (v1/v2 Negotiation, 6 Classic Kits & 4 Mutator Exclusions): enforces NetConn v1/v2 handshake, preserves all 6 classic kits and compatible mutators/flags across listing & welcome[33m 2243[2mms[22m[39m
+     [33m[2m鉁?[22m[39m Finding #01: ArenaRoomDO routes per-peer binary 0x01 unicast pose snapshots strictly to each target (hider vs hunter vs spectator) without cross-leaking hider poses[33m 902[2mms[22m[39m
+     [33m[2m鉁?[22m[39m accepts and persists L01鈥揕10 maps in /api/arena/rooms & ArenaRoomDO, rejects fake duplicate aliases, and locks weatherPreset on lost_station[33m 2017[2mms[22m[39m

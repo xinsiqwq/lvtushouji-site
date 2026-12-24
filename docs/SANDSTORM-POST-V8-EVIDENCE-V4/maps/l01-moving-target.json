@@ -1,0 +1,250 @@
+{
+  "generatedAt": "2026-12-24T12:09:36.634Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "mapId": "neon_harbor",
+  "videoFile": "l01-neon-harbor-moving-target.webm",
+  "videoBytes": 434198,
+  "durationSec": 3.691,
+  "allGlZero": true,
+  "summary": {
+    "sampledFrames": 8,
+    "meanLuminanceDiff": 10.08,
+    "meanWeberContrast": 0.0976,
+    "meanRgbColorDistance": 35.5,
+    "targetClearlyDistinguishable": true
+  },
+  "frames": [
+    {
+      "step": 0,
+      "isKeyframe": false,
+      "timecodeSec": 0.259,
+      "actorPos": [
+        -0.8,
+        0,
+        9.6
+      ],
+      "distanceM": 14,
+      "glError": 0,
+      "screenBBoxPx": {
+        "x0": 482,
+        "y0": 316,
+        "x1": 526,
+        "y1": 399,
+        "width": 44,
+        "height": 83
+      },
+      "targetSamples": 1728,
+      "bgSamples": 9750,
+      "targetMeanLum": 95.84,
+      "bgMeanLum": 130.45,
+      "luminanceDiff": 34.61,
+      "weberContrast": 0.2653,
+      "michelsonContrast": 0.1529,
+      "rgbColorDistance": 67.15
+    },
+    {
+      "step": 12,
+      "isKeyframe": true,
+      "timecodeSec": 0.854,
+      "actorPos": [
+        0.44,
+        0,
+        9.44
+      ],
+      "distanceM": 12.92,
+      "glError": 0,
+      "screenBBoxPx": {
+        "x0": 345,
+        "y0": 360,
+        "x1": 368,
+        "y1": 399,
+        "width": 23,
+        "height": 39
+      },
+      "targetSamples": 448,
+      "bgSamples": 2496,
+      "targetMeanLum": 76.66,
+      "bgMeanLum": 76.65,
+      "luminanceDiff": 0.01,
+      "weberContrast": 0.0001,
+      "michelsonContrast": 0.0001,
+      "rgbColorDistance": 29.33,
+      "file": "l01-moving-t1.webp",
+      "bytes": 133278
+    },
+    {
+      "step": 24,
+      "isKeyframe": false,
+      "timecodeSec": 1.282,
+      "actorPos": [
+        1.69,
+        0,
+        9.28
+      ],
+      "distanceM": 11.87,
+      "glError": 0,
+      "screenBBoxPx": {
+        "x0": 340,
+        "y0": 369,
+        "x1": 363,
+        "y1": 410,
+        "width": 23,
+        "height": 41
+      },
+      "targetSamples": 448,
+      "bgSamples": 2544,
+      "targetMeanLum": 87.17,
+      "bgMeanLum": 81.26,
+      "luminanceDiff": 5.91,
+      "weberContrast": 0.0728,
+      "michelsonContrast": 0.0351,
+      "rgbColorDistance": 33.09
+    },
+    {
+      "step": 36,
+      "isKeyframe": false,
+      "timecodeSec": 1.754,
+      "actorPos": [
+        2.93,
+        0,
+        9.12
+      ],
+      "distanceM": 10.87,
+      "glError": 0,
+      "screenBBoxPx": {
+        "x0": 334,
+        "y0": 380,
+        "x1": 359,
+        "y1": 422,
+        "width": 25,
+        "height": 42
+      },
+      "targetSamples": 528,
+      "bgSamples": 2616,
+      "targetMeanLum": 93.62,
+      "bgMeanLum": 86.58,
+      "luminanceDiff": 7.03,
+      "weberContrast": 0.0812,
+      "michelsonContrast": 0.039,
+      "rgbColorDistance": 30.36
+    },
+    {
+      "step": 42,
+      "isKeyframe": true,
+      "timecodeSec": 2.077,
+      "actorPos": [
+        3.55,
+        0,
+        9.04
+      ],
+      "distanceM": 10.39,
+      "glError": 0,
+      "screenBBoxPx": {
+        "x0": 332,
+        "y0": 385,
+        "x1": 357,
+        "y1": 429,
+        "width": 25,
+        "height": 44
+      },
+      "targetSamples": 560,
+      "bgSamples": 2664,
+      "targetMeanLum": 96.71,
+      "bgMeanLum": 88.97,
+      "luminanceDiff": 7.74,
+      "weberContrast": 0.087,
+      "michelsonContrast": 0.0417,
+      "rgbColorDistance": 30.41,
+      "file": "l01-moving-t2.webp",
+      "bytes": 134840
+    },
+    {
+      "step": 48,
+      "isKeyframe": false,
+      "timecodeSec": 2.295,
+      "actorPos": [
+        4.17,
+        0,
+        8.96
+      ],
+      "distanceM": 9.92,
+      "glError": 0,
+      "screenBBoxPx": {
+        "x0": 329,
+        "y0": 391,
+        "x1": 355,
+        "y1": 435,
+        "width": 26,
+        "height": 44
+      },
+      "targetSamples": 595,
+      "bgSamples": 2688,
+      "targetMeanLum": 103.25,
+      "bgMeanLum": 91.1,
+      "luminanceDiff": 12.15,
+      "weberContrast": 0.1334,
+      "michelsonContrast": 0.0625,
+      "rgbColorDistance": 28.03
+    },
+    {
+      "step": 60,
+      "isKeyframe": false,
+      "timecodeSec": 2.728,
+      "actorPos": [
+        5.42,
+        0,
+        8.8
+      ],
+      "distanceM": 9.05,
+      "glError": 0,
+      "screenBBoxPx": {
+        "x0": 325,
+        "y0": 403,
+        "x1": 352,
+        "y1": 450,
+        "width": 27,
+        "height": 47
+      },
+      "targetSamples": 666,
+      "bgSamples": 2784,
+      "targetMeanLum": 104.96,
+      "bgMeanLum": 92.69,
+      "luminanceDiff": 12.28,
+      "weberContrast": 0.1324,
+      "michelsonContrast": 0.0621,
+      "rgbColorDistance": 30
+    },
+    {
+      "step": 72,
+      "isKeyframe": true,
+      "timecodeSec": 3.254,
+      "actorPos": [
+        6.66,
+        0,
+        8.65
+      ],
+      "distanceM": 8.28,
+      "glError": 0,
+      "screenBBoxPx": {
+        "x0": 321,
+        "y0": 416,
+        "x1": 349,
+        "y1": 465,
+        "width": 28,
+        "height": 49
+      },
+      "targetSamples": 663,
+      "bgSamples": 3146,
+      "targetMeanLum": 101,
+      "bgMeanLum": 101.89,
+      "luminanceDiff": 0.89,
+      "weberContrast": 0.0088,
+      "michelsonContrast": 0.0044,
+      "rgbColorDistance": 35.62,
+      "file": "l01-moving-t3.webp",
+      "bytes": 133922
+    }
+  ],
+  "pageErrors": 0,
+  "consoleErrors": 0
+}

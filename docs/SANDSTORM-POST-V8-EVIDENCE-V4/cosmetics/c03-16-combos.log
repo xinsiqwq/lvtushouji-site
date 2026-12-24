@@ -1,0 +1,20 @@
+[c03-auto] c03-right-ct-idle          gloves=cyber_carbon meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-right-ct-reload        gloves=cyber_carbon meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-right-ct-inspect       gloves=cyber_carbon meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-right-ct-knife         gloves=cyber_carbon meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-right-t-idle           gloves=crimson_weave meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-right-t-reload         gloves=crimson_weave meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-right-t-inspect        gloves=crimson_weave meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-right-t-knife          gloves=crimson_weave meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-left-ct-idle           gloves=cyber_carbon meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-left-ct-reload         gloves=cyber_carbon meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-left-ct-inspect        gloves=cyber_carbon meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-left-ct-knife          gloves=cyber_carbon meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-left-t-idle            gloves=crimson_weave meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-left-t-reload          gloves=crimson_weave meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-left-t-inspect         gloves=crimson_weave meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-auto] c03-left-t-knife           gloves=crimson_weave meshes=5 mats=1 handOk=true nearOk=true occOk=true GL0=true
+[c03-vid]  c03-right-ct-reload.webm          383.0 KiB dur=3.492s minNear=0.24m GL0=true
+[c03-vid]  c03-left-t-inspect.webm           412.6 KiB dur=3.569s minNear=0.2001m GL0=true
+[c03-vid]  c03-right-t-knife.webm            276.4 KiB dur=2.254s minNear=0.1707m GL0=true
+[c03-vid]  c03-left-ct-reload-inspect.webm   712.4 KiB dur=5.118s minNear=0.2m GL0=true

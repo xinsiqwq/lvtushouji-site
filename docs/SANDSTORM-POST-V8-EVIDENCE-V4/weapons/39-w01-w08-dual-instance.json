@@ -1,0 +1,699 @@
+{
+  "generatedAt": "2026-12-24T12:26:24.675Z",
+  "suite": "tests/unit/sandstorm-postv8-v4-maps-weps.test.ts",
+  "scope": "#39 W01-W08 Dual-Instance Same-Weapon-Type Control Chain + Focused Networked Host/Client/Spectator Validation",
+  "dualInstanceControlChain": [
+    {
+      "id": "mk14_dmr",
+      "code": "W01",
+      "uidA": "instA_mk14_dmr_v4",
+      "uidB": "instB_mk14_dmr_v4",
+      "dualInstancesDistinct": true,
+      "decoyB": {
+        "actorId": 4,
+        "fireTime": 2,
+        "ammo": {
+          "mag": 12,
+          "reserve": 60
+        },
+        "replayEventsCount": 3,
+        "firstReplayT": 1
+      },
+      "holderA": {
+        "actorId": 1,
+        "fireTime": 5,
+        "ammoPostFire": {
+          "mag": 14,
+          "reserve": 60
+        },
+        "replayEventsCount": 2,
+        "firstReplayT": 4
+      },
+      "ammoDistinctBeforeHandover": true,
+      "handoverAudit": {
+        "mode": "death_drop_and_pickup",
+        "holderADead": true,
+        "holderBStillAlive": true,
+        "holderBStillHoldsInstB": true,
+        "decoyInDrops": false,
+        "foundExactInstAInDrops": true,
+        "dropUid": "instA_mk14_dmr_v4",
+        "pickedIsExactInstA": true,
+        "pickedIsNotInstB": true,
+        "pickedUid": "instA_mk14_dmr_v4",
+        "pickedAmmoMatchesPostFire": true,
+        "pickedAmmoDistinctFromDecoy": true,
+        "postHandoverAmmo": {
+          "mag": 14,
+          "reserve": 60
+        }
+      },
+      "reconnectAudit": {
+        "actorId": 2,
+        "preFireMatchesHost": true,
+        "mirrorBMatchesDecoy": true,
+        "postReconFireTime": 10,
+        "hostPostFireAmmo": {
+          "mag": 13,
+          "reserve": 60
+        },
+        "clientPostFireAmmo": {
+          "mag": 13,
+          "reserve": 60
+        },
+        "postReconAmmoMatches": true
+      },
+      "spectatorAudit": {
+        "matchesInstA": true,
+        "matchesDecoyInstB": true,
+        "distinguishesBothInstances": true
+      },
+      "replayRoundTrip": {
+        "importedOk": true,
+        "totalEvents": 9,
+        "firstDecoyT": 1,
+        "firstHolderAT": 4,
+        "handoverEvT": 6,
+        "postReconEvT": 9,
+        "chronologyStrictlyOrdered": true,
+        "knifeRecPosPersisted": true
+      },
+      "tkPostDeathNonDroppable": true
+    },
+    {
+      "id": "db_shotgun",
+      "code": "W02",
+      "uidA": "instA_db_shotgun_v4",
+      "uidB": "instB_db_shotgun_v4",
+      "dualInstancesDistinct": true,
+      "decoyB": {
+        "actorId": 4,
+        "fireTime": 2,
+        "ammo": {
+          "mag": 0,
+          "reserve": 23
+        },
+        "replayEventsCount": 2,
+        "firstReplayT": 1
+      },
+      "holderA": {
+        "actorId": 1,
+        "fireTime": 5.21,
+        "ammoPostFire": {
+          "mag": 1,
+          "reserve": 24
+        },
+        "replayEventsCount": 1,
+        "firstReplayT": 4.21
+      },
+      "ammoDistinctBeforeHandover": true,
+      "handoverAudit": {
+        "mode": "death_drop_and_pickup",
+        "holderADead": true,
+        "holderBStillAlive": true,
+        "holderBStillHoldsInstB": true,
+        "decoyInDrops": false,
+        "foundExactInstAInDrops": true,
+        "dropUid": "instA_db_shotgun_v4",
+        "pickedIsExactInstA": true,
+        "pickedIsNotInstB": true,
+        "pickedUid": "instA_db_shotgun_v4",
+        "pickedAmmoMatchesPostFire": true,
+        "pickedAmmoDistinctFromDecoy": true,
+        "postHandoverAmmo": {
+          "mag": 1,
+          "reserve": 24
+        }
+      },
+      "reconnectAudit": {
+        "actorId": 2,
+        "preFireMatchesHost": true,
+        "mirrorBMatchesDecoy": true,
+        "postReconFireTime": 10.21,
+        "hostPostFireAmmo": {
+          "mag": 0,
+          "reserve": 24
+        },
+        "clientPostFireAmmo": {
+          "mag": 0,
+          "reserve": 24
+        },
+        "postReconAmmoMatches": true
+      },
+      "spectatorAudit": {
+        "matchesInstA": true,
+        "matchesDecoyInstB": true,
+        "distinguishesBothInstances": true
+      },
+      "replayRoundTrip": {
+        "importedOk": true,
+        "totalEvents": 6,
+        "firstDecoyT": 1,
+        "firstHolderAT": 4.21,
+        "handoverEvT": 6.21,
+        "postReconEvT": 9.21,
+        "chronologyStrictlyOrdered": true,
+        "knifeRecPosPersisted": true
+      },
+      "tkPostDeathNonDroppable": true
+    },
+    {
+      "id": "lever_rifle",
+      "code": "W03",
+      "uidA": "instA_lever_rifle_v4",
+      "uidB": "instB_lever_rifle_v4",
+      "dualInstancesDistinct": true,
+      "decoyB": {
+        "actorId": 4,
+        "fireTime": 2,
+        "ammo": {
+          "mag": 3,
+          "reserve": 36
+        },
+        "replayEventsCount": 3,
+        "firstReplayT": 1
+      },
+      "holderA": {
+        "actorId": 1,
+        "fireTime": 5,
+        "ammoPostFire": {
+          "mag": 5,
+          "reserve": 36
+        },
+        "replayEventsCount": 2,
+        "firstReplayT": 4
+      },
+      "ammoDistinctBeforeHandover": true,
+      "handoverAudit": {
+        "mode": "death_drop_and_pickup",
+        "holderADead": true,
+        "holderBStillAlive": true,
+        "holderBStillHoldsInstB": true,
+        "decoyInDrops": false,
+        "foundExactInstAInDrops": true,
+        "dropUid": "instA_lever_rifle_v4",
+        "pickedIsExactInstA": true,
+        "pickedIsNotInstB": true,
+        "pickedUid": "instA_lever_rifle_v4",
+        "pickedAmmoMatchesPostFire": true,
+        "pickedAmmoDistinctFromDecoy": true,
+        "postHandoverAmmo": {
+          "mag": 5,
+          "reserve": 36
+        }
+      },
+      "reconnectAudit": {
+        "actorId": 2,
+        "preFireMatchesHost": true,
+        "mirrorBMatchesDecoy": true,
+        "postReconFireTime": 10,
+        "hostPostFireAmmo": {
+          "mag": 4,
+          "reserve": 36
+        },
+        "clientPostFireAmmo": {
+          "mag": 4,
+          "reserve": 36
+        },
+        "postReconAmmoMatches": true
+      },
+      "spectatorAudit": {
+        "matchesInstA": true,
+        "matchesDecoyInstB": true,
+        "distinguishesBothInstances": true
+      },
+      "replayRoundTrip": {
+        "importedOk": true,
+        "totalEvents": 9,
+        "firstDecoyT": 1,
+        "firstHolderAT": 4,
+        "handoverEvT": 6,
+        "postReconEvT": 9,
+        "chronologyStrictlyOrdered": true,
+        "knifeRecPosPersisted": true
+      },
+      "tkPostDeathNonDroppable": true
+    },
+    {
+      "id": "mp5sd",
+      "code": "W04",
+      "uidA": "instA_mp5sd_v4",
+      "uidB": "instB_mp5sd_v4",
+      "dualInstancesDistinct": true,
+      "decoyB": {
+        "actorId": 4,
+        "fireTime": 2,
+        "ammo": {
+          "mag": 27,
+          "reserve": 120
+        },
+        "replayEventsCount": 3,
+        "firstReplayT": 1
+      },
+      "holderA": {
+        "actorId": 1,
+        "fireTime": 5,
+        "ammoPostFire": {
+          "mag": 29,
+          "reserve": 120
+        },
+        "replayEventsCount": 1,
+        "firstReplayT": 4
+      },
+      "ammoDistinctBeforeHandover": true,
+      "handoverAudit": {
+        "mode": "death_drop_and_pickup",
+        "holderADead": true,
+        "holderBStillAlive": true,
+        "holderBStillHoldsInstB": true,
+        "decoyInDrops": false,
+        "foundExactInstAInDrops": true,
+        "dropUid": "instA_mp5sd_v4",
+        "pickedIsExactInstA": true,
+        "pickedIsNotInstB": true,
+        "pickedUid": "instA_mp5sd_v4",
+        "pickedAmmoMatchesPostFire": true,
+        "pickedAmmoDistinctFromDecoy": true,
+        "postHandoverAmmo": {
+          "mag": 29,
+          "reserve": 120
+        }
+      },
+      "reconnectAudit": {
+        "actorId": 2,
+        "preFireMatchesHost": true,
+        "mirrorBMatchesDecoy": true,
+        "postReconFireTime": 10,
+        "hostPostFireAmmo": {
+          "mag": 28,
+          "reserve": 120
+        },
+        "clientPostFireAmmo": {
+          "mag": 28,
+          "reserve": 120
+        },
+        "postReconAmmoMatches": true
+      },
+      "spectatorAudit": {
+        "matchesInstA": true,
+        "matchesDecoyInstB": true,
+        "distinguishesBothInstances": true
+      },
+      "replayRoundTrip": {
+        "importedOk": true,
+        "totalEvents": 7,
+        "firstDecoyT": 1,
+        "firstHolderAT": 4,
+        "handoverEvT": 6,
+        "postReconEvT": 9,
+        "chronologyStrictlyOrdered": true,
+        "knifeRecPosPersisted": true
+      },
+      "tkPostDeathNonDroppable": true
+    },
+    {
+      "id": "riot_shield",
+      "code": "W05",
+      "uidA": "instA_riot_shield_v4",
+      "uidB": "instB_riot_shield_v4",
+      "dualInstancesDistinct": true,
+      "decoyB": {
+        "actorId": 4,
+        "fireTime": 2,
+        "ammo": {
+          "mag": 9,
+          "reserve": 48
+        },
+        "replayEventsCount": 3,
+        "firstReplayT": 1
+      },
+      "holderA": {
+        "actorId": 1,
+        "fireTime": 5,
+        "ammoPostFire": {
+          "mag": 11,
+          "reserve": 48
+        },
+        "replayEventsCount": 2,
+        "firstReplayT": 4
+      },
+      "ammoDistinctBeforeHandover": true,
+      "handoverAudit": {
+        "mode": "death_drop_and_pickup",
+        "holderADead": true,
+        "holderBStillAlive": true,
+        "holderBStillHoldsInstB": true,
+        "decoyInDrops": false,
+        "foundExactInstAInDrops": true,
+        "dropUid": "instA_riot_shield_v4",
+        "pickedIsExactInstA": true,
+        "pickedIsNotInstB": true,
+        "pickedUid": "instA_riot_shield_v4",
+        "pickedAmmoMatchesPostFire": true,
+        "pickedAmmoDistinctFromDecoy": true,
+        "postHandoverAmmo": {
+          "mag": 11,
+          "reserve": 48
+        }
+      },
+      "reconnectAudit": {
+        "actorId": 2,
+        "preFireMatchesHost": true,
+        "mirrorBMatchesDecoy": true,
+        "postReconFireTime": 10,
+        "hostPostFireAmmo": {
+          "mag": 10,
+          "reserve": 48
+        },
+        "clientPostFireAmmo": {
+          "mag": 10,
+          "reserve": 48
+        },
+        "postReconAmmoMatches": true
+      },
+      "spectatorAudit": {
+        "matchesInstA": true,
+        "matchesDecoyInstB": true,
+        "distinguishesBothInstances": true
+      },
+      "replayRoundTrip": {
+        "importedOk": true,
+        "totalEvents": 9,
+        "firstDecoyT": 1,
+        "firstHolderAT": 4,
+        "handoverEvT": 6,
+        "postReconEvT": 9,
+        "chronologyStrictlyOrdered": true,
+        "knifeRecPosPersisted": true
+      },
+      "tkPostDeathNonDroppable": true
+    },
+    {
+      "id": "crossbow",
+      "code": "W06",
+      "uidA": "instA_crossbow_v4",
+      "uidB": "instB_crossbow_v4",
+      "dualInstancesDistinct": true,
+      "decoyB": {
+        "actorId": 4,
+        "fireTime": 2,
+        "ammo": {
+          "mag": 0,
+          "reserve": 10
+        },
+        "replayEventsCount": 3,
+        "firstReplayT": 1
+      },
+      "holderA": {
+        "actorId": 1,
+        "fireTime": 8.550000000000004,
+        "ammoPostFire": {
+          "mag": 0,
+          "reserve": 12
+        },
+        "replayEventsCount": 2,
+        "firstReplayT": 7.55
+      },
+      "ammoDistinctBeforeHandover": true,
+      "handoverAudit": {
+        "mode": "death_drop_and_pickup",
+        "holderADead": true,
+        "holderBStillAlive": true,
+        "holderBStillHoldsInstB": true,
+        "decoyInDrops": false,
+        "foundExactInstAInDrops": true,
+        "dropUid": "instA_crossbow_v4",
+        "pickedIsExactInstA": true,
+        "pickedIsNotInstB": true,
+        "pickedUid": "instA_crossbow_v4",
+        "pickedAmmoMatchesPostFire": true,
+        "pickedAmmoDistinctFromDecoy": true,
+        "postHandoverAmmo": {
+          "mag": 0,
+          "reserve": 12
+        }
+      },
+      "reconnectAudit": {
+        "actorId": 2,
+        "preFireMatchesHost": true,
+        "mirrorBMatchesDecoy": true,
+        "postReconFireTime": 17.149999999999963,
+        "hostPostFireAmmo": {
+          "mag": 0,
+          "reserve": 11
+        },
+        "clientPostFireAmmo": {
+          "mag": 0,
+          "reserve": 11
+        },
+        "postReconAmmoMatches": true
+      },
+      "spectatorAudit": {
+        "matchesInstA": true,
+        "matchesDecoyInstB": true,
+        "distinguishesBothInstances": true
+      },
+      "replayRoundTrip": {
+        "importedOk": true,
+        "totalEvents": 13,
+        "firstDecoyT": 1,
+        "firstHolderAT": 7.55,
+        "handoverEvT": 11.55,
+        "postReconEvT": 16.27,
+        "chronologyStrictlyOrdered": true,
+        "knifeRecPosPersisted": true
+      },
+      "tkPostDeathNonDroppable": true
+    },
+    {
+      "id": "flare_gun",
+      "code": "W07",
+      "uidA": "instA_flare_gun_v4",
+      "uidB": "instB_flare_gun_v4",
+      "dualInstancesDistinct": true,
+      "decoyB": {
+        "actorId": 4,
+        "fireTime": 2,
+        "ammo": {
+          "mag": 0,
+          "reserve": 1
+        },
+        "replayEventsCount": 3,
+        "firstReplayT": 1.15
+      },
+      "holderA": {
+        "actorId": 1,
+        "fireTime": 55.79999999999991,
+        "ammoPostFire": {
+          "mag": 0,
+          "reserve": 3
+        },
+        "replayEventsCount": 1,
+        "firstReplayT": 54.96
+      },
+      "ammoDistinctBeforeHandover": true,
+      "handoverAudit": {
+        "mode": "death_drop_and_pickup",
+        "holderADead": true,
+        "holderBStillAlive": true,
+        "holderBStillHoldsInstB": true,
+        "decoyInDrops": false,
+        "foundExactInstAInDrops": true,
+        "dropUid": "instA_flare_gun_v4",
+        "pickedIsExactInstA": true,
+        "pickedIsNotInstB": true,
+        "pickedUid": "instA_flare_gun_v4",
+        "pickedAmmoMatchesPostFire": true,
+        "pickedAmmoDistinctFromDecoy": true,
+        "postHandoverAmmo": {
+          "mag": 0,
+          "reserve": 3
+        }
+      },
+      "reconnectAudit": {
+        "actorId": 2,
+        "preFireMatchesHost": true,
+        "mirrorBMatchesDecoy": true,
+        "postReconFireTime": 64.69999999999987,
+        "hostPostFireAmmo": {
+          "mag": 0,
+          "reserve": 2
+        },
+        "clientPostFireAmmo": {
+          "mag": 0,
+          "reserve": 2
+        },
+        "postReconAmmoMatches": true
+      },
+      "spectatorAudit": {
+        "matchesInstA": true,
+        "matchesDecoyInstB": true,
+        "distinguishesBothInstances": true
+      },
+      "replayRoundTrip": {
+        "importedOk": true,
+        "totalEvents": 7,
+        "firstDecoyT": 1.15,
+        "firstHolderAT": 54.96,
+        "handoverEvT": 58.8,
+        "postReconEvT": 63.86,
+        "chronologyStrictlyOrdered": true,
+        "knifeRecPosPersisted": true
+      },
+      "tkPostDeathNonDroppable": true
+    },
+    {
+      "id": "throwing_knife",
+      "code": "W08",
+      "uidA": "instA_throwing_knife_v4",
+      "uidB": "instB_throwing_knife_v4",
+      "dualInstancesDistinct": true,
+      "decoyB": {
+        "actorId": 4,
+        "fireTime": 2,
+        "ammo": {
+          "mag": 0,
+          "reserve": 0
+        },
+        "replayEventsCount": 4,
+        "firstReplayT": 1
+      },
+      "holderA": {
+        "actorId": 1,
+        "fireTime": 6.8000000000000025,
+        "ammoPostFire": {
+          "mag": 1,
+          "reserve": 0
+        },
+        "replayEventsCount": 6,
+        "firstReplayT": 5.8
+      },
+      "ammoDistinctBeforeHandover": true,
+      "handoverAudit": {
+        "mode": "owner_exclusive_stuck_recovery",
+        "knifeIdA1": "tknife_3",
+        "decoyKnifeIds": [
+          "tknife_1",
+          "tknife_2"
+        ],
+        "nonOwnerCRejected": true,
+        "nonOwnerBRejected": true,
+        "ownerRecoveredExactKnife": true,
+        "duplicateRecoveryBlocked": true,
+        "decoyKnivesUntouched": true,
+        "pickedIsExactInstA": true,
+        "pickedIsNotInstB": true,
+        "pickedUid": "instA_throwing_knife_v4",
+        "holderBStillHoldsInstB": true,
+        "postHandoverAmmo": {
+          "mag": 1,
+          "reserve": 1
+        }
+      },
+      "reconnectAudit": {
+        "actorId": 1,
+        "preFireMatchesHost": true,
+        "mirrorBMatchesDecoy": true,
+        "postReconFireTime": 13.799999999999986,
+        "hostPostFireAmmo": {
+          "mag": 1,
+          "reserve": 0
+        },
+        "clientPostFireAmmo": {
+          "mag": 1,
+          "reserve": 0
+        },
+        "postReconAmmoMatches": true
+      },
+      "spectatorAudit": {
+        "matchesInstA": true,
+        "matchesDecoyInstB": true,
+        "distinguishesBothInstances": true
+      },
+      "replayRoundTrip": {
+        "importedOk": true,
+        "totalEvents": 11,
+        "firstDecoyT": 1,
+        "firstHolderAT": 5.8,
+        "handoverEvT": 9.8,
+        "postReconEvT": 13.04,
+        "chronologyStrictlyOrdered": true,
+        "knifeRecPosPersisted": true
+      },
+      "tkPostDeathNonDroppable": true
+    }
+  ],
+  "focusedThreePartyNetworked": {
+    "db_shotgun": {
+      "hostAmmo": [
+        0,
+        24
+      ],
+      "clientAmmo": [
+        0,
+        24
+      ],
+      "specAmmo": [
+        0,
+        24
+      ],
+      "enemyDamaged": true,
+      "pipeDelivered": 157
+    },
+    "crossbow": {
+      "hostAmmo": [
+        0,
+        12
+      ],
+      "clientAmmo": [
+        0,
+        12
+      ],
+      "specAmmo": [
+        0,
+        12
+      ],
+      "enemyDamaged": true,
+      "boltHitPersistedInReplay": true,
+      "boltId": "bolt_1"
+    },
+    "flare_gun": {
+      "hostAmmo": [
+        0,
+        3
+      ],
+      "clientAmmo": [
+        0,
+        3
+      ],
+      "specAmmo": [
+        0,
+        3
+      ],
+      "hostSupplyCrates": 1,
+      "clientSupplyMeshes": 1,
+      "specSupplyMeshes": 1,
+      "flareDropPosPersistedInReplay": true
+    },
+    "throwing_knife": {
+      "hostAmmo": [
+        1,
+        1
+      ],
+      "clientAmmo": [
+        1,
+        1
+      ],
+      "specAmmo": [
+        1,
+        1
+      ],
+      "enemyKilled": true,
+      "hostStuckAfterRecover": 0,
+      "clientStuckAfterRecover": 0,
+      "specStuckAfterRecover": 0,
+      "knifeHitImpactPosPersisted": true,
+      "knifeRecPosPersisted": true
+    }
+  }
+}

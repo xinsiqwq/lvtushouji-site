@@ -1,0 +1,9 @@
+# Status: 继承第三轮有效证据（相关 WebGL 渲染管线、着色器及后处理代码未在 V4 发生变化）
+# V3 Anchor: f1ee594e140f3a103aec461ee4ba83db4aba7b33 / 83098acf2382fcdbbe8d0f738894fec1bc9e5806
+# V4 Code Diff Check: git diff --stat f1ee594..d7d642a -- public/sandstorm/lib/ public/sandstorm/js/renderer*.js public/sandstorm/js/main.js public/sandstorm/js/maps*.js => 0 rendering/shader changes
+# Inherited V3 Evidence Paths:
+#   - docs/SANDSTORM-POST-V8-EVIDENCE-V3/w5-gpu-hw/41-dual-gpu-165hz.json
+#   - docs/SANDSTORM-POST-V8-EVIDENCE-V3/w5-gpu-hw/41-dual-gpu-165hz.log
+#   - docs/SANDSTORM-POST-V8-EVIDENCE-V3/w3-maps-vis/38-map-switch-gpu-trend.json
+#   - docs/ASTRA-EVIDENCE-83098ac/gpu.log (Astra independent RTX 4060 + AMD Radeon 610M 3-map GL=0 check)
+# Additional V4 Real RTX 4060 WebGL Runs (GL=0): maps/{25-l07,36-l03,l01-moving-target,l02-snow-fog-comparison}.json, cosmetics/{c03-16-combos,c07-real-room-squad}.json, benchmark/bench-{f1ee594,v4,interleaved-f1ee594,interleaved-v4}.log

@@ -1,0 +1,3 @@
+#02 dispatch ["T",false,[[2,1,0]],[]]
+#20 disguise {"check":true,"soft":{"r":0.75,"h":0.82},"widths":[0.4064],"overlap":{"minX":-3,"minY":0,"minZ":-2,"maxX":0,"maxY":2,"maxZ":2,"mat":"stone","id":1,"ramp":false,"noDecal":false,"disabled":false,"breakableId":null},"x":0.635,"left":-0.11499999999999999}
+#12 live [[["shot","shot_1",1]],[["shot","cshot_2_1000",1.08]],[["shot","shot_1",1],["shot","cshot_2_1000",1.08]]]

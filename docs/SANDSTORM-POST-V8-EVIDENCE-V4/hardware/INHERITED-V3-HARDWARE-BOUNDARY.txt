@@ -1,0 +1,11 @@
+# Status: 继承第三轮有效证据 + 诚实保留未验证实体硬件边界 [ ]
+# Inherited Local Hardware Evidence (f1ee594 / 83098ac):
+#   - NVIDIA GeForce RTX 4060 Laptop GPU (ANGLE D3D11): verified in V3 & V4 (GL=0)
+#   - AMD Radeon 610M (ANGLE D3D11): verified in V3 (docs/SANDSTORM-POST-V8-EVIDENCE-V3/w5-gpu-hw/41-dual-gpu-165hz.json) & Astra V3 (docs/ASTRA-EVIDENCE-83098ac/gpu.log)
+#   - 2560x1600 @ 165Hz local display: verified in V3 (164-165Hz rAF) & Astra V3 (docs/ASTRA-EVIDENCE-83098ac/hardware.txt)
+# Unverified Physical Hardware Items (Honest [ ] in BACKLOG E03 & E05 / Finding #41):
+#   [ ] E03: Physical dual-machine cross-network match
+#   [ ] E03: Real cellular network & Wi-Fi/cellular handover
+#   [ ] E05: Physical landscape mobile phone touch playtest (ADB 0 devices connected)
+#   [ ] E05 / L05: Physical speaker playback, overlapping audio, background-resume human-ear listening & spatial perception
+#   [ ] E05: Long-duration human-eye perception / external high-speed camera verification
