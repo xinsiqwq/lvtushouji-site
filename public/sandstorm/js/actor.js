@@ -30,7 +30,7 @@ class Actor {
     this.id = ++ACTOR_SEQ;
     this.name = o.name; this.team = o.team; this.isBot = !!o.isBot; this.isPlayer = !!o.isPlayer;
     // 联机：remote = 房主侧代表加入者的角色（位置来自对方本机模拟），pid = 对方连接 id
-    this.remote = !!o.remote; this.pid = o.pid || 0; this.spawnSeq = 0; this.inq = []; this.viewT = null; this.ping = null; this._vy = 0;
+    this.remote = !!o.remote; this.pid = o.pid || 0; this.spawnSeq = 0; this.killedSq = -1; this.inq = []; this.viewT = null; this.ping = null; this._vy = 0;
     this.disconnected = false; this._lastNetT = 0; this._netCorrected = false;
     this.skins = (o.skins && typeof o.skins === 'object') ? Object.assign({}, o.skins) : null;
     this.pos = new THREE.Vector3(); this.prevPos = new THREE.Vector3(); this.vel = new THREE.Vector3();
@@ -61,8 +61,9 @@ class Actor {
     this._movingPlat = null; this._lastCrumbleId = null;
     this.gravityMul = 1.0; this.inLowGravity = false; this.gravityZoneId = null;
     this._acidTickT = 0;
-    this.isZombie = false; this.isMotherZombie = false; this.isHero = false; this.canBecomeHero = false; this.permaDead = false;
+    this.isZombie = false; this.isMotherZombie = false; this.isInfected = false; this.isMotherInfected = false; this.isHero = false; this.canBecomeHero = false; this.permaDead = false;
     this.zombieRageT = 0; this.zombieRageCD = 0; this.zombieDmgBuff = 1.0;
+    this._propSafeYaw = null;
     this.bigheadScale = 1.0; this.bigheadStreak = 0;
     const initKnife = this.isPlayer ? normKnife(Settings.data.knife) : this.remote ? normKnife(o.knife) : pick(['knife', 'butterfly', 'karambit', 'm9', 'katana', 'tomahawk']);
     this.inv = { primary: null, secondary: null, knife: new WeaponInst(initKnife), zeus: null, throwingKnife: null, nades: emptyNades(), c4: false, defuser: false };
@@ -93,7 +94,140 @@ class Actor {
 
   get def() { return (this.weapon && this.weapon.def) ? this.weapon.def : WEAPONS.knife; }
   get doubleJumpReady() { return !this.doubleJumpUsed || !!this.onGround || !!this.onLadder || !!this.onSurf; }
-  hullH() { return this.ducked ? PHYS.crouchH : PHYS.standH; }
+  _isDisguisedProp() {
+    return !!(
+      this.game && this.game.mode && this.game.mode.id === 'prophunt' &&
+      this.isProp && (this.propId || this.propDisguiseId || this.propBox)
+    );
+  }
+  _getPropDims() {
+    if (this.propDims && Number.isFinite(this.propDims.w) && Number.isFinite(this.propDims.d) && Number.isFinite(this.propDims.h)) {
+      return this.propDims;
+    }
+    const pid = this.propId || this.propDisguiseId;
+    if (typeof ModesV9 !== 'undefined' && ModesV9.PROP_CATALOG && pid && ModesV9.PROP_CATALOG[pid]) {
+      return ModesV9.PROP_CATALOG[pid].dims;
+    }
+    if (this.propBox && this.propBox.dims && Number.isFinite(this.propBox.dims.w)) {
+      return this.propBox.dims;
+    }
+    return null;
+  }
+  _getPropEffectiveYaw(yawOverride) {
+    if (yawOverride !== undefined && Number.isFinite(yawOverride)) return yawOverride;
+    if (this.propFacingLocked) return Number(this.propLockedYaw) || 0;
+    return Number(this.yaw) || 0;
+  }
+  getCollisionHull(yawOverride) {
+    if (this._isDisguisedProp()) {
+      const dims = this._getPropDims();
+      if (dims) {
+        const yw = this._getPropEffectiveYaw(yawOverride);
+        const hw = dims.w * 0.5;
+        const hd = dims.d * 0.5;
+        const c = Math.abs(Math.cos(yw));
+        const s = Math.abs(Math.sin(yw));
+        const cClean = c < 1e-12 ? 0 : c;
+        const sClean = s < 1e-12 ? 0 : s;
+        return {
+          isProp: true,
+          hx: Math.max(0.18, hw * cClean + hd * sClean),
+          hz: Math.max(0.18, hw * sClean + hd * cClean),
+          h: Math.max(0.35, dims.h),
+          yaw: yw,
+        };
+      }
+    }
+    const hw = PHYS.hullHalf;
+    return { isProp: false, hx: hw, hz: hw, h: this.ducked ? PHYS.crouchH : PHYS.standH, yaw: this.yaw || 0 };
+  }
+  _getPropMapBounds() {
+    const map = this.game && this.game.map;
+    if (map && map.bounds && typeof map.bounds.minX === 'number') return map.bounds;
+    if (map && map.radar && typeof map.radar.minX === 'number') return map.radar;
+    return { minX: -50, maxX: 50, minY: -10, maxY: 60, minZ: -50, maxZ: 50 };
+  }
+  _worldTrace(sx, sy, sz, ex, ey, ez, hull) {
+    const W = this.game.world;
+    if (hull && hull.isProp && typeof W.traceHullXZ === 'function') {
+      return W.traceHullXZ(sx, sy, sz, ex, ey, ez, hull.hx, hull.hz, hull.h);
+    }
+    const hw = hull ? Math.max(hull.hx, hull.hz) : PHYS.hullHalf;
+    const h = hull ? hull.h : this.hullH();
+    return W.traceHull(sx, sy, sz, ex, ey, ez, hw, h);
+  }
+  _worldOverlap(x, y, z, hull, eps) {
+    const W = this.game.world;
+    if (hull && hull.isProp && typeof W.overlapHullXZ === 'function') {
+      return eps !== undefined
+        ? W.overlapHullXZ(x, y, z, hull.hx, hull.hz, hull.h, eps)
+        : W.overlapHullXZ(x, y, z, hull.hx, hull.hz, hull.h);
+    }
+    const hw = hull ? Math.max(hull.hx, hull.hz) : PHYS.hullHalf;
+    const h = hull ? hull.h : this.hullH();
+    return eps !== undefined ? W.overlapHull(x, y, z, hw, h, eps) : W.overlapHull(x, y, z, hw, h);
+  }
+  _worldUnstick(p, hull) {
+    const W = this.game.world;
+    if (hull && hull.isProp && typeof W.unstickXZ === 'function') {
+      return W.unstickXZ(p, hull.hx, hull.hz, hull.h);
+    }
+    const hw = hull ? Math.max(hull.hx, hull.hz) : PHYS.hullHalf;
+    const h = hull ? hull.h : this.hullH();
+    return W.unstick(p, hw, h);
+  }
+  _propFitsAt(x, y, z, hull, bounds) {
+    if (bounds) {
+      if (x - hull.hx < bounds.minX - 1e-4 || x + hull.hx > bounds.maxX + 1e-4) return false;
+      if (z - hull.hz < bounds.minZ - 1e-4 || z + hull.hz > bounds.maxZ + 1e-4) return false;
+    }
+    return !this._worldOverlap(x, y, z, hull, 0.001);
+  }
+  resolvePropRotation(targetYaw, prevYaw) {
+    if (!this._isDisguisedProp()) return { ok: true, yaw: targetYaw, nudged: false, clamped: false };
+    const W = this.game && this.game.world;
+    const bounds = this._getPropMapBounds();
+    const targetHull = this.getCollisionHull(targetYaw);
+    if (this._propFitsAt(this.pos.x, this.pos.y, this.pos.z, targetHull, bounds)) {
+      this._propSafeYaw = targetYaw;
+      return { ok: true, yaw: targetYaw, nudged: false, clamped: false };
+    }
+    const dims = this._getPropDims();
+    const maxNudge = dims ? (Math.abs(dims.w - dims.d) * 0.5 + 0.12) : 0.45;
+    if (W && typeof W.nudgePropClear === 'function') {
+      const nudge = W.nudgePropClear(this.pos, targetHull.hx, targetHull.hz, targetHull.h, maxNudge, bounds);
+      if (nudge && nudge.ok) {
+        this.pos.x = nudge.x;
+        this.pos.z = nudge.z;
+        this._propSafeYaw = targetYaw;
+        return { ok: true, yaw: targetYaw, nudged: !!nudge.nudged, clamped: false };
+      }
+    }
+    const baseYaw = Number.isFinite(prevYaw) ? prevYaw : (Number.isFinite(this._propSafeYaw) ? this._propSafeYaw : 0);
+    const diff = wrapAngle(targetYaw - baseYaw);
+    let lo = 0, hi = 1, bestYaw = baseYaw;
+    if (this._propFitsAt(this.pos.x, this.pos.y, this.pos.z, this.getCollisionHull(baseYaw), bounds)) {
+      for (let i = 0; i < 8; i++) {
+        const mid = (lo + hi) * 0.5;
+        const candYaw = wrapAngle(baseYaw + diff * mid);
+        if (this._propFitsAt(this.pos.x, this.pos.y, this.pos.z, this.getCollisionHull(candYaw), bounds)) {
+          bestYaw = candYaw;
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+    }
+    this._propSafeYaw = bestYaw;
+    return { ok: false, yaw: bestYaw, nudged: false, clamped: true };
+  }
+  hullH() {
+    if (this._isDisguisedProp()) {
+      const dims = this._getPropDims();
+      if (dims) return Math.max(0.35, dims.h);
+    }
+    return this.ducked ? PHYS.crouchH : PHYS.standH;
+  }
   eyeHeight() {
     const e = lerp(PHYS.standEye, PHYS.crouchEye, this.duckAmt);
     return e - this.slideAmt * (PHYS.crouchEye - PHYS.slideEye);
@@ -128,11 +262,17 @@ class Actor {
     if (this.remoteCharms && typeof this.remoteCharms[wid] === 'string') return this.remoteCharms[wid];
     return 'none';
   }
+  bumpSpawnSeq() {
+    // 严格回绕至 1..255，保证 JSON 与二进制 uint8 spawnSeq 永不分叉，同时清除旧死亡序列标记
+    this.spawnSeq = ((Number(this.spawnSeq) || 0) + 1) & 0xff || 1;
+    this.killedSq = -1;
+    return this.spawnSeq;
+  }
   spawnAt(p, yaw) {
     this.pos.copy(p); this.prevPos.copy(p); this.renderPos.copy(p); this.vel.set(0, 0, 0);
     this.yaw = yaw; this.pitch = 0;
-    // 严格回绕至 1..255，保证 JSON 与二进制 uint8 spawnSeq 永不分叉
-    this.spawnSeq = ((this.spawnSeq || 0) + 1) & 0xff || 1;
+    this._propSafeYaw = yaw;
+    this.bumpSpawnSeq();
     this._netInit = true; this._lastNetT = this.game ? this.game.time : 0; this._netCorrected = false;
     this._hbSyncTick = -1;
     this._throwTok++; this._knifeTok++; this._useHoldT = 0;
@@ -286,23 +426,34 @@ class Actor {
     this.prevPos.copy(this.pos);
     // 松开 E 立即解除拆弹锁定（假拆心理博弈零延迟响应）
     if (this.defusing && !c.use) { this.defusing = false; this.defuseT = 0; }
+    // M05 (#20): 伪装道具旋转防穿墙校验（贴墙转向微推或阻断夹角，锁向时维持锁定朝向）
+    if (this._isDisguisedProp()) {
+      if (!this.propFacingLocked) {
+        if (!Number.isFinite(this._propSafeYaw)) this._propSafeYaw = this.yaw || 0;
+        const rot = this.resolvePropRotation(this.yaw || 0, this._propSafeYaw);
+        if (rot.clamped) this.yaw = rot.yaw;
+      } else if (!Number.isFinite(this._propSafeYaw)) {
+        this._propSafeYaw = Number(this.propLockedYaw) || 0;
+      }
+    }
+    const activeHull = this.getCollisionHull();
     // v5.1 移动平台随行（MovingPlatform）：在 unstick 前先跟随平台位移并贴合 topY，防上升平台把玩家挤向侧面
     this._movingPlat = null;
     if (this.onGround && !(g.frozen || this.planting || this.defusing) && W.getSupportingMovingPlatform) {
-      const mp = W.getSupportingMovingPlatform(this.pos, PHYS.hullHalf);
+      const mp = W.getSupportingMovingPlatform(this.pos, Math.max(activeHull.hx, activeHull.hz));
       if (mp) {
         this._movingPlat = mp;
         const mdx = mp.dx || 0, mdy = mp.dy || 0, mdz = mp.dz || 0;
         const targetY = Math.max(this.pos.y + mdy, (mp.topY != null ? mp.topY : (this.pos.y + mdy)) + 0.001);
         const nx = this.pos.x + mdx, nz = this.pos.z + mdz;
-        if (!W.overlapHull(nx, targetY, nz, PHYS.hullHalf, this.hullH())) {
+        if (!this._worldOverlap(nx, targetY, nz, activeHull)) {
           this.pos.set(nx, targetY, nz);
-        } else if (!W.overlapHull(this.pos.x, targetY, this.pos.z, PHYS.hullHalf, this.hullH())) {
+        } else if (!this._worldOverlap(this.pos.x, targetY, this.pos.z, activeHull)) {
           this.pos.y = targetY;
         }
       }
     }
-    W.unstick(this.pos, PHYS.hullHalf, this.hullH());
+    this._worldUnstick(this.pos, activeHull);
     this.slideCD = Math.max(0, this.slideCD - dt);
     this.stamina = Math.max(0, this.stamina - 60 * dt);
     this.velMod = Math.min(1, this.velMod + dt * 0.5);
@@ -638,6 +789,21 @@ class Actor {
     }
     this.categorize();
 
+    // M05 (#20): 伪装道具按真实旋转后半宽夹取地图边界并同步 propBox
+    if (this._isDisguisedProp()) {
+      const pHull = this.getCollisionHull();
+      const b = this._getPropMapBounds();
+      if (b && typeof b.minX === 'number') {
+        const cx = clamp(this.pos.x, b.minX + pHull.hx, b.maxX - pHull.hx);
+        const cz = clamp(this.pos.z, b.minZ + pHull.hz, b.maxZ - pHull.hz);
+        if (cx !== this.pos.x) { this.pos.x = cx; this.vel.x = 0; }
+        if (cz !== this.pos.z) { this.pos.z = cz; this.vel.z = 0; }
+      }
+      if (typeof ModesV9 !== 'undefined' && typeof ModesV9.getPropOrientedBox === 'function') {
+        this.propBox = ModesV9.getPropOrientedBox(this);
+      }
+    }
+
     // v5.1 碎裂玻璃块（CrumbleTile）：踩踏即刻触发倒计时碎裂与脆裂提示音
     if (this.onGround && !frozen && W.triggerCrumbleTile) {
       let cid = (this.groundBox && (this.groundBox.crumbleId || this.groundBox.crumbleTileId)) || null;
@@ -728,14 +894,14 @@ class Actor {
   }
 
   slideMove(dt) {
-    const W = this.game.world, hw = PHYS.hullHalf, h = this.hullH(), p = this.pos, v = this.vel;
+    const hull = this.getCollisionHull(), p = this.pos, v = this.vel;
     let time = dt;
     let n0x = 0, n0y = 0, n0z = 0, n1x = 0, n1y = 0, n1z = 0, np = 0;
     for (let bump = 0; bump < 4; bump++) {
       const dx = v.x * time, dy = v.y * time, dz = v.z * time;
       const len = Math.hypot(dx, dy, dz);
       if (len < 1e-7) break;
-      const tr = W.traceHull(p.x, p.y, p.z, p.x + dx, p.y + dy, p.z + dz, hw, h);
+      const tr = this._worldTrace(p.x, p.y, p.z, p.x + dx, p.y + dy, p.z + dz, hull);
       const f = tr.frac >= 1 ? 1 : Math.max(0, tr.frac - 0.0008 / len);
       p.x += dx * f; p.y += dy * f; p.z += dz * f;
       if (tr.frac >= 1) break;
@@ -756,18 +922,18 @@ class Actor {
   walkMove(dt) {
     const v = this.vel, p = this.pos;
     if (Math.abs(v.x) + Math.abs(v.z) < 1e-5) return;
-    const W = this.game.world, hw = PHYS.hullHalf, h = this.hullH();
+    const hull = this.getCollisionHull();
     const T = this._t;
     const p0 = T.a.copy(p), v0 = T.b.copy(v);
     this.slideMove(dt);
     const pD = T.c.copy(p), vD = T.d.copy(v);
     // 尝试上台阶
     p.copy(p0); v.copy(v0);
-    let tr = W.traceHull(p.x, p.y, p.z, p.x, p.y + PHYS.stepHeight, p.z, hw, h);
+    let tr = this._worldTrace(p.x, p.y, p.z, p.x, p.y + PHYS.stepHeight, p.z, hull);
     const up = tr.frac >= 1 ? PHYS.stepHeight : Math.max(0, tr.frac * PHYS.stepHeight - 0.001);
     p.y += up;
     this.slideMove(dt);
-    tr = W.traceHull(p.x, p.y, p.z, p.x, p.y - up - 0.002, p.z, hw, h);
+    tr = this._worldTrace(p.x, p.y, p.z, p.x, p.y - up - 0.002, p.z, hull);
     if (tr.frac >= 1 || tr.ny < 0.7 || up < 0.01) { p.copy(pD); v.copy(vD); return; }
     p.y -= Math.max(0, tr.frac * (up + 0.002) - 0.0008);
     const dDown = (pD.x - p0.x) ** 2 + (pD.z - p0.z) ** 2;
@@ -777,19 +943,19 @@ class Actor {
     this.stepOffset -= (p.y - p0.y);
   }
   stayOnGround() {
-    const W = this.game.world, p = this.pos;
-    const tr = W.traceHull(p.x, p.y, p.z, p.x, p.y - PHYS.stepHeight, p.z, PHYS.hullHalf, this.hullH());
+    const hull = this.getCollisionHull(), p = this.pos;
+    const tr = this._worldTrace(p.x, p.y, p.z, p.x, p.y - PHYS.stepHeight, p.z, hull);
     if (tr.frac > 0 && tr.frac < 1 && !tr.startSolid && tr.ny > 0.7) {
       const ny = p.y - PHYS.stepHeight * tr.frac + 0.0008;
       if (p.y - ny > 0.004) { this.stepOffset += p.y - ny; p.y = ny; }
     }
   }
   categorize() {
-    const W = this.game.world, p = this.pos;
+    const hull = this.getCollisionHull(), p = this.pos;
     if (this.onSurf) { this.onGround = false; return; }
     const was = this.onGround;
     if (this.vel.y > 140 * U) { this.onGround = false; return; }
-    const tr = W.traceHull(p.x, p.y, p.z, p.x, p.y - 0.05, p.z, PHYS.hullHalf, this.hullH());
+    const tr = this._worldTrace(p.x, p.y, p.z, p.x, p.y - 0.05, p.z, hull);
     if (tr.frac < 1 && tr.ny > 0.7 && !tr.isSurf) {
       p.y = p.y - 0.05 * tr.frac + 0.0008;
       this.groundBox = tr.box;
@@ -825,6 +991,12 @@ class Actor {
     if (fsu > fallThresh) this.game.applyDamage(this, null, Math.round((fsu - fallThresh) * (100 / (1024 - fallThresh))), 'fall', null, null);
   }
   updateDuck(dt, want) {
+    if (this._isDisguisedProp()) {
+      this.ducked = !!want;
+      const target = this.ducked ? 1 : 0, sp = dt / 0.12;
+      this.duckAmt += clamp(target - this.duckAmt, -sp, sp);
+      return;
+    }
     const W = this.game.world, p = this.pos, hw = PHYS.hullHalf, dH = PHYS.standH - PHYS.crouchH;
     if (want) {
       if (!this.ducked) {
@@ -929,7 +1101,10 @@ class Actor {
     let obsSpd = 0;
     let dx = 0, dz = 0;
 
-    const nextH = (f & 1) ? PHYS.duckH : PHYS.standH;
+    const isDisguisedProp = this._isDisguisedProp();
+    const nextHull = isDisguisedProp
+      ? this.getCollisionHull(this.propFacingLocked ? (Number(this.propLockedYaw) || 0) : wrapAngle(yw))
+      : { isProp: false, hx: PHYS.hullHalf, hz: PHYS.hullHalf, h: (f & 1) ? PHYS.crouchH : PHYS.standH };
     const W = g && g.world;
     let correctedNow = false;
 
@@ -938,7 +1113,7 @@ class Actor {
       vx = 0; vz = 0; vyIn = clamp(vyIn, -12, 2);
       const dyLock = clamp(clampedY - this.pos.y, -0.5, 0.05);
       const nextY = this.pos.y + dyLock;
-      if (!W || typeof W.overlapHull !== 'function' || !W.overlapHull(this.pos.x, nextY, this.pos.z, PHYS.hullHalf, nextH, 0.03)) {
+      if (!W || typeof W.overlapHull !== 'function' || !this._worldOverlap(this.pos.x, nextY, this.pos.z, nextHull, 0.03)) {
         this.pos.y = nextY;
       }
       this._netInit = true;
@@ -959,16 +1134,18 @@ class Actor {
         dx *= scale; dz *= scale;
         correctedNow = true;
       }
-      // 房主世界碰撞兜底校验：拒绝穿墙/穿地坐标并触发客机纠偏回拉（3cm 容差防贴墙合法移动误判）
+      // 房主世界碰撞兜底校验：拒绝穿墙/穿地坐标并触发客机纠偏回拉（道具模式采用真实旋转后道具尺寸）
+      const colEps = isDisguisedProp ? 0.005 : 0.03;
       if (
         W && typeof W.overlapHull === 'function' &&
-        W.overlapHull(targetX, targetY, targetZ, PHYS.hullHalf, nextH, 0.03)
+        this._worldOverlap(targetX, targetY, targetZ, nextHull, colEps)
       ) {
-        const curBlocked = !!W.overlapHull(this.pos.x, this.pos.y, this.pos.z, PHYS.hullHalf, nextH, 0.03);
+        const curHull = isDisguisedProp ? this.getCollisionHull() : nextHull;
+        const curBlocked = !!this._worldOverlap(this.pos.x, this.pos.y, this.pos.z, curHull, colEps);
         if (!curBlocked) {
-          if (!W.overlapHull(targetX, targetY, this.pos.z, PHYS.hullHalf, nextH, 0.03)) {
+          if (!this._worldOverlap(targetX, targetY, this.pos.z, nextHull, colEps)) {
             targetZ = this.pos.z; dz = 0; vz = 0;
-          } else if (!W.overlapHull(this.pos.x, targetY, targetZ, PHYS.hullHalf, nextH, 0.03)) {
+          } else if (!this._worldOverlap(this.pos.x, targetY, targetZ, nextHull, colEps)) {
             targetX = this.pos.x; dx = 0; vx = 0;
           } else {
             targetX = this.pos.x; targetY = this.pos.y; targetZ = this.pos.z;
@@ -1001,7 +1178,35 @@ class Actor {
     }
 
     this.vel.set(clamp(vx, -28, 28), clamp(vyIn, -32, 32), clamp(vz, -28, 28));
-    this.yaw = wrapAngle(yw); this.pitch = clamp(pt, -89 * DEG, 89 * DEG);
+    let nextYaw = wrapAngle(yw);
+    if (isDisguisedProp && !this.propFacingLocked) {
+      const rot = this.resolvePropRotation(nextYaw, Number.isFinite(this._propSafeYaw) ? this._propSafeYaw : this.yaw);
+      if (rot && rot.clamped) {
+        nextYaw = rot.yaw;
+        correctedNow = true;
+      }
+      if (rot && rot.nudged) correctedNow = true;
+    }
+    this.yaw = nextYaw; this.pitch = clamp(pt, -89 * DEG, 89 * DEG);
+    if (isDisguisedProp) {
+      const pHull = this.getCollisionHull();
+      const b = this._getPropMapBounds();
+      if (b && typeof b.minX === 'number') {
+        const cx = clamp(this.pos.x, b.minX + pHull.hx, b.maxX - pHull.hx);
+        const cz = clamp(this.pos.z, b.minZ + pHull.hz, b.maxZ - pHull.hz);
+        if (cx !== this.pos.x || cz !== this.pos.z) {
+          this.pos.x = cx; this.pos.z = cz;
+          correctedNow = true;
+        }
+      }
+      if (typeof ModesV9 !== 'undefined' && typeof ModesV9.getPropOrientedBox === 'function') {
+        this.propBox = ModesV9.getPropOrientedBox(this);
+      }
+      if (correctedNow) {
+        this._netCorrected = true;
+        this._netCorrSeq = ((this._netCorrSeq || 0) + 1) & 0xff;
+      }
+    }
     this.ducked = !!(f & 1); this.sliding = !locked && !!(f & 2); this.onGround = !!(f & 4);
     this.sprinting = !locked && !!(f & 8); this.sprintRecover = (f & 16) ? 0.05 : 0;
     this.duckAmt = clamp(Number(m.da) || 0, 0, 1);
@@ -1359,50 +1564,53 @@ class Actor {
   }
 
   fireFlareGun(now) {
-    const w = this.weapon, def = w.def, g = this.game;
+    const w = this.weapon, def = w && w.def, g = this.game;
+    if (!w || !def || w.mag <= 0) return { ok: false, reason: 'no_ammo' };
+    const t = Number.isFinite(now) ? now : ((g && Number.isFinite(g.time)) ? g.time : 0);
     const modeId = (g && g.mode && g.mode.id) || 'range';
     const flareMode = w.flareMode === 'supply' ? 'supply' : 'mark';
+    const mgr = (g && (g._v9Flares || g._flareMgr)) || (typeof WeaponsV9 !== 'undefined' ? WeaponsV9.flares : null);
     let gate = null;
     if (g && typeof g.canFireFlare === 'function') {
-      gate = g.canFireFlare(this, now);
-    } else if (g && g._flareMgr && typeof g._flareMgr.canActorFire === 'function') {
-      gate = g._flareMgr.canActorFire(this, now, modeId, g.opts);
-    } else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares) {
-      gate = typeof WeaponsV9.flares.canActorFire === 'function'
-        ? WeaponsV9.flares.canActorFire(this, now, modeId, g && g.opts)
-        : WeaponsV9.flares.canUseFlare(modeId, g && g.opts);
+      gate = g.canFireFlare(this, t);
+    } else if (mgr && typeof mgr.canActorFire === 'function') {
+      gate = mgr.canActorFire(this, t, modeId, g && g.opts);
+    } else if (mgr && typeof mgr.canUseFlare === 'function') {
+      gate = mgr.canUseFlare(modeId, g && g.opts);
     }
-    if (gate && gate.ok === false) {
-      this.sfx(gate.reason === 'cooldown' ? 'dry' : 'ui_deny', 0.45);
-      this.nextFire = now + (gate.reason === 'cooldown' ? 0.25 : 0.35);
-      return { ok: false, reason: gate.reason || 'blocked' };
+    if (gate === false || (gate && gate.ok === false)) {
+      const reason = (gate && gate.reason) || 'blocked';
+      this.sfx(reason === 'cooldown' ? 'dry' : 'ui_deny', 0.45);
+      this.nextFire = t + (reason === 'cooldown' ? 0.25 : 0.35);
+      return { ok: false, reason, cooldownLeft: (gate && gate.cooldownLeft) || 0 };
     }
     const eye = this.eyePos(this._t.b).clone();
     const dir = dirFromAngles(this.yaw, this.pitch, new THREE.Vector3());
     let fireRes = null;
     if (g && typeof g.fireFlare === 'function') {
       fireRes = g.fireFlare(this, eye, dir, def, flareMode);
-    } else if (typeof WeaponsV9 !== 'undefined' && WeaponsV9.flares) {
-      fireRes = WeaponsV9.flares.fireFlare({
+    } else if (mgr && typeof mgr.fireFlare === 'function') {
+      fireRes = mgr.fireFlare({
         ownerId: this.id,
         team: this.team,
         flareMode,
         origin: eye,
         dir,
-        now,
+        now: t,
         modeId,
         opts: g && g.opts,
       });
     }
-    if (fireRes && fireRes.ok === false) {
-      this.sfx(fireRes.reason === 'cooldown' ? 'dry' : 'ui_deny', 0.45);
-      this.nextFire = now + (fireRes.reason === 'cooldown' ? 0.25 : 0.35);
-      return fireRes;
+    if (fireRes === false || (fireRes && fireRes.ok === false)) {
+      const reason = (fireRes && fireRes.reason) || 'blocked';
+      this.sfx(reason === 'cooldown' ? 'dry' : 'ui_deny', 0.45);
+      this.nextFire = t + (reason === 'cooldown' ? 0.25 : 0.35);
+      return typeof fireRes === 'object' && fireRes ? fireRes : { ok: false, reason };
     }
     this.spawnProtect = 0;
     if (!(g && g.infiniteAmmo)) w.mag = Math.max(0, w.mag - 1);
-    this.nextFire = now + (def.cycle || 1.2);
-    this.lastShot = now;
+    this.nextFire = t + (def.cycle || 1.2);
+    this.lastShot = t;
     this.punchP += (def.viewKick && def.viewKick[0]) || 2.4;
     this.punchY += rand(-0.45, 0.45);
     if (g && typeof g.weaponFired === 'function') g.weaponFired(this, def);
@@ -1463,6 +1671,9 @@ class Actor {
 
   fire(now, isBurst, fireOpts) {
     const w = this.weapon, def = w.def, g = this.game;
+    if (def && (def.type === 'flare' || def.id === 'flare_gun')) {
+      return this.fireFlareGun(now);
+    }
     const scopeAllowed = !(g && g.mode && typeof g.mode.canScope === 'function' && g.mode.canScope(this) === false);
     if (!scopeAllowed) {
       this.scoped = 0;

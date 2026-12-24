@@ -1130,6 +1130,14 @@
           bolt.pos = copyVec3(aHit.point || nextPos);
           bolt.stuck = true;
           toRemove.push(bolt.boltId);
+          endpoints.set(bolt.boltId, {
+            boltId: bolt.boltId,
+            point: copyVec3(bolt.pos),
+            normal: { x: 0, y: 1, z: 0 },
+            hitActorId: aHit.actor.id != null ? aHit.actor.id : null,
+            stuck: false,
+            authoritative: !o.visualOnly,
+          });
           // 严格按 boltId 去重：同一支弩箭绝不重复结算
           if (markBoltSettled(bolt.boltId)) {
             const isHs = aHit.group === 'head';
@@ -1167,6 +1175,16 @@
             normal: wHit.normal ? copyVec3(wHit.normal) : { x: 0, y: 1, z: 0 },
             occluded: true,
           };
+          if (!o.visualOnly) {
+            endpoints.set(bolt.boltId, {
+              boltId: bolt.boltId,
+              point: copyVec3(hitPt),
+              normal: copyVec3(wev.normal),
+              hitActorId: null,
+              stuck: true,
+              authoritative: true,
+            });
+          }
           worldHits.push(wev);
           if (typeof o.onWorldHit === 'function') o.onWorldHit(wev);
           continue;
@@ -1182,6 +1200,60 @@
     function clear() {
       active.clear();
       settledBolts.clear();
+      endpoints.clear();
+    }
+
+    const endpoints = new Map();
+
+    function applyAuthoritativeHit(ev) {
+      if (!ev || !ev.boltId) return null;
+      const id = String(ev.boltId);
+      const pt = copyVec3(ev.point || ev.pos);
+      const nrm = ev.normal ? copyVec3(ev.normal) : { x: 0, y: 1, z: 0 };
+      const hitActorId = ev.hitActorId != null ? ev.hitActorId : null;
+      const stuck = !!ev.stuck;
+      settledBolts.add(id);
+      const ep = {
+        boltId: id,
+        point: copyVec3(pt),
+        normal: copyVec3(nrm),
+        hitActorId,
+        stuck,
+        authoritative: true,
+      };
+      endpoints.set(id, ep);
+      const existing = active.get(id);
+      if (hitActorId != null && !stuck) {
+        active.delete(id);
+      } else if (stuck) {
+        if (existing) {
+          existing.pos = copyVec3(pt);
+          existing.vel = { x: 0, y: 0, z: 0 };
+          existing.stuck = true;
+          existing.hitSettled = true;
+          existing.authoritativeSettled = true;
+        } else {
+          active.set(id, {
+            boltId: id,
+            ownerId: ev.ownerId != null ? ev.ownerId : null,
+            team: ev.team || null,
+            pos: copyVec3(pt),
+            prevPos: copyVec3(pt),
+            vel: { x: 0, y: 0, z: 0 },
+            gravity: DEFAULT_GRAVITY,
+            damage: CANDIDATES.crossbow.damage,
+            hsMult: CANDIDATES.crossbow.hsMult,
+            age: 0,
+            maxLife: 4.5,
+            stuck: true,
+            hitSettled: true,
+            authoritativeSettled: true,
+          });
+        }
+      } else {
+        active.delete(id);
+      }
+      return ep;
     }
 
     function exportSnapshot() {
@@ -1202,6 +1274,10 @@
         seq,
         active: list,
         settledBolts: Array.from(settledBolts),
+        endpoints: Array.from(endpoints.values()).map((ep) => Object.assign({}, ep, {
+          point: copyVec3(ep.point),
+          normal: copyVec3(ep.normal),
+        })),
       };
     }
 
@@ -1211,6 +1287,17 @@
       if (Array.isArray(snap.settledBolts)) {
         for (let i = 0; i < snap.settledBolts.length; i++) {
           settledBolts.add(String(snap.settledBolts[i]));
+        }
+      }
+      if (Array.isArray(snap.endpoints)) {
+        for (let i = 0; i < snap.endpoints.length; i++) {
+          const ep = snap.endpoints[i];
+          if (ep && ep.boltId) {
+            endpoints.set(String(ep.boltId), Object.assign({}, ep, {
+              point: copyVec3(ep.point),
+              normal: copyVec3(ep.normal),
+            }));
+          }
         }
       }
       active.clear();
@@ -1237,8 +1324,11 @@
     return {
       spawnBolt,
       step,
+      applyAuthoritativeHit,
       canSettleBoltHit,
       markBoltSettled,
+      getEndpoint: (id) => endpoints.get(String(id || '')) || null,
+      getEndpoints: () => Array.from(endpoints.values()),
       getActive: () => Array.from(active.values()).map((b) => Object.assign({}, b, {
         id: b.boltId,
         pos: copyVec3(b.pos),
@@ -1265,6 +1355,14 @@
     const activeZones = new Map();
     const supplyCrates = new Map();
     const cooldownUntil = new Map(); // ownerKey -> readyAtSec
+    const endpoints = new Map(); // flareId -> authoritative landing endpoint
+
+    function setCooldownReadyAt(ownerId, readyAt) {
+      const key = String(ownerId != null ? ownerId : 'local');
+      const t = Number(readyAt);
+      if (!Number.isFinite(t) || t <= 0) cooldownUntil.delete(key);
+      else cooldownUntil.set(key, t);
+    }
 
     function canUseFlare(modeId, opts) {
       return isWeaponAllowedInMode('flare_gun', modeId, opts);
@@ -1316,14 +1414,17 @@
     function fireFlare(params) {
       const p = params || {};
       const now = Number(p.now) || 0;
-      const gate = canUseFlare(p.modeId || 'range', p.opts);
-      if (!gate.ok) {
-        return { ok: false, reason: gate.reason };
-      }
+      const visualOnly = !!p.visualOnly;
       const ownerKey = String(p.ownerId != null ? p.ownerId : 'local');
-      const rem = getCooldownRemaining(ownerKey, now);
-      if (rem > 1e-6) {
-        return { ok: false, reason: 'cooldown', cooldownLeft: Math.round(rem * 100) / 100 };
+      if (!visualOnly) {
+        const gate = canUseFlare(p.modeId || 'range', p.opts);
+        if (!gate.ok) {
+          return { ok: false, reason: gate.reason };
+        }
+        const rem = getCooldownRemaining(ownerKey, now);
+        if (rem > 1e-6) {
+          return { ok: false, reason: 'cooldown', cooldownLeft: Math.round(rem * 100) / 100 };
+        }
       }
       seq += 1;
       const flareId = p.flareId ? String(p.flareId) : ('flare_' + seq);
@@ -1332,7 +1433,9 @@
       const speed = Number.isFinite(Number(p.speed)) ? Number(p.speed) : CANDIDATES.flare_gun.flareSpeed;
       const gravity = Number.isFinite(Number(p.gravity)) ? Number(p.gravity) : DEFAULT_GRAVITY;
       const cdSec = Number.isFinite(Number(p.cooldownSec)) ? Number(p.cooldownSec) : CANDIDATES.flare_gun.cooldownSec;
-      cooldownUntil.set(ownerKey, now + cdSec);
+      if (!visualOnly || (Number.isFinite(Number(p.cooldownSec)) && Number(p.cooldownSec) > 0)) {
+        cooldownUntil.set(ownerKey, now + cdSec);
+      }
 
       const proj = {
         flareId,
@@ -1348,9 +1451,88 @@
         age: 0,
         maxLife: 6.0,
         createdAt: now,
+        visualOnly,
       };
       projectiles.set(flareId, proj);
       return { ok: true, flareId, mode, projectile: proj, cooldownSec: cdSec };
+    }
+
+    function applyAuthoritativeLand(ev) {
+      if (!ev || !ev.flareId) return null;
+      const id = String(ev.flareId);
+      const now = Number(ev.now) || 0;
+      const mode = (ev.kind === 'supply' || ev.mode === 'supply') ? 'supply' : 'mark';
+      const pos = copyVec3(ev.pos || ev.point);
+      const dropPos = ev.dropPos ? copyVec3(ev.dropPos) : copyVec3(pos);
+      const ownerId = ev.ownerId != null ? ev.ownerId : 'local';
+      const ownerKey = String(ownerId);
+      const team = ev.team || 'CT';
+      projectiles.delete(id);
+
+      if (ev.invalid) {
+        activeZones.delete(id);
+        if (ev.crateId) supplyCrates.delete(String(ev.crateId));
+        supplyCrates.delete('crate_' + id);
+        const refundAt = Number.isFinite(Number(ev.cooldownReadyAt)) ? Number(ev.cooldownReadyAt) : now;
+        cooldownUntil.set(ownerKey, refundAt);
+        const ep = {
+          flareId: id,
+          pos: copyVec3(pos),
+          dropPos: null,
+          crateId: null,
+          kind: mode,
+          invalid: true,
+          reason: ev.reason || 'invalid_surface',
+          authoritative: true,
+        };
+        endpoints.set(id, ep);
+        return { zone: null, crate: null, endpoint: ep };
+      }
+
+      const zone = {
+        flareId: id,
+        ownerId,
+        team,
+        mode,
+        pos: copyVec3(pos),
+        visibleRadiusM: CANDIDATES.flare_gun.visibleRadiusM,
+        expiresAt: now + CANDIDATES.flare_gun.markDurationSec,
+        authoritative: true,
+      };
+      activeZones.set(id, zone);
+
+      let crate = null;
+      if (mode === 'supply' && ev.crateId) {
+        const cid = String(ev.crateId);
+        const existing = supplyCrates.get(cid);
+        if (!existing) {
+          crate = {
+            crateId: cid,
+            flareId: id,
+            ownerId,
+            team,
+            pos: copyVec3(dropPos),
+            state: 'landed',
+            claimedBy: null,
+            createdAt: now,
+          };
+          supplyCrates.set(cid, crate);
+        } else {
+          existing.pos = copyVec3(dropPos);
+          crate = existing;
+        }
+      }
+      const ep = {
+        flareId: id,
+        pos: copyVec3(pos),
+        dropPos: copyVec3(dropPos),
+        crateId: crate ? crate.crateId : null,
+        kind: mode,
+        invalid: false,
+        authoritative: true,
+      };
+      endpoints.set(id, ep);
+      return { zone, crate, endpoint: ep };
     }
 
     function step(dt, opts) {
@@ -1394,6 +1576,22 @@
         if (hitPt || fl.age >= fl.maxLife) {
           toRemove.push(fl.flareId);
           const landPos = hitPt || nextPos;
+          if (o.visualOnly || fl.visualOnly) {
+            // 客户端纯视觉飞行落地：不擅自生成补给箱或修改冷却，严格等待房主 v9_flare_land 权威落点
+            if (!endpoints.has(fl.flareId)) {
+              activeZones.set(fl.flareId, {
+                flareId: fl.flareId,
+                ownerId: fl.ownerId,
+                team: fl.team,
+                mode: fl.mode,
+                pos: copyVec3(landPos),
+                visibleRadiusM: fl.visibleRadiusM,
+                expiresAt: now + fl.markDurationSec,
+                authoritative: false,
+              });
+            }
+            continue;
+          }
           const check = validateFlareLanding(landPos, {
             mode: fl.mode,
             checkOpenSky: o.checkOpenSky,
@@ -1412,25 +1610,23 @@
               cooldownRefunded: true,
               message: check.message,
             };
+            endpoints.set(fl.flareId, {
+              flareId: fl.flareId,
+              pos: copyVec3(landPos),
+              dropPos: null,
+              crateId: null,
+              kind: fl.mode,
+              invalid: true,
+              reason: check.reason,
+              authoritative: true,
+            });
             invalid.push(invEv);
             if (typeof o.onInvalidLanding === 'function') o.onInvalidLanding(invEv);
           } else {
-            const zone = {
-              flareId: fl.flareId,
-              ownerId: fl.ownerId,
-              team: fl.team,
-              mode: fl.mode,
-              pos: copyVec3(landPos),
-              visibleRadiusM: fl.visibleRadiusM,
-              expiresAt: now + fl.markDurationSec,
-            };
-            activeZones.set(fl.flareId, zone);
-            landed.push(zone);
-            if (typeof o.onLand === 'function') o.onLand(zone);
-
+            let crate = null;
             if (fl.mode === 'supply') {
               const crateId = 'crate_' + fl.flareId;
-              const crate = {
+              crate = {
                 crateId,
                 flareId: fl.flareId,
                 ownerId: fl.ownerId,
@@ -1442,8 +1638,32 @@
               };
               supplyCrates.set(crateId, crate);
               cratesSpawned.push(crate);
-              if (typeof o.onSupplySpawn === 'function') o.onSupplySpawn(crate);
             }
+            const zone = {
+              flareId: fl.flareId,
+              ownerId: fl.ownerId,
+              team: fl.team,
+              mode: fl.mode,
+              pos: copyVec3(landPos),
+              dropPos: copyVec3(landPos),
+              crateId: crate ? crate.crateId : null,
+              visibleRadiusM: fl.visibleRadiusM,
+              expiresAt: now + fl.markDurationSec,
+              authoritative: true,
+            };
+            activeZones.set(fl.flareId, zone);
+            endpoints.set(fl.flareId, {
+              flareId: fl.flareId,
+              pos: copyVec3(landPos),
+              dropPos: copyVec3(landPos),
+              crateId: crate ? crate.crateId : null,
+              kind: fl.mode,
+              invalid: false,
+              authoritative: true,
+            });
+            landed.push(zone);
+            if (typeof o.onLand === 'function') o.onLand(zone, crate);
+            if (crate && typeof o.onSupplySpawn === 'function') o.onSupplySpawn(crate);
           }
           continue;
         }
@@ -1473,23 +1693,54 @@
       activeZones.clear();
       supplyCrates.clear();
       cooldownUntil.clear();
+      endpoints.clear();
     }
 
-    function exportSnapshot() {
+    function exportSnapshot(now) {
+      const hasNow = Number.isFinite(Number(now));
+      const t = hasNow ? Number(now) : 0;
+      const cooldownRem = [];
+      if (hasNow) {
+        for (const [k, readyAt] of cooldownUntil.entries()) {
+          const rem = Math.max(0, (Number(readyAt) || 0) - t);
+          if (rem > 1e-6) cooldownRem.push([k, Math.round(rem * 1000) / 1000]);
+        }
+      }
       return {
         seq,
-        zones: Array.from(activeZones.values()),
-        crates: Array.from(supplyCrates.values()),
+        ...(hasNow ? { now: t, cooldownRem } : {}),
+        projectiles: Array.from(projectiles.values()).map((f) => Object.assign({}, f, {
+          pos: copyVec3(f.pos),
+          vel: copyVec3(f.vel),
+        })),
+        zones: Array.from(activeZones.values()).map((z) => Object.assign({}, z, { pos: copyVec3(z.pos) })),
+        crates: Array.from(supplyCrates.values()).map((c) => Object.assign({}, c, { pos: copyVec3(c.pos) })),
         cooldowns: Array.from(cooldownUntil.entries()),
+        endpoints: Array.from(endpoints.values()).map((ep) => Object.assign({}, ep, {
+          pos: copyVec3(ep.pos),
+          dropPos: ep.dropPos ? copyVec3(ep.dropPos) : null,
+        })),
       };
     }
 
-    function importSnapshot(snap) {
+    function importSnapshot(snap, opts) {
       if (!snap || typeof snap !== 'object') return;
       if (typeof snap.seq === 'number' && snap.seq > seq) seq = snap.seq;
+      projectiles.clear();
       activeZones.clear();
       supplyCrates.clear();
       cooldownUntil.clear();
+      if (Array.isArray(snap.projectiles)) {
+        for (let i = 0; i < snap.projectiles.length; i++) {
+          const f = snap.projectiles[i];
+          if (!f || !f.flareId) continue;
+          projectiles.set(String(f.flareId), Object.assign({}, f, {
+            flareId: String(f.flareId),
+            pos: copyVec3(f.pos),
+            vel: copyVec3(f.vel),
+          }));
+        }
+      }
       if (Array.isArray(snap.zones)) {
         for (let i = 0; i < snap.zones.length; i++) {
           const z = snap.zones[i];
@@ -1502,7 +1753,28 @@
           if (c && c.crateId) supplyCrates.set(c.crateId, Object.assign({}, c, { pos: copyVec3(c.pos) }));
         }
       }
-      if (Array.isArray(snap.cooldowns)) {
+      if (Array.isArray(snap.endpoints)) {
+        for (let i = 0; i < snap.endpoints.length; i++) {
+          const ep = snap.endpoints[i];
+          if (ep && ep.flareId) {
+            endpoints.set(String(ep.flareId), Object.assign({}, ep, {
+              pos: copyVec3(ep.pos),
+              dropPos: ep.dropPos ? copyVec3(ep.dropPos) : null,
+            }));
+          }
+        }
+      }
+      const hasClientNow = opts && Number.isFinite(Number(opts.now));
+      if (hasClientNow && Array.isArray(snap.cooldownRem)) {
+        const clientNow = Number(opts.now);
+        for (let i = 0; i < snap.cooldownRem.length; i++) {
+          const pair = snap.cooldownRem[i];
+          if (Array.isArray(pair) && pair.length >= 2) {
+            const rem = Math.max(0, Number(pair[1]) || 0);
+            if (rem > 1e-6) cooldownUntil.set(String(pair[0]), clientNow + rem);
+          }
+        }
+      } else if (Array.isArray(snap.cooldowns)) {
         for (let i = 0; i < snap.cooldowns.length; i++) {
           const pair = snap.cooldowns[i];
           if (Array.isArray(pair) && pair.length >= 2) cooldownUntil.set(String(pair[0]), Number(pair[1]) || 0);
@@ -1515,10 +1787,14 @@
       canActorFire,
       toggleFlareMode,
       getCooldownRemaining,
+      setCooldownReadyAt,
       validateFlareLanding,
       fireFlare,
+      applyAuthoritativeLand,
       step,
       claimSupplyCrate,
+      getEndpoint: (id) => endpoints.get(String(id || '')) || null,
+      getEndpoints: () => Array.from(endpoints.values()),
       getActive: () => {
         const out = [];
         for (const f of projectiles.values()) {
@@ -1593,6 +1869,7 @@
     const stuckKnives = new Map();    // knifeId -> stuck item
     const recoveredKnives = new Set(); // 已回收 knifeId（重连/同步/并发严格防复制！）
     const settledHits = new Set();     // 防止同一把飞刀重复结算命中伤害
+    const endpoints = new Map();       // knifeId -> authoritative hit/stick/recover endpoint
 
     function nextKnifeId() {
       seq += 1;
@@ -1623,24 +1900,69 @@
         isMapTrap: false,
         age: 0,
         maxLife: 5.0,
+        spin: 0,
+        progress: 0,
         createdAt: Number(p.createdAt) || 0,
       };
       inFlight.set(knifeId, proj);
       return { ok: true, knifeId, projectile: proj };
     }
 
-    function registerStuck(knifeId, pos, normal, ownerId) {
+    function registerStuck(knifeId, pos, normal, ownerId, team, extra) {
       if (recoveredKnives.has(knifeId)) return null;
       const item = {
         knifeId,
         pos: copyVec3(pos),
         normal: normal ? copyVec3(normal) : { x: 0, y: 1, z: 0 },
         ownerId: ownerId != null ? ownerId : null,
+        team: team || null,
         recovered: false,
+        stuckAt: (extra && Number.isFinite(Number(extra.stuckAt))) ? Number(extra.stuckAt) : 0,
+        hitActorId: (extra && extra.hitActorId != null) ? extra.hitActorId : null,
+        hitPoint: (extra && extra.hitPoint) ? copyVec3(extra.hitPoint) : copyVec3(pos),
+        recoverPos: (extra && extra.recoverPos) ? copyVec3(extra.recoverPos) : copyVec3(pos),
         isMapTrap: false,
       };
       stuckKnives.set(knifeId, item);
       return item;
+    }
+
+    function applyAuthoritativeHit(ev) {
+      if (!ev || !ev.knifeId) return null;
+      const id = String(ev.knifeId);
+      const pt = copyVec3(ev.point || ev.pos);
+      const recPos = ev.recoverPos ? copyVec3(ev.recoverPos) : copyVec3(pt);
+      const nrm = ev.normal ? copyVec3(ev.normal) : { x: 0, y: 1, z: 0 };
+      const hitActorId = ev.hitActorId != null ? ev.hitActorId : null;
+      const stuck = ev.stuck !== false;
+      const prev = inFlight.get(id) || stuckKnives.get(id) || null;
+      const ownerId = ev.ownerId != null ? ev.ownerId : (prev ? prev.ownerId : null);
+      const team = ev.team || (prev ? prev.team : null);
+      inFlight.delete(id);
+      if (hitActorId != null) settledHits.add(id);
+      const ep = {
+        knifeId: id,
+        pos: copyVec3(pt),
+        recoverPos: copyVec3(recPos),
+        normal: copyVec3(nrm),
+        hitActorId,
+        stuck,
+        ownerId,
+        team,
+        authoritative: true,
+      };
+      endpoints.set(id, ep);
+      if (stuck && !recoveredKnives.has(id)) {
+        registerStuck(id, recPos, nrm, ownerId, team, {
+          hitActorId,
+          hitPoint: pt,
+          recoverPos: recPos,
+          stuckAt: Number(ev.stuckAt) || 0,
+        });
+      } else {
+        stuckKnives.delete(id);
+      }
+      return ep;
     }
 
     function step(dt, opts) {
@@ -1651,7 +1973,13 @@
       const toRemove = [];
 
       for (const kn of inFlight.values()) {
+        if (o.visualOnly && (endpoints.has(kn.knifeId) || recoveredKnives.has(kn.knifeId))) {
+          toRemove.push(kn.knifeId);
+          continue;
+        }
         kn.age += stepDt;
+        kn.spin = (Number(kn.spin) || 0) + stepDt * 16;
+        kn.progress = kn.maxLife > 0 ? Math.min(1, kn.age / kn.maxLife) : 0;
         if (kn.age > kn.maxLife) {
           toRemove.push(kn.knifeId);
           continue;
@@ -1710,7 +2038,7 @@
           aHit = best;
         }
 
-        if (aHit && aHit.actor && (!wHit || (aHit.dist != null ? aHit.dist : 0) <= maxDist)) {
+        if (!o.visualOnly && aHit && aHit.actor && (!wHit || (aHit.dist != null ? aHit.dist : 0) <= maxDist)) {
           toRemove.push(kn.knifeId);
           const pt = copyVec3(aHit.point || nextPos);
           if (!settledHits.has(kn.knifeId)) {
@@ -1738,7 +2066,23 @@
           }
           // 命中后掉落在目标脚下地面，可被拾取回收（最多一次）
           const dropPos = { x: pt.x, y: aHit.actor.pos ? aHit.actor.pos.y + 0.04 : pt.y, z: pt.z };
-          const st = registerStuck(kn.knifeId, dropPos, { x: 0, y: 1, z: 0 }, kn.ownerId);
+          endpoints.set(kn.knifeId, {
+            knifeId: kn.knifeId,
+            pos: copyVec3(pt),
+            recoverPos: copyVec3(dropPos),
+            normal: { x: 0, y: 1, z: 0 },
+            hitActorId: aHit.actor.id != null ? aHit.actor.id : null,
+            stuck: true,
+            ownerId: kn.ownerId,
+            team: kn.team,
+            authoritative: true,
+          });
+          const st = registerStuck(kn.knifeId, dropPos, { x: 0, y: 1, z: 0 }, kn.ownerId, kn.team, {
+            hitActorId: aHit.actor.id != null ? aHit.actor.id : null,
+            hitPoint: pt,
+            recoverPos: dropPos,
+            stuckAt: Number(o.now) || kn.age,
+          });
           if (st) {
             stuckEvents.push(st);
             if (typeof o.onStick === 'function') o.onStick(st);
@@ -1753,7 +2097,25 @@
             : (wHit ? { x: kn.pos.x + segDir.x * maxDist, y: kn.pos.y + segDir.y * maxDist, z: kn.pos.z + segDir.z * maxDist }
               : { x: nextPos.x, y: 0.02, z: nextPos.z });
           const nrm = wHit && wHit.normal ? copyVec3(wHit.normal) : { x: 0, y: 1, z: 0 };
-          const st = registerStuck(kn.knifeId, hitPt, nrm, kn.ownerId);
+          if (!o.visualOnly) {
+            endpoints.set(kn.knifeId, {
+              knifeId: kn.knifeId,
+              pos: copyVec3(hitPt),
+              recoverPos: copyVec3(hitPt),
+              normal: copyVec3(nrm),
+              hitActorId: null,
+              stuck: true,
+              ownerId: kn.ownerId,
+              team: kn.team,
+              authoritative: true,
+            });
+          }
+          const st = registerStuck(kn.knifeId, hitPt, nrm, kn.ownerId, kn.team, {
+            hitActorId: null,
+            hitPoint: hitPt,
+            recoverPos: hitPt,
+            stuckAt: Number(o.now) || kn.age,
+          });
           if (st) {
             stuckEvents.push(st);
             if (typeof o.onStick === 'function') o.onStick(st);
@@ -1781,6 +2143,14 @@
       }
       if (!actor || actor.alive === false) {
         return { ok: false, reason: 'actor_dead', knifeId: id };
+      }
+      if (
+        st.ownerId != null &&
+        actor.id != null &&
+        String(actor.id) !== String(st.ownerId) &&
+        !(opts && opts.allowAnyPickup)
+      ) {
+        return { ok: false, reason: 'not_owner', knifeId: id };
       }
       const maxDist = (opts && Number.isFinite(Number(opts.maxDist))) ? Number(opts.maxDist) : 2.2;
       if (actor.pos && st.pos && !(opts && opts.skipDistCheck)) {
@@ -1818,18 +2188,51 @@
       stuckKnives.clear();
       recoveredKnives.clear();
       settledHits.clear();
+      endpoints.clear();
     }
 
-    function exportSnapshot() {
+    function exportSnapshot(now) {
       return {
         seq,
-        stuck: Array.from(stuckKnives.values()).map((s) => Object.assign({}, s, { pos: copyVec3(s.pos), normal: copyVec3(s.normal) })),
+        ...(Number.isFinite(Number(now)) ? { now: Number(now) } : {}),
+        inFlight: Array.from(inFlight.values()).map((k) => ({
+          id: k.knifeId,
+          knifeId: k.knifeId,
+          ownerId: k.ownerId,
+          team: k.team,
+          pos: copyVec3(k.pos),
+          vel: copyVec3(k.vel),
+          gravity: k.gravity,
+          damage: k.damage,
+          hsMult: k.hsMult,
+          age: k.age,
+          maxLife: k.maxLife,
+          spin: Number.isFinite(Number(k.spin)) ? Number(k.spin) : (k.age * 16),
+          progress: k.maxLife > 0 ? Math.min(1, Math.max(0, k.age / k.maxLife)) : 0,
+          killBadge: k.killBadge || 'throwing_knife',
+          killBadgeLabel: k.killBadgeLabel || '飞刀绝杀',
+          damageSource: k.damageSource || 'throwing_knife',
+          isMapTrap: false,
+          createdAt: k.createdAt || 0,
+        })),
+        stuck: Array.from(stuckKnives.values()).map((s) => Object.assign({}, s, {
+          id: s.knifeId,
+          pos: copyVec3(s.pos),
+          normal: copyVec3(s.normal),
+          hitPoint: s.hitPoint ? copyVec3(s.hitPoint) : copyVec3(s.pos),
+          recoverPos: s.recoverPos ? copyVec3(s.recoverPos) : copyVec3(s.pos),
+        })),
         recoveredKnives: Array.from(recoveredKnives),
         settledHits: Array.from(settledHits),
+        endpoints: Array.from(endpoints.values()).map((ep) => Object.assign({}, ep, {
+          pos: copyVec3(ep.pos),
+          recoverPos: ep.recoverPos ? copyVec3(ep.recoverPos) : copyVec3(ep.pos),
+          normal: ep.normal ? copyVec3(ep.normal) : { x: 0, y: 1, z: 0 },
+        })),
       };
     }
 
-    function importSnapshot(snap) {
+    function importSnapshot(snap, opts) {
       if (!snap || typeof snap !== 'object') return;
       if (typeof snap.seq === 'number' && snap.seq > seq) seq = snap.seq;
       // 合并已回收集合（单调增长，确保断线重连后绝不复活已回收的旧 knifeId！）
@@ -1843,32 +2246,85 @@
           settledHits.add(String(snap.settledHits[i]));
         }
       }
+      if (Array.isArray(snap.endpoints)) {
+        for (let i = 0; i < snap.endpoints.length; i++) {
+          const ep = snap.endpoints[i];
+          if (!ep || !ep.knifeId) continue;
+          const id = String(ep.knifeId);
+          endpoints.set(id, Object.assign({}, ep, {
+            knifeId: id,
+            pos: copyVec3(ep.pos),
+            recoverPos: ep.recoverPos ? copyVec3(ep.recoverPos) : copyVec3(ep.pos),
+            normal: ep.normal ? copyVec3(ep.normal) : { x: 0, y: 1, z: 0 },
+          }));
+        }
+      }
+      // 重建飞行中的飞刀实例与进度（#24：严禁依赖人工重发 v9_knife）
+      inFlight.clear();
+      const flyList = Array.isArray(snap.inFlight) ? snap.inFlight : (Array.isArray(snap.active) ? snap.active : []);
+      for (let i = 0; i < flyList.length; i++) {
+        const item = flyList[i];
+        if (!item) continue;
+        const id = String(item.knifeId || item.id || '');
+        if (!id || recoveredKnives.has(id)) continue;
+        const age = Math.max(0, Number(item.age) || 0);
+        const maxLife = (Number.isFinite(Number(item.maxLife)) && Number(item.maxLife) > 0) ? Number(item.maxLife) : 5.0;
+        if (age >= maxLife) continue;
+        inFlight.set(id, {
+          knifeId: id,
+          ownerId: item.ownerId != null ? item.ownerId : null,
+          team: item.team || null,
+          pos: copyVec3(item.pos),
+          vel: copyVec3(item.vel),
+          gravity: Number.isFinite(Number(item.gravity)) ? Number(item.gravity) : DEFAULT_GRAVITY,
+          damage: Number.isFinite(Number(item.damage)) ? Number(item.damage) : CANDIDATES.throwing_knife.damage,
+          hsMult: Number.isFinite(Number(item.hsMult)) ? Number(item.hsMult) : CANDIDATES.throwing_knife.hsMult,
+          killBadge: item.killBadge || 'throwing_knife',
+          killBadgeLabel: item.killBadgeLabel || '飞刀绝杀',
+          damageSource: item.damageSource || 'throwing_knife',
+          isMapTrap: false,
+          age,
+          maxLife,
+          spin: Number.isFinite(Number(item.spin)) ? Number(item.spin) : (age * 16),
+          progress: maxLife > 0 ? Math.min(1, Math.max(0, age / maxLife)) : 0,
+          createdAt: Number(item.createdAt) || 0,
+        });
+      }
       stuckKnives.clear();
       if (Array.isArray(snap.stuck)) {
         for (let i = 0; i < snap.stuck.length; i++) {
           const item = snap.stuck[i];
-          if (!item || !item.knifeId) continue;
-          const id = String(item.knifeId);
+          if (!item) continue;
+          const id = String(item.knifeId || item.id || '');
           // 跳过已回收的飞刀（重连防复制！）
-          if (recoveredKnives.has(id) || item.recovered) continue;
+          if (!id || recoveredKnives.has(id) || item.recovered) continue;
           stuckKnives.set(id, {
             knifeId: id,
             pos: copyVec3(item.pos),
             normal: copyVec3(item.normal || { x: 0, y: 1, z: 0 }),
             ownerId: item.ownerId != null ? item.ownerId : null,
+            team: item.team || null,
             recovered: false,
+            stuckAt: Number(item.stuckAt) || 0,
+            hitActorId: item.hitActorId != null ? item.hitActorId : null,
+            hitPoint: item.hitPoint ? copyVec3(item.hitPoint) : copyVec3(item.pos),
+            recoverPos: item.recoverPos ? copyVec3(item.recoverPos) : copyVec3(item.pos),
             isMapTrap: false,
           });
         }
       }
+      void opts;
     }
 
     return {
       throwKnife,
       step,
+      applyAuthoritativeHit,
       tryRecoverKnife,
       registerStuck,
       isRecovered: (id) => recoveredKnives.has(String(id || '')),
+      getEndpoint: (id) => endpoints.get(String(id || '')) || null,
+      getEndpoints: () => Array.from(endpoints.values()),
       getActive: () => Array.from(inFlight.values()).map((k) => ({
         id: k.knifeId,
         knifeId: k.knifeId,
@@ -1882,6 +2338,10 @@
         stuck: false,
         recovered: false,
         age: k.age,
+        maxLife: k.maxLife,
+        spin: k.spin || 0,
+        progress: k.progress || (k.maxLife > 0 ? Math.min(1, k.age / k.maxLife) : 0),
+        killBadge: k.killBadge || 'throwing_knife',
       })),
       getStuck: () => Array.from(stuckKnives.values()).map((s) => ({
         id: s.knifeId,

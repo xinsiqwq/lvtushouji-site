@@ -2324,6 +2324,163 @@ class World {
     return null;
   }
 
+  // 非对称水平半宽碰撞盒(脚底中心 x,y,z；X半宽 hx，Z半宽 hz，高 h)，用于 M05 捉迷藏真实伪装道具碰撞
+  overlapHullXZ(x, y, z, hx, hz, h, eps = 0.0005, ignoreBreakables = false) {
+    const list = this.query(x - hx, y, z - hz, x + hx, y + h, z + hz, ignoreBreakables);
+    const maxH = Math.max(hx, hz);
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      if (x - hx < b.maxX - eps && x + hx > b.minX + eps && y < b.maxY - eps && y + h > b.minY + eps && z - hz < b.maxZ - eps && z + hz > b.minZ + eps) {
+        if (b.doorRef && typeof EnvInteract !== 'undefined' && typeof EnvInteract.closestPointOnDoorLeaf2D === 'function') {
+          const d = b.doorRef;
+          const s = Math.abs(Math.sin(d.angle)), c = Math.abs(Math.cos(d.angle));
+          if (s > 0.16 && c > 0.16) {
+            const cp = EnvInteract.closestPointOnDoorLeaf2D(d, d.angle, x, z);
+            if (cp.dist >= maxH + d.thickness * 0.5 - eps) continue;
+          }
+        }
+        return b;
+      }
+    }
+    return null;
+  }
+
+  traceHullXZ(sx, sy, sz, ex, ey, ez, hx, hz, h) {
+    const r = this.tr;
+    r.frac = 1; r.nx = r.ny = r.nz = 0; r.startSolid = false; r.box = null; r.isSurf = false;
+    const dx = ex - sx, dy = ey - sy, dz = ez - sz;
+    const minX = Math.min(sx, ex) - hx, maxX = Math.max(sx, ex) + hx;
+    const minY = Math.min(sy, ey), maxY = Math.max(sy, ey) + h;
+    const minZ = Math.min(sz, ez) - hz, maxZ = Math.max(sz, ez) + hz;
+    const list = this.query(minX, minY, minZ, maxX, maxY, maxZ);
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i];
+      const t = slab(b.minX - hx, b.minY - h, b.minZ - hz, b.maxX + hx, b.maxY, b.maxZ + hz, sx, sy, sz, dx, dy, dz);
+      if (t === Infinity) continue;
+      let tt = t;
+      if (t < 0) {
+        if (S_axis < 0) { r.startSolid = true; continue; }
+        const dAx = S_axis === 0 ? dx : S_axis === 1 ? dy : dz;
+        const depth = -t * Math.abs(dAx);
+        if (depth < 0.002) tt = 0; else { r.startSolid = true; continue; }
+      }
+      if (tt < r.frac) {
+        r.frac = tt; r.box = b; r.isSurf = false;
+        r.nx = S_axis === 0 ? S_sign : 0; r.ny = S_axis === 1 ? S_sign : 0; r.nz = S_axis === 2 ? S_sign : 0;
+      }
+    }
+    if (this.surfs.length) {
+      const hw = Math.max(hx, hz);
+      const cp = this._cpOut;
+      for (let si = 0; si < this.surfs.length; si++) {
+        const sf = this.surfs[si];
+        if (sf.maxX < minX || sf.minX > maxX || sf.maxY < minY || sf.minY > maxY || sf.maxZ < minZ || sf.minZ > maxZ) continue;
+        const tris = sf.tris;
+        for (let ti = 0; ti < tris.length; ti++) {
+          const tri = tris[ti];
+          if (tri.maxX < minX || tri.minX > maxX || tri.maxY < minY || tri.minY > maxY || tri.maxZ < minZ || tri.minZ > maxZ) continue;
+          let nx = tri.nx, ny = tri.ny, nz = tri.nz, td = tri.d;
+          let denom = dx * nx + dy * ny + dz * nz;
+          if (sf.doubleSided && denom > 1e-7) { nx = -nx; ny = -ny; nz = -nz; td = -td; denom = -denom; }
+          if (denom >= -1e-7) continue;
+          const cy = ny >= 0 ? (sy + hw) : (sy + h - hw);
+          const ox = sx - nx * hw;
+          const oy = cy - ny * hw;
+          const oz = sz - nz * hw;
+          const startDist = ox * nx + oy * ny + oz * nz - td;
+          if (startDist < -0.18) continue;
+          const t = startDist <= 0 ? 0 : -startDist / denom;
+          if (t < 0 || t >= r.frac) continue;
+          const hxPt = ox + dx * t, hyPt = oy + dy * t, hzPt = oz + dz * t;
+          _W5_MATH.closestPtOnTri(hxPt, hyPt, hzPt, tri.v0, tri.v1, tri.v2, cp);
+          const ex2 = (hxPt - cp.x) * (hxPt - cp.x) + (hyPt - cp.y) * (hyPt - cp.y) + (hzPt - cp.z) * (hzPt - cp.z);
+          if (ex2 > (hw * 0.72) * (hw * 0.72)) continue;
+          r.frac = t;
+          r.nx = nx; r.ny = ny; r.nz = nz;
+          r.box = sf.proxyBox;
+          r.isSurf = tri.isSlope;
+        }
+      }
+    }
+    return r;
+  }
+
+  unstickXZ(p, hx, hz, h, horizontalOnly = false) {
+    for (let it = 0; it < 4; it++) {
+      const b = this.overlapHullXZ(p.x, p.y, p.z, hx, hz, h, 0.0002);
+      if (!b) {
+        if (this.surfs.length) this.resolveSurfs(p, Math.max(hx, hz), h, null);
+        return true;
+      }
+      const c = horizontalOnly
+        ? [
+            [(p.x + hx) - b.minX, -1, 0, 0], [b.maxX - (p.x - hx), 1, 0, 0],
+            [(p.z + hz) - b.minZ, 0, 0, -1], [b.maxZ - (p.z - hz), 0, 0, 1],
+          ]
+        : [
+            [b.maxY - p.y, 0, 1, 0],
+            [(p.x + hx) - b.minX, -1, 0, 0], [b.maxX - (p.x - hx), 1, 0, 0],
+            [(p.z + hz) - b.minZ, 0, 0, -1], [b.maxZ - (p.z - hz), 0, 0, 1],
+            [(p.y + h) - b.minY, 0, -1, 0],
+          ];
+      if (!horizontalOnly) c[0][0] *= 0.7;
+      let best = c[0];
+      for (const k of c) if (k[0] < best[0]) best = k;
+      const d = (!horizontalOnly && best === c[0] ? best[0] / 0.7 : best[0]) + 0.001;
+      p.x += best[1] * d; p.y += best[2] * d; p.z += best[3] * d;
+    }
+    return false;
+  }
+
+  // 贴墙旋转时的水平安全微推：仅在纯水平面内推离单侧墙体且不穿墙、不出界
+  nudgePropClear(p, hx, hz, h, maxNudge = 0.45, bounds = null) {
+    const insideBounds = (cx, cz) => {
+      if (!bounds) return true;
+      return cx - hx >= bounds.minX - 1e-4 && cx + hx <= bounds.maxX + 1e-4 &&
+        cz - hz >= bounds.minZ - 1e-4 && cz + hz <= bounds.maxZ + 1e-4;
+    };
+    if (!this.overlapHullXZ(p.x, p.y, p.z, hx, hz, h, 0.001) && insideBounds(p.x, p.z)) {
+      return { ok: true, nudged: false, x: p.x, y: p.y, z: p.z };
+    }
+    const cand = { x: p.x, y: p.y, z: p.z };
+    if (bounds) {
+      if (cand.x - hx < bounds.minX) cand.x = bounds.minX + hx;
+      if (cand.x + hx > bounds.maxX) cand.x = bounds.maxX - hx;
+      if (cand.z - hz < bounds.minZ) cand.z = bounds.minZ + hz;
+      if (cand.z + hz > bounds.maxZ) cand.z = bounds.maxZ - hz;
+    }
+    for (let it = 0; it < 4; it++) {
+      const b = this.overlapHullXZ(cand.x, cand.y, cand.z, hx, hz, h, 0.0005);
+      if (!b) break;
+      const pushes = [
+        [(cand.x + hx) - b.minX, -1, 0],
+        [b.maxX - (cand.x - hx), 1, 0],
+        [(cand.z + hz) - b.minZ, 0, -1],
+        [b.maxZ - (cand.z - hz), 0, 1],
+      ];
+      let best = pushes[0];
+      for (let i = 1; i < pushes.length; i++) if (pushes[i][0] < best[0]) best = pushes[i];
+      const dist = Math.max(0, best[0]) + 0.002;
+      cand.x += best[1] * dist;
+      cand.z += best[2] * dist;
+      if (bounds) {
+        if (cand.x - hx < bounds.minX) cand.x = bounds.minX + hx;
+        if (cand.x + hx > bounds.maxX) cand.x = bounds.maxX - hx;
+        if (cand.z - hz < bounds.minZ) cand.z = bounds.minZ + hz;
+        if (cand.z + hz > bounds.maxZ) cand.z = bounds.maxZ - hz;
+      }
+    }
+    const disp = Math.hypot(cand.x - p.x, cand.z - p.z);
+    if (disp > maxNudge + 1e-4) return { ok: false, reason: 'nudge_too_far' };
+    if (!insideBounds(cand.x, cand.z)) return { ok: false, reason: 'out_of_bounds' };
+    if (this.overlapHullXZ(cand.x, cand.y, cand.z, hx, hz, h, 0.0005)) return { ok: false, reason: 'still_blocked' };
+    const probeY = p.y + Math.min(0.35, h * 0.5);
+    if (disp > 0.01 && typeof this.clear === 'function' && !this.clear(p.x, probeY, p.z, cand.x, probeY, cand.z)) {
+      return { ok: false, reason: 'wall_between' };
+    }
+    return { ok: true, nudged: disp > 1e-5, x: cand.x, y: cand.y, z: cand.z };
+  }
+
   traceHull(sx, sy, sz, ex, ey, ez, hw, h) {
     const r = this.tr;
     r.frac = 1; r.nx = r.ny = r.nz = 0; r.startSolid = false; r.box = null; r.isSurf = false;

@@ -1771,6 +1771,135 @@ async function persistSandstormProfile(
   await buildPersistSandstormProfileStatement(db, profile, syncMeta).run();
 }
 
+export type CanonicalMvpCandidate = {
+  id?: string | number | null;
+  actorId?: string | number | null;
+  userId?: string | null;
+  name?: string | null;
+  kills?: number;
+  deaths?: number;
+  damage?: number;
+  mvps?: number;
+  mvp?: number;
+};
+
+/**
+ * R06 (#14): Canonical MVP comparator shared identically with client game.js:
+ * descending by mvps -> kills -> damage -> -deaths -> stable userId/actorId tie-break.
+ */
+export function compareSandstormMvpCandidates(
+  a: CanonicalMvpCandidate,
+  b: CanonicalMvpCandidate,
+): number {
+  const mvpsA = Math.max(0, Math.round(Number(a.mvps ?? a.mvp ?? 0) || 0));
+  const mvpsB = Math.max(0, Math.round(Number(b.mvps ?? b.mvp ?? 0) || 0));
+  if (mvpsB !== mvpsA) return mvpsB - mvpsA;
+
+  const killsA = Math.max(0, Math.round(Number(a.kills ?? 0) || 0));
+  const killsB = Math.max(0, Math.round(Number(b.kills ?? 0) || 0));
+  if (killsB !== killsA) return killsB - killsA;
+
+  const dmgA = Math.max(0, Math.round(Number(a.damage ?? 0) || 0));
+  const dmgB = Math.max(0, Math.round(Number(b.damage ?? 0) || 0));
+  if (dmgB !== dmgA) return dmgB - dmgA;
+
+  const deathsA = Math.max(0, Math.round(Number(a.deaths ?? 0) || 0));
+  const deathsB = Math.max(0, Math.round(Number(b.deaths ?? 0) || 0));
+  if (deathsA !== deathsB) return deathsA - deathsB;
+
+  const idA = `${String(a.userId ?? '').trim()}\0${String(a.actorId ?? a.id ?? '').trim()}\0${String(a.name ?? '')}`;
+  const idB = `${String(b.userId ?? '').trim()}\0${String(b.actorId ?? b.id ?? '').trim()}\0${String(b.name ?? '')}`;
+  return idA < idB ? -1 : idA > idB ? 1 : 0;
+}
+
+export function resolveSandstormCanonicalMvp<T extends CanonicalMvpCandidate>(
+  players: readonly T[],
+  opts: {
+    winnerTeam?: string | null;
+    draw?: boolean;
+    mvpUserId?: string | null;
+    mvpActorId?: string | null;
+    mvpName?: string | null;
+    mvpKills?: number;
+    mvpDeaths?: number;
+  } = {},
+): T | null {
+  if (!players.length) return null;
+  const ranked = [...players].sort(compareSandstormMvpCandidates);
+  const top = ranked[0];
+  if (!top) return null;
+
+  const isDraw = Boolean(opts.draw || opts.winnerTeam === 'draw');
+  const topKills = Math.max(0, Math.round(Number(top.kills ?? 0) || 0));
+  const topMvps = Math.max(0, Math.round(Number(top.mvps ?? top.mvp ?? 0) || 0));
+  const topDamage = Math.max(0, Math.round(Number(top.damage ?? 0) || 0));
+  if (isDraw && topKills <= 0 && topMvps <= 0 && topDamage <= 0) {
+    return null;
+  }
+
+  // If caller explicitly signaled no MVP (null ids and empty name), honor null.
+  const hasExplicitUserId = typeof opts.mvpUserId === 'string' && opts.mvpUserId.trim().length > 0;
+  const hasExplicitActorId =
+    typeof opts.mvpActorId === 'string' && opts.mvpActorId.trim().length > 0;
+  const explicitName = typeof opts.mvpName === 'string' ? opts.mvpName.trim() : '';
+
+  if (opts.mvpUserId === null && opts.mvpActorId === null && explicitName === '') {
+    return null;
+  }
+
+  // 1. Authoritative userId match (unambiguous even with duplicate display names)
+  if (hasExplicitUserId) {
+    const targetUid = opts.mvpUserId!.trim();
+    const byUid = ranked.find((p) => typeof p.userId === 'string' && p.userId.trim() === targetUid);
+    if (byUid) {
+      const k = Math.max(0, Math.round(Number(byUid.kills ?? 0) || 0));
+      const m = Math.max(0, Math.round(Number(byUid.mvps ?? byUid.mvp ?? 0) || 0));
+      const d = Math.max(0, Math.round(Number(byUid.damage ?? 0) || 0));
+      if (!(isDraw && k <= 0 && m <= 0 && d <= 0)) return byUid;
+    }
+  }
+
+  // 2. Explicit actorId match
+  if (hasExplicitActorId) {
+    const targetAid = opts.mvpActorId!.trim();
+    const byAid = ranked.find(
+      (p) => String(p.actorId ?? p.id ?? '').trim() === targetAid,
+    );
+    if (byAid) {
+      const k = Math.max(0, Math.round(Number(byAid.kills ?? 0) || 0));
+      const m = Math.max(0, Math.round(Number(byAid.mvps ?? byAid.mvp ?? 0) || 0));
+      const d = Math.max(0, Math.round(Number(byAid.damage ?? 0) || 0));
+      if (!(isDraw && k <= 0 && m <= 0 && d <= 0)) return byAid;
+    }
+  }
+
+  // 3. Canonical ranked winner takes priority whenever players carry differentiating stats,
+  //    falling back to legacy (name + kills + deaths) match ONLY when tied or legacy payload lacks IDs.
+  if (explicitName) {
+    const exactLegacy = ranked.find((p) => {
+      if (p.name !== explicitName) return false;
+      if (opts.mvpKills !== undefined && Number(p.kills ?? 0) !== Number(opts.mvpKills)) {
+        return false;
+      }
+      if (opts.mvpDeaths !== undefined && Number(p.deaths ?? 0) !== Number(opts.mvpDeaths)) {
+        return false;
+      }
+      return true;
+    });
+    if (exactLegacy) {
+      // Only prefer legacy match if it ties the canonical top on mvps/kills/damage/deaths
+      // OR no player has explicit mvps differentiating them from legacy payload.
+      const anyHasMvps = ranked.some((p) => Number(p.mvps ?? p.mvp ?? 0) > 0);
+      if (!anyHasMvps || compareSandstormMvpCandidates(exactLegacy, top) === 0) {
+        return exactLegacy;
+      }
+    }
+  }
+
+  // 4. Canonical top candidate
+  return top;
+}
+
 export async function recordSandstormMatchResults(
   db: D1Database,
   record: ArenaMatchRecord,
@@ -1783,10 +1912,18 @@ export async function recordSandstormMatchResults(
 }> {
   const isRankedStandard = opts?.isRankedStandard !== false && opts?.coopMode !== true;
   const seenUsers = new Set<string>();
-  const rankedPlayers = [...record.players].sort(
-    (a, b) => b.kills - a.kills || b.damage - a.damage || b.score - a.score || a.deaths - b.deaths,
-  );
+  const rankedPlayers = [...record.players].sort(compareSandstormMvpCandidates);
   const topPlayerId = rankedPlayers[0]?.id ?? null;
+  const isDraw = record.winnerTeam === 'draw';
+  const canonicalMvp = resolveSandstormCanonicalMvp(rankedPlayers, {
+    winnerTeam: record.winnerTeam,
+    draw: isDraw,
+    mvpUserId: record.mvpUserId,
+    mvpActorId: record.mvpActorId,
+    mvpName: record.mvpName,
+    mvpKills: record.mvpKills,
+    mvpDeaths: record.mvpDeaths,
+  });
 
   const participantUids: string[] = [];
   for (const player of rankedPlayers) {
@@ -1832,19 +1969,22 @@ export async function recordSandstormMatchResults(
       continue;
     }
 
-    const isDraw = record.winnerTeam === 'draw';
     const won =
       record.mode === 'ffa'
         ? player.id === topPlayerId && (player.kills > 0 || rankedPlayers.length === 1)
         : !isDraw && player.team === record.winnerTeam;
 
     let isMvp = false;
-    if (!mvpClaimed && player.name === record.mvpName && player.kills === record.mvpKills) {
-      isMvp = true;
-      mvpClaimed = true;
-    } else if (!mvpClaimed && player.id === topPlayerId && player.name === record.mvpName) {
-      isMvp = true;
-      mvpClaimed = true;
+    if (!mvpClaimed && canonicalMvp) {
+      const mvpUid = typeof canonicalMvp.userId === 'string' ? canonicalMvp.userId.trim() : '';
+      if (mvpUid) {
+        isMvp = uid === mvpUid;
+      } else {
+        isMvp = player === canonicalMvp || player.id === canonicalMvp.id;
+      }
+      if (isMvp) {
+        mvpClaimed = true;
+      }
     }
 
     let settledForUser = false;

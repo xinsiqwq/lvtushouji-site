@@ -3663,14 +3663,24 @@ const HUD = (() => {
         const ct = Number(st.score && st.score.CT) || 0;
         const t = Number(st.score && st.score.T) || 0;
         const target = Number(st.targetCash) || 25000;
-        const vault = st.vaultState || 'ready';
+        const rawVault = String(st.vaultState || 'ready').trim().toLowerCase();
+        const vault = (rawVault === 'opened' || rawVault === 'looted') ? 'empty' : rawVault;
+        const vaultPct = Math.round(clamp(Number(st.vaultProgress) || 0, 0, 1) * 100);
+        const vaultCd = Math.max(0, Math.ceil(Number(st.vaultRespawnLeft) || 0));
+        const vaultLabel = vault === 'cracking'
+          ? `破译中 ${vaultPct}%`
+          : vault === 'cooldown'
+            ? (vaultCd > 0 ? `冷却中 ${vaultCd}s` : '冷却中')
+            : vault === 'empty'
+              ? '已清空'
+              : '可夺';
         const carry = st.localCarrying ? `$${Number(st.localBagValue) || 0}` : '';
-        sig += `${ct}|${t}|${target}|${vault}|${carry}|${Math.ceil(Number(st.timeLeft) || 0)}`;
+        sig += `${ct}|${t}|${target}|${vault}|${vaultPct}|${vaultCd}|${carry}|${Math.ceil(Number(st.timeLeft) || 0)}`;
         if (sig === modeV9Sig) return;
         modeV9Sig = sig;
         html =
           `<span class="mv9-chip ct">CT $${ct.toLocaleString()}</span>` +
-          `<span class="mv9-chip gold">夺金目标 $${target.toLocaleString()} · 保险箱:${esc(vault === 'opened' ? '已破' : vault === 'empty' ? '已清空' : '可夺')}</span>` +
+          `<span class="mv9-chip gold">夺金目标 $${target.toLocaleString()} · 保险箱:${esc(vaultLabel)}</span>` +
           `<span class="mv9-chip t">T $${t.toLocaleString()}</span>` +
           (carry ? `<span class="mv9-chip warn">携带赃款 ${esc(carry)} · 移速降低 · 护送至撤离区</span>` : '');
       } else if (modeId === 'sniper_duel') {
@@ -3715,12 +3725,18 @@ const HUD = (() => {
         const tLeft = Math.max(0, Math.ceil(Number(st.timerLeft) || 0));
         const hAlive = Number(st.humansAlive) || 0;
         const iAlive = Number(st.infectedAlive) || 0;
-        sig += `${idx}/${cnt}|${sName}|${tLeft}|${st.gateOpen ? 1 : 0}|${hAlive}|${iAlive}`;
+        const extRatio = clamp(Number(st.extractProgress) || 0, 0, 1);
+        const extPct = Math.round(extRatio * 100);
+        const isExtract = st.stageType === 'extract' || extPct > 0;
+        sig += `${idx}/${cnt}|${sName}|${tLeft}|${st.gateOpen ? 1 : 0}|${hAlive}|${iAlive}|${isExtract ? extPct : -1}`;
         if (sig === modeV9Sig) return;
         modeV9Sig = sig;
+        const statusChip = isExtract
+          ? `<span class="mv9-chip ok">撤离进度 ${extPct}%</span>`
+          : `<span class="mv9-chip ${st.gateOpen ? 'ok' : 'warn'}">${st.gateOpen ? '闸门已开 · 快速撤离' : `守线倒计时 ${tLeft}s`}</span>`;
         html =
           `<span class="mv9-chip gold">阶段 ${idx}/${cnt} · ${esc(sName)}</span>` +
-          `<span class="mv9-chip ${st.gateOpen ? 'ok' : 'warn'}">${st.gateOpen ? '闸门已开 · 快速撤离' : `守线倒计时 ${tLeft}s`}</span>` +
+          statusChip +
           `<span class="mv9-chip ct">人类 ${hAlive}</span>` +
           `<span class="mv9-chip t">感染体 ${iAlive}</span>`;
       } else if (modeId === 'prophunt') {

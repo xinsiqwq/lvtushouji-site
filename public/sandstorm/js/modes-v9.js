@@ -226,7 +226,9 @@ const ModesV9 = (() => {
       this.crateValue = Math.max(500, Number(cfg.crateValue) || 2500);
       this.vaultValue = Math.max(2000, Number(cfg.vaultValue) || 8000);
       this.vaultCrackSec = Math.max(0.5, Number(cfg.vaultCrackSec) || 3.0);
-      this.vaultRespawnSec = Math.max(5, Number(cfg.vaultRespawnSec) || 35);
+      this.vaultRespawnSec = (cfg.vaultRespawnSec !== undefined && Number(cfg.vaultRespawnSec) <= 0)
+        ? 0
+        : Math.max(5, Number(cfg.vaultRespawnSec) || 35);
       this.pickupRadius = Number(cfg.pickupRadius) || 2.2;
       this.extractRadius = Number(cfg.extractRadius) || 3.4;
       this.respawnDelay = Number(cfg.respawnDelay) || 4.0;
@@ -256,7 +258,7 @@ const ModesV9 = (() => {
       this.vault = {
         pos: _vec3(cfg.vaultPos, midPos),
         radius: 2.8,
-        state: 'ready', // 'ready' | 'cracking' | 'looted' | 'cooldown'
+        state: 'ready', // 'ready' | 'cracking' | 'cooldown' | 'empty'
         progress: 0,
         crackSec: this.vaultCrackSec,
         crackerId: null,
@@ -482,7 +484,10 @@ const ModesV9 = (() => {
         }
         return;
       }
-      if (this.vault.state === 'looted') return;
+      if (this.vault.state === 'empty' || this.vault.state === 'looted') {
+        this.vault.state = 'empty';
+        return;
+      }
 
       // 找在保险箱范围内且未携带物资的存活玩家
       let cracker = null;
@@ -511,8 +516,13 @@ const ModesV9 = (() => {
           bag.version += 1;
           this.tryPickupLoot(cracker, bag.lootId);
         }
-        this.vault.state = 'cooldown';
-        this.vault.respawnT = this.vaultRespawnSec;
+        if (this.vaultRespawnSec > 0) {
+          this.vault.state = 'cooldown';
+          this.vault.respawnT = this.vaultRespawnSec;
+        } else {
+          this.vault.state = 'empty';
+          this.vault.respawnT = 0;
+        }
         this.vault.progress = 0;
         this.vault.crackerId = null;
       }
@@ -643,9 +653,16 @@ const ModesV9 = (() => {
     }
 
     getSnapshot() {
+      const vaultState = normalizeHeistVaultState(this.vault.state);
       const vaultProgress = this.vault.crackSec > 0
         ? Math.min(1, Math.round((this.vault.progress / this.vault.crackSec) * 1000) / 1000)
         : 0;
+      const actors = (this.g && this.g.actors) || [];
+      const aliveCounts = { CT: 0, T: 0 };
+      for (const a of actors) {
+        if (!a || !a.alive || a.disconnected) continue;
+        if (a.team === 'CT' || a.team === 'T') aliveCounts[a.team]++;
+      }
       return {
         mode: 'heist',
         phase: this.phase,
@@ -655,13 +672,14 @@ const ModesV9 = (() => {
         targetCash: this.targetCash,
         carrySpeedMul: this.carrySpeedMul,
         timeLeft: Math.max(0, Math.round(this.timeLeft() * 10) / 10),
+        aliveCounts,
         winner: this.winner,
         winReason: this.winReason,
-        vaultState: this.vault.state,
+        vaultState,
         vaultProgress,
-        vaultRespawnLeft: Math.ceil(this.vault.respawnT),
+        vaultRespawnLeft: Math.ceil(Math.max(0, this.vault.respawnT)),
         vault: {
-          state: this.vault.state,
+          state: vaultState,
           progress: Math.round(this.vault.progress * 100) / 100,
           crackSec: this.vault.crackSec,
           respawnT: Math.round(this.vault.respawnT * 10) / 10,
@@ -690,12 +708,24 @@ const ModesV9 = (() => {
       if (snap.extractions) this.extractions = { CT: Number(snap.extractions.CT) || 0, T: Number(snap.extractions.T) || 0 };
       if (snap.vaultExtractions) this.vaultExtractions = { CT: Number(snap.vaultExtractions.CT) || 0, T: Number(snap.vaultExtractions.T) || 0 };
       if (typeof snap.timeLeft === 'number') this.t = Math.max(0, this.matchDur - snap.timeLeft);
+      if (typeof snap.targetCash === 'number' && snap.targetCash > 0) this.targetCash = snap.targetCash;
       this.winner = snap.winner || null;
       this.winReason = snap.winReason || '';
+      const rawVaultState = (snap.vault && snap.vault.state) || snap.vaultState;
+      if (rawVaultState !== undefined) {
+        this.vault.state = normalizeHeistVaultState(rawVaultState);
+      }
       if (snap.vault) {
-        this.vault.state = snap.vault.state || this.vault.state;
+        if (typeof snap.vault.crackSec === 'number' && snap.vault.crackSec > 0) this.vault.crackSec = snap.vault.crackSec;
         this.vault.progress = Number(snap.vault.progress) || 0;
         this.vault.respawnT = Number(snap.vault.respawnT) || 0;
+      } else {
+        if (typeof snap.vaultProgress === 'number') {
+          this.vault.progress = _clamp(snap.vaultProgress, 0, 1) * (this.vault.crackSec || 3.0);
+        }
+        if (typeof snap.vaultRespawnLeft === 'number') {
+          this.vault.respawnT = Math.max(0, snap.vaultRespawnLeft);
+        }
       }
       if (Array.isArray(snap.bags)) {
         const nextBags = new Map();
@@ -725,6 +755,12 @@ const ModesV9 = (() => {
       const myBag = P ? this.getCarriedBag(P) : null;
       let carrierCount = 0;
       for (const b of this.bags.values()) if (b.status === 'carried') carrierCount++;
+      const actors = (this.g && this.g.actors) || [];
+      const aliveCounts = { CT: 0, T: 0 };
+      for (const a of actors) {
+        if (!a || !a.alive || a.disconnected) continue;
+        if (a.team === 'CT' || a.team === 'T') aliveCounts[a.team]++;
+      }
       return {
         active: true,
         mode: 'heist',
@@ -732,13 +768,14 @@ const ModesV9 = (() => {
         score: { CT: this.score.CT, T: this.score.T },
         targetCash: this.targetCash,
         timeLeft: Math.ceil(this.timeLeft()),
+        aliveCounts,
         carrierCount,
         localCarrying: !!myBag,
         localBagValue: myBag ? myBag.value : 0,
         carrySpeedMul: myBag ? this.carrySpeedMul : 1.0,
-        vaultState: this.vault.state,
-        vaultProgress: this.vault.crackSec > 0 ? Math.min(1, this.vault.progress / this.vault.crackSec) : 0,
-        vaultRespawnLeft: Math.ceil(this.vault.respawnT),
+        vaultState: normalizeHeistVaultState(this.vault.state),
+        vaultProgress: this.vault.crackSec > 0 ? _clamp(Math.round((this.vault.progress / this.vault.crackSec) * 1000) / 1000, 0, 1) : 0,
+        vaultRespawnLeft: Math.ceil(Math.max(0, this.vault.respawnT)),
         extractZones: this.extractZones,
         bags: Array.from(this.bags.values()).filter((b) => b.status !== 'extracted'),
         winner: this.winner,
@@ -1628,6 +1665,10 @@ const ModesV9 = (() => {
         a.team = 'CT';
         a.isZombie = false;
         a.isMotherZombie = false;
+        a.isInfected = false;
+        a.isMotherInfected = false;
+        a.respawnAt = 0;
+        a.killedSq = -1;
         a.maxHp = 100;
         a.hp = 100;
         a.armor = 100;
@@ -1638,8 +1679,15 @@ const ModesV9 = (() => {
           a.inv.secondary = _makeWeaponInst('deagle', 'usp');
         }
         if (typeof a.spawnAt === 'function') a.spawnAt(startPos, 0);
-        else { a.pos = startPos.clone(); a.alive = true; }
+        else {
+          a.pos = startPos.clone();
+          a.alive = true;
+          a.spawnSeq = ((Number(a.spawnSeq) || 0) + 1) & 0xff || 1;
+          a.killedSq = -1;
+        }
+        if (a.model && a.model.root) a.model.root.visible = true;
         if (typeof a.switchTo === 'function') a.switchTo('primary', true);
+        if (g && typeof g.syncHitbox === 'function') g.syncHitbox(a, true);
       }
       this.phase = 'setup';
       this.t = this.setupDur;
@@ -1759,17 +1807,33 @@ const ModesV9 = (() => {
       // 若原触发者被感染，立即释放激活锁，不锁死关卡
       if (this.activeActivatorId === victim.id) this.activeActivatorId = null;
 
+      victim.alive = true;
       victim.team = 'T';
       victim.isZombie = true;
       victim.isMotherZombie = !!isMother;
+      victim.isInfected = true;
+      victim.isMotherInfected = !!isMother;
+      victim.respawnAt = 0;
+      // #19: 感染转阵营时推进 spawnSeq 并清空 killedSq，防止同序列存活镜像因旧死亡记录再次判死
+      if (typeof victim.bumpSpawnSeq === 'function') {
+        victim.bumpSpawnSeq();
+      } else {
+        victim.spawnSeq = ((Number(victim.spawnSeq) || 0) + 1) & 0xff || 1;
+        victim.killedSq = -1;
+      }
       victim.maxHp = isMother ? 3600 : 2200;
       victim.hp = victim.maxHp;
       victim.armor = 0;
       victim.helmet = false;
+      victim.ducked = false;
+      victim.duckAmt = 0;
+      victim.sliding = false;
+      victim.slideAmt = 0;
       if (victim.inv) {
         victim.inv.primary = null;
         victim.inv.secondary = null;
         victim.inv.zeus = null;
+        victim.inv.throwingKnife = null;
         victim.inv.nades = _emptyNades();
         victim.inv.knife = _makeWeaponInst('zombie_claws', 'knife');
       }
@@ -1783,10 +1847,14 @@ const ModesV9 = (() => {
       if (typeof FunModes !== 'undefined' && typeof FunModes.applyZombieModelStyle === 'function') {
         FunModes.applyZombieModelStyle(victim, !!isMother);
       }
+      if (this.g && typeof this.g.syncHitbox === 'function') {
+        this.g.syncHitbox(victim, true);
+      }
       if (this.g && typeof this.g.emit === 'function') {
         this.g.emit({
           t: 'escape_infect',
           id: victim.id,
+          spawnSeq: victim.spawnSeq,
           clearRagdoll: true,
           isMother: !!isMother,
         });
@@ -1835,6 +1903,9 @@ const ModesV9 = (() => {
       const backSp = _toThreeVec3((g && g.map && g.map.spawns && g.map.spawns.T && g.map.spawns.T[0]) || this.stages[0].pos);
       if (typeof mother.spawnAt === 'function') mother.spawnAt(backSp, 0);
       else mother.pos = backSp;
+      if (typeof FunModes !== 'undefined' && typeof FunModes.applyZombieModelStyle === 'function') {
+        FunModes.applyZombieModelStyle(mother, true);
+      }
     }
 
     canBuy() { return false; }
@@ -1968,6 +2039,10 @@ const ModesV9 = (() => {
         if (a.isZombie) infectedAlive++;
         else humansAlive++;
       }
+      const holdSec = Math.max(0.001, Number(this.extractHoldSec) || 10);
+      const extractSec = Math.max(0, Math.round((Number(this.extractProgress) || 0) * 1000) / 1000);
+      const extractRatio = Math.round(_clamp(extractSec / holdSec, 0, 1) * 10000) / 10000;
+      const extractPct = Math.round(extractRatio * 1000) / 10;
       return {
         mode: 'escape',
         phase: this.phase,
@@ -1984,8 +2059,10 @@ const ModesV9 = (() => {
         gateOpen: this.gateOpen,
         humansAlive,
         infectedAlive,
-        extractProgress: Math.round(this.extractProgress * 10) / 10,
+        extractSec,
         extractHoldSec: this.extractHoldSec,
+        extractProgress: extractRatio,
+        extractPct,
         winner: this.winner,
       };
     }
@@ -2001,7 +2078,17 @@ const ModesV9 = (() => {
       this.stageActivated = !!snap.stageActivated;
       this.stageTimer = Number(snap.timerLeft) || 0;
       this.gateOpen = !!snap.gateOpen;
-      this.extractProgress = Number(snap.extractProgress) || 0;
+      if (typeof snap.extractHoldSec === 'number' && snap.extractHoldSec > 0) {
+        this.extractHoldSec = snap.extractHoldSec;
+      }
+      const holdSec = Math.max(0.001, Number(this.extractHoldSec) || 10);
+      if (typeof snap.extractSec === 'number' && Number.isFinite(snap.extractSec)) {
+        this.extractProgress = Math.max(0, snap.extractSec);
+      } else if (typeof snap.extractProgress === 'number' && Number.isFinite(snap.extractProgress)) {
+        this.extractProgress = _clamp(snap.extractProgress, 0, 1) * holdSec;
+      } else {
+        this.extractProgress = 0;
+      }
       this.winner = snap.winner || null;
     }
 
@@ -2015,6 +2102,10 @@ const ModesV9 = (() => {
         else humansAlive++;
       }
       const st = this.stages[this.currentStage] || this.stages[0];
+      const holdSec = Math.max(0.001, Number(this.extractHoldSec) || 10);
+      const extractSec = Math.max(0, Math.round((Number(this.extractProgress) || 0) * 1000) / 1000);
+      const extractRatio = Math.round(_clamp(extractSec / holdSec, 0, 1) * 10000) / 10000;
+      const extractPct = Math.round(extractRatio * 1000) / 10;
       return {
         active: true,
         mode: 'escape',
@@ -2030,7 +2121,10 @@ const ModesV9 = (() => {
         gateOpen: this.gateOpen,
         humansAlive,
         infectedAlive,
-        extractProgress: Math.min(1, this.extractHoldSec > 0 ? this.extractProgress / this.extractHoldSec : 0),
+        extractSec,
+        extractHoldSec: this.extractHoldSec,
+        extractProgress: extractRatio,
+        extractPct,
         winner: this.winner,
       };
     }
@@ -2481,8 +2575,10 @@ const ModesV9 = (() => {
       const check = validatePropPlacement(actor.pos, propId, this.g && this.g.world, this.g && this.g.map, effYaw);
       if (!check.ok) return check;
       actor.propId = propId;
+      actor.propDisguiseId = propId;
       actor.propDims = Object.assign({}, check.dims);
       actor.propBox = check.box;
+      actor._propSafeYaw = effYaw;
       if (this.g && typeof this.g.emit === 'function') {
         this.g.emit({ t: 'prophunt_disguise', id: actor.id, propId, dims: check.dims, yaw: effYaw });
       }
@@ -2511,10 +2607,32 @@ const ModesV9 = (() => {
 
     toggleLockFacing(actor) {
       if (!actor || !actor.alive || !actor.isProp) return false;
-      actor.propFacingLocked = !actor.propFacingLocked;
-      if (actor.propFacingLocked) {
-        actor.propLockedYaw = typeof actor.yaw === 'number' ? actor.yaw : 0;
+      const nextLocked = !actor.propFacingLocked;
+      if (nextLocked) {
+        const curYaw = typeof actor.yaw === 'number' ? actor.yaw : 0;
+        let lockYaw = curYaw;
+        if (typeof actor.resolvePropRotation === 'function') {
+          const rot = actor.resolvePropRotation(curYaw, Number.isFinite(actor._propSafeYaw) ? actor._propSafeYaw : curYaw);
+          if (rot && Number.isFinite(rot.yaw)) lockYaw = rot.yaw;
+        } else if (actor.propId) {
+          const check = validatePropPlacement(actor.pos, actor.propId, this.g && this.g.world, this.g && this.g.map, curYaw);
+          if (!check.ok && Number.isFinite(actor._propSafeYaw)) lockYaw = actor._propSafeYaw;
+        }
+        actor.propLockedYaw = lockYaw;
+        actor._propSafeYaw = lockYaw;
+        actor.propFacingLocked = true;
+      } else {
+        const prevLocked = Number(actor.propLockedYaw) || 0;
+        actor.propFacingLocked = false;
+        if (typeof actor.resolvePropRotation === 'function') {
+          const rot = actor.resolvePropRotation(typeof actor.yaw === 'number' ? actor.yaw : prevLocked, prevLocked);
+          if (rot && rot.clamped) actor.yaw = rot.yaw;
+        } else if (actor.propId) {
+          const check = validatePropPlacement(actor.pos, actor.propId, this.g && this.g.world, this.g && this.g.map, typeof actor.yaw === 'number' ? actor.yaw : prevLocked);
+          if (!check.ok) actor.yaw = prevLocked;
+        }
       }
+      actor.propBox = this.getPropOrientedBox(actor);
       return actor.propFacingLocked;
     }
 
@@ -3032,6 +3150,14 @@ const ModesV9 = (() => {
     return 1.0;
   }
 
+  const HEIST_VAULT_STATES = Object.freeze(['ready', 'cracking', 'cooldown', 'empty']);
+  function normalizeHeistVaultState(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'ready' || s === 'cracking' || s === 'cooldown' || s === 'empty') return s;
+    if (s === 'opened' || s === 'looted') return 'empty';
+    return 'ready';
+  }
+
   function buildMirrorHudState(modeId, snap, localActor, actors) {
     const id = String(modeId || (snap && snap.mode) || '').toLowerCase();
     const s = snap && typeof snap === 'object' ? snap : {};
@@ -3052,13 +3178,23 @@ const ModesV9 = (() => {
         }
         if (b.status !== 'extracted') activeBags.push(b);
       }
+      const aliveCounts = s.aliveCounts && typeof s.aliveCounts === 'object'
+        ? { CT: Number(s.aliveCounts.CT) || 0, T: Number(s.aliveCounts.T) || 0 }
+        : { CT: 0, T: 0 };
+      if ((!s.aliveCounts || typeof s.aliveCounts !== 'object') && Array.isArray(actors)) {
+        for (let i = 0; i < actors.length; i++) {
+          const a = actors[i];
+          if (!a || !a.alive || a.disconnected) continue;
+          if (a.team === 'CT' || a.team === 'T') aliveCounts[a.team]++;
+        }
+      }
       const baseCarryMul = _clamp(Number(s.carrySpeedMul) || 0.82, 0.55, 0.95);
       const vaultObj = s.vault && typeof s.vault === 'object' ? s.vault : {};
-      const vaultState = s.vaultState || vaultObj.state || 'ready';
+      const vaultState = normalizeHeistVaultState(s.vaultState || vaultObj.state || 'ready');
       const crackSec = Number(vaultObj.crackSec) || 3.0;
       const vaultProgress = typeof s.vaultProgress === 'number'
-        ? _clamp(s.vaultProgress, 0, 1)
-        : (crackSec > 0 ? _clamp((Number(vaultObj.progress) || 0) / crackSec, 0, 1) : 0);
+        ? _clamp(Math.round(s.vaultProgress * 1000) / 1000, 0, 1)
+        : (crackSec > 0 ? _clamp(Math.round(((Number(vaultObj.progress) || 0) / crackSec) * 1000) / 1000, 0, 1) : 0);
       const vaultRespawnLeft = typeof s.vaultRespawnLeft === 'number'
         ? Math.ceil(Math.max(0, s.vaultRespawnLeft))
         : Math.ceil(Math.max(0, Number(vaultObj.respawnT) || 0));
@@ -3069,6 +3205,7 @@ const ModesV9 = (() => {
         score,
         targetCash: Number(s.targetCash) || 25000,
         timeLeft,
+        aliveCounts,
         carrierCount,
         localCarrying: !!myBag,
         localBagValue: myBag ? (Number(myBag.value) || 0) : 0,
@@ -3095,9 +3232,18 @@ const ModesV9 = (() => {
           else humansAlive++;
         }
       }
-      const holdSec = Number(s.extractHoldSec) || 10;
-      const rawExt = Number(s.extractProgress) || 0;
-      const extractProgress = rawExt > 1 ? _clamp(rawExt / Math.max(1, holdSec), 0, 1) : _clamp(rawExt, 0, 1);
+      const holdSec = Math.max(0.001, Number(s.extractHoldSec) || 10);
+      let extractSec = 0;
+      let extractRatio = 0;
+      if (typeof s.extractSec === 'number' && Number.isFinite(s.extractSec)) {
+        extractSec = Math.max(0, Math.round(s.extractSec * 1000) / 1000);
+        extractRatio = _clamp(extractSec / holdSec, 0, 1);
+      } else if (typeof s.extractProgress === 'number' && Number.isFinite(s.extractProgress)) {
+        extractRatio = _clamp(s.extractProgress, 0, 1);
+        extractSec = Math.round(extractRatio * holdSec * 1000) / 1000;
+      }
+      const extractProgress = Math.round(extractRatio * 10000) / 10000;
+      const extractPct = Math.round(extractProgress * 1000) / 10;
       return {
         active: true,
         mode: 'escape',
@@ -3113,7 +3259,10 @@ const ModesV9 = (() => {
         gateOpen: !!s.gateOpen,
         humansAlive,
         infectedAlive,
+        extractSec,
+        extractHoldSec: holdSec,
         extractProgress,
+        extractPct,
         winner: s.winner || null,
       };
     }
@@ -3246,6 +3395,8 @@ const ModesV9 = (() => {
     raycastPropHit,
     getModeSpeedMultiplier,
     buildMirrorHudState,
+    HEIST_VAULT_STATES,
+    normalizeHeistVaultState,
 
     compareExtendedKitsAgainstV8,
     canUseExtendedSameLoadout,

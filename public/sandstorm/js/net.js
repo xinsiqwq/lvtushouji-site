@@ -2576,12 +2576,15 @@ class NetHost {
       ],
       // [24] 固定的房主时间戳。冷却结束后不再携带旧枪的截止时间。
       redactProp ? null : (a.drawEnd > (this.g?.time ?? a.game?.time ?? 0) ? [a.drawEnd, Math.max(a.drawEnd, a.nextFire)] : null),
-      // [25] Batch 5 W01–W08 & M05 扩展角色状态（盾牌/杠杆循环冷却/信号枪模式/飞刀余量/捉迷藏伪装）
+      // [25] Batch 5 W01–W08 & M05 扩展角色状态（盾牌/杠杆循环冷却/信号枪模式与冷却/飞刀余量/捉迷藏伪装）
       {
         ...(typeof WeaponsV9 !== 'undefined' && typeof WeaponsV9.serializeActorState === 'function' ? WeaponsV9.serializeActorState(a) : {}),
         sh: a.shieldRaised ? 1 : 0,
         ph: redactProp ? '' : (a.propId || a.propDisguiseId || ''),
         lcl: (w && w.leverCycleLeft > 0) ? r3(w.leverCycleLeft) : 0,
+        ...((this.g && this.g._v9Flares && typeof this.g._v9Flares.getCooldownRemaining === 'function')
+          ? { fcd: r2(this.g._v9Flares.getCooldownRemaining(a.id, this.g.time || 0)) }
+          : {}),
       },
     ];
   }
@@ -3663,6 +3666,10 @@ class NetClient {
         if (a.weapon && Number.isFinite(Number(ext.lcl)) && Number(ext.lcl) >= 0) {
           a.weapon.leverCycleLeft = Number(ext.lcl);
         }
+        if (ext.fcd != null && g._v9Flares && typeof g._v9Flares.setCooldownReadyAt === 'function') {
+          const rem = Math.max(0, Number(ext.fcd) || 0);
+          g._v9Flares.setCooldownReadyAt(a.id, (g.time || 0) + rem);
+        }
       }
     }
   }
@@ -4229,6 +4236,13 @@ class NetClient {
     }
     if (trigger && canFire) {
       if (w.mag > 0) {
+        // W07 (#23): 信号枪客户端预测与房主权威共用冷却及模式/无效落点守卫，拒发时 0 扣弹、0 发声、0 后坐、0 fireBullet
+        if (def.id === 'flare_gun' || def.flareGun) {
+          const chk = typeof g.canFireFlare === 'function' ? g.canFireFlare(P, now) : { ok: true };
+          if (!chk || chk.ok === false) {
+            return;
+          }
+        }
         if (w.burst) {
           this._predictFireOnce(now, true);
           this._pBurstQ = Math.min(2, w.mag);
@@ -4257,6 +4271,10 @@ class NetClient {
 
   _predictFireOnce(now, isBurst, fireOpts) {
     const g = this.g, P = g.player, w = P.weapon, def = w.def;
+    if (def.id === 'flare_gun' || def.flareGun) {
+      const chk = typeof g.canFireFlare === 'function' ? g.canFireFlare(P, now) : { ok: true };
+      if (!chk || chk.ok === false) return;
+    }
     const isFan = !!(fireOpts && fireOpts.fan);
     const wallNow = this.now();
     if (!g.infiniteAmmo) w.mag = Math.max(0, w.mag - 1);
@@ -5090,7 +5108,49 @@ class NetClient {
       case 'v9_bolt': {
         const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
         if (o && d && g._v9Bolts && typeof g._v9Bolts.spawnBolt === 'function') {
-          g._v9Bolts.spawnBolt({ boltId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, visualOnly: true });
+          g._v9Bolts.spawnBolt({ boltId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, team: ev.tm, visualOnly: true });
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_bolt_hit': {
+        const bid = ev.boltId || ev.id;
+        const pt = this._safeVec3(ev.p);
+        const nrm = this._safeVec3(ev.n) || new THREE.Vector3(0, 1, 0);
+        if (bid && pt && g._v9Bolts && typeof g._v9Bolts.applyAuthoritativeHit === 'function') {
+          g._v9Bolts.applyAuthoritativeHit({
+            boltId: bid,
+            point: pt,
+            normal: nrm,
+            hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
+            stuck: !!ev.stuck,
+            ownerId: ev.ow != null ? ev.ow : null,
+          });
+          if (ev.stuck && typeof Effects !== 'undefined' && Effects.impact) {
+            try { Effects.impact(pt, nrm, 'stone', null, false); } catch (_) { /* headless */ }
+          }
+          const bSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('bolt_impact'))
+            ? 'bolt_impact'
+            : (ev.hitActorId != null ? 'imp_flesh' : 'imp_wood');
+          g.playAt(bSnd, pt, { vol: 0.72, ref: 3, maxDist: 30, net: false });
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_bolt_hit_' + bid,
+              type: 'v9_bolt_hit',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              actorId: ev.ow != null ? ev.ow : '',
+              targetId: ev.hitActorId != null ? ev.hitActorId : '',
+              boltId: bid,
+              hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
+              stuck: !!ev.stuck,
+              pos: pt,
+              weaponId: 'crossbow',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
           if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
         break;
@@ -5098,7 +5158,86 @@ class NetClient {
       case 'v9_flare': {
         const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
         if (o && d && g._v9Flares && typeof g._v9Flares.fireFlare === 'function') {
-          g._v9Flares.fireFlare({ flareId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, flareMode: ev.fm || 'mark', visualOnly: true, now: g.time });
+          const cdSec = Number.isFinite(Number(ev.cd)) && Number(ev.cd) > 0 ? Number(ev.cd) : 20;
+          g._v9Flares.fireFlare({
+            flareId: ev.id,
+            origin: o,
+            dir: d.normalize(),
+            ownerId: ev.a,
+            team: ev.tm,
+            flareMode: ev.fm || 'mark',
+            visualOnly: true,
+            now: g.time,
+            cooldownSec: cdSec,
+          });
+          if (typeof g._v9Flares.setCooldownReadyAt === 'function') {
+            g._v9Flares.setCooldownReadyAt(ev.a, (g.time || 0) + cdSec);
+          }
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_flare_land': {
+        const fid = ev.flareId || ev.id;
+        const p = this._safeVec3(ev.p);
+        const dp = this._safeVec3(ev.dropPos) || p;
+        if (fid && p && g._v9Flares && typeof g._v9Flares.applyAuthoritativeLand === 'function') {
+          const landRes = g._v9Flares.applyAuthoritativeLand({
+            flareId: fid,
+            pos: p,
+            dropPos: dp,
+            crateId: ev.crateId || null,
+            kind: ev.kind || 'mark',
+            mode: ev.kind || 'mark',
+            ownerId: ev.ow != null ? ev.ow : 0,
+            team: ev.tm || 'CT',
+            invalid: !!ev.invalid,
+            reason: ev.reason,
+            now: g.time || 0,
+            cooldownReadyAt: ev.invalid ? (g.time || 0) : null,
+          });
+          if (ev.invalid) {
+            if (Array.isArray(g._v9SupplyCrates)) {
+              for (let i = g._v9SupplyCrates.length - 1; i >= 0; i--) {
+                const c = g._v9SupplyCrates[i];
+                if (c && (c.flareId === fid || c.crateId === ('crate_' + fid))) g._v9SupplyCrates.splice(i, 1);
+              }
+            }
+            if (!this.isSpectator && ev.ow === this.myId && typeof HUD !== 'undefined' && HUD.center) {
+              HUD.center('信号枪落点无效 · 冷却已退还', '', 2.0, '落点超出安全区域');
+            }
+          } else {
+            const fSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('flare_burn')) ? 'flare_burn' : 'smoke';
+            g.playAt(fSnd, p, { vol: 0.7, ref: 5, maxDist: 28, net: false });
+            if (ev.kind === 'supply' && ev.crateId && Array.isArray(g._v9SupplyCrates)) {
+              const cid = String(ev.crateId);
+              const existing = g._v9SupplyCrates.find((x) => x && (x.id === cid || x.crateId === cid));
+              if (!existing && !(landRes && landRes.crate && landRes.crate.claimedBy != null)) {
+                g._v9SupplyCrates.push({ id: cid, crateId: cid, flareId: fid, pos: dp.clone(), team: ev.tm || 'CT', ownerId: ev.ow || 0, claimed: false });
+              } else if (existing) {
+                existing.pos = dp.clone();
+              }
+            }
+            if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+              const md = g.mode;
+              window.RoundReplay.recordEvent({
+                eventId: 'v9_flare_land_' + fid,
+                type: 'v9_flare_land',
+                absTime: g.time || 0,
+                matchGen: this.matchGen || g.matchGen || 1,
+                round: (md && md.round) || 1,
+                actorId: ev.ow != null ? ev.ow : '',
+                team: ev.tm || 'CT',
+                flareId: fid,
+                crateId: ev.crateId || null,
+                kind: ev.kind || 'mark',
+                pos: p,
+                dropPos: dp,
+                weaponId: 'flare_gun',
+                visibleToTeams: ['CT', 'T'],
+              });
+            }
+          }
           if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
         break;
@@ -5106,8 +5245,16 @@ class NetClient {
       case 'v9_supply': {
         const p = this._safeVec3(ev.p);
         if (p && Array.isArray(g._v9SupplyCrates)) {
-          if (!g._v9SupplyCrates.some((x) => x && (x.id === ev.id || x.crateId === ev.id))) {
-            g._v9SupplyCrates.push({ id: ev.id, crateId: ev.id, pos: p, team: ev.tm || 'CT', ownerId: ev.ow || 0, claimed: false });
+          const cid = String(ev.id || '');
+          const alreadyClaimed = !!(g._v9Flares && typeof g._v9Flares.getSupplyDrops === 'function' &&
+            g._v9Flares.getSupplyDrops().some((x) => x && (x.crateId === cid || x.id === cid) && (x.claimedBy != null || x.recovered)));
+          if (!alreadyClaimed) {
+            const existing = g._v9SupplyCrates.find((x) => x && (x.id === cid || x.crateId === cid));
+            if (!existing) {
+              g._v9SupplyCrates.push({ id: cid, crateId: cid, flareId: ev.flareId || null, pos: p, team: ev.tm || 'CT', ownerId: ev.ow || 0, claimed: false });
+            } else {
+              existing.pos = p;
+            }
           }
           if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
@@ -5132,14 +5279,55 @@ class NetClient {
       case 'v9_knife': {
         const o = this._safeVec3(ev.o), d = this._safeVec3(ev.d);
         if (o && d && g._v9Knives && typeof g._v9Knives.throwKnife === 'function') {
-          g._v9Knives.throwKnife({ knifeId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, visualOnly: true });
+          g._v9Knives.throwKnife({ knifeId: ev.id, origin: o, dir: d.normalize(), ownerId: ev.a, team: ev.tm, visualOnly: true });
+          if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
+        }
+        break;
+      }
+      case 'v9_knife_hit': {
+        const kid = ev.knifeId || ev.id;
+        const pt = this._safeVec3(ev.p);
+        const recPos = this._safeVec3(ev.recoverPos) || pt;
+        const nrm = this._safeVec3(ev.n) || new THREE.Vector3(0, 1, 0);
+        if (kid && pt && g._v9Knives && typeof g._v9Knives.applyAuthoritativeHit === 'function') {
+          g._v9Knives.applyAuthoritativeHit({
+            knifeId: kid,
+            point: pt,
+            recoverPos: recPos,
+            normal: nrm,
+            hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
+            stuck: ev.stuck !== false,
+            ownerId: ev.ow != null ? ev.ow : null,
+            team: ev.tm || null,
+          });
+          const sSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('knife_stick')) ? 'knife_stick' : 'knife_wall';
+          g.playAt(sSnd, pt, { vol: 0.72, ref: 3, maxDist: 26, net: false });
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            const md = g.mode;
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_knife_hit_' + kid,
+              type: 'v9_knife_hit',
+              absTime: g.time || 0,
+              matchGen: this.matchGen || g.matchGen || 1,
+              round: (md && md.round) || 1,
+              actorId: ev.ow != null ? ev.ow : '',
+              targetId: ev.hitActorId != null ? ev.hitActorId : '',
+              knifeId: kid,
+              hitActorId: ev.hitActorId != null ? ev.hitActorId : null,
+              stuck: ev.stuck !== false,
+              pos: pt,
+              recoverPos: recPos,
+              weaponId: 'throwing_knife',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
           if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
         break;
       }
       case 'v9_knife_rec': {
         if (ev.id && g._v9Knives && typeof g._v9Knives.tryRecoverKnife === 'function') {
-          g._v9Knives.tryRecoverKnife(ev.id, A(ev.by) || { id: ev.by });
+          g._v9Knives.tryRecoverKnife(ev.id, A(ev.by) || { id: ev.by }, { skipDistCheck: true, allowAnyPickup: true });
           if (typeof g._syncV9Visuals === 'function') g._syncV9Visuals(0);
         }
         break;
@@ -5148,11 +5336,22 @@ class NetClient {
         const v = A(ev.id != null ? ev.id : ev.v);
         if (v) {
           v.alive = true;
+          v.killedSq = -1;
+          if (ev.spawnSeq != null && Number.isFinite(Number(ev.spawnSeq))) {
+            const nextSq = Number(ev.spawnSeq);
+            if (nextSq > (Number(v.spawnSeq) || 0)) {
+              v.spawnSeq = nextSq;
+            }
+          }
           v.team = 'T';
           v.isInfected = true;
           v.isMotherInfected = !!ev.isMother;
           if (ev.clearRagdoll !== false && typeof g.clearActorRagdoll === 'function') {
             g.clearActorRagdoll(v);
+          }
+          if (!this.isSpectator && v === P) {
+            if (g.vm && typeof g.vm.setTeam === 'function') g.vm.setTeam('T');
+            if (typeof HUD !== 'undefined' && HUD.hideDeath) HUD.hideDeath();
           }
         }
         break;

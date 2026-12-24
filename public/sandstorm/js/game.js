@@ -697,9 +697,9 @@ class Game {
       } catch (_) { modeSnap = null; }
     }
     const weaponsV9 = {
-      bolts: (this._v9Bolts && typeof this._v9Bolts.exportSnapshot === 'function') ? this._v9Bolts.exportSnapshot() : null,
-      flares: (this._v9Flares && typeof this._v9Flares.exportSnapshot === 'function') ? this._v9Flares.exportSnapshot() : null,
-      knives: (this._v9Knives && typeof this._v9Knives.exportSnapshot === 'function') ? this._v9Knives.exportSnapshot() : null,
+      bolts: (this._v9Bolts && typeof this._v9Bolts.exportSnapshot === 'function') ? this._v9Bolts.exportSnapshot(this.time) : null,
+      flares: (this._v9Flares && typeof this._v9Flares.exportSnapshot === 'function') ? this._v9Flares.exportSnapshot(this.time) : null,
+      knives: (this._v9Knives && typeof this._v9Knives.exportSnapshot === 'function') ? this._v9Knives.exportSnapshot(this.time) : null,
     };
     return {
       drops,
@@ -1228,23 +1228,24 @@ class Game {
       else this.mode._v9Snap = snap.modeSnap;
     }
     if (snap.weaponsV9 && typeof snap.weaponsV9 === 'object') {
+      const snapOpts = { now: this.time };
       if (snap.weaponsV9.bolts && this._v9Bolts && typeof this._v9Bolts.importSnapshot === 'function') {
-        this._v9Bolts.importSnapshot(snap.weaponsV9.bolts);
+        this._v9Bolts.importSnapshot(snap.weaponsV9.bolts, snapOpts);
       }
       if (snap.weaponsV9.flares && this._v9Flares && typeof this._v9Flares.importSnapshot === 'function') {
-        this._v9Flares.importSnapshot(snap.weaponsV9.flares);
+        this._v9Flares.importSnapshot(snap.weaponsV9.flares, snapOpts);
         if (typeof this._v9Flares.getSupplyDrops === 'function' && Array.isArray(this._v9SupplyCrates)) {
           const drops = this._v9Flares.getSupplyDrops() || [];
           this._v9SupplyCrates.length = 0;
           for (const d of drops) {
-            if (!d || d.claimed) continue;
+            if (!d || d.claimed || d.claimedBy != null || d.recovered) continue;
             const p = d.pos ? new THREE.Vector3(d.pos.x || 0, d.pos.y || 0, d.pos.z || 0) : null;
             if (p) this._v9SupplyCrates.push({ id: d.id || d.crateId, crateId: d.crateId || d.id, pos: p, team: d.team || 'CT', ownerId: d.ownerId || 0, claimed: false });
           }
         }
       }
       if (snap.weaponsV9.knives && this._v9Knives && typeof this._v9Knives.importSnapshot === 'function') {
-        this._v9Knives.importSnapshot(snap.weaponsV9.knives);
+        this._v9Knives.importSnapshot(snap.weaponsV9.knives, snapOpts);
       }
       if (typeof this._syncV9Visuals === 'function') this._syncV9Visuals(0);
     }
@@ -4954,7 +4955,7 @@ class Game {
     });
     if (!bolt) return null;
     if (!this.client && this.net && this.net.host) {
-      this.emit({ t: 'v9_bolt', id: bolt.boltId || bolt.id, o: _nv(eye), d: _nv(dir), a: sh.id });
+      this.emit({ t: 'v9_bolt', id: bolt.boltId || bolt.id, o: _nv(eye), d: _nv(dir), a: sh.id, tm: sh.team });
     }
     if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
       window.RoundReplay.recordEvent({
@@ -5004,7 +5005,18 @@ class Game {
     });
     if (res && res.ok !== false && !this.client && this.net && this.net.host) {
       const fObj = res.flare || res;
-      this.emit({ t: 'v9_flare', id: fObj.flareId || fObj.id, o: _nv(eye), d: _nv(dir), a: sh.id, fm: flareMode });
+      const cdSec = Number.isFinite(Number(res.cooldownSec)) ? Number(res.cooldownSec) : 20;
+      this.emit({
+        t: 'v9_flare',
+        id: fObj.flareId || fObj.id,
+        o: _nv(eye),
+        d: _nv(dir),
+        a: sh.id,
+        tm: sh.team,
+        fm: flareMode,
+        cd: cdSec,
+        readyAt: this.time + cdSec,
+      });
     }
     return res;
   }
@@ -5025,8 +5037,26 @@ class Game {
     });
     const kObj = (res && res.knife) || res;
     if (!kObj) return null;
+    const kid = kObj.knifeId || kObj.id;
     if (!this.client && this.net && this.net.host) {
-      this.emit({ t: 'v9_knife', id: kObj.knifeId || kObj.id, o: _nv(eye), d: _nv(dir), a: sh.id });
+      this.emit({ t: 'v9_knife', id: kid, o: _nv(eye), d: _nv(dir), a: sh.id, tm: sh.team });
+    }
+    if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+      window.RoundReplay.recordEvent({
+        eventId: 'v9_knife_throw_' + kid,
+        type: 'shot',
+        absTime: this.time,
+        matchGen: this.matchGen || 1,
+        round: (this.mode && this.mode.round) || 1,
+        actorId: sh.id,
+        actorName: sh.name,
+        team: sh.team,
+        pos: eye,
+        weaponId: wDef.id || 'throwing_knife',
+        weaponName: wDef.name || '战术飞刀',
+        knifeId: kid,
+        visibleToTeams: [sh.team],
+      });
     }
     return kObj;
   }
@@ -5064,7 +5094,7 @@ class Game {
       };
     };
 
-    // W06 弓弩物理弩箭步进（真实飞行+重力+遮挡+单发 boltId 去重结算）
+    // W06 弓弩物理弩箭步进（真实飞行+重力+遮挡+单发 boltId 去重结算+权威命中终点事件）
     if (this._v9Bolts && typeof this._v9Bolts.step === 'function') {
       this._v9Bolts.step(dt, {
         worldRaycast: worldRay,
@@ -5083,6 +5113,34 @@ class Game {
           this.applyDamage(v, att, dmg, grp, wDef, bDir, pt, false, false, { boltId: ev.boltId });
           const bSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('bolt_impact')) ? 'bolt_impact' : 'imp_flesh';
           this.playAt(bSnd, pt, { vol: 0.78, ref: 3, maxDist: 30, net: false });
+          if (!this.client && this.net && this.net.host) {
+            this.emit({
+              t: 'v9_bolt_hit',
+              boltId: ev.boltId,
+              id: ev.boltId,
+              p: _nv(pt),
+              hitActorId: v.id,
+              stuck: false,
+              ow: ev.ownerId != null ? ev.ownerId : null,
+            });
+          }
+          if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_bolt_hit_' + ev.boltId,
+              type: 'v9_bolt_hit',
+              absTime: this.time,
+              matchGen: this.matchGen || 1,
+              round: (this.mode && this.mode.round) || 1,
+              actorId: ev.ownerId != null ? ev.ownerId : '',
+              targetId: v.id,
+              boltId: ev.boltId,
+              hitActorId: v.id,
+              stuck: false,
+              pos: pt,
+              weaponId: 'crossbow',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
         },
         onWorldHit: (wev) => {
           const pt = wev && wev.point ? new THREE.Vector3(wev.point.x || 0, wev.point.y || 0, wev.point.z || 0) : null;
@@ -5090,11 +5148,37 @@ class Game {
           try { if (typeof Effects !== 'undefined' && Effects.impact && pt) Effects.impact(pt, nrm, 'stone', null, false); } catch (_) { /* headless */ }
           const bSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('bolt_impact')) ? 'bolt_impact' : 'imp_wood';
           if (pt) this.playAt(bSnd, pt, { vol: 0.65, ref: 3, maxDist: 28, net: false });
+          if (pt && !this.client && this.net && this.net.host) {
+            this.emit({
+              t: 'v9_bolt_hit',
+              boltId: wev.boltId,
+              id: wev.boltId,
+              p: _nv(pt),
+              n: _nv(nrm),
+              hitActorId: null,
+              stuck: true,
+            });
+          }
+          if (pt && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_bolt_hit_' + wev.boltId,
+              type: 'v9_bolt_hit',
+              absTime: this.time,
+              matchGen: this.matchGen || 1,
+              round: (this.mode && this.mode.round) || 1,
+              boltId: wev.boltId,
+              hitActorId: null,
+              stuck: true,
+              pos: pt,
+              weaponId: 'crossbow',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
         },
       });
     }
 
-    // W07 信号枪步进（区域标记 / 空投补给 / 无效落点校验）
+    // W07 信号枪步进（区域标记 / 空投补给 / 无效落点校验 / 权威落点同步）
     if (this._v9Flares && typeof this._v9Flares.step === 'function') {
       this._v9Flares.step(dt, {
         now: this.time,
@@ -5109,21 +5193,75 @@ class Game {
           const lim = 95;
           return Math.abs(pt.x) <= lim && Math.abs(pt.z) <= lim && pt.y >= -6 && pt.y <= 45;
         },
-        onLand: (zone) => {
+        onLand: (zone, crate) => {
           const fSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('flare_burn')) ? 'flare_burn' : 'smoke';
-          if (zone && zone.pos) this.playAt(fSnd, new THREE.Vector3(zone.pos.x, zone.pos.y, zone.pos.z), { vol: 0.7, ref: 5, maxDist: zone.visibleRadiusM || 28, net: false });
+          const zPt = zone && zone.pos ? new THREE.Vector3(zone.pos.x, zone.pos.y, zone.pos.z) : null;
+          if (zPt) this.playAt(fSnd, zPt, { vol: 0.7, ref: 5, maxDist: zone.visibleRadiusM || 28, net: false });
+          if (zone && zPt) {
+            const cPos = (crate && crate.pos) ? crate.pos : (zone.dropPos || zone.pos);
+            const crateId = (crate && crate.crateId) || zone.crateId || null;
+            if (!this.client && this.net && this.net.host) {
+              this.emit({
+                t: 'v9_flare_land',
+                flareId: zone.flareId,
+                id: zone.flareId,
+                p: _nv(zone.pos),
+                dropPos: _nv(cPos),
+                crateId,
+                kind: zone.mode || 'mark',
+                tm: zone.team || 'CT',
+                ow: zone.ownerId || 0,
+                invalid: false,
+              });
+            }
+            if (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+              window.RoundReplay.recordEvent({
+                eventId: 'v9_flare_land_' + zone.flareId,
+                type: 'v9_flare_land',
+                absTime: this.time,
+                matchGen: this.matchGen || 1,
+                round: (this.mode && this.mode.round) || 1,
+                actorId: zone.ownerId != null ? zone.ownerId : '',
+                team: zone.team || 'CT',
+                flareId: zone.flareId,
+                crateId,
+                kind: zone.mode || 'mark',
+                pos: zPt,
+                dropPos: new THREE.Vector3(cPos.x || 0, cPos.y || 0, cPos.z || 0),
+                weaponId: 'flare_gun',
+                visibleToTeams: ['CT', 'T'],
+              });
+            }
+          }
         },
         onInvalidLanding: (invEv) => {
           const owner = this.actors.find((x) => x.id === (invEv && invEv.ownerId)) || null;
           if (owner && owner.isPlayer && typeof HUD !== 'undefined' && HUD.center) {
             HUD.center('信号枪落点无效 · 冷却已退还', '', 2.0, (invEv && invEv.message) || '落点超出安全区域');
           }
+          if (invEv && !this.client && this.net && this.net.host) {
+            this.emit({
+              t: 'v9_flare_land',
+              flareId: invEv.flareId,
+              id: invEv.flareId,
+              p: _nv(invEv.pos || { x: 0, y: 0, z: 0 }),
+              kind: invEv.mode || 'mark',
+              tm: invEv.team || 'CT',
+              ow: invEv.ownerId || 0,
+              invalid: true,
+              reason: invEv.reason || 'invalid_surface',
+              readyAt: this.time,
+            });
+          }
         },
         onSupplySpawn: (crate) => {
           if (!crate) return;
-          this._v9SupplyCrates.push(crate);
+          const cid = crate.crateId || crate.id;
+          if (!this._v9SupplyCrates.some((x) => x && (x.crateId === cid || x.id === cid))) {
+            this._v9SupplyCrates.push(crate);
+          }
           if (!this.client && this.net && this.net.host) {
-            this.emit({ t: 'v9_supply', id: crate.crateId || crate.id, p: _nv(crate.pos), tm: crate.team || 'CT', ow: crate.ownerId || 0 });
+            this.emit({ t: 'v9_supply', id: cid, flareId: crate.flareId || null, p: _nv(crate.pos), tm: crate.team || 'CT', ow: crate.ownerId || 0 });
           }
         },
       });
@@ -5153,9 +5291,10 @@ class Game {
       }
     }
 
-    // W08 飞刀步进（飞行命中专属徽章 + 插地/插墙单次回收 + 永不与地图陷阱混淆）
+    // W08 飞刀步进（飞行命中专属徽章 + 插地/插墙单次回收 + 权威落点同步 + 永不与地图陷阱混淆）
     if (this._v9Knives && typeof this._v9Knives.step === 'function') {
       this._v9Knives.step(dt, {
+        now: this.time,
         worldRaycast: worldRay,
         hitActors,
         actors: this.actors,
@@ -5176,8 +5315,43 @@ class Game {
         },
         onStick: (st) => {
           const sSnd = (typeof Sound !== 'undefined' && Sound.has && Sound.has('knife_stick')) ? 'knife_stick' : 'knife_wall';
-          const pt = st && st.pos ? new THREE.Vector3(st.pos.x || 0, st.pos.y || 0, st.pos.z || 0) : null;
+          const recSrc = (st && (st.recoverPos || st.pos)) || null;
+          const hitSrc = (st && (st.hitPoint || st.pos)) || recSrc;
+          const pt = hitSrc ? new THREE.Vector3(hitSrc.x || 0, hitSrc.y || 0, hitSrc.z || 0) : null;
+          const recPt = recSrc ? new THREE.Vector3(recSrc.x || 0, recSrc.y || 0, recSrc.z || 0) : pt;
           if (pt) this.playAt(sSnd, pt, { vol: 0.72, ref: 3, maxDist: 26, net: false });
+          if (st && pt && !this.client && this.net && this.net.host) {
+            this.emit({
+              t: 'v9_knife_hit',
+              knifeId: st.knifeId,
+              id: st.knifeId,
+              p: _nv(pt),
+              recoverPos: _nv(recPt || pt),
+              n: _nv(st.normal || { x: 0, y: 1, z: 0 }),
+              hitActorId: st.hitActorId != null ? st.hitActorId : null,
+              stuck: true,
+              ow: st.ownerId != null ? st.ownerId : null,
+              tm: st.team || null,
+            });
+          }
+          if (st && pt && typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.recordEvent === 'function') {
+            window.RoundReplay.recordEvent({
+              eventId: 'v9_knife_hit_' + st.knifeId,
+              type: 'v9_knife_hit',
+              absTime: this.time,
+              matchGen: this.matchGen || 1,
+              round: (this.mode && this.mode.round) || 1,
+              actorId: st.ownerId != null ? st.ownerId : '',
+              targetId: st.hitActorId != null ? st.hitActorId : '',
+              knifeId: st.knifeId,
+              hitActorId: st.hitActorId != null ? st.hitActorId : null,
+              stuck: true,
+              pos: pt,
+              recoverPos: recPt || pt,
+              weaponId: 'throwing_knife',
+              visibleToTeams: ['CT', 'T'],
+            });
+          }
         },
       });
       // 检查插在地面/墙上的飞刀回收（每个 knifeId 最多回收一次）
@@ -6197,6 +6371,48 @@ class Game {
     return Math.min(1200, Math.max(10, base + outcome + combat + mvpBonus));
   }
 
+  /**
+   * R06 (#14): Canonical MVP comparator & eligibility rule shared identically
+   * across UI match summary, local career, archive payload, and server settlement.
+   * Descending order: mvps -> kills -> damage -> -deaths -> stable userId/actorId.
+   */
+  static compareMvpCandidates(a, b) {
+    const mvpsA = Math.max(0, Math.round(Number(a && (a.mvps != null ? a.mvps : a.mvp)) || 0));
+    const mvpsB = Math.max(0, Math.round(Number(b && (b.mvps != null ? b.mvps : b.mvp)) || 0));
+    if (mvpsB !== mvpsA) return mvpsB - mvpsA;
+
+    const killsA = Math.max(0, Math.round(Number(a && a.kills) || 0));
+    const killsB = Math.max(0, Math.round(Number(b && b.kills) || 0));
+    if (killsB !== killsA) return killsB - killsA;
+
+    const dmgA = Math.max(0, Math.round(Number(a && (a.damage != null ? a.damage : a.damageDealt)) || 0));
+    const dmgB = Math.max(0, Math.round(Number(b && (b.damage != null ? b.damage : b.damageDealt)) || 0));
+    if (dmgB !== dmgA) return dmgB - dmgA;
+
+    const deathsA = Math.max(0, Math.round(Number(a && a.deaths) || 0));
+    const deathsB = Math.max(0, Math.round(Number(b && b.deaths) || 0));
+    if (deathsA !== deathsB) return deathsA - deathsB;
+
+    const idA = `${String((a && a.userId) || '').trim()}\0${String((a && (a.actorId != null ? a.actorId : a.id)) || '').trim()}\0${String((a && a.name) || '')}`;
+    const idB = `${String((b && b.userId) || '').trim()}\0${String((b && (b.actorId != null ? b.actorId : b.id)) || '').trim()}\0${String((b && b.name) || '')}`;
+    return idA < idB ? -1 : (idA > idB ? 1 : 0);
+  }
+
+  static resolveCanonicalMvp(rows, opts) {
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const ranked = rows.slice().sort(Game.compareMvpCandidates);
+    const top = ranked[0] || null;
+    if (!top) return null;
+    const isDraw = !!(opts && (opts.draw || opts.winnerTeam === 'draw'));
+    const topKills = Math.max(0, Math.round(Number(top.kills) || 0));
+    const topMvps = Math.max(0, Math.round(Number(top.mvps != null ? top.mvps : top.mvp) || 0));
+    const topDmg = Math.max(0, Math.round(Number(top.damage != null ? top.damage : top.damageDealt) || 0));
+    if (isDraw && topKills <= 0 && topMvps <= 0 && topDmg <= 0) {
+      return null;
+    }
+    return top;
+  }
+
   getPublicMatchSummary(rawSummary) {
     const src = rawSummary || this._publicMatchSummary || this.matchSummary;
     if (!src || typeof src !== 'object') return null;
@@ -6212,6 +6428,16 @@ class Game {
           T: Array.isArray(src.teams.T) ? src.teams.T.map(stripRow) : [],
         }
       : { CT: [], T: [] };
+    const cleanMvp = src.mvp ? stripRow(src.mvp) : null;
+    const mvpActorId = src.mvpActorId !== undefined
+      ? (src.mvpActorId != null ? String(src.mvpActorId) : null)
+      : (cleanMvp && cleanMvp.id != null ? String(cleanMvp.id) : null);
+    const mvpUserId = src.mvpUserId !== undefined
+      ? (src.mvpUserId ? String(src.mvpUserId) : null)
+      : (cleanMvp && cleanMvp.userId ? String(cleanMvp.userId) : null);
+    const mvpName = src.mvpName !== undefined
+      ? (src.mvpName || null)
+      : (cleanMvp && cleanMvp.name ? String(cleanMvp.name) : null);
     return {
       matchId: src.matchId,
       matchGen: src.matchGen,
@@ -6225,7 +6451,10 @@ class Game {
       topKills: src.topKills ? stripRow(src.topKills) : null,
       topAssists: src.topAssists ? stripRow(src.topAssists) : null,
       topDamage: src.topDamage ? stripRow(src.topDamage) : null,
-      mvp: src.mvp ? stripRow(src.mvp) : null,
+      mvp: cleanMvp,
+      mvpActorId,
+      mvpUserId,
+      mvpName,
       mvpMusicKit: src.mvpMusicKit || 'default_sandstorm',
       utilityStats: src.utilityStats ? JSON.parse(JSON.stringify(src.utilityStats)) : {},
       partyPreserved: !!src.partyPreserved,
@@ -6259,6 +6488,11 @@ class Game {
       ...((pub.teams && Array.isArray(pub.teams.CT)) ? pub.teams.CT : []),
       ...((pub.teams && Array.isArray(pub.teams.T)) ? pub.teams.T : []),
     ];
+    const myUserId = (this.player && this.player.userId)
+      ? String(this.player.userId)
+      : ((typeof SandstormAccount !== 'undefined' && SandstormAccount.isAuthenticated && SandstormAccount.isAuthenticated() && SandstormAccount.getUserId)
+        ? String(SandstormAccount.getUserId() || '')
+        : '');
     const myActorId = (this.net && this.net.myId != null)
       ? this.net.myId
       : (this.player && this.player.id != null ? this.player.id : null);
@@ -6267,7 +6501,10 @@ class Game {
       : (this.player && this.player.pid != null ? this.player.pid : null);
 
     let meRow = null;
-    if (myActorId != null) {
+    if (myUserId) {
+      meRow = allRows.find((r) => r && r.userId && String(r.userId) === myUserId) || null;
+    }
+    if (!meRow && myActorId != null) {
       meRow = allRows.find((r) => r && r.id != null && String(r.id) === String(myActorId)) || null;
     }
     if (!meRow && myPid != null && myPid !== 0) {
@@ -6279,6 +6516,7 @@ class Game {
     if (!meRow && this.player) {
       meRow = {
         id: this.player.id,
+        userId: this.player.userId || (myUserId || null),
         name: this.player.name || '',
         team: this.player.team === 'T' ? 'T' : 'CT',
         kills: Math.max(0, Math.round(this.player.kills || 0)),
@@ -6286,6 +6524,7 @@ class Game {
         assists: Math.max(0, Math.round(this.player.assists || 0)),
         headshots: Math.max(0, Math.round(this.player.headshots || 0)),
         damage: Math.max(0, Math.round(this.player.damageDealt || 0)),
+        mvps: Math.max(0, Math.round(this.player.mvp || 0)),
       };
     }
     if (!meRow) {
@@ -6294,14 +6533,26 @@ class Game {
 
     const draw = !!pub.draw || pub.winnerTeam === 'draw';
     const mvp = pub.mvp || null;
-    const isMvp = Boolean(
-      mvp &&
-      (
-        (mvp.id != null && meRow.id != null && String(mvp.id) === String(meRow.id)) ||
-        (mvp.name && meRow.name && mvp.name === meRow.name && Number(mvp.kills || 0) === Number(meRow.kills || 0))
-      ) &&
-      ((Number(meRow.kills) || 0) > 0 || allRows.length <= 1),
-    );
+    const mvpKills = mvp ? Math.max(0, Math.round(Number(mvp.kills) || 0)) : 0;
+    const mvpMvps = mvp ? Math.max(0, Math.round(Number(mvp.mvps != null ? mvp.mvps : mvp.mvp) || 0)) : 0;
+    const mvpDamage = mvp ? Math.max(0, Math.round(Number(mvp.damage) || 0)) : 0;
+    const mvpEligible = Boolean(mvp && !(draw && mvpKills <= 0 && mvpMvps <= 0 && mvpDamage <= 0));
+
+    let isMvp = false;
+    if (mvpEligible) {
+      const mvpUid = pub.mvpUserId || (mvp && mvp.userId) || null;
+      const mvpAid = pub.mvpActorId != null ? pub.mvpActorId : (mvp && mvp.id != null ? mvp.id : null);
+      if (mvpUid && (meRow.userId || myUserId)) {
+        isMvp = String(mvpUid) === String(meRow.userId || myUserId);
+      } else if (mvpAid != null && meRow.id != null) {
+        isMvp = String(mvpAid) === String(meRow.id);
+      } else if (mvp && mvp.name && meRow.name) {
+        isMvp = mvp.name === meRow.name &&
+          Number(mvp.kills || 0) === Number(meRow.kills || 0) &&
+          Number(mvp.mvps || 0) === Number(meRow.mvps || 0) &&
+          Number(mvp.deaths || 0) === Number(meRow.deaths || 0);
+      }
+    }
     const won = modeId === 'ffa'
       ? isMvp
       : (!draw && meRow.team === pub.winnerTeam);
@@ -6377,6 +6628,7 @@ class Game {
       return {
         id: a.id != null ? a.id : (idx + 1),
         pid: a.pid != null ? Number(a.pid) : (a.isPlayer && this.net && this.net.conn ? Number(this.net.conn.id) || 0 : 0),
+        userId: (a.userId && !a.isBot) ? String(a.userId) : null,
         name: a.name || ('特勤 ' + (idx + 1)),
         team: a.team === 'T' ? 'T' : 'CT',
         isPlayer: !!a.isPlayer,
@@ -6394,16 +6646,13 @@ class Game {
       };
     };
     const rows = (this.actors || []).map(normRow);
-    const ranked = rows.slice().sort((a, b) =>
-      (b.kills - a.kills) || (b.damage - a.damage) || (b.mvps - a.mvps) || (a.deaths - b.deaths),
-    );
-    const mvpRow = ranked[0] || null;
+    const mvpRow = Game.resolveCanonicalMvp(rows, { draw, winnerTeam });
     const topKills = rows.slice().sort((a, b) => (b.kills - a.kills) || (b.damage - a.damage))[0] || null;
     const topAssists = rows.slice().sort((a, b) => (b.assists - a.assists) || (b.damage - a.damage))[0] || null;
     const topDamage = rows.slice().sort((a, b) => (b.damage - a.damage) || (b.kills - a.kills))[0] || null;
     const teams = {
-      CT: rows.filter((r) => r.team === 'CT').sort((a, b) => (b.kills - a.kills) || (b.damage - a.damage)),
-      T: rows.filter((r) => r.team === 'T').sort((a, b) => (b.kills - a.kills) || (b.damage - a.damage)),
+      CT: rows.filter((r) => r.team === 'CT').sort(Game.compareMvpCandidates),
+      T: rows.filter((r) => r.team === 'T').sort(Game.compareMvpCandidates),
     };
     const perRoundHistory = (typeof window !== 'undefined' && window.RoundReplay && typeof window.RoundReplay.getPerRoundHistory === 'function')
       ? window.RoundReplay.getPerRoundHistory()
@@ -6425,6 +6674,9 @@ class Game {
       topAssists,
       topDamage,
       mvp: mvpRow ? Object.assign({}, mvpRow, { title: (typeof KillcamMVP !== 'undefined' && KillcamMVP.getState && KillcamMVP.getState().mvp?.title) || '全场最佳' }) : null,
+      mvpActorId: mvpRow ? String(mvpRow.id) : null,
+      mvpUserId: (mvpRow && mvpRow.userId) ? String(mvpRow.userId) : null,
+      mvpName: mvpRow ? mvpRow.name : null,
       mvpMusicKit,
       utilityStats: utilMap,
       partyPreserved: Boolean(!this.net || (typeof Lobby !== 'undefined' && Lobby.roomCode)),
@@ -6453,23 +6705,25 @@ class Game {
       const raw = localStorage.getItem(CAREER_KEY);
       const career = raw ? JSON.parse(raw) : {};
       const mapId = (this.map && this.map.id) || (this.opts && this.opts.map) || 'dust';
-      const rankedTop = this.actors.slice().sort((x, y) => (y.kills - x.kills) || ((y.damageDealt || 0) - (x.damageDealt || 0)) || (x.deaths - y.deaths))[0];
+      const scCT = (md.score && md.score.CT) || 0;
+      const scT = (md.score && md.score.T) || 0;
+      const resolvedWinner = (forcedWinner === 'CT' || forcedWinner === 'T')
+        ? forcedWinner
+        : (scCT === scT ? 'draw' : (scCT > scT ? 'CT' : 'T'));
+      const isDraw = resolvedWinner === 'draw';
+      const canonicalMvp = Game.resolveCanonicalMvp(this.actors, { draw: isDraw, winnerTeam: resolvedWinner });
       let won = false;
       if (md.id === 'ffa') {
-        won = rankedTop === me;
-      } else if (forcedWinner === 'CT' || forcedWinner === 'T') {
-        won = me.team === forcedWinner;
+        won = canonicalMvp === me;
       } else {
-        const scCT = (md.score && md.score.CT) || 0;
-        const scT = (md.score && md.score.T) || 0;
-        won = scCT !== scT && ((me.team === 'CT' && scCT > scT) || (me.team === 'T' && scT > scCT));
+        won = !isDraw && me.team === resolvedWinner;
       }
       const kAdd = Math.max(0, Math.round(me.kills || 0));
       const dAdd = Math.max(0, Math.round(me.deaths || 0));
       const aAdd = Math.max(0, Math.round(me.assists || 0));
       const hAdd = Math.max(0, Math.round(me.headshots || 0));
       const dmgAdd = Math.max(0, Math.round(me.damageDealt || 0));
-      const mvpAdd = (rankedTop === me && (kAdd > 0 || this.actors.length === 1)) ? 1 : 0;
+      const mvpAdd = (canonicalMvp === me) ? 1 : 0;
 
       career.matches = (career.matches || 0) + 1;
       career.wins = (career.wins || 0) + (won ? 1 : 0);
@@ -6529,6 +6783,78 @@ class Game {
     } catch (e) { /* Ignore localStorage errors */ }
   }
 
+  buildArchivePayload(forcedWinner) {
+    const md = this.mode;
+    const modeMap = { comp: 'elimination', wingman: 'wingman', tdm: 'deathmatch', ffa: 'ffa', armsrace: 'armsrace', retake: 'retake', zombie: 'zombie', knife_arena: 'knife_arena' };
+    if (!md || !modeMap[md.id]) return null;
+    const scoreRed = Math.min(100, Math.max(0, Math.round((md.score && md.score.T) || 0)));
+    const scoreBlue = Math.min(100, Math.max(0, Math.round((md.score && md.score.CT) || 0)));
+    const winnerTeam = forcedWinner === 'T'
+      ? 'red'
+      : forcedWinner === 'CT'
+        ? 'blue'
+        : scoreRed === scoreBlue ? 'draw' : scoreRed > scoreBlue ? 'red' : 'blue';
+    const mode = modeMap[md.id];
+    const mapId = (this.map && this.map.id) || (this.opts && this.opts.map) || 'dust';
+    const isNet = !!this.net;
+    const players = (this.actors || []).slice(0, 18).map((a, idx) => {
+      const kills = Math.min(200, Math.max(0, Math.round(a.kills || 0)));
+      const deaths = Math.min(200, Math.max(0, Math.round(a.deaths || 0)));
+      const assists = Math.min(200, Math.max(0, Math.round(a.assists || 0)));
+      const headshots = Math.min(kills, Math.max(0, Math.round(a.headshots || 0)));
+      const damage = Math.min(100000, Math.max(0, Math.round(a.damageDealt || 0)));
+      const mvps = Math.min(100, Math.max(0, Math.round(a.mvp || 0)));
+      const score = Math.min(2000, Math.max(0, Math.round(kills * 100 + assists * 35 + mvps * 120)));
+      const nm = String(a.name || ('特勤' + (idx + 1))).replace(/[<>]/g, '').trim().slice(0, 16) || ('特勤' + (idx + 1));
+      const netPid = isNet && !a.isBot
+        ? (a.isPlayer ? (typeof Lobby !== 'undefined' && Lobby.conn ? Lobby.conn.id : 0) : (a.pid || 0))
+        : 0;
+      return {
+        id: (isNet && !a.isBot && netPid > 0) ? ('pid_' + netPid) : ('p_' + (a.id || idx + 1)),
+        ...(a.userId && !a.isBot ? { userId: String(a.userId) } : {}),
+        name: nm,
+        team: a.team === 'T' ? 'red' : 'blue',
+        isBot: !!a.isBot,
+        kills,
+        deaths,
+        assists,
+        headshots,
+        damage,
+        score,
+        mvps,
+      };
+    });
+    if (!players.length) return null;
+
+    const mvp = Game.resolveCanonicalMvp(players, { draw: winnerTeam === 'draw', winnerTeam });
+    const humanCount = Math.min(10, Math.max(1, (this.actors || []).filter((a) => !a.isBot).length));
+    const botCount = Math.min(10, Math.max(0, (this.actors || []).filter((a) => a.isBot).length));
+    const durationMs = Math.min(3600000, Math.max(1000, Math.round((this.time || 1) * 1000)));
+    const roomCode = (typeof Lobby !== 'undefined' && Lobby.roomCode && Lobby.roomCode.length === 6) ? Lobby.roomCode : 'SOLO01';
+    const archiveToken = this.net && typeof Lobby !== 'undefined' && Lobby.conn && Lobby.conn.archiveToken ? Lobby.conn.archiveToken : '';
+
+    return {
+      roomCode,
+      source: this.net ? 'online' : 'solo',
+      ...(this.net && archiveToken ? { archiveToken } : {}),
+      mode,
+      mapId,
+      winnerTeam,
+      scoreRed,
+      scoreBlue,
+      mvpName: mvp ? mvp.name : '',
+      mvpActorId: mvp ? mvp.id : null,
+      mvpUserId: (mvp && mvp.userId) ? mvp.userId : null,
+      mvpKills: mvp ? mvp.kills : 0,
+      mvpDeaths: mvp ? mvp.deaths : 0,
+      mvpHeadshots: mvp ? mvp.headshots : 0,
+      durationMs,
+      playerCount: humanCount,
+      botCount,
+      players,
+    };
+  }
+
   archiveMatch(forcedWinner) {
     if (this._archived || this.client || this.isTestFire) return;
     const md = this.mode;
@@ -6560,52 +6886,8 @@ class Game {
       Contracts.onModeFinish({ modeId: md.id, won: !!pWon, mapId: (this.map && this.map.id) || 'dust' });
     }
 
-    const scoreRed = Math.min(100, Math.max(0, Math.round((md.score && md.score.T) || 0)));
-    const scoreBlue = Math.min(100, Math.max(0, Math.round((md.score && md.score.CT) || 0)));
-    const winnerTeam = forcedWinner === 'T'
-      ? 'red'
-      : forcedWinner === 'CT'
-        ? 'blue'
-        : scoreRed === scoreBlue ? 'draw' : scoreRed > scoreBlue ? 'red' : 'blue';
-    const mode = modeMap[md.id];
-    const mapId = (this.map && this.map.id) || (this.opts && this.opts.map) || 'dust';
-
-    const isNet = !!this.net;
-    const players = this.actors.slice(0, 18).map((a, idx) => {
-      const kills = Math.min(200, Math.max(0, Math.round(a.kills || 0)));
-      const deaths = Math.min(200, Math.max(0, Math.round(a.deaths || 0)));
-      const assists = Math.min(200, Math.max(0, Math.round(a.assists || 0)));
-      const headshots = Math.min(kills, Math.max(0, Math.round(a.headshots || 0)));
-      const damage = Math.min(100000, Math.max(0, Math.round(a.damageDealt || 0)));
-      const score = Math.min(2000, Math.max(0, Math.round(kills * 100 + assists * 35 + (a.mvp || 0) * 120)));
-      const nm = String(a.name || ('特勤' + (idx + 1))).replace(/[<>]/g, '').trim().slice(0, 16) || ('特勤' + (idx + 1));
-      const netPid = isNet && !a.isBot
-        ? (a.isPlayer ? (typeof Lobby !== 'undefined' && Lobby.conn ? Lobby.conn.id : 0) : (a.pid || 0))
-        : 0;
-      return {
-        id: (isNet && !a.isBot && netPid > 0) ? ('pid_' + netPid) : ('p_' + (a.id || idx + 1)),
-        ...(a.userId && !a.isBot ? { userId: a.userId } : {}),
-        name: nm,
-        team: a.team === 'T' ? 'red' : 'blue',
-        isBot: !!a.isBot,
-        kills,
-        deaths,
-        assists,
-        headshots,
-        damage,
-        score,
-      };
-    });
-    if (!players.length) return;
-
-    const ranked = players.slice().sort((a, b) => (b.kills - a.kills) || (b.damage - a.damage) || (a.deaths - b.deaths));
-    const mvp = ranked[0];
-    const humanCount = Math.min(10, Math.max(1, this.actors.filter((a) => !a.isBot).length));
-    const botCount = Math.min(10, Math.max(0, this.actors.filter((a) => a.isBot).length));
-    const durationMs = Math.min(3600000, Math.max(1000, Math.round((this.time || 1) * 1000)));
-    const roomCode = (typeof Lobby !== 'undefined' && Lobby.roomCode && Lobby.roomCode.length === 6) ? Lobby.roomCode : 'SOLO01';
-
-    const archiveToken = this.net && typeof Lobby !== 'undefined' && Lobby.conn && Lobby.conn.archiveToken ? Lobby.conn.archiveToken : '';
+    const archivePayload = this.buildArchivePayload(forcedWinner);
+    if (!archivePayload) return;
 
     this.recordCareerLocal(forcedWinner);
 
@@ -6616,6 +6898,7 @@ class Game {
     }
     this.guestArchiveHint = false;
 
+    const { roomCode, mode, mapId } = archivePayload;
     (async () => {
       try {
         const csrf = await SandstormAccount.ensureCsrfToken();
@@ -6626,24 +6909,7 @@ class Game {
             'content-type': 'application/json',
             ...(csrf ? { 'X-Travel-CSRF': csrf } : {}),
           },
-          body: JSON.stringify({
-            roomCode,
-            source: this.net ? 'online' : 'solo',
-            ...(this.net && archiveToken ? { archiveToken } : {}),
-            mode,
-            mapId,
-            winnerTeam,
-            scoreRed,
-            scoreBlue,
-            mvpName: mvp.name,
-            mvpKills: mvp.kills,
-            mvpDeaths: mvp.deaths,
-            mvpHeadshots: mvp.headshots,
-            durationMs,
-            playerCount: humanCount,
-            botCount,
-            players,
-          }),
+          body: JSON.stringify(archivePayload),
         });
         if (res.ok) {
           const json = await res.json().catch(() => null);

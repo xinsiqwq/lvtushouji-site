@@ -648,7 +648,8 @@ describe('Sandstorm Post-V8 RW3 Runtime/Net/HUD Rework (#17–#24, #32–#34, #3
         mode: 'heist',
         score: { CT: 12000, T: 4000 },
         targetCash: 25000,
-        vaultState: 'opened',
+        vaultState: 'cracking',
+        vaultProgress: 0.5,
         bags: [{ lootId: 'b1', value: 5000, holderId: 7, status: 'carried', pos: [0, 0, 0] }],
         timeLeft: 120,
       });
@@ -688,7 +689,8 @@ describe('Sandstorm Post-V8 RW3 Runtime/Net/HUD Rework (#17–#24, #32–#34, #3
 
     expect(res.heistHud.localCarrying).toBe(true);
     expect(res.heistHud.localBagValue).toBe(5000);
-    expect(res.heistHud.vaultState).toBe('opened');
+    expect(res.heistHud.vaultState).toBe('cracking');
+    expect(res.heistHud.vaultProgress).toBeCloseTo(0.5, 4);
     expect(res.heistHud.targetCash).toBe(25000);
 
     expect(res.escHud.stageIndex).toBe(2);
