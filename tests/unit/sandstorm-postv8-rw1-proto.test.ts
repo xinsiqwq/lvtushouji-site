@@ -1252,7 +1252,7 @@ describe('Rework Wave 1 Node — Protocol, Authority, Security & Sync (#01, #03,
     expect(res.blockedDuringPeak1).toBe(false);
     expect(res.blockedDuringPeak2).toBe(false);
     expect(res.blockedAfterRefill1).toBe(true);
-    expect(res.extCallOpts).toEqual({ round: 2, rd: 2 });
+    expect(res.extCallOpts).toEqual({ round: 2, rd: 2, eid: 501, ht: 23 });
     expect(res.fireCellsBefore).toBeGreaterThan(0);
     expect(res.fireCellsAfterR2Ext).toBe(0);
     expect(res.directStaleExtCount).toBe(0);
