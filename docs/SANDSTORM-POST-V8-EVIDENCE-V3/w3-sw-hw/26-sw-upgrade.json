@@ -1,0 +1,150 @@
+{
+  "startedAt": "2026-12-24T06:32:25.499Z",
+  "finishedAt": "2026-12-24T06:33:57.506Z",
+  "oldCommit": "6ac3b8218e7f77246f3b88f4448b9ada56fb9e80",
+  "newCommit": "f1ee594e140f3a103aec461ee4ba83db4aba7b33",
+  "oldBuild": {
+    "distDir": "C:\\Users\\asus\\AppData\\Local\\Temp\\sandstorm-v3-sw-nq5tqs\\old-build\\src\\dist\\client",
+    "styleRef": "css/style.css",
+    "libRef": "bundle-lib.899f9897.js",
+    "appRef": "bundle-app.1fa78eca.js",
+    "swBuildHash": "954c73f167c9",
+    "swCacheName": "lvtushouji-shell-954c73f167c9",
+    "swSha256": "aa132c261447",
+    "htmlSha256": "9127611ba7a0",
+    "mapPreviewWebpCount": 0
+  },
+  "newBuild": {
+    "distDir": "C:\\Users\\asus\\.gemini\\antigravity\\worktrees\\html\\sandstorm_backlog_implementation\\dist\\client",
+    "styleRef": "bundle-style.c2b9a842.css",
+    "libRef": "bundle-lib.899f9897.js",
+    "appRef": "bundle-app.f1a3530f.js",
+    "swBuildHash": "f1ea304adb5c",
+    "swCacheName": "lvtushouji-shell-f1ea304adb5c",
+    "swSha256": "b934e6b9e700",
+    "htmlSha256": "7538a3c5646a",
+    "mapPreviewWebpCount": 19
+  },
+  "oldSwState": {
+    "scope": "http://127.0.0.1:61297/",
+    "activeScript": "http://127.0.0.1:61297/sw.js",
+    "hasController": true,
+    "cacheKeys": [
+      "lvtushouji-shell-000000legacy",
+      "lvtushouji-shell-954c73f167c9"
+    ]
+  },
+  "oldSandstormState": {
+    "links": [
+      "/fonts/fonts.css",
+      "css/style.css"
+    ],
+    "scripts": [
+      "bundle-lib.899f9897.js",
+      "bundle-app.1fa78eca.js"
+    ],
+    "controlledBySw": true,
+    "cacheKeys": [
+      "lvtushouji-shell-000000legacy",
+      "lvtushouji-shell-954c73f167c9"
+    ]
+  },
+  "swUpgradeResult": {
+    "status": "timeout",
+    "states": [
+      "installing",
+      "installing",
+      "installed",
+      "installed",
+      "activating",
+      "activating",
+      "activated",
+      "activated"
+    ],
+    "activeState": "activated",
+    "waitingState": null,
+    "installingState": null,
+    "cacheKeys": [
+      "lvtushouji-shell-954c73f167c9",
+      "lvtushouji-shell-f1ea304adb5c"
+    ],
+    "hasController": true
+  },
+  "newSandstormState": {
+    "links": [
+      "/fonts/fonts.css",
+      "bundle-style.c2b9a842.css"
+    ],
+    "scripts": [
+      "bundle-lib.899f9897.js",
+      "bundle-app.f1a3530f.js"
+    ],
+    "controlledBySw": true,
+    "cacheKeys": [
+      "lvtushouji-shell-954c73f167c9",
+      "lvtushouji-shell-f1ea304adb5c"
+    ]
+  },
+  "newPhase404s": [],
+  "feedbackFlow": {
+    "afterPause": {
+      "paused": true,
+      "pointerLockElement": null,
+      "inputLocked": false
+    },
+    "afterFeedbackOpen": {
+      "isOpen": true,
+      "modalVisible": true,
+      "modalPosition": "fixed",
+      "pointerLockElement": null,
+      "inputLocked": false,
+      "inputInteractive": false
+    },
+    "autoCanvasShot": {
+      "source": "canvas",
+      "width": 960,
+      "height": 540,
+      "chars": 34827,
+      "decodedBytes": 26102
+    },
+    "fileAttachShot": {
+      "source": "file",
+      "width": 640,
+      "height": 360,
+      "chars": 1479,
+      "decodedBytes": 1090
+    },
+    "afterFeedbackClose": {
+      "isOpen": false,
+      "paused": true,
+      "pointerLockElement": null
+    },
+    "afterResume": {
+      "paused": false,
+      "inputInteractive": true
+    }
+  },
+  "consoleErrors": [],
+  "failedResponses": [],
+  "assertions": {
+    "oldHasDifferentAppHash": true,
+    "oldHasDifferentSwHash": true,
+    "newHtmlHttp200": true,
+    "newHasHashedCss": true,
+    "newHasHashedAppJs": true,
+    "zeroStaleCssOrJs": true,
+    "zeroNewPhase404s": true,
+    "newSwActiveAndControlling": true,
+    "legacyTwoGenOldCachePruned": true,
+    "onePrevGenRetainedByDesign": true,
+    "pauseReleasesPointerLock": true,
+    "feedbackOpenUnlocksInput": true,
+    "autoCanvasScreenshotAttached": true,
+    "fileScreenshotAttached": true,
+    "feedbackClosePreservesPause": true,
+    "resumeRestoresNormalInput": true,
+    "zeroConsoleErrors": true,
+    "zeroFailedAssetResponses": true
+  },
+  "passed": true
+}

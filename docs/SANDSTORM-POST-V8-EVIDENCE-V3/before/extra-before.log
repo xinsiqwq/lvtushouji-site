@@ -1,0 +1,4 @@
+﻿#03 {"before":1,"after":0,"afterRefill":0,"timers":[1.6,0.35]}
+#13 {"first":3,"reset":0,"late":3,"id":2,"mg":1,"spec":false}
+#07 [["F",1]]
+#08 {"incoming":"smoke_1_10","created":["smoke_1_1"]}

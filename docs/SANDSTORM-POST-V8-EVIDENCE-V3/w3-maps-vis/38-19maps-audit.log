@@ -1,0 +1,31 @@
+[v3-maps-audit] started 2026-12-24T06:02:51.220Z
+[19-maps] dust               pairs= 961 los= 26 routes=5/8 (timeout=3, unreach=0) reconnectVar=true parity=true
+  [route-issue] dust CT->mid: unreach=false timeout=true dist=22.99m finalDist=22.48m endPos=[-0.75,0,-22.47]
+  [route-issue] dust CT->T_spawn: unreach=false timeout=true dist=23.22m finalDist=56.7m endPos=[-1.25,0,-22.47]
+  [route-issue] dust T->CT_spawn: unreach=false timeout=true dist=61.19m finalDist=22.72m endPos=[-1.25,0,-21.53]
+[19-maps] frost              pairs= 910 los=199 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] harbor             pairs=1080 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] mars               pairs=1050 los=620 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] ship               pairs= 576 los= 36 routes=8/8 (timeout=0, unreach=0) reconnectVar=false parity=true
+[19-maps] biolab             pairs= 504 los=273 routes=7/8 (timeout=1, unreach=0) reconnectVar=true parity=true
+  [route-issue] biolab T->A: unreach=false timeout=true dist=122.31m finalDist=42.72m endPos=[0.25,0,16.47]
+[19-maps] orbital            pairs=  16 los= 12 routes=N/A (Parkour obstacle course (no tactical bomb sites or team rotation lanes)) reconnectVar=true parity=true
+[19-maps] citadel            pairs= 441 los= 85 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] iwanna             pairs=  16 los= 16 routes=N/A (Parkour obstacle course (no tactical bomb sites or team rotation lanes)) reconnectVar=true parity=true
+[19-maps] neon_harbor        pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] polar_outpost      pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] skyline            pairs= 441 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] abandoned_mall     pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] subway_station     pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] island_resort      pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] foundry_factory    pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=false parity=true
+[19-maps] ancient_courtyard  pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=false parity=true
+[19-maps] abyssal_base       pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[19-maps] lost_station       pairs= 196 los=  0 routes=8/8 (timeout=0, unreach=0) reconnectVar=true parity=true
+[#25 L07 final-mesh] xPipes=2 zPipes=2 crossings=4 minVertGap=0.1m overlap=0m2 furnaceEmissive=1.24
+[#36 L03 skyline] gaps=2F:0.03m/3F:0.02m transitions=3F@0s->2F@0.766s->1F@4.734s
+[L04 mall] obs=200 peakVis=5/6 mean=1.6
+[L05 subway] svcW=4.86s svcE=4.79s openGain=0.15 occGain=0.105
+[L06 resort] retakeA->B=6.13s (49.29m) retakeB->A=5.52s (44.88m)
+[L08 courtyard] realNade apex=7.13m overWall=5.25m det=[0.02,6.36,-10] eavesOk=true
+[L10 station] naturalWalk enterTick=100 apexH=3.4479m apexG=3.4479m exitTick=349 maxDrift=0m

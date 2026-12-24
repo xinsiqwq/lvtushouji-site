@@ -1,0 +1,25 @@
+{
+  "generatedAt": "2026-12-24T05:52:36.954Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "mapId": "abyssal_base",
+  "transparentView": {
+    "samples": 45,
+    "meanMs": 1.858,
+    "p50Ms": 1.4,
+    "p95Ms": 2.4,
+    "calls": 1,
+    "triangles": 1,
+    "glError": 0
+  },
+  "opaqueBaseline": {
+    "samples": 45,
+    "meanMs": 1.173,
+    "p50Ms": 1.1,
+    "p95Ms": 2.1,
+    "calls": 1,
+    "triangles": 1,
+    "glError": 0
+  },
+  "overdrawDeltaMeanMs": 0.685,
+  "overdrawDeltaP95Ms": 0.3
+}

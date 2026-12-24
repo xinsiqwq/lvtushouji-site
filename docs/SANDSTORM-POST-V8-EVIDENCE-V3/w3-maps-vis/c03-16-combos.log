@@ -1,0 +1,16 @@
+[c03] c03-right-ct-idle          (112.2 KiB) gloves=cyber_carbon meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-right-ct-reload        (112.2 KiB) gloves=cyber_carbon meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-right-ct-inspect       (112.6 KiB) gloves=cyber_carbon meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-right-ct-knife         (112.7 KiB) gloves=cyber_carbon meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-right-t-idle           (117.6 KiB) gloves=crimson_weave meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-right-t-reload         (117.6 KiB) gloves=crimson_weave meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-right-t-inspect        (117.9 KiB) gloves=crimson_weave meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-right-t-knife          (112.8 KiB) gloves=crimson_weave meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-left-ct-idle           (110.3 KiB) gloves=cyber_carbon meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-left-ct-reload         (110.9 KiB) gloves=cyber_carbon meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-left-ct-inspect        (110.8 KiB) gloves=cyber_carbon meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-left-ct-knife          (110.1 KiB) gloves=cyber_carbon meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-left-t-idle            (114.8 KiB) gloves=crimson_weave meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-left-t-reload          (115.3 KiB) gloves=crimson_weave meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-left-t-inspect         (115.9 KiB) gloves=crimson_weave meshes=5 handOk=true nearOk=true GL0=true
+[c03] c03-left-t-knife           (111.2 KiB) gloves=crimson_weave meshes=5 handOk=true nearOk=true GL0=true

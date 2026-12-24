@@ -1,0 +1,16 @@
+UTC: 2026-12-24T05:51:05.3391105Z
+=== Win32_VideoController ===
+GPU: GameViewer Virtual Display Adapter | Vendor=GameViewer | Driver=15.6.5.199 | Res=x@Hz | PNP=ROOT\DISPLAY\0000 | Status=OK
+GPU: NVIDIA GeForce RTX 4060 Laptop GPU | Vendor=NVIDIA | Driver=32.0.16.2101 | Res=2560x1600@165Hz | PNP=PCI\VEN_10DE&DEV_28E0&SUBSYS_36381043&REV_A1\4&4B1117E&0&0009 | Status=OK
+GPU: AMD Radeon(TM) 610M | Vendor=Advanced Micro Devices, Inc. | Driver=32.0.11036.4 | Res=x@Hz | PNP=PCI\VEN_1002&DEV_164E&SUBSYS_36381043&REV_D8\4&F8708C3&0&0041 | Status=OK
+=== Displays (EnumDisplaySettings) ===
+ActiveMonitorCount: 2
+Display: \\.\DISPLAY1 | Primary=False | Bounds=(-2560,-159,1707x1067) | Mode=2560x1600@165Hz
+Display: \\.\DISPLAY2 | Primary=True | Bounds=(0,0,2560x1440) | Mode=2560x1440@165Hz
+=== DXGI Adapters ===
+DXGI[0]: NVIDIA GeForce RTX 4060 Laptop GPU | Vendor=0x10DE | Device=0x28E0 | LUID=(0,80049) | DedVRAM=7956MB | Flags=0x0
+DXGI[1]: AMD Radeon(TM) 610M | Vendor=0x1002 | Device=0x164E | LUID=(0,91457) | DedVRAM=485MB | Flags=0x0
+DXGI[2]: NVIDIA GeForce RTX 4060 Laptop GPU | Vendor=0x10DE | Device=0x28E0 | LUID=(0,132469) | DedVRAM=7956MB | Flags=0x0
+DXGI[3]: Microsoft Basic Render Driver | Vendor=0x1414 | Device=0x008C | LUID=(0,91360) | DedVRAM=0MB | Flags=0x2
+=== ADB Devices ===
+adb_status: not installed (0 connected physical Android devices)

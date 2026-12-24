@@ -1,0 +1,922 @@
+{
+  "generatedAt": "2026-12-24T05:52:49.779Z",
+  "gpu": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+  "totalCombos": 16,
+  "allGlZero": true,
+  "allHandednessOk": true,
+  "allNearPlaneClear": true,
+  "combos": [
+    {
+      "id": "c03-right-ct-idle",
+      "file": "c03-combos/c03-right-ct-idle.webp",
+      "bytes": 114928,
+      "leftHand": false,
+      "team": "CT",
+      "pose": "idle",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 163.5,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.25,
+          "glError": 0,
+          "meanLum": 163.5,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.5,
+          "glError": 0,
+          "meanLum": 163.4,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.75,
+          "glError": 0,
+          "meanLum": 163.3,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-ct-reload",
+      "file": "c03-combos/c03-right-ct-reload.webp",
+      "bytes": 114882,
+      "leftHand": false,
+      "team": "CT",
+      "pose": "reload",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 163.5,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.5,
+          "glError": 0,
+          "meanLum": 163.4,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1,
+          "glError": 0,
+          "meanLum": 163.3,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.5,
+          "glError": 0,
+          "meanLum": 163.4,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-ct-inspect",
+      "file": "c03-combos/c03-right-ct-inspect.webp",
+      "bytes": 115316,
+      "leftHand": false,
+      "team": "CT",
+      "pose": "inspect",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 163.5,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.55,
+          "glError": 0,
+          "meanLum": 163.3,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1.1,
+          "glError": 0,
+          "meanLum": 163.3,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.65,
+          "glError": 0,
+          "meanLum": 163.5,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-ct-knife",
+      "file": "c03-combos/c03-right-ct-knife.webp",
+      "bytes": 115452,
+      "leftHand": false,
+      "team": "CT",
+      "pose": "knife",
+      "weaponId": "knife",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 170.4,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.15,
+          "glError": 0,
+          "meanLum": 170.4,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.3,
+          "glError": 0,
+          "meanLum": 170.4,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.45,
+          "glError": 0,
+          "meanLum": 170.4,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-t-idle",
+      "file": "c03-combos/c03-right-t-idle.webp",
+      "bytes": 120442,
+      "leftHand": false,
+      "team": "T",
+      "pose": "idle",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 168,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.25,
+          "glError": 0,
+          "meanLum": 168,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.5,
+          "glError": 0,
+          "meanLum": 168,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.75,
+          "glError": 0,
+          "meanLum": 167.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-t-reload",
+      "file": "c03-combos/c03-right-t-reload.webp",
+      "bytes": 120438,
+      "leftHand": false,
+      "team": "T",
+      "pose": "reload",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 168,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.5,
+          "glError": 0,
+          "meanLum": 167.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1,
+          "glError": 0,
+          "meanLum": 167.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.5,
+          "glError": 0,
+          "meanLum": 167.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-t-inspect",
+      "file": "c03-combos/c03-right-t-inspect.webp",
+      "bytes": 120744,
+      "leftHand": false,
+      "team": "T",
+      "pose": "inspect",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 168,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.55,
+          "glError": 0,
+          "meanLum": 167.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1.1,
+          "glError": 0,
+          "meanLum": 167.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.65,
+          "glError": 0,
+          "meanLum": 168,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-right-t-knife",
+      "file": "c03-combos/c03-right-t-knife.webp",
+      "bytes": 115482,
+      "leftHand": false,
+      "team": "T",
+      "pose": "knife",
+      "weaponId": "knife",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 170,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.15,
+          "glError": 0,
+          "meanLum": 170,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.3,
+          "glError": 0,
+          "meanLum": 170,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.45,
+          "glError": 0,
+          "meanLum": 169.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": 0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-ct-idle",
+      "file": "c03-combos/c03-left-ct-idle.webp",
+      "bytes": 112908,
+      "leftHand": true,
+      "team": "CT",
+      "pose": "idle",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 161,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.25,
+          "glError": 0,
+          "meanLum": 160.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.5,
+          "glError": 0,
+          "meanLum": 160.8,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.75,
+          "glError": 0,
+          "meanLum": 160.8,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-ct-reload",
+      "file": "c03-combos/c03-left-ct-reload.webp",
+      "bytes": 113514,
+      "leftHand": true,
+      "team": "CT",
+      "pose": "reload",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 161,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.5,
+          "glError": 0,
+          "meanLum": 160.8,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1,
+          "glError": 0,
+          "meanLum": 160.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.5,
+          "glError": 0,
+          "meanLum": 160.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-ct-inspect",
+      "file": "c03-combos/c03-left-ct-inspect.webp",
+      "bytes": 113474,
+      "leftHand": true,
+      "team": "CT",
+      "pose": "inspect",
+      "weaponId": "m4a4",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 160.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.55,
+          "glError": 0,
+          "meanLum": 160.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1.1,
+          "glError": 0,
+          "meanLum": 160.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.65,
+          "glError": 0,
+          "meanLum": 160.9,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-ct-knife",
+      "file": "c03-combos/c03-left-ct-knife.webp",
+      "bytes": 112722,
+      "leftHand": true,
+      "team": "CT",
+      "pose": "knife",
+      "weaponId": "knife",
+      "gloveId": "cyber_carbon",
+      "wear": 0.15,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 166.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.15,
+          "glError": 0,
+          "meanLum": 166.6,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.3,
+          "glError": 0,
+          "meanLum": 166.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.45,
+          "glError": 0,
+          "meanLum": 166.5,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-t-idle",
+      "file": "c03-combos/c03-left-t-idle.webp",
+      "bytes": 117594,
+      "leftHand": true,
+      "team": "T",
+      "pose": "idle",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 163.8,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.25,
+          "glError": 0,
+          "meanLum": 163.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.5,
+          "glError": 0,
+          "meanLum": 163.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.75,
+          "glError": 0,
+          "meanLum": 163.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-t-reload",
+      "file": "c03-combos/c03-left-t-reload.webp",
+      "bytes": 118088,
+      "leftHand": true,
+      "team": "T",
+      "pose": "reload",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 163.8,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.5,
+          "glError": 0,
+          "meanLum": 163.8,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1,
+          "glError": 0,
+          "meanLum": 163.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.5,
+          "glError": 0,
+          "meanLum": 163.8,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-t-inspect",
+      "file": "c03-combos/c03-left-t-inspect.webp",
+      "bytes": 118698,
+      "leftHand": true,
+      "team": "T",
+      "pose": "inspect",
+      "weaponId": "ak47",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 163.8,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.55,
+          "glError": 0,
+          "meanLum": 163.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 1.1,
+          "glError": 0,
+          "meanLum": 163.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 1.65,
+          "glError": 0,
+          "meanLum": 163.7,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1386,
+          "nearPlaneClearanceM": 0.2445,
+          "weaponVisible": true
+        }
+      ]
+    },
+    {
+      "id": "c03-left-t-knife",
+      "file": "c03-combos/c03-left-t-knife.webp",
+      "bytes": 113858,
+      "leftHand": true,
+      "team": "T",
+      "pose": "knife",
+      "weaponId": "knife",
+      "gloveId": "crimson_weave",
+      "wear": 0.55,
+      "appliedMeshes": 5,
+      "handednessSignOk": true,
+      "zeroNearClip": true,
+      "allGlZero": true,
+      "frames": [
+        {
+          "tNorm": 0,
+          "tSec": 0,
+          "glError": 0,
+          "meanLum": 166.2,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.25,
+          "tSec": 0.15,
+          "glError": 0,
+          "meanLum": 166.1,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.5,
+          "tSec": 0.3,
+          "glError": 0,
+          "meanLum": 166,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        },
+        {
+          "tNorm": 0.75,
+          "tSec": 0.45,
+          "glError": 0,
+          "meanLum": 166,
+          "nanBlackBlockSuspect": false,
+          "primaryHandCenterX": -0.1596,
+          "nearPlaneClearanceM": 0.1708,
+          "weaponVisible": true
+        }
+      ]
+    }
+  ]
+}

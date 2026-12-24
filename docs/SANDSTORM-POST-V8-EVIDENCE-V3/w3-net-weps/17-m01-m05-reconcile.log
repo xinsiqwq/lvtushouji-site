@@ -1,0 +1,24 @@
+=== SANDSTORM Post-V8 V3 — #17 M01/M05 Continuous 128Hz Host<->Client Reconciliation ===
+Seed: 19542 | TickRate: 128Hz
+
+--- M01 Heist (6 Continuous Phases) ---
+  [a_normal_pre_carry] speedMul H/C=1/1 | disp H=5.648m C=5.6492m diff=0.0012m | corr count=1 max=0.0342m | recovery<0.1m=0ms | finalDrift=0.0012m
+  [b_carrying_gold] speedMul H/C=0.82/0.82 | disp H=5.83m C=5.8302m diff=0.0002m | corr count=0 max=0m | recovery<0.1m=0ms | finalDrift=0.0004m
+  [c_gold_dropped_restored] speedMul H/C=1/1 | disp H=5.614m C=5.615m diff=0.001m | corr count=0 max=0m | recovery<0.1m=0ms | finalDrift=0.0013m
+  [d_pickup_and_extract] speedMul H/C=1/1 | disp H=11.061m C=11.1566m diff=0.0956m | corr count=0 max=0m | recovery<0.1m=0ms | finalDrift=0.0002m
+  [e_loss15_jitter80_carrying] speedMul H/C=0.82/0.82 | disp H=9.71m C=9.6182m diff=0.0918m | corr count=0 max=0m | recovery<0.1m=31.25ms | finalDrift=0.0003m
+  [f_disconnect_reconnect_mid_carry] speedMul H/C=0.82/0.82 | disp H=2.551m C=2.5515m diff=0.0005m | corr count=3 max=0.9093m | recovery<0.1m=46.88ms | finalDrift=0.0003m
+  Heist Pipe: sent=1559 delivered=1458 dropped=99 (blackout=76) reordered=32 retransmits=6
+
+--- M05 Prop Hunt (hunter, finalMul=1.2x, 4 Continuous Phases) ---
+  [a_normal_pre_final] speedMul H/C=1/1 | disp H=5.583m C=5.5946m diff=0.0116m | corr count=0 max=0m | recovery<0.1m=0ms | finalDrift=0.0116m
+  [b_final_phase_speedup] speedMul H/C=1.2/1.2 | disp H=12.893m C=12.8879m diff=0.0051m | corr count=0 max=0m | recovery<0.1m=7.81ms | finalDrift=0.0065m
+  [c_loss15_jitter80_final] speedMul H/C=1.2/1.2 | disp H=13.012m C=13.0121m diff=0.0001m | corr count=2 max=0.0256m | recovery<0.1m=7.81ms | finalDrift=0.0002m
+  [d_disconnect_reconnect_final] speedMul H/C=1.2/1.2 | disp H=4.045m C=4.0449m diff=0.0001m | corr count=4 max=3.421m | recovery<0.1m=117.19ms | finalDrift=0.0002m
+  PropHunt(hunter) Pipe: sent=1117 delivered=1002 dropped=113 (blackout=76) reordered=23
+--- M05 Prop Hunt (hider, finalMul=1.15x, 4 Continuous Phases) ---
+  [a_normal_pre_final] speedMul H/C=1/1 | disp H=5.583m C=5.5946m diff=0.0116m | corr count=0 max=0m | recovery<0.1m=0ms | finalDrift=0.0116m
+  [b_final_phase_speedup] speedMul H/C=1.15/1.15 | disp H=12.488m C=12.4816m diff=0.0064m | corr count=0 max=0m | recovery<0.1m=0ms | finalDrift=0.0052m
+  [c_loss15_jitter80_final] speedMul H/C=1.15/1.15 | disp H=11.914m C=11.9139m diff=0.0001m | corr count=2 max=0.3092m | recovery<0.1m=0ms | finalDrift=0.0002m
+  [d_disconnect_reconnect_final] speedMul H/C=1.15/1.15 | disp H=3.885m C=3.8848m diff=0.0002m | corr count=4 max=3.2992m | recovery<0.1m=117.19ms | finalDrift=0.0003m
+  PropHunt(hider) Pipe: sent=1115 delivered=1005 dropped=108 (blackout=76) reordered=24
