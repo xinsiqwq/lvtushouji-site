@@ -388,11 +388,36 @@ async function verifyProjectShowcaseTargets(
   }
 }
 
+function bumpProjectRevision(db: D1Database) {
+  return db.prepare(
+    "INSERT INTO admin_settings(key,data) VALUES ('projects_revision',lower(hex(randomblob(16)))) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+  );
+}
+
 projectsRoutes.get('/api/projects', async (c) => {
   const db = c.get('costEnv').DB;
-  const all = await listAllProjects(db);
-  const projects = all.filter((item) => item.status === 'published');
-  return c.json({ projects });
+  // Every edit rotates this revision in the same D1 batch. A 304 needs only one indexed read.
+  const revision = await db.prepare("SELECT data FROM admin_settings WHERE key='projects_revision'").first<string>('data');
+  const etag = `"${revision ?? '00000000000000000000000000000000'}"`;
+  const ifNoneMatch = c.req.header('if-none-match') || '';
+  const cacheHeaders = {
+    ETag: etag,
+    'Cache-Control': 'private, no-cache',
+  };
+  const matches = ifNoneMatch
+    .split(',')
+    .some((value) => value.trim() === '*' || value.trim().replace(/^W\//, '') === etag);
+  if (matches) {
+    return new Response(null, { status: 304, headers: cacheHeaders });
+  }
+  const projects = (await listAllProjects(db)).filter((item) => item.status === 'published');
+  return new Response(JSON.stringify({ projects }), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...cacheHeaders,
+    },
+  });
 });
 
 projectsRoutes.get('/api/admin/projects', async (c) => {
@@ -498,6 +523,7 @@ projectsRoutes.post('/api/admin/projects', async (c) => {
            updated_at = excluded.updated_at`,
       )
       .bind(project.id, JSON.stringify(project), project.sortOrder, project.updatedAt),
+    bumpProjectRevision(db),
     db.prepare("INSERT OR IGNORE INTO admin_settings (key, data) VALUES ('projects_seeded', '1')"),
   ]);
 
@@ -517,6 +543,6 @@ projectsRoutes.delete('/api/admin/projects/:id', async (c) => {
     throw new ApiError('项目不存在', 404);
   }
 
-  await db.prepare('DELETE FROM projects WHERE id=?').bind(projectId).run();
+  await db.batch([db.prepare('DELETE FROM projects WHERE id=?').bind(projectId), bumpProjectRevision(db)]);
   return c.json({ ok: true, id: projectId });
 });

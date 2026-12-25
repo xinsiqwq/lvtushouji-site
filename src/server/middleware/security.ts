@@ -1,4 +1,5 @@
 import { isAvatarPreset } from '../../shared/sandstorm-ranks';
+import { batchWithRequestLimit } from './cost-limits';
 import type {
   AccountSessionUser,
   AuthStatus,
@@ -29,6 +30,9 @@ export class CloudSecurityError extends Error {
 }
 
 import { timingSafeEqualText } from '../lib/constant-time';
+import { ipInCidrs } from '../lib/ip-cidr';
+import { parseStoredSiteLimits } from '../lib/vps-agent';
+import type { SiteSecurityLimits } from '../../shared/vps-types';
 export { timingSafeEqualText };
 
 const DEFAULT_POLICY: SecurityPolicy = {
@@ -351,6 +355,80 @@ function deny(ctx: CloudContext, message: string, status = 403): never {
   throw new CloudSecurityError(message, status);
 }
 
+const LIMIT_AUTH_ESCAPE_PATHS = new Set([
+  '/api/security/auth',
+  '/api/account/me',
+  '/api/account/login',
+  '/api/account/passkeys/login/options',
+  '/api/account/passkeys/login/verify',
+  '/api/account/bootstrap-admin',
+]);
+const LIMIT_TELEMETRY_PATHS = new Set(['/api/logs/ingest', '/api/security/visit', '/api/performance/sample']);
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function isAdminApiPath(path: string): boolean {
+  if (path === '/api/admin' || path.startsWith('/api/admin/') || path.startsWith('/api/gdrive/admin/')) return true;
+  if (path === '/api/security') return true;
+  return (
+    path.startsWith('/api/security/') && path !== '/api/security/auth' && path !== '/api/security/visit'
+  );
+}
+
+/**
+ * Admin-defined custom limits (stored under security_settings.limits). Admin sessions are always
+ * exempt from agent/UA/country/rate rules so the owner can never be locked out by them; the
+ * admin CIDR allow-list is the only rule that also constrains admins (guarded at save time).
+ */
+async function enforceSiteLimits(
+  request: Request,
+  env: Pick<AppBindings, 'DB'>,
+  ctx: CloudContext,
+  limits: SiteSecurityLimits,
+  info: { path: string; method: string; addressSource: string; isSharedMirrorEgress: boolean },
+): Promise<void> {
+  const { path, method } = info;
+  if (path === '/api/vps/agent/sync') return;
+  if (
+    limits.adminAllowedCidrs.length > 0 &&
+    isAdminApiPath(path) &&
+    !ipInCidrs(ctx.address, limits.adminAllowedCidrs)
+  ) {
+    deny(ctx, '管理接口仅允许白名单 IP 访问', 403);
+  }
+  if (ctx.isAdmin) return;
+
+  if (!LIMIT_AUTH_ESCAPE_PATHS.has(path)) {
+    if (limits.blockedUserAgents.length > 0) {
+      const ua = (request.headers.get('user-agent') || '').toLowerCase();
+      if (limits.blockedUserAgents.some((token) => ua.includes(token.toLowerCase()))) {
+        deny(ctx, '客户端已被限制', 403);
+      }
+    }
+    // Via the VPS mirror Cloudflare only sees the VPS egress, so geo rules apply to direct traffic only.
+    if (limits.blockedCountries.length > 0 && info.addressSource === 'signed-proxy') {
+      const country = (request as Request & { cf?: { country?: string } }).cf?.country;
+      if (typeof country === 'string' && limits.blockedCountries.includes(country.toUpperCase())) {
+        deny(ctx, '所在地区的访问已被限制', 403);
+      }
+    }
+  }
+
+  if (limits.mutationsPerMinute > 0 && MUTATING_METHODS.has(method) && !LIMIT_TELEMETRY_PATHS.has(path)) {
+    const visitorExceeded = await countRateLimit(
+      env,
+      `mutation:visitor:${ctx.visitorId}`,
+      60_000,
+      limits.mutationsPerMinute,
+    );
+    const ipExceeded = info.isSharedMirrorEgress
+      ? false
+      : await countRateLimit(env, `mutation:ip:${ctx.address}`, 60_000, limits.mutationsPerMinute * 3);
+    if (visitorExceeded || ipExceeded) {
+      deny(ctx, '写入请求过于频繁，请稍后再试', 429);
+    }
+  }
+}
+
 const getSetting = (env: Pick<AppBindings, 'DB'>, key: string) =>
   env.DB.prepare('SELECT value FROM security_settings WHERE key=?').bind(key).first<string>('value');
 
@@ -388,7 +466,10 @@ type JoinedUserSessionRow = {
   updated_at: number;
 };
 
-export async function beginCloudRequest(request: Request, env: AppBindings): Promise<CloudContext> {
+const publicMirrorRequests = new WeakSet<CloudContext>();
+export const allowsMirrorCache = (ctx: CloudContext) => publicMirrorRequests.has(ctx);
+
+export async function beginCloudRequest(request: Request, env: AppBindings, batchQuota = false): Promise<CloudContext> {
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) {
     throw new CloudSecurityError('服务尚未完成安全配置', 503);
   }
@@ -426,7 +507,7 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
   const mediaMissIpKey = `media:miss:ip:${address}`;
 
   const settingsStmt = env.DB.prepare(
-    "SELECT key, value FROM security_settings WHERE key IN ('password', 'policy')",
+    "SELECT key, value FROM security_settings WHERE key IN ('password', 'policy', 'limits')",
   );
   const blocksStmt = isSharedMirrorEgress
     ? env.DB.prepare("SELECT id FROM security_blocks WHERE type='visitor' AND value=? LIMIT 1").bind(
@@ -455,6 +536,7 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
 
   let password: string | null = null;
   let storedPolicy: string | null = null;
+  let storedLimits: string | null = null;
   let sessionRow: { id: string } | null = null;
   let userSessionRow: JoinedUserSessionRow | null = null;
   let preloadedBlock: { id: string } | null = null;
@@ -511,11 +593,17 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     );
   }
 
-  const batchResults = await env.DB.batch(batchStmts);
+  const mirrorCandidate = resolvedAddr.addressSource === 'cloudfront-viewer' &&
+    reqMethodUpper === 'GET' && !reqUrlForMode.search && !hasSessionToken && !userToken &&
+    !request.headers.has('authorization') &&
+    ['/api/home', '/api/projects'].includes(reqUrlForMode.pathname);
+  if (mirrorCandidate) batchStmts.push(env.DB.prepare('SELECT 1 FROM security_blocks LIMIT 1'));
+  const batchResults = batchQuota ? await batchWithRequestLimit(env.DB, batchStmts) : await env.DB.batch(batchStmts);
   const settingsRes = batchResults[0];
   for (const row of (settingsRes?.results ?? []) as Array<{ key: string; value: string }>) {
     if (row.key === 'password') password = row.value;
     else if (row.key === 'policy') storedPolicy = row.value;
+    else if (row.key === 'limits') storedLimits = row.value;
   }
 
   if (sessionIdx >= 0) {
@@ -564,6 +652,10 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
     addressSource: resolvedAddr.addressSource,
     isSharedMirrorEgress,
   });
+  if (mirrorCandidate && batchResults.at(-1)?.results.length === 0) {
+    const limits = parseStoredSiteLimits(storedLimits ?? null);
+    if (!limits.blockedUserAgents.length && !limits.blockedCountries.length) publicMirrorRequests.add(ctx);
+  }
 
   if (!validVisitor) {
     ctx.cookies.push(
@@ -699,6 +791,15 @@ export async function beginCloudRequest(request: Request, env: AppBindings): Pro
         deny(ctx, '请求过于频繁，请稍后再试', 429);
       }
     }
+
+    if (storedLimits) {
+      await enforceSiteLimits(request, env, ctx, parseStoredSiteLimits(storedLimits), {
+        path: reqUrlForMode.pathname,
+        method: reqMethodUpper,
+        addressSource: resolvedAddr.addressSource,
+        isSharedMirrorEgress,
+      });
+    }
   } catch (error) {
     if (error instanceof CloudSecurityError) {
       await finishCloudResponse(request, env, ctx, new Response(null, { status: error.status }));
@@ -744,6 +845,8 @@ const PUBLIC_MUTATION_PATHS = new Set([
   '/api/gdrive/redeem',
   '/api/logs/ingest',
   '/api/security/visit',
+  '/api/vps/agent/sync',
+  '/api/performance/sample',
 ]);
 
 export async function verifySetupGrant(request: Request, env: AppBindings, ctx: CloudContext) {
@@ -1496,6 +1599,7 @@ export async function finishCloudResponse(
     (path.startsWith('/api/security') ||
       path === '/api/account/me' ||
       path === '/api/admin/cloudflare/status' ||
+      path === '/api/admin/vps' ||
       path.startsWith('/api/admin/cloudflare/access-logs') ||
       path === '/api/arena/rooms' ||
       path.startsWith('/api/files/') ||
@@ -1505,6 +1609,8 @@ export async function finishCloudResponse(
     result.status < 400 &&
     !info?.kind;
 
+  // Successful syncs are machine traffic. Keep rejected authentication attempts auditable.
+  const isAgentSync = path === '/api/vps/agent/sync' || path === '/api/performance/sample';
   const auditStatements: D1PreparedStatement[] = [];
   const isStaticMediaOrTileRead =
     (methodUpper === 'GET' || methodUpper === 'HEAD') &&
@@ -1537,6 +1643,7 @@ export async function finishCloudResponse(
   }
   if (
     !polling &&
+    (!isAgentSync || result.status >= 400) &&
     !info?.skipVisit &&
     (ctx.policy.recordingEnabled || ['auth', 'policy', 'blocked'].includes(kind))
   ) {

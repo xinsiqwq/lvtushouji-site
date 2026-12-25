@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "./tokens.css";
+@import "./home-fonts.css";
 
 @theme inline {
   --color-page: var(--color-page);

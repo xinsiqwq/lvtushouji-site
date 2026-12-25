@@ -1602,7 +1602,7 @@ export default function StarRingCanvas({
     };
     const readyFailsafeTimer = window.setTimeout(signalReady, 1800);
 
-    // 0. Option 2 Astronaut Void Sky Dome + Preloaded NASA 2K/1K PBR Planet Textures
+    // 0. Astronaut Void Sky Dome + adaptive NASA planet textures
     const isWebgl2 = renderer.isWebgl2;
     const skyDomeGeo = new Sphere(gl, { radius: 280, widthSegments: 28, heightSegments: 18 });
     const skyDomeProgram = new Program(gl, {
@@ -1659,6 +1659,19 @@ export default function StarRingCanvas({
 
     const planetTextures: Texture[] = [];
     const planetImages: HTMLImageElement[] = [];
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    const conserve = connection?.saveData || ['slow-2g', '2g'].includes(connection?.effectiveType ?? '');
+    const small = conserve || container.clientWidth <= 768;
+    const upgrades = new Map<PlanetTexKey, () => void>();
+    const upgradePlanet = (id?: PlanetTexKey) => {
+      if (conserve) return;
+      for (const [key, load] of upgrades) {
+        if (!id || id === key || (id === 'earth' && (key === 'earthClouds' || key === 'earthNight'))) {
+          upgrades.delete(key);
+          load();
+        }
+      }
+    };
     const planetTexEntries = Object.entries(planetTextureSpecs) as Array<
       [PlanetTexKey, { url: string; fallback: [number, number, number, number] }]
     >;
@@ -1696,20 +1709,44 @@ export default function StarRingCanvas({
       planetTextures.push(tex);
       planetTexById[key] = tex;
 
+      const target = small ? 512 : 1024;
+      const hasVariant = key === 'earth' || key === 'earthNight' || key === 'jupiter' ||
+        (small && (key === 'earthClouds' || key === 'mars'));
       const img = new Image();
       img.decoding = 'async';
+      let upgraded = false;
+      if (hasVariant) {
+        upgrades.set(key, () => {
+          const full = new Image();
+          full.decoding = 'async';
+          full.onload = () => {
+            if (disposed) return;
+            upgraded = true;
+            tex.image = full;
+            tex.needsUpdate = true;
+            renderFrameFn?.();
+          };
+          full.src = spec.url;
+          planetImages.push(full);
+        });
+      }
+      const complete = () => upgraded ? finalizePlanetTex(null, null) : finalizePlanetTex(tex, img);
       img.onload = () => {
         if (disposed) return;
         if (typeof img.decode === 'function') {
-          img.decode().catch(() => undefined).finally(() => finalizePlanetTex(tex, img));
+          img.decode().catch(() => undefined).finally(complete);
         } else {
-          finalizePlanetTex(tex, img);
+          complete();
         }
       };
       img.onerror = () => {
+        if (upgrades.delete(key)) {
+          img.src = spec.url;
+          return;
+        }
         finalizePlanetTex(null, null);
       };
-      img.src = spec.url;
+      img.src = hasVariant ? spec.url.replace('.webp', `-${target}.webp`) : spec.url;
       planetImages.push(img);
     }
 
@@ -2987,6 +3024,7 @@ export default function StarRingCanvas({
       if (disposed || dive) return;
       const runtime = planetRuntimes[planetIndex];
       if (!runtime) return;
+      upgradePlanet(runtime.spec.id);
       if (flying) {
         lookTowards(runtime.worldPos);
         fly(0, 0);
@@ -3142,6 +3180,7 @@ export default function StarRingCanvas({
         zoomFocusIndex = hitIdx;
       }
       zoomTarget = nextZoom;
+      if (zoomTarget > 0.35) upgradePlanet(planetRuntimes[zoomFocusIndex]?.spec.id);
       if (zoomTarget <= 0.04) {
         zoomFocusIndex = -1;
       }
@@ -3183,6 +3222,7 @@ export default function StarRingCanvas({
           return;
         }
         zoomTarget = Math.max(-0.65, Math.min(1.0, zoomTarget + delta));
+        if (zoomTarget > 0.35) upgradePlanet();
         if (zoomTarget <= 0.04) {
           zoomFocusIndex = -1;
         }

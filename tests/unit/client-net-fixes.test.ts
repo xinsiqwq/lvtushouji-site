@@ -204,11 +204,13 @@ describe('net-client P0/P1/P2/P3 regression suite', () => {
 
     let fetchCount = 0;
     let firstSignal: AbortSignal | undefined;
+    let firstCacheMode: RequestCache | undefined;
     let resolveFirst!: (res: Response) => void;
     vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
       fetchCount += 1;
       if (fetchCount === 1) {
         firstSignal = init?.signal ?? undefined;
+        firstCacheMode = init?.cache;
         return new Promise<Response>((resolve) => {
           resolveFirst = resolve;
         });
@@ -219,6 +221,7 @@ describe('net-client P0/P1/P2/P3 regression suite', () => {
     const p1 = fetchCachedJson<{ version: number }>('/api/force-test');
     const p2 = fetchCachedJson<{ version: number }>('/api/force-test', { forceRefresh: true });
     expect(fetchCount).toBe(2);
+    expect(firstCacheMode).toBe('no-cache');
     expect(await p2).toEqual({ version: 2 });
 
     // Non-aborting invalidation bumps epoch without killing in-flight request
@@ -295,9 +298,13 @@ describe('net-client P0/P1/P2/P3 regression suite', () => {
 
   it('PWA / SW / ArenaPage wiring invariants hold', () => {
     expect(mainTsxSource).toContain("navigator.serviceWorker\n    .register('/sw.js'");
+    expect(mainTsxSource).toContain("window.addEventListener('load'");
     expect(swSource).toContain('NAV_FETCH_TIMEOUT_MS');
     expect(swSource).toContain('GATEWAY_ERROR_STATUSES');
     expect(swSource).toContain('matchCachedAsset');
+    expect(swSource).toContain('\\.m?js$');
+    expect(swSource).toContain('/atlas/basemap-v1.json');
+    expect(swSource).toContain('/stellarium/vendor/stellarium-web-engine.wasm');
     expect(arenaPageSource).toContain('ARENA_IFRAME_LOAD_TIMEOUT_MS');
     expect(arenaPageSource).toContain('pointer-lock');
     expect(arenaPageSource).toContain("navigate(nextUrl, { replace: true })");

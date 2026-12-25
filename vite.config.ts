@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite';
+import { defineConfig, searchForWorkspaceRoot, transformWithEsbuild, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { cloudflare } from '@cloudflare/vite-plugin';
@@ -79,13 +79,32 @@ function sandstormBundlePlugin(): Plugin {
   return {
     name: 'sandstorm-script-bundle',
     apply: 'build',
-    closeBundle() {
+    async closeBundle() {
       const envName = (this as { environment?: { name?: string; config?: { build?: { outDir?: string } } } })
         .environment?.name;
       if (envName && envName !== 'client') return;
       const outDir =
         (this as { environment?: { config?: { build?: { outDir?: string } } } }).environment?.config
           ?.build?.outDir || path.resolve('dist/client');
+
+      // Minify dist/client/fonts/fonts.css and emit a lean Sans-only stylesheet for Sandstorm
+      const distFontsCssPath = path.join(outDir, 'fonts', 'fonts.css');
+      let hasSandstormFontsCss = false;
+      if (fs.existsSync(distFontsCssPath)) {
+        const rawFontsCss = fs.readFileSync(distFontsCssPath, 'utf8');
+        const sandstormRawFontsCss = rawFontsCss
+          .split(/(?=@font-face\s*\{)/)
+          .filter((block) => !block.includes("font-family: 'Noto Serif SC'"))
+          .join('');
+        const [minFontsCss, minSandstormFontsCss] = await Promise.all([
+          transformWithEsbuild(rawFontsCss, 'fonts.css', { loader: 'css', minify: true }),
+          transformWithEsbuild(sandstormRawFontsCss, 'fonts-sandstorm.css', { loader: 'css', minify: true }),
+        ]);
+        fs.writeFileSync(distFontsCssPath, minFontsCss.code, 'utf8');
+        fs.writeFileSync(path.join(outDir, 'fonts', 'fonts-sandstorm.css'), minSandstormFontsCss.code, 'utf8');
+        hasSandstormFontsCss = true;
+      }
+
       const sandstormDir = path.resolve(outDir, 'sandstorm');
       const htmlPath = path.join(sandstormDir, 'index.html');
       if (!fs.existsSync(htmlPath)) return;
@@ -107,10 +126,10 @@ function sandstormBundlePlugin(): Plugin {
         );
       }
 
-      const libCode = libSrcs
+      const rawLibCode = libSrcs
         .map((rel) => fs.readFileSync(path.join(sandstormDir, rel), 'utf8'))
         .join('\n;\n');
-      const appCode =
+      const rawAppCode =
         "'use strict';\n" +
         appSrcs
           .map((rel) => {
@@ -118,6 +137,23 @@ function sandstormBundlePlugin(): Plugin {
             return `/* --- ${rel} --- */\n` + raw.replace(/^\s*['"]use strict['"];?\s*/m, '');
           })
           .join('\n;\n');
+
+      const [minLib, minApp] = await Promise.all([
+        transformWithEsbuild(rawLibCode, 'sandstorm-lib.js', {
+          loader: 'js',
+          minify: true,
+          target: 'es2020',
+          legalComments: 'none',
+        }),
+        transformWithEsbuild(rawAppCode, 'sandstorm-app.js', {
+          loader: 'js',
+          minify: true,
+          target: 'es2020',
+          legalComments: 'none',
+        }),
+      ]);
+      const libCode = minLib.code;
+      const appCode = minApp.code;
 
       const libHash = crypto.createHash('sha256').update(libCode).digest('hex').slice(0, 8);
       const appHash = crypto.createHash('sha256').update(appCode).digest('hex').slice(0, 8);
@@ -127,9 +163,20 @@ function sandstormBundlePlugin(): Plugin {
       fs.writeFileSync(path.join(sandstormDir, libFile), libCode, 'utf8');
       fs.writeFileSync(path.join(sandstormDir, appFile), appCode, 'utf8');
 
+      // Minify sandstorm/css/style.css in place for production output
+      const sandstormStylePath = path.join(sandstormDir, 'css', 'style.css');
+      if (fs.existsSync(sandstormStylePath)) {
+        const rawStyle = fs.readFileSync(sandstormStylePath, 'utf8');
+        const minStyle = await transformWithEsbuild(rawStyle, 'style.css', {
+          loader: 'css',
+          minify: true,
+        });
+        fs.writeFileSync(sandstormStylePath, minStyle.code, 'utf8');
+      }
+
       // Replace matched <script> tags cleanly even if attributes/whitespace vary
       let injected = false;
-      const nextHtml = html.replace(scriptTagRe, (full, src: string) => {
+      let nextHtml = html.replace(scriptTagRe, (full, src: string) => {
         if (!src.startsWith('lib/') && !src.startsWith('js/')) return full;
         if (!injected) {
           injected = true;
@@ -140,6 +187,12 @@ function sandstormBundlePlugin(): Plugin {
       if (!injected) {
         throw new Error('[sandstorm-script-bundle] Failed to inject bundled script tags into index.html');
       }
+      if (hasSandstormFontsCss) {
+        nextHtml = nextHtml.replace(
+          /<link\s+rel=["']stylesheet["']\s+href=["']\/fonts\/fonts\.css["']\s*\/?>/i,
+          '<link rel="stylesheet" href="/fonts/fonts-sandstorm.css">',
+        );
+      }
       fs.writeFileSync(htmlPath, nextHtml.replace(/\n{3,}/g, '\n\n'), 'utf8');
 
       // Prune redundant already-bundled loose scripts from dist/client/sandstorm while keeping
@@ -148,6 +201,11 @@ function sandstormBundlePlugin(): Plugin {
       const previewHtmlPath = path.join(sandstormDir, 'glb-preview.html');
       if (fs.existsSync(previewHtmlPath)) {
         const previewHtml = fs.readFileSync(previewHtmlPath, 'utf8');
+        for (const [, asset] of previewHtml.matchAll(/(?:src|href)=["'](assets\/[^"'?#]+)["']/gi)) {
+          if (!asset || !fs.existsSync(path.join(sandstormDir, asset))) {
+            throw new Error(`[sandstorm] Missing preview asset ${asset}`);
+          }
+        }
         for (const m of previewHtml.matchAll(scriptTagRe)) {
           if (m[1]) keepRel.add(m[1]);
         }
@@ -220,7 +278,7 @@ function fontCacheHeadersPlugin(): Plugin {
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const pathname = (req.url ?? '').split('?')[0];
-        if (pathname.startsWith('/fonts/')) {
+        if (pathname.startsWith('/fonts/') && pathname.endsWith('.woff2')) {
           const origWriteHead = res.writeHead.bind(res);
           res.writeHead = ((statusCode: number, ...args: unknown[]) => {
             const maybeHeaders = args[args.length - 1];
@@ -277,6 +335,7 @@ export default defineConfig({
     client: {
       build: {
         rollupOptions: {
+          input: { main: path.resolve('index.html'), christmas: path.resolve('christmas/index.html') },
           output: {
             manualChunks(id) {
               const norm = id.replaceAll('\\', '/');

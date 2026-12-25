@@ -58,6 +58,7 @@ import {
 import type { AppBindings, AppVariables, CloudContext } from '../types';
 import { verifyShareTokenHash } from './exhibitions';
 import { verifySelectionAlbumToken } from './selection';
+import { SEED_PROJECTS } from './projects';
 
 function getWaitUntilSafe(c: Context<{ Bindings: AppBindings; Variables: AppVariables }>):
   | ((p: Promise<unknown>) => void)
@@ -542,6 +543,58 @@ function contentTypeForKey(key: string, fallbackMime: string): string {
   return fallbackMime || 'application/octet-stream';
 }
 
+// Derive references from the public documents themselves. Legacy imports may have
+// no journey_media index rows, and a stale index must not expose unrelated media.
+const publicMediaCte = `WITH published AS (
+  SELECT data FROM journeys WHERE json_extract(data, '$.visibility') = 'public'
+), referenced(id) AS (
+  SELECT json_extract(data, '$.coverId') FROM published
+  UNION
+  SELECT mid.value FROM published j, json_each(j.data, '$.stops') stop, json_each(stop.value, '$.mediaIds') mid
+  WHERE mid.type='text'
+)`;
+
+atlasRoutes.get('/api/home', async (c) => {
+  const db = c.get('costEnv').DB;
+  // No account, cookies, share tokens, project links or full media objects.
+  const row = await db.prepare(`${publicMediaCte}
+    SELECT (SELECT data FROM admin_settings WHERE key='site') AS settings,
+      (SELECT COUNT(*) FROM published) AS journeys,
+      (SELECT COALESCE(SUM(json_array_length(data, '$.stops')), 0) FROM published) AS stops,
+      (SELECT COUNT(*) FROM media WHERE id IN (SELECT id FROM referenced)
+        AND json_extract(data, '$.kind')='image') AS photos,
+      CASE WHEN EXISTS(SELECT 1 FROM projects) OR EXISTS(SELECT 1 FROM admin_settings WHERE key='projects_seeded')
+        THEN (SELECT COUNT(*) FROM projects WHERE json_extract(data,'$.status')='published')
+        ELSE ? END AS projects`)
+    .bind(SEED_PROJECTS.filter((project) => project.status === 'published').length)
+    .first<{ settings: string | null; journeys: number; stops: number; photos: number; projects: number }>();
+  if (!row) throw new ApiError('首页数据暂不可用', 503);
+  const site = parseSiteSettings(row.settings ?? undefined);
+  const frames = Array.isArray(site.homeShowcase) ? site.homeShowcase : [];
+  const settings: SiteSettings = {
+    title: typeof site.title === 'string' ? site.title : DEFAULT_SITE_SETTINGS.title,
+    tagline: typeof site.tagline === 'string' ? site.tagline : DEFAULT_SITE_SETTINGS.tagline,
+    christmasEnabled: site.christmasEnabled === true,
+    homeShowcase: frames.slice(0, 8).flatMap((frame) => {
+      if (!frame || typeof frame.src !== 'string' || !/^\/(?!\/)/.test(frame.src) || /[\s\\#]|\.\./.test(frame.src)) {
+        return [];
+      }
+      if (frame.src.startsWith('/api/') || frame.src.includes('?')) {
+        if (!/^\/api\/files\/[\w-]+(?:\?variant=(preview|thumbnail))?$/.test(frame.src)) return [];
+      }
+      const { id, src, alt, place, coords, caption, width, height } = frame;
+      if (![id, alt, place, coords, caption].every((value) => value == null || typeof value === 'string')) return [];
+      const dimensions = Number.isFinite(width) && Number.isFinite(height) ? { width, height } : {};
+      return [{ id, src, alt, place, coords, caption, ...dimensions }];
+    }),
+  };
+  return c.json({
+    settings,
+    counts: { journeys: row.journeys, stops: row.stops, photos: row.photos },
+    publishedProjects: row.projects,
+  });
+});
+
 atlasRoutes.get('/api/library', async (c) => {
   const costEnv = c.get('costEnv');
   const db = costEnv.DB;
@@ -551,6 +604,8 @@ atlasRoutes.get('/api/library', async (c) => {
   const activeUser = !isAdmin && ctx.user && ctx.user.status === 'active' ? ctx.user : null;
   const rawShare = !isAdmin ? c.req.query('share')?.trim() || '' : '';
   const shareParam = SHARE_TOKEN_RE.test(rawShare) ? rawShare : '';
+  const ifNoneMatch = c.req.header('if-none-match') || '';
+  const readPublicBody = !isAdmin && !activeUser && !shareParam && !ifNoneMatch;
 
   const [userAuthzVer, shareHash, batchRes] = await Promise.all([
     activeUser ? getUserAuthzVersion(db, activeUser.id) : Promise.resolve(''),
@@ -564,6 +619,10 @@ atlasRoutes.get('/api/library', async (c) => {
         'SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(data)), 0) AS bytes, COALESCE(MAX(rowid), 0) AS max_id FROM media',
       ),
       db.prepare("SELECT data FROM admin_settings WHERE key='site'"),
+      ...(readPublicBody ? [
+        db.prepare("SELECT data FROM journeys WHERE json_extract(data, '$.visibility') = 'public' ORDER BY rowid DESC"),
+        db.prepare(`${publicMediaCte} SELECT data FROM media WHERE id IN (SELECT id FROM referenced) ORDER BY rowid DESC`),
+      ] : []),
     ]),
   ]);
 
@@ -602,7 +661,6 @@ atlasRoutes.get('/api/library', async (c) => {
   const etagDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(fingerprintInput));
   const etag = `"${Array.from(new Uint8Array(etagDigest), (b) => b.toString(16).padStart(2, '0')).join('')}"`;
 
-  const ifNoneMatch = c.req.header('if-none-match') || '';
   const unchanged =
     ifNoneMatch.length > 0 &&
     ifNoneMatch
@@ -702,6 +760,16 @@ atlasRoutes.get('/api/library', async (c) => {
     media = [...mergedMediaById.values()]
       .sort((a, b) => b.rowid - a.rowid)
       .map((r) => JSON.parse(r.data) as Media);
+  } else if (readPublicBody) {
+    // Fetch body and metadata together on first visits. Conditional requests
+    // above can still return 304 without reading the full payload.
+    const journeyRows = batchRes[4]!.results as Array<{ data: string }>;
+    const mediaRows = batchRes[5]!.results as Array<{ data: string }>;
+    journeys = journeyRows.map((row) => {
+      const { shareToken: _hidden, ...journey } = JSON.parse(row.data) as Journey;
+      return journey;
+    });
+    media = mediaRows.map((row) => JSON.parse(row.data) as Media);
   } else {
     // Only fetch public journeys unless a share token was provided
     const journeyQuery = shareParam
@@ -851,7 +919,7 @@ atlasRoutes.get('/api/atlas/tiles/:layer/:z/:y/:x', async (c) => {
       status: 200,
       headers: {
         'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=86400',
+        'Cache-Control': 'public, max-age=86400, stale-while-revalidate=604800',
         'X-Content-Type-Options': 'nosniff',
       },
     });

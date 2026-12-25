@@ -1,7 +1,7 @@
 'use strict';
 
 const PREFIX = 'lvtushouji-shell-';
-const CACHE_NAME = PREFIX + '__BUILD_HASH__';
+const CACHE_NAME = PREFIX + '2-__BUILD_HASH__';
 const SHELL = '/';
 const PAGES = new Set(['/', '/index.html', '/toolkit', '/explore/uranus', '/projects', '/arcade']);
 const NAV_FETCH_TIMEOUT_MS = 6000;
@@ -10,10 +10,15 @@ const GATEWAY_ERROR_STATUSES = new Set([502, 503, 504]);
 // Only names from the public build. Never use a supplied URL, cookies, or a route
 // containing a share token to populate the navigation fallback.
 function assetType(path) {
-  if (/^\/assets\/[\w.-]+-[\w-]{6,}\.js$/.test(path)) return /^(?:text|application)\/javascript\b/i;
-  if (/^\/assets\/[\w.-]+-[\w-]{6,}\.css$/.test(path) || path === '/fonts/fonts.css') return /^text\/css\b/i;
-  if (/^\/fonts\/[\w-]+\.[a-f0-9]{8}\.woff2$/.test(path)) return /^font\/woff2\b/i;
-  if (/^\/cosmos\/planets\/[a-z-]+\.webp$/.test(path)) return /^image\/webp\b/i;
+  if (/^\/assets\/[\w.-]+-[\w-]{6,}\.m?js$/.test(path)) return /^(?:text|application)\/javascript\b/i;
+  if (/^\/sandstorm\/bundle-[a-z]+\.[a-f0-9]{8}\.js$/.test(path)) return /^(?:text|application)\/javascript\b/i;
+  if (/^\/assets\/[\w.-]+-[\w-]{6,}\.css$/.test(path) || path === '/fonts/fonts.css' || path === '/fonts/fonts-sandstorm.css') {
+    return /^text\/css\b/i;
+  }
+  if (/^\/fonts\/(?:home\/)?[\w-]+\.[a-f0-9]{8}\.woff2$/.test(path)) return /^font\/woff2\b/i;
+  if (/^\/cosmos\/planets\/[a-z0-9-]+\.webp$/.test(path)) return /^image\/webp\b/i;
+  if (path === '/atlas/basemap-v1.json') return /^application\/json\b/i;
+  if (path === '/stellarium/vendor/stellarium-web-engine.wasm') return /^application\/wasm\b/i;
   if (path === '/manifest.webmanifest') return /^application\/(?:manifest\+)?json\b/i;
   return null;
 }
@@ -29,7 +34,9 @@ async function matchCachedAsset(path) {
   const current = await caches.open(CACHE_NAME);
   const direct = await current.match(path);
   if (direct) return direct;
-  if (!path.startsWith('/assets/') && !path.endsWith('.woff2')) return undefined;
+  if (!path.startsWith('/assets/') && !path.startsWith('/sandstorm/bundle-') && !path.endsWith('.woff2')) {
+    return undefined;
+  }
   // Also check retained previous-generation shell cache so already-open tabs switching
   // to lazy routes mid-deployment don't blank out immediately after activation.
   const keys = (await caches.keys()).filter((k) => k.startsWith(PREFIX) && k !== CACHE_NAME);
@@ -86,7 +93,9 @@ async function navigateWithOfflineFallback(request) {
 async function installShell() {
   const response = await fetch(SHELL, { credentials: 'omit', cache: 'reload', redirect: 'error' });
   if (!cacheable(response, /^text\/html\b/i)) throw new Error('静态入口不可缓存');
-  const html = await response.clone().text();
+  // The edge may append a Cloudflare beacon. Never store it in the offline shell.
+  const original = await response.clone().text();
+  const html = original.replace(/<script type="module" src="https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js\/[\w-]+" [^<>]*data-cf-beacon=[^<>]*><\/script>(?=\s*<\/body>)/, '');
   if (!/<body>\s*<div id="root"><\/div>\s*<\/body>/.test(html)) throw new Error('静态入口非空');
   const paths = new Set(['/manifest.webmanifest', '/fonts/fonts.css']);
   for (const [, path] of html.matchAll(/(?:src|href)="(\/[^"]+)"/g)) {
@@ -101,7 +110,9 @@ async function installShell() {
     // Every installation must own a complete shell, even when reusing a hashed asset.
     await (await caches.open(CACHE_NAME)).put(path, res);
   }));
-  await (await caches.open(CACHE_NAME)).put(SHELL, response);
+  const headers = new Headers(response.headers);
+  for (const key of ['content-encoding', 'content-length', 'etag', 'content-md5', 'vary']) headers.delete(key);
+  await (await caches.open(CACHE_NAME)).put(SHELL, new Response(html, { headers }));
   await self.skipWaiting();
 }
 

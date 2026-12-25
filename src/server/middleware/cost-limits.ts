@@ -587,22 +587,33 @@ export async function enforceCloudRequestLimit(
   env: Pick<AppBindings, 'DB'>,
   options?: { allowAdminOverflow?: boolean },
 ): Promise<void> {
+  await batchWithRequestLimit(env.DB, [], options?.allowAdminOverflow);
+}
+
+/** Put the quota guards first so D1 rolls back the whole read preflight on overflow. */
+export async function batchWithRequestLimit(
+  db: D1Database,
+  statements: D1PreparedStatement[],
+  allowAdminOverflow = false,
+): Promise<D1Result[]> {
   const monthKey = `api-requests:${currentUsageMonth()}`;
   const dayKey = `api-requests:day:${currentUsageDay()}`;
   try {
-    await env.DB.batch([
-      incrementUsageStatement(env.DB, monthKey, 1),
-      quotaGuard(env.DB, monthKey, COST_LIMITS.apiRequests),
-      incrementUsageStatement(env.DB, dayKey, 1),
-      quotaGuard(env.DB, dayKey, DAILY_COST_LIMITS.apiRequests),
+    const rows = await db.batch([
+      incrementUsageStatement(db, monthKey, 1),
+      quotaGuard(db, monthKey, COST_LIMITS.apiRequests),
+      incrementUsageStatement(db, dayKey, 1),
+      quotaGuard(db, dayKey, DAILY_COST_LIMITS.apiRequests),
+      ...statements,
     ]);
+    return rows.slice(4);
   } catch (error) {
     if (isBatchGuardConflict(error)) {
-      if (options?.allowAdminOverflow) return;
+      if (allowAdminOverflow && !statements.length) return [];
       throw new ApiError('今日或本月免费云端请求配额已达安全上限，已自动熔断防超额', 429);
     }
-    if (options?.allowAdminOverflow && error instanceof ApiError && error.status === 429) {
-      return;
+    if (allowAdminOverflow && !statements.length && error instanceof ApiError && error.status === 429) {
+      return [];
     }
     throw error;
   }

@@ -380,8 +380,13 @@ adminRoutes.patch('/settings', async (c) => {
     title: text(value.title, '站点标题', 24, true),
     tagline: text(value.tagline ?? '', '站点引言', 180),
   };
-  if (value.homeShowcase === undefined) {
-    const existing = await readSiteSettings(db);
+  if (value.christmasEnabled !== undefined && typeof value.christmasEnabled !== 'boolean') {
+    throw new ApiError('圣诞彩蛋开关必须为布尔值');
+  }
+  const existing = value.christmasEnabled === undefined || value.homeShowcase === undefined
+    ? await readSiteSettings(db) : undefined;
+  settings.christmasEnabled = value.christmasEnabled ?? (existing?.christmasEnabled === true);
+  if (value.homeShowcase === undefined && existing) {
     if (existing.homeShowcase !== undefined) {
       settings.homeShowcase = existing.homeShowcase;
     }

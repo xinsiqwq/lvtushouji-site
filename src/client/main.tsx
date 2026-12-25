@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { sampleHomePerformance } from './lib/home-performance';
 import { installChunkLoadRecoveryListener } from './lib/chunk-recovery';
 import { installGlobalClientLogger, logClientEvent } from './lib/logger';
 import './styles/global.css';
@@ -29,7 +30,8 @@ function registerGlobalServiceWorker(): void {
     }
   };
 
-  void navigator.serviceWorker
+  const startRegistration = (): void => {
+    void navigator.serviceWorker
     .register('/sw.js', { scope: '/' })
     .then((registration) => {
       registration.addEventListener('updatefound', () => {
@@ -59,9 +61,30 @@ function registerGlobalServiceWorker(): void {
         meta: { error: err instanceof Error ? err.message : String(err) },
       });
     });
+  };
+
+  // Defer SW registration until after initial page load & idle so first-visit installShell
+  // never competes with critical scripts, styles, or fonts for network bandwidth.
+  const scheduleRegistration = (): void => {
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      win.requestIdleCallback(startRegistration, { timeout: 2500 });
+    } else {
+      window.setTimeout(startRegistration, 250);
+    }
+  };
+
+  if (document.readyState === 'complete') {
+    scheduleRegistration();
+  } else {
+    window.addEventListener('load', scheduleRegistration, { once: true });
+  }
 }
 
 registerGlobalServiceWorker();
+try { sampleHomePerformance(); } catch { /* Unsupported performance APIs must never block startup. */ }
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

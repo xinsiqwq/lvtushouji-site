@@ -148,7 +148,7 @@ export async function fetchCachedJson<T>(
     const controller = new AbortController();
     const timeout = createTimeoutSignal(FETCH_TIMEOUT_MS, controller.signal);
     const promise = fetch(url, {
-      cache: 'no-store',
+      cache: 'no-cache',
       credentials: 'same-origin',
       signal: timeout.signal,
     })

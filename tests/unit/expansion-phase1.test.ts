@@ -57,9 +57,16 @@ describe('Phase 1 expansion backend contracts', () => {
       const unauthedAdmin = await SELF.fetch(`${ORIGIN}/api/admin/projects`);
       expect(unauthedAdmin.status).toBe(401);
 
-      // First public GET auto-seeds 2 published records
+      // Visitor cookies require private revalidation.
       const publicRes = await SELF.fetch(`${ORIGIN}/api/projects`);
       expect(publicRes.status).toBe(200);
+      const projectsEtag = publicRes.headers.get('etag');
+      expect(projectsEtag).toMatch(/^"[a-f0-9]{32}"$/);
+      expect(publicRes.headers.get('cache-control')).toBe('private, no-cache');
+      const projects304 = await SELF.fetch(`${ORIGIN}/api/projects`, {
+        headers: { 'if-none-match': projectsEtag! },
+      });
+      expect(projects304.status).toBe(304);
       const { projects: seeded } = (await publicRes.json()) as { projects: ProjectItem[] };
       expect(seeded).toHaveLength(2);
       expect(seeded.map((p) => p.slug)).toEqual(['traffic-observer', 'videovault-v2']);
@@ -93,6 +100,9 @@ describe('Phase 1 expansion backend contracts', () => {
         }),
       });
       expect(draftRes.status).toBe(200);
+      const refreshed = await SELF.fetch(`${ORIGIN}/api/projects`, { headers: { 'if-none-match': projectsEtag! } });
+      expect(refreshed.status).toBe(200);
+      expect(refreshed.headers.get('etag')).not.toBe(projectsEtag);
       const { project: draftProject } = (await draftRes.json()) as { project: ProjectItem };
       expect(draftProject.status).toBe('draft');
 
@@ -196,6 +206,27 @@ describe('Phase 1 expansion backend contracts', () => {
   });
 
   describe('Admin settings homeShowcase & trash purge', () => {
+    it('keeps the Christmas page closed until enabled and preserves the switch on older saves', async () => {
+      const auth = await setupAdmin();
+      const save = (christmasEnabled?: unknown) => SELF.fetch(`${ORIGIN}/api/admin/settings`, {
+        method: 'PATCH',
+        headers: adminHeaders(auth),
+        body: JSON.stringify({ title: '旅途手记', tagline: '', christmasEnabled }),
+      });
+      const visit = () => SELF.fetch(`${ORIGIN}/christmas/`, { redirect: 'manual' });
+      const closed = await visit();
+      expect(closed.status).toBe(302);
+      expect(closed.headers.get('location')).toBe('/');
+      expect((await save('false')).status).toBe(400);
+      expect((await save(true)).status).toBe(200);
+      expect((await (await save()).json<SiteSettings>()).christmasEnabled).toBe(true);
+      const library = await (await SELF.fetch(`${ORIGIN}/api/library`)).json<{settings: SiteSettings}>();
+      expect(library.settings.christmasEnabled).toBe(true);
+      expect((await visit()).status).not.toBe(302);
+      expect((await save(false)).status).toBe(200);
+      expect((await visit()).status).toBe(302);
+    });
+
     it('validates homeShowcase relative paths, max 8 items, and preserves/clears cleanly', async () => {
       const auth = await setupAdmin();
 

@@ -16,7 +16,10 @@ const ACCEL_SETTINGS_KEY = 'download_accel_config';
 const ACCEL_CACHE_TTL_MS = 30_000;
 const MAX_ACCEL_ORIGINS = 3;
 
-export const TRUSTED_MIRROR_ORIGINS: readonly string[] = ['https://cn.lvtushouji.dpdns.org'];
+export const TRUSTED_MIRROR_ORIGINS: readonly string[] = [
+  'https://cn.lvtushouji.dpdns.org',
+  'https://cn.lvtushouji.xyz',
+];
 export const TRUSTED_MIRROR_ORIGIN_SET = new Set<string>(TRUSTED_MIRROR_ORIGINS);
 export const TRUSTED_MIRROR_HOSTS = new Set<string>(
   TRUSTED_MIRROR_ORIGINS.map((o) => new URL(o).hostname.toLowerCase()),

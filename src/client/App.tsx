@@ -10,9 +10,8 @@ import {
 } from 'react';
 import { flushSync } from 'react-dom';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { AuthDialog } from './components/AuthDialog';
 import { TopNav } from './components/TopNav';
-import { AuthProvider } from './lib/auth-context';
+import { AuthProvider, useAuth } from './lib/auth-context';
 import { logClientEvent } from './lib/logger';
 import { RouterContext, type RouteState } from './lib/router';
 import HomePage from './features/home/HomePage';
@@ -34,6 +33,7 @@ const ToolkitPage = lazy(() => import('./features/toolkit/ToolkitPage'));
 const ArcadePage = lazy(() => import('./features/arcade/ArcadePage'));
 const ArenaPage = lazy(() => import('./features/arena/ArenaPage'));
 const AmbienceDock = lazy(() => import('./features/toolkit/AmbienceDock'));
+const AuthDialog = lazy(() => import('./components/AuthDialog'));
 const CommandPalette = lazy(() => import('./components/CommandPalette'));
 const PlanetComingSoonPage = lazy(() => import('./features/explore/PlanetComingSoonPage'));
 const GallerySelectionPage = lazy(() => import('./features/gallery/GallerySelectionPage'));
@@ -120,6 +120,20 @@ function RouteSkeleton() {
     >
       正在展开这一页……
     </div>
+  );
+}
+
+function AuthDialogSlot() {
+  const { authDialogState } = useAuth();
+  const [everOpened, setEverOpened] = useState(authDialogState.open);
+  useEffect(() => {
+    if (authDialogState.open) setEverOpened(true);
+  }, [authDialogState.open]);
+  if (!everOpened && !authDialogState.open) return null;
+  return (
+    <Suspense fallback={null}>
+      <AuthDialog />
+    </Suspense>
   );
 }
 
@@ -470,13 +484,26 @@ export default function App() {
       ...(ttfbMs !== undefined ? { ttfbMs } : {}),
     };
 
-    void fetch('/api/security/visit', {
-      method: 'POST',
-      credentials: 'same-origin',
-      keepalive: true,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).catch(() => {});
+    const sendVisit = () => {
+      void fetch('/api/security/visit', {
+        method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(sendVisit, { timeout: 2000 });
+      return () => win.cancelIdleCallback?.(idleId);
+    }
+    const timer = window.setTimeout(sendVisit, 600);
+    return () => window.clearTimeout(timer);
   }, [route.pathname, route.search]);
 
   useEffect(() => {
@@ -774,7 +801,7 @@ export default function App() {
                 <AmbienceDock />
               </Suspense>
             )}
-            <AuthDialog />
+            <AuthDialogSlot />
           </div>
         </RouterContext.Provider>
       </AuthProvider>

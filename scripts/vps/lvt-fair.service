@@ -1,0 +1,12 @@
+[Unit]
+Description=LVT egress fairness for shared web and proxy connections
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/sys/class/net/ens17
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/tc qdisc replace dev ens17 root cake bandwidth 100mbit triple-isolate diffserv4 rtt 250ms
+ExecStop=/usr/sbin/tc qdisc replace dev ens17 root fq_codel
+[Install]
+WantedBy=multi-user.target

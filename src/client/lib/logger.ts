@@ -48,12 +48,9 @@ const REMOTE_INFO_CATEGORIES = new Set([
   'projects',
   'admin',
   'offline',
-  'pwa',
-  'route',
   'runtime',
   'perf',
   'network',
-  'ui',
 ]);
 const byteEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 

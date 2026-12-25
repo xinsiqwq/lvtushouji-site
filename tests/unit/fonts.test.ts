@@ -89,13 +89,24 @@ describe('self-hosted WOFF2 font assets', () => {
       ),
     ].map((m) => m[1]);
     expect(preloadHrefs.map((name) => name.split('.')[0])).toEqual([
-      'inter-400', 'inter-500', 'noto-sans-sc-400-core', 'noto-sans-sc-500-core',
+      'inter-400', 'inter-500', 'home/noto-sans-sc-400', 'home/noto-sans-sc-500',
     ]);
     expect(indexHtml).not.toContain('\r');
     const inline = indexHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '';
     expect(createHash('sha256').update(inline).digest('base64')).toBe('Wu8yh8Y+JyrAH3BeQPQ7nVKhV7x191dMIG8H9wYsE+4=');
+    const homeCss = fs.readFileSync(path.join(ROOT, 'src/client/styles/home-fonts.css'), 'utf8');
     for (const href of preloadHrefs) {
-      expect(woff2Files).toContain(href);
+      if (!href.startsWith('home/')) expect(woff2Files).toContain(href);
+      else expect(homeCss).toContain('/fonts/' + href);
     }
+    let bytes = 0;
+    for (const file of fs.readdirSync(path.join(FONTS_DIR, 'home'))) {
+      const data = fs.readFileSync(path.join(FONTS_DIR, 'home', file));
+      expect(data.subarray(0, 4).toString('ascii')).toBe('wOF2');
+      expect(file.endsWith('.' + createHash('sha256').update(data).digest('hex').slice(0, 8) + '.woff2')).toBe(true);
+      expect(homeCss).toContain('/fonts/home/' + file);
+      bytes += data.length;
+    }
+    expect(bytes).toBeLessThan(280_000);
   });
 });

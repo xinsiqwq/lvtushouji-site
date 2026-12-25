@@ -283,7 +283,8 @@ def main() -> None:
         assets = {p.name for p in out.glob("*.woff2")}
         index = ROOT / "index.html"
         html = index.read_text(encoding="utf-8")
-        for stem in ("inter-400", "inter-500", "noto-sans-sc-400-core", "noto-sans-sc-500-core"):
+        # Home CJK preloads are generated independently by home-assets.py.
+        for stem in ("inter-400", "inter-500"):
             name, = out.glob(f"{stem}.*.woff2")
             pattern = rf'(<link rel="preload" as="font" [^>]*href="/fonts/){stem}(?:\.[0-9a-f]{{8}})?\.woff2"'
             html, count = re.subn(pattern, rf'\g<1>{name.name}"', html)

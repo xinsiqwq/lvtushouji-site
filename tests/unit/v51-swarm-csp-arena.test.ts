@@ -109,7 +109,7 @@ describe('V5.1 Unified CSP, Cache-Control & Turnstile Build Hook', () => {
     const blocks = parseHeadersBlocks(publicHeadersRaw);
 
     // Fonts (E2E T1-F1.7-06 contract)
-    expect(blocks.get('/fonts/*')?.get('cache-control')).toBe(
+    expect(blocks.get('/fonts/*.woff2')?.get('cache-control')).toBe(
       'public, max-age=31536000, immutable',
     );
     expect(blocks.get('/fonts/fonts.css')?.get('cache-control')).toBe(

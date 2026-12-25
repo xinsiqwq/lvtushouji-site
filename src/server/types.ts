@@ -28,6 +28,7 @@ export type AppBindings = Omit<Env, 'SETUP_TOKEN' | 'TIANDITU_KEY'> & {
   GDRIVE_EXTRA_ROOTS?: string;
   DOWNLOAD_ACCEL_ORIGINS?: string;
   CLOUDFRONT_ORIGIN_VERIFY?: string;
+  VPS_AGENT_TOKEN?: string;
   IP_GEO_THIRD_PARTY_ENABLED?: string;
 };
 

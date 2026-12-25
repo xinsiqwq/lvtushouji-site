@@ -79,6 +79,7 @@ export function ProjectsAdminPanel({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Section B: Site settings + Home showcase
+  const [christmasEnabled, setChristmasEnabled] = useState(snapshot.settings.christmasEnabled === true);
   const [siteTitle, setSiteTitle] = useState(() => snapshot.settings.title);
   const [siteTagline, setSiteTagline] = useState(() => snapshot.settings.tagline);
   const [showcaseFrames, setShowcaseFrames] = useState<HomeShowcaseFrame[]>(
@@ -106,6 +107,7 @@ export function ProjectsAdminPanel({
   }, []);
 
   useEffect(() => {
+    setChristmasEnabled(snapshot.settings.christmasEnabled === true);
     setSiteTitle(snapshot.settings.title);
     setSiteTagline(snapshot.settings.tagline);
     setShowcaseFrames(snapshot.settings.homeShowcase ?? []);
@@ -139,11 +141,12 @@ export function ProjectsAdminPanel({
         savedProj.status !== editing.status
       : Boolean(editing.title.trim() || editing.summary.trim());
     const settingsDirty =
+      christmasEnabled !== (snapshot.settings.christmasEnabled === true) ||
       siteTitle !== snapshot.settings.title ||
       siteTagline !== snapshot.settings.tagline ||
       JSON.stringify(showcaseFrames) !== JSON.stringify(snapshot.settings.homeShowcase ?? []);
     return projDirty || settingsDirty;
-  }, [editing, projects, showcaseFrames, siteTagline, siteTitle, snapshot.settings]);
+  }, [christmasEnabled, editing, projects, showcaseFrames, siteTagline, siteTitle, snapshot.settings]);
 
   useEffect(() => {
     onDirtyChange?.(isEditorDirty);
@@ -383,6 +386,7 @@ export function ProjectsAdminPanel({
     onError('');
     try {
       const payload: SiteSettings = {
+        christmasEnabled,
         title: trimmedTitle,
         tagline: siteTagline.trim(),
         homeShowcase: nextFrames.map((f) => ({
@@ -934,6 +938,17 @@ export function ProjectsAdminPanel({
             />
           </label>
         </div>
+
+        <label className="mt-4 flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-hairline bg-page p-4">
+          <span>
+            <span className="block text-sm font-medium text-ink">圣诞彩蛋 · 星夜邮局</span>
+            <span className="mt-1 block text-xs text-ink-muted">保存后生效。开启时首页显示礼物入口，关闭时访问彩蛋会返回首页。</span>
+          </span>
+          <input type="checkbox" role="switch" aria-label="圣诞彩蛋 · 星夜邮局"
+            checked={christmasEnabled} disabled={savingSettings}
+            onChange={(event) => setChristmasEnabled(event.target.checked)}
+            className="h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-ink-muted p-1 transition-colors before:block before:h-4 before:w-4 before:rounded-full before:bg-white before:transition-transform checked:bg-emerald-700 checked:before:translate-x-5" />
+        </label>
 
         {/* Pick from confirmed media library */}
         <div className="mt-5">

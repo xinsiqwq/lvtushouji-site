@@ -5,6 +5,7 @@ import { ensureSchema } from './db/schema';
 import { enforceCloudRequestLimit, withCostLimits } from './middleware/cost-limits';
 import {
   authorizeCloudMutation,
+  allowsMirrorCache,
   beginCloudRequest,
   CloudSecurityError,
   cookieValue,
@@ -24,7 +25,7 @@ import {
   resolveTrustedMirrorOrigin,
 } from './lib/download-accel';
 import { accountRoutes } from './routes/account';
-import { adminRoutes } from './routes/admin';
+import { adminRoutes, readSiteSettings } from './routes/admin';
 import { arcadeRoutes } from './routes/arcade';
 import { arenaRoutes } from './routes/arena';
 import { atlasRoutes } from './routes/atlas';
@@ -50,6 +51,7 @@ import { tripsRoutes } from './routes/trips';
 import { universeRoutes } from './routes/universe';
 import { userFeaturesRoutes } from './routes/user-features';
 import { vaultRoutes } from './routes/vault';
+import { sweepVpsMonitor, vpsRoutes } from './routes/vps';
 import { yearbookRoutes } from './routes/yearbook';
 import { sweepSecurity } from './middleware/security';
 import { sweepAppLogs } from './lib/app-logger';
@@ -231,6 +233,7 @@ function getWaitUntil(c: {
 }
 
 app.use('*', async (c, next) => {
+  const startedAt = Date.now();
   const url = new URL(c.req.url);
   if (
     url.protocol === 'http:' &&
@@ -389,6 +392,14 @@ app.use('*', async (c, next) => {
     }
   }
 
+  if (path === '/christmas' || path.startsWith('/christmas/')) {
+    await ensureSchema(c.env.DB);
+    const settings = await readSiteSettings(c.env.DB);
+    if (settings.christmasEnabled !== true) {
+      return new Response(null, { status: 302, headers: { Location: '/', 'Cache-Control': 'no-store' } });
+    }
+  }
+
   if (!isApiOrSetup) {
     if (c.env.ASSETS) {
       const assetRes = await c.env.ASSETS.fetch(c.req.raw);
@@ -441,7 +452,9 @@ app.use('*', async (c, next) => {
     path === '/api/admin/cloudflare/status' &&
     url.searchParams.get('poll') === '1';
 
-  if (!isAdminOnlyPath) {
+  const batchQuota = c.req.method === 'GET' && ['/api/projects', '/api/library', '/api/home'].includes(path);
+  const quotaStart = Date.now();
+  if (!isAdminOnlyPath && !batchQuota) {
     await enforceCloudRequestLimit(costEnv, { allowAdminOverflow: isAuthBootstrapEscapePath });
   }
   if (!costEnv.SESSION_SECRET || costEnv.SESSION_SECRET.length < 32) {
@@ -463,7 +476,8 @@ app.use('*', async (c, next) => {
     return;
   }
 
-  const ctx = await beginCloudRequest(c.req.raw, costEnv);
+  const securityStart = Date.now();
+  const ctx = await beginCloudRequest(c.req.raw, costEnv, batchQuota);
   c.set('cloudCtx', ctx);
   if (isAdminOnlyPath && !(isCfStatusPoll && ctx.isAdmin)) {
     await enforceCloudRequestLimit(costEnv, { allowAdminOverflow: ctx.isAdmin });
@@ -477,7 +491,11 @@ app.use('*', async (c, next) => {
   const durationMs = Date.now() - reqStartedAt;
   const resStatus = c.res.status;
   const methodUpper = c.req.method.toUpperCase();
-  const isLogSelfPath = path === '/api/logs/ingest' || path.startsWith('/api/admin/logs');
+  const isLogSelfPath =
+    path === '/api/logs/ingest' ||
+    (path === '/api/performance/sample' && resStatus < 400) ||
+    path === '/api/vps/agent/sync' ||
+    path.startsWith('/api/admin/logs');
   const isNoisyAnonProbe =
     (resStatus === 401 && (path === '/api/account/me' || path === '/api/security/auth')) ||
     (methodUpper === 'POST' && path === '/api/security/visit' && resStatus < 400);
@@ -543,6 +561,22 @@ app.use('*', async (c, next) => {
   }
 
   const finished = await finishCloudResponse(c.req.raw, costEnv, ctx, c.res, getWaitUntil(c));
+  if (finished.status !== 101) {
+    const total = Date.now() - startedAt;
+    finished.headers.set('Server-Timing', [
+      batchQuota ? 'quota;desc="included in security"' : `quota;dur=${securityStart - quotaStart}`,
+      `security;dur=${reqStartedAt - securityStart}`, `handler;dur=${durationMs}`, `total;dur=${total}`,
+    ].join(', '));
+    if (allowsMirrorCache(ctx) && finished.status === 200 && !ctx.authenticated && !ctx.user &&
+        finished.headers.get('content-type')?.includes('application/json') &&
+        !c.res.headers.has('set-cookie') && ctx.cookies.every(value => value.startsWith('travel_visitor='))) {
+      // Hono merges the original response headers when assigning c.res.
+      c.res.headers.delete('Cache-Control');
+      finished.headers.delete('set-cookie');
+      finished.headers.set('X-Lvt-Public', '1');
+      finished.headers.set('Cache-Control', 'public, max-age=0, s-maxage=20, must-revalidate');
+    }
+  }
   c.res = applySecurityHeaders(finished, c.req.raw, costEnv, activeAccelOrigins, corsAllowedOrigin);
 });
 
@@ -565,6 +599,7 @@ app.route('/', capsulesRoutes);
 app.route('/', yearbookRoutes);
 app.route('/', exhibitionsRoutes);
 app.route('/api/admin/cloudflare', cloudflareRoutes);
+app.route('/', vpsRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/', atlasRoutes);
 app.route('/api/vault', vaultRoutes);
@@ -680,6 +715,9 @@ export default Object.assign(app, {
     const now = Date.now();
     await sweepSecurity(env, now);
     await sweepAppLogs(env.DB, now);
+    await sweepVpsMonitor(env, now).catch(() => {
+      /* Monitoring must never break the maintenance cron */
+    });
     const counts = await env.DB.prepare(orphanCounts).first<Record<string, number>>();
     if (counts && Object.values(counts).some(count => count > 0)) {
       console.warn('Orphaned records detected', counts);

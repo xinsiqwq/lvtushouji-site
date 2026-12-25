@@ -25,6 +25,8 @@
       "/__setup",
       "/",
       "/index.html",
+      "/christmas",
+      "/christmas/*",
       "/labs",
       "/atlas",
       "/passport",

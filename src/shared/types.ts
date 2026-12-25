@@ -117,6 +117,7 @@ export type HomeShowcaseFrame = {
 export type SiteSettings = {
   title: string;
   tagline: string;
+  christmasEnabled?: boolean;
   homeShowcase?: HomeShowcaseFrame[];
 };
 

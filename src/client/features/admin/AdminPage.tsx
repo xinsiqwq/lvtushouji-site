@@ -35,6 +35,7 @@ const OpsAdminPanel = lazy(() =>
 const ProjectsAdminPanel = lazy(() =>
   import('./ProjectsAdminPanel').then((m) => ({ default: m.ProjectsAdminPanel })),
 );
+const NetworkProxyPanel = lazy(() => import('./NetworkProxyPanel'));
 const SelectionAdminPanel = lazy(() => import('./SelectionAdminPanel'));
 const GDriveAdminPanel = lazy(() => import('./GDriveAdminPanel'));
 const AccessLogsPanel = lazy(() => import('./AccessLogsPanel'));
@@ -56,6 +57,7 @@ type AdminTab =
   | 'access'
   | 'logs'
   | 'usage'
+  | 'network'
   | 'security'
   | 'users'
   | 'arcade';
@@ -69,6 +71,7 @@ const VALID_TABS: readonly AdminTab[] = [
   'access',
   'logs',
   'usage',
+  'network',
   'security',
   'users',
   'arcade',
@@ -931,6 +934,7 @@ export default function AdminPage() {
               { id: 'access', label: '访问记录' },
               { id: 'logs', label: '系统日志' },
               { id: 'usage', label: '用量与备份' },
+              { id: 'network', label: '网络与代理' },
               { id: 'security', label: '安全与会话' },
               { id: 'users', label: '用户与防刷' },
               { id: 'arcade', label: '竞技榜单' },
@@ -1029,6 +1033,9 @@ export default function AdminPage() {
                     setActiveTab('access');
                   }}
                 />
+              )}
+              {activeTab === 'network' && (
+                <NetworkProxyPanel onStatus={setStatusMsg} onError={setErrorMsg} />
               )}
               {activeTab === 'access' && (
                 <AccessLogsPanel

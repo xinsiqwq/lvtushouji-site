@@ -8,12 +8,11 @@ import {
   useState,
   type MouseEvent,
 } from 'react';
-import { ArrowUpRight, ChevronDown, Pause, Play, RotateCcw } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, Gift, Pause, Play, RotateCcw } from 'lucide-react';
 import {
   DEFAULT_SITE_SETTINGS,
   type HomeShowcaseFrame,
-  type Library,
-  type ProjectItem,
+  type SiteSettings,
 } from '../../../shared/types';
 import { CelestialFieldBackdrop } from '../../components/CelestialFieldBackdrop';
 import { SecretWordmark } from '../../components/SecretWordmark';
@@ -25,6 +24,24 @@ import SolarSystemLoader from './SolarSystemLoader';
 import { SOLAR_PLANETS, type SolarPlanetSpec } from './solar-planets';
 
 const StarRingCanvas = lazy(() => import('./StarRingCanvas'));
+
+type PublicHome = {
+  settings: SiteSettings;
+  counts: { journeys: number; stops: number; photos: number };
+  publishedProjects: number;
+};
+
+const stageSizes = '(min-width: 920px) 870px, (min-width: 640px) calc(100vw - 50px), calc(100vw - 34px)';
+
+function demoSources(src: string, format: 'webp' | 'avif') {
+  const base = src.slice(0, -5);
+  return [480, 768, 1200]
+    .map((width) => {
+      const url = width === 1200 && format === 'webp' ? src : `${base}-${width}.${format}`;
+      return `${url} ${width}w`;
+    })
+    .join(', ');
+}
 
 type StageFrame = {
   id: string;
@@ -174,13 +191,8 @@ export default function HomePage() {
   const [viewModified, setViewModified] = useState(false);
   const [resetViewTick, setResetViewTick] = useState(0);
   const [stageIndex, setStageIndex] = useState(0);
-  const [library, setLibrary] = useState<Library | null>(() =>
-    getCachedSnapshot<Library>('/api/library'),
-  );
-  const [publishedProjectCount, setPublishedProjectCount] = useState<number | null>(() => {
-    const cached = getCachedSnapshot<{ projects?: ProjectItem[] }>('/api/projects');
-    return cached && Array.isArray(cached.projects) ? cached.projects.length : null;
-  });
+  const [home, setHome] = useState<PublicHome | null>(() => getCachedSnapshot<PublicHome>('/api/home'));
+  const publishedProjectCount = home?.publishedProjects ?? null;
   const [moonInfo] = useState<MoonTelemetry>(() => computeMoonTelemetry(new Date()));
   const [brokenCustomIds, setBrokenCustomIds] = useState<Record<string, boolean>>({});
   const stageRef = useRef<HTMLDivElement>(null);
@@ -201,37 +213,12 @@ export default function HomePage() {
   useEffect(() => {
     let cancelled = false;
 
-    fetchCachedJson<Library>('/api/library', {
-      onRevalidated: (fresh) => {
-        if (!cancelled && fresh && Array.isArray((fresh as Library).journeys)) {
-          setLibrary(fresh as Library);
-        }
-      },
-    })
+    fetchCachedJson<PublicHome>('/api/home', { ttlMs: 0 })
       .then((data) => {
-        if (!cancelled && data && Array.isArray(data.journeys)) {
-          setLibrary(data);
-        }
+        if (!cancelled && data?.settings && data.counts) setHome(data);
       })
       .catch(() => {
-        // Offline or cold start: fall back cleanly to default showcase and copy
-      });
-
-    fetchCachedJson<{ projects?: ProjectItem[] }>('/api/projects', {
-      onRevalidated: (fresh) => {
-        const list = (fresh as { projects?: ProjectItem[] })?.projects;
-        if (!cancelled && Array.isArray(list)) {
-          setPublishedProjectCount(list.length);
-        }
-      },
-    })
-      .then((data) => {
-        if (!cancelled && data && Array.isArray(data.projects)) {
-          setPublishedProjectCount(data.projects.length);
-        }
-      })
-      .catch(() => {
-        // Graceful fallback
+        // Offline: keep the existing public snapshot or the bundled defaults.
       });
 
     return () => {
@@ -241,10 +228,10 @@ export default function HomePage() {
 
   const customShowcaseFrames = useMemo(
     () =>
-      normalizeShowcaseFrames(library?.settings?.homeShowcase).filter(
+      normalizeShowcaseFrames(home?.settings?.homeShowcase).filter(
         (frame) => !brokenCustomIds[frame.id],
       ),
-    [library?.settings?.homeShowcase, brokenCustomIds],
+    [home?.settings?.homeShowcase, brokenCustomIds],
   );
 
   const usingCustomShowcase = customShowcaseFrames.length >= 1;
@@ -255,33 +242,8 @@ export default function HomePage() {
   const safeStageIndex = stageIndex < stageFrames.length ? stageIndex : 0;
   const activeFrame = stageFrames[safeStageIndex] ?? STAGE_FRAMES[0];
 
-  const publicCounts = useMemo(() => {
-    if (!library) return null;
-    const publicJourneys = library.journeys.filter((j) => j.visibility === 'public');
-    let stopCount = 0;
-    const photoIds = new Set<string>();
-    const imageIds = new Set(
-      library.media.filter((m) => m.kind === 'image').map((m) => m.id),
-    );
-    for (const journey of publicJourneys) {
-      stopCount += journey.stops.length;
-      if (journey.coverId && imageIds.has(journey.coverId)) {
-        photoIds.add(journey.coverId);
-      }
-      for (const stop of journey.stops) {
-        for (const mid of stop.mediaIds) {
-          if (imageIds.has(mid)) {
-            photoIds.add(mid);
-          }
-        }
-      }
-    }
-    return {
-      journeys: publicJourneys.length,
-      stops: stopCount,
-      photos: photoIds.size,
-    };
-  }, [library]);
+  const publicCounts = home?.counts;
+  const useDemoVariants = !usingCustomShowcase && /^\/demo\/(mountain|lake|road|forest)\.webp$/.test(activeFrame.src);
 
   const moduleEntrances = useMemo(
     () => [
@@ -342,8 +304,8 @@ export default function HomePage() {
     [moonInfo, publicCounts, publishedProjectCount],
   );
 
-  const siteTitle = library?.settings?.title?.trim() || DEFAULT_SITE_SETTINGS.title;
-  const siteTagline = library?.settings?.tagline?.trim() || DEFAULT_SITE_SETTINGS.tagline;
+  const siteTitle = home?.settings?.title?.trim() || DEFAULT_SITE_SETTINGS.title;
+  const siteTagline = home?.settings?.tagline?.trim() || DEFAULT_SITE_SETTINGS.tagline;
   const cardHandlers = createCardPointerHandlers();
 
   const handlePlanetNavigate = (planet: SolarPlanetSpec) => {
@@ -426,6 +388,16 @@ export default function HomePage() {
         <SolarSystemLoader ready={sceneReady} />
 
         <div className="home-hero-controls absolute top-3.5 right-4 z-20 flex max-w-[calc(100%-2rem)] flex-wrap items-center justify-end gap-2 sm:right-7">
+          {home?.settings?.christmasEnabled === true && (
+            <a
+              href="/christmas/"
+              aria-label="圣诞彩蛋 · 星夜邮局"
+              className="inline-flex min-h-9 min-w-9 items-center justify-center gap-1.5 rounded-full border border-[#ecc480]/50 bg-[#491623]/75 px-2 text-[12.5px] font-medium text-[#ffe1a6] no-underline shadow-[0_0_16px_#fdb65524] backdrop-blur-md transition-colors hover:bg-[#802335] sm:px-3.5"
+            >
+              <Gift className="h-4 w-4 motion-safe:animate-pulse" aria-hidden="true" />
+              <span className="hidden sm:inline">星夜邮局</span>
+            </a>
+          )}
           {viewModified && (
             <button
               type="button"
@@ -539,21 +511,28 @@ export default function HomePage() {
             className="scroll-focal-stage relative overflow-hidden rounded-[32px] border border-hairline bg-surface shadow-sm"
             style={{ borderRadius: '32px' }}
           >
-            <img
-              key={activeFrame.id}
-              src={activeFrame.src}
-              alt={activeFrame.alt}
-              width={activeFrame.width}
-              height={activeFrame.height}
-              loading="lazy"
-              decoding="async"
-              onError={() => {
-                if (usingCustomShowcase) {
-                  setBrokenCustomIds((prev) => ({ ...prev, [activeFrame.id]: true }));
-                }
-              }}
-              className="panel-fade-in block h-auto w-full"
-            />
+            <picture key={activeFrame.id}>
+              {useDemoVariants && (
+                <source type="image/avif" srcSet={demoSources(activeFrame.src, 'avif')} sizes={stageSizes} />
+              )}
+              <img
+                src={activeFrame.src}
+                srcSet={useDemoVariants ? demoSources(activeFrame.src, 'webp') : undefined}
+                sizes={useDemoVariants ? stageSizes : undefined}
+                fetchPriority="low"
+                alt={activeFrame.alt}
+                width={activeFrame.width}
+                height={activeFrame.height}
+                loading="lazy"
+                decoding="async"
+                onError={() => {
+                  if (usingCustomShowcase) {
+                    setBrokenCustomIds((prev) => ({ ...prev, [activeFrame.id]: true }));
+                  }
+                }}
+                className="panel-fade-in block h-auto w-full"
+              />
+            </picture>
             <div className="flex flex-col gap-4 bg-paper px-6 py-5 sm:flex-row sm:items-end sm:justify-between sm:px-7">
               <div className="min-w-0 flex-1">
                 <p className="mb-1 flex flex-wrap items-baseline gap-2.5 text-[13px]">

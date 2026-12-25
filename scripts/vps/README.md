@@ -1,0 +1,42 @@
+# 边缘节点运行手册
+
+适用于当前 Debian 12 单节点。后台入口为 [网络与代理](https://lvtushouji.xyz/admin?tab=network)。节点只向主站发送同步请求。Nginx 状态接口和 Xray 统计接口分别监听回环地址的 8081、10085 端口。
+
+## 操作前
+
+- 初次部署默认只读。远程管理同时要求 VPS 本地配置允许、后台开启控制、服务在线。首次开启前先核对代理开关、来源白名单、站点黑名单同步和流量限制，保存时输入当前管理员密码。
+- 站点限制保存在 Worker，保存后立即生效。节点配置和指令等待心跳送达，以节点回执为准。关闭远程控制会保留已应用的静态配置，需恢复默认值时先在控制开启时保存并等待回执。
+- 默认每 180 秒同步一次，管理页面活跃时下一轮切换为 60 秒。月度或当日 API 使用达 80% 时降到 600 秒。离线期间继续执行上次已保存的本地策略。历史以 5 分钟为一组，保留最近 24 小时，掉线不补造数据。
+- 自动封禁默认关闭。开启后仅统计被归为扫描路径的 4xx，只限制网站端口。SSH 仅展示最近 15 分钟失败情况。日志只记地址、响应码、分类、缓存结果和字节数。既有日志由系统原有轮转规则处理。
+- vnStat 显示整机网卡收发，Xray 显示启用统计之后的代理入站流量，两者有重叠。流量按 1024³ 字节折算，按 VPS 当地日历切换统计周期。面板的总流量额度是告警参考，计费以服务商为准。
+
+## 检查与恢复
+
+在 VPS 安装脚本目录使用 root 执行。配置和备份含密钥，禁止提交版本库、粘贴到工单或公开日志。
+
+```bash
+systemctl is-active nginx xray lvt-agent
+nginx -t
+python3 -I /opt/lvt-agent/lvt-agent.py --check-only
+journalctl -u lvt-agent --since '15 minutes ago' --no-pager
+```
+
+仅检查采集使用 `--check-only`。首次上线前的 `--once --dry-run` 会实际发送心跳并报告本地只读，可能令待处理指令失效，不应与运行中的服务并用。
+
+需要紧急停止远程管理时，先执行 `systemctl stop lvt-agent`，在权限为 600 的 `/etc/lvt-agent/agent.json` 中将 `allowControl` 设为 false，再启动服务。需要同时清除专用链、解除代理暂停、恢复默认边缘规则时，在安装目录执行 `bash install.sh recover`。该操作会保留 UFW 及 SSH 设置，完成后复核站点和代理状态，再启动监控。
+
+## 发布与验证
+
+首次接入前备份 Nginx、Xray 和现有 Worker 版本。仅当站点配置仍符合迁移脚本预期时执行一次接入。不要对已接入的站点重复执行 `edge-nginx.py`。
+
+1. 在 Debian 上运行 `python3 -m unittest test_agent` 和 `unshare -n python3 check-isolated.py`。后者使用独立网络空间测试防火墙、Nginx 限流和临时代理的计数、启停。
+2. 将新的随机密钥通过标准输入传给 `bash install.sh init`，把同一值设为 Worker 的 VPS_AGENT_TOKEN。更新已有安装时使用 `bash install.sh init </dev/null` 保留现有密钥。
+3. 首次安装会创建动态限流区。立即使用 `python3 edge-nginx.py --apply-with-backup /root/选定的新备份目录` 替换旧区并验证。迁移完成前禁止重载旧站点。若预检失败，移出新建的 03-lvt-dynamic.conf，再检查原配置。
+4. 在代理空闲时执行 `bash install.sh stats`，配置变化时会重启 Xray。先检查采集，发布 Worker 并配置来源绑定，再试运行心跳。完成本地权限配置后执行 `bash install.sh start`。
+5. 确认两次连续心跳、服务状态、缓存命中、图片 MIME 和摘要、条件请求 304、未知 Host 拒绝。未登录访问管理 API 应返回 401。
+
+## 2026-12-23 发布与预热
+
+在项目根目录以 PowerShell 7.3+ 运行 `./scripts/vps/release.ps1 -Mirror <SSH目标> -Message "<发布说明>"`，仅在已获生产发布授权时使用。脚本会跑检查、构建、预演、保留线上变量发布，等待旧 HTML 过期后，使用 SSH 从 VPS 回环地址预热并校验静态资源。若预热失败，先确认线上版本，再单独重试 `uv run --no-project python scripts/vps/warm-release.py <SSH目标>`。预热失败不会自动撤销已上线的 Worker。
+
+当前节点已应用 `network-release.py apply`，依赖 Debian 提供的 libnginx-mod-http-brotli-filter。该迁移只运行一次。紧急回退前应核对备份后是否另有 Nginx 改动，避免覆盖后续配置。用节点上的 `python3 /root/net74/network-release.py restore` 恢复站点和映射。使用 `systemctl disable --now lvt-fair.service` 可恢复 fq_codel。CAKE 参数针对该节点的 ens17 和 100 Mbit/s 配置，迁移前重新核对。
