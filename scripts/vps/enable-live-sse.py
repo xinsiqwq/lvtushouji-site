@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 ROOT = Path('/etc/nginx')
 SITE = Path('sites-available/lvtushouji')
@@ -17,11 +18,8 @@ LIVE_SSE_BLOCK = """    # BEGIN LVT_LIVE_SSE
     location = /_lvt_live {
         access_log off;
         limit_req zone=api_req burst=10 nodelay;
-        if ($request_method !~ ^(GET|OPTIONS)$) { return 444; }
-        set $lvt_live_reject "";
-        if ($request_method = GET) { set $lvt_live_reject "G"; }
-        if ($http_authorization !~ "^Bearer v1\\.") { set $lvt_live_reject "${lvt_live_reject}N"; }
-        if ($lvt_live_reject = "GN") { return 444; }
+        set $lvt_live_gate "${request_method}:${http_authorization}";
+        if ($lvt_live_gate !~ "^(OPTIONS:|GET:Bearer v1\\.)") { return 444; }
         proxy_pass http://127.0.0.1:18088/stream;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
@@ -73,26 +71,35 @@ def _check(*args):
     subprocess.run(args, check=True)
 
 
-def _verify_live_endpoints():
+def _verify_live_endpoints(timeout_sec=6.0, poll_sec=0.4):
+    # systemctl reload nginx is asynchronous: give the master a moment to spawn new workers
+    # and poll until the reloaded worker drops unauthenticated /_lvt_live.
+    time.sleep(0.5)
+    deadline = time.monotonic() + timeout_sec
+    last_code = ''
+    while True:
+        probe = subprocess.run(
+            [
+                'curl', '-sS', '--max-time', '8',
+                '--resolve', 'cn.lvtushouji.xyz:443:127.0.0.1',
+                '-o', '/dev/null', '-w', '%{http_code}',
+                'https://cn.lvtushouji.xyz/_lvt_live',
+            ],
+            capture_output=True,
+            text=True,
+        )
+        last_code = (probe.stdout or '').strip()
+        # Nginx drops unauthenticated GET with return 444 (curl exits 52 with code 000) or 403/444.
+        if probe.returncode != 0 or last_code in ('403', '444', '000'):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'Unauthenticated /_lvt_live returned unexpected HTTP {last_code}')
+        time.sleep(poll_sec)
     _check(
-        'curl', '-fsS', '--max-time', '12',
+        'curl', '-fsS', '--retry', '3', '--retry-connrefused', '--max-time', '12',
         '--resolve', 'cn.lvtushouji.xyz:443:127.0.0.1',
         '-o', '/dev/null', 'https://cn.lvtushouji.xyz/api/projects',
     )
-    probe = subprocess.run(
-        [
-            'curl', '-sS', '--max-time', '8',
-            '--resolve', 'cn.lvtushouji.xyz:443:127.0.0.1',
-            '-o', '/dev/null', '-w', '%{http_code}',
-            'https://cn.lvtushouji.xyz/_lvt_live',
-        ],
-        capture_output=True,
-        text=True,
-    )
-    code = (probe.stdout or '').strip()
-    # Nginx drops unauthenticated GET with return 444 (curl exits 52 with code 000) or 403/444.
-    if probe.returncode == 0 and code not in ('403', '444', '000'):
-        raise RuntimeError(f'Unauthenticated /_lvt_live returned unexpected HTTP {code}')
 
 
 def apply_live_sse(backup=None, update=False):

@@ -624,7 +624,10 @@ server {
         self.assertIn('# BEGIN LVT_LIVE_SSE', rendered)
         self.assertIn('# END LVT_LIVE_SSE', rendered)
         self.assertIn('location = /_lvt_live {', rendered)
-        self.assertIn('if ($http_authorization !~ "^Bearer v1\\.") { set $lvt_live_reject "${lvt_live_reject}N"; }', rendered)
+        self.assertIn('set $lvt_live_gate "${request_method}:${http_authorization}";', rendered)
+        self.assertIn('if ($lvt_live_gate !~ "^(OPTIONS:|GET:Bearer v1\\.)") { return 444; }', rendered)
+        # Ensure single safe return-only `if` (no `if (...) { set ...; }` breaking proxy_pass)
+        self.assertEqual(rendered.count('if ($lvt_live_'), 1)
         self.assertIn('proxy_pass http://127.0.0.1:18088/stream;', rendered)
         self.assertIn('proxy_set_header X-Lvt-Via-Nginx "1";', rendered)
         self.assertIn('proxy_buffering off;', rendered)
@@ -645,6 +648,24 @@ server {
             sse_mod.render_site_with_live_sse(
                 'include /etc/nginx/snippets/lvt-guard.conf;\ninclude /etc/nginx/snippets/lvt-guard.conf;\n'
             )
+
+    def test_verify_live_endpoints_retries_async_nginx_reload(self):
+        old_worker_resp = Mock(returncode=0, stdout='200')
+        new_worker_drop = Mock(returncode=52, stdout='000')
+        with patch.object(sse_mod.time, 'sleep'), \
+                patch.object(sse_mod.subprocess, 'run', side_effect=[old_worker_resp, new_worker_drop]) as run_mock, \
+                patch.object(sse_mod, '_check') as check_mock:
+            sse_mod._verify_live_endpoints(timeout_sec=2.0, poll_sec=0.01)
+            self.assertEqual(run_mock.call_count, 2)
+            check_mock.assert_called_once()
+
+        # Persisting HTTP 200 beyond timeout must raise to trigger rollback
+        with patch.object(sse_mod.time, 'sleep'), \
+                patch.object(sse_mod.subprocess, 'run', return_value=old_worker_resp), \
+                patch.object(sse_mod, '_check') as check_mock:
+            with self.assertRaisesRegex(RuntimeError, 'unexpected HTTP 200'):
+                sse_mod._verify_live_endpoints(timeout_sec=0.0, poll_sec=0.0)
+            check_mock.assert_not_called()
 
 
 if __name__ == '__main__':
