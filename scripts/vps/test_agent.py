@@ -19,6 +19,10 @@ sse_spec = spec_from_file_location('enable_live_sse', Path(__file__).with_name('
 sse_mod = module_from_spec(sse_spec)
 sse_spec.loader.exec_module(sse_mod)
 
+v12_spec = spec_from_file_location('enable_v12_stack', Path(__file__).with_name('enable-v12-stack.py'))
+v12_mod = module_from_spec(v12_spec)
+v12_spec.loader.exec_module(v12_mod)
+
 
 def make_live_token(secret, origin, exp_ms, nonce='0123456789abcdef0123456789abcdef'):
     msg = f'vps-live-v1:{exp_ms}:{nonce}:{origin}'.encode('utf-8')
@@ -666,6 +670,586 @@ server {
             with self.assertRaisesRegex(RuntimeError, 'unexpected HTTP 200'):
                 sse_mod._verify_live_endpoints(timeout_sec=0.0, poll_sec=0.0)
             check_mock.assert_not_called()
+
+    def test_v12_validation_proxy_devices(self):
+        v = view()
+        v['proxyDevices'] = [
+            dict(id='iphone-1', label='我的手机', enabled=True, protocols=['trojan', 'xhttp', 'reality', 'hysteria2'], monthlyCapGb=50.5, note='主力机'),
+            dict(id='ipad_mini', label='iPad', enabled=False, protocols=['reality'], monthlyCapGb=0),
+        ]
+        a.validate(v)
+        # Empty list is valid
+        v_empty = view()
+        v_empty['proxyDevices'] = []
+        a.validate(v_empty)
+
+        bad_cases = [
+            [dict(id='default', label='Main', enabled=True, protocols=['trojan'], monthlyCapGb=0)],
+            [dict(id='api', label='Api', enabled=True, protocols=['trojan'], monthlyCapGb=0)],
+            [dict(id='Bad_Caps', label='Bad', enabled=True, protocols=['trojan'], monthlyCapGb=0)],
+            [dict(id='x', label='TooShortId', enabled=True, protocols=['trojan'], monthlyCapGb=0)],
+            [dict(id='dup1', label='A', enabled=True, protocols=['trojan'], monthlyCapGb=0),
+             dict(id='dup1', label='B', enabled=True, protocols=['reality'], monthlyCapGb=0)],
+            [dict(id='dev1', label='   ', enabled=True, protocols=['trojan'], monthlyCapGb=0)],
+            [dict(id='dev1', label='A' * 41, enabled=True, protocols=['trojan'], monthlyCapGb=0)],
+            [dict(id='dev1', label='Ok', enabled=1, protocols=['trojan'], monthlyCapGb=0)],
+            [dict(id='dev1', label='Ok', enabled=True, protocols=[], monthlyCapGb=0)],
+            [dict(id='dev1', label='Ok', enabled=True, protocols=['wireguard'], monthlyCapGb=0)],
+            [dict(id='dev1', label='Ok', enabled=True, protocols=['trojan'], monthlyCapGb=True)],
+            [dict(id='dev1', label='Ok', enabled=True, protocols=['trojan'], monthlyCapGb=-1)],
+            [dict(id='dev1', label='Ok', enabled=True, protocols=['trojan'], monthlyCapGb=100001)],
+            [dict(id=f'dev{i:02d}', label=f'D{i}', enabled=True, protocols=['trojan'], monthlyCapGb=0) for i in range(21)],
+        ]
+        for bad in bad_cases:
+            vb = view()
+            vb['proxyDevices'] = bad
+            with self.assertRaises(ValueError, msg=f'expected ValueError for {bad!r}'):
+                a.validate(vb)
+
+    def test_v12_window_6col_upstream_latency_and_ip_tracking(self):
+        w = a.Window()
+        t0 = 1_750_000_000.0
+        # 5-column lines have no upstream samples -> upstreamLatency is None
+        w.add('203.0.113.10\t200\tpage\tHIT\t500', now=t0)
+        self.assertIsNone(w.report()['upstreamLatency'])
+        self.assertIn('203.0.113.10', w.web_ips)
+
+        # Proxy group tracked in proxy_ips and excluded from HTTP upstreamLatency
+        w.add('203.0.113.20\t101\tproxy\t-\t12000\t45.000', now=t0 + 1)
+        self.assertIn('203.0.113.20', w.proxy_ips)
+        self.assertIsNone(w.report()['upstreamLatency'])
+
+        # 6-col samples: '-' ignored, single float, comma-separated retries summed, slow >=500ms, >120s ignored
+        w.add('203.0.113.10\t200\tapi\tMISS\t100\t-', now=t0 + 2)
+        w.add('203.0.113.10\t200\tapi\tMISS\t100\t0.020', now=t0 + 2)          # 20ms
+        w.add('203.0.113.10\t200\tapi\tMISS\t100\t0.010, 0.032', now=t0 + 2)   # 42ms
+        w.add('203.0.113.10\t200\tapi\tMISS\t100\t-, 0.100', now=t0 + 2)       # 100ms
+        w.add('203.0.113.10\t200\tapi\tMISS\t100\t0.620', now=t0 + 2)          # 620ms (slow)
+        w.add('203.0.113.10\t200\tapi\tMISS\t100\t150.000', now=t0 + 2)        # >120s ignored
+
+        lat = w.report()['upstreamLatency']
+        self.assertIsNotNone(lat)
+        self.assertEqual(lat['samples'], 4)
+        self.assertEqual(lat['p50Ms'], 71.0)
+        self.assertEqual(lat['maxMs'], 620.0)
+        self.assertEqual(lat['slowCount'], 1)
+        self.assertEqual(lat['slowPct'], 25.0)
+        self.assertGreater(lat['p95Ms'], 500.0)
+
+        # reset() clears upstream_ms but preserves proxy_ips & web_ips for 30m classification
+        w.reset()
+        self.assertIsNone(w.report()['upstreamLatency'])
+        self.assertIn('203.0.113.20', w.proxy_ips)
+        self.assertIn('203.0.113.10', w.web_ips)
+
+    def test_v12_parse_ss_clients_and_recent_ring(self):
+        ss_raw = (
+            '0 0 [::ffff:198.51.100.10]:443 [::ffff:203.0.113.5]:51001 users:(("nginx",pid=100,fd=10))\n'
+            '\t cubic rtt:150.0/5.0 bytes_sent:500000 bytes_received:120000 segs_out:400 retrans:0/2 busy:20000ms\n'
+            '0 0 [::ffff:198.51.100.10]:443 [::ffff:203.0.113.5]:51002 users:(("nginx",pid=100,fd=11))\n'
+            '\t cubic rtt:170.0/5.0 bytes_sent:20000 bytes_received:2000 segs_out:30 retrans:0/0\n'
+            '0 0 198.51.100.10:8443 203.0.113.9:60012 users:(("xray",pid=200,fd=15))\n'
+            '\t bbr rtt:140.4/3.1 bytes_sent:900000 bytes_received:300000 segs_out:700 retrans:0/1\n'
+            '0 0 198.51.100.10:22 198.51.100.77:54321 users:(("sshd",pid=300,fd=4))\n'
+            '\t cubic rtt:120.0/2.0 bytes_sent:5000 bytes_received:1000 segs_out:10\n'
+            '0 0 127.0.0.1:443 127.0.0.1:44444\n'
+            '\t cubic rtt:0.1/0.1 bytes_sent:100 bytes_received:100\n'
+            '0 0 198.51.100.10:443 203.0.113.88:55555\n'
+            '\t cubic rtt:180.0/4.0 bytes_sent:250000 bytes_received:90000 segs_out:200\n'
+        )
+        now = 1_750_000_100.0
+        proxy_seen = {'203.0.113.5': now - 60}
+        web_seen = {'203.0.113.5': now - 30}
+        prev_bytes = {'203.0.113.9': (now - 10.0, 200000, 500000)}
+        hy2_online = {'default': 1, '203.0.113.99': {'conns': 2, 'deviceIds': ['iphone']}}
+
+        clients = a.parse_ss_clients(ss_raw, proxy_seen, web_seen, prev_bytes, now, hysteria_online=hy2_online)
+        by_ip = {c['ip']: c for c in clients}
+        self.assertNotIn('127.0.0.1', by_ip)
+        self.assertNotIn('default', by_ip)
+
+        # Dual-tagged trojan + web client on 443
+        c5 = by_ip['203.0.113.5']
+        self.assertEqual(c5['channels'], ['trojan', 'web'])
+        self.assertEqual(c5['conns'], 2)
+        self.assertEqual(c5['proxyConns'], 1)
+        self.assertEqual(c5['webConns'], 1)
+        self.assertEqual(c5['rttMs'], 160.0)
+        self.assertEqual(c5['retrans'], 2)
+
+        # Reality client with delta rxBps / txBps
+        c9 = by_ip['203.0.113.9']
+        self.assertEqual(c9['channels'], ['reality'])
+        self.assertAlmostEqual(c9['rxBps'], 10000.0)
+        self.assertAlmostEqual(c9['txBps'], 40000.0)
+
+        # Unlogged high-transfer 443 tunnel classified as trojan
+        self.assertEqual(by_ip['203.0.113.88']['channels'], ['trojan'])
+        # SSH client
+        self.assertEqual(by_ip['198.51.100.77']['channels'], ['ssh'])
+        # Hysteria2 peer IP merged with deviceIds
+        self.assertEqual(by_ip['203.0.113.99']['channels'], ['hysteria2'])
+        self.assertEqual(by_ip['203.0.113.99']['deviceIds'], ['iphone'])
+        self.assertEqual(a.parse_ss_segs_out(ss_raw), 1340)
+
+        # Recent 24h ring: keeps firstSeen, zeroes offline clients, expires >24h old
+        old_entry = dict(c5, ip='192.0.2.1', lastSeen=a.iso(now - 90000), firstSeen=a.iso(now - 95000))
+        keep_entry = dict(c5, ip='192.0.2.2', lastSeen=a.iso(now - 3600), firstSeen=a.iso(now - 7200))
+        ring = a.update_recent_clients([old_entry, keep_entry], clients, now=now)
+        ring_ips = {c['ip']: c for c in ring}
+        self.assertNotIn('192.0.2.1', ring_ips)
+        self.assertIn('192.0.2.2', ring_ips)
+        self.assertEqual(ring_ips['192.0.2.2']['conns'], 0)
+        self.assertEqual(ring_ips['192.0.2.2']['rxBps'], 0.0)
+        self.assertEqual(ring_ips['203.0.113.5']['firstSeen'], a.iso(now))
+
+    def test_v12_parse_tc_cake_and_line_health(self):
+        tc_out = """qdisc cake 8001: dev ens17 root refcnt 2 bandwidth 100Mbit diffserv4 triple-isolate nonat nowash no-ack-filter split-gso rtt 250ms raw overhead 0
+ Sent 987654321 bytes 765432 pkt (dropped 14, overlimits 500 requeues 0)
+ backlog 0b 0p requeues 0
+ memory used: 65536b of 5000000b
+
+                   Bulk  Best Effort        Video        Voice
+  thresh       6250Kbit      100Mbit       50Mbit       25Mbit
+  target           5ms          5ms          5ms          5ms
+  interval       250ms        250ms        250ms        250ms
+  pk_delay        12us       1.85ms        450us         80us
+  av_delay         3us        320us        110us         20us
+  backlog           0b          4Kb           0b           0b
+  drops              0           14            0            0
+  sp_flows           0            5            1            0
+  bk_flows           0            2            0            0
+"""
+        cake = a.parse_tc_cake(tc_out)
+        self.assertEqual(cake, {
+            'bandwidth': '100Mbit',
+            'avDelayMs': 0.32,
+            'pkDelayMs': 1.85,
+            'drops': 14,
+            'backlogBytes': 4096,
+            'spFlows': 5,
+            'bkFlows': 2,
+        })
+        self.assertIsNone(a.parse_tc_cake('qdisc fq_codel 0: dev ens17 root refcnt 2 limit 10240p\n'))
+
+        sample_clients = [
+            {'rttMs': 140.0, 'retrans': 2, 'bytesOut': 100000},
+            {'rttMs': 160.0, 'retrans': 3, 'bytesOut': 200000},
+            {'rttMs': 200.0, 'retrans': 0, 'bytesOut': 50000},
+        ]
+        fake_probes = [
+            {'name': 'CF 回源', 'target': 'lvtushouji.xyz:443', 'ok': True, 'rttMs': 12.4},
+            {'name': 'Cloudflare DNS', 'target': '1.1.1.1:443', 'ok': True, 'rttMs': 2.1},
+            {'name': 'Google', 'target': 'www.google.com:443', 'ok': True, 'rttMs': 8.3},
+        ]
+        with patch.object(a, 'run', return_value=tc_out), \
+                patch.object(a, 'run_outbound_probes', return_value=fake_probes):
+            lh = a.collect_line_health(sample_clients, total_segs_out=500)
+        self.assertEqual(lh['cake']['bandwidth'], '100Mbit')
+        self.assertEqual(lh['clientRttP50Ms'], 160.0)
+        self.assertGreater(lh['clientRttP95Ms'], 190.0)
+        self.assertAlmostEqual(lh['retransRatePct'], 1.0)
+        self.assertEqual(len(lh['probes']), 3)
+
+    def test_v12_top_processes_and_ssh_audit(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = Path(td)
+            # Kernel thread (no VmRSS) should be skipped
+            (proc / '2').mkdir()
+            (proc / '2' / 'status').write_text('Name:\tkthreadd\n', encoding='utf-8')
+            for i in range(1, 9):
+                pid_dir = proc / str(100 + i)
+                pid_dir.mkdir()
+                name = f'worker ({i})' if i == 8 else f'proc{i}'
+                (pid_dir / 'status').write_text(f'Name:\t{name}\nVmRSS:\t{i * 10240} kB\n', encoding='utf-8')
+                (pid_dir / 'stat').write_text(
+                    f'{100 + i} ({name}) S 1 1 1 0 -1 0 0 0 0 0 {i * 10} {i * 5} 0 0 20 0 1 0 100\n',
+                    encoding='utf-8',
+                )
+            with a._PROC_CPU_LOCK:
+                a._PROC_CPU_PREV['at'] = 0.0
+                a._PROC_CPU_PREV['ticks'] = {}
+            top6 = a.collect_top_processes(proc_root=proc, limit=6)
+            self.assertEqual(len(top6), 6)
+            self.assertEqual(top6[0]['pid'], 108)
+            self.assertEqual(top6[0]['name'], 'worker (8)')
+            self.assertEqual(top6[0]['memMb'], 80.0)
+            self.assertEqual(top6[5]['pid'], 103)
+
+        who_out = (
+            'root     pts/0        2026-12-25 18:10 (203.0.113.5)\n'
+            'admin    tty1         2026-12-25 12:00\n'
+        )
+        sessions = a.parse_ssh_sessions(who_out)
+        self.assertEqual(sessions, [
+            {'user': 'root', 'tty': 'pts/0', 'ip': '203.0.113.5', 'since': '2026-12-25 18:10'},
+            {'user': 'admin', 'tty': 'tty1', 'ip': 'local', 'since': '2026-12-25 12:00'},
+        ])
+
+        j_out = '\n'.join([
+            '2026-12-25T10:00:00+0800 vps sshd[10]: Failed password for root from 198.51.100.1 port 1111 ssh2',
+            '2026-12-25T10:05:00+0800 vps sshd[11]: Accepted publickey for root from 203.0.113.5 port 54321 ssh2: ED25519 SHA256:xxx',
+            '2026-12-25T11:05:00+0800 vps sshd[12]: Accepted keyboard-interactive/pam for ops from 2001:db8::9 port 60000 ssh2',
+        ])
+        logins = a.parse_ssh_logins(j_out)
+        self.assertEqual(len(logins), 2)
+        self.assertEqual(logins[0]['user'], 'ops')
+        self.assertEqual(logins[0]['ip'], '2001:db8::9')
+        self.assertEqual(logins[0]['at'], '2026-12-25T11:05:00+08:00')
+        self.assertEqual(logins[1]['user'], 'root')
+        self.assertEqual(logins[1]['method'], 'publickey')
+
+    def test_v12_x25519_rfc7748_and_device_uri_files(self):
+        # RFC 7748 Section 6.1 Alice private key -> expected public key
+        import base64 as _b64
+        alice_priv = _b64.urlsafe_b64encode(bytes.fromhex(
+            '77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a'
+        )).rstrip(b'=').decode('ascii')
+        expected_pub = _b64.urlsafe_b64encode(bytes.fromhex(
+            '8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a'
+        )).rstrip(b'=').decode('ascii')
+        self.assertEqual(a.x25519_public_key_b64url(alice_priv), expected_pub)
+        self.assertEqual(v12_mod.x25519_public_key_b64url(alice_priv), expected_pub)
+
+        xray_raw = json.dumps({
+            'inbounds': [
+                {'tag': 'trojan-ws-443', 'protocol': 'trojan', 'port': 18089,
+                 'settings': {'clients': [{'password': 'orig-trojan-pw', 'email': 'default'}]},
+                 'streamSettings': {'network': 'ws', 'wsSettings': {'path': '/ws/secret-ws'}}},
+                {'tag': 'vless-xhttp-443', 'protocol': 'vless', 'port': 18090,
+                 'settings': {'clients': [{'id': '11111111-1111-1111-1111-111111111111', 'email': 'default'}]},
+                 'streamSettings': {'network': 'xhttp', 'xhttpSettings': {'path': '/xhttp/secret-xh', 'mode': 'auto'}}},
+                {'tag': 'vless-reality-8443', 'protocol': 'vless', 'port': 8443,
+                 'settings': {'clients': [{'id': '11111111-1111-1111-1111-111111111111', 'flow': 'xtls-rprx-vision', 'email': 'default'}]},
+                 'streamSettings': {'realitySettings': {'privateKey': alice_priv, 'serverNames': ['www.microsoft.com'], 'shortIds': ['abcd1234']}}},
+            ],
+        })
+        hy2_yaml = v12_mod.render_hysteria_config('default-hy2-pw', 'a' * 32)
+        with tempfile.TemporaryDirectory() as td:
+            dev_dir = Path(td) / 'devices'
+            dev_dir.mkdir()
+            (dev_dir / 'stale-dev.txt').write_text('old', encoding='utf-8')
+            specs = [dict(id='phone', label='iPhone', enabled=True, protocols=['trojan', 'xhttp', 'reality', 'hysteria2'], monthlyCapGb=20)]
+            secs = {'phone': {'trojanPassword': 'pw-phone', 'vlessUuid': '22222222-2222-2222-2222-222222222222', 'hy2Password': 'hy2-phone'}}
+            with patch.object(a, 'DEVICES_DIR', dev_dir):
+                a.write_device_uri_files(specs, secs, xray_raw, hy2_text=hy2_yaml)
+            self.assertFalse((dev_dir / 'stale-dev.txt').exists())
+            def_txt = (dev_dir / 'default.txt').read_text(encoding='utf-8')
+            self.assertIn('trojan://orig-trojan-pw@cn.lvtushouji.xyz:443', def_txt)
+            self.assertIn('%3Fed%3D2048', def_txt)
+            self.assertIn('type=xhttp', def_txt)
+            self.assertIn(f'pbk={expected_pub}', def_txt)
+            self.assertIn('hysteria2://default:default-hy2-pw@cn.lvtushouji.xyz:8443/', def_txt)
+            ph_txt = (dev_dir / 'phone.txt').read_text(encoding='utf-8')
+            self.assertIn('trojan://pw-phone@cn.lvtushouji.xyz:443', ph_txt)
+            self.assertIn('vless://22222222-2222-2222-2222-222222222222@cn.lvtushouji.xyz:443', ph_txt)
+            self.assertIn('hysteria2://phone:hy2-phone@cn.lvtushouji.xyz:8443/', ph_txt)
+
+    def test_v12_multi_device_reconciliation_and_cap_suspension(self):
+        orig_xray = json.dumps({
+            'inbounds': [
+                {'tag': 'trojan-ws-443', 'listen': '127.0.0.1', 'port': 18089, 'protocol': 'trojan',
+                 'settings': {'clients': [{'password': 'KEEP-DEFAULT-TROJAN'}]}},
+                {'tag': 'vless-xhttp-443', 'listen': '127.0.0.1', 'port': 18090, 'protocol': 'vless',
+                 'settings': {'clients': [{'id': 'KEEP-DEFAULT-UUID'}], 'decryption': 'none'}},
+                {'tag': 'vless-reality-8443', 'port': 8443, 'protocol': 'vless',
+                 'settings': {'clients': [{'id': 'KEEP-DEFAULT-UUID', 'flow': 'xtls-rprx-vision'}], 'decryption': 'none'}},
+            ],
+            'routing': {'rules': [{'outboundTag': 'direct'}]},
+        })
+        secs = {
+            'phone': {'trojanPassword': 'pw-p', 'vlessUuid': 'uuid-p', 'hy2Password': 'hy-p'},
+            'capped': {'trojanPassword': 'pw-c', 'vlessUuid': 'uuid-c', 'hy2Password': 'hy-c'},
+            'disabled': {'trojanPassword': 'pw-d', 'vlessUuid': 'uuid-d', 'hy2Password': 'hy-d'},
+        }
+        devs = [
+            {'id': 'phone', 'protocols': ['trojan', 'reality', 'hysteria2'], 'active': True},
+            {'id': 'capped', 'protocols': ['trojan', 'xhttp', 'reality', 'hysteria2'], 'active': False},
+            {'id': 'disabled', 'protocols': ['xhttp'], 'active': False},
+        ]
+        reconciled = json.loads(a.xray_config(orig_xray, True, devices=devs, secrets_map=secs))
+        # Policy user stats enabled
+        self.assertTrue(reconciled['policy']['levels']['0']['statsUserUplink'])
+        self.assertTrue(reconciled['policy']['levels']['0']['statsUserDownlink'])
+        by_tag = {ib['tag']: ib for ib in reconciled['inbounds']}
+        # Original default preserved with email='default' and untouched credentials
+        trojan_clients = by_tag['trojan-ws-443']['settings']['clients']
+        self.assertEqual([c['email'] for c in trojan_clients], ['default', 'phone'])
+        self.assertEqual(trojan_clients[0]['password'], 'KEEP-DEFAULT-TROJAN')
+        # XHTTP does NOT contain 'phone' (not in phone protocols) or 'capped' or 'disabled', keeps default
+        xhttp_clients = by_tag['vless-xhttp-443']['settings']['clients']
+        self.assertEqual(xhttp_clients, [{'id': 'KEEP-DEFAULT-UUID', 'email': 'default'}])
+        # Reality keeps default + adds phone with inherited flow
+        real_clients = by_tag['vless-reality-8443']['settings']['clients']
+        self.assertEqual([c['email'] for c in real_clients], ['default', 'phone'])
+        self.assertEqual(real_clients[1]['flow'], 'xtls-rprx-vision')
+
+        # Hysteria2 YAML reconciliation preserves default password untouched
+        hy2_orig = v12_mod.render_hysteria_config('KEEP-DEFAULT-HY2', 'f' * 32)
+        hy2_new = a.render_hysteria_userpass(hy2_orig, {'phone': 'hy-p'})
+        parsed_hy2 = a.parse_hysteria_config(hy2_new)
+        self.assertEqual(parsed_hy2['userpass'], {'default': 'KEEP-DEFAULT-HY2', 'phone': 'hy-p'})
+        self.assertEqual(a.render_hysteria_userpass(hy2_new, {'phone': 'hy-p'}), hy2_new)
+
+        # Per-device usage restart safety across Xray + Hysteria2 and cap trigger
+        state = {}
+        a.update_device_usage(state, '2026-12-25', xray_users={'phone': [100, 200], 'capped': [a.GB, a.GB]},
+                              xray_instance='x1', hy2_users={'phone': [50, 50]}, hy2_instance='h1', now=1000.0)
+        # Xray restarts (x2: +[40, 60]), Hysteria2 continues (h1: +[20, 40]) -> [150+60, 250+100] = [210, 350]
+        a.update_device_usage(state, '2026-12-25', xray_users={'phone': [40, 60]},
+                              xray_instance='x2', hy2_users={'phone': [70, 90]}, hy2_instance='h1', now=1010.0)
+        self.assertEqual(state['deviceStats']['phone']['monthly'], [210, 350])
+        self.assertAlmostEqual(state['deviceStats']['phone']['upBps'], 6.0)
+        self.assertAlmostEqual(state['deviceStats']['phone']['downBps'], 10.0)
+
+        spec_capped = {'id': 'capped', 'label': 'Capped', 'enabled': True, 'protocols': ['trojan'], 'monthlyCapGb': 1.5}
+        spec_ok = {'id': 'phone', 'label': 'Phone', 'enabled': True, 'protocols': ['trojan'], 'monthlyCapGb': 10}
+        self.assertTrue(a.device_capped(state, spec_capped))
+        self.assertFalse(a.device_capped(state, spec_ok))
+
+        # Reconcile passes capped_ids to apply() when sub-device exceeds monthlyCapGb
+        agent = a.Agent.__new__(a.Agent)
+        agent.local = agent.control = agent.ready = True
+        agent.protect = []
+        agent.window = a.Window()
+        v = view()
+        v['proxyDevices'] = [spec_ok, spec_capped]
+        agent.state = dict(state, view=v, daily=0, monthly=[0, 0], suspended=False, cappedDevices=[])
+        with patch.object(a, 'apply') as mock_apply:
+            agent.reconcile(v)
+            mock_apply.assert_called_once_with(v, [], False, capped_ids=['capped'])
+            self.assertEqual(agent.state['cappedDevices'], ['capped'])
+
+        # build_proxy_devices contains ZERO secrets and accurate infoPath
+        devs_stat = a.build_proxy_devices(agent.state, view=v, hy2_online={'default': 1, 'phone': 2})
+        serialized = json.dumps(devs_stat)
+        self.assertNotIn('KEEP-DEFAULT', serialized)
+        self.assertNotIn('pw-p', serialized)
+        self.assertEqual(devs_stat[0]['id'], 'default')
+        self.assertTrue(devs_stat[0]['isDefault'])
+        self.assertEqual(devs_stat[0]['infoPath'], '/root/xray-devices/default.txt')
+        self.assertEqual(devs_stat[1]['id'], 'phone')
+        self.assertEqual(devs_stat[1]['onlineConns'], 2)
+        self.assertFalse(devs_stat[1]['suspendedByCap'])
+        self.assertTrue(devs_stat[2]['suspendedByCap'])
+
+    def test_v12_commands_vacuum_journal_and_restart_hysteria(self):
+        agent = a.Agent.__new__(a.Agent)
+        agent.state = dict(view=view(), suspended=False)
+        agent.protect = []
+        with patch.object(a, 'run', side_effect=['Vacuuming done', 'Archived and active journals take up 48.2M in the file system.']) as m_run:
+            msg = agent.execute({'command': 'vacuum_journal'})
+            self.assertEqual(msg, '日志已瘦身，当前占用 48.2M')
+            self.assertEqual(m_run.call_args_list[0].args, ('journalctl', '--vacuum-size=50M'))
+
+        with tempfile.TemporaryDirectory() as td:
+            hy_path = Path(td) / 'config.yaml'
+            with patch.object(a, 'HYSTERIA_CFG', hy_path):
+                with self.assertRaises(ValueError):
+                    agent.execute({'command': 'restart_hysteria'})
+                hy_path.write_text('listen: :8443\n', encoding='utf-8')
+                with patch.object(a, 'run') as m_run, patch.object(a, 'active', return_value=True), \
+                        patch.object(a.time, 'sleep'):
+                    msg = agent.execute({'command': 'restart_hysteria'})
+                    self.assertIn('Hysteria2', msg)
+                    m_run.assert_called_once_with('systemctl', 'restart', 'hysteria-server')
+
+    def test_v12_enable_stack_renderers(self):
+        # 1. render_xray_v12
+        orig_xray = json.dumps({
+            'inbounds': [
+                {'tag': 'trojan-ws-443', 'listen': '127.0.0.1', 'port': 18089, 'protocol': 'trojan',
+                 'settings': {'clients': [{'password': 'KEEP-TROJAN-PW'}]},
+                 'streamSettings': {'network': 'ws', 'wsSettings': {'path': '/ws/abc123'}}},
+                {'tag': 'vless-reality-8443', 'port': 8443, 'protocol': 'vless',
+                 'settings': {'clients': [{'id': 'orig-uuid-1234', 'flow': 'xtls-rprx-vision'}], 'decryption': 'none'},
+                 'streamSettings': {'network': 'tcp', 'security': 'reality',
+                                    'realitySettings': {'dest': 'old.example:443', 'serverNames': ['old.example'],
+                                                        'privateKey': 'KEEP-PRIV-KEY', 'shortIds': ['deadbeef']}}},
+            ],
+            'outbounds': [{'tag': 'direct', 'protocol': 'freedom'}],
+            'routing': {'rules': []},
+        })
+        upgraded = v12_mod.render_xray_v12(orig_xray, '/xhttp/testpath99')
+        self.assertEqual(v12_mod.render_xray_v12(upgraded, '/xhttp/testpath99'), upgraded)
+        obj = json.loads(upgraded)
+        by_tag = {ib['tag']: ib for ib in obj['inbounds']}
+        self.assertEqual(by_tag['trojan-ws-443']['settings']['clients'], [{'password': 'KEEP-TROJAN-PW', 'email': 'default'}])
+        self.assertEqual(by_tag['vless-xhttp-443']['port'], 18090)
+        self.assertEqual(by_tag['vless-xhttp-443']['settings']['clients'], [{'id': 'orig-uuid-1234', 'email': 'default'}])
+        self.assertEqual(by_tag['vless-xhttp-443']['streamSettings']['xhttpSettings'], {'path': '/xhttp/testpath99', 'mode': 'auto'})
+        rs = by_tag['vless-reality-8443']['streamSettings']['realitySettings']
+        self.assertEqual(rs['dest'], 'www.microsoft.com:443')
+        self.assertEqual(rs['serverNames'], ['www.microsoft.com'])
+        self.assertEqual(rs['maxTimeDiff'], 60000)
+        self.assertEqual(rs['privateKey'], 'KEEP-PRIV-KEY')
+        self.assertEqual(rs['shortIds'], ['deadbeef'])
+        self.assertEqual(obj['dns'], {'servers': ['1.1.1.1', '8.8.8.8'], 'queryStrategy': 'UseIPv4'})
+        self.assertEqual(obj['outbounds'][0]['settings']['domainStrategy'], 'UseIPv4')
+        self.assertTrue(obj['policy']['levels']['0']['statsUserUplink'])
+        self.assertTrue(obj['policy']['levels']['0']['statsUserDownlink'])
+
+        # 2. render_common_v12 (uses valid Nginx map literal `<ws_path> proxy;` without `=`)
+        sample_common = """map $uri $lvt_group {
+    default page;
+    ~^/api/ api;
+}
+log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$body_bytes_sent';
+"""
+        common_new = v12_mod.render_common_v12(sample_common, '/ws/abc123', '/xhttp/testpath99')
+        self.assertIn('/ws/abc123 proxy;', common_new)
+        self.assertNotIn('= /ws/abc123', common_new)
+        self.assertIn('~^/xhttp/testpath99 proxy;', common_new)
+        self.assertIn(r'$body_bytes_sent\t$upstream_response_time', common_new)
+        self.assertEqual(v12_mod.render_common_v12(common_new, '/ws/abc123', '/xhttp/testpath99'), common_new)
+
+        # 3. extract_ws_path & render_site_v12
+        sample_site = """server {
+    listen 443 ssl http2;
+    server_name cn.lvtushouji.xyz;
+    include /etc/nginx/snippets/lvt-guard.conf;
+
+    location = /ws/abc123 {
+        include /etc/nginx/snippets/lvt-ws-limit.conf;
+        proxy_pass http://127.0.0.1:18089;
+        proxy_http_version 1.1;
+    }
+
+    location /api/ {
+        proxy_pass https://lvtushouji_origin;
+    }
+}
+"""
+        self.assertEqual(v12_mod.extract_ws_path(sample_site), '/ws/abc123')
+        site_new = v12_mod.render_site_v12(sample_site, '/xhttp/testpath99')
+        self.assertIn('# BEGIN LVT_XHTTP', site_new)
+        self.assertIn('location ^~ /xhttp/testpath99 {', site_new)
+        self.assertIn('proxy_pass http://127.0.0.1:18090;', site_new)
+        self.assertIn('proxy_buffering off;', site_new)
+        self.assertIn('proxy_request_buffering off;', site_new)
+        self.assertIn('brotli off;', site_new)
+        # Inserted right after WS block and before /api/
+        self.assertLess(site_new.index('127.0.0.1:18089'), site_new.index('# BEGIN LVT_XHTTP'))
+        self.assertLess(site_new.index('# END LVT_XHTTP'), site_new.index('location /api/'))
+        self.assertEqual(v12_mod.render_site_v12(site_new, '/xhttp/testpath99'), site_new)
+
+        # 4. render_agent_service_v12 preserves ProtectHome=yes and adds /etc/hysteria
+        svc = 'ProtectHome=yes\nReadWritePaths=/etc/nginx/conf.d /etc/nginx/snippets /usr/local/etc/xray /etc/letsencrypt\n'
+        svc_new = v12_mod.render_agent_service_v12(svc)
+        self.assertIn('ProtectHome=yes', svc_new)
+        self.assertIn('/etc/hysteria', svc_new)
+        self.assertEqual(v12_mod.render_agent_service_v12(svc_new), svc_new)
+
+    def test_v12_apply_hysteria_rollback_and_zero_secret_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            xray_path = root / 'xray.json'
+            hy2_path = root / 'config.yaml'
+            sec_path = root / 'device-secrets.json'
+            dev_dir = root / 'devices'
+            snip = root / 'lvt-ws-limit.conf'
+            snip.write_text('# unrestricted\n', encoding='utf-8')
+            orig_xray = json.dumps({
+                'inbounds': [
+                    {'tag': 'trojan-ws-443', 'listen': '127.0.0.1', 'port': 18089, 'protocol': 'trojan',
+                     'settings': {'clients': [{'password': 'SUPER-SECRET-DEFAULT', 'email': 'default'}]},
+                     'streamSettings': {'network': 'ws', 'wsSettings': {'path': '/ws/secret-ws'}}},
+                    {'tag': 'vless-reality-8443', 'port': 8443, 'protocol': 'vless',
+                     'settings': {'clients': [{'id': '11111111-1111-1111-1111-111111111111', 'flow': 'xtls-rprx-vision', 'email': 'default'}], 'decryption': 'none'}},
+                ],
+                'routing': {'rules': [{'outboundTag': 'direct'}]},
+            })
+            orig_hy2 = v12_mod.render_hysteria_config('SUPER-SECRET-HY2', 'a' * 32)
+            xray_path.write_text(orig_xray, encoding='utf-8')
+            hy2_path.write_text(orig_hy2, encoding='utf-8')
+
+            v = view()
+            v['proxyDevices'] = [
+                {'id': 'laptop', 'label': 'MacBook', 'enabled': True, 'protocols': ['trojan', 'hysteria2'], 'monthlyCapGb': 30},
+            ]
+            # Failure inside guard() must roll back BOTH Xray and Hysteria2 YAML cleanly
+            with (patch.object(a, 'XRAY', xray_path),
+                  patch.object(a, 'HYSTERIA_CFG', hy2_path),
+                  patch.object(a, 'DEVICE_SECRETS', sec_path),
+                  patch.object(a, 'DEVICES_DIR', dev_dir),
+                  patch.object(a, 'PAUSE', root / 'proxy-paused'),
+                  patch.object(a, 'nginx_files', return_value={snip: '# unrestricted\n'}),
+                  patch.object(a, 'active', return_value=True),
+                  patch.object(a, 'test_xray'),
+                  patch.object(a, 'set_xray'),
+                  patch.object(a, 'set_hysteria') as mock_hy2_svc,
+                  patch.object(a, 'guard', side_effect=RuntimeError('iptables boom'))):
+                with self.assertRaisesRegex(RuntimeError, 'iptables boom'):
+                    a.apply(v, [], False, capped_ids=[])
+                self.assertEqual(xray_path.read_text(encoding='utf-8'), orig_xray)
+                self.assertEqual(hy2_path.read_text(encoding='utf-8'), orig_hy2)
+                self.assertEqual(mock_hy2_svc.call_count, 2)
+
+            # Successful apply updates Xray, Hysteria2, local 0600 secrets & URI files
+            with (patch.object(a, 'XRAY', xray_path),
+                  patch.object(a, 'HYSTERIA_CFG', hy2_path),
+                  patch.object(a, 'DEVICE_SECRETS', sec_path),
+                  patch.object(a, 'DEVICES_DIR', dev_dir),
+                  patch.object(a, 'PAUSE', root / 'proxy-paused'),
+                  patch.object(a, 'NGINX_SITE', root / 'missing-site'),
+                  patch.object(a, 'nginx_files', return_value={snip: '# unrestricted\n'}),
+                  patch.object(a, 'active', return_value=True),
+                  patch.object(a, 'test_xray'),
+                  patch.object(a, 'set_xray'),
+                  patch.object(a, 'set_hysteria'),
+                  patch.object(a, 'guard')):
+                a.apply(v, [], False, capped_ids=[])
+            self.assertTrue((dev_dir / 'default.txt').exists())
+            self.assertTrue((dev_dir / 'laptop.txt').exists())
+            hy2_parsed = a.parse_hysteria_config(hy2_path.read_text(encoding='utf-8'))
+            self.assertIn('laptop', hy2_parsed['userpass'])
+            self.assertEqual(hy2_parsed['userpass']['default'], 'SUPER-SECRET-HY2')
+
+            # Agent.report() emits full v1.2 payload with ZERO secrets
+            agent = a.Agent.__new__(a.Agent)
+            agent.state_lock = a.threading.RLock()
+            agent.state = {'view': v, 'monthly': [a.GB, 2 * a.GB], 'daily': a.GB, 'suspended': False}
+            agent.window = a.Window()
+            agent.window.add('203.0.113.5\t200\tapi\tMISS\t200\t0.045')
+            agent.before = (0.0, 100, 90, 0, 0)
+            agent.prev_client_bytes = {}
+            agent.errors = set()
+            agent.control = agent.local = True
+            fake_host = {'hostname': 'us-9929', 'uptimeSec': 999, 'load1': 0.1, 'load5': 0.1, 'load15': 0.1,
+                         'cpuPct': 5.0, 'memTotalMb': 2048, 'memUsedMb': 400, 'swapUsedMb': 0,
+                         'diskTotalGb': 40.0, 'diskUsedGb': 10.0, 'netRxBps': 100.0, 'netTxBps': 200.0}
+            with (patch.object(a, 'XRAY', xray_path),
+                  patch.object(a, 'HYSTERIA_CFG', hy2_path),
+                  patch.object(a, 'sample_end', return_value=(3.0, 130, 115, 300, 600)),
+                  patch.object(a, 'host', return_value=fake_host),
+                  patch.object(a, 'connections_detail', return_value={'total': 2, 'unique_ips': 1, 'ws_conns': 1, 'reality_conns': 0, 'by_tag': {'trojan-ws-443': 1, 'hysteria2-8443': 1}}),
+                  patch.object(a, 'ssh_failures', return_value=a.Counter()),
+                  patch.object(a, 'query_hysteria_online', return_value={'laptop': 1}),
+                  patch.object(a, 'collect_active_clients', return_value=([{'ip': '203.0.113.5', 'channels': ['trojan'], 'conns': 1, 'proxyConns': 1, 'webConns': 0, 'rxBps': 0.0, 'txBps': 0.0, 'bytesIn': 100, 'bytesOut': 200, 'rttMs': 150.0, 'retrans': 0, 'lastSeen': a.iso()}], 10)),
+                  patch.object(a, 'vnstat', return_value=None),
+                  patch.object(a, 'certificate', return_value=80),
+                  patch.object(a, 'stub', return_value=5),
+                  patch.object(a, 'disk_hotspots', return_value={'cacheDirMb': 10.0, 'journalMb': 40.0}),
+                  patch.object(a, 'services_status', return_value=[{'name': 'hysteria-server', 'active': True, 'restarts': 0}]),
+                  patch.object(a, 'recent_errors', return_value=[]),
+                  patch.object(a, 'collect_line_health', return_value={'cake': None, 'clientRttP50Ms': 150.0, 'clientRttP95Ms': 150.0, 'retransRatePct': 0.0, 'probes': []}),
+                  patch.object(a, 'collect_top_processes', return_value=[{'pid': 1, 'name': 'xray', 'memMb': 42.0, 'cpuPct': 1.2}]),
+                  patch.object(a, 'collect_ssh_audit', return_value=([], [])),
+                  patch.object(a, 'active', return_value=True),
+                  patch.object(a, 'run', return_value='Status: active')):
+                rep = agent.report()
+            self.assertEqual(rep['agentVersion'], '1.2.0')
+            self.assertEqual(rep['nginx']['window']['upstreamLatency']['samples'], 1)
+            self.assertTrue(rep['proxy']['hysteriaActive'])
+            self.assertEqual(rep['proxy']['hysteriaPort'], 8443)
+            self.assertEqual([d['id'] for d in rep['proxy']['devices']], ['default', 'laptop'])
+            self.assertEqual(len(rep['activeClients']), 1)
+            self.assertEqual(len(rep['recentClients']), 1)
+            self.assertEqual(rep['processes'][0]['name'], 'xray')
+            dumped = json.dumps(rep)
+            self.assertNotIn('SUPER-SECRET-DEFAULT', dumped)
+            self.assertNotIn('SUPER-SECRET-HY2', dumped)
+            self.assertNotIn(hy2_parsed['userpass']['laptop'], dumped)
 
 
 if __name__ == '__main__':

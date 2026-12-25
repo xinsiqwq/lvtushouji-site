@@ -6,11 +6,13 @@ import type {
   VpsAgentConfig,
   VpsAgentReport,
   VpsCommandRecord,
+  VpsIpGeoSummary,
   VpsLiveTokenResponse,
   VpsStatusResponse,
 } from '../../shared/vps-types';
 import { writeAppLog } from '../lib/app-logger';
 import { ipInCidrs, parseIp } from '../lib/ip-cidr';
+import { enrichIpGeoBatch, isPublicLookupIp, type PreciseIpGeoRecord } from '../lib/ip-geo-enrich';
 import {
   appendHistory,
   buildAgentView,
@@ -18,19 +20,24 @@ import {
   computeVpsAlerts,
   isFreshAgentTimestamp,
   parseStoredDaily,
+  parseStoredDeviceAliases,
   parseStoredHistory,
   parseStoredSiteLimits,
   parseStoredVpsConfig,
   parseVpsCommand,
   sanitizeAgentReport,
+  sanitizeDeviceAliases,
   sanitizeSiteLimits,
   sanitizeVpsConfig,
   signVpsLiveToken,
   SITE_LIMITS_SETTING,
   updateDailyHistory,
+  validateProxyDeviceInput,
   VPS_COMMANDS_MAX,
   VPS_LIVE_STREAM_URL,
   VPS_LIVE_TOKEN_TTL_SEC,
+  VPS_MAX_PROXY_DEVICES,
+  VPS_SETTING_ALIASES,
   VPS_SETTING_COMMANDS,
   VPS_SETTING_CONFIG,
   VPS_SETTING_DAILY,
@@ -155,6 +162,73 @@ async function loadSiteBlockedIps(db: D1Database): Promise<string[]> {
   return rows.results.map((r) => r.value);
 }
 
+const PROXY_DEVICE_PARAM_RE = /^[a-z0-9][a-z0-9_-]{1,23}$/;
+
+function formatIpGeoSummary(rec: PreciseIpGeoRecord): VpsIpGeoSummary {
+  const parts: string[] = [];
+  const rawParts =
+    rec.country === 'CN' ? [rec.region, rec.city, rec.district] : [rec.country, rec.region, rec.city];
+  for (const part of rawParts) {
+    const text = part?.trim();
+    if (!text) continue;
+    if (!parts.some((existing) => existing.toLowerCase() === text.toLowerCase())) {
+      parts.push(text);
+    }
+  }
+  const label = parts.join(' ') || (rec.country === 'CN' ? '中国' : rec.country || '未知');
+  const isp = (rec.ispDetail || rec.asOrganization || '').trim();
+  return {
+    label,
+    isp,
+    country: rec.country ?? null,
+  };
+}
+
+async function resolveIpGeoBatch(
+  db: D1Database,
+  ips: readonly string[],
+  allowLiveLookup: boolean,
+): Promise<Record<string, VpsIpGeoSummary>> {
+  const uniquePublicIps: string[] = [];
+  const seenLower = new Set<string>();
+  for (const raw of ips) {
+    const ip = raw.trim();
+    const lower = ip.toLowerCase();
+    if (!ip || seenLower.has(lower) || !isPublicLookupIp(ip)) continue;
+    seenLower.add(lower);
+    uniquePublicIps.push(ip);
+    if (uniquePublicIps.length >= 40) break;
+  }
+  if (uniquePublicIps.length === 0) return {};
+
+  try {
+    const records = await enrichIpGeoBatch(db, uniquePublicIps, {
+      skipLiveLookup: !allowLiveLookup,
+      maxLiveLookups: allowLiveLookup ? 6 : 0,
+    });
+    const out: Record<string, VpsIpGeoSummary> = {};
+    for (const ip of uniquePublicIps) {
+      const rec = records.get(ip.toLowerCase());
+      if (rec) {
+        out[ip] = formatIpGeoSummary(rec);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function collectReportPublicIps(report: VpsAgentReport | null | undefined): string[] {
+  if (!report) return [];
+  const ips: string[] = [];
+  for (const client of report.activeClients ?? []) ips.push(client.ip);
+  for (const client of report.recentClients ?? []) ips.push(client.ip);
+  for (const sess of report.sshSessions ?? []) ips.push(sess.ip);
+  for (const login of report.sshLogins ?? []) ips.push(login.ip);
+  return ips;
+}
+
 /* ------------------------------------------------------------------ */
 /* VPS agent → Worker (token authenticated, outbound-only from node)   */
 /* ------------------------------------------------------------------ */
@@ -181,7 +255,7 @@ vpsRoutes.post('/api/vps/agent/sync', async (c) => {
     throw new ApiError('来源 IP 未被允许', 403);
   }
 
-  const body = await readBoundedJson(c.req.raw, 65_536);
+  const body = await readBoundedJson(c.req.raw, 131_072);
   if (!isFreshAgentTimestamp(body.ts, now)) {
     throw new ApiError('Agent 时间戳偏差过大，请校准 VPS 时间', 400);
   }
@@ -194,18 +268,27 @@ vpsRoutes.post('/api/vps/agent/sync', async (c) => {
     .bind('vps:nonce:' + body.nonce.toLowerCase(), String(now))
     .run();
   if (!nonce.meta.changes) throw new ApiError('重复心跳', 409);
-  const [latestRaw, historyRaw, dailyRaw, siteLimits, blockedIps, nextSyncSec] = await Promise.all([
+  const [latestRaw, historyRaw, dailyRaw, aliasesRaw, siteLimits, blockedIps, nextSyncSec] = await Promise.all([
     readAdminSetting(db, VPS_SETTING_LATEST),
     readAdminSetting(db, VPS_SETTING_HISTORY),
     readAdminSetting(db, VPS_SETTING_DAILY),
+    readAdminSetting(db, VPS_SETTING_ALIASES),
     readSiteLimits(db),
     loadSiteBlockedIps(db),
     syncDelay(db, config, now),
   ]);
   const previous = parseLatest(latestRaw);
+  const deviceAliases = parseStoredDeviceAliases(aliasesRaw);
   const iso = new Date(now).toISOString();
   const dispatchAllowed = config.controlEnabled && report.applied.localControlAllowed === true;
-  const alerts = computeVpsAlerts({ report, receivedAtMs: now, config, tokenConfigured: true, now });
+  const alerts = computeVpsAlerts({
+    report,
+    receivedAtMs: now,
+    config,
+    tokenConfigured: true,
+    now,
+    aliases: deviceAliases,
+  });
   const alertIds = alerts.filter((a) => a.level !== 'info').map((a) => a.id);
   const fresh = alerts.filter((a) => a.level !== 'info' && !(previous?.alertIds ?? []).includes(a.id));
 
@@ -377,19 +460,24 @@ vpsRoutes.get('/api/admin/vps', async (c) => {
   const env = c.get('costEnv');
   const db = env.DB;
   const now = Date.now();
-  const [configRaw, latestRaw, historyRaw, dailyRaw, commands, siteLimits, countRow, performance] = await Promise.all([
-    readAdminSetting(db, VPS_SETTING_CONFIG),
-    readAdminSetting(db, VPS_SETTING_LATEST),
-    readAdminSetting(db, VPS_SETTING_HISTORY),
-    readAdminSetting(db, VPS_SETTING_DAILY),
-    readCommands(db, now),
-    readSiteLimits(db),
-    db.prepare("SELECT COUNT(*) AS cnt FROM security_blocks WHERE type = 'ip'").first<{ cnt: number }>(),
-    readPerformance(db),
-  ]);
+  const [configRaw, latestRaw, historyRaw, dailyRaw, aliasesRaw, commands, siteLimits, countRow, performance] =
+    await Promise.all([
+      readAdminSetting(db, VPS_SETTING_CONFIG),
+      readAdminSetting(db, VPS_SETTING_LATEST),
+      readAdminSetting(db, VPS_SETTING_HISTORY),
+      readAdminSetting(db, VPS_SETTING_DAILY),
+      readAdminSetting(db, VPS_SETTING_ALIASES),
+      readCommands(db, now),
+      readSiteLimits(db),
+      db.prepare("SELECT COUNT(*) AS cnt FROM security_blocks WHERE type = 'ip'").first<{ cnt: number }>(),
+      readPerformance(db),
+    ]);
   if (c.req.query('watch') === '1') await upsertAdminSetting(db, watchKey, String(now + 210_000)).run();
   const config = parseStoredVpsConfig(configRaw);
   const latest = parseLatest(latestRaw);
+  const deviceAliases = parseStoredDeviceAliases(aliasesRaw);
+  const reportIps = collectReportPublicIps(latest?.report);
+  const ipGeoMap = reportIps.length > 0 ? await resolveIpGeoBatch(db, reportIps, false) : {};
   const tokenConfigured = (env.VPS_AGENT_TOKEN?.trim().length ?? 0) >= 32;
   const response: VpsStatusResponse = {
     performance,
@@ -406,11 +494,162 @@ vpsRoutes.get('/api/admin/vps', async (c) => {
       config: { ...config, syncIntervalSec: latest?.nextSyncSec ?? config.syncIntervalSec },
       tokenConfigured,
       now,
+      aliases: deviceAliases,
     }),
     commands,
     siteBlockedIpCount: Number(countRow?.cnt ?? 0),
+    deviceAliases,
+    ipGeoMap,
   };
   return c.json(response);
+});
+
+vpsRoutes.put('/api/admin/vps/device-aliases', async (c) => {
+  requireCloudAdmin(c.get('cloudCtx'));
+  const db = c.get('costEnv').DB;
+  const body = await readBoundedJson(c.req.raw, 32_768);
+  const aliases = sanitizeDeviceAliases(body.aliases);
+  await upsertAdminSetting(db, VPS_SETTING_ALIASES, JSON.stringify(aliases)).run();
+  return c.json({ aliases });
+});
+
+vpsRoutes.post('/api/admin/vps/ip-geo', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const env = c.get('costEnv');
+  const limitKey = `vps:ip-geo:${ctx.visitorId || ctx.address}`;
+  if (await countRateLimit(env, limitKey, 60_000, 30)) {
+    throw new ApiError('IP 归属查询过于频繁，请稍后再试', 429);
+  }
+  const body = await readBoundedJson(c.req.raw, 8_192);
+  if (!Array.isArray(body.ips)) {
+    throw new ApiError('ips 必须为数组', 400);
+  }
+  if (body.ips.length > 40) {
+    throw new ApiError('单次最多查询 40 个 IP', 400);
+  }
+  const ips = body.ips.filter((item): item is string => typeof item === 'string');
+  const geo = await resolveIpGeoBatch(env.DB, ips, true);
+  return c.json({ geo });
+});
+
+vpsRoutes.post('/api/admin/vps/devices', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const env = c.get('costEnv');
+  const db = env.DB;
+  const body = await readBoundedJson(c.req.raw, 8_192);
+  validateProxyDeviceInput(body);
+  const operator = await confirmOperator(env, ctx, body.adminPassword);
+  const current = parseStoredVpsConfig(await readAdminSetting(db, VPS_SETTING_CONFIG));
+  if (body.updatedAt !== undefined && current.updatedAt !== body.updatedAt) {
+    throw new ApiError('配置已变更，请刷新后再试', 409);
+  }
+  const existing = current.proxyDevices ?? [];
+  if (existing.length >= VPS_MAX_PROXY_DEVICES) {
+    throw new ApiError(`代理子设备最多 ${VPS_MAX_PROXY_DEVICES} 个`, 400);
+  }
+  const device = validateProxyDeviceInput(
+    body,
+    existing.map((d) => d.id),
+  );
+  const devices = [...existing, device];
+  const next: VpsAgentConfig = {
+    ...current,
+    proxyDevices: devices,
+    updatedAt: new Date().toISOString(),
+  };
+  await upsertAdminSetting(db, VPS_SETTING_CONFIG, JSON.stringify(next)).run();
+  noteSecurityEvent(
+    ctx,
+    'policy',
+    `操作人 ${operator} 新增代理子设备 ${device.id}（${device.label}，协议：${device.protocols.join('/')}）`,
+  );
+  return c.json({ device, devices, config: next });
+});
+
+vpsRoutes.patch('/api/admin/vps/devices/:id', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const env = c.get('costEnv');
+  const db = env.DB;
+  const id = (c.req.param('id') || '').trim();
+  const idLower = id.toLowerCase();
+  if (idLower === 'default' || idLower === 'api') {
+    throw new ApiError('主账号或保留设备不可修改', 400);
+  }
+  if (!PROXY_DEVICE_PARAM_RE.test(id)) {
+    throw new ApiError('无效的设备 ID', 400);
+  }
+  const body = await readBoundedJson(c.req.raw, 8_192);
+  const operator = await confirmOperator(env, ctx, body.adminPassword);
+  const current = parseStoredVpsConfig(await readAdminSetting(db, VPS_SETTING_CONFIG));
+  if (body.updatedAt !== undefined && current.updatedAt !== body.updatedAt) {
+    throw new ApiError('配置已变更，请刷新后再试', 409);
+  }
+  const existing = current.proxyDevices ?? [];
+  const idx = existing.findIndex((d) => d.id === id);
+  if (idx < 0) {
+    throw new ApiError('未找到该代理子设备', 404);
+  }
+  const prev = existing[idx]!;
+  const device = validateProxyDeviceInput({
+    id: prev.id,
+    label: body.label !== undefined ? body.label : prev.label,
+    enabled: body.enabled !== undefined ? body.enabled : prev.enabled,
+    protocols: body.protocols !== undefined ? body.protocols : prev.protocols,
+    monthlyCapGb: body.monthlyCapGb !== undefined ? body.monthlyCapGb : prev.monthlyCapGb,
+    note: body.note !== undefined ? body.note : prev.note,
+    createdAt: prev.createdAt,
+  });
+  const devices = existing.map((d, i) => (i === idx ? device : d));
+  const next: VpsAgentConfig = {
+    ...current,
+    proxyDevices: devices,
+    updatedAt: new Date().toISOString(),
+  };
+  await upsertAdminSetting(db, VPS_SETTING_CONFIG, JSON.stringify(next)).run();
+  noteSecurityEvent(
+    ctx,
+    'policy',
+    `操作人 ${operator} 更新代理子设备 ${device.id}（${device.enabled ? '启用' : '停用'}，上限 ${device.monthlyCapGb} GB）`,
+  );
+  return c.json({ device, devices, config: next });
+});
+
+vpsRoutes.delete('/api/admin/vps/devices/:id', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const env = c.get('costEnv');
+  const db = env.DB;
+  const id = (c.req.param('id') || '').trim();
+  const idLower = id.toLowerCase();
+  if (idLower === 'default' || idLower === 'api') {
+    throw new ApiError('主账号或保留设备不可删除', 400);
+  }
+  if (!PROXY_DEVICE_PARAM_RE.test(id)) {
+    throw new ApiError('无效的设备 ID', 400);
+  }
+  const body = await readBoundedJson(c.req.raw, 4_096).catch(() => ({}) as Record<string, unknown>);
+  const operator = await confirmOperator(env, ctx, body.adminPassword);
+  const current = parseStoredVpsConfig(await readAdminSetting(db, VPS_SETTING_CONFIG));
+  if (body.updatedAt !== undefined && current.updatedAt !== body.updatedAt) {
+    throw new ApiError('配置已变更，请刷新后再试', 409);
+  }
+  const existing = current.proxyDevices ?? [];
+  const removed = existing.find((d) => d.id === id);
+  if (!removed) {
+    throw new ApiError('未找到该代理子设备', 404);
+  }
+  const devices = existing.filter((d) => d.id !== id);
+  const next: VpsAgentConfig = {
+    ...current,
+    proxyDevices: devices,
+    updatedAt: new Date().toISOString(),
+  };
+  await upsertAdminSetting(db, VPS_SETTING_CONFIG, JSON.stringify(next)).run();
+  noteSecurityEvent(ctx, 'policy', `操作人 ${operator} 删除代理子设备 ${removed.id}（${removed.label}）`);
+  return c.json({ ok: true, id: removed.id, devices, config: next });
 });
 
 vpsRoutes.post('/api/admin/vps/live-token', async (c) => {

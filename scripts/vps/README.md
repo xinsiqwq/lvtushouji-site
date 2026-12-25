@@ -70,4 +70,37 @@ python3 /opt/lvt-agent/enable-live-sse.py --update --apply-with-backup /root/lvt
 ssh -N -L 18088:127.0.0.1:18088 root@<VPS地址>
 ```
 
-在本地浏览器打开 `http://127.0.0.1:18088/` 即可查看实时主机、vnStat、Nginx 4 态缓存、Xray 分入站速率、服务重启与近 1 小时报错。通过 Nginx 反代携带 `X-Lvt-Via-Nginx` 请求头访问 `/` 或 `/local-stream` 会被直接拒绝（`403`）。
+在本地浏览器打开 `http://127.0.0.1:18088/` 即可查看实时主机、vnStat、Nginx 4 态缓存、Xray 分入站速率、在线设备列表、服务重启与近 1 小时报错。通过 Nginx 反代携带 `X-Lvt-Via-Nginx` 请求头访问 `/` 或 `/local-stream` 会被直接拒绝（`403`）。
+
+## v1.2 多协议代理栈、子设备与线路监控（v1.2.0）
+
+`lvt-agent.py` v1.2.0 在完全兼容 v1.1.0 的基础上新增：
+
+- **四协议并行入站**：
+  - `trojan-ws-443`（Trojan over WebSocket · 443，Nginx 反代至 `127.0.0.1:18089`）
+  - `vless-xhttp-443`（VLESS over XHTTP · 443，Nginx 反代至 `127.0.0.1:18090`）
+  - `vless-reality-8443`（VLESS Reality · 8443/tcp，伪装目标 `www.microsoft.com:443`）
+  - `hysteria2-8443`（Hysteria2 · 8443/udp，QUIC 拥塞控制，本地流量统计接口 `127.0.0.1:19999`）
+- **零密钥外泄多设备管理**：
+  - 后台仅保存子设备的元数据（`id`、名称、启用状态、协议列表、月流量上限），严禁向 Worker 传输任何密码、UUID、私钥或客户端 URI。
+  - 所有子设备密钥与生成的标准导入链接严格保存在 VPS 本地 `/var/lib/lvt-agent/device-secrets.json` 与 `/var/lib/lvt-agent/devices/<id>.txt`（权限 `0600`，完全遵守 `lvt-agent.service` 的 `ProtectHome=yes` 沙箱）。
+  - 迁移脚本会自动建立便捷软链 `/root/xray-devices -> /var/lib/lvt-agent/devices`。在 VPS 上执行 `cat /root/xray-devices/default.txt` 或 `cat /root/xray-devices/<设备id>.txt` 即可复制各协议导入链接（原 `default` 主账号的 Trojan 密码、VLESS UUID 与 WS 路径永不修改或删除）。
+- **深度可观测性与远程运维**：
+  - Nginx 6 列日志（追加 `$upstream_response_time`）计算回源延迟 P50/P95/慢请求占比，并结合 `ss -Htnpi` 输出实时在线设备显微镜（按通道自动标注 `trojan`/`xhttp`/`reality`/`hysteria2`/`web`/`ssh`）与 24 小时历史活跃环。
+  - 采集 9929 线路 CAKE 队列延迟/丢包、客户端 RTT P50/P95、重传率与 3 路出站 TCP 探针（30 秒缓存），以及 Top 6 内存进程与 SSH 会话/登录审计。
+  - 新增远程指令：`vacuum_journal`（执行 `journalctl --vacuum-size=50M` 并返回当前占用）与 `restart_hysteria`（重启并校验 `hysteria-server`）。
+
+### 使用 `enable-v12-stack.py` 幂等升级 VPS
+
+```bash
+# 1. 隔离预检（执行 xray run -test 与独立临时目录 nginx -t，不改动任何线上配置）
+python3 /opt/lvt-agent/enable-v12-stack.py --dry-run
+
+# 2. 备份并一键应用（tcp_notsent_lowat、Xray XHTTP/DNS/用户统计、Nginx 6 列日志与 XHTTP 反代、Hysteria2 8443/udp、/root/xray-devices 软链与 default.txt）
+python3 /opt/lvt-agent/enable-v12-stack.py --apply-with-backup /root/lvt-v12-backup-$(date +%Y%m%d%H%M)
+
+# 3. 核验线上 v1.2 运行状态（只读，不输出任何密钥）
+python3 /opt/lvt-agent/enable-v12-stack.py --verify
+```
+
+- 如暂不部署 Hysteria2，可附加 `--no-hysteria2`。任意步骤校验失败都会自动回滚 Nginx、Xray 与 systemd 配置。

@@ -1,8 +1,9 @@
 import { env, SELF } from 'cloudflare:test';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import app from '../../src/server/index';
 import { clearDownloadAccelCacheForTests } from '../../src/server/lib/download-accel';
 import { ipInCidrs, isValidIpOrCidr, parseCidr } from '../../src/server/lib/ip-cidr';
+import { setIpGeoFetchForTests } from '../../src/server/lib/ip-geo-enrich';
 import {
   appendHistory,
   buildAgentView,
@@ -13,17 +14,24 @@ import {
   parseStoredDaily,
   parseVpsCommand,
   sanitizeAgentReport,
+  sanitizeDeviceAliases,
+  sanitizeProxyDevices,
   sanitizeSiteLimits,
   sanitizeVpsConfig,
   updateDailyHistory,
+  validateProxyDeviceInput,
   VPS_DAILY_MAX_DAYS,
   VPS_LIVE_STREAM_URL,
 } from '../../src/server/lib/vps-agent';
 import type { AppBindings } from '../../src/server/types';
 import type {
+  VpsAgentConfig,
   VpsAgentReport,
   VpsDailyPoint,
+  VpsDeviceAlias,
+  VpsIpGeoSummary,
   VpsLiveTokenResponse,
+  VpsProxyDeviceSpec,
   VpsStatusResponse,
 } from '../../src/shared/vps-types';
 import { resetTestDatabase } from './test-db';
@@ -206,6 +214,8 @@ describe('VPS config / limits validation', () => {
 
   it('only accepts whitelisted operator commands', () => {
     expect(parseVpsCommand({ command: 'purge_cache' })).toEqual({ command: 'purge_cache' });
+    expect(parseVpsCommand({ command: 'vacuum_journal' })).toEqual({ command: 'vacuum_journal' });
+    expect(parseVpsCommand({ command: 'restart_hysteria' })).toEqual({ command: 'restart_hysteria' });
     expect(parseVpsCommand({ command: 'unban', arg: '198.51.100.7' })).toEqual({
       command: 'unban',
       arg: '198.51.100.7',
@@ -1107,5 +1117,784 @@ describe('Plan C telemetry sanitization, daily rollups, live token & Admin CSP',
     expect(jsRes.status).toBe(200);
     const jsCsp = jsRes.headers.get('Content-Security-Policy') || '';
     expect(getConnectSrc(jsCsp)).not.toContain('https://cn.lvtushouji.xyz');
+  });
+});
+
+describe('VPS v1.2 telemetry, device aliases, sub-device CRUD & IP geo', () => {
+  beforeEach(async () => {
+    await resetTestDatabase(env.DB);
+    await env.DB.prepare('DELETE FROM ip_geo_cache').run();
+    clearDownloadAccelCacheForTests();
+    setIpGeoFetchForTests(null);
+  });
+
+  afterEach(() => {
+    setIpGeoFetchForTests(null);
+  });
+
+  it('sanitizes v1.2 report fields with clamping/filtering and omits them when absent', () => {
+    const now = Date.UTC(2026, 11, 25, 11, 0, 0);
+
+    // 1) Absent v1.2 fields remain omitted for backward compatibility
+    const legacy = sanitizeAgentReport(sampleReport(), now);
+    expect('upstreamLatency' in legacy.nginx.window).toBe(false);
+    expect('hysteriaActive' in legacy.proxy).toBe(false);
+    expect('hysteriaPort' in legacy.proxy).toBe(false);
+    expect('devices' in legacy.proxy).toBe(false);
+    expect('activeClients' in legacy).toBe(false);
+    expect('recentClients' in legacy).toBe(false);
+    expect('lineHealth' in legacy).toBe(false);
+    expect('processes' in legacy).toBe(false);
+    expect('sshSessions' in legacy).toBe(false);
+    expect('sshLogins' in legacy).toBe(false);
+
+    // 2) Full v1.2 report with hostile / out-of-range / malformed entries
+    const raw = sampleReport({ agentVersion: '1.2.0' });
+    Object.assign((raw.nginx as Record<string, unknown>).window as Record<string, unknown>, {
+      upstreamLatency: {
+        samples: 42.9,
+        p50Ms: -5,
+        p95Ms: 999_999,
+        maxMs: 250.556,
+        slowCount: -3,
+        slowPct: 145,
+      },
+    });
+    Object.assign(raw.proxy as Record<string, unknown>, {
+      hysteriaActive: true,
+      hysteriaPort: 99_999,
+      devices: [
+        {
+          id: 'default',
+          label: '主设备\u0007',
+          isDefault: true,
+          enabled: true,
+          suspendedByCap: false,
+          protocols: ['trojan', 'xhttp', 'reality', 'hysteria2', 'bad-proto', 'trojan'],
+          onlineConns: 4.8,
+          upBps: -10,
+          downBps: 2e15,
+          todayGb: 1.234,
+          monthUpGb: -1,
+          monthDownGb: 15.678,
+          monthlyCapGb: 0,
+          infoPath: '/root/xray-devices/default.txt\n',
+        },
+        {
+          id: 'phone_1',
+          label: '',
+          isDefault: false,
+          enabled: true,
+          suspendedByCap: true,
+          protocols: ['reality'],
+          onlineConns: 0,
+          upBps: 100,
+          downBps: 200,
+          todayGb: 0.5,
+          monthUpGb: 10,
+          monthDownGb: 40,
+          monthlyCapGb: 50,
+          infoPath: '/root/xray-devices/phone_1.txt',
+        },
+        { id: '../evil', label: 'Bad', protocols: ['trojan'] },
+        { id: 'UPPER_CASE', label: 'Bad2', protocols: ['trojan'] },
+      ],
+    });
+    raw.activeClients = [
+      {
+        ip: '203.0.113.10',
+        channels: ['trojan', 'xhttp', 'bogus', 'trojan'],
+        conns: 5.9,
+        proxyConns: -2,
+        webConns: 1.2,
+        rxBps: -5,
+        txBps: 2e15,
+        bytesIn: 1024,
+        bytesOut: 2048,
+        rttMs: 99_999,
+        retrans: 3.7,
+        lastSeen: 'invalid-date',
+        firstSeen: '2026-12-25T10:00:00Z',
+        deviceIds: ['default', '../bad', 'default', 'phone_1'],
+      },
+      {
+        ip: '2001:db8::42',
+        channels: ['hysteria2', 'web'],
+        conns: 2,
+        proxyConns: 1,
+        webConns: 1,
+        rxBps: 100,
+        txBps: 200,
+        bytesIn: 50,
+        bytesOut: 80,
+        rttMs: null,
+        retrans: 0,
+        lastSeen: '2026-12-25T10:59:00Z',
+      },
+      { ip: 'not-an-ip', channels: ['trojan'], conns: 1 },
+    ];
+    raw.recentClients = [
+      {
+        ip: '198.51.100.22',
+        channels: ['reality'],
+        conns: 0,
+        proxyConns: 0,
+        webConns: 0,
+        rxBps: 0,
+        txBps: 0,
+        bytesIn: 4096,
+        bytesOut: 8192,
+        rttMs: 148.234,
+        retrans: 1,
+        lastSeen: '2026-12-25T09:30:00Z',
+      },
+      { ip: '999.999.999.999', channels: ['web'], conns: 1 },
+    ];
+    raw.lineHealth = {
+      cake: {
+        bandwidth: '250Mbit\u0007',
+        avDelayMs: -1,
+        pkDelayMs: 99_999,
+        drops: 12.8,
+        backlogBytes: -50,
+        spFlows: 3.9,
+        bkFlows: 2e9,
+      },
+      clientRttP50Ms: 142.456,
+      clientRttP95Ms: null,
+      retransRatePct: 250,
+      probes: [
+        { name: 'Cloudflare', target: '1.1.1.1:443', ok: true, rttMs: 12.345 },
+        { name: 'CN-CT', target: '202.97.0.1:443', ok: false, rttMs: null },
+        { name: '', target: '8.8.8.8:443', ok: true, rttMs: 5 },
+        { name: 'NoTarget', target: '', ok: true, rttMs: 5 },
+      ],
+    };
+    raw.processes = [
+      { pid: 123.7, name: 'xray\u0000', memMb: 55.126, cpuPct: 12.345 },
+      { pid: 0, name: 'zero-pid', memMb: 10, cpuPct: 1 },
+      { pid: 456, name: '   ', memMb: 10, cpuPct: 1 },
+      { pid: 789, name: 'hysteria', memMb: -5, cpuPct: 20_000 },
+    ];
+    raw.sshSessions = [
+      { user: 'root', tty: 'pts/0', ip: '203.0.113.5', since: '2026-12-25 10:00' },
+      { user: '', tty: 'pts/1', ip: '203.0.113.6', since: '2026-12-25 10:01' },
+      { user: 'ops', tty: '', ip: '203.0.113.7', since: '2026-12-25 10:02' },
+    ];
+    raw.sshLogins = [
+      { user: 'root', ip: '203.0.113.5', method: 'publickey', at: '2026-12-25T09:00:00Z' },
+      { user: 'admin', ip: '198.51.100.9', method: '', at: '2026-12-25T09:15:00Z' },
+      { user: 'root', ip: 'bad-ip', method: 'password', at: '2026-12-25T09:20:00Z' },
+      { user: '', ip: '203.0.113.8', method: 'publickey', at: '2026-12-25T09:25:00Z' },
+    ];
+
+    const sanitized = sanitizeAgentReport(raw, now);
+    expect(sanitized.nginx.window.upstreamLatency).toEqual({
+      samples: 42,
+      p50Ms: 0,
+      p95Ms: 120_000,
+      maxMs: 250.56,
+      slowCount: 0,
+      slowPct: 100,
+    });
+    expect(sanitized.proxy.hysteriaActive).toBe(true);
+    expect(sanitized.proxy.hysteriaPort).toBe(65_535);
+    expect(sanitized.proxy.devices).toEqual([
+      {
+        id: 'default',
+        label: '主设备',
+        isDefault: true,
+        enabled: true,
+        suspendedByCap: false,
+        protocols: ['trojan', 'xhttp', 'reality', 'hysteria2'],
+        onlineConns: 4,
+        upBps: 0,
+        downBps: 1e12,
+        todayGb: 1.23,
+        monthUpGb: 0,
+        monthDownGb: 15.68,
+        monthlyCapGb: 0,
+        infoPath: '/root/xray-devices/default.txt',
+      },
+      {
+        id: 'phone_1',
+        label: 'phone_1',
+        isDefault: false,
+        enabled: true,
+        suspendedByCap: true,
+        protocols: ['reality'],
+        onlineConns: 0,
+        upBps: 100,
+        downBps: 200,
+        todayGb: 0.5,
+        monthUpGb: 10,
+        monthDownGb: 40,
+        monthlyCapGb: 50,
+        infoPath: '/root/xray-devices/phone_1.txt',
+      },
+    ]);
+    expect(sanitized.activeClients).toEqual([
+      {
+        ip: '203.0.113.10',
+        channels: ['trojan', 'xhttp'],
+        conns: 5,
+        proxyConns: 0,
+        webConns: 1,
+        rxBps: 0,
+        txBps: 1e12,
+        bytesIn: 1024,
+        bytesOut: 2048,
+        rttMs: 60_000,
+        retrans: 3,
+        lastSeen: new Date(now).toISOString(),
+        firstSeen: '2026-12-25T10:00:00.000Z',
+        deviceIds: ['default', 'phone_1'],
+      },
+      {
+        ip: '2001:db8::42',
+        channels: ['hysteria2', 'web'],
+        conns: 2,
+        proxyConns: 1,
+        webConns: 1,
+        rxBps: 100,
+        txBps: 200,
+        bytesIn: 50,
+        bytesOut: 80,
+        rttMs: null,
+        retrans: 0,
+        lastSeen: '2026-12-25T10:59:00.000Z',
+      },
+    ]);
+    expect(sanitized.recentClients).toHaveLength(1);
+    expect(sanitized.recentClients?.[0]?.rttMs).toBe(148.23);
+    expect(sanitized.lineHealth).toEqual({
+      cake: {
+        bandwidth: '250Mbit',
+        avDelayMs: 0,
+        pkDelayMs: 60_000,
+        drops: 12,
+        backlogBytes: 0,
+        spFlows: 3,
+        bkFlows: 1e7,
+      },
+      clientRttP50Ms: 142.46,
+      clientRttP95Ms: null,
+      retransRatePct: 100,
+      probes: [
+        { name: 'Cloudflare', target: '1.1.1.1:443', ok: true, rttMs: 12.35 },
+        { name: 'CN-CT', target: '202.97.0.1:443', ok: false, rttMs: null },
+      ],
+    });
+    expect(sanitized.processes).toEqual([
+      { pid: 123, name: 'xray', memMb: 55.13, cpuPct: 12.35 },
+      { pid: 789, name: 'hysteria', memMb: 0, cpuPct: 10_000 },
+    ]);
+    expect(sanitized.sshSessions).toEqual([
+      { user: 'root', tty: 'pts/0', ip: '203.0.113.5', since: '2026-12-25 10:00' },
+    ]);
+    expect(sanitized.sshLogins).toEqual([
+      { user: 'root', ip: '203.0.113.5', method: 'publickey', at: '2026-12-25T09:00:00.000Z' },
+      { user: 'admin', ip: '198.51.100.9', method: 'unknown', at: '2026-12-25T09:15:00.000Z' },
+    ]);
+  });
+
+  it('persists device aliases via PUT and surfaces deviceAliases plus unknown-proxy-device, cake-delay & line-probe alerts', async () => {
+    const unauth = await SELF.fetch(`${ORIGIN}/api/admin/vps/device-aliases`, {
+      method: 'PUT',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ aliases: [] }),
+    });
+    expect(unauth.status).toBe(401);
+
+    const auth = await setupAdmin();
+
+    // Invalid IP/CIDR rejected with 400
+    const badRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/device-aliases`, {
+      method: 'PUT',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ aliases: [{ pattern: 'not-a-cidr', label: 'Bad', trusted: true }] }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // Valid aliases saved WITHOUT requiring secondary adminPassword
+    const putRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/device-aliases`, {
+      method: 'PUT',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({
+        aliases: [
+          { id: 'home_wifi', pattern: '198.51.100.0/24', label: '家用宽带', trusted: true, note: '主力' },
+          { id: 'dup_pattern', pattern: '198.51.100.0/24', label: '重复段', trusted: false },
+          { pattern: '203.0.113.5', label: '办公室', trusted: false, note: '仅备注' },
+        ],
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const putJson = (await putRes.json()) as { aliases: VpsDeviceAlias[] };
+    expect(putJson.aliases).toHaveLength(2);
+    expect(putJson.aliases[0]).toMatchObject({
+      id: 'home_wifi',
+      pattern: '198.51.100.0/24',
+      label: '家用宽带',
+      trusted: true,
+      note: '主力',
+    });
+
+    // Agent reports a trusted proxy IP, private proxy IP, public web-only IP, and one UNKNOWN public proxy IP
+    // plus high CAKE delay (>= 30ms) and a failing probe
+    const report = sampleReport({ agentVersion: '1.2.0' });
+    report.activeClients = [
+      {
+        ip: '198.51.100.42',
+        channels: ['trojan'],
+        conns: 2,
+        proxyConns: 2,
+        webConns: 0,
+        rxBps: 1000,
+        txBps: 2000,
+        bytesIn: 100,
+        bytesOut: 200,
+        rttMs: 140,
+        retrans: 0,
+        lastSeen: new Date().toISOString(),
+      },
+      {
+        ip: '10.0.0.5',
+        channels: ['xhttp'],
+        conns: 1,
+        proxyConns: 1,
+        webConns: 0,
+        rxBps: 0,
+        txBps: 0,
+        bytesIn: 10,
+        bytesOut: 20,
+        rttMs: 5,
+        retrans: 0,
+        lastSeen: new Date().toISOString(),
+      },
+      {
+        ip: '1.1.1.1',
+        channels: ['web'],
+        conns: 1,
+        proxyConns: 0,
+        webConns: 1,
+        rxBps: 0,
+        txBps: 0,
+        bytesIn: 10,
+        bytesOut: 20,
+        rttMs: 20,
+        retrans: 0,
+        lastSeen: new Date().toISOString(),
+      },
+      {
+        ip: '198.51.101.88',
+        channels: ['reality'],
+        conns: 3,
+        proxyConns: 3,
+        webConns: 0,
+        rxBps: 500,
+        txBps: 1500,
+        bytesIn: 500,
+        bytesOut: 1500,
+        rttMs: 180,
+        retrans: 1,
+        lastSeen: new Date().toISOString(),
+      },
+    ];
+    report.lineHealth = {
+      cake: {
+        bandwidth: '250Mbit',
+        avDelayMs: 36.4,
+        pkDelayMs: 88.2,
+        drops: 4,
+        backlogBytes: 12_000,
+        spFlows: 2,
+        bkFlows: 1,
+      },
+      clientRttP50Ms: 150,
+      clientRttP95Ms: 190,
+      retransRatePct: 0.4,
+      probes: [
+        { name: 'Cloudflare', target: '1.1.1.1:443', ok: true, rttMs: 3.2 },
+        { name: 'CU-9929', target: '219.158.1.1:443', ok: false, rttMs: null },
+      ],
+    };
+
+    expect((await agentSync(report)).status).toBe(200);
+
+    const statusRes = await SELF.fetch(`${ORIGIN}/api/admin/vps`, { headers: adminHeaders(auth) });
+    expect(statusRes.status).toBe(200);
+    const status = (await statusRes.json()) as VpsStatusResponse;
+    expect(status.deviceAliases).toHaveLength(2);
+    expect(status.deviceAliases?.[0]?.pattern).toBe('198.51.100.0/24');
+
+    const alertById = new Map(status.alerts.map((a) => [a.id, a]));
+    expect(alertById.get('unknown-proxy-device')).toMatchObject({
+      level: 'warn',
+      detail: expect.stringContaining('198.51.101.88'),
+    });
+    expect(alertById.get('unknown-proxy-device')?.detail).not.toContain('198.51.100.42');
+    expect(alertById.get('unknown-proxy-device')?.detail).not.toContain('1.1.1.1');
+    expect(alertById.get('cake-delay')).toMatchObject({ level: 'warn' });
+    expect(alertById.get('line-probe')).toMatchObject({
+      level: 'warn',
+      detail: expect.stringContaining('CU-9929'),
+    });
+
+    // Healthy report with trusted alias & low CAKE delay triggers none of the 3 alerts
+    const healthyNow = Date.now();
+    const healthy = sanitizeAgentReport(report, healthyNow);
+    healthy.activeClients = [healthy.activeClients![0]!];
+    healthy.lineHealth!.cake!.avDelayMs = 8.5;
+    healthy.lineHealth!.probes = [{ name: 'Cloudflare', target: '1.1.1.1:443', ok: true, rttMs: 3.2 }];
+    const healthyIds = computeVpsAlerts({
+      report: healthy,
+      receivedAtMs: healthyNow,
+      config: DEFAULT_VPS_CONFIG,
+      tokenConfigured: true,
+      now: healthyNow,
+      aliases: sanitizeDeviceAliases([{ pattern: '198.51.100.0/24', label: '家', trusted: true }]),
+    }).map((a) => a.id);
+    expect(healthyIds).not.toContain('unknown-proxy-device');
+    expect(healthyIds).not.toContain('cake-delay');
+    expect(healthyIds).not.toContain('line-probe');
+  });
+
+  it('manages proxy sub-devices with strict zero-secret metadata, password checks, reserved IDs, and agent view propagation', async () => {
+    // Direct unit checks on validators
+    expect(() => validateProxyDeviceInput({ id: 'default', label: '主', protocols: ['trojan'] })).toThrow();
+    expect(() => validateProxyDeviceInput({ id: 'API', label: 'API', protocols: ['trojan'] })).toThrow();
+    expect(() => sanitizeProxyDevices([{ id: 'dev-1', label: 'A', protocols: [] }])).toThrow();
+
+    const unauth = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'ipad', label: 'iPad', protocols: ['trojan'] }),
+    });
+    expect(unauth.status).toBe(401);
+
+    const auth = await setupAdmin();
+
+    // Baseline sync to capture initial configHash without proxyDevices
+    const baseSync = (await (await agentSync(sampleReport())).json()) as {
+      view: { configHash: string; proxyDevices?: VpsProxyDeviceSpec[] };
+    };
+    expect(baseSync.view.proxyDevices).toEqual([]);
+
+    // Secondary admin password required (missing or wrong -> 403)
+    const noPass = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices`, {
+      method: 'POST',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ id: 'ipad-pro', label: 'iPad Pro', protocols: ['trojan'] }),
+    });
+    expect(noPass.status).toBe(403);
+
+    const wrongPass = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices`, {
+      method: 'POST',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({
+        adminPassword: 'wrong-password',
+        id: 'ipad-pro',
+        label: 'iPad Pro',
+        protocols: ['trojan'],
+      }),
+    });
+    expect(wrongPass.status).toBe(403);
+
+    // Reserved IDs 'default' and 'api' forbidden (400) across POST / PATCH / DELETE
+    for (const reserved of ['default', 'Default', 'api', 'API']) {
+      const postRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices`, {
+        method: 'POST',
+        headers: adminHeaders(auth),
+        body: JSON.stringify({ adminPassword, id: reserved, label: 'Reserved', protocols: ['trojan'] }),
+      });
+      expect(postRes.status).toBe(400);
+
+      const patchRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices/${reserved}`, {
+        method: 'PATCH',
+        headers: adminHeaders(auth),
+        body: JSON.stringify({ adminPassword, label: 'Nope' }),
+      });
+      expect(patchRes.status).toBe(400);
+
+      const delRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices/${reserved}`, {
+        method: 'DELETE',
+        headers: adminHeaders(auth),
+        body: JSON.stringify({ adminPassword }),
+      });
+      expect(delRes.status).toBe(400);
+    }
+
+    // Create sub-device with unexpected secret keys -> strictly stripped!
+    const createRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices`, {
+      method: 'POST',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({
+        adminPassword,
+        id: 'ipad-pro',
+        label: '我的 iPad',
+        enabled: true,
+        protocols: ['trojan', 'xhttp', 'reality', 'hysteria2'],
+        monthlyCapGb: 120.5,
+        note: '随身平板',
+        password: 'leak-password-123',
+        uuid: '00000000-1111-2222-3333-444444444444',
+        privateKey: 'super-secret-private-key',
+        uri: 'trojan://leak@example.com:443',
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    const createdText = await createRes.text();
+    expect(createdText).not.toContain('leak-password-123');
+    expect(createdText).not.toContain('00000000-1111-2222-3333-444444444444');
+    expect(createdText).not.toContain('super-secret-private-key');
+    expect(createdText).not.toContain('trojan://leak');
+    const created = JSON.parse(createdText) as {
+      device: VpsProxyDeviceSpec;
+      devices: VpsProxyDeviceSpec[];
+      config: VpsAgentConfig;
+    };
+    expect(Object.keys(created.device).sort()).toEqual([
+      'createdAt',
+      'enabled',
+      'id',
+      'label',
+      'monthlyCapGb',
+      'note',
+      'protocols',
+    ]);
+    expect(created.device).toMatchObject({
+      id: 'ipad-pro',
+      label: '我的 iPad',
+      enabled: true,
+      protocols: ['trojan', 'xhttp', 'reality', 'hysteria2'],
+      monthlyCapGb: 120.5,
+      note: '随身平板',
+    });
+
+    // Duplicate ID rejected with 409
+    const dupRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices`, {
+      method: 'POST',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({
+        adminPassword,
+        id: 'ipad-pro',
+        label: '重复设备',
+        protocols: ['trojan'],
+      }),
+    });
+    expect(dupRes.status).toBe(409);
+
+    // buildAgentView configHash changes and /api/vps/agent/sync propagates proxyDevices
+    const viewBefore = await buildAgentView(DEFAULT_VPS_CONFIG, DEFAULT_SITE_LIMITS, []);
+    const viewAfter = await buildAgentView(created.config, DEFAULT_SITE_LIMITS, []);
+    expect(viewAfter.configHash).not.toBe(viewBefore.configHash);
+    expect(viewAfter.proxyDevices).toEqual([created.device]);
+
+    const syncAfterCreate = (await (await agentSync(sampleReport())).json()) as {
+      view: { configHash: string; proxyDevices?: VpsProxyDeviceSpec[] };
+    };
+    expect(syncAfterCreate.view.configHash).not.toBe(baseSync.view.configHash);
+    expect(syncAfterCreate.view.proxyDevices).toEqual([created.device]);
+
+    // Partial config update preserves existing proxyDevices
+    const preserved = sanitizeVpsConfig({ nodeName: 'edge-renamed' }, created.config);
+    expect(preserved.proxyDevices).toEqual([created.device]);
+
+    // PATCH requires password (403 without) and updates cleanly
+    const patchNoPass = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices/ipad-pro`, {
+      method: 'PATCH',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(patchNoPass.status).toBe(403);
+
+    const patchMissing = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices/missing-dev`, {
+      method: 'PATCH',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ adminPassword, enabled: false }),
+    });
+    expect(patchMissing.status).toBe(404);
+
+    const patchRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices/ipad-pro`, {
+      method: 'PATCH',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({
+        adminPassword,
+        label: '客厅 iPad',
+        enabled: false,
+        protocols: ['xhttp', 'hysteria2'],
+        monthlyCapGb: 60,
+        note: '暂停中',
+        password: 'never-stored',
+      }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchedText = await patchRes.text();
+    expect(patchedText).not.toContain('never-stored');
+    const patched = JSON.parse(patchedText) as { device: VpsProxyDeviceSpec; devices: VpsProxyDeviceSpec[] };
+    expect(patched.device).toMatchObject({
+      id: 'ipad-pro',
+      label: '客厅 iPad',
+      enabled: false,
+      protocols: ['xhttp', 'hysteria2'],
+      monthlyCapGb: 60,
+      note: '暂停中',
+      createdAt: created.device.createdAt,
+    });
+
+    const syncAfterPatch = (await (await agentSync(sampleReport())).json()) as {
+      view: { configHash: string; proxyDevices?: VpsProxyDeviceSpec[] };
+    };
+    expect(syncAfterPatch.view.configHash).not.toBe(syncAfterCreate.view.configHash);
+    expect(syncAfterPatch.view.proxyDevices).toEqual([patched.device]);
+
+    // DELETE requires password (403 without) and removes device cleanly
+    const delNoPass = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices/ipad-pro`, {
+      method: 'DELETE',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({}),
+    });
+    expect(delNoPass.status).toBe(403);
+
+    const delRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices/ipad-pro`, {
+      method: 'DELETE',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ adminPassword }),
+    });
+    expect(delRes.status).toBe(200);
+    const deleted = (await delRes.json()) as { ok: boolean; id: string; devices: VpsProxyDeviceSpec[] };
+    expect(deleted).toMatchObject({ ok: true, id: 'ipad-pro', devices: [] });
+
+    // Second delete returns 404
+    const delAgain = await SELF.fetch(`${ORIGIN}/api/admin/vps/devices/ipad-pro`, {
+      method: 'DELETE',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ adminPassword }),
+    });
+    expect(delAgain.status).toBe(404);
+
+    // Agent sync reflects empty proxyDevices again
+    const syncAfterDelete = (await (await agentSync(sampleReport())).json()) as {
+      view: { configHash: string; proxyDevices?: VpsProxyDeviceSpec[] };
+    };
+    expect(syncAfterDelete.view.proxyDevices).toEqual([]);
+  });
+
+  it('serves cached IP geo entries via POST /api/admin/vps/ip-geo and GET /api/admin/vps while handling private/invalid IPs and auth', async () => {
+    // 1) Unauthenticated -> 401
+    const unauth = await SELF.fetch(`${ORIGIN}/api/admin/vps/ip-geo`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ ips: ['114.114.114.114'] }),
+    });
+    expect(unauth.status).toBe(401);
+
+    // Block outbound fetches so live lookups fail deterministically without external network
+    setIpGeoFetchForTests(async () => new Response('', { status: 503 }));
+
+    const auth = await setupAdmin();
+
+    // Validation: non-array or >40 IPs -> 400
+    const nonArray = await SELF.fetch(`${ORIGIN}/api/admin/vps/ip-geo`, {
+      method: 'POST',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ ips: '114.114.114.114' }),
+    });
+    expect(nonArray.status).toBe(400);
+
+    const tooMany = await SELF.fetch(`${ORIGIN}/api/admin/vps/ip-geo`, {
+      method: 'POST',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({ ips: Array.from({ length: 41 }, (_, i) => `203.0.113.${i + 1}`) }),
+    });
+    expect(tooMany.status).toBe(400);
+
+    // Seed D1 ip_geo_cache with CN and non-CN records
+    const now = Date.now();
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO ip_geo_cache (ip, payload, updated_at) VALUES (?, ?, ?)').bind(
+        '114.114.114.114',
+        JSON.stringify({
+          country: 'CN',
+          region: '江苏省',
+          city: '南京市',
+          district: '玄武区',
+          ispDetail: '中国电信',
+          asn: 4134,
+          asOrganization: 'Chinanet',
+          latitude: 32.06,
+          longitude: 118.79,
+          source: 'vore',
+        }),
+        now,
+      ),
+      env.DB.prepare('INSERT INTO ip_geo_cache (ip, payload, updated_at) VALUES (?, ?, ?)').bind(
+        '8.8.8.8',
+        JSON.stringify({
+          country: 'US',
+          region: 'California',
+          city: 'Mountain View',
+          district: null,
+          ispDetail: 'Google LLC',
+          asn: 15169,
+          asOrganization: 'Google LLC',
+          latitude: 37.38,
+          longitude: -122.08,
+          source: 'ipwhois',
+        }),
+        now,
+      ),
+    ]);
+
+    const geoRes = await SELF.fetch(`${ORIGIN}/api/admin/vps/ip-geo`, {
+      method: 'POST',
+      headers: adminHeaders(auth),
+      body: JSON.stringify({
+        ips: ['114.114.114.114', '8.8.8.8', '127.0.0.1', '10.0.0.1', '192.168.1.10', 'not-an-ip', '203.0.113.55'],
+      }),
+    });
+    expect(geoRes.status).toBe(200);
+    const geoJson = (await geoRes.json()) as { geo: Record<string, VpsIpGeoSummary> };
+    expect(geoJson.geo).toEqual({
+      '114.114.114.114': {
+        label: '江苏省 南京市 玄武区',
+        isp: '中国电信',
+        country: 'CN',
+      },
+      '8.8.8.8': {
+        label: 'US California Mountain View',
+        isp: 'Google LLC',
+        country: 'US',
+      },
+    });
+
+    // GET /api/admin/vps also hydrates ipGeoMap from cache for activeClients & sshLogins
+    const report = sampleReport({ agentVersion: '1.2.0' });
+    report.activeClients = [
+      {
+        ip: '114.114.114.114',
+        channels: ['trojan'],
+        conns: 1,
+        proxyConns: 1,
+        webConns: 0,
+        rxBps: 0,
+        txBps: 0,
+        bytesIn: 0,
+        bytesOut: 0,
+        rttMs: 120,
+        retrans: 0,
+        lastSeen: new Date().toISOString(),
+      },
+    ];
+    report.sshLogins = [{ user: 'root', ip: '8.8.8.8', method: 'publickey', at: new Date().toISOString() }];
+    expect((await agentSync(report)).status).toBe(200);
+
+    const statusRes = await SELF.fetch(`${ORIGIN}/api/admin/vps`, { headers: adminHeaders(auth) });
+    expect(statusRes.status).toBe(200);
+    const status = (await statusRes.json()) as VpsStatusResponse;
+    expect(status.ipGeoMap).toEqual({
+      '114.114.114.114': { label: '江苏省 南京市 玄武区', isp: '中国电信', country: 'CN' },
+      '8.8.8.8': { label: 'US California Mountain View', isp: 'Google LLC', country: 'US' },
+    });
   });
 });

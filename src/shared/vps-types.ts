@@ -59,6 +59,123 @@ export type VpsProxyConfig = {
   autoSuspendAtCap: boolean;
 };
 
+export type VpsClientChannel = 'trojan' | 'xhttp' | 'reality' | 'hysteria2' | 'web' | 'ssh';
+export type VpsProxyProtocol = 'trojan' | 'xhttp' | 'reality' | 'hysteria2';
+
+export type VpsActiveClient = {
+  ip: string;
+  channels: VpsClientChannel[];
+  conns: number;
+  proxyConns: number;
+  webConns: number;
+  rxBps: number;
+  txBps: number;
+  bytesIn: number;
+  bytesOut: number;
+  rttMs: number | null;
+  retrans: number;
+  lastSeen: string;
+  firstSeen?: string;
+  deviceIds?: string[];
+};
+
+export type VpsDeviceAlias = {
+  id: string;
+  pattern: string;
+  label: string;
+  trusted: boolean;
+  note: string;
+  updatedAt: string;
+};
+
+export type VpsProxyDeviceSpec = {
+  id: string;
+  label: string;
+  enabled: boolean;
+  protocols: VpsProxyProtocol[];
+  monthlyCapGb: number;
+  note: string;
+  createdAt: string;
+};
+
+export type VpsProxyDeviceStat = {
+  id: string;
+  label: string;
+  isDefault: boolean;
+  enabled: boolean;
+  suspendedByCap: boolean;
+  protocols: VpsProxyProtocol[];
+  onlineConns: number;
+  upBps: number;
+  downBps: number;
+  todayGb: number;
+  monthUpGb: number;
+  monthDownGb: number;
+  monthlyCapGb: number;
+  infoPath: string;
+};
+
+export type VpsCakeHealth = {
+  bandwidth: string;
+  avDelayMs: number;
+  pkDelayMs: number;
+  drops: number;
+  backlogBytes: number;
+  spFlows: number;
+  bkFlows: number;
+};
+
+export type VpsProbeResult = {
+  name: string;
+  target: string;
+  ok: boolean;
+  rttMs: number | null;
+};
+
+export type VpsLineHealth = {
+  cake: VpsCakeHealth | null;
+  clientRttP50Ms: number | null;
+  clientRttP95Ms: number | null;
+  retransRatePct: number;
+  probes: VpsProbeResult[];
+};
+
+export type VpsUpstreamLatency = {
+  samples: number;
+  p50Ms: number;
+  p95Ms: number;
+  maxMs: number;
+  slowCount: number;
+  slowPct: number;
+};
+
+export type VpsProcessEntry = {
+  pid: number;
+  name: string;
+  memMb: number;
+  cpuPct: number;
+};
+
+export type VpsSshSession = {
+  user: string;
+  tty: string;
+  ip: string;
+  since: string;
+};
+
+export type VpsSshLoginEntry = {
+  user: string;
+  ip: string;
+  method: string;
+  at: string;
+};
+
+export type VpsIpGeoSummary = {
+  label: string;
+  isp: string;
+  country: string | null;
+};
+
 export type VpsAgentConfig = {
   /** When false the agent only reports; it never changes the system. */
   controlEnabled: boolean;
@@ -71,6 +188,7 @@ export type VpsAgentConfig = {
   edge: VpsEdgeConfig;
   autoBan: VpsAutoBanConfig;
   proxy: VpsProxyConfig;
+  proxyDevices?: VpsProxyDeviceSpec[];
   updatedAt: string | null;
 };
 
@@ -85,9 +203,11 @@ export type VpsBanEntry = {
 
 export type VpsCommandName =
   | 'restart_xray'
+  | 'restart_hysteria'
   | 'restart_nginx'
   | 'reload_nginx'
   | 'purge_cache'
+  | 'vacuum_journal'
   | 'renew_cert'
   | 'unban'
   | 'flush_bans';
@@ -174,6 +294,7 @@ export type VpsAgentReport = {
       cacheMiss: number;
       cacheBypass?: number;
       cacheExpired?: number;
+      upstreamLatency?: VpsUpstreamLatency | null;
       bytesOut: number;
       topIps: VpsTopEntry[];
       topPaths: VpsTopEntry[];
@@ -191,6 +312,9 @@ export type VpsAgentReport = {
     suspendedByCap: boolean;
     blockTorrent: boolean;
     inbounds?: VpsProxyInboundStat[];
+    hysteriaActive?: boolean;
+    hysteriaPort?: number;
+    devices?: VpsProxyDeviceStat[];
   };
   firewall: {
     ufwActive: boolean;
@@ -209,6 +333,12 @@ export type VpsAgentReport = {
   commandResults: Array<{ id: string; ok: boolean; message: string }>;
   services?: VpsServiceStat[];
   recentErrors?: VpsErrorLogEntry[];
+  activeClients?: VpsActiveClient[];
+  recentClients?: VpsActiveClient[];
+  lineHealth?: VpsLineHealth | null;
+  processes?: VpsProcessEntry[];
+  sshSessions?: VpsSshSession[];
+  sshLogins?: VpsSshLoginEntry[];
 };
 
 export type VpsDailyPoint = {
@@ -286,6 +416,8 @@ export type VpsStatusResponse = {
   alerts: VpsAlert[];
   commands: VpsCommandRecord[];
   siteBlockedIpCount: number;
+  deviceAliases?: VpsDeviceAlias[];
+  ipGeoMap?: Record<string, VpsIpGeoSummary>;
 };
 
 export type VpsLiveTokenResponse = {
@@ -320,6 +452,13 @@ export type VpsLiveFrame = {
   proxy: VpsAgentReport['proxy'];
   services: VpsServiceStat[];
   recentErrors: VpsErrorLogEntry[];
+  upstreamLatency?: VpsUpstreamLatency | null;
+  activeClients?: VpsActiveClient[];
+  recentClients?: VpsActiveClient[];
+  lineHealth?: VpsLineHealth | null;
+  processes?: VpsProcessEntry[];
+  sshSessions?: VpsSshSession[];
+  sshLogins?: VpsSshLoginEntry[];
 };
 
 /** Config view handed to the agent in every sync response. */
@@ -330,6 +469,7 @@ export type VpsAgentView = {
   edge: VpsEdgeConfig;
   autoBan: VpsAutoBanConfig;
   proxy: VpsProxyConfig;
+  proxyDevices?: VpsProxyDeviceSpec[];
   blockedIps: string[];
   blockedUserAgents: string[];
 };

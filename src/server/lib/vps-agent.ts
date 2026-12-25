@@ -1,31 +1,49 @@
 import { ApiError } from '../../shared/errors';
 import type {
   SiteSecurityLimits,
+  VpsActiveClient,
   VpsAgentConfig,
   VpsAgentReport,
   VpsAgentView,
   VpsAlert,
   VpsBanEntry,
+  VpsCakeHealth,
+  VpsClientChannel,
   VpsCommandName,
   VpsDailyPoint,
+  VpsDeviceAlias,
   VpsErrorLogEntry,
   VpsHistoryPoint,
+  VpsLineHealth,
+  VpsProbeResult,
+  VpsProcessEntry,
+  VpsProxyDeviceSpec,
+  VpsProxyDeviceStat,
   VpsProxyInboundStat,
+  VpsProxyProtocol,
   VpsServiceStat,
+  VpsSshLoginEntry,
+  VpsSshSession,
   VpsTopEntry,
+  VpsUpstreamLatency,
 } from '../../shared/vps-types';
-import { parseCidr, parseIp } from './ip-cidr';
+import { ipInCidrs, parseCidr, parseIp } from './ip-cidr';
+import { isPublicLookupIp } from './ip-geo-enrich';
 
 export const VPS_SETTING_CONFIG = 'vps:config';
 export const VPS_SETTING_LATEST = 'vps:latest';
 export const VPS_SETTING_HISTORY = 'vps:history';
 export const VPS_SETTING_DAILY = 'vps:daily';
 export const VPS_SETTING_COMMANDS = 'vps:commands';
+export const VPS_SETTING_ALIASES = 'vps:device-aliases';
 export const SITE_LIMITS_SETTING = 'limits';
 
 export const VPS_HISTORY_MAX_POINTS = 288;
 export const VPS_DAILY_MAX_DAYS = 30;
 export const VPS_COMMANDS_MAX = 30;
+export const VPS_MAX_PROXY_DEVICES = 20;
+export const VPS_MAX_DEVICE_ALIASES = 60;
+export const VPS_PROXY_PROTOCOLS = ['trojan', 'xhttp', 'reality', 'hysteria2'] as const;
 export const VPS_AGENT_MAX_SKEW_MS = 5 * 60_000;
 export const VPS_LIVE_STREAM_URL = 'https://cn.lvtushouji.xyz/_lvt_live';
 export const VPS_LIVE_TOKEN_TTL_SEC = 300;
@@ -37,13 +55,28 @@ export const VPS_LIVE_ALLOWED_ORIGINS: readonly string[] = [
 
 export const VPS_COMMAND_NAMES: readonly VpsCommandName[] = [
   'restart_xray',
+  'restart_hysteria',
   'restart_nginx',
   'reload_nginx',
   'purge_cache',
+  'vacuum_journal',
   'renew_cert',
   'unban',
   'flush_bans',
 ];
+
+const VPS_CLIENT_CHANNEL_SET: ReadonlySet<string> = new Set<VpsClientChannel>([
+  'trojan',
+  'xhttp',
+  'reality',
+  'hysteria2',
+  'web',
+  'ssh',
+]);
+const VPS_PROXY_PROTOCOL_SET: ReadonlySet<string> = new Set<VpsProxyProtocol>(VPS_PROXY_PROTOCOLS);
+const PROXY_DEVICE_ID_RE = /^[a-z0-9][a-z0-9_-]{1,23}$/;
+const PROXY_DEVICE_STAT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const ALIAS_ID_RE = /^[a-zA-Z0-9_-]{4,40}$/;
 
 export const DEFAULT_SITE_LIMITS: SiteSecurityLimits = {
   mutationsPerMinute: 0,
@@ -88,6 +121,7 @@ export const DEFAULT_VPS_CONFIG: VpsAgentConfig = {
     dailyCapGb: 0,
     autoSuspendAtCap: true,
   },
+  proxyDevices: [],
   updatedAt: null,
 };
 
@@ -191,6 +225,175 @@ export function sanitizeSiteLimits(raw: unknown, current: SiteSecurityLimits): S
   };
 }
 
+export function sanitizeDeviceAliases(raw: unknown): VpsDeviceAlias[] {
+  if (!Array.isArray(raw)) throw new ApiError('设备备注必须为列表');
+  const out: VpsDeviceAlias[] = [];
+  const seenPatterns = new Set<string>();
+  const seenIds = new Set<string>();
+  const fallbackNow = new Date().toISOString();
+
+  for (const item of raw) {
+    if (!isRecord(item)) throw new ApiError('设备备注条目必须是对象');
+    if (typeof item.pattern !== 'string') throw new ApiError('设备 IP / CIDR 必须为文本');
+    const pattern = item.pattern.trim();
+    if (!pattern || !parseCidr(pattern)) {
+      throw new ApiError(`设备备注含无效的 IP / CIDR：${pattern.slice(0, 50)}`);
+    }
+    const patternKey = pattern.toLowerCase();
+    if (seenPatterns.has(patternKey)) continue;
+
+    if (typeof item.label !== 'string') throw new ApiError('设备名称必须为文本');
+    const label = item.label.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    if (!label || label.length > 40) throw new ApiError('设备名称需为 1～40 个字符');
+
+    const trusted = item.trusted === undefined ? false : boolOf(item.trusted, '可信设备标记');
+
+    let note = '';
+    if (item.note !== undefined) {
+      if (typeof item.note !== 'string') throw new ApiError('设备备注说明必须为文本');
+      note = item.note.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+      if (note.length > 120) throw new ApiError('设备备注说明最多 120 个字符');
+    }
+
+    const rawId = typeof item.id === 'string' ? item.id.trim() : '';
+    const id =
+      ALIAS_ID_RE.test(rawId) && !seenIds.has(rawId)
+        ? rawId
+        : `alias_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
+    const parsedUpdated = typeof item.updatedAt === 'string' ? Date.parse(item.updatedAt) : NaN;
+    const updatedAt = Number.isFinite(parsedUpdated) ? new Date(parsedUpdated).toISOString() : fallbackNow;
+
+    seenPatterns.add(patternKey);
+    seenIds.add(id);
+    out.push({ id, pattern, label, trusted, note, updatedAt });
+    if (out.length > VPS_MAX_DEVICE_ALIASES) {
+      throw new ApiError(`设备备注最多 ${VPS_MAX_DEVICE_ALIASES} 条`);
+    }
+  }
+  return out;
+}
+
+export function parseStoredDeviceAliases(raw: string | null | undefined): VpsDeviceAlias[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: VpsDeviceAlias[] = [];
+    const seenPatterns = new Set<string>();
+    const seenIds = new Set<string>();
+    const fallbackNow = new Date().toISOString();
+
+    for (const item of parsed) {
+      if (out.length >= VPS_MAX_DEVICE_ALIASES) break;
+      if (!isRecord(item) || typeof item.pattern !== 'string' || typeof item.label !== 'string') continue;
+      const pattern = item.pattern.trim();
+      if (!pattern || !parseCidr(pattern)) continue;
+      const patternKey = pattern.toLowerCase();
+      if (seenPatterns.has(patternKey)) continue;
+      const label = item.label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40);
+      if (!label) continue;
+      const note =
+        typeof item.note === 'string'
+          ? item.note.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120)
+          : '';
+      const rawId = typeof item.id === 'string' ? item.id.trim() : '';
+      const id =
+        ALIAS_ID_RE.test(rawId) && !seenIds.has(rawId)
+          ? rawId
+          : `alias_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const parsedUpdated = typeof item.updatedAt === 'string' ? Date.parse(item.updatedAt) : NaN;
+      const updatedAt = Number.isFinite(parsedUpdated) ? new Date(parsedUpdated).toISOString() : fallbackNow;
+
+      seenPatterns.add(patternKey);
+      seenIds.add(id);
+      out.push({ id, pattern, label, trusted: item.trusted === true, note, updatedAt });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function validateProxyDeviceInput(
+  raw: unknown,
+  existingIds?: Iterable<string>,
+): VpsProxyDeviceSpec {
+  if (!isRecord(raw)) throw new ApiError('代理子设备配置必须是对象');
+  if (typeof raw.id !== 'string') throw new ApiError('设备 ID 必须为文本');
+  const id = raw.id.trim();
+  const idLower = id.toLowerCase();
+  if (idLower === 'default' || idLower === 'api') {
+    throw new ApiError('设备 ID 不能使用保留名称 default 或 api', 400);
+  }
+  if (!PROXY_DEVICE_ID_RE.test(id)) {
+    throw new ApiError('设备 ID 需为 2～24 位小写字母、数字、下划线或短横线，且以字母或数字开头', 400);
+  }
+  if (existingIds) {
+    for (const existing of existingIds) {
+      if (existing === id) {
+        throw new ApiError(`设备 ID "${id}" 已存在`, 409);
+      }
+    }
+  }
+
+  if (typeof raw.label !== 'string') throw new ApiError('设备名称必须为文本');
+  const label = raw.label.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!label || label.length > 40) throw new ApiError('设备名称需为 1～40 个字符');
+
+  const enabled = raw.enabled === undefined ? true : boolOf(raw.enabled, '设备启用状态');
+
+  if (!Array.isArray(raw.protocols)) throw new ApiError('设备协议必须为列表');
+  const protocols: VpsProxyProtocol[] = [];
+  for (const item of raw.protocols) {
+    if (typeof item !== 'string' || !VPS_PROXY_PROTOCOL_SET.has(item)) {
+      throw new ApiError(`不支持的代理协议：${String(item).slice(0, 30)}`);
+    }
+    const proto = item as VpsProxyProtocol;
+    if (!protocols.includes(proto)) protocols.push(proto);
+  }
+  if (protocols.length === 0) throw new ApiError('至少需要启用一种代理协议');
+
+  const monthlyCapGb =
+    raw.monthlyCapGb === undefined ? 0 : numIn(raw.monthlyCapGb, '设备月流量上限（GB）', 0, 100_000);
+
+  let note = '';
+  if (raw.note !== undefined) {
+    if (typeof raw.note !== 'string') throw new ApiError('设备备注必须为文本');
+    note = raw.note.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    if (note.length > 120) throw new ApiError('设备备注最多 120 个字符');
+  }
+
+  const parsedCreated = typeof raw.createdAt === 'string' ? Date.parse(raw.createdAt) : NaN;
+  const createdAt = Number.isFinite(parsedCreated) ? new Date(parsedCreated).toISOString() : new Date().toISOString();
+
+  // Strictly metadata-only: never preserve passwords, UUIDs, private keys, or URIs.
+  return {
+    id,
+    label,
+    enabled,
+    protocols,
+    monthlyCapGb,
+    note,
+    createdAt,
+  };
+}
+
+export function sanitizeProxyDevices(raw: unknown): VpsProxyDeviceSpec[] {
+  if (!Array.isArray(raw)) throw new ApiError('代理子设备必须为列表');
+  if (raw.length > VPS_MAX_PROXY_DEVICES) {
+    throw new ApiError(`代理子设备最多 ${VPS_MAX_PROXY_DEVICES} 个`);
+  }
+  const out: VpsProxyDeviceSpec[] = [];
+  const seenIds = new Set<string>();
+  for (const item of raw) {
+    const spec = validateProxyDeviceInput(item, seenIds);
+    seenIds.add(spec.id);
+    out.push(spec);
+  }
+  return out;
+}
+
 export function sanitizeVpsConfig(raw: unknown, current: VpsAgentConfig): VpsAgentConfig {
   if (!isRecord(raw)) throw new ApiError('请求内容必须是对象');
   const edgeIn = raw.edge === undefined ? {} : raw.edge;
@@ -261,6 +464,7 @@ export function sanitizeVpsConfig(raw: unknown, current: VpsAgentConfig): VpsAge
       dailyCapGb: pick(proxyIn, 'dailyCapGb', p.dailyCapGb, (v) => numIn(v, '代理日流量上限（GB）', 0, 100_000)),
       autoSuspendAtCap: pick(proxyIn, 'autoSuspendAtCap', p.autoSuspendAtCap, (v) => boolOf(v, '超额自动停用代理')),
     },
+    proxyDevices: pick(raw, 'proxyDevices', current.proxyDevices ?? [], (v) => sanitizeProxyDevices(v)),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -327,6 +531,7 @@ export async function buildAgentView(
     edge: config.edge,
     autoBan: config.autoBan,
     proxy: config.proxy,
+    proxyDevices: config.proxyDevices ?? [],
     blockedIps,
     blockedUserAgents,
   };
@@ -402,6 +607,111 @@ function topList(raw: unknown, keyMax: number): VpsTopEntry[] {
   return out;
 }
 
+function sanitizeActiveClients(raw: unknown, now: number): VpsActiveClient[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: VpsActiveClient[] = [];
+  for (const item of raw.slice(0, 60)) {
+    if (!isRecord(item)) continue;
+    const ip = s(item.ip, 45);
+    if (!parseIp(ip)) continue;
+    const channels: VpsClientChannel[] = [];
+    if (Array.isArray(item.channels)) {
+      for (const ch of item.channels.slice(0, 8)) {
+        if (typeof ch === 'string' && VPS_CLIENT_CHANNEL_SET.has(ch) && !channels.includes(ch as VpsClientChannel)) {
+          channels.push(ch as VpsClientChannel);
+        }
+      }
+    }
+    const lastMs = Date.parse(s(item.lastSeen, 40));
+    const entry: VpsActiveClient = {
+      ip,
+      channels,
+      conns: Math.trunc(n(item.conns, 0, 1e6)),
+      proxyConns: Math.trunc(n(item.proxyConns, 0, 1e6)),
+      webConns: Math.trunc(n(item.webConns, 0, 1e6)),
+      rxBps: n(item.rxBps, 0, 1e12),
+      txBps: n(item.txBps, 0, 1e12),
+      bytesIn: n(item.bytesIn, 0, 1e15),
+      bytesOut: n(item.bytesOut, 0, 1e15),
+      rttMs: item.rttMs === null || item.rttMs === undefined ? null : n(item.rttMs, 0, 60_000),
+      retrans: Math.trunc(n(item.retrans, 0, 1e9)),
+      lastSeen: Number.isFinite(lastMs) ? new Date(lastMs).toISOString() : new Date(now).toISOString(),
+    };
+    if (typeof item.firstSeen === 'string' && item.firstSeen.trim()) {
+      const firstMs = Date.parse(s(item.firstSeen, 40));
+      entry.firstSeen = Number.isFinite(firstMs) ? new Date(firstMs).toISOString() : s(item.firstSeen, 40);
+    }
+    if (Array.isArray(item.deviceIds)) {
+      const deviceIds: string[] = [];
+      for (const rawId of item.deviceIds.slice(0, 10)) {
+        const devId = s(rawId, 32);
+        if (PROXY_DEVICE_STAT_ID_RE.test(devId) && !deviceIds.includes(devId)) {
+          deviceIds.push(devId);
+        }
+      }
+      entry.deviceIds = deviceIds;
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function sanitizeUpstreamLatency(raw: unknown): VpsUpstreamLatency | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!isRecord(raw)) return null;
+  return {
+    samples: Math.trunc(n(raw.samples, 0, 1e9)),
+    p50Ms: n(raw.p50Ms, 0, 120_000),
+    p95Ms: n(raw.p95Ms, 0, 120_000),
+    maxMs: n(raw.maxMs, 0, 120_000),
+    slowCount: Math.trunc(n(raw.slowCount, 0, 1e9)),
+    slowPct: n(raw.slowPct, 0, 100),
+  };
+}
+
+function sanitizeLineHealth(raw: unknown): VpsLineHealth | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!isRecord(raw)) return null;
+  let cake: VpsCakeHealth | null = null;
+  if (isRecord(raw.cake)) {
+    cake = {
+      bandwidth: s(raw.cake.bandwidth, 32),
+      avDelayMs: n(raw.cake.avDelayMs, 0, 60_000),
+      pkDelayMs: n(raw.cake.pkDelayMs, 0, 60_000),
+      drops: Math.trunc(n(raw.cake.drops, 0, 1e12)),
+      backlogBytes: Math.trunc(n(raw.cake.backlogBytes, 0, 1e12)),
+      spFlows: Math.trunc(n(raw.cake.spFlows, 0, 1e7)),
+      bkFlows: Math.trunc(n(raw.cake.bkFlows, 0, 1e7)),
+    };
+  }
+  const probes: VpsProbeResult[] = [];
+  if (Array.isArray(raw.probes)) {
+    for (const item of raw.probes.slice(0, 10)) {
+      if (!isRecord(item)) continue;
+      const name = s(item.name, 40);
+      const target = s(item.target, 80);
+      if (!name || !target) continue;
+      probes.push({
+        name,
+        target,
+        ok: b(item.ok),
+        rttMs: item.rttMs === null || item.rttMs === undefined ? null : n(item.rttMs, 0, 60_000),
+      });
+    }
+  }
+  return {
+    cake,
+    clientRttP50Ms:
+      raw.clientRttP50Ms === null || raw.clientRttP50Ms === undefined ? null : n(raw.clientRttP50Ms, 0, 60_000),
+    clientRttP95Ms:
+      raw.clientRttP95Ms === null || raw.clientRttP95Ms === undefined ? null : n(raw.clientRttP95Ms, 0, 60_000),
+    retransRatePct: n(raw.retransRatePct, 0, 100),
+    probes,
+  };
+}
+
 export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
   if (!isRecord(raw)) throw new ApiError('无效的 Agent 上报');
   const host = isRecord(raw.host) ? raw.host : {};
@@ -461,6 +771,41 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
     }
   }
 
+  let devices: VpsProxyDeviceStat[] | undefined;
+  if (Array.isArray(proxy.devices)) {
+    devices = [];
+    for (const item of proxy.devices.slice(0, 24)) {
+      if (!isRecord(item)) continue;
+      const id = s(item.id, 32);
+      if (!PROXY_DEVICE_STAT_ID_RE.test(id)) continue;
+      const label = s(item.label, 48) || id;
+      const protocols: VpsProxyProtocol[] = [];
+      if (Array.isArray(item.protocols)) {
+        for (const p of item.protocols.slice(0, 6)) {
+          if (typeof p === 'string' && VPS_PROXY_PROTOCOL_SET.has(p) && !protocols.includes(p as VpsProxyProtocol)) {
+            protocols.push(p as VpsProxyProtocol);
+          }
+        }
+      }
+      devices.push({
+        id,
+        label,
+        isDefault: b(item.isDefault),
+        enabled: b(item.enabled),
+        suspendedByCap: b(item.suspendedByCap),
+        protocols,
+        onlineConns: Math.trunc(n(item.onlineConns, 0, 1e6)),
+        upBps: n(item.upBps, 0, 1e12),
+        downBps: n(item.downBps, 0, 1e12),
+        todayGb: n(item.todayGb, 0, 1e7),
+        monthUpGb: n(item.monthUpGb, 0, 1e7),
+        monthDownGb: n(item.monthDownGb, 0, 1e7),
+        monthlyCapGb: n(item.monthlyCapGb, 0, 1e7),
+        infoPath: s(item.infoPath, 160),
+      });
+    }
+  }
+
   let services: VpsServiceStat[] | undefined;
   if (Array.isArray(raw.services)) {
     services = [];
@@ -494,6 +839,64 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
         service,
         at: Number.isFinite(atMs) ? new Date(atMs).toISOString() : rawAt || new Date(now).toISOString(),
         message,
+      });
+    }
+  }
+
+  const upstreamLatency = sanitizeUpstreamLatency(win.upstreamLatency);
+  const activeClients = sanitizeActiveClients(raw.activeClients, now);
+  const recentClients = sanitizeActiveClients(raw.recentClients, now);
+  const lineHealth = sanitizeLineHealth(raw.lineHealth);
+
+  let processes: VpsProcessEntry[] | undefined;
+  if (Array.isArray(raw.processes)) {
+    processes = [];
+    for (const item of raw.processes.slice(0, 10)) {
+      if (!isRecord(item)) continue;
+      const pid = Math.trunc(n(item.pid, 0, 4_194_304, 0));
+      const name = s(item.name, 48);
+      if (pid < 1 || !name) continue;
+      processes.push({
+        pid,
+        name,
+        memMb: n(item.memMb, 0, 1e7),
+        cpuPct: n(item.cpuPct, 0, 10_000),
+      });
+    }
+  }
+
+  let sshSessions: VpsSshSession[] | undefined;
+  if (Array.isArray(raw.sshSessions)) {
+    sshSessions = [];
+    for (const item of raw.sshSessions.slice(0, 20)) {
+      if (!isRecord(item)) continue;
+      const user = s(item.user, 32);
+      const tty = s(item.tty, 32);
+      if (!user || !tty) continue;
+      sshSessions.push({
+        user,
+        tty,
+        ip: s(item.ip, 45),
+        since: s(item.since, 40),
+      });
+    }
+  }
+
+  let sshLogins: VpsSshLoginEntry[] | undefined;
+  if (Array.isArray(raw.sshLogins)) {
+    sshLogins = [];
+    for (const item of raw.sshLogins.slice(0, 15)) {
+      if (!isRecord(item)) continue;
+      const user = s(item.user, 32);
+      const ip = s(item.ip, 45);
+      if (!user || !parseIp(ip)) continue;
+      const rawAt = s(item.at, 40);
+      const atMs = Date.parse(rawAt);
+      sshLogins.push({
+        user,
+        ip,
+        method: s(item.method, 32) || 'unknown',
+        at: Number.isFinite(atMs) ? new Date(atMs).toISOString() : rawAt || new Date(now).toISOString(),
       });
     }
   }
@@ -558,6 +961,7 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
         ...(typeof win.cacheExpired === 'number' && Number.isFinite(win.cacheExpired)
           ? { cacheExpired: n(win.cacheExpired, 0, 1e9) }
           : {}),
+        ...(upstreamLatency !== undefined ? { upstreamLatency } : {}),
         bytesOut: n(win.bytesOut, 0, 1e15),
         topIps: topList(win.topIps, 45),
         topPaths: topList(win.topPaths, 120),
@@ -575,6 +979,11 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
       suspendedByCap: b(proxy.suspendedByCap),
       blockTorrent: b(proxy.blockTorrent),
       ...(inbounds !== undefined ? { inbounds } : {}),
+      ...(typeof proxy.hysteriaActive === 'boolean' ? { hysteriaActive: proxy.hysteriaActive } : {}),
+      ...(typeof proxy.hysteriaPort === 'number' && Number.isFinite(proxy.hysteriaPort)
+        ? { hysteriaPort: Math.round(n(proxy.hysteriaPort, 1, 65535, 8443)) }
+        : {}),
+      ...(devices !== undefined ? { devices } : {}),
     },
     firewall: {
       ufwActive: b(fw.ufwActive),
@@ -598,6 +1007,12 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
     commandResults: results,
     ...(services !== undefined ? { services } : {}),
     ...(recentErrors !== undefined ? { recentErrors } : {}),
+    ...(activeClients !== undefined ? { activeClients } : {}),
+    ...(recentClients !== undefined ? { recentClients } : {}),
+    ...(lineHealth !== undefined ? { lineHealth } : {}),
+    ...(processes !== undefined ? { processes } : {}),
+    ...(sshSessions !== undefined ? { sshSessions } : {}),
+    ...(sshLogins !== undefined ? { sshLogins } : {}),
   };
 }
 
@@ -755,8 +1170,9 @@ export function computeVpsAlerts(input: {
   config: VpsAgentConfig;
   tokenConfigured: boolean;
   now: number;
+  aliases?: VpsDeviceAlias[];
 }): VpsAlert[] {
-  const { report, receivedAtMs, config, tokenConfigured, now } = input;
+  const { report, receivedAtMs, config, tokenConfigured, now, aliases } = input;
   const alerts: VpsAlert[] = [];
   if (!tokenConfigured) {
     alerts.push({
@@ -890,6 +1306,43 @@ export function computeVpsAlerts(input: {
   }
   if (report.applied.errors.length > 0) {
     alerts.push({ id: 'apply', level: 'warn', title: '边缘配置应用出现错误', detail: report.applied.errors[0]! });
+  }
+  const trustedPatterns = (aliases ?? []).filter((a) => a.trusted).map((a) => a.pattern);
+  if (trustedPatterns.length > 0 && Array.isArray(report.activeClients)) {
+    const unknownIps: string[] = [];
+    for (const client of report.activeClients) {
+      if (!isPublicLookupIp(client.ip)) continue;
+      if (!client.channels.some((ch) => VPS_PROXY_PROTOCOL_SET.has(ch))) continue;
+      if (ipInCidrs(client.ip, trustedPatterns)) continue;
+      if (!unknownIps.includes(client.ip)) unknownIps.push(client.ip);
+    }
+    if (unknownIps.length > 0) {
+      const sample =
+        unknownIps.slice(0, 3).join('、') + (unknownIps.length > 3 ? ` 等 ${unknownIps.length} 个` : '');
+      alerts.push({
+        id: 'unknown-proxy-device',
+        level: 'warn',
+        title: `发现 ${unknownIps.length} 个未认证代理设备 IP`,
+        detail: `以下公网 IP 正在使用代理通道且不在可信设备列表中：${sample}。`,
+      });
+    }
+  }
+  if (report.lineHealth?.cake && report.lineHealth.cake.avDelayMs >= 30) {
+    alerts.push({
+      id: 'cake-delay',
+      level: 'warn',
+      title: 'CAKE 队列平均延迟偏高',
+      detail: `当前队列平均延迟 ${report.lineHealth.cake.avDelayMs.toFixed(1)} ms（峰值 ${report.lineHealth.cake.pkDelayMs.toFixed(1)} ms，丢包 ${report.lineHealth.cake.drops}）。`,
+    });
+  }
+  const failedProbes = report.lineHealth?.probes?.filter((pr) => !pr.ok) ?? [];
+  if (failedProbes.length > 0) {
+    alerts.push({
+      id: 'line-probe',
+      level: 'warn',
+      title: '出站线路探测异常',
+      detail: `以下目标探测失败：${failedProbes.map((pr) => pr.name).join('、')}。`,
+    });
   }
   return alerts;
 }

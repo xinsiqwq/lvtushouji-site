@@ -6,11 +6,14 @@ import {
   CheckCircle2,
   Cpu,
   FileWarning,
+  Gauge,
   Globe2,
   HardDrive,
   Layers,
   Loader2,
+  MapPin,
   MemoryStick,
+  MonitorSmartphone,
   Network,
   Power,
   Radio,
@@ -19,27 +22,44 @@ import {
   Save,
   ServerCog,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Terminal,
+  UserCheck,
   X,
   Zap,
 } from 'lucide-react';
 import type {
   SiteSecurityLimits,
+  VpsActiveClient,
   VpsAgentConfig,
   VpsAlert,
   VpsCommandName,
   VpsDailyPoint,
+  VpsDeviceAlias,
   VpsErrorLogEntry,
   VpsHistoryPoint,
+  VpsIpGeoSummary,
+  VpsLineHealth,
   VpsLiveFrame,
   VpsLiveTokenResponse,
-  VpsProxyInboundStat,
+  VpsProcessEntry,
   VpsServiceStat,
+  VpsSshLoginEntry,
+  VpsSshSession,
   VpsStatusResponse,
   VpsTopEntry,
+  VpsUpstreamLatency,
 } from '../../../shared/vps-types';
 import { apiJson } from '../../lib/api';
+import VpsDevicesTab, {
+  countUnknownProxyClients,
+  formatGeoText,
+  isValidIpv4Address,
+  lookupGeo,
+  useVpsIpGeoMap,
+  type VpsConfirmation,
+} from './VpsDevicesTab';
 
 type Props = {
   onStatus: (msg: string) => void;
@@ -55,6 +75,7 @@ const LIVE_NOTICE_FALLBACK = '无法直连 cn.lvtushouji.xyz 实时流，已自�
 
 type LivePhase = 'idle' | 'connecting' | 'live' | 'renewing';
 type TrendView = 'live' | '24h' | '30d';
+type PanelTab = 'overview' | 'devices' | 'web-security' | 'ops-config';
 type LiveRingPoint = {
   t: number;
   cpu: number;
@@ -67,11 +88,7 @@ type LiveRingPoint = {
   pconn: number;
 };
 
-type Confirmation = {
-  title: string;
-  detail: string;
-  apply: (password: string) => Promise<void>;
-};
+type Confirmation = VpsConfirmation;
 
 const inputCls =
   'tabular-nums-mono mt-1 block w-full rounded-[10px] border border-hairline bg-page px-3 py-1.5 text-[13.5px] text-ink';
@@ -91,7 +108,7 @@ function fmtBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${bytes} B`;
+  return `${Math.max(0, Math.round(bytes))} B`;
 }
 
 function fmtMbText(mb: number): string {
@@ -190,13 +207,20 @@ function parseLiveFrame(raw: string): VpsLiveFrame | null {
       proxy: parsed.proxy,
       services: Array.isArray(parsed.services) ? parsed.services : [],
       recentErrors: Array.isArray(parsed.recentErrors) ? parsed.recentErrors : [],
+      ...(parsed.upstreamLatency !== undefined ? { upstreamLatency: parsed.upstreamLatency } : {}),
+      ...(Array.isArray(parsed.activeClients) ? { activeClients: parsed.activeClients } : {}),
+      ...(Array.isArray(parsed.recentClients) ? { recentClients: parsed.recentClients } : {}),
+      ...(parsed.lineHealth !== undefined ? { lineHealth: parsed.lineHealth } : {}),
+      ...(Array.isArray(parsed.processes) ? { processes: parsed.processes } : {}),
+      ...(Array.isArray(parsed.sshSessions) ? { sshSessions: parsed.sshSessions } : {}),
+      ...(Array.isArray(parsed.sshLogins) ? { sshLogins: parsed.sshLogins } : {}),
     };
   } catch {
     return null;
   }
 }
 
-/* ------------------------------ small widgets ------------------------------ */
+/* ------------------------------ charts & widgets ------------------------------ */
 
 function Sparkline({ values, color, max }: { values: number[]; color: string; max?: number }) {
   if (values.length < 2) {
@@ -240,7 +264,13 @@ function DailyBarChart({
   const lastDay = items[items.length - 1]?.day ?? '';
   return (
     <div>
-      <svg viewBox={`0 0 ${w} ${h}`} className="h-[44px] w-full" preserveAspectRatio="none" role="img" aria-label="30 天趋势柱状图">
+      <svg
+        viewBox={`0 0 ${w} ${h}`}
+        className="h-[44px] w-full"
+        preserveAspectRatio="none"
+        role="img"
+        aria-label="30 天趋势柱状图"
+      >
         {items.map((item, idx) => {
           const ratio = Math.min(1, Math.max(0, item.value / top));
           const barH = item.value > 0 ? Math.max(3, ratio * (h - 4)) : 1.5;
@@ -339,64 +369,309 @@ function DualSparkline({
   );
 }
 
-function InboundCard({ inbound }: { inbound: VpsProxyInboundStat }) {
+function LineHealthCard({ lineHealth, isLive }: { lineHealth: VpsLineHealth | null; isLive: boolean }) {
+  const cake = lineHealth?.cake ?? null;
+  const cakeDelayWarn = Boolean(cake && cake.avDelayMs >= 30);
+  const failedProbes = lineHealth?.probes?.filter((p) => !p.ok) ?? [];
+
   return (
-    <div className="rounded-[14px] border border-hairline bg-paper p-3.5">
+    <section className={cardCls}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span className="text-[13.5px] font-medium text-ink">{inbound.label || inbound.tag}</span>
-          <span className="tabular-nums-mono rounded-full bg-page px-2 py-0.5 text-[11px] text-ink-muted">
-            端口 {inbound.port}
-          </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <Gauge className="h-4 w-4 text-accent" aria-hidden="true" />
+          <h2 className="m-0 text-[17px] font-medium text-ink">9929 线路体检 &amp; CAKE 队列健康</h2>
+          {isLive && (
+            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
+              实时同步
+            </span>
+          )}
         </div>
-        <span className="tabular-nums-mono inline-flex items-center gap-1.5 text-[12px] text-ink-muted">
-          <span
-            className={`inline-block h-1.5 w-1.5 rounded-full ${inbound.established > 0 ? 'bg-emerald-500' : 'bg-ink-muted/50'}`}
-          />
-          {inbound.established} 连接
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {cakeDelayWarn && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11.5px] font-medium text-amber-500">
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              CAKE 排队延迟预警
+            </span>
+          )}
+          {failedProbes.length > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-red-500/15 px-2.5 py-0.5 text-[11.5px] font-medium text-red-500">
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              出站探针异常 ({failedProbes.length})
+            </span>
+          )}
+        </div>
       </div>
-      <div className="tabular-nums-mono mt-2.5 text-[14px] font-medium text-ink">
-        ↑ {fmtRate(inbound.upBps)} · ↓ {fmtRate(inbound.downBps)}
-      </div>
-      <div className="tabular-nums-mono mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-ink-muted">
-        <span>今日 {inbound.todayGb.toFixed(2)} GB</span>
-        <span>· 本月上传 {inbound.monthUpGb.toFixed(2)} GB</span>
-        <span>· 本月下载 {inbound.monthDownGb.toFixed(2)} GB</span>
-      </div>
-    </div>
+
+      {!lineHealth ? (
+        <p className="mt-3 mb-0 text-[12.5px] text-ink-muted">
+          暂无线路体检数据（等待 Agent v1.2 上报 CAKE 队列、客户端 RTT 与三路出站探针）。
+        </p>
+      ) : (
+        <div className="mt-4 space-y-4">
+          {/* CAKE queue health */}
+          <div
+            className={`rounded-[16px] border p-3.5 ${
+              cakeDelayWarn ? 'border-amber-500/45 bg-amber-500/[0.04]' : 'border-hairline bg-paper'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[13px] font-medium text-ink">CAKE 队列调度状态</span>
+              {cake ? (
+                <span className="tabular-nums-mono rounded-full bg-page px-2.5 py-0.5 text-[11.5px] text-ink-muted">
+                  整形带宽 {cake.bandwidth || 'unlimited'}
+                </span>
+              ) : (
+                <span className="text-[11.5px] text-ink-muted">未检测到 tc-cake 规则</span>
+              )}
+            </div>
+            {cake ? (
+              <div className="tabular-nums-mono mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+                <div className="rounded-[12px] bg-page/70 px-3 py-2">
+                  <span className="block text-[11px] text-ink-muted">整形带宽</span>
+                  <span className="mt-0.5 block text-[14px] font-medium text-ink">
+                    {cake.bandwidth || '—'}
+                  </span>
+                </div>
+                <div
+                  className={`rounded-[12px] px-3 py-2 ${
+                    cakeDelayWarn ? 'bg-amber-500/15 text-amber-500' : 'bg-page/70'
+                  }`}
+                >
+                  <span className={`block text-[11px] ${cakeDelayWarn ? 'text-amber-500' : 'text-ink-muted'}`}>
+                    平均排队延迟
+                  </span>
+                  <span
+                    className={`mt-0.5 block text-[14px] font-medium ${
+                      cakeDelayWarn ? 'text-amber-500' : 'text-ink'
+                    }`}
+                  >
+                    {cake.avDelayMs.toFixed(1)} ms
+                  </span>
+                </div>
+                <div className="rounded-[12px] bg-page/70 px-3 py-2">
+                  <span className="block text-[11px] text-ink-muted">峰值延迟</span>
+                  <span
+                    className={`mt-0.5 block text-[14px] font-medium ${
+                      cake.pkDelayMs >= 60 ? 'text-amber-500' : 'text-ink'
+                    }`}
+                  >
+                    {cake.pkDelayMs.toFixed(1)} ms
+                  </span>
+                </div>
+                <div className="rounded-[12px] bg-page/70 px-3 py-2">
+                  <span className="block text-[11px] text-ink-muted">队列丢包</span>
+                  <span className="mt-0.5 block text-[14px] font-medium text-ink">
+                    {cake.drops.toLocaleString()}
+                  </span>
+                </div>
+                <div className="rounded-[12px] bg-page/70 px-3 py-2">
+                  <span className="block text-[11px] text-ink-muted">当前积压</span>
+                  <span className="mt-0.5 block text-[14px] font-medium text-ink">
+                    {fmtBytes(cake.backlogBytes)}
+                  </span>
+                </div>
+                <div className="rounded-[12px] bg-page/70 px-3 py-2">
+                  <span className="block text-[11px] text-ink-muted">稀疏 / 大流并发</span>
+                  <span className="mt-0.5 block text-[14px] font-medium text-ink">
+                    {cake.spFlows} / {cake.bkFlows}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <p className="mt-2 mb-0 text-[12px] text-ink-muted">
+                当前网卡未启用 CAKE 队列或暂无队列指标上报。
+              </p>
+            )}
+          </div>
+
+          {/* Client connection quality + 3 outbound probe capsules */}
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="rounded-[16px] border border-hairline bg-paper p-3.5">
+              <div className="text-[13px] font-medium text-ink">客户端连接实时质量</div>
+              <div className="tabular-nums-mono mt-2.5 grid grid-cols-3 gap-2.5">
+                <div className="rounded-[12px] bg-page/70 px-3 py-2">
+                  <span className="block text-[11px] text-ink-muted">P50 RTT</span>
+                  <span className="mt-0.5 block text-[15px] font-medium text-ink">
+                    {lineHealth.clientRttP50Ms !== null ? `${lineHealth.clientRttP50Ms.toFixed(0)} ms` : '—'}
+                  </span>
+                </div>
+                <div className="rounded-[12px] bg-page/70 px-3 py-2">
+                  <span className="block text-[11px] text-ink-muted">P95 RTT</span>
+                  <span
+                    className={`mt-0.5 block text-[15px] font-medium ${
+                      lineHealth.clientRttP95Ms !== null && lineHealth.clientRttP95Ms >= 250
+                        ? 'text-amber-500'
+                        : 'text-ink'
+                    }`}
+                  >
+                    {lineHealth.clientRttP95Ms !== null ? `${lineHealth.clientRttP95Ms.toFixed(0)} ms` : '—'}
+                  </span>
+                </div>
+                <div className="rounded-[12px] bg-page/70 px-3 py-2">
+                  <span className="block text-[11px] text-ink-muted">重传率</span>
+                  <span
+                    className={`mt-0.5 block text-[15px] font-medium ${
+                      lineHealth.retransRatePct >= 5
+                        ? 'text-red-500'
+                        : lineHealth.retransRatePct >= 2
+                          ? 'text-amber-500'
+                          : 'text-ink'
+                    }`}
+                  >
+                    {lineHealth.retransRatePct.toFixed(2)}%
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-[16px] border border-hairline bg-paper p-3.5">
+              <div className="text-[13px] font-medium text-ink">出站探针状态</div>
+              {lineHealth.probes.length === 0 ? (
+                <p className="mt-2.5 mb-0 text-[12px] text-ink-muted">暂无出站探针结果。</p>
+              ) : (
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  {lineHealth.probes.map((probe) => (
+                    <div
+                      key={`${probe.name}-${probe.target}`}
+                      title={probe.target}
+                      className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-[12.5px] ${
+                        probe.ok
+                          ? 'border-emerald-500/30 bg-emerald-500/[0.06] text-ink'
+                          : 'border-red-500/40 bg-red-500/[0.08] text-red-500'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                          probe.ok ? 'bg-emerald-500' : 'bg-red-500'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className="font-medium">{probe.name}</span>
+                      <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                        {probe.rttMs !== null
+                          ? `${probe.rttMs.toFixed(0)} ms`
+                          : probe.ok
+                            ? '正常'
+                            : '超时/失败'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 
-function ServicesAndErrorsCard({
-  services,
-  recentErrors,
+function ProcessesCard({
+  processes,
+  memTotalMb,
+  memUsedMb,
+  swapUsedMb,
   isLive,
 }: {
-  services: VpsServiceStat[];
-  recentErrors: VpsErrorLogEntry[];
+  processes: VpsProcessEntry[];
+  memTotalMb: number;
+  memUsedMb: number;
+  swapUsedMb: number;
   isLive: boolean;
 }) {
-  const hasErrors = recentErrors.length > 0;
+  const top6 = processes.slice(0, 6);
+  return (
+    <section className={cardCls}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <MemoryStick className="h-4 w-4 text-accent" aria-hidden="true" />
+          <h2 className="m-0 text-[17px] font-medium text-ink">Top 6 内存 / CPU 进程</h2>
+          {isLive && (
+            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
+              实时同步
+            </span>
+          )}
+        </div>
+        <span className="tabular-nums-mono text-[12px] text-ink-muted">
+          已用 {fmtMbText(memUsedMb)} / {fmtMbText(memTotalMb)}
+          {swapUsedMb > 0 ? ` · Swap ${fmtMbText(swapUsedMb)}` : ''}
+        </span>
+      </div>
+
+      {top6.length === 0 ? (
+        <p className="mt-3 mb-0 text-[12.5px] text-ink-muted">
+          暂无进程资源排行（需要 Agent v1.2 上报，用于 1GB 小内存 OOM 预警）。
+        </p>
+      ) : (
+        <div className="mt-3.5 space-y-2">
+          {top6.map((proc) => {
+            const memRatio = memTotalMb > 0 ? Math.min(100, (proc.memMb / memTotalMb) * 100) : 0;
+            const highMem = memRatio >= 30 || proc.memMb >= 250;
+            return (
+              <div
+                key={`${proc.pid}-${proc.name}`}
+                className="rounded-[12px] border border-hairline bg-paper px-3.5 py-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate font-mono font-medium text-ink">{proc.name}</span>
+                    <span className="tabular-nums-mono rounded bg-page px-1.5 py-0.5 text-[10.5px] text-ink-muted">
+                      PID {proc.pid}
+                    </span>
+                  </div>
+                  <div className="tabular-nums-mono flex items-center gap-3 text-[12px]">
+                    <span className={highMem ? 'font-medium text-amber-500' : 'text-ink'}>
+                      {fmtMbText(proc.memMb)}
+                      {memTotalMb > 0 && (
+                        <span className="ml-1 text-[11px] text-ink-muted">({memRatio.toFixed(0)}%)</span>
+                      )}
+                    </span>
+                    <span
+                      className={`min-w-[54px] text-right ${
+                        proc.cpuPct >= 50 ? 'font-medium text-amber-500' : 'text-ink-muted'
+                      }`}
+                    >
+                      CPU {proc.cpuPct.toFixed(1)}%
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-page">
+                  <div
+                    className={`h-full rounded-full ${highMem ? 'bg-amber-500' : 'bg-accent'}`}
+                    style={{ width: `${Math.max(2, memRatio)}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function CoreServicesCard({ services, isLive }: { services: VpsServiceStat[]; isLive: boolean }) {
   return (
     <section className={cardCls}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Layers className="h-4 w-4 text-accent" aria-hidden="true" />
-          <h2 className="m-0 text-[17px] font-medium text-ink">核心服务与近期报错</h2>
+          <h2 className="m-0 text-[17px] font-medium text-ink">核心服务状态</h2>
           {isLive && (
-            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">实时同步</span>
+            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
+              实时同步
+            </span>
           )}
         </div>
-        {hasErrors && (
-          <span className="tabular-nums-mono rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11.5px] font-medium text-amber-500">
-            近期报错 {recentErrors.length} 条
+        {services.length > 0 && (
+          <span className="tabular-nums-mono text-[12px] text-ink-muted">
+            {services.filter((s) => s.active).length} / {services.length} 运行中
           </span>
         )}
       </div>
 
       {services.length > 0 ? (
-        <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
           {services.map((svc) => (
             <div
               key={svc.name}
@@ -405,13 +680,17 @@ function ServicesAndErrorsCard({
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span
-                    className={`inline-block h-2 w-2 shrink-0 rounded-full ${svc.active ? 'bg-emerald-500' : 'bg-red-500'}`}
+                    className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                      svc.active ? 'bg-emerald-500' : 'bg-red-500'
+                    }`}
                     aria-hidden="true"
                   />
                   <span className="truncate font-mono text-[13px] font-medium text-ink">{svc.name}</span>
                 </div>
                 <div className="tabular-nums-mono mt-0.5 text-[11.5px] text-ink-muted">
-                  <span className={svc.active ? undefined : 'text-red-500'}>{svc.active ? '运行中' : '已停止'}</span>
+                  <span className={svc.active ? undefined : 'text-red-500'}>
+                    {svc.active ? '运行中' : '已停止'}
+                  </span>
                   {svc.memoryMb !== undefined && <span> · {fmtMbText(svc.memoryMb)}</span>}
                 </div>
               </div>
@@ -430,8 +709,38 @@ function ServicesAndErrorsCard({
       ) : (
         <p className="mt-3 mb-0 text-[12.5px] text-ink-muted">暂无核心服务状态上报。</p>
       )}
+    </section>
+  );
+}
 
-      <div className="mt-4">
+function RecentErrorsCard({
+  recentErrors,
+  isLive,
+}: {
+  recentErrors: VpsErrorLogEntry[];
+  isLive: boolean;
+}) {
+  const hasErrors = recentErrors.length > 0;
+  return (
+    <section className={cardCls}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <FileWarning className="h-4 w-4 text-amber-500" aria-hidden="true" />
+          <h2 className="m-0 text-[17px] font-medium text-ink">Nginx / Xray 近期报错日志流</h2>
+          {isLive && (
+            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
+              实时同步
+            </span>
+          )}
+        </div>
+        {hasErrors && (
+          <span className="tabular-nums-mono rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11.5px] font-medium text-amber-500">
+            近期报错 {recentErrors.length} 条
+          </span>
+        )}
+      </div>
+
+      <div className="mt-3.5">
         {!hasErrors ? (
           <p className="m-0 flex items-center gap-1.5 text-[12.5px] text-emerald-500">
             <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -452,7 +761,7 @@ function ServicesAndErrorsCard({
                 {recentErrors.length} 条
               </span>
             </summary>
-            <ul className="mt-2.5 mb-0 max-h-[240px] list-none space-y-1.5 overflow-y-auto p-0">
+            <ul className="mt-2.5 mb-0 max-h-[260px] list-none space-y-1.5 overflow-y-auto p-0">
               {recentErrors.map((err, idx) => (
                 <li
                   key={`${err.service}-${err.at}-${idx}`}
@@ -472,6 +781,217 @@ function ServicesAndErrorsCard({
             </ul>
           </details>
         )}
+      </div>
+    </section>
+  );
+}
+
+function UpstreamLatencyBlock({ latency }: { latency: VpsUpstreamLatency | null }) {
+  return (
+    <div className="mt-3 rounded-[14px] border border-hairline bg-paper p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[12.5px] font-medium text-ink">回源延迟分布（Nginx Upstream）</span>
+        {latency && latency.samples > 0 ? (
+          <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+            {latency.samples.toLocaleString()} 个回源样本
+          </span>
+        ) : (
+          <span className="text-[11.5px] text-ink-muted">暂无样本</span>
+        )}
+      </div>
+      {latency && latency.samples > 0 ? (
+        <div className="tabular-nums-mono mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="rounded-[12px] bg-page/70 px-3 py-2">
+            <span className="block text-[11px] text-ink-muted">P50 回源延迟</span>
+            <span className="mt-0.5 block text-[15px] font-medium text-ink">
+              {latency.p50Ms.toFixed(0)} ms
+            </span>
+          </div>
+          <div className="rounded-[12px] bg-page/70 px-3 py-2">
+            <span className="block text-[11px] text-ink-muted">P95 回源延迟</span>
+            <span
+              className={`mt-0.5 block text-[15px] font-medium ${
+                latency.p95Ms >= 500 ? 'text-amber-500' : 'text-ink'
+              }`}
+            >
+              {latency.p95Ms.toFixed(0)} ms
+            </span>
+          </div>
+          <div className="rounded-[12px] bg-page/70 px-3 py-2">
+            <span className="block text-[11px] text-ink-muted">最大回源延迟</span>
+            <span
+              className={`mt-0.5 block text-[15px] font-medium ${
+                latency.maxMs >= 1000 ? 'text-amber-500' : 'text-ink'
+              }`}
+            >
+              {latency.maxMs.toFixed(0)} ms
+            </span>
+          </div>
+          <div className="rounded-[12px] bg-page/70 px-3 py-2">
+            <span className="block text-[11px] text-ink-muted">慢请求占比 (&ge;500ms)</span>
+            <span
+              className={`mt-0.5 block text-[15px] font-medium ${
+                latency.slowPct >= 15
+                  ? 'text-red-500'
+                  : latency.slowPct >= 5
+                    ? 'text-amber-500'
+                    : 'text-ink'
+              }`}
+            >
+              {latency.slowPct.toFixed(1)}%
+              <span className="ml-1.5 text-[11px] font-normal text-ink-muted">
+                ({latency.slowCount})
+              </span>
+            </span>
+          </div>
+        </div>
+      ) : (
+        <p className="mt-2 mb-0 text-[12px] text-ink-muted">
+          当前窗口暂无回源延迟样本（需要 Nginx 6 列日志格式与 Agent v1.2）。
+        </p>
+      )}
+    </div>
+  );
+}
+
+function SshAuditCard({
+  sessions,
+  logins,
+  sshFailures,
+  sshTopIps,
+  geoMap,
+  now,
+  isLive,
+}: {
+  sessions: VpsSshSession[];
+  logins: VpsSshLoginEntry[];
+  sshFailures: number;
+  sshTopIps: VpsTopEntry[];
+  geoMap: Record<string, VpsIpGeoSummary>;
+  now: number;
+  isLive: boolean;
+}) {
+  return (
+    <section className={cardCls}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <UserCheck className="h-4 w-4 text-accent" aria-hidden="true" />
+          <h2 className="m-0 text-[17px] font-medium text-ink">SSH 实时会话与登录审计</h2>
+          {isLive && (
+            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
+              实时同步
+            </span>
+          )}
+        </div>
+        <span
+          className={`tabular-nums-mono rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${
+            sessions.length > 0 ? 'bg-amber-500/15 text-amber-500' : 'bg-page text-ink-muted'
+          }`}
+        >
+          在线会话 {sessions.length}
+        </span>
+      </div>
+
+      <div className="mt-4 grid gap-5 lg:grid-cols-3">
+        {/* Active SSH sessions */}
+        <div>
+          <h3 className="m-0 mb-2 text-[13px] font-medium text-ink">当前活跃 SSH 会话</h3>
+          {sessions.length === 0 ? (
+            <p className="m-0 rounded-[12px] border border-hairline bg-paper px-3 py-2.5 text-[12px] text-ink-muted">
+              当前无在线 SSH 终端会话。
+            </p>
+          ) : (
+            <ul className="m-0 list-none space-y-2 p-0">
+              {sessions.map((s, idx) => {
+                const geoText = formatGeoText(lookupGeo(geoMap, s.ip));
+                return (
+                  <li
+                    key={`${s.user}-${s.tty}-${s.ip}-${idx}`}
+                    className="rounded-[12px] border border-hairline bg-paper px-3 py-2 text-[12px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono font-medium text-ink">
+                        {s.user} <span className="text-ink-muted">({s.tty})</span>
+                      </span>
+                      <span className="tabular-nums-mono text-[11px] text-ink-muted">{s.since}</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px]">
+                      <span className="tabular-nums-mono text-ink">{s.ip}</span>
+                      {geoText && (
+                        <span className="inline-flex items-center gap-1 text-ink-muted">
+                          <MapPin className="h-3 w-3 shrink-0 text-accent/80" aria-hidden="true" />
+                          {geoText}
+                        </span>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        {/* Recent successful SSH logins */}
+        <div>
+          <h3 className="m-0 mb-2 text-[13px] font-medium text-ink">近期成功登录记录</h3>
+          {logins.length === 0 ? (
+            <p className="m-0 rounded-[12px] border border-hairline bg-paper px-3 py-2.5 text-[12px] text-ink-muted">
+              暂无近期 SSH 成功登录记录。
+            </p>
+          ) : (
+            <ul className="m-0 max-h-[260px] list-none space-y-1.5 overflow-y-auto p-0">
+              {logins.map((entry, idx) => {
+                const geoText = formatGeoText(lookupGeo(geoMap, entry.ip));
+                const isPassword = entry.method.toLowerCase().includes('pass');
+                return (
+                  <li
+                    key={`${entry.user}-${entry.ip}-${entry.at}-${idx}`}
+                    className="rounded-[12px] border border-hairline bg-paper px-3 py-2 text-[12px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-medium text-ink">{entry.user}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10.5px] ${
+                            isPassword
+                              ? 'bg-amber-500/15 font-medium text-amber-500'
+                              : 'bg-emerald-500/12 text-emerald-500'
+                          }`}
+                        >
+                          {entry.method}
+                        </span>
+                      </div>
+                      <span
+                        className="tabular-nums-mono text-[11px] text-ink-muted"
+                        title={fmtShortTime(entry.at)}
+                      >
+                        {fmtAgo(entry.at, now)}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11.5px]">
+                      <span className="tabular-nums-mono text-ink">{entry.ip}</span>
+                      {geoText && (
+                        <span className="inline-flex items-center gap-1 text-ink-muted">
+                          <MapPin className="h-3 w-3 shrink-0 text-accent/80" aria-hidden="true" />
+                          {geoText}
+                        </span>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        {/* Recent 15m SSH failed attempts */}
+        <div>
+          <TopList
+            title={`SSH 登录失败来源（最近 15 分钟 ${sshFailures} 次）`}
+            items={sshTopIps}
+            geoMap={geoMap}
+          />
+        </div>
       </div>
     </section>
   );
@@ -515,7 +1035,17 @@ function meterTone(pct: number): 'accent' | 'warn' | 'danger' {
   return pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'accent';
 }
 
-function TopList({ title, items, mono = true }: { title: string; items: VpsTopEntry[]; mono?: boolean }) {
+function TopList({
+  title,
+  items,
+  mono = true,
+  geoMap,
+}: {
+  title: string;
+  items: VpsTopEntry[];
+  mono?: boolean;
+  geoMap?: Record<string, VpsIpGeoSummary>;
+}) {
   return (
     <div>
       <h4 className="m-0 mb-1.5 text-[12.5px] font-medium text-ink">{title}</h4>
@@ -523,17 +1053,21 @@ function TopList({ title, items, mono = true }: { title: string; items: VpsTopEn
         <p className="m-0 text-[12px] text-ink-muted">暂无数据</p>
       ) : (
         <ul className="m-0 list-none space-y-1 p-0">
-          {items.map((item) => (
-            <li key={item.key} className="flex items-center justify-between gap-3 text-[12px]">
-              <span className={`min-w-0 flex-1 truncate text-ink ${mono ? 'tabular-nums-mono' : ''}`} title={item.key}>
-                {item.key}
-              </span>
-              <span className="tabular-nums-mono shrink-0 text-ink-muted">
-                {item.count}
-                {item.bad ? <span className="ml-1.5 text-postmark">异常 {item.bad}</span> : null}
-              </span>
-            </li>
-          ))}
+          {items.map((item) => {
+            const geoText = mono && geoMap ? formatGeoText(lookupGeo(geoMap, item.key)) : '';
+            return (
+              <li key={item.key} className="flex items-center justify-between gap-3 text-[12px]">
+                <span className="min-w-0 flex-1 truncate text-ink" title={geoText ? `${item.key} (${geoText})` : item.key}>
+                  <span className={mono ? 'tabular-nums-mono' : ''}>{item.key}</span>
+                  {geoText && <span className="ml-1.5 text-[11px] text-ink-muted">{geoText}</span>}
+                </span>
+                <span className="tabular-nums-mono shrink-0 text-ink-muted">
+                  {item.count}
+                  {item.bad ? <span className="ml-1.5 text-postmark">异常 {item.bad}</span> : null}
+                </span>
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
@@ -650,9 +1184,11 @@ function AlertRow({ alert }: { alert: VpsAlert }) {
 
 const COMMAND_LABELS: Record<VpsCommandName, string> = {
   restart_xray: '重启代理服务',
+  restart_hysteria: '重启 Hysteria2',
   restart_nginx: '重启 Nginx',
   reload_nginx: '重载 Nginx 配置',
   purge_cache: '清空边缘缓存',
+  vacuum_journal: '一键瘦身系统日志 (50MB)',
   renew_cert: '检查并续期证书',
   unban: '解除封禁',
   flush_bans: '清空全部自动封禁',
@@ -662,7 +1198,9 @@ const QUICK_COMMANDS: VpsCommandName[] = [
   'reload_nginx',
   'restart_nginx',
   'restart_xray',
+  'restart_hysteria',
   'purge_cache',
+  'vacuum_journal',
   'renew_cert',
   'flush_bans',
 ];
@@ -678,6 +1216,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const [limits, setLimits] = useState<SiteSecurityLimits | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
   const [savingLimits, setSavingLimits] = useState(false);
+  const [savingDevice, setSavingDevice] = useState(false);
   const [busyCommand, setBusyCommand] = useState('');
   const [unbanIp, setUnbanIp] = useState('');
   const [loadError, setLoadError] = useState('');
@@ -693,6 +1232,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const [liveNoticeTone, setLiveNoticeTone] = useState<'info' | 'warn'>('info');
   const [trendView, setTrendView] = useState<TrendView>('24h');
   const [showAllDaily, setShowAllDaily] = useState(false);
+  const [activeTab, setActiveTab] = useState<PanelTab>('overview');
 
   const dialog = useRef<HTMLDialogElement>(null);
   const lastRead = useRef(0);
@@ -702,7 +1242,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const liveActiveRef = useRef(false);
   const autoSwitchedLiveTrendRef = useRef(false);
   const mountedRef = useRef(true);
-  const writing = savingConfig || savingLimits || Boolean(busyCommand);
+  const writing = savingConfig || savingLimits || savingDevice || Boolean(busyCommand);
   const liveRunning = livePhase !== 'idle';
   liveActiveRef.current = liveRunning;
 
@@ -1035,6 +1575,52 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const canControl =
     !refreshing && Boolean(online && data?.config.controlEnabled && localAllowed && report?.applied.controlEnabled);
 
+  /* ---- Active v1.2 data (preferring 2s SSE frame when available) ---- */
+  const activeClients = useMemo<VpsActiveClient[]>(
+    () => liveFrame?.activeClients ?? report?.activeClients ?? [],
+    [liveFrame?.activeClients, report?.activeClients],
+  );
+  const recentClients = useMemo<VpsActiveClient[]>(
+    () => liveFrame?.recentClients ?? report?.recentClients ?? [],
+    [liveFrame?.recentClients, report?.recentClients],
+  );
+  const activeLineHealth: VpsLineHealth | null =
+    liveFrame?.lineHealth !== undefined ? liveFrame.lineHealth : (report?.lineHealth ?? null);
+  const activeProcesses: VpsProcessEntry[] = liveFrame?.processes ?? report?.processes ?? [];
+  const activeSshSessions = useMemo<VpsSshSession[]>(
+    () => liveFrame?.sshSessions ?? report?.sshSessions ?? [],
+    [liveFrame?.sshSessions, report?.sshSessions],
+  );
+  const activeSshLogins = useMemo<VpsSshLoginEntry[]>(
+    () => liveFrame?.sshLogins ?? report?.sshLogins ?? [],
+    [liveFrame?.sshLogins, report?.sshLogins],
+  );
+  const activeUpstreamLatency: VpsUpstreamLatency | null =
+    liveFrame?.upstreamLatency !== undefined
+      ? liveFrame.upstreamLatency
+      : (report?.nginx.window.upstreamLatency ?? null);
+  const activeRecentErrors: VpsErrorLogEntry[] = liveFrame?.recentErrors ?? report?.recentErrors ?? [];
+  const deviceAliases = useMemo<VpsDeviceAlias[]>(() => data?.deviceAliases ?? [], [data?.deviceAliases]);
+
+  /* ---- Auto-enrich unseen public IPs via POST /api/admin/vps/ip-geo ---- */
+  const geoCandidateIps = useMemo(() => {
+    const ips: string[] = [];
+    for (const c of activeClients) ips.push(c.ip);
+    for (const c of recentClients) ips.push(c.ip);
+    for (const s of activeSshSessions) ips.push(s.ip);
+    for (const l of activeSshLogins) ips.push(l.ip);
+    return ips;
+  }, [activeClients, recentClients, activeSshSessions, activeSshLogins]);
+
+  const geoMap = useVpsIpGeoMap(data?.ipGeoMap, geoCandidateIps);
+
+  const unknownProxyCount = useMemo(
+    () => countUnknownProxyClients(activeClients, deviceAliases),
+    [activeClients, deviceAliases],
+  );
+  const hasUnknownProxyAlert =
+    unknownProxyCount > 0 || (data?.alerts.some((a) => a.id === 'unknown-proxy-device') ?? false);
+
   const series = useMemo(() => {
     const h: VpsHistoryPoint[] = data?.history.filter((pt) => pt.t >= now - 86_400_000) ?? [];
     return {
@@ -1094,7 +1680,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     setLimits((l) => (l ? fn(l) : l));
   };
 
-  const saveConfig = async (adminPassword: string, body: VpsAgentConfig) => {
+  const saveConfig = async (
+    adminPassword: string,
+    body: VpsAgentConfig,
+    opts?: { preserveLocalDraft?: boolean; successMessage?: string },
+  ) => {
     if (!body || savingConfig) return;
     setSavingConfig(true);
     onError('');
@@ -1104,10 +1694,26 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
         method: 'PUT',
         json: { ...body, adminPassword },
       });
-      configDirty.current = false;
-      setConfig(res.config);
       setData((d) => (d ? { ...d, config: res.config } : d));
-      onStatus(body.controlEnabled ? '配置已保存，请通过节点回报确认是否生效。' : '配置已保存，远程控制已关闭。');
+      if (opts?.preserveLocalDraft && configDirty.current) {
+        setConfig((c) =>
+          c
+            ? {
+                ...c,
+                edge: { ...c.edge, extraBlockedIps: res.config.edge.extraBlockedIps },
+                proxyDevices: res.config.proxyDevices,
+                updatedAt: res.config.updatedAt,
+              }
+            : res.config,
+        );
+      } else {
+        configDirty.current = false;
+        setConfig(res.config);
+      }
+      onStatus(
+        opts?.successMessage ??
+          (body.controlEnabled ? '配置已保存，请通过节点回报确认是否生效。' : '配置已保存，远程控制已关闭。'),
+      );
     } catch (err) {
       onError(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -1142,9 +1748,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
       title: COMMAND_LABELS[command] + (arg ? ' ' + arg : ''),
       detail: command.startsWith('restart')
         ? '重启会短暂中断当前连接。请确认没有正在进行的传输。'
-        : command === 'flush_bans'
-          ? '节点上的自动封禁将全部解除。'
-          : '节点收到指令后会执行操作，提交后无法撤回。',
+        : command === 'vacuum_journal'
+          ? '将把节点 systemd 日志瘦身至 50MB 以内，不影响当前运行中的服务。'
+          : command === 'flush_bans'
+            ? '节点上的自动封禁将全部解除。'
+            : '节点收到指令后会执行操作，提交后无法撤回。',
       apply: async (adminPassword) => {
         setBusyCommand(command + (arg ?? ''));
         onError('');
@@ -1178,6 +1786,67 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     });
   };
 
+  const handleRequestDeviceConfirm = useCallback((conf: Confirmation) => {
+    setConfirmation({
+      title: conf.title,
+      detail: conf.detail,
+      apply: async (password) => {
+        setSavingDevice(true);
+        try {
+          await conf.apply(password);
+        } finally {
+          setSavingDevice(false);
+        }
+      },
+    });
+  }, []);
+
+  const handleAliasesChange = useCallback((aliases: VpsDeviceAlias[]) => {
+    setData((d) => (d ? { ...d, deviceAliases: aliases } : d));
+  }, []);
+
+  const handleDeviceConfigUpdated = useCallback((nextConfig: VpsAgentConfig) => {
+    setData((d) => (d ? { ...d, config: nextConfig } : d));
+    if (!configDirty.current) {
+      setConfig(nextConfig);
+    } else {
+      setConfig((c) =>
+        c ? { ...c, proxyDevices: nextConfig.proxyDevices, updatedAt: nextConfig.updatedAt } : nextConfig,
+      );
+    }
+  }, []);
+
+  const handleBlockDeviceIp = (ip: string) => {
+    if (!data || writing || refreshing || loadError) return;
+    if (!isValidIpv4Address(ip)) {
+      onError('边缘手动封禁列表目前仅支持 IPv4 地址。');
+      return;
+    }
+    const existing = data.config.edge.extraBlockedIps;
+    if (existing.some((entry) => entry.trim().toLowerCase() === ip.toLowerCase())) {
+      onStatus(`${ip} 已在边缘封禁列表中。`);
+      return;
+    }
+    const next: VpsAgentConfig = {
+      ...data.config,
+      edge: {
+        ...data.config.edge,
+        extraBlockedIps: [...existing, ip],
+      },
+    };
+    setConfirmation({
+      title: `封禁 IP ${ip}`,
+      detail:
+        '将把该 IP 追加至边缘封禁列表（edge.extraBlockedIps），节点同步后拦截其连接。如需撤回可在「指令与策略配置」中移除。' +
+        (!canControl ? '（当前远程控制未就绪，规则将先保存，待授权控制后生效。）' : ''),
+      apply: (password) =>
+        saveConfig(password, next, {
+          preserveLocalDraft: true,
+          successMessage: `已将 ${ip} 加入边缘封禁列表，等待节点同步生效。`,
+        }),
+    });
+  };
+
   if (loadError && !data) {
     return (
       <div className={cardCls} role="alert">
@@ -1200,8 +1869,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const activeHost = liveFrame?.host ?? report?.host ?? null;
   const activeTraffic = liveFrame?.traffic ?? report?.traffic ?? null;
   const activeProxy = liveFrame?.proxy ?? report?.proxy ?? null;
-  const activeServices = liveFrame?.services ?? report?.services;
-  const activeErrors = liveFrame?.recentErrors ?? report?.recentErrors;
+  const activeServices = liveFrame?.services ?? report?.services ?? [];
   const activeNginxActive = liveFrame ? liveFrame.nginx.active : (report?.nginx.active ?? false);
   const activeNginxConns = liveFrame ? liveFrame.nginx.activeConns : (report?.nginx.activeConns ?? 0);
   const activeNginxCertDays = liveFrame ? liveFrame.nginx.certDaysLeft : (report?.nginx.certDaysLeft ?? null);
@@ -1233,8 +1901,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const activeTrendView: TrendView =
     trendView === 'live' && liveRing.length < 2 && !liveRunning ? '24h' : trendView;
 
+  const hasUnsavedConfig = configDirty.current || limitsDirty.current;
+
   return (
     <div className="space-y-6 [overflow-wrap:anywhere]">
+      {/* Shared secondary admin password confirmation modal across all 4 sub-tabs */}
       <dialog
         ref={dialog}
         aria-labelledby="network-confirm-title"
@@ -1279,7 +1950,8 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           </form>
         )}
       </dialog>
-      {/* Header */}
+
+      {/* Pinned Top Node Status & 2s Live SSE Control Bar */}
       <section className={cardCls}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -1288,7 +1960,9 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
               <h2 className="m-0 text-[18px] font-medium text-ink">{data.config.nodeName}</h2>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] text-ink-muted">
                 <span
-                  className={`inline-block h-2 w-2 rounded-full ${online ? 'bg-emerald-500' : receivedAt ? 'bg-red-500' : 'bg-ink-muted'}`}
+                  className={`inline-block h-2 w-2 rounded-full ${
+                    online ? 'bg-emerald-500' : receivedAt ? 'bg-red-500' : 'bg-ink-muted'
+                  }`}
                 />
                 {loadError && !liveHealthy ? '状态未知' : online ? '在线' : receivedAt ? '离线' : '未连接'}
                 {liveFrame && isLiveStreaming && (
@@ -1399,8 +2073,14 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             {loadError}，当前显示上次读取的状态。请刷新后再操作。
           </p>
         )}
-        <div className="mt-3 flex flex-wrap gap-2 text-[12.5px] text-ink-muted">
-          <strong className="text-ink">{canControl ? '远程控制已启用' : '只读监控'}</strong>
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-muted">
+          <span
+            className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${
+              canControl ? 'bg-emerald-500/12 text-emerald-500' : 'bg-page text-ink'
+            }`}
+          >
+            {canControl ? '远程控制已启用' : '只读监控'}
+          </span>
           <span>
             {!data.config.controlEnabled
               ? '后台控制开关已关闭'
@@ -1413,11 +2093,12 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                     : '节点已授权'}
           </span>
           <span>
+            ·{' '}
             {isLiveStreaming
               ? `直连推流 ${liveIntervalSec}s（已暂停 60s 常规轮询）`
               : `同步间隔 ${data.latest?.nextSyncSec ?? data.config.syncIntervalSec} 秒`}
           </span>
-          {report?.applied.appliedAt && <span>最近应用配置 {fmtAgo(report.applied.appliedAt, now)}</span>}
+          {report?.applied.appliedAt && <span>· 最近应用配置 {fmtAgo(report.applied.appliedAt, now)}</span>}
         </div>
         {report?.applied.errors.map((msg, i) => (
           <p key={i} className="text-[13px] text-postmark">
@@ -1439,78 +2120,131 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
         )}
       </section>
 
-      {data.performance && (
+      {/* 4-Pill Sub-Tab Workspace Bar */}
+      <div
+        role="tablist"
+        aria-label="VPS 节点工作区切换"
+        className="flex flex-wrap items-center gap-1.5 rounded-[20px] bg-surface p-1.5"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'overview'}
+          onClick={() => setActiveTab('overview')}
+          className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-2 rounded-full px-4 py-1.5 text-[13px] font-medium transition sm:flex-none ${
+            activeTab === 'overview'
+              ? 'bg-page text-ink shadow-xs'
+              : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
+          }`}
+        >
+          <Activity className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>总览与线路体检</span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'devices'}
+          onClick={() => setActiveTab('devices')}
+          className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-2 rounded-full px-4 py-1.5 text-[13px] font-medium transition sm:flex-none ${
+            activeTab === 'devices'
+              ? 'bg-page text-ink shadow-xs'
+              : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
+          }`}
+        >
+          <MonitorSmartphone className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>在线与设备管理</span>
+          <span className="tabular-nums-mono inline-flex items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] text-ink-muted">
+            {activeClients.length}
+            {hasUnknownProxyAlert && (
+              <span
+                className="inline-block h-2 w-2 rounded-full bg-amber-500"
+                title={
+                  unknownProxyCount > 0
+                    ? `检测到 ${unknownProxyCount} 个陌生代理设备`
+                    : '存在未认证代理设备告警'
+                }
+                aria-label="存在陌生代理设备"
+              />
+            )}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'web-security'}
+          onClick={() => setActiveTab('web-security')}
+          className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-2 rounded-full px-4 py-1.5 text-[13px] font-medium transition sm:flex-none ${
+            activeTab === 'web-security'
+              ? 'bg-page text-ink shadow-xs'
+              : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
+          }`}
+        >
+          <Globe2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>网站与安全审计</span>
+          {activeRecentErrors.length > 0 && (
+            <span className="tabular-nums-mono rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-500">
+              {activeRecentErrors.length}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'ops-config'}
+          onClick={() => setActiveTab('ops-config')}
+          className={`inline-flex min-h-[38px] flex-1 items-center justify-center gap-2 rounded-full px-4 py-1.5 text-[13px] font-medium transition sm:flex-none ${
+            activeTab === 'ops-config'
+              ? 'bg-page text-ink shadow-xs'
+              : 'text-ink-muted hover:bg-surface-hover hover:text-ink'
+          }`}
+        >
+          <SlidersHorizontal className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>指令与策略配置</span>
+          {hasUnsavedConfig && (
+            <span
+              className="inline-block h-2 w-2 rounded-full bg-postmark"
+              title="存在未保存的配置改动"
+              aria-label="存在未保存的配置改动"
+            />
+          )}
+        </button>
+      </div>
+
+      {/* Onboarding hint if agent has never reported yet */}
+      {!report && activeTab !== 'ops-config' && (
         <section className={cardCls}>
-          <h2 className="m-0 text-[17px] font-medium text-ink">网站性能</h2>
-          <p className="mt-2 text-[13px] text-ink-muted">
-            {data.performance.day} UTC · 首页抽样 10% · 进入后最多 15 秒的平均值。未采集到的指标显示为 —。
-          </p>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            {data.performance.samples.map(({ group, count, averages: a }) => (
-              <div className="rounded-xl bg-page p-4" key={group}>
-                <strong className="text-sm">
-                  {group === 'mobile' ? '手机宽度' : '桌面宽度'} · {count} 次
-                </strong>
-                <dl className="mb-0 grid grid-cols-2 gap-2 text-[13px]">
-                  {(
-                    [
-                      ['首字节', a.ttfb],
-                      ['首次内容绘制', a.fcp],
-                      ['最大内容绘制', a.lcp],
-                      ['最长交互', a.interaction],
-                      ['DNS', a.dns],
-                      ['TCP', a.tcp],
-                      ['TLS', a.tls],
-                      ['首页摘要 API', a.api],
-                      ['布局偏移', a.clsMilli === undefined ? undefined : a.clsMilli / 1000, ''],
-                      ['传输量', a.transferKb, ' KiB'],
-                    ] as const
-                  ).map(([label, value, unit]) => (
-                    <div key={label}>
-                      <dt className="text-ink-muted">{label}</dt>
-                      <dd className="m-0 tabular-nums">{value === undefined ? '—' : value + (unit ?? ' ms')}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </div>
-            ))}
+          <div className="flex items-center gap-2">
+            <Terminal className="h-4 w-4 text-accent" aria-hidden="true" />
+            <h2 className="m-0 text-[17px] font-medium text-ink">连接边缘节点</h2>
           </div>
-          {!data.performance.samples.length && <p className="text-sm text-ink-muted">今天还没有首页样本。</p>}
-          <div className="mt-3 grid gap-2 text-[13px] sm:grid-cols-2">
-            <span>
-              今日 API　{data.performance.dayCalls.toLocaleString()} / {data.performance.dayBudget.toLocaleString()}
-            </span>
-            <span>
-              本月 API　{data.performance.monthCalls.toLocaleString()} / {data.performance.monthBudget.toLocaleString()}
-            </span>
-            {activeTraffic && (
-              <span>
-                整机月额度剩余　{Math.max(0, data.config.vpsMonthlyQuotaGb - activeTraffic.monthTotalGb).toFixed(2)}{' '}
-                GiB
-              </span>
-            )}
-            {activeProxy && (
-              <span>
-                代理月额度剩余　
-                {data.config.proxy.monthlyCapGb
-                  ? Math.max(0, data.config.proxy.monthlyCapGb - proxyUsed).toFixed(2) + ' GiB'
-                  : '未设限'}
-              </span>
-            )}
-          </div>
-          <p className="mb-0 text-xs text-ink-muted">
-            整机流量包含代理流量。最长交互仅反映观察窗口内的事件耗时，不等于完整会话的 INP。
-          </p>
+          <ol className="mt-3 mb-0 space-y-1.5 pl-5 text-[13px] text-ink-muted">
+            <li>
+              Worker 密钥 <code className="font-mono">VPS_AGENT_TOKEN</code>：
+              {data.agentTokenConfigured ? '已配置' : '未配置'}。
+            </li>
+            <li>
+              在 VPS 上以 root 运行 <code className="font-mono">scripts/vps/install.sh</code> 安装
+              lvt-agent（仅出站连接，不开放任何新端口）。
+            </li>
+            <li>首次同步成功后，这里会显示主机、线路体检、在线设备与安全审计状态。</li>
+          </ol>
         </section>
       )}
-      {report && activeHost && activeProxy && (
-        <>
-          {/* Host KPIs */}
+
+      {/* ================================================================= */}
+      {/* TAB 1: overview (总览与线路体检)                                  */}
+      {/* ================================================================= */}
+      {activeTab === 'overview' && report && activeHost && activeProxy && (
+        <div className="space-y-6" role="tabpanel" aria-label="总览与线路体检">
+          {/* Host KPIs + Monthly Traffic + 3-View Trend Waveforms */}
           <section className={cardCls}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Activity className="h-4 w-4 text-accent" aria-hidden="true" />
-                <h2 className="m-0 text-[17px] font-medium text-ink">主机状态</h2>
+                <h2 className="m-0 text-[17px] font-medium text-ink">主机状态与趋势波形</h2>
                 {isLiveStreaming && liveFrame && (
                   <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
                     2s 实时刷新
@@ -1548,11 +2282,25 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             </div>
 
             {(activeHost.cacheDirMb !== undefined || activeHost.journalMb !== undefined) && (
-              <div className="tabular-nums-mono mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted">
-                <span>磁盘明细：</span>
+              <div className="tabular-nums-mono mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-ink-muted">
+                <span>磁盘热点：</span>
                 {activeHost.cacheDirMb !== undefined && <span>缓存目录 {fmtMbText(activeHost.cacheDirMb)}</span>}
                 {activeHost.cacheDirMb !== undefined && activeHost.journalMb !== undefined && <span>·</span>}
-                {activeHost.journalMb !== undefined && <span>系统日志 {fmtMbText(activeHost.journalMb)}</span>}
+                {activeHost.journalMb !== undefined && (
+                  <span className={activeHost.journalMb >= 100 ? 'font-medium text-amber-500' : undefined}>
+                    系统日志 {fmtMbText(activeHost.journalMb)}
+                  </span>
+                )}
+                {activeHost.journalMb !== undefined && activeHost.journalMb >= 80 && canControl && (
+                  <button
+                    type="button"
+                    disabled={writing}
+                    onClick={() => sendCommand('vacuum_journal')}
+                    className="ml-1 rounded-full bg-page px-2.5 py-0.5 text-[11px] font-medium text-accent hover:bg-surface-hover disabled:opacity-40"
+                  >
+                    一键瘦身至 50MB
+                  </button>
+                )}
               </div>
             )}
 
@@ -1611,7 +2359,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
               </div>
             </div>
 
-            {/* Trend view switcher */}
+            {/* Trend view switcher (3 views preserved: live 2s / 24h / 30d) */}
             <div className="mt-5 mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <p className="m-0 text-[12.5px] text-ink-muted">
                 {activeTrendView === 'live'
@@ -1822,823 +2570,934 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             )}
           </section>
 
-          {/* Services Health & Recent Errors */}
-          {(activeServices !== undefined || activeErrors !== undefined || liveFrame !== null) && (
-            <ServicesAndErrorsCard
-              services={activeServices ?? []}
-              recentErrors={activeErrors ?? []}
-              isLive={Boolean(liveFrame && isLiveStreaming)}
-            />
+          {/* 9929 Line Health & CAKE Queue Card */}
+          <LineHealthCard lineHealth={activeLineHealth} isLive={Boolean(liveFrame && isLiveStreaming)} />
+
+          {/* Top 6 Processes (1GB OOM Guard) + Core Services Status */}
+          <ProcessesCard
+            processes={activeProcesses}
+            memTotalMb={activeHost.memTotalMb}
+            memUsedMb={activeHost.memUsedMb}
+            swapUsedMb={activeHost.swapUsedMb}
+            isLive={Boolean(liveFrame && isLiveStreaming)}
+          />
+
+          <CoreServicesCard services={activeServices} isLive={Boolean(liveFrame && isLiveStreaming)} />
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 2: devices (在线与设备管理)                                   */}
+      {/* ================================================================= */}
+      {activeTab === 'devices' && (
+        <div role="tabpanel" aria-label="在线与设备管理">
+          <VpsDevicesTab
+            activeClients={activeClients}
+            recentClients={recentClients}
+            activeProxy={activeProxy}
+            config={data.config}
+            deviceAliases={deviceAliases}
+            geoMap={geoMap}
+            now={now}
+            isLive={Boolean(liveFrame && isLiveStreaming)}
+            canControl={canControl}
+            writing={writing}
+            onAliasesChange={handleAliasesChange}
+            onBlockIp={handleBlockDeviceIp}
+            onRequestConfirm={handleRequestDeviceConfirm}
+            onDeviceConfigUpdated={handleDeviceConfigUpdated}
+            onStatus={onStatus}
+            onError={onError}
+          />
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 3: web-security (网站与安全审计)                              */}
+      {/* ================================================================= */}
+      {activeTab === 'web-security' && (
+        <div className="space-y-6" role="tabpanel" aria-label="网站与安全审计">
+          {/* Site Performance RUM Card (fully preserved) */}
+          {data.performance && (
+            <section className={cardCls}>
+              <h2 className="m-0 text-[17px] font-medium text-ink">网站性能</h2>
+              <p className="mt-2 text-[13px] text-ink-muted">
+                {data.performance.day} UTC · 首页抽样 10% · 进入后最多 15 秒的平均值。未采集到的指标显示为 —。
+              </p>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                {data.performance.samples.map(({ group, count, averages: a }) => (
+                  <div className="rounded-xl bg-page p-4" key={group}>
+                    <strong className="text-sm">
+                      {group === 'mobile' ? '手机宽度' : '桌面宽度'} · {count} 次
+                    </strong>
+                    <dl className="mb-0 grid grid-cols-2 gap-2 text-[13px]">
+                      {(
+                        [
+                          ['首字节', a.ttfb],
+                          ['首次内容绘制', a.fcp],
+                          ['最大内容绘制', a.lcp],
+                          ['最长交互', a.interaction],
+                          ['DNS', a.dns],
+                          ['TCP', a.tcp],
+                          ['TLS', a.tls],
+                          ['首页摘要 API', a.api],
+                          ['布局偏移', a.clsMilli === undefined ? undefined : a.clsMilli / 1000, ''],
+                          ['传输量', a.transferKb, ' KiB'],
+                        ] as const
+                      ).map(([label, value, unit]) => (
+                        <div key={label}>
+                          <dt className="text-ink-muted">{label}</dt>
+                          <dd className="m-0 tabular-nums">{value === undefined ? '—' : value + (unit ?? ' ms')}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+                ))}
+              </div>
+              {!data.performance.samples.length && <p className="text-sm text-ink-muted">今天还没有首页样本。</p>}
+              <div className="mt-3 grid gap-2 text-[13px] sm:grid-cols-2">
+                <span>
+                  今日 API　{data.performance.dayCalls.toLocaleString()} / {data.performance.dayBudget.toLocaleString()}
+                </span>
+                <span>
+                  本月 API　{data.performance.monthCalls.toLocaleString()} /{' '}
+                  {data.performance.monthBudget.toLocaleString()}
+                </span>
+                {activeTraffic && (
+                  <span>
+                    整机月额度剩余　{Math.max(0, data.config.vpsMonthlyQuotaGb - activeTraffic.monthTotalGb).toFixed(2)}{' '}
+                    GiB
+                  </span>
+                )}
+                {activeProxy && (
+                  <span>
+                    代理月额度剩余　
+                    {data.config.proxy.monthlyCapGb
+                      ? Math.max(0, data.config.proxy.monthlyCapGb - proxyUsed).toFixed(2) + ' GiB'
+                      : '未设限'}
+                  </span>
+                )}
+              </div>
+              <p className="mb-0 text-xs text-ink-muted">
+                整机流量包含代理流量。最长交互仅反映观察窗口内的事件耗时，不等于完整会话的 INP。
+              </p>
+            </section>
           )}
 
-          {/* Edge web */}
-          <section className={cardCls}>
-            <div className="flex flex-wrap items-center gap-2">
-              <Globe2 className="h-4 w-4 text-accent" aria-hidden="true" />
-              <h2 className="m-0 text-[17px] font-medium text-ink">网站加速入口</h2>
-              <span
-                className={`rounded-full px-2 py-0.5 text-[11px] ${activeNginxActive ? 'bg-page text-emerald-500' : 'bg-page text-red-500'}`}
-              >
-                {activeNginxActive ? 'Nginx 运行中' : 'Nginx 已停止'}
-              </span>
-              {activeNginxCertDays !== null && (
-                <span className="tabular-nums-mono text-[12px] text-ink-muted">
-                  证书剩余 {activeNginxCertDays} 天
-                </span>
-              )}
-            </div>
-            {(win || liveFrame) && (
-              <>
-                <p className="mt-2 mb-0 text-[12px] text-ink-muted">
-                  {liveFrame
-                    ? `实时 ${liveFrame.intervalSec} 秒推送窗口 · 并发连接 ${activeNginxConns}`
-                    : `最近 ${Math.round(win!.seconds)} 秒统计窗口`}
-                </p>
-                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
-                  {liveFrame ? (
-                    <Stat
-                      icon={null}
-                      label="实时请求"
-                      value={`${liveFrame.nginx.rps.toFixed(2)} /s`}
-                      sub={fmtRate(liveFrame.nginx.bytesOutBps)}
-                    />
-                  ) : (
-                    <Stat icon={null} label="请求数" value={String(win!.requests)} sub={fmtBytes(win!.bytesOut)} />
+          {report && (
+            <>
+              {/* Edge Web Acceleration + Cache 4-State + Upstream Latency P50/P95/Max */}
+              <section className={cardCls}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Globe2 className="h-4 w-4 text-accent" aria-hidden="true" />
+                  <h2 className="m-0 text-[17px] font-medium text-ink">网站加速入口</h2>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] ${
+                      activeNginxActive ? 'bg-page text-emerald-500' : 'bg-page text-red-500'
+                    }`}
+                  >
+                    {activeNginxActive ? 'Nginx 运行中' : 'Nginx 已停止'}
+                  </span>
+                  {activeNginxCertDays !== null && (
+                    <span className="tabular-nums-mono text-[12px] text-ink-muted">
+                      证书剩余 {activeNginxCertDays} 天
+                    </span>
                   )}
-                  <Stat
-                    icon={null}
-                    label="2xx / 3xx"
-                    value={
-                      liveFrame
-                        ? `${liveFrame.nginx.s2xx} / ${liveFrame.nginx.s3xx}`
-                        : `${win!.s2xx} / ${win!.s3xx}`
-                    }
-                  />
-                  <Stat
-                    icon={null}
-                    label="4xx / 5xx"
-                    value={
-                      liveFrame
-                        ? `${liveFrame.nginx.s4xx} / ${liveFrame.nginx.s5xx}`
-                        : `${win!.s4xx} / ${win!.s5xx}`
-                    }
-                  />
-                  <Stat
-                    icon={null}
-                    label="缓存命中率"
-                    value={cacheableTotal > 0 ? `${hitPct.toFixed(1)}%` : '—'}
-                    sub={`HIT ${cacheHit} · MISS ${cacheMiss}`}
-                  />
-                  <Stat
-                    icon={null}
-                    label="已拦截"
-                    value={String(liveFrame ? liveFrame.nginx.blocked : win!.blocked)}
-                    sub="扫描/黑名单"
-                  />
-                  <Stat
-                    icon={null}
-                    label="被限流"
-                    value={String(liveFrame ? liveFrame.nginx.limited : win!.limited)}
-                    sub="429"
-                  />
                 </div>
-
-                {/* 4-state Nginx cache strip */}
-                <div className="mt-3 rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                    <div className="tabular-nums-mono flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span className="inline-flex items-center gap-1.5 text-ink">
-                        <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
-                        HIT {cacheHit}
-                      </span>
-                      <span className="inline-flex items-center gap-1.5 text-ink">
-                        <span className="inline-block h-2 w-2 rounded-full bg-amber-500" />
-                        MISS {cacheMiss}
-                      </span>
-                      <span className="inline-flex items-center gap-1.5 text-ink-muted">
-                        <span className="inline-block h-2 w-2 rounded-full bg-slate-400" />
-                        BYPASS {cacheBypass}
-                      </span>
-                      <span className="inline-flex items-center gap-1.5 text-ink-muted">
-                        <span className="inline-block h-2 w-2 rounded-full bg-sky-500" />
-                        EXPIRED {cacheExpired}
-                      </span>
+                {(win || liveFrame) && (
+                  <>
+                    <p className="mt-2 mb-0 text-[12px] text-ink-muted">
+                      {liveFrame
+                        ? `实时 ${liveFrame.intervalSec} 秒推送窗口 · 并发连接 ${activeNginxConns}`
+                        : `最近 ${Math.round(win!.seconds)} 秒统计窗口`}
+                    </p>
+                    <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
+                      {liveFrame ? (
+                        <Stat
+                          icon={null}
+                          label="实时请求"
+                          value={`${liveFrame.nginx.rps.toFixed(2)} /s`}
+                          sub={fmtRate(liveFrame.nginx.bytesOutBps)}
+                        />
+                      ) : (
+                        <Stat icon={null} label="请求数" value={String(win!.requests)} sub={fmtBytes(win!.bytesOut)} />
+                      )}
+                      <Stat
+                        icon={null}
+                        label="2xx / 3xx"
+                        value={
+                          liveFrame
+                            ? `${liveFrame.nginx.s2xx} / ${liveFrame.nginx.s3xx}`
+                            : `${win!.s2xx} / ${win!.s3xx}`
+                        }
+                      />
+                      <Stat
+                        icon={null}
+                        label="4xx / 5xx"
+                        value={
+                          liveFrame
+                            ? `${liveFrame.nginx.s4xx} / ${liveFrame.nginx.s5xx}`
+                            : `${win!.s4xx} / ${win!.s5xx}`
+                        }
+                      />
+                      <Stat
+                        icon={null}
+                        label="缓存命中率"
+                        value={cacheableTotal > 0 ? `${hitPct.toFixed(1)}%` : '—'}
+                        sub={`HIT ${cacheHit} · MISS ${cacheMiss}`}
+                      />
+                      <Stat
+                        icon={null}
+                        label="已拦截"
+                        value={String(liveFrame ? liveFrame.nginx.blocked : win!.blocked)}
+                        sub="扫描/黑名单"
+                      />
+                      <Stat
+                        icon={null}
+                        label="被限流"
+                        value={String(liveFrame ? liveFrame.nginx.limited : win!.limited)}
+                        sub="429"
+                      />
                     </div>
-                    <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
-                      可缓存命中率 {cacheableTotal > 0 ? `${hitPct.toFixed(1)}%` : '—'}
+
+                    {/* 4-state Nginx cache strip */}
+                    <div className="mt-3 rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                        <div className="tabular-nums-mono flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span className="inline-flex items-center gap-1.5 text-ink">
+                            <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
+                            HIT {cacheHit}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 text-ink">
+                            <span className="inline-block h-2 w-2 rounded-full bg-amber-500" />
+                            MISS {cacheMiss}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 text-ink-muted">
+                            <span className="inline-block h-2 w-2 rounded-full bg-slate-400" />
+                            BYPASS {cacheBypass}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 text-ink-muted">
+                            <span className="inline-block h-2 w-2 rounded-full bg-sky-500" />
+                            EXPIRED {cacheExpired}
+                          </span>
+                        </div>
+                        <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                          可缓存命中率 {cacheableTotal > 0 ? `${hitPct.toFixed(1)}%` : '—'}
+                        </span>
+                      </div>
+                      {cacheAllStatesTotal > 0 && (
+                        <div className="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-page">
+                          {cacheHit > 0 && (
+                            <div
+                              className="h-full bg-emerald-500"
+                              style={{ width: `${(cacheHit / cacheAllStatesTotal) * 100}%` }}
+                              title={`HIT ${cacheHit}`}
+                            />
+                          )}
+                          {cacheMiss > 0 && (
+                            <div
+                              className="h-full bg-amber-500"
+                              style={{ width: `${(cacheMiss / cacheAllStatesTotal) * 100}%` }}
+                              title={`MISS ${cacheMiss}`}
+                            />
+                          )}
+                          {cacheExpired > 0 && (
+                            <div
+                              className="h-full bg-sky-500"
+                              style={{ width: `${(cacheExpired / cacheAllStatesTotal) * 100}%` }}
+                              title={`EXPIRED ${cacheExpired}`}
+                            />
+                          )}
+                          {cacheBypass > 0 && (
+                            <div
+                              className="h-full bg-slate-400/70"
+                              style={{ width: `${(cacheBypass / cacheAllStatesTotal) * 100}%` }}
+                              title={`BYPASS ${cacheBypass}`}
+                            />
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Upstream Latency P50 / P95 / Max & Slow % */}
+                    <UpstreamLatencyBlock latency={activeUpstreamLatency} />
+
+                    {win && (
+                      <div className="mt-4 grid gap-5 md:grid-cols-2">
+                        <TopList
+                          title={liveFrame ? '请求最多的 IP（常规窗口）' : '请求最多的 IP'}
+                          items={win.topIps}
+                          geoMap={geoMap}
+                        />
+                        <TopList
+                          title={liveFrame ? '热门分组（常规窗口）' : '热门分组'}
+                          items={win.topPaths}
+                          mono={false}
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              {/* Firewall & Active Bans */}
+              <section className={cardCls}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Ban className="h-4 w-4 text-postmark" aria-hidden="true" />
+                    <h2 className="m-0 text-[17px] font-medium text-ink">防火墙与生效封禁</h2>
+                    <span className="text-[12px] text-ink-muted">
+                      UFW {report.firewall.ufwActive ? '已启用' : '未启用'} · 守卫规则 {report.firewall.guardRules}{' '}
+                      条 · 站点封禁记录 {data.siteBlockedIpCount} 个 IP
                     </span>
                   </div>
-                  {cacheAllStatesTotal > 0 && (
-                    <div className="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-page">
-                      {cacheHit > 0 && (
-                        <div
-                          className="h-full bg-emerald-500"
-                          style={{ width: `${(cacheHit / cacheAllStatesTotal) * 100}%` }}
-                          title={`HIT ${cacheHit}`}
-                        />
-                      )}
-                      {cacheMiss > 0 && (
-                        <div
-                          className="h-full bg-amber-500"
-                          style={{ width: `${(cacheMiss / cacheAllStatesTotal) * 100}%` }}
-                          title={`MISS ${cacheMiss}`}
-                        />
-                      )}
-                      {cacheExpired > 0 && (
-                        <div
-                          className="h-full bg-sky-500"
-                          style={{ width: `${(cacheExpired / cacheAllStatesTotal) * 100}%` }}
-                          title={`EXPIRED ${cacheExpired}`}
-                        />
-                      )}
-                      {cacheBypass > 0 && (
-                        <div
-                          className="h-full bg-slate-400/70"
-                          style={{ width: `${(cacheBypass / cacheAllStatesTotal) * 100}%` }}
-                          title={`BYPASS ${cacheBypass}`}
-                        />
-                      )}
-                    </div>
-                  )}
                 </div>
+                <div className="mt-4">
+                  <h4 className="m-0 mb-1.5 text-[12.5px] font-medium text-ink">
+                    生效中的封禁（{report.firewall.bans.length}）
+                  </h4>
+                  {report.firewall.bans.length === 0 ? (
+                    <p className="m-0 text-[12px] text-ink-muted">当前没有被封禁的 IP。</p>
+                  ) : (
+                    <ul className="m-0 grid list-none gap-2 p-0 md:grid-cols-2">
+                      {report.firewall.bans.map((b) => (
+                        <li
+                          key={b.ip}
+                          className="flex items-center justify-between gap-2 rounded-[12px] border border-hairline bg-paper px-3 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="tabular-nums-mono text-[12.5px] text-ink">{b.ip}</div>
+                            <div className="truncate text-[11.5px] text-ink-muted">
+                              {b.source === 'ssh' ? 'SSH 爆破' : b.source === 'manual' ? '手动' : '自动'} · {b.reason} ·{' '}
+                              {fmtUntil(b.until, now)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={writing || !canControl}
+                            onClick={() => void sendCommand('unban', b.ip)}
+                            className={ghostBtn}
+                          >
+                            解封
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <form
+                    className="mt-3 flex max-w-[420px] items-end gap-2"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (unbanIp.trim()) sendCommand('unban', unbanIp.trim());
+                    }}
+                  >
+                    <label className="flex-1 text-[12px] text-ink-muted">
+                      按 IP 手动解封
+                      <input
+                        value={unbanIp}
+                        onChange={(e) => setUnbanIp(e.target.value)}
+                        placeholder="203.0.113.10"
+                        className={inputCls}
+                      />
+                    </label>
+                    <button type="submit" disabled={writing || !canControl || !unbanIp.trim()} className={ghostBtn}>
+                      解封
+                    </button>
+                  </form>
+                </div>
+              </section>
 
-                {win && (
-                  <div className="mt-4 grid gap-5 md:grid-cols-2">
-                    <TopList
-                      title={liveFrame ? '请求最多的 IP（常规窗口）' : '请求最多的 IP'}
-                      items={win.topIps}
-                    />
-                    <TopList
-                      title={liveFrame ? '热门路径（常规窗口）' : '热门路径'}
-                      items={win.topPaths}
-                      mono={false}
-                    />
-                  </div>
-                )}
-              </>
+              {/* SSH Sessions + Recent Successful Logins + 15m Failed Top IPs */}
+              <SshAuditCard
+                sessions={activeSshSessions}
+                logins={activeSshLogins}
+                sshFailures={report.firewall.sshFailures}
+                sshTopIps={report.firewall.sshTopIps}
+                geoMap={geoMap}
+                now={now}
+                isLive={Boolean(liveFrame && isLiveStreaming)}
+              />
+
+              {/* Nginx / Xray Recent Error Log Stream */}
+              <RecentErrorsCard
+                recentErrors={activeRecentErrors}
+                isLive={Boolean(liveFrame && isLiveStreaming)}
+              />
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 4: ops-config (指令与策略配置)                                */}
+      {/* ================================================================= */}
+      {activeTab === 'ops-config' && (
+        <div className="space-y-6" role="tabpanel" aria-label="指令与策略配置">
+          {/* Quick Operator Commands + Command Receipts */}
+          <section className={cardCls}>
+            <div className="flex items-center gap-2">
+              <Terminal className="h-4 w-4 text-accent" aria-hidden="true" />
+              <h2 className="m-0 text-[17px] font-medium text-ink">运维快捷指令</h2>
+            </div>
+            <p className="mt-1.5 mb-0 text-[12.5px] text-ink-muted">
+              {canControl
+                ? '指令提交后请等待节点回执。'
+                : '仅当节点在线、后台允许控制且 VPS 本地授权后，才能执行指令。'}
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {QUICK_COMMANDS.map((cmd) => (
+                <button
+                  key={cmd}
+                  type="button"
+                  disabled={writing || !canControl}
+                  onClick={() => void sendCommand(cmd)}
+                  className={ghostBtn}
+                >
+                  {busyCommand === cmd && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  {COMMAND_LABELS[cmd]}
+                </button>
+              ))}
+            </div>
+            {data.commands.length > 0 && (
+              <ul className="mt-4 mb-0 list-none space-y-1.5 p-0">
+                {data.commands.map((cmd) => (
+                  <li
+                    key={cmd.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-hairline bg-paper px-3 py-2 text-[12.5px]"
+                  >
+                    <span className="text-ink">
+                      {COMMAND_LABELS[cmd.command]}
+                      {cmd.arg ? <span className="tabular-nums-mono ml-1.5 text-ink-muted">{cmd.arg}</span> : null}
+                    </span>
+                    <span className="text-ink-muted">
+                      <span
+                        className={
+                          cmd.status === 'done'
+                            ? 'text-emerald-500'
+                            : cmd.status === 'failed'
+                              ? 'text-red-500'
+                              : 'text-amber-500'
+                        }
+                      >
+                        {cmd.status === 'pending'
+                          ? '等待节点'
+                          : cmd.status === 'sent'
+                            ? '等待回执'
+                            : cmd.status === 'done'
+                              ? '成功'
+                              : '失败'}
+                      </span>
+                      {cmd.message ? ` · ${cmd.message}` : ''} · {fmtAgo(cmd.createdAt, now)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
             )}
           </section>
 
-          {/* Proxy */}
-          <section className={cardCls}>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="h-4 w-4 text-accent" aria-hidden="true" />
-                <h2 className="m-0 text-[17px] font-medium text-ink">代理节点（xray · 端口 {activeProxy.port}）</h2>
-                <span
-                  className={`rounded-full bg-page px-2 py-0.5 text-[11px] ${
-                    activeProxy.suspendedByCap
-                      ? 'text-amber-500'
-                      : activeProxy.active
-                        ? 'text-emerald-500'
-                        : 'text-red-500'
-                  }`}
+          {/* Proxy Master Switch Card */}
+          {activeProxy && (
+            <section className={cardCls}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-accent" aria-hidden="true" />
+                  <h2 className="m-0 text-[17px] font-medium text-ink">
+                    代理节点总开关（Xray · 端口 {activeProxy.port}）
+                  </h2>
+                  <span
+                    className={`rounded-full bg-page px-2 py-0.5 text-[11px] ${
+                      activeProxy.suspendedByCap
+                        ? 'text-amber-500'
+                        : activeProxy.active
+                          ? 'text-emerald-500'
+                          : 'text-red-500'
+                    }`}
+                  >
+                    {activeProxy.suspendedByCap ? '已因超额停用' : activeProxy.active ? '运行中' : '已停止'}
+                  </span>
+                  {activeProxy.hysteriaActive !== undefined && (
+                    <span
+                      className={`rounded-full bg-page px-2 py-0.5 text-[11px] ${
+                        activeProxy.hysteriaActive ? 'text-emerald-500' : 'text-ink-muted'
+                      }`}
+                    >
+                      Hysteria2 {activeProxy.hysteriaActive ? '运行中' : '未运行'}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={toggleProxy}
+                  disabled={writing || !canControl || configDirty.current || !activeProxy.installed}
+                  className={ghostBtn}
                 >
-                  {activeProxy.suspendedByCap ? '已因超额停用' : activeProxy.active ? '运行中' : '已停止'}
-                </span>
+                  <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                  {data.config.proxy.enabled ? '停用代理' : '启用代理'}
+                </button>
               </div>
+              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <Stat
+                  icon={null}
+                  label="在线连接"
+                  value={String(activeProxy.established)}
+                  sub={`${activeProxy.uniqueIps} 个来源 IP`}
+                />
+                <Stat icon={null} label="本月已用" value={`${proxyUsed.toFixed(2)} GB`} />
+                <Stat icon={null} label="今日已用" value={`${activeProxy.todayGb.toFixed(2)} GB`} />
+                <Stat icon={null} label="BT 过滤" value={activeProxy.blockTorrent ? '已开启' : '已关闭'} />
+              </div>
+            </section>
+          )}
+
+          {/* Edge + AutoBan + Proxy Configuration Form (fully preserved) */}
+          <fieldset disabled={writing} className={cardCls}>
+            <div className="flex items-center gap-2">
+              <ServerCog className="h-4 w-4 text-accent" aria-hidden="true" />
+              <h2 className="m-0 text-[17px] font-medium text-ink">边缘节点与代理配置</h2>
+            </div>
+            <p className="mt-1.5 mb-0 text-[12.5px] text-ink-muted">
+              远程控制关闭时只保存规则，已生效的节点配置会保留。远程控制还需 VPS 本地授权。
+            </p>
+
+            <div className="mt-4 space-y-5">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <label className="text-[12.5px] text-ink-muted">
+                  节点名称
+                  <input
+                    value={config.nodeName}
+                    onChange={(e) => patchConfig((c) => ({ ...c, nodeName: e.target.value }))}
+                    className={inputCls}
+                  />
+                </label>
+                <NumField
+                  label="同步间隔（秒）"
+                  value={config.syncIntervalSec}
+                  min={60}
+                  max={600}
+                  onChange={(v) => patchConfig((c) => ({ ...c, syncIntervalSec: v }))}
+                  hint={`常规同步每 30 天约 ${Math.ceil(2592000 / Math.max(60, config.syncIntervalSec)).toLocaleString()} 次请求，查看面板时会加快同步。`}
+                />
+                <NumField
+                  label="VPS 月流量额度（GB）"
+                  value={config.vpsMonthlyQuotaGb}
+                  min={1}
+                  onChange={(v) => patchConfig((c) => ({ ...c, vpsMonthlyQuotaGb: v }))}
+                />
+                <label className="text-[12.5px] text-ink-muted">
+                  Agent 来源 IP 绑定（可选）
+                  <input
+                    value={config.agentBindIp}
+                    onChange={(e) => patchConfig((c) => ({ ...c, agentBindIp: e.target.value }))}
+                    placeholder="38.34.4.202"
+                    className={inputCls}
+                  />
+                  <span className="mt-0.5 block text-[11.5px] text-ink-muted/80">填写后仅接受该 IP 的上报</span>
+                </label>
+              </div>
+              <ToggleRow
+                label="允许远程控制节点"
+                hint="关闭后 Agent 只上报状态，不修改 Nginx / 防火墙 / 代理"
+                checked={config.controlEnabled}
+                onChange={(v) => patchConfig((c) => ({ ...c, controlEnabled: v }))}
+              />
+
+              <div>
+                <h3 className="m-0 mb-2.5 text-[13.5px] font-medium text-ink">网站入口限制（Nginx）</h3>
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <NumField
+                    label="单 IP 每秒请求"
+                    value={config.edge.apiRatePerSec}
+                    min={1}
+                    max={200}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        edge: { ...c.edge, apiRatePerSec: v },
+                      }))
+                    }
+                  />
+                  <NumField
+                    label="突发缓冲"
+                    value={config.edge.apiBurst}
+                    min={0}
+                    max={500}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        edge: { ...c.edge, apiBurst: v },
+                      }))
+                    }
+                  />
+                  <NumField
+                    label="单 IP 下载并发"
+                    value={config.edge.downloadConnPerIp}
+                    min={1}
+                    max={64}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        edge: { ...c.edge, downloadConnPerIp: v },
+                      }))
+                    }
+                  />
+                  <NumField
+                    label="单连接下载限速（KB/s）"
+                    value={config.edge.downloadRateKBps}
+                    min={0}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        edge: { ...c.edge, downloadRateKBps: v },
+                      }))
+                    }
+                    hint="0 = 不限速"
+                  />
+                </div>
+                <div className="mt-3 grid gap-2.5 md:grid-cols-2">
+                  <ToggleRow
+                    label="拦截漏洞扫描路径"
+                    hint=".env、wp-login、*.php、phpmyadmin 等"
+                    checked={config.edge.blockScannerPaths}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        edge: { ...c.edge, blockScannerPaths: v },
+                      }))
+                    }
+                  />
+                  <ToggleRow
+                    label="同步站点封禁到边缘"
+                    hint="整理台封禁的 IP 与屏蔽的 User-Agent 在节点层直接丢弃"
+                    checked={config.edge.syncSiteBlocklist}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        edge: { ...c.edge, syncSiteBlocklist: v },
+                      }))
+                    }
+                  />
+                </div>
+                <div className="mt-3 grid gap-3 md:grid-cols-2">
+                  <ListField
+                    label="自定义拦截路径（每行一条，包含即拦截）"
+                    value={config.edge.extraBlockedPaths}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        edge: { ...c.edge, extraBlockedPaths: v },
+                      }))
+                    }
+                    placeholder={'/admin.php\n/backup'}
+                  />
+                  <ListField
+                    label="边缘手动封禁 IP / 网段（IPv4）"
+                    value={config.edge.extraBlockedIps}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        edge: { ...c.edge, extraBlockedIps: v },
+                      }))
+                    }
+                    placeholder={'203.0.113.0/24\n198.51.100.7'}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <h3 className="m-0 mb-2.5 text-[13.5px] font-medium text-ink">自动封禁</h3>
+                <div className="grid gap-2.5 md:grid-cols-2">
+                  <ToggleRow
+                    label="自动封禁扫描来源"
+                    hint="仅统计扫描路径的 4xx，限制网站端口 80 和 443。SSH 仅监控。"
+                    checked={config.autoBan.enabled}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        autoBan: { ...c.autoBan, enabled: v },
+                      }))
+                    }
+                  />
+                </div>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <NumField
+                    label="统计窗口（秒）"
+                    value={config.autoBan.windowSec}
+                    min={30}
+                    max={3600}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        autoBan: { ...c.autoBan, windowSec: v },
+                      }))
+                    }
+                  />
+                  <NumField
+                    label="异常请求阈值"
+                    value={config.autoBan.threshold}
+                    min={5}
+                    max={1000}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        autoBan: { ...c.autoBan, threshold: v },
+                      }))
+                    }
+                  />
+                  <NumField
+                    label="封禁时长（分钟）"
+                    value={config.autoBan.banMinutes}
+                    min={1}
+                    max={10080}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        autoBan: { ...c.autoBan, banMinutes: v },
+                      }))
+                    }
+                  />
+                </div>
+                <div className="mt-3">
+                  <ListField
+                    label="自动封禁豁免 IP / 网段（建议加入你自己的出口 IP）"
+                    value={config.autoBan.ignoreCidrs}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        autoBan: { ...c.autoBan, ignoreCidrs: v },
+                      }))
+                    }
+                    placeholder="你的家庭/办公出口 IP"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <h3 className="m-0 mb-2.5 text-[13.5px] font-medium text-ink">代理节点（xray）</h3>
+                <div className="grid gap-2.5 md:grid-cols-3">
+                  <ToggleRow
+                    label="代理服务开启"
+                    checked={config.proxy.enabled}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        proxy: { ...c.proxy, enabled: v },
+                      }))
+                    }
+                  />
+                  <ToggleRow
+                    label="禁止 BT 流量"
+                    hint="降低机房滥用投诉风险"
+                    checked={config.proxy.blockTorrent}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        proxy: { ...c.proxy, blockTorrent: v },
+                      }))
+                    }
+                  />
+                  <ToggleRow
+                    label="超额自动停用代理"
+                    checked={config.proxy.autoSuspendAtCap}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        proxy: { ...c.proxy, autoSuspendAtCap: v },
+                      }))
+                    }
+                  />
+                </div>
+                <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                  <NumField
+                    label="代理月流量上限（GB）"
+                    value={config.proxy.monthlyCapGb}
+                    min={0}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        proxy: { ...c.proxy, monthlyCapGb: v },
+                      }))
+                    }
+                    hint="0 = 不限"
+                  />
+                  <NumField
+                    label="代理日流量上限（GB）"
+                    value={config.proxy.dailyCapGb}
+                    min={0}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        proxy: { ...c.proxy, dailyCapGb: v },
+                      }))
+                    }
+                    hint="0 = 不限"
+                  />
+                  <NumField
+                    label="单 IP 并发连接上限"
+                    value={config.proxy.maxConnPerIp}
+                    min={0}
+                    max={500}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        proxy: { ...c.proxy, maxConnPerIp: v },
+                      }))
+                    }
+                    hint="0 = 不限"
+                  />
+                </div>
+                <div className="mt-3">
+                  <ListField
+                    label="代理来源白名单（留空 = 任何人可连，填写后只允许这些 IPv4 / 网段）"
+                    value={config.proxy.allowedCidrs}
+                    onChange={(v) =>
+                      patchConfig((c) => ({
+                        ...c,
+                        proxy: { ...c.proxy, allowedCidrs: v },
+                      }))
+                    }
+                    placeholder="你常用网络的出口 IP"
+                    hint="填错会导致自己连不上代理，请先确认当前出口 IP。"
+                  />
+                </div>
+              </div>
+
               <button
                 type="button"
-                onClick={toggleProxy}
-                disabled={writing || !canControl || configDirty.current || !activeProxy.installed}
-                className={ghostBtn}
+                disabled={
+                  writing ||
+                  refreshing ||
+                  !!loadError ||
+                  !configDirty.current ||
+                  config.updatedAt !== data.config.updatedAt
+                }
+                onClick={() =>
+                  setConfirmation({
+                    title: '保存节点配置',
+                    detail:
+                      (config.controlEnabled
+                        ? '将允许远程控制，节点应用配置后可能中断连接。'
+                        : '远程控制将关闭，原有节点规则会保留。') +
+                      (config.agentBindIp !== data.config.agentBindIp ? ' 修改绑定 IP 可能导致心跳中断。' : ''),
+                    apply: (password) => saveConfig(password, config),
+                  })
+                }
+                className="pill-cta-primary inline-flex items-center gap-1.5"
               >
-                <Power className="h-3.5 w-3.5" aria-hidden="true" />
-                {data.config.proxy.enabled ? '停用代理' : '启用代理'}
-              </button>
-            </div>
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <Stat
-                icon={null}
-                label="在线连接"
-                value={String(activeProxy.established)}
-                sub={`${activeProxy.uniqueIps} 个来源 IP`}
-              />
-              <Stat icon={null} label="本月已用" value={`${proxyUsed.toFixed(2)} GB`} />
-              <Stat icon={null} label="今日已用" value={`${activeProxy.todayGb.toFixed(2)} GB`} />
-              <Stat icon={null} label="BT 过滤" value={activeProxy.blockTorrent ? '已开启' : '已关闭'} />
-            </div>
-            {activeProxy.inbounds && activeProxy.inbounds.length > 0 && (
-              <div className="mt-4">
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <h3 className="m-0 text-[13px] font-medium text-ink">分入站流量与速率</h3>
-                  {liveFrame && isLiveStreaming && (
-                    <span className="text-[11.5px] text-emerald-500">2s 实时速率</span>
-                  )}
-                </div>
-                <div className="grid gap-3 md:grid-cols-2">
-                  {activeProxy.inbounds.map((inbound) => (
-                    <InboundCard key={inbound.tag} inbound={inbound} />
-                  ))}
-                </div>
-              </div>
-            )}
-            <p className="mt-3 mb-0 text-[12px] text-ink-muted">
-              为避免凭据经由网站中转，客户端链接不在此显示，请在 VPS 上执行{' '}
-              <code className="font-mono">cat /root/xray-client-info.txt</code> 查看。
-            </p>
-          </section>
-
-          {/* Firewall */}
-          <section className={cardCls}>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Ban className="h-4 w-4 text-postmark" aria-hidden="true" />
-                <h2 className="m-0 text-[17px] font-medium text-ink">防火墙与封禁</h2>
-                <span className="text-[12px] text-ink-muted">
-                  UFW {report.firewall.ufwActive ? '已启用' : '未启用'} · 守卫规则 {report.firewall.guardRules} 条 ·
-                  站点封禁记录 {data.siteBlockedIpCount} 个 IP
-                </span>
-              </div>
-            </div>
-            <div className="mt-4 grid gap-5 md:grid-cols-2">
-              <div>
-                <h4 className="m-0 mb-1.5 text-[12.5px] font-medium text-ink">
-                  生效中的封禁（{report.firewall.bans.length}）
-                </h4>
-                {report.firewall.bans.length === 0 ? (
-                  <p className="m-0 text-[12px] text-ink-muted">当前没有被封禁的 IP。</p>
+                {savingConfig ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                 ) : (
-                  <ul className="m-0 list-none space-y-1.5 p-0">
-                    {report.firewall.bans.map((b) => (
-                      <li
-                        key={b.ip}
-                        className="flex items-center justify-between gap-2 rounded-[12px] border border-hairline bg-paper px-3 py-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="tabular-nums-mono text-[12.5px] text-ink">{b.ip}</div>
-                          <div className="truncate text-[11.5px] text-ink-muted">
-                            {b.source === 'ssh' ? 'SSH 爆破' : b.source === 'manual' ? '手动' : '自动'} · {b.reason} ·{' '}
-                            {fmtUntil(b.until, now)}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={writing || !canControl}
-                          onClick={() => void sendCommand('unban', b.ip)}
-                          className={ghostBtn}
-                        >
-                          解封
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                  <Save className="h-4 w-4" aria-hidden="true" />
                 )}
-                <form
-                  className="mt-3 flex items-end gap-2"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (unbanIp.trim()) sendCommand('unban', unbanIp.trim());
-                  }}
-                >
-                  <label className="flex-1 text-[12px] text-ink-muted">
-                    按 IP 手动解封
-                    <input
-                      value={unbanIp}
-                      onChange={(e) => setUnbanIp(e.target.value)}
-                      placeholder="203.0.113.10"
-                      className={inputCls}
-                    />
-                  </label>
-                  <button type="submit" disabled={writing || !canControl || !unbanIp.trim()} className={ghostBtn}>
-                    解封
+                {savingConfig ? '正在保存…' : '保存节点配置'}
+              </button>
+              {configDirty.current && (
+                <div className="flex flex-wrap items-center gap-2 text-[13px] text-ink-muted">
+                  {config.updatedAt !== data.config.updatedAt ? '其他管理员已更改配置，请重新载入。' : '有未保存的改动'}
+                  <button
+                    type="button"
+                    className={ghostBtn}
+                    onClick={() => {
+                      configDirty.current = false;
+                      setConfig(data.config);
+                      void load(true);
+                    }}
+                  >
+                    放弃改动并重新载入
                   </button>
-                </form>
-              </div>
-              <div>
-                <TopList
-                  title={`SSH 登录失败来源（最近 15 分钟 ${report.firewall.sshFailures} 次）`}
-                  items={report.firewall.sshTopIps}
+                </div>
+              )}
+            </div>
+          </fieldset>
+
+          {/* Site-wide custom limits (fully preserved) */}
+          <fieldset disabled={writing} className={cardCls}>
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-postmark" aria-hidden="true" />
+              <h2 className="m-0 text-[17px] font-medium text-ink">站点自定义安全限制</h2>
+            </div>
+            <p className="mt-1.5 mb-0 text-[12.5px] text-ink-muted">
+              直接作用于 Worker：管理员会话始终豁免 User-Agent、地区与频率限制；管理后台 IP
+              白名单是唯一同时约束管理员的规则，保存前会校验你当前 IP 在名单内。
+            </p>
+            <div className="mt-4 space-y-4">
+              <div className="max-w-[320px]">
+                <NumField
+                  label="单访客每分钟写入请求上限（POST/PUT/PATCH/DELETE）"
+                  value={limits.mutationsPerMinute}
+                  min={0}
+                  max={600}
+                  onChange={(v) => patchLimits((l) => ({ ...l, mutationsPerMinute: v }))}
+                  hint="0 = 关闭；开启后 5～600，同时覆盖登录尝试"
                 />
               </div>
-            </div>
-          </section>
-        </>
-      )}
-
-      {!report && (
-        <section className={cardCls}>
-          <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4 text-accent" aria-hidden="true" />
-            <h2 className="m-0 text-[17px] font-medium text-ink">连接边缘节点</h2>
-          </div>
-          <ol className="mt-3 mb-0 space-y-1.5 pl-5 text-[13px] text-ink-muted">
-            <li>
-              Worker 密钥 <code className="font-mono">VPS_AGENT_TOKEN</code>：
-              {data.agentTokenConfigured ? '已配置' : '未配置'}。
-            </li>
-            <li>
-              在 VPS 上以 root 运行 <code className="font-mono">scripts/vps/install.sh</code> 安装
-              lvt-agent（仅出站连接，不开放任何新端口）。
-            </li>
-            <li>首次同步成功后，这里会显示主机、网站加速和代理状态。</li>
-          </ol>
-        </section>
-      )}
-
-      {/* Operator commands */}
-      <section className={cardCls}>
-        <div className="flex items-center gap-2">
-          <Terminal className="h-4 w-4 text-accent" aria-hidden="true" />
-          <h2 className="m-0 text-[17px] font-medium text-ink">运维指令</h2>
-        </div>
-        <p className="mt-1.5 mb-0 text-[12.5px] text-ink-muted">
-          {canControl ? '指令提交后请等待节点回执。' : '仅当节点在线、后台允许控制且 VPS 本地授权后，才能执行指令。'}
-        </p>
-        <div className="mt-3 flex flex-wrap gap-2">
-          {QUICK_COMMANDS.map((cmd) => (
-            <button
-              key={cmd}
-              type="button"
-              disabled={writing || !canControl}
-              onClick={() => void sendCommand(cmd)}
-              className={ghostBtn}
-            >
-              {busyCommand === cmd && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-              {COMMAND_LABELS[cmd]}
-            </button>
-          ))}
-        </div>
-        {data.commands.length > 0 && (
-          <ul className="mt-4 mb-0 list-none space-y-1.5 p-0">
-            {data.commands.map((cmd) => (
-              <li
-                key={cmd.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-hairline bg-paper px-3 py-2 text-[12.5px]"
+              <div className="grid gap-3 md:grid-cols-2">
+                <ListField
+                  label="屏蔽 User-Agent（每行一条，包含即拒绝）"
+                  value={limits.blockedUserAgents}
+                  onChange={(v) => patchLimits((l) => ({ ...l, blockedUserAgents: v }))}
+                  placeholder={'sqlmap\npython-requests'}
+                  hint="开启同步且允许远程控制后，边缘拦截也会影响管理员。"
+                />
+                <ListField
+                  label="屏蔽国家/地区（两位代码，每行一个）"
+                  value={limits.blockedCountries}
+                  onChange={(v) => patchLimits((l) => ({ ...l, blockedCountries: v }))}
+                  placeholder={'RU\nKP'}
+                  hint="仅对直连流量生效；经 VPS 镜像进入的请求无法判断真实地区。"
+                />
+              </div>
+              <ListField
+                label="管理后台 IP 白名单（IPv4 / IPv6 / CIDR，留空 = 不限制）"
+                value={limits.adminAllowedCidrs}
+                onChange={(v) => patchLimits((l) => ({ ...l, adminAllowedCidrs: v }))}
+                placeholder="203.0.113.10"
+                hint="仅限制 /api/admin 等管理接口，登录与公开页面不受影响。"
+              />
+              <button
+                type="button"
+                disabled={
+                  writing ||
+                  refreshing ||
+                  !!loadError ||
+                  !limitsDirty.current ||
+                  limits.updatedAt !== data.siteLimits.updatedAt
+                }
+                onClick={() =>
+                  setConfirmation({
+                    title: '保存站点限制',
+                    detail: '限制将立即生效。请确认管理白名单包含当前和备用出口地址，避免无法登录。',
+                    apply: saveLimits,
+                  })
+                }
+                className="pill-cta-primary inline-flex items-center gap-1.5"
               >
-                <span className="text-ink">
-                  {COMMAND_LABELS[cmd.command]}
-                  {cmd.arg ? <span className="tabular-nums-mono ml-1.5 text-ink-muted">{cmd.arg}</span> : null}
-                </span>
-                <span className="text-ink-muted">
-                  <span
-                    className={
-                      cmd.status === 'done'
-                        ? 'text-emerald-500'
-                        : cmd.status === 'failed'
-                          ? 'text-red-500'
-                          : 'text-amber-500'
-                    }
+                {savingLimits ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Save className="h-4 w-4" aria-hidden="true" />
+                )}
+                {savingLimits ? '正在保存…' : '保存站点限制'}
+              </button>
+              {limitsDirty.current && (
+                <div className="flex flex-wrap items-center gap-2 text-[13px] text-ink-muted">
+                  {limits.updatedAt !== data.siteLimits.updatedAt ? '其他管理员已更改配置，请重新载入。' : '有未保存的改动'}
+                  <button
+                    type="button"
+                    className={ghostBtn}
+                    onClick={() => {
+                      limitsDirty.current = false;
+                      setLimits(data.siteLimits);
+                      void load(true);
+                    }}
                   >
-                    {cmd.status === 'pending'
-                      ? '等待节点'
-                      : cmd.status === 'sent'
-                        ? '等待回执'
-                        : cmd.status === 'done'
-                          ? '成功'
-                          : '失败'}
-                  </span>
-                  {cmd.message ? ` · ${cmd.message}` : ''} · {fmtAgo(cmd.createdAt, now)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      {/* Edge + proxy configuration */}
-      <fieldset disabled={writing} className={cardCls}>
-        <div className="flex items-center gap-2">
-          <ServerCog className="h-4 w-4 text-accent" aria-hidden="true" />
-          <h2 className="m-0 text-[17px] font-medium text-ink">边缘节点与代理配置</h2>
+                    放弃改动并重新载入
+                  </button>
+                </div>
+              )}
+            </div>
+          </fieldset>
         </div>
-        <p className="mt-1.5 mb-0 text-[12.5px] text-ink-muted">
-          远程控制关闭时只保存规则，已生效的节点配置会保留。远程控制还需 VPS 本地授权。
-        </p>
-
-        <div className="mt-4 space-y-5">
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <label className="text-[12.5px] text-ink-muted">
-              节点名称
-              <input
-                value={config.nodeName}
-                onChange={(e) => patchConfig((c) => ({ ...c, nodeName: e.target.value }))}
-                className={inputCls}
-              />
-            </label>
-            <NumField
-              label="同步间隔（秒）"
-              value={config.syncIntervalSec}
-              min={60}
-              max={600}
-              onChange={(v) => patchConfig((c) => ({ ...c, syncIntervalSec: v }))}
-              hint={`常规同步每 30 天约 ${Math.ceil(2592000 / Math.max(60, config.syncIntervalSec)).toLocaleString()} 次请求，查看面板时会加快同步。`}
-            />
-            <NumField
-              label="VPS 月流量额度（GB）"
-              value={config.vpsMonthlyQuotaGb}
-              min={1}
-              onChange={(v) => patchConfig((c) => ({ ...c, vpsMonthlyQuotaGb: v }))}
-            />
-            <label className="text-[12.5px] text-ink-muted">
-              Agent 来源 IP 绑定（可选）
-              <input
-                value={config.agentBindIp}
-                onChange={(e) => patchConfig((c) => ({ ...c, agentBindIp: e.target.value }))}
-                placeholder="38.34.4.202"
-                className={inputCls}
-              />
-              <span className="mt-0.5 block text-[11.5px] text-ink-muted/80">填写后仅接受该 IP 的上报</span>
-            </label>
-          </div>
-          <ToggleRow
-            label="允许远程控制节点"
-            hint="关闭后 Agent 只上报状态，不修改 Nginx / 防火墙 / 代理"
-            checked={config.controlEnabled}
-            onChange={(v) => patchConfig((c) => ({ ...c, controlEnabled: v }))}
-          />
-
-          <div>
-            <h3 className="m-0 mb-2.5 text-[13.5px] font-medium text-ink">网站入口限制（Nginx）</h3>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <NumField
-                label="单 IP 每秒请求"
-                value={config.edge.apiRatePerSec}
-                min={1}
-                max={200}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    edge: { ...c.edge, apiRatePerSec: v },
-                  }))
-                }
-              />
-              <NumField
-                label="突发缓冲"
-                value={config.edge.apiBurst}
-                min={0}
-                max={500}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    edge: { ...c.edge, apiBurst: v },
-                  }))
-                }
-              />
-              <NumField
-                label="单 IP 下载并发"
-                value={config.edge.downloadConnPerIp}
-                min={1}
-                max={64}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    edge: { ...c.edge, downloadConnPerIp: v },
-                  }))
-                }
-              />
-              <NumField
-                label="单连接下载限速（KB/s）"
-                value={config.edge.downloadRateKBps}
-                min={0}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    edge: { ...c.edge, downloadRateKBps: v },
-                  }))
-                }
-                hint="0 = 不限速"
-              />
-            </div>
-            <div className="mt-3 grid gap-2.5 md:grid-cols-2">
-              <ToggleRow
-                label="拦截漏洞扫描路径"
-                hint=".env、wp-login、*.php、phpmyadmin 等"
-                checked={config.edge.blockScannerPaths}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    edge: { ...c.edge, blockScannerPaths: v },
-                  }))
-                }
-              />
-              <ToggleRow
-                label="同步站点封禁到边缘"
-                hint="整理台封禁的 IP 与屏蔽的 User-Agent 在节点层直接丢弃"
-                checked={config.edge.syncSiteBlocklist}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    edge: { ...c.edge, syncSiteBlocklist: v },
-                  }))
-                }
-              />
-            </div>
-            <div className="mt-3 grid gap-3 md:grid-cols-2">
-              <ListField
-                label="自定义拦截路径（每行一条，包含即拦截）"
-                value={config.edge.extraBlockedPaths}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    edge: { ...c.edge, extraBlockedPaths: v },
-                  }))
-                }
-                placeholder={'/admin.php\n/backup'}
-              />
-              <ListField
-                label="边缘手动封禁 IP / 网段（IPv4）"
-                value={config.edge.extraBlockedIps}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    edge: { ...c.edge, extraBlockedIps: v },
-                  }))
-                }
-                placeholder={'203.0.113.0/24\n198.51.100.7'}
-              />
-            </div>
-          </div>
-
-          <div>
-            <h3 className="m-0 mb-2.5 text-[13.5px] font-medium text-ink">自动封禁</h3>
-            <div className="grid gap-2.5 md:grid-cols-2">
-              <ToggleRow
-                label="自动封禁扫描来源"
-                hint="仅统计扫描路径的 4xx，限制网站端口 80 和 443。SSH 仅监控。"
-                checked={config.autoBan.enabled}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    autoBan: { ...c.autoBan, enabled: v },
-                  }))
-                }
-              />
-            </div>
-            <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <NumField
-                label="统计窗口（秒）"
-                value={config.autoBan.windowSec}
-                min={30}
-                max={3600}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    autoBan: { ...c.autoBan, windowSec: v },
-                  }))
-                }
-              />
-              <NumField
-                label="异常请求阈值"
-                value={config.autoBan.threshold}
-                min={5}
-                max={1000}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    autoBan: { ...c.autoBan, threshold: v },
-                  }))
-                }
-              />
-              <NumField
-                label="封禁时长（分钟）"
-                value={config.autoBan.banMinutes}
-                min={1}
-                max={10080}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    autoBan: { ...c.autoBan, banMinutes: v },
-                  }))
-                }
-              />
-            </div>
-            <div className="mt-3">
-              <ListField
-                label="自动封禁豁免 IP / 网段（建议加入你自己的出口 IP）"
-                value={config.autoBan.ignoreCidrs}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    autoBan: { ...c.autoBan, ignoreCidrs: v },
-                  }))
-                }
-                placeholder="你的家庭/办公出口 IP"
-              />
-            </div>
-          </div>
-
-          <div>
-            <h3 className="m-0 mb-2.5 text-[13.5px] font-medium text-ink">代理节点（xray）</h3>
-            <div className="grid gap-2.5 md:grid-cols-3">
-              <ToggleRow
-                label="代理服务开启"
-                checked={config.proxy.enabled}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    proxy: { ...c.proxy, enabled: v },
-                  }))
-                }
-              />
-              <ToggleRow
-                label="禁止 BT 流量"
-                hint="降低机房滥用投诉风险"
-                checked={config.proxy.blockTorrent}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    proxy: { ...c.proxy, blockTorrent: v },
-                  }))
-                }
-              />
-              <ToggleRow
-                label="超额自动停用代理"
-                checked={config.proxy.autoSuspendAtCap}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    proxy: { ...c.proxy, autoSuspendAtCap: v },
-                  }))
-                }
-              />
-            </div>
-            <div className="mt-3 grid gap-3 sm:grid-cols-3">
-              <NumField
-                label="代理月流量上限（GB）"
-                value={config.proxy.monthlyCapGb}
-                min={0}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    proxy: { ...c.proxy, monthlyCapGb: v },
-                  }))
-                }
-                hint="0 = 不限"
-              />
-              <NumField
-                label="代理日流量上限（GB）"
-                value={config.proxy.dailyCapGb}
-                min={0}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    proxy: { ...c.proxy, dailyCapGb: v },
-                  }))
-                }
-                hint="0 = 不限"
-              />
-              <NumField
-                label="单 IP 并发连接上限"
-                value={config.proxy.maxConnPerIp}
-                min={0}
-                max={500}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    proxy: { ...c.proxy, maxConnPerIp: v },
-                  }))
-                }
-                hint="0 = 不限"
-              />
-            </div>
-            <div className="mt-3">
-              <ListField
-                label="代理来源白名单（留空 = 任何人可连，填写后只允许这些 IPv4 / 网段）"
-                value={config.proxy.allowedCidrs}
-                onChange={(v) =>
-                  patchConfig((c) => ({
-                    ...c,
-                    proxy: { ...c.proxy, allowedCidrs: v },
-                  }))
-                }
-                placeholder="你常用网络的出口 IP"
-                hint="填错会导致自己连不上代理，请先确认当前出口 IP。"
-              />
-            </div>
-          </div>
-
-          <button
-            type="button"
-            disabled={
-              writing || refreshing || !!loadError || !configDirty.current || config.updatedAt !== data.config.updatedAt
-            }
-            onClick={() =>
-              setConfirmation({
-                title: '保存节点配置',
-                detail:
-                  (config.controlEnabled
-                    ? '将允许远程控制，节点应用配置后可能中断连接。'
-                    : '远程控制将关闭，原有节点规则会保留。') +
-                  (config.agentBindIp !== data.config.agentBindIp ? ' 修改绑定 IP 可能导致心跳中断。' : ''),
-                apply: (password) => saveConfig(password, config),
-              })
-            }
-            className="pill-cta-primary inline-flex items-center gap-1.5"
-          >
-            {savingConfig ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Save className="h-4 w-4" aria-hidden="true" />
-            )}
-            {savingConfig ? '正在保存…' : '保存节点配置'}
-          </button>
-          {configDirty.current && (
-            <div className="flex flex-wrap items-center gap-2 text-[13px] text-ink-muted">
-              {config.updatedAt !== data.config.updatedAt ? '其他管理员已更改配置，请重新载入。' : '有未保存的改动'}
-              <button
-                type="button"
-                className={ghostBtn}
-                onClick={() => {
-                  configDirty.current = false;
-                  setConfig(data.config);
-                  void load(true);
-                }}
-              >
-                放弃改动并重新载入
-              </button>
-            </div>
-          )}
-        </div>
-      </fieldset>
-
-      {/* Site-wide custom limits */}
-      <fieldset disabled={writing} className={cardCls}>
-        <div className="flex items-center gap-2">
-          <ShieldCheck className="h-4 w-4 text-postmark" aria-hidden="true" />
-          <h2 className="m-0 text-[17px] font-medium text-ink">站点自定义安全限制</h2>
-        </div>
-        <p className="mt-1.5 mb-0 text-[12.5px] text-ink-muted">
-          直接作用于 Worker：管理员会话始终豁免 User-Agent、地区与频率限制；管理后台 IP
-          白名单是唯一同时约束管理员的规则，保存前会校验你当前 IP 在名单内。
-        </p>
-        <div className="mt-4 space-y-4">
-          <div className="max-w-[320px]">
-            <NumField
-              label="单访客每分钟写入请求上限（POST/PUT/PATCH/DELETE）"
-              value={limits.mutationsPerMinute}
-              min={0}
-              max={600}
-              onChange={(v) => patchLimits((l) => ({ ...l, mutationsPerMinute: v }))}
-              hint="0 = 关闭；开启后 5～600，同时覆盖登录尝试"
-            />
-          </div>
-          <div className="grid gap-3 md:grid-cols-2">
-            <ListField
-              label="屏蔽 User-Agent（每行一条，包含即拒绝）"
-              value={limits.blockedUserAgents}
-              onChange={(v) => patchLimits((l) => ({ ...l, blockedUserAgents: v }))}
-              placeholder={'sqlmap\npython-requests'}
-              hint="开启同步且允许远程控制后，边缘拦截也会影响管理员。"
-            />
-            <ListField
-              label="屏蔽国家/地区（两位代码，每行一个）"
-              value={limits.blockedCountries}
-              onChange={(v) => patchLimits((l) => ({ ...l, blockedCountries: v }))}
-              placeholder={'RU\nKP'}
-              hint="仅对直连流量生效；经 VPS 镜像进入的请求无法判断真实地区。"
-            />
-          </div>
-          <ListField
-            label="管理后台 IP 白名单（IPv4 / IPv6 / CIDR，留空 = 不限制）"
-            value={limits.adminAllowedCidrs}
-            onChange={(v) => patchLimits((l) => ({ ...l, adminAllowedCidrs: v }))}
-            placeholder="203.0.113.10"
-            hint="仅限制 /api/admin 等管理接口，登录与公开页面不受影响。"
-          />
-          <button
-            type="button"
-            disabled={
-              writing ||
-              refreshing ||
-              !!loadError ||
-              !limitsDirty.current ||
-              limits.updatedAt !== data.siteLimits.updatedAt
-            }
-            onClick={() =>
-              setConfirmation({
-                title: '保存站点限制',
-                detail: '限制将立即生效。请确认管理白名单包含当前和备用出口地址，避免无法登录。',
-                apply: saveLimits,
-              })
-            }
-            className="pill-cta-primary inline-flex items-center gap-1.5"
-          >
-            {savingLimits ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Save className="h-4 w-4" aria-hidden="true" />
-            )}
-            {savingLimits ? '正在保存…' : '保存站点限制'}
-          </button>
-          {limitsDirty.current && (
-            <div className="flex flex-wrap items-center gap-2 text-[13px] text-ink-muted">
-              {limits.updatedAt !== data.siteLimits.updatedAt ? '其他管理员已更改配置，请重新载入。' : '有未保存的改动'}
-              <button
-                type="button"
-                className={ghostBtn}
-                onClick={() => {
-                  limitsDirty.current = false;
-                  setLimits(data.siteLimits);
-                  void load(true);
-                }}
-              >
-                放弃改动并重新载入
-              </button>
-            </div>
-          )}
-        </div>
-      </fieldset>
+      )}
     </div>
   );
 }
