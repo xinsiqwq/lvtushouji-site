@@ -33,3 +33,12 @@ CF_R2_BUCKET_NAME=
 # GDRIVE_PRIVATE_KEY=
 # GDRIVE_ROOT_FOLDER_ID=Label1:FolderId1,Label2:FolderId2
 # GDRIVE_EXTRA_ROOTS=
+# Optional: Google Drive write backend for controlled File Vault uploads
+# Personal Gmail (@gmail.com) requires OAuth2 Refresh Token (Service Accounts have 0 quota on My Drive):
+# GDRIVE_OAUTH_CLIENT_ID=
+# GDRIVE_OAUTH_CLIENT_SECRET=
+# GDRIVE_OAUTH_REFRESH_TOKEN=
+# Target upload folder ID or Google Drive folder URL (falls back to first GDRIVE_ROOT_FOLDER_ID if omitted):
+# GDRIVE_UPLOAD_FOLDER_ID=
+# Write auth mode: 'auto' (default, uses OAuth2 when set), 'oauth2', or 'service_account' (Workspace Shared Drive only)
+# GDRIVE_WRITE_MODE=auto

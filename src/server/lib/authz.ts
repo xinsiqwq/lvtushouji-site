@@ -22,6 +22,8 @@ const VALID_NOTIFICATION_KINDS = new Set<NotificationKind>([
   'planet_note',
   'game_invite',
   'achievement',
+  'vault_upload',
+  'vault_share_redeemed',
 ]);
 
 function cleanText(value: string, maxLen: number): string {

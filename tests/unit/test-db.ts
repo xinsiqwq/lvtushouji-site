@@ -63,6 +63,8 @@ const TABLES = [
   'security_visitors',
   'security_sessions',
   'security_settings',
+  'vault_upload_grants',
+  'vault_upload_requests',
   'vault_tickets',
   'vault_shares',
   'vault_upload_chunks',

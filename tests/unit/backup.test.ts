@@ -3,6 +3,11 @@ import { unzipSync } from 'fflate';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { resetTestDatabase } from './test-db';
 import { resetSchemaReadyForTests } from '../../src/server/db/schema';
+import { createCloudBackup } from '../../src/server/lib/cloud-backup';
+import {
+  saveEncryptedVaultSecrets,
+  VAULT_GDRIVE_SECRETS_KEY,
+} from '../../src/server/lib/vault-secrets';
 import { withCostLimits } from '../../src/server/middleware/cost-limits';
 import type { AppBindings } from '../../src/server/types';
 
@@ -226,11 +231,11 @@ describe('GET /api/admin/backup', () => {
       await env.DB.prepare(stmt).run();
     }
 
-    // Confirm all 65 tables (V1..V7.3 schema v18) were created by library.sql itself before any Worker request
+    // Confirm all 68 tables (V1..V7.4 schema v23) were created by library.sql itself before any Worker request
     const restoredTables = await env.DB.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
     ).all<{ name: string }>();
-    expect(restoredTables.results.length).toBe(66);
+    expect(restoredTables.results.length).toBe(68);
 
     // Confirm __schema_version__ is absent right after SQL import
     const verAfterImport = await env.DB.prepare(
@@ -252,5 +257,73 @@ describe('GET /api/admin/backup', () => {
 
     const authRes = await SELF.fetch('http://127.0.0.1:5173/api/security/auth');
     expect(authRes.status).toBe(200);
+  });
+
+  it('never leaks vault_gdrive_oauth_secrets (key, plaintext, or ciphertext) into SQL or ZIP cloud backups', async () => {
+    const bindings = env as unknown as AppBindings;
+    const toHex = (str: string) =>
+      Array.from(new TextEncoder().encode(str), (b) => b.toString(16).padStart(2, '0')).join('');
+
+    const rawClientId = 'backup-leak-guard-client-9999.apps.googleusercontent.com';
+    const rawClientSecret = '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k-12345';
+    const rawRefreshToken = '1//0gBackupRefreshTokenMustNeverAppearInSqlDump';
+
+    // Persist an encrypted vault_gdrive_oauth_secrets row AND a normal admin_settings row
+    await saveEncryptedVaultSecrets(bindings, {
+      clientId: rawClientId,
+      clientSecret: rawClientSecret,
+      refreshToken: rawRefreshToken,
+      writeMode: 'oauth2',
+    });
+
+    await env.DB.prepare(
+      "INSERT INTO admin_settings (key, data) VALUES ('site', ?) ON CONFLICT(key) DO UPDATE SET data = excluded.data",
+    )
+      .bind(JSON.stringify({ title: '安全备份站点', tagline: '凭据不入库备份' }))
+      .run();
+
+    const storedRow = await env.DB.prepare('SELECT data FROM admin_settings WHERE key = ?')
+      .bind(VAULT_GDRIVE_SECRETS_KEY)
+      .first<{ data: string }>();
+    expect(storedRow).not.toBeNull();
+    const storedEnvelope = JSON.parse(storedRow!.data) as { iv: string; ct: string };
+    expect(storedEnvelope.ct.length).toBeGreaterThan(20);
+
+    // 1. Direct createCloudBackup(..., 'sql') check
+    const sqlRes = await createCloudBackup(bindings, 'sql');
+    expect(sqlRes.status).toBe(200);
+    const { sql } = (await sqlRes.json()) as { sql: string };
+    const sqlLower = sql.toLowerCase();
+
+    // Positive control: ordinary admin_settings row ('site') IS exported (hex-encoded by sqlLiteral)
+    expect(sqlLower).toContain(toHex('site'));
+    expect(sqlLower).toContain(toHex('安全备份站点'));
+
+    // Negative assertions: neither key name nor encrypted value nor raw secrets appear (plain OR hex)
+    const forbiddenTokens = [
+      VAULT_GDRIVE_SECRETS_KEY,
+      storedRow!.data,
+      storedEnvelope.iv,
+      storedEnvelope.ct,
+      rawClientId,
+      rawClientSecret,
+      rawRefreshToken,
+    ];
+    for (const token of forbiddenTokens) {
+      expect(sql).not.toContain(token);
+      expect(sqlLower).not.toContain(toHex(token));
+    }
+
+    // 2. Direct createCloudBackup(..., 'zip') check -> library.sql inside ZIP also excludes it
+    const zipRes = await createCloudBackup(bindings, 'zip');
+    expect(zipRes.status).toBe(200);
+    const zipFiles = unzipSync(new Uint8Array(await zipRes.arrayBuffer()));
+    const zipSql = new TextDecoder().decode(zipFiles['library.sql']);
+    const zipSqlLower = zipSql.toLowerCase();
+    expect(zipSqlLower).toContain(toHex('site'));
+    for (const token of forbiddenTokens) {
+      expect(zipSql).not.toContain(token);
+      expect(zipSqlLower).not.toContain(toHex(token));
+    }
   });
 });

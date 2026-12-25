@@ -53,6 +53,30 @@ import {
   type VaultVisibility,
 } from '../../shared/types';
 import type { QuotaPoolStatus, UserQuotaOverride } from '../../shared/v70-contracts';
+import {
+  VAULT_UPLOAD_PRESETS,
+  type AdminOverviewActivityItem,
+  type AdminOverviewActivityKind,
+  type AdminOverviewSnapshot,
+  type AdminVaultGrantsResponse,
+  type VaultBatchActionKind,
+  type VaultBatchActionResult,
+  type VaultGDriveWriteModeSetting,
+  type VaultGrantBackendPreference,
+  type VaultSecretsCloudflareSyncResult,
+  type VaultSecretsDeleteResponse,
+  type VaultSecretsOAuthExchangeResponse,
+  type VaultSecretsSaveResponse,
+  type VaultStorageBackend,
+  type VaultStorageConfig,
+  type VaultStorageConfigPatch,
+  type VaultStorageTestResult,
+  type VaultUploadGrantPresetId,
+  type VaultUploadGrantRecord,
+  type VaultUploadGrantStatus,
+  type VaultUploadRequestRecord,
+  type VaultUploadRequestStatus,
+} from '../../shared/vault-upload-types';
 import { id, object, text } from '../../shared/validators';
 import { deleteArenaLobbyRow } from '../arena/ArenaRoomDO';
 import {
@@ -61,6 +85,31 @@ import {
 } from '../db/schema';
 import { getRegistrationPolicy, saveRegistrationPolicy } from '../lib/anti-abuse';
 import { writeAppLog } from '../lib/app-logger';
+import { emitUserNotification } from '../lib/authz';
+import { GDRIVE_ID_RE } from '../lib/gdrive';
+import {
+  abortGDriveResumableUpload,
+  clearGDriveUploadCachesForTests,
+  deleteGDriveVaultFilePermanently,
+  extractDriveFolderId,
+  readVaultStorageConfig,
+  resolveGDriveWriteCapability,
+  resolveGDriveWriteCredentials,
+  resolveVaultGDriveEnv,
+  saveVaultStorageConfig,
+  setGDriveVaultFileTrashed,
+  testGDriveWriteCapability,
+} from '../lib/gdrive-upload';
+import {
+  buildVaultSecretsStatus,
+  clearEncryptedVaultSecrets,
+  exchangeGoogleOAuthCode,
+  isValidVaultWriteMode,
+  parseGoogleOAuthClientJson,
+  readEncryptedVaultSecrets,
+  saveEncryptedVaultSecrets,
+  syncVaultSecretsToCloudflare,
+} from '../lib/vault-secrets';
 import { mapPasskeyRow, type PasskeyRow } from '../lib/webauthn';
 import {
   COST_LIMITS,
@@ -146,6 +195,53 @@ type VaultFileRow = {
   visibility: VaultVisibility;
   created_at: string;
   part_sizes_json?: string;
+  owner_user_id?: string;
+  storage_backend?: string;
+  gdrive_file_id?: string;
+  gdrive_folder_id?: string;
+  owner_username?: string | null;
+  owner_display_name?: string | null;
+  active_share_count?: number | null;
+};
+
+type VaultUploadRequestRow = {
+  id: string;
+  user_id: string;
+  username?: string | null;
+  display_name?: string | null;
+  avatar_preset?: string | null;
+  user_status?: string | null;
+  reason: string;
+  desired_bytes: number;
+  desired_days: number;
+  preferred_backend: string;
+  status: string;
+  admin_note: string;
+  reviewed_by: string;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+type VaultUploadGrantRow = {
+  user_id: string;
+  username?: string | null;
+  display_name?: string | null;
+  avatar_preset?: string | null;
+  status: string;
+  preset_id: string;
+  storage_backend: string;
+  max_file_bytes: number;
+  max_total_bytes: number;
+  max_files: number;
+  used_bytes: number;
+  used_files: number;
+  expires_at: string | null;
+  note: string;
+  granted_by: string;
+  granted_at: string;
+  revoked_at: string | null;
+  updated_at: string;
 };
 
 type TrashRow = {
@@ -182,8 +278,35 @@ async function commitBatch(db: D1Database, statements: D1PreparedStatement[]): P
   }
 }
 
+const SAFE_OWNER_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
+const MIN_VAULT_GRANT_FILE_BYTES = 1024 * 1024; // 1 MiB
+const MAX_VAULT_GRANT_FILE_BYTES = 50 * 1024 ** 3; // 50 GiB
+const MAX_VAULT_GRANT_TOTAL_BYTES = 1024 * 1024 ** 3; // 1 TiB
+const MAX_VAULT_GRANT_FILES = 10_000;
+const MAX_VAULT_GRANT_DAYS = 3650;
+
+function isVaultFileGDrive(row: Pick<VaultFileRow, 'storage_backend' | 'r2_key'>): boolean {
+  return (
+    row.storage_backend === 'gdrive' ||
+    (typeof row.r2_key === 'string' && row.r2_key.startsWith('gdrive://'))
+  );
+}
+
+function extractVaultGDriveFileId(
+  row: Pick<VaultFileRow, 'gdrive_file_id' | 'r2_key'>,
+): string {
+  if (typeof row.gdrive_file_id === 'string' && row.gdrive_file_id.trim()) {
+    return row.gdrive_file_id.trim();
+  }
+  if (typeof row.r2_key === 'string' && row.r2_key.startsWith('gdrive://')) {
+    return row.r2_key.slice('gdrive://'.length).trim();
+  }
+  return '';
+}
+
 function mapVaultFileRow(row: VaultFileRow): VaultFileRecord {
-  return {
+  const storageBackend: VaultStorageBackend = isVaultFileGDrive(row) ? 'gdrive' : 'r2';
+  const record: VaultFileRecord = {
     id: row.id,
     name: row.name,
     mime: row.mime,
@@ -193,7 +316,454 @@ function mapVaultFileRow(row: VaultFileRow): VaultFileRecord {
     chunkCount: Number(row.chunk_count),
     visibility: row.visibility,
     createdAt: row.created_at,
+    storageBackend,
   };
+  if (typeof row.owner_user_id === 'string') {
+    record.ownerUserId = row.owner_user_id;
+  }
+  if (typeof row.owner_username === 'string' && row.owner_username) {
+    record.ownerUsername = row.owner_username;
+  }
+  if (typeof row.owner_display_name === 'string' && row.owner_display_name) {
+    record.ownerDisplayName = row.owner_display_name;
+  }
+  const gdriveFileId = extractVaultGDriveFileId(row);
+  if (gdriveFileId) {
+    record.gdriveFileId = gdriveFileId;
+  }
+  if (typeof row.gdrive_folder_id === 'string' && row.gdrive_folder_id) {
+    record.gdriveFolderId = row.gdrive_folder_id;
+  }
+  if (row.active_share_count !== undefined && row.active_share_count !== null) {
+    record.activeShareCount = Math.max(0, Number(row.active_share_count) || 0);
+  }
+  return record;
+}
+
+function normalizeBackendPreference(raw: unknown): VaultGrantBackendPreference {
+  return raw === 'gdrive' || raw === 'r2' || raw === 'auto' ? raw : 'auto';
+}
+
+function normalizeGrantPresetId(raw: unknown): VaultUploadGrantPresetId {
+  return raw === 'temp_24h' || raw === 'standard_30d' || raw === 'trusted' || raw === 'custom'
+    ? raw
+    : 'custom';
+}
+
+function normalizeRequestStatus(raw: unknown): VaultUploadRequestStatus {
+  return raw === 'approved' || raw === 'rejected' || raw === 'cancelled' || raw === 'pending'
+    ? raw
+    : 'pending';
+}
+
+function normalizeGrantStatus(raw: unknown): VaultUploadGrantStatus {
+  return raw === 'revoked' ? 'revoked' : 'active';
+}
+
+function isIsoExpired(expiresAt: string | null, nowMs: number): boolean {
+  if (!expiresAt) return false;
+  const parsed = Date.parse(expiresAt);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
+function formatBytesSummary(bytes: number): string {
+  const GIB = 1024 ** 3;
+  const MIB = 1024 ** 2;
+  const KIB = 1024;
+  if (bytes >= GIB) {
+    const v = bytes / GIB;
+    return `${Number.isInteger(v) ? v : v.toFixed(1)} GiB`;
+  }
+  if (bytes >= MIB) {
+    const v = bytes / MIB;
+    return `${Number.isInteger(v) ? v : v.toFixed(1)} MiB`;
+  }
+  if (bytes >= KIB) {
+    return `${Math.round(bytes / KIB)} KiB`;
+  }
+  return `${Math.max(0, Math.round(bytes))} B`;
+}
+
+function mapVaultUploadRequestRow(row: VaultUploadRequestRow): VaultUploadRequestRecord {
+  const record: VaultUploadRequestRecord = {
+    id: row.id,
+    userId: row.user_id,
+    reason: row.reason || '',
+    desiredBytes: Math.max(0, Number(row.desired_bytes ?? 0)),
+    desiredDays: Math.max(0, Number(row.desired_days ?? 0)),
+    preferredBackend: normalizeBackendPreference(row.preferred_backend),
+    status: normalizeRequestStatus(row.status),
+    adminNote: row.admin_note || '',
+    reviewedBy: row.reviewed_by || '',
+    reviewedAt: row.reviewed_at ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+  if (typeof row.username === 'string' && row.username) {
+    record.username = row.username;
+  }
+  if (typeof row.display_name === 'string' && row.display_name) {
+    record.displayName = row.display_name;
+  }
+  if (row.avatar_preset) {
+    record.avatarPreset = isAvatarPreset(row.avatar_preset) ? row.avatar_preset : 'orbit';
+  }
+  return record;
+}
+
+function mapVaultUploadGrantRow(
+  row: VaultUploadGrantRow,
+  nowMs = Date.now(),
+): VaultUploadGrantRecord {
+  const status = normalizeGrantStatus(row.status);
+  const expiresAt = row.expires_at ?? null;
+  const expired = status === 'active' && isIsoExpired(expiresAt, nowMs);
+  const record: VaultUploadGrantRecord = {
+    userId: row.user_id,
+    status,
+    presetId: normalizeGrantPresetId(row.preset_id),
+    storageBackend: normalizeBackendPreference(row.storage_backend),
+    maxFileBytes: Math.max(0, Number(row.max_file_bytes ?? 0)),
+    maxTotalBytes: Math.max(0, Number(row.max_total_bytes ?? 0)),
+    maxFiles: Math.max(0, Number(row.max_files ?? 0)),
+    usedBytes: Math.max(0, Number(row.used_bytes ?? 0)),
+    usedFiles: Math.max(0, Number(row.used_files ?? 0)),
+    expiresAt,
+    expired,
+    note: row.note || '',
+    grantedBy: row.granted_by || '',
+    grantedAt: row.granted_at,
+    revokedAt: row.revoked_at ?? null,
+    updatedAt: row.updated_at,
+  };
+  if (typeof row.username === 'string' && row.username) {
+    record.username = row.username;
+  }
+  if (typeof row.display_name === 'string' && row.display_name) {
+    record.displayName = row.display_name;
+  }
+  if (row.avatar_preset) {
+    record.avatarPreset = isAvatarPreset(row.avatar_preset) ? row.avatar_preset : 'orbit';
+  }
+  return record;
+}
+
+function resolveVaultGrantParameters(
+  body: Record<string, unknown>,
+  existingGrant: VaultUploadGrantRow | null,
+  nowMs: number,
+  options?: { defaultPresetWhenOmitted?: 'standard_30d' | 'preserve' },
+): {
+  presetId: VaultUploadGrantPresetId;
+  storageBackend: VaultGrantBackendPreference;
+  maxFileBytes: number;
+  maxTotalBytes: number;
+  maxFiles: number;
+  expiresAt: string | null;
+} {
+  let rawPreset: VaultUploadGrantPresetId | undefined;
+  if (body.presetId !== undefined && body.presetId !== null && body.presetId !== '') {
+    if (
+      body.presetId !== 'temp_24h' &&
+      body.presetId !== 'standard_30d' &&
+      body.presetId !== 'trusted' &&
+      body.presetId !== 'custom'
+    ) {
+      throw new ApiError('无效的放行档位预设，仅支持 temp_24h、standard_30d、trusted 或 custom', 400);
+    }
+    rawPreset = body.presetId;
+  }
+
+  let storageBackend: VaultGrantBackendPreference;
+  if (body.storageBackend !== undefined && body.storageBackend !== null && body.storageBackend !== '') {
+    if (
+      body.storageBackend !== 'auto' &&
+      body.storageBackend !== 'gdrive' &&
+      body.storageBackend !== 'r2'
+    ) {
+      throw new ApiError('存储后端策略必须为 auto、gdrive 或 r2', 400);
+    }
+    storageBackend = body.storageBackend;
+  } else if (existingGrant) {
+    storageBackend = normalizeBackendPreference(existingGrant.storage_backend);
+  } else {
+    storageBackend = 'auto';
+  }
+
+  const hasExplicitLimits =
+    body.maxFileBytes !== undefined ||
+    body.maxTotalBytes !== undefined ||
+    body.maxFiles !== undefined;
+
+  const presetSpec =
+    rawPreset && rawPreset !== 'custom'
+      ? VAULT_UPLOAD_PRESETS[rawPreset]
+      : !rawPreset && (!existingGrant || options?.defaultPresetWhenOmitted === 'standard_30d')
+        ? VAULT_UPLOAD_PRESETS.standard_30d
+        : null;
+
+  const fallbackFileBytes =
+    presetSpec?.maxFileBytes ??
+    (existingGrant ? Number(existingGrant.max_file_bytes) : VAULT_UPLOAD_PRESETS.standard_30d.maxFileBytes);
+  const fallbackTotalBytes =
+    presetSpec?.maxTotalBytes ??
+    (existingGrant ? Number(existingGrant.max_total_bytes) : VAULT_UPLOAD_PRESETS.standard_30d.maxTotalBytes);
+  const fallbackMaxFiles =
+    presetSpec?.maxFiles ??
+    (existingGrant ? Number(existingGrant.max_files) : VAULT_UPLOAD_PRESETS.standard_30d.maxFiles);
+
+  const parseSafeIntRange = (
+    raw: unknown,
+    fallback: number,
+    min: number,
+    max: number,
+    label: string,
+  ): number => {
+    if (raw === undefined || raw === null || raw === '') return fallback;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < min || n > max) {
+      throw new ApiError(`${label}超出允许范围`, 400);
+    }
+    return n;
+  };
+
+  const maxFileBytes = parseSafeIntRange(
+    body.maxFileBytes,
+    fallbackFileBytes,
+    MIN_VAULT_GRANT_FILE_BYTES,
+    MAX_VAULT_GRANT_FILE_BYTES,
+    '单文件容量上限（至少 1 MiB）',
+  );
+  const maxTotalBytes = parseSafeIntRange(
+    body.maxTotalBytes,
+    fallbackTotalBytes,
+    MIN_VAULT_GRANT_FILE_BYTES,
+    MAX_VAULT_GRANT_TOTAL_BYTES,
+    '总存储容量上限',
+  );
+  if (maxTotalBytes < maxFileBytes) {
+    throw new ApiError('总存储容量上限不能小于单文件容量上限', 400);
+  }
+  const maxFiles = parseSafeIntRange(
+    body.maxFiles,
+    fallbackMaxFiles,
+    1,
+    MAX_VAULT_GRANT_FILES,
+    '最大文件数量（1～10000）',
+  );
+
+  let expiresAt: string | null;
+  if (body.expiresInDays === null) {
+    expiresAt = null;
+  } else if (body.expiresInDays !== undefined && body.expiresInDays !== '') {
+    const days = Number(body.expiresInDays);
+    if (!Number.isFinite(days) || days <= 0 || days > MAX_VAULT_GRANT_DAYS) {
+      throw new ApiError(`有效天数需为大于 0 且不超过 ${MAX_VAULT_GRANT_DAYS} 的数值`, 400);
+    }
+    expiresAt = new Date(nowMs + Math.round(days * 86_400_000)).toISOString();
+  } else if (body.expiresAt === null) {
+    expiresAt = null;
+  } else if (typeof body.expiresAt === 'string' && body.expiresAt.trim() !== '') {
+    const parsedMs = Date.parse(body.expiresAt.trim());
+    if (
+      !Number.isFinite(parsedMs) ||
+      parsedMs <= nowMs ||
+      parsedMs > nowMs + MAX_VAULT_GRANT_DAYS * 86_400_000
+    ) {
+      throw new ApiError('到期时间必须晚于当前时刻且不超过 10 年', 400);
+    }
+    expiresAt = new Date(parsedMs).toISOString();
+  } else if (presetSpec) {
+    expiresAt =
+      presetSpec.durationDays === null
+        ? null
+        : new Date(nowMs + presetSpec.durationDays * 86_400_000).toISOString();
+  } else if (existingGrant) {
+    expiresAt = existingGrant.expires_at ?? null;
+  } else {
+    expiresAt = new Date(nowMs + 30 * 86_400_000).toISOString();
+  }
+
+  let presetId: VaultUploadGrantPresetId;
+  if (rawPreset) {
+    presetId = rawPreset;
+  } else if (hasExplicitLimits) {
+    presetId = 'custom';
+  } else if (presetSpec) {
+    presetId = presetSpec.id;
+  } else if (existingGrant) {
+    presetId = normalizeGrantPresetId(existingGrant.preset_id);
+  } else {
+    presetId = 'standard_30d';
+  }
+
+  return {
+    presetId,
+    storageBackend,
+    maxFileBytes,
+    maxTotalBytes,
+    maxFiles,
+    expiresAt,
+  };
+}
+
+function buildGrantNotificationBody(
+  params: {
+    maxFileBytes: number;
+    maxTotalBytes: number;
+    maxFiles: number;
+    expiresAt: string | null;
+  },
+  note: string,
+): string {
+  const parts = [
+    `单文件上限 ${formatBytesSummary(params.maxFileBytes)}`,
+    `总额度 ${formatBytesSummary(params.maxTotalBytes)} / ${params.maxFiles} 个文件`,
+    params.expiresAt ? `有效期至 ${params.expiresAt.slice(0, 10)}` : '长期有效',
+  ];
+  if (note) {
+    parts.push(`备注：${note}`);
+  }
+  return parts.join(' · ');
+}
+
+async function fetchJoinedVaultRequest(
+  db: D1Database,
+  requestId: string,
+): Promise<VaultUploadRequestRow | null> {
+  return db
+    .prepare(
+      `SELECT r.*, u.username, u.display_name, u.avatar_preset, u.status AS user_status
+       FROM vault_upload_requests r
+       LEFT JOIN users u ON u.id = r.user_id
+       WHERE r.id = ?
+       LIMIT 1`,
+    )
+    .bind(requestId)
+    .first<VaultUploadRequestRow>();
+}
+
+async function fetchJoinedVaultGrant(
+  db: D1Database,
+  userId: string,
+): Promise<VaultUploadGrantRow | null> {
+  return db
+    .prepare(
+      `SELECT g.*, u.username, u.display_name, u.avatar_preset
+       FROM vault_upload_grants g
+       LEFT JOIN users u ON u.id = g.user_id
+       WHERE g.user_id = ?
+       LIMIT 1`,
+    )
+    .bind(userId)
+    .first<VaultUploadGrantRow>();
+}
+
+async function trashVaultFileById(
+  costEnv: AppBindings,
+  ctx: { visitorId: string; address: string },
+  recordId: string,
+  reqPath: string,
+  reqMethod: string,
+  waitUntil?: (p: Promise<unknown>) => void,
+  cachedStorageConfig?: VaultStorageConfig,
+): Promise<TrashRow> {
+  const db = costEnv.DB;
+  const existingTrash = await db
+    .prepare("SELECT key FROM admin_trash WHERE kind='vault_file' AND record_id=?")
+    .bind(recordId)
+    .first();
+  if (existingTrash) {
+    throw new ApiError('这项资料已在回收站，请先恢复后再编辑', 409);
+  }
+
+  const fileRow = await db
+    .prepare('SELECT * FROM vault_files WHERE id=?')
+    .bind(recordId)
+    .first<VaultFileRow>();
+  if (!fileRow) throw new ApiError('要回收的文件不存在', 404);
+
+  const trashKey = crypto.randomUUID();
+  const removedAt = new Date().toISOString();
+  const activeShare = await db
+    .prepare(
+      'SELECT id FROM vault_shares WHERE file_id=? AND revoked_at IS NULL AND expires_at>? AND downloads<max_downloads',
+    )
+    .bind(recordId, removedAt)
+    .first();
+  if (activeShare) {
+    throw new ApiError('文件仍有有效分享口令，请先撤销分享后再移入回收站', 409);
+  }
+
+  const trashData = JSON.stringify(fileRow);
+  const trashRow: TrashRow = {
+    key: trashKey,
+    kind: 'vault_file',
+    record_id: recordId,
+    removed_at: removedAt,
+    data: trashData,
+  };
+
+  await commitBatch(db, [
+    guard(
+      db,
+      "NOT EXISTS(SELECT 1 FROM admin_trash WHERE kind='vault_file' AND record_id=?)",
+      recordId,
+    ),
+    guard(
+      db,
+      'EXISTS(SELECT 1 FROM vault_files WHERE id=? AND r2_key=? AND sha256=?)',
+      fileRow.id,
+      fileRow.r2_key,
+      fileRow.sha256,
+    ),
+    guard(
+      db,
+      'NOT EXISTS(SELECT 1 FROM vault_shares WHERE file_id=? AND revoked_at IS NULL AND expires_at>? AND downloads<max_downloads)',
+      recordId,
+      removedAt,
+    ),
+    db
+      .prepare('INSERT INTO admin_trash (key,kind,record_id,removed_at,data) VALUES (?,?,?,?,?)')
+      .bind(trashKey, 'vault_file', recordId, removedAt, trashData),
+    db.prepare('DELETE FROM vault_files WHERE id=?').bind(recordId),
+  ]);
+
+  if (isVaultFileGDrive(fileRow)) {
+    const gdriveFileId = extractVaultGDriveFileId(fileRow);
+    if (gdriveFileId) {
+      try {
+        const [storageConfig, gdriveEnv] = await Promise.all([
+          cachedStorageConfig ? Promise.resolve(cachedStorageConfig) : readVaultStorageConfig(db),
+          resolveVaultGDriveEnv(costEnv),
+        ]);
+        await setGDriveVaultFileTrashed(gdriveEnv, storageConfig, gdriveFileId, true);
+      } catch (err) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'warn',
+            source: 'server',
+            category: 'vault',
+            message: '密匣文件已移入回收站，但同步谷歌云盘回收站状态失败',
+            path: reqPath,
+            method: reqMethod,
+            status: 200,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              fileId: fileRow.id,
+              gdriveFileId,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          },
+          waitUntil,
+        );
+      }
+    }
+  }
+
+  return trashRow;
 }
 
 function parseTrashItem(item: TrashRow): TrashItem {
@@ -324,10 +894,29 @@ adminRoutes.use('*', async (c, next) => {
 
 adminRoutes.get('/', async (c) => {
   const db = c.get('costEnv').DB;
+  const nowIso = new Date().toISOString();
   const [library, trashRows, vaultRows, projects, sizeProbe] = await Promise.all([
     readWholeLibrary(db),
     db.prepare('SELECT * FROM admin_trash ORDER BY rowid DESC').all<TrashRow>(),
-    db.prepare('SELECT * FROM vault_files ORDER BY created_at DESC, rowid DESC').all<VaultFileRow>(),
+    db
+      .prepare(
+        `SELECT vf.*,
+                u.username AS owner_username,
+                u.display_name AS owner_display_name,
+                (
+                  SELECT COUNT(*)
+                  FROM vault_shares vs
+                  WHERE vs.file_id = vf.id
+                    AND vs.revoked_at IS NULL
+                    AND vs.expires_at > ?
+                    AND vs.downloads < vs.max_downloads
+                ) AS active_share_count
+         FROM vault_files vf
+         LEFT JOIN users u ON u.id = vf.owner_user_id
+         ORDER BY vf.created_at DESC, vf.rowid DESC`,
+      )
+      .bind(nowIso)
+      .all<VaultFileRow>(),
     listAllProjects(db),
     db.prepare('SELECT 1').all(),
   ]);
@@ -605,10 +1194,24 @@ adminRoutes.put('/user-quotas/:userId', async (c) => {
 });
 
 adminRoutes.post('/trash', async (c) => {
-  const db = c.get('costEnv').DB;
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const db = costEnv.DB;
   const value = await readBoundedJson(c.req.raw, 16_384);
   const kind = kindOf(value.kind);
   const recordId = id(value.id);
+
+  if (kind === 'vault_file') {
+    const trashRow = await trashVaultFileById(
+      costEnv,
+      ctx,
+      recordId,
+      c.req.path,
+      c.req.method,
+      getWaitUntilSafe(c),
+    );
+    return c.json(parseTrashItem(trashRow));
+  }
 
   const existingTrash = await db
     .prepare('SELECT key FROM admin_trash WHERE kind=? AND record_id=?')
@@ -620,55 +1223,6 @@ adminRoutes.post('/trash', async (c) => {
 
   const trashKey = crypto.randomUUID();
   const removedAt = new Date().toISOString();
-
-  if (kind === 'vault_file') {
-    const fileRow = await db
-      .prepare('SELECT * FROM vault_files WHERE id=?')
-      .bind(recordId)
-      .first<VaultFileRow>();
-    if (!fileRow) throw new ApiError('要回收的文件不存在', 404);
-    const activeShare = await db
-      .prepare(
-        'SELECT id FROM vault_shares WHERE file_id=? AND revoked_at IS NULL AND expires_at>? AND downloads<max_downloads',
-      )
-      .bind(recordId, removedAt)
-      .first();
-    if (activeShare) {
-      throw new ApiError('文件仍有有效分享口令，请先撤销分享后再移入回收站', 409);
-    }
-
-    const trashData = JSON.stringify(fileRow);
-    const trashRow: TrashRow = {
-      key: trashKey,
-      kind,
-      record_id: recordId,
-      removed_at: removedAt,
-      data: trashData,
-    };
-
-    await commitBatch(db, [
-      guard(db, 'NOT EXISTS(SELECT 1 FROM admin_trash WHERE kind=? AND record_id=?)', kind, recordId),
-      guard(
-        db,
-        'EXISTS(SELECT 1 FROM vault_files WHERE id=? AND r2_key=? AND sha256=?)',
-        fileRow.id,
-        fileRow.r2_key,
-        fileRow.sha256,
-      ),
-      guard(
-        db,
-        'NOT EXISTS(SELECT 1 FROM vault_shares WHERE file_id=? AND revoked_at IS NULL AND expires_at>? AND downloads<max_downloads)',
-        recordId,
-        removedAt,
-      ),
-      db
-        .prepare('INSERT INTO admin_trash (key,kind,record_id,removed_at,data) VALUES (?,?,?,?,?)')
-        .bind(trashKey, kind, recordId, removedAt, trashData),
-      db.prepare('DELETE FROM vault_files WHERE id=?').bind(recordId),
-    ]);
-
-    return c.json(parseTrashItem(trashRow));
-  }
 
   const table = kind === 'journey' ? 'journeys' : 'media';
   const original =
@@ -807,12 +1361,20 @@ adminRoutes.post('/restore', async (c) => {
       throw new ApiError('当前资料已有相同标识，无法覆盖恢复，请先核对现有资料', 409);
     }
     const stored = JSON.parse(trash.data) as VaultFileRow;
+    const ownerUserId = typeof stored.owner_user_id === 'string' ? stored.owner_user_id : '';
+    const storageBackend: VaultStorageBackend = isVaultFileGDrive(stored) ? 'gdrive' : 'r2';
+    const gdriveFileId = extractVaultGDriveFileId(stored);
+    const gdriveFolderId = typeof stored.gdrive_folder_id === 'string' ? stored.gdrive_folder_id : '';
+
     await commitBatch(db, [
       guard(db, 'EXISTS(SELECT 1 FROM admin_trash WHERE key=? AND data=?)', key, trash.data),
       guard(db, 'NOT EXISTS(SELECT 1 FROM vault_files WHERE id=?)', trash.record_id),
       db
         .prepare(
-          'INSERT INTO vault_files (id,name,mime,size,sha256,r2_key,chunk_count,visibility,created_at,part_sizes_json) VALUES (?,?,?,?,?,?,?,?,?,?)',
+          `INSERT INTO vault_files (
+             id, name, mime, size, sha256, r2_key, chunk_count, visibility, created_at,
+             part_sizes_json, owner_user_id, storage_backend, gdrive_file_id, gdrive_folder_id
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           stored.id,
@@ -825,9 +1387,45 @@ adminRoutes.post('/restore', async (c) => {
           stored.visibility,
           stored.created_at,
           stored.part_sizes_json ?? '[]',
+          ownerUserId,
+          storageBackend,
+          gdriveFileId,
+          gdriveFolderId,
         ),
       db.prepare('DELETE FROM admin_trash WHERE key=?').bind(key),
     ]);
+
+    if (storageBackend === 'gdrive' && gdriveFileId) {
+      try {
+        const [storageConfig, gdriveEnv] = await Promise.all([
+          readVaultStorageConfig(db),
+          resolveVaultGDriveEnv(costEnv),
+        ]);
+        await setGDriveVaultFileTrashed(gdriveEnv, storageConfig, gdriveFileId, false);
+      } catch (err) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'warn',
+            source: 'server',
+            category: 'vault',
+            message: '密匣文件已从回收站恢复，但同步恢复谷歌云盘文件失败',
+            path: c.req.path,
+            method: c.req.method,
+            status: 200,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              fileId: stored.id,
+              gdriveFileId,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          },
+          getWaitUntilSafe(c),
+        );
+      }
+    }
+
     await writeAppLog(
       costEnv,
       {
@@ -840,11 +1438,19 @@ adminRoutes.post('/restore', async (c) => {
         status: 200,
         visitorId: ctx.visitorId,
         address: ctx.address,
-        meta: { kind, recordId: trash.record_id, trashKey: key },
+        meta: { kind, recordId: trash.record_id, trashKey: key, storageBackend },
       },
       getWaitUntilSafe(c),
     );
-    return c.json(mapVaultFileRow(stored));
+    return c.json(
+      mapVaultFileRow({
+        ...stored,
+        owner_user_id: ownerUserId,
+        storage_backend: storageBackend,
+        gdrive_file_id: gdriveFileId,
+        gdrive_folder_id: gdriveFolderId,
+      }),
+    );
   }
 
   const table = kind === 'journey' ? 'journeys' : 'media';
@@ -982,12 +1588,14 @@ adminRoutes.post('/trash/purge', async (c) => {
     return c.json({ ok: true, purged: 0, deletedR2Keys: [] });
   }
 
-  // Validate all trash records, collect R2 keys & measure member bytes BEFORE mutating DB or R2
+  // Validate all trash records, collect R2 keys / GDrive IDs & measure member bytes BEFORE mutating DB or storage
   const preparedRows: Array<{
     row: TrashRow;
     r2Keys: string[];
+    gdriveFileId: string | null;
     ownerId: string;
     releaseBytes: number;
+    vaultGrantRelease: { userId: string; bytes: number } | null;
   }> = [];
   for (const row of rows) {
     try {
@@ -995,8 +1603,10 @@ adminRoutes.post('/trash/purge', async (c) => {
       if (!snapshot || snapshot.id !== row.record_id) throw new ApiError('回收记录标识异常', 409);
       parseTrashItem(row);
       const rowKeys: string[] = [];
+      let gdriveFileId: string | null = null;
       let ownerId = '';
       let releaseBytes = 0;
+      let vaultGrantRelease: { userId: string; bytes: number } | null = null;
       if (row.kind === 'media') {
         const stored = snapshot as MediaRow;
         ownerId = typeof stored.owner_id === 'string' ? stored.owner_id : '';
@@ -1035,19 +1645,52 @@ adminRoutes.post('/trash/purge', async (c) => {
         }
       } else if (row.kind === 'vault_file') {
         const stored = snapshot as VaultFileRow;
-        const chunkCount = Math.max(1, Number(stored.chunk_count ?? 1));
-        if (!Number.isInteger(chunkCount) || chunkCount > 4096) {
-          throw new ApiError('回收记录中的密匣分片数量无效', 409);
+        const storedOwner =
+          typeof stored.owner_user_id === 'string' && SAFE_OWNER_ID_RE.test(stored.owner_user_id)
+            ? stored.owner_user_id
+            : '';
+        const storedSize = Number(stored.size ?? 0);
+        const safeSize = Number.isSafeInteger(storedSize) && storedSize > 0 ? storedSize : 0;
+
+        if (storedOwner) {
+          vaultGrantRelease = { userId: storedOwner, bytes: safeSize };
         }
-        if (chunkCount === 1) {
-          rowKeys.push(validateSafeR2Key(stored.r2_key, `vault/${stored.id}/`));
+
+        if (isVaultFileGDrive(stored)) {
+          const parsedId = extractVaultGDriveFileId(stored);
+          if (parsedId) {
+            gdriveFileId = parsedId;
+          }
         } else {
-          for (let i = 0; i < chunkCount; i += 1) {
-            rowKeys.push(validateSafeR2Key(`vault/${stored.id}/part-${i}`, `vault/${stored.id}/`));
+          const chunkCount = Math.max(1, Number(stored.chunk_count ?? 1));
+          if (!Number.isInteger(chunkCount) || chunkCount > 4096) {
+            throw new ApiError('回收记录中的密匣分片数量无效', 409);
+          }
+          const rawKey = typeof stored.r2_key === 'string' ? stored.r2_key : '';
+          const userPrefix = storedOwner ? `users/${storedOwner}/vault/${stored.id}/` : '';
+          const expectedPrefix =
+            userPrefix && rawKey.startsWith(userPrefix) ? userPrefix : `vault/${stored.id}/`;
+          if (chunkCount === 1) {
+            rowKeys.push(validateSafeR2Key(rawKey, expectedPrefix));
+          } else {
+            for (let i = 0; i < chunkCount; i += 1) {
+              rowKeys.push(validateSafeR2Key(`${expectedPrefix}part-${i}`, expectedPrefix));
+            }
+          }
+          if (storedOwner && safeSize > 0) {
+            ownerId = storedOwner;
+            releaseBytes = safeSize;
           }
         }
       }
-      preparedRows.push({ row, r2Keys: rowKeys, ownerId, releaseBytes });
+      preparedRows.push({
+        row,
+        r2Keys: rowKeys,
+        gdriveFileId,
+        ownerId,
+        releaseBytes,
+        vaultGrantRelease,
+      });
     } catch (err) {
       if (!(err instanceof SyntaxError || err instanceof TypeError || err instanceof ApiError)) throw err;
       if (!purgeAll) throw new ApiError('回收记录损坏，已保留原记录', 409);
@@ -1056,18 +1699,24 @@ adminRoutes.post('/trash/purge', async (c) => {
   }
 
   // R02: Atomically claim/delete admin_trash rows (guarded against concurrent restore)
-  // AND cascade-delete orphaned child rows BEFORE deleting any R2 objects.
+  // AND cascade-delete orphaned child rows BEFORE deleting any R2/GDrive objects.
   const deletedR2KeysSet = new Set<string>();
+  const deletedGDriveIds: string[] = [];
   const releasedBytesByOwner = new Map<string, number>();
   let purgedCount = 0;
   const PURGE_SLICE_SIZE = 20;
+  const purgeNowIso = new Date().toISOString();
+  const hasGDrivePurges = preparedRows.some((item) => Boolean(item.gdriveFileId));
+  const [storageConfigForPurge, gdriveEnvForPurge] = hasGDrivePurges
+    ? await Promise.all([readVaultStorageConfig(db), resolveVaultGDriveEnv(costEnv)])
+    : [null, costEnv];
 
   for (let offset = 0; offset < preparedRows.length; offset += PURGE_SLICE_SIZE) {
     const slice = preparedRows.slice(offset, offset + PURGE_SLICE_SIZE);
     const dbStatements: D1PreparedStatement[] = [];
     const sliceR2Keys = new Set<string>();
 
-    for (const { row, r2Keys } of slice) {
+    for (const { row, r2Keys, vaultGrantRelease } of slice) {
       dbStatements.push(
         guard(db, 'EXISTS(SELECT 1 FROM admin_trash WHERE key=? AND data=?)', row.key, row.data),
         db.prepare('DELETE FROM admin_trash WHERE key=?').bind(row.key),
@@ -1077,6 +1726,19 @@ adminRoutes.post('/trash/purge', async (c) => {
           db.prepare('DELETE FROM vault_tickets WHERE file_id=?').bind(row.record_id),
           db.prepare('DELETE FROM vault_shares WHERE file_id=?').bind(row.record_id),
         );
+        if (vaultGrantRelease) {
+          dbStatements.push(
+            db
+              .prepare(
+                `UPDATE vault_upload_grants
+                 SET used_bytes = MAX(0, used_bytes - ?),
+                     used_files = MAX(0, used_files - 1),
+                     updated_at = ?
+                 WHERE user_id = ?`,
+              )
+              .bind(vaultGrantRelease.bytes, purgeNowIso, vaultGrantRelease.userId),
+          );
+        }
       } else if (row.kind === 'journey') {
         dbStatements.push(...journeyDependents(db, row.record_id));
       } else if (row.kind === 'media') {
@@ -1093,6 +1755,35 @@ adminRoutes.post('/trash/purge', async (c) => {
       await costEnv.MEDIA.delete(batchKeys.slice(i, i + 500));
     }
     for (const key of batchKeys) deletedR2KeysSet.add(key);
+
+    for (const { row, gdriveFileId } of slice) {
+      if (!gdriveFileId) continue;
+      try {
+        await deleteGDriveVaultFilePermanently(gdriveEnvForPurge, storageConfigForPurge, gdriveFileId);
+        deletedGDriveIds.push(gdriveFileId);
+      } catch (driveErr) {
+        await writeAppLog(
+          costEnv,
+          {
+            level: 'warn',
+            source: 'server',
+            category: 'vault',
+            message: '彻底销毁密匣文件时删除谷歌云盘远端对象失败',
+            path: c.req.path,
+            method: c.req.method,
+            status: 200,
+            visitorId: ctx.visitorId,
+            address: ctx.address,
+            meta: {
+              fileId: row.record_id,
+              gdriveFileId,
+              error: driveErr instanceof Error ? driveErr.message : String(driveErr),
+            },
+          },
+          getWaitUntilSafe(c),
+        );
+      }
+    }
 
     for (const { ownerId, releaseBytes } of slice) {
       if (ownerId !== '' && releaseBytes > 0) {
@@ -1147,6 +1838,7 @@ adminRoutes.post('/trash/purge', async (c) => {
         purgeAll,
         purgedCount,
         deletedR2Count: deletedR2KeysSet.size,
+        deletedGDriveCount: deletedGDriveIds.length,
         releasedOwners: releasedBytesByOwner.size,
         releasedMemberBytes: totalReleasedMemberBytes,
       },
@@ -1160,6 +1852,7 @@ adminRoutes.post('/trash/purge', async (c) => {
     ...(nextBefore ? { nextBefore } : {}),
     ...(skippedKeys.length ? { skippedKeys } : {}),
     deletedR2Keys: [...deletedR2KeysSet],
+    ...(deletedGDriveIds.length ? { deletedGDriveIds } : {}),
     releasedMemberBytes: totalReleasedMemberBytes,
   });
 });
@@ -1205,7 +1898,7 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
     db.prepare('DELETE FROM clipboard_drops WHERE expires_at <= ?').bind(nowIso).run(),
     db
       .prepare(
-        `SELECT id, file_id, total_chunks, received_chunks
+        `SELECT id, file_id, total_chunks, received_chunks, owner_user_id, storage_backend, gdrive_session_url
          FROM vault_uploads
          WHERE state != 'completed' AND updated_at < ?
          ORDER BY updated_at ASC
@@ -1217,6 +1910,9 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
         file_id: string;
         total_chunks: number;
         received_chunks: string;
+        owner_user_id?: string;
+        storage_backend?: string;
+        gdrive_session_url?: string;
       }>(),
     db.prepare('DELETE FROM auth_challenges WHERE expires_at <= ?').bind(nowMs).run(),
     db
@@ -1252,7 +1948,14 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
   }
 
   const orphanKeys = new Set<string>();
+  const staleGDriveSessions: string[] = [];
   for (const row of toClean) {
+    if (row.storage_backend === 'gdrive') {
+      if (row.gdrive_session_url) {
+        staleGDriveSessions.push(row.gdrive_session_url);
+      }
+      continue;
+    }
     const chunkSet = new Set<number>(chunkRowsByUpload.get(row.id) ?? []);
     try {
       const parsed = JSON.parse(row.received_chunks);
@@ -1269,14 +1972,31 @@ adminRoutes.post('/maintenance/cleanup', async (c) => {
     if (chunks.length === 0 && total <= 64) {
       for (let i = 0; i < total; i += 1) chunks.push(i);
     }
+    const ownerPrefix =
+      typeof row.owner_user_id === 'string' && SAFE_OWNER_ID_RE.test(row.owner_user_id)
+        ? `users/${row.owner_user_id}/vault/${row.file_id}/`
+        : `vault/${row.file_id}/`;
     for (const partIndex of chunks) {
       try {
-        orphanKeys.add(
-          validateSafeR2Key(`vault/${row.file_id}/part-${partIndex}`, `vault/${row.file_id}/`),
-        );
+        orphanKeys.add(validateSafeR2Key(`${ownerPrefix}part-${partIndex}`, ownerPrefix));
       } catch {
         /* Skip malformed key */
       }
+    }
+  }
+
+  if (staleGDriveSessions.length > 0) {
+    const [cleanupConfig, cleanupGDriveEnv] = await Promise.all([
+      readVaultStorageConfig(db),
+      resolveVaultGDriveEnv(costEnv),
+    ]);
+    const cleanupCreds = resolveGDriveWriteCredentials(cleanupGDriveEnv, cleanupConfig);
+    if (cleanupCreds) {
+      await Promise.all(
+        staleGDriveSessions.map((sessionUrl) =>
+          abortGDriveResumableUpload(cleanupCreds, sessionUrl).catch(() => false),
+        ),
+      );
     }
   }
 
@@ -2499,4 +3219,1496 @@ adminRoutes.post('/sandstorm/rooms/:code/close', async (c) => {
   noteSecurityEvent(ctx, 'policy', `强制关闭沙暴联机房间 (${code})`);
   const response: AdminSandstormRoomCloseResponse = { ok: true, code };
   return c.json(response);
+});
+
+// ============================================================================
+// V7.4 — Admin Console Overview, Controlled Vault Upload Grants & Storage Policy
+// ============================================================================
+
+function classifyActivityKindFromLog(
+  category: string,
+  path: string,
+  message: string,
+): { kind: AdminOverviewActivityKind; tab: string } {
+  const cat = category.toLowerCase();
+  const p = path.toLowerCase();
+  if (cat === 'security' || cat === 'auth') {
+    return { kind: 'security', tab: 'security' };
+  }
+  if (cat === 'vault' || p.includes('/vault')) {
+    if (p.includes('/shares') || message.includes('分享') || message.includes('口令')) {
+      return { kind: 'vault_share', tab: 'vault' };
+    }
+    if (p.includes('/requests') || message.includes('申请')) {
+      return { kind: 'vault_request', tab: 'vault' };
+    }
+    if (
+      p.includes('/grants') ||
+      message.includes('放行') ||
+      message.includes('授权') ||
+      message.includes('撤销')
+    ) {
+      return { kind: 'vault_grant', tab: 'vault' };
+    }
+    return { kind: 'vault_upload', tab: 'vault' };
+  }
+  return { kind: 'admin', tab: 'logs' };
+}
+
+adminRoutes.get('/overview', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const sevenDaysAgoIso = new Date(nowMs - 7 * 86_400_000).toISOString();
+
+  const [
+    pendingReqCountRow,
+    pendingInboxCountRow,
+    mediaStatsRow,
+    trashCountRow,
+    journeyStatsRow,
+    userStatsRow,
+    vaultStatsRow,
+    activeSharesRow,
+    uploads7dRow,
+    activeGrantsRow,
+    recentPendingReqRows,
+    storageConfig,
+    quotaStatus,
+    recentLogRows,
+    recentVaultFilesRows,
+    recentVaultReqRows,
+  ] = await Promise.all([
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM vault_upload_requests WHERE status = 'pending'")
+      .first<{ cnt: number }>(),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM inbox_submissions WHERE state = 'pending'")
+      .first<{ cnt: number }>(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(
+                  CASE
+                    WHEN json_valid(data) = 1 AND (
+                      json_extract(data, '$.lat') IS NULL
+                      OR json_extract(data, '$.lng') IS NULL
+                      OR COALESCE(json_extract(data, '$.confirmed'), 0) = 0
+                    )
+                    THEN 1 ELSE 0
+                  END
+                ), 0) AS pending_location
+         FROM media`,
+      )
+      .first<{ total: number; pending_location: number }>(),
+    db.prepare('SELECT COUNT(*) AS cnt FROM admin_trash').first<{ cnt: number }>(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(
+                  CASE
+                    WHEN json_valid(data) = 1 AND json_extract(data, '$.visibility') = 'public'
+                    THEN 1 ELSE 0
+                  END
+                ), 0) AS public_cnt
+         FROM journeys`,
+      )
+      .first<{ total: number; public_cnt: number }>(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN status = 'banned' THEN 1 ELSE 0 END), 0) AS banned_cnt
+         FROM users`,
+      )
+      .first<{ total: number; banned_cnt: number }>(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS total_files,
+                COALESCE(SUM(size), 0) AS total_bytes,
+                COALESCE(SUM(CASE WHEN storage_backend = 'gdrive' THEN 1 ELSE 0 END), 0) AS gdrive_files,
+                COALESCE(SUM(CASE WHEN storage_backend = 'gdrive' THEN size ELSE 0 END), 0) AS gdrive_bytes,
+                COALESCE(SUM(CASE WHEN storage_backend != 'gdrive' THEN 1 ELSE 0 END), 0) AS r2_files,
+                COALESCE(SUM(CASE WHEN storage_backend != 'gdrive' THEN size ELSE 0 END), 0) AS r2_bytes
+         FROM vault_files`,
+      )
+      .first<{
+        total_files: number;
+        total_bytes: number;
+        gdrive_files: number;
+        gdrive_bytes: number;
+        r2_files: number;
+        r2_bytes: number;
+      }>(),
+    db
+      .prepare(
+        'SELECT COUNT(*) AS cnt FROM vault_shares WHERE revoked_at IS NULL AND expires_at > ? AND downloads < max_downloads',
+      )
+      .bind(nowIso)
+      .first<{ cnt: number }>(),
+    db
+      .prepare('SELECT COUNT(*) AS cnt FROM vault_files WHERE created_at >= ?')
+      .bind(sevenDaysAgoIso)
+      .first<{ cnt: number }>(),
+    db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM vault_upload_grants WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?)",
+      )
+      .bind(nowIso)
+      .first<{ cnt: number }>(),
+    db
+      .prepare(
+        `SELECT r.*, u.username, u.display_name, u.avatar_preset
+         FROM vault_upload_requests r
+         LEFT JOIN users u ON u.id = r.user_id
+         WHERE r.status = 'pending'
+         ORDER BY r.created_at DESC, r.rowid DESC
+         LIMIT 5`,
+      )
+      .all<VaultUploadRequestRow>(),
+    readVaultStorageConfig(db),
+    getQuotaPoolStatus(costEnv),
+    db
+      .prepare(
+        `SELECT id, at, level, category, message, path, method, status, address, meta_json
+         FROM app_logs
+         WHERE category IN ('vault', 'admin', 'auth', 'security')
+         ORDER BY at DESC, id DESC
+         LIMIT 16`,
+      )
+      .all<{
+        id: string;
+        at: number;
+        level: string;
+        category: string;
+        message: string;
+        path: string;
+        method: string;
+        status: number | null;
+        address: string;
+        meta_json: string;
+      }>(),
+    db
+      .prepare(
+        `SELECT vf.id, vf.name, vf.size, vf.storage_backend, vf.owner_user_id, vf.created_at,
+                u.username AS owner_username, u.display_name AS owner_display_name
+         FROM vault_files vf
+         LEFT JOIN users u ON u.id = vf.owner_user_id
+         ORDER BY vf.created_at DESC, vf.rowid DESC
+         LIMIT 8`,
+      )
+      .all<{
+        id: string;
+        name: string;
+        size: number;
+        storage_backend: string;
+        owner_user_id: string;
+        created_at: string;
+        owner_username: string | null;
+        owner_display_name: string | null;
+      }>(),
+    db
+      .prepare(
+        `SELECT r.id, r.user_id, r.reason, r.status, r.admin_note, r.reviewed_by, r.reviewed_at, r.created_at, r.updated_at,
+                u.username, u.display_name
+         FROM vault_upload_requests r
+         LEFT JOIN users u ON u.id = r.user_id
+         ORDER BY r.updated_at DESC, r.rowid DESC
+         LIMIT 8`,
+      )
+      .all<{
+        id: string;
+        user_id: string;
+        reason: string;
+        status: string;
+        admin_note: string;
+        reviewed_by: string;
+        reviewed_at: string | null;
+        created_at: string;
+        updated_at: string;
+        username: string | null;
+        display_name: string | null;
+      }>(),
+  ]);
+
+  const activityItems: Array<AdminOverviewActivityItem & { _ts: number }> = [];
+  const seenFileIds = new Set<string>();
+  const seenRequestIds = new Set<string>();
+
+  for (const row of recentVaultFilesRows.results) {
+    seenFileIds.add(row.id);
+    const ts = Date.parse(row.created_at) || 0;
+    const actor =
+      row.owner_display_name || (row.owner_username ? `@${row.owner_username}` : '站主');
+    const backendLabel = row.storage_backend === 'gdrive' ? '谷歌云盘' : 'R2 密匣';
+    activityItems.push({
+      id: `vf:${row.id}`,
+      kind: 'vault_upload',
+      level: 'info',
+      title: `密匣上传：${row.name}`,
+      detail: `${backendLabel} · ${formatBytesSummary(Number(row.size ?? 0))}`,
+      actor,
+      at: row.created_at,
+      tab: 'vault',
+      _ts: ts,
+    });
+  }
+
+  for (const row of recentVaultReqRows.results) {
+    seenRequestIds.add(row.id);
+    const at = row.reviewed_at || row.updated_at || row.created_at;
+    const ts = Date.parse(at) || 0;
+    const applicant = row.display_name || (row.username ? `@${row.username}` : row.user_id);
+    if (row.status === 'pending') {
+      activityItems.push({
+        id: `vr:${row.id}`,
+        kind: 'vault_request',
+        level: 'info',
+        title: `待审密匣上传申请：${applicant}`,
+        detail: row.reason || '申请开通文件密匣上传权限',
+        actor: applicant,
+        at,
+        tab: 'vault',
+        _ts: ts,
+      });
+    } else if (row.status === 'approved') {
+      activityItems.push({
+        id: `vr:${row.id}`,
+        kind: 'vault_grant',
+        level: 'info',
+        title: `已放行密匣上传权限：${applicant}`,
+        detail: row.admin_note || row.reason || '管理员已审批放行',
+        actor: row.reviewed_by || '管理员',
+        at,
+        tab: 'vault',
+        _ts: ts,
+      });
+    } else if (row.status === 'rejected') {
+      activityItems.push({
+        id: `vr:${row.id}`,
+        kind: 'vault_grant',
+        level: 'warn',
+        title: `已拒绝密匣上传申请：${applicant}`,
+        detail: row.admin_note || row.reason || '管理员已拒绝申请',
+        actor: row.reviewed_by || '管理员',
+        at,
+        tab: 'vault',
+        _ts: ts,
+      });
+    } else {
+      activityItems.push({
+        id: `vr:${row.id}`,
+        kind: 'vault_request',
+        level: 'info',
+        title: `用户撤回密匣上传申请：${applicant}`,
+        detail: row.reason || '申请人已主动撤回',
+        actor: applicant,
+        at,
+        tab: 'vault',
+        _ts: ts,
+      });
+    }
+  }
+
+  for (const row of recentLogRows.results) {
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = JSON.parse(row.meta_json || '{}') as Record<string, unknown>;
+    } catch {
+      meta = {};
+    }
+    const metaFileId = typeof meta.fileId === 'string' ? meta.fileId : '';
+    const metaRequestId = typeof meta.requestId === 'string' ? meta.requestId : '';
+    if (
+      (metaFileId && seenFileIds.has(metaFileId) && row.path.includes('/complete')) ||
+      (metaRequestId && seenRequestIds.has(metaRequestId))
+    ) {
+      continue;
+    }
+    const classified = classifyActivityKindFromLog(row.category, row.path, row.message);
+    const level: 'info' | 'warn' | 'error' =
+      row.level === 'error' ? 'error' : row.level === 'warn' ? 'warn' : 'info';
+    const actor =
+      typeof meta.reviewer === 'string' && meta.reviewer
+        ? meta.reviewer
+        : typeof meta.actor === 'string' && meta.actor
+          ? meta.actor
+          : row.address || '系统';
+    const detailParts = [row.method, row.path].filter(Boolean);
+    if (row.status !== null && row.status !== undefined) {
+      detailParts.push(`HTTP ${row.status}`);
+    }
+    activityItems.push({
+      id: `log:${row.id}`,
+      kind: classified.kind,
+      level,
+      title: row.message || row.category,
+      detail: detailParts.join(' · '),
+      actor,
+      at: isoFromMs(row.at),
+      tab: classified.tab,
+      _ts: Number(row.at) || 0,
+    });
+  }
+
+  activityItems.sort((a, b) => b._ts - a._ts || b.id.localeCompare(a.id));
+  const recentActivity: AdminOverviewActivityItem[] = activityItems
+    .slice(0, 12)
+    .map(({ _ts: _ignored, ...item }) => item);
+
+  const gdriveEnv = await resolveVaultGDriveEnv(costEnv);
+  const storageCapability = resolveGDriveWriteCapability(gdriveEnv, storageConfig);
+  const overview: AdminOverviewSnapshot & { quotaStatus: QuotaPoolStatus } = {
+    generatedAt: nowIso,
+    pending: {
+      vaultRequests: Number(pendingReqCountRow?.cnt ?? 0),
+      inboxSubmissions: Number(pendingInboxCountRow?.cnt ?? 0),
+      mediaLocation: Number(mediaStatsRow?.pending_location ?? 0),
+      trashItems: Number(trashCountRow?.cnt ?? 0),
+    },
+    recentPendingRequests: recentPendingReqRows.results.map(mapVaultUploadRequestRow),
+    vaultStats: {
+      totalFiles: Number(vaultStatsRow?.total_files ?? 0),
+      totalBytes: Number(vaultStatsRow?.total_bytes ?? 0),
+      r2Files: Number(vaultStatsRow?.r2_files ?? 0),
+      r2Bytes: Number(vaultStatsRow?.r2_bytes ?? 0),
+      gdriveFiles: Number(vaultStatsRow?.gdrive_files ?? 0),
+      gdriveBytes: Number(vaultStatsRow?.gdrive_bytes ?? 0),
+      activeShares: Number(activeSharesRow?.cnt ?? 0),
+      uploadsLast7d: Number(uploads7dRow?.cnt ?? 0),
+      activeGrants: Number(activeGrantsRow?.cnt ?? 0),
+    },
+    contentStats: {
+      journeys: Number(journeyStatsRow?.total ?? 0),
+      publicJourneys: Number(journeyStatsRow?.public_cnt ?? 0),
+      media: Number(mediaStatsRow?.total ?? 0),
+      users: Number(userStatsRow?.total ?? 0),
+      bannedUsers: Number(userStatsRow?.banned_cnt ?? 0),
+    },
+    storageCapability,
+    storageConfig,
+    recentActivity,
+    quotaStatus,
+  };
+
+  return c.json(overview);
+});
+
+adminRoutes.get('/vault/grants', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const [pendingReqRes, recentReqRes, grantsRes, pendingCountRow, grantCountsRow, config] =
+    await Promise.all([
+      db
+        .prepare(
+          `SELECT r.*, u.username, u.display_name, u.avatar_preset
+           FROM vault_upload_requests r
+           LEFT JOIN users u ON u.id = r.user_id
+           WHERE r.status = 'pending'
+           ORDER BY r.created_at DESC, r.rowid DESC
+           LIMIT 100`,
+        )
+        .all<VaultUploadRequestRow>(),
+      db
+        .prepare(
+          `SELECT r.*, u.username, u.display_name, u.avatar_preset
+           FROM vault_upload_requests r
+           LEFT JOIN users u ON u.id = r.user_id
+           WHERE r.status != 'pending'
+           ORDER BY COALESCE(r.reviewed_at, r.updated_at) DESC, r.rowid DESC
+           LIMIT 100`,
+        )
+        .all<VaultUploadRequestRow>(),
+      db
+        .prepare(
+          `SELECT g.*, u.username, u.display_name, u.avatar_preset
+           FROM vault_upload_grants g
+           LEFT JOIN users u ON u.id = g.user_id
+           ORDER BY
+             CASE
+               WHEN g.status = 'active' AND (g.expires_at IS NULL OR g.expires_at > ?) THEN 0
+               WHEN g.status = 'active' THEN 1
+               ELSE 2
+             END ASC,
+             g.updated_at DESC,
+             g.rowid DESC
+           LIMIT 200`,
+        )
+        .bind(nowIso)
+        .all<VaultUploadGrantRow>(),
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM vault_upload_requests WHERE status = 'pending'")
+        .first<{ cnt: number }>(),
+      db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN status = 'active' AND (expires_at IS NULL OR expires_at > ?) THEN 1 ELSE 0 END), 0) AS active_cnt,
+             COALESCE(SUM(CASE WHEN status = 'active' AND expires_at IS NOT NULL AND expires_at <= ? THEN 1 ELSE 0 END), 0) AS expired_cnt,
+             COALESCE(SUM(CASE WHEN status = 'revoked' THEN 1 ELSE 0 END), 0) AS revoked_cnt
+           FROM vault_upload_grants`,
+        )
+        .bind(nowIso, nowIso)
+        .first<{ active_cnt: number; expired_cnt: number; revoked_cnt: number }>(),
+      readVaultStorageConfig(db),
+    ]);
+
+  const gdriveEnv = await resolveVaultGDriveEnv(costEnv);
+  const capability = resolveGDriveWriteCapability(gdriveEnv, config);
+  const response: AdminVaultGrantsResponse = {
+    pendingRequests: pendingReqRes.results.map(mapVaultUploadRequestRow),
+    recentRequests: recentReqRes.results.map(mapVaultUploadRequestRow),
+    grants: grantsRes.results.map((r) => mapVaultUploadGrantRow(r, nowMs)),
+    config,
+    capability,
+    counts: {
+      pendingRequests: Number(pendingCountRow?.cnt ?? 0),
+      activeGrants: Number(grantCountsRow?.active_cnt ?? 0),
+      expiredGrants: Number(grantCountsRow?.expired_cnt ?? 0),
+      revokedGrants: Number(grantCountsRow?.revoked_cnt ?? 0),
+    },
+  };
+  return c.json(response);
+});
+
+adminRoutes.post('/vault/requests/:id/review', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const ctx = c.get('cloudCtx');
+  const requestId = id(c.req.param('id'));
+  const body = await readBoundedJson(c.req.raw, 16_384);
+
+  const decision = body.decision;
+  if (decision !== 'approve' && decision !== 'reject') {
+    throw new ApiError('decision 必须为 approve 或 reject', 400);
+  }
+  const adminNote = body.adminNote !== undefined ? cleanUserText(body.adminNote, 300) : '';
+
+  const reqRow = await fetchJoinedVaultRequest(db, requestId);
+  if (!reqRow) {
+    throw new ApiError('未找到该密匣上传申请', 404);
+  }
+  if (reqRow.status !== 'pending') {
+    throw new ApiError('该密匣上传申请已被处理或已撤回', 409);
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const reviewer = ctx.user?.username || 'admin';
+  const actorUserId = ctx.user?.id || '';
+
+  if (decision === 'reject') {
+    const updateRes = await db
+      .prepare(
+        `UPDATE vault_upload_requests
+         SET status = 'rejected', admin_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .bind(adminNote, reviewer, nowIso, nowIso, requestId)
+      .run();
+    if (!updateRes.meta.changes) {
+      throw new ApiError('该密匣上传申请已被处理或已撤回', 409);
+    }
+
+    if (reqRow.user_id) {
+      await emitUserNotification(db, {
+        userId: reqRow.user_id,
+        kind: 'vault_upload',
+        dedupeKey: `vault-req-reject:${requestId}`,
+        actorUserId,
+        actorName: reviewer,
+        targetKind: 'vault_upload_request',
+        targetId: requestId,
+        title: '密匣上传申请未通过',
+        body: adminNote || '管理员暂未批准本次密匣上传申请，如有需要可补充说明后重新提交。',
+      });
+    }
+
+    noteSecurityEvent(ctx, 'policy', '拒绝密匣上传申请');
+    await writeAppLog(
+      costEnv,
+      {
+        level: 'info',
+        source: 'server',
+        category: 'vault',
+        message: '管理员拒绝密匣上传申请',
+        path: c.req.path,
+        method: c.req.method,
+        status: 200,
+        visitorId: ctx.visitorId,
+        address: ctx.address,
+        meta: { requestId, userId: reqRow.user_id, reviewer, adminNote },
+      },
+      getWaitUntilSafe(c),
+    );
+
+    const updatedReq = (await fetchJoinedVaultRequest(db, requestId)) ?? {
+      ...reqRow,
+      status: 'rejected',
+      admin_note: adminNote,
+      reviewed_by: reviewer,
+      reviewed_at: nowIso,
+      updated_at: nowIso,
+    };
+    return c.json({
+      ok: true,
+      request: mapVaultUploadRequestRow(updatedReq),
+      grant: null,
+    });
+  }
+
+  if (!reqRow.username) {
+    throw new ApiError('申请对应的用户账号不存在', 404);
+  }
+  if (reqRow.user_status === 'banned') {
+    throw new ApiError('该用户已被封禁，无法批准密匣上传权限', 400);
+  }
+
+  const existingGrant = await fetchJoinedVaultGrant(db, reqRow.user_id);
+  const resolved = resolveVaultGrantParameters(body, existingGrant, nowMs, {
+    defaultPresetWhenOmitted: 'standard_30d',
+  });
+  const grantNote = adminNote || existingGrant?.note || '';
+
+  await commitBatch(db, [
+    guard(
+      db,
+      "EXISTS(SELECT 1 FROM vault_upload_requests WHERE id = ? AND status = 'pending')",
+      requestId,
+    ),
+    db
+      .prepare(
+        `UPDATE vault_upload_requests
+         SET status = 'approved', admin_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .bind(adminNote, reviewer, nowIso, nowIso, requestId),
+    db
+      .prepare(
+        `INSERT INTO vault_upload_grants (
+           user_id, status, preset_id, storage_backend,
+           max_file_bytes, max_total_bytes, max_files,
+           used_bytes, used_files, expires_at, note,
+           granted_by, granted_at, revoked_at, updated_at
+         ) VALUES (?, 'active', ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           status = 'active',
+           preset_id = excluded.preset_id,
+           storage_backend = excluded.storage_backend,
+           max_file_bytes = excluded.max_file_bytes,
+           max_total_bytes = excluded.max_total_bytes,
+           max_files = excluded.max_files,
+           expires_at = excluded.expires_at,
+           note = excluded.note,
+           granted_by = excluded.granted_by,
+           granted_at = excluded.granted_at,
+           revoked_at = NULL,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        reqRow.user_id,
+        resolved.presetId,
+        resolved.storageBackend,
+        resolved.maxFileBytes,
+        resolved.maxTotalBytes,
+        resolved.maxFiles,
+        resolved.expiresAt,
+        grantNote,
+        reviewer,
+        nowIso,
+        nowIso,
+      ),
+  ]);
+
+  await emitUserNotification(db, {
+    userId: reqRow.user_id,
+    kind: 'vault_upload',
+    dedupeKey: `vault-req-approve:${requestId}`,
+    actorUserId,
+    actorName: reviewer,
+    targetKind: 'vault_upload_grant',
+    targetId: reqRow.user_id,
+    title: '密匣上传权限已放行',
+    body: buildGrantNotificationBody(resolved, adminNote),
+  });
+
+  noteSecurityEvent(ctx, 'policy', '审批放行密匣上传权限');
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'vault',
+      message: '管理员审批放行密匣上传权限',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        requestId,
+        userId: reqRow.user_id,
+        reviewer,
+        presetId: resolved.presetId,
+        storageBackend: resolved.storageBackend,
+        maxFileBytes: resolved.maxFileBytes,
+        maxTotalBytes: resolved.maxTotalBytes,
+        maxFiles: resolved.maxFiles,
+        expiresAt: resolved.expiresAt,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  const [updatedReq, updatedGrant] = await Promise.all([
+    fetchJoinedVaultRequest(db, requestId),
+    fetchJoinedVaultGrant(db, reqRow.user_id),
+  ]);
+
+  return c.json({
+    ok: true,
+    request: mapVaultUploadRequestRow(
+      updatedReq ?? {
+        ...reqRow,
+        status: 'approved',
+        admin_note: adminNote,
+        reviewed_by: reviewer,
+        reviewed_at: nowIso,
+        updated_at: nowIso,
+      },
+    ),
+    grant: updatedGrant ? mapVaultUploadGrantRow(updatedGrant, nowMs) : null,
+  });
+});
+
+adminRoutes.put('/vault/grants/:userId', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const ctx = c.get('cloudCtx');
+  const userId = id(c.req.param('userId'));
+  const body = await readBoundedJson(c.req.raw, 16_384);
+
+  const targetUser = await db
+    .prepare('SELECT id, username, display_name, avatar_preset, status FROM users WHERE id = ? LIMIT 1')
+    .bind(userId)
+    .first<{
+      id: string;
+      username: string;
+      display_name: string;
+      avatar_preset: string;
+      status: AccountStatus;
+    }>();
+  if (!targetUser) {
+    throw new ApiError('未找到该用户账号', 404);
+  }
+  if (targetUser.status === 'banned') {
+    throw new ApiError('该用户已被封禁，无法授予密匣上传权限', 400);
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const reviewer = ctx.user?.username || 'admin';
+  const actorUserId = ctx.user?.id || '';
+
+  const existingGrant = await fetchJoinedVaultGrant(db, userId);
+  const resolved = resolveVaultGrantParameters(body, existingGrant, nowMs, {
+    defaultPresetWhenOmitted: 'preserve',
+  });
+  const note =
+    body.note !== undefined ? cleanUserText(body.note, 300) : (existingGrant?.note ?? '');
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO vault_upload_grants (
+           user_id, status, preset_id, storage_backend,
+           max_file_bytes, max_total_bytes, max_files,
+           used_bytes, used_files, expires_at, note,
+           granted_by, granted_at, revoked_at, updated_at
+         ) VALUES (?, 'active', ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, NULL, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           status = 'active',
+           preset_id = excluded.preset_id,
+           storage_backend = excluded.storage_backend,
+           max_file_bytes = excluded.max_file_bytes,
+           max_total_bytes = excluded.max_total_bytes,
+           max_files = excluded.max_files,
+           expires_at = excluded.expires_at,
+           note = excluded.note,
+           granted_by = excluded.granted_by,
+           granted_at = excluded.granted_at,
+           revoked_at = NULL,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        userId,
+        resolved.presetId,
+        resolved.storageBackend,
+        resolved.maxFileBytes,
+        resolved.maxTotalBytes,
+        resolved.maxFiles,
+        resolved.expiresAt,
+        note,
+        reviewer,
+        nowIso,
+        nowIso,
+      ),
+    db
+      .prepare(
+        `UPDATE vault_upload_requests
+         SET status = 'approved',
+             admin_note = CASE WHEN admin_note = '' THEN '管理员直接授权放行' ELSE admin_note END,
+             reviewed_by = ?,
+             reviewed_at = ?,
+             updated_at = ?
+         WHERE user_id = ? AND status = 'pending'`,
+      )
+      .bind(reviewer, nowIso, nowIso, userId),
+  ]);
+
+  const wasActive = Boolean(existingGrant && existingGrant.status === 'active');
+  await emitUserNotification(db, {
+    userId,
+    kind: 'vault_upload',
+    dedupeKey: `vault-grant:${userId}:${nowMs}`,
+    actorUserId,
+    actorName: reviewer,
+    targetKind: 'vault_upload_grant',
+    targetId: userId,
+    title: wasActive ? '密匣上传配额已更新' : '密匣上传权限已放行',
+    body: buildGrantNotificationBody(resolved, note),
+  });
+
+  noteSecurityEvent(ctx, 'policy', '直接授予或更新密匣上传权限');
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'vault',
+      message: '管理员直接授予或更新密匣上传权限',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        userId,
+        reviewer,
+        presetId: resolved.presetId,
+        storageBackend: resolved.storageBackend,
+        maxFileBytes: resolved.maxFileBytes,
+        maxTotalBytes: resolved.maxTotalBytes,
+        maxFiles: resolved.maxFiles,
+        expiresAt: resolved.expiresAt,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  const updatedGrant = await fetchJoinedVaultGrant(db, userId);
+  return c.json({
+    ok: true,
+    grant: updatedGrant ? mapVaultUploadGrantRow(updatedGrant, nowMs) : null,
+  });
+});
+
+adminRoutes.post('/vault/grants/:userId/revoke', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const ctx = c.get('cloudCtx');
+  const userId = id(c.req.param('userId'));
+  const body = await readOptionalBoundedJson(c.req.raw, 16_384);
+  const reason = body.reason !== undefined ? cleanUserText(body.reason, 300) : '';
+
+  const existing = await db
+    .prepare('SELECT user_id FROM vault_upload_grants WHERE user_id = ? LIMIT 1')
+    .bind(userId)
+    .first<{ user_id: string }>();
+  if (!existing) {
+    throw new ApiError('未找到该用户的密匣上传授权记录', 404);
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const reviewer = ctx.user?.username || 'admin';
+  const actorUserId = ctx.user?.id || '';
+
+  await db
+    .prepare(
+      `UPDATE vault_upload_grants
+       SET status = 'revoked',
+           revoked_at = ?,
+           note = CASE WHEN ? != '' THEN ? ELSE note END,
+           updated_at = ?
+       WHERE user_id = ?`,
+    )
+    .bind(nowIso, reason, reason, nowIso, userId)
+    .run();
+
+  await emitUserNotification(db, {
+    userId,
+    kind: 'vault_upload',
+    dedupeKey: `vault-revoke:${userId}:${nowMs}`,
+    actorUserId,
+    actorName: reviewer,
+    targetKind: 'vault_upload_grant',
+    targetId: userId,
+    title: '密匣上传权限已撤销',
+    body: reason || '管理员已撤销你的密匣上传权限，此前已上传文件不受影响。',
+  });
+
+  noteSecurityEvent(ctx, 'policy', '撤销密匣上传权限');
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'vault',
+      message: '管理员撤销密匣上传权限',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: { userId, reviewer, reason },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  const updatedGrant = await fetchJoinedVaultGrant(db, userId);
+  return c.json({
+    ok: true,
+    grant: updatedGrant ? mapVaultUploadGrantRow(updatedGrant, nowMs) : null,
+  });
+});
+
+adminRoutes.get('/vault/storage-config', async (c) => {
+  const costEnv = c.get('costEnv');
+  const [config, gdriveEnv] = await Promise.all([
+    readVaultStorageConfig(costEnv.DB),
+    resolveVaultGDriveEnv(costEnv),
+  ]);
+  const capability = resolveGDriveWriteCapability(gdriveEnv, config);
+  return c.json({ config, capability });
+});
+
+adminRoutes.patch('/vault/storage-config', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const body = await readBoundedJson(c.req.raw, 16_384);
+
+  const patch: VaultStorageConfigPatch = {};
+  if (body.defaultBackend !== undefined) {
+    if (
+      body.defaultBackend !== 'auto' &&
+      body.defaultBackend !== 'gdrive' &&
+      body.defaultBackend !== 'r2'
+    ) {
+      throw new ApiError('无效的默认存储后端策略，仅支持 auto、gdrive 或 r2', 400);
+    }
+    patch.defaultBackend = body.defaultBackend;
+  }
+  if (body.gdriveUploadFolderId !== undefined) {
+    if (typeof body.gdriveUploadFolderId !== 'string') {
+      throw new ApiError('谷歌云盘上传目录标识格式无效', 400);
+    }
+    patch.gdriveUploadFolderId = extractDriveFolderId(body.gdriveUploadFolderId);
+  }
+  if (body.perUserSubfolder !== undefined) {
+    if (typeof body.perUserSubfolder !== 'boolean') {
+      throw new ApiError('perUserSubfolder 必须为布尔值', 400);
+    }
+    patch.perUserSubfolder = body.perUserSubfolder;
+  }
+  if (body.allowUserRequests !== undefined) {
+    if (typeof body.allowUserRequests !== 'boolean') {
+      throw new ApiError('allowUserRequests 必须为布尔值', 400);
+    }
+    patch.allowUserRequests = body.allowUserRequests;
+  }
+
+  const config = await saveVaultStorageConfig(costEnv.DB, patch);
+  const gdriveEnv = await resolveVaultGDriveEnv(costEnv);
+  const capability = resolveGDriveWriteCapability(gdriveEnv, config);
+
+  noteSecurityEvent(ctx, 'policy', '更新文件密匣存储策略');
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'vault',
+      message: '管理员更新密匣存储后端策略',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        defaultBackend: config.defaultBackend,
+        hasCustomFolder: Boolean(config.gdriveUploadFolderId),
+        perUserSubfolder: config.perUserSubfolder,
+        allowUserRequests: config.allowUserRequests,
+        effectiveDefaultBackend: capability.effectiveDefaultBackend,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  return c.json({ config, capability });
+});
+
+adminRoutes.post('/vault/storage-test', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const body = await readOptionalBoundedJson(c.req.raw, 8_192);
+  const [config, gdriveEnv] = await Promise.all([
+    readVaultStorageConfig(costEnv.DB),
+    resolveVaultGDriveEnv(costEnv),
+  ]);
+  const capability = resolveGDriveWriteCapability(gdriveEnv, config);
+
+  const runWriteProbe =
+    typeof body.runWriteProbe === 'boolean' ? body.runWriteProbe : capability.gdriveReady;
+
+  const result: VaultStorageTestResult = await testGDriveWriteCapability(gdriveEnv, config, {
+    runWriteProbe,
+  });
+
+  await writeAppLog(
+    costEnv,
+    {
+      level: result.ok ? 'info' : 'warn',
+      source: 'server',
+      category: 'vault',
+      message: result.ok
+        ? '谷歌云盘写入连通性自检通过'
+        : '谷歌云盘写入连通性自检未就绪或失败',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        ok: result.ok,
+        authMode: result.authMode,
+        tokenOk: result.tokenOk,
+        folderOk: result.folderOk,
+        canAddChildren: result.canAddChildren,
+        writeProbeAttempted: result.writeProbeAttempted,
+        writeProbeOk: result.writeProbeOk,
+        driveKind: result.driveKind,
+        error: result.error,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  return c.json(result);
+});
+
+adminRoutes.post('/vault/batch', async (c) => {
+  const costEnv = c.get('costEnv');
+  const db = costEnv.DB;
+  const ctx = c.get('cloudCtx');
+  const body = await readBoundedJson(c.req.raw, 32_768);
+
+  const rawAction = body.action;
+  if (rawAction !== 'trash_files' && rawAction !== 'revoke_shares') {
+    throw new ApiError('action 必须为 trash_files 或 revoke_shares', 400);
+  }
+  const action: VaultBatchActionKind = rawAction;
+
+  if (!Array.isArray(body.ids) || body.ids.length === 0) {
+    throw new ApiError('请至少选择 1 项要批量处理的记录', 400);
+  }
+  if (body.ids.length > 100) {
+    throw new ApiError('单次批量处理最多支持 100 项', 400);
+  }
+
+  const uniqueIds = [...new Set(body.ids.map((item) => id(item)))];
+  const failed: Array<{ id: string; reason: string }> = [];
+  let succeeded = 0;
+
+  if (action === 'revoke_shares') {
+    const nowIso = new Date().toISOString();
+    for (const shareId of uniqueIds) {
+      const share = await db
+        .prepare('SELECT id, revoked_at FROM vault_shares WHERE id = ? LIMIT 1')
+        .bind(shareId)
+        .first<{ id: string; revoked_at: string | null }>();
+      if (!share) {
+        failed.push({ id: shareId, reason: '分享记录不存在' });
+        continue;
+      }
+      if (share.revoked_at !== null) {
+        failed.push({ id: shareId, reason: '分享口令已撤销' });
+        continue;
+      }
+      const res = await db
+        .prepare(
+          `UPDATE vault_shares
+           SET revoked_at = COALESCE(revoked_at, ?),
+               prior_expires_at = COALESCE(prior_expires_at, expires_at)
+           WHERE id = ? AND revoked_at IS NULL`,
+        )
+        .bind(nowIso, shareId)
+        .run();
+      if (Number(res.meta.changes ?? 0) > 0) {
+        succeeded += 1;
+      } else {
+        failed.push({ id: shareId, reason: '分享口令已撤销' });
+      }
+    }
+  } else {
+    const storageConfig = await readVaultStorageConfig(db);
+    const waitUntil = getWaitUntilSafe(c);
+    for (const fileId of uniqueIds) {
+      try {
+        await trashVaultFileById(
+          costEnv,
+          ctx,
+          fileId,
+          c.req.path,
+          c.req.method,
+          waitUntil,
+          storageConfig,
+        );
+        succeeded += 1;
+      } catch (err) {
+        if (err instanceof ApiError) {
+          failed.push({ id: fileId, reason: err.message });
+        } else {
+          failed.push({
+            id: fileId,
+            reason: err instanceof Error ? err.message : '移入回收站失败',
+          });
+        }
+      }
+    }
+  }
+
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'vault',
+      message:
+        action === 'revoke_shares' ? '管理员批量撤销密匣分享口令' : '管理员批量移入密匣文件至回收站',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        action,
+        requested: uniqueIds.length,
+        succeeded,
+        failedCount: failed.length,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  const result: VaultBatchActionResult & { ok: true } = {
+    ok: true,
+    action,
+    requested: uniqueIds.length,
+    succeeded,
+    failed,
+  };
+  return c.json(result);
+});
+
+// ── V7.5 — One-Click Vault GDrive Secrets Configuration ───────────────────────
+
+function readOptionalSecretInput(raw: unknown, label: string): string {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') {
+    throw new ApiError(`${label} 格式无效，必须为字符串`, 400);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > 2048) {
+    throw new ApiError(`${label} 长度超出合理上限`, 400);
+  }
+  return trimmed;
+}
+
+adminRoutes.get('/vault/secrets', async (c) => {
+  const costEnv = c.get('costEnv');
+  const status = await buildVaultSecretsStatus(costEnv, costEnv.DB);
+  return c.json(status);
+});
+
+adminRoutes.put('/vault/secrets', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const body = await readBoundedJson(c.req.raw, 65_536);
+
+  let parsedJson: ReturnType<typeof parseGoogleOAuthClientJson> | null = null;
+  if (body.clientSecretJson !== undefined && body.clientSecretJson !== null) {
+    if (typeof body.clientSecretJson !== 'string') {
+      throw new ApiError('clientSecretJson 必须为 JSON 字符串', 400);
+    }
+    if (body.clientSecretJson.trim() !== '') {
+      parsedJson = parseGoogleOAuthClientJson(body.clientSecretJson);
+    }
+  }
+
+  const explicitClientId = readOptionalSecretInput(body.clientId, 'OAuth Client ID');
+  const explicitClientSecret = readOptionalSecretInput(body.clientSecret, 'OAuth Client Secret');
+  const explicitRefreshToken = readOptionalSecretInput(body.refreshToken, 'OAuth Refresh Token');
+
+  const nextClientId = explicitClientId || parsedJson?.clientId || '';
+  const nextClientSecret = explicitClientSecret || parsedJson?.clientSecret || '';
+  const nextRefreshToken = explicitRefreshToken;
+
+  let nextWriteMode: '' | VaultGDriveWriteModeSetting = '';
+  if (body.writeMode !== undefined && body.writeMode !== null && body.writeMode !== '') {
+    if (!isValidVaultWriteMode(body.writeMode)) {
+      throw new ApiError('无效的写入模式，仅支持 auto、oauth2 或 service_account', 400);
+    }
+    nextWriteMode = body.writeMode;
+  }
+
+  const hasFolderUpdate = body.uploadFolderId !== undefined;
+  let nextFolderId = '';
+  if (hasFolderUpdate) {
+    if (typeof body.uploadFolderId !== 'string') {
+      throw new ApiError('谷歌云盘上传目录标识格式无效', 400);
+    }
+    nextFolderId = extractDriveFolderId(body.uploadFolderId);
+    if (nextFolderId && !GDRIVE_ID_RE.test(nextFolderId)) {
+      throw new ApiError('谷歌云盘上传目录 ID 或链接格式无效', 400);
+    }
+  }
+
+  const syncToCloudflare = body.syncToCloudflare === true;
+  const autoTest = body.autoTest === true;
+  const hasSecretMutation = Boolean(
+    nextClientId || nextClientSecret || nextRefreshToken || nextWriteMode,
+  );
+
+  if (!hasSecretMutation && !hasFolderUpdate && !syncToCloudflare && !autoTest) {
+    throw new ApiError('请至少提供一项需要保存的凭据或上传目录配置', 400);
+  }
+
+  if (hasSecretMutation) {
+    const existingOnline = await readEncryptedVaultSecrets(costEnv);
+    await saveEncryptedVaultSecrets(costEnv, {
+      clientId: nextClientId || existingOnline?.clientId || '',
+      clientSecret: nextClientSecret || existingOnline?.clientSecret || '',
+      refreshToken: nextRefreshToken || existingOnline?.refreshToken || '',
+      writeMode: nextWriteMode || existingOnline?.writeMode || '',
+    });
+  }
+
+  if (hasFolderUpdate) {
+    await saveVaultStorageConfig(costEnv.DB, { gdriveUploadFolderId: nextFolderId });
+    clearGDriveUploadCachesForTests();
+  }
+
+  const [config, gdriveEnv, status] = await Promise.all([
+    readVaultStorageConfig(costEnv.DB),
+    resolveVaultGDriveEnv(costEnv),
+    buildVaultSecretsStatus(costEnv, costEnv.DB),
+  ]);
+  const capability = resolveGDriveWriteCapability(gdriveEnv, config);
+
+  let cfSync: VaultSecretsCloudflareSyncResult | undefined;
+  if (syncToCloudflare) {
+    try {
+      cfSync = await syncVaultSecretsToCloudflare(costEnv, {
+        clientId: (gdriveEnv.GDRIVE_OAUTH_CLIENT_ID ?? '').trim(),
+        clientSecret: (gdriveEnv.GDRIVE_OAUTH_CLIENT_SECRET ?? '').trim(),
+        refreshToken: (gdriveEnv.GDRIVE_OAUTH_REFRESH_TOKEN ?? '').trim(),
+        uploadFolderId:
+          config.gdriveUploadFolderId ||
+          extractDriveFolderId(gdriveEnv.GDRIVE_UPLOAD_FOLDER_ID ?? ''),
+        writeMode: (gdriveEnv.GDRIVE_WRITE_MODE ?? '').trim(),
+      });
+    } catch (err) {
+      cfSync = {
+        ok: false,
+        workerName: (costEnv.CF_WORKER_NAME ?? '').trim(),
+        results: [],
+        summary: err instanceof Error ? err.message : '同步至 Cloudflare Secrets 失败',
+      };
+    }
+  }
+
+  let testResult: VaultStorageTestResult | undefined;
+  if (autoTest) {
+    testResult = await testGDriveWriteCapability(gdriveEnv, config, {
+      runWriteProbe: capability.gdriveReady,
+    });
+  }
+
+  const updatedFields: string[] = [];
+  if (nextClientId) updatedFields.push('clientId');
+  if (nextClientSecret) updatedFields.push('clientSecret');
+  if (nextRefreshToken) updatedFields.push('refreshToken');
+  if (nextWriteMode) updatedFields.push('writeMode');
+  if (hasFolderUpdate) updatedFields.push('uploadFolderId');
+
+  noteSecurityEvent(ctx, 'policy', '更新密匣谷歌云盘加密凭据');
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'vault',
+      message: '管理员更新密匣谷歌云盘凭据配置',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        updatedFields,
+        usedJsonImport: Boolean(parsedJson),
+        hasOnlineSecrets: status.hasOnlineSecrets,
+        effectiveAuthMode: capability.gdriveAuthMode,
+        gdriveReady: capability.gdriveReady,
+        syncToCloudflare,
+        cfSyncOk: cfSync?.ok ?? null,
+        autoTest,
+        autoTestOk: testResult?.ok ?? null,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  const response: VaultSecretsSaveResponse = {
+    ok: true,
+    status,
+    config,
+    capability,
+    ...(cfSync ? { cfSync } : {}),
+    ...(testResult ? { testResult } : {}),
+  };
+  return c.json(response);
+});
+
+adminRoutes.delete('/vault/secrets', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  await clearEncryptedVaultSecrets(costEnv.DB);
+
+  const [config, gdriveEnv, status] = await Promise.all([
+    readVaultStorageConfig(costEnv.DB),
+    resolveVaultGDriveEnv(costEnv),
+    buildVaultSecretsStatus(costEnv, costEnv.DB),
+  ]);
+  const capability = resolveGDriveWriteCapability(gdriveEnv, config);
+
+  noteSecurityEvent(ctx, 'policy', '清除密匣谷歌云盘在线加密凭据');
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'vault',
+      message: '管理员清除密匣谷歌云盘在线加密凭据',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        hasOnlineSecrets: status.hasOnlineSecrets,
+        effectiveAuthMode: capability.gdriveAuthMode,
+        gdriveReady: capability.gdriveReady,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  const response: VaultSecretsDeleteResponse = {
+    ok: true,
+    status,
+    capability,
+  };
+  return c.json(response);
+});
+
+adminRoutes.post('/vault/secrets/oauth-exchange', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+  const body = await readBoundedJson(c.req.raw, 65_536);
+
+  const code = readOptionalSecretInput(body.code, 'Google 授权码');
+  const redirectUri = readOptionalSecretInput(body.redirectUri, '回调地址');
+  if (!code) {
+    throw new ApiError('请提供 Google OAuth 授权码（code）', 400);
+  }
+  if (!redirectUri) {
+    throw new ApiError('请提供 OAuth 回调地址（redirectUri）', 400);
+  }
+
+  let parsedJson: ReturnType<typeof parseGoogleOAuthClientJson> | null = null;
+  if (body.clientSecretJson !== undefined && body.clientSecretJson !== null) {
+    if (typeof body.clientSecretJson !== 'string') {
+      throw new ApiError('clientSecretJson 必须为 JSON 字符串', 400);
+    }
+    if (body.clientSecretJson.trim() !== '') {
+      parsedJson = parseGoogleOAuthClientJson(body.clientSecretJson);
+    }
+  }
+
+  const hasFolderUpdate = body.uploadFolderId !== undefined;
+  let nextFolderId = '';
+  if (hasFolderUpdate) {
+    if (typeof body.uploadFolderId !== 'string') {
+      throw new ApiError('谷歌云盘上传目录标识格式无效', 400);
+    }
+    nextFolderId = extractDriveFolderId(body.uploadFolderId);
+    if (nextFolderId && !GDRIVE_ID_RE.test(nextFolderId)) {
+      throw new ApiError('谷歌云盘上传目录 ID 或链接格式无效', 400);
+    }
+  }
+
+  const existingOnline = await readEncryptedVaultSecrets(costEnv);
+  const explicitClientId = readOptionalSecretInput(body.clientId, 'OAuth Client ID');
+  const explicitClientSecret = readOptionalSecretInput(body.clientSecret, 'OAuth Client Secret');
+
+  const clientId =
+    explicitClientId ||
+    parsedJson?.clientId ||
+    existingOnline?.clientId ||
+    (costEnv.GDRIVE_OAUTH_CLIENT_ID ?? '').trim();
+  const clientSecret =
+    explicitClientSecret ||
+    parsedJson?.clientSecret ||
+    existingOnline?.clientSecret ||
+    (costEnv.GDRIVE_OAUTH_CLIENT_SECRET ?? '').trim();
+
+  if (!clientId || !clientSecret) {
+    throw new ApiError(
+      '缺少 OAuth Client ID 或 Client Secret，请先导入 Google OAuth JSON 或手动填写客户端凭据',
+      400,
+    );
+  }
+
+  const exchanged = await exchangeGoogleOAuthCode({
+    clientId,
+    clientSecret,
+    code,
+    redirectUri,
+  });
+
+  await saveEncryptedVaultSecrets(costEnv, {
+    clientId,
+    clientSecret,
+    refreshToken: exchanged.refreshToken,
+    writeMode: existingOnline?.writeMode === 'auto' ? 'auto' : 'oauth2',
+  });
+
+  if (hasFolderUpdate) {
+    await saveVaultStorageConfig(costEnv.DB, { gdriveUploadFolderId: nextFolderId });
+    clearGDriveUploadCachesForTests();
+  }
+
+  const [config, gdriveEnv, status] = await Promise.all([
+    readVaultStorageConfig(costEnv.DB),
+    resolveVaultGDriveEnv(costEnv),
+    buildVaultSecretsStatus(costEnv, costEnv.DB),
+  ]);
+  const capability = resolveGDriveWriteCapability(gdriveEnv, config);
+
+  const autoTest = body.autoTest === true;
+  let testResult: VaultStorageTestResult | undefined;
+  if (autoTest) {
+    testResult = await testGDriveWriteCapability(gdriveEnv, config, {
+      runWriteProbe: capability.gdriveReady,
+    });
+  }
+
+  noteSecurityEvent(ctx, 'policy', '完成谷歌云盘 OAuth 授权码兑换并保存加密凭据');
+  await writeAppLog(
+    costEnv,
+    {
+      level: 'info',
+      source: 'server',
+      category: 'vault',
+      message: '管理员完成谷歌云盘 OAuth 授权码兑换',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        usedJsonImport: Boolean(parsedJson),
+        updatedFolder: hasFolderUpdate,
+        hasScope: Boolean(exchanged.scope),
+        effectiveAuthMode: capability.gdriveAuthMode,
+        gdriveReady: capability.gdriveReady,
+        autoTest,
+        autoTestOk: testResult?.ok ?? null,
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  const response: VaultSecretsOAuthExchangeResponse = {
+    ok: true,
+    status,
+    config,
+    capability,
+    ...(testResult ? { testResult } : {}),
+  };
+  return c.json(response);
+});
+
+adminRoutes.post('/vault/secrets/sync-cloudflare', async (c) => {
+  const costEnv = c.get('costEnv');
+  const ctx = c.get('cloudCtx');
+
+  const [config, gdriveEnv] = await Promise.all([
+    readVaultStorageConfig(costEnv.DB),
+    resolveVaultGDriveEnv(costEnv),
+  ]);
+
+  const result = await syncVaultSecretsToCloudflare(costEnv, {
+    clientId: (gdriveEnv.GDRIVE_OAUTH_CLIENT_ID ?? '').trim(),
+    clientSecret: (gdriveEnv.GDRIVE_OAUTH_CLIENT_SECRET ?? '').trim(),
+    refreshToken: (gdriveEnv.GDRIVE_OAUTH_REFRESH_TOKEN ?? '').trim(),
+    uploadFolderId:
+      config.gdriveUploadFolderId ||
+      extractDriveFolderId(gdriveEnv.GDRIVE_UPLOAD_FOLDER_ID ?? ''),
+    writeMode: (gdriveEnv.GDRIVE_WRITE_MODE ?? '').trim(),
+  });
+
+  noteSecurityEvent(ctx, 'policy', '同步密匣谷歌云盘凭据至 Cloudflare Worker Secrets');
+  await writeAppLog(
+    costEnv,
+    {
+      level: result.ok ? 'info' : 'warn',
+      source: 'server',
+      category: 'vault',
+      message: result.ok
+        ? '管理员同步密匣云盘 Secret 至 Cloudflare Worker 成功'
+        : '管理员同步密匣云盘 Secret 至 Cloudflare Worker 未全部成功',
+      path: c.req.path,
+      method: c.req.method,
+      status: 200,
+      visitorId: ctx.visitorId,
+      address: ctx.address,
+      meta: {
+        workerName: result.workerName,
+        ok: result.ok,
+        totalCount: result.results.length,
+        succeededCount: result.results.filter((item) => item.ok).length,
+        failedNames: result.results.filter((item) => !item.ok).map((item) => item.name),
+      },
+    },
+    getWaitUntilSafe(c),
+  );
+
+  return c.json(result);
 });

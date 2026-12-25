@@ -371,6 +371,13 @@ export type VaultFileRecord = {
   chunkCount: number;
   visibility: VaultVisibility;
   createdAt: string;
+  ownerUserId?: string;
+  ownerUsername?: string;
+  ownerDisplayName?: string;
+  storageBackend?: 'r2' | 'gdrive';
+  gdriveFileId?: string;
+  gdriveFolderId?: string;
+  activeShareCount?: number;
 };
 
 export type VaultUploadSession = {
@@ -399,6 +406,11 @@ export type VaultShareSummary = {
   expiresAt: string;
   createdAt: string;
   revokedAt: string | null;
+  ownerUserId?: string;
+  ownerUsername?: string;
+  ownerDisplayName?: string;
+  storageBackend?: 'r2' | 'gdrive';
+  notifyOnRedeem?: boolean;
 };
 
 export type VaultRedeemResult = {
