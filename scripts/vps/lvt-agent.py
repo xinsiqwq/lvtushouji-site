@@ -2811,20 +2811,26 @@ class _LiveRequestHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == '/stream':
             origin = (self.headers.get('Origin') or '').strip()
+            effective_origin = origin
+            if not effective_origin:
+                host_hdr = (self.headers.get('Host') or '').strip().split(':', 1)[0].lower()
+                candidate = f'https://{host_hdr}' if host_hdr else ''
+                if candidate in LIVE_ALLOWED_ORIGINS:
+                    effective_origin = candidate
             auth = self.headers.get('Authorization') or ''
             secret = self.server.get_secret()
-            exp_ms = verify_live_token(secret, auth, origin)
+            exp_ms = verify_live_token(secret, auth, effective_origin)
             if exp_ms is None:
                 self._send_empty(403)
                 return
             sub = self.server.sampler.subscribe(channel='remote')
             if sub is None:
                 self._send_empty(429, {
-                    'Access-Control-Allow-Origin': origin,
+                    'Access-Control-Allow-Origin': origin or effective_origin,
                     'Vary': 'Origin',
                 })
                 return
-            self._stream_sse(sub, origin=origin, exp_ms=exp_ms)
+            self._stream_sse(sub, origin=origin or effective_origin, exp_ms=exp_ms)
             return
         if path in ('/', '/local-stream'):
             if 'X-Lvt-Via-Nginx' in self.headers:

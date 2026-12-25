@@ -543,6 +543,80 @@ class Tests(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_live_sse_same_origin_without_origin_header(self):
+        secret = 'm' * 48
+        sample_frame = {
+            't': int(time.time() * 1000),
+            'intervalSec': 2,
+            'host': {'hostname': 'same-origin-node', 'cpuPct': 8.0},
+            'nginx': {'active': True, 'rps': 1.0},
+            'proxy': {'active': True, 'established': 1},
+            'services': [],
+            'recentErrors': [],
+        }
+        sampler = a.LiveSampler(
+            interval_sec=0.05,
+            max_clients=2,
+            sample_fn=lambda: dict(sample_frame, t=int(time.time() * 1000)),
+        )
+        srv = a.LiveSseServer(lambda: secret, sampler=sampler, host='127.0.0.1', port=0).start()
+        try:
+            exp_ms = int(time.time() * 1000) + 60_000
+            cn_tok = make_live_token(secret, 'https://cn.lvtushouji.xyz', exp_ms)
+            main_tok = make_live_token(secret, 'https://lvtushouji.xyz', exp_ms)
+            evil_tok = make_live_token(secret, 'https://evil.example', exp_ms)
+
+            def req_status(headers):
+                conn = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+                try:
+                    conn.request('GET', '/stream', headers=headers)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    return resp.status, dict(resp.getheaders()), body
+                finally:
+                    conn.close()
+
+            # 1. Same-origin GET /stream: NO Origin header + Host: cn.lvtushouji.xyz + valid cn token -> 200 SSE
+            conn = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+            resp = None
+            try:
+                conn.request('GET', '/stream', headers={
+                    'Host': 'cn.lvtushouji.xyz',
+                    'Authorization': 'Bearer ' + cn_tok,
+                })
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader('Content-Type'), 'text/event-stream; charset=utf-8')
+                self.assertEqual(resp.getheader('Access-Control-Allow-Origin'), 'https://cn.lvtushouji.xyz')
+                self.assertEqual(resp.getheader('Vary'), 'Origin')
+                line = resp.fp.readline().decode('utf-8')
+                self.assertTrue(line.startswith('data: '), line)
+                frame = json.loads(line[6:])
+                self.assertEqual(frame['host']['hostname'], 'same-origin-node')
+            finally:
+                if resp is not None:
+                    resp.close()
+                conn.close()
+
+            # 2. Negative: NO Origin header + Host: cn.lvtushouji.xyz + token signed for https://lvtushouji.xyz -> 403
+            status, _, body = req_status({
+                'Host': 'cn.lvtushouji.xyz',
+                'Authorization': 'Bearer ' + main_tok,
+            })
+            self.assertEqual(status, 403)
+            self.assertEqual(body, b'')
+
+            # 3. Negative: NO Origin header + Host: evil.example -> 403 (both cn token and evil token rejected)
+            for tok in (cn_tok, evil_tok):
+                status, _, body = req_status({
+                    'Host': 'evil.example',
+                    'Authorization': 'Bearer ' + tok,
+                })
+                self.assertEqual(status, 403)
+                self.assertEqual(body, b'')
+        finally:
+            srv.close()
+
     def test_live_sampler_does_not_mutate_agent_state_or_window(self):
         agent = a.Agent.__new__(a.Agent)
         agent.state_lock = a.threading.RLock()

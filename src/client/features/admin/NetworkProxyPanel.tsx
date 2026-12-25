@@ -72,6 +72,8 @@ const LIVE_CONNECT_TIMEOUT_MS = 12_000;
 const LIVE_NOTICE_EXPIRED = '5 分钟实时会话已到期，已自动切回常规心跳（可随时重新开启）';
 const LIVE_NOTICE_HIDDEN = '标签页切入后台已暂停实时推流';
 const LIVE_NOTICE_FALLBACK = '无法直连 cn.lvtushouji.xyz 实时流，已自动保持 Cloudflare 60 秒轮询';
+const LIVE_NOTICE_AUTO_FALLBACK =
+  '暂未直连 cn.lvtushouji.xyz 实时流，已自动保持常规心跳轮询（可点「实时 2s」重试）';
 
 type LivePhase = 'idle' | 'connecting' | 'live' | 'renewing';
 type TrendView = 'live' | '24h' | '30d';
@@ -1240,6 +1242,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const liveAbortRef = useRef<AbortController | null>(null);
   const liveSessionRef = useRef(0);
   const liveActiveRef = useRef(false);
+  const autoStartedLiveRef = useRef(false);
   const autoSwitchedLiveTrendRef = useRef(false);
   const mountedRef = useRef(true);
   const writing = savingConfig || savingLimits || savingDevice || Boolean(busyCommand);
@@ -1309,12 +1312,13 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   );
 
   const startLive = useCallback(
-    async (isRenew = false) => {
+    async (isRenew = false, opts?: { silentFallback?: boolean }) => {
       if (document.hidden) {
         setLiveNotice(LIVE_NOTICE_HIDDEN);
         setLiveNoticeTone('info');
         return;
       }
+      autoStartedLiveRef.current = true;
       const sessionId = ++liveSessionRef.current;
       liveAbortRef.current?.abort('restart');
       const controller = new AbortController();
@@ -1329,6 +1333,8 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
       setLiveNoticeTone('info');
 
       let handshakeTimedOut = false;
+      let receivedFrame = false;
+      const silentFallback = Boolean(opts?.silentFallback);
       try {
         const tokenRes = await apiJson<VpsLiveTokenResponse>('/api/admin/vps/live-token', {
           method: 'POST',
@@ -1439,6 +1445,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
               const frame = parseLiveFrame(payload);
               if (!frame) continue;
               if (!mountedRef.current || liveSessionRef.current !== sessionId) break;
+              receivedFrame = true;
               const rxNow = Date.now();
               setLiveFrame(frame);
               setLiveLastRxMs(rxNow);
@@ -1483,12 +1490,21 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
         if (expiredReceived || Date.now() >= validExp - 1_500) {
           stopLive(LIVE_NOTICE_EXPIRED, 'info', { refreshAfter: true });
         } else if (!controller.signal.aborted) {
-          stopLive(LIVE_NOTICE_FALLBACK, 'warn', { refreshAfter: true });
+          const useCalmFallback = silentFallback && !receivedFrame;
+          stopLive(
+            useCalmFallback ? LIVE_NOTICE_AUTO_FALLBACK : LIVE_NOTICE_FALLBACK,
+            useCalmFallback ? 'info' : 'warn',
+            { refreshAfter: true },
+          );
         }
       } catch {
         if (!mountedRef.current || liveSessionRef.current !== sessionId) return;
         if (controller.signal.aborted && !handshakeTimedOut) return;
-        stopLive(LIVE_NOTICE_FALLBACK, 'warn');
+        const useCalmFallback = silentFallback && !receivedFrame;
+        stopLive(
+          useCalmFallback ? LIVE_NOTICE_AUTO_FALLBACK : LIVE_NOTICE_FALLBACK,
+          useCalmFallback ? 'info' : 'warn',
+        );
       }
     },
     [stopLive],
@@ -1571,6 +1587,20 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     const limit = Math.max((data.latest?.nextSyncSec ?? data.config.syncIntervalSec) * 3, 180) * 1000;
     return now - Date.parse(receivedAt) <= limit;
   }, [data, receivedAt, now, loadError, liveHealthy]);
+
+  useEffect(() => {
+    if (
+      data &&
+      data.agentTokenConfigured &&
+      online &&
+      !document.hidden &&
+      !autoStartedLiveRef.current &&
+      livePhase === 'idle'
+    ) {
+      autoStartedLiveRef.current = true;
+      void startLive(false, { silentFallback: true });
+    }
+  }, [data, online, livePhase, startLive]);
   const localAllowed = report?.applied.localControlAllowed === true;
   const canControl =
     !refreshing && Boolean(online && data?.config.controlEnabled && localAllowed && report?.applied.controlEnabled);
@@ -1897,7 +1927,6 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     activeHost && activeHost.memTotalMb > 0 ? (activeHost.memUsedMb / activeHost.memTotalMb) * 100 : 0;
   const diskPct =
     activeHost && activeHost.diskTotalGb > 0 ? (activeHost.diskUsedGb / activeHost.diskTotalGb) * 100 : 0;
-  const showLiveTrendPill = liveRunning || liveRing.length >= 2;
   const activeTrendView: TrendView =
     trendView === 'live' && liveRing.length < 2 && !liveRunning ? '24h' : trendView;
 
@@ -2242,12 +2271,25 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           {/* Host KPIs + Monthly Traffic + 3-View Trend Waveforms */}
           <section className={cardCls}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Activity className="h-4 w-4 text-accent" aria-hidden="true" />
                 <h2 className="m-0 text-[17px] font-medium text-ink">主机状态与趋势波形</h2>
-                {isLiveStreaming && liveFrame && (
-                  <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
-                    2s 实时刷新
+                {isLiveStreaming ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11.5px] font-medium text-emerald-500">
+                    <span className="relative flex h-2 w-2" aria-hidden="true">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                    </span>
+                    每 {liveIntervalSec} 秒实时刷新
+                  </span>
+                ) : livePhase === 'connecting' ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11.5px] text-emerald-500">
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    正在连接每 2 秒实时刷新…
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center rounded-full bg-page px-2.5 py-0.5 text-[11.5px] text-ink-muted">
+                    当前为常规心跳（点「实时 2s」开启秒级刷新）
                   </span>
                 )}
               </div>
@@ -2359,13 +2401,17 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
               </div>
             </div>
 
-            {/* Trend view switcher (3 views preserved: live 2s / 24h / 30d) */}
+            {/* Trend view switcher (3 views always visible: live 2s / 24h / 30d) */}
             <div className="mt-5 mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <p className="m-0 text-[12.5px] text-ink-muted">
                 {activeTrendView === 'live'
-                  ? isLiveStreaming
-                    ? `实时 2 分钟高频波形 · 每 ${liveIntervalSec} 秒推送 · ${liveSeries.count} / ${LIVE_RING_MAX} 个采样点`
-                    : `实时 2 分钟高频波形（已暂停）· 最近 ${liveSeries.count} 个采样点`
+                  ? livePhase === 'connecting'
+                    ? '正在连接 cn.lvtushouji.xyz 实时推流…'
+                    : isLiveStreaming
+                      ? liveSeries.count < 2
+                        ? `实时推流已连接，正在积累第 2 秒采样点…（${liveSeries.count} / 2）`
+                        : `实时 2 分钟高频波形 · 每 ${liveIntervalSec} 秒推送 · ${liveSeries.count} / ${LIVE_RING_MAX} 个采样点`
+                      : `实时 2 分钟高频波形（已暂停）· 最近 ${liveSeries.count} 个采样点`
                   : activeTrendView === '30d'
                     ? `最近 30 天（UTC 每日汇总）· ${dailySummary.points.length} 天记录${
                         dailySummary.totalE5 > 0 ? ` · 累计 5xx ${dailySummary.totalE5}` : ''
@@ -2377,27 +2423,50 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                 aria-label="趋势时间范围"
                 className="inline-flex flex-wrap items-center gap-1 rounded-full bg-page p-1"
               >
-                {showLiveTrendPill && (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTrendView === 'live'}
-                    disabled={liveSeries.count < 2}
-                    onClick={() => setTrendView('live')}
-                    className={`rounded-full px-3 py-1 text-[12px] font-medium transition disabled:opacity-50 ${
-                      activeTrendView === 'live'
-                        ? 'bg-surface text-emerald-500 shadow-xs'
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTrendView === 'live'}
+                  disabled={writing && livePhase === 'idle' && liveSeries.count < 2}
+                  onClick={() => {
+                    if (liveRunning) {
+                      setTrendView('live');
+                      return;
+                    }
+                    if (liveSeries.count >= 2 && activeTrendView !== 'live') {
+                      setTrendView('live');
+                      return;
+                    }
+                    if (writing) return;
+                    setTrendView('live');
+                    void startLive(false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition disabled:opacity-50 ${
+                    activeTrendView === 'live'
+                      ? 'bg-surface text-emerald-500 shadow-xs'
+                      : isLiveStreaming
+                        ? 'text-emerald-500/85 hover:text-emerald-500'
                         : 'text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    {liveSeries.count < 2 ? `实时 2s (${liveSeries.count}/2)` : '实时 2s'}
-                  </button>
-                )}
+                  }`}
+                >
+                  {isLiveStreaming ? (
+                    <span className="relative flex h-1.5 w-1.5" aria-hidden="true">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                      <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    </span>
+                  ) : livePhase === 'connecting' ? (
+                    <Loader2 className="h-3 w-3 animate-spin text-emerald-500" aria-hidden="true" />
+                  ) : null}
+                  {liveRunning && liveSeries.count < 2 ? `实时 2s (${liveSeries.count}/2)` : '实时 2s'}
+                </button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={activeTrendView === '24h'}
-                  onClick={() => setTrendView('24h')}
+                  onClick={() => {
+                    autoSwitchedLiveTrendRef.current = true;
+                    setTrendView('24h');
+                  }}
                   className={`rounded-full px-3 py-1 text-[12px] font-medium transition ${
                     activeTrendView === '24h'
                       ? 'bg-surface text-ink shadow-xs'
@@ -2410,7 +2479,10 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                   type="button"
                   role="tab"
                   aria-selected={activeTrendView === '30d'}
-                  onClick={() => setTrendView('30d')}
+                  onClick={() => {
+                    autoSwitchedLiveTrendRef.current = true;
+                    setTrendView('30d');
+                  }}
                   className={`rounded-full px-3 py-1 text-[12px] font-medium transition ${
                     activeTrendView === '30d'
                       ? 'bg-surface text-ink shadow-xs'
@@ -2522,6 +2594,30 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                   </div>
                 </div>
               )
+            ) : activeTrendView === 'live' && liveSeries.count < 2 ? (
+              <div
+                role="status"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-emerald-500/30 bg-emerald-500/[0.04] px-4 py-5 text-[13px]"
+              >
+                <div className="flex items-center gap-2.5 text-emerald-500">
+                  {livePhase === 'connecting' ? (
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                      <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                    </span>
+                  )}
+                  <span className="font-medium">
+                    {livePhase === 'connecting'
+                      ? '正在连接 cn.lvtushouji.xyz 实时推流…'
+                      : '实时推流已连接，正在积累第 2 秒采样点…'}
+                  </span>
+                </div>
+                <span className="tabular-nums-mono rounded-full bg-page px-2.5 py-0.5 text-[11.5px] text-ink-muted">
+                  已采样 {liveSeries.count} / 2 · 每 {liveIntervalSec} 秒更新
+                </span>
+              </div>
             ) : (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <TrendCard
