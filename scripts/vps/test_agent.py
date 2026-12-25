@@ -245,7 +245,9 @@ class Tests(unittest.TestCase):
         self.assertAlmostEqual(s['inbounds']['trojan-ws-443']['upBps'], 10.0)
         self.assertAlmostEqual(s['inbounds']['vless-reality-8443']['downBps'], 30.0)
 
-        inbounds = a.build_proxy_inbounds(s, {'trojan-ws-443': 2, 'vless-reality-8443': 5})
+        with patch.object(a, '_xray_has_tag', return_value=False), \
+                patch.object(a, 'HYSTERIA_CFG', Path('/nonexistent/hysteria-test.yaml')):
+            inbounds = a.build_proxy_inbounds(s, {'trojan-ws-443': 2, 'vless-reality-8443': 5})
         self.assertEqual([x['tag'] for x in inbounds], ['trojan-ws-443', 'vless-reality-8443'])
         self.assertEqual(inbounds[0]['label'], 'Trojan WS · 443')
         self.assertEqual(inbounds[0]['port'], 443)
@@ -270,7 +272,9 @@ class Tests(unittest.TestCase):
             '0 0 127.0.0.1:18089 127.0.0.1:44110\n'
             '0 0 127.0.0.1:18089 127.0.0.1:44111'
         )
-        with patch.object(a, 'run', side_effect=[ss_8443, ss_18089, ss_8443, ss_18089]):
+        with patch.object(a, '_xray_has_tag', return_value=False), \
+                patch.object(a, 'HYSTERIA_CFG', Path('/nonexistent/hysteria-test.yaml')), \
+                patch.object(a, 'run', side_effect=[ss_8443, ss_18089, ss_8443, ss_18089]):
             detail = a.connections_detail()
             self.assertEqual(detail['reality_conns'], 3)
             self.assertEqual(detail['ws_conns'], 2)
