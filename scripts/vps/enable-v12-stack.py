@@ -164,8 +164,8 @@ def render_xray_v12(
     raw_json,
     xhttp_path,
     default_xhttp_uuid=None,
-    reality_dest='www.microsoft.com:443',
-    reality_sni='www.microsoft.com',
+    reality_dest=None,
+    reality_sni=None,
 ):
     """Idempotently upgrade Xray config with VLESS-XHTTP, DNS/IPv4, Reality tuning & user stats."""
     _validate_path(xhttp_path, 'xhttp_path')
@@ -191,9 +191,21 @@ def render_xray_v12(
                         break
             ss = ib.setdefault('streamSettings', {})
             rs = ss.setdefault('realitySettings', {})
+            existing_dest = rs.get('dest') or rs.get('target') or ''
+            existing_snis = rs.get('serverNames') or []
             rs.pop('target', None)
-            rs['dest'] = reality_dest
-            rs['serverNames'] = [reality_sni]
+            if reality_dest:
+                rs['dest'] = reality_dest
+            elif existing_dest:
+                rs['dest'] = existing_dest
+            else:
+                rs['dest'] = 'www.microsoft.com:443'
+            if reality_sni:
+                rs['serverNames'] = [reality_sni]
+            elif existing_snis:
+                rs['serverNames'] = list(existing_snis)
+            else:
+                rs['serverNames'] = ['www.microsoft.com']
             rs['maxTimeDiff'] = 60000
             sockopt = ss.setdefault('sockopt', {})
             sockopt['tcpKeepAliveIdle'] = 15
@@ -666,7 +678,7 @@ def verify_stack(with_hysteria2=True):
 
 
 def apply_stack(backup=None, with_hysteria2=True, xhttp_path_arg='',
-                reality_dest='www.microsoft.com:443', reality_sni='www.microsoft.com'):
+                reality_dest=None, reality_sni=None):
     xray_orig = XRAY_CFG.read_text(encoding='utf-8')
     site_orig = (NGINX_ROOT / NGINX_SITE).read_text(encoding='utf-8')
     common_orig = (NGINX_ROOT / NGINX_COMMON).read_text(encoding='utf-8')
@@ -805,10 +817,10 @@ def main():
                         help='Install and enable Hysteria2 on 8443/udp (default: enabled).')
     parser.add_argument('--xhttp-path', default='',
                         help='Optional custom VLESS-XHTTP path (auto-generated or reused if omitted).')
-    parser.add_argument('--reality-dest', default='www.microsoft.com:443',
-                        help='Reality masquerade dest host:port (default: www.microsoft.com:443).')
-    parser.add_argument('--reality-sni', default='www.microsoft.com',
-                        help='Reality SNI serverName (default: www.microsoft.com).')
+    parser.add_argument('--reality-dest', default=None,
+                        help='Optional Reality masquerade dest host:port (preserves existing dest if omitted).')
+    parser.add_argument('--reality-sni', default=None,
+                        help='Optional Reality SNI serverName (preserves existing serverNames if omitted).')
     args = parser.parse_args()
     modes = sum(bool(x) for x in (args.dry_run, args.apply_with_backup is not None, args.verify))
     if modes != 1:

@@ -1148,6 +1148,7 @@ server {
             'outbounds': [{'tag': 'direct', 'protocol': 'freedom'}],
             'routing': {'rules': []},
         })
+        # Preserves existing custom Reality dest/serverNames by default (never silently overwrites e.g. www.usc.edu)
         upgraded = v12_mod.render_xray_v12(orig_xray, '/xhttp/testpath99')
         self.assertEqual(v12_mod.render_xray_v12(upgraded, '/xhttp/testpath99'), upgraded)
         obj = json.loads(upgraded)
@@ -1157,13 +1158,20 @@ server {
         self.assertEqual(by_tag['vless-xhttp-443']['settings']['clients'], [{'id': 'orig-uuid-1234', 'email': 'default'}])
         self.assertEqual(by_tag['vless-xhttp-443']['streamSettings']['xhttpSettings'], {'path': '/xhttp/testpath99', 'mode': 'auto'})
         rs = by_tag['vless-reality-8443']['streamSettings']['realitySettings']
-        self.assertEqual(rs['dest'], 'www.microsoft.com:443')
-        self.assertEqual(rs['serverNames'], ['www.microsoft.com'])
+        self.assertEqual(rs['dest'], 'old.example:443')
+        self.assertEqual(rs['serverNames'], ['old.example'])
         self.assertEqual(rs['maxTimeDiff'], 60000)
         self.assertEqual(rs['privateKey'], 'KEEP-PRIV-KEY')
         self.assertEqual(rs['shortIds'], ['deadbeef'])
         self.assertEqual(by_tag['vless-reality-8443']['streamSettings']['sockopt'],
                          {'tcpKeepAliveIdle': 15, 'tcpKeepAliveInterval': 5})
+        # Explicit override still updates dest/serverNames cleanly
+        overridden = json.loads(v12_mod.render_xray_v12(
+            orig_xray, '/xhttp/testpath99', reality_dest='www.usc.edu:443', reality_sni='www.usc.edu'
+        ))
+        rs_ov = {ib['tag']: ib for ib in overridden['inbounds']}['vless-reality-8443']['streamSettings']['realitySettings']
+        self.assertEqual(rs_ov['dest'], 'www.usc.edu:443')
+        self.assertEqual(rs_ov['serverNames'], ['www.usc.edu'])
         self.assertEqual(obj['dns'], {'servers': ['1.1.1.1', '8.8.8.8'], 'queryStrategy': 'UseIPv4'})
         self.assertEqual(obj['outbounds'][0]['settings']['domainStrategy'], 'UseIPv4')
         self.assertTrue(obj['policy']['levels']['0']['statsUserUplink'])
