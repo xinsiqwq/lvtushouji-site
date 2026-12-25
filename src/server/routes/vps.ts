@@ -6,6 +6,7 @@ import type {
   VpsAgentConfig,
   VpsAgentReport,
   VpsCommandRecord,
+  VpsLiveTokenResponse,
   VpsStatusResponse,
 } from '../../shared/vps-types';
 import { writeAppLog } from '../lib/app-logger';
@@ -16,6 +17,7 @@ import {
   buildHistoryPoint,
   computeVpsAlerts,
   isFreshAgentTimestamp,
+  parseStoredDaily,
   parseStoredHistory,
   parseStoredSiteLimits,
   parseStoredVpsConfig,
@@ -23,10 +25,15 @@ import {
   sanitizeAgentReport,
   sanitizeSiteLimits,
   sanitizeVpsConfig,
+  signVpsLiveToken,
   SITE_LIMITS_SETTING,
+  updateDailyHistory,
   VPS_COMMANDS_MAX,
+  VPS_LIVE_STREAM_URL,
+  VPS_LIVE_TOKEN_TTL_SEC,
   VPS_SETTING_COMMANDS,
   VPS_SETTING_CONFIG,
+  VPS_SETTING_DAILY,
   VPS_SETTING_HISTORY,
   VPS_SETTING_LATEST,
 } from '../lib/vps-agent';
@@ -187,9 +194,10 @@ vpsRoutes.post('/api/vps/agent/sync', async (c) => {
     .bind('vps:nonce:' + body.nonce.toLowerCase(), String(now))
     .run();
   if (!nonce.meta.changes) throw new ApiError('重复心跳', 409);
-  const [latestRaw, historyRaw, siteLimits, blockedIps, nextSyncSec] = await Promise.all([
+  const [latestRaw, historyRaw, dailyRaw, siteLimits, blockedIps, nextSyncSec] = await Promise.all([
     readAdminSetting(db, VPS_SETTING_LATEST),
     readAdminSetting(db, VPS_SETTING_HISTORY),
+    readAdminSetting(db, VPS_SETTING_DAILY),
     readSiteLimits(db),
     loadSiteBlockedIps(db),
     syncDelay(db, config, now),
@@ -202,6 +210,7 @@ vpsRoutes.post('/api/vps/agent/sync', async (c) => {
   const fresh = alerts.filter((a) => a.level !== 'info' && !(previous?.alertIds ?? []).includes(a.id));
 
   const history = appendHistory(parseStoredHistory(historyRaw), buildHistoryPoint(report, now), config.syncIntervalSec);
+  const daily = updateDailyHistory(parseStoredDaily(dailyRaw), report, now);
   const statements: D1PreparedStatement[] = [
     upsertAdminSetting(
       db,
@@ -209,6 +218,7 @@ vpsRoutes.post('/api/vps/agent/sync', async (c) => {
       JSON.stringify({ receivedAt: iso, nextSyncSec, report, alertIds } satisfies StoredLatest),
     ),
     upsertAdminSetting(db, VPS_SETTING_HISTORY, JSON.stringify(history)),
+    upsertAdminSetting(db, VPS_SETTING_DAILY, JSON.stringify(daily)),
   ];
   statements.push(
     db
@@ -367,10 +377,11 @@ vpsRoutes.get('/api/admin/vps', async (c) => {
   const env = c.get('costEnv');
   const db = env.DB;
   const now = Date.now();
-  const [configRaw, latestRaw, historyRaw, commands, siteLimits, countRow, performance] = await Promise.all([
+  const [configRaw, latestRaw, historyRaw, dailyRaw, commands, siteLimits, countRow, performance] = await Promise.all([
     readAdminSetting(db, VPS_SETTING_CONFIG),
     readAdminSetting(db, VPS_SETTING_LATEST),
     readAdminSetting(db, VPS_SETTING_HISTORY),
+    readAdminSetting(db, VPS_SETTING_DAILY),
     readCommands(db, now),
     readSiteLimits(db),
     db.prepare("SELECT COUNT(*) AS cnt FROM security_blocks WHERE type = 'ip'").first<{ cnt: number }>(),
@@ -388,6 +399,7 @@ vpsRoutes.get('/api/admin/vps', async (c) => {
     siteLimits,
     latest: latest ? { nextSyncSec: latest.nextSyncSec, receivedAt: latest.receivedAt, report: latest.report } : null,
     history: parseStoredHistory(historyRaw).filter((p) => p.t > now - 86400000),
+    daily: parseStoredDaily(dailyRaw),
     alerts: computeVpsAlerts({
       report: latest?.report ?? null,
       receivedAtMs: latest ? Date.parse(latest.receivedAt) : null,
@@ -399,6 +411,44 @@ vpsRoutes.get('/api/admin/vps', async (c) => {
     siteBlockedIpCount: Number(countRow?.cnt ?? 0),
   };
   return c.json(response);
+});
+
+vpsRoutes.post('/api/admin/vps/live-token', async (c) => {
+  const ctx = c.get('cloudCtx');
+  requireCloudAdmin(ctx);
+  const env = c.get('costEnv');
+  const limitKey = `vps:live-token:${ctx.visitorId || ctx.address}`;
+  if (await countRateLimit(env, limitKey, 900_000, 30)) {
+    throw new ApiError('实时流令牌请求过于频繁，请稍后再试', 429);
+  }
+  const expected = env.VPS_AGENT_TOKEN?.trim() || '';
+  if (expected.length < 32) {
+    throw new ApiError('边缘节点同步密钥未配置，无法开启实时流', 503);
+  }
+  const rawOrigin = c.req.header('origin')?.trim() || new URL(c.req.url).origin;
+  let origin = '';
+  try {
+    const parsed = new URL(rawOrigin);
+    const isHttps = parsed.protocol === 'https:';
+    const isLoopback =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]');
+    if ((isHttps || isLoopback) && parsed.origin === rawOrigin.toLowerCase()) {
+      origin = parsed.origin;
+    }
+  } catch {
+    /* Invalid origin */
+  }
+  if (!origin) {
+    throw new ApiError('无效的请求来源', 400);
+  }
+  const { token, expiresAt } = await signVpsLiveToken(expected, origin, Date.now(), VPS_LIVE_TOKEN_TTL_SEC);
+  return c.json({
+    streamUrl: VPS_LIVE_STREAM_URL,
+    token,
+    expiresAt,
+    intervalSec: 2,
+  } satisfies VpsLiveTokenResponse);
 });
 
 vpsRoutes.put('/api/admin/vps/config', async (c) => {

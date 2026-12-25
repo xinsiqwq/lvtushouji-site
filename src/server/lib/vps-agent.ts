@@ -7,7 +7,11 @@ import type {
   VpsAlert,
   VpsBanEntry,
   VpsCommandName,
+  VpsDailyPoint,
+  VpsErrorLogEntry,
   VpsHistoryPoint,
+  VpsProxyInboundStat,
+  VpsServiceStat,
   VpsTopEntry,
 } from '../../shared/vps-types';
 import { parseCidr, parseIp } from './ip-cidr';
@@ -15,12 +19,21 @@ import { parseCidr, parseIp } from './ip-cidr';
 export const VPS_SETTING_CONFIG = 'vps:config';
 export const VPS_SETTING_LATEST = 'vps:latest';
 export const VPS_SETTING_HISTORY = 'vps:history';
+export const VPS_SETTING_DAILY = 'vps:daily';
 export const VPS_SETTING_COMMANDS = 'vps:commands';
 export const SITE_LIMITS_SETTING = 'limits';
 
 export const VPS_HISTORY_MAX_POINTS = 288;
+export const VPS_DAILY_MAX_DAYS = 30;
 export const VPS_COMMANDS_MAX = 30;
 export const VPS_AGENT_MAX_SKEW_MS = 5 * 60_000;
+export const VPS_LIVE_STREAM_URL = 'https://cn.lvtushouji.xyz/_lvt_live';
+export const VPS_LIVE_TOKEN_TTL_SEC = 300;
+export const VPS_LIVE_ALLOWED_ORIGINS: readonly string[] = [
+  'https://lvtushouji.xyz',
+  'https://cn.lvtushouji.xyz',
+  'https://cn.lvtushouji.dpdns.org',
+];
 
 export const VPS_COMMAND_NAMES: readonly VpsCommandName[] = [
   'restart_xray',
@@ -325,6 +338,34 @@ export function isFreshAgentTimestamp(ts: unknown, now: number): boolean {
   return typeof ts === 'number' && Number.isFinite(ts) && Math.abs(now - ts) <= VPS_AGENT_MAX_SKEW_MS;
 }
 
+export async function signVpsLiveToken(
+  secret: string,
+  origin: string,
+  nowMs = Date.now(),
+  ttlSec = VPS_LIVE_TOKEN_TTL_SEC,
+): Promise<{ token: string; expiresAt: string; expMs: number; nonce: string }> {
+  const nonceBytes = new Uint8Array(16);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = toHex(nonceBytes.buffer);
+  const expMs = Math.floor(nowMs) + Math.floor(ttlSec * 1000);
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(`vps-live-v1:${expMs}:${nonce}:${origin}`));
+  const sigHex = toHex(sigBuf);
+  return {
+    token: `v1.${expMs}.${nonce}.${sigHex}`,
+    expiresAt: new Date(expMs).toISOString(),
+    expMs,
+    nonce,
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* Report sanitising                                                   */
 /* ------------------------------------------------------------------ */
@@ -398,6 +439,65 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
     }
   }
 
+  let inbounds: VpsProxyInboundStat[] | undefined;
+  if (Array.isArray(proxy.inbounds)) {
+    inbounds = [];
+    for (const item of proxy.inbounds.slice(0, 8)) {
+      if (!isRecord(item)) continue;
+      const tag = s(item.tag, 48);
+      if (!tag) continue;
+      const label = s(item.label, 64) || tag;
+      inbounds.push({
+        tag,
+        label,
+        port: Math.round(n(item.port, 1, 65535, 443)),
+        established: n(item.established, 0, 1e6),
+        upBps: n(item.upBps, 0, 1e12),
+        downBps: n(item.downBps, 0, 1e12),
+        todayGb: n(item.todayGb, 0, 1e7),
+        monthUpGb: n(item.monthUpGb, 0, 1e7),
+        monthDownGb: n(item.monthDownGb, 0, 1e7),
+      });
+    }
+  }
+
+  let services: VpsServiceStat[] | undefined;
+  if (Array.isArray(raw.services)) {
+    services = [];
+    for (const item of raw.services.slice(0, 10)) {
+      if (!isRecord(item)) continue;
+      const name = s(item.name, 32);
+      if (!/^[a-zA-Z0-9_.-]{1,32}$/.test(name)) continue;
+      const entry: VpsServiceStat = {
+        name,
+        active: b(item.active),
+        restarts: Math.trunc(n(item.restarts, 0, 1e6)),
+      };
+      if (typeof item.memoryMb === 'number' && Number.isFinite(item.memoryMb)) {
+        entry.memoryMb = n(item.memoryMb, 0, 1e7);
+      }
+      services.push(entry);
+    }
+  }
+
+  let recentErrors: VpsErrorLogEntry[] | undefined;
+  if (Array.isArray(raw.recentErrors)) {
+    recentErrors = [];
+    for (const item of raw.recentErrors.slice(0, 12)) {
+      if (!isRecord(item)) continue;
+      const service = s(item.service, 32);
+      const message = s(item.message, 180);
+      if (!service || !message) continue;
+      const rawAt = s(item.at, 40);
+      const atMs = Date.parse(rawAt);
+      recentErrors.push({
+        service,
+        at: Number.isFinite(atMs) ? new Date(atMs).toISOString() : rawAt || new Date(now).toISOString(),
+        message,
+      });
+    }
+  }
+
   return {
     agentVersion: s(raw.agentVersion, 24) || 'unknown',
     nodeTime: new Date(now).toISOString(),
@@ -415,6 +515,12 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
       diskUsedGb: n(host.diskUsedGb, 0, 1e6),
       netRxBps: n(host.netRxBps, 0, 1e12),
       netTxBps: n(host.netTxBps, 0, 1e12),
+      ...(typeof host.cacheDirMb === 'number' && Number.isFinite(host.cacheDirMb)
+        ? { cacheDirMb: n(host.cacheDirMb, 0, 1e7) }
+        : {}),
+      ...(typeof host.journalMb === 'number' && Number.isFinite(host.journalMb)
+        ? { journalMb: n(host.journalMb, 0, 1e7) }
+        : {}),
     },
     traffic: traffic
       ? {
@@ -422,6 +528,12 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
           monthTxGb: n(traffic.monthTxGb, 0, 1e7),
           monthTotalGb: n(traffic.monthTotalGb, 0, 1e7),
           todayTotalGb: n(traffic.todayTotalGb, 0, 1e7),
+          ...(typeof traffic.yesterdayTotalGb === 'number' && Number.isFinite(traffic.yesterdayTotalGb)
+            ? { yesterdayTotalGb: n(traffic.yesterdayTotalGb, 0, 1e7) }
+            : {}),
+          ...(typeof traffic.projectedMonthGb === 'number' && Number.isFinite(traffic.projectedMonthGb)
+            ? { projectedMonthGb: n(traffic.projectedMonthGb, 0, 1e7) }
+            : {}),
         }
       : null,
     nginx: {
@@ -440,6 +552,12 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
         limited: n(win.limited, 0, 1e9),
         cacheHit: n(win.cacheHit, 0, 1e9),
         cacheMiss: n(win.cacheMiss, 0, 1e9),
+        ...(typeof win.cacheBypass === 'number' && Number.isFinite(win.cacheBypass)
+          ? { cacheBypass: n(win.cacheBypass, 0, 1e9) }
+          : {}),
+        ...(typeof win.cacheExpired === 'number' && Number.isFinite(win.cacheExpired)
+          ? { cacheExpired: n(win.cacheExpired, 0, 1e9) }
+          : {}),
         bytesOut: n(win.bytesOut, 0, 1e15),
         topIps: topList(win.topIps, 45),
         topPaths: topList(win.topPaths, 120),
@@ -456,6 +574,7 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
       todayGb: n(proxy.todayGb, 0, 1e7),
       suspendedByCap: b(proxy.suspendedByCap),
       blockTorrent: b(proxy.blockTorrent),
+      ...(inbounds !== undefined ? { inbounds } : {}),
     },
     firewall: {
       ufwActive: b(fw.ufwActive),
@@ -477,6 +596,8 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
         : [],
     },
     commandResults: results,
+    ...(services !== undefined ? { services } : {}),
+    ...(recentErrors !== undefined ? { recentErrors } : {}),
   };
 }
 
@@ -540,6 +661,92 @@ export function parseStoredHistory(raw: string | null | undefined): VpsHistoryPo
   } catch {
     return [];
   }
+}
+
+export function parseStoredDaily(raw: string | null | undefined): VpsDailyPoint[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: VpsDailyPoint[] = [];
+    for (const p of parsed) {
+      if (!isRecord(p) || typeof p.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(p.day)) continue;
+      if (typeof p.samples !== 'number' || !Number.isFinite(p.samples) || p.samples < 0) continue;
+      out.push({
+        day: p.day,
+        trafficGb: n(p.trafficGb, 0, 1e7),
+        proxyGb: n(p.proxyGb, 0, 1e7),
+        requests: Math.round(n(p.requests, 0, 1e12)),
+        hitPct: n(p.hitPct, 0, 100),
+        peakCpu: n(p.peakCpu, 0, 100),
+        peakMem: n(p.peakMem, 0, 100),
+        e5: Math.round(n(p.e5, 0, 1e12)),
+        samples: Math.max(1, Math.trunc(n(p.samples, 1, 1e9, 1))),
+      });
+    }
+    out.sort((a, b) => a.day.localeCompare(b.day));
+    return out.slice(-VPS_DAILY_MAX_DAYS);
+  } catch {
+    return [];
+  }
+}
+
+export function updateDailyHistory(
+  daily: readonly VpsDailyPoint[],
+  report: VpsAgentReport,
+  now: number,
+): VpsDailyPoint[] {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const trafficGb = report.traffic ? report.traffic.todayTotalGb : 0;
+  const proxyGb = report.proxy.todayGb;
+  const w = report.nginx.window;
+  const requests = Math.round(w.requests);
+  const e5 = Math.round(w.s5xx);
+  const cacheTotal = w.cacheHit + w.cacheMiss;
+  const sampleHitPct = cacheTotal > 0 ? Math.round((w.cacheHit / cacheTotal) * 1000) / 10 : 0;
+  const cpu = report.host.cpuPct;
+  const mem =
+    report.host.memTotalMb > 0 ? Math.round((report.host.memUsedMb / report.host.memTotalMb) * 1000) / 10 : 0;
+
+  const next = daily.map((entry) => ({ ...entry }));
+  const idx = next.findIndex((entry) => entry.day === day);
+  if (idx >= 0) {
+    const prev = next[idx]!;
+    const prevSamples = Math.max(0, prev.samples);
+    const nextSamples = prevSamples + 1;
+    const hitPct =
+      cacheTotal > 0
+        ? prev.requests + requests > 0
+          ? Math.round(((prev.hitPct * prev.requests + sampleHitPct * requests) / (prev.requests + requests)) * 10) /
+            10
+          : Math.round(((prev.hitPct * prevSamples + sampleHitPct) / nextSamples) * 10) / 10
+        : prev.hitPct;
+    next[idx] = {
+      day,
+      trafficGb: Math.max(prev.trafficGb, trafficGb),
+      proxyGb: Math.max(prev.proxyGb, proxyGb),
+      requests: prev.requests + requests,
+      hitPct,
+      peakCpu: Math.max(prev.peakCpu, cpu),
+      peakMem: Math.max(prev.peakMem, mem),
+      e5: prev.e5 + e5,
+      samples: nextSamples,
+    };
+  } else {
+    next.push({
+      day,
+      trafficGb,
+      proxyGb,
+      requests,
+      hitPct: sampleHitPct,
+      peakCpu: cpu,
+      peakMem: mem,
+      e5,
+      samples: 1,
+    });
+  }
+  next.sort((a, b) => a.day.localeCompare(b.day));
+  return next.slice(-VPS_DAILY_MAX_DAYS);
 }
 
 export function computeVpsAlerts(input: {

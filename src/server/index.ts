@@ -406,6 +406,12 @@ app.use('*', async (c, next) => {
       if (assetRes.headers.get('content-type')?.toLowerCase().includes('text/html')) {
         const config = await getDownloadAccelConfig(c.env.DB, c.env);
         activeAccelOrigins = config.enabled ? config.origins : [];
+        if (
+          (path === '/admin' || path.startsWith('/admin/')) &&
+          !activeAccelOrigins.includes('https://cn.lvtushouji.xyz')
+        ) {
+          activeAccelOrigins = [...activeAccelOrigins, 'https://cn.lvtushouji.xyz'];
+        }
       }
       const res = applySecurityHeaders(assetRes, c.req.raw, c.env, activeAccelOrigins);
       const isAccelOrMirrorHost =

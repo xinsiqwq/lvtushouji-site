@@ -5,17 +5,23 @@ import {
   Ban,
   CheckCircle2,
   Cpu,
+  FileWarning,
   Globe2,
   HardDrive,
+  Layers,
   Loader2,
   MemoryStick,
   Network,
   Power,
+  Radio,
   RefreshCw,
+  RotateCw,
   Save,
   ServerCog,
   ShieldCheck,
+  Square,
   Terminal,
+  X,
   Zap,
 } from 'lucide-react';
 import type {
@@ -23,7 +29,13 @@ import type {
   VpsAgentConfig,
   VpsAlert,
   VpsCommandName,
+  VpsDailyPoint,
+  VpsErrorLogEntry,
   VpsHistoryPoint,
+  VpsLiveFrame,
+  VpsLiveTokenResponse,
+  VpsProxyInboundStat,
+  VpsServiceStat,
   VpsStatusResponse,
   VpsTopEntry,
 } from '../../../shared/vps-types';
@@ -35,6 +47,25 @@ type Props = {
 };
 
 const POLL_MS = 60_000;
+const LIVE_RING_MAX = 60;
+const LIVE_CONNECT_TIMEOUT_MS = 12_000;
+const LIVE_NOTICE_EXPIRED = '5 分钟实时会话已到期，已自动切回常规心跳（可随时重新开启）';
+const LIVE_NOTICE_HIDDEN = '标签页切入后台已暂停实时推流';
+const LIVE_NOTICE_FALLBACK = '无法直连 cn.lvtushouji.xyz 实时流，已自动保持 Cloudflare 60 秒轮询';
+
+type LivePhase = 'idle' | 'connecting' | 'live' | 'renewing';
+type TrendView = 'live' | '24h' | '30d';
+type LiveRingPoint = {
+  t: number;
+  cpu: number;
+  mem: number;
+  rx: number;
+  tx: number;
+  rps: number;
+  hit: number;
+  conn: number;
+  pconn: number;
+};
 
 type Confirmation = {
   title: string;
@@ -63,6 +94,11 @@ function fmtBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+function fmtMbText(mb: number): string {
+  if (!Number.isFinite(mb) || mb < 0) return '0 MB';
+  return mb >= 100 ? `${Math.round(mb)} MB` : `${Number(mb.toFixed(1))} MB`;
+}
+
 function fmtUptime(sec: number): string {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
@@ -82,6 +118,82 @@ function fmtUntil(iso: string, nowMs: number): string {
   if (min <= 0) return '即将解封';
   if (min < 120) return `${min} 分钟后解封`;
   return `${(min / 60).toFixed(1)} 小时后解封`;
+}
+
+function fmtCountdown(sec: number): string {
+  const clamped = Math.max(0, Math.floor(sec));
+  const mm = String(Math.floor(clamped / 60)).padStart(2, '0');
+  const ss = String(clamped % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+function fmtShortTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso.slice(11, 19) || iso;
+  try {
+    const d = new Date(ms);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    return new Intl.DateTimeFormat('zh-CN', {
+      ...(sameDay ? {} : { month: '2-digit', day: '2-digit' }),
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(d);
+  } catch {
+    return iso.slice(11, 19) || iso;
+  }
+}
+
+function fmtShortDay(day: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day.slice(5) : day;
+}
+
+function calcCacheHitPct(hit: number, miss: number, expired = 0): number {
+  const cacheable = Math.max(0, hit) + Math.max(0, miss) + Math.max(0, expired);
+  return cacheable > 0 ? (Math.max(0, hit) / cacheable) * 100 : 0;
+}
+
+function parseLiveFrame(raw: string): VpsLiveFrame | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<VpsLiveFrame> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.t !== 'number' || !Number.isFinite(parsed.t)) return null;
+    if (!parsed.host || typeof parsed.host.cpuPct !== 'number') return null;
+    if (!parsed.nginx || typeof parsed.nginx.rps !== 'number') return null;
+    if (!parsed.proxy || typeof parsed.proxy.established !== 'number') return null;
+    return {
+      t: parsed.t,
+      intervalSec:
+        typeof parsed.intervalSec === 'number' && Number.isFinite(parsed.intervalSec) && parsed.intervalSec > 0
+          ? parsed.intervalSec
+          : 2,
+      host: parsed.host,
+      traffic: parsed.traffic ?? null,
+      nginx: {
+        active: Boolean(parsed.nginx.active),
+        activeConns: Number(parsed.nginx.activeConns) || 0,
+        certDaysLeft: parsed.nginx.certDaysLeft ?? null,
+        rps: Number(parsed.nginx.rps) || 0,
+        bytesOutBps: Number(parsed.nginx.bytesOutBps) || 0,
+        s2xx: Number(parsed.nginx.s2xx) || 0,
+        s3xx: Number(parsed.nginx.s3xx) || 0,
+        s4xx: Number(parsed.nginx.s4xx) || 0,
+        s5xx: Number(parsed.nginx.s5xx) || 0,
+        blocked: Number(parsed.nginx.blocked) || 0,
+        limited: Number(parsed.nginx.limited) || 0,
+        cacheHit: Number(parsed.nginx.cacheHit) || 0,
+        cacheMiss: Number(parsed.nginx.cacheMiss) || 0,
+        cacheBypass: Number(parsed.nginx.cacheBypass) || 0,
+        cacheExpired: Number(parsed.nginx.cacheExpired) || 0,
+      },
+      proxy: parsed.proxy,
+      services: Array.isArray(parsed.services) ? parsed.services : [],
+      recentErrors: Array.isArray(parsed.recentErrors) ? parsed.recentErrors : [],
+    };
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------ small widgets ------------------------------ */
@@ -104,6 +216,264 @@ function Sparkline({ values, color, max }: { values: number[]; color: string; ma
     <svg viewBox={`0 0 ${w} ${h}`} className="h-[44px] w-full" preserveAspectRatio="none" aria-hidden="true">
       <polyline points={pts} fill="none" stroke={color} strokeWidth="1.6" strokeLinejoin="round" />
     </svg>
+  );
+}
+
+function DailyBarChart({
+  items,
+  color,
+  max,
+}: {
+  items: Array<{ day: string; value: number; tip: string }>;
+  color: string;
+  max?: number;
+}) {
+  if (items.length === 0) {
+    return <div className="flex h-[56px] items-center text-[11.5px] text-ink-muted">暂无日级数据</div>;
+  }
+  const top = max ?? Math.max(0.01, ...items.map((x) => x.value));
+  const w = 240;
+  const h = 44;
+  const slot = w / Math.max(items.length, 1);
+  const barW = Math.max(2.5, Math.min(18, slot * 0.72));
+  const firstDay = items[0]?.day ?? '';
+  const lastDay = items[items.length - 1]?.day ?? '';
+  return (
+    <div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="h-[44px] w-full" preserveAspectRatio="none" role="img" aria-label="30 天趋势柱状图">
+        {items.map((item, idx) => {
+          const ratio = Math.min(1, Math.max(0, item.value / top));
+          const barH = item.value > 0 ? Math.max(3, ratio * (h - 4)) : 1.5;
+          const x = idx * slot + (slot - barW) / 2;
+          const y = h - barH;
+          return (
+            <g key={item.day}>
+              <title>{item.tip}</title>
+              <rect
+                x={x.toFixed(1)}
+                y={y.toFixed(1)}
+                width={barW.toFixed(1)}
+                height={barH.toFixed(1)}
+                rx="1.5"
+                fill={color}
+                fillOpacity={item.value > 0 ? 0.88 : 0.25}
+              />
+            </g>
+          );
+        })}
+      </svg>
+      <div className="tabular-nums-mono mt-1 flex items-center justify-between text-[10.5px] text-ink-muted">
+        <span>{fmtShortDay(firstDay)}</span>
+        {items.length > 1 && <span>{fmtShortDay(lastDay)}</span>}
+      </div>
+    </div>
+  );
+}
+
+function DualSparkline({
+  primary,
+  secondary,
+  days,
+  primaryColor,
+  secondaryColor,
+  max = 100,
+}: {
+  primary: number[];
+  secondary: number[];
+  days: string[];
+  primaryColor: string;
+  secondaryColor: string;
+  max?: number;
+}) {
+  if (primary.length === 0) {
+    return <div className="flex h-[56px] items-center text-[11.5px] text-ink-muted">暂无日级数据</div>;
+  }
+  const w = 240;
+  const h = 44;
+  const toY = (v: number) => h - 3 - (Math.min(Math.max(v, 0), max) / max) * (h - 6);
+  const toPoints = (vals: number[]) =>
+    vals
+      .map((v, i) => {
+        const x = vals.length === 1 ? w / 2 : (i / (vals.length - 1)) * w;
+        return `${x.toFixed(1)},${toY(v).toFixed(1)}`;
+      })
+      .join(' ');
+  const firstDay = days[0] ?? '';
+  const lastDay = days[days.length - 1] ?? '';
+  return (
+    <div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="h-[44px] w-full" preserveAspectRatio="none" aria-hidden="true">
+        {primary.length === 1 ? (
+          <>
+            <circle cx={w / 2} cy={toY(primary[0] ?? 0)} r="3" fill={primaryColor} />
+            <circle cx={w / 2} cy={toY(secondary[0] ?? 0)} r="3" fill={secondaryColor} />
+          </>
+        ) : (
+          <>
+            <polyline points={toPoints(primary)} fill="none" stroke={primaryColor} strokeWidth="1.6" strokeLinejoin="round" />
+            <polyline
+              points={toPoints(secondary)}
+              fill="none"
+              stroke={secondaryColor}
+              strokeWidth="1.6"
+              strokeLinejoin="round"
+            />
+          </>
+        )}
+      </svg>
+      <div className="tabular-nums-mono mt-1 flex items-center justify-between text-[10.5px] text-ink-muted">
+        <span>{fmtShortDay(firstDay)}</span>
+        <span className="inline-flex items-center gap-2">
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ backgroundColor: primaryColor }} />
+            CPU
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ backgroundColor: secondaryColor }} />
+            内存
+          </span>
+        </span>
+        {days.length > 1 && <span>{fmtShortDay(lastDay)}</span>}
+      </div>
+    </div>
+  );
+}
+
+function InboundCard({ inbound }: { inbound: VpsProxyInboundStat }) {
+  return (
+    <div className="rounded-[14px] border border-hairline bg-paper p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-[13.5px] font-medium text-ink">{inbound.label || inbound.tag}</span>
+          <span className="tabular-nums-mono rounded-full bg-page px-2 py-0.5 text-[11px] text-ink-muted">
+            端口 {inbound.port}
+          </span>
+        </div>
+        <span className="tabular-nums-mono inline-flex items-center gap-1.5 text-[12px] text-ink-muted">
+          <span
+            className={`inline-block h-1.5 w-1.5 rounded-full ${inbound.established > 0 ? 'bg-emerald-500' : 'bg-ink-muted/50'}`}
+          />
+          {inbound.established} 连接
+        </span>
+      </div>
+      <div className="tabular-nums-mono mt-2.5 text-[14px] font-medium text-ink">
+        ↑ {fmtRate(inbound.upBps)} · ↓ {fmtRate(inbound.downBps)}
+      </div>
+      <div className="tabular-nums-mono mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-ink-muted">
+        <span>今日 {inbound.todayGb.toFixed(2)} GB</span>
+        <span>· 本月上传 {inbound.monthUpGb.toFixed(2)} GB</span>
+        <span>· 本月下载 {inbound.monthDownGb.toFixed(2)} GB</span>
+      </div>
+    </div>
+  );
+}
+
+function ServicesAndErrorsCard({
+  services,
+  recentErrors,
+  isLive,
+}: {
+  services: VpsServiceStat[];
+  recentErrors: VpsErrorLogEntry[];
+  isLive: boolean;
+}) {
+  const hasErrors = recentErrors.length > 0;
+  return (
+    <section className={cardCls}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Layers className="h-4 w-4 text-accent" aria-hidden="true" />
+          <h2 className="m-0 text-[17px] font-medium text-ink">核心服务与近期报错</h2>
+          {isLive && (
+            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">实时同步</span>
+          )}
+        </div>
+        {hasErrors && (
+          <span className="tabular-nums-mono rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11.5px] font-medium text-amber-500">
+            近期报错 {recentErrors.length} 条
+          </span>
+        )}
+      </div>
+
+      {services.length > 0 ? (
+        <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {services.map((svc) => (
+            <div
+              key={svc.name}
+              className="flex items-center justify-between gap-2 rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`inline-block h-2 w-2 shrink-0 rounded-full ${svc.active ? 'bg-emerald-500' : 'bg-red-500'}`}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate font-mono text-[13px] font-medium text-ink">{svc.name}</span>
+                </div>
+                <div className="tabular-nums-mono mt-0.5 text-[11.5px] text-ink-muted">
+                  <span className={svc.active ? undefined : 'text-red-500'}>{svc.active ? '运行中' : '已停止'}</span>
+                  {svc.memoryMb !== undefined && <span> · {fmtMbText(svc.memoryMb)}</span>}
+                </div>
+              </div>
+              <span
+                className={`tabular-nums-mono shrink-0 rounded-full px-2 py-0.5 text-[11px] ${
+                  svc.restarts > 0
+                    ? 'bg-amber-500/15 font-medium text-amber-500'
+                    : 'bg-page text-ink-muted'
+                }`}
+              >
+                重启 {svc.restarts} 次
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <p className="mt-3 mb-0 text-[12.5px] text-ink-muted">暂无核心服务状态上报。</p>
+      )}
+
+      <div className="mt-4">
+        {!hasErrors ? (
+          <p className="m-0 flex items-center gap-1.5 text-[12.5px] text-emerald-500">
+            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+            近 1 小时无 Nginx / Xray 错误日志
+          </p>
+        ) : (
+          <details
+            key="vps-errors-open"
+            open
+            className="rounded-[14px] border border-amber-500/30 bg-paper px-3.5 py-2.5"
+          >
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[13px] font-medium text-ink">
+              <span className="inline-flex items-center gap-1.5 text-amber-500">
+                <FileWarning className="h-4 w-4 shrink-0" aria-hidden="true" />
+                近期错误日志（展开 / 收起）
+              </span>
+              <span className="tabular-nums-mono rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-500">
+                {recentErrors.length} 条
+              </span>
+            </summary>
+            <ul className="mt-2.5 mb-0 max-h-[240px] list-none space-y-1.5 overflow-y-auto p-0">
+              {recentErrors.map((err, idx) => (
+                <li
+                  key={`${err.service}-${err.at}-${idx}`}
+                  className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded-[10px] bg-page px-2.5 py-1.5 text-[12px]"
+                >
+                  <span className="shrink-0 rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-500">
+                    {err.service}
+                  </span>
+                  <span className="tabular-nums-mono shrink-0 text-[11px] text-ink-muted">
+                    {fmtShortTime(err.at)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink" title={err.message}>
+                    {err.message}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -312,10 +682,29 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const [unbanIp, setUnbanIp] = useState('');
   const [loadError, setLoadError] = useState('');
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [livePhase, setLivePhase] = useState<LivePhase>('idle');
+  const [liveFrame, setLiveFrame] = useState<VpsLiveFrame | null>(null);
+  const [liveLastRxMs, setLiveLastRxMs] = useState(0);
+  const [liveRing, setLiveRing] = useState<LiveRingPoint[]>([]);
+  const [liveExpiresAtMs, setLiveExpiresAtMs] = useState<number | null>(null);
+  const [liveRemainSec, setLiveRemainSec] = useState(0);
+  const [liveIntervalSec, setLiveIntervalSec] = useState(2);
+  const [liveNotice, setLiveNotice] = useState('');
+  const [liveNoticeTone, setLiveNoticeTone] = useState<'info' | 'warn'>('info');
+  const [trendView, setTrendView] = useState<TrendView>('24h');
+  const [showAllDaily, setShowAllDaily] = useState(false);
+
   const dialog = useRef<HTMLDialogElement>(null);
   const lastRead = useRef(0);
   const activeRead = useRef<AbortController | null>(null);
+  const liveAbortRef = useRef<AbortController | null>(null);
+  const liveSessionRef = useRef(0);
+  const liveActiveRef = useRef(false);
+  const autoSwitchedLiveTrendRef = useRef(false);
+  const mountedRef = useRef(true);
   const writing = savingConfig || savingLimits || Boolean(busyCommand);
+  const liveRunning = livePhase !== 'idle';
+  liveActiveRef.current = liveRunning;
 
   useEffect(() => {
     if (confirmation) dialog.current?.showModal();
@@ -358,14 +747,265 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     }
   }, []);
 
+  const stopLive = useCallback(
+    (notice = '', tone: 'info' | 'warn' = 'info', opts?: { refreshAfter?: boolean }) => {
+      liveSessionRef.current += 1;
+      liveAbortRef.current?.abort('stop');
+      liveAbortRef.current = null;
+      liveActiveRef.current = false;
+      if (!mountedRef.current) return;
+      setLivePhase('idle');
+      setLiveExpiresAtMs(null);
+      setLiveRemainSec(0);
+      setLiveFrame(null);
+      setLiveLastRxMs(0);
+      setLiveNotice(notice);
+      setLiveNoticeTone(tone);
+      if (opts?.refreshAfter && !document.hidden) {
+        void load(true);
+      }
+    },
+    [load],
+  );
+
+  const startLive = useCallback(
+    async (isRenew = false) => {
+      if (document.hidden) {
+        setLiveNotice(LIVE_NOTICE_HIDDEN);
+        setLiveNoticeTone('info');
+        return;
+      }
+      const sessionId = ++liveSessionRef.current;
+      liveAbortRef.current?.abort('restart');
+      const controller = new AbortController();
+      liveAbortRef.current = controller;
+      liveActiveRef.current = true;
+      if (!isRenew) {
+        autoSwitchedLiveTrendRef.current = false;
+        setLiveRing([]);
+      }
+      setLivePhase(isRenew ? 'renewing' : 'connecting');
+      setLiveNotice('');
+      setLiveNoticeTone('info');
+
+      let handshakeTimedOut = false;
+      try {
+        const tokenRes = await apiJson<VpsLiveTokenResponse>('/api/admin/vps/live-token', {
+          method: 'POST',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!mountedRef.current || liveSessionRef.current !== sessionId || controller.signal.aborted) return;
+        if (!tokenRes.streamUrl || !tokenRes.token) {
+          throw new Error('live-token payload missing fields');
+        }
+        const parsedUrl = new URL(tokenRes.streamUrl, window.location.origin);
+        if (
+          (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
+          parsedUrl.searchParams.has('token')
+        ) {
+          throw new Error('invalid live stream url');
+        }
+
+        const parsedExp = Date.parse(tokenRes.expiresAt);
+        const nowMs = Date.now();
+        const validExp =
+          Number.isFinite(parsedExp) && parsedExp > nowMs + 5_000 && parsedExp <= nowMs + 3_600_000
+            ? parsedExp
+            : nowMs + 300_000;
+        const intervalSec = Math.max(1, Math.round(tokenRes.intervalSec || 2));
+
+        const connectTimer = window.setTimeout(() => {
+          handshakeTimedOut = true;
+          controller.abort('connect-timeout');
+        }, LIVE_CONNECT_TIMEOUT_MS);
+
+        let response: Response;
+        try {
+          response = await fetch(tokenRes.streamUrl, {
+            method: 'GET',
+            mode: 'cors',
+            cache: 'no-store',
+            signal: controller.signal,
+            headers: {
+              Authorization: `Bearer ${tokenRes.token}`,
+              Accept: 'text/event-stream',
+            },
+          });
+        } finally {
+          window.clearTimeout(connectTimer);
+        }
+
+        if (!mountedRef.current || liveSessionRef.current !== sessionId || controller.signal.aborted) return;
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (!response.ok || !response.body || (contentType && !contentType.includes('text/event-stream'))) {
+          throw new Error(`live stream HTTP ${response.status}`);
+        }
+
+        setLivePhase('live');
+        setLiveExpiresAtMs(validExp);
+        setLiveRemainSec(Math.max(1, Math.ceil((validExp - Date.now()) / 1000)));
+        setLiveIntervalSec(intervalSec);
+        setLiveNotice('');
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        let expiredReceived = false;
+
+        try {
+          while (!controller.signal.aborted && liveSessionRef.current === sessionId && mountedRef.current) {
+            const { done, value } = await reader.read();
+            if (done) {
+              const tail = decoder.decode();
+              if (tail) buffer += tail;
+              const finalBlock = buffer.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+              if (finalBlock) {
+                for (const line of finalBlock.split('\n')) {
+                  if (line.startsWith('event:') && line.slice(6).trim() === 'expired') {
+                    expiredReceived = true;
+                  }
+                }
+              }
+              break;
+            }
+            if (!value || value.byteLength === 0) continue;
+            buffer += decoder.decode(value, { stream: true });
+            const hasTrailingCr = buffer.endsWith('\r');
+            const work = hasTrailingCr ? buffer.slice(0, -1) : buffer;
+            const normalized = work.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+            const blocks = normalized.split('\n\n');
+            buffer = (blocks.pop() ?? '') + (hasTrailingCr ? '\r' : '');
+
+            for (const block of blocks) {
+              if (!block.trim()) continue;
+              let eventType = 'message';
+              const dataLines: string[] = [];
+              for (const line of block.split('\n')) {
+                if (!line || line.startsWith(':')) continue;
+                const colon = line.indexOf(':');
+                const field = colon === -1 ? line : line.slice(0, colon);
+                const rawVal = colon === -1 ? '' : line.slice(colon + 1);
+                const val = rawVal.startsWith(' ') ? rawVal.slice(1) : rawVal;
+                if (field === 'event') eventType = val || 'message';
+                else if (field === 'data') dataLines.push(val);
+              }
+              if (eventType === 'expired') {
+                expiredReceived = true;
+                break;
+              }
+              const payload = dataLines.join('\n').trim();
+              if (!payload) continue;
+              const frame = parseLiveFrame(payload);
+              if (!frame) continue;
+              if (!mountedRef.current || liveSessionRef.current !== sessionId) break;
+              const rxNow = Date.now();
+              setLiveFrame(frame);
+              setLiveLastRxMs(rxNow);
+              setNow(rxNow);
+              setLiveRing((prev) => {
+                const mem =
+                  frame.host.memTotalMb > 0
+                    ? Math.round((frame.host.memUsedMb / frame.host.memTotalMb) * 1000) / 10
+                    : 0;
+                const hit = calcCacheHitPct(
+                  frame.nginx.cacheHit,
+                  frame.nginx.cacheMiss,
+                  frame.nginx.cacheExpired,
+                );
+                const point: LiveRingPoint = {
+                  t: frame.t,
+                  cpu: frame.host.cpuPct,
+                  mem,
+                  rx: frame.host.netRxBps,
+                  tx: frame.host.netTxBps,
+                  rps: frame.nginx.rps,
+                  hit: Math.round(hit * 10) / 10,
+                  conn: frame.nginx.activeConns,
+                  pconn: frame.proxy.established,
+                };
+                return prev.length >= LIVE_RING_MAX
+                  ? [...prev.slice(-(LIVE_RING_MAX - 1)), point]
+                  : [...prev, point];
+              });
+            }
+            if (expiredReceived) break;
+          }
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            /* ignore stream cancel errors */
+          }
+        }
+
+        if (!mountedRef.current || liveSessionRef.current !== sessionId) return;
+        if (expiredReceived || Date.now() >= validExp - 1_500) {
+          stopLive(LIVE_NOTICE_EXPIRED, 'info', { refreshAfter: true });
+        } else if (!controller.signal.aborted) {
+          stopLive(LIVE_NOTICE_FALLBACK, 'warn', { refreshAfter: true });
+        }
+      } catch {
+        if (!mountedRef.current || liveSessionRef.current !== sessionId) return;
+        if (controller.signal.aborted && !handshakeTimedOut) return;
+        stopLive(LIVE_NOTICE_FALLBACK, 'warn');
+      }
+    },
+    [stopLive],
+  );
+
   const constrained = data?.latest?.nextSyncSec === 600 && data.config.syncIntervalSec < 600;
   useEffect(() => {
+    mountedRef.current = true;
     void load(false);
-    return () => activeRead.current?.abort();
+    return () => {
+      mountedRef.current = false;
+      activeRead.current?.abort();
+      liveSessionRef.current += 1;
+      liveAbortRef.current?.abort('unmount');
+      liveAbortRef.current = null;
+    };
   }, [load]);
 
   useEffect(() => {
-    if (writing) {
+    const onVisibility = () => {
+      if (document.hidden && liveActiveRef.current) {
+        stopLive(LIVE_NOTICE_HIDDEN, 'info');
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [stopLive]);
+
+  useEffect(() => {
+    if (livePhase !== 'live' || liveExpiresAtMs === null) return;
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((liveExpiresAtMs - Date.now()) / 1000));
+      setLiveRemainSec(rem);
+      if (rem <= 0) {
+        stopLive(LIVE_NOTICE_EXPIRED, 'info', { refreshAfter: true });
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1_000);
+    return () => window.clearInterval(timer);
+  }, [livePhase, liveExpiresAtMs, stopLive]);
+
+  useEffect(() => {
+    if (livePhase === 'live' && liveRing.length >= 2 && !autoSwitchedLiveTrendRef.current) {
+      autoSwitchedLiveTrendRef.current = true;
+      setTrendView('live');
+    }
+  }, [livePhase, liveRing.length]);
+
+  useEffect(() => {
+    if (!liveRunning && liveRing.length < 2 && trendView === 'live') {
+      setTrendView('24h');
+    }
+  }, [liveRunning, liveRing.length, trendView]);
+
+  useEffect(() => {
+    if (writing || liveRunning) {
       activeRead.current?.abort();
       return;
     }
@@ -379,15 +1019,18 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', poll);
     };
-  }, [load, writing, constrained]);
+  }, [load, writing, constrained, liveRunning]);
 
   const report = data?.latest?.report ?? null;
   const receivedAt = data?.latest?.receivedAt ?? null;
+  const isLiveStreaming = livePhase === 'live' || livePhase === 'renewing';
+  const liveHealthy = Boolean(liveFrame && isLiveStreaming && now - liveLastRxMs <= 15_000);
   const online = useMemo(() => {
+    if (liveHealthy) return true;
     if (!data || !receivedAt || loadError) return false;
     const limit = Math.max((data.latest?.nextSyncSec ?? data.config.syncIntervalSec) * 3, 180) * 1000;
     return now - Date.parse(receivedAt) <= limit;
-  }, [data, receivedAt, now, loadError]);
+  }, [data, receivedAt, now, loadError, liveHealthy]);
   const localAllowed = report?.applied.localControlAllowed === true;
   const canControl =
     !refreshing && Boolean(online && data?.config.controlEnabled && localAllowed && report?.applied.controlEnabled);
@@ -406,6 +1049,41 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
       count: h.length,
     };
   }, [data, now]);
+
+  const liveSeries = useMemo(
+    () => ({
+      cpu: liveRing.map((p) => p.cpu),
+      mem: liveRing.map((p) => p.mem),
+      rx: liveRing.map((p) => p.rx),
+      tx: liveRing.map((p) => p.tx),
+      rps: liveRing.map((p) => p.rps),
+      hit: liveRing.map((p) => p.hit),
+      conn: liveRing.map((p) => p.conn),
+      pconn: liveRing.map((p) => p.pconn),
+      count: liveRing.length,
+    }),
+    [liveRing],
+  );
+
+  const dailySummary = useMemo(() => {
+    const points: VpsDailyPoint[] = data?.daily ?? [];
+    const totalTrafficGb = points.reduce((acc, p) => acc + p.trafficGb, 0);
+    const totalProxyGb = points.reduce((acc, p) => acc + p.proxyGb, 0);
+    const totalRequests = points.reduce((acc, p) => acc + p.requests, 0);
+    const totalE5 = points.reduce((acc, p) => acc + p.e5, 0);
+    const maxPeakCpu = points.reduce((acc, p) => Math.max(acc, p.peakCpu), 0);
+    const maxPeakMem = points.reduce((acc, p) => Math.max(acc, p.peakMem), 0);
+    return {
+      points,
+      recentDesc: [...points].reverse(),
+      totalTrafficGb,
+      totalProxyGb,
+      totalRequests,
+      totalE5,
+      maxPeakCpu,
+      maxPeakMem,
+    };
+  }, [data]);
 
   const patchConfig = (fn: (c: VpsAgentConfig) => VpsAgentConfig) => {
     configDirty.current = true;
@@ -519,17 +1197,41 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     );
   }
 
+  const activeHost = liveFrame?.host ?? report?.host ?? null;
+  const activeTraffic = liveFrame?.traffic ?? report?.traffic ?? null;
+  const activeProxy = liveFrame?.proxy ?? report?.proxy ?? null;
+  const activeServices = liveFrame?.services ?? report?.services;
+  const activeErrors = liveFrame?.recentErrors ?? report?.recentErrors;
+  const activeNginxActive = liveFrame ? liveFrame.nginx.active : (report?.nginx.active ?? false);
+  const activeNginxConns = liveFrame ? liveFrame.nginx.activeConns : (report?.nginx.activeConns ?? 0);
+  const activeNginxCertDays = liveFrame ? liveFrame.nginx.certDaysLeft : (report?.nginx.certDaysLeft ?? null);
+
   const quotaPct =
-    report?.traffic && data.config.vpsMonthlyQuotaGb > 0
-      ? (report.traffic.monthTotalGb / data.config.vpsMonthlyQuotaGb) * 100
+    activeTraffic && data.config.vpsMonthlyQuotaGb > 0
+      ? (activeTraffic.monthTotalGb / data.config.vpsMonthlyQuotaGb) * 100
       : 0;
-  const proxyUsed = report ? report.proxy.monthUpGb + report.proxy.monthDownGb : 0;
+  const proxyUsed = activeProxy ? activeProxy.monthUpGb + activeProxy.monthDownGb : 0;
   const proxyCapPct = data.config.proxy.monthlyCapGb > 0 ? (proxyUsed / data.config.proxy.monthlyCapGb) * 100 : 0;
   const win = report?.nginx.window;
-  const cacheTotal = win ? win.cacheHit + win.cacheMiss : 0;
-  const hitPct = cacheTotal > 0 && win ? (win.cacheHit / cacheTotal) * 100 : 0;
-  const memPct = report && report.host.memTotalMb > 0 ? (report.host.memUsedMb / report.host.memTotalMb) * 100 : 0;
-  const diskPct = report && report.host.diskTotalGb > 0 ? (report.host.diskUsedGb / report.host.diskTotalGb) * 100 : 0;
+  const cacheHit = liveFrame ? liveFrame.nginx.cacheHit : (win?.cacheHit ?? 0);
+  const cacheMiss = liveFrame ? liveFrame.nginx.cacheMiss : (win?.cacheMiss ?? 0);
+  const cacheBypass = liveFrame ? liveFrame.nginx.cacheBypass : (win?.cacheBypass ?? 0);
+  const cacheExpired = liveFrame ? liveFrame.nginx.cacheExpired : (win?.cacheExpired ?? 0);
+  const cacheableTotal = cacheHit + cacheMiss + cacheExpired;
+  const cacheAllStatesTotal = cacheHit + cacheMiss + cacheBypass + cacheExpired;
+  const hitPct = calcCacheHitPct(cacheHit, cacheMiss, cacheExpired);
+  const activeRps = liveFrame
+    ? liveFrame.nginx.rps
+    : win
+      ? win.requests / Math.max(1, win.seconds)
+      : null;
+  const memPct =
+    activeHost && activeHost.memTotalMb > 0 ? (activeHost.memUsedMb / activeHost.memTotalMb) * 100 : 0;
+  const diskPct =
+    activeHost && activeHost.diskTotalGb > 0 ? (activeHost.diskUsedGb / activeHost.diskTotalGb) * 100 : 0;
+  const showLiveTrendPill = liveRunning || liveRing.length >= 2;
+  const activeTrendView: TrendView =
+    trendView === 'live' && liveRing.length < 2 && !liveRunning ? '24h' : trendView;
 
   return (
     <div className="space-y-6 [overflow-wrap:anywhere]">
@@ -584,21 +1286,114 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             <ServerCog className="h-5 w-5 text-accent" aria-hidden="true" />
             <div>
               <h2 className="m-0 text-[18px] font-medium text-ink">{data.config.nodeName}</h2>
-              <div className="flex items-center gap-2 text-[12.5px] text-ink-muted">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12.5px] text-ink-muted">
                 <span
                   className={`inline-block h-2 w-2 rounded-full ${online ? 'bg-emerald-500' : receivedAt ? 'bg-red-500' : 'bg-ink-muted'}`}
                 />
-                {loadError ? '状态未知' : online ? '在线' : receivedAt ? '离线' : '未连接'}
+                {loadError && !liveHealthy ? '状态未知' : online ? '在线' : receivedAt ? '离线' : '未连接'}
+                {liveFrame && isLiveStreaming && (
+                  <span className="tabular-nums-mono text-emerald-500">
+                    · 实时帧 {fmtShortTime(new Date(liveFrame.t).toISOString())}
+                  </span>
+                )}
                 {receivedAt && <span>· 最近心跳 {fmtAgo(receivedAt, now)}</span>}
                 {report && <span>· Agent v{report.agentVersion}</span>}
               </div>
             </div>
           </div>
-          <button type="button" onClick={() => void load(true)} disabled={refreshing || writing} className={ghostBtn}>
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
-            刷新
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {livePhase === 'idle' && (
+              <button
+                type="button"
+                onClick={() => void startLive(false)}
+                disabled={writing}
+                className={ghostBtn}
+              >
+                <Radio className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                开启 2 秒实时监控
+              </button>
+            )}
+            {livePhase === 'connecting' && (
+              <>
+                <span
+                  role="status"
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 text-[12px] text-emerald-500"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  连接实时流…
+                </span>
+                <button type="button" onClick={() => stopLive()} className={ghostBtn}>
+                  <Square className="h-3 w-3" aria-hidden="true" />
+                  停止实时监控
+                </button>
+              </>
+            )}
+            {isLiveStreaming && (
+              <>
+                <span
+                  role="status"
+                  className="tabular-nums-mono inline-flex min-h-[32px] items-center gap-2 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-3 text-[12px] font-medium text-emerald-500"
+                >
+                  <span className="relative flex h-2 w-2" aria-hidden="true">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                  </span>
+                  {livePhase === 'renewing'
+                    ? '续期连接中…'
+                    : `实时 · ${liveIntervalSec}s · 剩余 ${fmtCountdown(liveRemainSec)}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void startLive(true)}
+                  disabled={livePhase === 'renewing' || writing}
+                  className={ghostBtn}
+                >
+                  <RotateCw className={`h-3.5 w-3.5 ${livePhase === 'renewing' ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  续期 5 分钟
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stopLive('', 'info', { refreshAfter: true })}
+                  className={ghostBtn}
+                >
+                  <Square className="h-3 w-3" aria-hidden="true" />
+                  停止实时监控
+                </button>
+              </>
+            )}
+            <button type="button" onClick={() => void load(true)} disabled={refreshing || writing} className={ghostBtn}>
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} aria-hidden="true" />
+              刷新
+            </button>
+          </div>
         </div>
+        {liveNotice && (
+          <div
+            role={liveNoticeTone === 'warn' ? 'alert' : 'status'}
+            className={`mt-3 flex items-center justify-between gap-2 rounded-[12px] border bg-paper px-3.5 py-2 text-[12.5px] ${
+              liveNoticeTone === 'warn'
+                ? 'border-amber-500/40 text-amber-500'
+                : 'border-hairline text-ink-muted'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              {liveNoticeTone === 'warn' ? (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <Radio className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              {liveNotice}
+            </span>
+            <button
+              type="button"
+              onClick={() => setLiveNotice('')}
+              aria-label="关闭提示"
+              className="rounded-full p-0.5 text-ink-muted hover:text-ink"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {loadError && (
           <p role="alert" className="text-postmark">
             {loadError}，当前显示上次读取的状态。请刷新后再操作。
@@ -617,7 +1412,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                     ? '等待节点确认'
                     : '节点已授权'}
           </span>
-          <span>同步间隔 {data.latest?.nextSyncSec ?? data.config.syncIntervalSec} 秒</span>
+          <span>
+            {isLiveStreaming
+              ? `直连推流 ${liveIntervalSec}s（已暂停 60s 常规轮询）`
+              : `同步间隔 ${data.latest?.nextSyncSec ?? data.config.syncIntervalSec} 秒`}
+          </span>
           {report?.applied.appliedAt && <span>最近应用配置 {fmtAgo(report.applied.appliedAt, now)}</span>}
         </div>
         {report?.applied.errors.map((msg, i) => (
@@ -684,13 +1483,13 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             <span>
               本月 API　{data.performance.monthCalls.toLocaleString()} / {data.performance.monthBudget.toLocaleString()}
             </span>
-            {report?.traffic && (
+            {activeTraffic && (
               <span>
-                整机月额度剩余　{Math.max(0, data.config.vpsMonthlyQuotaGb - report.traffic.monthTotalGb).toFixed(2)}{' '}
+                整机月额度剩余　{Math.max(0, data.config.vpsMonthlyQuotaGb - activeTraffic.monthTotalGb).toFixed(2)}{' '}
                 GiB
               </span>
             )}
-            {report && (
+            {activeProxy && (
               <span>
                 代理月额度剩余　
                 {data.config.proxy.monthlyCapGb
@@ -704,58 +1503,95 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           </p>
         </section>
       )}
-      {report && (
+      {report && activeHost && activeProxy && (
         <>
           {/* Host KPIs */}
           <section className={cardCls}>
-            <div className="flex items-center gap-2">
-              <Activity className="h-4 w-4 text-accent" aria-hidden="true" />
-              <h2 className="m-0 text-[17px] font-medium text-ink">主机状态</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-accent" aria-hidden="true" />
+                <h2 className="m-0 text-[17px] font-medium text-ink">主机状态</h2>
+                {isLiveStreaming && liveFrame && (
+                  <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
+                    2s 实时刷新
+                  </span>
+                )}
+              </div>
             </div>
             <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
               <Stat
                 icon={<Cpu className="h-3.5 w-3.5" />}
                 label="CPU"
-                value={`${report.host.cpuPct.toFixed(0)}%`}
-                sub={`负载 ${report.host.load1.toFixed(2)}`}
+                value={`${activeHost.cpuPct.toFixed(0)}%`}
+                sub={`负载 ${activeHost.load1.toFixed(2)}`}
               />
               <Stat
                 icon={<MemoryStick className="h-3.5 w-3.5" />}
                 label="内存"
                 value={`${memPct.toFixed(0)}%`}
-                sub={`${report.host.memUsedMb.toFixed(0)} / ${report.host.memTotalMb.toFixed(0)} MB`}
+                sub={`${activeHost.memUsedMb.toFixed(0)} / ${activeHost.memTotalMb.toFixed(0)} MB`}
               />
               <Stat
                 icon={<HardDrive className="h-3.5 w-3.5" />}
                 label="磁盘"
                 value={`${diskPct.toFixed(0)}%`}
-                sub={`${report.host.diskUsedGb.toFixed(1)} / ${report.host.diskTotalGb.toFixed(0)} GB`}
+                sub={`${activeHost.diskUsedGb.toFixed(1)} / ${activeHost.diskTotalGb.toFixed(0)} GB`}
               />
-              <Stat icon={<Network className="h-3.5 w-3.5" />} label="下行" value={fmtRate(report.host.netRxBps)} />
-              <Stat icon={<Network className="h-3.5 w-3.5" />} label="上行" value={fmtRate(report.host.netTxBps)} />
+              <Stat icon={<Network className="h-3.5 w-3.5" />} label="下行" value={fmtRate(activeHost.netRxBps)} />
+              <Stat icon={<Network className="h-3.5 w-3.5" />} label="上行" value={fmtRate(activeHost.netTxBps)} />
               <Stat
                 icon={<Zap className="h-3.5 w-3.5" />}
                 label="运行时长"
-                value={fmtUptime(report.host.uptimeSec)}
-                sub={report.host.hostname}
+                value={fmtUptime(activeHost.uptimeSec)}
+                sub={activeHost.hostname}
               />
             </div>
+
+            {(activeHost.cacheDirMb !== undefined || activeHost.journalMb !== undefined) && (
+              <div className="tabular-nums-mono mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-ink-muted">
+                <span>磁盘明细：</span>
+                {activeHost.cacheDirMb !== undefined && <span>缓存目录 {fmtMbText(activeHost.cacheDirMb)}</span>}
+                {activeHost.cacheDirMb !== undefined && activeHost.journalMb !== undefined && <span>·</span>}
+                {activeHost.journalMb !== undefined && <span>系统日志 {fmtMbText(activeHost.journalMb)}</span>}
+              </div>
+            )}
 
             <div className="mt-5 grid gap-4 md:grid-cols-2">
               <div>
                 <div className="mb-1 flex items-baseline justify-between text-[12.5px]">
                   <span className="text-ink-muted">VPS 本月流量</span>
                   <span className="tabular-nums-mono text-ink">
-                    {report.traffic
-                      ? `${report.traffic.monthTotalGb.toFixed(1)} / ${data.config.vpsMonthlyQuotaGb} GB`
+                    {activeTraffic
+                      ? `${activeTraffic.monthTotalGb.toFixed(1)} / ${data.config.vpsMonthlyQuotaGb} GB`
                       : '—'}
                   </span>
                 </div>
                 <Meter pct={quotaPct} tone={meterTone(quotaPct)} />
-                {report.traffic && (
-                  <div className="tabular-nums-mono mt-1 text-[11.5px] text-ink-muted">
-                    下行 {report.traffic.monthRxGb.toFixed(1)} GB · 上行 {report.traffic.monthTxGb.toFixed(1)} GB · 今日{' '}
-                    {report.traffic.todayTotalGb.toFixed(2)} GB
+                {activeTraffic && (
+                  <div className="tabular-nums-mono mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-ink-muted">
+                    <span>
+                      下行 {activeTraffic.monthRxGb.toFixed(1)} GB · 上行 {activeTraffic.monthTxGb.toFixed(1)} GB · 今日{' '}
+                      {activeTraffic.todayTotalGb.toFixed(2)} GB
+                    </span>
+                    {activeTraffic.yesterdayTotalGb !== undefined && (
+                      <span>· 昨日 {activeTraffic.yesterdayTotalGb.toFixed(2)} GB</span>
+                    )}
+                    {activeTraffic.projectedMonthGb !== undefined && (
+                      <span
+                        className={
+                          data.config.vpsMonthlyQuotaGb > 0 &&
+                          activeTraffic.projectedMonthGb > data.config.vpsMonthlyQuotaGb
+                            ? 'font-medium text-amber-500'
+                            : undefined
+                        }
+                      >
+                        · 本月预估 {activeTraffic.projectedMonthGb.toFixed(1)} GB
+                        {data.config.vpsMonthlyQuotaGb > 0 &&
+                        activeTraffic.projectedMonthGb > data.config.vpsMonthlyQuotaGb
+                          ? '（预计超额）'
+                          : ''}
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
@@ -769,74 +1605,376 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                 </div>
                 <Meter pct={proxyCapPct} tone={meterTone(proxyCapPct)} />
                 <div className="tabular-nums-mono mt-1 text-[11.5px] text-ink-muted">
-                  上传 {report.proxy.monthUpGb.toFixed(2)} GB · 下载 {report.proxy.monthDownGb.toFixed(2)} GB · 今日{' '}
-                  {report.proxy.todayGb.toFixed(2)} GB
+                  上传 {activeProxy.monthUpGb.toFixed(2)} GB · 下载 {activeProxy.monthDownGb.toFixed(2)} GB · 今日{' '}
+                  {activeProxy.todayGb.toFixed(2)} GB
                 </div>
               </div>
             </div>
 
-            <p className="mt-5 mb-2 text-[12.5px] text-ink-muted">
-              最近 24 小时 · {series.count} 个采样点 · 代理流量已计入主机总量，套餐用量以服务商为准。
-            </p>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <TrendCard title="CPU" value={`${report.host.cpuPct.toFixed(0)}%`}>
-                <Sparkline values={series.cpu} color="#f59e0b" max={100} />
-              </TrendCard>
-              <TrendCard title="内存" value={`${memPct.toFixed(0)}%`}>
-                <Sparkline values={series.mem} color="#8b5cf6" max={100} />
-              </TrendCard>
-              <TrendCard title="下行带宽" value={fmtRate(report.host.netRxBps)}>
-                <Sparkline values={series.rx} color="#10b981" />
-              </TrendCard>
-              <TrendCard title="上行带宽" value={fmtRate(report.host.netTxBps)}>
-                <Sparkline values={series.tx} color="#3b82f6" />
-              </TrendCard>
-              <TrendCard title="请求 / 秒" value={win ? (win.requests / Math.max(1, win.seconds)).toFixed(2) : '—'}>
-                <Sparkline values={series.rps} color="#06b6d4" />
-              </TrendCard>
-              <TrendCard title="缓存命中率" value={`${hitPct.toFixed(0)}%`}>
-                <Sparkline values={series.hit} color="#22c55e" max={100} />
-              </TrendCard>
-              <TrendCard title="网站并发连接" value={String(report.nginx.activeConns)}>
-                <Sparkline values={series.conn} color="#ec4899" />
-              </TrendCard>
-              <TrendCard title="代理在线连接" value={String(report.proxy.established)}>
-                <Sparkline values={series.pconn} color="#a855f7" />
-              </TrendCard>
+            {/* Trend view switcher */}
+            <div className="mt-5 mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <p className="m-0 text-[12.5px] text-ink-muted">
+                {activeTrendView === 'live'
+                  ? isLiveStreaming
+                    ? `实时 2 分钟高频波形 · 每 ${liveIntervalSec} 秒推送 · ${liveSeries.count} / ${LIVE_RING_MAX} 个采样点`
+                    : `实时 2 分钟高频波形（已暂停）· 最近 ${liveSeries.count} 个采样点`
+                  : activeTrendView === '30d'
+                    ? `最近 30 天（UTC 每日汇总）· ${dailySummary.points.length} 天记录${
+                        dailySummary.totalE5 > 0 ? ` · 累计 5xx ${dailySummary.totalE5}` : ''
+                      } · 代理流量已计入主机总量。`
+                    : `最近 24 小时 · ${series.count} 个采样点 · 代理流量已计入主机总量，套餐用量以服务商为准。`}
+              </p>
+              <div
+                role="tablist"
+                aria-label="趋势时间范围"
+                className="inline-flex flex-wrap items-center gap-1 rounded-full bg-page p-1"
+              >
+                {showLiveTrendPill && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTrendView === 'live'}
+                    disabled={liveSeries.count < 2}
+                    onClick={() => setTrendView('live')}
+                    className={`rounded-full px-3 py-1 text-[12px] font-medium transition disabled:opacity-50 ${
+                      activeTrendView === 'live'
+                        ? 'bg-surface text-emerald-500 shadow-xs'
+                        : 'text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    {liveSeries.count < 2 ? `实时 2s (${liveSeries.count}/2)` : '实时 2s'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTrendView === '24h'}
+                  onClick={() => setTrendView('24h')}
+                  className={`rounded-full px-3 py-1 text-[12px] font-medium transition ${
+                    activeTrendView === '24h'
+                      ? 'bg-surface text-ink shadow-xs'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  24 小时
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTrendView === '30d'}
+                  onClick={() => setTrendView('30d')}
+                  className={`rounded-full px-3 py-1 text-[12px] font-medium transition ${
+                    activeTrendView === '30d'
+                      ? 'bg-surface text-ink shadow-xs'
+                      : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  30 天
+                </button>
+              </div>
             </div>
+
+            {activeTrendView === '30d' ? (
+              dailySummary.points.length === 0 ? (
+                <div className="rounded-[14px] border border-hairline bg-paper p-4 text-[12.5px] text-ink-muted">
+                  暂无 30 天日级汇总数据，节点持续上报后将按日自动积累。
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <TrendCard title="整机日流量 (GB)" value={`累计 ${dailySummary.totalTrafficGb.toFixed(1)} GB`}>
+                      <DailyBarChart
+                        color="#10b981"
+                        items={dailySummary.points.map((d) => ({
+                          day: d.day,
+                          value: d.trafficGb,
+                          tip: `${d.day} UTC · 整机流量 ${d.trafficGb.toFixed(2)} GB`,
+                        }))}
+                      />
+                    </TrendCard>
+                    <TrendCard title="代理日流量 (GB)" value={`累计 ${dailySummary.totalProxyGb.toFixed(2)} GB`}>
+                      <DailyBarChart
+                        color="#a855f7"
+                        items={dailySummary.points.map((d) => ({
+                          day: d.day,
+                          value: d.proxyGb,
+                          tip: `${d.day} UTC · 代理流量 ${d.proxyGb.toFixed(2)} GB`,
+                        }))}
+                      />
+                    </TrendCard>
+                    <TrendCard title="每日请求量" value={`累计 ${dailySummary.totalRequests.toLocaleString()}`}>
+                      <DailyBarChart
+                        color="#06b6d4"
+                        items={dailySummary.points.map((d) => ({
+                          day: d.day,
+                          value: d.requests,
+                          tip: `${d.day} UTC · 请求 ${d.requests.toLocaleString()} · 缓存命中 ${d.hitPct.toFixed(0)}% · 5xx ${d.e5}`,
+                        }))}
+                      />
+                    </TrendCard>
+                    <TrendCard
+                      title="日峰值 CPU / 内存"
+                      value={`${dailySummary.maxPeakCpu.toFixed(0)}% / ${dailySummary.maxPeakMem.toFixed(0)}%`}
+                    >
+                      <DualSparkline
+                        primary={dailySummary.points.map((d) => d.peakCpu)}
+                        secondary={dailySummary.points.map((d) => d.peakMem)}
+                        days={dailySummary.points.map((d) => d.day)}
+                        primaryColor="#f59e0b"
+                        secondaryColor="#8b5cf6"
+                        max={100}
+                      />
+                    </TrendCard>
+                  </div>
+
+                  <div className="rounded-[14px] border border-hairline bg-paper p-3">
+                    <div className="overflow-x-auto">
+                      <table className="w-full border-collapse text-left text-[12px]">
+                        <thead>
+                          <tr className="border-b border-hairline text-ink-muted">
+                            <th className="py-1.5 pr-3 font-medium">日期 (UTC)</th>
+                            <th className="py-1.5 pr-3 font-medium">整机流量</th>
+                            <th className="py-1.5 pr-3 font-medium">代理流量</th>
+                            <th className="py-1.5 pr-3 font-medium">请求量</th>
+                            <th className="py-1.5 pr-3 font-medium">缓存命中</th>
+                            <th className="py-1.5 pr-3 font-medium">峰值 CPU / 内存</th>
+                            <th className="py-1.5 font-medium">5xx</th>
+                          </tr>
+                        </thead>
+                        <tbody className="tabular-nums-mono">
+                          {(showAllDaily ? dailySummary.recentDesc : dailySummary.recentDesc.slice(0, 7)).map((d) => (
+                            <tr key={d.day} className="border-b border-hairline/50 last:border-b-0">
+                              <td className="py-1.5 pr-3 text-ink">{d.day}</td>
+                              <td className="py-1.5 pr-3 text-ink">{d.trafficGb.toFixed(2)} GB</td>
+                              <td className="py-1.5 pr-3 text-ink-muted">{d.proxyGb.toFixed(2)} GB</td>
+                              <td className="py-1.5 pr-3 text-ink">{d.requests.toLocaleString()}</td>
+                              <td className="py-1.5 pr-3 text-ink-muted">{d.hitPct.toFixed(1)}%</td>
+                              <td className="py-1.5 pr-3 text-ink-muted">
+                                {d.peakCpu.toFixed(0)}% / {d.peakMem.toFixed(0)}%
+                              </td>
+                              <td className={`py-1.5 ${d.e5 > 0 ? 'font-medium text-amber-500' : 'text-ink-muted'}`}>
+                                {d.e5}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {dailySummary.recentDesc.length > 7 && (
+                      <div className="mt-2 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setShowAllDaily((v) => !v)}
+                          className="text-[11.5px] font-medium text-accent hover:underline"
+                        >
+                          {showAllDaily ? '收起至最近 7 天' : `展开全部 ${dailySummary.recentDesc.length} 天`}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            ) : (
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <TrendCard
+                  title="CPU"
+                  value={`${activeHost.cpuPct.toFixed(activeTrendView === 'live' ? 1 : 0)}%`}
+                >
+                  <Sparkline
+                    values={activeTrendView === 'live' ? liveSeries.cpu : series.cpu}
+                    color="#f59e0b"
+                    max={100}
+                  />
+                </TrendCard>
+                <TrendCard
+                  title="内存"
+                  value={`${memPct.toFixed(activeTrendView === 'live' ? 1 : 0)}%`}
+                >
+                  <Sparkline
+                    values={activeTrendView === 'live' ? liveSeries.mem : series.mem}
+                    color="#8b5cf6"
+                    max={100}
+                  />
+                </TrendCard>
+                <TrendCard title="下行带宽" value={fmtRate(activeHost.netRxBps)}>
+                  <Sparkline values={activeTrendView === 'live' ? liveSeries.rx : series.rx} color="#10b981" />
+                </TrendCard>
+                <TrendCard title="上行带宽" value={fmtRate(activeHost.netTxBps)}>
+                  <Sparkline values={activeTrendView === 'live' ? liveSeries.tx : series.tx} color="#3b82f6" />
+                </TrendCard>
+                <TrendCard title="请求 / 秒" value={activeRps !== null ? activeRps.toFixed(2) : '—'}>
+                  <Sparkline values={activeTrendView === 'live' ? liveSeries.rps : series.rps} color="#06b6d4" />
+                </TrendCard>
+                <TrendCard title="缓存命中率" value={cacheableTotal > 0 ? `${hitPct.toFixed(0)}%` : '—'}>
+                  <Sparkline
+                    values={activeTrendView === 'live' ? liveSeries.hit : series.hit}
+                    color="#22c55e"
+                    max={100}
+                  />
+                </TrendCard>
+                <TrendCard title="网站并发连接" value={String(activeNginxConns)}>
+                  <Sparkline values={activeTrendView === 'live' ? liveSeries.conn : series.conn} color="#ec4899" />
+                </TrendCard>
+                <TrendCard title="代理在线连接" value={String(activeProxy.established)}>
+                  <Sparkline values={activeTrendView === 'live' ? liveSeries.pconn : series.pconn} color="#a855f7" />
+                </TrendCard>
+              </div>
+            )}
           </section>
+
+          {/* Services Health & Recent Errors */}
+          {(activeServices !== undefined || activeErrors !== undefined || liveFrame !== null) && (
+            <ServicesAndErrorsCard
+              services={activeServices ?? []}
+              recentErrors={activeErrors ?? []}
+              isLive={Boolean(liveFrame && isLiveStreaming)}
+            />
+          )}
 
           {/* Edge web */}
           <section className={cardCls}>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Globe2 className="h-4 w-4 text-accent" aria-hidden="true" />
               <h2 className="m-0 text-[17px] font-medium text-ink">网站加速入口</h2>
               <span
-                className={`rounded-full px-2 py-0.5 text-[11px] ${report.nginx.active ? 'bg-page text-emerald-500' : 'bg-page text-red-500'}`}
+                className={`rounded-full px-2 py-0.5 text-[11px] ${activeNginxActive ? 'bg-page text-emerald-500' : 'bg-page text-red-500'}`}
               >
-                {report.nginx.active ? 'Nginx 运行中' : 'Nginx 已停止'}
+                {activeNginxActive ? 'Nginx 运行中' : 'Nginx 已停止'}
               </span>
-              {report.nginx.certDaysLeft !== null && (
+              {activeNginxCertDays !== null && (
                 <span className="tabular-nums-mono text-[12px] text-ink-muted">
-                  证书剩余 {report.nginx.certDaysLeft} 天
+                  证书剩余 {activeNginxCertDays} 天
                 </span>
               )}
             </div>
-            {win && (
+            {(win || liveFrame) && (
               <>
-                <p className="mt-2 mb-0 text-[12px] text-ink-muted">最近 {Math.round(win.seconds)} 秒统计窗口</p>
+                <p className="mt-2 mb-0 text-[12px] text-ink-muted">
+                  {liveFrame
+                    ? `实时 ${liveFrame.intervalSec} 秒推送窗口 · 并发连接 ${activeNginxConns}`
+                    : `最近 ${Math.round(win!.seconds)} 秒统计窗口`}
+                </p>
                 <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
-                  <Stat icon={null} label="请求数" value={String(win.requests)} sub={fmtBytes(win.bytesOut)} />
-                  <Stat icon={null} label="2xx / 3xx" value={`${win.s2xx} / ${win.s3xx}`} />
-                  <Stat icon={null} label="4xx / 5xx" value={`${win.s4xx} / ${win.s5xx}`} />
-                  <Stat icon={null} label="缓存命中" value={`${win.cacheHit}`} sub={`未命中 ${win.cacheMiss}`} />
-                  <Stat icon={null} label="已拦截" value={String(win.blocked)} sub="扫描/黑名单" />
-                  <Stat icon={null} label="被限流" value={String(win.limited)} sub="429" />
+                  {liveFrame ? (
+                    <Stat
+                      icon={null}
+                      label="实时请求"
+                      value={`${liveFrame.nginx.rps.toFixed(2)} /s`}
+                      sub={fmtRate(liveFrame.nginx.bytesOutBps)}
+                    />
+                  ) : (
+                    <Stat icon={null} label="请求数" value={String(win!.requests)} sub={fmtBytes(win!.bytesOut)} />
+                  )}
+                  <Stat
+                    icon={null}
+                    label="2xx / 3xx"
+                    value={
+                      liveFrame
+                        ? `${liveFrame.nginx.s2xx} / ${liveFrame.nginx.s3xx}`
+                        : `${win!.s2xx} / ${win!.s3xx}`
+                    }
+                  />
+                  <Stat
+                    icon={null}
+                    label="4xx / 5xx"
+                    value={
+                      liveFrame
+                        ? `${liveFrame.nginx.s4xx} / ${liveFrame.nginx.s5xx}`
+                        : `${win!.s4xx} / ${win!.s5xx}`
+                    }
+                  />
+                  <Stat
+                    icon={null}
+                    label="缓存命中率"
+                    value={cacheableTotal > 0 ? `${hitPct.toFixed(1)}%` : '—'}
+                    sub={`HIT ${cacheHit} · MISS ${cacheMiss}`}
+                  />
+                  <Stat
+                    icon={null}
+                    label="已拦截"
+                    value={String(liveFrame ? liveFrame.nginx.blocked : win!.blocked)}
+                    sub="扫描/黑名单"
+                  />
+                  <Stat
+                    icon={null}
+                    label="被限流"
+                    value={String(liveFrame ? liveFrame.nginx.limited : win!.limited)}
+                    sub="429"
+                  />
                 </div>
-                <div className="mt-4 grid gap-5 md:grid-cols-2">
-                  <TopList title="请求最多的 IP" items={win.topIps} />
-                  <TopList title="热门路径" items={win.topPaths} mono={false} />
+
+                {/* 4-state Nginx cache strip */}
+                <div className="mt-3 rounded-[14px] border border-hairline bg-paper px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                    <div className="tabular-nums-mono flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="inline-flex items-center gap-1.5 text-ink">
+                        <span className="inline-block h-2 w-2 rounded-full bg-emerald-500" />
+                        HIT {cacheHit}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-ink">
+                        <span className="inline-block h-2 w-2 rounded-full bg-amber-500" />
+                        MISS {cacheMiss}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-ink-muted">
+                        <span className="inline-block h-2 w-2 rounded-full bg-slate-400" />
+                        BYPASS {cacheBypass}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-ink-muted">
+                        <span className="inline-block h-2 w-2 rounded-full bg-sky-500" />
+                        EXPIRED {cacheExpired}
+                      </span>
+                    </div>
+                    <span className="tabular-nums-mono text-[11.5px] text-ink-muted">
+                      可缓存命中率 {cacheableTotal > 0 ? `${hitPct.toFixed(1)}%` : '—'}
+                    </span>
+                  </div>
+                  {cacheAllStatesTotal > 0 && (
+                    <div className="mt-2 flex h-1.5 w-full overflow-hidden rounded-full bg-page">
+                      {cacheHit > 0 && (
+                        <div
+                          className="h-full bg-emerald-500"
+                          style={{ width: `${(cacheHit / cacheAllStatesTotal) * 100}%` }}
+                          title={`HIT ${cacheHit}`}
+                        />
+                      )}
+                      {cacheMiss > 0 && (
+                        <div
+                          className="h-full bg-amber-500"
+                          style={{ width: `${(cacheMiss / cacheAllStatesTotal) * 100}%` }}
+                          title={`MISS ${cacheMiss}`}
+                        />
+                      )}
+                      {cacheExpired > 0 && (
+                        <div
+                          className="h-full bg-sky-500"
+                          style={{ width: `${(cacheExpired / cacheAllStatesTotal) * 100}%` }}
+                          title={`EXPIRED ${cacheExpired}`}
+                        />
+                      )}
+                      {cacheBypass > 0 && (
+                        <div
+                          className="h-full bg-slate-400/70"
+                          style={{ width: `${(cacheBypass / cacheAllStatesTotal) * 100}%` }}
+                          title={`BYPASS ${cacheBypass}`}
+                        />
+                      )}
+                    </div>
+                  )}
                 </div>
+
+                {win && (
+                  <div className="mt-4 grid gap-5 md:grid-cols-2">
+                    <TopList
+                      title={liveFrame ? '请求最多的 IP（常规窗口）' : '请求最多的 IP'}
+                      items={win.topIps}
+                    />
+                    <TopList
+                      title={liveFrame ? '热门路径（常规窗口）' : '热门路径'}
+                      items={win.topPaths}
+                      mono={false}
+                    />
+                  </div>
+                )}
               </>
             )}
           </section>
@@ -846,23 +1984,23 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-accent" aria-hidden="true" />
-                <h2 className="m-0 text-[17px] font-medium text-ink">代理节点（xray · 端口 {report.proxy.port}）</h2>
+                <h2 className="m-0 text-[17px] font-medium text-ink">代理节点（xray · 端口 {activeProxy.port}）</h2>
                 <span
                   className={`rounded-full bg-page px-2 py-0.5 text-[11px] ${
-                    report.proxy.suspendedByCap
+                    activeProxy.suspendedByCap
                       ? 'text-amber-500'
-                      : report.proxy.active
+                      : activeProxy.active
                         ? 'text-emerald-500'
                         : 'text-red-500'
                   }`}
                 >
-                  {report.proxy.suspendedByCap ? '已因超额停用' : report.proxy.active ? '运行中' : '已停止'}
+                  {activeProxy.suspendedByCap ? '已因超额停用' : activeProxy.active ? '运行中' : '已停止'}
                 </span>
               </div>
               <button
                 type="button"
                 onClick={toggleProxy}
-                disabled={writing || !canControl || configDirty.current || !report.proxy.installed}
+                disabled={writing || !canControl || configDirty.current || !activeProxy.installed}
                 className={ghostBtn}
               >
                 <Power className="h-3.5 w-3.5" aria-hidden="true" />
@@ -873,13 +2011,28 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
               <Stat
                 icon={null}
                 label="在线连接"
-                value={String(report.proxy.established)}
-                sub={`${report.proxy.uniqueIps} 个来源 IP`}
+                value={String(activeProxy.established)}
+                sub={`${activeProxy.uniqueIps} 个来源 IP`}
               />
               <Stat icon={null} label="本月已用" value={`${proxyUsed.toFixed(2)} GB`} />
-              <Stat icon={null} label="今日已用" value={`${report.proxy.todayGb.toFixed(2)} GB`} />
-              <Stat icon={null} label="BT 过滤" value={report.proxy.blockTorrent ? '已开启' : '已关闭'} />
+              <Stat icon={null} label="今日已用" value={`${activeProxy.todayGb.toFixed(2)} GB`} />
+              <Stat icon={null} label="BT 过滤" value={activeProxy.blockTorrent ? '已开启' : '已关闭'} />
             </div>
+            {activeProxy.inbounds && activeProxy.inbounds.length > 0 && (
+              <div className="mt-4">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h3 className="m-0 text-[13px] font-medium text-ink">分入站流量与速率</h3>
+                  {liveFrame && isLiveStreaming && (
+                    <span className="text-[11.5px] text-emerald-500">2s 实时速率</span>
+                  )}
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  {activeProxy.inbounds.map((inbound) => (
+                    <InboundCard key={inbound.tag} inbound={inbound} />
+                  ))}
+                </div>
+              </div>
+            )}
             <p className="mt-3 mb-0 text-[12px] text-ink-muted">
               为避免凭据经由网站中转，客户端链接不在此显示，请在 VPS 上执行{' '}
               <code className="font-mono">cat /root/xray-client-info.txt</code> 查看。

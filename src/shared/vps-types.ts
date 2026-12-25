@@ -104,6 +104,31 @@ export type VpsCommandRecord = {
   doneAt?: string;
 };
 
+export type VpsProxyInboundStat = {
+  tag: string;
+  label: string;
+  port: number;
+  established: number;
+  upBps: number;
+  downBps: number;
+  todayGb: number;
+  monthUpGb: number;
+  monthDownGb: number;
+};
+
+export type VpsServiceStat = {
+  name: string;
+  active: boolean;
+  restarts: number;
+  memoryMb?: number;
+};
+
+export type VpsErrorLogEntry = {
+  service: string;
+  at: string;
+  message: string;
+};
+
 export type VpsAgentReport = {
   agentVersion: string;
   nodeTime: string;
@@ -121,12 +146,16 @@ export type VpsAgentReport = {
     diskUsedGb: number;
     netRxBps: number;
     netTxBps: number;
+    cacheDirMb?: number;
+    journalMb?: number;
   };
   traffic: {
     monthRxGb: number;
     monthTxGb: number;
     monthTotalGb: number;
     todayTotalGb: number;
+    yesterdayTotalGb?: number;
+    projectedMonthGb?: number;
   } | null;
   nginx: {
     active: boolean;
@@ -143,6 +172,8 @@ export type VpsAgentReport = {
       limited: number;
       cacheHit: number;
       cacheMiss: number;
+      cacheBypass?: number;
+      cacheExpired?: number;
       bytesOut: number;
       topIps: VpsTopEntry[];
       topPaths: VpsTopEntry[];
@@ -159,6 +190,7 @@ export type VpsAgentReport = {
     todayGb: number;
     suspendedByCap: boolean;
     blockTorrent: boolean;
+    inbounds?: VpsProxyInboundStat[];
   };
   firewall: {
     ufwActive: boolean;
@@ -175,6 +207,20 @@ export type VpsAgentReport = {
     errors: string[];
   };
   commandResults: Array<{ id: string; ok: boolean; message: string }>;
+  services?: VpsServiceStat[];
+  recentErrors?: VpsErrorLogEntry[];
+};
+
+export type VpsDailyPoint = {
+  day: string;
+  trafficGb: number;
+  proxyGb: number;
+  requests: number;
+  hitPct: number;
+  peakCpu: number;
+  peakMem: number;
+  e5: number;
+  samples: number;
 };
 
 export type VpsHistoryPoint = {
@@ -236,9 +282,44 @@ export type VpsStatusResponse = {
   siteLimits: SiteSecurityLimits;
   latest: { nextSyncSec?: number; receivedAt: string; report: VpsAgentReport } | null;
   history: VpsHistoryPoint[];
+  daily?: VpsDailyPoint[];
   alerts: VpsAlert[];
   commands: VpsCommandRecord[];
   siteBlockedIpCount: number;
+};
+
+export type VpsLiveTokenResponse = {
+  streamUrl: string;
+  token: string;
+  expiresAt: string;
+  intervalSec: number;
+};
+
+export type VpsLiveFrame = {
+  t: number;
+  intervalSec: number;
+  host: VpsAgentReport['host'];
+  traffic: VpsAgentReport['traffic'];
+  nginx: {
+    active: boolean;
+    activeConns: number;
+    certDaysLeft: number | null;
+    rps: number;
+    bytesOutBps: number;
+    s2xx: number;
+    s3xx: number;
+    s4xx: number;
+    s5xx: number;
+    blocked: number;
+    limited: number;
+    cacheHit: number;
+    cacheMiss: number;
+    cacheBypass: number;
+    cacheExpired: number;
+  };
+  proxy: VpsAgentReport['proxy'];
+  services: VpsServiceStat[];
+  recentErrors: VpsErrorLogEntry[];
 };
 
 /** Config view handed to the agent in every sync response. */

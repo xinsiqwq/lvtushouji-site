@@ -1,5 +1,7 @@
 import { env, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
+import app from '../../src/server/index';
+import { clearDownloadAccelCacheForTests } from '../../src/server/lib/download-accel';
 import { ipInCidrs, isValidIpOrCidr, parseCidr } from '../../src/server/lib/ip-cidr';
 import {
   appendHistory,
@@ -8,13 +10,22 @@ import {
   computeVpsAlerts,
   DEFAULT_SITE_LIMITS,
   DEFAULT_VPS_CONFIG,
+  parseStoredDaily,
   parseVpsCommand,
   sanitizeAgentReport,
   sanitizeSiteLimits,
   sanitizeVpsConfig,
+  updateDailyHistory,
+  VPS_DAILY_MAX_DAYS,
+  VPS_LIVE_STREAM_URL,
 } from '../../src/server/lib/vps-agent';
 import type { AppBindings } from '../../src/server/types';
-import type { VpsAgentReport, VpsStatusResponse } from '../../src/shared/vps-types';
+import type {
+  VpsAgentReport,
+  VpsDailyPoint,
+  VpsLiveTokenResponse,
+  VpsStatusResponse,
+} from '../../src/shared/vps-types';
 import { resetTestDatabase } from './test-db';
 
 const ORIGIN = 'http://127.0.0.1:5173';
@@ -605,5 +616,496 @@ describe('site custom security limits enforcement', () => {
       statuses.push(res.status);
     }
     expect(statuses).toEqual([401, 401, 401, 401, 401, 429, 429]);
+  });
+});
+
+async function computeHmacSha256Hex(secret: string, message: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const buf = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+describe('Plan C telemetry sanitization, daily rollups, live token & Admin CSP', () => {
+  beforeEach(async () => {
+    await resetTestDatabase(env.DB);
+    clearDownloadAccelCacheForTests();
+  });
+
+  it('sanitizes Plan C optional report fields with clamping/filtering and preserves backward compatibility', () => {
+    const now = Date.UTC(2026, 11, 25, 10, 0, 0);
+
+    // 1) Backward compatibility: omitted Plan C fields stay omitted
+    const legacy = sanitizeAgentReport(sampleReport(), now);
+    expect('cacheDirMb' in legacy.host).toBe(false);
+    expect('journalMb' in legacy.host).toBe(false);
+    expect(legacy.traffic && 'yesterdayTotalGb' in legacy.traffic).toBe(false);
+    expect(legacy.traffic && 'projectedMonthGb' in legacy.traffic).toBe(false);
+    expect('cacheBypass' in legacy.nginx.window).toBe(false);
+    expect('cacheExpired' in legacy.nginx.window).toBe(false);
+    expect('inbounds' in legacy.proxy).toBe(false);
+    expect('services' in legacy).toBe(false);
+    expect('recentErrors' in legacy).toBe(false);
+
+    // 2) Full Plan C payload with hostile / edge values
+    const raw = sampleReport();
+    Object.assign(raw.host as Record<string, unknown>, {
+      cacheDirMb: -42,
+      journalMb: 999_999_999,
+    });
+    Object.assign(raw.traffic as Record<string, unknown>, {
+      yesterdayTotalGb: 12.3456,
+      projectedMonthGb: 99_999_999,
+    });
+    Object.assign((raw.nginx as Record<string, unknown>).window as Record<string, unknown>, {
+      cacheBypass: -3,
+      cacheExpired: 45,
+    });
+    Object.assign(raw.proxy as Record<string, unknown>, {
+      inbounds: [
+        {
+          tag: 'trojan-ws-443',
+          label: 'Trojan WS · 443',
+          port: 443,
+          established: 3,
+          upBps: -10,
+          downBps: 500_000,
+          todayGb: 0.42,
+          monthUpGb: 1.5,
+          monthDownGb: 8.25,
+        },
+        {
+          tag: 'vless-reality-8443',
+          label: '',
+          port: 99999,
+          established: 2,
+          upBps: 2e15,
+          downBps: 1000,
+          todayGb: 0.1,
+          monthUpGb: 0.2,
+          monthDownGb: 0.3,
+        },
+        { tag: '', label: 'missing-tag', port: 443 },
+        ...Array.from({ length: 10 }, (_, i) => ({
+          tag: `extra-${i}`,
+          label: `Extra ${i}`,
+          port: 1000 + i,
+          established: 0,
+          upBps: 0,
+          downBps: 0,
+          todayGb: 0,
+          monthUpGb: 0,
+          monthDownGb: 0,
+        })),
+      ],
+    });
+    raw.services = [
+      { name: 'nginx', active: true, restarts: 0, memoryMb: 42.567 },
+      { name: 'lvt-agent', active: true, restarts: 2.9, memoryMb: -10 },
+      { name: 'bad service; rm -rf /', active: true, restarts: 0 },
+      { name: '../etc/passwd', active: true, restarts: 0 },
+      { name: 'svc@invalid!', active: true, restarts: 0 },
+      { name: '', active: true, restarts: 0 },
+      { name: 'vnstat', active: false, restarts: -5 },
+    ];
+    raw.recentErrors = [
+      {
+        service: 'nginx',
+        at: '2026-12-25T09:50:00Z',
+        message: `err\u0007\n${'x'.repeat(300)}`,
+      },
+      { service: '', at: '2026-12-25T09:51:00Z', message: 'missing service' },
+      { service: 'xray', at: '2026-12-25T09:52:00Z', message: '   ' },
+      ...Array.from({ length: 15 }, (_, i) => ({
+        service: 'xray',
+        at: '2026-12-25T09:55:00Z',
+        message: `msg-${i}`,
+      })),
+    ];
+
+    const enriched = sanitizeAgentReport(raw, now);
+    expect(enriched.host.cacheDirMb).toBe(0);
+    expect(enriched.host.journalMb).toBe(1e7);
+    expect(enriched.traffic?.yesterdayTotalGb).toBe(12.35);
+    expect(enriched.traffic?.projectedMonthGb).toBe(1e7);
+    expect(enriched.nginx.window.cacheBypass).toBe(0);
+    expect(enriched.nginx.window.cacheExpired).toBe(45);
+
+    // inbounds: capped to 8 raw items (one empty tag dropped -> 7 valid), clamped fields, label fallback
+    expect(enriched.proxy.inbounds).toHaveLength(7);
+    expect(enriched.proxy.inbounds?.[0]).toEqual({
+      tag: 'trojan-ws-443',
+      label: 'Trojan WS · 443',
+      port: 443,
+      established: 3,
+      upBps: 0,
+      downBps: 500_000,
+      todayGb: 0.42,
+      monthUpGb: 1.5,
+      monthDownGb: 8.25,
+    });
+    expect(enriched.proxy.inbounds?.[1]).toMatchObject({
+      tag: 'vless-reality-8443',
+      label: 'vless-reality-8443',
+      port: 65535,
+      upBps: 1e12,
+    });
+
+    // services: invalid names dropped, restarts truncated/clamped, optional memoryMb preserved
+    expect(enriched.services).toEqual([
+      { name: 'nginx', active: true, restarts: 0, memoryMb: 42.57 },
+      { name: 'lvt-agent', active: true, restarts: 2, memoryMb: 0 },
+      { name: 'vnstat', active: false, restarts: 0 },
+    ]);
+
+    // recentErrors: slice(0, 12) with 2 invalid dropped -> 10 valid; message <= 180 chars without control chars
+    expect(enriched.recentErrors).toHaveLength(10);
+    expect(enriched.recentErrors?.[0]?.service).toBe('nginx');
+    expect(enriched.recentErrors?.[0]?.at).toBe('2026-12-25T09:50:00.000Z');
+    expect(enriched.recentErrors?.[0]?.message.length).toBe(180);
+    expect(enriched.recentErrors?.[0]?.message).not.toMatch(/[\u0000-\u001f\u007f]/);
+  });
+
+  it('accumulates same-day metrics and enforces the 30-day cap in updateDailyHistory & parseStoredDaily', () => {
+    const day1 = Date.UTC(2026, 11, 1, 8, 0, 0);
+    const r1Raw = sampleReport();
+    Object.assign(r1Raw.host as Record<string, unknown>, { cpuPct: 22, memTotalMb: 1000, memUsedMb: 400 });
+    Object.assign(r1Raw.traffic as Record<string, unknown>, { todayTotalGb: 1.2 });
+    Object.assign(r1Raw.proxy as Record<string, unknown>, { todayGb: 0.3 });
+    Object.assign((r1Raw.nginx as Record<string, unknown>).window as Record<string, unknown>, {
+      requests: 100,
+      s5xx: 2,
+      cacheHit: 80,
+      cacheMiss: 20, // 80%
+    });
+    const r1 = sanitizeAgentReport(r1Raw, day1);
+
+    let daily = updateDailyHistory([], r1, day1);
+    expect(daily).toEqual([
+      {
+        day: '2026-12-01',
+        trafficGb: 1.2,
+        proxyGb: 0.3,
+        requests: 100,
+        hitPct: 80,
+        peakCpu: 22,
+        peakMem: 40,
+        e5: 2,
+        samples: 1,
+      },
+    ]);
+
+    // Second sample same day: lower trafficGb, higher proxyGb/cpu/mem, 300 reqs with 40% hit -> weighted (80*100+40*300)/400 = 50%
+    const r2Raw = sampleReport();
+    Object.assign(r2Raw.host as Record<string, unknown>, { cpuPct: 68, memTotalMb: 1000, memUsedMb: 750 });
+    Object.assign(r2Raw.traffic as Record<string, unknown>, { todayTotalGb: 0.9 });
+    Object.assign(r2Raw.proxy as Record<string, unknown>, { todayGb: 0.85 });
+    Object.assign((r2Raw.nginx as Record<string, unknown>).window as Record<string, unknown>, {
+      requests: 300,
+      s5xx: 5,
+      cacheHit: 40,
+      cacheMiss: 60, // 40%
+    });
+    const r2 = sanitizeAgentReport(r2Raw, day1 + 3_600_000);
+    daily = updateDailyHistory(daily, r2, day1 + 3_600_000);
+    expect(daily).toEqual([
+      {
+        day: '2026-12-01',
+        trafficGb: 1.2,
+        proxyGb: 0.85,
+        requests: 400,
+        hitPct: 50,
+        peakCpu: 68,
+        peakMem: 75,
+        e5: 7,
+        samples: 2,
+      },
+    ]);
+
+    // Third sample same day with zero cache traffic preserves hitPct
+    const r3Raw = sampleReport();
+    Object.assign((r3Raw.nginx as Record<string, unknown>).window as Record<string, unknown>, {
+      requests: 50,
+      s5xx: 0,
+      cacheHit: 0,
+      cacheMiss: 0,
+    });
+    daily = updateDailyHistory(daily, sanitizeAgentReport(r3Raw, day1 + 7_200_000), day1 + 7_200_000);
+    expect(daily[0]?.hitPct).toBe(50);
+    expect(daily[0]?.requests).toBe(450);
+    expect(daily[0]?.samples).toBe(3);
+
+    // Rolling across 35 distinct UTC days trims cleanly to the latest 30 days
+    let rolling: VpsDailyPoint[] = [];
+    const baseMs = Date.UTC(2026, 10, 1, 12, 0, 0);
+    for (let i = 0; i < 35; i += 1) {
+      const ts = baseMs + i * 86_400_000;
+      rolling = updateDailyHistory(rolling, sanitizeAgentReport(sampleReport(), ts), ts);
+    }
+    expect(rolling).toHaveLength(VPS_DAILY_MAX_DAYS);
+    expect(rolling[0]?.day).toBe('2026-11-06');
+    expect(rolling[rolling.length - 1]?.day).toBe('2026-12-05');
+
+    // parseStoredDaily drops corrupt entries, clamps fields, sorts ascending, and caps to 30
+    expect(parseStoredDaily(null)).toEqual([]);
+    expect(parseStoredDaily('not-json')).toEqual([]);
+    const parsed = parseStoredDaily(
+      JSON.stringify([
+        { day: 'bad-day', trafficGb: 1, proxyGb: 1, requests: 1, hitPct: 50, peakCpu: 10, peakMem: 20, e5: 0, samples: 1 },
+        { day: '2026-12-02', trafficGb: -1, proxyGb: 0.5, requests: 10, hitPct: 120, peakCpu: 150, peakMem: 50, e5: 1, samples: 2 },
+        { day: '2026-12-01', trafficGb: 2, proxyGb: 0.2, requests: 5, hitPct: 80, peakCpu: 30, peakMem: 40, e5: 0, samples: -1 },
+        ...rolling,
+      ]),
+    );
+    expect(parsed).toHaveLength(VPS_DAILY_MAX_DAYS);
+    expect(parsed.find((p) => p.day === '2026-12-02')?.hitPct).toBe(100);
+    expect(parsed.find((p) => p.day === '2026-12-02')?.peakCpu).toBe(100);
+    expect(parsed.find((p) => p.day === '2026-12-02')?.trafficGb).toBe(0);
+    expect(parsed.every((p, idx) => idx === 0 || parsed[idx - 1]!.day <= p.day)).toBe(true);
+  });
+
+  it('persists and returns daily trends alongside history and enriched Plan C report via sync + admin GET', async () => {
+    const auth = await setupAdmin();
+    const r1 = sampleReport({ agentVersion: '1.1.0' });
+    Object.assign(r1.host as Record<string, unknown>, {
+      cpuPct: 18,
+      cacheDirMb: 128.5,
+      journalMb: 44.2,
+    });
+    Object.assign(r1.traffic as Record<string, unknown>, {
+      todayTotalGb: 2.4,
+      yesterdayTotalGb: 3.1,
+      projectedMonthGb: 88.5,
+    });
+    Object.assign((r1.nginx as Record<string, unknown>).window as Record<string, unknown>, {
+      requests: 120,
+      cacheHit: 90,
+      cacheMiss: 10,
+      cacheBypass: 15,
+      cacheExpired: 5,
+    });
+    Object.assign(r1.proxy as Record<string, unknown>, {
+      todayGb: 0.4,
+      inbounds: [
+        {
+          tag: 'trojan-ws-443',
+          label: 'Trojan WS · 443',
+          port: 443,
+          established: 2,
+          upBps: 12_000,
+          downBps: 95_000,
+          todayGb: 0.25,
+          monthUpGb: 1.1,
+          monthDownGb: 4.2,
+        },
+        {
+          tag: 'vless-reality-8443',
+          label: 'VLESS Reality · 8443',
+          port: 8443,
+          established: 1,
+          upBps: 4_000,
+          downBps: 30_000,
+          todayGb: 0.15,
+          monthUpGb: 0.5,
+          monthDownGb: 2.0,
+        },
+      ],
+    });
+    r1.services = [
+      { name: 'nginx', active: true, restarts: 0, memoryMb: 38.4 },
+      { name: 'xray', active: true, restarts: 1, memoryMb: 52.1 },
+    ];
+    r1.recentErrors = [
+      { service: 'nginx', at: '2026-12-25T09:00:00Z', message: 'upstream timed out' },
+    ];
+
+    expect((await agentSync(r1)).status).toBe(200);
+
+    // Second heartbeat on the same day advances peak CPU, traffic, and cumulative requests
+    const r2 = structuredClone(r1);
+    Object.assign(r2.host as Record<string, unknown>, { cpuPct: 45 });
+    Object.assign(r2.traffic as Record<string, unknown>, { todayTotalGb: 3.6 });
+    Object.assign((r2.nginx as Record<string, unknown>).window as Record<string, unknown>, {
+      requests: 80,
+      s5xx: 1,
+    });
+    expect((await agentSync(r2)).status).toBe(200);
+
+    const statusRes = await SELF.fetch(`${ORIGIN}/api/admin/vps`, { headers: adminHeaders(auth) });
+    expect(statusRes.status).toBe(200);
+    const status = (await statusRes.json()) as VpsStatusResponse;
+
+    expect(status.history).toHaveLength(1);
+    expect(status.daily).toHaveLength(1);
+    expect(status.daily?.[0]).toMatchObject({
+      day: new Date().toISOString().slice(0, 10),
+      trafficGb: 3.6,
+      proxyGb: 0.4,
+      requests: 200,
+      peakCpu: 45,
+      e5: 6,
+      samples: 2,
+    });
+    expect(status.latest?.report.host.cacheDirMb).toBe(128.5);
+    expect(status.latest?.report.host.journalMb).toBe(44.2);
+    expect(status.latest?.report.traffic?.yesterdayTotalGb).toBe(3.1);
+    expect(status.latest?.report.traffic?.projectedMonthGb).toBe(88.5);
+    expect(status.latest?.report.nginx.window.cacheBypass).toBe(15);
+    expect(status.latest?.report.nginx.window.cacheExpired).toBe(5);
+    expect(status.latest?.report.proxy.inbounds?.map((i) => i.tag)).toEqual([
+      'trojan-ws-443',
+      'vless-reality-8443',
+    ]);
+    expect(status.latest?.report.services).toEqual([
+      { name: 'nginx', active: true, restarts: 0, memoryMb: 38.4 },
+      { name: 'xray', active: true, restarts: 1, memoryMb: 52.1 },
+    ]);
+    expect(status.latest?.report.recentErrors).toHaveLength(1);
+  });
+
+  it('mints verifiable HMAC live tokens and enforces auth, config, origin, and rate limits', async () => {
+    const PROD_ORIGIN = 'https://lvtushouji.xyz';
+    const LIVE_URL = `${PROD_ORIGIN}/api/admin/vps/live-token`;
+
+    // 1) Unauthenticated -> 401
+    const unauth = await SELF.fetch(LIVE_URL, {
+      method: 'POST',
+      headers: { origin: PROD_ORIGIN },
+    });
+    expect(unauth.status).toBe(401);
+
+    const auth = await setupAdmin();
+    const prodAdminHeaders = {
+      origin: PROD_ORIGIN,
+      cookie: auth.cookies,
+      'x-travel-csrf': auth.csrfToken,
+      'content-type': 'application/json',
+    };
+
+    // 2) Missing or short VPS_AGENT_TOKEN -> 503
+    const baseEnv = env as unknown as AppBindings;
+    for (const badToken of ['', 'short-secret-123']) {
+      const res503 = await app.fetch(
+        new Request(LIVE_URL, { method: 'POST', headers: prodAdminHeaders }),
+        { ...baseEnv, VPS_AGENT_TOKEN: badToken },
+      );
+      expect(res503.status).toBe(503);
+    }
+
+    // 3) Invalid origins rejected: untrusted cross-origin (403) and malformed origin with trailing slash (400)
+    const crossOriginRes = await SELF.fetch(LIVE_URL, {
+      method: 'POST',
+      headers: { ...prodAdminHeaders, origin: 'https://evil.example' },
+    });
+    expect(crossOriginRes.status).toBe(403);
+
+    const malformedOriginRes = await SELF.fetch(LIVE_URL, {
+      method: 'POST',
+      headers: { ...prodAdminHeaders, origin: `${PROD_ORIGIN}/` },
+    });
+    expect(malformedOriginRes.status).toBe(400);
+
+    // 4) Valid admin + Origin: https://lvtushouji.xyz -> 200 + independent HMAC-SHA256 verification
+    const beforeMs = Date.now();
+    const okRes = await SELF.fetch(LIVE_URL, {
+      method: 'POST',
+      headers: prodAdminHeaders,
+    });
+    const afterMs = Date.now();
+    expect(okRes.status).toBe(200);
+    const body = (await okRes.json()) as VpsLiveTokenResponse;
+    expect(body.streamUrl).toBe(VPS_LIVE_STREAM_URL);
+    expect(body.intervalSec).toBe(2);
+
+    const parts = body.token.split('.');
+    expect(parts).toHaveLength(4);
+    const [version, expMsStr, nonce, sigHex] = parts;
+    expect(version).toBe('v1');
+    expect(expMsStr).toMatch(/^\d{13,}$/);
+    expect(nonce).toMatch(/^[a-f0-9]{32}$/);
+    expect(sigHex).toMatch(/^[a-f0-9]{64}$/);
+
+    const expMs = Number(expMsStr);
+    expect(new Date(expMs).toISOString()).toBe(body.expiresAt);
+    expect(expMs).toBeGreaterThanOrEqual(beforeMs + 299_000);
+    expect(expMs).toBeLessThanOrEqual(afterMs + 301_000);
+
+    const expectedSig = await computeHmacSha256Hex(
+      AGENT_TOKEN,
+      `vps-live-v1:${expMsStr}:${nonce}:${PROD_ORIGIN}`,
+    );
+    expect(sigHex).toBe(expectedSig);
+
+    // 5) Rate limit: 30 requests per 15 min per visitor; 31st is rejected with 429
+    // (1 successful request + 2 previous 503s + 1 previous 400 already consumed 4 slots for this visitor)
+    let hit429 = false;
+    for (let i = 0; i < 32; i += 1) {
+      const r = await SELF.fetch(LIVE_URL, {
+        method: 'POST',
+        headers: prodAdminHeaders,
+      });
+      if (r.status === 429) {
+        hit429 = true;
+        break;
+      }
+      expect(r.status).toBe(200);
+    }
+    expect(hit429).toBe(true);
+  });
+
+  it('appends https://cn.lvtushouji.xyz to connect-src CSP on /admin HTML only, keeping / clean', async () => {
+    const mockAssets = {
+      fetch: async (req: Request) => {
+        const pathname = new URL(req.url).pathname;
+        if (pathname.endsWith('.js')) {
+          return new Response('console.log("ok");', {
+            status: 200,
+            headers: { 'content-type': 'application/javascript; charset=utf-8' },
+          });
+        }
+        return new Response('<!doctype html><html><body>ok</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      },
+    } as unknown as Fetcher;
+
+    const testEnv: AppBindings = {
+      ...(env as unknown as AppBindings),
+      ASSETS: mockAssets,
+      DOWNLOAD_ACCEL_ORIGINS: '',
+    };
+
+    const getConnectSrc = (csp: string) =>
+      csp
+        .split(';')
+        .map((d) => d.trim())
+        .find((d) => d.startsWith('connect-src ')) || '';
+
+    const adminRes = await app.fetch(new Request('https://lvtushouji.xyz/admin'), testEnv);
+    expect(adminRes.status).toBe(200);
+    const adminCsp = adminRes.headers.get('Content-Security-Policy') || '';
+    expect(getConnectSrc(adminCsp)).toContain('https://cn.lvtushouji.xyz');
+
+    const adminSubRes = await app.fetch(new Request('https://lvtushouji.xyz/admin/network'), testEnv);
+    expect(adminSubRes.status).toBe(200);
+    const adminSubCsp = adminSubRes.headers.get('Content-Security-Policy') || '';
+    expect(getConnectSrc(adminSubCsp)).toContain('https://cn.lvtushouji.xyz');
+
+    const homeRes = await app.fetch(new Request('https://lvtushouji.xyz/'), testEnv);
+    expect(homeRes.status).toBe(200);
+    const homeCsp = homeRes.headers.get('Content-Security-Policy') || '';
+    expect(getConnectSrc(homeCsp)).not.toContain('https://cn.lvtushouji.xyz');
+
+    const jsRes = await app.fetch(new Request('https://lvtushouji.xyz/assets/main.js'), testEnv);
+    expect(jsRes.status).toBe(200);
+    const jsCsp = jsRes.headers.get('Content-Security-Policy') || '';
+    expect(getConnectSrc(jsCsp)).not.toContain('https://cn.lvtushouji.xyz');
   });
 });
