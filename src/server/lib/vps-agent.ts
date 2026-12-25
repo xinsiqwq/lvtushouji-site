@@ -1023,7 +1023,7 @@ export function sanitizeAgentReport(raw: unknown, now: number): VpsAgentReport {
 export function buildHistoryPoint(report: VpsAgentReport, now: number): VpsHistoryPoint {
   const w = report.nginx.window;
   const seconds = Math.max(1, w.seconds);
-  const cacheTotal = w.cacheHit + w.cacheMiss;
+  const cacheTotal = w.cacheHit + w.cacheMiss + (w.cacheExpired ?? 0);
   return {
     t: now,
     cpu: report.host.cpuPct,
@@ -1117,7 +1117,7 @@ export function updateDailyHistory(
   const w = report.nginx.window;
   const requests = Math.round(w.requests);
   const e5 = Math.round(w.s5xx);
-  const cacheTotal = w.cacheHit + w.cacheMiss;
+  const cacheTotal = w.cacheHit + w.cacheMiss + (w.cacheExpired ?? 0);
   const sampleHitPct = cacheTotal > 0 ? Math.round((w.cacheHit / cacheTotal) * 1000) / 10 : 0;
   const cpu = report.host.cpuPct;
   const mem =

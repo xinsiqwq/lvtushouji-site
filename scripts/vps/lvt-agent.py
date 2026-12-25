@@ -744,15 +744,22 @@ def rules_for(v, bans, protected):
     for cidr in protected:
         lines.append(f'-s {network(cidr)} -j RETURN')
     blocked = e['extraBlockedIps'] + (v['blockedIps'] if e['syncSiteBlocklist'] else [])
+    hy2_port = _read_hysteria_port() if HYSTERIA_CFG.exists() else None
     for ip in sorted(set(blocked + list(bans))):
         lines.append(f'-p tcp -m multiport --dports 80,443 -s {network(ip)} -j DROP')
+        if hy2_port:
+            lines.append(f'-p udp --dport {hy2_port} -s {network(ip)} -j DROP')
     if p['maxConnPerIp']:
         lines.append('-p tcp --dport 8443 --syn -m connlimit --connlimit-mask 32 '
                      f'--connlimit-above {p["maxConnPerIp"]} -j REJECT --reject-with tcp-reset')
     if p['allowedCidrs']:
         for ip in p['allowedCidrs']:
             lines.append(f'-p tcp --dport 8443 -s {network(ip)} -j RETURN')
+            if hy2_port:
+                lines.append(f'-p udp --dport {hy2_port} -s {network(ip)} -j RETURN')
         lines.append('-p tcp --dport 8443 -j DROP')
+        if hy2_port:
+            lines.append(f'-p udp --dport {hy2_port} -j DROP')
     return lines
 
 
@@ -766,6 +773,13 @@ def guard(lines):
         run('iptables', '-w', '3', '-C', *jump)
     except RuntimeError:
         run('iptables', '-w', '3', '-I', *jump)
+    udp_ports = sorted({m.group(1) for line in lines for m in [re.search(r'-p udp --dport (\d+)', line)] if m})
+    for uport in udp_ports:
+        ujump = ('INPUT', '-p', 'udp', '--dport', uport, '-j', 'LVT_GUARD')
+        try:
+            run('iptables', '-w', '3', '-C', *ujump)
+        except RuntimeError:
+            run('iptables', '-w', '3', '-I', *ujump)
 
 
 def set_hysteria(enable, changed=False):
@@ -1194,8 +1208,11 @@ def recent_errors(max_age_sec=0):
         with _RECENT_ERRORS_LOCK:
             if _RECENT_ERRORS_CACHE['value'] is not None and now - _RECENT_ERRORS_CACHE['at'] < max_age_sec:
                 return list(_RECENT_ERRORS_CACHE['value'])
-    raw = run('journalctl', '-u', 'nginx', '-u', 'xray', '--since', '1 hour ago',
-              '-p', '3..4', '--no-pager', '-n', '8', '-o', 'json', timeout=5)
+    cmd = ['journalctl', '-u', 'nginx', '-u', 'xray']
+    if HYSTERIA_CFG.exists():
+        cmd.extend(['-u', 'hysteria-server'])
+    cmd.extend(['--since', '1 hour ago', '-p', '3..4', '--no-pager', '-n', '8', '-o', 'json'])
+    raw = run(*cmd, timeout=5)
     entries = parse_journal_errors(raw)
     with _RECENT_ERRORS_LOCK:
         _RECENT_ERRORS_CACHE['at'] = now
@@ -1373,9 +1390,9 @@ def query_hysteria_traffic():
     for user, rec in data.items():
         if not isinstance(user, str) or not isinstance(rec, dict):
             continue
-        # Server perspective: rx = client->server (uplink), tx = server->client (downlink)
-        up = max(0, int(rec.get('rx', 0) or 0))
-        down = max(0, int(rec.get('tx', 0) or 0))
+        # Hysteria2 TrafficLogger uses client perspective: tx = client->server (uplink), rx = server->client (downlink)
+        up = max(0, int(rec.get('tx', 0) or 0))
+        down = max(0, int(rec.get('rx', 0) or 0))
         per_user[user] = [up, down]
         total_up += up
         total_down += down
@@ -1513,13 +1530,16 @@ def build_proxy_inbounds(state, conn_by_tag=None, live_rates=None, active_tags=N
     return out
 
 
-def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None):
+def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None, xray_conns=0):
     """Build VpsProxyDeviceStat[] with zero secrets (only local infoPath)."""
     hy2_online = hy2_online or {}
     live_dev_rates = live_dev_rates or {}
     dev_stats = state.get('deviceStats') if isinstance(state.get('deviceStats'), dict) else {}
     v = view if isinstance(view, dict) else (state.get('view') if isinstance(state.get('view'), dict) else {})
     proxy_cfg = v.get('proxy') if isinstance(v.get('proxy'), dict) else {}
+    specs = [s for s in (v.get('proxyDevices') or []) if isinstance(s, dict) and s.get('id')]
+    has_active_sub_devices = any(bool(s.get('enabled', True)) and not device_capped(state, s) for s in specs)
+    only_default_usage = not any(k != 'default' for k in dev_stats.keys())
 
     default_protos = ['trojan', 'reality']
     if _xray_has_tag('vless-xhttp-443'):
@@ -1530,11 +1550,24 @@ def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None):
     def _entry(dev_id, label, is_default, enabled, is_capped, protos, cap_gb):
         rec = dev_stats.get(dev_id) if isinstance(dev_stats.get(dev_id), dict) else {}
         monthly = rec.get('monthly', [0, 0])
+        m_up = int(monthly[0]) if isinstance(monthly, list) and len(monthly) == 2 else 0
+        m_down = int(monthly[1]) if isinstance(monthly, list) and len(monthly) == 2 else 0
+        d_bytes = int(rec.get('daily', 0) or 0)
+        if is_default and only_default_usage:
+            tot_up, tot_down, tot_daily = proxy_totals_bytes(state)
+            if not rec or not state.get('month') or rec.get('month') == state.get('month'):
+                m_up = max(m_up, tot_up)
+                m_down = max(m_down, tot_down)
+            if not rec or not state.get('day') or rec.get('day') == state.get('day'):
+                d_bytes = max(d_bytes, tot_daily)
         if dev_id in live_dev_rates:
             up_bps, down_bps = live_dev_rates[dev_id]
         else:
             up_bps = rec.get('upBps', 0.0)
             down_bps = rec.get('downBps', 0.0)
+        conns = int(hy2_online.get(dev_id, 0))
+        if is_default and not has_active_sub_devices:
+            conns += max(0, int(xray_conns or 0))
         return dict(
             id=dev_id,
             label=label,
@@ -1542,12 +1575,12 @@ def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None):
             enabled=bool(enabled),
             suspendedByCap=bool(is_capped),
             protocols=list(protos),
-            onlineConns=int(hy2_online.get(dev_id, 0)),
+            onlineConns=conns,
             upBps=round(max(0.0, float(up_bps)), 2),
             downBps=round(max(0.0, float(down_bps)), 2),
-            todayGb=rec.get('daily', 0) / GB,
-            monthUpGb=monthly[0] / GB,
-            monthDownGb=monthly[1] / GB,
+            todayGb=d_bytes / GB,
+            monthUpGb=m_up / GB,
+            monthDownGb=m_down / GB,
             monthlyCapGb=float(cap_gb or 0),
             infoPath=f'/root/xray-devices/{dev_id}.txt',
         )
@@ -1561,9 +1594,7 @@ def build_proxy_devices(state, view=None, hy2_online=None, live_dev_rates=None):
             proxy_cfg.get('monthlyCapGb', 0),
         )
     ]
-    for spec in (v.get('proxyDevices') or []):
-        if not isinstance(spec, dict) or not spec.get('id'):
-            continue
+    for spec in specs:
         did = spec['id']
         out.append(_entry(
             did,
@@ -1641,7 +1672,7 @@ def ssh_failures():
     return Counter(re.findall(r'Failed (?:password|publickey).*? from ([0-9.]+) port ', text))
 
 
-def connections_detail():
+def connections_detail(hy2_online=None):
     text = run('ss', '-Htn', 'state', 'established', 'sport', '=', ':8443')
     ips = [line.split()[-1].rsplit(':', 1)[0] for line in text.splitlines() if line.strip()]
     ws_text = run('ss', '-Htn', 'state', 'established', 'sport', '=', ':18089')
@@ -1658,7 +1689,8 @@ def connections_detail():
         by_tag['vless-xhttp-443'] = xhttp_conns
     hy2_conns = 0
     if HYSTERIA_CFG.exists():
-        hy2_conns = sum(query_hysteria_online().values())
+        online_map = hy2_online if isinstance(hy2_online, dict) else query_hysteria_online()
+        hy2_conns = sum(online_map.values())
         by_tag[HYSTERIA_INBOUND_META[0]] = hy2_conns
     # The loopback peer is nginx. Never count it as a distinct public client.
     return dict(
@@ -1670,6 +1702,63 @@ def connections_detail():
         hy2_conns=hy2_conns,
         by_tag=by_tag,
     )
+
+
+def parse_conntrack_udp_peers(text, dport):
+    """Extract [ASSURED] bidirectional UDP peer IPs on `dport` from /proc/net/nf_conntrack."""
+    target_dport = f'dport={int(dport)}'
+    peers = {}
+    for line in (text or '').splitlines():
+        if ' udp ' not in line or target_dport not in line or '[ASSURED]' not in line:
+            continue
+        parts = line.split()
+        first_src = None
+        first_dport = None
+        for tok in parts:
+            if first_src is None and tok.startswith('src='):
+                first_src = tok[4:]
+            elif first_dport is None and tok.startswith('dport='):
+                first_dport = tok[6:]
+                break
+        if first_dport != str(int(dport)) or not first_src:
+            continue
+        norm = _normalize_peer_ip(first_src)
+        if not norm:
+            continue
+        try:
+            if not ipaddress.ip_address(norm).is_global:
+                continue
+        except ValueError:
+            continue
+        peers[norm] = peers.get(norm, 0) + 1
+    return peers
+
+
+def collect_hysteria_udp_peers(hy2_online, port=None, conntrack_path=Path('/proc/net/nf_conntrack')):
+    """Resolve live Hysteria2 UDP peer IPs via nf_conntrack ONLY when Hysteria2 /online reports active sessions."""
+    if not isinstance(hy2_online, dict):
+        return None
+    active_users = [k for k, v in hy2_online.items() if isinstance(k, str) and isinstance(v, (int, float)) and v > 0]
+    if not active_users:
+        return None
+    if not conntrack_path.is_file():
+        return None
+    try:
+        raw = conntrack_path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    hy2_port = _read_hysteria_port() if port is None else int(port)
+    peers = parse_conntrack_udp_peers(raw, hy2_port)
+    if not peers:
+        return None
+    sole_device = active_users[0] if len(active_users) == 1 else None
+    out = {}
+    for ip_str, cnt in peers.items():
+        entry = {'conns': cnt}
+        if sole_device:
+            entry['deviceIds'] = [sole_device]
+        out[ip_str] = entry
+    return out
 
 
 def connections():
@@ -2017,9 +2106,14 @@ def collect_active_clients(proxy_ip_seen, web_ip_seen, prev_bytes_map, now=None,
     except Exception:
         return ([], 0) if return_meta else []
     hy2_online = hysteria_online if hysteria_online is not None else (query_hysteria_online() if HYSTERIA_CFG.exists() else None)
+    hy2_peers = hy2_online
+    if isinstance(hy2_online, dict) and hy2_online:
+        has_ip_keys = any(_normalize_peer_ip(str(k)) for k in hy2_online.keys())
+        if not has_ip_keys:
+            hy2_peers = collect_hysteria_udp_peers(hy2_online)
     clients = parse_ss_clients(
         raw, proxy_ip_seen, web_ip_seen, prev_bytes_map, ts,
-        hysteria_online=hy2_online, xhttp_ip_seen=xhttp_ip_seen,
+        hysteria_online=hy2_peers, xhttp_ip_seen=xhttp_ip_seen,
         trojan_conns=trojan_conns, xhttp_conns=xhttp_conns,
         live_sse_ips=live_sse_ips, trusted_ssh_ips=trusted_ssh_ips,
     )
@@ -2480,6 +2574,7 @@ class LiveSampler:
         self._cond = threading.Condition(self._lock)
         self._subscribers = set()
         self._live_sse_ips = {}
+        self._recent_sse_ips = {}
         self._latest_payload = None
         self._latest_at = 0.0
         self._stop = threading.Event()
@@ -2512,9 +2607,13 @@ class LiveSampler:
         with self._lock:
             return self._sample_count
 
-    def get_live_sse_ips(self):
+    def get_live_sse_ips(self, now=None, grace_sec=120.0):
+        ts = time.monotonic() if now is None else now
         with self._lock:
-            return set(self._live_sse_ips.keys())
+            stale = [ip for ip, seen_at in self._recent_sse_ips.items() if ts - seen_at > grace_sec]
+            for ip in stale:
+                self._recent_sse_ips.pop(ip, None)
+            return set(self._live_sse_ips.keys()) | set(self._recent_sse_ips.keys())
 
     def subscribe(self, channel='remote', client_ip=None):
         norm_ip = _normalize_peer_ip(client_ip) if client_ip else None
@@ -2529,6 +2628,7 @@ class LiveSampler:
             self._subscribers.add(sub)
             if norm_ip:
                 self._live_sse_ips[norm_ip] = self._live_sse_ips.get(norm_ip, 0) + 1
+                self._recent_sse_ips[norm_ip] = time.monotonic()
             if self._latest_payload is not None and (time.monotonic() - self._latest_at) <= self.interval_sec * 1.5:
                 try:
                     sub.queue.put_nowait(self._latest_payload)
@@ -2545,6 +2645,7 @@ class LiveSampler:
             if sub in self._subscribers:
                 self._subscribers.discard(sub)
                 if sub.client_ip:
+                    self._recent_sse_ips[sub.client_ip] = time.monotonic()
                     rem = self._live_sse_ips.get(sub.client_ip, 0) - 1
                     if rem > 0:
                         self._live_sse_ips[sub.client_ip] = rem
@@ -2561,6 +2662,7 @@ class LiveSampler:
         with self._cond:
             self._subscribers.clear()
             self._live_sse_ips.clear()
+            self._recent_sse_ips.clear()
             self._cond.notify_all()
         thread = self._thread
         if thread is not None and thread.is_alive():
@@ -2670,7 +2772,7 @@ class LiveSampler:
         hy2_port = _read_hysteria_port()
         hy2_online = self._safe(query_hysteria_online, {}) if hy2_active else {}
         conn_detail = self._safe(
-            connections_detail,
+            lambda: connections_detail(hy2_online=hy2_online),
             dict(total=0, unique_ips=0, ws_conns=0, xhttp_conns=0, reality_conns=0, hy2_conns=0, by_tag={}),
         )
 
@@ -2773,6 +2875,7 @@ class LiveSampler:
         unique_ips = count_proxy_unique_ips(active_clients, hy2_online=hy2_online)
         reqs = win_stats.get('requests', 0)
         bytes_out = win_stats.get('bytesOut', 0)
+        xray_conns = int(conn_detail.get('ws_conns', 0)) + int(conn_detail.get('xhttp_conns', 0)) + int(conn_detail.get('reality_conns', 0))
         proxy_payload = dict(
             installed=XRAY.exists(),
             active=xray_active,
@@ -2787,7 +2890,7 @@ class LiveSampler:
             inbounds=build_proxy_inbounds(state_snap, conn_detail.get('by_tag'), live_rates=live_rates or None),
             hysteriaActive=hy2_active,
             hysteriaPort=hy2_port,
-            devices=build_proxy_devices(state_snap, hy2_online=hy2_online, live_dev_rates=live_dev_rates or None),
+            devices=build_proxy_devices(state_snap, hy2_online=hy2_online, live_dev_rates=live_dev_rates or None, xray_conns=xray_conns),
         )
         return dict(
             t=int(now_ts * 1000),
@@ -3112,17 +3215,18 @@ class Agent:
         s = self.state
         after = sample_end(self.before)
         now_ts = time.time()
-        conn_detail = self.probe(
-            connections_detail,
-            dict(total=0, unique_ips=0, ws_conns=0, xhttp_conns=0, reality_conns=0, hy2_conns=0, by_tag={}),
-        )
-        count = conn_detail['total']
-        ssh = self.probe(ssh_failures, Counter())
-        ssh_sessions, ssh_logins = self.probe(collect_ssh_audit, ([], []))
         hy2_exists = HYSTERIA_CFG.exists()
         hy2_active = active('hysteria-server') if hy2_exists else False
         hy2_port = _read_hysteria_port()
         hy2_online = self.probe(query_hysteria_online, {}) if hy2_active else {}
+        conn_detail = self.probe(
+            lambda: connections_detail(hy2_online=hy2_online),
+            dict(total=0, unique_ips=0, ws_conns=0, xhttp_conns=0, reality_conns=0, hy2_conns=0, by_tag={}),
+            label='connections_detail',
+        )
+        count = conn_detail['total']
+        ssh = self.probe(ssh_failures, Counter())
+        ssh_sessions, ssh_logins = self.probe(collect_ssh_audit, ([], []))
         prev_map = getattr(self, 'prev_client_bytes', None)
         if prev_map is None:
             prev_map = {}
@@ -3144,20 +3248,21 @@ class Agent:
             label='active_clients',
         )
         unique = count_proxy_unique_ips(active_clients, hy2_online=hy2_online)
+        xray_conns = int(conn_detail.get('ws_conns', 0)) + int(conn_detail.get('xhttp_conns', 0)) + int(conn_detail.get('reality_conns', 0))
         lock = getattr(self, 'state_lock', None)
         if lock is not None:
             with lock:
                 up, down, daily = proxy_totals_bytes(s)
                 suspended = s.get('suspended', False)
                 inbounds = build_proxy_inbounds(s, conn_detail.get('by_tag'))
-                devices = build_proxy_devices(s, hy2_online=hy2_online)
+                devices = build_proxy_devices(s, hy2_online=hy2_online, xray_conns=xray_conns)
                 recent_clients = update_recent_clients(s.get('recentClients'), active_clients, now=now_ts)
                 s['recentClients'] = recent_clients
         else:
             up, down, daily = proxy_totals_bytes(s)
             suspended = s.get('suspended', False)
             inbounds = build_proxy_inbounds(s, conn_detail.get('by_tag'))
-            devices = build_proxy_devices(s, hy2_online=hy2_online)
+            devices = build_proxy_devices(s, hy2_online=hy2_online, xray_conns=xray_conns)
             recent_clients = update_recent_clients(s.get('recentClients'), active_clients, now=now_ts)
             s['recentClients'] = recent_clients
         traffic = self.probe(vnstat)

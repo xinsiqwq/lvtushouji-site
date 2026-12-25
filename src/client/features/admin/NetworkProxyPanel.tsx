@@ -53,8 +53,8 @@ import type {
 } from '../../../shared/vps-types';
 import { apiJson } from '../../lib/api';
 import VpsDevicesTab, {
-  countUnknownProxyClients,
   formatGeoText,
+  isUnknownProxyClient,
   isValidIpv4Address,
   lookupGeo,
   useVpsIpGeoMap,
@@ -1636,20 +1636,43 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const geoCandidateIps = useMemo(() => {
     const ips: string[] = [];
     for (const c of activeClients) ips.push(c.ip);
-    for (const c of recentClients) ips.push(c.ip);
     for (const s of activeSshSessions) ips.push(s.ip);
     for (const l of activeSshLogins) ips.push(l.ip);
+    for (const c of recentClients) ips.push(c.ip);
+    for (const t of report?.nginx.window.topIps ?? []) ips.push(t.key);
+    for (const t of report?.firewall.sshTopIps ?? []) ips.push(t.key);
     return ips;
-  }, [activeClients, recentClients, activeSshSessions, activeSshLogins]);
+  }, [
+    activeClients,
+    activeSshSessions,
+    activeSshLogins,
+    recentClients,
+    report?.nginx.window.topIps,
+    report?.firewall.sshTopIps,
+  ]);
 
   const geoMap = useVpsIpGeoMap(data?.ipGeoMap, geoCandidateIps);
 
-  const unknownProxyCount = useMemo(
-    () => countUnknownProxyClients(activeClients, deviceAliases),
+  const unknownProxyClients = useMemo(
+    () => activeClients.filter((c) => isUnknownProxyClient(c, deviceAliases)),
     [activeClients, deviceAliases],
   );
-  const hasUnknownProxyAlert =
-    unknownProxyCount > 0 || (data?.alerts.some((a) => a.id === 'unknown-proxy-device') ?? false);
+  const unknownProxyCount = unknownProxyClients.length;
+  const activeAlerts = useMemo<VpsAlert[]>(() => {
+    const base = (data?.alerts ?? []).filter((a) => a.id !== 'unknown-proxy-device');
+    if (unknownProxyCount > 0) {
+      const ips = [...new Set(unknownProxyClients.map((c) => c.ip))];
+      const sample = ips.slice(0, 3).join('、') + (ips.length > 3 ? ` 等 ${ips.length} 个` : '');
+      base.push({
+        id: 'unknown-proxy-device',
+        level: 'warn',
+        title: `发现 ${ips.length} 个未认证代理设备 IP`,
+        detail: `以下公网 IP 正在使用代理通道且不在可信设备列表中：${sample}。`,
+      });
+    }
+    return base;
+  }, [data?.alerts, unknownProxyClients, unknownProxyCount]);
+  const hasUnknownProxyAlert = unknownProxyCount > 0;
 
   const series = useMemo(() => {
     const h: VpsHistoryPoint[] = data?.history.filter((pt) => pt.t >= now - 86_400_000) ?? [];
@@ -2134,14 +2157,14 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             {msg}
           </p>
         ))}
-        {data.alerts.length > 0 && (
+        {activeAlerts.length > 0 && (
           <div className="mt-4 space-y-2">
-            {data.alerts.map((a) => (
+            {activeAlerts.map((a) => (
               <AlertRow key={a.id} alert={a} />
             ))}
           </div>
         )}
-        {online && data.alerts.length === 0 && !report?.applied.errors.length && (
+        {online && activeAlerts.length === 0 && !report?.applied.errors.length && (
           <p className="mt-4 mb-0 flex items-center gap-1.5 text-[13px] text-emerald-500">
             <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
             一切正常，没有需要处理的告警。

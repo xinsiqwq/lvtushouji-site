@@ -298,16 +298,38 @@ export function formatGeoText(geo: VpsIpGeoSummary | undefined): string {
 }
 
 /**
- * Debounced IP geo auto-enrichment hook.
- * Merges server-provided `ipGeoMap` and fetches unseen public IPs via `POST /api/admin/vps/ip-geo`
- * at most once per unseen IP batch.
+ * Chunked IP geo auto-enrichment hook (6 IPs per POST to match server `maxLiveLookups=6`).
+ * Merges server-provided `ipGeoMap` and drains unseen public IPs without aborting in-flight
+ * lookups when 2s SSE frames update `candidateIps`.
  */
 export function useVpsIpGeoMap(
   serverGeoMap: Record<string, VpsIpGeoSummary> | undefined,
   candidateIps: readonly string[],
 ): Record<string, VpsIpGeoSummary> {
   const [geoMap, setGeoMap] = useState<Record<string, VpsIpGeoSummary>>(() => serverGeoMap ?? {});
-  const queriedRef = useRef<Set<string>>(new Set());
+  const attemptedRef = useRef<Set<string>>(new Set());
+  const geoKeysRef = useRef<Set<string>>(new Set(Object.keys(serverGeoMap ?? {}).map((k) => k.toLowerCase())));
+  const pendingRef = useRef<string[]>([]);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const recentBatchesRef = useRef<number[]>([]);
+  const retryAfterRef = useRef(0);
+  const timerRef = useRef<number | null>(null);
+  const unmountAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const ctrl = new AbortController();
+    unmountAbortRef.current = ctrl;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      ctrl.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!serverGeoMap) return;
@@ -318,7 +340,8 @@ export function useVpsIpGeoMap(
       const next = { ...prev };
       for (const [ip, summary] of entries) {
         const lower = ip.toLowerCase();
-        queriedRef.current.add(lower);
+        geoKeysRef.current.add(lower);
+        attemptedRef.current.add(lower);
         const existing = next[ip];
         if (!existing || existing.label !== summary.label || existing.isp !== summary.isp) {
           next[ip] = summary;
@@ -338,9 +361,10 @@ export function useVpsIpGeoMap(
       const lower = ip.toLowerCase();
       if (!ip || localSeen.has(lower)) continue;
       localSeen.add(lower);
-      if (queriedRef.current.has(lower)) continue;
+      if (attemptedRef.current.has(lower) || geoKeysRef.current.has(lower)) continue;
       if (geoMap[ip] || geoMap[lower]) {
-        queriedRef.current.add(lower);
+        geoKeysRef.current.add(lower);
+        attemptedRef.current.add(lower);
         continue;
       }
       if (!isPublicClientIp(ip)) continue;
@@ -350,47 +374,81 @@ export function useVpsIpGeoMap(
     return out;
   }, [candidateIps, geoMap]);
 
+  pendingRef.current = unseenBatch;
   const unseenKey = unseenBatch.join(',');
 
   useEffect(() => {
     if (!unseenKey) return;
-    const batch = unseenKey.split(',').filter(Boolean);
-    if (batch.length === 0) return;
 
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      const toFetch = batch.filter((ip) => !queriedRef.current.has(ip.toLowerCase()));
-      if (toFetch.length === 0) return;
-      for (const ip of toFetch) {
-        queriedRef.current.add(ip.toLowerCase());
-      }
-      void apiJson<{ geo: Record<string, VpsIpGeoSummary> }>('/api/admin/vps/ip-geo', {
-        method: 'POST',
-        json: { ips: toFetch },
-        signal: controller.signal,
-      })
-        .then((res) => {
-          if (controller.signal.aborted || !res?.geo) return;
-          const entries = Object.entries(res.geo);
-          if (entries.length === 0) return;
-          setGeoMap((prev) => {
-            const next = { ...prev };
-            for (const [ip, summary] of entries) {
-              next[ip] = summary;
-              next[ip.toLowerCase()] = summary;
-            }
-            return next;
-          });
+    const scheduleDrain = (delayMs: number) => {
+      if (!mountedRef.current || inFlightRef.current || timerRef.current !== null) return;
+      const nowMs = Date.now();
+      recentBatchesRef.current = recentBatchesRef.current.filter((t) => nowMs - t < 60_000);
+      const quotaWait =
+        recentBatchesRef.current.length >= 8
+          ? Math.max(0, 60_000 - (nowMs - recentBatchesRef.current[0]!)) + 200
+          : 0;
+      const waitMs = Math.max(delayMs, retryAfterRef.current - nowMs, quotaWait);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        if (!mountedRef.current || inFlightRef.current) return;
+        const chunk = pendingRef.current
+          .filter((ip) => {
+            const lower = ip.toLowerCase();
+            return !attemptedRef.current.has(lower) && !geoKeysRef.current.has(lower);
+          })
+          .slice(0, 6);
+        if (chunk.length === 0) return;
+
+        inFlightRef.current = true;
+        recentBatchesRef.current.push(Date.now());
+        const signal = unmountAbortRef.current?.signal;
+        void apiJson<{ geo: Record<string, VpsIpGeoSummary> }>('/api/admin/vps/ip-geo', {
+          method: 'POST',
+          json: { ips: chunk },
+          ...(signal ? { signal } : {}),
         })
-        .catch(() => {
-          /* Non-fatal: IP geo enrichment is best-effort */
-        });
-    }, 450);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
+          .then((res) => {
+            if (!mountedRef.current) return;
+            for (const ip of chunk) {
+              attemptedRef.current.add(ip.toLowerCase());
+            }
+            const entries = res?.geo ? Object.entries(res.geo) : [];
+            if (entries.length > 0) {
+              setGeoMap((prev) => {
+                const next = { ...prev };
+                for (const [ip, summary] of entries) {
+                  const lower = ip.toLowerCase();
+                  geoKeysRef.current.add(lower);
+                  next[ip] = summary;
+                  next[lower] = summary;
+                }
+                return next;
+              });
+            }
+          })
+          .catch((err) => {
+            if (!mountedRef.current) return;
+            const msg = err instanceof Error ? err.message : '';
+            if (msg.includes('429') || msg.includes('频繁')) {
+              retryAfterRef.current = Date.now() + 30_000;
+            }
+          })
+          .finally(() => {
+            inFlightRef.current = false;
+            if (!mountedRef.current) return;
+            const hasMore = pendingRef.current.some((ip) => {
+              const lower = ip.toLowerCase();
+              return !attemptedRef.current.has(lower) && !geoKeysRef.current.has(lower);
+            });
+            if (hasMore) {
+              scheduleDrain(350);
+            }
+          });
+      }, Math.max(0, waitMs));
     };
+
+    scheduleDrain(250);
   }, [unseenKey]);
 
   return geoMap;
@@ -1556,10 +1614,10 @@ export default function VpsDevicesTab({
                         )}
                       </span>
                     </div>
-                    <div>
+                    <div title="设备上传（VPS 入站）/ 设备下载（VPS 出站）">
                       <span className="block text-[10.5px] text-ink-muted">实时速率</span>
                       <span className="font-medium text-ink">
-                        ↓ {fmtRate(client.rxBps)} / ↑ {fmtRate(client.txBps)}
+                        ↑ {fmtRate(client.rxBps)} · ↓ {fmtRate(client.txBps)}
                       </span>
                     </div>
                     <div>
@@ -2000,7 +2058,13 @@ export default function VpsDevicesTab({
                     <span className="font-medium text-ink">
                       ↑ {fmtRate(dev.upBps)} · ↓ {fmtRate(dev.downBps)}
                     </span>
-                    <span className="ml-1.5 text-[11px] text-ink-muted">({dev.onlineConns} 连接)</span>
+                    <span className="ml-1.5 text-[11px] text-ink-muted">
+                      {dev.onlineConns > 0
+                        ? `(${dev.onlineConns} 连接)`
+                        : dev.upBps > 0 || dev.downBps > 0
+                          ? '(活跃中)'
+                          : '(0 连接)'}
+                    </span>
                   </div>
                   <div className="rounded-[12px] bg-page/70 px-3 py-2 text-[12px]">
                     <span className="block text-[10.5px] text-ink-muted">今日流量</span>

@@ -1636,9 +1636,107 @@ log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$
                 if sampler.active_clients == 0:
                     break
                 time.sleep(0.05)
-            self.assertEqual(sampler.get_live_sse_ips(), set())
+            self.assertEqual(sampler.active_clients, 0)
+            # Grace TTL keeps recently-closed SSE IP protected against keepalive Trojan false positives
+            self.assertEqual(sampler.get_live_sse_ips(), {'126.129.24.56'})
+            self.assertEqual(sampler.get_live_sse_ips(grace_sec=0.0), set())
+            self.assertEqual(sampler.get_live_sse_ips(now=time.monotonic() + 121.0), set())
         finally:
             srv.close()
+
+    def test_v12_audit_hysteria_tx_rx_direction_and_conntrack_peers(self):
+        # 1. Hysteria2 TrafficLogger uses client perspective: tx=uplink, rx=downlink
+        with tempfile.TemporaryDirectory() as td:
+            hy_path = Path(td) / 'config.yaml'
+            hy_path.write_text('listen: :8443\ntrafficStats:\n  listen: 127.0.0.1:19999\n  secret: "s"\n', encoding='utf-8')
+            with (patch.object(a, 'HYSTERIA_CFG', hy_path),
+                  patch.object(a, 'active', return_value=True),
+                  patch.object(a, 'run', return_value='hy-inv-1'),
+                  patch.object(a, 'query_hysteria_api', return_value={'default': {'tx': 12345, 'rx': 98765}})):
+                inst, totals, per_user = a.query_hysteria_traffic()
+            self.assertEqual(inst, 'hy-inv-1')
+            self.assertEqual(totals, [12345, 98765])
+            self.assertEqual(per_user['default'], [12345, 98765])
+
+        # 2. nf_conntrack UDP peer parser: only [ASSURED] global IPs matching dport
+        conntrack_sample = '\n'.join([
+            'ipv4     2 udp      17 112 src=110.229.3.239 dst=10.8.14.2 sport=16529 dport=8443 src=10.8.14.2 dst=110.229.3.239 sport=8443 dport=16529 [ASSURED] mark=0 zone=0 use=2',
+            'ipv4     2 udp      17 24 src=198.51.100.77 dst=10.8.14.2 sport=15581 dport=8443 src=10.8.14.2 dst=198.51.100.77 sport=8443 dport=15581 mark=0 zone=0 use=2',
+            'ipv4     2 udp      17 112 src=192.168.1.5 dst=10.8.14.2 sport=12345 dport=8443 src=10.8.14.2 dst=192.168.1.5 sport=8443 dport=12345 [ASSURED] mark=0 zone=0 use=2',
+            'ipv4     2 udp      17 112 src=203.0.113.50 dst=10.8.14.2 sport=55555 dport=443 src=10.8.14.2 dst=203.0.113.50 sport=443 dport=55555 [ASSURED] mark=0 zone=0 use=2',
+            'ipv4     2 tcp      6 431999 ESTABLISHED src=203.0.113.60 dst=10.8.14.2 sport=44444 dport=8443 [ASSURED]',
+        ])
+        self.assertEqual(a.parse_conntrack_udp_peers(conntrack_sample, 8443), {'110.229.3.239': 1})
+
+        with tempfile.TemporaryDirectory() as td:
+            ct_path = Path(td) / 'nf_conntrack'
+            ct_path.write_text(conntrack_sample, encoding='utf-8')
+            # Hard-gated: 0 online Hysteria2 users -> None
+            self.assertIsNone(a.collect_hysteria_udp_peers({}, port=8443, conntrack_path=ct_path))
+            self.assertIsNone(a.collect_hysteria_udp_peers({'default': 0}, port=8443, conntrack_path=ct_path))
+            # Single online user -> attributes deviceIds=['default']
+            peers_one = a.collect_hysteria_udp_peers({'default': 1}, port=8443, conntrack_path=ct_path)
+            self.assertEqual(peers_one, {'110.229.3.239': {'conns': 1, 'deviceIds': ['default']}})
+            # Multiple online users -> omits ambiguous deviceIds
+            peers_multi = a.collect_hysteria_udp_peers({'default': 1, 'phone': 1}, port=8443, conntrack_path=ct_path)
+            self.assertEqual(peers_multi, {'110.229.3.239': {'conns': 1}})
+
+    def test_v12_audit_default_device_xray_conns_totals_and_udp_guard(self):
+        # 1. Default device gets xray_conns + hy2_online when no active sub-devices exist,
+        #    and aligns monthly/daily baseline with proxy totals when only default has usage.
+        state = {
+            'month': '2026-12',
+            'day': '2026-12-25',
+            'monthly': [10 * a.GB, 20 * a.GB],
+            'daily': 2 * a.GB,
+            'deviceStats': {
+                'default': {'month': '2026-12', 'day': '2026-12-25', 'monthly': [a.GB, a.GB], 'daily': a.GB},
+            },
+        }
+        v_only_default = view()
+        with patch.object(a, '_xray_has_tag', return_value=False), \
+                patch.object(a, 'HYSTERIA_CFG', Path('/nonexistent/hy2.yaml')):
+            devs = a.build_proxy_devices(state, view=v_only_default, hy2_online={'default': 1}, xray_conns=7)
+        self.assertEqual(devs[0]['onlineConns'], 8)
+        self.assertAlmostEqual(devs[0]['monthUpGb'], 10.0)
+        self.assertAlmostEqual(devs[0]['monthDownGb'], 20.0)
+        self.assertAlmostEqual(devs[0]['todayGb'], 2.0)
+
+        # With an enabled sub-device, default onlineConns does not over-claim shared Xray sockets
+        v_with_sub = view()
+        v_with_sub['proxyDevices'] = [
+            {'id': 'phone', 'label': 'Phone', 'enabled': True, 'protocols': ['trojan'], 'monthlyCapGb': 0},
+        ]
+        state['deviceStats']['phone'] = {'month': '2026-12', 'day': '2026-12-25', 'monthly': [a.GB, 0], 'daily': a.GB}
+        with patch.object(a, '_xray_has_tag', return_value=False), \
+                patch.object(a, 'HYSTERIA_CFG', Path('/nonexistent/hy2.yaml')):
+            devs2 = a.build_proxy_devices(state, view=v_with_sub, hy2_online={'default': 1, 'phone': 2}, xray_conns=7)
+        self.assertEqual(devs2[0]['onlineConns'], 1)
+        self.assertAlmostEqual(devs2[0]['monthUpGb'], 1.0)
+        self.assertEqual(devs2[1]['onlineConns'], 2)
+
+        # 2. connections_detail reuses pre-fetched hy2_online without re-querying Hysteria API
+        with tempfile.TemporaryDirectory() as td:
+            hy_path = Path(td) / 'config.yaml'
+            hy_path.write_text('listen: :8443\n', encoding='utf-8')
+            with (patch.object(a, 'HYSTERIA_CFG', hy_path),
+                  patch.object(a, '_xray_has_tag', return_value=False),
+                  patch.object(a, 'run', side_effect=['', '']),
+                  patch.object(a, 'query_hysteria_online') as mock_hy2):
+                detail = a.connections_detail(hy2_online={'default': 2})
+            self.assertEqual(detail['hy2_conns'], 2)
+            self.assertEqual(detail['total'], 2)
+            mock_hy2.assert_not_called()
+
+            # 3. rules_for adds UDP 8443 rules when Hysteria2 config exists
+            v_acl = view()
+            v_acl['proxy']['allowedCidrs'] = ['198.51.100.1']
+            with patch.object(a, 'HYSTERIA_CFG', hy_path):
+                rules = a.rules_for(v_acl, ['192.0.2.9'], ['127.0.0.0/8'])
+            self.assertIn('-p udp --dport 8443 -s 192.0.2.9/32 -j DROP', rules)
+            self.assertIn('-p udp --dport 8443 -s 198.51.100.1/32 -j RETURN', rules)
+            self.assertIn('-p udp --dport 8443 -j DROP', rules)
+            self.assertNotIn('22', ''.join(rules))
 
 
 if __name__ == '__main__':

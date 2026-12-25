@@ -265,6 +265,12 @@ describe('report sanitising, history and alerts', () => {
     const p1 = buildHistoryPoint(report, 1_000_000);
     expect(p1.hit).toBe(75);
     expect(p1.rps).toBe(2);
+
+    // cacheExpired counts toward cacheable requests (60 / (60 + 20 + 20) = 60%)
+    const expiredRaw = sampleReport();
+    ((expiredRaw.nginx as Record<string, unknown>).window as Record<string, unknown>).cacheExpired = 20;
+    const pExp = buildHistoryPoint(sanitizeAgentReport(expiredRaw, 1_000_000), 1_000_000);
+    expect(pExp.hit).toBe(60);
     let history = appendHistory([], p1, 60);
     history = appendHistory(history, { ...p1, t: p1.t + 30_000 }, 60);
     expect(history).toHaveLength(1);
@@ -1868,7 +1874,7 @@ describe('VPS v1.2 telemetry, device aliases, sub-device CRUD & IP geo', () => {
       },
     });
 
-    // GET /api/admin/vps also hydrates ipGeoMap from cache for activeClients & sshLogins
+    // GET /api/admin/vps also hydrates ipGeoMap from cache for activeClients, sshLogins, topIps & sshTopIps
     const report = sampleReport({ agentVersion: '1.2.0' });
     report.activeClients = [
       {
@@ -1887,6 +1893,27 @@ describe('VPS v1.2 telemetry, device aliases, sub-device CRUD & IP geo', () => {
       },
     ];
     report.sshLogins = [{ user: 'root', ip: '8.8.8.8', method: 'publickey', at: new Date().toISOString() }];
+    await env.DB.prepare('INSERT INTO ip_geo_cache (ip, payload, updated_at) VALUES (?, ?, ?)')
+      .bind(
+        '1.1.1.1',
+        JSON.stringify({
+          country: 'AU',
+          region: 'Queensland',
+          city: 'Brisbane',
+          district: null,
+          ispDetail: 'Cloudflare',
+          asn: 13335,
+          asOrganization: 'Cloudflare',
+          latitude: null,
+          longitude: null,
+          source: 'ipwhois',
+        }),
+        now,
+      )
+      .run();
+    ((report.nginx as Record<string, unknown>).window as Record<string, unknown>).topIps = [
+      { key: '1.1.1.1', count: 12 },
+    ];
     expect((await agentSync(report)).status).toBe(200);
 
     const statusRes = await SELF.fetch(`${ORIGIN}/api/admin/vps`, { headers: adminHeaders(auth) });
@@ -1895,6 +1922,7 @@ describe('VPS v1.2 telemetry, device aliases, sub-device CRUD & IP geo', () => {
     expect(status.ipGeoMap).toEqual({
       '114.114.114.114': { label: '江苏省 南京市 玄武区', isp: '中国电信', country: 'CN' },
       '8.8.8.8': { label: 'US California Mountain View', isp: 'Google LLC', country: 'US' },
+      '1.1.1.1': { label: 'AU Queensland Brisbane', isp: 'Cloudflare', country: 'AU' },
     });
   });
 });

@@ -223,9 +223,11 @@ function collectReportPublicIps(report: VpsAgentReport | null | undefined): stri
   if (!report) return [];
   const ips: string[] = [];
   for (const client of report.activeClients ?? []) ips.push(client.ip);
-  for (const client of report.recentClients ?? []) ips.push(client.ip);
   for (const sess of report.sshSessions ?? []) ips.push(sess.ip);
   for (const login of report.sshLogins ?? []) ips.push(login.ip);
+  for (const client of report.recentClients ?? []) ips.push(client.ip);
+  for (const top of report.nginx.window.topIps ?? []) ips.push(top.key);
+  for (const top of report.firewall.sshTopIps ?? []) ips.push(top.key);
   return ips;
 }
 
