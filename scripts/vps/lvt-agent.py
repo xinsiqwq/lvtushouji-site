@@ -28,7 +28,9 @@ BASE = dict(apiRatePerSec=20, apiBurst=40, downloadConnPerIp=8,
 LIVE_BIND_HOST = '127.0.0.1'
 LIVE_BIND_PORT = 18088
 LIVE_MAX_CLIENTS = 3
-LIVE_INTERVAL_SEC = 2
+LIVE_INTERVAL_SEC = 1
+TCP_STALE_IDLE_MS = 45_000
+SSH_STALE_IDLE_MS = 180_000
 LIVE_ALLOWED_ORIGINS = frozenset({
     'https://lvtushouji.xyz',
     'https://cn.lvtushouji.xyz',
@@ -81,6 +83,10 @@ _RECENT_ERRORS_LOCK = threading.Lock()
 _RECENT_ERRORS_CACHE = {'at': 0.0, 'value': None}
 _PROBES_LOCK = threading.Lock()
 _PROBES_CACHE = {'at': 0.0, 'value': None}
+_CAKE_LOCK = threading.Lock()
+_CAKE_CACHE = {'at': 0.0, 'value': None}
+_INVOCATION_LOCK = threading.Lock()
+_INVOCATION_CACHE = {}
 _PROC_CPU_LOCK = threading.Lock()
 _PROC_CPU_PREV = {'at': 0.0, 'ticks': {}}
 
@@ -1284,8 +1290,21 @@ def _xray_has_tag(tag):
         return False
 
 
-def query_xray_stats_all():
-    instance = run('systemctl', 'show', 'xray', '-p', 'InvocationID', '--value')
+def _service_invocation_id(service, max_age_sec=10.0):
+    now = time.monotonic()
+    if max_age_sec > 0:
+        with _INVOCATION_LOCK:
+            cached = _INVOCATION_CACHE.get(service)
+            if cached is not None and now - cached[0] < max_age_sec:
+                return cached[1]
+    inst = run('systemctl', 'show', service, '-p', 'InvocationID', '--value', timeout=5)
+    with _INVOCATION_LOCK:
+        _INVOCATION_CACHE[service] = (now, inst)
+    return inst
+
+
+def query_xray_stats_all(invocation_ttl_sec=0.0):
+    instance = _service_invocation_id('xray', max_age_sec=invocation_ttl_sec)
     raw = run('xray', 'api', 'statsquery', '--server=127.0.0.1:10085')
     stats = json.loads(raw).get('stat', [])
     counters = {s['name']: int(s.get('value', 0)) for s in stats}
@@ -1325,8 +1344,8 @@ _LAST_XRAY_USERS_LOCK = threading.Lock()
 _LAST_XRAY_USERS = {'instance': '', 'users': None}
 
 
-def query_xray_stats():
-    instance, totals, per_inbound, per_user = query_xray_stats_all()
+def query_xray_stats(invocation_ttl_sec=0.0):
+    instance, totals, per_inbound, per_user = query_xray_stats_all(invocation_ttl_sec=invocation_ttl_sec)
     with _LAST_XRAY_USERS_LOCK:
         _LAST_XRAY_USERS['instance'] = instance
         _LAST_XRAY_USERS['users'] = per_user
@@ -1374,11 +1393,11 @@ def query_hysteria_online():
     return out
 
 
-def query_hysteria_traffic():
-    if not HYSTERIA_CFG.exists() or not active('hysteria-server'):
+def query_hysteria_traffic(invocation_ttl_sec=0.0, assume_active=False):
+    if not HYSTERIA_CFG.exists() or (not assume_active and not active('hysteria-server')):
         return None
     try:
-        instance = run('systemctl', 'show', 'hysteria-server', '-p', 'InvocationID', '--value', timeout=5)
+        instance = _service_invocation_id('hysteria-server', max_age_sec=invocation_ttl_sec)
     except Exception:
         instance = ''
     data = query_hysteria_api('/traffic')
@@ -1672,7 +1691,96 @@ def ssh_failures():
     return Counter(re.findall(r'Failed (?:password|publickey).*? from ([0-9.]+) port ', text))
 
 
-def connections_detail(hy2_online=None):
+def _parse_ss_socket_liveness(info):
+    """Extract kernel TCP peer idle ms and active unacked retransmit count from `ss -i` info."""
+    m_rcv = re.search(r'\blastrcv:(\d+)', info)
+    m_ack = re.search(r'\blastack:(\d+)', info)
+    m_ret = re.search(r'\bretrans:(\d+)/(\d+)', info)
+    lastrcv_ms = int(m_rcv.group(1)) if m_rcv else None
+    lastack_ms = int(m_ack.group(1)) if m_ack else None
+    curr_retrans = int(m_ret.group(1)) if m_ret else 0
+    total_retrans = int(m_ret.group(2)) if m_ret else 0
+    idle_candidates = [v for v in (lastrcv_ms, lastack_ms) if v is not None]
+    peer_idle_ms = min(idle_candidates) if idle_candidates else None
+    return peer_idle_ms, lastack_ms, curr_retrans, total_retrans
+
+
+def _is_stale_tcp_socket(sport, send_q, peer_idle_ms, lastack_ms, curr_retrans):
+    """Detect half-open / unplugged-cable zombie sockets before kernel idle eviction."""
+    if curr_retrans >= 3 and (lastack_ms is None or lastack_ms >= 8_000):
+        return True
+    if send_q > 0 and lastack_ms is not None and lastack_ms >= 12_000:
+        return True
+    if peer_idle_ms is not None:
+        limit = SSH_STALE_IDLE_MS if sport == 22 else TCP_STALE_IDLE_MS
+        if peer_idle_ms >= limit:
+            return True
+    return False
+
+
+def _parse_ss_header_fields(tokens):
+    if len(tokens) < 4:
+        return None, None, 0
+    if tokens[0].isdigit() and tokens[1].isdigit():
+        return tokens[2], tokens[3], int(tokens[1])
+    if len(tokens) >= 5 and tokens[1].isdigit() and tokens[2].isdigit():
+        return tokens[3], tokens[4], int(tokens[2])
+    if len(tokens) >= 5:
+        return tokens[3], tokens[4], 0
+    return None, None, 0
+
+
+def connections_detail_from_ss(ss_raw, hy2_online=None):
+    """Derive live per-inbound connection counts from a single `ss -Htnpi` snapshot, excluding half-open zombies."""
+    ws_conns = 0
+    xhttp_conns = 0
+    reality_ips = []
+    for header, info in _iter_ss_records(ss_raw):
+        local_ep, peer_ep, send_q = _parse_ss_header_fields(header.split())
+        if not local_ep or not peer_ep:
+            continue
+        _, sport = _split_ss_endpoint(local_ep)
+        if sport not in (18089, 18090, 8443):
+            continue
+        peer_idle_ms, lastack_ms, curr_retrans, _ = _parse_ss_socket_liveness(info)
+        if _is_stale_tcp_socket(sport, send_q, peer_idle_ms, lastack_ms, curr_retrans):
+            continue
+        if sport == 18089:
+            ws_conns += 1
+        elif sport == 18090:
+            xhttp_conns += 1
+        elif sport == 8443:
+            m_in = re.search(r'\bbytes_received:(\d+)', info)
+            m_out = re.search(r'\bbytes_sent:(\d+)', info)
+            if (int(m_in.group(1)) if m_in else 0) == 0 and (int(m_out.group(1)) if m_out else 0) == 0:
+                continue
+            peer_host, _ = _split_ss_endpoint(peer_ep)
+            norm = _normalize_peer_ip(peer_host)
+            if norm:
+                reality_ips.append(norm)
+    reality_conns = len(reality_ips)
+    by_tag = {'trojan-ws-443': ws_conns, 'vless-reality-8443': reality_conns}
+    if xhttp_conns > 0 or _xray_has_tag('vless-xhttp-443'):
+        by_tag['vless-xhttp-443'] = xhttp_conns
+    hy2_conns = 0
+    if HYSTERIA_CFG.exists():
+        online_map = hy2_online if isinstance(hy2_online, dict) else query_hysteria_online()
+        hy2_conns = sum(online_map.values())
+        by_tag[HYSTERIA_INBOUND_META[0]] = hy2_conns
+    return dict(
+        total=ws_conns + xhttp_conns + reality_conns + hy2_conns,
+        unique_ips=len(set(reality_ips)),
+        ws_conns=ws_conns,
+        xhttp_conns=xhttp_conns,
+        reality_conns=reality_conns,
+        hy2_conns=hy2_conns,
+        by_tag=by_tag,
+    )
+
+
+def connections_detail(hy2_online=None, ss_raw=None):
+    if ss_raw is not None:
+        return connections_detail_from_ss(ss_raw, hy2_online=hy2_online)
     text = run('ss', '-Htn', 'state', 'established', 'sport', '=', ':8443')
     ips = [line.split()[-1].rsplit(':', 1)[0] for line in text.splitlines() if line.strip()]
     ws_text = run('ss', '-Htn', 'state', 'established', 'sport', '=', ':18089')
@@ -1882,19 +1990,14 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
             rec = dict(
                 channels=set(), conns=0, proxyConns=0, webConns=0,
                 bytesIn=0, bytesOut=0, rtts=[], retrans=0, deviceIds=set(),
+                minIdleMs=None,
             )
             agg[ip_str] = rec
         return rec
 
     for header, info in _iter_ss_records(text):
-        tokens = header.split()
-        if len(tokens) < 4:
-            continue
-        if tokens[0].isdigit() and tokens[1].isdigit():
-            local_ep, peer_ep = tokens[2], tokens[3]
-        elif len(tokens) >= 5:
-            local_ep, peer_ep = tokens[3], tokens[4]
-        else:
+        local_ep, peer_ep, send_q = _parse_ss_header_fields(header.split())
+        if not local_ep or not peer_ep:
             continue
         _, sport = _split_ss_endpoint(local_ep)
         peer_host, _ = _split_ss_endpoint(peer_ep)
@@ -1907,12 +2010,14 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
         m_rtt = re.search(r'\brtt:(\d+(?:\.\d+)?)/', info)
         m_in = re.search(r'\bbytes_received:(\d+)', info)
         m_out = re.search(r'\bbytes_sent:(\d+)', info)
-        m_ret = re.search(r'\bretrans:\d+/(\d+)', info)
         m_busy = re.search(r'\bbusy:(\d+)ms', info)
+        peer_idle_ms, lastack_ms, curr_retrans, retrans = _parse_ss_socket_liveness(info)
+
+        if _is_stale_tcp_socket(sport, send_q, peer_idle_ms, lastack_ms, curr_retrans):
+            continue
 
         bytes_in = int(m_in.group(1)) if m_in else 0
         bytes_out = int(m_out.group(1)) if m_out else 0
-        retrans = int(m_ret.group(1)) if m_ret else 0
         busy_ms = int(m_busy.group(1)) if m_busy else 0
 
         if sport == 8443 and bytes_in == 0 and bytes_out == 0:
@@ -1926,6 +2031,9 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
         rec['bytesIn'] += bytes_in
         rec['bytesOut'] += bytes_out
         rec['retrans'] += retrans
+        if peer_idle_ms is not None:
+            if rec['minIdleMs'] is None or peer_idle_ms < rec['minIdleMs']:
+                rec['minIdleMs'] = peer_idle_ms
         if m_rtt:
             rec['rtts'].append(float(m_rtt.group(1)))
 
@@ -2021,6 +2129,7 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
                     rec['deviceIds'].add(val['deviceId'])
             rec['conns'] += cnt
             rec['proxyConns'] += cnt
+            rec['minIdleMs'] = 0
     elif isinstance(hysteria_online, (list, tuple, set)):
         for item in hysteria_online:
             if isinstance(item, str):
@@ -2030,6 +2139,7 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
                     rec['channels'].add('hysteria2')
                     rec['conns'] += 1
                     rec['proxyConns'] += 1
+                    rec['minIdleMs'] = 0
             elif isinstance(item, dict):
                 ip_str = _normalize_peer_ip(str(item.get('ip', '')))
                 if ip_str:
@@ -2038,10 +2148,10 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
                     cnt = max(1, int(item.get('conns', 1) or 1))
                     rec['conns'] += cnt
                     rec['proxyConns'] += cnt
+                    rec['minIdleMs'] = 0
                     if isinstance(item.get('deviceId'), str) and item['deviceId']:
                         rec['deviceIds'].add(item['deviceId'])
 
-    seen_iso = iso(now)
     out = []
     for ip_str, rec in agg.items():
         rx_bps = 0.0
@@ -2064,6 +2174,8 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
         ordered_ch = [c for c in CLIENT_CHANNEL_ORDER if c in rec['channels']]
         rtts = sorted(rec['rtts'])
         rtt_ms = round(percentile(rtts, 50), 1) if rtts else None
+        idle_ms = rec['minIdleMs']
+        last_seen_ts = now - (idle_ms / 1000.0) if (idle_ms is not None and idle_ms >= 0) else now
         entry = dict(
             ip=ip_str,
             channels=ordered_ch,
@@ -2076,7 +2188,7 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
             bytesOut=rec['bytesOut'],
             rttMs=rtt_ms,
             retrans=rec['retrans'],
-            lastSeen=seen_iso,
+            lastSeen=iso(last_seen_ts),
         )
         if rec['deviceIds']:
             entry['deviceIds'] = sorted(rec['deviceIds'])
@@ -2097,14 +2209,25 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
     return out[:60]
 
 
+def collect_ss_snapshot():
+    return run(
+        'ss', '-Htnpi', 'state', 'established',
+        '( sport = :443 or sport = :8443 or sport = :18089 or sport = :18090 or sport = :22 )',
+        timeout=5,
+    )
+
+
 def collect_active_clients(proxy_ip_seen, web_ip_seen, prev_bytes_map, now=None, xhttp_ip_seen=None, return_meta=False,
                            trojan_conns=None, xhttp_conns=None, live_sse_ips=None, trusted_ssh_ips=None,
-                           hysteria_online=None):
+                           hysteria_online=None, ss_raw=None):
     ts = time.time() if now is None else now
-    try:
-        raw = run('ss', '-Htnpi', 'state', 'established', '( sport = :443 or sport = :8443 or sport = :22 )', timeout=5)
-    except Exception:
-        return ([], 0) if return_meta else []
+    if ss_raw is None:
+        try:
+            raw = run('ss', '-Htnpi', 'state', 'established', '( sport = :443 or sport = :8443 or sport = :22 )', timeout=5)
+        except Exception:
+            return ([], 0) if return_meta else []
+    else:
+        raw = ss_raw
     hy2_online = hysteria_online if hysteria_online is not None else (query_hysteria_online() if HYSTERIA_CFG.exists() else None)
     hy2_peers = hy2_online
     if isinstance(hy2_online, dict) and hy2_online:
@@ -2271,12 +2394,24 @@ def run_outbound_probes(force=False):
     return list(out)
 
 
-def collect_line_health(active_clients=None, force_probes=False, total_segs_out=0):
+def collect_line_health(active_clients=None, force_probes=False, total_segs_out=0, cake_ttl_sec=0.0):
     cake = None
-    try:
-        cake = parse_tc_cake(run('tc', '-s', 'qdisc', 'show', timeout=5))
-    except Exception:
-        cake = None
+    now_mono = time.monotonic()
+    use_cached_cake = False
+    if cake_ttl_sec > 0.0:
+        with _CAKE_LOCK:
+            if _CAKE_CACHE['at'] > 0.0 and now_mono - _CAKE_CACHE['at'] < cake_ttl_sec:
+                cake = _CAKE_CACHE['value']
+                use_cached_cake = True
+    if not use_cached_cake:
+        try:
+            cake = parse_tc_cake(run('tc', '-s', 'qdisc', 'show', timeout=5))
+        except Exception:
+            cake = None
+        if cake_ttl_sec > 0.0:
+            with _CAKE_LOCK:
+                _CAKE_CACHE['at'] = now_mono
+                _CAKE_CACHE['value'] = cake
     clients = active_clients or []
     rtts = sorted(c['rttMs'] for c in clients if c.get('rttMs') is not None)
     p50 = round(percentile(rtts, 50), 1) if rtts else None
@@ -2757,22 +2892,28 @@ class LiveSampler:
         # 3. Cached slow probes
         traffic = self._cached('vnstat', 30, vnstat, None)
         cert = self._cached('cert', 60, certificate, None)
-        services = self._cached('services', 15, services_status, [])
+        services = self._cached('services', 8, services_status, [])
         errs = self._cached('errors', 10, lambda: recent_errors(max_age_sec=10), [])
         block_bt = self._cached('block_torrent', 30, self._read_block_torrent, False)
-        processes = self._cached('processes', 10, collect_top_processes, [])
-        ssh_sessions, ssh_logins = self._cached('ssh_audit', 10, collect_ssh_audit, ([], []))
+        processes = self._cached('processes', 8, collect_top_processes, [])
+        ssh_sessions, ssh_logins = self._cached('ssh_audit', 8, collect_ssh_audit, ([], []))
 
-        # 4. Fast Nginx + Xray + Hysteria2 + Online Clients probes (read-only snapshot of Agent.state)
-        nginx_active = self._safe(lambda: active('nginx'), False)
+        # 4. Fast Nginx + Xray + Hysteria2 + Online Clients probes (single ss snapshot, cached service state)
+        svc_active_map = {s['name']: bool(s.get('active')) for s in services if isinstance(s, dict) and s.get('name')}
+        nginx_active = svc_active_map['nginx'] if 'nginx' in svc_active_map else self._safe(lambda: active('nginx'), False)
         active_conns = self._safe(stub, 0)
-        xray_active = self._safe(lambda: active('xray'), False)
+        xray_active = svc_active_map['xray'] if 'xray' in svc_active_map else self._safe(lambda: active('xray'), False)
         hy2_exists = HYSTERIA_CFG.exists()
-        hy2_active = self._safe(lambda: active('hysteria-server'), False) if hy2_exists else False
+        hy2_active = (
+            svc_active_map['hysteria-server']
+            if 'hysteria-server' in svc_active_map
+            else (self._safe(lambda: active('hysteria-server'), False) if hy2_exists else False)
+        )
         hy2_port = _read_hysteria_port()
         hy2_online = self._safe(query_hysteria_online, {}) if hy2_active else {}
+        ss_raw = self._safe(collect_ss_snapshot, None)
         conn_detail = self._safe(
-            lambda: connections_detail(hy2_online=hy2_online),
+            lambda: connections_detail(hy2_online=hy2_online, ss_raw=ss_raw) if ss_raw is not None else connections_detail(hy2_online=hy2_online),
             dict(total=0, unique_ips=0, ws_conns=0, xhttp_conns=0, reality_conns=0, hy2_conns=0, by_tag={}),
         )
 
@@ -2788,10 +2929,14 @@ class LiveSampler:
                 live_sse_ips=live_sse_ips,
                 trusted_ssh_ips=trusted_ssh,
                 hysteria_online=hy2_online,
+                ss_raw=ss_raw,
             ),
             ([], 0),
         )
-        line_health = self._safe(lambda: collect_line_health(active_clients, total_segs_out=segs_out), None)
+        line_health = self._safe(
+            lambda: collect_line_health(active_clients, total_segs_out=segs_out, cake_ttl_sec=3.0),
+            None,
+        )
 
         state_snap = self._snapshot_agent_state()
         today = dt.date.today().isoformat()
@@ -2801,7 +2946,10 @@ class LiveSampler:
         xray_users = None
         xray_inst = ''
         if xray_active:
-            q = self._safe(query_xray_stats, None)
+            q = self._safe(
+                (lambda: query_xray_stats(invocation_ttl_sec=10.0)) if query_xray_stats is _ORIG_QUERY_XRAY_STATS else query_xray_stats,
+                None,
+            )
             if q is not None:
                 instance, totals, per_inbound = q
                 xray_inst = instance
@@ -2827,7 +2975,7 @@ class LiveSampler:
         hy2_users = None
         hy2_inst = ''
         if hy2_active:
-            hq = self._safe(query_hysteria_traffic, None)
+            hq = self._safe(lambda: query_hysteria_traffic(invocation_ttl_sec=10.0, assume_active=True), None)
             if hq is not None:
                 hy2_inst, hy2_totals, hy2_users = hq
                 update_hysteria_inbound_usage(state_snap, today, hy2_totals, hy2_inst, now=now_ts)
@@ -3219,8 +3367,9 @@ class Agent:
         hy2_active = active('hysteria-server') if hy2_exists else False
         hy2_port = _read_hysteria_port()
         hy2_online = self.probe(query_hysteria_online, {}) if hy2_active else {}
+        ss_raw = self.probe(collect_ss_snapshot, None, label='ss_snapshot')
         conn_detail = self.probe(
-            lambda: connections_detail(hy2_online=hy2_online),
+            lambda: connections_detail(hy2_online=hy2_online, ss_raw=ss_raw) if ss_raw is not None else connections_detail(hy2_online=hy2_online),
             dict(total=0, unique_ips=0, ws_conns=0, xhttp_conns=0, reality_conns=0, hy2_conns=0, by_tag={}),
             label='connections_detail',
         )
@@ -3243,6 +3392,7 @@ class Agent:
                 live_sse_ips=live_sse_ips,
                 trusted_ssh_ips=trusted_ssh,
                 hysteria_online=hy2_online,
+                ss_raw=ss_raw,
             ),
             ([], 0),
             label='active_clients',

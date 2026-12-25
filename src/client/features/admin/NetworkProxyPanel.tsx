@@ -67,13 +67,13 @@ type Props = {
 };
 
 const POLL_MS = 60_000;
-const LIVE_RING_MAX = 60;
+const LIVE_RING_MAX = 120;
 const LIVE_CONNECT_TIMEOUT_MS = 12_000;
 const LIVE_NOTICE_EXPIRED = '5 分钟实时会话已到期，已自动切回常规心跳（可随时重新开启）';
-const LIVE_NOTICE_HIDDEN = '标签页切入后台已暂停实时推流';
+const LIVE_NOTICE_HIDDEN = '标签页切入后台已暂停实时推流，切回后自动恢复';
 const LIVE_NOTICE_FALLBACK = '无法直连 cn.lvtushouji.xyz 实时流，已自动保持 Cloudflare 60 秒轮询';
 const LIVE_NOTICE_AUTO_FALLBACK =
-  '暂未直连 cn.lvtushouji.xyz 实时流，已自动保持常规心跳轮询（可点「实时 2s」重试）';
+  '暂未直连 cn.lvtushouji.xyz 实时流，已自动保持常规心跳轮询（可点「实时 1s」重试）';
 
 type LivePhase = 'idle' | 'connecting' | 'live' | 'renewing';
 type TrendView = 'live' | '24h' | '30d';
@@ -1229,7 +1229,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const [liveRing, setLiveRing] = useState<LiveRingPoint[]>([]);
   const [liveExpiresAtMs, setLiveExpiresAtMs] = useState<number | null>(null);
   const [liveRemainSec, setLiveRemainSec] = useState(0);
-  const [liveIntervalSec, setLiveIntervalSec] = useState(2);
+  const [liveIntervalSec, setLiveIntervalSec] = useState(1);
   const [liveNotice, setLiveNotice] = useState('');
   const [liveNoticeTone, setLiveNoticeTone] = useState<'info' | 'warn'>('info');
   const [trendView, setTrendView] = useState<TrendView>('24h');
@@ -1242,6 +1242,10 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   const liveAbortRef = useRef<AbortController | null>(null);
   const liveSessionRef = useRef(0);
   const liveActiveRef = useRef(false);
+  const liveUserStoppedRef = useRef(false);
+  const livePausedByHiddenRef = useRef(false);
+  const liveAutoRenewedExpRef = useRef<number | null>(null);
+  const liveReconnectTimerRef = useRef<number | null>(null);
   const autoStartedLiveRef = useRef(false);
   const autoSwitchedLiveTrendRef = useRef(false);
   const mountedRef = useRef(true);
@@ -1291,7 +1295,21 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
   }, []);
 
   const stopLive = useCallback(
-    (notice = '', tone: 'info' | 'warn' = 'info', opts?: { refreshAfter?: boolean }) => {
+    (
+      notice = '',
+      tone: 'info' | 'warn' = 'info',
+      opts?: { refreshAfter?: boolean; userInitiated?: boolean; hiddenPause?: boolean },
+    ) => {
+      if (liveReconnectTimerRef.current !== null) {
+        window.clearTimeout(liveReconnectTimerRef.current);
+        liveReconnectTimerRef.current = null;
+      }
+      if (opts?.userInitiated) {
+        liveUserStoppedRef.current = true;
+        livePausedByHiddenRef.current = false;
+      } else if (opts?.hiddenPause) {
+        livePausedByHiddenRef.current = true;
+      }
       liveSessionRef.current += 1;
       liveAbortRef.current?.abort('stop');
       liveAbortRef.current = null;
@@ -1313,11 +1331,18 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
 
   const startLive = useCallback(
     async (isRenew = false, opts?: { silentFallback?: boolean }) => {
+      if (liveReconnectTimerRef.current !== null) {
+        window.clearTimeout(liveReconnectTimerRef.current);
+        liveReconnectTimerRef.current = null;
+      }
       if (document.hidden) {
+        livePausedByHiddenRef.current = true;
         setLiveNotice(LIVE_NOTICE_HIDDEN);
         setLiveNoticeTone('info');
         return;
       }
+      liveUserStoppedRef.current = false;
+      livePausedByHiddenRef.current = false;
       autoStartedLiveRef.current = true;
       const sessionId = ++liveSessionRef.current;
       liveAbortRef.current?.abort('restart');
@@ -1335,6 +1360,16 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
       let handshakeTimedOut = false;
       let receivedFrame = false;
       const silentFallback = Boolean(opts?.silentFallback);
+      const scheduleAutoReconnect = (delayMs: number) => {
+        if (!mountedRef.current || liveUserStoppedRef.current || document.hidden) return;
+        if (liveReconnectTimerRef.current !== null) window.clearTimeout(liveReconnectTimerRef.current);
+        liveReconnectTimerRef.current = window.setTimeout(() => {
+          liveReconnectTimerRef.current = null;
+          if (!mountedRef.current || liveUserStoppedRef.current || document.hidden || liveActiveRef.current) return;
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+          void startLive(false, { silentFallback: true });
+        }, delayMs);
+      };
       try {
         const tokenRes = await apiJson<VpsLiveTokenResponse>('/api/admin/vps/live-token', {
           method: 'POST',
@@ -1359,7 +1394,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           Number.isFinite(parsedExp) && parsedExp > nowMs + 5_000 && parsedExp <= nowMs + 3_600_000
             ? parsedExp
             : nowMs + 300_000;
-        const intervalSec = Math.max(1, Math.round(tokenRes.intervalSec || 2));
+        const intervalSec = Math.max(1, Math.round(tokenRes.intervalSec || 1));
 
         const connectTimer = window.setTimeout(() => {
           handshakeTimedOut = true;
@@ -1388,6 +1423,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           throw new Error(`live stream HTTP ${response.status}`);
         }
 
+        liveAutoRenewedExpRef.current = null;
         setLivePhase('live');
         setLiveExpiresAtMs(validExp);
         setLiveRemainSec(Math.max(1, Math.ceil((validExp - Date.now()) / 1000)));
@@ -1488,7 +1524,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
 
         if (!mountedRef.current || liveSessionRef.current !== sessionId) return;
         if (expiredReceived || Date.now() >= validExp - 1_500) {
-          stopLive(LIVE_NOTICE_EXPIRED, 'info', { refreshAfter: true });
+          if (!document.hidden && !liveUserStoppedRef.current) {
+            void startLive(true, { silentFallback: true });
+          } else {
+            stopLive(LIVE_NOTICE_EXPIRED, 'info', { refreshAfter: true });
+          }
         } else if (!controller.signal.aborted) {
           const useCalmFallback = silentFallback && !receivedFrame;
           stopLive(
@@ -1496,6 +1536,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             useCalmFallback ? 'info' : 'warn',
             { refreshAfter: true },
           );
+          if (receivedFrame) scheduleAutoReconnect(6_000);
         }
       } catch {
         if (!mountedRef.current || liveSessionRef.current !== sessionId) return;
@@ -1505,6 +1546,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
           useCalmFallback ? LIVE_NOTICE_AUTO_FALLBACK : LIVE_NOTICE_FALLBACK,
           useCalmFallback ? 'info' : 'warn',
         );
+        if (receivedFrame) scheduleAutoReconnect(6_000);
       }
     },
     [stopLive],
@@ -1516,6 +1558,10 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     void load(false);
     return () => {
       mountedRef.current = false;
+      if (liveReconnectTimerRef.current !== null) {
+        window.clearTimeout(liveReconnectTimerRef.current);
+        liveReconnectTimerRef.current = null;
+      }
       activeRead.current?.abort();
       liveSessionRef.current += 1;
       liveAbortRef.current?.abort('unmount');
@@ -1525,19 +1571,44 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
 
   useEffect(() => {
     const onVisibility = () => {
-      if (document.hidden && liveActiveRef.current) {
-        stopLive(LIVE_NOTICE_HIDDEN, 'info');
+      if (document.hidden) {
+        if (liveActiveRef.current) {
+          stopLive(LIVE_NOTICE_HIDDEN, 'info', { hiddenPause: true });
+        }
+      } else if (livePausedByHiddenRef.current && !liveUserStoppedRef.current && !liveActiveRef.current) {
+        livePausedByHiddenRef.current = false;
+        void startLive(false, { silentFallback: true });
+      }
+    };
+    const onOnline = () => {
+      if (!document.hidden && !liveUserStoppedRef.current && !liveActiveRef.current && autoStartedLiveRef.current) {
+        void startLive(false, { silentFallback: true });
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [stopLive]);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [stopLive, startLive]);
 
   useEffect(() => {
     if (livePhase !== 'live' || liveExpiresAtMs === null) return;
     const tick = () => {
       const rem = Math.max(0, Math.ceil((liveExpiresAtMs - Date.now()) / 1000));
       setLiveRemainSec(rem);
+      if (
+        rem <= 25 &&
+        rem > 0 &&
+        !document.hidden &&
+        !liveUserStoppedRef.current &&
+        liveAutoRenewedExpRef.current !== liveExpiresAtMs
+      ) {
+        liveAutoRenewedExpRef.current = liveExpiresAtMs;
+        void startLive(true, { silentFallback: true });
+        return;
+      }
       if (rem <= 0) {
         stopLive(LIVE_NOTICE_EXPIRED, 'info', { refreshAfter: true });
       }
@@ -1545,7 +1616,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
     tick();
     const timer = window.setInterval(tick, 1_000);
     return () => window.clearInterval(timer);
-  }, [livePhase, liveExpiresAtMs, stopLive]);
+  }, [livePhase, liveExpiresAtMs, stopLive, startLive]);
 
   useEffect(() => {
     if (livePhase === 'live' && liveRing.length >= 2 && !autoSwitchedLiveTrendRef.current) {
@@ -2036,7 +2107,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                 className={ghostBtn}
               >
                 <Radio className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
-                开启 2 秒实时监控
+                开启 1 秒实时监控
               </button>
             )}
             {livePhase === 'connecting' && (
@@ -2048,7 +2119,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                   连接实时流…
                 </span>
-                <button type="button" onClick={() => stopLive()} className={ghostBtn}>
+                <button
+                  type="button"
+                  onClick={() => stopLive('', 'info', { userInitiated: true })}
+                  className={ghostBtn}
+                >
                   <Square className="h-3 w-3" aria-hidden="true" />
                   停止实时监控
                 </button>
@@ -2066,7 +2141,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                   </span>
                   {livePhase === 'renewing'
                     ? '续期连接中…'
-                    : `实时 · ${liveIntervalSec}s · 剩余 ${fmtCountdown(liveRemainSec)}`}
+                    : `实时 · ${liveIntervalSec}s · 自动续期 (${fmtCountdown(liveRemainSec)})`}
                 </span>
                 <button
                   type="button"
@@ -2075,11 +2150,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                   className={ghostBtn}
                 >
                   <RotateCw className={`h-3.5 w-3.5 ${livePhase === 'renewing' ? 'animate-spin' : ''}`} aria-hidden="true" />
-                  续期 5 分钟
+                  立即续期
                 </button>
                 <button
                   type="button"
-                  onClick={() => stopLive('', 'info', { refreshAfter: true })}
+                  onClick={() => stopLive('', 'info', { refreshAfter: true, userInitiated: true })}
                   className={ghostBtn}
                 >
                   <Square className="h-3 w-3" aria-hidden="true" />
@@ -2308,11 +2383,11 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                 ) : livePhase === 'connecting' ? (
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11.5px] text-emerald-500">
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                    正在连接每 2 秒实时刷新…
+                    正在连接每 {liveIntervalSec} 秒实时刷新…
                   </span>
                 ) : (
                   <span className="inline-flex items-center rounded-full bg-page px-2.5 py-0.5 text-[11.5px] text-ink-muted">
-                    当前为常规心跳（点「实时 2s」开启秒级刷新）
+                    当前为常规心跳（点「实时 {liveIntervalSec}s」开启秒级刷新）
                   </span>
                 )}
               </div>
@@ -2480,7 +2555,9 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
                   ) : livePhase === 'connecting' ? (
                     <Loader2 className="h-3 w-3 animate-spin text-emerald-500" aria-hidden="true" />
                   ) : null}
-                  {liveRunning && liveSeries.count < 2 ? `实时 2s (${liveSeries.count}/2)` : '实时 2s'}
+                  {liveRunning && liveSeries.count < 2
+                    ? `实时 ${liveIntervalSec}s (${liveSeries.count}/2)`
+                    : `实时 ${liveIntervalSec}s`}
                 </button>
                 <button
                   type="button"
@@ -2719,6 +2796,7 @@ export default function NetworkProxyPanel({ onStatus, onError }: Props) {
             geoMap={geoMap}
             now={now}
             isLive={Boolean(liveFrame && isLiveStreaming)}
+            liveIntervalSec={liveIntervalSec}
             canControl={canControl}
             writing={writing}
             onAliasesChange={handleAliasesChange}

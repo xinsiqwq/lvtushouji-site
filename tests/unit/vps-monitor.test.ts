@@ -1037,7 +1037,7 @@ describe('Plan C telemetry sanitization, daily rollups, live token & Admin CSP',
     expect(okRes.status).toBe(200);
     const body = (await okRes.json()) as VpsLiveTokenResponse;
     expect(body.streamUrl).toBe(VPS_LIVE_STREAM_URL);
-    expect(body.intervalSec).toBe(2);
+    expect(body.intervalSec).toBe(1);
 
     const parts = body.token.split('.');
     expect(parts).toHaveLength(4);

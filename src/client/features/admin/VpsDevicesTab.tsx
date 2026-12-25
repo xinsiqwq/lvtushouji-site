@@ -49,6 +49,7 @@ export type VpsDevicesTabProps = {
   geoMap: Record<string, VpsIpGeoSummary>;
   now: number;
   isLive: boolean;
+  liveIntervalSec?: number;
   canControl: boolean;
   writing: boolean;
   onAliasesChange: (aliases: VpsDeviceAlias[]) => void;
@@ -651,6 +652,7 @@ export default function VpsDevicesTab({
   geoMap,
   now,
   isLive,
+  liveIntervalSec = 1,
   canControl,
   writing,
   onAliasesChange,
@@ -1293,7 +1295,7 @@ export default function VpsDevicesTab({
             </span>
             {isLive && clientView === 'online' && (
               <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-500">
-                2s 实时刷新
+                {liveIntervalSec}s 实时刷新
               </span>
             )}
           </div>

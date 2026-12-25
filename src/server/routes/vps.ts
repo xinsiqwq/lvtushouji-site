@@ -688,7 +688,7 @@ vpsRoutes.post('/api/admin/vps/live-token', async (c) => {
     streamUrl: VPS_LIVE_STREAM_URL,
     token,
     expiresAt,
-    intervalSec: 2,
+    intervalSec: 1,
   } satisfies VpsLiveTokenResponse);
 });
 

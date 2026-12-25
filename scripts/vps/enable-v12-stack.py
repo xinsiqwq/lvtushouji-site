@@ -36,8 +36,13 @@ CERT_FULLCHAIN = f'/etc/letsencrypt/live/{DOMAIN}/fullchain.pem'
 CERT_PRIVKEY = f'/etc/letsencrypt/live/{DOMAIN}/privkey.pem'
 
 SYSCTL_CONTENT = (
-    '# LVT v1.2 low-latency TCP pacing buffer\n'
+    '# LVT v1.2 low-latency TCP pacing & dead-peer detection\n'
     'net.ipv4.tcp_notsent_lowat = 131072\n'
+    'net.ipv4.tcp_keepalive_time = 20\n'
+    'net.ipv4.tcp_keepalive_intvl = 5\n'
+    'net.ipv4.tcp_keepalive_probes = 3\n'
+    'net.ipv4.tcp_retries2 = 8\n'
+    'net.netfilter.nf_conntrack_udp_timeout_stream = 45\n'
 )
 
 HYSTERIA_SERVICE_CONTENT = """[Unit]
@@ -190,6 +195,9 @@ def render_xray_v12(
             rs['dest'] = reality_dest
             rs['serverNames'] = [reality_sni]
             rs['maxTimeDiff'] = 60000
+            sockopt = ss.setdefault('sockopt', {})
+            sockopt['tcpKeepAliveIdle'] = 15
+            sockopt['tcpKeepAliveInterval'] = 5
         elif tag == 'vless-xhttp-443':
             has_xhttp = True
 
@@ -357,9 +365,15 @@ def render_common_v12(common_text, ws_path, xhttp_path):
 
 
 def render_site_v12(site_text, xhttp_path):
-    """Idempotently inject # BEGIN LVT_XHTTP .. # END LVT_XHTTP right after the WS location block."""
+    """Idempotently enable TCP keepalive on :443 and inject # BEGIN LVT_XHTTP .. # END LVT_XHTTP."""
     _validate_path(xhttp_path, 'xhttp_path')
     eol = '\r\n' if '\r\n' in site_text else '\n'
+    site_text = re.sub(
+        r'^([ \t]*listen[ \t]+(?:\[::\]:)?443[ \t]+ssl[ \t]+http2)(?![^;\n]*so_keepalive)([ \t]*;)',
+        r'\1 so_keepalive=15s:5s:3\2',
+        site_text,
+        flags=re.MULTILINE,
+    )
     xhttp_block = (
         f'    # BEGIN LVT_XHTTP\n'
         f'    location ^~ {xhttp_path} {{\n'
@@ -424,10 +438,22 @@ def render_hysteria_config(default_password, stats_secret, port=HYSTERIA_PORT, d
         f'bandwidth:\n'
         f'  up: 100 mbps\n'
         f'  down: 100 mbps\n\n'
+        f'quic:\n'
+        f'  maxIdleTimeout: 20s\n\n'
         f'trafficStats:\n'
         f'  listen: 127.0.0.1:19999\n'
         f'  secret: {json.dumps(stats_secret)}\n'
     )
+
+
+def ensure_hysteria_quic_timeout(hy2_text, timeout='20s'):
+    """Idempotently ensure quic.maxIdleTimeout is set in existing Hysteria2 YAML."""
+    if not hy2_text or re.search(r'^\s*maxIdleTimeout\s*:', hy2_text, re.MULTILINE):
+        return hy2_text
+    eol = '\r\n' if '\r\n' in hy2_text else '\n'
+    if re.search(r'^quic\s*:', hy2_text, re.MULTILINE):
+        return re.sub(r'^(quic\s*:[ \t]*\r?\n)', rf'\1  maxIdleTimeout: {timeout}{eol}', hy2_text, count=1, flags=re.MULTILINE)
+    return hy2_text.rstrip() + f'{eol}{eol}quic:{eol}  maxIdleTimeout: {timeout}{eol}'
 
 
 def render_agent_service_v12(service_text):
@@ -684,9 +710,9 @@ def apply_stack(backup=None, with_hysteria2=True, xhttp_path_arg='',
     svc_changed = False
     hy2_created = False
     try:
-        # 1. Kernel tcp_notsent_lowat
+        # 1. Kernel tcp_notsent_lowat & dead-peer TCP/UDP keepalive timeouts
         _atomic_write(SYSCTL_FILE, SYSCTL_CONTENT, 0o644)
-        _check('sysctl', '-w', 'net.ipv4.tcp_notsent_lowat=131072', timeout=10)
+        _check('sysctl', '--load=' + str(SYSCTL_FILE), timeout=10)
 
         # 2. Xray
         if xray_new != xray_orig:
@@ -711,8 +737,13 @@ def apply_stack(backup=None, with_hysteria2=True, xhttp_path_arg='',
         if with_hysteria2:
             _install_hysteria_binary()
             HYSTERIA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+            hy2_updated = False
             if HYSTERIA_CFG.exists():
-                hy2_text = HYSTERIA_CFG.read_text(encoding='utf-8')
+                hy2_orig = HYSTERIA_CFG.read_text(encoding='utf-8')
+                hy2_text = ensure_hysteria_quic_timeout(hy2_orig)
+                if hy2_text != hy2_orig:
+                    _atomic_write(HYSTERIA_CFG, hy2_text, 0o600)
+                    hy2_updated = True
             else:
                 hy2_text = render_hysteria_config(secrets.token_urlsafe(24), secrets.token_hex(16))
                 _atomic_write(HYSTERIA_CFG, hy2_text, 0o600)
@@ -724,6 +755,8 @@ def apply_stack(backup=None, with_hysteria2=True, xhttp_path_arg='',
             _check('systemctl', 'daemon-reload', timeout=15)
             _check('ufw', 'allow', f'{HYSTERIA_PORT}/udp', 'comment', 'Hysteria2 UDP Proxy', timeout=15)
             _check('systemctl', 'enable', '--now', 'hysteria-server', timeout=20)
+            if hy2_updated:
+                _check('systemctl', 'restart', 'hysteria-server', timeout=20)
             time.sleep(1)
             if _run('systemctl', 'is-active', 'hysteria-server') != 'active':
                 raise RuntimeError('hysteria-server failed to start')

@@ -1162,6 +1162,8 @@ server {
         self.assertEqual(rs['maxTimeDiff'], 60000)
         self.assertEqual(rs['privateKey'], 'KEEP-PRIV-KEY')
         self.assertEqual(rs['shortIds'], ['deadbeef'])
+        self.assertEqual(by_tag['vless-reality-8443']['streamSettings']['sockopt'],
+                         {'tcpKeepAliveIdle': 15, 'tcpKeepAliveInterval': 5})
         self.assertEqual(obj['dns'], {'servers': ['1.1.1.1', '8.8.8.8'], 'queryStrategy': 'UseIPv4'})
         self.assertEqual(obj['outbounds'][0]['settings']['domainStrategy'], 'UseIPv4')
         self.assertTrue(obj['policy']['levels']['0']['statsUserUplink'])
@@ -1221,6 +1223,7 @@ log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$
         site_new = v12_mod.render_site_v12(sample_site, '/xhttp/testpath99')
         self.assertIn('# BEGIN LVT_XHTTP', site_new)
         self.assertIn('location ^~ /xhttp/testpath99 {', site_new)
+        self.assertIn('listen 443 ssl http2 so_keepalive=15s:5s:3;', site_new)
         self.assertIn('proxy_pass http://127.0.0.1:18090;', site_new)
         self.assertIn('proxy_buffering off;', site_new)
         self.assertIn('proxy_request_buffering off;', site_new)
@@ -1737,6 +1740,45 @@ log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$
             self.assertIn('-p udp --dport 8443 -s 198.51.100.1/32 -j RETURN', rules)
             self.assertIn('-p udp --dport 8443 -j DROP', rules)
             self.assertNotIn('22', ''.join(rules))
+
+    def test_v12_zombie_socket_eviction_and_true_last_seen(self):
+        now = 1_750_000_500.0
+        ss_raw = '\n'.join([
+            # 1. Dead 28-minute idle XHTTP client on :443 + loopback :18090 -> MUST be excluded!
+            '0 0 10.8.14.2:443 110.229.3.239:16347 users:(("nginx",pid=100,fd=16))',
+            '\t bbr rtt:176.7/31.2 bytes_sent:3881 bytes_received:2450 segs_out:8 lastsnd:1705264 lastrcv:1705092 lastack:1705092',
+            '0 0 127.0.0.1:18090 127.0.0.1:58232 users:(("xray",pid=200,fd=26))',
+            '\t bbr rtt:0.02/0.01 bytes_sent:1121 bytes_received:573 segs_out:2 lastsnd:1705264 lastrcv:1705264 lastack:1705264',
+            # 2. Unplugged-cable Reality socket actively stalling (curr_retrans=4, lastack=11s) -> MUST be excluded!
+            '0 0 [::ffff:10.8.14.2]:8443 [::ffff:198.51.100.50]:50001 users:(("xray",pid=200,fd=30))',
+            '\t bbr rtt:190.0/10.0 bytes_sent:50000 bytes_received:10000 segs_out:40 retrans:4/8 lastsnd:12000 lastrcv:15000 lastack:11000',
+            # 3. Unplugged-cable socket with stuck Send-Q > 0 and lastack=14s -> MUST be excluded!
+            '0 4096 [::ffff:10.8.14.2]:8443 [::ffff:198.51.100.51]:50002 users:(("xray",pid=200,fd=31))',
+            '\t bbr rtt:185.0/10.0 bytes_sent:60000 bytes_received:12000 segs_out:50 retrans:1/2 lastsnd:14000 lastrcv:20000 lastack:14000',
+            # 4. Healthy idle keepalive client (lastrcv=120s ago, BUT keepalive ACK reset lastack=6s ago!) -> MUST be kept with lastSeen = now - 6s!
+            '0 0 [::ffff:10.8.14.2]:8443 [::ffff:203.0.113.20]:50003 users:(("xray",pid=200,fd=32))',
+            '\t bbr rtt:160.0/5.0 bytes_sent:80000 bytes_received:20000 segs_out:70 retrans:0/0 lastsnd:120000 lastrcv:120000 lastack:6000',
+        ])
+        with patch.object(a, '_xray_has_tag', return_value=True), \
+                patch.object(a, 'HYSTERIA_CFG', Path('/nonexistent/hy2.yaml')):
+            detail = a.connections_detail(hy2_online={}, ss_raw=ss_raw)
+        self.assertEqual(detail['xhttp_conns'], 0)
+        self.assertEqual(detail['reality_conns'], 1)
+        self.assertEqual(detail['total'], 1)
+
+        clients = a.parse_ss_clients(
+            ss_raw, {}, {}, {}, now,
+            trojan_conns=detail['ws_conns'], xhttp_conns=detail['xhttp_conns'],
+        )
+        self.assertEqual([c['ip'] for c in clients], ['203.0.113.20'])
+        self.assertEqual(clients[0]['channels'], ['reality'])
+        self.assertEqual(clients[0]['lastSeen'], a.iso(now - 6.0))
+
+        # ensure_hysteria_quic_timeout is idempotent
+        hy_old = 'listen: :8443\nbandwidth:\n  up: 100 mbps\n'
+        hy_new = v12_mod.ensure_hysteria_quic_timeout(hy_old, '20s')
+        self.assertIn('maxIdleTimeout: 20s', hy_new)
+        self.assertEqual(v12_mod.ensure_hysteria_quic_timeout(hy_new, '20s'), hy_new)
 
 
 if __name__ == '__main__':
