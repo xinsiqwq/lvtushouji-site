@@ -1167,7 +1167,7 @@ server {
         self.assertTrue(obj['policy']['levels']['0']['statsUserUplink'])
         self.assertTrue(obj['policy']['levels']['0']['statsUserDownlink'])
 
-        # 2. render_common_v12 (uses valid Nginx map literal `<ws_path> proxy;` without `=`)
+        # 2. render_common_v12 (uses valid Nginx map literal `<ws_path> proxy;` without `=` and `xhttp;` for XHTTP)
         sample_common = """map $uri $lvt_group {
     default page;
     ~^/api/ api;
@@ -1177,9 +1177,28 @@ log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$
         common_new = v12_mod.render_common_v12(sample_common, '/ws/abc123', '/xhttp/testpath99')
         self.assertIn('/ws/abc123 proxy;', common_new)
         self.assertNotIn('= /ws/abc123', common_new)
-        self.assertIn('~^/xhttp/testpath99 proxy;', common_new)
+        self.assertIn('~^/xhttp/testpath99 xhttp;', common_new)
+        self.assertNotIn('~^/xhttp/testpath99 proxy;', common_new)
         self.assertIn(r'$body_bytes_sent\t$upstream_response_time', common_new)
         self.assertEqual(v12_mod.render_common_v12(common_new, '/ws/abc123', '/xhttp/testpath99'), common_new)
+
+        # Upgrading an existing managed block that mapped xhttp -> proxy upgrades cleanly & idempotently
+        legacy_managed = common_new.replace('~^/xhttp/testpath99 xhttp;', '~^/xhttp/testpath99 proxy;')
+        upgraded_managed = v12_mod.render_common_v12(legacy_managed, '/ws/abc123', '/xhttp/testpath99')
+        self.assertEqual(upgraded_managed, common_new)
+
+        # Upgrading a bare unmanaged `~^<xhttp_path> proxy;` line outside markers also upgrades cleanly & idempotently
+        legacy_bare = """map $uri $lvt_group {
+    default page;
+    /ws/abc123 proxy;
+    ~^/xhttp/testpath99 proxy;
+}
+log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$body_bytes_sent\\t$upstream_response_time';
+"""
+        upgraded_bare = v12_mod.render_common_v12(legacy_bare, '/ws/abc123', '/xhttp/testpath99')
+        self.assertIn('~^/xhttp/testpath99 xhttp;', upgraded_bare)
+        self.assertNotIn('~^/xhttp/testpath99 proxy;', upgraded_bare)
+        self.assertEqual(v12_mod.render_common_v12(upgraded_bare, '/ws/abc123', '/xhttp/testpath99'), upgraded_bare)
 
         # 3. extract_ws_path & render_site_v12
         sample_site = """server {
@@ -1328,6 +1347,298 @@ log_format lvt '$remote_addr\\t$status\\t$lvt_group\\t$upstream_cache_status\\t$
             self.assertNotIn('SUPER-SECRET-DEFAULT', dumped)
             self.assertNotIn('SUPER-SECRET-HY2', dumped)
             self.assertNotIn(hy2_parsed['userpass']['laptop'], dumped)
+
+    def test_v12_audit_443_hard_gate_sse_and_xhttp_classification(self):
+        now = 1_750_000_200.0
+        # 1. trojan_conns=0, xhttp_conns=0 + live SSE IP with 113KB out / 1.7KB in -> strictly ['web'], NEVER 'trojan'
+        ss_sse_only = (
+            '0 0 [::ffff:198.51.100.10]:443 [::ffff:126.129.24.56]:52001 users:(("nginx",pid=100,fd=12))\n'
+            '\t bbr rtt:145.0/4.0 bytes_sent:115712 bytes_received:1740 segs_out:95 busy:45000ms\n'
+        )
+        clients = a.parse_ss_clients(
+            ss_sse_only,
+            proxy_ip_seen={'126.129.24.56': now - 30},  # even stale proxy log must be gated!
+            web_ip_seen={},
+            prev_bytes_map={},
+            now=now,
+            trojan_conns=0,
+            xhttp_conns=0,
+            live_sse_ips={'126.129.24.56'},
+        )
+        self.assertEqual(len(clients), 1)
+        self.assertEqual(clients[0]['ip'], '126.129.24.56')
+        self.assertEqual(clients[0]['channels'], ['web'])
+        self.assertEqual(clients[0]['proxyConns'], 0)
+        self.assertEqual(clients[0]['webConns'], 1)
+
+        # 2. SSE IP while ANOTHER user has active Trojan (trojan_conns=1, xhttp_conns=0):
+        #    SSE socket (tiny bytes_in ~1.7KB, huge bytes_out 113KB, busy 45s) stays strictly ['web']!
+        ss_sse_plus_other = (
+            ss_sse_only
+            + '0 0 198.51.100.10:443 203.0.113.50:53000 users:(("nginx",pid=100,fd=13))\n'
+            '\t bbr rtt:155.0/3.0 bytes_sent:200000 bytes_received:50000 segs_out:180 busy:20000ms\n'
+        )
+        clients2 = a.parse_ss_clients(
+            ss_sse_plus_other,
+            proxy_ip_seen={},
+            web_ip_seen={},
+            prev_bytes_map={},
+            now=now,
+            trojan_conns=1,
+            xhttp_conns=0,
+            live_sse_ips={'126.129.24.56'},
+        )
+        by_ip2 = {c['ip']: c for c in clients2}
+        self.assertEqual(by_ip2['126.129.24.56']['channels'], ['web'])
+        self.assertEqual(by_ip2['126.129.24.56']['proxyConns'], 0)
+        self.assertEqual(by_ip2['126.129.24.56']['webConns'], 1)
+        self.assertEqual(by_ip2['203.0.113.50']['channels'], ['trojan'])
+        self.assertEqual(by_ip2['203.0.113.50']['proxyConns'], 1)
+
+        # 3. trojan_conns=0, xhttp_conns=1 -> active 443 proxy classified as ['xhttp'], NEVER 'trojan'
+        ss_xhttp = (
+            '0 0 198.51.100.10:443 203.0.113.60:54001 users:(("nginx",pid=100,fd=14))\n'
+            '\t bbr rtt:160.0/3.0 bytes_sent:300000 bytes_received:40000 segs_out:240\n'
+            '0 0 198.51.100.10:443 203.0.113.61:54002 users:(("nginx",pid=100,fd=15))\n'
+            '\t bbr rtt:162.0/3.0 bytes_sent:120000 bytes_received:25000 segs_out:100\n'
+        )
+        clients3 = a.parse_ss_clients(
+            ss_xhttp,
+            proxy_ip_seen={'203.0.113.60': now - 20},  # legacy proxy log group -> still mapped to xhttp
+            web_ip_seen={},
+            prev_bytes_map={},
+            now=now,
+            trojan_conns=0,
+            xhttp_conns=1,
+            live_sse_ips=set(),
+        )
+        by_ip3 = {c['ip']: c for c in clients3}
+        self.assertEqual(by_ip3['203.0.113.60']['channels'], ['xhttp'])
+        self.assertEqual(by_ip3['203.0.113.61']['channels'], ['xhttp'])
+        self.assertNotIn('trojan', by_ip3['203.0.113.60']['channels'])
+        self.assertNotIn('trojan', by_ip3['203.0.113.61']['channels'])
+
+        # 4. Both trojan_conns>0 and xhttp_conns>0: Window.add separates xhttp_ips from proxy_ips cleanly
+        w = a.Window()
+        w.add('203.0.113.70\t200\txhttp\t-\t50000\t12.0', now=now - 10)
+        w.add('203.0.113.71\t101\tproxy\t-\t50000\t12.0', now=now - 10)
+        self.assertIn('203.0.113.70', w.xhttp_ips)
+        self.assertNotIn('203.0.113.70', w.proxy_ips)
+        self.assertIn('203.0.113.71', w.proxy_ips)
+        ss_both = (
+            '0 0 198.51.100.10:443 203.0.113.70:55001\n\t bbr bytes_sent:80000 bytes_received:20000\n'
+            '0 0 198.51.100.10:443 203.0.113.71:55002\n\t bbr bytes_sent:80000 bytes_received:20000\n'
+            '0 0 198.51.100.10:443 203.0.113.72:55003\n\t bbr bytes_sent:80000 bytes_received:20000\n'
+        )
+        clients4 = a.parse_ss_clients(
+            ss_both, w.proxy_ips, w.web_ips, {}, now,
+            xhttp_ip_seen=w.xhttp_ips, trojan_conns=1, xhttp_conns=1,
+        )
+        by_ip4 = {c['ip']: c for c in clients4}
+        self.assertEqual(by_ip4['203.0.113.70']['channels'], ['xhttp'])
+        self.assertEqual(by_ip4['203.0.113.71']['channels'], ['trojan'])
+        self.assertEqual(by_ip4['203.0.113.72']['channels'], ['trojan'])
+
+    def test_v12_audit_filter_empty_8443_and_unauth_ssh_scans(self):
+        now = 1_750_000_300.0
+        ss_scans = (
+            # Empty 8443 port scan (0 bytes in / 0 bytes out) -> MUST be skipped
+            '0 0 198.51.100.10:8443 198.51.100.200:41000 users:(("xray",pid=200,fd=10))\n'
+            '\t bbr rtt:80.0/2.0 bytes_sent:0 bytes_received:0\n'
+            # Real 8443 Reality session -> kept
+            '0 0 198.51.100.10:8443 203.0.113.15:42000 users:(("xray",pid=200,fd=11))\n'
+            '\t bbr rtt:140.0/2.0 bytes_sent:50000 bytes_received:12000\n'
+            # Unauthenticated SSH brute-force handshake (~1KB/1KB, not in trusted_ssh_ips) -> MUST be skipped
+            '0 0 198.51.100.10:22 192.0.2.99:51111 users:(("sshd",pid=301,fd=4))\n'
+            '\t cubic rtt:200.0/5.0 bytes_sent:1000 bytes_received:1000\n'
+            # Authenticated SSH session from trusted_ssh_ips (even with small bytes) -> kept
+            '0 0 198.51.100.10:22 203.0.113.5:52222 users:(("sshd",pid=302,fd=4))\n'
+            '\t cubic rtt:120.0/2.0 bytes_sent:1500 bytes_received:900\n'
+            # Heavy established SSH session (>= 16KB transfer) -> kept even if not in list
+            '0 0 198.51.100.10:22 203.0.113.8:53333 users:(("sshd",pid=303,fd=4))\n'
+            '\t cubic rtt:115.0/2.0 bytes_sent:12000 bytes_received:6000\n'
+        )
+        trusted = a._trusted_ssh_ips(
+            [{'user': 'root', 'tty': 'pts/0', 'ip': '203.0.113.5', 'since': '2026-12-25 18:00'}],
+            [{'user': 'root', 'ip': '198.51.100.9', 'method': 'publickey', 'at': '2026-12-25T17:00:00+00:00'}],
+        )
+        clients = a.parse_ss_clients(ss_scans, {}, {}, {}, now, trusted_ssh_ips=trusted)
+        by_ip = {c['ip']: c for c in clients}
+        self.assertNotIn('198.51.100.200', by_ip)
+        self.assertNotIn('192.0.2.99', by_ip)
+        self.assertEqual(by_ip['203.0.113.15']['channels'], ['reality'])
+        self.assertEqual(by_ip['203.0.113.5']['channels'], ['ssh'])
+        self.assertEqual(by_ip['203.0.113.8']['channels'], ['ssh'])
+
+    def test_v12_audit_hysteria_totals_cap_and_unique_ips(self):
+        # State with Xray (0.018 GB today, 0.2/0.8 GB month) + Hysteria2 (0.085 GB today, 0.3/0.7 GB month)
+        xray_daily = int(0.018 * a.GB)
+        hy2_daily = int(0.085 * a.GB)
+        state = {
+            'month': '2026-12',
+            'day': '2026-12-25',
+            'monthly': [int(0.2 * a.GB), int(0.8 * a.GB)],
+            'daily': xray_daily,
+            'suspended': False,
+            'inbounds': {
+                'trojan-ws-443': {'month': '2026-12', 'day': '2026-12-25', 'monthly': [int(0.1 * a.GB), int(0.3 * a.GB)], 'daily': int(0.008 * a.GB)},
+                'vless-xhttp-443': {'month': '2026-12', 'day': '2026-12-25', 'monthly': [int(0.1 * a.GB), int(0.5 * a.GB)], 'daily': int(0.010 * a.GB)},
+                'hysteria2-8443': {'month': '2026-12', 'day': '2026-12-25', 'monthly': [int(0.3 * a.GB), int(0.7 * a.GB)], 'daily': hy2_daily},
+            },
+        }
+        up, down, daily = a.proxy_totals_bytes(state)
+        self.assertAlmostEqual(daily / a.GB, 0.103, places=3)
+        self.assertAlmostEqual(up / a.GB, 0.5, places=3)
+        self.assertAlmostEqual(down / a.GB, 1.5, places=3)
+
+        # capped() triggers when Xray + Hysteria2 exceeds dailyCapGb / monthlyCapGb
+        p_cfg = dict(view()['proxy'], dailyCapGb=0.1, monthlyCapGb=10)
+        self.assertTrue(a.capped(state, p_cfg))
+        p_cfg_month = dict(view()['proxy'], dailyCapGb=10, monthlyCapGb=1.9)
+        self.assertTrue(a.capped(state, p_cfg_month))
+        p_cfg_ok = dict(view()['proxy'], dailyCapGb=1, monthlyCapGb=5)
+        self.assertFalse(a.capped(state, p_cfg_ok))
+
+        # count_proxy_unique_ips reflects XHTTP/Trojan activeClients and Hysteria2 floor
+        now_iso = a.iso()
+        xhttp_clients = [
+            {'ip': '203.0.113.10', 'channels': ['xhttp'], 'conns': 1, 'proxyConns': 1, 'webConns': 0,
+             'rxBps': 0.0, 'txBps': 0.0, 'bytesIn': 1000, 'bytesOut': 2000, 'rttMs': 150.0, 'retrans': 0, 'lastSeen': now_iso},
+            {'ip': '126.129.24.56', 'channels': ['web'], 'conns': 1, 'proxyConns': 0, 'webConns': 1,
+             'rxBps': 0.0, 'txBps': 0.0, 'bytesIn': 1700, 'bytesOut': 115000, 'rttMs': 140.0, 'retrans': 0, 'lastSeen': now_iso},
+        ]
+        self.assertEqual(a.count_proxy_unique_ips(xhttp_clients, hy2_online={}), 1)
+        self.assertEqual(a.count_proxy_unique_ips([{'ip': '126.129.24.56', 'channels': ['web']}], hy2_online={'default': 2}), 1)
+        self.assertEqual(a.count_proxy_unique_ips([{'ip': '126.129.24.56', 'channels': ['web']}], hy2_online={'default': 0}), 0)
+
+        # Verify Agent.report() and LiveSampler._sample_live() both include Hysteria2 totals & uniqueIps
+        agent = a.Agent.__new__(a.Agent)
+        agent.state_lock = a.threading.RLock()
+        agent.state = dict(state, view=view())
+        agent.window = a.Window()
+        agent.before = (0.0, 100, 90, 0, 0)
+        agent.prev_client_bytes = {}
+        agent.live_sampler = None
+        agent.errors = set()
+        agent.control = agent.local = True
+        fake_host = {'hostname': 'us-9929', 'uptimeSec': 999, 'load1': 0.1, 'load5': 0.1, 'load15': 0.1,
+                     'cpuPct': 5.0, 'memTotalMb': 2048, 'memUsedMb': 400, 'swapUsedMb': 0,
+                     'diskTotalGb': 40.0, 'diskUsedGb': 10.0, 'netRxBps': 100.0, 'netTxBps': 200.0}
+        with tempfile.TemporaryDirectory() as td:
+            hy_path = Path(td) / 'config.yaml'
+            hy_path.write_text('listen: :8443\n', encoding='utf-8')
+            log_path = Path(td) / 'lvt-access.log'
+            log_path.write_text('', encoding='utf-8')
+            today = dt.date.today().isoformat()
+            agent.state['day'] = today
+            agent.state['month'] = today[:7]
+            for rec in agent.state['inbounds'].values():
+                rec['day'] = today
+                rec['month'] = today[:7]
+            from contextlib import ExitStack
+            patches = [
+                patch.object(a, 'XRAY', Path(td) / 'missing-xray.json'),
+                patch.object(a, 'HYSTERIA_CFG', hy_path),
+                patch.object(a, 'LOG', log_path),
+                patch.object(a, 'sample_end', return_value=(3.0, 130, 115, 300, 600)),
+                patch.object(a, 'cpu_net', side_effect=[(10.0, 100, 90, 0, 0), (10.2, 110, 95, 100, 200)]),
+                patch.object(a, 'host', return_value=fake_host),
+                patch.object(a, 'connections_detail', return_value={'total': 2, 'unique_ips': 0, 'ws_conns': 0, 'xhttp_conns': 1, 'reality_conns': 0, 'hy2_conns': 1, 'by_tag': {'vless-xhttp-443': 1, 'hysteria2-8443': 1}}),
+                patch.object(a, 'ssh_failures', return_value=a.Counter()),
+                patch.object(a, 'query_hysteria_online', return_value={'default': 1}),
+                patch.object(a, 'query_xray_stats', return_value=None),
+                patch.object(a, 'query_hysteria_traffic', return_value=None),
+                patch.object(a, 'vnstat', return_value=None),
+                patch.object(a, 'certificate', return_value=80),
+                patch.object(a, 'stub', return_value=5),
+                patch.object(a, 'disk_hotspots', return_value={'cacheDirMb': 10.0, 'journalMb': 40.0}),
+                patch.object(a, 'services_status', return_value=[]),
+                patch.object(a, 'recent_errors', return_value=[]),
+                patch.object(a, 'collect_line_health', return_value=None),
+                patch.object(a, 'collect_top_processes', return_value=[]),
+                patch.object(a, 'collect_ssh_audit', return_value=([{'user': 'root', 'tty': 'pts/0', 'ip': '203.0.113.5', 'since': 'now'}], [])),
+                patch.object(a, 'active', return_value=True),
+                patch.object(a, 'run', return_value='Status: active'),
+            ]
+            with ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                mock_collect = stack.enter_context(patch.object(a, 'collect_active_clients', return_value=(xhttp_clients, 10)))
+                rep = agent.report()
+                sampler = a.LiveSampler(agent=agent, interval_sec=2)
+                sampler._live_sse_ips['126.129.24.56'] = 1
+                live_frame = sampler._sample_live()
+                live_kwargs = mock_collect.call_args_list[-1].kwargs
+        self.assertEqual(rep['proxy']['uniqueIps'], 1)
+        self.assertAlmostEqual(rep['proxy']['todayGb'], 0.103, places=3)
+        self.assertAlmostEqual(rep['proxy']['monthUpGb'], 0.5, places=3)
+        self.assertAlmostEqual(rep['proxy']['monthDownGb'], 1.5, places=3)
+        self.assertEqual(live_frame['proxy']['uniqueIps'], 1)
+        self.assertAlmostEqual(live_frame['proxy']['todayGb'], 0.103, places=3)
+        self.assertAlmostEqual(live_frame['proxy']['monthUpGb'], 0.5, places=3)
+        self.assertAlmostEqual(live_frame['proxy']['monthDownGb'], 1.5, places=3)
+        self.assertEqual(live_kwargs['trojan_conns'], 0)
+        self.assertEqual(live_kwargs['xhttp_conns'], 1)
+        self.assertEqual(live_kwargs['live_sse_ips'], {'126.129.24.56'})
+        self.assertEqual(live_kwargs['trusted_ssh_ips'], {'203.0.113.5'})
+
+    def test_v12_audit_live_sse_ip_refcount_tracking(self):
+        secret = 'r' * 48
+        sampler = a.LiveSampler(
+            interval_sec=0.05,
+            max_clients=3,
+            sample_fn=lambda: {'t': int(time.time() * 1000), 'sseIps': sorted(sampler.get_live_sse_ips())},
+        )
+        srv = a.LiveSseServer(lambda: secret, sampler=sampler, host='127.0.0.1', port=0).start()
+        try:
+            exp_ms = int(time.time() * 1000) + 60_000
+            tok = make_live_token(secret, 'https://cn.lvtushouji.xyz', exp_ms)
+            hdrs = {
+                'Origin': 'https://cn.lvtushouji.xyz',
+                'Authorization': 'Bearer ' + tok,
+                'X-Forwarded-For': '126.129.24.56, 127.0.0.1',
+            }
+            c1 = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+            c2 = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=3)
+            r1 = r2 = None
+            try:
+                c1.request('GET', '/stream', headers=hdrs)
+                r1 = c1.getresponse()
+                self.assertEqual(r1.status, 200)
+                line = r1.fp.readline().decode('utf-8')
+                frame = json.loads(line[6:])
+                self.assertEqual(frame['sseIps'], ['126.129.24.56'])
+
+                # Second tab from same IP increments refcount
+                c2.request('GET', '/stream', headers=hdrs)
+                r2 = c2.getresponse()
+                self.assertEqual(r2.status, 200)
+                self.assertEqual(sampler.get_live_sse_ips(), {'126.129.24.56'})
+
+                # Close first tab -> IP MUST remain tracked while second tab is open
+                r1.close()
+                c1.close()
+                r1 = None
+                for _ in range(30):
+                    if sampler.active_clients == 1:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(sampler.active_clients, 1)
+                self.assertEqual(sampler.get_live_sse_ips(), {'126.129.24.56'})
+            finally:
+                if r1 is not None:
+                    r1.close()
+                if r2 is not None:
+                    r2.close()
+                c1.close()
+                c2.close()
+            for _ in range(30):
+                if sampler.active_clients == 0:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(sampler.get_live_sse_ips(), set())
+        finally:
+            srv.close()
 
 
 if __name__ == '__main__':

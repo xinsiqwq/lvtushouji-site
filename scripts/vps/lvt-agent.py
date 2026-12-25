@@ -958,7 +958,6 @@ class Window:
         if group == 'proxy':
             self._mark_ip(self.proxy_ips, ip_norm, ts)
         elif group == 'xhttp':
-            self._mark_ip(self.proxy_ips, ip_norm, ts)
             self._mark_ip(self.xhttp_ips, ip_norm, ts)
         elif group in ('page', 'api', 'static', 'download', 'tile'):
             self._mark_ip(self.web_ips, ip_norm, ts)
@@ -1601,9 +1600,34 @@ def sample(state):
                             hy2_users=hy2_users, hy2_instance=hy2_inst, now=now_ts)
 
 
+def proxy_totals_bytes(state):
+    """Return combined (month_up, month_down, daily) bytes across Xray + Hysteria2."""
+    monthly = state.get('monthly')
+    up = int(monthly[0]) if isinstance(monthly, list) and len(monthly) == 2 else 0
+    down = int(monthly[1]) if isinstance(monthly, list) and len(monthly) == 2 else 0
+    daily = int(state.get('daily', 0) or 0)
+    inbounds = state.get('inbounds')
+    if isinstance(inbounds, dict):
+        hy2 = inbounds.get(HYSTERIA_INBOUND_META[0])
+        if isinstance(hy2, dict):
+            s_month = state.get('month')
+            s_day = state.get('day')
+            hy2_month = hy2.get('month')
+            hy2_day = hy2.get('day')
+            if not s_month or not hy2_month or hy2_month == s_month:
+                hm = hy2.get('monthly')
+                if isinstance(hm, list) and len(hm) == 2:
+                    up += int(hm[0] or 0)
+                    down += int(hm[1] or 0)
+            if not s_day or not hy2_day or hy2_day == s_day:
+                daily += int(hy2.get('daily', 0) or 0)
+    return up, down, daily
+
+
 def capped(s, p):
+    up, down, daily = proxy_totals_bytes(s)
     return p['enabled'] and p['autoSuspendAtCap'] and (
-        0 < p['dailyCapGb'] <= s.get('daily', 0)/GB or 0 < p['monthlyCapGb'] <= sum(s.get('monthly', [0, 0]))/GB)
+        0 < p['dailyCapGb'] <= daily / GB or 0 < p['monthlyCapGb'] <= (up + down) / GB)
 
 
 def certificate():
@@ -1706,11 +1730,61 @@ def parse_ss_segs_out(text):
     return total
 
 
-def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hysteria_online=None, xhttp_ip_seen=None):
+def count_proxy_unique_ips(active_clients, hy2_online=None):
+    """Count unique proxy peer IPs from activeClients, floored by active Hysteria2 sessions."""
+    proxy_ips = {
+        c['ip']
+        for c in (active_clients or ())
+        if isinstance(c, dict)
+        and c.get('ip')
+        and any(ch in PROXY_CHANNEL_SET for ch in (c.get('channels') or ()))
+    }
+    hy2_users = 0
+    if isinstance(hy2_online, dict):
+        hy2_users = sum(
+            1 for v in hy2_online.values()
+            if (isinstance(v, (int, float)) and v > 0)
+            or (isinstance(v, dict) and int(v.get('conns', 0) or 0) > 0)
+        )
+    return max(len(proxy_ips), min(1, hy2_users))
+
+
+def _trusted_ssh_ips(ssh_sessions, ssh_logins):
+    ips = set()
+    for rec in (ssh_sessions or ()):
+        if isinstance(rec, dict) and rec.get('ip'):
+            norm = _normalize_peer_ip(rec['ip'])
+            if norm:
+                ips.add(norm)
+    for rec in (ssh_logins or ()):
+        if isinstance(rec, dict) and rec.get('ip'):
+            norm = _normalize_peer_ip(rec['ip'])
+            if norm:
+                ips.add(norm)
+    return ips
+
+
+def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hysteria_online=None, xhttp_ip_seen=None,
+                     trojan_conns=None, xhttp_conns=None, live_sse_ips=None, trusted_ssh_ips=None):
     """Parse `ss -Htnpi` output into per-IP VpsActiveClient entries with channel classification."""
     proxy_ip_seen = proxy_ip_seen or {}
     web_ip_seen = web_ip_seen or {}
     xhttp_ip_seen = xhttp_ip_seen or {}
+    allow_trojan = True if trojan_conns is None else (int(trojan_conns) > 0)
+    allow_xhttp = True if xhttp_conns is None else (int(xhttp_conns) > 0)
+    live_sse_set = set()
+    if live_sse_ips:
+        for lip in live_sse_ips:
+            norm = _normalize_peer_ip(str(lip))
+            if norm:
+                live_sse_set.add(norm)
+    trusted_ssh_set = None
+    if trusted_ssh_ips is not None:
+        trusted_ssh_set = set()
+        for tip in trusted_ssh_ips:
+            norm = _normalize_peer_ip(str(tip))
+            if norm:
+                trusted_ssh_set.add(norm)
     agg = {}
 
     def _get(ip_str):
@@ -1752,6 +1826,12 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
         retrans = int(m_ret.group(1)) if m_ret else 0
         busy_ms = int(m_busy.group(1)) if m_busy else 0
 
+        if sport == 8443 and bytes_in == 0 and bytes_out == 0:
+            continue
+        if sport == 22 and trusted_ssh_set is not None:
+            if ip_str not in trusted_ssh_set and (bytes_in + bytes_out) < 16384:
+                continue
+
         rec = _get(ip_str)
         rec['conns'] += 1
         rec['bytesIn'] += bytes_in
@@ -1766,39 +1846,69 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
         elif sport == 22:
             rec['channels'].add('ssh')
         elif sport == 443:
-            p_seen = ip_str in proxy_ip_seen and (now - proxy_ip_seen[ip_str]) <= 1800.0
-            x_seen = ip_str in xhttp_ip_seen and (now - xhttp_ip_seen[ip_str]) <= 1800.0
-            w_seen = ip_str in web_ip_seen and (now - web_ip_seen[ip_str]) <= 1800.0
-            is_proxy = False
-            is_web = False
-            if x_seen:
-                rec['channels'].add('xhttp')
-                is_proxy = True
-            if p_seen:
-                rec['channels'].add('trojan')
-                is_proxy = True
-            if w_seen:
+            if not allow_trojan and not allow_xhttp:
                 rec['channels'].add('web')
-                is_web = True
-            if not is_proxy:
-                if (not w_seen) and (bytes_in + bytes_out >= 32768 or busy_ms >= 10000):
-                    rec['channels'].add('trojan')
-                    is_proxy = True
-                elif w_seen and bytes_in >= 65536 and bytes_out >= 65536:
-                    rec['channels'].add('trojan')
-                    is_proxy = True
-            if not is_proxy and not is_web:
-                rec['channels'].add('web')
-                is_web = True
-            if is_proxy and not is_web:
-                rec['proxyConns'] += 1
-            elif is_web and not is_proxy:
                 rec['webConns'] += 1
             else:
-                if bytes_in >= 32768 or busy_ms >= 10000:
-                    rec['proxyConns'] += 1
+                p_seen = ip_str in proxy_ip_seen and (now - proxy_ip_seen[ip_str]) <= 1800.0
+                x_seen = ip_str in xhttp_ip_seen and (now - xhttp_ip_seen[ip_str]) <= 1800.0
+                w_seen = ip_str in web_ip_seen and (now - web_ip_seen[ip_str]) <= 1800.0
+                is_sse = ip_str in live_sse_set
+                is_web_like = w_seen or is_sse
+                is_proxy = False
+                is_web = False
+
+                if allow_xhttp and not allow_trojan:
+                    if x_seen or p_seen:
+                        rec['channels'].add('xhttp')
+                        is_proxy = True
+                elif allow_trojan and not allow_xhttp:
+                    if p_seen:
+                        rec['channels'].add('trojan')
+                        is_proxy = True
                 else:
+                    if x_seen:
+                        rec['channels'].add('xhttp')
+                        is_proxy = True
+                    if p_seen:
+                        rec['channels'].add('trojan')
+                        is_proxy = True
+
+                if is_web_like:
+                    rec['channels'].add('web')
+                    is_web = True
+
+                if not is_proxy:
+                    heuristic_proxy = False
+                    if not is_web_like:
+                        if bytes_in + bytes_out >= 32768 or busy_ms >= 10000:
+                            heuristic_proxy = True
+                    elif is_sse and not w_seen:
+                        if bytes_in >= 8192:
+                            heuristic_proxy = True
+                    elif w_seen:
+                        if bytes_in >= 65536 and bytes_out >= 65536:
+                            heuristic_proxy = True
+                    if heuristic_proxy:
+                        if allow_xhttp and not allow_trojan:
+                            rec['channels'].add('xhttp')
+                        else:
+                            rec['channels'].add('trojan')
+                        is_proxy = True
+
+                if not is_proxy and not is_web:
+                    rec['channels'].add('web')
+                    is_web = True
+
+                if is_proxy and not is_web:
+                    rec['proxyConns'] += 1
+                elif is_web and not is_proxy:
                     rec['webConns'] += 1
+                else:
+                    if bytes_in >= 32768 or (not is_sse and busy_ms >= 10000) or (is_sse and bytes_in >= 8192):
+                        rec['proxyConns'] += 1
+                    else:
+                        rec['webConns'] += 1
 
     # Optional merge of Hysteria2 peer IPs if provided (IP-keyed dict or list of IPs/dicts)
     if isinstance(hysteria_online, dict):
@@ -1898,15 +2008,21 @@ def parse_ss_clients(text, proxy_ip_seen, web_ip_seen, prev_bytes_map, now, hyst
     return out[:60]
 
 
-def collect_active_clients(proxy_ip_seen, web_ip_seen, prev_bytes_map, now=None, xhttp_ip_seen=None, return_meta=False):
+def collect_active_clients(proxy_ip_seen, web_ip_seen, prev_bytes_map, now=None, xhttp_ip_seen=None, return_meta=False,
+                           trojan_conns=None, xhttp_conns=None, live_sse_ips=None, trusted_ssh_ips=None,
+                           hysteria_online=None):
     ts = time.time() if now is None else now
     try:
         raw = run('ss', '-Htnpi', 'state', 'established', '( sport = :443 or sport = :8443 or sport = :22 )', timeout=5)
     except Exception:
         return ([], 0) if return_meta else []
-    hy2_online = query_hysteria_online() if HYSTERIA_CFG.exists() else None
-    clients = parse_ss_clients(raw, proxy_ip_seen, web_ip_seen, prev_bytes_map, ts,
-                               hysteria_online=hy2_online, xhttp_ip_seen=xhttp_ip_seen)
+    hy2_online = hysteria_online if hysteria_online is not None else (query_hysteria_online() if HYSTERIA_CFG.exists() else None)
+    clients = parse_ss_clients(
+        raw, proxy_ip_seen, web_ip_seen, prev_bytes_map, ts,
+        hysteria_online=hy2_online, xhttp_ip_seen=xhttp_ip_seen,
+        trojan_conns=trojan_conns, xhttp_conns=xhttp_conns,
+        live_sse_ips=live_sse_ips, trusted_ssh_ips=trusted_ssh_ips,
+    )
     if return_meta:
         return clients, parse_ss_segs_out(raw)
     return clients
@@ -2346,8 +2462,9 @@ es.onmessage=ev=>{try{render(JSON.parse(ev.data));}catch(_){}};
 
 
 class LiveSubscriber:
-    def __init__(self, channel):
+    def __init__(self, channel, client_ip=None):
         self.channel = channel
+        self.client_ip = client_ip
         self.queue = queue.Queue(maxsize=4)
 
 
@@ -2362,6 +2479,7 @@ class LiveSampler:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._subscribers = set()
+        self._live_sse_ips = {}
         self._latest_payload = None
         self._latest_at = 0.0
         self._stop = threading.Event()
@@ -2394,16 +2512,23 @@ class LiveSampler:
         with self._lock:
             return self._sample_count
 
-    def subscribe(self, channel='remote'):
+    def get_live_sse_ips(self):
+        with self._lock:
+            return set(self._live_sse_ips.keys())
+
+    def subscribe(self, channel='remote', client_ip=None):
+        norm_ip = _normalize_peer_ip(client_ip) if client_ip else None
         with self._cond:
             if self._stop.is_set():
                 return None
             same_channel = sum(1 for s in self._subscribers if s.channel == channel)
             if same_channel >= self.max_clients:
                 return None
-            sub = LiveSubscriber(channel)
+            sub = LiveSubscriber(channel, client_ip=norm_ip)
             was_empty = len(self._subscribers) == 0
             self._subscribers.add(sub)
+            if norm_ip:
+                self._live_sse_ips[norm_ip] = self._live_sse_ips.get(norm_ip, 0) + 1
             if self._latest_payload is not None and (time.monotonic() - self._latest_at) <= self.interval_sec * 1.5:
                 try:
                     sub.queue.put_nowait(self._latest_payload)
@@ -2417,7 +2542,14 @@ class LiveSampler:
 
     def unsubscribe(self, sub):
         with self._cond:
-            self._subscribers.discard(sub)
+            if sub in self._subscribers:
+                self._subscribers.discard(sub)
+                if sub.client_ip:
+                    rem = self._live_sse_ips.get(sub.client_ip, 0) - 1
+                    if rem > 0:
+                        self._live_sse_ips[sub.client_ip] = rem
+                    else:
+                        self._live_sse_ips.pop(sub.client_ip, None)
             if not self._subscribers:
                 self._latest_payload = None
                 self._latest_at = 0.0
@@ -2428,6 +2560,7 @@ class LiveSampler:
         self._stop.set()
         with self._cond:
             self._subscribers.clear()
+            self._live_sse_ips.clear()
             self._cond.notify_all()
         thread = self._thread
         if thread is not None and thread.is_alive():
@@ -2536,12 +2669,24 @@ class LiveSampler:
         hy2_active = self._safe(lambda: active('hysteria-server'), False) if hy2_exists else False
         hy2_port = _read_hysteria_port()
         hy2_online = self._safe(query_hysteria_online, {}) if hy2_active else {}
-        conn_detail = self._safe(connections_detail, dict(total=0, unique_ips=0, ws_conns=0, reality_conns=0, by_tag={}))
+        conn_detail = self._safe(
+            connections_detail,
+            dict(total=0, unique_ips=0, ws_conns=0, xhttp_conns=0, reality_conns=0, hy2_conns=0, by_tag={}),
+        )
 
         proxy_ips, xhttp_ips, web_ips = self._snapshot_ip_maps()
+        live_sse_ips = self.get_live_sse_ips()
+        trusted_ssh = _trusted_ssh_ips(ssh_sessions, ssh_logins)
         active_clients, segs_out = self._safe(
-            lambda: collect_active_clients(proxy_ips, web_ips, self._prev_client_bytes, now=now_ts,
-                                           xhttp_ip_seen=xhttp_ips, return_meta=True),
+            lambda: collect_active_clients(
+                proxy_ips, web_ips, self._prev_client_bytes, now=now_ts,
+                xhttp_ip_seen=xhttp_ips, return_meta=True,
+                trojan_conns=conn_detail.get('ws_conns', 0),
+                xhttp_conns=conn_detail.get('xhttp_conns', 0),
+                live_sse_ips=live_sse_ips,
+                trusted_ssh_ips=trusted_ssh,
+                hysteria_online=hy2_online,
+            ),
             ([], 0),
         )
         line_health = self._safe(lambda: collect_line_health(active_clients, total_segs_out=segs_out), None)
@@ -2624,8 +2769,8 @@ class LiveSampler:
                 )
 
         recent_clients = update_recent_clients(state_snap.get('recentClients'), active_clients, now=now_ts)
-        monthly = state_snap.get('monthly', [0, 0])
-        daily = state_snap.get('daily', 0)
+        month_up, month_down, daily = proxy_totals_bytes(state_snap)
+        unique_ips = count_proxy_unique_ips(active_clients, hy2_online=hy2_online)
         reqs = win_stats.get('requests', 0)
         bytes_out = win_stats.get('bytesOut', 0)
         proxy_payload = dict(
@@ -2633,9 +2778,9 @@ class LiveSampler:
             active=xray_active,
             port=8443,
             established=conn_detail['total'],
-            uniqueIps=conn_detail['unique_ips'],
-            monthUpGb=monthly[0] / GB,
-            monthDownGb=monthly[1] / GB,
+            uniqueIps=unique_ips,
+            monthUpGb=month_up / GB,
+            monthDownGb=month_down / GB,
             todayGb=daily / GB,
             suspendedByCap=bool(state_snap.get('suspended', False)),
             blockTorrent=block_bt,
@@ -2823,7 +2968,9 @@ class _LiveRequestHandler(BaseHTTPRequestHandler):
             if exp_ms is None:
                 self._send_empty(403)
                 return
-            sub = self.server.sampler.subscribe(channel='remote')
+            xff_raw = (self.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
+            client_ip = _normalize_peer_ip(xff_raw) if xff_raw else None
+            sub = self.server.sampler.subscribe(channel='remote', client_ip=client_ip)
             if sub is None:
                 self._send_empty(429, {
                     'Access-Control-Allow-Origin': origin or effective_origin,
@@ -2890,6 +3037,7 @@ class LiveSseServer:
 
 def start_live_server(agent, host=LIVE_BIND_HOST, port=LIVE_BIND_PORT):
     server = LiveSseServer(lambda: (agent.conf or {}).get('token', ''), agent=agent, host=host, port=port)
+    agent.live_sampler = server.sampler
     return server.start()
 
 
@@ -2924,6 +3072,7 @@ class Agent:
         self.state = json.loads(STATE.read_text()) if STATE.exists() else {}
         self.window = Window()
         self.prev_client_bytes = {}
+        self.live_sampler = None
         self.before = cpu_net()
         self.errors = set()
         self.ready = False
@@ -2963,9 +3112,13 @@ class Agent:
         s = self.state
         after = sample_end(self.before)
         now_ts = time.time()
-        conn_detail = self.probe(connections_detail, dict(total=0, unique_ips=0, ws_conns=0, reality_conns=0, by_tag={}))
-        count, unique = conn_detail['total'], conn_detail['unique_ips']
+        conn_detail = self.probe(
+            connections_detail,
+            dict(total=0, unique_ips=0, ws_conns=0, xhttp_conns=0, reality_conns=0, hy2_conns=0, by_tag={}),
+        )
+        count = conn_detail['total']
         ssh = self.probe(ssh_failures, Counter())
+        ssh_sessions, ssh_logins = self.probe(collect_ssh_audit, ([], []))
         hy2_exists = HYSTERIA_CFG.exists()
         hy2_active = active('hysteria-server') if hy2_exists else False
         hy2_port = _read_hysteria_port()
@@ -2974,27 +3127,34 @@ class Agent:
         if prev_map is None:
             prev_map = {}
             self.prev_client_bytes = prev_map
+        live_sampler = getattr(self, 'live_sampler', None)
+        live_sse_ips = live_sampler.get_live_sse_ips() if live_sampler is not None else set()
+        trusted_ssh = _trusted_ssh_ips(ssh_sessions, ssh_logins)
         active_clients, segs_out = self.probe(
             lambda: collect_active_clients(
                 self.window.proxy_ips, self.window.web_ips, prev_map, now=now_ts,
                 xhttp_ip_seen=self.window.xhttp_ips, return_meta=True,
+                trojan_conns=conn_detail.get('ws_conns', 0),
+                xhttp_conns=conn_detail.get('xhttp_conns', 0),
+                live_sse_ips=live_sse_ips,
+                trusted_ssh_ips=trusted_ssh,
+                hysteria_online=hy2_online,
             ),
             ([], 0),
             label='active_clients',
         )
+        unique = count_proxy_unique_ips(active_clients, hy2_online=hy2_online)
         lock = getattr(self, 'state_lock', None)
         if lock is not None:
             with lock:
-                up, down = s.get('monthly', [0, 0])
-                daily = s.get('daily', 0)
+                up, down, daily = proxy_totals_bytes(s)
                 suspended = s.get('suspended', False)
                 inbounds = build_proxy_inbounds(s, conn_detail.get('by_tag'))
                 devices = build_proxy_devices(s, hy2_online=hy2_online)
                 recent_clients = update_recent_clients(s.get('recentClients'), active_clients, now=now_ts)
                 s['recentClients'] = recent_clients
         else:
-            up, down = s.get('monthly', [0, 0])
-            daily = s.get('daily', 0)
+            up, down, daily = proxy_totals_bytes(s)
             suspended = s.get('suspended', False)
             inbounds = build_proxy_inbounds(s, conn_detail.get('by_tag'))
             devices = build_proxy_devices(s, hy2_online=hy2_online)
@@ -3009,7 +3169,6 @@ class Agent:
         line_health = self.probe(lambda: collect_line_health(active_clients, total_segs_out=segs_out),
                                  None, label='line_health')
         processes = self.probe(collect_top_processes, [])
-        ssh_sessions, ssh_logins = self.probe(collect_ssh_audit, ([], []))
         host_info = host(self.before, after)
         if isinstance(hotspots, dict):
             host_info.update(hotspots)

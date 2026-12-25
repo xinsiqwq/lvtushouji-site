@@ -311,7 +311,7 @@ def render_common_v12(common_text, ws_path, xhttp_path):
     body = m_map.group(2)
     xhttp_pat = re.escape(xhttp_path)
     ws_entry = f'    {ws_path} proxy;'
-    xhttp_entry = f'    ~^{xhttp_pat} proxy;'
+    xhttp_entry = f'    ~^{xhttp_pat} xhttp;'
     managed_lines = (
         f'    # BEGIN LVT_PROXY_MAP{eol}'
         f'{ws_entry}{eol}'
@@ -321,24 +321,26 @@ def render_common_v12(common_text, ws_path, xhttp_path):
     if _PROXY_MAP_RE.search(body):
         new_body = _PROXY_MAP_RE.sub(lambda _: managed_lines, body, count=1)
     else:
+        legacy_xhttp_re = re.compile(rf'^([ \t]*)~\^{re.escape(xhttp_pat)}[ \t]+proxy;([ \t]*)$', re.MULTILINE)
+        upgraded_body = legacy_xhttp_re.sub(lambda m: f'{m.group(1)}~^{xhttp_pat} xhttp;{m.group(2)}', body)
         missing = []
-        if f'{ws_path} proxy;' not in body:
+        if f'{ws_path} proxy;' not in upgraded_body:
             missing.append(ws_entry)
-        if f'~^{xhttp_pat} proxy;' not in body:
+        if f'~^{xhttp_pat} xhttp;' not in upgraded_body:
             missing.append(xhttp_entry)
         if missing:
             snippet = eol.join(['    # BEGIN LVT_PROXY_MAP'] + missing + ['    # END LVT_PROXY_MAP'])
-            m_def = re.search(r'^([ \t]*default\s+page;[ \t]*(?:\r?\n)?)', body, re.MULTILINE)
+            m_def = re.search(r'^([ \t]*default\s+page;[ \t]*(?:\r?\n)?)', upgraded_body, re.MULTILINE)
             if m_def:
                 pos = m_def.end()
-                prefix = body[:pos]
+                prefix = upgraded_body[:pos]
                 if not prefix.endswith(('\n', '\r\n')):
                     prefix += eol
-                new_body = prefix + snippet + eol + body[pos:]
+                new_body = prefix + snippet + eol + upgraded_body[pos:]
             else:
-                new_body = body.rstrip() + eol + snippet + eol
+                new_body = upgraded_body.rstrip() + eol + snippet + eol
         else:
-            new_body = body
+            new_body = upgraded_body
     text = text[:m_map.start(2)] + new_body + text[m_map.end(2):]
 
     # 2. Upgrade log_format lvt to append \t$upstream_response_time
