@@ -8,6 +8,7 @@ const endpoint = '/api/social/notifications';
 const targets = {
   selection_submitted: '/admin', journey_invite: '/atlas', friend_request: '/account',
   inbox_submission: '/admin', planet_note: '/universe', achievement: '/account',
+  vault_upload: '/vault?tab=upload', vault_share_redeemed: '/vault?tab=upload',
 };
 
 async function targetFor(item: NotificationItem) {

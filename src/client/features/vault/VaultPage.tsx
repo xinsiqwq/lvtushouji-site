@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Share2,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
@@ -44,8 +45,9 @@ import { qrToSvgPath } from '../../lib/qr-svg';
 import { useRouter } from '../../lib/router';
 import GDriveVaultTab from './GDriveVaultTab';
 import { P2PTransferPanel } from './P2PTransferPanel';
+import { VaultUserUploadTab } from './VaultUserUploadTab';
 
-type VaultMode = 'redeem' | 'gdrive' | 'p2p' | 'inbox';
+type VaultMode = 'redeem' | 'upload' | 'gdrive' | 'p2p' | 'inbox';
 const MIB = 1024 * 1024;
 const MAX_INBOX_FILES = 20;
 const MAX_INBOX_MIB = 80;
@@ -127,7 +129,7 @@ function parseVaultModeFromSearch(search: string): VaultMode {
   if (params.get('code') || params.get('c')) return 'redeem';
   if (params.get('g')) return 'gdrive';
   const raw = params.get('tab')?.trim();
-  if (raw === 'gdrive' || raw === 'p2p' || raw === 'inbox') return raw;
+  if (raw === 'upload' || raw === 'gdrive' || raw === 'p2p' || raw === 'inbox') return raw;
   return 'redeem';
 }
 
@@ -599,7 +601,11 @@ export default function VaultPage() {
 
       <div
         className={`relative z-10 w-full transition-[max-width] ${
-          vaultMode === 'redeem' ? 'max-w-[560px]' : 'max-w-[780px]'
+          vaultMode === 'redeem'
+            ? 'max-w-[560px]'
+            : vaultMode === 'upload'
+              ? 'max-w-[840px]'
+              : 'max-w-[780px]'
         }`}
       >
         <div className="text-center">
@@ -627,6 +633,21 @@ export default function VaultPage() {
             >
               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
               <span>口令提取</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={vaultMode === 'upload'}
+              onClick={() => setVaultMode('upload')}
+              className={[
+                'inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-colors',
+                vaultMode === 'upload'
+                  ? 'bg-cta-bg text-cta-text'
+                  : 'text-ink-muted hover:text-ink',
+              ].join(' ')}
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>上传密匣</span>
             </button>
             <button
               type="button"
@@ -1001,6 +1022,13 @@ export default function VaultPage() {
         )}
             </>
           ))}
+
+        {/* MODE 1.2: Controlled User Upload & Personal Vault */}
+        {vaultMode === 'upload' && (
+          <div className="panel-fade-in mt-6">
+            <VaultUserUploadTab />
+          </div>
+        )}
 
         {/* MODE 1.5: Least-Privilege Google Drive Controlled Share */}
         {vaultMode === 'gdrive' && (

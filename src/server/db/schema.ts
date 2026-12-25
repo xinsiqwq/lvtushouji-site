@@ -1,7 +1,7 @@
 import type { Journey } from '../../shared/types';
 
-export const CURRENT_SCHEMA_VERSION = '21';
-export const LATEST_MIGRATION_NAME = '0021_v73_child_integrity.sql';
+export const CURRENT_SCHEMA_VERSION = '23';
+export const LATEST_MIGRATION_NAME = '0023_vault_user_upload.sql';
 
 // Each trigger stays on one line in the SQL backup. Restoring the parent
 // rows automatically rebuilds this derived index, including INSERT OR REPLACE.
@@ -24,11 +24,11 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS media_hash ON media(hash)',
   'CREATE TABLE IF NOT EXISTS admin_settings (key TEXT PRIMARY KEY, data TEXT NOT NULL)',
   "CREATE TABLE IF NOT EXISTS admin_trash (key TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('journey', 'media', 'vault_file')), record_id TEXT NOT NULL, removed_at TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(kind, record_id))",
-  "CREATE TABLE IF NOT EXISTS vault_files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, r2_key TEXT NOT NULL, chunk_count INTEGER NOT NULL DEFAULT 1, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared')), created_at TEXT NOT NULL, part_sizes_json TEXT NOT NULL DEFAULT '[]')",
-  "CREATE TABLE IF NOT EXISTS vault_uploads (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, total_chunks INTEGER NOT NULL, received_chunks TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'uploading', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS vault_files (id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, r2_key TEXT NOT NULL, chunk_count INTEGER NOT NULL DEFAULT 1, visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private', 'shared')), created_at TEXT NOT NULL, part_sizes_json TEXT NOT NULL DEFAULT '[]', owner_user_id TEXT NOT NULL DEFAULT '', storage_backend TEXT NOT NULL DEFAULT 'r2', gdrive_file_id TEXT NOT NULL DEFAULT '', gdrive_folder_id TEXT NOT NULL DEFAULT '')",
+  "CREATE TABLE IF NOT EXISTS vault_uploads (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, total_chunks INTEGER NOT NULL, received_chunks TEXT NOT NULL DEFAULT '[]', state TEXT NOT NULL DEFAULT 'uploading', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, owner_user_id TEXT NOT NULL DEFAULT '', storage_backend TEXT NOT NULL DEFAULT 'r2', gdrive_session_url TEXT NOT NULL DEFAULT '', gdrive_file_id TEXT NOT NULL DEFAULT '', gdrive_folder_id TEXT NOT NULL DEFAULT '', uploaded_offset INTEGER NOT NULL DEFAULT 0)",
   'CREATE INDEX IF NOT EXISTS idx_vault_uploads_state_updated ON vault_uploads(state, updated_at)',
   "CREATE TABLE IF NOT EXISTS vault_upload_chunks (upload_id TEXT NOT NULL REFERENCES vault_uploads(id) ON DELETE CASCADE, chunk_index INTEGER NOT NULL, byte_size INTEGER NOT NULL, sha256 TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (upload_id, chunk_index))",
-  "CREATE TABLE IF NOT EXISTS vault_shares (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, passcode_hash TEXT NOT NULL, passcode_salt TEXT NOT NULL, passcode_lookup TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', max_downloads INTEGER NOT NULL, downloads INTEGER NOT NULL DEFAULT 0, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT, prior_expires_at TEXT)",
+  "CREATE TABLE IF NOT EXISTS vault_shares (id TEXT PRIMARY KEY, file_id TEXT NOT NULL, passcode_hash TEXT NOT NULL, passcode_salt TEXT NOT NULL, passcode_lookup TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', max_downloads INTEGER NOT NULL, downloads INTEGER NOT NULL DEFAULT 0, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, revoked_at TEXT, prior_expires_at TEXT, owner_user_id TEXT NOT NULL DEFAULT '', notify_on_redeem INTEGER NOT NULL DEFAULT 0)",
   'CREATE INDEX IF NOT EXISTS vault_shares_file ON vault_shares(file_id)',
   "CREATE TABLE IF NOT EXISTS vault_tickets (id TEXT PRIMARY KEY, share_id TEXT NOT NULL, file_id TEXT NOT NULL, expires_at TEXT NOT NULL, visitor_id TEXT NOT NULL DEFAULT '')",
   'CREATE INDEX IF NOT EXISTS vault_tickets_share ON vault_tickets(share_id)',
@@ -101,7 +101,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS user_relationships (user_a TEXT NOT NULL, user_b TEXT NOT NULL, requester_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'declined', 'blocked')), blocked_by TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, CHECK(user_a < user_b), PRIMARY KEY (user_a, user_b))",
   'CREATE INDEX IF NOT EXISTS idx_user_relationships_user_a ON user_relationships(user_a, status)',
   'CREATE INDEX IF NOT EXISTS idx_user_relationships_user_b ON user_relationships(user_b, status)',
-  "CREATE TABLE IF NOT EXISTS user_notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('selection_submitted', 'journey_invite', 'friend_request', 'inbox_submission', 'planet_note', 'game_invite', 'achievement')), dedupe_key TEXT NOT NULL, actor_user_id TEXT NOT NULL DEFAULT '', actor_name TEXT NOT NULL DEFAULT '', target_kind TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', read_at TEXT, muted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(user_id, dedupe_key))",
+  "CREATE TABLE IF NOT EXISTS user_notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('selection_submitted', 'journey_invite', 'friend_request', 'inbox_submission', 'planet_note', 'game_invite', 'achievement', 'vault_upload', 'vault_share_redeemed')), dedupe_key TEXT NOT NULL, actor_user_id TEXT NOT NULL DEFAULT '', actor_name TEXT NOT NULL DEFAULT '', target_kind TEXT NOT NULL DEFAULT '', target_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', read_at TEXT, muted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(user_id, dedupe_key))",
   'CREATE INDEX IF NOT EXISTS idx_user_notifications_user_created ON user_notifications(user_id, created_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_user_notifications_user_unread ON user_notifications(user_id, read_at, muted)',
   "CREATE TABLE IF NOT EXISTS user_achievements (user_id TEXT NOT NULL, achievement_id TEXT NOT NULL, source_event_id TEXT NOT NULL DEFAULT '', unlocked_at TEXT NOT NULL, PRIMARY KEY (user_id, achievement_id))",
@@ -163,6 +163,12 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   "CREATE TABLE IF NOT EXISTS app_logs (id TEXT PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL CHECK(level IN ('debug', 'info', 'warn', 'error')), source TEXT NOT NULL CHECK(source IN ('client', 'server')), category TEXT NOT NULL, message TEXT NOT NULL, path TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', status INTEGER, duration_ms INTEGER, request_id TEXT NOT NULL DEFAULT '', visitor_id TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', colo TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '', device_json TEXT NOT NULL DEFAULT '{}', meta_json TEXT NOT NULL DEFAULT '{}')",
   'CREATE INDEX IF NOT EXISTS idx_app_logs_level_at ON app_logs(level, at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_app_logs_category_at ON app_logs(category, at DESC)',
+  // V7.4 Controlled Vault User Uploads & Dual-Backend Grants
+  "CREATE TABLE IF NOT EXISTS vault_upload_requests (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', desired_bytes INTEGER NOT NULL DEFAULT 0, desired_days INTEGER NOT NULL DEFAULT 30, preferred_backend TEXT NOT NULL DEFAULT 'auto' CHECK(preferred_backend IN ('auto','gdrive','r2')), status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','cancelled')), admin_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_vault_upload_requests_status ON vault_upload_requests(status, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_vault_upload_requests_user ON vault_upload_requests(user_id, created_at DESC)',
+  "CREATE TABLE IF NOT EXISTS vault_upload_grants (user_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')), preset_id TEXT NOT NULL DEFAULT 'standard_30d', storage_backend TEXT NOT NULL DEFAULT 'auto' CHECK(storage_backend IN ('auto','gdrive','r2')), max_file_bytes INTEGER NOT NULL CHECK(max_file_bytes >= 0), max_total_bytes INTEGER NOT NULL CHECK(max_total_bytes >= 0), max_files INTEGER NOT NULL CHECK(max_files >= 0), used_bytes INTEGER NOT NULL DEFAULT 0 CHECK(used_bytes >= 0), used_files INTEGER NOT NULL DEFAULT 0 CHECK(used_files >= 0), expires_at TEXT, note TEXT NOT NULL DEFAULT '', granted_by TEXT NOT NULL DEFAULT '', granted_at TEXT NOT NULL, revoked_at TEXT, updated_at TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS idx_vault_upload_grants_status ON vault_upload_grants(status, updated_at DESC)',
   ...PUBLICATION_MEDIA_DDL,
 ];
 
@@ -188,6 +194,7 @@ export const POST_MIGRATION_STATEMENTS: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_journeys_owner ON journeys(owner_id)',
   'CREATE INDEX IF NOT EXISTS idx_media_owner ON media(owner_id)',
   'CREATE INDEX IF NOT EXISTS idx_arena_lobbies_ranked ON arena_lobbies(is_ranked_standard, is_public, updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_vault_files_owner ON vault_files(owner_user_id, created_at DESC)',
 ];
 
 export const UNIQUE_HARDENING_INDEX_STATEMENTS: readonly string[] = [
@@ -208,6 +215,8 @@ const COLUMN_MIGRATIONS: ReadonlyArray<{
     | 'arena_lobbies'
     | 'arena_matches'
     | 'vault_files'
+    | 'vault_uploads'
+    | 'vault_shares'
     | 'vault_tickets'
     | 'arcade_scores'
     | 'clipboard_drops'
@@ -259,6 +268,66 @@ const COLUMN_MIGRATIONS: ReadonlyArray<{
     table: 'vault_files',
     column: 'part_sizes_json',
     alterSql: "ALTER TABLE vault_files ADD COLUMN part_sizes_json TEXT NOT NULL DEFAULT '[]'",
+  },
+  {
+    table: 'vault_files',
+    column: 'owner_user_id',
+    alterSql: "ALTER TABLE vault_files ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'vault_files',
+    column: 'storage_backend',
+    alterSql: "ALTER TABLE vault_files ADD COLUMN storage_backend TEXT NOT NULL DEFAULT 'r2'",
+  },
+  {
+    table: 'vault_files',
+    column: 'gdrive_file_id',
+    alterSql: "ALTER TABLE vault_files ADD COLUMN gdrive_file_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'vault_files',
+    column: 'gdrive_folder_id',
+    alterSql: "ALTER TABLE vault_files ADD COLUMN gdrive_folder_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'vault_uploads',
+    column: 'owner_user_id',
+    alterSql: "ALTER TABLE vault_uploads ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'vault_uploads',
+    column: 'storage_backend',
+    alterSql: "ALTER TABLE vault_uploads ADD COLUMN storage_backend TEXT NOT NULL DEFAULT 'r2'",
+  },
+  {
+    table: 'vault_uploads',
+    column: 'gdrive_session_url',
+    alterSql: "ALTER TABLE vault_uploads ADD COLUMN gdrive_session_url TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'vault_uploads',
+    column: 'gdrive_file_id',
+    alterSql: "ALTER TABLE vault_uploads ADD COLUMN gdrive_file_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'vault_uploads',
+    column: 'gdrive_folder_id',
+    alterSql: "ALTER TABLE vault_uploads ADD COLUMN gdrive_folder_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'vault_uploads',
+    column: 'uploaded_offset',
+    alterSql: 'ALTER TABLE vault_uploads ADD COLUMN uploaded_offset INTEGER NOT NULL DEFAULT 0',
+  },
+  {
+    table: 'vault_shares',
+    column: 'owner_user_id',
+    alterSql: "ALTER TABLE vault_shares ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: 'vault_shares',
+    column: 'notify_on_redeem',
+    alterSql: 'ALTER TABLE vault_shares ADD COLUMN notify_on_redeem INTEGER NOT NULL DEFAULT 0',
   },
   {
     table: 'vault_tickets',
@@ -339,6 +408,33 @@ export async function applySchema(db: D1Database): Promise<void> {
       db.prepare(`DROP TABLE ${table}`),
       db.prepare(`ALTER TABLE ${table}_v21 RENAME TO ${table}`),
       ...indexes.map(sql => db.prepare(sql)),
+    ]);
+  }
+
+  // Safely upgrade legacy user_notifications CHECK constraint to allow vault_upload & vault_share_redeemed
+  const notifMaster = await db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='user_notifications'")
+    .first<{ sql?: string }>();
+  if (
+    notifMaster?.sql &&
+    (!notifMaster.sql.includes("'vault_upload'") ||
+      !notifMaster.sql.includes("'vault_share_redeemed'"))
+  ) {
+    const notifDef = SCHEMA_STATEMENTS.find((sql) =>
+      sql.startsWith('CREATE TABLE IF NOT EXISTS user_notifications '),
+    )!;
+    const notifIndexes = SCHEMA_STATEMENTS.filter((sql) =>
+      sql.includes(' ON user_notifications('),
+    );
+    await db.batch([
+      db.prepare(notifDef.replace('IF NOT EXISTS user_notifications', 'user_notifications_v23')),
+      db.prepare(
+        `INSERT INTO user_notifications_v23 (id, user_id, kind, dedupe_key, actor_user_id, actor_name, target_kind, target_id, title, body, read_at, muted, created_at)
+         SELECT id, user_id, kind, dedupe_key, actor_user_id, actor_name, target_kind, target_id, title, body, read_at, muted, created_at FROM user_notifications`,
+      ),
+      db.prepare('DROP TABLE user_notifications'),
+      db.prepare('ALTER TABLE user_notifications_v23 RENAME TO user_notifications'),
+      ...notifIndexes.map((sql) => db.prepare(sql)),
     ]);
   }
 

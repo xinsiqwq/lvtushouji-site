@@ -3,6 +3,7 @@ import { ApiError } from '../../shared/errors';
 import { CLOUD_MEDIA_LIMITS } from '../../shared/media-formats';
 import { FULL_DDL_STATEMENTS } from '../db/schema';
 import type { AppBindings } from '../types';
+import { VAULT_GDRIVE_SECRETS_KEY } from './vault-secrets';
 
 type SqlValue = string | number | null;
 type DumpRow = Record<string, SqlValue>;
@@ -71,6 +72,10 @@ const BACKUP_TABLES = [
       'visibility',
       'created_at',
       'part_sizes_json',
+      'owner_user_id',
+      'storage_backend',
+      'gdrive_file_id',
+      'gdrive_folder_id',
     ],
   },
   {
@@ -88,6 +93,45 @@ const BACKUP_TABLES = [
       'created_at',
       'revoked_at',
       'prior_expires_at',
+      'owner_user_id',
+      'notify_on_redeem',
+    ],
+  },
+  {
+    name: 'vault_upload_requests',
+    columns: [
+      'id',
+      'user_id',
+      'reason',
+      'desired_bytes',
+      'desired_days',
+      'preferred_backend',
+      'status',
+      'admin_note',
+      'reviewed_by',
+      'reviewed_at',
+      'created_at',
+      'updated_at',
+    ],
+  },
+  {
+    name: 'vault_upload_grants',
+    columns: [
+      'user_id',
+      'status',
+      'preset_id',
+      'storage_backend',
+      'max_file_bytes',
+      'max_total_bytes',
+      'max_files',
+      'used_bytes',
+      'used_files',
+      'expires_at',
+      'note',
+      'granted_by',
+      'granted_at',
+      'revoked_at',
+      'updated_at',
     ],
   },
   {
@@ -650,7 +694,7 @@ export async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 
     BACKUP_TABLES.map((table) => {
       const whereClause =
         table.name === 'admin_settings'
-          ? " WHERE key NOT IN ('__schema_version__', '__library_version__') AND key NOT LIKE '__authz_%'"
+          ? ` WHERE key NOT IN ('__schema_version__', '__library_version__', '${VAULT_GDRIVE_SECRETS_KEY}') AND key NOT LIKE '__authz_%'`
           : '';
       return env.DB.prepare(
         `SELECT ${table.columns.join(',')} FROM ${table.name}${whereClause} ORDER BY rowid`,
@@ -709,15 +753,28 @@ export async function createCloudBackup(env: AppBindings, mode: 'zip' | 'sql' = 
     if (typeof fileId !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(fileId)) {
       throw new ApiError('密匣文件标识无效', 409);
     }
+    const storageBackend = typeof row.storage_backend === 'string' ? row.storage_backend : 'r2';
+    const rawKey = typeof row.r2_key === 'string' ? row.r2_key : '';
+    if (storageBackend === 'gdrive' || rawKey.startsWith('gdrive://')) {
+      return;
+    }
+    const ownerUserId =
+      typeof row.owner_user_id === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(row.owner_user_id)
+        ? row.owner_user_id
+        : '';
+    const expectedPrefix =
+      ownerUserId && rawKey.startsWith(`users/${ownerUserId}/vault/${fileId}/`)
+        ? `users/${ownerUserId}/vault/${fileId}/`
+        : `vault/${fileId}/`;
     const chunkCount = Number(row.chunk_count ?? 1);
     if (!Number.isInteger(chunkCount) || chunkCount < 1 || chunkCount > 4096) {
       throw new ApiError('密匣分片数量无效', 409);
     }
     if (chunkCount === 1) {
-      keys.add(validateSafeR2Key(row.r2_key, `vault/${fileId}/`));
+      keys.add(validateSafeR2Key(rawKey, expectedPrefix));
     } else {
       for (let i = 0; i < chunkCount; i++) {
-        keys.add(validateSafeR2Key(`vault/${fileId}/part-${i}`, `vault/${fileId}/`));
+        keys.add(validateSafeR2Key(`${expectedPrefix}part-${i}`, expectedPrefix));
       }
     }
   };

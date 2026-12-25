@@ -296,7 +296,9 @@ export type NotificationKind =
   | 'inbox_submission'
   | 'planet_note'
   | 'game_invite'
-  | 'achievement';
+  | 'achievement'
+  | 'vault_upload'
+  | 'vault_share_redeemed';
 
 export interface NotificationItem {
   id: string;
